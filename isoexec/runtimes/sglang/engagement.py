@@ -1,0 +1,23 @@
+"""Certify live sampling after the sampler has run, including graph replay steps."""
+
+from functools import wraps
+
+from ...checks.handshake import check_engagement
+
+
+def after_sampling(sample, model):
+    """Wrap this runner's bound sample method; graph warmups never enter it."""
+    scores_checked = False
+
+    @wraps(sample)
+    def checked(logits_output, forward_batch):
+        nonlocal scores_checked
+        result = sample(logits_output, forward_batch)
+        scores_requested = bool(forward_batch.return_logprob)
+        if not model._engagement_checked or (scores_requested and not scores_checked):
+            check_engagement(model, model.table, side="engine", scores_requested=scores_requested)
+            model._engagement_checked = True
+            scores_checked |= scores_requested
+        return result
+
+    return checked

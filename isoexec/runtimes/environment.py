@@ -1,0 +1,24 @@
+"""Resolve the same kernel environment before each fresh framework actor imports."""
+import os
+
+
+def resolved_environment(model_path: str) -> dict[str, str]:
+    from isoexec.core.flags import FLAGS
+    from isoexec.runtimes.eager.host import TRAINER_ENV
+
+    env = dict(TRAINER_ENV)
+    env.update({flag.name: os.environ[flag.name] for flag in FLAGS if flag.name in os.environ})
+    # Fresh Ray workers inherit the cluster daemon's environment, which may
+    # resolve a different cuDNN or write generated state into a source checkout.
+    for name in (
+        "LD_LIBRARY_PATH", "CUDA_HOME", "CUDA_LIB_PATH", "HF_HOME", "XDG_CACHE_HOME",
+        "UV_CACHE_DIR", "TMPDIR", "TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR",
+        "TORCHINDUCTOR_CACHE_DIR", "CUDA_CACHE_PATH", "TORCH_HOME", "PYTHONPYCACHEPREFIX",
+        "PIK_CACHE", "FLASHINFER_WORKSPACE_BASE", "SGLANG_CACHE_DIR", "NVTE_FLASH_ATTN",
+    ):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    for name in ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"):
+        env.pop(name, None)
+    env.update(ISOEXEC_MODEL_PATH=model_path, VLLM_PLUGINS="isoexec", VLLM_USE_AOT_COMPILE="0")
+    return env

@@ -1,0 +1,136 @@
+"""Resolve the one-flag SkyRL integration from SkyRL's existing configuration."""
+
+from isoexec.config import IsoExecConfig
+
+
+def preserve_weights_on_sleep(cfg):
+    """MLA needs level-1 sleep to retain its absorbed projection state."""
+    if not cfg.trainer.enable_isoexec:
+        return False
+    from isoexec.models import config_for
+    from isoexec.schema import MLA
+
+    model = config_for(cfg.trainer.policy.model.path)
+    return any(isinstance(mixer, MLA) for mixer, _ in model.layers)
+
+
+def resolve(cfg):
+    trainer, engine = cfg.trainer, cfg.generator.inference_engine
+    if not trainer.enable_isoexec:
+        return None
+    checks = {
+        "trainer.strategy": (trainer.strategy, "megatron"),
+        "generator.inference_engine.backend": (engine.backend, "vllm"),
+        "trainer.bf16": (trainer.bf16, True),
+        "trainer.remove_microbatch_padding": (trainer.remove_microbatch_padding, True),
+        "trainer.policy.use_torch_compile": (trainer.policy.use_torch_compile, False),
+        "trainer.policy.model.lora.rank": (trainer.policy.model.lora.rank, 0),
+        "trainer.policy.model.fake_int4_qat.enabled": (trainer.policy.model.fake_int4_qat.enabled, False),
+        "trainer.mtp.enabled": (trainer.mtp.enabled, False),
+        "trainer.fused_lm_head_logprob": (trainer.fused_lm_head_logprob, False),
+        "generator.inference_engine.pipeline_parallel_size": (engine.pipeline_parallel_size, 1),
+        "generator.inference_engine.expert_parallel_size": (engine.expert_parallel_size, 1),
+        "trainer.policy.megatron_config.pipeline_model_parallel_size": (
+            trainer.policy.megatron_config.pipeline_model_parallel_size,
+            1,
+        ),
+        "trainer.policy.megatron_config.context_parallel_size": (
+            trainer.policy.megatron_config.context_parallel_size,
+            1,
+        ),
+        "trainer.policy.megatron_config.moe_enable_routing_replay": (
+            trainer.policy.megatron_config.moe_enable_routing_replay,
+            False,
+        ),
+        "trainer.policy.megatron_config.freeze_moe_router": (trainer.policy.megatron_config.freeze_moe_router, False),
+    }
+    for name, (actual, expected) in checks.items():
+        if actual != expected:
+            raise ValueError(f"trainer.enable_isoexec=true requires {name}={expected!r}, got {actual!r}")
+    if engine.fp8_weight_sync_mode is not None:
+        raise ValueError("trainer.enable_isoexec=true does not support generator.inference_engine.fp8_weight_sync_mode")
+    if engine.weight_sync_backend not in ("auto", "cuda_ipc", "nccl", "broadcast"):
+        raise ValueError(
+            f"trainer.enable_isoexec=true does not support generator.inference_engine.weight_sync_backend={engine.weight_sync_backend!r}"
+        )
+    if engine.model_dtype not in ("auto", "bfloat16", "bf16"):
+        raise ValueError("generator.inference_engine.model_dtype must be bfloat16 for IsoExec")
+    if engine.engine_init_kwargs.get("logprobs_mode", "raw_logprobs") != "raw_logprobs":
+        raise ValueError("generator.inference_engine.engine_init_kwargs.logprobs_mode must be raw_logprobs for IsoExec")
+    from isoexec.models import config_for
+
+    model_config = config_for(trainer.policy.model.path)
+    prefix_caching = engine.enable_prefix_caching
+    feature_resolution = {}
+    if prefix_caching:
+        from isoexec.runtimes.vllm.registration import capabilities_for_config
+
+        if capabilities_for_config(model_config).is_hybrid:
+            from loguru import logger
+
+            prefix_caching = False
+            feature_resolution["generator.inference_engine.enable_prefix_caching"] = {
+                "requested": True,
+                "resolved": False,
+                "reason": "IsoExec GDN prefix reuse is unsupported",
+            }
+            logger.info("IsoExec capability resolution: {}", feature_resolution)
+    trainer._isoexec_feature_resolution = feature_resolution
+    overrides = engine.engine_init_kwargs
+    compilation = overrides.get("compilation_config", {})
+    if not isinstance(compilation, dict):
+        raise ValueError(
+            "generator.inference_engine.engine_init_kwargs.compilation_config must be a mapping for IsoExec"
+        )
+    if compilation.get("mode", 0) not in (0, "NONE"):
+        raise ValueError(
+            "IsoExec requires generator.inference_engine.engine_init_kwargs.compilation_config.mode=0; CUDA graphs remain supported"
+        )
+    mode = compilation.get("cudagraph_mode", "NONE" if engine.enforce_eager else "FULL_DECODE_ONLY")
+    options = IsoExecConfig(
+        scoring="contracted",
+        score_temperature=(
+            trainer.algorithm.temperature
+            if trainer.algorithm.temperature is not None
+            else cfg.generator.sampling_params.temperature
+        ),
+        logprob_bound=0.0,
+        logprob_gate_interval=1,
+        engine_tp=engine.tensor_parallel_size,
+        engine_ep=engine.expert_parallel_size,
+        enable_prefix_caching=prefix_caching,
+        enable_chunked_prefill=overrides.get("enable_chunked_prefill", engine.enable_chunked_prefill),
+        cudagraph_mode=mode,
+        max_model_len=overrides.get("max_model_len", 0),
+        max_num_batched_tokens=engine.max_num_batched_tokens or 0,
+    )
+    trainer._isoexec_config = options
+    return options
+
+
+def engine_args(cfg, args):
+    """Register the model after normal SkyRL option resolution, preserving transport."""
+    from isoexec import api
+    from isoexec.runtimes.eager.host import apply_trainer_env
+    from isoexec.runtimes.vllm.vllm_patches import apply_vllm_isoexec_env, neutralize_vllm_nccl_channel_pin
+    import os
+
+    options = resolve(cfg)
+    if options is None:
+        return
+    apply_trainer_env(args.model)
+    os.environ["VLLM_PLUGINS"] = "isoexec"
+    apply_vllm_isoexec_env()
+    neutralize_vllm_nccl_channel_pin()
+    changes = api.register("vllm", model=args.model, engine_kwargs=vars(args), isoexec_config=options)
+    for name, value in changes.items():
+        setattr(args, name, value)
+    args.worker_extension_cls = "isoexec.integrations.skyrl.vllm.WorkerExtension"
+    args.additional_config["isoexec"]["capability_resolution"] = cfg.trainer._isoexec_feature_resolution
+
+
+def engine_runtime_env(args):
+    """Carry resolved kernel defaults into a fresh Ray engine actor before imports."""
+    from isoexec.runtimes.environment import resolved_environment
+
+    return resolved_environment(args.model)

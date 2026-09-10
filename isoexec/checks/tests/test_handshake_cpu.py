@@ -1,0 +1,210 @@
+"""L0 (CPU) -- the handshake message and its comparison (checks 1, 2, 3 at the seam).
+
+One test per field of the design section 2.8 message: tamper it on the peer's side and the refusal
+must name it. A refusal that says "the handshake failed" is a stop; a refusal that says
+``digests.execution`` is a diagnosis.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from isoexec.checks import Refusal
+from isoexec.checks.handshake import (
+    SCHEMA_VERSION,
+    CheckState,
+    attach,
+    check,
+    handshake,
+    state_of,
+)
+from isoexec.checks.toolchain import toolchain_fingerprint
+from isoexec.checks.topology import Topology
+
+
+class _Model:
+    pass
+
+
+def _state(**over) -> CheckState:
+    base = dict(
+        host="megatron",
+        config="c" * 64,
+        execution="e" * 64,
+        toolchain=toolchain_fingerprint(host="megatron"),
+        topology=Topology("megatron", "sm90", 4, 8, 1, 1, 1, 2),
+        scoring="contracted",
+        weight_version="run-7:12",
+        per_op={"mm": "aaaaaaaaaaaa", "moe.expert_mlp": "bbbbbbbbbbbb"},
+    )
+    base.update(over)
+    return CheckState(**base)
+
+
+def _model(**over) -> _Model:
+    model = _Model()
+    attach(model, _state(**over))
+    return model
+
+
+def test_a_model_that_never_attached_refuses_rather_than_handshaking_with_defaults():
+    with pytest.raises(Refusal, match="carries no '_isoexec_checks'"):
+        state_of(_Model())
+
+
+def test_the_message_has_the_shape_the_design_declares_and_is_byte_stable():
+    message = handshake(_model())
+    assert message["schema_version"] == SCHEMA_VERSION
+    assert set(message) == {
+        "schema_version",
+        "digests",
+        "per_op",
+        "toolchain",
+        "topology",
+        "scoring",
+        "score_temperature",
+        "weight_version",
+    }
+    assert set(message["digests"]) == {"config", "execution", "scoring", "weights"}
+    assert message["topology"]["ep"] == 8
+    assert json.dumps(message, sort_keys=True) == json.dumps(handshake(_model()), sort_keys=True)
+
+
+def test_a_matching_pair_passes():
+    receipt = check(_model(), handshake(_model()))
+    assert receipt["scoring"] == "contracted"
+
+
+def test_a_peer_that_stamped_nothing_refuses():
+    with pytest.raises(Refusal, match="no handshake message from the peer"):
+        check(_model(), None)
+
+
+def test_a_peer_missing_a_field_refuses_naming_it():
+    peer = handshake(_model())
+    del peer["digests"]["execution"]
+    with pytest.raises(Refusal, match=r"digests\.execution: the peer's handshake message has no such field"):
+        check(_model(), peer)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "field"),
+    [
+        (lambda m: m.__setitem__("schema_version", "3"), "schema_version"),
+        (lambda m: m["digests"].__setitem__("config", "x" * 64), "digests.config"),
+        (lambda m: m["digests"].__setitem__("execution", "x" * 64), "digests.execution"),
+        (lambda m: m["toolchain"].__setitem__("triton", "0.0.0"), "toolchain.triton"),
+        (
+            lambda m: m["toolchain"]["engine_switches"].__setitem__("ISOEXEC_PIK_LEAVES", "4"),
+            "toolchain.engine_switches.ISOEXEC_PIK_LEAVES",
+        ),
+        (lambda m: m.__setitem__("scoring", "framework_owned"), "scoring"),
+        (lambda m: m.__setitem__("weight_version", "run-7:11"), "weight_version"),
+    ],
+)
+def test_tampering_one_field_refuses_naming_that_field(mutate, field):
+    peer = handshake(_model())
+    mutate(peer)
+    with pytest.raises(Refusal) as excinfo:
+        check(_model(), peer)
+    assert str(excinfo.value).startswith(field + ":"), str(excinfo.value)
+
+
+def test_a_peer_that_is_AHEAD_on_weights_is_not_a_refusal():
+    """The engine may already hold a newer sync than the trainer stamped; only a regression refuses."""
+    peer = handshake(_model(weight_version="run-7:13"))
+    check(_model(), peer)
+
+
+def test_topology_is_carried_but_not_compared():
+    """A trainer at TP=4/EP=8 and an engine at TP=8/EP=1 are a legitimate pair."""
+    peer = handshake(_model(topology=Topology("vllm", "sm90", 8, 1, 1, 1, 1, 1)))
+    receipt = check(_model(), peer)
+    assert receipt["peer_topology"]["host"] == "vllm"
+
+
+def test_a_digest_mismatch_names_the_ops_it_is_about():
+    """The house rule is that a refusal is a DIAGNOSIS. Two 64-hex strings are a stop; the per-op
+    breakdown that rides beside them turns "your composition differs" into "your moe.expert_mlp
+    differs", which is what a reader can act on."""
+    local, peer = _model(), _model()
+    peer_msg = handshake(peer)
+    peer_msg["digests"] = {**peer_msg["digests"], "execution": "f" * 64}
+    peer_msg["per_op"] = {**peer_msg["per_op"], "moe.expert_mlp": "deadbeefcafe"}
+    peer_msg["per_op"].pop("mm", None)
+    with pytest.raises(Refusal) as excinfo:
+        check(local, peer_msg)
+    text = str(excinfo.value)
+    assert text.startswith("digests.execution:")
+    assert "differing: ['moe.expert_mlp']" in text
+    assert "bound here only: ['mm']" in text
+
+
+def test_capture_receipt_reads_the_live_census_without_comparing_host_regimes():
+    census = {"regime": "full", "captures": 8, "replay_preps": 0}
+    model = _model(capture_facts=lambda: dict(census))
+    before = handshake(model)
+    census["replay_preps"] = 3
+    after = handshake(model)
+    assert before["capture"]["replay_preps"] == 0
+    assert after["capture"]["replay_preps"] == 3
+    assert before["digests"] == after["digests"]
+    assert check(model, handshake(_model()))["scoring"] == "contracted"
+
+
+def test_score_temperature_is_compared_and_changes_scoring_digest():
+    local = _model()
+    before = handshake(local)
+    state_of(local).score_temperature = 0.7
+    after = handshake(local)
+    assert before["digests"]["scoring"] != after["digests"]["scoring"]
+    assert before["digests"]["execution"] == after["digests"]["execution"]
+    with pytest.raises(Refusal, match="score_temperature"):
+        check(local, before)
+    check(local, after)
+
+
+def test_temperature_dispatch_policy_is_part_of_peer_agreement(monkeypatch):
+    from isoexec.ops.logprobs import rowinv
+
+    model = _model()
+    peer = handshake(model)
+    monkeypatch.setattr(rowinv, "TEMPERATURE_FUSION_POLICY", "different-rounding-schedule")
+    with pytest.raises(Refusal, match="scoring"):
+        check(model, peer)
+
+
+@pytest.mark.parametrize("temperature", [0.0, -1.0, float("nan"), float("inf")])
+def test_invalid_score_temperature_refuses(temperature):
+    model = _model()
+    state_of(model).score_temperature = temperature
+    with pytest.raises(Refusal, match="score_temperature"):
+        handshake(model)
+
+
+def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
+    from isoexec.checks import engagement as eng
+    from isoexec.checks.handshake import check_engagement
+    from isoexec.common.bindings import OpBinding, OpTable
+
+    calls = {"mm": 1, "logprobs.log_softmax": 0}
+    table = OpTable({
+        "mm": OpBinding(lambda: None, "cublaslt_pinned"),
+        "logprobs.log_softmax": OpBinding(lambda: None, "rowinv_leaftree"),
+    })
+    monkeypatch.setattr(eng, "CENSUS", {
+        ("mm", "cublaslt_pinned"): lambda: {"served": calls["mm"]},
+        ("logprobs.log_softmax", "rowinv_leaftree"): lambda: {"served": calls["logprobs.log_softmax"]},
+    })
+    model = _model(reached=frozenset(calls))
+    result = check_engagement(model, table, side="engine", scores_requested=False)
+    assert result["logprobs.log_softmax:rowinv_leaftree"]["owed"] is False
+    with pytest.raises(Refusal, match="logprobs.log_softmax"):
+        check_engagement(model, table, side="engine", scores_requested=True)
+    calls["logprobs.log_softmax"] = 1
+    check_engagement(model, table, side="engine", scores_requested=True)
+    calls["mm"] = 0
+    with pytest.raises(Refusal, match="engagement.mm"):
+        check_engagement(model, table, side="engine", scores_requested=False)

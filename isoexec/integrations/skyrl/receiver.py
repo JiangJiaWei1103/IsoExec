@@ -1,0 +1,75 @@
+"""SkyRL's named-tensor envelope over the shared applied-byte receiver."""
+
+from isoexec import api
+from isoexec.checks import Refusal
+from isoexec.checks.weights import (
+    SENTINEL_HANDSHAKE,
+    SENTINEL_DIGEST,
+    SENTINEL_VERSION,
+    SENTINEL_PREFIX,
+    decode_json,
+    sentinel_bytes,
+    is_newer,
+)
+from isoexec.sync.receiver import WeightUpdate
+
+
+class AppliedWeightReceiver:
+    def skyrl_start_weight_update(self, is_checkpoint_format=True):
+        if hasattr(self, "_skyrl_weight_update_active") and self._skyrl_weight_update_active:
+            raise Refusal("weight_sync: update already active")
+        self._skyrl_weight_update_active = True
+        self._skyrl_is_checkpoint_format = False
+        self._ix_update = None
+        self._ix_digest = None
+        self._ix_version = None
+
+    def _skyrl_load_kernel_weights(self, weights):
+        if not self._skyrl_weight_update_active:
+            raise Refusal("weight_sync: update must start before payload")
+        payload = []
+        for name, tensor in weights:
+            if name == SENTINEL_HANDSHAKE:
+                if self._ix_update is not None or payload:
+                    raise Refusal("handshake: duplicate or late weight update header")
+                message = decode_json(tensor)
+                wrapper = self.model_runner.model
+                api.check(wrapper, message["handshake"])
+                version = message["weight_version"]
+                if not is_newer(version, api.handshake(wrapper)["weight_version"]):
+                    raise Refusal("weight_version: update does not advance the current model")
+                self._ix_update = WeightUpdate(wrapper.core_model, version=version, layout=message["layout"])
+            elif name == SENTINEL_VERSION:
+                if self._ix_version is not None:
+                    raise Refusal("weight_version: duplicate sentinel")
+                self._ix_version = sentinel_bytes(name, tensor).decode("utf-8")
+            elif name == SENTINEL_DIGEST:
+                if self._ix_digest is not None:
+                    raise Refusal("digests.weights: duplicate sentinel")
+                self._ix_digest = sentinel_bytes(name, tensor).hex()
+            elif name.startswith(SENTINEL_PREFIX):
+                raise Refusal(f"weight_sync: unknown sentinel {name}")
+            else:
+                if self._ix_update is None:
+                    raise Refusal("handshake: no handshake message from the peer before weight payload")
+                payload.append((name, tensor))
+        if payload:
+            self._ix_update.apply(payload)
+
+    def skyrl_finish_weight_update(self):
+        if not self._skyrl_weight_update_active or self._ix_update is None:
+            raise Refusal("digests.weights: update has no payload or handshake")
+        if self._ix_version != self._ix_update.version or self._ix_digest is None:
+            raise Refusal("weight_version/digests.weights: absent or inconsistent completion sentinels")
+        receipt = self._ix_update.finish(self._ix_digest, refresh=False)
+        api.record_weights(self.model_runner.model, digest=receipt["applied_sha256"], version=receipt["weight_version"])
+        self._skyrl_weight_update_active = False
+        return receipt
+
+    def isoexec_verify_after_wake(self):
+        if not hasattr(self, "_ix_update"):
+            # Initial checkpoint wake happens before the first trainer sync.
+            return {"audited": False, "reason": "initial checkpoint, no trainer weight update yet"}
+        if self._ix_update is None:
+            raise Refusal("weight_sync: post-wake requires completed applied-weight verification")
+        return self._ix_update.verify_after_wake()

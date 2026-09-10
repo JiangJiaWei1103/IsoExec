@@ -1,0 +1,128 @@
+{
+  "_README": [
+    "Provenance for a vendored upstream kernel tree (kernel-ownership.md 1, 4, 5.4).",
+    "",
+    "`upstream` names the exact artefact the copy was taken from. `rewrite_rules` are the",
+    "ONLY edits applied, as ordered literal substitutions, plus `header_template` prepended",
+    "to every file. Together they make the copy reproducible: header + rewrite(upstream)",
+    "must equal the vendored file byte-for-byte.",
+    "",
+    "`upstream_sha256` is the RE-DIFF TRIGGER. CI re-hashes the upstream module on a",
+    "schedule; a mismatch means upstream moved and this copy has to be reviewed, because a",
+    "bitwise gate against a moved upstream is the only thing that would ever notice.",
+    "`vendored_sha256` is the tamper check, and needs no runtime installed to run.",
+    "",
+    "Owner: see `upstream.owner`. Trigger: .github/workflows/isoexec_vendor_rediff.yaml."
+  ],
+  "upstream": {
+    "distribution": "vllm",
+    "version": "1.0.0.dev20260620+cu130",
+    "scm_version": "0.22.1rc1.dev436+g6f573f486",
+    "commit": "6f573f486",
+    "repo": "https://github.com/vllm-project/vllm",
+    "wheel": "pinned-wheels/vllm-1.0.0.dev20260620+cu130-cp312-cp312-linux_x86_64.whl",
+    "captured": "2026-09-04",
+    "owner": "isoexec-numerics",
+    "package": "vllm.model_executor.layers.fla.ops"
+  },
+  "provenance_label": "ops/gdn/vendored_fla/PROVENANCE.json",
+  "header_template": "# ---------------------------------------------------------------------------------------------\n# VENDORED KERNEL -- DO NOT EDIT BY HAND.\n# upstream_module: {module}\n# upstream_dist:   vllm {version}  (scm {scm}, commit {commit})\n# provenance:      {provenance}\n# regenerate:      rewrite(upstream_source) with the rules in PROVENANCE.json; the re-diff test\n#                  reproduces this file byte-for-byte and fails when upstream moves.\n# why vendored:    kernel-ownership.md 1 -- this kernel DETERMINES a rounding schedule the\n#                  IsoExec arithmetic contract pins, and its upstream is an internal module of a\n#                  fast-moving project with no API-stability contract. Test 2 says: vendor it.\n# ---------------------------------------------------------------------------------------------\n",
+  "rewrite_rules": [
+    [
+      "from vllm.triton_utils import tl, tldevice, triton",
+      "from ._compat import tl, tldevice, triton"
+    ],
+    [
+      "from vllm.triton_utils import tl, triton",
+      "from ._compat import tl, triton"
+    ],
+    [
+      "from vllm.triton_utils import triton",
+      "from ._compat import triton"
+    ],
+    [
+      "from vllm.platforms import current_platform",
+      "from ._compat import current_platform"
+    ]
+  ],
+  "files": [
+    {
+      "file": "chunk.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.chunk",
+      "upstream_sha256": "c105ead259e86aedc248c53e7c4cef07034d0ff12da608d80265d1dd0990803f",
+      "vendored_sha256": "6f0ce4a39d03252e9636078b3103baccb01eb65fe8fd7b965235d129ffe0a0c8"
+    },
+    {
+      "file": "chunk_delta_h.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.chunk_delta_h",
+      "upstream_sha256": "5dea0583bbf0ead5745ba5b21d68674596f9000df4a7280dee95b9379e255440",
+      "vendored_sha256": "bd7580a280fa4a6f02f0628dd3086270a08080d9fdb5b2291d6ad43d9b4f0301"
+    },
+    {
+      "file": "chunk_o.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.chunk_o",
+      "upstream_sha256": "3b63b836a8cc561723c23db5a528a0b474d9cd78508d610f0b348c585a889a19",
+      "vendored_sha256": "cbab641d40dba69b1a8336ce1d7eada1b87235626972cfdb4b499854740cb343"
+    },
+    {
+      "file": "chunk_scaled_dot_kkt.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.chunk_scaled_dot_kkt",
+      "upstream_sha256": "84858e90b881c9594b1184bcfdefed9f3e96887a8fb140dfdecd624c790d396d",
+      "vendored_sha256": "cfdcf391f5150add2efc9c4d1afc0e5d746319381b3a812de0b06ff324e290cc"
+    },
+    {
+      "file": "cumsum.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.cumsum",
+      "upstream_sha256": "d818215669b451868823202ac0bcea77e7a9d75957254c7c1060a73a55dc39b6",
+      "vendored_sha256": "9ae9f248251137c99c3987b28f66b149b7a3ef63c54e539d00c8dfcedb2aece4"
+    },
+    {
+      "file": "fused_recurrent.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.fused_recurrent",
+      "upstream_sha256": "3a2a3c5245acba127af326f0b3f287b352776a8eb1e1f6e40c24a767fae3c2ef",
+      "vendored_sha256": "e70cf5abf288afd59b61eec8fabe738529ded5a8d050baa4665bf3f203ba3b3f"
+    },
+    {
+      "file": "fused_sigmoid_gating.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.fused_sigmoid_gating",
+      "upstream_sha256": "000ab8996af9788fdb8843a6a3b91833e7a14c8acc0e1ea073a536330f64cb6f",
+      "vendored_sha256": "57f7a38ee5be0b38a170ef4fa2c640ca721d240eafdd6556bb1614c33ff5d79c"
+    },
+    {
+      "file": "index.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.index",
+      "upstream_sha256": "1fa36b77833c56cdc1ec1af3ea38225d8ae9e1faec5b218cf48af5482ddf15a0",
+      "vendored_sha256": "dfa2ef1b680a49db2115e7741c89992484f66d4ae0ae28f436389e1f4a280750"
+    },
+    {
+      "file": "l2norm.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.l2norm",
+      "upstream_sha256": "520f4513ef4fc97e6b88dc07877cca8e29da0d34e44673fe989e3af002d86381",
+      "vendored_sha256": "a666cacb6e832702154fc3a6714ce9c44992ce168ac03074ef2db53978badcbb"
+    },
+    {
+      "file": "op.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.op",
+      "upstream_sha256": "456da84fd12411cf53c96a90dd4f78f49afb454c3d51d2c524ea8e7106fe8ae5",
+      "vendored_sha256": "a08da0808dafe01cb180b1f1560c68e40bc2fb2a1ebca904f7cc79cdcc7062ba"
+    },
+    {
+      "file": "solve_tril.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.solve_tril",
+      "upstream_sha256": "d1a4ff27623a938825052500afa7e2aa24fadd2fa4c9be6376c9128824f86f82",
+      "vendored_sha256": "c25ba5030f42f171da76c37c87c6aaeec5f78a55a1dbd7979aa9d29ef320f4fc"
+    },
+    {
+      "file": "utils.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.utils",
+      "upstream_sha256": "d6c90d36505e02086954c23ca4dd2fea82a69416d68ff1d0501e16b3148b5b0c",
+      "vendored_sha256": "46e1cdfe85c1cdb548966885506f1fbe2e091f967474f0f8edba7dbecadcb80a"
+    },
+    {
+      "file": "wy_fast.py",
+      "upstream_module": "vllm.model_executor.layers.fla.ops.wy_fast",
+      "upstream_sha256": "c9fc8259db0a8746dc04f1d799cb73333457118cf89a0bdce8dde8a80a28cd96",
+      "vendored_sha256": "4263a3d45ba861227a3cff5afc14372010cd5f142a6b76ecb5ee6e912a9e0aef"
+    }
+  ]
+}

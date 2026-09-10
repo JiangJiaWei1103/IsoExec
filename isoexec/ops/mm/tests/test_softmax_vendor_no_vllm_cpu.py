@@ -1,0 +1,109 @@
+"""The eager reference host runs its ROUTER with vLLM uninstallable.
+
+``runtimes/eager/host.py`` is the reference trainer every gate compares against, and until
+``softmax_batch_invariant`` was vendored (``ops/mm/mm_batch_invariant.py``, kernel-ownership.md
+section 2a) it could not be built in a process without vLLM: ``route_mechanics_megatron`` reached
+the MoE router's fp32 softmax through a forwarder in ``ops/moe/moe_batch_invariant.py`` that did
+``from vllm.model_executor.layers import batch_invariant``.
+
+``runtimes/eager/tests/test_host_no_megatron_cpu.py`` holds the STATIC line -- no ``import vllm``
+text anywhere under ``runtimes/eager/``. It cannot see this, because the import was a lazy one in
+another package that the host called into. So this holds the DYNAMIC line, in a subprocess where
+vLLM is made unimportable in the two ways that matter:
+
+  * ``sys.modules["vllm"] = None`` -- a ``None`` entry in ``sys.modules`` makes ``import vllm``
+    raise ``ImportError`` even though the wheel is installed, which is the spelling the task
+    specifies and the cheapest faithful simulation of "not installed";
+  * a ``sys.meta_path`` finder that refuses every ``vllm`` and ``vllm.*`` name, so a submodule
+    import that does not go through the poisoned top-level entry is refused too.
+
+A subprocess, because vLLM is genuinely installed in this venv and is imported by other tests in the
+same session; poisoning ``sys.modules`` in-process would leak into them.
+
+The child runs the router path FOR REAL on CPU tensors -- ``route_mechanics_megatron`` on a fp32
+score matrix -- rather than merely importing the module, because an import proves only that the
+lazy import has not fired yet.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import subprocess
+import sys
+
+_REPO = pathlib.Path(__file__).resolve().parents[3]
+
+_CHILD = r'''
+import sys, types
+
+class _NoVllm:
+    """Refuse `vllm` and every submodule, wherever the import comes from."""
+    def find_module(self, name, path=None):
+        return None
+    def find_spec(self, name, path=None, target=None):
+        if name == "vllm" or name.startswith("vllm."):
+            raise ImportError(f"vllm is not installed in this process (blocked by {__file__})")
+        return None
+
+sys.meta_path.insert(0, _NoVllm())
+sys.modules["vllm"] = None          # `import vllm` -> ImportError, the specified spelling
+
+# Belt and braces: prove the blocker actually blocks before trusting the rest of the test.
+try:
+    import vllm  # noqa: F401
+except ImportError:
+    pass
+else:
+    raise SystemExit("BLOCKER FAILED: `import vllm` succeeded in the child")
+try:
+    from vllm.model_executor.layers import batch_invariant  # noqa: F401
+except ImportError:
+    pass
+else:
+    raise SystemExit("BLOCKER FAILED: the vLLM submodule import succeeded in the child")
+
+import torch
+
+# 1. The vendored symbol itself.
+from isoexec.ops.mm.mm_batch_invariant import softmax_batch_invariant
+
+x = torch.tensor([[0.5, -1.25, 3.0, 0.0], [-4.0, -4.0, -4.0, -4.0]], dtype=torch.float32)
+p = softmax_batch_invariant(x, -1, torch.float32)
+assert p.dtype is torch.float32, p.dtype
+assert torch.allclose(p.sum(-1), torch.ones(2)), p.sum(-1)
+
+# 2. The eager host's router path, which is what actually used to import vLLM.
+from isoexec.runtimes.eager.host import route_mechanics_megatron
+from isoexec.schema import Mlp
+
+spec = Mlp(intermediate_size=128, num_experts=4, top_k=2, routing="softmax_renorm", activation="silu_mul")
+logits = torch.tensor(
+    [[0.1, 0.9, -0.3, 0.4], [2.0, 2.0, 1.0, -1.0], [-5.0, -5.0, -5.0, -5.0]], dtype=torch.float32
+)
+res = route_mechanics_megatron(logits, spec, True)
+assert res.indices.shape == (3, 2), res.indices.shape
+assert res.probs.dtype is torch.float32, res.probs.dtype
+assert torch.allclose(res.probs.sum(-1), torch.ones(3)), res.probs.sum(-1)
+
+# 3. Nothing anywhere in that path replaced the poisoned entry.
+assert sys.modules.get("vllm") is None, "something imported vllm after all"
+assert not [m for m in sys.modules if m.startswith("vllm.")], [m for m in sys.modules if m.startswith("vllm.")]
+print("OK no-vllm router")
+'''
+
+
+def test_eager_router_runs_without_vllm():
+    out = subprocess.run(
+        [sys.executable, "-c", _CHILD],
+        cwd=str(_REPO),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert out.returncode == 0, f"child failed:\nSTDOUT\n{out.stdout}\nSTDERR\n{out.stderr}"
+    assert "OK no-vllm router" in out.stdout, out.stdout
+
+
+if __name__ == "__main__":  # pragma: no cover - runnable in the runtime venv, which has no pytest
+    test_eager_router_runs_without_vllm()
+    print("PASS test_softmax_vendor_no_vllm_cpu")

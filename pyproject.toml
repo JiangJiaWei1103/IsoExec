@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isoexec"
+version = "0.1.0"
+description = "A shared numerical model for exact trainer and rollout execution"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = ["torch>=2.11", "triton>=3.6", "safetensors>=0.6.2", "numpy", "packaging", "nvidia-cutlass-dsl==4.5.2"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "build"]
+
+[project.entry-points."vllm.general_plugins"]
+isoexec = "isoexec.runtimes.vllm.vllm_plugin:register"
+
+[tool.setuptools.packages.find]
+include = ["isoexec*"]
+
+[tool.setuptools.package-data]
+isoexec = ["**/*.cu", "**/*.cuh", "**/*.cpp", "**/*.h", "**/*.json", "**/*.yaml", "**/*.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["isoexec"]
+addopts = "--import-mode=importlib"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"

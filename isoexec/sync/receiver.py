@@ -1,0 +1,198 @@
+"""Bounded weight receiver shared by engine transports.
+
+A receiver retains digest metadata, never incoming tensor storage. The caller owns
+pausing generation, the peer handshake, and transporting the final source digest.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+
+import torch
+
+from ..checks import Refusal
+from ..checks.weights import WeightDigest
+from .native_weight_sync import is_synced_buffer
+from .weights import DECLARED_SYNCED_BUFFERS, local_weights
+
+
+class WeightUpdate:
+    """Verify a complete local-shard or full-logical update across bounded buckets."""
+
+    def __init__(self, model, *, version: str, layout: str = "local"):
+        from ..api import names
+        from ..common.vocabulary import ties_for
+        from .native_weight_sync import emits_under_ties
+
+        if layout not in ("local", "full"):
+            raise Refusal(f"weight_sync.layout: unsupported {layout!r}")
+        self.model = model
+        self.version = version
+        self.layout = layout
+        parameters = dict(model.named_parameters())
+        self._buffers = {
+            n: b
+            for n, b in model.named_buffers()
+            if b is not None and is_synced_buffer(n, declared=DECLARED_SYNCED_BUFFERS)
+        }
+        self._held = parameters | self._buffers
+        self._destinations = {n: (id(t), t.data_ptr()) for n, t in self._held.items()}
+        self.required = set(names(model))
+        self.required.update(self._buffers)
+        self.required_source = (
+            (
+                set(n for n in model.shard_plan if emits_under_ties(n, ties_for(model.cfg)))
+                | (self.required - set(parameters))
+            )
+            if layout == "full"
+            else self.required
+        )
+        self.seen: set[str] = set()
+        self.applied_names: set[str] = set()
+        self.source_bytes = 0
+        self.applied_bytes = 0
+        self.buckets = 0
+        self.source = WeightDigest()
+        self.applied = WeightDigest()
+        self.failed = False
+        self.complete = False
+        self.refreshed = False
+
+    def apply(self, named_tensors: Iterable[tuple[str, torch.Tensor]], *, expected_digest: str | None = None):
+        """Validate the entire bucket before writing, then verify destination bytes."""
+        if self.failed or self.complete:
+            raise Refusal("weight_sync.session: receiver is failed or complete")
+        try:
+            payload = list(named_tensors)
+            names = [n for n, _ in payload]
+            if len(names) != len(set(names)) or self.seen.intersection(names):
+                raise Refusal("digests.weights: duplicate canonical parameter across update buckets")
+            unexpected = sorted(set(names) - self.required_source)
+            if unexpected:
+                raise Refusal(f"digests.weights: names no parameter or declared synced buffer: {unexpected[:3]}")
+            for name, tensor in payload:
+                if tensor.is_meta:
+                    raise Refusal(f"{name}: weight update cannot contain meta tensors")
+            local = (
+                list(local_weights(self.model, payload, buffers=self._buffers)) if self.layout == "full" else payload
+            )
+            held = self._held
+            expected = WeightDigest()
+            for name, tensor in local:
+                dest = held[name]
+                if dest.is_meta or tensor.is_meta:
+                    raise Refusal(f"{name}: weight update cannot contain meta tensors")
+                if tensor.dtype != dest.dtype or tuple(tensor.shape) != tuple(dest.shape):
+                    raise Refusal(
+                        f"{name}: received shape/dtype {tuple(tensor.shape)}/{tensor.dtype} "
+                        f"!= held {tuple(dest.shape)}/{dest.dtype}"
+                    )
+            if self.layout == "local":
+                # Hash the bytes actually installed, replacing the incoming-byte
+                # hash. A checksum failure leaves the caller's generation paused.
+                self._copy(local)
+                for name, _ in local:
+                    expected.update(name, held[name])
+                source = expected
+            else:
+                source = WeightDigest()
+                for name, tensor in payload:
+                    source.update(name, tensor)
+                if expected_digest is not None and source.hexdigest() != expected_digest:
+                    raise Refusal("digests.weights: checksum gate: bucket checksum differs from sender")
+                for name, tensor in local:
+                    expected.update(name, tensor)
+                self._copy(local)
+                for name, _ in local:
+                    expected.check_tensor(name, held[name])
+            if expected_digest is not None and source.hexdigest() != expected_digest:
+                raise Refusal("digests.weights: checksum gate: applied bytes differ from sender")
+            self.source.merge(source)
+            self.applied.merge(expected)
+            self.seen.update(names)
+            self.applied_names.update(name for name, _ in local)
+            self.source_bytes += sum(t.numel() * t.element_size() for _, t in payload)
+            self.applied_bytes += sum(t.numel() * t.element_size() for _, t in local)
+            self.buckets += 1
+        except Exception:
+            self.failed = True
+            self._release_destinations()
+            raise
+
+    def _copy(self, local):
+        # Metadata for the entire bucket has already passed. Resolve only once per
+        # paused update, keeping traversal cost independent of transport bucket size.
+        with torch.no_grad():
+            for name, tensor in local:
+                self._held[name].copy_(tensor)
+
+    def _release_destinations(self):
+        self._held.clear()
+        self._buffers.clear()
+
+    def _check_destinations(self):
+        current = dict(self.model.named_parameters()) | dict(self.model.named_buffers())
+        for name, expected in self._destinations.items():
+            tensor = current.get(name)
+            if tensor is None or (id(tensor), tensor.data_ptr()) != expected:
+                raise Refusal(f"weight_sync.destination: {name}: parameter or storage changed during update")
+
+    def finish(self, expected_digest: str, *, refresh: bool = True) -> dict:
+        """Close coverage and source-digest checks; refresh derived layouts once."""
+        if self.failed or self.complete:
+            raise Refusal("weight_sync.session: receiver is failed or complete")
+        try:
+            missing = sorted((self.required_source - self.seen) | (self.required - self.applied_names))
+            if missing:
+                raise Refusal(f"digests.weights: {len(missing)} missing parameters or buffers, e.g. {missing[:3]}")
+            if expected_digest != self.source.hexdigest():
+                raise Refusal("digests.weights: completed stream differs from sender's final digest")
+            self._check_destinations()
+            if refresh:
+                self._refresh()
+            self.complete = True
+            self._release_destinations()
+            return self.receipt()
+        except Exception:
+            self.failed = True
+            self._release_destinations()
+            raise
+
+    def _refresh(self):
+        from ..ops.moe.param_storage import bump_sync_epoch
+
+        if not self.refreshed:
+            bump_sync_epoch()
+            self.refreshed = True
+
+    def verify_after_wake(self) -> dict:
+        """Check eight fixed applied-weight witnesses, then refresh once after wake."""
+        if not self.complete or self.failed:
+            raise Refusal("weight_sync.session: post-wake verification requires a completed update")
+        held = dict(self.model.named_parameters()) | dict(self.model.named_buffers())
+        ordered = sorted(self.applied_names)
+        count = min(8, len(ordered))
+        indices = {i * (len(ordered) - 1) // max(1, count - 1) for i in range(count)}
+        try:
+            for i in sorted(indices):
+                name = ordered[i]
+                self.applied.check_tensor(name, held[name])
+            self._refresh()
+        except Exception:
+            self.failed = True
+            raise
+        return self.receipt()
+
+    def receipt(self) -> dict:
+        if not self.complete or self.failed:
+            raise Refusal("weight_sync.receipt: update is not complete and verified")
+        return {
+            "layout": self.layout,
+            "source_sha256": self.source.hexdigest(),
+            "applied_sha256": self.applied.hexdigest(),
+            "weight_version": self.version,
+            "updated": len(self.applied_names),
+            "source_bytes": self.source_bytes,
+            "applied_bytes": self.applied_bytes,
+            "buckets": self.buckets,
+        }

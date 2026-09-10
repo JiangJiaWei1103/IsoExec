@@ -1,0 +1,203 @@
+from types import SimpleNamespace as NS
+import pytest
+import torch
+from isoexec.checks import Refusal
+from isoexec.integrations.skyrl.audit import require_comparison, check_difference
+from isoexec.integrations.skyrl.config import resolve
+
+
+def test_mla_sleep_selection_is_scoped_to_isoexec(monkeypatch):
+    from isoexec.integrations.skyrl.config import preserve_weights_on_sleep
+    from isoexec.schema import MLA
+
+    mla = MLA(num_q_heads=4, q_lora_rank=8, kv_lora_rank=8,
+              qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, rope_theta=10000)
+    monkeypatch.setattr("isoexec.models.config_for", lambda path: NS(layers=[(mla, None)]))
+    cfg = config()
+    assert preserve_weights_on_sleep(cfg)
+    cfg.trainer.enable_isoexec = False
+    assert not preserve_weights_on_sleep(cfg)
+    cfg.trainer.enable_isoexec = True
+    monkeypatch.setattr("isoexec.models.config_for", lambda path: NS(layers=[(object(), None)]))
+    assert not preserve_weights_on_sleep(cfg)
+
+
+def config():
+    mc = NS(
+        pipeline_model_parallel_size=1,
+        context_parallel_size=1,
+        moe_enable_routing_replay=False,
+        freeze_moe_router=False,
+    )
+    policy = NS(
+        use_torch_compile=False,
+        megatron_config=mc,
+        model=NS(path="tiny", lora=NS(rank=0), fake_int4_qat=NS(enabled=False)),
+    )
+    trainer = NS(
+        enable_isoexec=True,
+        algorithm=NS(temperature=None),
+        strategy="megatron",
+        bf16=True,
+        remove_microbatch_padding=True,
+        policy=policy,
+        mtp=NS(enabled=False),
+        fused_lm_head_logprob=False,
+    )
+    engine = NS(
+        backend="vllm",
+        pipeline_parallel_size=1,
+        expert_parallel_size=1,
+        fp8_weight_sync_mode=None,
+        weight_sync_backend="nccl",
+        engine_init_kwargs={},
+        tensor_parallel_size=4,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        enforce_eager=False,
+        max_num_batched_tokens=4096,
+        model_dtype="bfloat16",
+    )
+    return NS(trainer=trainer, generator=NS(inference_engine=engine, sampling_params=NS(temperature=1.0)))
+
+
+def test_configuration_preserves_parallel_and_capture(monkeypatch):
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    result = resolve(cfg)
+    assert result.engine_tp == 4 and result.cudagraph_mode == "FULL_DECODE_ONLY"
+    assert result.logprob_bound == 0 and result.enable_chunked_prefill
+    cfg.generator.inference_engine.enforce_eager = True
+    assert resolve(cfg).cudagraph_mode == "NONE"
+
+
+def test_unsupported_model_and_backend_fail_before_build(monkeypatch):
+    cfg = config()
+    cfg.trainer.strategy = "fsdp"
+    with pytest.raises(ValueError, match="trainer.strategy"):
+        resolve(cfg)
+    cfg.trainer.strategy = "megatron"
+
+    def refused(model):
+        raise ValueError("unsupported model")
+
+    monkeypatch.setattr("isoexec.models.config_for", refused)
+    with pytest.raises(ValueError, match="unsupported model"):
+        resolve(cfg)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e-8])
+def test_every_nonzero_or_nonfinite_difference_refuses(value):
+    with pytest.raises(Refusal, match="exact-zero"):
+        check_difference(torch.tensor([0, value], dtype=torch.float32, device="cpu"))
+
+
+def test_missing_and_empty_measurements_are_not_passes():
+    with pytest.raises(Refusal, match="rollout_logprobs"):
+        require_comparison({}, None)
+    with pytest.raises(Refusal, match="no trainable"):
+        require_comparison(
+            {
+                "rollout_logprobs": torch.zeros(1, dtype=torch.float32, device="cpu"),
+                "loss_mask": torch.zeros(1, dtype=torch.float32, device="cpu"),
+            },
+            object(),
+        )
+
+
+def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
+    # A source checkout can expose a namespace named skyrl without installing
+    # its optional training package. Probe the module this test actually needs.
+    SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
+
+    monkeypatch.setattr("isoexec.models.config_for", lambda path: None)
+    cfg = SkyRLTrainConfig()
+    if "enable_isoexec" not in cfg.trainer.__dataclass_fields__:
+        pytest.skip("requires the standalone integration branch of SkyRL")
+    cfg.trainer.strategy = "megatron"
+    cfg.trainer.policy.model.path = "supported-checkpoint"
+    cfg.trainer.enable_isoexec = True
+    cfg.trainer.remove_microbatch_padding = True
+    cfg.trainer.policy.megatron_config.tensor_model_parallel_size = 4
+    cfg.generator.inference_engine.tensor_parallel_size = 8
+    cfg.generator.inference_engine.enforce_eager = True
+    cfg.generator.inference_engine.enable_prefix_caching = False
+    result = resolve(cfg)
+    assert cfg.trainer.policy.megatron_config.tensor_model_parallel_size == 4
+    assert result.engine_tp == 8 and result.cudagraph_mode == "NONE"
+
+
+def test_channel_config_sets_original_group_bounds_without_global_pins(monkeypatch, tmp_path):
+    pytest.importorskip("skyrl.train.config")
+    pytest.importorskip("megatron.core")
+    import os
+    import yaml
+    from pathlib import Path
+    from isoexec.integrations.skyrl.megatron import channel_config
+    from isoexec.ops.collectives import nccl_identity
+
+    monkeypatch.setattr(nccl_identity, "_DECLARED_PLAN", None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    for name in ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"):
+        monkeypatch.setenv(name, "1")
+    mc = NS(tensor_model_parallel_size=2, expert_model_parallel_size=1,
+            pipeline_model_parallel_size=1, context_parallel_size=1)
+    path = channel_config(mc)
+    assert yaml.safe_load(Path(path).read_text()) == {"tp": {"min_ctas": 1, "max_ctas": 8}}
+    assert not {"NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"} & os.environ.keys()
+
+
+def test_enabled_framework_never_skips_the_independent_policy_forward():
+    pytest.importorskip("skyrl.train.trainer")
+    from skyrl.train.trainer import RayPPOTrainer
+
+    trainer = NS(cfg=NS(trainer=NS(enable_isoexec=True)))
+    assert RayPPOTrainer._skip_policy_forward(trainer, {}) is False
+
+
+def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl_pins(monkeypatch):
+    import os
+    from isoexec.integrations.skyrl.config import engine_runtime_env
+    # Import the defaults before measuring resolution; Torch imports initialize
+    # their own cache environment independently of this pure mapping operation.
+    from isoexec.runtimes.eager import host
+
+    assert host.TRAINER_ENV
+
+    monkeypatch.delenv("ISOEXEC", raising=False)
+    monkeypatch.setenv("ISOEXEC_FLA_SOURCE", "/pinned/fla")
+    monkeypatch.setenv("ISOEXEC_MM_CUBLASLT", "1")
+    monkeypatch.setenv("NCCL_ALGO", "allreduce:tree")
+    monkeypatch.setenv("NCCL_MIN_NCHANNELS", "1")
+    monkeypatch.setenv("NCCL_MAX_NCHANNELS", "1")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/pinned/cudnn/lib")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", "/mnt/local_store/inductor")
+    before = dict(os.environ)
+    env = engine_runtime_env(NS(model="model-path"))
+    assert env["ISOEXEC"] == "1"
+    assert env["ISOEXEC_PIK"] == "1"
+    assert env["ISOEXEC_GDN"] == "1"
+    assert env["ISOEXEC_FLA_SOURCE"] == "/pinned/fla"
+    assert env["ISOEXEC_MODEL_PATH"] == "model-path"
+    assert env["VLLM_PLUGINS"] == "isoexec"
+    assert env["VLLM_BATCH_INVARIANT"] == "1"
+    assert env["LD_LIBRARY_PATH"] == "/pinned/cudnn/lib"
+    assert env["TORCHINDUCTOR_CACHE_DIR"] == "/mnt/local_store/inductor"
+    assert not {"NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"} & env.keys()
+    assert dict(os.environ) == before
+
+
+def test_hybrid_prefix_capability_resolution_is_explicit(monkeypatch):
+    from isoexec.schema.model import GDN
+
+    gdn = GDN(num_key_heads=1, num_value_heads=1, key_head_dim=16, value_head_dim=16, conv_kernel=4)
+    model = NS(layers=((gdn, None),), mtp=None)
+    monkeypatch.setattr("isoexec.models.config_for", lambda path: model)
+    cfg = config()
+    cfg.generator.inference_engine.enable_prefix_caching = True
+    result = resolve(cfg)
+    assert cfg.generator.inference_engine.enable_prefix_caching is True
+    assert result.enable_prefix_caching is False
+    report = cfg.trainer._isoexec_feature_resolution["generator.inference_engine.enable_prefix_caching"]
+    assert report == {"requested": True, "resolved": False, "reason": "IsoExec GDN prefix reuse is unsupported"}
