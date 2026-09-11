@@ -672,6 +672,30 @@ def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, 
     return out.squeeze(0)
 
 
+@torch.no_grad()
+def compute_full_logprobs_for_check(
+    logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the trainer's full ``[N, V]`` logprob rows and exact fp32 temperature scalar.
+
+    This check-only TP=1 seam is intentionally distinct from sampled ``compute_logprobs``. It
+    reuses the production temperature expression, then asks rowinv's read-only observer to evaluate
+    the already-tempered rows. The returned scalar is the exact tensor handed to
+    ``temperature_divide``; the comparison artifact derives its integer bits from this producer
+    value instead of reconstructing them from caller metadata.
+    """
+    temperature_fp32 = torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
+    if temperature_fp32.ndim != 0:
+        raise ValueError(f"temperature must be a scalar, got shape={tuple(temperature_fp32.shape)}")
+    if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
+        raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
+    tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
+
+    from ...ops.logprobs.rowinv import rowinv_full_logprobs_for_check
+
+    return rowinv_full_logprobs_for_check(tempered), temperature_fp32
+
+
 def lm_head_slice_identity(h: torch.Tensor) -> torch.Tensor:
     """``logprobs.lm_head_slice:identity``: the trainer scores every row, so the slice is the identity."""
     return h
@@ -897,4 +921,5 @@ __all__ = [
     "shared_expert_gate_score",
     "shared_expert_megatron",
     "combine_fixed_order",
+    "compute_full_logprobs_for_check",
 ]

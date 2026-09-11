@@ -579,6 +579,23 @@ def _finalize_fused(
     return out, lse
 
 
+def _leaf_tree_log_normalizer(
+    leaf_sums: torch.Tensor,
+    g_leaves: int,
+    combine_order: Callable[[int], list[tuple[int, int, int]]],
+) -> torch.Tensor:
+    """Fold fixed leaf sums in the contract's order, then take the fp32 logarithm.
+
+    This is deliberately a pure expression helper: callers provide both the leaf values and the
+    schedule. Keeping the old loop in one place prevents the sampled-finalize reference and the
+    side-effect-free full-row observer from silently acquiring different denominator trees.
+    """
+    slots = list(leaf_sums.unbind(dim=1))
+    for dst, lhs, rhs in combine_order(g_leaves):
+        slots[dst] = slots[lhs] + slots[rhs]
+    return torch.log(slots[0])
+
+
 def _finalize_reference(
     x: torch.Tensor,
     target: torch.Tensor,
@@ -593,10 +610,7 @@ def _finalize_reference(
     The contract's letter: ``_finalize_fused`` must reproduce it bit for bit.
     """
     combine_order = _KERNEL[3]
-    slots = list(leaf_sums.unbind(dim=1))
-    for dst, lhs, rhs in combine_order(g_leaves):
-        slots[dst] = slots[lhs] + slots[rhs]
-    log_s = torch.log(slots[0])
+    log_s = _leaf_tree_log_normalizer(leaf_sums, g_leaves, combine_order)
     valid = (target >= 0) & (target < full_vocab)
     if sampled is None:
         safe = target.masked_fill(~valid, 0).to(torch.int64)
@@ -804,12 +818,83 @@ def _full_row_eager(
     """
     row_max, leaf_sums, _sampled = _shared_pieces(x_wide, admit_target, 0, 1, None, g_leaves)
     combine_order = _KERNEL[3]
-    slots = list(leaf_sums.unbind(dim=1))
-    for dst, lhs, rhs in combine_order(g_leaves):
-        slots[dst] = slots[lhs] + slots[rhs]
-    log_s = torch.log(slots[0])
+    log_s = _leaf_tree_log_normalizer(leaf_sums, g_leaves, combine_order)
     out = (x_wide - row_max.unsqueeze(1)) - log_s.unsqueeze(1)
     return out, row_max, leaf_sums
+
+
+@torch.no_grad()
+def rowinv_full_logprobs_for_check(logits_fp32: torch.Tensor) -> torch.Tensor:
+    """Observe full ``[N, V]`` rowinv logprobs without changing production state.
+
+    This is a TP=1 validation seam, not a second admission path. ``logits_fp32`` must already be
+    temperature-divided exactly as the producer divided it. A prior production sampled call on the
+    same device and vocabulary must already have been admitted, probe-agreed and served; this
+    function only reads that recorded contract and the already-loaded kernel. It never calls
+    ``_load_kernel``, ``_admit``, ``_full_target``, a probe, the census, or a reporter.
+    """
+    if logits_fp32.ndim != 2 or logits_fp32.numel() == 0:
+        raise RuntimeError(
+            f"{BANNER} check observer requires a non-empty [N, V] matrix, got shape={tuple(logits_fp32.shape)}"
+        )
+    if logits_fp32.dtype is not torch.float32 or not logits_fp32.is_contiguous():
+        raise RuntimeError(
+            f"{BANNER} check observer requires already-tempered contiguous fp32 logits, "
+            f"got dtype={logits_fp32.dtype} stride={tuple(logits_fp32.stride())}"
+        )
+
+    group_cache = _GROUP_ADMISSION.get(_group_key(None))
+    if group_cache is None:
+        raise RuntimeError(f"{BANNER} check observer has no prior TP=1 sampled admission")
+    if group_cache["latched_off"]:
+        raise RuntimeError(f"{BANNER} check observer refuses a sampled path that is latched off")
+    if not any(group_cache["verdicts"].values()):
+        raise RuntimeError(f"{BANNER} check observer has no admitted sampled signature")
+    if group_cache["agreed"] is not True:
+        raise RuntimeError(f"{BANNER} check observer requires a probe-agreed sampled path")
+    if group_cache["served"] < 1:
+        raise RuntimeError(f"{BANNER} check observer requires a served production sampled call")
+
+    kernel = _KERNEL
+    if kernel is None or len(kernel) < 4:
+        raise RuntimeError(f"{BANNER} check observer requires the sampled path's already-loaded kernel")
+
+    (
+        admitted_on,
+        admitted_env,
+        device_type,
+        device_index,
+        world,
+        rank,
+        shard_vocab,
+        vocab_start,
+        vocab_end,
+        g_leaves,
+        _capability,
+        kernel_available,
+        kernel_error,
+    ) = group_cache["contract"]
+    if not admitted_on or admitted_env != "1" or not kernel_available or kernel_error:
+        raise RuntimeError(f"{BANNER} check observer's recorded sampled contract was not admitted")
+    if world != 1 or rank != 0 or vocab_start != 0 or vocab_end != shard_vocab:
+        raise RuntimeError(
+            f"{BANNER} check observer is TP=1 only, got world={world} rank={rank} vocab=[{vocab_start}, {vocab_end})"
+        )
+    if (logits_fp32.device.type, logits_fp32.device.index) != (device_type, device_index):
+        raise RuntimeError(
+            f"{BANNER} check observer device differs from sampled admission: "
+            f"admitted={(device_type, device_index)} now={(logits_fp32.device.type, logits_fp32.device.index)}"
+        )
+    if logits_fp32.shape[1] != shard_vocab:
+        raise RuntimeError(
+            f"{BANNER} check observer vocabulary differs from sampled admission: "
+            f"admitted={shard_vocab} now={logits_fp32.shape[1]}"
+        )
+
+    # Ephemeral shape carrier only. Using ``_full_target`` here would mutate its process cache.
+    admit_target = torch.empty(logits_fp32.shape[0], dtype=torch.int64, device=logits_fp32.device)
+    out, _row_max, _leaf_sums = _full_row_eager(logits_fp32, admit_target, g_leaves)
+    return out
 
 
 def _full_row_fused(x_wide: torch.Tensor, g_leaves: int, temperature: torch.Tensor | None = None) -> torch.Tensor:

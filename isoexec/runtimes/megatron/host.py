@@ -406,6 +406,20 @@ class IsoExecModel(MegatronModule):
             raise RuntimeError("compute_logprobs is a last-stage operation (no head on this stage)")
         return self.unified.compute_logprobs(logits_fp32, targets, temperature)
 
+    def compute_full_logprobs_for_check(
+        self, logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Surface the TP=1 trainer's side-effect-free full-distribution check observation.
+
+        Returns ``(rows [N,V] fp32, temperature scalar fp32)``. The producer scalar is carried with
+        the rows so the gate can key exact temperature bits without trusting caller metadata.
+        """
+        if not self.post_process:
+            raise RuntimeError("compute_full_logprobs_for_check is a last-stage operation (no head on this stage)")
+        from ..eager.host import compute_full_logprobs_for_check
+
+        return compute_full_logprobs_for_check(logits_fp32, temperature)
+
     def shared_embedding_or_output_weight(self) -> torch.Tensor | None:
         """mcore's ABI name for "the weight the embedding group keeps in sync across PP stages".
 
