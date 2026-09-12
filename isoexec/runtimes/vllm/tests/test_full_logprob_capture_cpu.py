@@ -15,12 +15,13 @@ from isoexec.checks.full_distribution import (
     capture_producer_rows,
     run_full_distribution_gate,
 )
+from isoexec.runtimes.vllm import full_distribution_capture as capture
 from isoexec.runtimes.vllm import vllm_patches as patches
 
 
 @pytest.fixture(autouse=True)
 def reset_capture(monkeypatch):
-    monkeypatch.setattr(patches, "_FULL_LOGPROB_CAPTURE", None)
+    capture._reset_for_tests()
     monkeypatch.setattr(
         patches,
         "_CL_STATE",
@@ -85,7 +86,7 @@ def test_owned_rowinv_return_is_observed_in_place_once_with_actual_temperature_a
     assert observed == [(got, temperature, tuple(contexts[:2]))]
     assert observed[0][0].shape == (2, 7)
     assert state["temperature"] is temperature
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
 
     # The lifecycle owner may call its registered cleanup after the one-shot was
     # consumed; a stale release is idempotent and cannot affect another arm.
@@ -204,7 +205,7 @@ def test_armed_non_rowinv_outcome_marks_engine_fallback_and_returns_incumbent_un
     assert failures == [patches.ENGINE_FALLBACK]
     assert observed == []
     assert state["original_calls"] == 1
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
     assert patches.sampler_logprobs_census()["incumbent"] == 1
 
 
@@ -251,14 +252,14 @@ def test_pre_sampler_capture_failure_immediately_disarms_the_registered_tap():
             session.mark_failed,
             register_release=session.register_cleanup,
         )
-        assert patches._FULL_LOGPROB_CAPTURE is not None
+        assert capture.active_transaction_id() is not None
         eager_host.compute_full_logprobs_for_check(torch.zeros(1, 5, dtype=torch.float32), 0.0)
 
     with pytest.raises(ValueError, match="temperature must be finite and positive"):
         run_full_distribution_gate(session, collect, lambda: pytest.fail("step must not run"))
 
     assert session.state.value == "released"
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
 
 
 @pytest.mark.parametrize(
@@ -276,7 +277,7 @@ def test_armed_invalid_temperature_marks_failure_refuses_and_disarms(temperature
 
     assert failures == [patches.ENGINE_TEMPERATURE_DTYPE]
     assert state["rowinv_calls"] == 0
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
 
 
 def test_observer_error_propagates_and_still_consumes_the_arm():
@@ -290,8 +291,8 @@ def test_observer_error_propagates_and_still_consumes_the_arm():
     patches.arm_vllm_full_logprob_capture([object()], fail_observer, failures.append)
     with pytest.raises(LookupError, match="observer failed"):
         wrapped(torch.zeros(1, 2, dtype=torch.float32))
-    assert failures == [patches.ENGINE_CAPTURE_ERROR]
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert len(failures) == 1 and "observer failed" in failures[0]
+    assert capture.active_transaction_id() is None
 
 
 def test_partial_full_row_counter_delta_is_not_accepted_as_rowinv_owned():
@@ -314,7 +315,7 @@ def test_partial_full_row_counter_delta_is_not_accepted_as_rowinv_owned():
 
     assert wrapped(torch.zeros(2, 3, dtype=torch.float32)) is got
     assert failures == [patches.ENGINE_FALLBACK]
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
 
 
 def test_rowinv_error_propagates_and_still_consumes_the_arm():
@@ -334,7 +335,7 @@ def test_rowinv_error_propagates_and_still_consumes_the_arm():
     with pytest.raises(LookupError, match="rowinv failed"):
         wrapped(torch.zeros(1, 2, dtype=torch.float32))
     assert failures == [patches.ENGINE_CAPTURE_ERROR]
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
 
 
 def test_incumbent_error_propagates_marks_failure_and_consumes_the_arm():
@@ -354,7 +355,7 @@ def test_incumbent_error_propagates_marks_failure_and_consumes_the_arm():
     with pytest.raises(LookupError, match="incumbent failed"):
         wrapped(torch.zeros(1, 2, dtype=torch.float32))
     assert failures == [patches.ENGINE_CAPTURE_ERROR]
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
 
 
 def test_owned_output_row_count_must_match_armed_context_count():
@@ -364,12 +365,12 @@ def test_owned_output_row_count_must_match_armed_context_count():
     observed = []
     patches.arm_vllm_full_logprob_capture([object()], lambda *args: observed.append(args), failures.append)
 
-    with pytest.raises(Refusal, match="contexts=1 rows=2"):
+    with pytest.raises(capture.VllmCaptureError, match="contexts=1 rows=2"):
         wrapped(torch.zeros(2, 3, dtype=torch.float32))
 
-    assert failures == [patches.ENGINE_CONTEXT_COUNT]
+    assert len(failures) == 1 and "row-context count mismatch" in failures[0]
     assert observed == []
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
 
 
 def test_release_registration_failure_clears_arm_and_double_arm_is_refused():
@@ -383,7 +384,7 @@ def test_release_registration_failure_clears_arm_and_double_arm_is_refused():
 
     second_release = patches.arm_vllm_full_logprob_capture([object()], lambda *args: None, lambda reason: None)
     first_release()  # a stale cleanup cannot release the new arm
-    assert patches._FULL_LOGPROB_CAPTURE is not None
+    assert capture.active_transaction_id() is not None
     second_release()
 
     def reject_registration(callback):
@@ -396,7 +397,7 @@ def test_release_registration_failure_clears_arm_and_double_arm_is_refused():
             lambda reason: None,
             register_release=reject_registration,
         )
-    assert patches._FULL_LOGPROB_CAPTURE is None
+    assert capture.active_transaction_id() is None
 
 
 def test_injected_installer_preserves_staticmethod_and_is_idempotent():

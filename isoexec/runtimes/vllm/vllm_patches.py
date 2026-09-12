@@ -24,8 +24,13 @@ ISOEXEC_VLLM_ENV = {
 # protocol. Algorithm/channel pins are removed separately because each original
 # communicator receives its own channel bounds.
 _VLLM_NCCL_TRANSPORT_OVERRIDES = (
-    "NCCL_LAUNCH_MODE", "NCCL_COLLNET_ENABLE", "NCCL_NVLS_ENABLE",
-    "NCCL_P2P_NET_DISABLE", "NCCL_PROTO", "NCCL_NTHREADS", "NCCL_SOCKET_NTHREADS",
+    "NCCL_LAUNCH_MODE",
+    "NCCL_COLLNET_ENABLE",
+    "NCCL_NVLS_ENABLE",
+    "NCCL_P2P_NET_DISABLE",
+    "NCCL_PROTO",
+    "NCCL_NTHREADS",
+    "NCCL_SOCKET_NTHREADS",
 )
 
 
@@ -225,20 +230,6 @@ class _TerminalCaptureFailure(Protocol):
     def __call__(self, reason: str, /) -> None: ...
 
 
-# Disabled by default. This Phase-1 seam is intentionally process-local and
-# non-thread-safe: its admitted validation domain requires serial calls, and an
-# arm belongs to exactly the next ``Sampler.compute_logprobs`` call. The opaque
-# token makes a stale release callback unable to clear a newer arm.
-_FULL_LOGPROB_CAPTURE: (
-    tuple[
-        object,
-        tuple[object, ...],
-        _FullLogprobObserver,
-        _TerminalCaptureFailure,
-    ]
-    | None
-) = None
-
 ENGINE_FALLBACK = "engine_fallback"
 ENGINE_CAPTURE_ERROR = "engine_capture_error"
 ENGINE_CONTEXT_COUNT = "engine_context_count"
@@ -253,13 +244,13 @@ def arm_vllm_full_logprob_capture(
     *,
     register_release: Callable[[Callable[[], None]], None] | None = None,
 ) -> Callable[[], None]:
-    """Arm exact full-row observation for the next V1 sampler call.
+    """Compatibility arm for one direct V1 sampler call.
 
-    The caller owns the opaque per-row weight/history contexts.  The observer
-    receives those contexts together with the actual returned ``[N, V]`` tensor,
-    so ``V`` is derived from the producer output rather than predicted from
-    configuration.  It also receives the exact fp32 temperature buffer passed to
-    rowinv (or ``None``, the runtime spelling of fp32 1.0).
+    New framework integrations use :mod:`full_distribution_capture`'s explicit
+    begin/freeze/release transaction and the model-runner ``sample_tokens`` context
+    seam below.  This adapter preserves the Phase-1 harness API without keeping
+    a second global owner: it occupies that same sole transaction slot, supplies
+    one static context, and auto-releases after the sampler call.
 
     ``terminal_failure`` records a fail-closed session outcome and must not raise;
     in particular ``engine_fallback`` is recorded while the sampler still returns
@@ -268,25 +259,14 @@ def arm_vllm_full_logprob_capture(
     always consumes the arm, including exceptional paths.
     """
 
-    global _FULL_LOGPROB_CAPTURE
-    if _FULL_LOGPROB_CAPTURE is not None:
-        raise RuntimeError("vLLM full-logprob capture is already armed")
-    if not callable(observer) or not callable(terminal_failure):
-        raise TypeError("vLLM full-logprob capture requires callable observer and terminal_failure")
+    from .full_distribution_capture import _begin_legacy_capture, release_legacy_capture
+
     if register_release is not None and not callable(register_release):
         raise TypeError("register_release must be callable")
-    contexts = tuple(row_contexts)
-    if not contexts:
-        raise ValueError("vLLM full-logprob capture requires at least one row context")
-
-    token = object()
-    arm = (token, contexts, observer, terminal_failure)
-    _FULL_LOGPROB_CAPTURE = arm
+    handle = _begin_legacy_capture(row_contexts, observer, terminal_failure)
 
     def release() -> None:
-        global _FULL_LOGPROB_CAPTURE
-        if _FULL_LOGPROB_CAPTURE is arm:
-            _FULL_LOGPROB_CAPTURE = None
+        release_legacy_capture(handle)
 
     if register_release is not None:
         try:
@@ -347,55 +327,60 @@ def _make_vllm_sampler_compute_logprobs(
 ):
     """Build the V1 sampler wrapper from injected, vLLM-free callables.
 
-    The one-shot observer runs only when rowinv's full-row counter proves ownership
-    of every returned row.  This matters because a failed rowinv probe returns
-    the already-computed incumbent (rather than ``None``).  The same signal also
-    keeps the existing hook census truthful on unarmed calls.
+    An occupied transaction captures only when rowinv's full-row counter proves
+    ownership of every returned row.  The sampler returns that exact object;
+    copying evidence is a side effect and never replaces the runtime value.
     """
 
     from functools import wraps
 
     @wraps(original)
     def wrapped(logits):
-        global _FULL_LOGPROB_CAPTURE
-        arm = _FULL_LOGPROB_CAPTURE
+        from .full_distribution_capture import (
+            VllmCaptureError,
+            capture_sampler_output,
+            legacy_capture_active,
+            poison_active,
+            settle_legacy_capture,
+            slot_is_occupied,
+            temperature_fp32_bits,
+        )
+
+        capture_occupied = slot_is_occupied()
         failure_marked = False
 
         def mark_failure(reason: str) -> None:
             nonlocal failure_marked
-            if arm is None or failure_marked:
+            if not capture_occupied or failure_marked:
                 return
             failure_marked = True
-            arm[3](reason)
+            poison_active(reason)
 
         try:
             src_dtype = logits.dtype
             _CL_STATE["calls"] += 1
             temperature = temperature_tensor()
-            if arm is not None:
-                import torch
-
-                if temperature is not None and (
-                    not isinstance(temperature, torch.Tensor)
-                    or temperature.dtype is not torch.float32
-                    or temperature.numel() != 1
-                ):
+            if capture_occupied:
+                try:
+                    temperature_fp32_bits(temperature)
+                except VllmCaptureError:
                     mark_failure(ENGINE_TEMPERATURE_DTYPE)
-                    from isoexec.checks import Refusal
+                    if legacy_capture_active():
+                        from isoexec.checks import Refusal
 
-                    dtype = getattr(temperature, "dtype", type(temperature).__name__)
-                    shape = tuple(temperature.shape) if isinstance(temperature, torch.Tensor) else None
-                    raise Refusal(
-                        "full-logprob capture: the exact engine temperature buffer must contain one fp32 scalar "
-                        f"(None means fp32 1.0), got dtype={dtype} shape={shape}"
-                    )
+                        dtype = getattr(temperature, "dtype", type(temperature).__name__)
+                        shape = tuple(temperature.shape) if hasattr(temperature, "shape") else None
+                        raise Refusal(
+                            "full-logprob capture: the exact engine temperature buffer must contain one fp32 scalar "
+                            f"(None means fp32 1.0), got dtype={dtype} shape={shape}"
+                        )
 
             # Keep the production hot path exactly as cheap as the pre-capture wrapper.
             # The census delta is needed only while an exact capture is armed, because
             # ``rowinv_full_logprobs`` may return the incumbent (still non-None) after a
             # failed probe.  Unarmed calls retain the existing non-None branch and never
             # read/copy the rowinv census.
-            full_rows_before = rowinv_full_rows() if arm is not None else None
+            full_rows_before = rowinv_full_rows() if capture_occupied else None
             got = rowinv_full_logprobs(
                 logits,
                 # The dtype the row arrives in, before any fp32 widening.
@@ -405,7 +390,7 @@ def _make_vllm_sampler_compute_logprobs(
                 # a scalar would lose the buffer's fp32 bit-pattern identity.
                 temperature=temperature,
             )
-            if arm is None:
+            if not capture_occupied:
                 rowinv_owned = got is not None
             else:
                 full_rows_after = rowinv_full_rows()
@@ -414,40 +399,26 @@ def _make_vllm_sampler_compute_logprobs(
             if rowinv_owned:
                 _CL_STATE["rowinv_owned"] += 1
                 _cl_report()
-                if arm is not None:
-                    _token, contexts, observer, _terminal_failure = arm
-                    if not hasattr(got, "ndim") or got.ndim != 2:
-                        mark_failure(ENGINE_OUTPUT_SHAPE)
-                        from isoexec.checks import Refusal
-
-                        shape = getattr(got, "shape", None)
-                        raise Refusal(f"full-logprob capture: rowinv returned {shape}; expected actual [N, V] rows")
-                    if len(contexts) != got.shape[0]:
-                        mark_failure(ENGINE_CONTEXT_COUNT)
-                        from isoexec.checks import Refusal
-
-                        raise Refusal(
-                            "full-logprob capture: armed row contexts do not cover the actual producer rows "
-                            f"(contexts={len(contexts)} rows={got.shape[0]})"
-                        )
-                    # Deliberately the final operation before returning ``got``:
-                    # observer errors propagate, and no replacement/copy can
-                    # alter the object or bits consumed by vLLM.
-                    observer(got, temperature, contexts)
+                if capture_occupied:
+                    # Deliberately the final operation before returning ``got``.
+                    # Production instrumentation failures poison the transaction
+                    # without replacing this object; the legacy observer retains
+                    # its original exception behavior.
+                    capture_sampler_output(got, temperature)
                 return got
 
             _CL_STATE["incumbent"] += 1
             _cl_report()
             incumbent = got if got is not None else original(prepare_logits(logits))
-            if arm is not None:
+            if capture_occupied:
                 mark_failure(ENGINE_FALLBACK)
             return incumbent
         except Exception:
             mark_failure(ENGINE_CAPTURE_ERROR)
             raise
         finally:
-            if arm is not None and _FULL_LOGPROB_CAPTURE is arm:
-                _FULL_LOGPROB_CAPTURE = None
+            if capture_occupied:
+                settle_legacy_capture()
 
     wrapped._isoexec_rowinv_full_row_hook = True
     wrapped._isoexec_orig = original
@@ -580,7 +551,6 @@ def patch_vllm_sampler_temperature() -> bool:
         st["seen"] += 1
         skip = st["all_one"] and temp is not None and temp.numel() == st["n"]
         if skip and (st["skipped"] == 0 or st["seen"] % 1024 == 0):
-
             if not bool(torch.all(temp == 1.0)):
                 raise RuntimeError(
                     "[isoexec-sampler] temperature drift: the host mirror said every temperature is "

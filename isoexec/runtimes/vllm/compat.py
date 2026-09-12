@@ -69,8 +69,11 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "GPUModelRunner.sample_tokens",
         PATCH,
         accepts=("grammar_output",),
-        used_by="engagement.install",
-        note="check engagement after live sampling, outside model profiling and CUDA graph warmups",
+        used_by="engagement.install / full_distribution_capture model-runner seam",
+        note=(
+            "bind full-distribution request/discard/action evidence around live sampling, then check engagement; "
+            "profiling and CUDA graph warmups do not call this method"
+        ),
     ),
     VLLMSymbol(
         "vllm.model_executor.layers.batch_invariant",
