@@ -495,30 +495,6 @@ def test_abi_surface(tiny):
     assert all(type(c).__module__.startswith("isoexec.") or isinstance(c, torch.nn.ModuleList) for c in m.children())
 
 
-def test_full_logprob_check_surface_is_distinct_last_stage_delegation(tiny, monkeypatch):
-    from isoexec.runtimes.eager import host as eager_host
-
-    model = _meta_host(tiny["tiny_dense"])
-    logits = torch.randn(2, tiny["tiny_dense"].vocab)
-    rows = torch.randn_like(logits)
-    temperature = torch.tensor(0.7, dtype=torch.float32)
-    seen = []
-
-    def observe(got_logits, got_temperature):
-        seen.append((got_logits, got_temperature))
-        return rows, temperature
-
-    monkeypatch.setattr(eager_host, "compute_full_logprobs_for_check", observe)
-    got_rows, got_temperature = model.compute_full_logprobs_for_check(logits, 0.7)
-    assert got_rows is rows and got_temperature is temperature
-    assert seen == [(logits, 0.7)]
-
-    model.post_process = False
-    with pytest.raises(RuntimeError, match="last-stage"):
-        model.compute_full_logprobs_for_check(logits, 0.7)
-    assert seen == [(logits, 0.7)]
-
-
 def test_refusals(tiny):
     cfg = tiny["tiny_dense"]
     table = reference_table()

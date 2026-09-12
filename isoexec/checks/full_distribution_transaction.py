@@ -2,9 +2,9 @@
 
 The model worker owns the engine manifest and exported row chunks.  A separate
 comparison owner accepts those chunks, returns exact release receipts, compares
-trainer rows bit-for-bit, and invokes a callback only after all acknowledgements
-and local cleanup succeed.  Request token ledgers are stored once; occurrences
-refer to absolute offsets and never carry copied history prefixes.
+trainer rows bit-for-bit, and invokes a complete training callback only after all
+acknowledgements and local cleanup succeed.  Request token ledgers are stored once;
+occurrences refer to absolute offsets and never carry copied history prefixes.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from typing import Never
 
 import torch
 
@@ -34,9 +35,10 @@ def _nonnegative(field: str, value: object) -> None:
         raise ValueError(f"{field} must be a non-negative integer")
 
 
-def _positive(field: str, value: object) -> None:
+def _positive(field: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{field} must be a positive integer")
+    return value
 
 
 def _u32(field: str, value: object) -> None:
@@ -79,13 +81,14 @@ def _rows(value: object, *, field: str, count: int) -> torch.Tensor:
     return value
 
 
-def _occurrences(field: str, values: object) -> None:
+def _occurrences(field: str, values: object) -> tuple[RowOccurrence, ...]:
     if not isinstance(values, tuple) or any(not isinstance(item, RowOccurrence) for item in values):
         raise TypeError(f"{field} must be a tuple of RowOccurrence values")
     if not values:
         raise ValueError(f"{field} must not be empty")
     if len(set(values)) != len(values):
         raise ValueError(f"{field} contains duplicate occurrences")
+    return values
 
 
 def _row_bits(row: torch.Tensor, token: int) -> int:
@@ -313,8 +316,8 @@ def _chunk_header(
     if not isinstance(weight, WeightIdentity):
         raise TypeError(f"{field}.weight must be WeightIdentity")
     _temperature(temperature_fp32_bits)
-    _occurrences(f"{field}.occurrences", occurrences)
-    return _rows(rows, field=f"{field}.rows", count=len(occurrences))
+    typed_occurrences = _occurrences(f"{field}.occurrences", occurrences)
+    return _rows(rows, field=f"{field}.rows", count=len(typed_occurrences))
 
 
 @dataclass(frozen=True)
@@ -377,8 +380,8 @@ def _release_record(*, field: str, key: object, chunk_index: object, occurrences
         raise TypeError(f"{field}.key must be TransactionKey")
     _nonnegative(f"{field}.chunk_index", chunk_index)
     _occurrences(f"{field}.occurrences", occurrences)
-    _positive(f"{field}.row_bytes", row_bytes)
-    if row_bytes % _FP32_BYTES:
+    typed_row_bytes = _positive(f"{field}.row_bytes", row_bytes)
+    if typed_row_bytes % _FP32_BYTES:
         raise ValueError(f"{field}.row_bytes must be a multiple of {_FP32_BYTES}")
 
 
@@ -902,14 +905,23 @@ class FullDistributionTransaction:
     def compare_and_release[T](
         self,
         trainer_chunks: Iterable[TrainerRowChunk],
-        on_verified: Callable[[VerificationReceipt], T],
+        training_step: Callable[[VerificationReceipt], T],
     ) -> T:
-        """Verify all rows, clean up, publish the receipt, then call exactly once."""
+        """Verify all rows, clean up, then run one complete training step exactly once.
 
-        if not callable(on_verified):
+        Every trainer chunk must come from the pre-update no-grad forward.
+        ``training_step`` must own its own gradient-enabled forward, backward, and
+        optimizer update. A bare ``optimizer.step`` does not satisfy this caller
+        contract, although this generic transaction can check only callability. The
+        receipt proves verification, not no-grad provenance or training success; a
+        callback exception propagates after the transaction has consumed its comparison
+        evidence.
+        """
+
+        if not callable(training_step):
             with self._lock:
                 self._require_state_locked("compare and release", (TransactionState.SEALED, TransactionState.ACTIVE))
-                self._reject_locked("full_distribution.transaction.on_verified must be callable")
+                self._reject_locked("full_distribution.transaction.training_step must be callable")
         try:
             with self._lock:
                 self._require_state_locked("compare and release", (TransactionState.SEALED, TransactionState.ACTIVE))
@@ -925,7 +937,7 @@ class FullDistributionTransaction:
                 ):
                     self._mark_failed_locked(f"full_distribution.transaction.compare_error={type(exc).__name__}: {exc}")
             raise
-        return on_verified(receipt)
+        return training_step(receipt)
 
     def _finish_locked(self) -> VerificationReceipt:
         manifest = self._require_manifest_locked()
@@ -1016,7 +1028,7 @@ class FullDistributionTransaction:
             self._mark_failed_locked(reason)
 
     def release(self) -> None:
-        """Idempotently release evidence without authorizing the callback."""
+        """Idempotently release evidence without authorizing the training callback."""
 
         with self._lock:
             if self._state in (TransactionState.RELEASED, TransactionState.CONSUMED):
@@ -1071,7 +1083,7 @@ class FullDistributionTransaction:
             raise FullDistributionRefusal(reason)
         self._reject_locked(reason)
 
-    def _reject_locked(self, reason: str, *, cause: Exception | None = None) -> None:
+    def _reject_locked(self, reason: str, *, cause: Exception | None = None) -> Never:
         self._mark_failed_locked(reason)
         if cause is None:
             raise FullDistributionRefusal(reason)
@@ -1110,11 +1122,11 @@ class FullDistributionTransaction:
 def compare_and_release[T](
     transaction: FullDistributionTransaction,
     trainer_chunks: Iterable[TrainerRowChunk],
-    on_verified: Callable[[VerificationReceipt], T],
+    training_step: Callable[[VerificationReceipt], T],
 ) -> T:
     if not isinstance(transaction, FullDistributionTransaction):
         raise TypeError("full_distribution.transaction must be FullDistributionTransaction")
-    return transaction.compare_and_release(trainer_chunks, on_verified)
+    return transaction.compare_and_release(trainer_chunks, training_step)
 
 
 __all__ = [

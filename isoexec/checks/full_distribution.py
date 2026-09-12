@@ -1,13 +1,14 @@
-"""Exact full-distribution evidence and a harness-scoped pre-step gate.
+"""Exact full-distribution evidence and a harness-scoped pre-training gate.
 
 This module owns the CPU artifact used by the Phase-1 C+D validation harness:
 
 * D is an exact comparison of every raw-logprob ``float32`` bit in every expected
   ``[V]`` row.  ``int32`` is a same-storage *view* of those bits, not a numeric
   conversion.
-* C is :func:`verify_then_step`: it can invoke its callback only after a populated
-  session has verified every expected row.  It is deliberately a validation-harness
-  boundary, not production optimizer wiring.
+* C is :func:`verify_then_train`: it can invoke a complete training callback only
+  after a populated session has verified every expected row.  The callback contract
+  is gradient-enabled forward, backward, and optimizer update in that order; the
+  generic gate can check callability but cannot inspect the callback's implementation.
 
 The session is bounded, single-use, and fail-closed.  Captures keep an owned CPU copy,
 but also remember the producer storage address long enough to reject a trainer/engine
@@ -318,7 +319,7 @@ class FullDistributionSession:
         self._require_state("enter", (FullDistributionState.EMPTY,))
         return self
 
-    def __exit__(self, exc_type, exc, traceback) -> bool:
+    def __exit__(self, exc_type, exc, traceback) -> Literal[False]:
         """Release producer arms even when a producer fails before capture."""
 
         try:
@@ -540,7 +541,7 @@ class FullDistributionSession:
             self._failure_reason = reason
         self._state = FullDistributionState.FAILED
         self._clear_artifacts()
-        # A failed capture can happen before the caller reaches verify_then_step.
+        # A failed capture can happen before the caller reaches verify_then_train.
         # Disarm producer hooks immediately so the next unrelated request cannot
         # consume stale validation context. Cleanup failures cannot rescue a gate.
         self._run_cleanups()
@@ -604,23 +605,27 @@ def capture_producer_rows(
         raise
 
 
-def verify_then_step[T](session: FullDistributionSession, optimizer_step: Callable[[], T]) -> T:
-    """Verify an already-populated session, then invoke ``optimizer_step`` exactly once.
+def verify_then_train[T](session: FullDistributionSession, training_step: Callable[[], T]) -> T:
+    """Verify an already-populated session, then invoke one complete training step.
 
     The session does not perform captures. Artifacts and producer arms are released
-    after verification and *before* the step, so cleanup failure cannot be reported
-    after weights have already changed. Use :func:`run_full_distribution_gate` to
-    bracket producer execution that can fail before capture.
+    after verification and *before* training, so cleanup failure cannot be reported
+    after weights have already changed. ``training_step`` must own the gradient-enabled
+    forward, backward, and optimizer update; passing a bare ``optimizer.step`` does not
+    satisfy this caller contract, although the generic gate cannot distinguish the two.
+    Use :func:`run_full_distribution_gate` to bracket producer execution that can fail
+    before capture. The session records verification cleanup, not training success; a
+    ``training_step`` exception propagates to the caller.
     """
 
     if not isinstance(session, FullDistributionSession):
         raise TypeError("full_distribution.session must be a FullDistributionSession")
-    if not callable(optimizer_step):
-        session.mark_failed("full_distribution.optimizer_step: callback must be callable")
+    if not callable(training_step):
+        session.mark_failed("full_distribution.training_step: callback must be callable")
         try:
             session.release()
         finally:
-            raise FullDistributionRefusal("full_distribution.optimizer_step: callback must be callable")
+            raise FullDistributionRefusal("full_distribution.training_step: callback must be callable")
 
     try:
         session.verify()
@@ -633,20 +638,22 @@ def verify_then_step[T](session: FullDistributionSession, optimizer_step: Callab
         except FullDistributionRefusal:
             pass
         raise
-    return optimizer_step()
+    return training_step()
 
 
 def run_full_distribution_gate[T](
     session: FullDistributionSession,
     collect_evidence: Callable[[], object],
-    optimizer_step: Callable[[], T],
+    training_step: Callable[[], T],
 ) -> T:
-    """Own the complete harness lifecycle from producer arming through one step.
+    """Run no-grad comparison first, then one complete gradient-enabled training step.
 
-    ``collect_evidence`` arms/calls producers and captures every expected row. The
-    surrounding session context guarantees disarm/release even if it fails before
-    the first capture. Only :func:`verify_then_step` is allowed to invoke the
-    separately supplied optimizer callback.
+    ``collect_evidence`` runs under local ``torch.no_grad()`` while it arms/calls
+    producers and captures every expected engine and trainer row. A remote trainer
+    producer must establish the same no-grad condition in its own process. The
+    surrounding session context guarantees disarm/release even if collection fails
+    before the first capture. The gate invokes ``training_step`` only after that
+    context has exited successfully.
     """
 
     if not isinstance(session, FullDistributionSession):
@@ -655,6 +662,10 @@ def run_full_distribution_gate[T](
         session.mark_failed("full_distribution.collect_evidence: callback must be callable")
         session.release()
         raise FullDistributionRefusal("full_distribution.collect_evidence: callback must be callable")
+    if not callable(training_step):
+        session.mark_failed("full_distribution.training_step: callback must be callable")
+        session.release()
+        raise FullDistributionRefusal("full_distribution.training_step: callback must be callable")
     if session.state is not FullDistributionState.EMPTY:
         state = session.state.value
         session.mark_failed(f"full_distribution.lifecycle: complete coordinator requires state=empty, got {state}")
@@ -664,11 +675,13 @@ def run_full_distribution_gate[T](
         )
     with session:
         try:
-            collect_evidence()
+            with torch.no_grad():
+                collect_evidence()
         except Exception as exc:
             session.mark_failed(f"full_distribution.collect_evidence_error={type(exc).__name__}: {exc}")
             raise
-        return verify_then_step(session, optimizer_step)
+        session.verify()
+    return training_step()
 
 
 __all__ = [
@@ -685,5 +698,5 @@ __all__ = [
     "compare_full_distribution",
     "fp32_scalar_bits",
     "run_full_distribution_gate",
-    "verify_then_step",
+    "verify_then_train",
 ]
