@@ -1,0 +1,47 @@
+{
+  "date": "2026-09-15",
+  "scope": "Unified SM90 forward and native grouped-GEMM backward; native SkyRL tiny PPO plus TP4/EP8/DP2 validation. Production performance is not yet measured.",
+  "torch": "2.14.0.dev20260620+cu130",
+  "cuda": "13.0",
+  "checks": {
+    "engine-gate": {
+      "path": "/mnt/local_store/isoexec-moe-sm90/engine-gate/gate.json",
+      "sha256": "110779ee83da274f91af42921bdce0c9d66d3fb0542cfec65a9ffab7e016e1ba",
+      "status": "PASS"
+    },
+    "engine-short-gate": {
+      "path": "/mnt/local_store/isoexec-moe-sm90/engine-short-gate/gate.json",
+      "sha256": "5b78933f739b860bf34ab0c8d53aaebacb41ffeb6636a1cffe137221c272592c",
+      "status": "PASS"
+    },
+    "ep-gate-production": {
+      "path": "/mnt/local_store/isoexec-moe-sm90/ep-gate-production/gate.json",
+      "sha256": "10080baa46323b8d0ce703c21783d9a010c218686c2627d198f863b4298f9302",
+      "status": "PASS"
+    },
+    "skyrl-tiny-r9": {
+      "path": "/mnt/local_store/isoexec-moe-sm90/skyrl-tiny-r9/gate.json",
+      "sha256": "5474a49bf04cb47bb07e950ef2f3a9090e6365fae44792dd485c08c24441c6f7",
+      "status": "PASS"
+    }
+  },
+  "tiny_gradient_norm": 35.80766677856445,
+  "tiny_pre_update_max_score_gap": 0.0,
+  "tiny_changed_weight_tensors": 66,
+  "source_sha256": {
+    "isoexec/ops/moe_sm90/integration.py": "5c302f10af57c27758d230c18cbc7d9298eb3007c66cd4df83a02e299ecd4fec",
+    "isoexec/ops/moe_sm90/csrc/gemm.cu": "af801dc12404b8e528dd2849b6bde3a325c2cc347c217723ff951eb24f81b2d8",
+    "isoexec/ops/gdn/gdn_cpr_rows.py": "3047c4339c1839b05c32f1294cf6e965c504656c8a5dc4979a801629cd1dcfcc",
+    "isoexec/runtimes/eager/host.py": "cf94ec9a037ff742f438f71025f1c480bf02bf09005cb2b9c7cded5f7dde8ad4",
+    "isoexec/runtimes/vllm/wrapper.py": "9d3d4f0e6ec4aed38ec7055b73411448d3d7042c33be2a75e14c3b0ff47f28d9",
+    "isoexec/runtimes/parallel.py": "d42a43f8b646ea2a89d82aa7b84dfc923226e863042b69f7e548f0f1c1e511cf"
+  },
+  "backward_contract": "Native grouped VJP; backward shape invariance is not claimed. Forward uses the same CUDA rounding schedule on both hosts.",
+  "additional_tests": {
+    "integration_gradient": "4 passed; test-integration-final.log",
+    "GDN_strided_slots": "16 passed; gdn-stride-tests.log",
+    "host_integration": "40 passed; test-host-integration-r2.log",
+    "debug_and_bindings": "42 passed; diagnostic-tests.log"
+  },
+  "production_run_directory": "/mnt/local_store/isoexec-moe-sm90/production/isoexec-sm90-dapo35-20260915"
+}

@@ -3,6 +3,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -14,6 +15,10 @@ parser = argparse.ArgumentParser(description="Launch one native SkyRL Megatron/v
 parser.add_argument("--checkpoint", type=pathlib.Path, required=True)
 parser.add_argument("--out", type=pathlib.Path, required=True)
 parser.add_argument("--ray-address", required=True)
+parser.add_argument("--cudagraph", action="store_true", help="Exercise FULL_DECODE_ONLY graph replay")
+parser.add_argument(
+    "--production-topology", action="store_true", help="Use trainer TP4/EP8/DP2 and vLLM TP8 on eight GPUs"
+)
 parser.add_argument(
     "--synthetic-reward", action="store_true", help="Use response checksum rewards for nonzero gradients"
 )
@@ -96,6 +101,20 @@ overrides = {
     "generator.sampling_params.temperature": 0.7,
     "environment.env_class": "isoexec_synthetic_checksum" if args.synthetic_reward else "gsm8k",
 }
+if args.cudagraph:
+    overrides["generator.inference_engine.enforce_eager"] = "false"
+    engine_kwargs = json.loads(overrides["generator.inference_engine.engine_init_kwargs"])
+    engine_kwargs["compilation_config"]["cudagraph_mode"] = "FULL_DECODE_ONLY"
+    overrides["generator.inference_engine.engine_init_kwargs"] = json.dumps(engine_kwargs)
+if args.production_topology:
+    overrides.update({
+        "trainer.placement.policy_num_gpus_per_node": 8,
+        "trainer.policy.megatron_config.tensor_model_parallel_size": 4,
+        "trainer.policy.megatron_config.expert_model_parallel_size": 8,
+        "trainer.policy.megatron_config.expert_tensor_parallel_size": 1,
+        "generator.inference_engine.tensor_parallel_size": 8,
+        "generator.inference_engine.distributed_executor_backend": "mp",
+    })
 entry = (
     [str(pathlib.Path(__file__).with_name("skyrl_synthetic_ppo.py"))]
     if args.synthetic_reward
@@ -124,6 +143,8 @@ receipt = {
     "global_step": 1,
     "metrics": metrics,
     "synthetic_checksum_reward": args.synthetic_reward,
+    "cudagraph": args.cudagraph,
+    "production_topology": args.production_topology,
     "log_sha256": hashlib.sha256((root / "run.log").read_bytes()).hexdigest(),
 }
 if args.synthetic_reward:
@@ -135,8 +156,11 @@ if args.synthetic_reward:
     for shard in (root / "exports/global_step_1/policy").glob("*.safetensors"):
         after.update(load_file(str(shard)))
     changed = [key for key in before if key in after and not torch.equal(before[key], after[key])]
-    if metrics["grad_norm"] <= 0 or "lm_head.weight" not in changed:
+    if not math.isfinite(metrics["grad_norm"]) or metrics["grad_norm"] <= 0 or "lm_head.weight" not in changed:
         raise RuntimeError("Synthetic PPO did not produce a nonzero gradient and changed LM head")
+    nonfinite = [key for key, value in after.items() if not torch.isfinite(value).all()]
+    if nonfinite:
+        raise RuntimeError(f"Synthetic PPO exported nonfinite weights: {nonfinite[:5]}")
     receipt["changed_weight_names"] = changed
     receipt["changed_weight_tensors"] = len(changed)
 (root / "gate.json").write_text(json.dumps(receipt, indent=2) + "\n")

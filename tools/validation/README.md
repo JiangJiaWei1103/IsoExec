@@ -135,6 +135,12 @@ post-update weight synchronization, and exit 0. Receipt:
 `/mnt/local_store/isoexec-bringup/skyrl-ppo-checksum/gate.json`. The launcher now
 records its own log and checks these conditions before writing a PASS receipt.
 
+For the Qwen production topology, add `--production-topology --cudagraph` to
+`run_skyrl_ppo_tiny.py --synthetic-reward`. This uses eight GPUs, trainer
+TP4/EP8/DP2, inference TP8, and `FULL_DECODE_ONLY` graph replay. The fixture must
+support those partitions (the `tiny-moe` fixture does). This remains a short
+integration check; it does not measure full-model production throughput.
+
 When verl is selected, the builder applies the audited, idempotent TransferQueue
 namespace patch and writes `transfer-queue-patch.json`. Native concurrent jobs
 must set distinct Ray namespaces and `TRANSFER_QUEUE_RAY_NAMESPACE` values so

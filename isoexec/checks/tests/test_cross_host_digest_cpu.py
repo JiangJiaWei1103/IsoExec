@@ -57,7 +57,10 @@ def test_the_engine_fuses_stages_the_trainer_binds_standalone():
     engine = engine_op_table(cfg, trainer)
     assert "conv.short" in trainer and "conv.short" not in engine
     assert set(engine["gdn.core"].subsumes) == {"conv.short", "gdn.l2norm", "gdn.gating"}
-    assert (trainer["moe.expert_mlp"].impl_id, engine["moe.expert_mlp"].impl_id) == ("batched_bmm", "fused")
+    from isoexec.core.arch import ARCH
+
+    expert_ids = ("cuda_wgmma_v1", "cuda_wgmma_v1") if ARCH == "sm90" else ("batched_bmm", "fused")
+    assert (trainer["moe.expert_mlp"].impl_id, engine["moe.expert_mlp"].impl_id) == expert_ids
     assert (trainer["logprobs.lm_head_slice"].impl_id, engine["logprobs.lm_head_slice"].impl_id) == (
         "identity",
         "sampled_rows",
@@ -65,4 +68,6 @@ def test_the_engine_fuses_stages_the_trainer_binds_standalone():
     registry = build_registry()
     view = execution_view(engine, registry)
     assert view["conv.short"] == {"twin_class": "gdn.cpr", "pins": {}}
-    assert view["moe.expert_mlp"]["twin_class"] == "moe.expert_mlp.leaftree"
+    assert view["moe.expert_mlp"]["twin_class"] == (
+        "moe.expert_mlp.sm90_wgmma_v1" if ARCH == "sm90" else "moe.expert_mlp.leaftree"
+    )

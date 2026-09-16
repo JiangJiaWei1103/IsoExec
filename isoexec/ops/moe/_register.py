@@ -71,6 +71,14 @@ def register(reg) -> None:
     )
     reg.register_op(
         OpSpec(name="moe.expert_mlp")
+        .add_impl(ImplSpec(
+            impl_id="cuda_wgmma_v1", version=1, supported_archs=_SM90,
+            pins=dict(_EXPERT_PINS), twin_class="moe.expert_mlp.sm90_wgmma_v1",
+        ))
+        .add_impl(ImplSpec(
+            impl_id="cuda_wgmma_v1_ep_owner_a2a", version=1, supported_archs=_SM90,
+            pins=dict(_EXPERT_PINS), twin_class="moe.expert_mlp.sm90_wgmma_v1",
+        ))
         .add_impl(
             ImplSpec(
                 impl_id="batched_bmm", version=1, supported_archs=_SM90, pins=dict(_EXPERT_PINS), twin_class=LEAFTREE

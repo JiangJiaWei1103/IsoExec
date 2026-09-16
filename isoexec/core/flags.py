@@ -143,6 +143,16 @@ class Flag:
 # Ordered by concern rather than alphabetically, so the split-brain pairs sit together.
 
 FLAGS: List[Flag] = [
+    Flag(
+        "ISOEXEC_MOE_SM90_BUILD_DIR", "", ("both",),
+        "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+        default_dynamic=True,
+        notes="Path only; kernel sources, compiler flags and arithmetic are unchanged.",
+    ),
+    Flag(
+        "ISOEXEC_MOE_SM90_BUILD_VERBOSE", "0", ("both",),
+        "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
     # Master switch.
     Flag(
         "ISOEXEC",
