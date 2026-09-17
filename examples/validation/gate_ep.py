@@ -366,7 +366,9 @@ def worker(args) -> int:
     # synthetic batch of the same shape, which is what makes "the EP group spans two token sets" real.
     distinct = args.config in DP_DISTINCT
     use_oracle = (not distinct) or dp_rank == 0
-    os.environ["ISOEXEC_GATE_SEED"] = SEED_A if dp_rank == 0 else SEED_B
+    # Without an oracle trace, non-distinct DP ranks must share the same
+    # synthetic batch for the fallback comparison.
+    os.environ["ISOEXEC_GATE_SEED"] = SEED_B if distinct and dp_rank > 0 else SEED_A
     if args.config == BASELINE_B:
         use_oracle, os.environ["ISOEXEC_GATE_SEED"] = False, SEED_B
 

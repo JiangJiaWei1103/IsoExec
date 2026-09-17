@@ -32,15 +32,15 @@ def flatten(value, prefix=""):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--baselines", type=Path, required=True)
-    p.add_argument("--baseline-id", default="v41r30908")
+    p.add_argument("--baseline-id", default="dpkax8ti")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--data-dir", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--skyrl", type=Path, default=Path("/home/ray/default/SkyRL-IsoExec-Standalone"))
-    p.add_argument("--steps", type=int, default=5)
+    p.add_argument("--skyrl", type=Path, default=Path("/home/ray/default/SkyRL"))
+    p.add_argument("--steps", type=int, help="Optional short-run limit; otherwise retain the baseline horizon")
     p.add_argument("--prepare-only", action="store_true")
     a = p.parse_args()
-    if a.steps < 1 or not a.out.resolve().is_relative_to(Path("/mnt/local_store").resolve()):
+    if (a.steps is not None and a.steps < 1) or not a.out.resolve().is_relative_to(Path("/mnt/local_store").resolve()):
         p.error("positive steps and output under /mnt/local_store required")
     if (a.out / "exit.json").exists() or (a.out / "run.log").exists():
         p.error("Choose a fresh --out; existing run configuration and logs will not be overwritten")
@@ -76,10 +76,7 @@ def main():
         "trainer.enable_isoexec": True,
         "trainer.policy.model.path": str(a.checkpoint),
         "trainer.ref.model.path": str(a.checkpoint),
-        "trainer.max_training_steps": a.steps,
         "trainer.resume_mode": None,
-        "trainer.ckpt_interval": -1,
-        "trainer.hf_save_interval": -1,
         "trainer.project_name": "qwen3.5-35b-dapo",
         "trainer.run_name": a.out.name,
         "trainer.logger": "wandb",
@@ -93,6 +90,8 @@ def main():
             "compilation_config": {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"},
         },
     }
+    if a.steps is not None:
+        settings["trainer.max_training_steps"] = a.steps
     # Preserve recorded baseline behavior, including dynamic_sampling.type=null.
     # Changes are deployment/schema migration, not changes to DAPO's objective.
     flat_defaults = flatten(defaults)
@@ -111,7 +110,10 @@ def main():
     changed = {k: {"baseline": original.get(k), "current": v} for k, v in settings.items() if original.get(k) != v}
     (a.out / "config-migration.json").write_text(
         json.dumps(
-            {"baseline_url": baseline["url"], "removed_schema_fields": removed, "explicit_changes": changed}, indent=2
+            {
+                "baseline_url": baseline["url"], "removed_schema_fields": removed, "explicit_changes": changed,
+                "feature_resolution": getattr(cfg.trainer, "_isoexec_feature_resolution", {}),
+            }, indent=2
         )
     )
     (a.out / "config.json").write_text(json.dumps(effective, indent=2, default=str))
@@ -122,6 +124,21 @@ def main():
         path = Path(f)
         data_receipt[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
     (a.out / "data-receipt.json").write_text(json.dumps(data_receipt, indent=2))
+    sources = {}
+    for name, repo in (("isoexec", Path(__file__).resolve().parents[2]), ("skyrl", a.skyrl.resolve())):
+        paths = subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"], cwd=repo, text=True
+        ).splitlines()
+        sources[name] = {
+            "path": str(repo),
+            "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
+            "files": {
+                p: hashlib.sha256((repo / p).read_bytes()).hexdigest()
+                for p in paths
+                if Path(p).suffix in (".py", ".cu", ".cuh", ".cpp", ".h", ".toml") and (repo / p).is_file()
+            },
+        }
+    (a.out / "source-receipt.json").write_text(json.dumps(sources, indent=2))
     print(f"Validated production configuration: {a.out}", flush=True)
     if a.prepare_only:
         return
@@ -145,7 +162,11 @@ def main():
         OMP_NUM_THREADS="24",
         SKYRL_RAY_PG_TIMEOUT_IN_S="600",
         VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="1800",
+        RAY_ENABLE_UV_RUN_RUNTIME_ENV="0",
     )
+    # IsoExec explicitly selects the qualified interpreter for every Ray actor.
+    # Ray's automatic uv hook otherwise replaces it with a new empty environment.
+    env.pop("RAY_RUNTIME_ENV_HOOK", None)
     secrets = [v for k, v in env.items() if v and any(t in k for t in ("API_KEY", "TOKEN", "SECRET", "PASSWORD"))]
     with (a.out / "run.log").open("w") as log:
         proc = subprocess.Popen(

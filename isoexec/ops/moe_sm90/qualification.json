@@ -1,0 +1,76 @@
+{
+  "date_utc": "2026-09-15T18:54:14.965744+00:00",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "target": "sm_90a",
+  "arithmetic_version": 1,
+  "environments": [
+    {
+      "torch": "2.7.1+cu126",
+      "torch_cuda": "12.6",
+      "nvcc": "12.8.61",
+      "cxx_standard": "c++17",
+      "tests_passed": 47
+    },
+    {
+      "torch": "2.13.0+cu130",
+      "torch_cuda": "13.0",
+      "nvcc": "13.0.88",
+      "cxx_standard": "c++20",
+      "tests_passed": 47
+    }
+  ],
+  "cuda_flags": [
+    "-O3",
+    "-gencode=arch=compute_90a,code=sm_90a",
+    "--ftz=false",
+    "--fmad=false",
+    "--expt-relaxed-constexpr",
+    "-lineinfo"
+  ],
+  "cross_build": {
+    "cases": 30,
+    "outputs": 90,
+    "bitwise_equal": true,
+    "command": "python -m isoexec.ops.moe_sm90.tests.cross_build --write /external/reference.pt; then --check in the second environment"
+  },
+  "sanitizers": {
+    "version": "CUDA 12.8 Compute Sanitizer",
+    "suite_tests_passed": 47,
+    "memcheck_errors": 0,
+    "racecheck_errors": 0,
+    "racecheck_warnings": 0
+  },
+  "core_and_provider_cpu_tests": {
+    "passed": 38,
+    "skipped": 1
+  },
+  "resources": {
+    "cuda12": {
+      "compiled_kernels": 147,
+      "nonzero_stack_functions": 0,
+      "nonzero_local_functions": 0
+    },
+    "cuda13": {
+      "compiled_kernels": 147,
+      "nonzero_stack_functions": 0,
+      "nonzero_local_functions": 0
+    }
+  },
+  "source_sha256": {
+    "__init__.py": "c8cfe4d221aa7df8e5a2dff6e5fa9e2aef079edc72832e52dd9de43349b96668",
+    "_extension.py": "cb0f7ec036846aa2cb1015f39471fed871703228520e4e5ba8665b38f90cdad6",
+    "_register.py": "983035123ce30c62450058fd93d0e6f5c0a5a7485f1fb67864213edbd6967d87",
+    "csrc/bindings.cpp": "8ea5c550135aa4a1715d21993726facc3fb9fa5536f6a47d4780d9e0dfd8dc8d",
+    "csrc/gemm.cu": "5791d709a1bb6cec50cc6256d3e23e521ab3097018f3045ac81178195998532a",
+    "csrc/leaf_pipeline.cuh": "b8b62ac8f53abd723eb62779628c9f9264580f83423c901785abf9dfc6e4755e",
+    "csrc/routing.cu": "26efbc6c07bf7c99df7586eb452541acf0043b2ab404f035662d5ed7e06abf4a",
+    "csrc/row_fc2.cuh": "158dff6e1f5e8601291eb05295f20ce9830ad973a108010376c9657840312ba0",
+    "csrc/small_gemm.cuh": "65e3bbc0ce5ba4803b21d4520670d130a97a0db21ba206188d5f2fea870a79bf",
+    "csrc/striped_fc2.cuh": "10c75241cabc5150e1e74a5d398a3f9c23a4226baf4ce9b2380bf294a1cf4bc1",
+    "csrc/tma.cuh": "1e6b2c636edbf7e341aefafe3b805d0d2a90f7dc011215f0586c3abf0607990c",
+    "csrc/wgmma.cuh": "a40bce6909e87412b5b0e8bd672222c61ef8bec5a88d8b5cd48cf64b634274cb",
+    "csrc/wide_fc1.cuh": "706732b0570980a58cb2c75710ab19d0132a779f14c5069c8bde97d3d1c8e457",
+    "ops.py": "77deb1f44b4603d90911135b7c8b891e7745a7bbc6be7928e7d610424e4f2329"
+  },
+  "scope": "Standalone primitive snapshot before unified-host integration; source_sha256 identifies the qualified snapshot. Later integration checks are recorded separately."
+}

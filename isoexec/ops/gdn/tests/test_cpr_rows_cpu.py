@@ -149,7 +149,9 @@ def test_fused_kernel_captures_into_a_cuda_graph():
     from isoexec.ops.gdn.gdn_cpr_rows import cpr_resolve_rows
 
     rg = make_pool(device="cuda")
-    slots = torch.arange(512, dtype=torch.int32, device="cuda")
+    # vLLM hands out a column view of its block table, not necessarily a
+    # contiguous vector. Keep a nonzero storage offset and row stride at replay.
+    slots = torch.arange(512 * 3, dtype=torch.int32, device="cuda").view(512, 3)[:, 1]
     cpr_resolve_rows(slots, rg.slot2row)  # warm the Triton compile outside capture
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
@@ -163,3 +165,18 @@ def test_fused_kernel_captures_into_a_cuda_graph():
     want = _rows_legacy(rg.slot2row, slots)
     assert torch.equal(rows, want)
     assert torch.equal(rows32, want.to(torch.int32))
+
+
+@pytest.mark.skipif(not CUDA, reason="the fused rows kernel needs CUDA")
+@pytest.mark.parametrize("slots_stride", [1, 2, 7])
+@pytest.mark.parametrize("map_stride", [1, 3])
+def test_fused_rows_honor_block_table_and_map_strides(slots_stride, map_stride):
+    from isoexec.ops.gdn.gdn_cpr_rows import cpr_resolve_rows
+
+    slots = torch.full((6 * slots_stride + 1,), -1, dtype=torch.int32, device="cuda")[1::slots_stride]
+    slots.copy_(torch.tensor([5, 7, 11, 13, -1, 999], dtype=torch.int32, device="cuda"))
+    mapping = torch.arange(128 * map_stride + 1, dtype=torch.int64, device="cuda")[1::map_stride]
+    rows, rows32 = cpr_resolve_rows(slots, mapping)
+    expected = _rows_legacy(mapping, slots)
+    assert torch.equal(rows, expected)
+    assert torch.equal(rows32, expected.to(torch.int32))

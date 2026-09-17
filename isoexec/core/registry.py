@@ -90,6 +90,11 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/moe/tests/moe_fused_vs_bmm_gpu.py",
         "examples/validation/gate_ep.py",
     ),
+    "moe.expert_mlp.sm90_wgmma_v1": (
+        "isoexec/ops/moe_sm90/tests/test_sm90.py",
+        "isoexec/ops/moe_sm90/tests/test_integration.py",
+        "examples/validation/gate_ep.py",
+    ),
     # k-order fp32 combine over global expert ids, with or without the EP owner fold.
     "moe.combine.korder_fp32": (
         "examples/validation/gate_ep.py",

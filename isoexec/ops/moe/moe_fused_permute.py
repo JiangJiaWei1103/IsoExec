@@ -808,9 +808,13 @@ def _route_to_permuted_rows_dense(x: torch.Tensor, routing, E: int):
     probs_dense = torch.zeros(T, E, dtype=torch.float32, device=dev).scatter_(1, idx_long, routing.probs)
     R = T * k
     sorted_indices, route_expert, _counts = compact_route_positions(routing_map, R)
-    permuted, rows = permute_rows(
-        x, sorted_indices, routing_map=routing_map, route_expert=route_expert, emit_combine_rows=True
-    )
+    # Preserve the gather's gradient edge when training through the dense route.
+    if torch.is_grad_enabled() and x.requires_grad:
+        permuted, rows = _FusedPermuteGather.apply(x, sorted_indices, routing_map, route_expert, True)
+    else:
+        permuted, rows = permute_rows(
+            x, sorted_indices, routing_map=routing_map, route_expert=route_expert, emit_combine_rows=True
+        )
     permuted_probs = probs_dense.reshape(-1).index_select(0, sorted_indices * E + route_expert)
     counts = routing_map.sum(dim=0).long()
     return permuted, permuted_probs, counts, sorted_indices, rows

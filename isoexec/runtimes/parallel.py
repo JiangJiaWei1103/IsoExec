@@ -1228,6 +1228,9 @@ def make_expert_reduce(
     moved is WHERE the fixed tree is evaluated, which the pins say."""
     n_leaves = fc2_leaves // xp.etp
     inner = _with_seam(base, "moe.expert_mlp", **{SEAM_N_LEAVES: n_leaves}).fn
+    # A single rounded leaf is lossless in BF16. The deferred owner widens it
+    # before the rank tree; multi-leaf roots must remain FP32.
+    compact_root = deferred and n_leaves == 1 and getattr(base.fn, "supports_compact_root", False)
     group = xp.group
 
     def reduce(rows: torch.Tensor) -> torch.Tensor:
@@ -1245,6 +1248,8 @@ def make_expert_reduce(
             # asked for it) is the router's own replicated output, complete on every rank.
             x = tp_copy(x)
             routing = RoutingResult(routing.indices, tp_copy(routing.probs), routing.scores_full)
+        if compact_root:
+            kw["compact_root"] = True
         out: ExpertOutputs = inner(x, routing, gate_up, down, **kw)
         if deferred:
             return ExpertOutputs(
@@ -1557,7 +1562,7 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
     # invisible to every gate because they all run EP=1.
     return OpBinding(
         f,
-        "batched_bmm_ep_owner_a2a",
+        "cuda_wgmma_v1_ep_owner_a2a" if base.impl_id == "cuda_wgmma_v1" else "batched_bmm_ep_owner_a2a",
         subsumes=base.subsumes,
         pins={
             **base.pins,
