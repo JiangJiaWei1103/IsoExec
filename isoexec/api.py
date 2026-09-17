@@ -500,6 +500,8 @@ def _register_vllm(
         additional = dict(after.get("additional_config") or {})
         settings = dict(additional.get("isoexec") or {})
         settings["score_temperature"] = float(temperature)
+        if isoexec_config.full_distribution_comparison:
+            settings["full_distribution_comparison"] = True
         additional["isoexec"] = settings
         after["additional_config"] = additional
         enable_prefix_caching = isoexec_config.enable_prefix_caching

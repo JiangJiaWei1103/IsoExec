@@ -119,6 +119,20 @@ def test_clean_config_admits():
     assert install_refusals(_vc(), _rc()) == []  # cfg omitted: still admits a deployment with no DP, no spec
 
 
+def test_full_distribution_output_is_explicit_and_tp1_only():
+    vc = _vc(**{"model_config.max_logprobs": -1})
+    assert any("max_logprobs=-1" in reason for reason in install_refusals(vc, _rc(), CFG_ATTENTION_ONLY))
+
+    vc.additional_config = {"isoexec": {"full_distribution_comparison": True}}
+    assert install_refusals(vc, _rc(), CFG_ATTENTION_ONLY) == []
+
+    vc.parallel_config.tensor_parallel_size = 2
+    assert any(
+        "full_distribution_comparison requires tensor_parallel_size=1" in reason
+        for reason in install_refusals(vc, _rc(), CFG_ATTENTION_ONLY)
+    )
+
+
 def test_run_config_derivation():
     rc = run_config_from_vllm(_vc())
     assert rc.profile_variant == "cpr"

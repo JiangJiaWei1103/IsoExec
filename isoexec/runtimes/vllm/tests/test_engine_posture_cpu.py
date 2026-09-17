@@ -108,3 +108,15 @@ def test_score_temperature_is_delivered_without_mutating_existing_options(model_
     assert result["additional_config"] == {
         "other_plugin": {"keep": True}, "isoexec": {"score_temperature": 0.7}}
     assert initial == {"additional_config": {"other_plugin": {"keep": True}}}
+
+
+def test_full_distribution_mode_is_delivered_explicitly(model_config):
+    result = api.register(
+        "vllm",
+        cfg=model_config,
+        engine_kwargs={"max_logprobs": -1},
+        isoexec_config=IsoExecConfig(full_distribution_comparison=True),
+    )
+
+    assert result["max_logprobs"] == -1
+    assert result["additional_config"]["isoexec"]["full_distribution_comparison"] is True

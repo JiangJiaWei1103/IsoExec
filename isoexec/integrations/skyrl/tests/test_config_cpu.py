@@ -71,6 +71,14 @@ def test_configuration_preserves_parallel_and_capture(monkeypatch):
     assert resolve(cfg).cudagraph_mode == "NONE"
 
 
+def test_full_distribution_mode_is_forwarded_to_isoexec(monkeypatch):
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    cfg.trainer.rollout_logprob_comparison = "full"
+
+    assert resolve(cfg).full_distribution_comparison is True
+
+
 def test_unsupported_model_and_backend_fail_before_build(monkeypatch):
     cfg = config()
     cfg.trainer.strategy = "fsdp"
@@ -125,6 +133,34 @@ def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
     result = resolve(cfg)
     assert cfg.trainer.policy.megatron_config.tensor_model_parallel_size == 4
     assert result.engine_tp == 8 and result.cudagraph_mode == "NONE"
+
+
+def test_real_framework_full_distribution_config_resolves_both_local_projects(monkeypatch):
+    SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
+
+    monkeypatch.setattr("isoexec.models.config_for", lambda path: None)
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        [
+            "trainer.strategy=megatron",
+            "trainer.enable_isoexec=true",
+            "trainer.rollout_logprob_comparison=full",
+            "trainer.remove_microbatch_padding=true",
+            "trainer.policy.model.path=/local/model",
+            "trainer.placement.policy_num_gpus_per_node=1",
+            "generator.inference_engine.logprob_output=full",
+            "generator.inference_engine.tensor_parallel_size=1",
+            "generator.inference_engine.enable_prefix_caching=false",
+            "generator.inference_engine.enforce_eager=true",
+            "generator.batched=true",
+            "generator.sampling_params.temperature=1.0",
+            "generator.sampling_params.logprobs=1",
+        ]
+    )
+
+    options = resolve(cfg)
+    assert options.full_distribution_comparison is True
+    assert options.engine_tp == 1
+    assert options.cudagraph_mode == "NONE"
 
 
 def test_channel_config_sets_original_group_bounds_without_global_pins(monkeypatch, tmp_path):

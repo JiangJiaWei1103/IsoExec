@@ -271,12 +271,17 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             f"A25: logprobs_mode={mode!r} is pre-processor but is not a logprob -- nothing normalizes "
             f"it -- so it cannot be compared against the trainer's scoring chain; use {ADMITTED_LOGPROBS_MODE!r}"
         )
-    if model_config.max_logprobs == -1:
+    full_distribution_comparison = bool(
+        (vllm_config.additional_config or {}).get("isoexec", {}).get("full_distribution_comparison", False)
+    )
+    if model_config.max_logprobs == -1 and not full_distribution_comparison:
         out.append(
             "max_logprobs=-1 asks vLLM for the WHOLE vocabulary per row on every request; the host "
             "scores the trainer's own tokens (SamplingParams.logprob_token_ids) and a full-vocabulary "
             "return is a different memory and transport regime that nothing here is sized for"
         )
+    if full_distribution_comparison and parallel_config.tensor_parallel_size != 1:
+        out.append("full_distribution_comparison requires tensor_parallel_size=1")
     backend = vllm_config.structured_outputs_config.backend
     if backend != "auto":
         out.append(
@@ -1163,6 +1168,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
         # `_materialize` replaces the parameters.
         self._param_cache: tuple[dict, set[str]] | None = None
         self._sync_names: set[str] = set()
+
+        # vLLM 0.28 moved its vendored FLA tree without changing the kernels'
+        # module layout. Install a process-local alias after CUDA device setup;
+        # older vLLM builds retain their original modules unchanged.
+        from .fla_compat import install_fla_namespace_compat
+
+        install_fla_namespace_compat()
 
         # The vLLM surface inventory (`compat.VLLM_SYMBOLS`). Here rather than in the plugin: resolving
         # those symbols imports vLLM modules that initialize CUDA through triton, and the plugin must

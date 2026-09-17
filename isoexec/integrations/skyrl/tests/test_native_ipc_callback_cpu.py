@@ -2,6 +2,8 @@
 import base64
 import contextlib
 import pickle
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +17,16 @@ def _rebuild_cpu_buffer(*args):
 
 def test_native_ipc_routes_metadata_to_the_registered_host(monkeypatch):
     module = pytest.importorskip("skyrl.backends.skyrl_train.inference_servers.new_inference_worker_wrap")
-    pytest.importorskip("vllm.config")
+    try:
+        import vllm.config  # noqa: F401
+    except ModuleNotFoundError:
+        vllm = ModuleType("vllm")
+        vllm.__path__ = []
+        config = ModuleType("vllm.config")
+        config.set_current_vllm_config = lambda cfg: contextlib.nullcontext()
+        vllm.config = config
+        monkeypatch.setitem(sys.modules, "vllm", vllm)
+        monkeypatch.setitem(sys.modules, "vllm.config", config)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(uuid="gpu-test"))
     monkeypatch.setattr(module, "cuda_uuid_to_str", lambda uuid: uuid)

@@ -28,6 +28,8 @@ from typing import Any, Mapping
 
 import torch
 
+from ...ops.attention.paged_kv import split_paged_kv_cache
+
 from ...common.state import gdn_state_specs
 from ...schema import GDN as GdnSpec
 from ...schema import (
@@ -443,7 +445,11 @@ class PagedAttentionBinding:
         if str(getattr(attn, "kv_cache_dtype", "auto")).startswith("fp8"):
             raise BindingError("fp8 KV contradicts the bf16 kv_dtype pin (A36)")
         n = int(md.num_actual_tokens)
-        key_cache, value_cache = kv_cache.unbind(1)
+        key_cache, value_cache = split_paged_kv_cache(
+            kv_cache,
+            num_kv_heads=attn.num_kv_heads,
+            head_size=attn.head_size,
+        )
         tv.varlen_attn_out(
             output[:n],
             query[:n],

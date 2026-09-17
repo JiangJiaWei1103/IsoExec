@@ -96,6 +96,7 @@ def resolve(cfg):
         ),
         logprob_bound=0.0,
         logprob_gate_interval=1,
+        full_distribution_comparison=getattr(trainer, "rollout_logprob_comparison", "action") == "full",
         engine_tp=engine.tensor_parallel_size,
         engine_ep=engine.expert_parallel_size,
         enable_prefix_caching=prefix_caching,

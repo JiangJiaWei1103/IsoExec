@@ -30,6 +30,13 @@ class IsoExecConfig:
     ``ISOEXEC_SCORING_AUDIT_INTERVAL``. A step the interval does not audit records no
     receipt -- it does not record a passing one."""
 
+    full_distribution_comparison: bool = False
+    """Return and compare complete fp32 vocabulary rows for a bounded diagnostic run.
+
+    The default remains sampled-token scoring. Framework adapters must opt in
+    explicitly because full rows have ``O(tokens * vocabulary)`` memory and wire cost.
+    """
+
     engine_tp: int = 0
     """The engine's tensor-parallel degree, which is the DESTINATION of the weight sync's reshard.
     ``0`` means "the trainer's own TP" (no reshard). Replaces ``ISOEXEC_ENGINE_TP``; check 7

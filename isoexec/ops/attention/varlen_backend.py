@@ -46,6 +46,8 @@ from vllm.v1.attention.backends.flash_attn import (
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
+from .paged_kv import split_paged_kv_cache
+
 try:
     from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 except Exception:  # pragma: no cover - enforce_eager path doesn't need it
@@ -184,7 +186,11 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
             AttentionType.ENCODER,
         ), "Encoder-only attention not supported yet."
 
-        key_cache, value_cache = kv_cache.unbind(1)
+        key_cache, value_cache = split_paged_kv_cache(
+            kv_cache,
+            num_kv_heads=self.num_kv_heads,
+            head_size=self.head_size,
+        )
 
         assert not self.kv_cache_dtype.startswith("fp8"), "FP8 KV cache not supported."
         assert not attn_metadata.use_cascade, "Cascade not supported yet."
