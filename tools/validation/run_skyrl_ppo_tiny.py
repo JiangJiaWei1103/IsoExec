@@ -22,6 +22,11 @@ parser.add_argument(
 parser.add_argument(
     "--synthetic-reward", action="store_true", help="Use response checksum rewards for nonzero gradients"
 )
+parser.add_argument(
+    "--full-distribution",
+    action="store_true",
+    help="Exercise SkyRL transport plus IsoExec bit-exact full-vocabulary comparison",
+)
 args = parser.parse_args()
 if not args.out.resolve().is_relative_to(pathlib.Path("/mnt/local_store").resolve()):
     raise ValueError("Output must be under /mnt/local_store")
@@ -101,6 +106,16 @@ overrides = {
     "generator.sampling_params.temperature": 0.7,
     "environment.env_class": "isoexec_synthetic_checksum" if args.synthetic_reward else "gsm8k",
 }
+if args.full_distribution:
+    overrides.update(
+        {
+            "trainer.rollout_logprob_comparison": "full",
+            "generator.inference_engine.logprob_output": "full",
+            "trainer.algorithm.temperature": 1.0,
+            "generator.sampling_params.temperature": 1.0,
+            "generator.sampling_params.logprobs": 1,
+        }
+    )
 if args.cudagraph:
     overrides["generator.inference_engine.enforce_eager"] = "false"
     engine_kwargs = json.loads(overrides["generator.inference_engine.engine_init_kwargs"])
@@ -135,14 +150,22 @@ match = re.search(r"(\{'policy_entropy':.*?\})", text)
 if "Training done!" not in text or match is None:
     raise RuntimeError("Native PPO did not emit completed training metrics")
 metrics = ast.literal_eval(match[1])
-if metrics["minibatch_rollout_logprobs_abs_diff_max"] != 0:
+if not args.full_distribution and metrics["minibatch_rollout_logprobs_abs_diff_max"] != 0:
     raise RuntimeError("Native PPO reported a nonzero rollout/trainer gap")
+verified_rows = None
+if args.full_distribution:
+    verified = re.search(r"'policy/full_logprobs_verified_rows':\s*([1-9][0-9]*)", text)
+    if verified is None:
+        raise RuntimeError("Native PPO did not report any bit-exact full-distribution comparisons")
+    verified_rows = int(verified[1])
 receipt = {
     "status": "PASS",
     "exit_code": code,
     "global_step": 1,
     "metrics": metrics,
     "synthetic_checksum_reward": args.synthetic_reward,
+    "full_distribution": args.full_distribution,
+    "full_logprobs_verified_rows": verified_rows,
     "cudagraph": args.cudagraph,
     "production_topology": args.production_topology,
     "log_sha256": hashlib.sha256((root / "run.log").read_bytes()).hexdigest(),
