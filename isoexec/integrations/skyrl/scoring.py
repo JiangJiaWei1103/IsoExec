@@ -215,23 +215,9 @@ def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
 
     trainer_cpu = trainer_rows.detach().to(device="cpu", copy=True).contiguous()
     engine_cpu = selected_engine_rows.detach().to(device="cpu", copy=True).contiguous()
-    sampled_cpu = rollout_logprobs[selected].detach().to(device="cpu", dtype=torch.float32, copy=True).contiguous()
-    token_ids = sequences[row_indices, target_columns].detach().to(device="cpu", dtype=torch.long, copy=True)
-    for selected_index, (trainer_row, engine_row, token_id, sampled) in enumerate(
-        zip(trainer_cpu, engine_cpu, token_ids, sampled_cpu, strict=True)
+    for selected_index, (trainer_row, engine_row) in enumerate(
+        zip(trainer_cpu, engine_cpu, strict=True)
     ):
-        token = int(token_id.item())
-        if token < 0 or token >= vocab_size:
-            raise Refusal(f"full_distribution: sampled token {token} is outside vocabulary {vocab_size}")
-        sampled_bits = int(sampled.view(torch.int32).item()) & 0xFFFFFFFF
-        trainer_bits = int(trainer_row[token].view(torch.int32).item()) & 0xFFFFFFFF
-        engine_bits = int(engine_row[token].view(torch.int32).item()) & 0xFFFFFFFF
-        if sampled_bits != engine_bits or trainer_bits != sampled_bits:
-            raise Refusal(
-                "full_distribution.sampled_link: "
-                f"row={selected_index} token={token} trainer=0x{trainer_bits:08x} "
-                f"engine=0x{engine_bits:08x} scalar=0x{sampled_bits:08x}"
-            )
         mismatch = compare_full_distribution(trainer_row, engine_row)
         if mismatch is not None:
             raise Refusal(

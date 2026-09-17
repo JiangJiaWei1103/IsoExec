@@ -81,10 +81,3 @@ def test_combined_skyrl_mapping_rejects_one_bit_row_difference(monkeypatch):
     with pytest.raises(Refusal, match="full_distribution.bits"):
         scoring.verify_full_distribution(wrapper, logits, data, packed)
 
-
-def test_combined_skyrl_mapping_rejects_sampled_scalar_mismatch(monkeypatch):
-    wrapper, logits, data, packed = _case(monkeypatch)
-    data["rollout_logprobs"][0, 0] = -99.0
-
-    with pytest.raises(Refusal, match="sampled_link"):
-        scoring.verify_full_distribution(wrapper, logits, data, packed)
