@@ -1,16 +1,20 @@
 """L0 (CPU): the vLLM host's StateSpec -> allocator projection, the SequenceContext translation, and
 the engine OpTable (seams rebound, conv subsumed) over the tiny configs. No vLLM, no CUDA."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 from isoexec.common import (
     build_unified_model,
 )
+from isoexec.common import state as state_declarations
 from isoexec.common.reference import reference_table
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.runtimes.vllm.bindings import (
     BindingError,
+    attention_rows,
     collapse_mrope_positions,
     cpr_chunk_size,
     cu_seqlens_from_query_start_loc,
@@ -99,10 +103,6 @@ def test_model_wide_mamba_shapes_and_dtypes():
 
 def test_attention_kv_projection():
     cfg = _moe()
-    from isoexec.runtimes.vllm.bindings import (
-        attention_rows,
-    )
-
     i, spec = attention_rows(cfg)[0]
     pk = project_attention_kv(cfg, i, spec, tp=1)
     assert (pk.num_q_heads_local, pk.num_kv_heads_local, pk.head_dim, pk.v_head_dim) == (4, 2, 64, 64)
@@ -114,6 +114,49 @@ def test_attention_kv_projection():
     )  # one kv head per rank, shared by 2 ranks (shard()'s rule)
     pk2 = project_attention_kv(cfg, i, spec, tp=2)
     assert (pk2.num_q_heads_local, pk2.num_kv_heads_local) == (2, 1)
+
+
+def test_attention_kv_projection_rejects_per_request_state(monkeypatch):
+    cfg = tiny_configs()["tiny_moe"]
+    i, attn_spec = attention_rows(cfg)[0]
+    _, gdn_spec = gdn_rows(cfg)[0]
+
+    (valid_spec,) = state_declarations.attention_state_specs(attn_spec)
+    request_granularity = state_declarations.gdn_state_specs(gdn_spec)[0].granularity
+    invalid_spec = replace(valid_spec, granularity=request_granularity)
+
+    # project_attention_kv imports this function at call time from common.state.
+    monkeypatch.setattr(
+        state_declarations,
+        "attention_state_specs",
+        lambda _spec: (invalid_spec,),
+    )
+
+    with pytest.raises(BindingError, match="per_token"):
+        project_attention_kv(cfg, i, attn_spec, tp=1)
+
+
+@pytest.mark.parametrize("state_name", ("conv_q", "conv_k", "conv_v", "ssm"))
+def test_gdn_projection_rejects_per_token_state(monkeypatch, state_name):
+    cfg = tiny_configs()["tiny_moe"]
+    i, gdn_spec = gdn_rows(cfg)[0]
+    _, attn_spec = attention_rows(cfg)[0]
+
+    valid_specs = state_declarations.gdn_state_specs(gdn_spec)
+    token_granularity = state_declarations.attention_state_specs(attn_spec)[0].granularity
+    invalid_specs = tuple(
+        replace(s, granularity=token_granularity) if s.name == state_name else s
+        for s in valid_specs
+    )
+
+    # project_gdn_state looks up this function in the bindings module's namespace.
+    monkeypatch.setattr(
+        "isoexec.runtimes.vllm.bindings.gdn_state_specs",
+        lambda _spec: invalid_specs,
+    )
+
+    with pytest.raises(BindingError, match=rf"^{state_name}:.*per_request"):
+        project_gdn_state(cfg, i, gdn_spec, tp=1)
 
 
 # ---- SequenceContext translation -----------------------------------------------------------------------------
