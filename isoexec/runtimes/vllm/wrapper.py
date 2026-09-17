@@ -600,6 +600,9 @@ def engine_fused_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
     if m.impl_id != "sigmoid_noaux_bias_select":
         entries["moe.route_mechanics"] = OpBinding(engine_route_mechanics_o2(m.fn), "fused_o2", pins=dict(m.pins or {}))
     e = base["moe.expert_mlp"]
+    if e.impl_id == "cuda_wgmma_v1":
+        entries["moe.expert_mlp"] = e
+        return
     # `leaves` is the ETP=1 fc2 leaf count the contract pins on this very entry; `shard()` divides it
     # by ETP and hands the result back through the `n_leaves` seam at ETP>1.
     leaves = int((e.pins or {}).get("leaves", 8))
@@ -1402,6 +1405,24 @@ class UnifiedModelVLLMWrapper(nn.Module):
         from .engagement import install as install_engagement_check
 
         install_engagement_check()
+
+        # The unified block exposes stage callbacks; the legacy module-patching
+        # debug installer does not observe these directly bound operators.
+        from ...debug.trace import get_tracer, wrap_region
+
+        tracer = get_tracer()
+        if tracer is not None:
+            for index, layer in enumerate(self.core_model.lm.layers):
+                def capture_stage(name, value, index=index):
+                    if torch.cuda.is_current_stream_capturing():
+                        return
+                    region = f"block.{name}"
+                    call = tracer.bump(region)
+                    if tracer.sampled(call):
+                        tracer.record(region, "engine", value, layer=index, layer_src="module", call=call)
+
+                layer.trace = capture_stage
+            self.compute_logits = wrap_region("logprobs.head", self.compute_logits)
 
     # -- vLLM model protocol ------------------------------------------------------------------------------
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:

@@ -15,6 +15,7 @@ def resolved_environment(model_path: str) -> dict[str, str]:
         "UV_CACHE_DIR", "TMPDIR", "TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR",
         "TORCHINDUCTOR_CACHE_DIR", "CUDA_CACHE_PATH", "TORCH_HOME", "PYTHONPYCACHEPREFIX",
         "PIK_CACHE", "FLASHINFER_WORKSPACE_BASE", "SGLANG_CACHE_DIR", "NVTE_FLASH_ATTN",
+        "CPATH", "MAX_JOBS", "ISOEXEC_MOE_SM90_BUILD_DIR", "WANDB_DIR",
     ):
         if name in os.environ:
             env[name] = os.environ[name]

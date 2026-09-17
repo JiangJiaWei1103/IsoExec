@@ -447,6 +447,10 @@ def _install_vllm_sampler_compute_logprobs(
         prepare_logits,
         temperature_tensor,
     )
+    from ...debug.trace import wrap_region
+
+    wrapped = wrap_region("logprobs.log_softmax", wrapped)
+    wrapped._isoexec_orig = raw
     sampler_cls.compute_logprobs = staticmethod(wrapped)
     return True
 

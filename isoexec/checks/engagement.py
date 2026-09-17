@@ -51,6 +51,13 @@ def _batched_leaftree() -> dict:
     return leaftree_fold_stats()
 
 
+def _sm90_experts() -> dict:
+    from ..ops.moe_sm90.integration import stats
+
+    counts = stats()
+    return {"served": counts["forward"], **counts}
+
+
 def _pik_transport() -> dict:
     from ..ops.collectives.pik_tp_invariant import pik_transport_status
 
@@ -100,6 +107,8 @@ CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("moe.route_mechanics", "fused_o2"): _router_o2,
     ("moe.expert_mlp", "fused"): _fused_experts,
     ("moe.expert_mlp", "batched_bmm"): _batched_leaftree,
+    ("moe.expert_mlp", "cuda_wgmma_v1"): _sm90_experts,
+    ("moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"): _sm90_experts,
     ("collectives.tree_all_reduce", "pik_tree"): _pik_transport,
     ("gdn.core", "native_fused_sigmoid"): _gdn_core,
     ("mm", "cublaslt_pinned"): _cublaslt,

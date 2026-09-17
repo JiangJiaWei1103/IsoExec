@@ -19,6 +19,9 @@ class AppliedWeightReceiver:
         if hasattr(self, "_skyrl_weight_update_active") and self._skyrl_weight_update_active:
             raise Refusal("weight_sync: update already active")
         self._skyrl_weight_update_active = True
+        # Current SkyRL's native IPC transport checks its shared reload state.
+        self._weight_update_active = True
+        self._weight_update_is_draft = False
         self._skyrl_is_checkpoint_format = False
         self._ix_update = None
         self._ix_digest = None
@@ -64,6 +67,7 @@ class AppliedWeightReceiver:
         receipt = self._ix_update.finish(self._ix_digest, refresh=False)
         api.record_weights(self.model_runner.model, digest=receipt["applied_sha256"], version=receipt["weight_version"])
         self._skyrl_weight_update_active = False
+        self._weight_update_active = False
         return receipt
 
     def isoexec_verify_after_wake(self):

@@ -836,6 +836,14 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         e["moe.route_mechanics"] = OpBinding(sigmoid_noaux_bias_select, "sigmoid_noaux_bias_select")
     elif routing - {"softmax_renorm"}:
         raise ValueError(f"mixed or unsupported router mechanics: {routing}")
+    from ...core.arch import ARCH
+    if ARCH == "sm90" and routing:
+        from ...ops.moe_sm90.integration import expert_mlp
+
+        e["moe.expert_mlp"] = OpBinding(
+            expert_mlp, "cuda_wgmma_v1",
+            pins={"leaves": PIK_LEAVES, "leaf_dtype": "bf16", "act": "cuda_silu_mul_v1"},
+        )
     return OpTable(e)
 
 

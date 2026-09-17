@@ -217,6 +217,8 @@ class Tracer:
         rec["shape"] = list(t.shape)
         rec["dtype"] = str(t.dtype).replace("torch.", "")
         try:
+            if t.is_floating_point():
+                rec["finite"] = bool(torch.isfinite(t).all())
             if self.ladder:
                 lad = thash.digest_ladder(t)
                 rec["digest"] = lad.pop("full")

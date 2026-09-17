@@ -34,14 +34,16 @@ def _cpr_rows_kernel(
     rows32_ptr,
     n,
     map_n,
+    slots_stride: tl.constexpr,
+    map_stride: tl.constexpr,
     BLK: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLK + tl.arange(0, BLK)
     m = offs < n
-    s = tl.load(slots_ptr + offs, mask=m, other=0).to(tl.int64)
+    s = tl.load(slots_ptr + offs * slots_stride, mask=m, other=0).to(tl.int64)
     # Matches ``slots.long().clamp_(0, map_n - 1)``.
     s = tl.minimum(tl.maximum(s, 0), map_n - 1)
-    r = tl.load(map_ptr + s, mask=m, other=0)
+    r = tl.load(map_ptr + s * map_stride, mask=m, other=0)
     tl.store(rows_ptr + offs, r, mask=m)
     tl.store(rows32_ptr + offs, r.to(tl.int32), mask=m)
 
@@ -72,6 +74,8 @@ def cpr_resolve_rows(slots: torch.Tensor, slot2row: torch.Tensor):
         rows32,
         n,
         slot2row.numel(),
+        slots_stride=slots.stride(0),
+        map_stride=slot2row.stride(0),
         BLK=blk,
         num_warps=4,
     )

@@ -52,7 +52,7 @@ def test_engine_table_at_tp2_defers_both_trees_to_the_combine():
     assert c.pins["seams"] == (P.SEAM_OWNER_GROUP,)
     assert c.pins["order"] == "ascending_expert" and c.pins["accum"] == "fp32"  # the contract's pins survive
     e = sharded["moe.expert_mlp"]
-    assert e.impl_id == "fused" and e.pins["cross_rank_tree"] == "owner_combine"
+    assert e.impl_id == eng["moe.expert_mlp"].impl_id and e.pins["cross_rank_tree"] == "owner_combine"
     assert e.pins["fc2_leaves_local"] == 4 and e.pins["etp"] == 2  # G=8 leaves, 4 per rank at TP=2
     s = sharded["moe.shared_expert"]
     assert s.impl_id == "eager" and s.pins["fc2_tree"] == "owner_combine" and s.pins["seams"] == (P.SEAM_ROW_PARALLEL,)

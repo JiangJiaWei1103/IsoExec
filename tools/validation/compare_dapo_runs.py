@@ -127,7 +127,9 @@ def refresh(root, run_dir):
         lines.append("")
     done = (run_dir / "exit.json").exists()
     exit_code = json.loads((run_dir / "exit.json").read_text())["exit_code"] if done else None
-    passed = done and exit_code == 0 and sorted(current) == list(range(1, expected + 1))
+    passed = done and exit_code == 0 and bool(current) and (
+        expected is None or sorted(current) == list(range(1, expected + 1))
+    )
     receipt = {
         "status": "PASS" if passed else ("FAILED" if done else "RUNNING"),
         "status_scope": "completion_and_numerical_checks_only",
@@ -164,7 +166,7 @@ def refresh(root, run_dir):
                     points = [
                         (s, r[key])
                         for s, r in sorted(hist.items())
-                        if s <= expected and isinstance(r.get(key), (int, float))
+                        if s <= (expected or max(current)) and isinstance(r.get(key), (int, float))
                     ]
                     if points:
                         ax.plot(*zip(*points), marker="o", label=name)

@@ -33,9 +33,10 @@ def test_native_ipc_routes_metadata_to_the_registered_host(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr("vllm.config.set_current_vllm_config", lambda cfg: contextlib.nullcontext())
     received = []
-    worker = SimpleNamespace(_skyrl_weight_update_active=True, _skyrl_is_checkpoint_format=False,
+    worker = SimpleNamespace(_skyrl_weight_update_active=True, _weight_update_active=True, _skyrl_is_checkpoint_format=False,
         weight_transfer_engine=object(), model_runner=SimpleNamespace(model=object()),
         device="cpu", vllm_config=object(), _skyrl_load_kernel_weights=received.extend)
+    worker.skyrl_weight_update_target = lambda: (worker.model_runner.model, None)
     request = {"names": ["__isoexec__/handshake"], "shapes": [[4]], "sizes": [4],
         "ipc_handles_pickled": base64.b64encode(pickle.dumps({"gpu-test": (_rebuild_cpu_buffer, [None] * 7)})).decode()}
     module.NewInferenceWorkerWrap.update_weights_ipc(worker, request)

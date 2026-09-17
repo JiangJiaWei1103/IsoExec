@@ -527,7 +527,7 @@ def cmp_vec(name, a, b):
     if ta.numel() != tb.numel():
         row.update(status="FAIL", reason="length mismatch")
         return row
-    eq = ta == tb
+    eq = (ta.view(torch.int32) == tb.view(torch.int32)) & torch.isfinite(ta) & torch.isfinite(tb)
     if bool(eq.all()):
         row.update(status="PASS", max_abs_diff=0.0, n_diff=0)
         return row
