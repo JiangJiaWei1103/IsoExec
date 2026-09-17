@@ -334,7 +334,11 @@ def _make_vllm_sampler_compute_logprobs(
 
     from functools import wraps
 
-    @wraps(original)
+    # Do not inherit arbitrary installer markers from ``original``. In
+    # particular, a pre-existing debug wrapper carries ``_isoexec_debug_region``;
+    # copying it would make the outer log-softmax trace wrapper treat this new
+    # capture wrapper as already wrapped and skip the live capture seam.
+    @wraps(original, updated=())
     def wrapped(logits):
         from .full_distribution_capture import (
             VllmCaptureError,
