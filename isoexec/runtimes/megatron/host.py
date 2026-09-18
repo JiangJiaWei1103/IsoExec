@@ -532,19 +532,30 @@ class IsoExecModel(MegatronModule):
             cu = getattr(packed_seq_params, "cu_seqlens_q", None)
         if cu is None:
             raise ValueError("packed_seq_params carries no cu_seqlens_q(_padded)")
-        T = int(input_ids.shape[1])
         cu = cu.to(device=input_ids.device, dtype=torch.int32)
         # ``PackedSeqParams`` carries no max_seqlen_q, so the host computes it here -- ONCE per
         # microbatch, beside the cu_seqlens end check that already syncs, rather than once per
         # attention layer inside the model.
         lengths = (cu[1:] - cu[:-1]).tolist()
-        if sum(lengths) != T:
-            raise ValueError(f"cu_seqlens end {sum(lengths)} != packed length {T}")
+        if self.pre_process:
+            T = int(input_ids.shape[1])
+            if sum(lengths) != T:
+                raise ValueError(f"cu_seqlens end {sum(lengths)} != packed length {T}")
+            ids = input_ids[0]
+        else:
+            # A NON-FIRST pipeline stage is handed the worker's UNPACKED ``[b, s]`` ids: SkyRL's
+            # ``preprocess_packed_seqs(pre_process=False)`` returns its input untouched, because mcore
+            # never reads token ids behind the first stage. Their width is the padded batch width,
+            # not the packed token count (C1-a03: "cu_seqlens end 36 != packed length 60" on the
+            # first microbatch that carried padding). The packed length of this stage's stream is the
+            # cu_seqlens end, and ``forward`` checks it against the tensor the previous stage sent.
+            T = int(sum(lengths))
+            ids = None
         seq = SequenceContext(
             positions=positions_from_cu_seqlens(cu),
             cu_seqlens=cu,
             max_q=max(lengths),
-            input_ids=input_ids[0],
+            input_ids=ids,
         )
         return seq, T
 
@@ -648,6 +659,12 @@ class IsoExecModel(MegatronModule):
         else:
             if self.input_tensor is None:
                 raise RuntimeError("set_input_tensor was not called before forward on a non-first stage")
+            if self.input_tensor.numel() != T_stream * H:
+                raise ValueError(
+                    f"the previous stage sent {tuple(self.input_tensor.shape)} but this microbatch's cu_seqlens "
+                    f"describe a [{T_stream}, {H}] stream (packed T={T}, sp={sp}): the stages disagree about the "
+                    "microbatch they are on"
+                )
             h = self.input_tensor.view(T_stream, H)  # [s, b=1, h] -> [T_stream, h]: a free view at b=1
         h = self.run_layers(h, seq, aux)
         # A39: aux terms are collected per STAGE and handed to the trainer loop (never across a PP

@@ -577,6 +577,32 @@ def test_stage_slice_keeps_only_local_rows(tiny):
     assert u2.lm.head is None and u2.lm.final_norm is None and len(u2.mtp) == 0 and u2.lm.embed is not None
 
 
+def test_a_non_first_stage_takes_the_packed_length_from_cu_seqlens_not_from_the_unpacked_ids(tiny):
+    """C1-a03. Behind the first pipeline stage SkyRL hands the model its UNPACKED ``[b, s]`` ids
+    (``preprocess_packed_seqs(pre_process=False)`` returns the input untouched: mcore never reads
+    ids there), so their width is the padded batch width. The packed length is the cu_seqlens end."""
+    import types
+
+    cfg = tiny["tiny_moe"]
+    unified = build_unified_model(cfg, reference_table())
+    topo = HostTopology(pp_rank=1, pp_size=2)
+    H._slice_stage(unified, 2, 2, pre_process=False, post_process=True)
+    stage = H.IsoExecModel(H.make_transformer_config(cfg, topo), unified, topo=topo, pre_process=False, post_process=True)
+    cu = torch.tensor([0, 20, 36], dtype=torch.int32)
+    psp = types.SimpleNamespace(qkv_format="thd", cu_seqlens_q_padded=cu, cu_seqlens_q=cu)
+    padded_ids = torch.zeros((1, 60), dtype=torch.long)  # the batch width, NOT the 36 packed tokens
+    seq, T = stage._sequence_context(padded_ids, psp)
+    assert T == 36 and seq.input_ids is None and seq.max_q == 20
+    assert seq.cu_seqlens.tolist() == [0, 20, 36]
+
+    # The first stage still holds the two to each other: there the ids ARE the packed stream.
+    first = _meta_host(cfg)
+    with pytest.raises(ValueError, match="cu_seqlens end 36 != packed length 60"):
+        first._sequence_context(padded_ids, psp)
+    seq, T = first._sequence_context(torch.zeros((1, 36), dtype=torch.long), psp)
+    assert T == 36 and seq.input_ids is not None and int(seq.input_ids.numel()) == 36
+
+
 # ---- optimizer param groups ---------------------------------------------------------------------------------------
 
 
