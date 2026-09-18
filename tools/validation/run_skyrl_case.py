@@ -42,6 +42,9 @@ STAGE_RE = re.compile(
     r"\(MegatronPolicyWorkerBase pid=(\d+)\).*\[ISOEXEC-ISOEXEC\] trainer host built: stage=\{'offset': (\d+), "
     r"'count': (\d+), 'pre_process': (True|False), 'post_process': (True|False)\}.*?(?: pp_rank=(\d+))?(?: params=|$)"
 )
+SP_RE = re.compile(
+    r"\[ISOEXEC-SP\] pid=(\d+) tp_rank=(\d+) tp=(\d+) packed_tokens=(\d+) stream_tokens=(\d+) chunk=\[(\d+),(\d+)\)"
+)
 EP_CENSUS_RE = re.compile(
     r"\[ISOEXEC-MOE-EP\] CENSUS pid=(\d+) ep_rank=(\d+) ep=(\d+) calls=(\d+) "
     r"routes_sent=\[([0-9, ]*)\] routes_received=\[([0-9, ]*)\]"
@@ -164,13 +167,23 @@ def fetch_checkpoint(repo: str, revision: str) -> pathlib.Path:
 
 
 SMALL_CHECKPOINT_FILES = [
-    "config.json", "generation_config.json", "configuration_*.py", "modeling_*.py", "tokenizer.json",
-    "tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt", "added_tokens.json",
+    "config.json",
+    "generation_config.json",
+    "configuration_*.py",
+    "modeling_*.py",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "added_tokens.json",
     "chat_template.jinja",
 ]
 
 
-def build_generated_fixture(generator: dict[str, Any], repo: str, revision: str, out: pathlib.Path) -> tuple[pathlib.Path, dict]:
+def build_generated_fixture(
+    generator: dict[str, Any], repo: str, revision: str, out: pathlib.Path
+) -> tuple[pathlib.Path, dict]:
     """A deterministic random-weight fixture built inside the job from a released checkpoint's SMALL
     files (config, remote-code modules, tokenizer; never the weights). Only ``tiny_mimo`` exists:
     ``make_tiny_mimo.py`` keeps MiMo's attention geometry and vocabulary and shrinks depth/width.
@@ -183,7 +196,15 @@ def build_generated_fixture(generator: dict[str, Any], repo: str, revision: str,
     if revision not in str(source):
         raise RuntimeError(f"snapshot path {source} does not carry revision {revision}")
     subprocess.check_call(
-        [sys.executable, str(pathlib.Path(__file__).with_name("make_tiny_mimo.py")), "--source", str(source), "--output", str(out), "--verify"]
+        [
+            sys.executable,
+            str(pathlib.Path(__file__).with_name("make_tiny_mimo.py")),
+            "--source",
+            str(source),
+            "--output",
+            str(out),
+            "--verify",
+        ]
     )
     report = json.loads((out / "tiny-mimo-manifest.json").read_text())
     expected = generator.get("safetensors_sha256")
@@ -284,6 +305,13 @@ def overrides_for(
         "trainer.policy.megatron_config.pipeline_model_parallel_size": int(tr.get("PP", 1)),
         "trainer.policy.megatron_config.context_parallel_size": int(tr.get("CP", 1)),
         "trainer.policy.megatron_config.expert_model_parallel_size": int(tr.get("EP", 1)),
+        # IsoExec's own sequence-parallel layout is requested through transformer_config_kwargs; SkyRL's
+        # provider-level "SP whenever TP > 1" does not apply (the provider model is not the executed one).
+        **(
+            {"trainer.policy.megatron_config.transformer_config_kwargs.sequence_parallel": "true"}
+            if tr.get("SP")
+            else {}
+        ),
         # Megatron resolves an unset expert TP to the dense TP; IsoExec's mesh is expert TP 1 at EP>1
         # (EP = TP x dense DP), so pin it whenever the case asks for expert parallelism.
         **({"trainer.policy.megatron_config.expert_tensor_parallel_size": 1} if int(tr.get("EP", 1)) > 1 else {}),
@@ -364,6 +392,7 @@ def parse_log(text: str) -> dict[str, Any]:
     applied_by_version: dict[str, set] = {}
     ep_census_by_worker: dict[str, dict[int, dict]] = {}
     stages_by_worker: dict[str, dict] = {}
+    sp_notes: list[dict] = []
     for line in text.splitlines():
         if "Started: 'generate'" in line:
             step += 1
@@ -377,6 +406,18 @@ def parse_log(text: str) -> dict[str, Any]:
         m = re.search(r"\[ISOEXEC-WEIGHTS\] applied version=(\S+) sha256=[0-9a-f]+ pid=(\d+)", line)
         if m:
             applied_by_version.setdefault(m.group(1), set()).add(m.group(2))
+        m = SP_RE.search(line)
+        if m:
+            sp_notes.append(
+                {
+                    "pid": m.group(1),
+                    "tp_rank": int(m.group(2)),
+                    "tp": int(m.group(3)),
+                    "packed_tokens": int(m.group(4)),
+                    "stream_tokens": int(m.group(5)),
+                    "chunk": [int(m.group(6)), int(m.group(7))],
+                }
+            )
         m = STAGE_RE.search(line)
         if m:
             stages_by_worker[m.group(1)] = {
@@ -404,6 +445,7 @@ def parse_log(text: str) -> dict[str, Any]:
         "applied_pids_by_version": {k: sorted(v) for k, v in applied_by_version.items()},
         "ep_census_by_worker": ep_census_by_worker,
         "stages_by_worker": stages_by_worker,
+        "sp_notes": sp_notes,
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
         "weights": weights,
@@ -957,6 +999,20 @@ def main() -> int:
     notes["generate_by_server"] = servers
     notes["census_by_worker"] = parsed["census_by_worker"]
     notes["applied_pids_by_version"] = parsed["applied_pids_by_version"]
+    if resolved["trainer"].get("SP"):
+        # Sequence parallelism: every TP rank reports its residual-stream chunk on its first forwards.
+        # Each chunk must be the equal rank-ordered slice of the packed stream, and every TP rank of
+        # the group must have spoken (a config boolean alone is not evidence).
+        notes_sp = parsed["sp_notes"]
+        ranks_seen = sorted({n["tp_rank"] for n in notes_sp})
+        predicates["sp_every_tp_rank_reported"] = bool(notes_sp) and ranks_seen == list(range(trainer_tp))
+        predicates["sp_chunks_are_equal_rank_ordered_slices"] = bool(notes_sp) and all(
+            n["tp"] == trainer_tp
+            and n["stream_tokens"] * n["tp"] == n["packed_tokens"]
+            and n["chunk"] == [n["tp_rank"] * n["stream_tokens"], (n["tp_rank"] + 1) * n["stream_tokens"]]
+            for n in notes_sp
+        )
+        notes["sp_notes"] = notes_sp[:12]
     trainer_pp = int(resolved["trainer"].get("PP", 1))
     if trainer_pp > 1:
         # Pipeline parallelism: every stage reports its decoder rows; the stages must be nonempty,
@@ -969,11 +1025,16 @@ def main() -> int:
         for st in stages:
             tiles = tiles and st["count"] > 0 and st["offset"] == pos
             pos = st["offset"] + st["count"]
-        predicates["pp_stage_count_matches"] = len(stages) == trainer_pp and [st["pp_rank"] for st in stages] == list(range(trainer_pp))
+        predicates["pp_stage_count_matches"] = len(stages) == trainer_pp and [st["pp_rank"] for st in stages] == list(
+            range(trainer_pp)
+        )
         predicates["pp_stages_tile_decoder"] = bool(stages) and tiles
         predicates["pp_one_first_one_last_stage"] = (
-            bool(stages) and sum(st["pre_process"] for st in stages) == 1 and sum(st["post_process"] for st in stages) == 1
-            and stages[0]["pre_process"] and stages[-1]["post_process"]
+            bool(stages)
+            and sum(st["pre_process"] for st in stages) == 1
+            and sum(st["post_process"] for st in stages) == 1
+            and stages[0]["pre_process"]
+            and stages[-1]["post_process"]
         )
         notes["pp_stages"] = parsed["stages_by_worker"]
         notes["pp_decoder_rows_covered"] = pos
@@ -990,8 +1051,16 @@ def main() -> int:
             prev = None
             for st in sorted(by_step):
                 cur = by_step[st]
-                recv = cur["routes_received"] if prev is None else [a - b for a, b in zip(cur["routes_received"], prev["routes_received"])]
-                sent = cur["routes_sent"] if prev is None else [a - b for a, b in zip(cur["routes_sent"], prev["routes_sent"])]
+                recv = (
+                    cur["routes_received"]
+                    if prev is None
+                    else [a - b for a, b in zip(cur["routes_received"], prev["routes_received"])]
+                )
+                sent = (
+                    cur["routes_sent"]
+                    if prev is None
+                    else [a - b for a, b in zip(cur["routes_sent"], prev["routes_sent"])]
+                )
                 per_step_recv.setdefault(st, [0] * trainer_ep)
                 per_step_recv[st] = [a + b for a, b in zip(per_step_recv[st], recv)]
                 per_step_sent_all_positive = per_step_sent_all_positive and sum(sent) > 0
