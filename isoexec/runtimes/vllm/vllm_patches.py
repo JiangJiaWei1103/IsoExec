@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 ISOEXEC_VLLM_ENV = {
     "VLLM_BATCH_INVARIANT": "1",
     "VLLM_USE_AOT_COMPILE": "0",
+    # Every engagement site this host certifies lives on the V1 ``GPUModelRunner``: the full-row
+    # ``Sampler.compute_logprobs`` hook and the ``sample_tokens`` engagement check. vLLM resolves its
+    # V2 runner by default for a dense attention-only architecture (``VllmConfig.use_v2_model_runner``),
+    # where neither site is reached; ``install_refusals`` refuses a deployment that still resolves it.
+    "VLLM_USE_V2_MODEL_RUNNER": "0",
 }
 
 # The pinned runtime writes these transport settings in every worker. Preserve
@@ -131,8 +136,9 @@ def _isoexec_engine_arg_overrides() -> dict:
 def patch_vllm_logprobs_batch_invariant() -> bool:
     """Rebind the **Model Runner V2** token-logprob kernel to the trainer's aten formulation.
 
-    INERT on the V1 runner, which every production composition resolves; kept only so a future flip
-    to V2 does not silently reopen the divergence. The live V1 site is
+    INERT on the V1 runner, which every composition resolves because ``ISOEXEC_VLLM_ENV`` pins
+    ``VLLM_USE_V2_MODEL_RUNNER=0`` and ``install_refusals`` refuses a V2 resolution; kept only so a
+    future flip to V2 does not silently reopen the divergence. The live V1 site is
     :func:`patch_vllm_sampler_logprobs_rowinv`; never attest an engine logprob impl off this return.
     """
     try:
@@ -197,8 +203,8 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
     print(
         "[ISOEXEC-ENGINE] patched vLLM V2-runner compute_token_logprobs -> aten log_softmax. "
         "NOTE: this module belongs to Model Runner V2 and is NEVER CALLED by the V1 GPUModelRunner "
-        "that production resolves (use_v2_model_runner=False for this arch); kept for a future V2 "
-        "flip only. The V1 logprob producer is Sampler.compute_logprobs -- see "
+        "that this host pins (VLLM_USE_V2_MODEL_RUNNER=0; a V2 resolution is refused at install); kept "
+        "for a future V2 flip only. The V1 logprob producer is Sampler.compute_logprobs -- see "
         "patch_vllm_sampler_logprobs_rowinv.",
         flush=True,
     )

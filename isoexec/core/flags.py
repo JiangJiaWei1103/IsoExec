@@ -199,6 +199,19 @@ FLAGS: List[Flag] = [
         notes="ISOEXEC_VLLM_ENV dict only; in-process pre-init",
     ),
     Flag(
+        "VLLM_USE_V2_MODEL_RUNNER",
+        "0",
+        ("engine",),
+        "pin vLLM's V1 GPUModelRunner, the runner every certified engagement site lives on",
+        DEPLOYMENT,
+        (VLLM_ENV,),
+        notes="ISOEXEC_VLLM_ENV dict and runtimes/environment.resolved_environment. vLLM resolves Model "
+        "Runner V2 by default for a dense attention-only architecture; V2 never reaches the "
+        "Sampler.compute_logprobs full-row hook or the sample_tokens engagement check, so the engine "
+        "would serve vLLM's own log-softmax. runtimes/vllm/wrapper.install_refusals refuses a "
+        "deployment whose VllmConfig.use_v2_model_runner is still true.",
+    ),
+    Flag(
         "NCCL_ALGO",
         "",
         ("both",),

@@ -21,5 +21,11 @@ def resolved_environment(model_path: str) -> dict[str, str]:
             env[name] = os.environ[name]
     for name in ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"):
         env.pop(name, None)
-    env.update(ISOEXEC_MODEL_PATH=model_path, VLLM_PLUGINS="isoexec", VLLM_USE_AOT_COMPILE="0")
+    env.update(
+        ISOEXEC_MODEL_PATH=model_path,
+        VLLM_PLUGINS="isoexec",
+        VLLM_USE_AOT_COMPILE="0",
+        # The engine actor builds its VllmConfig before any in-process pin can run.
+        VLLM_USE_V2_MODEL_RUNNER="0",
+    )
     return env

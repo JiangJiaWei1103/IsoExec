@@ -313,6 +313,19 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 f"requires the LogitsProcessor to all-gather the vocab shards on every rank "
                 f"(current_platform.use_all_gather()); this platform reports {gather!r}"
             )
+    if vllm_config.use_v2_model_runner:
+        # vLLM resolves Model Runner V2 by default for a dense attention-only architecture
+        # (config/vllm.py::use_v2_model_runner). Its sampler (v1/worker/gpu/sample) never calls
+        # Sampler.compute_logprobs, and its runner is not the GPUModelRunner whose sample_tokens
+        # carries the engagement check, so the hooks install and never engage: the engine would
+        # return vLLM's own log-softmax, one fp32 ULP away from the trainer's row on some rows.
+        out.append(
+            "vLLM resolved Model Runner V2 (VllmConfig.use_v2_model_runner); the full-row "
+            "Sampler.compute_logprobs hook and the sample_tokens engagement check live on the V1 "
+            "GPUModelRunner and are never reached under V2, so the returned logprobs would be vLLM's "
+            "own normalizer. Set VLLM_USE_V2_MODEL_RUNNER=0 (ISOEXEC_VLLM_ENV pins it); a feature that "
+            "forces V2 (prefill context parallelism, dspark/DFlash2 drafts, diffusion) is not hosted"
+        )
     backend = vllm_config.structured_outputs_config.backend
     if backend != "auto":
         out.append(

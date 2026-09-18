@@ -90,6 +90,7 @@ def _vc(cudagraph_mode="NONE", **over):
         lora_config=None,
         kv_transfer_config=None,
         speculative_config=None,
+        use_v2_model_runner=False,
     )
     for k, v in over.items():
         obj, attr = k.split(".")
@@ -182,6 +183,7 @@ def test_capture_regime_maps_every_vllm_cudagraph_mode():
     "over, needle",
     [
         ({"vc.lora_config": object()}, "A31"),
+        ({"vc.use_v2_model_runner": True}, "Model Runner V2"),
         ({"vc.kv_transfer_config": object()}, "KV connector"),
         ({"model_config.logprobs_mode": "processed_logprobs"}, "AFTER the logit processors"),
         ({"model_config.logprobs_mode": "processed_logits"}, "AFTER the logit processors"),
