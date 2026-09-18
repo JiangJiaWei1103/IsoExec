@@ -37,6 +37,32 @@ def stage_schedule(metadata_by_stage: Sequence[Sequence[Meta]]) -> list[tuple[in
     return out
 
 
+def destination_identity(dst) -> tuple[int, ...]:
+    """The layout facts ``api.weights`` cuts a tensor by: the destination's TP, EP and expert-TP rank."""
+    return tuple(
+        int(v)
+        for v in (dst.tp.size, dst.tp.rank, dst.ep.size, dst.ep.rank, dst.etp.size, dst.etp.rank)
+    )
+
+
+def agreed_destination(identities: Sequence[Sequence[int]]) -> tuple[int, ...]:
+    """Every pipeline peer must cut its stage for the SAME destination rank.
+
+    The gather hands each peer the other stages' tensors exactly as their owner cut them. A peer that
+    asked for a different destination rank (a trainer whose ``TP x CP x DP`` is not a multiple of the
+    engine TP pairs pipeline peers with different engine TP ranks under the ``local`` layout) would
+    forward another rank's slice: a self-consistent stream with a matching digest and the wrong
+    weights. Refuse instead of sending it."""
+    distinct = sorted({tuple(int(v) for v in identity) for identity in identities})
+    if len(distinct) != 1:
+        raise ShardError(
+            "pipeline gather: pipeline peers cut their stages for different destination ranks "
+            f"(tp.size, tp.rank, ep.size, ep.rank, etp.size, etp.rank) = {distinct}; one weight stream must be "
+            "cut for one destination, so the trainer's TP x CP x DP must be a multiple of the engine TP"
+        )
+    return distinct[0]
+
+
 def _torch_dtype(name: str) -> torch.dtype:
     dtype = getattr(torch, name.split(".")[-1], None)
     if not isinstance(dtype, torch.dtype):
@@ -73,9 +99,10 @@ def pipeline_gathered_weights(
         wanted = set(synced_buffers)
         held = {n for n, _ in model.named_buffers()}
         local = [m for m in local if m[0] not in held or m[0] in wanted]
-    advertised: list[Any] = [None] * int(pp.size)
-    dist.all_gather_object(advertised, local, group=pp.group)
-    schedule = stage_schedule(advertised)
+    gathered: list[Any] = [None] * int(pp.size)
+    dist.all_gather_object(gathered, (destination_identity(dst), local), group=pp.group)
+    agreed_destination([identity for identity, _ in gathered])
+    schedule = stage_schedule([metas for _, metas in gathered])
     group_ranks = dist.get_process_group_ranks(pp.group)
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else "cpu"
@@ -114,4 +141,4 @@ def pipeline_gathered_weights(
     )
 
 
-__all__ = ["pipeline_gathered_weights", "stage_schedule"]
+__all__ = ["agreed_destination", "destination_identity", "pipeline_gathered_weights", "stage_schedule"]
