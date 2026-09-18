@@ -276,6 +276,9 @@ QUALIFYING: Mapping[tuple, str] = {
     ("megatron", "sm90", 2, 1, 2, 2, 1, True): f"{_CAMPAIGN} case T08",
     ("megatron", "sm90", 2, 1, 1, 2, 1, True): f"{_CAMPAIGN} case T08",
     ("megatron", "sm90", 2, 2, 1, 1, 1, True): f"{_CAMPAIGN} case T10",
+    # composites: TP=2 x dense DP=2 with EP = TP x DP = 4 (expert TP 1), with and without SP
+    ("megatron", "sm90", 2, 4, 1, 1, 1, True): f"{_CAMPAIGN} composite C2",
+    ("megatron", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C2 (SP-free bisect)",
 }
 #: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
 #: hands to :func:`check_topology` as ``qualifying=True``.
