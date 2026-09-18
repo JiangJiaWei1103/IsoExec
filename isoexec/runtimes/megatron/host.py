@@ -709,21 +709,14 @@ def _nccl_channel_caps(placement) -> dict[str, int]:
 
 
 def _slice_stage(unified: Stack, offset: int, count: int, pre_process: bool, post_process: bool) -> None:
-    layers = list(unified.lm.layers)
-    if offset + count > len(layers):
-        raise HostInstallError(f"stage rows [{offset}, {offset + count}) exceed the table ({len(layers)} rows)")
-    # keep the GLOBAL row index as the module key so parameter names stay the logical FQNs
-    # (``lm.layers.<global>.*`` -- the checkpoint / loader keys); iteration and len() still work.
-    local = nn.ModuleList()
-    for layer in layers[offset : offset + count]:
-        local._modules[str(layer.index)] = layer
-    unified.lm.layers = local
-    if not pre_process:
-        unified.lm.embed = None
-    if not post_process:
-        unified.lm.final_norm = None
-        unified.lm.head = None
-        unified.mtp = nn.ModuleList()  # MTP rows colocate with the head (A29)
+    """This host's spelling of the host-neutral cut (``runtimes/parallel.slice_stage``): the same
+    function slices an engine pipeline stage, so the two sides cannot disagree about what a stage holds."""
+    from ..parallel import ShardError, StageRows, slice_stage
+
+    try:
+        slice_stage(unified, StageRows(range(offset, offset + count), bool(pre_process), bool(post_process)))
+    except ShardError as exc:
+        raise HostInstallError(str(exc)) from exc
 
 
 #: The zero-initialized word-embedding copy the MTP / head stage carries at PP>1 (M7-M-8, audit B3).

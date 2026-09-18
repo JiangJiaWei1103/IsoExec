@@ -1931,12 +1931,37 @@ class StageRows(NamedTuple):
 
     ``rows`` is the half-open range of decoder-layer indices; ``pre`` says the stage owns the
     embedding, ``post`` the final norm, the head and the MTP rows. It is exactly the split
-    ``megatron/host._slice_stage`` performs on the module tree, stated as data so
+    :func:`slice_stage` performs on the module tree, stated as data so
     ``shard_meta`` can filter the logical table by the same rule instead of re-deriving it."""
 
     rows: range
     pre: bool
     post: bool
+
+
+def slice_stage(model: Stack, stage_rows: StageRows) -> None:
+    """Reduce the META model's module tree to ONE pipeline stage, in place (before ``shard``).
+
+    Host-neutral: the Megatron stage and the vLLM engine stage are the same cut of the same
+    ``Stack``. The decoder rows keep their GLOBAL index as the module key, so parameter names stay
+    the logical FQNs (``lm.layers.<global>.*`` -- the checkpoint / loader / sync keys) and every
+    per-layer namespace a host binds against (paged attention prefixes, state pools) is already the
+    global one. ``pre`` keeps the embedding; ``post`` keeps the final norm, the head and the MTP
+    rows (A29: they colocate with the head)."""
+    layers = list(model.lm.layers)
+    rows = stage_rows.rows
+    if rows.step != 1 or rows.start < 0 or rows.stop > len(layers) or rows.start > rows.stop:
+        raise ShardError(f"stage rows [{rows.start}, {rows.stop}) exceed the table ({len(layers)} rows)")
+    local = nn.ModuleList()
+    for layer in layers[rows.start : rows.stop]:
+        local._modules[str(layer.index)] = layer
+    model.lm.layers = local
+    if not stage_rows.pre:
+        model.lm.embed = None
+    if not stage_rows.post:
+        model.lm.final_norm = None
+        model.lm.head = None
+        model.mtp = nn.ModuleList()
 
 
 def stage_names(cfg: ModelConfig, stage_rows: StageRows) -> set[str]:
@@ -2047,7 +2072,7 @@ def shard_meta(model: Stack, placement: Placement, *, stage_rows: StageRows | No
     get it.
 
     ``stage_rows`` restricts the plan to ONE pipeline stage's parameters. The stage module has
-    already been sliced (``megatron/host._slice_stage``), so the model's
+    already been sliced (:func:`slice_stage`), so the model's
     ``named_parameters()`` IS the stage's; the plan is filtered by the same rule and the bijection
     between the two is asserted rather than assumed. Without it the model must carry every logical
     tensor -- which is the assertion that used to be spelled "parameters without a ShardAxis".
