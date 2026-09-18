@@ -857,6 +857,13 @@ def main() -> int:
     notes["dp_rank_microbatches"] = parsed["dp_rank_microbatches"]
     notes["engine_worker_pids"] = sorted({c["pid"] for c in parsed["rowinv_census"]})
     engine_dp = int(resolved["inference"].get("DP", 1)) * int(resolved["inference"].get("num_engines", 1))
+    # Every TP rank of every replica runs the V1 sampler on the all-gathered full row (vLLM's
+    # LogitsProcessor; IsoExec refuses a gather-to-rank-0 platform at install), so each rank is a
+    # rowinv worker with its own census and applies every weight version itself.
+    engine_tp = int(resolved["inference"].get("TP", 1))
+    engine_workers = engine_dp * engine_tp
+    notes["engine_tp"] = engine_tp
+    notes["expected_engine_workers"] = engine_workers
     servers = parsed["generate_by_server"]
     steps_seen = sorted({st for counts in servers.values() for st in counts})
     predicates["engine_replica_count_matches_dp"] = len(servers) == engine_dp
@@ -868,11 +875,11 @@ def main() -> int:
     workers_served = {
         pid: [c for st, c in sorted(counts.items())] for pid, counts in parsed["census_by_worker"].items()
     }
-    predicates["every_replica_worker_served_rows"] = len(workers_served) == engine_dp and all(
+    predicates["every_replica_worker_served_rows"] = len(workers_served) == engine_workers and all(
         v and v[-1] > 0 for v in workers_served.values()
     )
     predicates["every_replica_applied_every_version"] = bool(parsed["applied_pids_by_version"]) and all(
-        len(pids) == engine_dp for pids in parsed["applied_pids_by_version"].values()
+        len(pids) == engine_workers for pids in parsed["applied_pids_by_version"].values()
     )
     notes["generate_by_server"] = servers
     notes["census_by_worker"] = parsed["census_by_worker"]

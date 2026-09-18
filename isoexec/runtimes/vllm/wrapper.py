@@ -218,6 +218,18 @@ def _model_row_kinds(cfg: ModelConfig | None) -> tuple[bool | None, bool | None]
     return any(isinstance(m, GDNRecord) for m, _ in rows), any(mlp.is_moe for _, mlp in rows)
 
 
+def logits_gather_mode() -> str:
+    """How vLLM's LogitsProcessor assembles the full vocabulary row at TP>1: ``"all_gather"`` (every
+    rank holds the complete row, ``current_platform.use_all_gather()``), ``"gather"`` (rank 0 only),
+    or ``"unavailable"`` when vLLM cannot be imported (a CPU harness). A platform method, not a
+    config field, so it is read here and never defaulted inside a refusal."""
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:
+        return "unavailable"
+    return "all_gather" if bool(current_platform.use_all_gather()) else "gather"
+
+
 def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None = None) -> list[str]:
     """Every reason this deployment may NOT host the unified model under the contract; empty = admit.
 
@@ -281,7 +293,19 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             "return is a different memory and transport regime that nothing here is sized for"
         )
     if full_distribution_comparison and parallel_config.tensor_parallel_size != 1:
-        out.append("full_distribution_comparison requires tensor_parallel_size=1")
+        # The full row is produced by the V1 Sampler hook, which sees the logits AFTER the
+        # LogitsProcessor gathered the vocab-parallel shards (rank order = token-id order, then
+        # pruned to org_vocab_size). Under all-gather every TP rank holds that complete [N, V] row,
+        # so the TP=1 full-row entry (rowinv_full_logprobs, world=1) serves unchanged and every
+        # rank's census attests it. A gather-to-rank-0 platform would leave the other ranks with
+        # no row to serve (logits=None), which the evidence contract cannot attribute; refuse it.
+        gather = logits_gather_mode()
+        if gather != "all_gather":
+            out.append(
+                f"full_distribution_comparison at tensor_parallel_size={parallel_config.tensor_parallel_size} "
+                f"requires the LogitsProcessor to all-gather the vocab shards on every rank "
+                f"(current_platform.use_all_gather()); this platform reports {gather!r}"
+            )
     backend = vllm_config.structured_outputs_config.backend
     if backend != "auto":
         out.append(
@@ -1208,6 +1232,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self.sampler_pins = {
             "rowinv_full_row_hook": bool(patch_vllm_sampler_logprobs_rowinv()),
             "temperature_identity": bool(patch_vllm_sampler_temperature()),
+            # The row the hook sees at TP>1 is the LogitsProcessor's gathered row; the receipt
+            # records how it was assembled (see install_refusals).
+            "logits_gather": logits_gather_mode(),
         }
 
         # Bindings + model (meta): the reference table with the two engine seams.

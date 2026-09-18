@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import isoexec.runtimes.vllm.wrapper as wrapper_module
 from isoexec.runtimes.vllm.wrapper import (
     ADMITTED_LOGPROBS_MODE,
     AUX_HIDDEN_STATE_SPEC_METHODS,
@@ -119,18 +120,42 @@ def test_clean_config_admits():
     assert install_refusals(_vc(), _rc()) == []  # cfg omitted: still admits a deployment with no DP, no spec
 
 
-def test_full_distribution_output_is_explicit_and_tp1_only():
+def test_full_distribution_output_is_explicit_and_tp_needs_every_rank_gathered(monkeypatch):
     vc = _vc(**{"model_config.max_logprobs": -1})
     assert any("max_logprobs=-1" in reason for reason in install_refusals(vc, _rc(), CFG_ATTENTION_ONLY))
 
     vc.additional_config = {"isoexec": {"full_distribution_comparison": True}}
     assert install_refusals(vc, _rc(), CFG_ATTENTION_ONLY) == []
 
+    # TP>1: the sampler hook serves the LogitsProcessor's gathered row, so every rank must hold it.
     vc.parallel_config.tensor_parallel_size = 2
-    assert any(
-        "full_distribution_comparison requires tensor_parallel_size=1" in reason
-        for reason in install_refusals(vc, _rc(), CFG_ATTENTION_ONLY)
-    )
+    vc.parallel_config.world_size = 2
+    rc = _rc(placement=PlacementSpec(tp=2, ep=1, dp=1, leaves=8, side="engine", etp=2))
+    monkeypatch.setattr(wrapper_module, "logits_gather_mode", lambda: "all_gather")
+    assert install_refusals(vc, rc, CFG_ATTENTION_ONLY) == []
+    for mode in ("gather", "unavailable"):
+        monkeypatch.setattr(wrapper_module, "logits_gather_mode", lambda mode=mode: mode)
+        reasons = install_refusals(vc, rc, CFG_ATTENTION_ONLY)
+        assert any("requires the LogitsProcessor to all-gather" in reason and repr(mode) in reason for reason in reasons)
+    # Action-mode (sampled-only) deployments never needed the gathered row: TP>1 stays admitted.
+    vc.additional_config = {}
+    vc.model_config.max_logprobs = 20
+    monkeypatch.setattr(wrapper_module, "logits_gather_mode", lambda: "gather")
+    assert install_refusals(vc, rc, CFG_ATTENTION_ONLY) == []
+
+
+def test_logits_gather_mode_reports_unavailable_without_vllm(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def refuse_vllm(name, *args, **kwargs):
+        if name == "vllm.platforms" or name.startswith("vllm.platforms"):
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", refuse_vllm)
+    assert wrapper_module.logits_gather_mode() == "unavailable"
 
 
 def test_run_config_derivation():
