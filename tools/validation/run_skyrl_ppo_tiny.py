@@ -27,11 +27,6 @@ parser.add_argument(
     action="store_true",
     help="Exercise SkyRL transport plus IsoExec bit-exact full-vocabulary comparison",
 )
-parser.add_argument(
-    "--keep-engine-resident",
-    action="store_true",
-    help="Validation only: bypass vLLM sleep/wake while retaining weight sync and post-sync verification",
-)
 args = parser.parse_args()
 if not args.out.resolve().is_relative_to(pathlib.Path("/mnt/local_store").resolve()):
     raise ValueError("Output must be under /mnt/local_store")
@@ -150,13 +145,9 @@ entry = (
 cmd = [sys.executable, *entry] + [f"{k}={v}" for k, v in overrides.items()]
 (root / "argv.json").write_text(json.dumps(cmd, indent=2))
 with (root / "run.log").open("w") as log:
-    child_env = dict(os.environ)
-    if args.keep_engine_resident:
-        child_env["ISOEXEC_VALIDATION_KEEP_ENGINE_RESIDENT"] = "1"
     process = subprocess.Popen(
         cmd,
         cwd=root,
-        env=child_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -188,7 +179,6 @@ receipt = {
     "synthetic_checksum_reward": args.synthetic_reward,
     "full_distribution": args.full_distribution,
     "full_logprobs_verified_rows": verified_rows,
-    "keep_engine_resident": args.keep_engine_resident,
     "cudagraph": args.cudagraph,
     "production_topology": args.production_topology,
     "log_sha256": hashlib.sha256((root / "run.log").read_bytes()).hexdigest(),

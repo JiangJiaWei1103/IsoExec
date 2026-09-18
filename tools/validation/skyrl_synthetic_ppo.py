@@ -1,7 +1,6 @@
 """Native BasePPOExp with a synthetic response-checksum reward for plumbing tests."""
 
 import hashlib
-import os
 import sys
 
 import ray
@@ -37,26 +36,6 @@ def run(cfg):
             )
 
     register(id="isoexec_synthetic_checksum", entry_point=ResponseChecksumEnv)
-    if os.environ.get("ISOEXEC_VALIDATION_KEEP_ENGINE_RESIDENT") == "1":
-        from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import RemoteInferenceClient
-
-        async def keep_resident_sleep(self, level=2, tags=None):
-            """Validation-only substitute for a platform-broken CuMem suspend."""
-
-            return {}
-
-        async def keep_resident_wake(self, tags=None):
-            """Retain IsoExec's post-broadcast verification without remapping memory."""
-
-            if self.uses_isoexec and tags != ["weights"]:
-                await self._call_all_servers(
-                    "/collective_rpc",
-                    {"method": "isoexec_verify_after_wake"},
-                )
-            return {}
-
-        RemoteInferenceClient.sleep = keep_resident_sleep
-        RemoteInferenceClient.wake_up = keep_resident_wake
     BasePPOExp(cfg).run()
 
 
