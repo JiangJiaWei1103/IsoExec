@@ -1683,7 +1683,8 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
             # fill is total and the zeros were never read.
             local = rows.new_empty(n_recv, H).index_copy_(0, got.extra.long(), rows)
         else:
-            local = r_rows.new_zeros(0, H, dtype=torch.float32)
+            # Empty owners must still enter the return and both dispatch backward collectives.
+            local = r_rows.to(torch.float32) + r_prb.to(torch.float32)
         # (4) return, (5) place-don't-add into this rank's own [tl*k, H] term buffer
         back = _EPAllToAll.apply(local, send_c, recv_c, ep_group)
         # Same out-of-place index_copy defect as (3): two tl*k*H fp32 allocations, a memset and a
@@ -1706,7 +1707,8 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
                 None,
             )
         else:
-            folded = buf.new_zeros(0, H)
+            # An empty token shard must keep the return exchange reachable through TP restoration.
+            folded = buf
         # (7) restore the TP replication the residual stream expects
         if ds == 1:
             full = folded
