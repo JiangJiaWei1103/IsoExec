@@ -384,3 +384,54 @@ def test_engine_expert_parallel_predicates_refuse_a_gap_a_missing_owner_and_loca
     starved = {"11": census["11"], "12": {1: {"ep_rank": 1, "routes_sent": [3, 0], "routes_received": [0, 0]}}}
     assert not judge(owners, starved, 2)["predicates"]["engine_ep_every_owner_received_routes"]
     assert not any(judge({}, {}, 2)["predicates"].values())
+
+
+def test_evidence_is_judged_only_after_it_stops_changing(runner, tmp_path):
+    """C6-a01: the driver exited on the owner's refusal while two other ranks were still writing."""
+    rows = tmp_path / "rows"
+    (rows / "rank0000").mkdir(parents=True)
+    events = rows / "rank0000" / "events.jsonl"
+    events.write_text("{}\n")
+    now = [0.0]
+    writes = iter([lambda: events.write_text("{}\n{}\n"), lambda: (rows / "rank0001").mkdir(), None, None])
+
+    def sleep(seconds):
+        now[0] += seconds
+        step = next(writes, None)
+        if step is not None:
+            step()
+
+    settled = runner.wait_for_quiescent_evidence(rows, quiet_s=3.0, timeout_s=60.0, poll_s=1.0, sleep=sleep, clock=lambda: now[0])
+    assert settled["quiescent"] and settled["waited_s"] >= 4.0  # one late write pushed the quiet window out
+    # a directory that never settles is reported, not waited on forever
+    churn = [0]
+
+    def churning_sleep(seconds):
+        now[0] += seconds
+        churn[0] += 1
+        events.write_text("x" * churn[0])
+
+    now[0] = 0.0
+    assert runner.wait_for_quiescent_evidence(rows, quiet_s=3.0, timeout_s=10.0, poll_s=1.0, sleep=churning_sleep, clock=lambda: now[0])["quiescent"] is False
+    assert runner.wait_for_quiescent_evidence(tmp_path / "absent", quiet_s=0.0, sleep=sleep, clock=lambda: now[0])["files"] == 0
+
+
+def test_replicated_engines_are_routed_round_robin(runner, tmp_path):
+    import types
+
+    args = types.SimpleNamespace(max_model_len=256, samples_per_prompt=2, seed=42, max_prompt_length=128,
+                                 gpu_memory_utilization=0.3, max_num_batched_tokens=512, max_generate_length=8)
+    topo = {"trainer": {"TP": 1, "PP": 1, "CP": 1, "dense_DP": 1, "EP": 1},
+            "inference": {"TP": 1, "PP": 1, "DP": 1, "EP": 1, "num_engines": 2}}
+    ov = runner.overrides_for(args, tmp_path, tmp_path / "t.json", tmp_path, 2, 4, topo=topo)
+    assert json_policy(ov) == "round_robin"
+    topo["inference"].update(num_engines=1, DP=2)
+    assert json_policy(runner.overrides_for(args, tmp_path, tmp_path / "t.json", tmp_path, 2, 4, topo=topo)) == "round_robin"
+    topo["inference"].update(num_engines=1, DP=1)
+    assert "generator.inference_engine.router_init_kwargs" not in runner.overrides_for(args, tmp_path, tmp_path / "t.json", tmp_path, 2, 4, topo=topo)
+
+
+def json_policy(overrides):
+    import json
+
+    return json.loads(overrides["generator.inference_engine.router_init_kwargs"])["policy"]

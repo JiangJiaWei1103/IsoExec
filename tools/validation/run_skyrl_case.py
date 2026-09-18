@@ -367,6 +367,14 @@ def overrides_for(
         "generator.inference_engine.data_parallel_size": int(inf.get("DP", 1)),
         "generator.inference_engine.expert_parallel_size": int(inf.get("EP", 1)),
         "generator.inference_engine.run_engines_locally": "true",
+        # Every replica must serve checked rows at EVERY weight version, or that replica's weights at that
+        # version are unverified. SkyRL's default router policy is consistent_hash, which can hash a whole
+        # step onto one replica (C6-a01: 8/0 in step 1); round robin spreads a step's requests evenly.
+        **(
+            {"generator.inference_engine.router_init_kwargs": json.dumps({"policy": "round_robin"})}
+            if int(inf.get("num_engines", 1)) * int(inf.get("DP", 1)) > 1
+            else {}
+        ),
         "generator.inference_engine.weight_sync_backend": "nccl",
         "generator.inference_engine.gpu_memory_utilization": args.gpu_memory_utilization,
         "generator.inference_engine.max_num_batched_tokens": args.max_num_batched_tokens,
@@ -765,6 +773,36 @@ def engine_expert_parallel_predicates(
         "received_by_owner": {str(k): v for k, v in sorted(received.items())},
         "received_from_other_ranks": {str(k): v for k, v in sorted(crossed.items())},
     }
+
+
+def wait_for_quiescent_evidence(
+    rows_dir: pathlib.Path, *, quiet_s: float = 5.0, timeout_s: float = 90.0, poll_s: float = 1.0, sleep=None, clock=None
+) -> dict[str, Any]:
+    """Wait until the evidence directory stops changing (every file's size and mtime stable for
+    ``quiet_s``), at most ``timeout_s``. Says what it saw; never raises -- the judgement that follows
+    reads whatever is there, and an incomplete record fails it on its own."""
+    import time
+
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+
+    def snapshot():
+        if not rows_dir.exists():
+            return ()
+        return tuple(sorted((str(f), f.stat().st_size, f.stat().st_mtime_ns) for f in rows_dir.rglob("*") if f.is_file()))
+
+    start = clock()
+    last, last_change = snapshot(), start
+    while True:
+        now = clock()
+        if now - last_change >= quiet_s:
+            return {"quiescent": True, "waited_s": round(now - start, 2), "files": len(last)}
+        if now - start >= timeout_s:
+            return {"quiescent": False, "waited_s": round(now - start, 2), "files": len(last)}
+        sleep(poll_s)
+        current = snapshot()
+        if current != last:
+            last, last_change = current, clock()
 
 
 def weight_sync_pairs(weights: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1223,6 +1261,10 @@ def main() -> int:
             and refusal["trainer_u32"] == injection["before_u32"]
             and refusal["engine_u32"] == injection["after_u32"]
         )
+        # The driver exits on the owner's refusal while the other ranks may still be writing the rows
+        # they compared (a rank's npz is megabytes; C6-a01's CP ranks held 18 and 6 rows and the two
+        # slower ones were judged absent). Judge the evidence once it has stopped changing.
+        settled = wait_for_quiescent_evidence(nroot / "rows")
         rows_events = load_evidence(nroot / "rows")["events"] if (nroot / "rows").exists() else []
         recorded_first_mismatch = any(
             ev.get("event") == "compare" and ev.get("first_mismatch") and ev["first_mismatch"]["mismatch_count"] == 1
@@ -1264,6 +1306,7 @@ def main() -> int:
             "expected_owner_rank": expected_owner,
             "other_ranks_compared_clean": clean_ranks,
             "other_ranks_expected_clean": expected_clean,
+            "evidence_settled": settled,
             "training_done": nparsed["training_done"],
             "passed": bool(
                 ncode != 0
