@@ -294,3 +294,14 @@ def test_ack_coverage_needs_every_engine_worker_exactly_once(runner):
     old = [{"end": "sent", "version": "run:1", "sha256": "aa", "who": "0"},
            {"end": "applied", "version": "run:1", "sha256": "aa", "who": "10", "source": "aa"}]
     assert runner.weight_ack_coverage(runner.weight_sync_pairs(old), 1, 1, 1) is None
+
+
+def test_a_context_parallel_case_the_harness_cannot_judge_is_refused_before_the_gpus(runner):
+    cp2 = {"TP": 1, "CP": 2, "dense_DP": 1, "PP": 2}
+    assert runner.context_parallel_case_refusal(cp2, {"micro_batch_per_gpu": 1}, True) is None
+    assert runner.context_parallel_case_refusal(cp2, {}, True) is None
+    assert "micro_batch_per_gpu" in runner.context_parallel_case_refusal(cp2, {"micro_batch_per_gpu": 2}, True)
+    assert "dense_DP" in runner.context_parallel_case_refusal({**cp2, "dense_DP": 2}, {}, True)
+    # nothing to attribute without a negative control, and nothing CP-specific without CP
+    assert runner.context_parallel_case_refusal({**cp2, "dense_DP": 2}, {"micro_batch_per_gpu": 2}, False) is None
+    assert runner.context_parallel_case_refusal({"TP": 2, "CP": 1, "dense_DP": 2}, {"micro_batch_per_gpu": 2}, True) is None

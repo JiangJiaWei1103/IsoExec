@@ -540,6 +540,25 @@ def parse_log(text: str) -> dict[str, Any]:
     }
 
 
+def context_parallel_case_refusal(trainer: dict, data_cfg: dict, negative_control: bool) -> str | None:
+    """Why this harness cannot judge a context-parallel case's negative control, or ``None``.
+
+    The owner derivation reproduces ONE sample's zigzag cut. With dense DP > 1 the sample-to-replica
+    map would also have to be reproduced, and with more than one sample per microbatch the ranks
+    expected clean would have to be reconciled per sample of the refused microbatch (a CP rank may
+    own rows of one sample and none of the other). Neither is implemented, so neither is run."""
+    if int(trainer.get("CP", 1)) <= 1 or not negative_control:
+        return None
+    if int(trainer.get("dense_DP", 1)) != 1:
+        return "context-parallel case with dense_DP > 1: the negative-control owner is derived for dense_DP=1 only"
+    if int(data_cfg.get("micro_batch_per_gpu", 1)) != 1:
+        return (
+            "context-parallel case with micro_batch_per_gpu != 1: the ranks expected clean are derived from the "
+            "injected sample alone, which is the whole refused microbatch only at micro_batch_per_gpu=1"
+        )
+    return None
+
+
 def context_parallel_ownership(
     data_jsonl: pathlib.Path, injection: dict | None, trainer: dict, vocab_size: int
 ) -> dict[str, Any]:
@@ -1024,6 +1043,10 @@ def main() -> int:
     # A CP rank scores the rows whose predictor token it holds, so a CP case must generate long enough
     # responses for BOTH ranks to own rows (the case files say so); a rank without rows fails the count.
     trainer_ranks = dense_dp * trainer_tp * trainer_cp
+    unjudgeable = context_parallel_case_refusal(resolved["trainer"], data_cfg, args.negative_control)
+    if unjudgeable:
+        # Before a GPU is touched: a run whose negative control cannot be attributed is a wasted run.
+        raise ValueError(unjudgeable)
 
     if not args.out.resolve().is_relative_to(pathlib.Path("/mnt/local_store").resolve()):
         raise ValueError("Output must be under /mnt/local_store")
