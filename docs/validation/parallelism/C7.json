@@ -1,0 +1,506 @@
+{
+  "attempt_id": "C7-a01",
+  "campaign_id": "2026-09-17-parallelism",
+  "case_id": "C7",
+  "comparison": {
+    "bit_mismatches": 0,
+    "full_distribution": true,
+    "nonfinite_rows": 0,
+    "rows_compared": 384,
+    "rows_per_step": {
+      "1": {
+        "duplicates": 0,
+        "expected": 192,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 192
+      },
+      "2": {
+        "duplicates": 0,
+        "expected": 192,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 192
+      }
+    },
+    "sampled_entry_disagreements": 0,
+    "vocabulary_width": 151680
+  },
+  "context_parallel": {
+    "cp": 2,
+    "every_rank_reported": true,
+    "first_notes": [
+      {
+        "cp": 2,
+        "cp_rank": 0,
+        "global_tokens": 88,
+        "local_tokens": 44,
+        "sequences": 1
+      },
+      {
+        "cp": 2,
+        "cp_rank": 1,
+        "global_tokens": 88,
+        "local_tokens": 44,
+        "sequences": 1
+      },
+      {
+        "cp": 2,
+        "cp_rank": 0,
+        "global_tokens": 88,
+        "local_tokens": 44,
+        "sequences": 1
+      },
+      {
+        "cp": 2,
+        "cp_rank": 0,
+        "global_tokens": 64,
+        "local_tokens": 32,
+        "sequences": 1
+      }
+    ],
+    "layout": "gather_full_keep_owned (zigzag cut: rank r holds chunks r and 2cp-1-r)",
+    "local_streams_are_equal_shares": true,
+    "negative_control_ranks_expected_clean": [
+      2
+    ],
+    "rows_per_scoring_rank": {
+      "rank0002": 208,
+      "rank0003": 176
+    }
+  },
+  "cost": {
+    "h100_active": 4,
+    "h100_billed": 4,
+    "su_charged": null,
+    "su_max": 16.0
+  },
+  "data_parallel": {
+    "dense_dp": 1,
+    "rank_samples_disjoint": false,
+    "ranks_with_rows": 2,
+    "samples_by_rank": {
+      "rank0002": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ],
+      "rank0003": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ]
+    },
+    "trained_ranks": [
+      0
+    ]
+  },
+  "engine": {
+    "engine_pp_every_worker_reported_a_stage": true,
+    "engine_pp_later_stages_ran_on_the_previous_stream": true,
+    "engine_pp_one_first_one_last_stage": true,
+    "engine_pp_rows_served_by_last_stage_only": true,
+    "engine_pp_stages_tile_decoder": true,
+    "requests_served_by_replica_per_step": {
+      "53961": {
+        "1": 8,
+        "2": 8
+      }
+    },
+    "row_workers": 2,
+    "topology": {
+      "DP": 1,
+      "EP": 1,
+      "PP": 2,
+      "TP": 2,
+      "num_engines": 1
+    },
+    "weight_versions_applied_by": {
+      "47734a7c17b242c18c35e27005299da3:00000000000000000001": 4,
+      "47734a7c17b242c18c35e27005299da3:00000000000000000002": 4,
+      "47734a7c17b242c18c35e27005299da3:00000000000000000003": 4
+    },
+    "workers": 4
+  },
+  "evidence": {
+    "attempt_sha256sums": "d3258c2196806c858ccfdf0143c8c4d32473467611a296cb975f4f56f088d19e",
+    "gate_json_sha256": "526f24c593f5bbcd20e650abd911b31a4e6f77e5e6abfd103c3485ba3db85876",
+    "local_copy": "IsoExec/test_examples/parallelism/attempts/<case>/<attempt>/ (git-excluded)",
+    "ocean_mirror": "$PROJECT/hpc/parallelism-evidence/2026-09-17-parallelism/C7/C7-a01"
+  },
+  "hardware": {
+    "cuda": "13.0",
+    "gpus": [
+      "GPU-c3b49b7a-bc55-d7ec-eee4-5770e83bd2f0, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-37780d7a-a1f9-9840-2cc7-4860320b18a8, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-9fada53e-d61f-795c-eb82-0389ddadddb8, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-9e721c80-37de-6689-e730-68bfda36f924, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB"
+    ],
+    "node": "w006",
+    "packages": {
+      "megatron-core": "0.20.0+b3393bbb0",
+      "nvidia-cutlass-dsl": "4.5.2",
+      "ray": "2.51.1",
+      "transformers": "5.16.1",
+      "vllm": "0.28.0"
+    },
+    "torch": "2.13.0+cu130"
+  },
+  "lifecycle": {
+    "changed_weights": [
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.embed_tokens.weight",
+          "model.layers.0.mlp.down_proj.weight",
+          "model.layers.0.mlp.gate_proj.weight",
+          "model.layers.0.mlp.up_proj.weight",
+          "model.layers.0.self_attn.k_proj.bias",
+          "model.layers.0.self_attn.k_proj.weight",
+          "model.layers.0.self_attn.o_proj.weight"
+        ],
+        "changed_tensors": 42,
+        "common_tensors": 51,
+        "from": "W0",
+        "lm_head_or_embed_changed": true,
+        "to": "W1"
+      },
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.embed_tokens.weight",
+          "model.layers.0.mlp.down_proj.weight",
+          "model.layers.0.mlp.gate_proj.weight",
+          "model.layers.0.mlp.up_proj.weight",
+          "model.layers.0.self_attn.k_proj.bias",
+          "model.layers.0.self_attn.k_proj.weight",
+          "model.layers.0.self_attn.o_proj.weight"
+        ],
+        "changed_tensors": 42,
+        "common_tensors": 51,
+        "from": "W1",
+        "lm_head_or_embed_changed": true,
+        "to": "W2"
+      }
+    ],
+    "grad_norms": [
+      6.909725189208984,
+      6.507118225097656
+    ],
+    "iterations": 2,
+    "optimizer_calls": 2,
+    "weight_sync": [
+      {
+        "acks": [
+          {
+            "applied": "11e5ab3c2d6b663fb15d5d3c8aa6a4e6b2c72d2a567187c6b4e78bd770b1c3fd",
+            "pid": "55608",
+            "source": "b2a48c92cfd81de2e3f04b3491027360b92e0d893955ac2892a7b88b62b9ee50"
+          },
+          {
+            "applied": "f10477a17024e8cfae59628187acb85d67c1080bb111fc2ce2530b401686a84a",
+            "pid": "55611",
+            "source": "45075c1eb4d3214c279b3b0472c3297fc270dc3d4f64c74e0bf56930d52fb95a"
+          },
+          {
+            "applied": "e08e91d37264f7c0ed854d93b282c6a7145d3a47be54e583e35423f8eaef179f",
+            "pid": "55610",
+            "source": "b2a48c92cfd81de2e3f04b3491027360b92e0d893955ac2892a7b88b62b9ee50"
+          },
+          {
+            "applied": "373f2c44cca98784fbc6b3258e16c99a6e9ae93abd849e71ff8a773665e7ed44",
+            "pid": "55609",
+            "source": "45075c1eb4d3214c279b3b0472c3297fc270dc3d4f64c74e0bf56930d52fb95a"
+          }
+        ],
+        "sent": [
+          "45075c1eb4d3214c279b3b0472c3297fc270dc3d4f64c74e0bf56930d52fb95a",
+          "b2a48c92cfd81de2e3f04b3491027360b92e0d893955ac2892a7b88b62b9ee50"
+        ],
+        "version": "47734a7c17b242c18c35e27005299da3:00000000000000000001"
+      },
+      {
+        "acks": [
+          {
+            "applied": "bf3f07a9cab79ded1843d2d9877cae1383d0fb5235d99072c7ee65acafbcebd9",
+            "pid": "55608",
+            "source": "2ef7510f4414fa8606c1d762aadd2d9994ae4a29e41ff93c633075b91b006de4"
+          },
+          {
+            "applied": "b4fa284e3b8ec8a38fe985df11c9d36d4de4ff557b71d00aec4698915bff9b01",
+            "pid": "55611",
+            "source": "f24f18a0eb1afbcb4f329740a51c2c9fb7a3ac8a471b6429cc328e37d0b1c019"
+          },
+          {
+            "applied": "c8f5720f5935038a5f936d87d1f9c0cd445a02f9aaf2cf94de8714c516803648",
+            "pid": "55610",
+            "source": "2ef7510f4414fa8606c1d762aadd2d9994ae4a29e41ff93c633075b91b006de4"
+          },
+          {
+            "applied": "d317b51b6a716648ccef75018fa1e80e7e71515c7fdd5692efe6aaf9253bd6da",
+            "pid": "55609",
+            "source": "f24f18a0eb1afbcb4f329740a51c2c9fb7a3ac8a471b6429cc328e37d0b1c019"
+          }
+        ],
+        "sent": [
+          "2ef7510f4414fa8606c1d762aadd2d9994ae4a29e41ff93c633075b91b006de4",
+          "f24f18a0eb1afbcb4f329740a51c2c9fb7a3ac8a471b6429cc328e37d0b1c019"
+        ],
+        "version": "47734a7c17b242c18c35e27005299da3:00000000000000000002"
+      },
+      {
+        "acks": [
+          {
+            "applied": "34e53cdfaf2ad52ea27f5135f113308a22d5d3ce6eb1208614b133c03c94299a",
+            "pid": "55608",
+            "source": "97011ae940e8ddb8ee6d3d37bf585f1ca67fd4043bf22938f9561c51fdee55ae"
+          },
+          {
+            "applied": "0b83fe438ea76ccc6cd42318723f2aed7d4a4531e76fe4c7eaff6339a0c0d27b",
+            "pid": "55611",
+            "source": "d53583d56ac59ff39bd3c36e7bfe354be94aced8f15452aac49098007fe6b86d"
+          },
+          {
+            "applied": "650ce0a4e6e5d25d4be2d866a0de69869f41dccabc9a431edafbbbf441892710",
+            "pid": "55610",
+            "source": "97011ae940e8ddb8ee6d3d37bf585f1ca67fd4043bf22938f9561c51fdee55ae"
+          },
+          {
+            "applied": "abefe5b7d22f143b14701f09127d19daaf74609e5df4d44b82991d827e7ed3f6",
+            "pid": "55609",
+            "source": "d53583d56ac59ff39bd3c36e7bfe354be94aced8f15452aac49098007fe6b86d"
+          }
+        ],
+        "sent": [
+          "97011ae940e8ddb8ee6d3d37bf585f1ca67fd4043bf22938f9561c51fdee55ae",
+          "d53583d56ac59ff39bd3c36e7bfe354be94aced8f15452aac49098007fe6b86d"
+        ],
+        "version": "47734a7c17b242c18c35e27005299da3:00000000000000000003"
+      }
+    ]
+  },
+  "model": {
+    "repo": "XiaomiMiMo/MiMo-7B-RL",
+    "revision": "6299b5a2c45daf0c429285c92b8e61a5bd011c0d",
+    "safetensors_sha256": {
+      "model.safetensors": "e2626a094f701c88a8bea6d47d97343b07c9919c57b6c65d91d2f11c5a558e5c"
+    },
+    "tie_word_embeddings": false,
+    "tokenizer_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+    "vocab_size": 151680
+  },
+  "negative_control": {
+    "injection": {
+      "after_u32": 3243705441,
+      "before_u32": 3243705440,
+      "response_token_index": 0,
+      "sample_index": 0,
+      "vocab_index": 100000
+    },
+    "kind": "one-bit flip of a non-sampled engine vocabulary entry before dispatch",
+    "other_ranks_compared_clean": [
+      2
+    ],
+    "refused_before_optimizer": true,
+    "refusing_ranks": [
+      3
+    ]
+  },
+  "observations": {
+    "note": "SkyRL's training-step forward (policy_train) reports the max absolute difference between the rollout sampled logprob and the trainer's per-token logprob; the certified bit-exact evidence is the pre-update scoring forward's full rows. A nonzero value here is a separate, disclosed observation about the per-token training path, not a failure of the full-distribution gate.",
+    "stage_seconds_in_log_order": {
+      "compute_advantages_and_returns": [
+        0.04,
+        0.0
+      ],
+      "convert_to_training_input": [
+        0.43,
+        0.16,
+        0.15
+      ],
+      "fwd_logprobs_values_reward": [
+        57.26,
+        66.03,
+        49.19
+      ],
+      "generate": [
+        216.62,
+        199.48,
+        165.04
+      ],
+      "init_weight_sync_state": [
+        0.9,
+        0.88
+      ],
+      "log_train_results": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "policy_train": [
+        11.05,
+        0.26
+      ],
+      "postprocess_generator_output": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "save_hf_model": [
+        2.73,
+        2.0
+      ],
+      "step": [
+        274.56,
+        280.46,
+        217.3
+      ],
+      "sync_weights": [
+        1.94,
+        1.52,
+        0.7,
+        0.44
+      ],
+      "train_critic_and_policy": [
+        11.06,
+        0.27
+      ]
+    },
+    "training_step_sampled_logprob_abs_diff_max_per_step": [
+      0.0,
+      0.0
+    ]
+  },
+  "pipeline_parallel": {
+    "pp": 2,
+    "pp_one_first_one_last_stage": true,
+    "pp_stage_count_matches": true,
+    "pp_stage_workers_agree": true,
+    "pp_stages_tile_decoder": true,
+    "stages": [
+      {
+        "count": 2,
+        "offset": 0,
+        "post_process": false,
+        "pp_rank": 0,
+        "pre_process": true
+      },
+      {
+        "count": 2,
+        "offset": 0,
+        "post_process": false,
+        "pp_rank": 0,
+        "pre_process": true
+      },
+      {
+        "count": 2,
+        "offset": 2,
+        "post_process": true,
+        "pp_rank": 1,
+        "pre_process": false
+      },
+      {
+        "count": 2,
+        "offset": 2,
+        "post_process": true,
+        "pp_rank": 1,
+        "pre_process": false
+      }
+    ]
+  },
+  "placement": {
+    "asymmetric_colocation": false,
+    "colocate_all": true,
+    "engine_gpus": 4,
+    "partition": "GPU-shared",
+    "physical_h100": 4,
+    "policy_gpus": 4
+  },
+  "requested_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 2,
+      "TP": 2,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 2,
+      "EP": 1,
+      "ETP": 1,
+      "PP": 2,
+      "SP": false,
+      "TP": 1,
+      "dense_DP": 1
+    }
+  },
+  "resolved_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 2,
+      "TP": 2,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 2,
+      "EP": 1,
+      "ETP": 1,
+      "PP": 2,
+      "SP": false,
+      "TP": 1,
+      "dense_DP": 1
+    }
+  },
+  "schema_version": 1,
+  "scope_limits": [
+    "4 H100, Trainer context parallelism x pipeline composite on A-tiny, four GPUs: trainer PP=2 x CP=2 (TP=1), one engine TP=2 x PP=2 on the same four GPUs; eager mode, synthetic checksum reward, two bounded iterations",
+    "no claim about production models, any topology other than the one named here, CUDA graphs, resume, or throughput"
+  ],
+  "slurm": {
+    "elapsed": "00:54:43",
+    "exit_code": "0:0",
+    "job_id": 46384273,
+    "partition": "GPU-shared",
+    "state": "COMPLETED",
+    "walltime": "02:00:00"
+  },
+  "source": {
+    "IsoExec": "06fc242a3d641f1fdbe4dbccad23dc276d82e303",
+    "IsoExec_tree": "1a99687de18f07651531fef23ac2ee3829c41468",
+    "SkyRL": "3c2d15e302d57e2a85164929a0d83f0936929886",
+    "SkyRL_tree": "400b0d6eb18c30da3a11cbecad5b7199025c8327"
+  },
+  "status": "PASS",
+  "tensor_parallel": null
+}
