@@ -1,0 +1,328 @@
+{
+  "attempt_id": "B-M-a04",
+  "campaign_id": "2026-09-17-parallelism",
+  "case_id": "B-M",
+  "comparison": {
+    "bit_mismatches": 0,
+    "full_distribution": true,
+    "nonfinite_rows": 0,
+    "rows_compared": 128,
+    "rows_per_step": {
+      "1": {
+        "duplicates": 0,
+        "expected": 64,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 64
+      },
+      "2": {
+        "duplicates": 0,
+        "expected": 64,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 64
+      }
+    },
+    "sampled_entry_disagreements": 0,
+    "vocabulary_width": 248320
+  },
+  "cost": {
+    "h100_active": 1,
+    "h100_billed": 1,
+    "su_charged": null,
+    "su_max": 4.0
+  },
+  "data_parallel": {
+    "dense_dp": 1,
+    "rank_samples_disjoint": true,
+    "ranks_with_rows": 1,
+    "samples_by_rank": {
+      "rank0000": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ]
+    },
+    "trained_ranks": [
+      0
+    ]
+  },
+  "evidence": {
+    "attempt_sha256sums": "d77215cf631f63188bc6cbf05094492749392db41e1343eb955bd8f0390ea2e2",
+    "gate_json_sha256": "164cbfeca7a189e227242b573a66e2e7049c15401295e3cc7fd9d8d142e23f8a",
+    "local_copy": "IsoExec/test_examples/parallelism/attempts/<case>/<attempt>/ (git-excluded)",
+    "ocean_mirror": "$PROJECT/hpc/parallelism-evidence/2026-09-17-parallelism/B-M/B-M-a04"
+  },
+  "hardware": {
+    "cuda": "13.0",
+    "gpus": [
+      "GPU-df6f3948-ba37-b3c0-cc10-affeafed7fc2, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB"
+    ],
+    "node": "w009",
+    "packages": {
+      "megatron-core": "0.20.0+b3393bbb0",
+      "nvidia-cutlass-dsl": "4.5.2",
+      "ray": "2.51.1",
+      "transformers": "5.16.1",
+      "vllm": "0.28.0"
+    },
+    "torch": "2.13.0+cu130"
+  },
+  "lifecycle": {
+    "changed_weights": [
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.language_model.embed_tokens.weight",
+          "model.language_model.layers.0.input_layernorm.weight",
+          "model.language_model.layers.0.linear_attn.A_log",
+          "model.language_model.layers.0.linear_attn.conv1d.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+        ],
+        "changed_tensors": 69,
+        "common_tensors": 72,
+        "from": "W0",
+        "lm_head_or_embed_changed": true,
+        "to": "W1"
+      },
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.language_model.embed_tokens.weight",
+          "model.language_model.layers.0.input_layernorm.weight",
+          "model.language_model.layers.0.linear_attn.conv1d.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_z.weight"
+        ],
+        "changed_tensors": 62,
+        "common_tensors": 72,
+        "from": "W1",
+        "lm_head_or_embed_changed": true,
+        "to": "W2"
+      }
+    ],
+    "grad_norms": [
+      88.93382263183594,
+      104.35287475585938
+    ],
+    "iterations": 2,
+    "optimizer_calls": 2,
+    "weight_sync": [
+      {
+        "acks": [
+          {
+            "applied": "96fa9a8d3c1e28a8b8224b23870608e0427000153a12bcb3f2251aeed43203c4",
+            "pid": "42494",
+            "source": "96fa9a8d3c1e28a8b8224b23870608e0427000153a12bcb3f2251aeed43203c4"
+          }
+        ],
+        "sent": [
+          "96fa9a8d3c1e28a8b8224b23870608e0427000153a12bcb3f2251aeed43203c4"
+        ],
+        "version": "3b1d8a5ffb404ed2ae17b96e3bec67a8:00000000000000000001"
+      },
+      {
+        "acks": [
+          {
+            "applied": "a6813c4b443f52ad21365bd631bfeb4f29c7a960d6565cefc3b17a6a5e1d30c7",
+            "pid": "42494",
+            "source": "a6813c4b443f52ad21365bd631bfeb4f29c7a960d6565cefc3b17a6a5e1d30c7"
+          }
+        ],
+        "sent": [
+          "a6813c4b443f52ad21365bd631bfeb4f29c7a960d6565cefc3b17a6a5e1d30c7"
+        ],
+        "version": "3b1d8a5ffb404ed2ae17b96e3bec67a8:00000000000000000002"
+      },
+      {
+        "acks": [
+          {
+            "applied": "98a47a96fcdf2c71f11796ee4ab7504c4746d6935e90961efbbb2bfaffec0c62",
+            "pid": "42494",
+            "source": "98a47a96fcdf2c71f11796ee4ab7504c4746d6935e90961efbbb2bfaffec0c62"
+          }
+        ],
+        "sent": [
+          "98a47a96fcdf2c71f11796ee4ab7504c4746d6935e90961efbbb2bfaffec0c62"
+        ],
+        "version": "3b1d8a5ffb404ed2ae17b96e3bec67a8:00000000000000000003"
+      }
+    ]
+  },
+  "model": {
+    "repo": "eatang/qwen3.5-moe-tiny-random",
+    "revision": "39d4131eca76da72ebf0df5fedcbfd9a00a93423",
+    "safetensors_sha256": {
+      "model.safetensors": "469939853e207ac5a84f58a537e305f8dd3aaf0e5849254fbf377454ca85cee2"
+    },
+    "tie_word_embeddings": false,
+    "tokenizer_sha256": "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4",
+    "vocab_size": 248320
+  },
+  "negative_control": {
+    "injection": {
+      "after_u32": 3248913775,
+      "before_u32": 3248913774,
+      "response_token_index": 0,
+      "sample_index": 0,
+      "vocab_index": 220433
+    },
+    "kind": "one-bit flip of a non-sampled engine vocabulary entry before dispatch",
+    "other_ranks_compared_clean": [],
+    "refused_before_optimizer": true,
+    "refusing_ranks": [
+      0
+    ]
+  },
+  "observations": {
+    "note": "SkyRL's training-step forward (policy_train) reports the max absolute difference between the rollout sampled logprob and the trainer's per-token logprob; the certified bit-exact evidence is the pre-update scoring forward's full rows. A nonzero value here is a separate, disclosed observation about the per-token training path, not a failure of the full-distribution gate.",
+    "stage_seconds_in_log_order": {
+      "compute_advantages_and_returns": [
+        0.01,
+        0.0
+      ],
+      "convert_to_training_input": [
+        0.21,
+        0.12,
+        0.11
+      ],
+      "fwd_logprobs_values_reward": [
+        47.0,
+        61.48,
+        2.83
+      ],
+      "generate": [
+        132.67,
+        107.69,
+        81.2
+      ],
+      "init_weight_sync_state": [
+        0.67,
+        0.62
+      ],
+      "log_train_results": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "policy_train": [
+        3.54,
+        0.82
+      ],
+      "postprocess_generator_output": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "save_hf_model": [
+        3.32,
+        3.25
+      ],
+      "step": [
+        180.3,
+        180.35,
+        89.41
+      ],
+      "sync_weights": [
+        0.47,
+        0.47,
+        3.77,
+        0.8
+      ],
+      "train_critic_and_policy": [
+        3.55,
+        0.82
+      ]
+    },
+    "training_step_sampled_logprob_abs_diff_max_per_step": [
+      0.0,
+      0.0
+    ]
+  },
+  "placement": {
+    "asymmetric_colocation": false,
+    "colocate_all": true,
+    "engine_gpus": 1,
+    "partition": "GPU-shared",
+    "physical_h100": 1,
+    "policy_gpus": 1
+  },
+  "requested_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 1,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 1,
+      "EP": 1,
+      "ETP": 1,
+      "PP": 1,
+      "SP": false,
+      "TP": 1,
+      "dense_DP": 1
+    }
+  },
+  "resolved_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 1,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 1,
+      "EP": 1,
+      "ETP": 1,
+      "PP": 1,
+      "SP": false,
+      "TP": 1,
+      "dense_DP": 1
+    }
+  },
+  "schema_version": 1,
+  "scope_limits": [
+    "1 H100, Serial qualification of the pinned tiny MoE checkpoint (model M, random weights): the full-distribution comparison, changed-weight lifecycle and negative control on one H100 with a colocated engine, establishing that the IsoExec MoE path (fixed-order fp32 expert combine, fp32 router, no aux loss) runs end to end and that real expert traffic exists before any EP case is attempted; eager mode, synthetic checksum reward, two bounded iterations",
+    "no claim about production models, multi-GPU topologies, CUDA graphs, resume, or throughput"
+  ],
+  "slurm": {
+    "elapsed": "00:34:28",
+    "exit_code": "0:0",
+    "job_id": 46373412,
+    "partition": "GPU-shared",
+    "state": "COMPLETED",
+    "walltime": "02:00:00"
+  },
+  "source": {
+    "IsoExec": "4a2ae6821ae116f99c74e3418fbdc7e1e791123b",
+    "IsoExec_tree": "3be75b5d92d36d99ce8f1358550f36055fcbf47d",
+    "SkyRL": "8e064e1afd8e5b016ae1ab0cb60a162b0d5cfe88",
+    "SkyRL_tree": "34695164133e0fa67b5c2aef833dd50db1fbd5e8"
+  },
+  "status": "PASS",
+  "tensor_parallel": null
+}
