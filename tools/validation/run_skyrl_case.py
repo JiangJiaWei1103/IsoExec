@@ -330,7 +330,7 @@ def parse_log(text: str) -> dict[str, Any]:
             generate_by_server.setdefault(m.group(1), {}).setdefault(step, 0)
             generate_by_server[m.group(1)][step] += 1
         m = CENSUS_RE.search(line)
-        if m:
+        if m and "VLLMServerActor" in line:  # engine workers only; trainer ranks print the same census
             census_by_worker.setdefault(m.group(1), {})[step] = int(m.group(3))
         m = re.search(r"\[ISOEXEC-WEIGHTS\] applied version=(\S+) sha256=[0-9a-f]+ pid=(\d+)", line)
         if m:
