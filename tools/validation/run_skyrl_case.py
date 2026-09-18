@@ -38,6 +38,10 @@ WEIGHTS_RE = re.compile(r"\[ISOEXEC-WEIGHTS\] (sent|applied) version=(\S+) sha25
 CENSUS_RE = re.compile(
     r"\[ISOEXEC-ROWINV-LOGPROB\] CENSUS pid=(\d+) calls=(\d+) served=(\d+) declined=(\d+) tokens=(\d+)"
 )
+STAGE_RE = re.compile(
+    r"\(MegatronPolicyWorkerBase pid=(\d+)\).*\[ISOEXEC-ISOEXEC\] trainer host built: stage=\{'offset': (\d+), "
+    r"'count': (\d+), 'pre_process': (True|False), 'post_process': (True|False)\}.*?(?: pp_rank=(\d+))?(?: params=|$)"
+)
 EP_CENSUS_RE = re.compile(
     r"\[ISOEXEC-MOE-EP\] CENSUS pid=(\d+) ep_rank=(\d+) ep=(\d+) calls=(\d+) "
     r"routes_sent=\[([0-9, ]*)\] routes_received=\[([0-9, ]*)\]"
@@ -327,6 +331,7 @@ def parse_log(text: str) -> dict[str, Any]:
     census_by_worker: dict[str, dict[int, int]] = {}
     applied_by_version: dict[str, set] = {}
     ep_census_by_worker: dict[str, dict[int, dict]] = {}
+    stages_by_worker: dict[str, dict] = {}
     for line in text.splitlines():
         if "Started: 'generate'" in line:
             step += 1
@@ -340,6 +345,15 @@ def parse_log(text: str) -> dict[str, Any]:
         m = re.search(r"\[ISOEXEC-WEIGHTS\] applied version=(\S+) sha256=[0-9a-f]+ pid=(\d+)", line)
         if m:
             applied_by_version.setdefault(m.group(1), set()).add(m.group(2))
+        m = STAGE_RE.search(line)
+        if m:
+            stages_by_worker[m.group(1)] = {
+                "offset": int(m.group(2)),
+                "count": int(m.group(3)),
+                "pre_process": m.group(4) == "True",
+                "post_process": m.group(5) == "True",
+                "pp_rank": int(m.group(6)) if m.group(6) is not None else 0,
+            }
         m = EP_CENSUS_RE.search(line)
         if m:
             # Cumulative per trainer process; the last line inside a step is that step's total.
@@ -357,6 +371,7 @@ def parse_log(text: str) -> dict[str, Any]:
         "census_by_worker": census_by_worker,
         "applied_pids_by_version": {k: sorted(v) for k, v in applied_by_version.items()},
         "ep_census_by_worker": ep_census_by_worker,
+        "stages_by_worker": stages_by_worker,
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
         "weights": weights,
@@ -901,6 +916,26 @@ def main() -> int:
     notes["generate_by_server"] = servers
     notes["census_by_worker"] = parsed["census_by_worker"]
     notes["applied_pids_by_version"] = parsed["applied_pids_by_version"]
+    trainer_pp = int(resolved["trainer"].get("PP", 1))
+    if trainer_pp > 1:
+        # Pipeline parallelism: every stage reports its decoder rows; the stages must be nonempty,
+        # disjoint and tile the decoder in pipeline order, with exactly one first and one last
+        # stage. Only last-stage ranks produce rows (trainer_ranks = dense DP x TP already excludes
+        # PP), so the row predicates above stay as they are.
+        stages = sorted(parsed["stages_by_worker"].values(), key=lambda st: st["pp_rank"])
+        tiles = True
+        pos = 0
+        for st in stages:
+            tiles = tiles and st["count"] > 0 and st["offset"] == pos
+            pos = st["offset"] + st["count"]
+        predicates["pp_stage_count_matches"] = len(stages) == trainer_pp and [st["pp_rank"] for st in stages] == list(range(trainer_pp))
+        predicates["pp_stages_tile_decoder"] = bool(stages) and tiles
+        predicates["pp_one_first_one_last_stage"] = (
+            bool(stages) and sum(st["pre_process"] for st in stages) == 1 and sum(st["post_process"] for st in stages) == 1
+            and stages[0]["pre_process"] and stages[-1]["post_process"]
+        )
+        notes["pp_stages"] = parsed["stages_by_worker"]
+        notes["pp_decoder_rows_covered"] = pos
     trainer_ep = int(resolved["trainer"].get("EP", 1))
     if trainer_ep > 1:
         # Expert parallelism: every trainer rank prints a cumulative routing census per EP dispatch.

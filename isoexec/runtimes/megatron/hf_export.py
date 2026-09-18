@@ -152,14 +152,17 @@ def _vote_error(tag, error):
 
 
 def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3):
-    """Write a complete PP1 language-model export; install the HF index only after all shards."""
+    """Write a complete language-model export; install the HF index only after all shards.
+
+    Rank 0 writes. At PP>1 the stream is completed across the pipeline stages
+    (``sync.pp_gather.pipeline_gathered_weights``): rank 0 is stage 0, so without the gather it
+    would hold only the first stage's rows."""
     from safetensors.torch import save_file
 
     from ... import api
     from ...schema import PlacementSpec
+    from ...sync.pp_gather import pipeline_gathered_weights
 
-    if model.placement.pp.size != 1:
-        raise ValueError("hf_export.placement.pp: only PP1 export is certified")
     writer = not dist.is_initialized() or dist.get_rank() == 0
     output = Path(output_dir)
     temp = None
@@ -214,7 +217,7 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3
                 side="engine",
             )
         )
-        for name, tensor in api.weights(model, dst=dst, synced_buffers=()):
+        for name, tensor in pipeline_gathered_weights(model, dst=dst, synced_buffers=()):
             if not writer or error:
                 continue
             try:

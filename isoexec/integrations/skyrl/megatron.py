@@ -37,8 +37,11 @@ def isoexec_placement_spec(tp, ep=1, dp=1, *, side="trainer", etp=None):
 def validate_mesh(worker, mc, lora_config):
     if lora_config is not None:
         raise ValueError("trainer.enable_isoexec does not support trainer.policy.model.lora")
-    if mc.pipeline_model_parallel_size != 1 or mc.context_parallel_size != 1:
-        raise ValueError("trainer.enable_isoexec requires pipeline_model_parallel_size=1 and context_parallel_size=1")
+    if mc.context_parallel_size != 1:
+        raise ValueError("trainer.enable_isoexec requires context_parallel_size=1")
+    # Pipeline stages are host-owned (HostTopology -> stage_rows; pre/post_process on the stage
+    # module); weight sync and the HF export complete the stream across stages (sync.pp_gather).
+    # A tied embedding/head across stages is refused by the host at build (A40).
     ep, tp = mc.expert_model_parallel_size, mc.tensor_model_parallel_size
     etp = mc.expert_tensor_parallel_size
     expected = tp if ep == 1 else 1
@@ -174,9 +177,11 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     self._isoexec_placement = placement
     attested = {op: model.unified.ops[op].impl_id for op in model.unified.ops.op_ids()}
     self._isoexec_attested = dict(attested)
-    if self._rank == 0:
+    if self._rank == 0 or int(mpu.get_pipeline_model_parallel_world_size()) > 1:
+        # Every pipeline stage reports its own rows (the campaign checks that the stages tile the
+        # decoder); at PP=1 only rank 0 speaks, as before.
         logger.info(
-            f"[ISOEXEC-ISOEXEC] trainer host built: stage={model.stage} tp={tp} ep={ep} dp={dp} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
+            f"[ISOEXEC-ISOEXEC] trainer host built: stage={model.stage} tp={tp} ep={ep} dp={dp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
         )
         logger.info(f"[ISOEXEC-ISOEXEC] pg_collection {pg_collection_report(pg_collection)}")
         logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {len(attested)} op(s): {attested}")

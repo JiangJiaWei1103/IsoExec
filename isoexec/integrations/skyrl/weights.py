@@ -56,7 +56,11 @@ class LogicalWeightExtractor(WeightExtractor):
         header = self._header(torch.device("cuda", torch.cuda.current_device()))
         yield WeightChunk([SENTINEL_HANDSHAKE], ["torch.uint8"], [list(header.shape)], [header])
         receipt = {}
-        stream = api.weights(self.stage.unified, dst=self.destination)
+        # The whole model on every pipeline rank (api.weights alone is this rank's stage): a single
+        # sender -- rank 0 for the NCCL broadcast, the engine's GPU for CUDA IPC -- holds every tensor.
+        from isoexec.sync.pp_gather import pipeline_gathered_weights
+
+        stream = pipeline_gathered_weights(self.stage.unified, dst=self.destination)
         yield from yield_dtype_bucketed_chunks(
             digest_stream(stream, weight_version=self._version(), receipt=receipt), self.bucket_bytes
         )
