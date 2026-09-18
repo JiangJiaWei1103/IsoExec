@@ -90,3 +90,207 @@ def test_engine_pipeline_stage_lines_are_attributed_to_their_replica_and_worker(
     assert stages["100"]["303"] == {"pp_rank": 1, "pp": 2, "tp_rank": 0, "tp": 2, "rows": [2, 4], "of": 4, "pre": False, "post": True}
     forwards = parsed["engine_stage_forwards"]
     assert forwards["301"]["input"] == "embed" and forwards["304"]["input"] == "previous_stage"
+
+
+def test_context_parallel_negative_control_owner_follows_the_predictor_token(runner, tmp_path):
+    """real_length 30 at tp=1, cp=2 pads to 32: chunks of 8 -> rank 0 holds [0,8) and [24,32), rank 1
+    holds [8,24). The injected row's owner is whoever holds the token BEFORE the target."""
+    import json
+
+    data = tmp_path / "data.jsonl"
+    rows = [{"response_token_index": i, "prefix_length": 20 + i} for i in range(8)]
+    data.write_text(json.dumps({"global_step": 1, "sample_index": 0, "real_length": 30, "expected_rows": rows}) + "\n")
+    trainer = {"TP": 1, "CP": 2, "dense_DP": 1, "PP": 1}
+
+    def owner(col, vocab_index=5, trainer=trainer):
+        injection = {"global_step": 1, "sample_index": 0, "response_token_index": col, "vocab_index": vocab_index}
+        return runner.context_parallel_owner(data, injection, trainer, 128)
+
+    assert owner(0) == 1  # predictor at position 19: chunk 2 -> rank 1
+    assert owner(4) == 1  # predictor 23: still chunk 2
+    assert owner(5) == 0  # predictor 24: chunk 3 -> rank 0
+    # with TP=2 the sequence pads to a multiple of 8 (same 32 here) and ranks are tp-fastest, then cp
+    tp2 = {"TP": 2, "CP": 2, "dense_DP": 1, "PP": 1}
+    assert owner(0, vocab_index=100, trainer=tp2) == 1 + 2 * 1
+    assert owner(5, vocab_index=3, trainer=tp2) == 0 + 2 * 0
+    with pytest.raises(ValueError, match="dense_DP=1 only"):
+        owner(0, trainer={"TP": 1, "CP": 2, "dense_DP": 2, "PP": 1})
+    # only the last pipeline stage scores: PP=2 moves every owner behind the first stage's tp*cp ranks
+    assert owner(0, trainer={"TP": 1, "CP": 2, "dense_DP": 1, "PP": 2}) == 2 + 1
+    assert owner(5, vocab_index=100, trainer={"TP": 2, "CP": 2, "dense_DP": 1, "PP": 2}) == 4 + 1 + 2 * 0
+
+
+def test_context_parallel_ranks_expected_clean_are_the_ones_that_own_rows(runner, tmp_path):
+    """A CP rank that holds none of the sample's selected rows compares nothing and records nothing."""
+    import json
+
+    data = tmp_path / "data.jsonl"
+
+    def ownership(prefixes, trainer, col=0, vocab_index=5):
+        rows = [{"response_token_index": i, "prefix_length": p} for i, p in enumerate(prefixes)]
+        record = {"global_step": 1, "sample_index": 0, "real_length": 30, "expected_rows": rows}
+        data.write_text(json.dumps(record) + "\n")
+        injection = {"global_step": 1, "sample_index": 0, "response_token_index": col, "vocab_index": vocab_index}
+        return runner.context_parallel_ownership(data, injection, trainer, 128)
+
+    cp2 = {"TP": 1, "CP": 2, "dense_DP": 1, "PP": 1}
+    # predictors 19..22 all sit in chunk 2 (rank 1): rank 0 owns nothing and is NOT expected clean
+    assert ownership([20, 21, 22, 23], cp2) == {"owner": 1, "ranks_with_rows": [1]}
+    # predictors 22..25 straddle the chunk 2 / chunk 3 boundary at 24: both ranks own rows
+    assert ownership([23, 24, 25, 26], cp2) == {"owner": 1, "ranks_with_rows": [0, 1]}
+    # TP=2: both TP ranks of an owning CP rank compare (their vocabulary slices); the flip picks one
+    tp2 = {"TP": 2, "CP": 2, "dense_DP": 1, "PP": 1}
+    assert ownership([20, 21], tp2, vocab_index=100) == {"owner": 3, "ranks_with_rows": [2, 3]}
+    # an injection the driver never recorded is unknown, never a guessed rank 0
+    assert runner.context_parallel_ownership(data, {"global_step": 9, "sample_index": 0, "response_token_index": 0, "vocab_index": 1}, cp2, 128) == {"owner": -1, "ranks_with_rows": []}
+
+
+def test_context_parallel_log_lines_are_parsed_per_rank(runner):
+    text = "\n".join(
+        f"(MegatronPolicyWorkerBase pid={100 + r}) [ISOEXEC-CP] pid={100 + r} cp_rank={r} cp=2 sequences=2 "
+        f"global_tokens=64 local_tokens=32 chunk_sizes=[8, 8] first_positions=[0, 1] pre_process=True "
+        f"post_process=True layout=gather_full_keep_owned forward=1"
+        for r in (0, 1)
+    )
+    notes = runner.parse_log(text)["cp_notes"]
+    assert [(n["cp_rank"], n["cp"], n["global_tokens"], n["local_tokens"]) for n in notes] == [(0, 2, 64, 32), (1, 2, 64, 32)]
+
+
+def _stage(pp_rank, offset, count, pre, post):
+    return {"pp_rank": pp_rank, "offset": offset, "count": count, "pre_process": pre, "post_process": post}
+
+
+def test_pipeline_stages_are_judged_per_stage_not_per_worker(runner):
+    """C1-a04: TP2 x PP2 prints one line per WORKER, so each stage appears twice with the same rows."""
+    workers = {
+        "96484": _stage(0, 0, 2, True, False),
+        "95892": _stage(0, 0, 2, True, False),
+        "96485": _stage(1, 2, 2, False, True),
+        "96482": _stage(1, 2, 2, False, True),
+    }
+    judged = runner.trainer_stage_predicates(workers, 2, 2, 4)
+    assert all(judged["predicates"].values()), judged
+    assert judged["workers_per_stage"] == {"0": 2, "1": 2} and judged["rows_covered"] == 4
+
+
+def test_pipeline_stage_predicates_refuse_a_wrong_staffing_a_gap_and_a_disagreement(runner):
+    one_per_stage = {"1": _stage(0, 0, 2, True, False), "2": _stage(1, 2, 2, False, True)}
+    assert all(runner.trainer_stage_predicates(one_per_stage, 2, 1, 4)["predicates"].values())
+    # contiguous stages that stop short of the checkpoint's layer count are a truncated decoder
+    assert not runner.trainer_stage_predicates(one_per_stage, 2, 1, 6)["predicates"]["pp_stages_tile_decoder"]
+    # a stage short of a worker
+    assert not runner.trainer_stage_predicates(one_per_stage, 2, 2, 4)["predicates"]["pp_stage_count_matches"]
+    # a missing pipeline rank
+    assert not runner.trainer_stage_predicates({"1": _stage(0, 0, 4, True, True)}, 2, 1, 4)["predicates"][
+        "pp_stage_count_matches"
+    ]
+    # a gap between the stages
+    gap = {"1": _stage(0, 0, 2, True, False), "2": _stage(1, 3, 1, False, True)}
+    assert not runner.trainer_stage_predicates(gap, 2, 1, 4)["predicates"]["pp_stages_tile_decoder"]
+    # two workers of one stage that disagree about its rows
+    split = {
+        "1": _stage(0, 0, 2, True, False),
+        "2": _stage(0, 0, 1, True, False),
+        "3": _stage(1, 2, 2, False, True),
+        "4": _stage(1, 2, 2, False, True),
+    }
+    judged = runner.trainer_stage_predicates(split, 2, 2, 4)["predicates"]
+    assert not judged["pp_stage_workers_agree"] and not judged["pp_stages_tile_decoder"]
+    # both ends on one stage
+    ends = {"1": _stage(0, 0, 2, True, True), "2": _stage(1, 2, 2, False, True)}
+    assert not runner.trainer_stage_predicates(ends, 2, 1, 4)["predicates"]["pp_one_first_one_last_stage"]
+    assert not any(runner.trainer_stage_predicates({}, 2, 1, 4)["predicates"].values())
+
+
+def _census(ep_rank, sent, received, steps=(1, 2)):
+    """Cumulative census of one worker: the same per-step vectors at every step."""
+    return {
+        st: {"ep_rank": ep_rank, "routes_sent": [v * st for v in sent], "routes_received": [v * st for v in received]}
+        for st in steps
+    }
+
+
+def test_expert_routes_are_judged_per_owner(runner):
+    census = {"10": _census(0, [3, 5], [3, 4]), "11": _census(1, [4, 2], [5, 2])}
+    judged = runner.expert_route_predicates(census, 2, 2)
+    assert all(judged["predicates"].values()), judged
+    assert judged["received_by_owner_per_step"] == {"1": [7, 7], "2": [7, 7]}
+    assert judged["received_from_others_per_step"] == {"1": [4, 5], "2": [4, 5]}
+
+
+def test_a_starved_expert_owner_fails_even_when_every_requester_was_served(runner):
+    """Owner 1 receives nothing; owner 0 receives from both requesters. Summing the receive vectors
+    elementwise over workers (indexed by REQUESTER) is positive everywhere and used to pass."""
+    census = {"10": _census(0, [3, 0], [3, 5]), "11": _census(1, [5, 0], [0, 0])}
+    judged = runner.expert_route_predicates(census, 2, 2)["predicates"]
+    assert judged["expert_owner_count_matches_ep"]
+    assert not judged["every_expert_owner_receives_routes_each_step"]
+
+
+def test_expert_routes_need_every_owner_every_step_and_a_rank_crossing(runner):
+    # an owner that never printed a census
+    assert not runner.expert_route_predicates({"10": _census(0, [3, 5], [3, 4])}, 2, 2)["predicates"][
+        "expert_owner_count_matches_ep"
+    ]
+    # too few steps
+    one_step = {"10": _census(0, [3, 5], [3, 4], steps=(1,)), "11": _census(1, [4, 2], [5, 2], steps=(1,))}
+    assert not runner.expert_route_predicates(one_step, 2, 2)["predicates"][
+        "every_expert_owner_receives_routes_each_step"
+    ]
+    # every route stays on its own rank: owners are fed, nothing crosses
+    local_only = {"10": _census(0, [3, 0], [3, 0]), "11": _census(1, [0, 2], [0, 2])}
+    judged = runner.expert_route_predicates(local_only, 2, 2)["predicates"]
+    assert judged["every_expert_owner_receives_routes_each_step"] and not judged["expert_routes_cross_ranks_each_step"]
+
+
+def test_a_sent_digest_nobody_acknowledged_is_not_agreement(runner):
+    """Local layout, engine TP2: both workers acknowledge rank 0's stream; rank 1's was never delivered."""
+    weights = [
+        {"end": "sent", "version": "run:1", "sha256": "aa", "who": "0"},
+        {"end": "sent", "version": "run:1", "sha256": "bb", "who": "1"},
+        {"end": "applied", "version": "run:1", "sha256": "a0", "who": "10", "source": "aa"},
+        {"end": "applied", "version": "run:1", "sha256": "a1", "who": "11", "source": "aa"},
+    ]
+    pair = runner.weight_sync_pairs(weights)[0]
+    assert not pair["agree"] and pair["unacknowledged"] == ["bb"]
+    weights[-1]["source"] = "bb"
+    pair = runner.weight_sync_pairs(weights)[0]
+    assert pair["agree"] and pair["unacknowledged"] == []
+
+
+_SENT = "(MegatronPolicyWorkerBase pid={pid}) [ISOEXEC-WEIGHTS] sent version=run:1 sha256={sha} rank={rank} layout=local dst_tp={dst}/2"
+_APPLIED = (
+    "(VLLMServerActor pid={actor}) (EngineCore pid=7) (RayWorkerProc pid={pid}) (Worker_PP{pp}_TP{tp} pid={pid}) "
+    "[ISOEXEC-WEIGHTS] applied version=run:1 sha256={applied} pid={pid} source_sha256={src} layout=local updated=25 "
+    "tp={tp}/2 pp={pp}/2"
+)
+
+
+def _identity_log(acks):
+    lines = [_SENT.format(pid=100 + r, sha="aa" if r % 2 == 0 else "bb", rank=r, dst=r % 2) for r in range(4)]
+    lines += [_APPLIED.format(actor=9, pid=200 + i, applied=f"c{i}", src=src, tp=tp, pp=pp) for i, (pp, tp, src) in enumerate(acks)]
+    return "\n".join(lines)
+
+
+def test_a_stream_is_judged_against_the_worker_it_was_cut_for(runner):
+    good = [(0, 0, "aa"), (0, 1, "bb"), (1, 0, "aa"), (1, 1, "bb")]
+    pairs = runner.weight_sync_pairs(runner.parse_log(_identity_log(good))["weights"])
+    assert pairs[0]["agree"] and pairs[0]["sent_for"] == {"0/2": ["aa"], "1/2": ["bb"]} and not pairs[0]["misdelivered"]
+    assert runner.weight_ack_coverage(pairs, 1, 2, 2) is True
+    # swapped destinations: every digest is acknowledged, by the wrong TP rank
+    swapped = [(0, 0, "bb"), (0, 1, "aa"), (1, 0, "aa"), (1, 1, "bb")]
+    pairs = runner.weight_sync_pairs(runner.parse_log(_identity_log(swapped))["weights"])
+    assert not pairs[0]["agree"] and pairs[0]["misdelivered"] == ["200", "201"]
+
+
+def test_ack_coverage_needs_every_engine_worker_exactly_once(runner):
+    missing = [(0, 0, "aa"), (0, 1, "bb"), (1, 0, "aa")]
+    pairs = runner.weight_sync_pairs(runner.parse_log(_identity_log(missing))["weights"])
+    assert runner.weight_ack_coverage(pairs, 1, 2, 2) is False
+    twice = [(0, 0, "aa"), (0, 1, "bb"), (1, 0, "aa"), (1, 0, "aa")]
+    pairs = runner.weight_sync_pairs(runner.parse_log(_identity_log(twice))["weights"])
+    assert runner.weight_ack_coverage(pairs, 1, 2, 2) is False
+    # a log without the identity fields is judged by the older predicates only
+    old = [{"end": "sent", "version": "run:1", "sha256": "aa", "who": "0"},
+           {"end": "applied", "version": "run:1", "sha256": "aa", "who": "10", "source": "aa"}]
+    assert runner.weight_ack_coverage(runner.weight_sync_pairs(old), 1, 1, 1) is None

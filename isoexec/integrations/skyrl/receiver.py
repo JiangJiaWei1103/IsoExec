@@ -72,10 +72,17 @@ class AppliedWeightReceiver:
         # stage); ``source_sha256`` is the digest of the stream it received, which `finish` has just
         # checked against the sender's -- the one a log reader can compare with a ``sent`` line. They
         # are the same number only for an unsharded, single-stage destination.
+        # ``tp=`` / ``pp=`` say WHICH worker acknowledged: the sender printed the rank it cut for (``dst_tp``).
+        placement = getattr(self.model_runner.model, "placement", None)
+        where = (
+            ""
+            if placement is None
+            else f" tp={int(placement.tp.rank)}/{int(placement.tp.size)} pp={int(placement.pp.rank)}/{int(placement.pp.size)}"
+        )
         print(
             f"[ISOEXEC-WEIGHTS] applied version={receipt['weight_version']} sha256={receipt['applied_sha256']} "
             f"pid={os.getpid()} source_sha256={receipt['source_sha256']} layout={receipt['layout']} "
-            f"updated={receipt['updated']}",
+            f"updated={receipt['updated']}{where}",
             flush=True,
         )
         self._skyrl_weight_update_active = False

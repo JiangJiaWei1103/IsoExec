@@ -65,8 +65,11 @@ class LogicalWeightExtractor(WeightExtractor):
             digest_stream(stream, weight_version=self._version(), receipt=receipt), self.bucket_bytes
         )
         api.record_weights(self.stage, digest=receipt["digest"], version=receipt["weight_version"])
+        # ``dst_tp`` is the destination rank this stream was CUT for; the receiver prints the rank it IS
+        # (``tp=``), so a log reader can tell a delivered stream from one delivered to the wrong worker.
         print(
-            f"[ISOEXEC-WEIGHTS] sent version={receipt['weight_version']} sha256={receipt['digest']} rank={self.rank}",
+            f"[ISOEXEC-WEIGHTS] sent version={receipt['weight_version']} sha256={receipt['digest']} rank={self.rank} "
+            f"layout={self.layout} dst_tp={int(self.destination.tp.rank)}/{int(self.destination.tp.size)}",
             flush=True,
         )
         self.version += 1

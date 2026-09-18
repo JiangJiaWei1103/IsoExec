@@ -38,6 +38,11 @@ WEIGHTS_RE = re.compile(
     r"\[ISOEXEC-WEIGHTS\] (sent|applied) version=(\S+) sha256=([0-9a-f]+)"
     r"(?: (?:pid|rank)=(\d+))?(?: source_sha256=([0-9a-f]+))?"
 )
+#: identity carried by the newer weight lines: the rank a stream was cut for, and the worker that acknowledged
+WEIGHTS_DST_RE = re.compile(r" dst_tp=(\d+)/(\d+)")
+WEIGHTS_AT_RE = re.compile(r" tp=(\d+)/(\d+) pp=(\d+)/(\d+)")
+#: one replica = one server actor, or one ``EngineCore_DP<r>`` of an actor that runs vLLM data parallelism itself
+ENGINE_ACTOR_RE = re.compile(r"\(VLLMServerActor pid=(\d+)\)(?:.*?\(EngineCore_DP(\d+) pid=\d+\))?")
 CENSUS_RE = re.compile(
     r"\[ISOEXEC-ROWINV-LOGPROB\] CENSUS pid=(\d+) calls=(\d+) served=(\d+) declined=(\d+) tokens=(\d+)"
 )
@@ -54,6 +59,9 @@ ENGINE_STAGE_RE = re.compile(
 )
 ENGINE_STAGE_FORWARD_RE = re.compile(
     r"\[ISOEXEC-ENGINE-PP\] FORWARD#(\d+) pid=(\d+) pp_rank=(\d+) rows=\[(\d+),(\d+)\) tokens=(\d+) input=(\w+)"
+)
+CP_RE = re.compile(
+    r"\[ISOEXEC-CP\] pid=(\d+) cp_rank=(\d+) cp=(\d+) sequences=(\d+) global_tokens=(\d+) local_tokens=(\d+)"
 )
 EP_CENSUS_RE = re.compile(
     r"\[ISOEXEC-MOE-EP\] CENSUS pid=(\d+) ep_rank=(\d+) ep=(\d+) calls=(\d+) "
@@ -387,10 +395,23 @@ def parse_log(text: str) -> dict[str, Any]:
             metrics.append(ast.literal_eval(m.group(1)))
         except Exception:  # noqa: BLE001
             pass
-    weights = [
-        {"end": a, "version": v, "sha256": s, "who": who or None, "source": src or None}
-        for a, v, s, who, src in WEIGHTS_RE.findall(text)
-    ]
+    weights = []
+    for line in text.splitlines():
+        m = WEIGHTS_RE.search(line)
+        if not m:
+            continue
+        end, version, sha, who, src = m.groups()
+        entry = {"end": end, "version": version, "sha256": sha, "who": who or None, "source": src or None}
+        dst, at = WEIGHTS_DST_RE.search(line), WEIGHTS_AT_RE.search(line)
+        replica = ENGINE_ACTOR_RE.search(line)
+        if dst:
+            entry["dst_tp"] = [int(dst.group(1)), int(dst.group(2))]
+        if at:
+            entry["tp"] = [int(at.group(1)), int(at.group(2))]
+            entry["pp"] = [int(at.group(3)), int(at.group(4))]
+        if replica and end == "applied":
+            entry["replica"] = f"{replica.group(1)}:{replica.group(2) or 0}"
+        weights.append(entry)
     census = [
         {"pid": int(p), "calls": int(c), "served": int(s), "declined": int(d), "tokens": int(t)}
         for p, c, s, d, t in CENSUS_RE.findall(text)
@@ -408,6 +429,7 @@ def parse_log(text: str) -> dict[str, Any]:
     engine_stages: dict[str, dict[str, dict]] = {}  # server actor pid -> worker pid -> stage
     engine_stage_forwards: dict[str, dict] = {}  # worker pid -> first forward seen
     sp_notes: list[dict] = []
+    cp_notes: list[dict] = []
     for line in text.splitlines():
         if "Started: 'generate'" in line:
             step += 1
@@ -431,6 +453,18 @@ def parse_log(text: str) -> dict[str, Any]:
                     "packed_tokens": int(m.group(4)),
                     "stream_tokens": int(m.group(5)),
                     "chunk": [int(m.group(6)), int(m.group(7))],
+                }
+            )
+        m = CP_RE.search(line)
+        if m:
+            cp_notes.append(
+                {
+                    "pid": m.group(1),
+                    "cp_rank": int(m.group(2)),
+                    "cp": int(m.group(3)),
+                    "sequences": int(m.group(4)),
+                    "global_tokens": int(m.group(5)),
+                    "local_tokens": int(m.group(6)),
                 }
             )
         m = STAGE_RE.search(line)
@@ -480,6 +514,7 @@ def parse_log(text: str) -> dict[str, Any]:
         "engine_stages": engine_stages,
         "engine_stage_forwards": engine_stage_forwards,
         "sp_notes": sp_notes,
+        "cp_notes": cp_notes,
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
         "weights": weights,
@@ -505,6 +540,137 @@ def parse_log(text: str) -> dict[str, Any]:
     }
 
 
+def context_parallel_ownership(
+    data_jsonl: pathlib.Path, injection: dict | None, trainer: dict, vocab_size: int
+) -> dict[str, Any]:
+    """Who compares the injected sample under context parallelism: ``owner`` is the GLOBAL trainer rank
+    that must refuse the bit-flip, ``ranks_with_rows`` every rank that compares at least one row of it.
+
+    A row belongs to the CP rank that holds its PREDICTOR token (the token before the target). SkyRL
+    pads a sequence of ``real_length`` tokens to a multiple of ``tp * cp * 2``, cuts it into ``2*cp``
+    chunks and gives rank ``r`` chunks ``r`` and ``2cp-1-r``, so a CP rank may hold NO selected row of a
+    sample and then records no comparison at all. Every TP rank of an owning CP rank compares the row
+    (its vocabulary slice); the flipped index picks the one that refuses. mcore orders ranks tp-fastest,
+    then cp, then pp, and only the last pipeline stage scores rows. Dense DP = 1 only: beyond that the
+    sample-to-replica map would also have to be reproduced."""
+    tp, cp, pp = int(trainer.get("TP", 1)), int(trainer.get("CP", 1)), int(trainer.get("PP", 1))
+    if int(trainer.get("dense_DP", 1)) != 1:
+        raise ValueError("the context-parallel negative-control owner is derived for dense_DP=1 only")
+    unknown = {"owner": -1, "ranks_with_rows": []}
+    if not injection or not data_jsonl.exists():
+        return unknown
+    records = [json.loads(line) for line in data_jsonl.read_text().splitlines() if line.strip()]
+    step, sample, col = injection["global_step"], injection["sample_index"], injection["response_token_index"]
+    record = next((r for r in records if r["global_step"] == step and r["sample_index"] == sample), None)
+    rows = (record or {}).get("expected_rows", [])
+    row = next((x for x in rows if x["response_token_index"] == col), None)
+    if record is None or row is None:
+        return unknown
+    align = tp * cp * 2
+    padded = -(-int(record["real_length"]) // align) * align
+    chunk_len = padded // (2 * cp)
+
+    def cp_rank_of(prefix_length: int) -> int:
+        chunk = (int(prefix_length) - 1) // chunk_len
+        return chunk if chunk < cp else 2 * cp - 1 - chunk
+
+    base = (pp - 1) * tp * cp
+    tp_rank = int(injection["vocab_index"]) // (vocab_size // tp)
+    return {
+        "owner": base + tp_rank + tp * cp_rank_of(row["prefix_length"]),
+        "ranks_with_rows": sorted({base + t + tp * cp_rank_of(x["prefix_length"]) for x in rows for t in range(tp)}),
+    }
+
+
+def context_parallel_owner(data_jsonl: pathlib.Path, injection: dict | None, trainer: dict, vocab_size: int) -> int:
+    """The GLOBAL trainer rank that must refuse a bit-flip under context parallelism."""
+    return int(context_parallel_ownership(data_jsonl, injection, trainer, vocab_size)["owner"])
+
+
+def trainer_stage_predicates(
+    stages_by_worker: dict[str, dict[str, Any]], trainer_pp: int, workers_per_stage: int, decoder_rows: int
+) -> dict[str, Any]:
+    """Judge the trainer's pipeline stages from one ``trainer host built`` line per WORKER.
+
+    A stage is held by every tensor/data/context-parallel worker of that pipeline rank, so a stage
+    appears ``workers_per_stage`` times (dense DP x TP x CP), each time with the same rows. The
+    workers of one stage must agree, every stage must be fully staffed, and the distinct stages must
+    be nonempty, tile the WHOLE decoder (``decoder_rows``, the checkpoint's layer count: contiguous
+    stages that stop short are a truncated model) in pipeline order, and own exactly one end each.
+    """
+    by_rank: dict[int, list[dict[str, Any]]] = {}
+    for st in stages_by_worker.values():
+        by_rank.setdefault(int(st["pp_rank"]), []).append(st)
+    shape = lambda st: (st["offset"], st["count"], st["pre_process"], st["post_process"])  # noqa: E731
+    agree = bool(by_rank) and all(len({shape(st) for st in group}) == 1 for group in by_rank.values())
+    stages = [by_rank[rank][0] for rank in sorted(by_rank)]
+    tiles = bool(stages)
+    pos = 0
+    for st in stages:
+        tiles = tiles and st["count"] > 0 and st["offset"] == pos
+        pos = st["offset"] + st["count"]
+    return {
+        "predicates": {
+            "pp_stage_count_matches": sorted(by_rank) == list(range(trainer_pp))
+            and all(len(group) == workers_per_stage for group in by_rank.values()),
+            "pp_stage_workers_agree": agree,
+            "pp_stages_tile_decoder": agree and tiles and pos == int(decoder_rows),
+            "pp_one_first_one_last_stage": (
+                agree
+                and bool(stages)
+                and sum(st["pre_process"] for st in stages) == 1
+                and sum(st["post_process"] for st in stages) == 1
+                and stages[0]["pre_process"]
+                and stages[-1]["post_process"]
+            ),
+        },
+        "workers_per_stage": {str(rank): len(group) for rank, group in sorted(by_rank.items())},
+        "rows_covered": pos,
+    }
+
+
+def expert_route_predicates(
+    ep_census: dict[str, dict[int, dict[str, Any]]], trainer_ep: int, iterations: int
+) -> dict[str, Any]:
+    """Judge expert-parallel routing from each worker's CUMULATIVE ``[ISOEXEC-MOE-EP] CENSUS`` lines.
+
+    ``routes_received[r]`` of a worker is what THAT OWNER received from requester ``r`` and
+    ``routes_sent[r]`` what it sent to owner ``r``. Per step (the delta of the cumulative vectors): every
+    owner must have received routes -- its OWN total, indexed by its ``ep_rank``, never an elementwise
+    sum over workers, which is indexed by requester and stays positive when one owner starves -- every
+    rank must have sent some, and some routes must have crossed a rank boundary."""
+    owners = sorted({c["ep_rank"] for by_step in ep_census.values() for c in by_step.values()})
+    by_owner: dict[int, list[int]] = {}
+    from_others: dict[int, list[int]] = {}
+    every_rank_sent = True
+    for by_step in ep_census.values():
+        prev = None
+        for st in sorted(by_step):
+            cur = by_step[st]
+            delta = lambda key: (  # noqa: E731
+                list(cur[key]) if prev is None else [a - b for a, b in zip(cur[key], prev[key])]
+            )
+            recv, sent, owner = delta("routes_received"), delta("routes_sent"), int(cur["ep_rank"])
+            if 0 <= owner < trainer_ep and len(recv) == trainer_ep:
+                by_owner.setdefault(st, [0] * trainer_ep)[owner] += sum(recv)
+                from_others.setdefault(st, [0] * trainer_ep)[owner] += sum(recv) - recv[owner]
+            every_rank_sent = every_rank_sent and sum(sent) > 0
+            prev = cur
+    steps = sorted(by_owner)
+    enough = len(steps) >= iterations
+    return {
+        "predicates": {
+            "expert_owner_count_matches_ep": owners == list(range(trainer_ep)),
+            "every_expert_owner_receives_routes_each_step": enough
+            and all(all(v > 0 for v in by_owner[st]) for st in steps)
+            and every_rank_sent,
+            "expert_routes_cross_ranks_each_step": enough and all(sum(from_others[st]) > 0 for st in steps),
+        },
+        "received_by_owner_per_step": {str(st): v for st, v in by_owner.items()},
+        "received_from_others_per_step": {str(st): v for st, v in from_others.items()},
+    }
+
+
 def weight_sync_pairs(weights: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Per weight version: the digests the senders emitted and what every receiver acknowledged.
 
@@ -513,24 +679,67 @@ def weight_sync_pairs(weights: list[dict[str, Any]]) -> list[dict[str, Any]]:
     engine TP rank; a receiver's applied digest covers only the bytes it installed (its shards, its
     pipeline stage), while its ``source_sha256`` is the received stream's digest -- the number the
     receiver itself compared with the sender's before acknowledging. So agreement is: every
-    acknowledgement's source digest is one of the version's sent digests. Logs written before the
-    receiver printed ``source_sha256`` fall back to the applied digest, which is the same number
-    whenever the destination is unsharded or the layout is ``local``."""
+    acknowledgement's source digest is one of the version's sent digests AND every sent digest was
+    acknowledged by some receiver (two engine TP ranks that both acknowledge rank 0's stream agree with
+    a sender and still leave rank 1's stream undelivered). Logs written before the receiver printed
+    ``source_sha256`` fall back to the applied digest, which is the same number whenever the
+    destination is unsharded or the layout is ``local``."""
     by_version: dict[str, dict[str, Any]] = {}
     for w in weights:
-        entry = by_version.setdefault(w["version"], {"version": w["version"], "sent": [], "acks": []})
+        entry = by_version.setdefault(
+            w["version"], {"version": w["version"], "sent": [], "acks": [], "sent_for": {}}
+        )
         if w["end"] == "sent":
             entry["sent"].append(w["sha256"])
+            if w.get("dst_tp"):
+                entry["sent_for"].setdefault("/".join(map(str, w["dst_tp"])), set()).add(w["sha256"])
         else:
-            entry["acks"].append({"pid": w.get("who"), "applied": w["sha256"], "source": w.get("source") or w["sha256"]})
+            ack = {"pid": w.get("who"), "applied": w["sha256"], "source": w.get("source") or w["sha256"]}
+            ack.update({k: w[k] for k in ("tp", "pp", "replica") if w.get(k) is not None})
+            entry["acks"].append(ack)
     pairs = []
     for version in sorted(by_version):
         e = by_version[version]
         sent = set(e["sent"])
         e["sent"] = sorted(sent)
-        e["agree"] = bool(sent) and bool(e["acks"]) and all(a["source"] in sent for a in e["acks"])
+        e["unacknowledged"] = sorted(sent - {a["source"] for a in e["acks"]})
+        # Identity (newer logs): a stream cut for destination TP rank r of n must be acknowledged by a
+        # worker that IS TP rank r of n. A stream cut for an unsharded destination (``0/1``, the
+        # ``full`` layout) is the same bytes for every worker, so membership is the whole judgement.
+        sent_for = {k: sorted(v) for k, v in e["sent_for"].items()}
+        e["sent_for"] = sent_for
+        misdelivered = []
+        for a in e["acks"]:
+            if not sent_for or a.get("tp") is None or set(sent_for) == {"0/1"}:
+                continue
+            if a["source"] not in sent_for.get("/".join(map(str, a["tp"])), []):
+                misdelivered.append(a["pid"])
+        e["misdelivered"] = sorted(misdelivered, key=str)
+        e["agree"] = (
+            bool(sent)
+            and bool(e["acks"])
+            and all(a["source"] in sent for a in e["acks"])
+            and not e["unacknowledged"]
+            and not misdelivered
+        )
         pairs.append(e)
     return pairs
+
+
+def weight_ack_coverage(pairs: list[dict[str, Any]], engine_dp: int, engine_pp: int, engine_tp: int) -> bool | None:
+    """Every version acknowledged by exactly the workers ``replica x pp x tp`` names, once each.
+
+    ``None`` when the log predates the identity fields (the count predicate is then the only judge)."""
+    if not pairs or any(a.get("tp") is None or a.get("replica") is None for p in pairs for a in p["acks"]):
+        return None
+    for p in pairs:
+        seen = sorted((a["replica"], a["pp"][0], a["tp"][0]) for a in p["acks"])
+        replicas = sorted({r for r, _, _ in seen})
+        want = sorted((r, s, t) for r in replicas for s in range(engine_pp) for t in range(engine_tp))
+        sizes_ok = all(a["tp"][1] == engine_tp and a["pp"][1] == engine_pp for a in p["acks"])
+        if len(replicas) != engine_dp or seen != want or not sizes_ok:
+            return False
+    return True
 
 
 # --- evidence reconciliation ----------------------------------------------------------------------
@@ -810,8 +1019,11 @@ def main() -> int:
     ncfg = (case or {}).get("negative_control") or {"kind": "bitflip", "sample_index": 0, "expected_owner_rank": 0}
     dense_dp = int(resolved["trainer"]["dense_DP"])
     trainer_tp = int(resolved["trainer"].get("TP", 1))
-    # Last-stage trainer ranks that produce rows: every TP rank of every DP replica (PP stays 1).
-    trainer_ranks = dense_dp * trainer_tp
+    trainer_cp = int(resolved["trainer"].get("CP", 1))
+    # Last-stage trainer ranks that produce rows: every TP rank of every CP rank of every DP replica.
+    # A CP rank scores the rows whose predictor token it holds, so a CP case must generate long enough
+    # responses for BOTH ranks to own rows (the case files say so); a rank without rows fails the count.
+    trainer_ranks = dense_dp * trainer_tp * trainer_cp
 
     if not args.out.resolve().is_relative_to(pathlib.Path("/mnt/local_store").resolve()):
         raise ValueError("Output must be under /mnt/local_store")
@@ -920,9 +1132,26 @@ def main() -> int:
         clean_ranks = sorted(
             {ev["rank"] for ev in rows_events if ev.get("event") == "compare" and not ev.get("first_mismatch")}
         )
-        expected_owner = int(ncfg.get("expected_owner_rank", 0))
+        expected_owner = ncfg.get("expected_owner_rank", 0)
+        expected_clean = None
+        if trainer_cp > 1:
+            # Under context parallelism the owner is the CP rank that holds the injected row's PREDICTOR
+            # token, which depends on the generated lengths: computed from the driver's own records. A
+            # CP rank that holds none of the sample's selected rows compares nothing and records
+            # nothing, so the ranks expected clean are the ones that own rows, not all the others.
+            ownership = context_parallel_ownership(
+                nroot / "driver" / "data.jsonl", injection, resolved["trainer"], vocab_size
+            )
+            expected_owner = ownership["owner"]
+            expected_clean = sorted(set(ownership["ranks_with_rows"]) - {int(expected_owner)})
+        expected_owner = int(expected_owner)
         owner_ok = refusing_ranks == [expected_owner]
-        others_ok = trainer_ranks == 1 or (len(clean_ranks) == trainer_ranks - 1 and expected_owner not in clean_ranks)
+        if expected_clean is not None:
+            others_ok = clean_ranks == expected_clean
+        else:
+            others_ok = trainer_ranks == 1 or (
+                len(clean_ranks) == trainer_ranks - 1 and expected_owner not in clean_ranks
+            )
         negative = {
             "exit_code": ncode,
             "injection": injection,
@@ -934,6 +1163,7 @@ def main() -> int:
             "refusing_ranks": refusing_ranks,
             "expected_owner_rank": expected_owner,
             "other_ranks_compared_clean": clean_ranks,
+            "other_ranks_expected_clean": expected_clean,
             "training_done": nparsed["training_done"],
             "passed": bool(
                 ncode != 0
@@ -1016,7 +1246,10 @@ def main() -> int:
     predicates["trainer_rank_count_matches_dp"] = bool(recon and recon["ranks_with_rows"] == trainer_ranks)
     # Across DP replicas samples are disjoint; across TP ranks the same samples appear with
     # different vocabulary slices, and the slice tiling check (coverage_exact_per_step) covers that.
-    predicates["rank_sample_ownership_disjoint"] = bool(recon and (trainer_tp > 1 or recon["rank_samples_disjoint"]))
+    # ... and across CP ranks the same samples appear with different TOKEN rows (disjoint keys).
+    predicates["rank_sample_ownership_disjoint"] = bool(
+        recon and (trainer_tp > 1 or trainer_cp > 1 or recon["rank_samples_disjoint"])
+    )
     predicates["tp_slices_tile_vocabulary"] = bool(
         recon and recon["keys_without_full_vocab_coverage"] == 0 and len(recon["vocab_slices_seen"]) == trainer_tp
     )
@@ -1055,6 +1288,9 @@ def main() -> int:
     predicates["every_replica_applied_every_version"] = bool(parsed["applied_pids_by_version"]) and all(
         len(pids) == engine_workers for pids in parsed["applied_pids_by_version"].values()
     )
+    coverage = weight_ack_coverage(pairs, engine_dp, engine_pp, engine_tp)
+    if coverage is not None:
+        predicates["weight_acks_cover_every_engine_worker_once"] = coverage
     notes["generate_by_server"] = servers
     notes["census_by_worker"] = parsed["census_by_worker"]
     notes["applied_pids_by_version"] = parsed["applied_pids_by_version"]
@@ -1072,31 +1308,29 @@ def main() -> int:
             for n in notes_sp
         )
         notes["sp_notes"] = notes_sp[:12]
+    if trainer_cp > 1:
+        # Context parallelism: every CP rank reports the token slice it holds on its first forwards; the
+        # slices of one microbatch must be equal halves of the same global stream.
+        notes_cp = parsed["cp_notes"]
+        ranks_seen = sorted({n["cp_rank"] for n in notes_cp})
+        predicates["cp_every_rank_reported"] = bool(notes_cp) and ranks_seen == list(range(trainer_cp))
+        predicates["cp_local_streams_are_equal_shares"] = bool(notes_cp) and all(
+            n["cp"] == trainer_cp and n["local_tokens"] * n["cp"] == n["global_tokens"] for n in notes_cp
+        )
+        notes["cp_notes"] = notes_cp[:12]
     trainer_pp = int(resolved["trainer"].get("PP", 1))
     if trainer_pp > 1:
         # Pipeline parallelism: every stage reports its decoder rows; the stages must be nonempty,
         # disjoint and tile the decoder in pipeline order, with exactly one first and one last
         # stage. Only last-stage ranks produce rows (trainer_ranks = dense DP x TP already excludes
         # PP), so the row predicates above stay as they are.
-        stages = sorted(parsed["stages_by_worker"].values(), key=lambda st: st["pp_rank"])
-        tiles = True
-        pos = 0
-        for st in stages:
-            tiles = tiles and st["count"] > 0 and st["offset"] == pos
-            pos = st["offset"] + st["count"]
-        predicates["pp_stage_count_matches"] = len(stages) == trainer_pp and [st["pp_rank"] for st in stages] == list(
-            range(trainer_pp)
+        judged = trainer_stage_predicates(
+            parsed["stages_by_worker"], trainer_pp, trainer_ranks, int(manifest["num_hidden_layers"])
         )
-        predicates["pp_stages_tile_decoder"] = bool(stages) and tiles
-        predicates["pp_one_first_one_last_stage"] = (
-            bool(stages)
-            and sum(st["pre_process"] for st in stages) == 1
-            and sum(st["post_process"] for st in stages) == 1
-            and stages[0]["pre_process"]
-            and stages[-1]["post_process"]
-        )
+        predicates.update(judged["predicates"])
         notes["pp_stages"] = parsed["stages_by_worker"]
-        notes["pp_decoder_rows_covered"] = pos
+        notes["pp_workers_per_stage"] = judged["workers_per_stage"]
+        notes["pp_decoder_rows_covered"] = judged["rows_covered"]
     if engine_pp > 1:
         # Engine pipeline stages: every worker of every replica states the rows it holds. Per replica the
         # stages must tile the decoder once per TP rank, exactly one stage owns each end, the rows are
@@ -1111,7 +1345,8 @@ def main() -> int:
                 for st in chain:
                     tiles = tiles and st["rows"][0] == pos and st["rows"][1] > pos
                     pos = st["rows"][1]
-                tiles = tiles and bool(chain) and pos == chain[0]["of"]
+                # ... and the decoder the stages tile is the CHECKPOINT's, not only the stage's own claim
+                tiles = tiles and bool(chain) and pos == chain[0]["of"] == int(manifest["num_hidden_layers"])
                 ends = ends and [st["pp_rank"] for st in chain] == list(range(engine_pp))
                 ends = ends and [st["pre"] for st in chain] == [i == 0 for i in range(engine_pp)]
                 ends = ends and [st["post"] for st in chain] == [i == engine_pp - 1 for i in range(engine_pp)]
@@ -1134,36 +1369,11 @@ def main() -> int:
         # Per step (delta of the cumulative vectors) every expert owner must have received routes
         # and every rank must have sent some, i.e. routed tokens really cross the owner boundary.
         ep_census = parsed["ep_census_by_worker"]
-        owners = sorted({c["ep_rank"] for by_step in ep_census.values() for c in by_step.values()})
-        per_step_recv: dict[int, list[int]] = {}
-        per_step_sent_all_positive = True
-        for pid, by_step in ep_census.items():
-            prev = None
-            for st in sorted(by_step):
-                cur = by_step[st]
-                recv = (
-                    cur["routes_received"]
-                    if prev is None
-                    else [a - b for a, b in zip(cur["routes_received"], prev["routes_received"])]
-                )
-                sent = (
-                    cur["routes_sent"]
-                    if prev is None
-                    else [a - b for a, b in zip(cur["routes_sent"], prev["routes_sent"])]
-                )
-                per_step_recv.setdefault(st, [0] * trainer_ep)
-                per_step_recv[st] = [a + b for a, b in zip(per_step_recv[st], recv)]
-                per_step_sent_all_positive = per_step_sent_all_positive and sum(sent) > 0
-                prev = cur
-        steps_with_census = sorted(per_step_recv)
-        predicates["expert_owner_count_matches_ep"] = owners == list(range(trainer_ep))
-        predicates["every_expert_owner_receives_routes_each_step"] = (
-            len(steps_with_census) >= args.iterations
-            and all(all(v > 0 for v in per_step_recv[st]) for st in steps_with_census)
-            and per_step_sent_all_positive
-        )
+        judged = expert_route_predicates(ep_census, trainer_ep, args.iterations)
+        predicates.update(judged["predicates"])
         notes["ep_census_by_worker"] = ep_census
-        notes["ep_routes_received_by_owner_per_step"] = {str(st): v for st, v in per_step_recv.items()}
+        notes["ep_routes_received_by_owner_per_step"] = judged["received_by_owner_per_step"]
+        notes["ep_routes_received_from_other_ranks_per_step"] = judged["received_from_others_per_step"]
 
     # 7. changed weights
     weights = None
