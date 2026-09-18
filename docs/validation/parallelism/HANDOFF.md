@@ -1,16 +1,37 @@
 # HANDOFF: SkyRL + IsoExec full-distribution parallelism campaign
 
-Last updated: 2026-09-18 ~22:25Z by Claude (Fable 5.1). Written so ANY coding agent can take over cold.
+Last updated: 2026-09-18 22:28Z (offline) by Claude (Fable 5.1). Written so ANY coding agent can take over cold.
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
+
+## RESUME HERE (written 2026-09-18 22:28Z, the moment the laptop went offline)
+
+The network dropped while I was reading I04-a07's error. Nothing is lost: every change is committed and pushed
+(IsoExec `4514e69`, SkyRL `4c4c6a47`), jobs keep running on Bridges-2. When ssh works again
+(`./skyrl-isoexec login` if the sockets died), do these in order:
+
+1. `squeue -u hchen61` and `sacct -u hchen61 -S 2026-09-18T17:00 -X -o JobID,State,ExitCode,Elapsed` to see what finished.
+2. **I04-a07 (Slurm 46386186, run 9b160dfb9bb9459b, 3 GPUs) -- CHECK FIRST, it may be burning SU.** At 22:25Z it was
+   RUNNING, but both engine cores had logged tracebacks at 15:23:16 (container clock) right after
+   `[ISOEXEC-NCCL] InitRankConfig ... world=3` (engine workers: rank=1 cuda:0 uuid d2e77b06..., rank=2 cuda:1 uuid
+   ec9717e3...). The error text was NOT read yet. Read it with
+   `sed 's/\x1b\[[0-9;]*m//g' $R/job.log | grep -a "Error\|NCCL WARN\|Refusal\|Cannot initialize\|Duplicate" | grep -v "rasClientInitSocket\|cuBLASLt error 15" | sort | uniq -c | sort -rn | head`
+   (`R=/ocean/projects/cis260291p/hchen61/hpc/runs/9b160dfb9bb9459b`). If the job is still RUNNING long after the
+   error, `scancel 46386186`. This is the first GPU run of the non-colocated GPU-placement fix (SkyRL 3c2d15e3): look for
+   the trainer's `InitRankConfig ... rank=0 device=cuda:2` (it must NOT share a uuid with an engine worker) and for the new
+   `Duplicate physical GPU UUID` / `Cannot initialize NCCL weight transfer` messages. I01-a03 (46386190) runs the same path.
+3. **C1-a05 (Slurm 46384291, run 7d7620ac71224505)**: negative control refused correctly at 22:22Z, main phase running;
+   expected PASS. Then the section-4 loop (retrieve -> verify -> summary -> commit -> ledger).
+4. Everything else in the queue table (3.4) is PENDING; process each as it finishes.
 
 ## 0. 快速摘要（給使用者）
 
 - 目標：在 PSC Bridges-2（H100）上驗證 SkyRL + IsoExec 各種 parallelism 組合下，trainer 與 engine 的
   full-vocabulary logprob rows **bit 對 bit 相等**。
 - 已 PASS：B-D、T04（DP2）、ULP、T01（TP2）、B-M（MoE 單卡）、**C2**（TP2+SP×DP2、EP4、2 engines）、
-  **C7**（trainer PP2×CP2 + engine TP2×PP2，第一個 CP 與第一個 engine PP 的 PASS）。
-- 正在跑／排隊：C5-a02、C1-a05、I04-a07（running）；C6-a02、C8-a01、C4-a02、C9-a01、I01-a03、I06-a01（pending）。
+  **C7**（trainer PP2×CP2 + engine TP2×PP2，第一個 CP 與第一個 engine PP 的 PASS）、
+  **C5**（trainer TP2+SP×PP2 + engine TP2×PP2，V2 runner 修正後 PASS）。
+- 正在跑／排隊：C1-a05、I04-a07（running）；C6-a02、C8-a01、C4-a02、C9-a01、I01-a03、I06-a01（pending）。
 - 已實作：trainer TP／DP／EP／PP／SP／CP(=2)／expert-DP；engine TP／dense DP／PP／EP-over-DP。
   未實作（刻意拒絕，理由見 `DESIGN-ENGINE-EP.md`）：engine PCP／DCP。
 - 接手的人要做的事：見第 4 節「Next actions」。所有程式都已 commit 並 push，沒有未 push 的東西。
@@ -29,7 +50,7 @@ Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable s
 | Worktrees (merged, can be removed) | `worktrees/skyrl-noncolocated-gpu` (fix cherry-picked as SkyRL 3c2d15e3), `worktrees/isoexec-ep-empty-owner` (cherry-picked as IsoExec ea4d242). |
 | Ocean (cluster) | `HPC_ROOT=/ocean/projects/cis260291p/hchen61/hpc`; runs at `$HPC_ROOT/runs/<run_id>/{code,output,job.log}`; env `$HPC_ROOT/skyrl-isoexec` (bound at `/mnt/local_store`); evidence mirror `$HPC_ROOT/parallelism-evidence/2026-09-17-parallelism/<case>/<attempt>/` (hard links to the run dir). |
 
-HEADs at handoff: IsoExec `c7592f8`, SkyRL `4c4c6a47`. Both fully pushed.
+HEADs at handoff: IsoExec `4514e69`+, SkyRL `4c4c6a47`. Both fully pushed.
 
 ## 2. Hard rules (the user's standing instructions)
 
@@ -98,14 +119,13 @@ HEADs at handoff: IsoExec `c7592f8`, SkyRL `4c4c6a47`. Both fully pushed.
 | C7-a01 | trainer PP2 x CP2 + engine TP2 x PP2 (A-tiny) | **PASS** (gate 41/41, offline PASS, 384 rows V=151680) commit c7592f8 |
 | C6-a01 | trainer TP2+SP x CP2 + 2 engines TP2 | numerics clean; FAILED on two harness defects (fixed) -> **C6-a02 queued** |
 | C1-a04 | trainer TP2+SP x PP2 + engine TP2 (M) | numerics clean; FAILED on per-worker stage predicate (fixed) -> **C1-a05 running** |
-| C3-a02 / C5-a01 | A-tiny, engine TP2 (/ x PP2) | V2-runner defect (fixed) -> **C5-a02 running**; rerun C3 only if C5-a02 fails |
+| C5-a02 | trainer TP2+SP x PP2 + engine TP2 x PP2 (A-tiny) | **PASS** (gate 41/41, offline PASS, 256 rows V=151680) commit 4514e69; C3 is subsumed (C3-a02 / C5-a01 were the V2-runner defect) |
 
 ### 3.4 Queue at handoff (2026-09-18 ~22:20Z). Re-check with `squeue -u hchen61` before acting.
 
 | Attempt | Slurm | run_id | GPUs | State | Staged IsoExec / SkyRL |
 |---|---|---|---|---|---|
-| C5-a02 | 46384286 | ec1b31bb311f488f | 4 | RUNNING (step 1 compared clean, W2 synced) | 06fc242 / 3c2d15e3 |
-| C1-a05 | 46384291 | 7d7620ac71224505 | 4 | RUNNING | 06fc242 / 3c2d15e3 |
+| C1-a05 | 46384291 | 7d7620ac71224505 | 4 | RUNNING (negative control refused correctly at 22:22Z, main phase started) | 06fc242 / 3c2d15e3 |
 | I04-a07 | 46386186 | 9b160dfb9bb9459b | 3 | RUNNING | e6fc62a / 4c4c6a47 (restaged) |
 | C6-a02 | 46390008 | c40563cce0e2491a | 4 | PENDING | e6fc62a / 4c4c6a47 |
 | C8-a01 (LARGEST: TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2) | 46384246 | 34d61351ea804249 | 8 | PENDING | e6fc62a (restaged) |
@@ -130,7 +150,7 @@ Defined but NOT submitted (bisect only): T06 (CP2 alone), T12 (expert DP without
    On FAIL: read `job.log`, classify (environment / harness / product), write `$A/failures.json`, fix, resubmit as the
    next attempt id. A gate that fails with clean numerics is usually a harness predicate: replay the fixed predicate on
    the saved `run.log` first (pure functions in `tools/validation/run_skyrl_case.py`).
-2. Expected outcomes to watch: C5-a02 and C1-a05 should PASS (their earlier attempts were numerically clean).
+2. Expected outcomes to watch: C1-a05 should PASS (C1-a04 was numerically clean; C5-a02 already passed).
    C6-a02 should PASS (a01 was clean). C8 / C4 wait on the slow 8-GPU partition. C9 = first expert-DP GPU run;
    I06 = first engine-EP GPU run (highest risk: vLLM DP lockstep + IsoExec dispatch; on failure bisect I04, B-M).
    I04-a07 / I01-a03 test the non-colocated GPU-placement fix.
