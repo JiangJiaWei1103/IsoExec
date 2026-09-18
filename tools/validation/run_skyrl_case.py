@@ -642,6 +642,10 @@ def main() -> int:
         "trainer": {"TP": 1, "PP": 1, "CP": 1, "dense_DP": 1, "EP": 1, "ETP": 1, "SP": False},
         "inference": {"TP": 1, "PP": 1, "DP": 1, "EP": 1, "PCP": 1, "DCP": 1, "num_engines": 1},
     }
+    # A case may resolve the requested row to an explicitly reviewed alternative (PLAN §7 note on
+    # inference DP); the overrides and replica predicates follow the resolved topology, the receipt
+    # records both.
+    resolved = (case or {}).get("resolved_topology") or topo
     placement = (case or {}).get("placement") or {
         "colocate_all": True,
         "asymmetric_colocation": False,
@@ -650,8 +654,8 @@ def main() -> int:
     }
     data_cfg = (case or {}).get("data") or {}
     ncfg = (case or {}).get("negative_control") or {"kind": "bitflip", "sample_index": 0, "expected_owner_rank": 0}
-    dense_dp = int(topo["trainer"]["dense_DP"])
-    trainer_tp = int(topo["trainer"].get("TP", 1))
+    dense_dp = int(resolved["trainer"]["dense_DP"])
+    trainer_tp = int(resolved["trainer"].get("TP", 1))
     # Last-stage trainer ranks that produce rows: every TP rank of every DP replica (PP stays 1).
     trainer_ranks = dense_dp * trainer_tp
 
@@ -719,7 +723,7 @@ def main() -> int:
             f"{int(ncfg.get('sample_index', 0))}:auto:{ncfg.get('vocab_index', 'auto')}"
         )
         nenv["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(nroot / "rows")
-        noverrides = overrides_for(args, model, root / "train.json", nroot, 1, n_prompts, topo, placement, data_cfg)
+        noverrides = overrides_for(args, model, root / "train.json", nroot, 1, n_prompts, resolved, placement, data_cfg)
         write_json(nroot / "argv.json", noverrides)
         ncode = launch(noverrides, cwd=cwd, env=nenv, log=nroot / "run.log")
         ntext = (nroot / "run.log").read_text(errors="replace")
@@ -786,7 +790,7 @@ def main() -> int:
     penv["ISOEXEC_VALIDATION_DUMP_DIR"] = str(root / "driver")
     penv["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(root / "rows")
     poverrides = overrides_for(
-        args, model, root / "train.json", root, args.iterations, n_prompts, topo, placement, data_cfg
+        args, model, root / "train.json", root, args.iterations, n_prompts, resolved, placement, data_cfg
     )
     write_json(root / "argv.json", poverrides)
     code = launch(poverrides, cwd=cwd, env=penv, log=root / "run.log")
@@ -852,7 +856,7 @@ def main() -> int:
     predicates["all_dp_ranks_trained"] = (dense_dp == 1) or (trained_ranks == list(range(dense_dp)))
     notes["dp_rank_microbatches"] = parsed["dp_rank_microbatches"]
     notes["engine_worker_pids"] = sorted({c["pid"] for c in parsed["rowinv_census"]})
-    engine_dp = int(topo["inference"].get("DP", 1)) * int(topo["inference"].get("num_engines", 1))
+    engine_dp = int(resolved["inference"].get("DP", 1)) * int(resolved["inference"].get("num_engines", 1))
     servers = parsed["generate_by_server"]
     steps_seen = sorted({st for counts in servers.values() for st in counts})
     predicates["engine_replica_count_matches_dp"] = len(servers) == engine_dp
@@ -914,6 +918,7 @@ def main() -> int:
             "hostname": env["hostname"],
             "gpus": env["gpus"],
             "requested_topology": topo,
+            "resolved_topology": resolved,
             "placement": placement,
             "observed": {
                 "trainer_ranks_with_evidence": (recon or {}).get("ranks_with_rows"),
