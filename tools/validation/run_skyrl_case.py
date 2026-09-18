@@ -855,7 +855,8 @@ def main() -> int:
     )
     predicates["all_dp_ranks_trained"] = (dense_dp == 1) or (trained_ranks == list(range(dense_dp)))
     notes["dp_rank_microbatches"] = parsed["dp_rank_microbatches"]
-    notes["engine_worker_pids"] = sorted({c["pid"] for c in parsed["rowinv_census"]})
+    # Engine workers only: trainer ranks print the same census line (attributed by the VLLMServerActor prefix).
+    notes["engine_worker_pids"] = sorted(int(pid) for pid in parsed["census_by_worker"])
     engine_dp = int(resolved["inference"].get("DP", 1)) * int(resolved["inference"].get("num_engines", 1))
     # Every TP rank of every replica runs the V1 sampler on the all-gathered full row (vLLM's
     # LogitsProcessor; IsoExec refuses a gather-to-rank-0 platform at install), so each rank is a
