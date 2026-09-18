@@ -1,0 +1,251 @@
+{
+  "attempt_id": "T04-a01",
+  "campaign_id": "2026-09-17-parallelism",
+  "case_id": "T04",
+  "comparison": {
+    "bit_mismatches": 0,
+    "full_distribution": true,
+    "nonfinite_rows": 0,
+    "rows_compared": 128,
+    "rows_per_step": {
+      "1": {
+        "duplicates": 0,
+        "expected": 64,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 64
+      },
+      "2": {
+        "duplicates": 0,
+        "expected": 64,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 64
+      }
+    },
+    "sampled_entry_disagreements": 0,
+    "vocabulary_width": 248320
+  },
+  "cost": {
+    "h100_active": 2,
+    "h100_billed": 2,
+    "su_charged": null,
+    "su_max": 8.0
+  },
+  "data_parallel": {
+    "dense_dp": 2,
+    "rank_samples_disjoint": true,
+    "ranks_with_rows": 2,
+    "samples_by_rank": {
+      "rank0000": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3"
+      ],
+      "rank0001": [
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ]
+    },
+    "trained_ranks": [
+      0,
+      1
+    ]
+  },
+  "evidence": {
+    "attempt_sha256sums": "c28e4235a02ab06e634461a6effaf55f944392166e8681400775506390f3f415",
+    "gate_json_sha256": "3f4da95d3f3acfac4ee21de67ab176891a2c022313bf58aaba4a895a76c9f49a",
+    "local_copy": "IsoExec/test_examples/parallelism/attempts/<case>/<attempt>/ (git-excluded)",
+    "ocean_mirror": "$PROJECT/hpc/parallelism-evidence/2026-09-17-parallelism/T04/T04-a01"
+  },
+  "hardware": {
+    "cuda": "13.0",
+    "gpus": [
+      "GPU-7ffe32b0-a454-0765-2f97-aca18ebabb35, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-4bc6a672-d2b4-2a60-2490-d4e849a2dcad, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB"
+    ],
+    "node": "w002",
+    "packages": {
+      "megatron-core": "0.20.0+b3393bbb0",
+      "nvidia-cutlass-dsl": "4.5.2",
+      "ray": "2.51.1",
+      "transformers": "5.16.1",
+      "vllm": "0.28.0"
+    },
+    "torch": "2.13.0+cu130"
+  },
+  "lifecycle": {
+    "changed_weights": [
+      {
+        "changed_examples": [
+          "model.language_model.embed_tokens.weight",
+          "model.language_model.layers.0.linear_attn.A_log",
+          "model.language_model.layers.0.linear_attn.conv1d.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+          "model.language_model.layers.0.linear_attn.out_proj.weight"
+        ],
+        "changed_tensors": 239,
+        "common_tensors": 335,
+        "from": "W0",
+        "lm_head_or_embed_changed": true,
+        "to": "W1"
+      },
+      {
+        "changed_examples": [
+          "model.language_model.embed_tokens.weight",
+          "model.language_model.layers.0.linear_attn.conv1d.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+          "model.language_model.layers.0.linear_attn.out_proj.weight",
+          "model.language_model.layers.0.mlp.down_proj.weight"
+        ],
+        "changed_tensors": 218,
+        "common_tensors": 335,
+        "from": "W1",
+        "lm_head_or_embed_changed": true,
+        "to": "W2"
+      }
+    ],
+    "grad_norms": [
+      39.17150115966797,
+      30.68975257873535
+    ],
+    "iterations": 2,
+    "optimizer_calls": 2,
+    "weight_sync": [
+      {
+        "applied": "d6a5262b557e5a566466e63ab17a3a2b4a9152de595fe0dd76118905b10ba5bc",
+        "sent": "d6a5262b557e5a566466e63ab17a3a2b4a9152de595fe0dd76118905b10ba5bc",
+        "version": "332a65fd23a74055a41e17cb4b755abc:00000000000000000001"
+      },
+      {
+        "applied": "16cb07c3fc2217a0a257217b2073a10ed9ece474984231f4740ed69807dad933",
+        "sent": "16cb07c3fc2217a0a257217b2073a10ed9ece474984231f4740ed69807dad933",
+        "version": "332a65fd23a74055a41e17cb4b755abc:00000000000000000002"
+      },
+      {
+        "applied": "c2c5504b2fa032faf6d1d746b33c128bf5fef36d71ca4db7b3489297caf09bf7",
+        "sent": "c2c5504b2fa032faf6d1d746b33c128bf5fef36d71ca4db7b3489297caf09bf7",
+        "version": "332a65fd23a74055a41e17cb4b755abc:00000000000000000003"
+      }
+    ]
+  },
+  "model": {
+    "repo": "Qwen/Qwen3.5-0.8B",
+    "revision": "2fc06364715b967f1860aea9cf38778875588b17",
+    "safetensors_sha256": {
+      "model.safetensors-00001-of-00001.safetensors": "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696"
+    },
+    "tie_word_embeddings": true,
+    "tokenizer_sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+    "vocab_size": 248320
+  },
+  "negative_control": {
+    "injection": {
+      "after_u32": 3248046076,
+      "before_u32": 3248046077,
+      "response_token_index": 0,
+      "sample_index": 4,
+      "vocab_index": 761
+    },
+    "kind": "one-bit flip of a non-sampled engine vocabulary entry before dispatch",
+    "other_ranks_compared_clean": [
+      0
+    ],
+    "refused_before_optimizer": true,
+    "refusing_ranks": [
+      1
+    ]
+  },
+  "observations": {
+    "note": "SkyRL's training-step forward (policy_train) reports the max absolute difference between the rollout sampled logprob and the trainer's per-token logprob; the certified bit-exact evidence is the pre-update scoring forward's full rows. A nonzero value here is a separate, disclosed observation about the per-token training path, not a failure of the full-distribution gate.",
+    "training_step_sampled_logprob_abs_diff_max_per_step": [
+      3.5762786865234375e-07,
+      3.575696609914303e-07
+    ]
+  },
+  "placement": {
+    "asymmetric_colocation": true,
+    "colocate_all": true,
+    "engine_gpus": 1,
+    "partition": "GPU-shared",
+    "physical_h100": 2,
+    "policy_gpus": 2
+  },
+  "requested_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 1,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 1,
+      "EP": 1,
+      "ETP": 1,
+      "PP": 1,
+      "SP": false,
+      "TP": 1,
+      "dense_DP": 2
+    }
+  },
+  "resolved_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 1,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 1,
+      "EP": 1,
+      "ETP": 1,
+      "PP": 1,
+      "SP": false,
+      "TP": 1,
+      "dense_DP": 2
+    }
+  },
+  "schema_version": 1,
+  "scope_limits": [
+    "2 H100, Trainer DP=2 with a single serial engine sharing GPU 0 (narrow asymmetric colocation 2 trainer : 1 engine); both replicas own distinct samples, produce their own verified rows, and a refusal on either rank stops training before any optimizer step; eager mode, synthetic checksum reward, two bounded iterations",
+    "no claim about production models, multi-GPU topologies, CUDA graphs, resume, or throughput"
+  ],
+  "slurm": {
+    "elapsed": "00:42:45",
+    "exit_code": "0:0",
+    "job_id": 46309438,
+    "partition": "GPU-shared",
+    "state": "COMPLETED",
+    "walltime": "02:00:00"
+  },
+  "source": {
+    "IsoExec": "572a33d864efafbeb523eef40199a74a7498a958",
+    "IsoExec_tree": "60ee138bb599d133b06c08eb3ecfa930a5ad50a9",
+    "SkyRL": "0dd38549546802b3128c7017b25660ce7fedc9da",
+    "SkyRL_tree": "371b5578994f9f09a36ee6b30505049537648ed0"
+  },
+  "status": "PASS"
+}

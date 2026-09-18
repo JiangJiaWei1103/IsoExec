@@ -29,9 +29,10 @@
   "cost": {
     "h100_active": 1,
     "h100_billed": 1,
-    "su_charged": null,
+    "su_charged": 1.526,
     "su_max": 4.0
   },
+  "data_parallel": null,
   "evidence": {
     "attempt_sha256sums": "2914b8a5c961c11711fc204540034058ab58cc38db81f574ee29354b3b1405ad",
     "gate_json_sha256": "b547005107fc56a949265b248ba081d1f3ba5a4ae860c231faaa2e762e97fa4a",
@@ -133,7 +134,9 @@
       "vocab_index": 761
     },
     "kind": "one-bit flip of a non-sampled engine vocabulary entry before dispatch",
-    "refused_before_optimizer": true
+    "other_ranks_compared_clean": null,
+    "refused_before_optimizer": true,
+    "refusing_ranks": null
   },
   "observations": {
     "note": "SkyRL's training-step forward (policy_train) reports the max absolute difference between the rollout sampled logprob and the trainer's per-token logprob; the certified bit-exact evidence is the pre-update scoring forward's full rows. A nonzero value here is a separate, disclosed observation about the per-token training path, not a failure of the full-distribution gate.",
@@ -185,7 +188,7 @@
   },
   "schema_version": 1,
   "scope_limits": [
-    "single H100, serial topology, eager mode, synthetic checksum reward, two bounded iterations",
+    "1 H100, Serial full lifecycle on D with changed-weight comparison; qualifies the evidence generator and the production failure gate; eager mode, synthetic checksum reward, two bounded iterations",
     "no claim about production models, multi-GPU topologies, CUDA graphs, resume, or throughput"
   ],
   "slurm": {
