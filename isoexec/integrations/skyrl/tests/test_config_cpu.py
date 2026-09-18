@@ -71,6 +71,23 @@ def test_configuration_preserves_parallel_and_capture(monkeypatch):
     assert resolve(cfg).cudagraph_mode == "NONE"
 
 
+def test_trainer_pipeline_parallelism_is_left_to_the_mesh_validator(monkeypatch):
+    """PP>1 resolves here (the mesh and the Megatron host own its admission); nonsense still refuses,
+    and the dimensions this level DOES pin keep refusing."""
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 2
+    assert resolve(cfg).engine_tp == 4
+    for bad in (0, -1, True, "2", None):
+        cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = bad
+        with pytest.raises(ValueError, match="pipeline_model_parallel_size"):
+            resolve(cfg)
+    cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 2
+    cfg.trainer.policy.megatron_config.context_parallel_size = 2
+    with pytest.raises(ValueError, match="context_parallel_size"):
+        resolve(cfg)
+
+
 def test_full_distribution_mode_is_forwarded_to_isoexec(monkeypatch):
     monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
     cfg = config()

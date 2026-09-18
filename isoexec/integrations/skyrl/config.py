@@ -30,10 +30,6 @@ def resolve(cfg):
         "trainer.fused_lm_head_logprob": (trainer.fused_lm_head_logprob, False),
         "generator.inference_engine.pipeline_parallel_size": (engine.pipeline_parallel_size, 1),
         "generator.inference_engine.expert_parallel_size": (engine.expert_parallel_size, 1),
-        "trainer.policy.megatron_config.pipeline_model_parallel_size": (
-            trainer.policy.megatron_config.pipeline_model_parallel_size,
-            1,
-        ),
         "trainer.policy.megatron_config.context_parallel_size": (
             trainer.policy.megatron_config.context_parallel_size,
             1,
@@ -47,6 +43,15 @@ def resolve(cfg):
     for name, (actual, expected) in checks.items():
         if actual != expected:
             raise ValueError(f"trainer.enable_isoexec=true requires {name}={expected!r}, got {actual!r}")
+    # Trainer pipeline parallelism is NOT pinned here: it is admitted per mesh by
+    # ``integrations/skyrl/megatron.validate_mesh`` (which sees the live mpu state) and per model by the
+    # Megatron host (A40: a tied embedding/head across stages refuses). A blanket ``== 1`` at this
+    # level refused every PP composition before either of them could be asked.
+    pp = trainer.policy.megatron_config.pipeline_model_parallel_size
+    if not isinstance(pp, int) or isinstance(pp, bool) or pp < 1:
+        raise ValueError(
+            f"trainer.policy.megatron_config.pipeline_model_parallel_size must be a positive integer, got {pp!r}"
+        )
     if engine.fp8_weight_sync_mode is not None:
         raise ValueError("trainer.enable_isoexec=true does not support generator.inference_engine.fp8_weight_sync_mode")
     if engine.weight_sync_backend not in ("auto", "cuda_ipc", "nccl", "broadcast"):
