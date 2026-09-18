@@ -117,6 +117,8 @@ if args.full_distribution:
     overrides.update(
         {
             "trainer.rollout_logprob_comparison": "full",
+            "trainer.train_batch_size": 1,
+            "trainer.policy_mini_batch_size": 1,
             "generator.inference_engine.logprob_output": "full",
             "generator.inference_engine.gpu_memory_utilization": 0.1,
             "generator.inference_engine.engine_init_kwargs": json.dumps(engine_kwargs),
