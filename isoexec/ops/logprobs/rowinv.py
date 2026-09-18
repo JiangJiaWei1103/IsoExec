@@ -897,6 +897,93 @@ def rowinv_full_logprobs_for_check(logits_fp32: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@torch.no_grad()
+def rowinv_full_logprobs_for_check_sharded(
+    logits_fp32: torch.Tensor,
+    *,
+    vocab_start_index: int,
+    vocab_end_index: int,
+    group,
+) -> torch.Tensor:
+    """Observe THIS RANK'S ``[N, V_local]`` slice of the full rowinv logprob rows at TP>1.
+
+    The denominator is the sampled entry's: a global row max (``all_reduce(MAX)``) and the G fixed
+    leaf sums gathered in leaf order (``all_gather``), folded in the contract's ``combine_order``.
+    Each rank subtracts that global normalizer from its own contiguous vocabulary shard, so the
+    concatenation of all ranks' slices in rank order is exactly the ``[N, V]`` row a TP=1 observer
+    would produce, without materializing it anywhere. ``group=None`` is the TP=1 observer.
+
+    Like the TP=1 observer this is a validation seam: the trainer's production sampled path must
+    already have been admitted, probe-agreed and served under ``group``; nothing here admits, loads
+    a kernel, probes or reports. Every rank of ``group`` must call it with the same row count.
+    """
+    if group is None:
+        return rowinv_full_logprobs_for_check(logits_fp32)
+    if logits_fp32.ndim != 2 or logits_fp32.numel() == 0:
+        raise RuntimeError(
+            f"{BANNER} sharded check observer requires a non-empty [N, V_local] matrix, got shape={tuple(logits_fp32.shape)}"
+        )
+    if logits_fp32.dtype is not torch.float32 or not logits_fp32.is_contiguous():
+        raise RuntimeError(
+            f"{BANNER} sharded check observer requires already-tempered contiguous fp32 logits, "
+            f"got dtype={logits_fp32.dtype} stride={tuple(logits_fp32.stride())}"
+        )
+    group_cache = _GROUP_ADMISSION.get(_group_key(group))
+    if group_cache is None:
+        raise RuntimeError(f"{BANNER} sharded check observer has no prior sampled admission under this TP group")
+    if group_cache["latched_off"]:
+        raise RuntimeError(f"{BANNER} sharded check observer refuses a sampled path that is latched off")
+    if not any(group_cache["verdicts"].values()):
+        raise RuntimeError(f"{BANNER} sharded check observer has no admitted sampled signature")
+    if group_cache["agreed"] is not True:
+        raise RuntimeError(f"{BANNER} sharded check observer requires a probe-agreed sampled path")
+    if group_cache["served"] < 1:
+        raise RuntimeError(f"{BANNER} sharded check observer requires a served production sampled call")
+    kernel = _KERNEL
+    if kernel is None or len(kernel) < 4:
+        raise RuntimeError(f"{BANNER} sharded check observer requires the sampled path's already-loaded kernel")
+    (
+        admitted_on,
+        admitted_env,
+        device_type,
+        device_index,
+        world,
+        rank,
+        shard_vocab,
+        vocab_start,
+        vocab_end,
+        g_leaves,
+        _capability,
+        kernel_available,
+        kernel_error,
+    ) = group_cache["contract"]
+    if not admitted_on or admitted_env != "1" or not kernel_available or kernel_error:
+        raise RuntimeError(f"{BANNER} sharded check observer's recorded sampled contract was not admitted")
+    live_world, live_rank = dist.get_world_size(group=group), dist.get_rank(group=group)
+    if (world, rank) != (live_world, live_rank) or world < 2:
+        raise RuntimeError(
+            f"{BANNER} sharded check observer group mismatch: admitted world={world} rank={rank}, "
+            f"live world={live_world} rank={live_rank}"
+        )
+    if (vocab_start, vocab_end) != (vocab_start_index, vocab_end_index) or logits_fp32.shape[1] != shard_vocab:
+        raise RuntimeError(
+            f"{BANNER} sharded check observer vocabulary differs from sampled admission: "
+            f"admitted=[{vocab_start}, {vocab_end}) shard={shard_vocab} now=[{vocab_start_index}, "
+            f"{vocab_end_index}) shard={logits_fp32.shape[1]}"
+        )
+    if (logits_fp32.device.type, logits_fp32.device.index) != (device_type, device_index):
+        raise RuntimeError(
+            f"{BANNER} sharded check observer device differs from sampled admission: "
+            f"admitted={(device_type, device_index)} now={(logits_fp32.device.type, logits_fp32.device.index)}"
+        )
+    # Ephemeral shape carrier; the masked sampled all_reduce it drives is a harmless extra collective
+    # that every rank issues with the same shape.
+    admit_target = torch.zeros(logits_fp32.shape[0], dtype=torch.int64, device=logits_fp32.device)
+    row_max, leaf_sums, _sampled = _shared_pieces(logits_fp32, admit_target, vocab_start_index, world, group, g_leaves)
+    log_s = _leaf_tree_log_normalizer(leaf_sums, g_leaves, kernel[3])
+    return (logits_fp32 - row_max.unsqueeze(1)) - log_s.unsqueeze(1)
+
+
 def _full_row_fused(x_wide: torch.Tensor, g_leaves: int, temperature: torch.Tensor | None = None) -> torch.Tensor:
     """The steady-state fast path: one kernel, 3 reads + 1 write of [N, V]."""
     full_kernel = _KERNEL[4]

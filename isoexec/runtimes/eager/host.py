@@ -696,6 +696,33 @@ def compute_full_logprobs_for_check(
     return rowinv_full_logprobs_for_check(tempered), temperature_fp32
 
 
+def compute_full_logprobs_for_check_shard(
+    logits_fp32: torch.Tensor,
+    temperature: float | torch.Tensor = 1.0,
+    *,
+    vocab_start_index: int,
+    vocab_end_index: int,
+    group,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This rank's ``[N, V_local]`` slice of the full logprob rows, plus the exact temperature scalar.
+
+    The TP>1 counterpart of :func:`compute_full_logprobs_for_check`: the same production temperature
+    expression, then rowinv's sharded read-only observer (global normalizer, local subtraction).
+    """
+    temperature_fp32 = torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
+    if temperature_fp32.ndim != 0:
+        raise ValueError(f"temperature must be a scalar, got shape={tuple(temperature_fp32.shape)}")
+    if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
+        raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
+    tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
+    from ...ops.logprobs.rowinv import rowinv_full_logprobs_for_check_sharded
+
+    rows = rowinv_full_logprobs_for_check_sharded(
+        tempered, vocab_start_index=vocab_start_index, vocab_end_index=vocab_end_index, group=group
+    )
+    return rows, temperature_fp32
+
+
 def lm_head_slice_identity(h: torch.Tensor) -> torch.Tensor:
     """``logprobs.lm_head_slice:identity``: the trainer scores every row, so the slice is the identity."""
     return h

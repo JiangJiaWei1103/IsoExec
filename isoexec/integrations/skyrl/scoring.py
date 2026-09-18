@@ -230,15 +230,30 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
     if packed_logits.ndim != 2 or bool((predictor_indices >= packed_logits.shape[0]).any()):
         raise Refusal("full_distribution: response-to-packed-logit mapping is out of bounds")
 
-    trainer_rows, _temperature = stage.compute_full_logprobs_for_check(
-        packed_logits[predictor_indices].float().contiguous(),
-        1.0,
-    )
-    selected_engine_rows = engine_rows[selected]
+    shard_check = getattr(stage, "compute_full_logprobs_for_check_shard", None)
+    if shard_check is not None:
+        trainer_rows, _temperature, (vocab_start, vocab_end) = shard_check(
+            packed_logits[predictor_indices].float().contiguous(),
+            1.0,
+        )
+    else:
+        trainer_rows, _temperature = stage.compute_full_logprobs_for_check(
+            packed_logits[predictor_indices].float().contiguous(),
+            1.0,
+        )
+        vocab_start, vocab_end = 0, int(trainer_rows.shape[1])
+    if not (0 <= vocab_start < vocab_end <= vocab_size) or vocab_end - vocab_start != int(trainer_rows.shape[1]):
+        raise Refusal(
+            f"full_distribution: trainer vocabulary slice [{vocab_start}, {vocab_end}) does not fit "
+            f"the engine vocabulary {vocab_size} or the trainer rows {tuple(trainer_rows.shape)}"
+        )
+    # Under tensor parallelism each rank owns one contiguous vocabulary shard and compares it against
+    # the same slice of the engine's full row; the union of the ranks' slices is the whole row.
+    selected_engine_rows = engine_rows[selected][:, vocab_start:vocab_end].contiguous()
     if trainer_rows.shape != selected_engine_rows.shape:
         raise Refusal(
             f"full_distribution: trainer rows {tuple(trainer_rows.shape)} do not match "
-            f"engine rows {tuple(selected_engine_rows.shape)}"
+            f"engine rows {tuple(selected_engine_rows.shape)} for vocabulary slice [{vocab_start}, {vocab_end})"
         )
 
     trainer_cpu = trainer_rows.detach().to(device="cpu", copy=True).contiguous()
@@ -259,9 +274,11 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
             response_columns=response_columns,
             target_columns=target_columns,
             rollout_logprobs=rollout_logprobs,
-            engine_rows=engine_cpu,
+            engine_rows=engine_rows[selected].detach().to(device="cpu", copy=True).contiguous(),
             trainer_rows=trainer_cpu,
             sample_indices=data.get("sample_indices"),
+            vocab_start=vocab_start,
+            vocab_end=vocab_end,
         )
         evidence.record_compare(
             keys=keys,
@@ -274,7 +291,7 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
         selected_index, mismatch = first_mismatch
         raise Refusal(
             "full_distribution.bits: "
-            f"row={selected_index} token={mismatch.first_token} "
+            f"row={selected_index} token={vocab_start + mismatch.first_token} "
             f"trainer=0x{mismatch.trainer_u32:08x} engine=0x{mismatch.engine_u32:08x} "
             f"mismatch_count={mismatch.mismatch_count}"
         )

@@ -197,3 +197,59 @@ def test_evidence_sink_is_inert_without_the_environment_variable(monkeypatch, tm
 
     assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
     assert not list(tmp_path.iterdir())
+
+
+# --- tensor-parallel vocabulary slices ------------------------------------------------------------
+
+
+class _ShardStage:
+    """A fake last stage that owns vocabulary slice [start, end) of V=3, like one TP rank."""
+
+    def __init__(self, start, end):
+        self.start, self.end = start, end
+
+    def compute_full_logprobs_for_check_shard(self, logits, temperature):
+        assert temperature == 1.0
+        return logits[:, self.start : self.end].contiguous(), torch.tensor(1.0), (self.start, self.end)
+
+
+def _shard_case(monkeypatch, start, end):
+    wrapper, logits, data, packed = _case(monkeypatch)
+    monkeypatch.setattr(scoring, "_find_isoexec_stage", lambda actor_module: _ShardStage(start, end))
+    return wrapper, logits, data, packed
+
+
+def test_tp_rank_compares_only_its_vocabulary_slice(monkeypatch, tmp_path):
+    evidence, np = _evidence_env(monkeypatch, tmp_path)
+    wrapper, logits, data, packed = _shard_case(monkeypatch, 0, 2)
+
+    assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
+
+    saved = np.load(tmp_path / "rows" / "rank0000" / "rows-000000.npz")
+    assert saved["trainer"].shape == (3, 2) and saved["engine"].shape == (3, 2)
+    assert int(saved["vocab_start"]) == 0 and int(saved["vocab_end"]) == 2
+    # tokens 1, 2, 2 are sampled: token 1 is owned by this slice, token 2 is not.
+    assert saved["sampled_owner"].tolist() == [True, False, False]
+    assert saved["trainer_sampled_bits"].tolist()[1:] == [0xFFFFFFFF, 0xFFFFFFFF]
+    assert saved["trainer_sampled_bits"][0] == saved["engine_sampled_bits"][0]
+    events = _read_events(tmp_path / "rows" / "rank0000" / "events.jsonl")
+    assert events[0]["vocab_slice"] == [0, 2] and events[0]["vocab_size"] == 2
+
+
+def test_tp_rank_ignores_a_divergence_outside_its_slice_and_refuses_one_inside(monkeypatch, tmp_path):
+    evidence, np = _evidence_env(monkeypatch, tmp_path)
+    wrapper, logits, data, packed = _shard_case(monkeypatch, 0, 2)
+    # Vocabulary entry 2 belongs to the other rank's slice [2, 3): this rank must not see it.
+    data["rollout_full_logprobs"][0, 1, 2] = torch.nextafter(data["rollout_full_logprobs"][0, 1, 2], torch.tensor(0.0))
+    assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
+
+    wrapper, logits, data, packed = _shard_case(monkeypatch, 2, 3)
+    data["rollout_full_logprobs"][0, 1, 2] = torch.nextafter(data["rollout_full_logprobs"][0, 1, 2], torch.tensor(0.0))
+    with pytest.raises(Refusal, match="full_distribution.bits: row=1 token=2 .* mismatch_count=1"):
+        scoring.verify_full_distribution(wrapper, logits, data, packed)
+
+
+def test_tp_slice_must_fit_the_engine_vocabulary(monkeypatch):
+    wrapper, logits, data, packed = _shard_case(monkeypatch, 1, 5)
+    with pytest.raises(Refusal, match="vocabulary slice"):
+        scoring.verify_full_distribution(wrapper, logits, data, packed)

@@ -65,6 +65,9 @@ class RowKeys:
     sampled_logprob_bits: list[int] = field(default_factory=list)
     engine_sampled_bits: list[int] = field(default_factory=list)
     trainer_sampled_bits: list[int] = field(default_factory=list)
+    sampled_owner: list[bool] = field(default_factory=list)
+    vocab_start: int = 0
+    vocab_end: int = 0
 
     def __len__(self) -> int:
         return len(self.token_id)
@@ -81,8 +84,15 @@ def build_row_keys(
     engine_rows: torch.Tensor,
     trainer_rows: torch.Tensor,
     sample_indices: Optional[torch.Tensor],
+    vocab_start: int = 0,
+    vocab_end: Optional[int] = None,
 ) -> RowKeys:
-    """Keys for the selected rows, computed from the same tensors the comparison used."""
+    """Keys for the selected rows, computed from the same tensors the comparison used.
+
+    ``engine_rows`` are the FULL ``[n, V]`` engine rows; ``trainer_rows`` are this rank's
+    ``[n, vocab_end - vocab_start]`` slice (the whole row at TP=1). The trainer's sampled-entry
+    bits are recorded only on the rank whose slice owns the sampled token.
+    """
     seqs = sequences.detach().to("cpu")
     mask = attention_mask.detach().to("cpu").to(torch.bool)
     rows = row_indices.detach().to("cpu").tolist()
@@ -90,6 +100,8 @@ def build_row_keys(
     targets = target_columns.detach().to("cpu").tolist()
     sampled = rollout_logprobs.detach().to("cpu", copy=True).to(torch.float32)
     keys = RowKeys()
+    keys.vocab_start = int(vocab_start)
+    keys.vocab_end = int(vocab_end if vocab_end is not None else engine_rows.shape[1])
     if sample_indices is not None:
         keys.sample_index_scope = "global"
         global_index = sample_indices.detach().to("cpu").tolist()
@@ -109,7 +121,11 @@ def build_row_keys(
         keys.prefix_digest.append(prefix_digest(prefix))
         keys.sampled_logprob_bits.append(int(sampled[row, col].view(torch.int32).item()) & 0xFFFFFFFF)
         keys.engine_sampled_bits.append(int(engine_bits[k, token].item()) & 0xFFFFFFFF)
-        keys.trainer_sampled_bits.append(int(trainer_bits[k, token].item()) & 0xFFFFFFFF)
+        owner = keys.vocab_start <= token < keys.vocab_end
+        keys.sampled_owner.append(bool(owner))
+        keys.trainer_sampled_bits.append(
+            (int(trainer_bits[k, token - keys.vocab_start].item()) & 0xFFFFFFFF) if owner else 0xFFFFFFFF
+        )
     return keys
 
 
@@ -191,6 +207,9 @@ class FullDistributionEvidence:
             sampled_logprob_bits=np.asarray(keys.sampled_logprob_bits, dtype=np.uint32),
             engine_sampled_bits=np.asarray(keys.engine_sampled_bits, dtype=np.uint32),
             trainer_sampled_bits=np.asarray(keys.trainer_sampled_bits, dtype=np.uint32),
+            sampled_owner=np.asarray(keys.sampled_owner, dtype=np.bool_),
+            vocab_start=np.asarray(keys.vocab_start, dtype=np.int64),
+            vocab_end=np.asarray(keys.vocab_end, dtype=np.int64),
         )
         with open(path, "rb") as fh:
             sha = hashlib.sha256(fh.read()).hexdigest()
@@ -213,6 +232,7 @@ class FullDistributionEvidence:
                 "sha256": sha,
                 "rows": int(trainer_rows.shape[0]),
                 "vocab_size": int(trainer_rows.shape[1]),
+                "vocab_slice": [keys.vocab_start, keys.vocab_end],
                 "key_schema_version": KEY_SCHEMA_VERSION,
                 "sample_index_scope": keys.sample_index_scope,
                 "temperature_float32_bits": TEMPERATURE_ONE_BITS,

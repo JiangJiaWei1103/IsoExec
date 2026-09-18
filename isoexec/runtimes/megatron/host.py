@@ -420,6 +420,33 @@ class IsoExecModel(MegatronModule):
 
         return compute_full_logprobs_for_check(logits_fp32, temperature)
 
+    def compute_full_logprobs_for_check_shard(
+        self, logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int]]:
+        """This rank's slice of the full-distribution check rows: ``(rows [N, V_local], temperature, (start, end))``.
+
+        At TP=1 it is :meth:`compute_full_logprobs_for_check` with bounds ``(0, V)``; at TP>1 the
+        rows are normalized with the sampled path's global denominator over the TP group and only
+        this rank's contiguous vocabulary shard is returned. Every TP rank must call it for the same
+        rows (SkyRL replicates the micro-batch across TP ranks).
+        """
+        if not self.post_process:
+            raise RuntimeError("compute_full_logprobs_for_check_shard is a last-stage operation (no head on this stage)")
+        placement = getattr(self.unified, "placement", None)
+        tp_size = int(placement.tp.size) if placement is not None else 1
+        shard_vocab = int(logits_fp32.shape[1])
+        if tp_size == 1:
+            rows, temperature_fp32 = self.compute_full_logprobs_for_check(logits_fp32, temperature)
+            return rows, temperature_fp32, (0, shard_vocab)
+        tp_rank = int(placement.tp.rank)
+        start, end = tp_rank * shard_vocab, (tp_rank + 1) * shard_vocab
+        from ..eager.host import compute_full_logprobs_for_check_shard
+
+        rows, temperature_fp32 = compute_full_logprobs_for_check_shard(
+            logits_fp32, temperature, vocab_start_index=start, vocab_end_index=end, group=placement.tp.group
+        )
+        return rows, temperature_fp32, (start, end)
+
     def shared_embedding_or_output_weight(self) -> torch.Tensor | None:
         """mcore's ABI name for "the weight the embedding group keeps in sync across PP stages".
 

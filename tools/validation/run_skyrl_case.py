@@ -427,6 +427,7 @@ def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: in
             expected.setdefault(rec["global_step"], set()).add(key)
             expected_meta[key] = row
     verified: dict[int, set[tuple]] = {}
+    slices: dict[tuple, set[tuple]] = {}
     duplicates = 0
     mismatched_rows = 0
     nonfinite_rows = 0
@@ -448,7 +449,10 @@ def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: in
             data = np.load(rank_dir / ev["file"])
             t = data["trainer"]
             e = data["engine"]
-            if t.shape != e.shape or t.shape[1] != vocab_size:
+            v_start = int(data["vocab_start"]) if "vocab_start" in data.files else 0
+            v_end = int(data["vocab_end"]) if "vocab_end" in data.files else vocab_size
+            owner = data["sampled_owner"] if "sampled_owner" in data.files else np.ones(t.shape[0], dtype=bool)
+            if t.shape != e.shape or t.shape[1] != v_end - v_start or not (0 <= v_start < v_end <= vocab_size):
                 width_violations += 1
             step = ev["context"].get("global_step")
             for i in range(t.shape[0]):
@@ -461,6 +465,8 @@ def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: in
                     mismatched_rows += 1
                 if data["sampled_logprob_bits"][i] != data["engine_sampled_bits"][i]:
                     sampled_disagree += 1
+                if owner[i] and data["trainer_sampled_bits"][i] != data["engine_sampled_bits"][i]:
+                    sampled_disagree += 1
                 key = (
                     step,
                     int(data["sample_index"][i]),
@@ -469,12 +475,26 @@ def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: in
                     str(data["prefix_digest"][i]),
                 )
                 bucket = verified.setdefault(step, set())
-                if key in bucket:
-                    duplicates += 1
                 bucket.add(key)
+                slice_set = slices.setdefault(key, set())
+                if (v_start, v_end) in slice_set:
+                    duplicates += 1
+                slice_set.add((v_start, v_end))
+
+    # A key is covered only when its verified vocabulary slices tile [0, V) exactly.
+    def _tiles(key) -> bool:
+        parts = sorted(slices.get(key, ()))
+        pos = 0
+        for a, b in parts:
+            if a != pos:
+                return False
+            pos = b
+        return pos == vocab_size and bool(parts)
+
+    uncovered = [k for k in slices if not _tiles(k)]
     steps = sorted(set(expected) | set(verified))
     per_step = {}
-    all_equal = True
+    all_equal = not uncovered
     for step in steps:
         exp = expected.get(step, set())
         got = verified.get(step, set())
@@ -506,6 +526,8 @@ def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: in
         "sampled_disagreements": sampled_disagree,
         "duplicate_keys": duplicates,
         "width_violations": width_violations,
+        "keys_without_full_vocab_coverage": len(uncovered),
+        "vocab_slices_seen": sorted({sl for v in slices.values() for sl in v}),
         "coverage_exact": all_equal,
         "bit_exact": mismatched_rows == 0 and rows_checked > 0,
     }
@@ -629,6 +651,9 @@ def main() -> int:
     data_cfg = (case or {}).get("data") or {}
     ncfg = (case or {}).get("negative_control") or {"kind": "bitflip", "sample_index": 0, "expected_owner_rank": 0}
     dense_dp = int(topo["trainer"]["dense_DP"])
+    trainer_tp = int(topo["trainer"].get("TP", 1))
+    # Last-stage trainer ranks that produce rows: every TP rank of every DP replica (PP stays 1).
+    trainer_ranks = dense_dp * trainer_tp
 
     if not args.out.resolve().is_relative_to(pathlib.Path("/mnt/local_store").resolve()):
         raise ValueError("Output must be under /mnt/local_store")
@@ -690,7 +715,9 @@ def main() -> int:
         nroot.mkdir(parents=True, exist_ok=True)
         nenv = dict(base_env)
         nenv["ISOEXEC_VALIDATION_DUMP_DIR"] = str(nroot / "driver")
-        nenv["ISOEXEC_VALIDATION_INJECT_BITFLIP"] = f"{int(ncfg.get('sample_index', 0))}:auto:auto"
+        nenv["ISOEXEC_VALIDATION_INJECT_BITFLIP"] = (
+            f"{int(ncfg.get('sample_index', 0))}:auto:{ncfg.get('vocab_index', 'auto')}"
+        )
         nenv["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(nroot / "rows")
         noverrides = overrides_for(args, model, root / "train.json", nroot, 1, n_prompts, topo, placement, data_cfg)
         write_json(nroot / "argv.json", noverrides)
@@ -724,7 +751,7 @@ def main() -> int:
         )
         expected_owner = int(ncfg.get("expected_owner_rank", 0))
         owner_ok = refusing_ranks == [expected_owner]
-        others_ok = dense_dp == 1 or (len(clean_ranks) == dense_dp - 1 and expected_owner not in clean_ranks)
+        others_ok = trainer_ranks == 1 or (len(clean_ranks) == trainer_ranks - 1 and expected_owner not in clean_ranks)
         negative = {
             "exit_code": ncode,
             "injection": injection,
@@ -815,8 +842,13 @@ def main() -> int:
     )
     notes["worker_isoexec_files"] = worker_files
     trained_ranks = sorted({r for r, m in parsed["dp_rank_microbatches"] if m > 0})
-    predicates["trainer_rank_count_matches_dp"] = bool(recon and recon["ranks_with_rows"] == dense_dp)
-    predicates["rank_sample_ownership_disjoint"] = bool(recon and recon["rank_samples_disjoint"])
+    predicates["trainer_rank_count_matches_dp"] = bool(recon and recon["ranks_with_rows"] == trainer_ranks)
+    # Across DP replicas samples are disjoint; across TP ranks the same samples appear with
+    # different vocabulary slices, and the slice tiling check (coverage_exact_per_step) covers that.
+    predicates["rank_sample_ownership_disjoint"] = bool(recon and (trainer_tp > 1 or recon["rank_samples_disjoint"]))
+    predicates["tp_slices_tile_vocabulary"] = bool(
+        recon and recon["keys_without_full_vocab_coverage"] == 0 and len(recon["vocab_slices_seen"]) == trainer_tp
+    )
     predicates["all_dp_ranks_trained"] = (dense_dp == 1) or (trained_ranks == list(range(dense_dp)))
     notes["dp_rank_microbatches"] = parsed["dp_rank_microbatches"]
     notes["engine_worker_pids"] = sorted({c["pid"] for c in parsed["rowinv_census"]})
