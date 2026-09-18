@@ -239,7 +239,7 @@ def overrides_for(
         "trainer.rollout_logprob_comparison": "full",
         "trainer.policy.model.path": str(model),
         "trainer.strategy": "megatron",
-        "trainer.placement.colocate_all": "true",
+        "trainer.placement.colocate_all": "true" if placement.get("colocate_all", True) else "false",
         "trainer.placement.asymmetric_colocation": "true" if placement.get("asymmetric_colocation") else "false",
         "trainer.placement.policy_num_gpus_per_node": policy_gpus,
         "trainer.placement.ref_num_gpus_per_node": policy_gpus,
@@ -316,9 +316,31 @@ def parse_log(text: str) -> dict[str, Any]:
     ]
     refusal = REFUSAL_RE.search(text)
     dp_lines = [(int(r), int(m)) for r, m in re.findall(r"dp_rank=(\d+) microbatches_this_step=(\d+)", text)]
+    # Per-replica attribution: every vLLM server actor logs its own HTTP lines and every engine
+    # worker its own rowinv census; steps are delimited by the driver's generate timers.
+    step = 0
+    generate_by_server: dict[str, dict[int, int]] = {}
+    census_by_worker: dict[str, dict[int, int]] = {}
+    applied_by_version: dict[str, set] = {}
+    for line in text.splitlines():
+        if "Started: 'generate'" in line:
+            step += 1
+        m = re.search(r"\(VLLMServerActor pid=(\d+)\).*\"POST /skyrl/v1/generate HTTP/1.1\" 200", line)
+        if m:
+            generate_by_server.setdefault(m.group(1), {}).setdefault(step, 0)
+            generate_by_server[m.group(1)][step] += 1
+        m = CENSUS_RE.search(line)
+        if m:
+            census_by_worker.setdefault(m.group(1), {})[step] = int(m.group(3))
+        m = re.search(r"\[ISOEXEC-WEIGHTS\] applied version=(\S+) sha256=[0-9a-f]+ pid=(\d+)", line)
+        if m:
+            applied_by_version.setdefault(m.group(1), set()).add(m.group(2))
     return {
         "training_done": "Training done!" in text,
         "dp_rank_microbatches": dp_lines,
+        "generate_by_server": generate_by_server,
+        "census_by_worker": census_by_worker,
+        "applied_pids_by_version": {k: sorted(v) for k, v in applied_by_version.items()},
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
         "weights": weights,
@@ -798,6 +820,27 @@ def main() -> int:
     predicates["all_dp_ranks_trained"] = (dense_dp == 1) or (trained_ranks == list(range(dense_dp)))
     notes["dp_rank_microbatches"] = parsed["dp_rank_microbatches"]
     notes["engine_worker_pids"] = sorted({c["pid"] for c in parsed["rowinv_census"]})
+    engine_dp = int(topo["inference"].get("DP", 1)) * int(topo["inference"].get("num_engines", 1))
+    servers = parsed["generate_by_server"]
+    steps_seen = sorted({st for counts in servers.values() for st in counts})
+    predicates["engine_replica_count_matches_dp"] = len(servers) == engine_dp
+    predicates["every_replica_served_every_step"] = (
+        bool(servers)
+        and len(steps_seen) >= args.iterations
+        and all(counts.get(st, 0) > 0 for counts in servers.values() for st in steps_seen)
+    )
+    workers_served = {
+        pid: [c for st, c in sorted(counts.items())] for pid, counts in parsed["census_by_worker"].items()
+    }
+    predicates["every_replica_worker_served_rows"] = len(workers_served) == engine_dp and all(
+        v and v[-1] > 0 for v in workers_served.values()
+    )
+    predicates["every_replica_applied_every_version"] = bool(parsed["applied_pids_by_version"]) and all(
+        len(pids) == engine_dp for pids in parsed["applied_pids_by_version"].values()
+    )
+    notes["generate_by_server"] = servers
+    notes["census_by_worker"] = parsed["census_by_worker"]
+    notes["applied_pids_by_version"] = parsed["applied_pids_by_version"]
 
     # 7. changed weights
     weights = None
@@ -846,6 +889,9 @@ def main() -> int:
                 "samples_by_rank": (recon or {}).get("samples_by_rank"),
                 "dp_rank_microbatches": parsed["dp_rank_microbatches"],
                 "engine_worker_pids": notes["engine_worker_pids"],
+                "generate_by_server": notes["generate_by_server"],
+                "census_by_worker": notes["census_by_worker"],
+                "applied_pids_by_version": notes["applied_pids_by_version"],
             },
             "config_hash": sha256_bytes(json.dumps(poverrides, sort_keys=True).encode()),
             "data_hash": data_info["sha256"],
