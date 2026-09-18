@@ -29,10 +29,6 @@ def resolve(cfg):
         "trainer.mtp.enabled": (trainer.mtp.enabled, False),
         "trainer.fused_lm_head_logprob": (trainer.fused_lm_head_logprob, False),
         "generator.inference_engine.expert_parallel_size": (engine.expert_parallel_size, 1),
-        "trainer.policy.megatron_config.context_parallel_size": (
-            trainer.policy.megatron_config.context_parallel_size,
-            1,
-        ),
         "trainer.policy.megatron_config.moe_enable_routing_replay": (
             trainer.policy.megatron_config.moe_enable_routing_replay,
             False,
@@ -53,6 +49,13 @@ def resolve(cfg):
     if not isinstance(engine_pp, int) or isinstance(engine_pp, bool) or engine_pp < 1:
         raise ValueError(
             f"generator.inference_engine.pipeline_parallel_size must be a positive integer, got {engine_pp!r}"
+        )
+    # Context parallelism: degree 1 or 2 (``megatron.validate_mesh`` and the Placement say why); the
+    # model-dependent half -- dense softmax-attention rows only -- is judged by shard() on the rows.
+    cp = trainer.policy.megatron_config.context_parallel_size
+    if cp not in (1, 2) or isinstance(cp, bool):
+        raise ValueError(
+            f"trainer.enable_isoexec=true requires trainer.policy.megatron_config.context_parallel_size in (1, 2), got {cp!r}"
         )
     pp = trainer.policy.megatron_config.pipeline_model_parallel_size
     if not isinstance(pp, int) or isinstance(pp, bool) or pp < 1:

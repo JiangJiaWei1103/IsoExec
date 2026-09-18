@@ -253,3 +253,77 @@ def test_tp_slice_must_fit_the_engine_vocabulary(monkeypatch):
     wrapper, logits, data, packed = _shard_case(monkeypatch, 1, 5)
     with pytest.raises(Refusal, match="vocabulary slice"):
         scoring.verify_full_distribution(wrapper, logits, data, packed)
+
+
+# ---- context parallelism: a row belongs to the CP rank that holds its predictor token -------------------
+
+
+class _CpStage(_Stage):
+    def __init__(self, rank: int):
+        cp = SimpleNamespace(size=2, rank=rank, group=object())
+        self.unified = SimpleNamespace(placement=SimpleNamespace(cp=cp))
+
+
+def _cp_case(monkeypatch, rank: int):
+    """Two sequences of 6 and 5 real tokens, padded to 8 each (tp=1, cp=2: multiples of 4), three
+    response tokens each. Global logits carry a unique row per packed position; each CP rank is handed
+    only its zigzag slice of them."""
+    from isoexec.ops.collectives.cp_layout import local_to_global
+
+    monkeypatch.setattr(scoring, "_find_isoexec_stage", lambda actor_module: _CpStage(rank))
+    sequences = torch.tensor([[1, 2, 3, 4, 5, 6], [0, 7, 8, 9, 10, 11]], dtype=torch.long)
+    attention_mask = torch.tensor([[1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 1]], dtype=torch.long)
+    mask = torch.ones((2, 3), dtype=torch.float32)
+    cu = [0, 8, 16]
+    global_logits = torch.arange(16 * 3, dtype=torch.float32).reshape(16, 3) / 7.0
+    # predictor of (sample s, response col c) sits at packed index cu[s] + (real_len - 3 + c) - 1
+    rollout_rows = torch.zeros((2, 3, 3), dtype=torch.float32)
+    predictors = {}
+    for s, real in enumerate((6, 5)):
+        for c in range(3):
+            g = cu[s] + (real - 3 + c) - 1
+            predictors[(s, c)] = g
+            rollout_rows[s, c] = global_logits[g]
+    mine = local_to_global(cu, 2, rank)
+    data = {
+        "sequences": sequences,
+        "attention_mask": attention_mask,
+        "rollout_full_logprobs": rollout_rows,
+        "full_logprob_mask": mask,
+        "rollout_logprobs": torch.zeros((2, 3), dtype=torch.float32),
+        "sub_seq_lengths_list": None,
+    }
+    packed = SimpleNamespace(cu_seqlens_q_padded=torch.tensor(cu, dtype=torch.int32))
+    wrapper = SimpleNamespace(actor_module=[object()])
+    owned = sorted(key for key, g in predictors.items() if g in mine)
+    return wrapper, global_logits[mine].unsqueeze(0), data, packed, owned
+
+
+def test_context_parallel_ranks_verify_disjoint_rows_that_tile_the_selection(monkeypatch):
+    counts, owned_all = [], []
+    for rank in (0, 1):
+        wrapper, local_logits, data, packed, owned = _cp_case(monkeypatch, rank)
+        counts.append(scoring.verify_full_distribution(wrapper, local_logits, data, packed))
+        owned_all.append(owned)
+        assert counts[-1] == len(owned)
+    assert sum(counts) == 6 and not set(owned_all[0]) & set(owned_all[1])
+    assert all(owned_all), "the fixture must give BOTH ranks rows, or the test proves nothing about one of them"
+
+
+def test_a_context_parallel_rank_refuses_a_flip_in_its_own_row_and_ignores_the_other_ranks(monkeypatch):
+    wrapper, local_logits, data, packed, owned = _cp_case(monkeypatch, 1)
+    other = _cp_case(monkeypatch, 0)[4]
+    monkeypatch.setattr(scoring, "_find_isoexec_stage", lambda actor_module: _CpStage(1))
+    s, c = other[0]
+    data["rollout_full_logprobs"][s, c, 1] += 1.0  # a row rank 0 owns: rank 1 must not see it
+    assert scoring.verify_full_distribution(wrapper, local_logits, data, packed) == len(owned)
+    s, c = owned[0]
+    data["rollout_full_logprobs"][s, c, 1] += 1.0
+    with pytest.raises(Refusal, match="full_distribution.bits"):
+        scoring.verify_full_distribution(wrapper, local_logits, data, packed)
+
+
+def test_context_parallel_logits_of_the_wrong_length_refuse(monkeypatch):
+    wrapper, local_logits, data, packed, _ = _cp_case(monkeypatch, 0)
+    with pytest.raises(Refusal, match="context-parallel layout"):
+        scoring.verify_full_distribution(wrapper, local_logits[:, :-1], data, packed)

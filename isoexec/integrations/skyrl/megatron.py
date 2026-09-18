@@ -37,8 +37,18 @@ def isoexec_placement_spec(tp, ep=1, dp=1, *, side="trainer", etp=None):
 def validate_mesh(worker, mc, lora_config):
     if lora_config is not None:
         raise ValueError("trainer.enable_isoexec does not support trainer.policy.model.lora")
-    if mc.context_parallel_size != 1:
-        raise ValueError("trainer.enable_isoexec requires context_parallel_size=1")
+    # Context parallelism is a trainer layout of the token stream (ops/collectives/cp_gather.py): degree
+    # 2 only (the attention gather's adjoint SUM is order-free only for two contributors), and only
+    # for dense softmax-attention models -- shard() judges the model's rows and refuses GDN / MLA /
+    # MoE rows by name. Expert parallelism is refused here because its mesh rule counts DP replicas.
+    cp = mc.context_parallel_size
+    if cp not in (1, 2):
+        raise ValueError(f"trainer.enable_isoexec admits context_parallel_size 1 or 2, got {cp!r}")
+    if cp == 2 and mc.expert_model_parallel_size != 1:
+        raise ValueError(
+            "trainer.enable_isoexec: context_parallel_size=2 with expert_model_parallel_size="
+            f"{mc.expert_model_parallel_size} is unqualified (expert dispatch under a CP-cut token set)"
+        )
     # Pipeline stages are host-owned (HostTopology -> stage_rows; pre/post_process on the stage
     # module); weight sync and the HF export complete the stream across stages (sync.pp_gather).
     # A tied embedding/head across stages is refused by the host at build (A40).
@@ -49,6 +59,17 @@ def validate_mesh(worker, mc, lora_config):
         raise ValueError(f"expert_tensor_parallel_size={etp} must be {expected} for expert_model_parallel_size={ep}")
     if ep > 1 and tp * mpu.get_data_parallel_world_size(with_context_parallel=False) != ep:
         raise ValueError("expert_model_parallel_size must equal tensor_model_parallel_size * data_parallel_size")
+
+
+def _context_parallel_axis():
+    """The live CP axis WITH its group at cp > 1 (the attention gather communicates on it); the
+    trivial axis otherwise, so a CP=1 placement is exactly what it was."""
+    from isoexec.schema import Axis
+
+    size = int(mpu.get_context_parallel_world_size())
+    if size == 1:
+        return Axis(1, 0, None)
+    return Axis(size, int(mpu.get_context_parallel_rank()), mpu.get_context_parallel_group())
 
 
 def validate_model_options(mc):
@@ -148,7 +169,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         dp=dp_axis,
         pp=pp_axis,
         etp=tp_axis if ep == 1 else Axis(1, 0, None),
-        cp=Axis(int(mpu.get_context_parallel_world_size()), int(mpu.get_context_parallel_rank()), None),
+        cp=_context_parallel_axis(),
         host_groups=mpu_process_groups(),
         # IsoExec's own sequence-parallel layout, requested through transformer_config_kwargs
         # (validate_model_options); SkyRL's provider-level "SP whenever TP > 1" never applies here

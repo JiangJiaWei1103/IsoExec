@@ -49,9 +49,8 @@ def test_the_table_keeps_the_attention_binding_and_gains_the_registered_gather()
 
 
 def test_the_gather_is_registered_and_placement_scoped():
-    from isoexec.checks.execution import PLACEMENT_SCOPED, execution_digest
+    from isoexec.checks.execution import PLACEMENT_SCOPED, execution_digest, execution_view
     from isoexec.core.registry_build import build_registry
-    from isoexec.models import precision_for
     from isoexec.runtimes.eager.host import trainer_op_table
 
     assert CP_GATHER in PLACEMENT_SCOPED
@@ -61,8 +60,10 @@ def test_the_gather_is_registered_and_placement_scoped():
     sharded = P.sharded_op_table(table, placement, P.validate_placement(placement, table))
     registry = build_registry()
     assert "all_gather_unzigzag_fwd_sum_rs_bwd" in set(registry.get_op("collectives.cp_gather").impls)
-    try:
-        precision = precision_for(cfg, "bf16_cublaslt")
-    except Exception:  # a synthetic config publishes no precision variant: the digest half is the GPU gates'
-        return
-    assert execution_digest(sharded, precision, registry) == execution_digest(table, precision, registry)
+    # The digest is sha256 over the table's execution view and the precision map. The precision map is
+    # the caller's and is the same object on both sides, so the view is the half a CP table could
+    # move: the gather is placement scoped (absent from the view) and the wrapped attention core keeps
+    # its impl id and pins.
+    assert CP_GATHER not in execution_view(sharded, registry)
+    assert execution_view(sharded, registry) == execution_view(table, registry)
+    assert execution_digest(sharded, {}, registry) == execution_digest(table, {}, registry)

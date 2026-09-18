@@ -37,10 +37,17 @@ def _isoexec_logprobs_packed_sequences(
         _packed_subseq_row_indices_offsets_and_lens,
     )
 
+    # Context parallelism: the logits are this CP rank's tokens (zigzag slice), the targets and the
+    # boundaries are GLOBAL. Exactly SkyRL's own CP branch (``model_utils.from_parallel_logits_to_
+    # logprobs_packed_sequences``): pick this rank's rolled targets by the owner/local-index map, score
+    # locally through the unified chain, then restore the global packed order with SkyRL's gather --
+    # whose backward SELECTS this rank's entries (no CP sum: the loss is already per-token).
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
+    cp_rank = 0 if cp_group is None else torch.distributed.get_rank(cp_group)
     if cp_size > 1:
-        raise NotImplementedError(
-            f"enable_isoexec=true with context_parallel_size={cp_size}: the unified host builds ONE SequenceContext per microbatch from cu_seqlens (un-split), so a CP-sharded logprob has no counterpart here. The worker refuses CP>1 before the build; this is the second gate."
+        from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
+            _packed_cp_rank_and_local_indices,
+            allgather_cp_sharded_packed_tensor,
         )
     vocab_parallel_logits = vocab_parallel_logits.squeeze(0)
     target = target.squeeze(0)
@@ -52,6 +59,19 @@ def _isoexec_logprobs_packed_sequences(
     )
     next_offsets = torch.remainder(seq_offsets + 1, seq_lens_padded[seq_indices])
     rolled_targets = target[cu_seqlens_padded[seq_indices] + next_offsets]
+    if cp_size > 1:
+        owner, local_index = _packed_cp_rank_and_local_indices(
+            cu_seqlens_padded, seq_indices, seq_offsets, seq_lens_padded, cp_size
+        )
+        if int(vocab_parallel_logits.shape[0]) * cp_size != int(target.shape[0]):
+            raise ValueError(
+                f"context parallel scoring: {int(vocab_parallel_logits.shape[0])} local logit rows x cp={cp_size} "
+                f"!= {int(target.shape[0])} packed targets"
+            )
+        mine = owner == cp_rank
+        local_targets = torch.empty(target.shape[0] // cp_size, dtype=target.dtype, device=target.device)
+        local_targets[local_index[mine]] = rolled_targets[mine]
+        rolled_targets = local_targets
     seq_len_local = int(vocab_parallel_logits.shape[0])
     use_chunked = chunk_size is not None and int(chunk_size) < seq_len_local
     step = seq_len_local if not use_chunked else int(chunk_size)
@@ -61,6 +81,8 @@ def _isoexec_logprobs_packed_sequences(
     probs = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
     if probs.dim() != 1:
         raise ValueError(f"expected 1D per-token logprobs from the unified chain, got shape {tuple(probs.shape)}")
+    if cp_size > 1:
+        probs = allgather_cp_sharded_packed_tensor(probs, cu_seqlens_padded, cp_group)
     out_logprobs = torch.zeros((batch_size, unpacked_seqlen - 1), dtype=probs.dtype, device=probs.device)
     _, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
         cu_seqlens_padded, probs.shape[0], probs.device
@@ -227,6 +249,30 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
         raise Refusal("full_distribution: packed sequence ledger does not match the SkyRL batch")
     predictor_indices = cu_seqlens[row_indices] + target_ordinals - 1
     packed_logits = logits.squeeze(0)
+    cp = getattr(getattr(getattr(stage, "unified", None), "placement", None), "cp", None)
+    if cp is not None and int(cp.size) > 1:
+        # CONTEXT PARALLELISM: ``packed_logits`` holds this CP rank's tokens only. A selected row is
+        # compared by the rank that OWNS its predictor token, at that token's LOCAL index; the other
+        # CP ranks skip it and compare their own. The ranks' key sets are disjoint and their union is
+        # the driver's expected set (the campaign verifier unions ranks). A rank may own none.
+        from isoexec.ops.collectives.cp_gather import layout_for
+
+        layout = layout_for(packed_seq_params.cu_seqlens_q_padded, int(cp.size), int(cp.rank))
+        if int(cu_seqlens[-1]) != layout.total or packed_logits.ndim != 2 or packed_logits.shape[0] != layout.local:
+            raise Refusal(
+                f"full_distribution: context-parallel layout ({layout.total} global / {layout.local} local tokens) "
+                f"does not match the packed ledger ({int(cu_seqlens[-1])}) or the logits {tuple(packed_logits.shape)}"
+            )
+        # ``perm[g]`` is the slot of GLOBAL token g in the rank-ordered gather (rank * local + local index).
+        slot = layout.perm.to(predictor_indices.device)[predictor_indices]
+        owned = torch.div(slot, layout.local, rounding_mode="floor") == int(cp.rank)
+        if not bool(owned.any()):
+            return 0
+        coordinates, row_indices = coordinates[owned], row_indices[owned]
+        response_columns, target_columns = response_columns[owned], target_columns[owned]
+        predictor_indices = torch.remainder(slot[owned], layout.local)
+        selected = torch.zeros_like(selected)
+        selected[row_indices, response_columns] = True
     if packed_logits.ndim != 2 or bool((predictor_indices >= packed_logits.shape[0]).any()):
         raise Refusal("full_distribution: response-to-packed-logit mapping is out of bounds")
 

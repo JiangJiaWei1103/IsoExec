@@ -91,9 +91,19 @@ class HostTopology:
     #: parameter consumed ON that stream (the row norms, the final norm) sees only this rank's
     #: tokens and its gradient is a per-rank partial -- see ``param_attributes``.
     sp: bool = False
+    #: ``Placement.cp``: context parallelism replicates every parameter over the CP group (each CP
+    #: rank sees a different token slice), so for checkpoint purposes a CP rank is one more REPLICA.
+    cp_rank: int = 0
+    cp_size: int = 1
+
+    @property
+    def replica_rank(self) -> int:
+        """The index of this rank among the ranks that hold the SAME parameter bytes through data
+        movement alone: dense DP x CP, DP-major (``dp_rank`` itself at cp == 1)."""
+        return self.dp_rank * self.cp_size + self.cp_rank
 
     def __post_init__(self) -> None:
-        for axis in ("tp", "pp", "dp", "ep", "etp", "expt_tp"):
+        for axis in ("tp", "pp", "dp", "ep", "etp", "expt_tp", "cp"):
             size, rank = getattr(self, f"{axis}_size"), getattr(self, f"{axis}_rank")
             if size < 1 or not (0 <= rank < size):
                 raise ValueError(f"HostTopology: {axis}_rank={rank} out of range for {axis}_size={size}")
@@ -126,6 +136,8 @@ class HostTopology:
             ),
             expt_tp_rank=placement.etp.rank,
             expt_tp_size=placement.etp.size,
+            cp_rank=placement.cp.rank,
+            cp_size=placement.cp.size,
         )
 
 
@@ -373,12 +385,12 @@ def replica_id(
     * replicated -> ``(0, tp, dp)``: every TP rank holds the same bytes.
     """
     if tie_role == "replica":
-        return (1, 0, topo.dp_rank)
+        return (1, 0, topo.replica_rank)
     if axis.kind in TP_KINDS:
-        return (0, 0, topo.dp_rank)
+        return (0, 0, topo.replica_rank)
     if axis.kind == "expert":
-        return (0, 0, topo.dp_rank if expert_tp_split else topo.expt_dp_rank)
-    return (0, topo.tp_rank, topo.dp_rank)
+        return (0, 0, topo.replica_rank if expert_tp_split else topo.expt_dp_rank)
+    return (0, topo.tp_rank, topo.replica_rank)
 
 
 def tp_rank_offsets(

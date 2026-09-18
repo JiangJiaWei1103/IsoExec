@@ -82,10 +82,14 @@ def test_trainer_pipeline_parallelism_is_left_to_the_mesh_validator(monkeypatch)
         cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = bad
         with pytest.raises(ValueError, match="pipeline_model_parallel_size"):
             resolve(cfg)
+    # Context parallelism resolves at degree 2 (shard() judges the model's rows); other degrees refuse.
     cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 2
     cfg.trainer.policy.megatron_config.context_parallel_size = 2
-    with pytest.raises(ValueError, match="context_parallel_size"):
-        resolve(cfg)
+    assert resolve(cfg).engine_tp == 4
+    for bad in (0, 3, 4, True, "2", None):
+        cfg.trainer.policy.megatron_config.context_parallel_size = bad
+        with pytest.raises(ValueError, match="context_parallel_size in \\(1, 2\\)"):
+            resolve(cfg)
 
 
 def test_full_distribution_mode_is_forwarded_to_isoexec(monkeypatch):

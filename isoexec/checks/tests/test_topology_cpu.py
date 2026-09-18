@@ -169,6 +169,24 @@ def test_engine_pipeline_stages_are_under_qualification_not_admitted():
         check_topology(resolved_topology("vllm", arch="sm90", vllm_config=_Deeper()), qualifying=True)
 
 
+def test_trainer_context_parallelism_is_under_qualification_at_degree_two():
+    class _Cp2:
+        tp = _Axis(1)
+        cp = _Axis(2)
+
+    cp2 = resolved_topology("megatron", arch="sm90", placement=_Cp2())
+    assert cp2.envelope == ("megatron", "sm90", 1, 1, 1, 1, 2)
+    with pytest.raises(Refusal, match="under qualification"):
+        check_topology(cp2)
+    assert check_topology(cp2, qualifying=True) is cp2
+
+    class _Cp4(_Cp2):
+        cp = _Axis(4)
+
+    with pytest.raises(Refusal):
+        check_topology(resolved_topology("megatron", arch="sm90", placement=_Cp4()), qualifying=True)
+
+
 def test_only_one_source_may_be_given():
     with pytest.raises(Refusal, match="more than one source"):
         resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig(), placement=_Placement())

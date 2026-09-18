@@ -608,6 +608,38 @@ def test_a_non_first_stage_takes_the_packed_length_from_cu_seqlens_not_from_the_
     assert T == 36 and seq.input_ids is not None and int(seq.input_ids.numel()) == 36
 
 
+def test_context_parallel_sequence_context_keeps_global_boundaries_and_local_positions(tiny):
+    """CP=2: the model sees this rank's zigzag tokens and the GLOBAL padded boundaries. The token count
+    is local, the positions are the global positions of the local tokens, the boundaries (what the
+    attention seam calls the unchanged core with) stay global, and the layout is registered on them."""
+    import types
+
+    from isoexec.ops.collectives.cp_gather import layout_for
+    from isoexec.ops.collectives.cp_layout import local_positions
+
+    cfg = tiny["tiny_dense"]
+    cu = torch.tensor([0, 8, 20], dtype=torch.int32)
+    psp = types.SimpleNamespace(qkv_format="thd", cu_seqlens_q_padded=cu, cu_seqlens_q=cu)
+    for rank in (0, 1):
+        stage = _meta_host(cfg)
+        stage.unified.placement = types.SimpleNamespace(
+            cp=types.SimpleNamespace(size=2, rank=rank, group=object()), sp=False, tp=types.SimpleNamespace(size=1, rank=0)
+        )
+        seq, T = stage._sequence_context(torch.zeros((1, 10), dtype=torch.long), psp)
+        assert T == 10 and seq.cu_seqlens is cu and seq.max_q == 12
+        assert seq.positions.tolist() == local_positions([0, 8, 20], 2, rank)
+        assert layout_for(cu, 2, rank).local == 10
+        with pytest.raises(ValueError, match="over cp=2 is 10 local tokens != packed length 20"):
+            stage._sequence_context(torch.zeros((1, 20), dtype=torch.long), psp)
+
+
+def test_a_context_parallel_rank_is_one_more_checkpoint_replica():
+    topo = HostTopology(dp_rank=1, dp_size=2, cp_rank=1, cp_size=2)
+    assert topo.replica_rank == 3 and HostTopology(dp_rank=1, dp_size=2).replica_rank == 1
+    with pytest.raises(ValueError, match="cp_rank=2 out of range"):
+        HostTopology(cp_rank=2, cp_size=2)
+
+
 # ---- optimizer param groups ---------------------------------------------------------------------------------------
 
 

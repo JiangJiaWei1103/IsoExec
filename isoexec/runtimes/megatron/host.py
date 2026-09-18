@@ -145,7 +145,9 @@ def make_transformer_config(
         pipeline_model_parallel_size=topo.pp_size,
         expert_model_parallel_size=topo.ep_size,
         expert_tensor_parallel_size=topo.etp_size,
-        context_parallel_size=1,
+        # The live CP degree (1, or 2 on an attention-only model): mcore's own layers never run, but its
+        # schedule and DDP read the carrier config beside the ``cp`` / ``dp_cp`` groups.
+        context_parallel_size=topo.cp_size,
         virtual_pipeline_model_parallel_size=None,
         # A custom PP layout is REFUSED, not just left at its default (audit B2). With it set,
         # ``get_num_layers_to_build`` (transformer_block.py:84-87) ignores the ``pp_rank`` the host
@@ -310,6 +312,24 @@ def pg_collection_report(pgc) -> dict[str, int | None]:
 
 
 _SP_NOTES: dict[int, int] = {}
+
+
+def _note_context_parallel(stage, *, layout, lengths) -> None:
+    """The first three forwards of a context-parallel rank, in the log: which tokens it holds."""
+    noted = getattr(stage, "_cp_forwards_noted", 0)
+    if noted >= 3:
+        return
+    object.__setattr__(stage, "_cp_forwards_noted", noted + 1)
+    import os
+
+    chunks = [int(n) // (2 * layout.cp) for n in lengths]
+    print(
+        f"[ISOEXEC-CP] pid={os.getpid()} cp_rank={layout.rank} cp={layout.cp} sequences={len(lengths)} "
+        f"global_tokens={layout.total} local_tokens={layout.local} chunk_sizes={chunks[:8]} "
+        f"first_positions={layout.positions[:8].tolist()} pre_process={stage.pre_process} "
+        f"post_process={stage.post_process} layout=gather_full_keep_owned forward={noted + 1}",
+        flush=True,
+    )
 
 
 def _note_sequence_parallel(stage, *, T: int, T_stream: int, tp: int, rank: int) -> None:
@@ -538,6 +558,10 @@ class IsoExecModel(MegatronModule):
         # microbatch, beside the cu_seqlens end check that already syncs, rather than once per
         # attention layer inside the model.
         lengths = (cu[1:] - cu[:-1]).tolist()
+        placement = getattr(self.unified, "placement", None)
+        cp = int(placement.cp.size) if placement is not None else 1
+        if cp > 1:
+            return self._context_parallel_sequence_context(input_ids, cu, lengths, placement)
         if self.pre_process:
             T = int(input_ids.shape[1])
             if sum(lengths) != T:
@@ -558,6 +582,36 @@ class IsoExecModel(MegatronModule):
             max_q=max(lengths),
             input_ids=ids,
         )
+        return seq, T
+
+    def _context_parallel_sequence_context(self, input_ids, cu, lengths, placement) -> tuple[SequenceContext, int]:
+        """CP>1: the boundaries stay GLOBAL (that is what the attention seam calls the unchanged core
+        with), the token count and the positions are this rank's.
+
+        SkyRL hands a CP rank its zigzag slice of every sequence -- chunk ``r`` then chunk
+        ``2cp-1-r`` -- and the global padded ``cu_seqlens``. The positions rope reads are therefore the
+        GLOBAL positions of those local tokens, and the layout is registered on the boundary tensor
+        so every attention row of this microbatch finds it without another host sync."""
+        from ...ops.collectives.cp_gather import build_layout, register_layout
+
+        cp, rank = int(placement.cp.size), int(placement.cp.rank)
+        total = int(sum(lengths))
+        boundaries = [0]
+        for n in lengths:  # rebuilt from the lengths already on the host: no second device sync
+            boundaries.append(boundaries[-1] + int(n))
+        layout = build_layout(boundaries, cp, rank, cu.device)
+        if self.pre_process:
+            T = int(input_ids.shape[1])
+            if T != layout.local:
+                raise ValueError(
+                    f"cu_seqlens end {total} over cp={cp} is {layout.local} local tokens != packed length {T}"
+                )
+            ids = input_ids[0]
+        else:
+            T, ids = layout.local, None  # unpacked ids behind the first stage: never read (see above)
+        register_layout(cu, layout)
+        _note_context_parallel(self, layout=layout, lengths=lengths)
+        seq = SequenceContext(positions=layout.positions, cu_seqlens=cu, max_q=max(lengths), input_ids=ids)
         return seq, T
 
     def _span_fn(
@@ -871,6 +925,11 @@ def _build_megatron_host_model(
         raise HostInstallError(
             f"placement.pp ({placement.pp.size}, rank {placement.pp.rank}) disagrees with the HostTopology "
             f"({topo.pp_size}, rank {topo.pp_rank}); the stage rows are planned from the placement"
+        )
+    if placement is not None and (placement.cp.size, placement.cp.rank) != (topo.cp_size, topo.cp_rank):
+        raise HostInstallError(
+            f"placement.cp ({placement.cp.size}, rank {placement.cp.rank}) disagrees with the HostTopology "
+            f"({topo.cp_size}, rank {topo.cp_rank}); build the topology with HostTopology.from_placement"
         )
     if placement is not None and bool(getattr(placement, "sp", False)) != bool(topo.sp):
         # The forward reads ``placement.sp`` (the stream is sequence-sharded) and the stamping reads

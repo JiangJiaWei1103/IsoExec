@@ -279,6 +279,14 @@ QUALIFYING: Mapping[tuple, str] = {
     # composites: TP=2 x dense DP=2 with EP = TP x DP = 4 (expert TP 1), with and without SP
     ("megatron", "sm90", 2, 4, 1, 1, 1, True): f"{_CAMPAIGN} composite C2",
     ("megatron", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C2 (SP-free bisect)",
+    # trainer context parallelism, degree 2, dense attention-only model (A-tiny): alone (case T06), and
+    # composed with TP=2 + SP and with PP=2 (composites C6 / C7)
+    ("megatron", "sm90", 1, 1, 1, 1, 2, False): f"{_CAMPAIGN} case T06 (CP=2)",
+    ("megatron", "sm90", 2, 1, 2, 1, 2, True): f"{_CAMPAIGN} composite C6 (TP=2 + SP x CP=2)",
+    ("megatron", "sm90", 2, 1, 1, 1, 2, True): f"{_CAMPAIGN} composite C6 (TP=2 + SP x CP=2)",
+    ("megatron", "sm90", 1, 1, 1, 2, 2, False): f"{_CAMPAIGN} composite C7 (PP=2 x CP=2)",
+    ("megatron", "sm90", 2, 1, 2, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
+    ("megatron", "sm90", 2, 1, 1, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
     # engine pipeline stages (runtimes/vllm: a stage is a contiguous slice of the same Stack and the
     # stream crosses the boundary as bytes), alone and under engine TP=2
     ("vllm", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case I05 (engine PP=2)",
