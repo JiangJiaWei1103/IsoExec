@@ -29,7 +29,7 @@
   "cost": {
     "h100_active": 4,
     "h100_billed": 4,
-    "su_charged": null,
+    "su_charged": 4.507,
     "su_max": 16.0
   },
   "data_parallel": {
