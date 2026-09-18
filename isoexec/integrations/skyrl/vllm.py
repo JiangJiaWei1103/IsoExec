@@ -5,22 +5,15 @@ from .receiver import AppliedWeightReceiver
 
 
 class WorkerExtension(AppliedWeightReceiver, NewInferenceWorkerWrap):
-    """Keep the framework transport and replace only its reload lifecycle."""
+    """Keep the framework transport and replace only its reload lifecycle.
 
-    def update_weights_nccl(self, update_info):
-        """Use the callback transport API of IsoExec's certified vLLM wheel."""
-        import torch
-        from isoexec.checks import Refusal
-        from vllm.config import set_current_vllm_config
-
-        if not self._skyrl_weight_update_active:
-            raise Refusal("weight_sync: update must start before NCCL payload")
-        if self.weight_transfer_engine is None:
-            raise Refusal("weight_sync: vLLM weight_transfer_config is required")
-        update = self.weight_transfer_engine.parse_update_info(update_info)
-        with torch.no_grad(), set_current_vllm_config(self.vllm_config), torch.device(self.device):
-            self.weight_transfer_engine.receive_weights(update, load_weights=self._skyrl_load_kernel_weights)
-        torch.accelerator.synchronize()
+    The NCCL broadcast receive is SkyRL's own ``NewInferenceWorkerWrap.update_weights_nccl``: it hands
+    every received tensor to the host loader this class provides (``_skyrl_load_kernel_weights``, the
+    applied-byte receiver) and already follows the vLLM release it runs on. An override stood here that
+    called ``receive_weights(update, load_weights=...)`` -- a callback parameter vLLM dropped in 0.26 --
+    so the first non-colocated run that got as far as the payload (I04-a07, vLLM 0.28) died with a
+    ``TypeError`` on every engine worker. One transport, owned by the framework that pins the wheel.
+    """
 
 
 def init_weight_transfer(init_info):
