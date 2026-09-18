@@ -121,3 +121,22 @@ def register(reg) -> None:
             )
         )
     )
+    # -- context parallelism (trainer only, degree 2). The gather moves BYTES in the forward (rank-ordered
+    # all-gather + the zigzag inverse permutation), so the attention core it feeds is the unchanged
+    # ``attention.core.gqa`` binding and its rows are the CP=1 rows by construction. The pins are the
+    # host's decisions that change GRADIENT bits: the degree, the layout (which rows a rank keeps) and
+    # the adjoint's reduction -- a plain SUM that is order-free only because there are two contributors.
+    reg.register_op(
+        OpSpec(name="collectives.cp_gather").add_impl(
+            ImplSpec(
+                impl_id="all_gather_unzigzag_fwd_sum_rs_bwd",
+                version=1,
+                supported_archs=_SM90,
+                pins={
+                    "cp": OneOf(2),
+                    "layout": OneOf("gather_full_keep_owned"),
+                    "backward_reduction": OneOf("sum_two_contributors"),
+                },
+            )
+        )
+    )

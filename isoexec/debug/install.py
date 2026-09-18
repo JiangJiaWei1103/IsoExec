@@ -237,6 +237,12 @@ NOT_HOOKED: Dict[str, str] = {
         "is the ``k``/``v`` the mixer's own stage boundary already hashes, and its adjoint is "
         "backward-tier."
     ),
+    "collectives.cp_gather": (
+        "the trainer's context-parallel q/k/v gather (ops/collectives/cp_gather.py). No door: its FORWARD is "
+        "a rank-ordered all-gather plus the zigzag inverse permutation -- bytes -- feeding the attention "
+        "core, whose own stage boundary already hashes what it returns; its adjoint (un-permute + SUM over "
+        "the CP group) is backward-tier."
+    ),
     "attention.gate": _UNIFIED_ONLY,
     "attention.core.mla": _UNIFIED_ONLY,
     "embed.lookup": _UNIFIED_ONLY,

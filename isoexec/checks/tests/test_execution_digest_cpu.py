@@ -119,7 +119,10 @@ def test_the_trainer_tp_wires_are_out_of_the_digest():
 
     from . import _fixtures as F
 
-    assert PLACEMENT_SCOPED == {"collectives.tp_copy", "collectives.all_gather"}
+    # The set is pinned on purpose: every member is a TRAINER-only movement whose forward is bytes.
+    # ``collectives.cp_gather`` (context parallelism, cp > 1) joined for the same reason as the TP pair:
+    # it gathers q/k/v and the attention core it feeds stays the digested ``attention.core.gqa`` binding.
+    assert PLACEMENT_SCOPED == {"collectives.tp_copy", "collectives.all_gather", "collectives.cp_gather"}
     reg = F.registry()
     reg.register_op(
         OpSpec("collectives.tp_copy").add_impl(

@@ -69,6 +69,9 @@ TP_COPY = "collectives.tp_copy"
 #: No module resolves it by name -- it is geometry-bearing and ``shard_meta`` assigns the partially
 #: applied form as an attribute -- but the table entry is what the execution digest reads.
 ALL_GATHER = "collectives.all_gather"
+#: The TRAINER's context-parallel movement (``ops/collectives/cp_gather.py``): CP-local q/k/v -> the
+#: global packed stream, adjoint = un-permute + SUM over the CP group. Bound only at ``cp > 1``.
+CP_GATHER = "collectives.cp_gather"
 
 
 def identity(x: Any) -> Any:

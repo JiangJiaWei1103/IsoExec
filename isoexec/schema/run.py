@@ -9,8 +9,8 @@ Six axes, one side. ``tp``/``ep``/``dp`` were there from v1; M4 adds ``pp`` (so 
 ``shard_meta`` can plan over its own rows rather than the whole table), ``etp`` (the UNIFIED
 expert-tensor-parallel degree, which v1 re-derived from Megatron's ``tp*dp == ep*etp`` identity --
 an identity that only holds at expert-DP == 1, so FSDP2 had to hand ``shard()`` a doctored
-placement) and ``cp`` (carried so a context-parallel host is REFUSED by name rather than silently
-planned as if cp were 1). ``side`` is the one field that changes what ``shard()`` computes: a
+placement) and ``cp`` (the context-parallel axis: 1, or 2 on a trainer with a live group; any other
+degree is REFUSED by name rather than silently planned as if cp were 1). ``side`` is the one field that changes what ``shard()`` computes: a
 trainer splits a below-units axis finer than a unit and gathers the activation back, an engine
 replicates the unit (design decision 1).
 
@@ -60,8 +60,11 @@ class Placement:
     The refusals, all by construction:
 
     * ``side`` is one of :data:`SIDES`;
-    * ``cp.size == 1`` -- context parallelism is outside the Placement vocabulary: it reshapes the
-      attention reduction itself, and no gate has run it;
+    * ``cp.size`` is 1, or 2 on the TRAINER with a live group -- context parallelism is a layout of the
+      token stream (``ops/collectives/cp_gather.py``: every CP rank runs the unchanged full-sequence
+      attention on the gathered q/k/v and keeps its own rows, so the forward is the CP=1 forward by
+      construction). Degree 2 only, because the gather's adjoint SUM is order-free only for two
+      contributors; an engine never sees it;
     * ``etp.size == tp.size`` at ``ep.size == 1`` and ``etp.size == 1`` at ``ep.size > 1`` -- the
       2-D expert grid (expert-MODEL and expert-TENSOR parallel together) needs a handle for the
       pair, and a row would have to reach every ETP rank holding a slice of its expert;
@@ -102,11 +105,17 @@ class Placement:
         # bindings were built for, and this dataclass has no bindings.
         if not isinstance(self.leaves, int) or self.leaves < 1:
             raise ValueError(f"Placement.leaves must be an int >= 1, got {self.leaves!r}")
-        if self.cp.size != 1:
+        if self.cp.size not in (1, 2):
             raise ValueError(
-                f"Placement.cp.size={self.cp.size}: context parallelism is outside the Placement vocabulary "
-                "(it reshapes the attention reduction itself and no gate has run it); refusing rather than "
-                "planning as if cp were 1"
+                f"Placement.cp.size={self.cp.size}: context parallelism is admitted at degree 2 only (the "
+                "attention gather's adjoint SUM is order-free only for two contributors); refusing rather "
+                "than planning as if cp were 1"
+            )
+        if self.cp.size == 2 and (self.side != "trainer" or self.cp.group is None):
+            raise ValueError(
+                f"Placement.cp.size=2 needs side='trainer' and a live CP group (got side={self.side!r}, "
+                f"group={self.cp.group!r}): context parallelism is a trainer layout of the token stream, and "
+                "its attention gather communicates on that group"
             )
         if self.sp and (self.side != "trainer" or self.tp.size < 2):
             raise ValueError(

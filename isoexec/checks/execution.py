@@ -141,7 +141,14 @@ def _digested_pins(op_id: str, binding: OpBinding, spec: ImplSpec) -> dict[str, 
 #: outside the forward bitwise contract and is what ``gate_tensor_parallel --grad-check`` measures.
 #: They are still validated LOCALLY: ``check_pins`` runs over the whole table, so an illegal
 #: ``tp``/``leaves``/``leaf_dtype`` on either refuses at install on the side that has them.
-PLACEMENT_SCOPED: frozenset[str] = frozenset({"collectives.tp_copy", "collectives.all_gather"})
+#:
+#: ``collectives.cp_gather`` joins them for the same reason: it is the TRAINER's context-parallel
+#: movement (``ops/collectives/cp_gather.py``), bound only at ``cp > 1``; its forward is a rank-ordered
+#: all-gather plus a permutation -- bytes -- and the attention core it feeds stays the digested
+#: ``attention.core.gqa`` binding, called on the same global packed batch a CP=1 trainer calls it on.
+PLACEMENT_SCOPED: frozenset[str] = frozenset(
+    {"collectives.tp_copy", "collectives.all_gather", "collectives.cp_gather"}
+)
 
 
 def execution_view(table: OpTable, registry: Registry) -> dict[str, dict]:

@@ -61,6 +61,9 @@ REGION_IDS: frozenset[str] = frozenset(
         # ``build_contract`` selects nothing for them.
         "collectives.tp_copy",
         "collectives.all_gather",
+        # The TRAINER's context-parallel wire (``ops/collectives/cp_gather.py``), bound at cp > 1 only:
+        # placement movement like the two above -- no census site emits it.
+        "collectives.cp_gather",
         "embed.lookup",
     }
 )

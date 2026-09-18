@@ -53,7 +53,7 @@ import torch
 import torch.nn as nn
 
 from ..common import GDN, Attention, MoE, OpBinding, OpTable, Stack
-from ..common.bindings import ALL_GATHER, TP_COPY
+from ..common.bindings import ALL_GATHER, CP_GATHER, TP_COPY
 from ..common.linear import ROW_PARALLEL, TREE_ALL_REDUCE
 from ..common.moe.layer import ExpertOutputs
 from ..common.moe.routing import RoutingResult
@@ -1735,10 +1735,31 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
     single bf16 round -- with each rank reducing only its own tokens' rows, read from its peers
     (``ops/moe/moe_pik_combine_owner.py``). Every impl id is unchanged; the pins record the move."""
     tp = placement.tp.size
+    cp = placement.cp.size
     xp = expert_parallel(placement)
-    if tp == 1 and xp.etp == 1 and xp.ep == 1:
+    if tp == 1 and xp.etp == 1 and xp.ep == 1 and cp == 1:
         return table
     extra: dict[str, OpBinding] = {}
+    if cp > 1:
+        # CONTEXT PARALLELISM is a layout of the token stream, not a change of any op: every per-token
+        # op runs on this rank's tokens unchanged, and attention -- the one op that reads other
+        # tokens -- keeps its binding (same impl id, same pins, same digest) around a wrapper that
+        # gathers q/k/v into the global packed order, calls the UNCHANGED core on the batch a CP=1
+        # trainer would call it on, and keeps this rank's rows. ``bind()`` resolves ``core`` from the
+        # table, so the wrapper is installed HERE, where a later ``bind()`` cannot lose it.
+        from ..ops.collectives.cp_gather import make_cp_attention_core, make_cp_gather
+
+        if "attention.core.gqa" not in table:
+            raise ShardError("cp>1 needs an attention.core.gqa entry: context parallelism wraps that core")
+        core = table["attention.core.gqa"]
+        extra["attention.core.gqa"] = OpBinding(
+            make_cp_attention_core(core.fn, placement), core.impl_id, subsumes=core.subsumes, pins=dict(core.pins)
+        )
+        extra[CP_GATHER] = OpBinding(
+            make_cp_gather(placement),
+            "all_gather_unzigzag_fwd_sum_rs_bwd",
+            pins={"cp": cp, "layout": "gather_full_keep_owned", "backward_reduction": "sum_two_contributors"},
+        )
     owner = combine_owns_reductions(table, xp)
     if owner and "moe.shared_expert" in table:
         if not getattr(table["moe.shared_expert"].fn, "accepts_partial_row_parallel", False):
@@ -2118,6 +2139,35 @@ def _install_sp_block_seams(model: Stack, placement: Placement) -> list[str]:
     return out
 
 
+def _refuse_context_parallel_rows(cfg: ModelConfig, placement: Placement) -> None:
+    """Context parallelism is admitted for the rows whose ONLY cross-token op is softmax attention.
+
+    Judged on the MODEL's rows, not on the table: the trainer's table carries GDN and MoE bindings
+    for every model, so table membership would refuse a dense attention-only model too.
+
+    * GDN reads a recurrent state and a conv halo that live on the previous chunk's rank: a CP cut
+      needs a state carry between ranks that this host does not have.
+    * MLA's absorbed attention is a different core (``attention.core.mla``) that the wrapper does not cover.
+    * MoE rows are per-token and would be correct, but their EP all-to-all under a CP-cut token set has
+      not been exercised by any gate; refused until one has."""
+    if placement.cp.size == 1:
+        return
+    problems = []
+    for index, (mixer, mlp) in enumerate(cfg.layers):
+        if isinstance(mixer, GdnSpec):
+            problems.append(f"row {index} is GDN (recurrent state and conv halo cross the CP cut)")
+        elif not isinstance(mixer, Attn):
+            problems.append(f"row {index} is {type(mixer).__name__} (only attention.core.gqa is wrapped)")
+        if int(getattr(mlp, "num_experts", 0) or 0) > 0:
+            problems.append(f"row {index} is MoE (expert dispatch under a CP-cut token set is unqualified)")
+    if problems:
+        raise ShardError(
+            f"context parallelism (cp={placement.cp.size}) is admitted for dense softmax-attention models only: "
+            + "; ".join(problems[:4])
+            + (f"; and {len(problems) - 4} more" if len(problems) > 4 else "")
+        )
+
+
 def shard_meta(model: Stack, placement: Placement, *, stage_rows: StageRows | None = None) -> Stack:
     """META MODEL -> SHARDED META MODEL: the plan, the local shapes, the placement's collectives.
 
@@ -2141,6 +2191,7 @@ def shard_meta(model: Stack, placement: Placement, *, stage_rows: StageRows | No
         raise ShardError("the model is already sharded (the shard transform is applied once, to the meta model)")
     table = model.ops
     facts = validate_placement(placement, table)
+    _refuse_context_parallel_rows(model.cfg, placement)
     logical = sub_tensor_table(model.cfg)
     if stage_rows is not None:
         keep = stage_names(model.cfg, stage_rows)
@@ -2168,6 +2219,7 @@ def shard_meta(model: Stack, placement: Placement, *, stage_rows: StageRows | No
             "ep": placement.ep.size,
             "dp": placement.dp.size,
             "pp": placement.pp.size,
+            "cp": placement.cp.size,
             "side": placement.side,
             "sp": bool(getattr(placement, "sp", False)),
             **facts,
