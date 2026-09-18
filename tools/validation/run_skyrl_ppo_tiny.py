@@ -61,7 +61,7 @@ data.write_text(
                 "reward_spec": {"method": "rule", "ground_truth": "0"},
                 "extra_info": {"index": i},
             }
-            for i in range(2)
+            for i in range(1 if args.full_distribution else 2)
         ]
     )
 )
@@ -112,11 +112,16 @@ overrides = {
     "environment.env_class": "isoexec_synthetic_checksum" if args.synthetic_reward else "gsm8k",
 }
 if args.full_distribution:
+    engine_kwargs = json.loads(overrides["generator.inference_engine.engine_init_kwargs"])
+    engine_kwargs["max_num_seqs"] = 4
     overrides.update(
         {
             "trainer.rollout_logprob_comparison": "full",
             "generator.inference_engine.logprob_output": "full",
+            "generator.inference_engine.gpu_memory_utilization": 0.1,
+            "generator.inference_engine.engine_init_kwargs": json.dumps(engine_kwargs),
             "trainer.algorithm.temperature": 1.0,
+            "generator.sampling_params.max_generate_length": 2,
             "generator.sampling_params.temperature": 1.0,
             "generator.sampling_params.logprobs": 1,
         }
