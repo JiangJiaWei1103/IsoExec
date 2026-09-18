@@ -187,3 +187,75 @@ def test_post_wake_resolves_replaced_parameter():
     model.a = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.bfloat16, device="cpu"))
     with pytest.raises(Refusal, match="applied tensor"):
         update.verify_after_wake()
+
+
+# ---- pipeline stages: a whole-model stream reaches a stage that holds only its own rows -------------------
+
+
+def _stage_model(rows=(0, 2), pre=True, post=False, n_rows=4):
+    from isoexec.schema import Attn, Mlp, ModelConfig
+
+    row = (Attn(num_q_heads=4, num_kv_heads=2, head_dim=8, rope_theta=10000.0), Mlp(intermediate_size=16))
+    model = torch.nn.Module()
+    model.lm = torch.nn.Module()
+    model.lm.layers = torch.nn.ModuleDict()
+    for index in range(*rows):
+        leaf = torch.nn.Module()
+        leaf.a = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.bfloat16, device="cpu"))
+        model.lm.layers[str(index)] = leaf
+    model.cfg = ModelConfig(model_id="tiny", hidden=32, vocab=128, padded_vocab=128, layers=(row,) * n_rows)
+    model.shard_report = {"stage_rows": {"rows": list(rows), "pre": pre, "post": post}}
+    names = [f"lm.layers.{index}.a" for index in range(*rows)]
+    model.shard_plan = {
+        name: SimpleNamespace(ep_local=True, sharded=True, full_shape=(2, 4), dtype="bf16", slice=lambda tensor: tensor[:, 2:])
+        for name in names
+    }
+    return model, names
+
+
+def _whole_stream(width: int):
+    torch.manual_seed(7)
+    names = [f"lm.layers.{index}.a" for index in range(4)] + ["lm.final_norm.weight"]
+    return [(name, torch.randn((2, width)).to(torch.bfloat16)) for name in names]
+
+
+@pytest.mark.parametrize("layout,width", [("local", 2), ("full", 4)])
+def test_a_pipeline_stage_applies_its_rows_and_digests_the_whole_stream(monkeypatch, layout, width):
+    model, mine = _stage_model()
+    payload = _whole_stream(width)
+    update = WeightUpdate(model, version="run:1", layout=layout)
+    update.apply(payload[:2])  # buckets cut the stream anywhere, also across the stage boundary
+    update.apply(payload[2:])
+    receipt = update.finish(_digest(payload), refresh=False)
+    assert receipt["source_sha256"] == _digest(payload), "the stage must attest the stream the sender digested"
+    assert receipt["updated"] == 2 and receipt["other_stage_tensors"] == 3
+    assert update.applied_names == set(mine)
+    held = dict(model.named_parameters())
+    for name, tensor in payload[:2]:
+        assert torch.equal(held[name], tensor if layout == "local" else tensor[:, 2:])
+    assert receipt["applied_sha256"] == _digest([(name, held[name]) for name in mine])
+    assert receipt["source_bytes"] == sum(t.numel() * t.element_size() for _, t in payload)
+
+
+def test_a_stage_still_refuses_a_name_that_no_stage_holds():
+    model, _ = _stage_model()
+    update = WeightUpdate(model, version="run:1")
+    with pytest.raises(Refusal, match="names no parameter"):
+        update.apply([("bogus.weight", torch.zeros((2, 2), dtype=torch.bfloat16))])
+
+
+def test_a_stage_detects_a_stream_that_lost_another_stages_tensor():
+    model, _ = _stage_model()
+    payload = _whole_stream(2)
+    update = WeightUpdate(model, version="run:1")
+    update.apply(payload[:-1])  # the other stage's final norm never arrived
+    with pytest.raises(Refusal, match="completed stream differs"):
+        update.finish(_digest(payload), refresh=False)
+
+
+def test_an_unstaged_model_keeps_refusing_rows_it_does_not_hold():
+    model, _ = _stage_model()
+    del model.shard_report
+    update = WeightUpdate(model, version="run:1")
+    with pytest.raises(Refusal, match="names no parameter"):
+        update.apply(_whole_stream(2))

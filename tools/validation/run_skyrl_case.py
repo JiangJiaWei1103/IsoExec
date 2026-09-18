@@ -48,6 +48,13 @@ STAGE_RE = re.compile(
 SP_RE = re.compile(
     r"\[ISOEXEC-SP\] pid=(\d+) tp_rank=(\d+) tp=(\d+) packed_tokens=(\d+) stream_tokens=(\d+) chunk=\[(\d+),(\d+)\)"
 )
+ENGINE_STAGE_RE = re.compile(
+    r"\(VLLMServerActor pid=(\d+)\).*\[ISOEXEC-ENGINE-PP\] STAGE pid=(\d+) pp_rank=(\d+) pp=(\d+) tp_rank=(\d+) tp=(\d+) "
+    r"rows=\[(\d+),(\d+)\) of=(\d+) pre=(True|False) post=(True|False)"
+)
+ENGINE_STAGE_FORWARD_RE = re.compile(
+    r"\[ISOEXEC-ENGINE-PP\] FORWARD#(\d+) pid=(\d+) pp_rank=(\d+) rows=\[(\d+),(\d+)\) tokens=(\d+) input=(\w+)"
+)
 EP_CENSUS_RE = re.compile(
     r"\[ISOEXEC-MOE-EP\] CENSUS pid=(\d+) ep_rank=(\d+) ep=(\d+) calls=(\d+) "
     r"routes_sent=\[([0-9, ]*)\] routes_received=\[([0-9, ]*)\]"
@@ -398,6 +405,8 @@ def parse_log(text: str) -> dict[str, Any]:
     applied_by_version: dict[str, set] = {}
     ep_census_by_worker: dict[str, dict[int, dict]] = {}
     stages_by_worker: dict[str, dict] = {}
+    engine_stages: dict[str, dict[str, dict]] = {}  # server actor pid -> worker pid -> stage
+    engine_stage_forwards: dict[str, dict] = {}  # worker pid -> first forward seen
     sp_notes: list[dict] = []
     for line in text.splitlines():
         if "Started: 'generate'" in line:
@@ -433,6 +442,23 @@ def parse_log(text: str) -> dict[str, Any]:
                 "post_process": m.group(5) == "True",
                 "pp_rank": int(m.group(6)) if m.group(6) is not None else 0,
             }
+        m = ENGINE_STAGE_RE.search(line)
+        if m:
+            engine_stages.setdefault(m.group(1), {})[m.group(2)] = {
+                "pp_rank": int(m.group(3)),
+                "pp": int(m.group(4)),
+                "tp_rank": int(m.group(5)),
+                "tp": int(m.group(6)),
+                "rows": [int(m.group(7)), int(m.group(8))],
+                "of": int(m.group(9)),
+                "pre": m.group(10) == "True",
+                "post": m.group(11) == "True",
+            }
+        m = ENGINE_STAGE_FORWARD_RE.search(line)
+        if m:
+            engine_stage_forwards.setdefault(
+                m.group(2), {"pp_rank": int(m.group(3)), "tokens": int(m.group(6)), "input": m.group(7)}
+            )
         m = EP_CENSUS_RE.search(line)
         if m:
             # Cumulative per trainer process; the last line inside a step is that step's total.
@@ -451,6 +477,8 @@ def parse_log(text: str) -> dict[str, Any]:
         "applied_pids_by_version": {k: sorted(v) for k, v in applied_by_version.items()},
         "ep_census_by_worker": ep_census_by_worker,
         "stages_by_worker": stages_by_worker,
+        "engine_stages": engine_stages,
+        "engine_stage_forwards": engine_stage_forwards,
         "sp_notes": sp_notes,
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
@@ -1001,9 +1029,15 @@ def main() -> int:
     # LogitsProcessor; IsoExec refuses a gather-to-rank-0 platform at install), so each rank is a
     # rowinv worker with its own census and applies every weight version itself.
     engine_tp = int(resolved["inference"].get("TP", 1))
-    engine_workers = engine_dp * engine_tp
+    # Pipeline stages multiply the WORKERS (each applies every weight version) but not the ROW SERVERS:
+    # the sampler runs where the logits exist, on the TP ranks of the last stage only.
+    engine_pp = int(resolved["inference"].get("PP", 1))
+    engine_row_workers = engine_dp * engine_tp
+    engine_workers = engine_row_workers * engine_pp
     notes["engine_tp"] = engine_tp
+    notes["engine_pp"] = engine_pp
     notes["expected_engine_workers"] = engine_workers
+    notes["expected_engine_row_workers"] = engine_row_workers
     servers = parsed["generate_by_server"]
     steps_seen = sorted({st for counts in servers.values() for st in counts})
     predicates["engine_replica_count_matches_dp"] = len(servers) == engine_dp
@@ -1015,7 +1049,7 @@ def main() -> int:
     workers_served = {
         pid: [c for st, c in sorted(counts.items())] for pid, counts in parsed["census_by_worker"].items()
     }
-    predicates["every_replica_worker_served_rows"] = len(workers_served) == engine_workers and all(
+    predicates["every_replica_worker_served_rows"] = len(workers_served) == engine_row_workers and all(
         v and v[-1] > 0 for v in workers_served.values()
     )
     predicates["every_replica_applied_every_version"] = bool(parsed["applied_pids_by_version"]) and all(
@@ -1063,6 +1097,37 @@ def main() -> int:
         )
         notes["pp_stages"] = parsed["stages_by_worker"]
         notes["pp_decoder_rows_covered"] = pos
+    if engine_pp > 1:
+        # Engine pipeline stages: every worker of every replica states the rows it holds. Per replica the
+        # stages must tile the decoder once per TP rank, exactly one stage owns each end, the rows are
+        # served by last-stage workers only, and every later stage really ran on a received stream.
+        replicas = parsed["engine_stages"]
+        tiles, ends, counts = bool(replicas), bool(replicas), bool(replicas)
+        for stages in replicas.values():
+            counts = counts and len(stages) == engine_tp * engine_pp
+            for tp_rank in range(engine_tp):
+                chain = sorted((st for st in stages.values() if st["tp_rank"] == tp_rank), key=lambda st: st["pp_rank"])
+                pos = 0
+                for st in chain:
+                    tiles = tiles and st["rows"][0] == pos and st["rows"][1] > pos
+                    pos = st["rows"][1]
+                tiles = tiles and bool(chain) and pos == chain[0]["of"]
+                ends = ends and [st["pp_rank"] for st in chain] == list(range(engine_pp))
+                ends = ends and [st["pre"] for st in chain] == [i == 0 for i in range(engine_pp)]
+                ends = ends and [st["post"] for st in chain] == [i == engine_pp - 1 for i in range(engine_pp)]
+        last_stage_pids = {pid for stages in replicas.values() for pid, st in stages.items() if st["post"]}
+        forwards = parsed["engine_stage_forwards"]
+        later = {pid for stages in replicas.values() for pid, st in stages.items() if not st["pre"]}
+        predicates["engine_replica_count_matches_stage_reports"] = len(replicas) == engine_dp
+        predicates["engine_pp_every_worker_reported_a_stage"] = counts
+        predicates["engine_pp_stages_tile_decoder"] = tiles
+        predicates["engine_pp_one_first_one_last_stage"] = ends
+        predicates["engine_pp_rows_served_by_last_stage_only"] = bool(workers_served) and set(workers_served) == last_stage_pids
+        predicates["engine_pp_later_stages_ran_on_the_previous_stream"] = bool(later) and all(
+            forwards.get(pid, {}).get("input") == "previous_stage" for pid in later
+        )
+        notes["engine_pp_stages"] = replicas
+        notes["engine_pp_first_forwards"] = forwards
     trainer_ep = int(resolved["trainer"].get("EP", 1))
     if trainer_ep > 1:
         # Expert parallelism: every trainer rank prints a cumulative routing census per EP dispatch.

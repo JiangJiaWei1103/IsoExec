@@ -142,6 +142,33 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
     assert check_topology(pp2, qualifying=True) is pp2
 
 
+def test_engine_pipeline_stages_are_under_qualification_not_admitted():
+    """vLLM's RESOLVED pipeline degree reaches the envelope; PP=2 (alone and under TP=2) is a
+    qualifying row, so a production engine still refuses it and a qualification run admits it."""
+
+    class _StagedParallel(_ParallelConfig):
+        tensor_parallel_size = 2
+        pipeline_parallel_size = 2
+
+    class _Staged:
+        parallel_config = _StagedParallel()
+
+    staged = resolved_topology("vllm", arch="sm90", vllm_config=_Staged())
+    assert staged.envelope == ("vllm", "sm90", 2, 1, 1, 2, 1)
+    with pytest.raises(Refusal, match="under qualification"):
+        check_topology(staged)
+    assert check_topology(staged, qualifying=True) is staged
+
+    class _DeeperParallel(_StagedParallel):
+        pipeline_parallel_size = 4
+
+    class _Deeper:
+        parallel_config = _DeeperParallel()
+
+    with pytest.raises(Refusal):
+        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=_Deeper()), qualifying=True)
+
+
 def test_only_one_source_may_be_given():
     with pytest.raises(Refusal, match="more than one source"):
         resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig(), placement=_Placement())

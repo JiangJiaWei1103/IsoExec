@@ -47,6 +47,16 @@ class WeightUpdate:
             if layout == "full"
             else self.required
         )
+        # A PIPELINE STAGE receives the whole-model stream (one sender feeds every engine worker) and
+        # applies only the rows it holds. A tensor of ANOTHER stage is hashed into the source digest
+        # from its incoming bytes -- the sender's final digest covers the whole stream, and this
+        # worker must be able to say it received exactly that stream -- and is never written or
+        # counted as applied. A name that belongs to no stage is still a refusal.
+        from ..runtimes.parallel import other_stage_prefixes, stage_rows_of
+
+        stage = stage_rows_of(model)
+        self._other_stage = other_stage_prefixes(model.cfg, stage) if stage is not None else ()
+        self.other_stage_names: set[str] = set()
         self.seen: set[str] = set()
         self.applied_names: set[str] = set()
         self.source_bytes = 0
@@ -63,14 +73,16 @@ class WeightUpdate:
         if self.failed or self.complete:
             raise Refusal("weight_sync.session: receiver is failed or complete")
         try:
-            payload = list(named_tensors)
-            names = [n for n, _ in payload]
+            received = list(named_tensors)
+            names = [n for n, _ in received]
             if len(names) != len(set(names)) or self.seen.intersection(names):
                 raise Refusal("digests.weights: duplicate canonical parameter across update buckets")
-            unexpected = sorted(set(names) - self.required_source)
+            elsewhere = [(n, t) for n, t in received if self._other_stage and n.startswith(self._other_stage)]
+            payload = [(n, t) for n, t in received if not (self._other_stage and n.startswith(self._other_stage))]
+            unexpected = sorted({n for n, _ in payload} - self.required_source)
             if unexpected:
                 raise Refusal(f"digests.weights: names no parameter or declared synced buffer: {unexpected[:3]}")
-            for name, tensor in payload:
+            for name, tensor in received:
                 if tensor.is_meta:
                     raise Refusal(f"{name}: weight update cannot contain meta tensors")
             local = (
@@ -94,9 +106,15 @@ class WeightUpdate:
                 for name, _ in local:
                     expected.update(name, held[name])
                 source = expected
+                if elsewhere:
+                    # The stream's digest = what this stage installed + the other stages' incoming bytes.
+                    source = WeightDigest()
+                    source.merge(expected)
+                    for name, tensor in elsewhere:
+                        source.update(name, tensor)
             else:
                 source = WeightDigest()
-                for name, tensor in payload:
+                for name, tensor in received:
                     source.update(name, tensor)
                 if expected_digest is not None and source.hexdigest() != expected_digest:
                     raise Refusal("digests.weights: checksum gate: bucket checksum differs from sender")
@@ -110,8 +128,9 @@ class WeightUpdate:
             self.source.merge(source)
             self.applied.merge(expected)
             self.seen.update(names)
+            self.other_stage_names.update(name for name, _ in elsewhere)
             self.applied_names.update(name for name, _ in local)
-            self.source_bytes += sum(t.numel() * t.element_size() for _, t in payload)
+            self.source_bytes += sum(t.numel() * t.element_size() for _, t in received)
             self.applied_bytes += sum(t.numel() * t.element_size() for _, t in local)
             self.buckets += 1
         except Exception:
@@ -192,6 +211,7 @@ class WeightUpdate:
             "applied_sha256": self.applied.hexdigest(),
             "weight_version": self.version,
             "updated": len(self.applied_names),
+            "other_stage_tensors": len(self.other_stage_names),
             "source_bytes": self.source_bytes,
             "applied_bytes": self.applied_bytes,
             "buckets": self.buckets,

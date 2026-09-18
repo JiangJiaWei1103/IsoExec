@@ -66,3 +66,27 @@ def test_full_layout_shards_are_judged_by_their_source_digest(runner):
 def test_disagreement_is_not_agreement(runner, text):
     (pair,) = _pairs(runner, text)
     assert pair["agree"] is False
+
+
+def test_engine_pipeline_stage_lines_are_attributed_to_their_replica_and_worker(runner):
+    prefix = "(VLLMServerActor pid=100) (EngineCore pid=200) (RayWorkerProc pid={pid}) (Worker_PP{pp}_TP{tp} pid={pid}) "
+    lines = []
+    for pid, pp, tp, rows, pre, post in ((301, 0, 0, (0, 2), True, False), (302, 0, 1, (0, 2), True, False),
+                                         (303, 1, 0, (2, 4), False, True), (304, 1, 1, (2, 4), False, True)):
+        lines.append(
+            prefix.format(pid=pid, pp=pp, tp=tp)
+            + f"[ISOEXEC-ENGINE-PP] STAGE pid={pid} pp_rank={pp} pp=2 tp_rank={tp} tp=2 rows=[{rows[0]},{rows[1]}) "
+            f"of=4 pre={pre} post={post} parameters=17"
+        )
+        source = "embed" if pre else "previous_stage"
+        lines.append(
+            prefix.format(pid=pid, pp=pp, tp=tp)
+            + f"[ISOEXEC-ENGINE-PP] FORWARD#1 pid={pid} pp_rank={pp} rows=[{rows[0]},{rows[1]}) tokens=12 input={source} "
+            "in_dtype=torch.bfloat16 in_shape=(12, 32) output=intermediate"
+        )
+    parsed = runner.parse_log("\n".join(lines))
+    stages = parsed["engine_stages"]
+    assert set(stages) == {"100"} and set(stages["100"]) == {"301", "302", "303", "304"}
+    assert stages["100"]["303"] == {"pp_rank": 1, "pp": 2, "tp_rank": 0, "tp": 2, "rows": [2, 4], "of": 4, "pre": False, "post": True}
+    forwards = parsed["engine_stage_forwards"]
+    assert forwards["301"]["input"] == "embed" and forwards["304"]["input"] == "previous_stage"

@@ -78,6 +78,7 @@ from ..schema import (
     StateSpec,
     col,
     layer_ns,
+    n_decoder,
     row,
 )
 from ..schema.run import LEAF_DTYPES
@@ -1982,6 +1983,61 @@ def stage_names(cfg: ModelConfig, stage_rows: StageRows) -> set[str]:
             if stage_rows.post:
                 out.add(name)
     return out
+
+
+def stage_rows_of(model: Stack) -> StageRows | None:
+    """The ``StageRows`` a sharded model was cut to (from its ``shard_report``), or ``None`` for a
+    model that holds every row. What a weight receiver asks to learn which stage it is writing."""
+    stage = (getattr(model, "shard_report", None) or {}).get("stage_rows")
+    if stage is None:
+        return None
+    start, stop = stage["rows"]
+    return StageRows(range(int(start), int(stop)), bool(stage["pre"]), bool(stage["post"]))
+
+
+def other_stage_prefixes(cfg: ModelConfig, stage_rows: StageRows) -> tuple[str, ...]:
+    """The name prefixes that place a tensor on a DIFFERENT pipeline stage than ``stage_rows``.
+
+    The complement of the :func:`stage_names` rule, spelled over prefixes instead of the logical
+    table so it also covers what rides a weight sync without being a logical parameter (the
+    declared synced buffers, e.g. a router's fp32 ``expert_bias``). A whole-model stream reaches every
+    engine stage; a stage applies what it holds and must be able to tell "another stage's tensor"
+    from "a name no stage has", which stays a refusal."""
+    n_rows = n_decoder(cfg)  # decoder rows only: ``cfg.layers`` also carries the MTP rows
+    prefixes = [f"{layer_ns(cfg, i)}." for i in range(n_rows) if i not in stage_rows.rows]
+    if not stage_rows.pre:
+        prefixes.append("lm.embed.")
+    if not stage_rows.post:
+        prefixes.extend(("lm.final_norm.", "lm.head.", "mtp."))
+    return tuple(prefixes)
+
+
+#: Census sites that run where the head is (``schema/kinds.STACK_SITES`` names them ``lm.<stage>``).
+_HEAD_STAGE_SITES = ("lm.final_norm", "lm.head", "lm.log_softmax", "lm.lm_head_slice")
+
+
+def stage_reached_ops(cfg: ModelConfig, stage_rows: StageRows) -> frozenset[str]:
+    """The op ids whose census SITES one pipeline stage holds: its decoder rows, the embedding on
+    the first stage, and the final norm / head / logprob sites (and the MTP rows) on the last.
+
+    What check 6 (engagement) may ask of a stage: a bound kernel owes evidence that it ran only
+    where a site of its op exists."""
+    from ..schema.kinds import sites
+
+    row_prefixes = tuple(f"{layer_ns(cfg, i)}." for i in stage_rows.rows)
+    out: set[str] = set()
+    for site, op in sites(cfg):
+        if site.startswith(row_prefixes):
+            out.add(op)
+        elif site == "lm.embed":
+            if stage_rows.pre:
+                out.add(op)
+        elif site in _HEAD_STAGE_SITES or site.startswith("mtp."):
+            if stage_rows.post:
+                out.add(op)
+        elif not site.startswith("lm.layers."):
+            raise ShardError(f"census site {site!r} belongs to no pipeline stage rule; extend stage_reached_ops")
+    return frozenset(out)
 
 
 def _prune_unheld_experts(model: Stack, plan: Mapping[str, LocalSpec]) -> int:

@@ -26,7 +26,7 @@ which is a different comparison and lives at the weight-sync site.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 from . import Refusal
 from .toolchain import check_toolchain
@@ -118,6 +118,7 @@ def state_for(
     arch: str | None = None,
     precision_variant: str = "",
     qualifying_topology: bool = False,
+    reached: "Collection[str] | None" = None,
 ) -> CheckState:
     """Everything this process can state about itself, with the local judgements MADE.
 
@@ -167,7 +168,10 @@ def state_for(
         },
         per_op=per_op_digests(table, registry),
         engagement_floor=baseline(table),
-        reached=frozenset(region_ids_used(cfg)),
+        # A pipeline STAGE reaches only the op ids whose sites it holds (the host passes them); a
+        # whole model reaches the config's census. Check 6 must not ask a head stage for the
+        # embedding lookup it never runs.
+        reached=frozenset(region_ids_used(cfg)) if reached is None else frozenset(reached),
     )
 
 

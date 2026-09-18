@@ -51,8 +51,15 @@ from ...ops.collectives.pik_tp_invariant import (
     pik_transport_status as _pik_transport_status,
 )
 from ...schema import GDN as GDNRecord
-from ...schema import Axis, ModelConfig, PlacementSpec, RunConfig, decoder_rows
-from ..parallel import placement_from_spec, shard, trivial_placement
+from ...schema import Axis, ModelConfig, PlacementSpec, RunConfig, decoder_rows, n_decoder
+from ..parallel import (
+    StageRows,
+    placement_from_spec,
+    shard,
+    slice_stage,
+    stage_reached_ops,
+    trivial_placement,
+)
 from .bindings import (
     ENGINE_CASES,
     KV_DTYPE,
@@ -337,10 +344,35 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
     dp = int(parallel_config.data_parallel_size)
     world = int(parallel_config.world_size)
     if pp != 1:
-        out.append(
-            f"A8: engine pipeline parallel is not part of the host (pipeline_parallel_size={pp}); "
-            "`forward` refuses a non-None intermediate_tensors for the same reason"
-        )
+        # ADMITTED as a stage partition. A pipeline stage is a contiguous slice of the same Stack
+        # (``parallel.slice_stage``, the cut the Megatron stage makes); the boundary moves the [T, H]
+        # residual stream between stages as bytes (vLLM's send/recv of ``IntermediateTensors``, and at
+        # TP>1 a slice-per-rank send + rank-ordered all-gather of a stream that is bitwise replicated
+        # over the TP group), so no reduction changes and the last stage's rows are the PP=1 rows.
+        # What is refused is what a stage cut cannot express yet.
+        if cfg is None:
+            out.append(
+                f"A8: engine pipeline parallel (pipeline_parallel_size={pp}) plans its stages from the model's "
+                "rows, and the canonical config is unknown here, which refuses"
+            )
+        else:
+            if cfg.tied_head:
+                out.append(
+                    f"A40: a tied embedding/head across engine pipeline stages (pipeline_parallel_size={pp}) needs "
+                    "a head-stage replica of the embedding and a weight sync that writes both; refused, as on the "
+                    "trainer"
+                )
+            if pp > n_decoder(cfg):
+                out.append(
+                    f"A8: engine pipeline parallel (pipeline_parallel_size={pp}) exceeds the model's "
+                    f"{n_decoder(cfg)} decoder rows; a stage with no rows is not a stage"
+                )
+        if speculative_config is not None:
+            out.append(
+                f"speculative decoding under engine pipeline parallel (pipeline_parallel_size={pp}, method="
+                f"{speculative_config.method!r}): the draft rows colocate with the head stage and no gate has run "
+                "a draft over a staged target"
+            )
     if dp != 1:
         if has_moe is not False:
             out.append(
@@ -376,8 +408,8 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             f"partials (decode_context_parallel_size={cp}, prefill_context_parallel_size={pcp}); the "
             "CUSTOM backend's forward asserts dcp_world_size == 1"
         )
-    if world != tp:
-        out.append(f"A8: the vLLM worker world ({world}) must be exactly the TP group ({tp})")
+    if world != tp * pp:
+        out.append(f"A8: the vLLM worker world ({world}) must be exactly TP x PP ({tp} x {pp})")
 
     # --- features that reinterpret weights or state -----------------------------------------------
     if vllm_config.lora_config is not None:
@@ -1129,6 +1161,11 @@ def _check_vllm_surface() -> None:
     check_vllm_compat()
 
 
+def _row_indices(rows) -> list[int]:
+    """The decoder-row indices of a ``(index, spec)`` row table (``attention_rows`` / ``gdn_rows``)."""
+    return [int(index) for index, _ in rows]
+
+
 def _min_pages() -> bool:
     from ...ops.gdn.gdn_ops import gdn_cpr_min_pages
 
@@ -1141,6 +1178,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
     # A config declaring rope_parameters.mrope_section makes vLLM require SupportsMRoPE; for text-only
     # requests all three rows coincide (sharp edge 5), so the protocol is satisfied and the rows collapsed.
     supports_mrope = True
+    # Duck-typed ``SupportsPP`` (vllm/model_executor/models/interfaces.py: the class needs the flag, a
+    # ``make_empty_intermediate_tensors`` attribute and a ``forward`` that accepts ``intermediate_tensors``).
+    supports_pp = True
     ARCH = ARCH_DENSE
 
     # -- vLLM reads the state geometry off the CLASS before any instance exists -------------------------
@@ -1265,16 +1305,50 @@ class UnifiedModelVLLMWrapper(nn.Module):
         (each rank owns whole kv heads). The trainer splits it instead and gathers the activation.
         ``etp`` is the TP axis: at EP=1 every rank tensor-shards every expert over the TP group."""
         spec = self.run_config.placement
-        if spec.tp == 1:
+        pp = self._pp_axis()
+        if spec.tp == 1 and pp.size == 1:
             return trivial_placement(side=spec.side, leaves=spec.leaves, leaf_dtype=spec.leaf_dtype)
+        one = Axis(1, 0, None)
+        if spec.tp == 1:
+            return placement_from_spec(spec, tp=one, ep=one, dp=one, pp=pp, etp=one, cp=one)
         from vllm.distributed import get_tp_group
 
         g = get_tp_group()
         if int(g.world_size) != spec.tp:
             raise BindingError(f"vLLM TP group world {g.world_size} != placement tp {spec.tp}")
         t = Axis(int(g.world_size), int(g.rank_in_group), g.device_group)
-        one = Axis(1, 0, None)
-        return placement_from_spec(spec, tp=t, ep=one, dp=one, pp=one, etp=t, cp=one, host_groups=g)
+        return placement_from_spec(spec, tp=t, ep=one, dp=one, pp=pp, etp=t, cp=one, host_groups=g)
+
+    def _pp_axis(self) -> Axis:
+        """The pipeline axis from vLLM's RESOLVED PP group (not from the request): size 1 when vLLM
+        built no pipeline. The group handle is carried for the report only -- this host never
+        communicates on it; vLLM's worker moves the stream between stages."""
+        size = int(self.vllm_config.parallel_config.pipeline_parallel_size)
+        if size == 1:
+            return Axis(1, 0, None)
+        from vllm.distributed import get_pp_group
+
+        g = get_pp_group()
+        if int(g.world_size) != size:
+            raise BindingError(f"vLLM PP group world {g.world_size} != pipeline_parallel_size {size}")
+        return Axis(size, int(g.rank_in_group), g.device_group)
+
+    def _stage_rows(self, pp: Axis) -> StageRows | None:
+        """This stage's rows under vLLM's own layer partition (``get_pp_indices``, which also honours
+        ``VLLM_PP_LAYER_PARTITION``), or ``None`` at PP=1. The first stage owns the embedding, the
+        last the final norm, the head and the MTP rows -- the cut ``parallel.slice_stage`` makes."""
+        if pp.size == 1:
+            return None
+        from vllm.distributed.utils import get_pp_indices
+
+        rows = n_decoder(self.cfg)  # the MTP rows are not pipeline rows: they colocate with the head
+        start, end = get_pp_indices(rows, pp.rank, pp.size)
+        if not 0 <= start < end <= rows:
+            raise BindingError(
+                f"pipeline stage {pp.rank}/{pp.size} got rows [{start}, {end}) of {rows}: every stage must hold "
+                "at least one decoder row"
+            )
+        return StageRows(range(int(start), int(end)), pp.rank == 0, pp.rank == pp.size - 1)
 
     def _materialize(self) -> None:
         device = torch.device("cuda", torch.cuda.current_device())
@@ -1293,9 +1367,17 @@ class UnifiedModelVLLMWrapper(nn.Module):
             self.pik_transport_intent = select_engine_transport("ENGINE")
         from ...schema import MLA
 
+        stage_rows = self._stage_rows(placement.pp)
+        if stage_rows is not None:
+            slice_stage(self.core_model, stage_rows)
         shard(self.core_model, placement, device=device, weights=self.model_path,
-              pack_experts_at_allocation=any(isinstance(mixer, MLA) for mixer, _ in self.cfg.layers))
+              pack_experts_at_allocation=any(isinstance(mixer, MLA) for mixer, _ in self.cfg.layers),
+              stage_rows=stage_rows)
         self.placement = placement
+        self.stage_rows = stage_rows
+        self.is_first_stage = stage_rows is None or stage_rows.pre
+        self.is_last_stage = stage_rows is None or stage_rows.post
+        self._pp_forwards_noted = 0
         self.table = self.core_model.ops  # the sharded table (collectives installed)
         self.load_report = dict(getattr(self.core_model, "shard_report", {}))
         # shard() replaces every meta parameter with a real one, so the name map built before it
@@ -1307,6 +1389,14 @@ class UnifiedModelVLLMWrapper(nn.Module):
             f"[ISOEXEC-ISOEXEC] shard(): tp={placement.tp.size} rank={placement.tp.rank} report={self.load_report}",
             flush=True,
         )
+        if stage_rows is not None:
+            held = sum(1 for _ in self.core_model.parameters())
+            print(
+                f"[ISOEXEC-ENGINE-PP] STAGE pid={os.getpid()} pp_rank={placement.pp.rank} pp={placement.pp.size} "
+                f"tp_rank={placement.tp.rank} tp={placement.tp.size} rows=[{stage_rows.rows.start},{stage_rows.rows.stop}) "
+                f"of={n_decoder(self.cfg)} pre={stage_rows.pre} post={stage_rows.post} parameters={held}",
+                flush=True,
+            )
 
     # -- bind: the host-specific step of design 04 section 1.1 ----------------------------------------------
     def _bind(self) -> None:
@@ -1383,9 +1473,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 self.state_binding.bind(ns, st)
                 _install_core(mixer, self.table["gdn.core"].fn, _gdn_core_stage_fn(st))
                 n_gdn += 1
-        if n_attn != len(attention_rows(self.cfg)) or n_gdn != len(gdn):
+        held = self.stage_rows.rows if self.stage_rows is not None else range(n_decoder(self.cfg))
+        want_attn = sum(1 for index in _row_indices(attention_rows(self.cfg)) if index in held)
+        want_gdn = sum(1 for index in _row_indices(gdn) if index in held)
+        if n_attn != want_attn or n_gdn != want_gdn:
             raise BindingError(
-                f"bound {n_attn} attention / {n_gdn} GDN layers; the table has {len(attention_rows(self.cfg))} / {len(gdn)}"
+                f"bound {n_attn} attention / {n_gdn} GDN layers; rows [{held.start}, {held.stop}) of the table "
+                f"have {want_attn} / {want_gdn}"
             )
         self.bound = {"attention_layers": n_attn, "mla_layers": n_mla, "gdn_layers": n_gdn, "min_pages": min_pages, "conv_layout": layout}
         self._attach_checks()
@@ -1425,6 +1519,10 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 # A qualification harness declares ISOEXEC_TOPOLOGY_QUALIFYING=1; the HOST reads it
                 # and the check receives it as an argument (checks/ never reads the environment).
                 qualifying_topology=os.environ.get("ISOEXEC_TOPOLOGY_QUALIFYING", "0") == "1",
+                # A pipeline stage owes engagement evidence only for the op ids whose sites it holds.
+                reached=(
+                    None if self.stage_rows is None else stage_reached_ops(self.cfg, self.stage_rows)
+                ),
             ),
         )
 
@@ -1483,10 +1581,59 @@ class UnifiedModelVLLMWrapper(nn.Module):
             return next(iter(md.values()), None)
         return md
 
+    def make_empty_intermediate_tensors(self, batch_size: int, dtype: torch.dtype, device: torch.device):
+        """The receive buffer vLLM allocates on a non-first stage (``gpu_model_runner``: once, at
+        ``max_num_tokens`` rows) and copies every received stream into before ``forward``.
+
+        ONE tensor, the residual stream: the unified block carries no separate ``residual``. The
+        buffer's dtype is the RUNNER's (``model_config.dtype``) and the copy into it converts
+        silently, so a stream sent in any other dtype would be re-rounded at every stage boundary.
+        The SENDING stage refuses that (``forward``); here the buffer is only required to be the
+        dtype the senders are held to."""
+        from vllm.sequence import IntermediateTensors
+
+        if dtype != self._stream_dtype():
+            raise BindingError(
+                f"pipeline stage boundary: vLLM asked for a {dtype} receive buffer, but the stages send the "
+                f"residual stream as {self._stream_dtype()} (A36)"
+            )
+        return IntermediateTensors(
+            {"hidden_states": torch.zeros((int(batch_size), int(self.cfg.hidden)), dtype=dtype, device=device)}
+        )
+
+    def _stream_dtype(self) -> torch.dtype:
+        """The dtype the residual stream crosses a stage boundary in: vLLM's model dtype, which
+        ``install_refusals`` pins to bf16 (A36) and which sizes the receive buffer."""
+        return self.vllm_config.model_config.dtype
+
+    def _note_pp_forward(self, T: int, h_in: torch.Tensor, source: str) -> None:
+        """The first forwards of a pipeline stage, in the log (eager only: never inside a capture)."""
+        if self._pp_forwards_noted >= 3 or torch.cuda.is_current_stream_capturing():
+            return
+        self._pp_forwards_noted += 1
+        rows = self.stage_rows.rows
+        print(
+            f"[ISOEXEC-ENGINE-PP] FORWARD#{self._pp_forwards_noted} pid={os.getpid()} pp_rank={self.placement.pp.rank} "
+            f"rows=[{rows.start},{rows.stop}) tokens={T} input={source} in_dtype={h_in.dtype} in_shape={tuple(h_in.shape)} "
+            f"output={'hidden(final_norm)' if self.is_last_stage else 'intermediate'}",
+            flush=True,
+        )
+
     def forward(self, input_ids=None, positions=None, intermediate_tensors=None, inputs_embeds=None, **kwargs):
-        if intermediate_tensors is not None:
-            raise BindingError("pipeline-parallel intermediate tensors are not part of this host (A8)")
-        T = int(input_ids.shape[0]) if input_ids is not None else int(inputs_embeds.shape[0])
+        staged = self.stage_rows is not None
+        if intermediate_tensors is not None and (not staged or self.is_first_stage):
+            raise BindingError(
+                "intermediate tensors reached a stage that owns the embedding: only a non-first pipeline stage "
+                "takes its input stream from the previous stage (A8)"
+            )
+        if intermediate_tensors is None and staged and not self.is_first_stage:
+            raise BindingError("a non-first pipeline stage was run without the previous stage's stream (A8)")
+        if input_ids is not None:
+            T = int(input_ids.shape[0])
+        elif inputs_embeds is not None:
+            T = int(inputs_embeds.shape[0])
+        else:
+            T = int(intermediate_tensors["hidden_states"].shape[0])
         # vLLM computed max_query_len / max_seq_len on the HOST when it built the batch, so
         # SequenceContext carries them: recovering max_q with `cu_seqlens.diff().max().item()` would
         # be a device sync per attention layer per step, on a value the paged seam then discards.
@@ -1501,9 +1648,42 @@ class UnifiedModelVLLMWrapper(nn.Module):
             num_tokens=T,
             check_mrope=not torch.cuda.is_current_stream_capturing(),
         )
-        h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
-        out = self.core_model.forward(h, seq).hidden
-        return out
+        if not staged:
+            h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
+            return self.core_model.forward(h, seq).hidden
+        # A PIPELINE STAGE. The same layer loop ``Stack.forward`` runs, over this stage's rows only:
+        # the first stage embeds, every other stage continues the stream the previous one sent, and
+        # only the last applies the final norm (``Stack.final_norm`` is that stage alone). The rope
+        # table is a function of ``seq`` and is built per stage by ``ensure_rope_freqs``, exactly as
+        # the Megatron stage does it.
+        if self.is_first_stage:
+            h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
+            source = "embed"
+        else:
+            h = intermediate_tensors["hidden_states"]
+            source = "previous_stage"
+            if h.dtype != self._stream_dtype() or h.dim() != 2 or int(h.shape[1]) != int(self.cfg.hidden):
+                raise BindingError(
+                    f"pipeline stage boundary: received {tuple(h.shape)}/{h.dtype}, expected [T, {self.cfg.hidden}]/"
+                    f"{self._stream_dtype()}"
+                )
+        self._note_pp_forward(T, h, source)
+        if self.core_model.rope_tables is not None:
+            from ...common.rope import ensure_rope_freqs
+
+            ensure_rope_freqs(seq, self.core_model.rope_tables)
+        for layer in self.core_model.lm.layers:
+            h = layer(h, seq, None)
+        if not self.is_last_stage:
+            from vllm.sequence import IntermediateTensors
+
+            if h.dtype != self._stream_dtype():
+                raise BindingError(
+                    f"pipeline stage boundary: this stage's stream is {h.dtype} but the next stage buffers it as "
+                    f"{self._stream_dtype()}; the copy would re-round it (A36)"
+                )
+            return IntermediateTensors({"hidden_states": h})
+        return self.core_model.final_norm(h)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The model's OWN head chain (fp32 out, A36) on the sampled rows vLLM hands in; at TP>1 the
@@ -1514,6 +1694,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
         One positional argument, matching the wheel's call
         (``gpu_model_runner._compute_logits`` -> ``model.compute_logits(sample_hidden_states)``): the
         ``sampling_metadata`` parameter older vLLM passed was dropped upstream and was dead here."""
+        if not getattr(self, "is_last_stage", True):
+            raise BindingError("compute_logits on a pipeline stage that does not own the head (A8)")
         h = self.core_model.lm_head_slice_fn(hidden_states)
         local = self.core_model.head_output(h)
         group = self.placement.tp.group if getattr(self, "placement", None) is not None else None
@@ -1569,18 +1751,30 @@ class UnifiedModelVLLMWrapper(nn.Module):
 
         self._name_map()  # fills `_sync_names`
         known = self._sync_names
+        # A pipeline stage is offered the whole-model stream and copies the rows it holds; a tensor of
+        # another stage is skipped BY NAME RULE (``parallel.other_stage_prefixes``), so a name that no
+        # stage has still refuses below.
+        from ..parallel import other_stage_prefixes
 
-        def _logical(name: str) -> str:
+        other = other_stage_prefixes(self.cfg, self.stage_rows) if self.stage_rows is not None else ()
+
+        def _logical(name: str) -> str | None:
             for pre in ("core_model.", "unimodel.", "module.", ""):
-                if name.startswith(pre) and name[len(pre) :] in known:
-                    return name[len(pre) :]
+                if not name.startswith(pre):
+                    continue
+                bare = name[len(pre) :]
+                if bare in known:
+                    return bare
+                if other and bare.startswith(other):
+                    return None
             raise ValueError(
                 f"{name}: not a logical tensor of this model. Weight SYNC sends logical names; "
                 "checkpoint LOADING is done by shard() at install and never reaches load_weights "
                 f"(the engine must be built with load_format={LOAD_FORMAT!r})"
             )
 
-        n = api.load(self.core_model, ((_logical(name), t) for name, t in weights), strict=False)
+        mapped = ((_logical(name), t) for name, t in weights)
+        n = api.load(self.core_model, ((name, t) for name, t in mapped if name is not None), strict=False)
         self.load_report = {"native": n}
         print(f"[ISOEXEC-ISOEXEC] load_weights: {n} logical tensors copied (weight sync)", flush=True)
         return self._param_names()
@@ -1597,6 +1791,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
                     "tp": self.run_config.placement.tp,
                     "ep": self.run_config.placement.ep,
                     "dp": self.run_config.placement.dp,
+                    "pp": self.placement.pp.size,
+                    "pp_rank": self.placement.pp.rank,
                 },
                 "capture_regime": self.run_config.capture_regime,
             },

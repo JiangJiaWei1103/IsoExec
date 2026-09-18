@@ -192,7 +192,6 @@ def test_capture_regime_maps_every_vllm_cudagraph_mode():
         ({"cache_config.cache_dtype": "fp8"}, "A36"),
         ({"cache_config.cache_dtype": "nvfp4"}, "A36"),
         ({"model_config.dtype": torch.float16}, "A36"),
-        ({"parallel_config.pipeline_parallel_size": 2}, "pipeline parallel"),
         ({"parallel_config.world_size": 2}, "worker world"),
         ({"parallel_config.enable_expert_parallel": True}, "expert parallelism"),
         ({"parallel_config.enable_eplb": True}, "expert parallelism"),
@@ -298,6 +297,59 @@ def test_prefix_caching_over_attention_only_rows_needs_no_mamba_lattice(monkeypa
     monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
     vc = _vc(**{"cache_config.enable_prefix_caching": True})
     assert install_refusals(vc, _rc(), CFG_ATTENTION_ONLY) == []
+
+
+def _cfg_rows(n: int, *, tied: bool = False) -> ModelConfig:
+    """An ``n``-row attention-only config (pipeline stages are planned over decoder rows)."""
+    row = (Attn(num_q_heads=4, num_kv_heads=2, head_dim=8, rope_theta=10000.0), Mlp(intermediate_size=16))
+    return ModelConfig(model_id="tiny", hidden=32, vocab=128, padded_vocab=128, tied_head=tied, layers=(row,) * n)
+
+
+def _pp(pp: int, *, tp: int = 1, world: int | None = None, **over):
+    return _vc(
+        **{
+            "parallel_config.pipeline_parallel_size": pp,
+            "parallel_config.tensor_parallel_size": tp,
+            "parallel_config.world_size": tp * pp if world is None else world,
+            **over,
+        }
+    )
+
+
+def test_engine_pipeline_parallel_is_admitted_as_a_stage_partition():
+    assert install_refusals(_pp(2), _rc(), _cfg_rows(4)) == []
+    assert install_refusals(_pp(4), _rc(), _cfg_rows(4)) == []
+
+
+def test_engine_pipeline_parallel_refuses_what_a_stage_cut_cannot_express():
+    tied = install_refusals(_pp(2), _rc(), _cfg_rows(4, tied=True))
+    assert any("A40" in r and "tied" in r for r in tied), tied
+    too_many = install_refusals(_pp(3), _rc(), _cfg_rows(2))
+    assert any("exceeds the model's 2 decoder rows" in r for r in too_many), too_many
+    unknown_rows = install_refusals(_pp(2), _rc())  # cfg omitted: the stages cannot be planned
+    assert any("plans its stages from the model's rows" in r for r in unknown_rows), unknown_rows
+    draft = install_refusals(_pp(2, **{"vc.speculative_config": _spec()}), _rc(), _cfg_rows(4))
+    assert any("speculative decoding under engine pipeline parallel" in r for r in draft), draft
+
+
+def test_the_worker_world_is_tp_times_pp():
+    short = install_refusals(_pp(2, world=1), _rc(), _cfg_rows(4))
+    assert any("must be exactly TP x PP (1 x 2)" in r for r in short), short
+    long = install_refusals(_pp(2, world=4), _rc(), _cfg_rows(4))
+    assert any("must be exactly TP x PP (1 x 2)" in r for r in long), long
+
+
+def test_the_host_declares_pipeline_support_the_way_vllm_asks_for_it():
+    """``supports_pp`` on the class, a ``make_empty_intermediate_tensors`` attribute and a ``forward``
+    that accepts ``intermediate_tensors`` (vllm/model_executor/models/interfaces.py::supports_pp)."""
+    import inspect
+
+    from isoexec.runtimes.vllm.wrapper import UnifiedModelVLLMHybridWrapper, UnifiedModelVLLMWrapper
+
+    for cls in (UnifiedModelVLLMWrapper, UnifiedModelVLLMHybridWrapper):
+        assert cls.supports_pp is True
+        assert callable(getattr(cls, "make_empty_intermediate_tensors"))
+        assert "intermediate_tensors" in inspect.signature(cls.forward).parameters
 
 
 def test_speculative_decoding_is_refused_over_gdn_rows_and_admitted_without_them():

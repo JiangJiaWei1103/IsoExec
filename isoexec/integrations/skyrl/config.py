@@ -28,7 +28,6 @@ def resolve(cfg):
         "trainer.policy.model.fake_int4_qat.enabled": (trainer.policy.model.fake_int4_qat.enabled, False),
         "trainer.mtp.enabled": (trainer.mtp.enabled, False),
         "trainer.fused_lm_head_logprob": (trainer.fused_lm_head_logprob, False),
-        "generator.inference_engine.pipeline_parallel_size": (engine.pipeline_parallel_size, 1),
         "generator.inference_engine.expert_parallel_size": (engine.expert_parallel_size, 1),
         "trainer.policy.megatron_config.context_parallel_size": (
             trainer.policy.megatron_config.context_parallel_size,
@@ -47,6 +46,14 @@ def resolve(cfg):
     # ``integrations/skyrl/megatron.validate_mesh`` (which sees the live mpu state) and per model by the
     # Megatron host (A40: a tied embedding/head across stages refuses). A blanket ``== 1`` at this
     # level refused every PP composition before either of them could be asked.
+    # Engine pipeline parallelism is admitted by the engine host itself (runtimes/vllm install
+    # refusals: untied head, one decoder row per stage at least, no draft model) and by the topology
+    # check; here it only has to be a sane degree.
+    engine_pp = engine.pipeline_parallel_size
+    if not isinstance(engine_pp, int) or isinstance(engine_pp, bool) or engine_pp < 1:
+        raise ValueError(
+            f"generator.inference_engine.pipeline_parallel_size must be a positive integer, got {engine_pp!r}"
+        )
     pp = trainer.policy.megatron_config.pipeline_model_parallel_size
     if not isinstance(pp, int) or isinstance(pp, bool) or pp < 1:
         raise ValueError(
