@@ -298,7 +298,19 @@ def test_engine_data_parallel_refuses_for_two_different_reasons():
     moe = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_HYBRID_MOE)
     assert any("fixed-order" in r for r in moe), moe
     dense = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_ATTENTION_ONLY)
-    assert any("no L3" in r for r in dense), dense
+    assert any("ISOEXEC_ENGINE_DENSE_DP" in r for r in dense), dense
+
+
+def test_dense_engine_data_parallel_is_admitted_only_with_the_declared_flag(monkeypatch):
+    monkeypatch.setenv("ISOEXEC_ENGINE_DENSE_DP", "1")
+    dense = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_ATTENTION_ONLY)
+    assert not any("A8" in r for r in dense), dense
+    # The flag never admits MoE under DP: the expert combine order is not fixed across replicas.
+    moe = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_HYBRID_MOE)
+    assert any("fixed-order" in r for r in moe), moe
+    monkeypatch.delenv("ISOEXEC_ENGINE_DENSE_DP")
+    refused = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_ATTENTION_ONLY)
+    assert any("A8" in r for r in refused), refused
 
 
 def test_async_scheduling_is_not_read_at_all():

@@ -324,11 +324,12 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 f"collective (data_parallel_size={dp}"
                 + ("; the model's rows are unknown here, which refuses)" if has_moe is None else ")")
             )
-        else:
+        elif os.environ.get("ISOEXEC_ENGINE_DENSE_DP") != "1":
             out.append(
                 f"A8: engine data parallel is admissible for a dense model in principle -- DP padding is "
-                f"bit-harmless under batch invariance -- but the framework's DP routing has no L3 "
-                f"coverage yet, so it is refused (data_parallel_size={dp})"
+                f"bit-harmless under batch invariance -- but it is refused (data_parallel_size={dp}) unless the "
+                "deployment declares ISOEXEC_ENGINE_DENSE_DP=1 and attests per-replica served rows at every "
+                "weight version (integrations/skyrl/config.py::engine_args sets it for SkyRL)"
             )
     if parallel_config.enable_expert_parallel or parallel_config.enable_eplb:
         out.append(

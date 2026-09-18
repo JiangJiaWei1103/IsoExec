@@ -165,6 +165,19 @@ FLAGS: List[Flag] = [
     ),
     # VLLM_ENV channel: delivered by the ISOEXEC_VLLM_ENV dict, not by either Ray-actor allowlist.
     Flag(
+        "ISOEXEC_ENGINE_DENSE_DP",
+        "0",
+        ("engine",),
+        "admit vLLM data parallelism over a DENSE model (replicas, each producing its own rows)",
+        DEPLOYMENT,
+        (ENGINE,),
+        notes="Set by integrations/skyrl/config.py::engine_args when the deployment asks for "
+        "generator.inference_engine.data_parallel_size > 1; carried to the engine actors through "
+        "engine_runtime_env. MoE models stay refused regardless (the combine order is not fixed under "
+        "DP). Admission asserts nothing about numerics: DP padding is bit-harmless under batch "
+        "invariance, and the framework must attest per-replica served rows at every weight version.",
+    ),
+    Flag(
         "VLLM_USE_AOT_COMPILE",
         "0",
         ("engine",),

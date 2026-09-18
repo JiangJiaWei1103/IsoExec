@@ -121,6 +121,10 @@ def engine_args(cfg, args):
         return
     apply_trainer_env(args.model)
     os.environ["VLLM_PLUGINS"] = "isoexec"
+    if int(getattr(args, "data_parallel_size", 1) or 1) > 1:
+        # Dense-only engine data parallelism: each replica is a full IsoExec host producing its own
+        # rows. The wrapper still refuses MoE under DP; this only declares the deployment's intent.
+        os.environ["ISOEXEC_ENGINE_DENSE_DP"] = "1"
     apply_vllm_isoexec_env()
     neutralize_vllm_nccl_channel_pin()
     changes = api.register("vllm", model=args.model, engine_kwargs=vars(args), isoexec_config=options)
