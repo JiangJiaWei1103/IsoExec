@@ -90,9 +90,11 @@ class Attention(nn.Module):
             self.attn_gate = require(table, "attention.gate", f"{site}.out_gate")
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:
-        T = x.shape[0]
         hq, hk, d = self.num_q_heads, self.num_kv_heads, self.head_dim
         xc = self.tp_copy(x)
+        # The token count the mixer works on is the seam's OUTPUT: under sequence parallelism the
+        # input is this rank's chunk and ``tp_copy`` is the sequence all-gather.
+        T = xc.shape[0]
         w = self.packed_proj() if self.packed_proj is not None else None
         if w is None:  # no hook installed, a kv_gather seam, or the alias could not be verified
             q = self.mm(xc, self.q).view(T, hq, d)

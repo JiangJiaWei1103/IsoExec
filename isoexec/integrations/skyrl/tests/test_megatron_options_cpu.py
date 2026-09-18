@@ -34,3 +34,26 @@ def test_optimizer_support_does_not_admit_mtp():
     cfg = SkyRLTrainConfig.from_cli_overrides({"trainer.policy.megatron_config.mtp_num_layers": 1})
     with pytest.raises(ValueError, match="mtp_num_layers"):
         validate_model_options(cfg.trainer.policy.megatron_config)
+
+
+def test_sequence_parallel_is_a_request_for_isoexecs_own_layout():
+    base = "trainer.policy.megatron_config."
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        {base + "tensor_model_parallel_size": 2, base + "transformer_config_kwargs.sequence_parallel": True}
+    )
+    validate_model_options(cfg.trainer.policy.megatron_config)
+    off = SkyRLTrainConfig.from_cli_overrides({base + "transformer_config_kwargs.sequence_parallel": False})
+    validate_model_options(off.trainer.policy.megatron_config)
+    with pytest.raises(ValueError, match="tensor_model_parallel_size >= 2"):
+        validate_model_options(
+            SkyRLTrainConfig.from_cli_overrides(
+                {base + "transformer_config_kwargs.sequence_parallel": True}
+            ).trainer.policy.megatron_config
+        )
+    with pytest.raises(ValueError, match="must be a bool"):
+        validate_model_options(
+            SkyRLTrainConfig.from_cli_overrides(
+                {base + "tensor_model_parallel_size": 2, base + "transformer_config_kwargs.sequence_parallel": "yes"}
+            ).trainer.policy.megatron_config
+        )
+

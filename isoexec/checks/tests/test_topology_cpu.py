@@ -94,6 +94,54 @@ def test_the_placement_seam_defaults_the_axes_it_does_not_carry_yet():
     assert degrees == {"tp": 2, "ep": 1, "etp": 1, "pp": 1, "cp": 1, "dp": 4}
 
 
+class _SpPlacement:
+    tp = _Axis(2)
+    ep = _Axis(1)
+    etp = _Axis(2)
+    dp = _Axis(1)
+    sp = True
+
+
+def test_sequence_parallelism_is_its_own_admission_dimension():
+    """A TP row proved with the replicated residual stream does not admit the sequence-sharded one."""
+    plain = resolved_topology("megatron", arch="sm90", placement=_Placement())
+    assert plain.sp is False and check_topology(plain) is plain  # (2,1,1,1,1) is an admitted TP row
+    sp = resolved_topology("megatron", arch="sm90", placement=_SpPlacement())
+    assert sp.sp is True and sp.envelope == ("megatron", "sm90", 2, 1, 2, 1, 1)
+    assert sp.envelope in ADMITTED  # ... the same envelope IS admitted without SP
+    with pytest.raises(Refusal, match="WITH sequence parallelism"):
+        check_topology(sp)
+    # only the framework-free placement can state it
+    assert resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig()).sp is False
+
+
+def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualification_run(capsys):
+    from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
+
+    sp = resolved_topology("megatron", arch="sm90", placement=_SpPlacement())
+    assert sp.envelope + (True,) in QUALIFYING and sp.envelope not in ADMITTED_SP
+    assert check_topology(sp, qualifying=True) is sp
+    assert "[ISOEXEC-TOPOLOGY] QUALIFYING" in capsys.readouterr().out
+    # a shape nobody is qualifying stays refused, flag or no flag
+    class _Wild(_SpPlacement):
+        tp = _Axis(8)
+        etp = _Axis(8)
+        pp = _Axis(4)
+
+    wild = resolved_topology("megatron", arch="sm90", placement=_Wild())
+    with pytest.raises(Refusal):
+        check_topology(wild, qualifying=True)
+    # the pipeline-only trainer shape of the campaign: refused by default, named in the message
+    class _Pp2:
+        tp = _Axis(1)
+        pp = _Axis(2)
+
+    pp2 = resolved_topology("megatron", arch="sm90", placement=_Pp2())
+    with pytest.raises(Refusal, match="under qualification"):
+        check_topology(pp2)
+    assert check_topology(pp2, qualifying=True) is pp2
+
+
 def test_only_one_source_may_be_given():
     with pytest.raises(Refusal, match="more than one source"):
         resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig(), placement=_Placement())

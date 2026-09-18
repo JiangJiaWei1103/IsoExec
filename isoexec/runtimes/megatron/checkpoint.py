@@ -87,6 +87,10 @@ class HostTopology:
     #: here is what made every TP rank write the same expert key with different bytes at EP=1/TP>1.)
     expt_tp_rank: int = 0
     expt_tp_size: int = 1
+    #: ``Placement.sp``: the residual stream is sequence-sharded over the TP group, so a replicated
+    #: parameter consumed ON that stream (the row norms, the final norm) sees only this rank's
+    #: tokens and its gradient is a per-rank partial -- see ``param_attributes``.
+    sp: bool = False
 
     def __post_init__(self) -> None:
         for axis in ("tp", "pp", "dp", "ep", "etp", "expt_tp"):
@@ -108,6 +112,7 @@ class HostTopology:
         worker passes it; the default is the DP rank at EP=1 (where the two grids coincide) and 0
         at EP>1, which is what the caller-less paths (tests, single-process gates) mean."""
         return cls(
+            sp=bool(getattr(placement, "sp", False)),
             tp_rank=placement.tp.rank,
             tp_size=placement.tp.size,
             pp_rank=placement.pp.rank,
@@ -168,6 +173,15 @@ def replica_roles(ties: Iterable[TieDecl], extra_replicas: Iterable[str] = ()) -
 # ---- attribute protocol (A4 + the optimizer long tail) ---------------------------------------------
 
 
+_SEQUENCE_STREAM_NORM_SUFFIXES = (".pre_attn_norm.weight", ".pre_mlp_norm.weight")
+
+
+def is_sequence_stream_norm(name: str) -> bool:
+    """A replicated norm weight applied on the residual stream BETWEEN the TP seams: under sequence
+    parallelism its input is this rank's token chunk."""
+    return name == "lm.final_norm.weight" or name.endswith(_SEQUENCE_STREAM_NORM_SUFFIXES)
+
+
 def param_attributes(
     lt: LogicalTensor,
     topo: HostTopology,
@@ -193,7 +207,14 @@ def param_attributes(
         # all-reduce over the TP group in finalize -- exactly what mcore does for
         # ``q_layernorm``/``k_layernorm`` under ``config.qk_layernorm``. The PARAMETER states it
         # (``ShardAxis.reduce``); the host used to derive it from a suffix table.
-        "reduce_grad_over_tp": axis.reduce == "sum_over_tp",
+        #
+        # Sequence parallelism adds a second class: a replicated norm weight applied ON the
+        # sequence-sharded residual stream (``pre_attn_norm``, ``pre_mlp_norm``, ``lm.final_norm``)
+        # sees only this rank's token chunk, so its gradient is the partial sum over those tokens
+        # and the same TP SUM completes it -- mcore's ``sequence_parallel`` branch of
+        # finalize_model_grads, which the pin table switches off. The q/k norms and the GDN out-norm
+        # run after the gather and see every token; they keep their own ``sum_over_tp`` reason.
+        "reduce_grad_over_tp": axis.reduce == "sum_over_tp" or (topo.sp and is_sequence_stream_norm(lt.name)),
         # NOT an mcore attribute, and it exists because mcore has NO VOCABULARY for this question.
         # "Do all ranks of the TP group hold the same bytes for this tensor?" is what
         # `megatron_worker._isoexec_sync_replicated_params` needs before it broadcasts TP-rank-0's

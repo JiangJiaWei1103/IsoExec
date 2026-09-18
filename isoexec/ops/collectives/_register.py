@@ -39,9 +39,31 @@ def register(reg) -> None:
             ImplSpec(impl_id="pik_tree", version=1, supported_archs=_SM90, pins=dict(_TREE_PINS))
         )
     )
+    # Two LAYOUTS of one fold, declared as twins under reconstruction (``TWIN_PROOFS``): ``pik_tree``
+    # all-reduces the leaf-tree root to every rank; ``pik_tree_rs`` (sequence parallelism,
+    # ``Placement.sp``) reduce-scatters the SAME root so each rank keeps its rank-ordered first-dim
+    # chunk. A distinct impl id because the callable's contract differs ([T, N] vs [T/tp, N]); one
+    # twin class because every value either computes is a value of the same root, which is what lets
+    # an SP trainer and a non-SP engine digest the same.
     reg.register_op(
-        OpSpec(name="collectives.row_parallel").add_impl(
-            ImplSpec(impl_id="pik_tree", version=1, supported_archs=_SM90, pins=dict(_TREE_PINS))
+        OpSpec(name="collectives.row_parallel")
+        .add_impl(
+            ImplSpec(
+                impl_id="pik_tree",
+                version=1,
+                supported_archs=_SM90,
+                pins=dict(_TREE_PINS),
+                twin_class="collectives.row_parallel.pik_tree",
+            )
+        )
+        .add_impl(
+            ImplSpec(
+                impl_id="pik_tree_rs",
+                version=1,
+                supported_archs=_SM90,
+                pins=dict(_TREE_PINS),
+                twin_class="collectives.row_parallel.pik_tree",
+            )
         )
     )
     # -- M4: the trainer's TP movement pair. TRAINER sites only -- an engine holds no gradients, so
@@ -59,6 +81,23 @@ def register(reg) -> None:
                     # not an NCCL SUM because M4 unpins the trainer's NCCL channels: a ring/tree
                     # NCCL SUM's per-element order depends on the channel count and the payload.
                     "backward_reduction": "collectives.tree_all_reduce",
+                    "leaves": PER_MODEL,
+                    "leaf_dtype": OneOf("bf16", "fp32"),
+                },
+            )
+        )
+        # Sequence parallelism (``Placement.sp``): the same module-input seam, but the input is this
+        # rank's token chunk. Forward is a rank-ordered first-dim all-gather (bytes); the backward is
+        # pik's fixed-tree reduce-scatter -- ``tree_all_reduce`` followed by a slice, bit for bit.
+        # PLACEMENT_SCOPED like its sibling, so it never enters the digest a peer compares.
+        .add_impl(
+            ImplSpec(
+                impl_id="seq_all_gather_fwd_tree_rs_bwd",
+                version=1,
+                supported_archs=_SM90,
+                pins={
+                    "tp": PER_MODEL,
+                    "backward_reduction": "collectives.tree_reduce_scatter",
                     "leaves": PER_MODEL,
                     "leaf_dtype": OneOf("bf16", "fp32"),
                 },

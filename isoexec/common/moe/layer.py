@@ -49,7 +49,7 @@ import torch.nn as nn
 
 from ...schema import Mlp as MlpSpec
 from ...schema import ModelConfig, SequenceContext
-from ..bindings import OpTable, require
+from ..bindings import OpTable, identity, require
 from ..vocabulary import moe_vocabulary, torch_dtype
 from .routing import RoutingResult
 
@@ -140,6 +140,9 @@ class MoE(nn.Module):
         #: The free-alias hook. ``None`` until a build path calls ``ops/moe/packed_experts.attach``;
         #: it returns ``(gate_up, down)`` or ``None``, and ``None`` means "stack".
         self.expert_views: Callable[[], tuple[torch.Tensor, torch.Tensor] | None] | None = None
+        # geometry-free but PLACEMENT-bearing seams: ``shard_meta`` assigns them, never ``bind()``
+        self.sp_gather = identity
+        self.sp_scatter = identity
         self.bind(table)
 
     def bind(self, table: OpTable) -> None:
@@ -191,6 +194,11 @@ class MoE(nn.Module):
     def forward(
         self, x: torch.Tensor, seq: SequenceContext, aux: dict[str, torch.Tensor] | None = None
     ) -> torch.Tensor:
+        # Sequence parallelism: a MoE block runs on the GATHERED replicated stream (its router and
+        # shared-expert gate are replicated-weight consumers and its expert wires sum internally, so
+        # every dx it produces is already complete), then hands back this rank's chunk. Both seams
+        # are ``identity`` unless ``shard_meta`` installed them for an SP placement.
+        x = self.sp_gather(x)
         scores = self.route_score(x, self.router.weight)
         want = aux is not None
         if self.spec.routing == "sigmoid_noaux_bias_select":
@@ -208,7 +216,7 @@ class MoE(nn.Module):
         if self.shared_expert is not None:
             s = self.shared
             shared = self.shared_expert(x, s.gate, s.up, s.down, s.expert_gate)
-        return self.combine(routed, shared)
+        return self.sp_scatter(self.combine(routed, shared))
 
     def describe(self) -> dict[str, str]:
         """``{op id: impl id}`` of the ops this module resolved (report material)."""

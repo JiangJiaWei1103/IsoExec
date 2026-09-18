@@ -117,6 +117,7 @@ def state_for(
     nccl_channels: Mapping[str, int] | None = None,
     arch: str | None = None,
     precision_variant: str = "",
+    qualifying_topology: bool = False,
 ) -> CheckState:
     """Everything this process can state about itself, with the local judgements MADE.
 
@@ -146,7 +147,8 @@ def state_for(
             mpu=mpu,
             vllm_config=vllm_config,
             server_args=server_args,
-        )
+        ),
+        qualifying=qualifying_topology,
     )
     from ..schema import region_ids_used
     from .engagement import baseline

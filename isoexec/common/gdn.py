@@ -97,14 +97,15 @@ class GDN(nn.Module):
         self.gated_norm = require(table, "norms.gated_out", f"{site}.out_norm")
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:
-        T = x.shape[0]
+        xc = self.tp_copy(x)
+        T = xc.shape[0]  # the seam's output: the whole stream, also under sequence parallelism
         hk, hv, dk, dv = self.hk, self.hv, self.dk, self.dv
         kd, vd = self.key_dim, self.value_dim
         weights = (self.q, self.k, self.v, self.z, self.beta, self.alpha)
         w = self.packed_proj() if self.packed_proj is not None else None
         if w is None:  # no hook installed, or the alias could not be verified this forward
             w = packed_view(*weights)
-        q, k, v, z, beta, alpha = split_columns(self.mm(self.tp_copy(x), w), weights)
+        q, k, v, z, beta, alpha = split_columns(self.mm(xc, w), weights)
         if self.conv is not None:
             qkv = self.conv(torch.cat([q, k, v], dim=-1), self.conv_w, seq.cu_seqlens)
             q = qkv[:, :kd].reshape(T, hk, dk)

@@ -1422,6 +1422,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 vllm_config=self.vllm_config,
                 nccl_channels=channel_limits(),
                 precision_variant=variant,
+                # A qualification harness declares ISOEXEC_TOPOLOGY_QUALIFYING=1; the HOST reads it
+                # and the check receives it as an argument (checks/ never reads the environment).
+                qualifying_topology=os.environ.get("ISOEXEC_TOPOLOGY_QUALIFYING", "0") == "1",
             ),
         )
 

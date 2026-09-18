@@ -169,6 +169,23 @@ def _lt(name, kind, dim=None, units=None, stride=1, reduce="none"):
     return LogicalTensor(name, (8, 4), "bf16", ShardAxis(kind, dim=dim, stride=stride, units=units, reduce=reduce))
 
 
+def test_sequence_parallelism_marks_the_stream_norms_for_the_tp_grad_sum():
+    """Under ``Placement.sp`` a replicated norm applied ON the sequence-sharded residual stream sees
+    only this rank's tokens, so its gradient is a partial sum and joins the TP SUM in finalize; the
+    norms that run AFTER the gather (q/k, the GDN out-norm) keep their own reason, and nothing else
+    that is replicated is touched."""
+    off, on = HostTopology(tp_size=2), HostTopology(tp_size=2, sp=True)
+    for name in ("lm.layers.3.pre_attn_norm.weight", "lm.layers.3.pre_mlp_norm.weight", "lm.final_norm.weight"):
+        assert param_attributes(_lt(name, "replicated"), off)["reduce_grad_over_tp"] is False, name
+        assert param_attributes(_lt(name, "replicated"), on)["reduce_grad_over_tp"] is True, name
+    qn = _lt("lm.layers.0.mixer.q_norm", "replicated", reduce="sum_over_tp")
+    assert param_attributes(qn, off)["reduce_grad_over_tp"] is True
+    assert param_attributes(qn, on)["reduce_grad_over_tp"] is True
+    other = _lt("lm.layers.0.mlp.router.weight", "replicated")
+    assert param_attributes(other, on)["reduce_grad_over_tp"] is False  # the MoE block runs on the gathered stream
+    assert param_attributes(_lt("w", "col", 0), on)["reduce_grad_over_tp"] is False
+
+
 def test_attributes_from_shard_axis_follow_mcore_conventions():
     topo = HostTopology()
     colw = param_attributes(_lt("w", "col", 0), topo)

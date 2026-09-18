@@ -77,6 +77,14 @@ def validate_model_options(mc):
         if name == "recompute_num_layers":
             if not isinstance(value, int) or value < 1:
                 raise ValueError("megatron_config.transformer_config_kwargs.recompute_num_layers must be positive")
+        elif name == "sequence_parallel":
+            # The REQUEST for IsoExec's own sequence-parallel layout (``Placement.sp``); it never
+            # reaches an mcore TransformerConfig -- the host pins that field False, because mcore's
+            # layer code does not run and its finalize must not reduce a second time.
+            if not isinstance(value, bool):
+                raise ValueError("megatron_config.transformer_config_kwargs.sequence_parallel must be a bool")
+            if value and mc.tensor_model_parallel_size < 2:
+                raise ValueError("sequence_parallel=true needs tensor_model_parallel_size >= 2 (SP shards over the TP group)")
         elif name not in DEFAULT_TRANSFORMER_CONFIG_KWARGS or value != DEFAULT_TRANSFORMER_CONFIG_KWARGS[name]:
             raise ValueError(
                 f"trainer.enable_isoexec does not support megatron_config.transformer_config_kwargs.{name}={value!r}"
@@ -142,6 +150,10 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         etp=tp_axis if ep == 1 else Axis(1, 0, None),
         cp=Axis(int(mpu.get_context_parallel_world_size()), int(mpu.get_context_parallel_rank()), None),
         host_groups=mpu_process_groups(),
+        # IsoExec's own sequence-parallel layout, requested through transformer_config_kwargs
+        # (validate_model_options); SkyRL's provider-level "SP whenever TP > 1" never applies here
+        # because the provider model is not the executed one.
+        sp=bool(mc.transformer_config_kwargs.get("sequence_parallel", False)),
     )
     pg_collection = placement.host_groups
     topo = HostTopology.from_placement(
@@ -181,7 +193,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         # Every pipeline stage reports its own rows (the campaign checks that the stages tile the
         # decoder); at PP=1 only rank 0 speaks, as before.
         logger.info(
-            f"[ISOEXEC-ISOEXEC] trainer host built: stage={model.stage} tp={tp} ep={ep} dp={dp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
+            f"[ISOEXEC-ISOEXEC] trainer host built: stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
         )
         logger.info(f"[ISOEXEC-ISOEXEC] pg_collection {pg_collection_report(pg_collection)}")
         logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {len(attested)} op(s): {attested}")

@@ -37,10 +37,14 @@ class Topology(NamedTuple):
     pp: int
     cp: int
     dp: int
+    #: Trainer sequence parallelism (``Placement.sp``): a LAYOUT on the TP axis. It is an admission
+    #: dimension of its own -- a TP row proved with the replicated residual stream says nothing about
+    #: the sequence-sharded one -- so it is judged against :data:`ADMITTED_SP`, never ``ADMITTED``.
+    sp: bool = False
 
     @property
     def envelope(self) -> tuple:
-        """The tuple ``ADMITTED`` is keyed by: everything but ``dp``."""
+        """The tuple ``ADMITTED`` is keyed by: everything but ``dp`` (and ``sp``, judged separately)."""
         return (self.host, self.arch, self.tp, self.ep, self.etp, self.pp, self.cp)
 
     def as_dict(self) -> dict:
@@ -237,7 +241,10 @@ def resolved_topology(
         degrees = _from_server_args(server_args)
     else:
         degrees = degrees_from_placement(placement)
-    return Topology(host=host, arch=arch or detect_arch(), **degrees)
+    # Sequence parallelism is a LAYOUT of the live placement (``Placement.sp``), not a degree; only a
+    # placement can state it, and a framework-resolved source (mpu, vLLM, SGLang) never has it.
+    sp = bool(getattr(placement, "sp", False)) if placement is not None else False
+    return Topology(host=host, arch=arch or detect_arch(), **degrees, sp=sp)
 
 
 def _nearest(envelope: tuple) -> tuple | None:
@@ -248,11 +255,60 @@ def _nearest(envelope: tuple) -> tuple | None:
     return min(same_host, key=lambda row: (sum(a != b for a, b in zip(row[2:], envelope[2:])), row))
 
 
-def check_topology(topology: Topology) -> Topology:
-    """Refuse a topology outside the proven domain, naming the tuple and the nearest admitted row."""
+#: Envelopes proved WITH trainer sequence parallelism. Empty until an SP gate has passed at a shape.
+ADMITTED_SP: frozenset[tuple] = frozenset()
+
+#: Shapes UNDER QUALIFICATION: ``envelope + (sp,)`` -> the run that is qualifying it. A row here is
+#: admitted ONLY when the process declares ``ISOEXEC_TOPOLOGY_QUALIFYING=1`` -- which a qualification
+#: harness sets and a production deployment never does -- because the gate that would prove the row
+#: is the very run that needs it admitted. A row graduates to ``ADMITTED`` / ``ADMITTED_SP`` (with its
+#: ``TOPOLOGY_PROOFS`` entry) when that run passes, and is deleted when it fails. Both etp spellings
+#: are listed for the Megatron host (the Placement says ``tp`` at EP=1, mpu says 1).
+_CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
+QUALIFYING: Mapping[tuple, str] = {
+    # trainer PP=2 at TP=1 (case T05)
+    ("megatron", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case T05",
+    # trainer TP=2 x EP=2, expert TP 1 (case T10 without SP)
+    ("megatron", "sm90", 2, 2, 1, 1, 1, False): f"{_CAMPAIGN} case T10",
+    # trainer TP=2 + SP (case T07), TP=2 + SP + PP=2 (T08), TP=2 + SP + EP=2 (T10)
+    ("megatron", "sm90", 2, 1, 2, 1, 1, True): f"{_CAMPAIGN} case T07",
+    ("megatron", "sm90", 2, 1, 1, 1, 1, True): f"{_CAMPAIGN} case T07",
+    ("megatron", "sm90", 2, 1, 2, 2, 1, True): f"{_CAMPAIGN} case T08",
+    ("megatron", "sm90", 2, 1, 1, 2, 1, True): f"{_CAMPAIGN} case T08",
+    ("megatron", "sm90", 2, 2, 1, 1, 1, True): f"{_CAMPAIGN} case T10",
+}
+#: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
+#: hands to :func:`check_topology` as ``qualifying=True``.
+QUALIFYING_ENV = "ISOEXEC_TOPOLOGY_QUALIFYING"
+_QUALIFYING_NOTED: set[tuple] = set()
+
+
+def check_topology(topology: Topology, *, qualifying: bool = False) -> Topology:
+    """Refuse a topology outside the proven domain, naming the tuple and the nearest admitted row.
+
+    ``qualifying=True`` is the host's statement that THIS run is a qualification run; it admits the
+    rows of :data:`QUALIFYING` and nothing else."""
     envelope = topology.envelope
-    if envelope in ADMITTED:
+    sp = bool(topology.sp)
+    if envelope in (ADMITTED_SP if sp else ADMITTED):
         return topology
+    key = envelope + (sp,)
+    if key in QUALIFYING and qualifying:
+        if key not in _QUALIFYING_NOTED:
+            _QUALIFYING_NOTED.add(key)
+            print(
+                f"[ISOEXEC-TOPOLOGY] QUALIFYING (host, arch, tp, ep, etp, pp, cp, sp)={key}: admitted for this run only "
+                f"because {QUALIFYING_ENV}=1; qualifying run: {QUALIFYING[key]}",
+                flush=True,
+            )
+        return topology
+    if sp:
+        raise Refusal(
+            f"topology: (host, arch, tp, ep, etp, pp, cp)={envelope} WITH sequence parallelism is outside the "
+            f"domain the gates proved (ADMITTED_SP has {len(ADMITTED_SP)} rows)."
+            + (f" It is under qualification by {QUALIFYING[key]}; set {QUALIFYING_ENV}=1 only inside that run." if key in QUALIFYING else "")
+            + " A row proved with the replicated residual stream does not admit the sequence-sharded one."
+        )
     nearest = _nearest(envelope)
     hint = (
         f" nearest admitted (host, arch, tp, ep, etp, pp, cp)={nearest} proved by " f"{list(TOPOLOGY_PROOFS[nearest])}"
@@ -262,11 +318,15 @@ def check_topology(topology: Topology) -> Topology:
     raise Refusal(
         f"topology: (host, arch, tp, ep, etp, pp, cp)={envelope} is outside the domain the gates "
         f"proved.{hint}. Admitting a shape means running its gate at that shape, not widening the table."
+        + (f" This shape is under qualification by {QUALIFYING[key]}; set {QUALIFYING_ENV}=1 only inside that run." if key in QUALIFYING else "")
     )
 
 
 __all__ = [
     "ADMITTED",
+    "ADMITTED_SP",
+    "QUALIFYING",
+    "QUALIFYING_ENV",
     "HOSTS",
     "TOPOLOGY_PROOFS",
     "Topology",

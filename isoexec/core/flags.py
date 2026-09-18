@@ -165,6 +165,18 @@ FLAGS: List[Flag] = [
     ),
     # VLLM_ENV channel: delivered by the ISOEXEC_VLLM_ENV dict, not by either Ray-actor allowlist.
     Flag(
+        "ISOEXEC_TOPOLOGY_QUALIFYING",
+        "0",
+        ("both",),
+        "admit the shapes listed in checks/topology.QUALIFYING for this run only (qualification harness)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Set by a qualification harness (tools/validation/run_skyrl_case.py), never by a production "
+        "deployment: the gate that would prove a new parallel shape is the run that needs it admitted. "
+        "Every use prints one [ISOEXEC-TOPOLOGY] QUALIFYING line naming the row and the qualifying run; a "
+        "row graduates to ADMITTED / ADMITTED_SP with a TOPOLOGY_PROOFS entry only after that run passes.",
+    ),
+    Flag(
         "ISOEXEC_ENGINE_DENSE_DP",
         "0",
         ("engine",),

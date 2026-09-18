@@ -1040,6 +1040,67 @@ def make_row_parallel(placement: Placement) -> Callable[[torch.Tensor, torch.Ten
     return row_parallel
 
 
+def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """``collectives.row_parallel`` under ``Placement.sp``: the same leaf-tree GEMM over this rank's
+    K-shard, folded with pik's ``tree_reduce_scatter`` instead of ``tree_all_reduce`` -- the same fixed
+    tree, of whose root this rank keeps its equal first-dim chunk. ``y[T/tp, N] = row_parallel(x[T,
+    K_local], w[N, K_local])`` equals ``make_row_parallel``'s ``y[T, N]`` sliced to rows
+    ``[r*T/tp, (r+1)*T/tp)`` bit for bit (rounding is elementwise, so round-then-slice is
+    slice-then-round).
+
+    Backward: the chunk gradients are all-gathered back to ``dy[T, N]`` (bytes only), then ``dx`` and
+    ``dw`` are exactly the SP-off backward -- N is not sharded, so no reduction is owed."""
+    tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
+    if tp < 2 or group is None:
+        raise ShardError("make_row_parallel_rs needs tp >= 2 and a live TP group (host-owned handle)")
+    plan_box: list = []
+
+    def _plan():
+        if not plan_box:
+            plan_box.append(_reduction_plan(placement))
+        return plan_box[0]
+
+    def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        from pik.linear import row_parallel_linear_rs  # type: ignore
+
+        k_full = int(w.shape[1]) * tp
+        with torch.no_grad():
+            return row_parallel_linear_rs(
+                x, w, plan=_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
+            )
+
+    class _Fn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, w):
+            ctx.save_for_backward(x, w)
+            return _forward(x, w)
+
+        @staticmethod
+        def backward(ctx, dy):
+            import torch.distributed as dist
+
+            x, w = ctx.saved_tensors
+            dy = dy.contiguous()
+            full = dy.new_empty((tp * dy.shape[0], dy.shape[1]))
+            dist.all_gather_into_tensor(full, dy, group=group)  # bytes: rank-ordered chunks of dY
+            dx = torch.ops.aten.mm.out(
+                full, w, out=torch.empty(full.shape[0], w.shape[1], dtype=full.dtype, device=full.device)
+            )
+            dw = torch.ops.aten.mm.out(
+                full.t(), x, out=torch.empty(full.shape[1], x.shape[1], dtype=full.dtype, device=full.device)
+            )
+            return dx, dw
+
+    def row_parallel_rs(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        x = x.contiguous()
+        if x.requires_grad or w.requires_grad:
+            return _Fn.apply(x, w)
+        return _forward(x, w)
+
+    row_parallel_rs.__name__ = row_parallel_rs.__qualname__ = f"pik_row_parallel_rs_tp{tp}"
+    return row_parallel_rs
+
+
 def make_row_parallel_partial(placement: Placement) -> Callable[..., torch.Tensor]:
     """``make_row_parallel`` with the cross-rank tree DEFERRED: the same pik leaf-tree GEMM over this
     rank's K-shard (``pik.gemm.ti_gemm``, what ``row_parallel_linear`` runs first), handing back the
@@ -1687,24 +1748,42 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
                 "expert's fc2 tree would run twice"
             )
     trainer = placement.side == "trainer"
+    sp = bool(getattr(placement, "sp", False))
     tp_copy_fn = None
     if tp > 1 and trainer:
-        from ..ops.collectives.tp_bytes import make_all_gather, make_tp_copy
+        from ..ops.collectives.tp_bytes import make_all_gather, make_seq_all_gather, make_tp_copy
 
         # The two TRAINER-side TP wires. They are installed as ordinary table entries, so a module
         # picks them up in ``bind()`` and ``describe()`` reports them; an engine table never gets
         # them (it holds no gradients, and its below-units projections are replicated, not split).
+        #
+        # ``tp_copy_fn`` stays the SP-OFF wire even under sequence parallelism: it is what the MoE
+        # seams are handed, and a MoE block runs on the GATHERED replicated stream (see
+        # ``_install_sp_block_seams``). Only the TABLE entry -- what Attention / MLP / GDN / the head
+        # resolve by name -- becomes the sequence all-gather.
         tp_copy_fn = make_tp_copy(placement)
-        extra[TP_COPY] = OpBinding(
-            tp_copy_fn,
-            "identity_fwd_tree_sum_bwd",
-            pins={
-                "tp": tp,
-                "backward_reduction": TREE_ALL_REDUCE,
-                "leaves": facts["leaves"],
-                "leaf_dtype": facts["leaf_dtype"],
-            },
-        )
+        if sp:
+            extra[TP_COPY] = OpBinding(
+                make_seq_all_gather(placement),
+                "seq_all_gather_fwd_tree_rs_bwd",
+                pins={
+                    "tp": tp,
+                    "backward_reduction": "collectives.tree_reduce_scatter",
+                    "leaves": facts["leaves"],
+                    "leaf_dtype": facts["leaf_dtype"],
+                },
+            )
+        else:
+            extra[TP_COPY] = OpBinding(
+                tp_copy_fn,
+                "identity_fwd_tree_sum_bwd",
+                pins={
+                    "tp": tp,
+                    "backward_reduction": TREE_ALL_REDUCE,
+                    "leaves": facts["leaves"],
+                    "leaf_dtype": facts["leaf_dtype"],
+                },
+            )
         extra[ALL_GATHER] = OpBinding(
             make_all_gather(placement),
             "nccl_bytes_tree_rs_bwd",
@@ -1717,8 +1796,15 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
         )
     if tp > 1:
         rp = make_row_parallel(placement)
+        # Under sequence parallelism the TABLE's row-parallel is the reduce-scatter fold, its own
+        # registered impl (the callable returns this rank's chunk, not the whole root) in the same
+        # twin class as ``pik_tree`` -- same leaves, same tree, a slice of the same root -- so the
+        # digest a non-SP engine compares is unchanged. ``rp`` (the all-reduce fold) is still what
+        # the MoE seams below are handed.
         extra[ROW_PARALLEL] = OpBinding(
-            rp, "pik_tree", pins={"leaves": facts["leaves"], "leaf_dtype": facts["leaf_dtype"], "tp": tp}
+            make_row_parallel_rs(placement) if sp else rp,
+            "pik_tree_rs" if sp else "pik_tree",
+            pins={"leaves": facts["leaves"], "leaf_dtype": facts["leaf_dtype"], "tp": tp},
         )
         # The reduction rp folds with, as its own contracted region: pins come off the placement
         # the plan was built from, so a leaves/leaf_dtype split with the manifest is visible.
@@ -1733,6 +1819,10 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
         # so it is the same function at a different placement, and `eager|vocab_parallel_select`
         # could never match a manifest that can only name `eager`. The distinction someone wanted
         # kept survives as a PIN, which is what the fingerprint comparator reads.
+        # ``embed.lookup`` keeps its own contract (replicated ``[T, H]``) under sequence parallelism
+        # too: the scatter to this rank's chunk is placement movement at the HOST's first-stage input
+        # boundary (``megatron/host.IsoExecModel.forward``), where a full-length ``decoder_input``
+        # takes the same path.
         extra["embed.lookup"] = OpBinding(
             make_vocab_parallel_embed(emb.fn, placement),
             emb.impl_id,
@@ -1794,6 +1884,7 @@ def placement_from_spec(
     etp: Axis,
     cp: Axis,
     host_groups: object | None = None,
+    sp: bool = False,
 ) -> Placement:
     """The host builds the live Placement (with group handles) from the serializable half.
 
@@ -1818,6 +1909,7 @@ def placement_from_spec(
         leaves=spec.leaves,
         leaf_dtype=spec.leaf_dtype,
         host_groups=host_groups,
+        sp=sp,
     )
 
 
@@ -1918,6 +2010,33 @@ def _install_kv_gather(model: Stack, placement: Placement) -> list[str]:
     return out
 
 
+def _install_sp_block_seams(model: Stack, placement: Placement) -> list[str]:
+    """Sequence parallelism, the blocks the table cannot serve by name.
+
+    Attention, the dense MLP, GDN and the head gather through ``collectives.tp_copy`` and fold with
+    ``collectives.row_parallel``, which ``sharded_op_table`` rebinds. A MoE block is different in
+    kind: its router and shared-expert gate read the raw input against REPLICATED weights and its
+    expert wires (ETP reduce, EP all-to-all) sum internally, so every ``dx`` it produces is complete.
+    It therefore runs on the gathered replicated stream behind a gather whose backward is a SLICE,
+    and hands this rank's chunk back through ``seq_scatter``. MLA rows are refused: nobody has
+    classified their consumers into partial and complete."""
+    if not getattr(placement, "sp", False):
+        return []
+    from ..common.mla import LatentAttention
+    from ..ops.collectives.tp_bytes import make_seq_all_gather_replicated, make_seq_scatter
+
+    out: list[str] = []
+    for layer in model.blocks():
+        if isinstance(layer.mixer, LatentAttention):
+            raise ShardError(f"{layer.ns}: sequence parallelism does not cover MLA rows (unclassified consumers)")
+        mlp = layer.mlp
+        if hasattr(mlp, "sp_gather") and hasattr(mlp, "sp_scatter"):
+            mlp.sp_gather = make_seq_all_gather_replicated(placement)
+            mlp.sp_scatter = make_seq_scatter(placement)
+            out.append(layer.ns)
+    return out
+
+
 def shard_meta(model: Stack, placement: Placement, *, stage_rows: StageRows | None = None) -> Stack:
     """META MODEL -> SHARDED META MODEL: the plan, the local shapes, the placement's collectives.
 
@@ -1961,6 +2080,7 @@ def shard_meta(model: Stack, placement: Placement, *, stage_rows: StageRows | No
     _set_local_dims(model, placement)
     ep_ranges = _set_expert_ranges(model, placement)
     kv_gathers = _install_kv_gather(model, placement)
+    sp_blocks = _install_sp_block_seams(model, placement)
     report: dict[str, Any] = {
         "placement": {
             "tp": placement.tp.size,
@@ -1968,9 +2088,12 @@ def shard_meta(model: Stack, placement: Placement, *, stage_rows: StageRows | No
             "dp": placement.dp.size,
             "pp": placement.pp.size,
             "side": placement.side,
+            "sp": bool(getattr(placement, "sp", False)),
             **facts,
         }
     }
+    if sp_blocks:
+        report["sp_gathered_moe_rows"] = sp_blocks
     if stage_rows is not None:
         report["stage_rows"] = {
             "rows": [stage_rows.rows.start, stage_rows.rows.stop],

@@ -79,8 +79,17 @@ class Placement:
     leaves: int
     leaf_dtype: str = "bf16"
     host_groups: "object | None" = None
+    #: Megatron-style SEQUENCE parallelism on the TP axis (trainer only): between layers each TP
+    #: rank holds its equal, rank-ordered chunk of the packed token stream; module inputs are
+    #: gathered and row-parallel outputs are reduce-scattered with the same fixed tree the SP-off
+    #: all-reduce evaluates, so the forward is bitwise the SP-off forward. A LAYOUT of the live
+    #: placement, not part of the serialized ``PlacementSpec``: it changes no destination shape and
+    #: no value either side computes.
+    sp: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.sp, bool):
+            raise ValueError(f"Placement.sp must be a bool, got {self.sp!r}")
         for name in ("tp", "ep", "dp", "pp", "etp", "cp"):
             if not isinstance(getattr(self, name), Axis):
                 raise ValueError(f"Placement.{name} must be an Axis, got {type(getattr(self, name)).__name__}")
@@ -98,6 +107,12 @@ class Placement:
                 f"Placement.cp.size={self.cp.size}: context parallelism is outside the Placement vocabulary "
                 "(it reshapes the attention reduction itself and no gate has run it); refusing rather than "
                 "planning as if cp were 1"
+            )
+        if self.sp and (self.side != "trainer" or self.tp.size < 2):
+            raise ValueError(
+                f"Placement.sp=True needs side='trainer' and tp.size >= 2 (got side={self.side!r}, "
+                f"tp.size={self.tp.size}): sequence parallelism shards the residual stream over the TP group, "
+                "and an engine never sees it"
             )
         want_etp = self.tp.size if self.ep.size == 1 else 1
         if self.etp.size != want_etp:

@@ -196,4 +196,134 @@ def make_kv_gather(placement: Placement, hk_total: int) -> Callable[[torch.Tenso
     return fn
 
 
-__all__ = ["TpBytesError", "make_all_gather", "make_kv_gather", "make_tp_copy"]
+# ======================================================================================================
+# sequence parallelism (trainer, TP axis): three byte movements, one fixed-tree reduction
+# ======================================================================================================
+#
+# Under ``Placement.sp`` the residual stream between layers is this rank's equal, rank-ordered chunk of
+# the packed token stream: rank ``r`` owns rows ``[r*T/tp, (r+1)*T/tp)`` -- Megatron's convention, and
+# the one ``pik.allreduce.tree_reduce_scatter`` slices by. Every forward movement below is pure
+# transport (NCCL carries bytes, there is no arithmetic to order), so the forward values are the
+# SP-off values. The only arithmetic is in the backward of ``seq_all_gather``: the column-parallel
+# consumers' partial ``dx`` are summed over the TP group by pik's fixed tree and this rank keeps its
+# chunk -- ``tp_copy``'s ``tree_all_reduce`` followed by a slice, bit for bit
+# (``tests/test_tree_reduce_scatter_cpu.py``).
+
+
+def _seq_chunk(total: int, tp: int, what: str) -> int:
+    if total % tp != 0:
+        raise TpBytesError(
+            f"{what}: {total} packed tokens do not divide tp={tp}. Sequence parallelism slices the token "
+            "stream into equal rank-ordered chunks; the host must pad the packed stream to a multiple of TP"
+        )
+    return total // tp
+
+
+def _gather_dim0(x: torch.Tensor, tp: int, group) -> torch.Tensor:
+    import torch.distributed as dist
+
+    x = x.contiguous()
+    out = x.new_empty((tp * int(x.shape[0]), *x.shape[1:]))
+    if x.device.type == "meta" or out.numel() == 0:  # shape propagation / empty stream: no wire
+        return out
+    dist.all_gather_into_tensor(out, x, group=group)
+    return out
+
+
+class _SeqAllGather(torch.autograd.Function):
+    """Module-INPUT seam under SP, for consumers whose ``dx`` is a per-rank PARTIAL (column-parallel
+    GEMMs): chunk ``[T/tp, ...]`` -> whole stream ``[T, ...]``, chunks in RANK ORDER along dim 0.
+
+    Backward: ``tree_reduce_scatter`` of the gathered-input gradient -- the fixed-tree SUM over the
+    TP group of every rank's partial ``dx``, of which this rank keeps its chunk."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, tp: int, group):  # type: ignore[override]
+        ctx.group = group
+        return _gather_dim0(x, tp, group)
+
+    @staticmethod
+    def backward(ctx, g: torch.Tensor):  # type: ignore[override]
+        from .pik.allreduce import tree_reduce_scatter
+
+        return tree_reduce_scatter(g.contiguous(), group=ctx.group, root_dtype=g.dtype), None, None
+
+
+class _SeqAllGatherReplicated(torch.autograd.Function):
+    """The same gather for consumers whose ``dx`` is already COMPLETE and identical on every rank
+    (a replicated-weight GEMM such as the MoE router, or a block that sums internally): the backward
+    keeps this rank's chunk and sums nothing -- a SUM here would count the gradient ``tp`` times."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, tp: int, rank: int, group):  # type: ignore[override]
+        ctx.tp, ctx.rank = tp, rank
+        return _gather_dim0(x, tp, group)
+
+    @staticmethod
+    def backward(ctx, g: torch.Tensor):  # type: ignore[override]
+        chunk = int(g.shape[0]) // ctx.tp
+        return g.narrow(0, ctx.rank * chunk, chunk).contiguous(), None, None, None
+
+
+class _SeqScatter(torch.autograd.Function):
+    """Replicated stream ``[T, ...]`` -> this rank's chunk ``[T/tp, ...]`` (after the embedding, and
+    after a block that returns the replicated stream). Backward: all-gather the chunk gradients back
+    into the whole-stream gradient -- bytes only. It is deliberately NOT zero-fill plus SUM: that
+    adds ``+0.0`` to every entry and turns a ``-0.0`` gradient into ``+0.0``."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, tp: int, rank: int, group):  # type: ignore[override]
+        ctx.tp, ctx.group = tp, group
+        chunk = _seq_chunk(int(x.shape[0]), tp, "seq_scatter")
+        # A copy, not a view: the residual stream is updated in place downstream, and an autograd
+        # Function output that aliases its input may not be written to.
+        return x.narrow(0, rank * chunk, chunk).clone()
+
+    @staticmethod
+    def backward(ctx, g: torch.Tensor):  # type: ignore[override]
+        return _gather_dim0(g, ctx.tp, ctx.group), None, None, None
+
+
+def make_seq_all_gather(placement: Placement) -> Callable[[torch.Tensor], torch.Tensor]:
+    """``collectives.tp_copy`` under ``Placement.sp``: the module-input seam becomes the sequence
+    all-gather (forward bytes, fixed-tree reduce-scatter backward)."""
+    tp, _rank, group = _tp(placement)
+
+    def seq_all_gather(x: torch.Tensor) -> torch.Tensor:
+        return _SeqAllGather.apply(x, tp, group)
+
+    seq_all_gather.__name__ = seq_all_gather.__qualname__ = f"seq_all_gather_tp{tp}"
+    return seq_all_gather
+
+
+def make_seq_all_gather_replicated(placement: Placement) -> Callable[[torch.Tensor], torch.Tensor]:
+    """The gather whose backward is a slice (see :class:`_SeqAllGatherReplicated`)."""
+    tp, rank, group = _tp(placement)
+
+    def seq_all_gather_replicated(x: torch.Tensor) -> torch.Tensor:
+        return _SeqAllGatherReplicated.apply(x, tp, rank, group)
+
+    seq_all_gather_replicated.__name__ = seq_all_gather_replicated.__qualname__ = f"seq_all_gather_replicated_tp{tp}"
+    return seq_all_gather_replicated
+
+
+def make_seq_scatter(placement: Placement) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Whole replicated stream -> this rank's chunk (forward slice, all-gather backward)."""
+    tp, rank, group = _tp(placement)
+
+    def seq_scatter(x: torch.Tensor) -> torch.Tensor:
+        return _SeqScatter.apply(x, tp, rank, group)
+
+    seq_scatter.__name__ = seq_scatter.__qualname__ = f"seq_scatter_tp{tp}"
+    return seq_scatter
+
+
+__all__ = [
+    "TpBytesError",
+    "make_all_gather",
+    "make_kv_gather",
+    "make_seq_all_gather",
+    "make_seq_all_gather_replicated",
+    "make_seq_scatter",
+    "make_tp_copy",
+]

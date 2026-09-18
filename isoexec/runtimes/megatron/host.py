@@ -309,6 +309,28 @@ def pg_collection_report(pgc) -> dict[str, int | None]:
 # ======================================================================================================
 
 
+_SP_NOTES: dict[int, int] = {}
+
+
+def _note_sequence_parallel(stage, *, T: int, T_stream: int, tp: int, rank: int) -> None:
+    """``[ISOEXEC-SP]`` evidence: the first three sequence-parallel forwards of each stage module say
+    which chunk of how many packed tokens this rank's residual stream is. The campaign requires one
+    such line per TP rank; it is also the first thing to read when an SP run disagrees."""
+    n = _SP_NOTES.get(id(stage), 0)
+    if n >= 3:
+        return
+    _SP_NOTES[id(stage)] = n + 1
+    import os
+
+    print(
+        f"[ISOEXEC-SP] pid={os.getpid()} tp_rank={rank} tp={tp} packed_tokens={T} stream_tokens={T_stream} "
+        f"chunk=[{rank * T_stream},{(rank + 1) * T_stream}) pre_process={stage.pre_process} "
+        f"post_process={stage.post_process} seams=tp_copy:seq_all_gather,row_parallel:tree_reduce_scatter,"
+        f"first_stage_input:seq_scatter forward={n + 1}",
+        flush=True,
+    )
+
+
 class IsoExecModel(MegatronModule):
     """One pipeline stage of the unified model, speaking the mcore stage-module ABI.
 
@@ -487,6 +509,16 @@ class IsoExecModel(MegatronModule):
 
     # -- forward ------------------------------------------------------------------------------------------
 
+    def _sp_scatter_fn(self, placement):
+        """``seq_scatter`` for this stage's placement, built once (it closes over the TP group)."""
+        fn = getattr(self, "_sp_scatter_cached", None)
+        if fn is None:
+            from ...ops.collectives.tp_bytes import make_seq_scatter
+
+            fn = make_seq_scatter(placement)
+            object.__setattr__(self, "_sp_scatter_cached", fn)
+        return fn
+
     def _sequence_context(self, input_ids: torch.Tensor, packed_seq_params) -> tuple[SequenceContext, int]:
         if input_ids.dim() != 2 or input_ids.shape[0] != 1:
             raise ValueError(
@@ -588,15 +620,35 @@ class IsoExecModel(MegatronModule):
         seq, T = self._sequence_context(input_ids, packed_seq_params)
         aux: dict[str, torch.Tensor] = {}  # per forward; the router's scores_full land here
         H = self.hidden_size
+        # Sequence parallelism: between the TP seams the stream is this rank's equal rank-ordered
+        # chunk. ``seq`` always describes the WHOLE packed stream -- the mixers run on the gathered
+        # activation -- so only the residual stream's row count changes.
+        placement = getattr(self.unified, "placement", None)
+        sp = bool(getattr(placement, "sp", False))
+        T_stream = T
+        if sp:
+            tp = int(placement.tp.size)
+            if T % tp != 0:
+                raise ValueError(
+                    f"sequence parallelism needs the packed token count to divide tp={tp}, got T={T}; the worker "
+                    "pads every packed segment to a multiple of TP (packing_utils.get_packed_seq_align_size)"
+                )
+            T_stream = T // tp
+            _note_sequence_parallel(self, T=T, T_stream=T_stream, tp=tp, rank=int(placement.tp.rank))
         if self.pre_process:
             if decoder_input is not None:
-                h = decoder_input.reshape(T, H)
+                h = decoder_input.reshape(T, H)  # FULL length by definition, also under SP
             else:
                 h = self.unified.embed_input_ids(seq.input_ids)
+            if sp:
+                # The first-stage input boundary: the replicated ``[T, H]`` stream becomes this rank's
+                # chunk exactly once, whichever of the two produced it (placement movement: forward
+                # slice, all-gather backward -- ``ops/collectives/tp_bytes._SeqScatter``).
+                h = self._sp_scatter_fn(placement)(h)
         else:
             if self.input_tensor is None:
                 raise RuntimeError("set_input_tensor was not called before forward on a non-first stage")
-            h = self.input_tensor.view(T, H)  # [s, b=1, h] -> [T, h]: a free view at b=1
+            h = self.input_tensor.view(T_stream, H)  # [s, b=1, h] -> [T_stream, h]: a free view at b=1
         h = self.run_layers(h, seq, aux)
         # A39: aux terms are collected per STAGE and handed to the trainer loop (never across a PP
         # boundary); the loop composes coeff * aux_stage locally. Under recompute the dict is filled
@@ -609,7 +661,7 @@ class IsoExecModel(MegatronModule):
         # and check 6 (engagement) is what asks whether the bound kernels actually ran. Neither
         # needs a hook on the forward path.
         if not self.post_process:
-            out = h.view(T, 1, H)
+            out = h.view(T_stream, 1, H)
             return make_viewless_tensor(out, requires_grad=True, keep_graph=True)
         h = self.unified.final_norm(h)
         raw = self.unified.head_output(h)  # [T, V] in the head binding's declared out dtype
@@ -913,9 +965,18 @@ def _build_megatron_host_model(
                 placement=placement,
                 nccl_channels=_nccl_channel_caps(placement),
                 precision_variant=precision_variant,
+                qualifying_topology=_topology_qualifying_declared(),
             ),
         )
     return model
+
+
+def _topology_qualifying_declared() -> bool:
+    """``ISOEXEC_TOPOLOGY_QUALIFYING=1``: this run is a qualification run (``checks/topology.QUALIFYING``).
+    Read by the HOST and handed to the check as an argument -- ``checks/`` never reads the environment."""
+    import os
+
+    return os.environ.get("ISOEXEC_TOPOLOGY_QUALIFYING", "0") == "1"
 
 
 # ======================================================================================================

@@ -95,6 +95,16 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/moe_sm90/tests/test_integration.py",
         "examples/validation/gate_ep.py",
     ),
+    # Row-parallel fold over the fixed leaf tree, in its two LAYOUTS: the all-reduce form returns the
+    # whole root ``[T, N]`` on every rank, the sequence-parallel form returns this rank's equal
+    # rank-ordered first-dim chunk ``[T/tp, N]``. Twins UNDER RECONSTRUCTION: the rank-ordered
+    # all-gather of the chunks is the whole root bit for bit (same leaves, same tree, elementwise
+    # root round). CPU: the transport/slicing algebra and the autograd adjoints on real gloo groups;
+    # GPU: the campaign's SP-on trainer against the serial engine's full rows.
+    "collectives.row_parallel.pik_tree": (
+        "isoexec/ops/collectives/tests/test_tree_reduce_scatter_cpu.py",
+        "isoexec/ops/collectives/tests/test_seq_parallel_cpu.py",
+    ),
     # k-order fp32 combine over global expert ids, with or without the EP owner fold.
     "moe.combine.korder_fp32": (
         "examples/validation/gate_ep.py",
