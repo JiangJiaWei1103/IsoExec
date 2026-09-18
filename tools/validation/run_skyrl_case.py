@@ -142,10 +142,7 @@ def environment_manifest() -> dict[str, Any]:
         env["gpus"] = [line.strip() for line in smi.splitlines() if line.strip()]
     except Exception as exc:  # noqa: BLE001 - evidence only
         env["gpus"] = f"unavailable: {exc}"
-    try:
-        env["nccl"] = list(torch.cuda.nccl.version())
-    except Exception:  # noqa: BLE001
-        env["nccl"] = None
+    # NCCL/CUDA runtime facts are read from the training log; the runner never initializes CUDA.
     return env
 
 
@@ -310,7 +307,8 @@ def parse_log(text: str) -> dict[str, Any]:
             if refusal
             else None
         ),
-        "cuda_invalid_argument": "CUDA Error: invalid argument" in text or "invalid argument" in text,
+        "cuda_invalid_argument": ("CUDA Error: invalid argument" in text)
+        or ("cuMemMap" in text and "invalid argument" in text),
         "optimizer_started": "Started: 'train_critic_and_policy'" in text,
     }
 

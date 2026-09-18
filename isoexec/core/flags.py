@@ -558,6 +558,16 @@ FLAGS: List[Flag] = [
         notes="Trainer-only; the backward carries no batch-invariance contract.",
     ),
     Flag(
+        "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR",
+        "",
+        ("trainer",),
+        "directory for on-disk full-distribution comparison evidence (rows, keys, refusals)",
+        DIAGNOSTIC,
+        (TRAIN,),
+        notes="Trainer-only; read by integrations/skyrl/evidence.py. Empty disables recording. It selects nothing "
+        "and cannot move a bit: the comparison outcome is identical with or without it.",
+    ),
+    Flag(
         "ISOEXEC_FLA_SOURCE",
         "",
         ("trainer",),

@@ -31,8 +31,16 @@ def main():
 
     cfg = SkyRLTrainConfig.from_cli_overrides(sys.argv[1:])
     validate_cfg(cfg)
+    # Ray tasks do not inherit this process's environment; the validation switches are read here
+    # and passed explicitly so a missing forward cannot silently disable them.
+    hooks = {
+        "dump_dir": os.environ.get("ISOEXEC_VALIDATION_DUMP_DIR"),
+        "inject": os.environ.get("ISOEXEC_VALIDATION_INJECT_BITFLIP"),
+    }
     initialize_ray(cfg)
-    ray.get(run.remote(cfg))
+    if hooks["dump_dir"]:
+        _dump_resolved_config(cfg, pathlib.Path(hooks["dump_dir"]))
+    ray.get(run.remote(cfg, hooks))
 
 
 def _expected_rows_for_batch(batch, uids, global_step):
@@ -132,9 +140,21 @@ def _inject_bitflip(path, batch, spec, global_step):
     print(f"[ISOEXEC-VALIDATION] INJECT bit-flip {json.dumps(record, sort_keys=True)}", flush=True)
 
 
-def _install_validation_hooks():
-    dump_dir = os.environ.get("ISOEXEC_VALIDATION_DUMP_DIR")
-    inject = os.environ.get("ISOEXEC_VALIDATION_INJECT_BITFLIP")
+def _dump_resolved_config(cfg, root: pathlib.Path) -> None:
+    """The validated configuration the driver will run, as plain JSON (evidence only)."""
+    import dataclasses
+
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        payload = dataclasses.asdict(cfg)
+    except TypeError:
+        payload = {"repr": repr(cfg)}
+    (root / "resolved-config.json").write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
+
+
+def _install_validation_hooks(hooks):
+    dump_dir = (hooks or {}).get("dump_dir")
+    inject = (hooks or {}).get("inject")
     if not dump_dir and not inject:
         return
     if not dump_dir:
@@ -174,7 +194,7 @@ def _install_validation_hooks():
 
 
 @ray.remote(num_cpus=1)
-def run(cfg):
+def run(cfg, hooks=None):
     from skyrl.train.entrypoints.main_base import BasePPOExp
     from skyrl_gym.envs.base_text_env import BaseTextEnv, BaseTextEnvStepOutput
     from skyrl_gym.envs.registration import register
@@ -192,7 +212,7 @@ def run(cfg):
             )
 
     register(id="isoexec_synthetic_checksum", entry_point=ResponseChecksumEnv)
-    _install_validation_hooks()
+    _install_validation_hooks(hooks)
     BasePPOExp(cfg).run()
 
 
