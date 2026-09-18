@@ -4,34 +4,32 @@ Last updated: 2026-09-18 22:28Z (offline) by Claude (Fable 5.1). Written so ANY 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (written 2026-09-18 22:28Z, the moment the laptop went offline)
+## RESUME HERE (rewritten 2026-09-18T23:14:59Z; the laptop was offline 22:28Z-22:45Z, nothing was lost)
 
-The network dropped while I was reading I04-a07's error. Nothing is lost: every change is committed and pushed
-(IsoExec `4514e69`, SkyRL `4c4c6a47`), jobs keep running on Bridges-2. When ssh works again
-(`./skyrl-isoexec login` if the sockets died), do these in order:
+Everything is committed and pushed (IsoExec `150c353`+, SkyRL `4c4c6a47`). Re-check `squeue -u hchen61` first.
 
-1. `squeue -u hchen61` and `sacct -u hchen61 -S 2026-09-18T17:00 -X -o JobID,State,ExitCode,Elapsed` to see what finished.
-2. **I04-a07 (Slurm 46386186, run 9b160dfb9bb9459b, 3 GPUs) -- CHECK FIRST, it may be burning SU.** At 22:25Z it was
-   RUNNING, but both engine cores had logged tracebacks at 15:23:16 (container clock) right after
-   `[ISOEXEC-NCCL] InitRankConfig ... world=3` (engine workers: rank=1 cuda:0 uuid d2e77b06..., rank=2 cuda:1 uuid
-   ec9717e3...). The error text was NOT read yet. Read it with
-   `sed 's/\x1b\[[0-9;]*m//g' $R/job.log | grep -a "Error\|NCCL WARN\|Refusal\|Cannot initialize\|Duplicate" | grep -v "rasClientInitSocket\|cuBLASLt error 15" | sort | uniq -c | sort -rn | head`
-   (`R=/ocean/projects/cis260291p/hchen61/hpc/runs/9b160dfb9bb9459b`). If the job is still RUNNING long after the
-   error, `scancel 46386186`. This is the first GPU run of the non-colocated GPU-placement fix (SkyRL 3c2d15e3): look for
-   the trainer's `InitRankConfig ... rank=0 device=cuda:2` (it must NOT share a uuid with an engine worker) and for the new
-   `Duplicate physical GPU UUID` / `Cannot initialize NCCL weight transfer` messages. I01-a03 (46386190) runs the same path.
-3. **C1-a05 (Slurm 46384291, run 7d7620ac71224505)**: negative control refused correctly at 22:22Z, main phase running;
-   expected PASS. Then the section-4 loop (retrieve -> verify -> summary -> commit -> ledger).
-4. Everything else in the queue table (3.4) is PENDING; process each as it finishes.
+| Attempt | Slurm | run_id | GPUs | State at 23:14Z | What it proves |
+|---|---|---|---|---|---|
+| C9-a01 | 46386856 | efb7a5c1d86c4401 | 4 | RUNNING (since ~22:20Z) | first expert-DP GPU run (TP2+SP x DP2, EP2) |
+| C6-a02 | 46390008 | c40563cce0e2491a | 4 | PENDING | TP2+SP x CP2 + 2 engines (a01 was numerically clean) |
+| C8-a01 | 46384246 | 34d61351ea804249 | 8 | PENDING | LARGEST: TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 |
+| C4-a02 | 46378822 | 8eca444b97374346 | 8 | PENDING | TP2+SP x PP2 x DP2 + 2 engines TP2 |
+| I04-a08 | 46396035 | bcdf6c0e96c94d80 | 3 | PENDING | non-colocated, 2 replicas: NCCL receive fix (d64e18d) |
+| I01-a04 | 46396392 | 5307ef50571942e7 | 3 | PENDING | non-colocated engine TP2: same fix |
+| I06-a02 | 46396292 | e5f41efe8f5647bd | 3 | PENDING | first engine-EP run (DP2 x EP2); a01 showed vLLM's lockstep DP core starts |
+
+NOTE: C8-a01, C4-a02, C9-a01 and C6-a02 were staged BEFORE the NCCL-receive fix; they are COLOCATED (CUDA IPC), which
+never used that path, so they do not need a restage. Ocean is at 46 GB used (54 GB free): close to the 50 GB floor --
+see "Open decisions" about deleting failed attempts' run outputs.
 
 ## 0. 快速摘要（給使用者）
 
 - 目標：在 PSC Bridges-2（H100）上驗證 SkyRL + IsoExec 各種 parallelism 組合下，trainer 與 engine 的
   full-vocabulary logprob rows **bit 對 bit 相等**。
-- 已 PASS：B-D、T04（DP2）、ULP、T01（TP2）、B-M（MoE 單卡）、**C2**（TP2+SP×DP2、EP4、2 engines）、
+- 已 PASS：B-D、T04（DP2）、ULP、T01（TP2）、B-M（MoE 單卡）、**C1**（TP2+SP×PP2 + engine TP2）、**C2**（TP2+SP×DP2、EP4、2 engines）、
   **C7**（trainer PP2×CP2 + engine TP2×PP2，第一個 CP 與第一個 engine PP 的 PASS）、
   **C5**（trainer TP2+SP×PP2 + engine TP2×PP2，V2 runner 修正後 PASS）。
-- 正在跑／排隊：C1-a05、I04-a07（running）；C6-a02、C8-a01、C4-a02、C9-a01、I01-a03、I06-a01（pending）。
+- 正在跑／排隊：C9-a01（running）；C6-a02、C8-a01、C4-a02、I04-a08、I01-a04、I06-a02（pending）。
 - 已實作：trainer TP／DP／EP／PP／SP／CP(=2)／expert-DP；engine TP／dense DP／PP／EP-over-DP。
   未實作（刻意拒絕，理由見 `DESIGN-ENGINE-EP.md`）：engine PCP／DCP。
 - 接手的人要做的事：見第 4 節「Next actions」。所有程式都已 commit 並 push，沒有未 push 的東西。
@@ -118,7 +116,9 @@ HEADs at handoff: IsoExec `4514e69`+, SkyRL `4c4c6a47`. Both fully pushed.
 | C2-a04 | trainer TP2+SP x DP2, EP4 + 2 engines TP1 (model M) | **PASS** (gate 32/32, offline PASS, 256 rows V=248320) commit 8464b89 |
 | C7-a01 | trainer PP2 x CP2 + engine TP2 x PP2 (A-tiny) | **PASS** (gate 41/41, offline PASS, 384 rows V=151680) commit c7592f8 |
 | C6-a01 | trainer TP2+SP x CP2 + 2 engines TP2 | numerics clean; FAILED on two harness defects (fixed) -> **C6-a02 queued** |
-| C1-a04 | trainer TP2+SP x PP2 + engine TP2 (M) | numerics clean; FAILED on per-worker stage predicate (fixed) -> **C1-a05 running** |
+| C1-a05 | trainer TP2+SP x PP2 + engine TP2 (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320) commit 150c353 (a04 was clean but failed the per-worker stage predicate) |
+| I04-a07 / I01-a03 | non-colocated | GPU placement fix worked; then `receive_weights(load_weights=...)` TypeError vs vLLM 0.28 -> fixed d64e18d -> **I04-a08 / I01-a04 queued** |
+| I06-a01 | engine DP2 x EP2 | port collision (DP RPC port +500) + my over-strict chunked-prefill refusal -> fixed (entrypoint offset 300, 3ae5240) -> **I06-a02 queued** |
 | C5-a02 | trainer TP2+SP x PP2 + engine TP2 x PP2 (A-tiny) | **PASS** (gate 41/41, offline PASS, 256 rows V=151680) commit 4514e69; C3 is subsumed (C3-a02 / C5-a01 were the V2-runner defect) |
 
 ### 3.4 Queue at handoff (2026-09-18 ~22:20Z). Re-check with `squeue -u hchen61` before acting.
@@ -159,7 +159,7 @@ Defined but NOT submitted (bisect only): T06 (CP2 alone), T12 (expert DP without
    destination `ep_rank`); re-cutting a PP-gathered logical tensor per recipient (would admit trainer TP2 x PP2 ->
    engine TP4); engine PCP/DCP (needs a certified V2 adapter / attention-backend work); Codex watch items in
    `reviews-astra-approach.md` (CP gradients, optimizer save/resume under CP, SP stamping by name suffix).
-5. Open decisions for the user: graduate QUALIFYING rows to ADMITTED after passes? restore the action-mode
+5. Open decisions for the user: delete failed/void attempts' `runs/<run>/output` on Ocean after local retrieval (needed to stay >= 50 GB free; I did NOT delete anything)? graduate QUALIFYING rows to ADMITTED after passes? restore the action-mode
    equality gate (SkyRL 4b821285)? B-A on the real MiMo-7B (needs 2-4 GPUs)?
 
 ## 5. Ops cheat sheet (`tools/ops/`, all self-locating; run from anywhere)
