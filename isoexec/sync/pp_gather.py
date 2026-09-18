@@ -12,6 +12,7 @@ digest), exactly as the TP ranks of one stage already do.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Iterable, Iterator, Sequence
 
 import torch
@@ -79,6 +80,8 @@ def pipeline_gathered_weights(
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else "cpu"
     mine = iter(api.weights(model, dst=dst, **kwargs))
+    per_stage = [0] * int(pp.size)
+    per_stage_bytes = [0] * int(pp.size)
     for stage, name, dtype, shape in schedule:
         if stage == int(pp.rank):
             try:
@@ -95,10 +98,20 @@ def pipeline_gathered_weights(
         else:
             buf = torch.empty(shape, dtype=_torch_dtype(dtype), device=device)
         dist.broadcast(buf, src=group_ranks[stage], group=pp.group)
+        per_stage[stage] += 1
+        per_stage_bytes[stage] += buf.numel() * buf.element_size()
         yield name, buf
     leftover = next(mine, None)
     if leftover is not None:
         raise ShardError(f"pipeline gather: stage {int(pp.rank)} yielded {leftover[0]!r} beyond its advertisement")
+    # One line per completed gather per rank: which stage contributed how many tensors/bytes. The
+    # campaign reads it to show that every stage really contributed and every rank saw the union.
+    print(
+        f"[ISOEXEC-PP-GATHER] pid={os.getpid()} pp_rank={int(pp.rank)} pp={int(pp.size)} "
+        f"group_ranks={list(group_ranks)} tensors_by_stage={per_stage} bytes_by_stage={per_stage_bytes} "
+        f"total_tensors={sum(per_stage)}",
+        flush=True,
+    )
 
 
 __all__ = ["pipeline_gathered_weights", "stage_schedule"]
