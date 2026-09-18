@@ -572,13 +572,17 @@ def test_data_parallel_over_moe_is_admitted_only_with_this_hosts_expert_parallel
         ({"parallel_config.data_parallel_size": 1}, (2, 1, 1), "must equal data_parallel_size x tensor_parallel_size"),
         ({"parallel_config.pipeline_parallel_size": 2, "parallel_config.world_size": 2}, (2, 2, 1), "under pipeline stages"),
         ({"vc.speculative_config": SimpleNamespace(method="eagle", num_speculative_tokens=3)}, (2, 2, 1), "speculative decoding has no gate"),
-        ({"cache_config.enable_prefix_caching": True}, (2, 2, 1), "without prefix caching and chunked prefill"),
-        ({"scheduler_config.enable_chunked_prefill": True}, (2, 2, 1), "without prefix caching and chunked prefill"),
+        ({"cache_config.enable_prefix_caching": True}, (2, 2, 1), "qualified without prefix caching"),
     ],
 )
 def test_owned_engine_expert_parallelism_refuses_what_it_has_no_gate_for(over, rc, needle):
     reasons = install_refusals(_ep_vc(**over), _ep_rc(*rc), _moe_only_cfg())
     assert any(needle in r for r in reasons), (needle, reasons)
+
+
+def test_owned_engine_expert_parallelism_admits_vllms_default_chunked_prefill():
+    """I06-a01 refused itself: chunked prefill is the V1 default every qualified deployment runs with."""
+    assert install_refusals(_ep_vc(**{"scheduler_config.enable_chunked_prefill": True}), _ep_rc(), _moe_only_cfg()) == []
 
 
 def test_owned_engine_expert_parallelism_is_eager_only_and_needs_moe_rows():

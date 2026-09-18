@@ -540,11 +540,13 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 "engine expert parallelism is qualified eager only: a captured graph would freeze the "
                 "variable-split all-to-all's sizes"
             )
-        if cache_config.enable_prefix_caching or scheduler_config.enable_chunked_prefill:
+        # Chunked prefill is NOT refused: it is vLLM's V1 default and every qualified deployment of this
+        # host runs with it on; it changes which tokens share a step, which the row-invariant expert
+        # kernels already have to tolerate with or without expert parallelism (I06-a01 refused itself here).
+        if cache_config.enable_prefix_caching:
             out.append(
-                "engine expert parallelism is qualified without prefix caching and chunked prefill "
-                f"(enable_prefix_caching={cache_config.enable_prefix_caching}, "
-                f"enable_chunked_prefill={scheduler_config.enable_chunked_prefill})"
+                "engine expert parallelism is qualified without prefix caching "
+                f"(enable_prefix_caching={cache_config.enable_prefix_caching})"
             )
     if run_config.host != HOST:
         out.append(f"RunConfig.host={run_config.host!r} is not {HOST!r}")
