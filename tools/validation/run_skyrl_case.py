@@ -34,7 +34,10 @@ VERIFIED_RE = re.compile(r"'policy/full_logprobs_verified_rows':\s*(\d+)")
 REFUSAL_RE = re.compile(
     r"full_distribution\.bits: row=(\d+) token=(\d+) trainer=0x([0-9a-f]{8}) engine=0x([0-9a-f]{8}) mismatch_count=(\d+)"
 )
-WEIGHTS_RE = re.compile(r"\[ISOEXEC-WEIGHTS\] (sent|applied) version=(\S+) sha256=([0-9a-f]+)")
+WEIGHTS_RE = re.compile(
+    r"\[ISOEXEC-WEIGHTS\] (sent|applied) version=(\S+) sha256=([0-9a-f]+)"
+    r"(?: (?:pid|rank)=(\d+))?(?: source_sha256=([0-9a-f]+))?"
+)
 CENSUS_RE = re.compile(
     r"\[ISOEXEC-ROWINV-LOGPROB\] CENSUS pid=(\d+) calls=(\d+) served=(\d+) declined=(\d+) tokens=(\d+)"
 )
@@ -377,7 +380,10 @@ def parse_log(text: str) -> dict[str, Any]:
             metrics.append(ast.literal_eval(m.group(1)))
         except Exception:  # noqa: BLE001
             pass
-    weights = [{"end": a, "version": v, "sha256": s} for a, v, s in WEIGHTS_RE.findall(text)]
+    weights = [
+        {"end": a, "version": v, "sha256": s, "who": who or None, "source": src or None}
+        for a, v, s, who, src in WEIGHTS_RE.findall(text)
+    ]
     census = [
         {"pid": int(p), "calls": int(c), "served": int(s), "declined": int(d), "tokens": int(t)}
         for p, c, s, d, t in CENSUS_RE.findall(text)
@@ -472,14 +478,29 @@ def parse_log(text: str) -> dict[str, Any]:
 
 
 def weight_sync_pairs(weights: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per weight version: the digests the senders emitted and what every receiver acknowledged.
+
+    A sharded or staged destination makes both sides plural. Under the CUDA-IPC ``local`` layout every
+    trainer rank emits the stream for ITS engine TP rank, so one version has one ``sent`` digest per
+    engine TP rank; a receiver's applied digest covers only the bytes it installed (its shards, its
+    pipeline stage), while its ``source_sha256`` is the received stream's digest -- the number the
+    receiver itself compared with the sender's before acknowledging. So agreement is: every
+    acknowledgement's source digest is one of the version's sent digests. Logs written before the
+    receiver printed ``source_sha256`` fall back to the applied digest, which is the same number
+    whenever the destination is unsharded or the layout is ``local``."""
     by_version: dict[str, dict[str, Any]] = {}
     for w in weights:
-        entry = by_version.setdefault(w["version"], {"version": w["version"], "sent": None, "applied": None})
-        entry[w["end"]] = w["sha256"]
+        entry = by_version.setdefault(w["version"], {"version": w["version"], "sent": [], "acks": []})
+        if w["end"] == "sent":
+            entry["sent"].append(w["sha256"])
+        else:
+            entry["acks"].append({"pid": w.get("who"), "applied": w["sha256"], "source": w.get("source") or w["sha256"]})
     pairs = []
     for version in sorted(by_version):
         e = by_version[version]
-        e["agree"] = e["sent"] is not None and e["sent"] == e["applied"]
+        sent = set(e["sent"])
+        e["sent"] = sorted(sent)
+        e["agree"] = bool(sent) and bool(e["acks"]) and all(a["source"] in sent for a in e["acks"])
         pairs.append(e)
     return pairs
 

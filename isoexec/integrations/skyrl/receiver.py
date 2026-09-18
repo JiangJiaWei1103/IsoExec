@@ -68,9 +68,14 @@ class AppliedWeightReceiver:
             raise Refusal("weight_version/digests.weights: absent or inconsistent completion sentinels")
         receipt = self._ix_update.finish(self._ix_digest, refresh=False)
         api.record_weights(self.model_runner.model, digest=receipt["applied_sha256"], version=receipt["weight_version"])
+        # ``sha256`` is the digest of the bytes THIS worker installed (its local shards, its pipeline
+        # stage); ``source_sha256`` is the digest of the stream it received, which `finish` has just
+        # checked against the sender's -- the one a log reader can compare with a ``sent`` line. They
+        # are the same number only for an unsharded, single-stage destination.
         print(
             f"[ISOEXEC-WEIGHTS] applied version={receipt['weight_version']} sha256={receipt['applied_sha256']} "
-            f"pid={os.getpid()}",
+            f"pid={os.getpid()} source_sha256={receipt['source_sha256']} layout={receipt['layout']} "
+            f"updated={receipt['updated']}",
             flush=True,
         )
         self._skyrl_weight_update_active = False
