@@ -73,6 +73,22 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         note="check engagement after live sampling, outside model profiling and CUDA graph warmups",
     ),
     VLLMSymbol(
+        "vllm.v1.worker.gpu_model_runner",
+        "GPUModelRunner.execute_model",
+        PATCH,
+        accepts=("scheduler_output", "intermediate_tensors"),
+        used_by="engagement.install",
+        note="a non-last pipeline stage returns IntermediateTensors here and never reaches sample_tokens; "
+        "its engagement is checked on that return",
+    ),
+    VLLMSymbol(
+        "vllm.sequence",
+        "IntermediateTensors",
+        READ,
+        used_by="engagement.install / wrapper.make_empty_intermediate_tensors",
+        note="the residual stream a pipeline stage hands to the next one",
+    ),
+    VLLMSymbol(
         "vllm.model_executor.layers.batch_invariant",
         "override_envs_for_invariance",
         PATCH,
