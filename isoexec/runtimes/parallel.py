@@ -1476,6 +1476,54 @@ class _TPShardTokens(torch.autograd.Function):
         return full, None, None, None, None
 
 
+def expert_data_parallel_degree(tp: int, dp: int, ep: int) -> int:
+    """How many replicas of one expert shard a ``TP x dense DP`` mesh holds at expert-parallel degree
+    ``ep`` with expert TP 1: ``TP x DP / EP``. 1 is the mesh every EP gate ran on (EP = TP x DP).
+
+    At expert TP 1 every TP rank is an expert OWNER, and the dispatch below cuts a replica's
+    TP-replicated tokens over its TP ranks -- so an EP group has to be a union of WHOLE TP groups
+    (``ep`` a multiple of ``tp``) and the groups have to tile the mesh (``ep`` divides ``tp * dp``).
+    Anything else would put two TP peers, who hold the same tokens, in different EP groups."""
+    tp, dp, ep = int(tp), int(dp), int(ep)
+    if ep <= 1:
+        return 1
+    if ep % tp != 0 or (tp * dp) % ep != 0:
+        raise ShardError(
+            f"expert_model_parallel_size={ep} must be a multiple of the TP degree {tp} that divides TP x DP = "
+            f"{tp * dp}: at expert TP 1 every TP rank owns experts, and an EP group is a union of whole TP groups"
+        )
+    return tp * dp // ep
+
+
+def expert_data_parallel_refusal(
+    expert_dp: int, live_expert_dp: int, ep_group_ranks, tp_group_ranks, *, qualifying: bool
+) -> str | None:
+    """Why a mesh with ``expert_dp > 1`` replicas per expert shard may not run, or ``None``.
+
+    The host hands in what the LIVE mesh says (mcore's expert-DP world and the two groups' global
+    ranks): the degree is arithmetic, the grouping is not, and the dispatch is only right on a mesh
+    whose EP group contains this rank's whole TP group."""
+    if int(expert_dp) <= 1:
+        return None
+    if int(live_expert_dp) != int(expert_dp):
+        return (
+            f"expert data parallelism: the config implies {expert_dp} replicas per expert shard and the live "
+            f"expert-DP group has world {live_expert_dp}; the strategy initialized a different mesh"
+        )
+    if not set(tp_group_ranks) <= set(ep_group_ranks):
+        return (
+            f"expert data parallelism: the EP group {sorted(ep_group_ranks)} does not contain this rank's TP group "
+            f"{sorted(tp_group_ranks)}; TP peers hold the same tokens and must dispatch inside one EP group"
+        )
+    if not qualifying:
+        return (
+            f"expert data parallelism ({expert_dp} replicas per expert shard) is under qualification by the "
+            "SkyRL + IsoExec full-distribution campaign (case T12); set ISOEXEC_TOPOLOGY_QUALIFYING=1 only inside "
+            "that run. Every EP gate so far ran with EP = TP x DP, where the expert-DP reduction is trivial"
+        )
+    return None
+
+
 def token_shard(n_tokens: int, ds: int, ds_rank: int) -> tuple[int, int]:
     """This dispatch-shard rank's half-open token range. Contiguous and remainder-tolerant, so the
     slices concatenate back in token order and every rank can compute every other rank's extent
@@ -1496,16 +1544,20 @@ def ep_routing_census_state() -> dict[str, Any]:
     }
 
 
-def ep_routing_census(send_counts, recv_counts, *, ep_rank: int, ep: int, emit: bool | None = None) -> str | None:
+def ep_routing_census(
+    send_counts, recv_counts, *, ep_rank: int, ep: int, emit: bool | None = None, group: str | None = None
+) -> str | None:
     """Tally one EP dispatch: ``send_counts[r]`` routes this rank sent to owner ``r`` and
     ``recv_counts[r]`` routes it received from requester ``r`` (the two ``all_to_all_single`` split
     vectors). Cumulative per process. When evidence recording is on (``ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR``
     set, or ``emit=True``) one line per call is printed for the campaign harness:
 
-        [ISOEXEC-MOE-EP] CENSUS pid=P ep_rank=R ep=N calls=C routes_sent=[..] routes_received=[..]
+        [ISOEXEC-MOE-EP] CENSUS pid=P ep_rank=R ep=N calls=C routes_sent=[..] routes_received=[..] group=G
 
     Nonzero entries are the proof that tokens really reach every expert owner; nothing here changes
-    routing. Returns the line (printed or not) so tests can check it."""
+    routing. ``group`` names the EP group (its first global rank): with expert data parallelism the
+    same ``ep_rank`` exists once per group, and an owner starved in one group must not hide behind its
+    twin in another. Returns the line (printed or not) so tests can check it."""
     send = [int(v) for v in send_counts]
     recv = [int(v) for v in recv_counts]
     if len(send) != ep or len(recv) != ep:
@@ -1520,6 +1572,7 @@ def ep_routing_census(send_counts, recv_counts, *, ep_rank: int, ep: int, emit: 
     line = (
         f"[ISOEXEC-MOE-EP] CENSUS pid={os.getpid()} ep_rank={ep_rank} ep={ep} calls={_EP_CENSUS['calls']} "
         f"routes_sent={_EP_CENSUS['routes_sent']} routes_received={_EP_CENSUS['routes_received']}"
+        + (f" group={group}" if group is not None else "")
     )
     if emit is None:
         emit = bool(os.environ.get(_EP_CENSUS_ENV))
@@ -1599,7 +1652,7 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
         n_recv = int(sum(recv_c))
         # Evidence only (printed when the campaign evidence sink is on): which owners this rank's
         # routes went to and whose routes it serves. Both vectors are already on the host.
-        ep_routing_census(send_c, recv_c, ep_rank=ep_rank, ep=ep)
+        ep_routing_census(send_c, recv_c, ep_rank=ep_rank, ep=ep, group=f"g{min(dist.get_process_group_ranks(ep_group))}")
         # (arange(tl*k) // k)[order] == order // k, an exact integer identity: arange(N)[i] == i.
         # Three tl*k int64 buffers and three launches collapse to one.
         tok = torch.div(order, k, rounding_mode="floor")
@@ -2476,6 +2529,8 @@ __all__ = [
     "token_shard",
     "make_tree_all_reduce",
     "ep_routing_census",
+    "expert_data_parallel_degree",
+    "expert_data_parallel_refusal",
     "ep_routing_census_state",
     "sharded_op_table",
     "EP_WIRE_DTYPE",

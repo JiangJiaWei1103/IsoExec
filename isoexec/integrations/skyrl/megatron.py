@@ -57,8 +57,33 @@ def validate_mesh(worker, mc, lora_config):
     expected = tp if ep == 1 else 1
     if etp is not None and etp != expected:
         raise ValueError(f"expert_tensor_parallel_size={etp} must be {expected} for expert_model_parallel_size={ep}")
-    if ep > 1 and tp * mpu.get_data_parallel_world_size(with_context_parallel=False) != ep:
-        raise ValueError("expert_model_parallel_size must equal tensor_model_parallel_size * data_parallel_size")
+    if ep > 1:
+        # EP = TP x DP is the mesh every EP gate ran on (one replica per expert shard). A smaller EP
+        # that still tiles the mesh with whole TP groups leaves TP x DP / EP replicas per shard --
+        # expert DATA parallelism: the same dispatch inside each EP group, mcore's expert-DP reduction
+        # across them. The arithmetic is judged by parallel.expert_data_parallel_degree; the live
+        # grouping and the qualification switch by expert_data_parallel_refusal.
+        from isoexec.runtimes.megatron.host import _topology_qualifying_declared
+        from isoexec.runtimes.parallel import expert_data_parallel_degree, expert_data_parallel_refusal
+
+        dp = mpu.get_data_parallel_world_size(with_context_parallel=False)
+        expert_dp = expert_data_parallel_degree(tp, dp, ep)
+        if expert_dp > 1:
+            refusal = expert_data_parallel_refusal(
+                expert_dp,
+                int(mpu.get_expert_data_parallel_world_size()),
+                torch.distributed.get_process_group_ranks(mpu.get_expert_model_parallel_group()),
+                torch.distributed.get_process_group_ranks(mpu.get_tensor_model_parallel_group()),
+                qualifying=_topology_qualifying_declared(),
+            )
+            if refusal:
+                raise ValueError(refusal)
+            print(
+                f"[ISOEXEC-TOPOLOGY] QUALIFYING expert data parallelism: tp={tp} dp={dp} ep={ep} expert_dp={expert_dp} "
+                f"ep_group={sorted(torch.distributed.get_process_group_ranks(mpu.get_expert_model_parallel_group()))} "
+                f"expert_dp_rank={int(mpu.get_expert_data_parallel_rank())}",
+                flush=True,
+            )
 
 
 def _context_parallel_axis():

@@ -214,8 +214,8 @@ def test_expert_routes_are_judged_per_owner(runner):
     census = {"10": _census(0, [3, 5], [3, 4]), "11": _census(1, [4, 2], [5, 2])}
     judged = runner.expert_route_predicates(census, 2, 2)
     assert all(judged["predicates"].values()), judged
-    assert judged["received_by_owner_per_step"] == {"1": [7, 7], "2": [7, 7]}
-    assert judged["received_from_others_per_step"] == {"1": [4, 5], "2": [4, 5]}
+    assert judged["received_by_owner_per_step"] == {"1": {"g0": [7, 7]}, "2": {"g0": [7, 7]}}
+    assert judged["received_from_others_per_step"] == {"1": {"g0": [4, 5]}, "2": {"g0": [4, 5]}}
 
 
 def test_a_starved_expert_owner_fails_even_when_every_requester_was_served(runner):
@@ -305,3 +305,37 @@ def test_a_context_parallel_case_the_harness_cannot_judge_is_refused_before_the_
     # nothing to attribute without a negative control, and nothing CP-specific without CP
     assert runner.context_parallel_case_refusal({**cp2, "dense_DP": 2}, {"micro_batch_per_gpu": 2}, False) is None
     assert runner.context_parallel_case_refusal({"TP": 2, "CP": 1, "dense_DP": 2}, {"micro_batch_per_gpu": 2}, True) is None
+
+
+def test_expert_data_parallel_groups_are_judged_separately(runner):
+    """TP2 x DP2 with EP2: two EP groups (g0, g2), each with owners 0 and 1. An owner starved in g2
+    must fail even though owner 1 of g0 is fed; and both groups must have spoken."""
+
+    def grouped(group, ep_rank, sent, received):
+        census = _census(ep_rank, sent, received)
+        for c in census.values():
+            c["group"] = group
+        return census
+
+    fed = {"10": grouped("g0", 0, [3, 5], [3, 4]), "11": grouped("g0", 1, [4, 2], [5, 2]),
+           "12": grouped("g2", 0, [1, 6], [1, 2]), "13": grouped("g2", 1, [2, 3], [6, 3])}
+    judged = runner.expert_route_predicates(fed, 2, 2, expert_dp=2)
+    assert all(judged["predicates"].values()) and judged["groups"] == ["g0", "g2"]
+    assert judged["received_by_owner_per_step"]["1"] == {"g0": [7, 7], "g2": [3, 9]}
+    # the same census judged as ONE replica per shard has one group too many
+    assert not runner.expert_route_predicates(fed, 2, 2, expert_dp=1)["predicates"]["expert_owner_count_matches_ep"]
+    starved = dict(fed)
+    starved["12"] = grouped("g2", 0, [1, 6], [1, 2])
+    starved["13"] = grouped("g2", 1, [2, 0], [0, 0])
+    judged = runner.expert_route_predicates(starved, 2, 2, expert_dp=2)["predicates"]
+    assert judged["expert_owner_count_matches_ep"] and not judged["every_expert_owner_receives_routes_each_step"]
+    # one group silent: only g0 reported
+    silent = {k: v for k, v in fed.items() if k in ("10", "11")}
+    assert not runner.expert_route_predicates(silent, 2, 2, expert_dp=2)["predicates"]["expert_owner_count_matches_ep"]
+
+
+def test_census_lines_carry_their_group(runner):
+    line = "(MegatronPolicyWorkerBase pid=7) [ISOEXEC-MOE-EP] CENSUS pid=7 ep_rank=1 ep=2 calls=3 routes_sent=[4, 2] routes_received=[5, 2] group=g2"
+    old = "(MegatronPolicyWorkerBase pid=8) [ISOEXEC-MOE-EP] CENSUS pid=8 ep_rank=0 ep=2 calls=3 routes_sent=[4, 2] routes_received=[5, 2]"
+    census = runner.parse_log("Started: 'generate'\n" + line + "\n" + old)["ep_census_by_worker"]
+    assert [c["group"] for c in census["7"].values()] == ["g2"] and [c["group"] for c in census["8"].values()] == ["g0"]

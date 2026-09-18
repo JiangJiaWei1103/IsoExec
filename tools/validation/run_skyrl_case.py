@@ -65,7 +65,7 @@ CP_RE = re.compile(
 )
 EP_CENSUS_RE = re.compile(
     r"\[ISOEXEC-MOE-EP\] CENSUS pid=(\d+) ep_rank=(\d+) ep=(\d+) calls=(\d+) "
-    r"routes_sent=\[([0-9, ]*)\] routes_received=\[([0-9, ]*)\]"
+    r"routes_sent=\[([0-9, ]*)\] routes_received=\[([0-9, ]*)\](?: group=(\S+))?"
 )
 
 
@@ -502,6 +502,8 @@ def parse_log(text: str) -> dict[str, Any]:
                 "calls": int(m.group(4)),
                 "routes_sent": [int(v) for v in m.group(5).split(",") if v.strip()],
                 "routes_received": [int(v) for v in m.group(6).split(",") if v.strip()],
+                # the EP group (its first global rank); one group when the log predates the field
+                "group": m.group(7) or "g0",
             }
     return {
         "training_done": "Training done!" in text,
@@ -649,7 +651,7 @@ def trainer_stage_predicates(
 
 
 def expert_route_predicates(
-    ep_census: dict[str, dict[int, dict[str, Any]]], trainer_ep: int, iterations: int
+    ep_census: dict[str, dict[int, dict[str, Any]]], trainer_ep: int, iterations: int, expert_dp: int = 1
 ) -> dict[str, Any]:
     """Judge expert-parallel routing from each worker's CUMULATIVE ``[ISOEXEC-MOE-EP] CENSUS`` lines.
 
@@ -657,10 +659,18 @@ def expert_route_predicates(
     ``routes_sent[r]`` what it sent to owner ``r``. Per step (the delta of the cumulative vectors): every
     owner must have received routes -- its OWN total, indexed by its ``ep_rank``, never an elementwise
     sum over workers, which is indexed by requester and stays positive when one owner starves -- every
-    rank must have sent some, and some routes must have crossed a rank boundary."""
-    owners = sorted({c["ep_rank"] for by_step in ep_census.values() for c in by_step.values()})
-    by_owner: dict[int, list[int]] = {}
-    from_others: dict[int, list[int]] = {}
+    rank must have sent some, and some routes must have crossed a rank boundary.
+
+    With expert data parallelism there are ``expert_dp`` EP GROUPS and the same ``ep_rank`` exists once
+    in each; coverage is judged per ``(group, owner)`` so an owner starved in one group cannot hide
+    behind its twin, and exactly ``expert_dp`` groups must have spoken."""
+    groups = sorted({c.get("group", "g0") for by_step in ep_census.values() for c in by_step.values()})
+    owners_by_group = {
+        g: sorted({c["ep_rank"] for by_step in ep_census.values() for c in by_step.values() if c.get("group", "g0") == g})
+        for g in groups
+    }
+    by_owner: dict[int, dict[str, list[int]]] = {}
+    from_others: dict[int, dict[str, list[int]]] = {}
     every_rank_sent = True
     for by_step in ep_census.values():
         prev = None
@@ -669,22 +679,28 @@ def expert_route_predicates(
             delta = lambda key: (  # noqa: E731
                 list(cur[key]) if prev is None else [a - b for a, b in zip(cur[key], prev[key])]
             )
-            recv, sent, owner = delta("routes_received"), delta("routes_sent"), int(cur["ep_rank"])
+            recv, sent, owner, group = delta("routes_received"), delta("routes_sent"), int(cur["ep_rank"]), cur.get("group", "g0")
             if 0 <= owner < trainer_ep and len(recv) == trainer_ep:
-                by_owner.setdefault(st, [0] * trainer_ep)[owner] += sum(recv)
-                from_others.setdefault(st, [0] * trainer_ep)[owner] += sum(recv) - recv[owner]
+                by_owner.setdefault(st, {}).setdefault(group, [0] * trainer_ep)[owner] += sum(recv)
+                from_others.setdefault(st, {}).setdefault(group, [0] * trainer_ep)[owner] += sum(recv) - recv[owner]
             every_rank_sent = every_rank_sent and sum(sent) > 0
             prev = cur
     steps = sorted(by_owner)
     enough = len(steps) >= iterations
     return {
         "predicates": {
-            "expert_owner_count_matches_ep": owners == list(range(trainer_ep)),
+            "expert_owner_count_matches_ep": len(groups) == int(expert_dp)
+            and all(owners == list(range(trainer_ep)) for owners in owners_by_group.values()),
             "every_expert_owner_receives_routes_each_step": enough
-            and all(all(v > 0 for v in by_owner[st]) for st in steps)
+            and all(
+                sorted(by_owner[st]) == groups and all(all(v > 0 for v in row) for row in by_owner[st].values())
+                for st in steps
+            )
             and every_rank_sent,
-            "expert_routes_cross_ranks_each_step": enough and all(sum(from_others[st]) > 0 for st in steps),
+            "expert_routes_cross_ranks_each_step": enough
+            and all(all(sum(row) > 0 for row in from_others[st].values()) for st in steps),
         },
+        "groups": groups,
         "received_by_owner_per_step": {str(st): v for st, v in by_owner.items()},
         "received_from_others_per_step": {str(st): v for st, v in from_others.items()},
     }
@@ -1392,7 +1408,11 @@ def main() -> int:
         # Per step (delta of the cumulative vectors) every expert owner must have received routes
         # and every rank must have sent some, i.e. routed tokens really cross the owner boundary.
         ep_census = parsed["ep_census_by_worker"]
-        judged = expert_route_predicates(ep_census, trainer_ep, args.iterations)
+        # replicas per expert shard: EP groups tile TP x dense DP (expert TP 1), so there are TP x DP / EP of them
+        expert_dp = max(1, trainer_tp * dense_dp // trainer_ep)
+        judged = expert_route_predicates(ep_census, trainer_ep, args.iterations, expert_dp)
+        notes["expert_dp"] = expert_dp
+        notes["ep_groups"] = judged["groups"]
         predicates.update(judged["predicates"])
         notes["ep_census_by_worker"] = ep_census
         notes["ep_routes_received_by_owner_per_step"] = judged["received_by_owner_per_step"]
