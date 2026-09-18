@@ -1,5 +1,7 @@
 """SkyRL's named-tensor envelope over the shared applied-byte receiver."""
 
+import os
+
 from isoexec import api
 from isoexec.checks import Refusal
 from isoexec.checks.weights import (
@@ -66,6 +68,11 @@ class AppliedWeightReceiver:
             raise Refusal("weight_version/digests.weights: absent or inconsistent completion sentinels")
         receipt = self._ix_update.finish(self._ix_digest, refresh=False)
         api.record_weights(self.model_runner.model, digest=receipt["applied_sha256"], version=receipt["weight_version"])
+        print(
+            f"[ISOEXEC-WEIGHTS] applied version={receipt['weight_version']} sha256={receipt['applied_sha256']} "
+            f"pid={os.getpid()}",
+            flush=True,
+        )
         self._skyrl_weight_update_active = False
         self._weight_update_active = False
         return receipt

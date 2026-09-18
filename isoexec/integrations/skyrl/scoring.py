@@ -142,6 +142,17 @@ def scale_logits(logits, temperature):
     return temperature_divide(logits.float(), temperature)
 
 
+def _evidence_context(data) -> dict:
+    """JSON-safe scalars SkyRL forwards beside the rows (absent keys stay None)."""
+    context = {}
+    for key in ("global_step", "weight_version", "num_actions"):
+        value = data.get(key)
+        if isinstance(value, torch.Tensor):
+            value = value.item() if value.numel() == 1 else None
+        context[key] = value if isinstance(value, (int, float, str)) or value is None else str(value)
+    return context
+
+
 @torch.no_grad()
 def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
     """Compare trainable response rows using IsoExec's trainer producer and comparator.
@@ -149,7 +160,24 @@ def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
     SkyRL owns batch padding and transport. IsoExec owns both numerical rows:
     vLLM's rowinv hook produced ``rollout_full_logprobs`` and the Megatron stage
     produces the selected trainer rows here from the same contracted logprob chain.
+
+    When ``ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR`` is set, the exact compared rows,
+    their keys and every refusal are also written to disk (see ``evidence.py``);
+    recording never changes the outcome.
     """
+    from isoexec.checks import Refusal
+    from .evidence import FullDistributionEvidence
+
+    evidence = FullDistributionEvidence.from_env()
+    try:
+        return _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence)
+    except Refusal as exc:
+        if evidence is not None:
+            evidence.record_refusal(str(exc), context=_evidence_context(data))
+        raise
+
+
+def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence) -> int:
     from isoexec.checks import Refusal
     from isoexec.checks.full_distribution import compare_full_distribution
 
@@ -215,15 +243,39 @@ def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
 
     trainer_cpu = trainer_rows.detach().to(device="cpu", copy=True).contiguous()
     engine_cpu = selected_engine_rows.detach().to(device="cpu", copy=True).contiguous()
-    for selected_index, (trainer_row, engine_row) in enumerate(
-        zip(trainer_cpu, engine_cpu, strict=True)
-    ):
+    first_mismatch = None
+    for selected_index, (trainer_row, engine_row) in enumerate(zip(trainer_cpu, engine_cpu, strict=True)):
         mismatch = compare_full_distribution(trainer_row, engine_row)
         if mismatch is not None:
-            raise Refusal(
-                "full_distribution.bits: "
-                f"row={selected_index} token={mismatch.first_token} "
-                f"trainer=0x{mismatch.trainer_u32:08x} engine=0x{mismatch.engine_u32:08x} "
-                f"mismatch_count={mismatch.mismatch_count}"
-            )
+            first_mismatch = (selected_index, mismatch)
+            break
+    if evidence is not None:
+        from .evidence import build_row_keys
+
+        keys = build_row_keys(
+            sequences=sequences,
+            attention_mask=attention_mask,
+            row_indices=row_indices,
+            response_columns=response_columns,
+            target_columns=target_columns,
+            rollout_logprobs=rollout_logprobs,
+            engine_rows=engine_cpu,
+            trainer_rows=trainer_cpu,
+            sample_indices=data.get("sample_indices"),
+        )
+        evidence.record_compare(
+            keys=keys,
+            trainer_rows=trainer_cpu,
+            engine_rows=engine_cpu,
+            mismatch=first_mismatch,
+            context=_evidence_context(data),
+        )
+    if first_mismatch is not None:
+        selected_index, mismatch = first_mismatch
+        raise Refusal(
+            "full_distribution.bits: "
+            f"row={selected_index} token={mismatch.first_token} "
+            f"trainer=0x{mismatch.trainer_u32:08x} engine=0x{mismatch.engine_u32:08x} "
+            f"mismatch_count={mismatch.mismatch_count}"
+        )
     return int(coordinates.shape[0])

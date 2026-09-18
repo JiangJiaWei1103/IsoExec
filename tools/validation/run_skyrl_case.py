@@ -1,0 +1,808 @@
+#!/usr/bin/env python3
+"""Run one parallelism-campaign case through native SkyRL + IsoExec and write its evidence.
+
+One attempt directory (``--out``) receives everything the offline verifier needs: source and
+environment manifests, the pinned checkpoint manifest, the driver's expected full-row keys, the
+trainer ranks' exact compared rows, the negative-control sub-run, changed-weight digests, both
+sides' weight-sync acknowledgements, the raw logs and a ``gate.json`` whose status is derived
+from machine-checked predicates (never copied from a log line).
+
+The positive run performs ``--iterations`` native training iterations; the optional negative
+control first flips one bit of a non-sampled engine entry and requires the production comparison
+to refuse before any optimizer step.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+HERE = pathlib.Path(__file__).resolve().parent
+ENTRY = HERE / "skyrl_synthetic_ppo.py"
+METRICS_RE = re.compile(r"(\{'policy_entropy':.*?\})")
+VERIFIED_RE = re.compile(r"'policy/full_logprobs_verified_rows':\s*(\d+)")
+REFUSAL_RE = re.compile(
+    r"full_distribution\.bits: row=(\d+) token=(\d+) trainer=0x([0-9a-f]{8}) engine=0x([0-9a-f]{8}) mismatch_count=(\d+)"
+)
+WEIGHTS_RE = re.compile(r"\[ISOEXEC-WEIGHTS\] (sent|applied) version=(\S+) sha256=([0-9a-f]+)")
+CENSUS_RE = re.compile(
+    r"\[ISOEXEC-ROWINV-LOGPROB\] CENSUS pid=(\d+) calls=(\d+) served=(\d+) declined=(\d+) tokens=(\d+)"
+)
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_json(path: pathlib.Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
+
+
+def run_logged(cmd: list[str], *, cwd: pathlib.Path, env: dict[str, str], log: pathlib.Path) -> int:
+    log.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[case] $ {' '.join(cmd)}", flush=True)
+    with log.open("w", encoding="utf-8") as fh:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            fh.write(line)
+            print(line, end="", flush=True)
+        return proc.wait()
+
+
+def git(repo: pathlib.Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+# --- manifests -----------------------------------------------------------------------------------
+
+
+def source_manifest(source_root: pathlib.Path, expect: dict[str, str | None]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name in ("SkyRL", "IsoExec"):
+        repo = source_root / name
+        head = git(repo, "rev-parse", "HEAD")
+        tree = git(repo, "rev-parse", "HEAD^{tree}")
+        dirty = git(repo, "status", "--porcelain")
+        if dirty:
+            raise RuntimeError(f"{name} job-local checkout is dirty; the tested snapshot must be exact:\n{dirty}")
+        want = expect.get(name)
+        if want and want != head:
+            raise RuntimeError(f"{name} HEAD {head} != expected {want}")
+        out[name] = {"path": str(repo), "head": head, "tree": tree, "dirty": False}
+    import isoexec
+    import skyrl
+
+    out["driver_imports"] = {"isoexec": os.path.abspath(isoexec.__file__), "skyrl": os.path.abspath(skyrl.__file__)}
+    return out
+
+
+def environment_manifest() -> dict[str, Any]:
+    from importlib import metadata
+
+    def version(name: str) -> str | None:
+        try:
+            return metadata.version(name)
+        except metadata.PackageNotFoundError:
+            return None
+
+    import torch
+
+    env: dict[str, Any] = {
+        "hostname": platform.node(),
+        "python": sys.version.split()[0],
+        "executable": sys.executable,
+        "torch": torch.__version__,
+        "cuda_runtime": torch.version.cuda,
+        "cudnn": torch.backends.cudnn.version(),
+        "packages": {
+            name: version(name)
+            for name in (
+                "vllm",
+                "ray",
+                "transformers",
+                "megatron-core",
+                "megatron-bridge",
+                "numpy",
+                "triton",
+                "nvidia-cutlass-dsl",
+                "flash-attn-3",
+                "flashinfer-python",
+                "safetensors",
+                "huggingface-hub",
+            )
+        },
+        "slurm": {k: v for k, v in os.environ.items() if k.startswith("SLURM_")},
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "env_flags": {k: v for k, v in os.environ.items() if k.startswith(("ISOEXEC", "SKYRL_", "VLLM_", "NCCL_"))},
+    }
+    try:
+        smi = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=uuid,name,driver_version,memory.total", "--format=csv,noheader"], text=True
+        )
+        env["gpus"] = [line.strip() for line in smi.splitlines() if line.strip()]
+    except Exception as exc:  # noqa: BLE001 - evidence only
+        env["gpus"] = f"unavailable: {exc}"
+    try:
+        env["nccl"] = list(torch.cuda.nccl.version())
+    except Exception:  # noqa: BLE001
+        env["nccl"] = None
+    return env
+
+
+def fetch_checkpoint(repo: str, revision: str) -> pathlib.Path:
+    from huggingface_hub import snapshot_download
+
+    path = pathlib.Path(snapshot_download(repo_id=repo, revision=revision))
+    if revision not in str(path):
+        raise RuntimeError(f"snapshot path {path} does not carry revision {revision}")
+    return path
+
+
+def model_manifest(path: pathlib.Path, repo: str | None, revision: str | None) -> dict[str, Any]:
+    files = {}
+    for p in sorted(path.iterdir()):
+        if p.is_file():
+            files[p.name] = {"sha256": sha256_file(p), "bytes": p.stat().st_size}
+    raw = json.loads((path / "config.json").read_text())
+    text = raw.get("text_config", raw)
+    tie = raw.get("tie_word_embeddings", text.get("tie_word_embeddings"))
+    tok = path / "tokenizer.json"
+    return {
+        "repo": repo,
+        "revision": revision,
+        "path": str(path),
+        "files": files,
+        "architectures": raw.get("architectures"),
+        "model_type": raw.get("model_type"),
+        "vocab_size": text.get("vocab_size"),
+        "hidden_size": text.get("hidden_size"),
+        "num_hidden_layers": text.get("num_hidden_layers"),
+        "tie_word_embeddings": tie,
+        "mtp_num_hidden_layers": text.get("mtp_num_hidden_layers"),
+        "vocabulary_mapping_digest": files.get("tokenizer.json", {}).get("sha256") if tok.exists() else None,
+        "text_only_loading": "vision tower and mtp.* tensors are ignored by the text-only IsoExec importer",
+    }
+
+
+# --- data -----------------------------------------------------------------------------------------
+
+
+def build_train_json(prompts: pathlib.Path, out: pathlib.Path) -> dict[str, Any]:
+    rows = []
+    ids = []
+    for i, line in enumerate(prompts.read_text().splitlines()):
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        ids.append(rec.get("prompt_id", f"p{i}"))
+        rows.append(
+            {
+                "prompt": rec["messages"],
+                "env_class": "isoexec_synthetic_checksum",
+                "reward_spec": {"method": "rule", "ground_truth": "0"},
+                "extra_info": {"index": i, "prompt_id": rec.get("prompt_id", f"p{i}")},
+            }
+        )
+    payload = json.dumps(rows)
+    out.write_text(payload)
+    return {"path": str(out), "n_prompts": len(rows), "prompt_ids": ids, "sha256": sha256_bytes(payload.encode())}
+
+
+def overrides_for(args, model: pathlib.Path, data: pathlib.Path, root: pathlib.Path, iterations: int, n_prompts: int):
+    engine_kwargs = {
+        "max_model_len": args.max_model_len,
+        "max_num_seqs": n_prompts * args.samples_per_prompt,
+        "seed": args.seed,
+        "compilation_config": {"mode": 0, "cudagraph_mode": "NONE"},
+    }
+    return {
+        "data.train_data": str(data),
+        "trainer.enable_isoexec": "true",
+        "trainer.rollout_logprob_comparison": "full",
+        "trainer.policy.model.path": str(model),
+        "trainer.strategy": "megatron",
+        "trainer.placement.colocate_all": "true",
+        "trainer.placement.policy_num_gpus_per_node": 1,
+        "trainer.placement.ref_num_gpus_per_node": 1,
+        "trainer.remove_microbatch_padding": "true",
+        "trainer.epochs": iterations,
+        "trainer.eval_before_train": "false",
+        "trainer.eval_interval": -1,
+        "trainer.update_epochs_per_batch": 1,
+        "trainer.train_batch_size": n_prompts,
+        "trainer.policy_mini_batch_size": n_prompts,
+        "trainer.micro_forward_batch_size_per_gpu": 1,
+        "trainer.micro_train_batch_size_per_gpu": 1,
+        "trainer.ckpt_interval": -1,
+        "trainer.hf_save_interval": 1,
+        "trainer.max_prompt_length": args.max_prompt_length,
+        "trainer.seed": args.seed,
+        "trainer.algorithm.advantage_estimator": "grpo",
+        "trainer.algorithm.use_kl_loss": "false",
+        "trainer.algorithm.kl_loss_coef": 0,
+        "trainer.algorithm.temperature": 1.0,
+        "trainer.enable_ray_gpu_monitor": "false",
+        "trainer.logger": "console",
+        "trainer.resume_mode": "null",
+        "trainer.log_path": str(root / "logs"),
+        "trainer.ckpt_path": str(root / "checkpoints"),
+        "trainer.export_path": str(root / "exports"),
+        "generator.inference_engine.backend": "vllm",
+        "generator.inference_engine.num_engines": 1,
+        "generator.inference_engine.tensor_parallel_size": 1,
+        "generator.inference_engine.run_engines_locally": "true",
+        "generator.inference_engine.weight_sync_backend": "nccl",
+        "generator.inference_engine.gpu_memory_utilization": args.gpu_memory_utilization,
+        "generator.inference_engine.max_num_batched_tokens": args.max_num_batched_tokens,
+        "generator.inference_engine.engine_init_kwargs": json.dumps(engine_kwargs),
+        "generator.inference_engine.enforce_eager": "true",
+        "generator.inference_engine.logprob_output": "full",
+        "generator.batched": "true",
+        "generator.n_samples_per_prompt": args.samples_per_prompt,
+        "generator.sampling_params.max_generate_length": args.max_generate_length,
+        "generator.sampling_params.temperature": 1.0,
+        "generator.sampling_params.logprobs": 1,
+        "environment.env_class": "isoexec_synthetic_checksum",
+    }
+
+
+def launch(overrides: dict[str, Any], *, cwd: pathlib.Path, env: dict[str, str], log: pathlib.Path) -> int:
+    cmd = [sys.executable, str(ENTRY)] + [f"{k}={v}" for k, v in overrides.items()]
+    return run_logged(cmd, cwd=cwd, env=env, log=log)
+
+
+# --- log parsing ----------------------------------------------------------------------------------
+
+
+def parse_log(text: str) -> dict[str, Any]:
+    import ast
+
+    metrics = []
+    for m in METRICS_RE.finditer(text):
+        try:
+            metrics.append(ast.literal_eval(m.group(1)))
+        except Exception:  # noqa: BLE001
+            pass
+    weights = [{"end": a, "version": v, "sha256": s} for a, v, s in WEIGHTS_RE.findall(text)]
+    census = [
+        {"pid": int(p), "calls": int(c), "served": int(s), "declined": int(d), "tokens": int(t)}
+        for p, c, s, d, t in CENSUS_RE.findall(text)
+    ]
+    refusal = REFUSAL_RE.search(text)
+    return {
+        "training_done": "Training done!" in text,
+        "metrics": metrics,
+        "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
+        "weights": weights,
+        "rowinv_census": census,
+        "generate_200": len(re.findall(r'"POST /skyrl/v1/generate HTTP/1.1" 200', text)),
+        "sleep_200": len(re.findall(r'"POST /sleep\?level=\d HTTP/1.1" 200', text)),
+        "wake_weights_200": len(re.findall(r'"POST /wake_up\?tags=weights HTTP/1.1" 200', text)),
+        "wake_kv_200": len(re.findall(r'"POST /wake_up\?tags=kv_cache HTTP/1.1" 200', text)),
+        "refusal": (
+            {
+                "row": int(refusal.group(1)),
+                "token": int(refusal.group(2)),
+                "trainer_u32": int(refusal.group(3), 16),
+                "engine_u32": int(refusal.group(4), 16),
+                "mismatch_count": int(refusal.group(5)),
+            }
+            if refusal
+            else None
+        ),
+        "cuda_invalid_argument": "CUDA Error: invalid argument" in text or "invalid argument" in text,
+        "optimizer_started": "Started: 'train_critic_and_policy'" in text,
+    }
+
+
+def weight_sync_pairs(weights: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_version: dict[str, dict[str, Any]] = {}
+    for w in weights:
+        entry = by_version.setdefault(w["version"], {"version": w["version"], "sent": None, "applied": None})
+        entry[w["end"]] = w["sha256"]
+    pairs = []
+    for version in sorted(by_version):
+        e = by_version[version]
+        e["agree"] = e["sent"] is not None and e["sent"] == e["applied"]
+        pairs.append(e)
+    return pairs
+
+
+# --- evidence reconciliation ----------------------------------------------------------------------
+
+
+def load_evidence(rows_dir: pathlib.Path) -> dict[str, Any]:
+    import numpy as np
+
+    events = []
+    ranks = []
+    files = {}
+    for rank_dir in sorted(rows_dir.glob("rank*")):
+        ranks.append(rank_dir.name)
+        ev_path = rank_dir / "events.jsonl"
+        if ev_path.exists():
+            for line in ev_path.read_text().splitlines():
+                if line.strip():
+                    ev = json.loads(line)
+                    ev["rank_dir"] = rank_dir.name
+                    events.append(ev)
+        for npz in sorted(rank_dir.glob("rows-*.npz")):
+            files[f"{rank_dir.name}/{npz.name}"] = {"sha256": sha256_file(npz), "bytes": npz.stat().st_size}
+    return {"ranks": ranks, "events": events, "files": files, "np": np}
+
+
+def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: int) -> dict[str, Any]:
+    """Recompute bit equality and coverage from the saved artifacts (no trust in log lines)."""
+    import numpy as np
+
+    expected: dict[int, set[tuple]] = {}
+    expected_meta: dict[tuple, dict[str, Any]] = {}
+    scopes = set()
+    for line in driver_jsonl.read_text().splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        scopes.add(rec["sample_index_scope"])
+        for row in rec["expected_rows"]:
+            key = (
+                rec["global_step"],
+                rec["sample_index"],
+                row["response_token_index"],
+                row["token_id"],
+                row["prefix_digest"],
+            )
+            if key in expected_meta:
+                raise RuntimeError(f"duplicate expected key {key}")
+            expected.setdefault(rec["global_step"], set()).add(key)
+            expected_meta[key] = row
+    verified: dict[int, set[tuple]] = {}
+    duplicates = 0
+    mismatched_rows = 0
+    nonfinite_rows = 0
+    sampled_disagree = 0
+    width_violations = 0
+    rows_checked = 0
+    per_rank: dict[str, int] = {}
+    for rank_dir in sorted(rows_dir.glob("rank*")):
+        ev_path = rank_dir / "events.jsonl"
+        if not ev_path.exists():
+            continue
+        for line in ev_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if ev["event"] != "compare":
+                continue
+            data = np.load(rank_dir / ev["file"])
+            t = data["trainer"]
+            e = data["engine"]
+            if t.shape != e.shape or t.shape[1] != vocab_size:
+                width_violations += 1
+            step = ev["context"].get("global_step")
+            for i in range(t.shape[0]):
+                rows_checked += 1
+                per_rank[rank_dir.name] = per_rank.get(rank_dir.name, 0) + 1
+                if not (np.isfinite(t[i]).all() and np.isfinite(e[i]).all()):
+                    nonfinite_rows += 1
+                if not np.array_equal(t[i].view(np.int32), e[i].view(np.int32)):
+                    mismatched_rows += 1
+                if data["sampled_logprob_bits"][i] != data["engine_sampled_bits"][i]:
+                    sampled_disagree += 1
+                key = (
+                    step,
+                    int(data["sample_index"][i]),
+                    int(data["response_token_index"][i]),
+                    int(data["token_id"][i]),
+                    str(data["prefix_digest"][i]),
+                )
+                bucket = verified.setdefault(step, set())
+                if key in bucket:
+                    duplicates += 1
+                bucket.add(key)
+    steps = sorted(set(expected) | set(verified))
+    per_step = {}
+    all_equal = True
+    for step in steps:
+        exp = expected.get(step, set())
+        got = verified.get(step, set())
+        missing = sorted(exp - got)
+        unknown = sorted(got - exp)
+        all_equal = all_equal and not missing and not unknown and len(exp) > 0
+        per_step[str(step)] = {
+            "expected": len(exp),
+            "verified": len(got),
+            "missing": len(missing),
+            "unknown": len(unknown),
+            "missing_examples": [list(k) for k in missing[:3]],
+            "unknown_examples": [list(k) for k in unknown[:3]],
+        }
+    return {
+        "sample_index_scope": sorted(scopes),
+        "steps": per_step,
+        "rows_checked": rows_checked,
+        "rows_by_rank": per_rank,
+        "mismatched_rows": mismatched_rows,
+        "nonfinite_rows": nonfinite_rows,
+        "sampled_disagreements": sampled_disagree,
+        "duplicate_keys": duplicates,
+        "width_violations": width_violations,
+        "coverage_exact": all_equal,
+        "bit_exact": mismatched_rows == 0 and rows_checked > 0,
+    }
+
+
+# --- changed weights ------------------------------------------------------------------------------
+
+
+def tensor_digests(dir_or_file: pathlib.Path) -> dict[str, dict[str, Any]]:
+    import torch
+    from safetensors.torch import load_file
+
+    files = [dir_or_file] if dir_or_file.is_file() else sorted(dir_or_file.glob("*.safetensors"))
+    out: dict[str, dict[str, Any]] = {}
+    for f in files:
+        for name, tensor in load_file(str(f)).items():
+            cpu = tensor.detach().contiguous().cpu()
+            out[name] = {
+                "sha256": sha256_bytes(
+                    cpu.view(torch.uint8).numpy().tobytes() if cpu.dtype != torch.uint8 else cpu.numpy().tobytes()
+                ),
+                "dtype": str(cpu.dtype),
+                "shape": list(cpu.shape),
+                "finite": bool(torch.isfinite(cpu.float()).all()),
+            }
+    return out
+
+
+def changed_weights(model_dir: pathlib.Path, exports: pathlib.Path, keep: bool) -> dict[str, Any]:
+    w0 = tensor_digests(model_dir)
+    versions = {
+        "W0": {"source": str(model_dir), "tensors": len(w0), "nonfinite": sum(not v["finite"] for v in w0.values())}
+    }
+    prev = w0
+    transitions = []
+    step_dirs = sorted(exports.glob("global_step_*/policy"), key=lambda p: int(p.parent.name.split("_")[-1]))
+    for step_dir in step_dirs:
+        step = int(step_dir.parent.name.split("_")[-1])
+        cur = tensor_digests(step_dir)
+        common = sorted(set(prev) & set(cur))
+        changed = [n for n in common if prev[n]["sha256"] != cur[n]["sha256"]]
+        versions[f"W{step}"] = {
+            "source": str(step_dir),
+            "tensors": len(cur),
+            "nonfinite": sum(not v["finite"] for v in cur.values()),
+            "export_only_names": sorted(set(cur) - set(prev))[:10],
+            "missing_from_export": sorted(set(prev) - set(cur))[:10],
+        }
+        transitions.append(
+            {
+                "from": f"W{step - 1}",
+                "to": f"W{step}",
+                "common_tensors": len(common),
+                "changed_tensors": len(changed),
+                "changed_examples": changed[:8],
+                "lm_head_or_embed_changed": any(("lm_head" in n or "embed_tokens" in n) for n in changed),
+            }
+        )
+        prev = cur
+    digests = {k: {n: v["sha256"] for n, v in tensors.items()} for k, tensors in [("W0", w0)]}
+    deleted = None
+    if not keep and exports.exists():
+        size = sum(p.stat().st_size for p in exports.rglob("*") if p.is_file())
+        shutil.rmtree(exports)
+        deleted = {
+            "path": str(exports),
+            "bytes": size,
+            "reason": "exported weights hashed above; deleted to respect Ocean quota",
+        }
+    return {"versions": versions, "transitions": transitions, "w0_digests": digests["W0"], "exports_deleted": deleted}
+
+
+# --- main -----------------------------------------------------------------------------------------
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--case-id", required=True)
+    ap.add_argument("--campaign-id", required=True)
+    ap.add_argument("--attempt-id", required=True)
+    ap.add_argument("--out", type=pathlib.Path, required=True)
+    ap.add_argument("--ray-address", required=True)
+    ap.add_argument("--checkpoint-repo")
+    ap.add_argument("--checkpoint-revision")
+    ap.add_argument("--checkpoint", type=pathlib.Path, help="local checkpoint directory (skips the download)")
+    ap.add_argument("--prompts", type=pathlib.Path, required=True)
+    ap.add_argument(
+        "--source-root",
+        type=pathlib.Path,
+        required=True,
+        help="directory holding the job-local SkyRL and IsoExec clones",
+    )
+    ap.add_argument("--expect-skyrl-sha")
+    ap.add_argument("--expect-isoexec-sha")
+    ap.add_argument("--iterations", type=int, default=2)
+    ap.add_argument("--samples-per-prompt", type=int, default=2)
+    ap.add_argument("--max-generate-length", type=int, default=8)
+    ap.add_argument("--max-prompt-length", type=int, default=128)
+    ap.add_argument("--max-model-len", type=int, default=256)
+    ap.add_argument("--max-num-batched-tokens", type=int, default=512)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.3)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--negative-control", dest="negative_control", action="store_true", default=True)
+    ap.add_argument("--no-negative-control", dest="negative_control", action="store_false")
+    ap.add_argument("--keep-exports", action="store_true")
+    args = ap.parse_args()
+
+    if not args.out.resolve().is_relative_to(pathlib.Path("/mnt/local_store").resolve()):
+        raise ValueError("Output must be under /mnt/local_store")
+    root = args.out.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    os.environ["RAY_ADDRESS"] = args.ray_address
+    os.environ.setdefault("SKYRL_RAY_PG_TIMEOUT_IN_S", "600")
+    write_json(
+        root / "command.json",
+        {
+            "argv": sys.argv,
+            "cwd": os.getcwd(),
+            "started": started,
+            "env": {
+                k: v
+                for k, v in os.environ.items()
+                if k.startswith(("ISOEXEC", "SKYRL", "SLURM", "HPC_", "CUDA", "RAY", "PYTHONPATH", "UV_"))
+            },
+        },
+    )
+
+    # 1. identity
+    src = source_manifest(args.source_root, {"SkyRL": args.expect_skyrl_sha, "IsoExec": args.expect_isoexec_sha})
+    write_json(root / "source-manifest.json", src)
+    env = environment_manifest()
+    write_json(root / "environment.json", env)
+
+    # 2. checkpoint
+    if args.checkpoint:
+        model = args.checkpoint.resolve()
+    else:
+        if not (args.checkpoint_repo and args.checkpoint_revision):
+            raise SystemExit("--checkpoint or --checkpoint-repo/--checkpoint-revision is required")
+        model = fetch_checkpoint(args.checkpoint_repo, args.checkpoint_revision)
+    manifest = model_manifest(model, args.checkpoint_repo, args.checkpoint_revision)
+    write_json(root / "model-manifest.json", manifest)
+    vocab_size = int(manifest["vocab_size"])
+
+    # 3. data
+    data_info = build_train_json(args.prompts, root / "train.json")
+    data_info["prompts_sha256"] = sha256_file(args.prompts)
+    shutil.copy2(args.prompts, root / "prompts.jsonl")
+    write_json(root / "data-manifest.json", data_info)
+    n_prompts = data_info["n_prompts"]
+
+    base_env = dict(os.environ)
+    base_env.pop("ISOEXEC_VALIDATION_DUMP_DIR", None)
+    base_env.pop("ISOEXEC_VALIDATION_INJECT_BITFLIP", None)
+    base_env.pop("ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR", None)
+    cwd = args.source_root / "SkyRL"
+    predicates: dict[str, bool] = {}
+    notes: dict[str, Any] = {}
+
+    # 4. negative control: one flipped bit in a non-sampled engine entry must refuse before the optimizer
+    negative = None
+    if args.negative_control:
+        nroot = root / "negative-controls" / "bitflip"
+        nroot.mkdir(parents=True, exist_ok=True)
+        nenv = dict(base_env)
+        nenv["ISOEXEC_VALIDATION_DUMP_DIR"] = str(nroot / "driver")
+        nenv["ISOEXEC_VALIDATION_INJECT_BITFLIP"] = "0:auto:auto"
+        nenv["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(nroot / "rows")
+        noverrides = overrides_for(args, model, root / "train.json", nroot, 1, n_prompts)
+        write_json(nroot / "argv.json", noverrides)
+        ncode = launch(noverrides, cwd=cwd, env=nenv, log=nroot / "run.log")
+        ntext = (nroot / "run.log").read_text(errors="replace")
+        nparsed = parse_log(ntext)
+        injection = (
+            json.loads((nroot / "driver" / "injection.json").read_text())
+            if (nroot / "driver" / "injection.json").exists()
+            else None
+        )
+        optimizer_calls = (nroot / "driver" / "optimizer-calls.jsonl").exists()
+        exports_present = any((nroot / "exports").glob("global_step_*"))
+        refusal = nparsed["refusal"]
+        matches = bool(
+            injection
+            and refusal
+            and refusal["token"] == injection["vocab_index"]
+            and refusal["mismatch_count"] == 1
+            and refusal["trainer_u32"] == injection["before_u32"]
+            and refusal["engine_u32"] == injection["after_u32"]
+        )
+        rows_events = load_evidence(nroot / "rows")["events"] if (nroot / "rows").exists() else []
+        recorded_first_mismatch = any(
+            ev.get("event") == "compare" and ev.get("first_mismatch") and ev["first_mismatch"]["mismatch_count"] == 1
+            for ev in rows_events
+        )
+        negative = {
+            "exit_code": ncode,
+            "injection": injection,
+            "refusal": refusal,
+            "refusal_matches_injection": matches,
+            "optimizer_entered": optimizer_calls or nparsed["optimizer_started"],
+            "exports_present": exports_present,
+            "trainer_rank_recorded_first_mismatch": recorded_first_mismatch,
+            "training_done": nparsed["training_done"],
+            "passed": bool(
+                ncode != 0
+                and matches
+                and not optimizer_calls
+                and not nparsed["optimizer_started"]
+                and not exports_present
+                and recorded_first_mismatch
+                and not nparsed["training_done"]
+            ),
+        }
+        write_json(nroot / "result.json", negative)
+        predicates["negative_control_refused_before_optimizer"] = negative["passed"]
+        print(f"[case] negative control: {json.dumps(negative, sort_keys=True)}", flush=True)
+        time.sleep(20)  # let the refused job's actors release the GPU before the positive run
+
+    # 5. positive run
+    penv = dict(base_env)
+    penv["ISOEXEC_VALIDATION_DUMP_DIR"] = str(root / "driver")
+    penv["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(root / "rows")
+    poverrides = overrides_for(args, model, root / "train.json", root, args.iterations, n_prompts)
+    write_json(root / "argv.json", poverrides)
+    code = launch(poverrides, cwd=cwd, env=penv, log=root / "run.log")
+    text = (root / "run.log").read_text(errors="replace")
+    parsed = parse_log(text)
+    write_json(root / "log-summary.json", {k: v for k, v in parsed.items()})
+    predicates["positive_exit_zero"] = code == 0
+    predicates["training_done"] = parsed["training_done"]
+    predicates["two_optimizer_updates"] = len(parsed["metrics"]) == args.iterations and all(
+        ("grad_norm" in m and m["grad_norm"] > 0 and m["grad_norm"] == m["grad_norm"]) for m in parsed["metrics"]
+    )
+    calls_path = root / "driver" / "optimizer-calls.jsonl"
+    optimizer_calls = (
+        [json.loads(line) for line in calls_path.read_text().splitlines() if line.strip()]
+        if calls_path.exists()
+        else []
+    )
+    predicates["optimizer_calls_match_iterations"] = len(optimizer_calls) == args.iterations
+    predicates["no_cuda_invalid_argument"] = not parsed["cuda_invalid_argument"]
+    predicates["rowinv_never_declined"] = bool(parsed["rowinv_census"]) and all(
+        c["declined"] == 0 for c in parsed["rowinv_census"]
+    )
+    pairs = weight_sync_pairs(parsed["weights"])
+    predicates["weight_sync_receiver_acks"] = len(pairs) >= args.iterations + 1 and all(p["agree"] for p in pairs)
+    predicates["generate_calls_returned_200"] = parsed["generate_200"] >= args.iterations
+    notes["weight_sync"] = pairs
+    notes["sleep_wake"] = {k: parsed[k] for k in ("sleep_200", "wake_weights_200", "wake_kv_200")}
+
+    # 6. artifacts: exact rows and coverage
+    recon = None
+    if (root / "driver" / "data.jsonl").exists() and (root / "rows").exists():
+        recon = reconcile(root / "driver" / "data.jsonl", root / "rows", vocab_size)
+        recon["files"] = load_evidence(root / "rows")["files"]
+        write_json(root / "reconciliation.json", recon)
+    predicates["rows_bit_exact"] = bool(recon and recon["bit_exact"])
+    predicates["coverage_exact_per_step"] = bool(
+        recon and recon["coverage_exact"] and len(recon["steps"]) == args.iterations
+    )
+    predicates["rows_finite"] = bool(recon and recon["nonfinite_rows"] == 0)
+    predicates["sampled_entry_agrees"] = bool(recon and recon["sampled_disagreements"] == 0)
+    predicates["no_duplicate_keys"] = bool(recon and recon["duplicate_keys"] == 0)
+    predicates["vocabulary_width_matches_config"] = bool(recon and recon["width_violations"] == 0)
+    predicates["global_sample_identity"] = bool(recon and recon["sample_index_scope"] == ["global"])
+    predicates["driver_metric_matches_artifacts"] = bool(
+        recon
+        and parsed["verified_rows_per_step"]
+        == [recon["steps"][str(s)]["verified"] for s in sorted(int(k) for k in recon["steps"])]
+    )
+    evidence_events = load_evidence(root / "rows")["events"] if (root / "rows").exists() else []
+    worker_files = sorted({ev.get("isoexec_file") for ev in evidence_events if ev.get("isoexec_file")})
+    predicates["workers_used_job_local_isoexec"] = bool(worker_files) and all(
+        f.startswith(str(args.source_root.resolve())) for f in worker_files
+    )
+    notes["worker_isoexec_files"] = worker_files
+
+    # 7. changed weights
+    weights = None
+    try:
+        weights = changed_weights(model, root / "exports", args.keep_exports)
+        write_json(root / "changed-weights.json", weights)
+        predicates["weights_changed_each_update"] = len(weights["transitions"]) == args.iterations and all(
+            t["changed_tensors"] > 0 for t in weights["transitions"]
+        )
+        predicates["exported_weights_finite"] = all(v["nonfinite"] == 0 for v in weights["versions"].values())
+    except Exception as exc:  # noqa: BLE001
+        notes["changed_weights_error"] = repr(exc)
+        predicates["weights_changed_each_update"] = False
+        predicates["exported_weights_finite"] = False
+
+    # 8. receipt
+    for log_name in ("run.log",):
+        (root / "logs").mkdir(exist_ok=True)
+        shutil.copy2(root / log_name, root / "logs" / log_name)
+    status = "PASS_LOCAL" if all(predicates.values()) else "FAIL"
+    receipt = {
+        "schema_version": 1,
+        "campaign_id": args.campaign_id,
+        "case_id": args.case_id,
+        "attempt_id": args.attempt_id,
+        "status": status,
+        "failed_predicates": sorted(k for k, v in predicates.items() if not v),
+        "predicates": predicates,
+        "identity": {
+            "model": {
+                k: manifest[k]
+                for k in ("repo", "revision", "vocab_size", "tie_word_embeddings", "vocabulary_mapping_digest")
+            },
+            "source": {k: v for k, v in src.items() if k in ("SkyRL", "IsoExec")},
+            "driver_imports": src["driver_imports"],
+        },
+        "execution": {
+            "slurm": env["slurm"],
+            "hostname": env["hostname"],
+            "gpus": env["gpus"],
+            "requested_topology": {
+                "trainer": {"TP": 1, "PP": 1, "CP": 1, "dense_DP": 1, "EP": 1, "ETP": 1, "SP": False},
+                "inference": {"TP": 1, "PP": 1, "DP": 1, "EP": 1, "PCP": 1, "DCP": 1, "num_engines": 1},
+            },
+            "placement": "colocate_all on one H100",
+            "config_hash": sha256_bytes(json.dumps(poverrides, sort_keys=True).encode()),
+            "data_hash": data_info["sha256"],
+            "environment_hash": sha256_bytes(json.dumps(env["packages"], sort_keys=True).encode()),
+            "iterations": args.iterations,
+            "wall_seconds": time.time() - started,
+        },
+        "comparison": {
+            "full_distribution": True,
+            "vocab_size": vocab_size,
+            "vocabulary_mapping_digest": manifest["vocabulary_mapping_digest"],
+            "reconciliation": recon,
+            "verified_rows_per_step_metric": parsed["verified_rows_per_step"],
+            "rowinv_census": parsed["rowinv_census"],
+        },
+        "lifecycle": {
+            "metrics_per_step": parsed["metrics"],
+            "optimizer_calls": optimizer_calls,
+            "weight_sync": pairs,
+            "sleep_wake": notes["sleep_wake"],
+            "changed_weights": (weights or {}).get("transitions"),
+            "exports_deleted": (weights or {}).get("exports_deleted"),
+        },
+        "failure_controls": {"bitflip": negative},
+        "integrity": {"worker_isoexec_files": worker_files, "notes": notes},
+    }
+    write_json(root / "gate.json", receipt)
+    sums = []
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.name != "SHA256SUMS":
+            sums.append(f"{sha256_file(p)}  {p.relative_to(root)}")
+    (root / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+    print(f"[case] status={status} failed={receipt['failed_predicates']}", flush=True)
+    print(json.dumps({k: receipt[k] for k in ("status", "failed_predicates", "predicates")}, indent=2), flush=True)
+    return 0 if status == "PASS_LOCAL" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

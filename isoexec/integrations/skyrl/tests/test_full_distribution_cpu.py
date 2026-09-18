@@ -81,3 +81,119 @@ def test_combined_skyrl_mapping_rejects_one_bit_row_difference(monkeypatch):
     with pytest.raises(Refusal, match="full_distribution.bits"):
         scoring.verify_full_distribution(wrapper, logits, data, packed)
 
+
+# --- on-disk evidence (ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR) -------------------------------------
+
+
+def _evidence_env(monkeypatch, tmp_path):
+    import numpy as np
+
+    from isoexec.integrations.skyrl import evidence
+
+    monkeypatch.setattr(evidence.FullDistributionEvidence, "_instance", None)
+    monkeypatch.setenv(evidence.ENV_VAR, str(tmp_path / "rows"))
+    return evidence, np
+
+
+def _read_events(path):
+    import json
+
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_evidence_sink_records_exact_rows_keys_and_alignment(monkeypatch, tmp_path):
+    evidence, np = _evidence_env(monkeypatch, tmp_path)
+    wrapper, logits, data, packed = _case(monkeypatch)
+
+    assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
+
+    rank_dir = tmp_path / "rows" / "rank0000"
+    saved = np.load(rank_dir / "rows-000000.npz")
+    selected = data["rollout_full_logprobs"][data["full_logprob_mask"] > 0].numpy()
+    assert saved["trainer"].dtype == np.float32 and saved["engine"].dtype == np.float32
+    assert (saved["trainer"].view(np.int32) == selected.view(np.int32)).all()
+    assert (saved["engine"].view(np.int32) == selected.view(np.int32)).all()
+    # row 0 of sample 0 predicts token 1 from prefix [10, 11, 12]; row 1 predicts 2 from [10, 11, 12, 1];
+    # sample 1 (left padded) predicts 2 from the real prefix [20, 21].
+    assert saved["sample_index"].tolist() == [0, 0, 1]
+    assert saved["response_token_index"].tolist() == [0, 1, 1]
+    assert saved["token_id"].tolist() == [1, 2, 2]
+    assert saved["prefix_length"].tolist() == [3, 4, 2]
+    assert saved["prefix_digest"].tolist() == [
+        evidence.prefix_digest([10, 11, 12]),
+        evidence.prefix_digest([10, 11, 12, 1]),
+        evidence.prefix_digest([20, 21]),
+    ]
+    assert (saved["sampled_logprob_bits"] == saved["engine_sampled_bits"]).all()
+    assert (saved["trainer_sampled_bits"] == saved["engine_sampled_bits"]).all()
+
+    events = _read_events(rank_dir / "events.jsonl")
+    assert [e["event"] for e in events] == ["compare"]
+    assert events[0]["rows"] == 3 and events[0]["vocab_size"] == 3
+    assert events[0]["first_mismatch"] is None
+    assert events[0]["sampled_bits_agree"] == 3
+    assert events[0]["sample_index_scope"] == "local"
+    assert events[0]["temperature_float32_bits"] == 0x3F800000
+    assert events[0]["context"] == {"global_step": None, "weight_version": None, "num_actions": None}
+
+
+def test_evidence_sink_saves_rows_and_first_mismatch_before_refusing(monkeypatch, tmp_path):
+    evidence, np = _evidence_env(monkeypatch, tmp_path)
+    wrapper, logits, data, packed = _case(monkeypatch)
+    data["global_step"] = 4
+    data["rollout_full_logprobs"][0, 1, 0] = torch.nextafter(
+        data["rollout_full_logprobs"][0, 1, 0],
+        torch.tensor(0.0),
+    )
+
+    with pytest.raises(Refusal, match="full_distribution.bits: row=1 token=0 .* mismatch_count=1"):
+        scoring.verify_full_distribution(wrapper, logits, data, packed)
+
+    rank_dir = tmp_path / "rows" / "rank0000"
+    saved = np.load(rank_dir / "rows-000000.npz")
+    assert saved["trainer"].shape == (3, 3)
+    assert (saved["trainer"].view(np.int32) != saved["engine"].view(np.int32)).sum() == 1
+    events = _read_events(rank_dir / "events.jsonl")
+    assert [e["event"] for e in events] == ["compare", "refusal"]
+    assert events[0]["first_mismatch"]["selected_index"] == 1
+    assert events[0]["first_mismatch"]["first_token"] == 0
+    assert events[0]["first_mismatch"]["mismatch_count"] == 1
+    assert events[0]["context"]["global_step"] == 4
+    assert events[1]["message"].startswith("full_distribution.bits: row=1 token=0")
+
+
+def test_evidence_sink_uses_forwarded_global_sample_indices(monkeypatch, tmp_path):
+    evidence, np = _evidence_env(monkeypatch, tmp_path)
+    wrapper, logits, data, packed = _case(monkeypatch)
+    data["sample_indices"] = torch.tensor([7, 9], dtype=torch.long)
+
+    assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
+
+    rank_dir = tmp_path / "rows" / "rank0000"
+    saved = np.load(rank_dir / "rows-000000.npz")
+    assert saved["sample_index"].tolist() == [7, 7, 9]
+    assert _read_events(rank_dir / "events.jsonl")[0]["sample_index_scope"] == "global"
+
+
+def test_evidence_sink_records_early_refusals(monkeypatch, tmp_path):
+    evidence, np = _evidence_env(monkeypatch, tmp_path)
+    wrapper, logits, data, packed = _case(monkeypatch)
+    data["rollout_full_logprobs"] = None
+
+    with pytest.raises(Refusal, match="rollout rows, sampled logprobs, and loss mask are required"):
+        scoring.verify_full_distribution(wrapper, logits, data, packed)
+
+    events = _read_events(tmp_path / "rows" / "rank0000" / "events.jsonl")
+    assert [e["event"] for e in events] == ["refusal"]
+    assert not list((tmp_path / "rows" / "rank0000").glob("rows-*.npz"))
+
+
+def test_evidence_sink_is_inert_without_the_environment_variable(monkeypatch, tmp_path):
+    from isoexec.integrations.skyrl import evidence
+
+    monkeypatch.setattr(evidence.FullDistributionEvidence, "_instance", None)
+    monkeypatch.delenv(evidence.ENV_VAR, raising=False)
+    wrapper, logits, data, packed = _case(monkeypatch)
+
+    assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
+    assert not list(tmp_path.iterdir())

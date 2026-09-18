@@ -18,6 +18,7 @@ class LogicalWeightExtractor(WeightExtractor):
         if self.stage is None:
             raise RuntimeError("trainer.enable_isoexec requires an IsoExec model for weight sync")
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        self.rank = rank
         self.layout = (
             "local"
             if get_transfer_strategy(engine.weight_sync_backend, worker.cfg.placement.colocate_all) == "ipc"
@@ -60,4 +61,8 @@ class LogicalWeightExtractor(WeightExtractor):
             digest_stream(stream, weight_version=self._version(), receipt=receipt), self.bucket_bytes
         )
         api.record_weights(self.stage, digest=receipt["digest"], version=receipt["weight_version"])
+        print(
+            f"[ISOEXEC-WEIGHTS] sent version={receipt['weight_version']} sha256={receipt['digest']} rank={self.rank}",
+            flush=True,
+        )
         self.version += 1
