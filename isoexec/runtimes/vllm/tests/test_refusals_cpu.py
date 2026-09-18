@@ -407,10 +407,11 @@ def test_run_config_refusals():
         "placement.tp" in r
         for r in install_refusals(_vc(), _rc(placement=PlacementSpec(tp=2, ep=1, dp=1, leaves=8, side="engine", etp=2)))
     )
-    assert any(
-        "EP>1" in r
-        for r in install_refusals(_vc(), _rc(placement=PlacementSpec(tp=1, ep=2, dp=1, leaves=8, side="engine", etp=1)))
-    )
+    # EP on this host is its own dispatch over the engine's DP ranks: an EP degree that is not
+    # DP x TP (here 2 over a single DP rank), on a model whose rows are unknown, refuses twice.
+    reasons = install_refusals(_vc(), _rc(placement=PlacementSpec(tp=1, ep=2, dp=1, leaves=8, side="engine", etp=1)))
+    assert any("must equal data_parallel_size x tensor_parallel_size" in r for r in reasons)
+    assert any("needs a model with MoE rows" in r for r in reasons)
     assert any("host" in r for r in install_refusals(_vc(), _rc(host="sglang")))
     # A RunConfig pinned against a different deployment than the engine actually resolved. The
     # comparison is regime-vs-regime now (both sides off `cudagraph_mode`), not regime-vs-enforce_eager.
@@ -516,3 +517,82 @@ def test_engine_kwargs_pass_prefix_caching_and_chunked_prefill_through():
 def test_refusals_accumulate():
     out = install_refusals(_vc(**{"vc.lora_config": object(), "model_config.logprobs_mode": "processed_logits"}), _rc())
     assert len(out) >= 2
+
+
+# --- engine expert parallelism OWNED by this host, over the engine's DP ranks ---------------------------
+
+
+def _moe_only_cfg() -> ModelConfig:
+    from isoexec.schema import Attn, Mlp
+
+    attn = Attn(num_q_heads=4, num_kv_heads=2, head_dim=8, rope_theta=10000.0)
+    return ModelConfig(
+        model_id="tiny", hidden=32, vocab=128, padded_vocab=128,
+        layers=((attn, Mlp(intermediate_size=16, num_experts=4, top_k=2)),),
+    )
+
+
+def _ep_vc(**over):
+    base = {
+        "parallel_config.data_parallel_size": 2,
+        "model_config.is_moe": True,
+        "vc.additional_config": {"isoexec": {"engine_ep": 2}},
+    }
+    base.update(over)
+    return _vc(**base)
+
+
+def _ep_rc(ep=2, dp=2, tp=1):
+    return _rc(placement=PlacementSpec(tp=tp, ep=ep, dp=dp, leaves=8, side="engine", etp=1 if ep > 1 else tp))
+
+
+def test_run_config_carries_the_owned_engine_ep_degree():
+    rc = wrapper_module.run_config_from_vllm(_ep_vc())
+    assert (rc.placement.ep, rc.placement.dp, rc.placement.tp, rc.placement.etp) == (2, 2, 1, 1)
+    plain = wrapper_module.run_config_from_vllm(_vc(**{"parallel_config.data_parallel_size": 2}))
+    assert (plain.placement.ep, plain.placement.dp) == (1, 1), "dense DP replicas stay independent placements"
+
+
+def test_data_parallel_over_moe_is_admitted_only_with_this_hosts_expert_parallelism():
+    assert install_refusals(_ep_vc(), _ep_rc(), _moe_only_cfg()) == []
+    # without the owned EP the old refusal stands, and it now says what would lift it
+    reasons = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), _moe_only_cfg())
+    assert any("non-fixed-order" in r and "engine_ep = DP x TP = 2" in r for r in reasons)
+    # vLLM must classify the checkpoint as MoE, or its DP cores run independently
+    reasons = install_refusals(_ep_vc(**{"model_config.is_moe": False}), _ep_rc(), _moe_only_cfg())
+    assert any("does not classify this checkpoint as MoE" in r for r in reasons)
+    # vLLM's OWN expert parallelism stays refused even next to ours
+    reasons = install_refusals(_ep_vc(**{"parallel_config.enable_expert_parallel": True}), _ep_rc(), _moe_only_cfg())
+    assert any("vLLM's own expert parallelism is refused" in r for r in reasons)
+
+
+@pytest.mark.parametrize(
+    "over, rc, needle",
+    [
+        ({"parallel_config.data_parallel_size": 1}, (2, 1, 1), "must equal data_parallel_size x tensor_parallel_size"),
+        ({"parallel_config.pipeline_parallel_size": 2, "parallel_config.world_size": 2}, (2, 2, 1), "under pipeline stages"),
+        ({"vc.speculative_config": SimpleNamespace(method="eagle", num_speculative_tokens=3)}, (2, 2, 1), "speculative decoding has no gate"),
+        ({"cache_config.enable_prefix_caching": True}, (2, 2, 1), "without prefix caching and chunked prefill"),
+        ({"scheduler_config.enable_chunked_prefill": True}, (2, 2, 1), "without prefix caching and chunked prefill"),
+    ],
+)
+def test_owned_engine_expert_parallelism_refuses_what_it_has_no_gate_for(over, rc, needle):
+    reasons = install_refusals(_ep_vc(**over), _ep_rc(*rc), _moe_only_cfg())
+    assert any(needle in r for r in reasons), (needle, reasons)
+
+
+def test_owned_engine_expert_parallelism_is_eager_only_and_needs_moe_rows():
+    reasons = install_refusals(_ep_vc(cudagraph_mode="FULL_DECODE_ONLY"), _ep_rc(), _moe_only_cfg())
+    assert any("qualified eager only" in r for r in reasons)
+    reasons = install_refusals(_ep_vc(), _ep_rc(), CFG_ATTENTION_ONLY)
+    assert any("needs a model with MoE rows" in r for r in reasons)
+
+
+def test_the_live_ep_group_must_be_dp_major_tp_minor():
+    check = wrapper_module.engine_ep_rank_refusal
+    assert check(2, 2, 1, dp_rank=1, tp_rank=0, ep_world=2, ep_rank=1) is None
+    assert check(4, 2, 2, dp_rank=1, tp_rank=1, ep_world=4, ep_rank=3) is None
+    assert "must equal" in check(2, 1, 1, dp_rank=0, tp_rank=0, ep_world=1, ep_rank=0)
+    assert "live EP group has world 4" in check(2, 2, 1, dp_rank=0, tp_rank=0, ep_world=4, ep_rank=0)
+    # a TP-major group would give DP rank 1 / TP rank 0 the EP rank 1 instead of 2
+    assert "DP-major, TP-minor" in check(4, 2, 2, dp_rank=1, tp_rank=0, ep_world=4, ep_rank=1)

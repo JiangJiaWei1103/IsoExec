@@ -339,3 +339,48 @@ def test_census_lines_carry_their_group(runner):
     old = "(MegatronPolicyWorkerBase pid=8) [ISOEXEC-MOE-EP] CENSUS pid=8 ep_rank=0 ep=2 calls=3 routes_sent=[4, 2] routes_received=[5, 2]"
     census = runner.parse_log("Started: 'generate'\n" + line + "\n" + old)["ep_census_by_worker"]
     assert [c["group"] for c in census["7"].values()] == ["g2"] and [c["group"] for c in census["8"].values()] == ["g0"]
+
+
+_EP_OWNER = (
+    "(VLLMServerActor pid={actor}) (EngineCore_DP{dp} pid=5) (Worker pid={pid}) [ISOEXEC-ENGINE-EP] OWNER pid={pid} "
+    "ep_rank={r} ep=2 dp_rank={dp} dp=2 tp_rank=0 tp=1 experts=[{a},{b}) of=16 group_ranks=[0, 1]"
+)
+_EP_CENSUS = (
+    "(VLLMServerActor pid={actor}) (EngineCore_DP{r} pid=5) (Worker pid={pid}) [ISOEXEC-MOE-EP] CENSUS pid={pid} "
+    "ep_rank={r} ep=2 calls=9 routes_sent={sent} routes_received={recv} group=g0"
+)
+
+
+def test_engine_expert_parallel_owners_and_routes_are_judged_over_the_run(runner):
+    log = "\n".join([
+        _EP_OWNER.format(actor=1, pid=11, r=0, dp=0, a=0, b=8), _EP_OWNER.format(actor=2, pid=12, r=1, dp=1, a=8, b=16),
+        "Started: 'generate'",
+        _EP_CENSUS.format(actor=1, pid=11, r=0, sent="[5, 7]", recv="[5, 3]"),
+        _EP_CENSUS.format(actor=2, pid=12, r=1, sent="[3, 4]", recv="[7, 4]"),
+        # the trainer's own census is NOT the engine's
+        "(MegatronPolicyWorkerBase pid=9) [ISOEXEC-MOE-EP] CENSUS pid=9 ep_rank=0 ep=2 calls=1 routes_sent=[1, 1] routes_received=[1, 1] group=g0",
+    ])
+    parsed = runner.parse_log(log)
+    assert sorted(parsed["engine_ep_census_by_worker"]) == ["11", "12"] and sorted(parsed["ep_census_by_worker"]) == ["9"]
+    judged = runner.engine_expert_parallel_predicates(parsed["engine_ep_owners"], parsed["engine_ep_census_by_worker"], 2)
+    assert all(judged["predicates"].values()), judged
+    assert judged["received_by_owner"] == {"0": 8, "1": 11} and judged["received_from_other_ranks"] == {"0": 3, "1": 7}
+
+
+def test_engine_expert_parallel_predicates_refuse_a_gap_a_missing_owner_and_local_only_routes(runner):
+    owners = {"11": {"replica": "1", "ep_rank": 0, "ep": 2, "dp_rank": 0, "tp_rank": 0, "experts": [0, 8], "of": 16},
+              "12": {"replica": "2", "ep_rank": 1, "ep": 2, "dp_rank": 1, "tp_rank": 0, "experts": [8, 16], "of": 16}}
+    census = {"11": {1: {"ep_rank": 0, "routes_sent": [5, 7], "routes_received": [5, 3]}},
+              "12": {1: {"ep_rank": 1, "routes_sent": [3, 4], "routes_received": [7, 4]}}}
+    judge = runner.engine_expert_parallel_predicates
+    assert all(judge(owners, census, 2)["predicates"].values())
+    gap = {**owners, "12": {**owners["12"], "experts": [9, 16]}}
+    assert not judge(gap, census, 2)["predicates"]["engine_ep_owners_tile_the_experts"]
+    assert not judge({"11": owners["11"]}, census, 2)["predicates"]["engine_ep_owner_count_matches"]
+    local = {"11": {1: {"ep_rank": 0, "routes_sent": [5, 0], "routes_received": [5, 0]}},
+             "12": {1: {"ep_rank": 1, "routes_sent": [0, 4], "routes_received": [0, 4]}}}
+    judged = judge(owners, local, 2)["predicates"]
+    assert judged["engine_ep_every_owner_received_routes"] and not judged["engine_ep_routes_crossed_ranks"]
+    starved = {"11": census["11"], "12": {1: {"ep_rank": 1, "routes_sent": [3, 0], "routes_received": [0, 0]}}}
+    assert not judge(owners, starved, 2)["predicates"]["engine_ep_every_owner_received_routes"]
+    assert not any(judge({}, {}, 2)["predicates"].values())

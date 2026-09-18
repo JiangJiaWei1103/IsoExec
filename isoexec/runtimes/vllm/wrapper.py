@@ -144,15 +144,48 @@ def capture_regime_from_vllm(vllm_config) -> str:
         ) from None
 
 
+def owned_engine_ep(vllm_config) -> int:
+    """The expert-parallel degree THIS HOST runs (``additional_config["isoexec"]["engine_ep"]``), 1 when
+    the deployment asked for none. Never vLLM's ``enable_expert_parallel``: that is vLLM's all2all."""
+    return int(((vllm_config.additional_config or {}).get("isoexec") or {}).get("engine_ep", 1) or 1)
+
+
+def engine_ep_rank_refusal(ep: int, dp: int, tp: int, dp_rank: int, tp_rank: int, ep_world: int, ep_rank: int) -> str | None:
+    """Why vLLM's live EP group cannot carry this host's dispatch, or ``None``.
+
+    The dispatch numbers expert owners by EP-group rank and cuts a DP rank's TP-replicated tokens over
+    its TP ranks, so the group must be exactly ``DP x TP`` ranks ordered DP-major, TP-minor -- which is
+    how vLLM 0.28 builds it (``parallel_state.py``: ``all_ranks.transpose(1, 2).reshape(-1, dp*pcp*tp)``).
+    Checked against the live group before any collective, because a reordered group would route every
+    token to a rank that does not hold its expert."""
+    if ep != dp * tp:
+        return f"engine expert parallelism: ep={ep} must equal data_parallel_size x tensor_parallel_size = {dp * tp}"
+    if ep_world != ep:
+        return f"engine expert parallelism: vLLM's live EP group has world {ep_world}, the deployment asked for ep={ep}"
+    if ep_rank != dp_rank * tp + tp_rank:
+        return (
+            f"engine expert parallelism: EP-group rank {ep_rank} is not dp_rank x tp + tp_rank = "
+            f"{dp_rank} x {tp} + {tp_rank}; the owners are numbered DP-major, TP-minor"
+        )
+    return None
+
+
 def run_config_from_vllm(vllm_config) -> RunConfig:
     """The RunConfig the vLLM deployment implies (no env reads)."""
     par = vllm_config.parallel_config
     tp = int(getattr(par, "tensor_parallel_size", 1) or 1)
+    # Expert parallelism OWNED by this host (Placement.ep over vLLM's EP group; vLLM's own switch is
+    # off and refused): at EP>1 every rank owns whole experts (expert TP 1) and the EP group spans the
+    # engine's DP ranks, so the spec carries that DP degree. At EP=1 nothing changes.
+    ep = owned_engine_ep(vllm_config)
+    dp = int(getattr(par, "data_parallel_size", 1) or 1) if ep > 1 else 1
     return RunConfig(
         profile_variant=PROFILE_VARIANT,
         precision_variant="bf16_cublaslt",
         host=HOST,
-        placement=PlacementSpec(tp=tp, ep=1, dp=1, leaves=PIK_LEAVES_DEFAULT, leaf_dtype="bf16", side="engine", etp=tp),
+        placement=PlacementSpec(
+            tp=tp, ep=ep, dp=dp, leaves=PIK_LEAVES_DEFAULT, leaf_dtype="bf16", side="engine", etp=tp if ep == 1 else 1
+        ),
         backward_tier="none",
         capture_regime=capture_regime_from_vllm(vllm_config),
         score_temperature=(vllm_config.additional_config or {}).get("isoexec", {}).get("score_temperature", 1.0),
@@ -386,12 +419,27 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 f"{speculative_config.method!r}): the draft rows colocate with the head stage and no gate has run "
                 "a draft over a staged target"
             )
+    owned_ep = int(run_config.placement.ep)
     if dp != 1:
-        if has_moe is not False:
+        if has_moe is True and owned_ep == dp * tp:
+            # DP over an MoE model WITH this host's own expert parallelism across the DP ranks: the
+            # combine order is owned by Placement (fixed ascending-expert fold), and vLLM keeps the DP
+            # ranks in lockstep for a model its config classifies as MoE (DPEngineCoreProc runs a dummy
+            # batch on an idle rank). Both halves are checked: the classification here, the live group
+            # in _placement().
+            if not model_config.is_moe:
+                out.append(
+                    f"engine expert parallelism over data_parallel_size={dp}: vLLM does not classify this "
+                    "checkpoint as MoE (model_config.is_moe is false), so its DP engine cores would run "
+                    "independently and the expert dispatch collectives would not pair"
+                )
+        elif has_moe is not False:
             out.append(
                 f"A8: engine data parallel over an MoE model makes the expert combine a non-fixed-order "
                 f"collective (data_parallel_size={dp}"
                 + ("; the model's rows are unknown here, which refuses)" if has_moe is None else ")")
+                + f" unless this host's own expert parallelism spans the DP ranks (engine_ep = DP x TP = {dp * tp}, "
+                f"got {owned_ep})"
             )
         elif os.environ.get("ISOEXEC_ENGINE_DENSE_DP") != "1":
             out.append(
@@ -473,10 +521,31 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
         out.append(
             f"RunConfig.placement.tp={run_config.placement.tp} disagrees with the engine tensor_parallel_size={tp}"
         )
-    if run_config.placement.ep != 1:
-        out.append(
-            f"EP>1 makes the expert combine a non-fixed-order collective in this host (ep={run_config.placement.ep})"
-        )
+    if owned_ep != 1:
+        # This host's own expert parallelism: the first qualified shape is eager, single-stage, over the
+        # engine's DP ranks. Everything else it could compose with is refused until it has its own gate.
+        if has_moe is not True:
+            out.append(f"engine expert parallelism (ep={owned_ep}) needs a model with MoE rows; this one has none")
+        if owned_ep != dp * tp:
+            out.append(
+                f"engine expert parallelism: ep={owned_ep} must equal data_parallel_size x tensor_parallel_size = "
+                f"{dp} x {tp} (the EP group vLLM builds is its DP x TP ranks)"
+            )
+        if pp != 1:
+            out.append(f"engine expert parallelism under pipeline stages (pipeline_parallel_size={pp}) has no gate")
+        if speculative_config is not None:
+            out.append("engine expert parallelism with speculative decoding has no gate")
+        if capture_regime_from_vllm(vllm_config) != "none":
+            out.append(
+                "engine expert parallelism is qualified eager only: a captured graph would freeze the "
+                "variable-split all-to-all's sizes"
+            )
+        if cache_config.enable_prefix_caching or scheduler_config.enable_chunked_prefill:
+            out.append(
+                "engine expert parallelism is qualified without prefix caching and chunked prefill "
+                f"(enable_prefix_caching={cache_config.enable_prefix_caching}, "
+                f"enable_chunked_prefill={scheduler_config.enable_chunked_prefill})"
+            )
     if run_config.host != HOST:
         out.append(f"RunConfig.host={run_config.host!r} is not {HOST!r}")
     # CAPTURE. Not a blanket veto: capture is the runtime's decision and the model's job is to be
@@ -1319,6 +1388,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
         ``etp`` is the TP axis: at EP=1 every rank tensor-shards every expert over the TP group."""
         spec = self.run_config.placement
         pp = self._pp_axis()
+        if spec.ep > 1:
+            return self._expert_parallel_placement(spec, pp)
         if spec.tp == 1 and pp.size == 1:
             return trivial_placement(side=spec.side, leaves=spec.leaves, leaf_dtype=spec.leaf_dtype)
         one = Axis(1, 0, None)
@@ -1331,6 +1402,45 @@ class UnifiedModelVLLMWrapper(nn.Module):
             raise BindingError(f"vLLM TP group world {g.world_size} != placement tp {spec.tp}")
         t = Axis(int(g.world_size), int(g.rank_in_group), g.device_group)
         return placement_from_spec(spec, tp=t, ep=one, dp=one, pp=pp, etp=t, cp=one, host_groups=g)
+
+    def _expert_parallel_placement(self, spec, pp: Axis):
+        """EP>1: the EP axis is vLLM's OWN EP group -- which vLLM builds for every MoE model as the
+        DP x TP ranks of a pipeline stage whether or not its own expert parallelism is on -- validated
+        against the dispatch's numbering before any collective runs on it. Expert TP is 1: every rank
+        owns whole experts; the dense TP axis (if any) is unchanged."""
+        from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
+
+        one = Axis(1, 0, None)
+        tp_group, dp_group, ep_group = get_tp_group(), get_dp_group(), get_ep_group()
+        tp, tp_rank = int(tp_group.world_size), int(tp_group.rank_in_group)
+        dp, dp_rank = int(dp_group.world_size), int(dp_group.rank_in_group)
+        refusal = engine_ep_rank_refusal(
+            int(spec.ep), dp, tp, dp_rank, tp_rank, int(ep_group.world_size), int(ep_group.rank_in_group)
+        )
+        if refusal is None and int(self.cfg_experts()) % int(spec.ep) != 0:
+            refusal = f"engine expert parallelism: {self.cfg_experts()} experts do not divide over ep={spec.ep} owners"
+        if refusal:
+            raise BindingError(refusal)
+        t = one if tp == 1 else Axis(tp, tp_rank, tp_group.device_group)
+        e = Axis(int(spec.ep), int(ep_group.rank_in_group), ep_group.device_group)
+        held = int(self.cfg_experts()) // int(spec.ep)
+        print(
+            f"[ISOEXEC-ENGINE-EP] OWNER pid={os.getpid()} ep_rank={e.rank} ep={e.size} dp_rank={dp_rank} dp={dp} "
+            f"tp_rank={tp_rank} tp={tp} experts=[{e.rank * held},{(e.rank + 1) * held}) of={self.cfg_experts()} "
+            f"group_ranks={list(ep_group.ranks)}",
+            flush=True,
+        )
+        return placement_from_spec(
+            spec, tp=t, ep=e, dp=Axis(dp, dp_rank, None), pp=pp, etp=one, cp=one,
+            host_groups=tp_group if tp > 1 else None,
+        )
+
+    def cfg_experts(self) -> int:
+        """Routed experts per MoE row of this model (0 for a dense model)."""
+        counts = {int(mlp.num_experts) for _, mlp in decoder_rows(self.cfg) if getattr(mlp, "num_experts", 0)}
+        if len(counts) > 1:
+            raise BindingError(f"engine expert parallelism: MoE rows disagree on the expert count {sorted(counts)}")
+        return counts.pop() if counts else 0
 
     def _pp_axis(self) -> Axis:
         """The pipeline axis from vLLM's RESOLVED PP group (not from the request): size 1 when vLLM

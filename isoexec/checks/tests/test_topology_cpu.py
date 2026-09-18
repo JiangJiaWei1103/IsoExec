@@ -70,6 +70,7 @@ class _ParallelConfig:
 
 class _VllmConfig:
     parallel_config = _ParallelConfig()
+    additional_config: dict = {}
 
 
 def test_vllm_topology_comes_from_the_resolved_parallel_config():
@@ -150,7 +151,7 @@ def test_engine_pipeline_stages_are_under_qualification_not_admitted():
         tensor_parallel_size = 2
         pipeline_parallel_size = 2
 
-    class _Staged:
+    class _Staged(_VllmConfig):
         parallel_config = _StagedParallel()
 
     staged = resolved_topology("vllm", arch="sm90", vllm_config=_Staged())
@@ -162,7 +163,7 @@ def test_engine_pipeline_stages_are_under_qualification_not_admitted():
     class _DeeperParallel(_StagedParallel):
         pipeline_parallel_size = 4
 
-    class _Deeper:
+    class _Deeper(_VllmConfig):
         parallel_config = _DeeperParallel()
 
     with pytest.raises(Refusal):
@@ -190,3 +191,29 @@ def test_trainer_context_parallelism_is_under_qualification_at_degree_two():
 def test_only_one_source_may_be_given():
     with pytest.raises(Refusal, match="more than one source"):
         resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig(), placement=_Placement())
+
+
+def test_engine_owned_expert_parallelism_is_attested_from_the_resolved_config():
+    """The engine's EP is IsoExec's own dispatch over vLLM's EP group with vLLM's switch OFF: the degree
+    travels in ``additional_config["isoexec"]["engine_ep"]``. Reading only ``enable_expert_parallel``
+    would attest EP=1 and walk past the qualifying row."""
+
+    class _DpParallel(_ParallelConfig):
+        tensor_parallel_size = 1
+        data_parallel_size = 2
+
+    class _OwnedEp(_VllmConfig):
+        parallel_config = _DpParallel()
+        additional_config = {"isoexec": {"engine_ep": 2}}
+
+    owned = resolved_topology("vllm", arch="sm90", vllm_config=_OwnedEp())
+    assert owned.envelope == ("vllm", "sm90", 1, 2, 1, 1, 1)
+    with pytest.raises(Refusal, match="under qualification"):
+        check_topology(owned)
+    assert check_topology(owned, qualifying=True) is owned
+
+    class _NoIsoExec(_VllmConfig):
+        parallel_config = _DpParallel()
+        additional_config = None
+
+    assert resolved_topology("vllm", arch="sm90", vllm_config=_NoIsoExec()).envelope == ("vllm", "sm90", 1, 1, 1, 1, 1)

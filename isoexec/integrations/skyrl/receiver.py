@@ -78,6 +78,7 @@ class AppliedWeightReceiver:
             ""
             if placement is None
             else f" tp={int(placement.tp.rank)}/{int(placement.tp.size)} pp={int(placement.pp.rank)}/{int(placement.pp.size)}"
+            f" ep={int(placement.ep.rank)}/{int(placement.ep.size)}"
         )
         print(
             f"[ISOEXEC-WEIGHTS] applied version={receipt['weight_version']} sha256={receipt['applied_sha256']} "

@@ -57,6 +57,10 @@ ENGINE_STAGE_RE = re.compile(
     r"\(VLLMServerActor pid=(\d+)\).*\[ISOEXEC-ENGINE-PP\] STAGE pid=(\d+) pp_rank=(\d+) pp=(\d+) tp_rank=(\d+) tp=(\d+) "
     r"rows=\[(\d+),(\d+)\) of=(\d+) pre=(True|False) post=(True|False)"
 )
+ENGINE_EP_OWNER_RE = re.compile(
+    r"\(VLLMServerActor pid=(\d+)\).*\[ISOEXEC-ENGINE-EP\] OWNER pid=(\d+) ep_rank=(\d+) ep=(\d+) dp_rank=(\d+) dp=(\d+) "
+    r"tp_rank=(\d+) tp=(\d+) experts=\[(\d+),(\d+)\) of=(\d+)"
+)
 ENGINE_STAGE_FORWARD_RE = re.compile(
     r"\[ISOEXEC-ENGINE-PP\] FORWARD#(\d+) pid=(\d+) pp_rank=(\d+) rows=\[(\d+),(\d+)\) tokens=(\d+) input=(\w+)"
 )
@@ -425,6 +429,8 @@ def parse_log(text: str) -> dict[str, Any]:
     census_by_worker: dict[str, dict[int, int]] = {}
     applied_by_version: dict[str, set] = {}
     ep_census_by_worker: dict[str, dict[int, dict]] = {}
+    engine_ep_census_by_worker: dict[str, dict[int, dict]] = {}
+    engine_ep_owners: dict[str, dict] = {}
     stages_by_worker: dict[str, dict] = {}
     engine_stages: dict[str, dict[str, dict]] = {}  # server actor pid -> worker pid -> stage
     engine_stage_forwards: dict[str, dict] = {}  # worker pid -> first forward seen
@@ -493,10 +499,23 @@ def parse_log(text: str) -> dict[str, Any]:
             engine_stage_forwards.setdefault(
                 m.group(2), {"pp_rank": int(m.group(3)), "tokens": int(m.group(6)), "input": m.group(7)}
             )
+        m = ENGINE_EP_OWNER_RE.search(line)
+        if m:
+            engine_ep_owners[m.group(2)] = {
+                "replica": m.group(1),
+                "ep_rank": int(m.group(3)),
+                "ep": int(m.group(4)),
+                "dp_rank": int(m.group(5)),
+                "tp_rank": int(m.group(7)),
+                "experts": [int(m.group(9)), int(m.group(10))],
+                "of": int(m.group(11)),
+            }
         m = EP_CENSUS_RE.search(line)
         if m:
-            # Cumulative per trainer process; the last line inside a step is that step's total.
-            ep_census_by_worker.setdefault(m.group(1), {})[step] = {
+            # Cumulative per process; the last line inside a step is that step's total. An ENGINE worker
+            # (its line carries the server actor's prefix) is kept apart from the trainer's owners.
+            sink = engine_ep_census_by_worker if "(VLLMServerActor" in line else ep_census_by_worker
+            sink.setdefault(m.group(1), {})[step] = {
                 "ep_rank": int(m.group(2)),
                 "ep": int(m.group(3)),
                 "calls": int(m.group(4)),
@@ -512,6 +531,8 @@ def parse_log(text: str) -> dict[str, Any]:
         "census_by_worker": census_by_worker,
         "applied_pids_by_version": {k: sorted(v) for k, v in applied_by_version.items()},
         "ep_census_by_worker": ep_census_by_worker,
+        "engine_ep_census_by_worker": engine_ep_census_by_worker,
+        "engine_ep_owners": engine_ep_owners,
         "stages_by_worker": stages_by_worker,
         "engine_stages": engine_stages,
         "engine_stage_forwards": engine_stage_forwards,
@@ -703,6 +724,46 @@ def expert_route_predicates(
         "groups": groups,
         "received_by_owner_per_step": {str(st): v for st, v in by_owner.items()},
         "received_from_others_per_step": {str(st): v for st, v in from_others.items()},
+    }
+
+
+def engine_expert_parallel_predicates(
+    owners: dict[str, dict[str, Any]], census: dict[str, dict[int, dict[str, Any]]], engine_ep: int
+) -> dict[str, Any]:
+    """Judge the ENGINE's own expert parallelism from its ``[ISOEXEC-ENGINE-EP] OWNER`` lines and its
+    cumulative EP census.
+
+    Owners: exactly ``engine_ep`` workers, EP ranks ``0..ep-1`` once each, whose expert ranges are
+    disjoint and tile the model's experts in rank order. Routes are judged over the WHOLE run, not per
+    step: vLLM keeps idle DP ranks stepping with dummy batches, so a step's census mixes request and
+    dummy traffic, and an owner that receives nothing in one step is valid. Over the run every owner
+    must have received routes and some of them from another rank -- otherwise nothing was dispatched."""
+    ranked = sorted(owners.values(), key=lambda o: o["ep_rank"])
+    tiles = bool(ranked)
+    pos = 0
+    for o in ranked:
+        tiles = tiles and o["experts"][0] == pos and o["experts"][1] > pos
+        pos = o["experts"][1]
+    tiles = tiles and bool(ranked) and pos == ranked[0]["of"]
+    last = {pid: by_step[max(by_step)] for pid, by_step in census.items() if by_step}
+    received = {c["ep_rank"]: sum(c["routes_received"]) for c in last.values()}
+    crossed = {
+        c["ep_rank"]: sum(c["routes_received"]) - c["routes_received"][c["ep_rank"]]
+        for c in last.values()
+        if len(c["routes_received"]) > c["ep_rank"]
+    }
+    return {
+        "predicates": {
+            "engine_ep_owner_count_matches": len(ranked) == int(engine_ep)
+            and [o["ep_rank"] for o in ranked] == list(range(int(engine_ep)))
+            and all(o["ep"] == int(engine_ep) for o in ranked),
+            "engine_ep_owners_tile_the_experts": tiles,
+            "engine_ep_every_owner_received_routes": sorted(received) == list(range(int(engine_ep)))
+            and all(v > 0 for v in received.values()),
+            "engine_ep_routes_crossed_ranks": bool(crossed) and all(v > 0 for v in crossed.values()),
+        },
+        "received_by_owner": {str(k): v for k, v in sorted(received.items())},
+        "received_from_other_ranks": {str(k): v for k, v in sorted(crossed.items())},
     }
 
 
@@ -1402,6 +1463,15 @@ def main() -> int:
         )
         notes["engine_pp_stages"] = replicas
         notes["engine_pp_first_forwards"] = forwards
+    engine_ep = int(resolved["inference"].get("EP", 1))
+    if engine_ep > 1:
+        judged = engine_expert_parallel_predicates(
+            parsed["engine_ep_owners"], parsed["engine_ep_census_by_worker"], engine_ep
+        )
+        predicates.update(judged["predicates"])
+        notes["engine_ep_owners"] = parsed["engine_ep_owners"]
+        notes["engine_ep_routes_received_by_owner"] = judged["received_by_owner"]
+        notes["engine_ep_routes_received_from_other_ranks"] = judged["received_from_other_ranks"]
     trainer_ep = int(resolved["trainer"].get("EP", 1))
     if trainer_ep > 1:
         # Expert parallelism: every trainer rank prints a cumulative routing census per EP dispatch.

@@ -502,6 +502,12 @@ def _register_vllm(
         settings["score_temperature"] = float(temperature)
         if isoexec_config.full_distribution_comparison:
             settings["full_distribution_comparison"] = True
+        if int(isoexec_config.engine_ep or 1) > 1:
+            # Expert parallelism on this host is IsoExec's own dispatch (Placement.ep over vLLM's EP
+            # group), never vLLM's all2all: the request travels in additional_config and vLLM's own
+            # switch is forced off (install_refusals would refuse it anyway).
+            settings["engine_ep"] = int(isoexec_config.engine_ep)
+            after["enable_expert_parallel"] = False
         additional["isoexec"] = settings
         after["additional_config"] = additional
         enable_prefix_caching = isoexec_config.enable_prefix_caching

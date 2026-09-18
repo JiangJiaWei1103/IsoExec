@@ -183,12 +183,18 @@ def _from_vllm(vllm_config: Any) -> dict[str, int]:
     Plain attribute reads, and the local is NAMED ``parallel_config`` so ``checks/lint.py``'s
     refusal-field rule sees them: this function is a comparison against the pinned wheel's resolved
     config, and a field the wheel renames must make it raise rather than quietly answer a default.
+
+    Expert parallelism this host OWNS (``Placement.ep`` over vLLM's EP group, vLLM's own switch off)
+    is stated in the same resolved object, ``additional_config["isoexec"]["engine_ep"]``; the host
+    validates it against the live EP group before it attaches. Without it the handshake would say
+    EP=1 for an engine that dispatches over two owners, and the qualifying row would be bypassed.
     """
     parallel_config = vllm_config.parallel_config
     tp = int(parallel_config.tensor_parallel_size)
+    owned_ep = int(((vllm_config.additional_config or {}).get("isoexec") or {}).get("engine_ep", 1) or 1)
     return {
         "tp": tp,
-        "ep": tp if bool(parallel_config.enable_expert_parallel) else 1,
+        "ep": tp if bool(parallel_config.enable_expert_parallel) else owned_ep,
         "etp": 1,
         "pp": int(parallel_config.pipeline_parallel_size),
         "cp": 1,
@@ -291,6 +297,8 @@ QUALIFYING: Mapping[tuple, str] = {
     # stream crosses the boundary as bytes), alone and under engine TP=2
     ("vllm", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case I05 (engine PP=2)",
     ("vllm", "sm90", 2, 1, 1, 2, 1, False): f"{_CAMPAIGN} composite C5 (engine TP=2 x PP=2)",
+    # engine expert parallelism OWNED by this host over engine data parallelism (TP=1 x DP=2 x EP=2)
+    ("vllm", "sm90", 1, 2, 1, 1, 1, False): f"{_CAMPAIGN} case I06 (engine DP=2 x EP=2)",
 }
 #: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
 #: hands to :func:`check_topology` as ``qualifying=True``.
