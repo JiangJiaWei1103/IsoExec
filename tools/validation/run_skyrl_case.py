@@ -255,6 +255,9 @@ def overrides_for(
         "trainer.policy.megatron_config.pipeline_model_parallel_size": int(tr.get("PP", 1)),
         "trainer.policy.megatron_config.context_parallel_size": int(tr.get("CP", 1)),
         "trainer.policy.megatron_config.expert_model_parallel_size": int(tr.get("EP", 1)),
+        # Megatron resolves an unset expert TP to the dense TP; IsoExec's mesh is expert TP 1 at EP>1
+        # (EP = TP x dense DP), so pin it whenever the case asks for expert parallelism.
+        **({"trainer.policy.megatron_config.expert_tensor_parallel_size": 1} if int(tr.get("EP", 1)) > 1 else {}),
         "trainer.remove_microbatch_padding": "true",
         "trainer.epochs": iterations,
         "trainer.eval_before_train": "false",
