@@ -163,6 +163,35 @@ def fetch_checkpoint(repo: str, revision: str) -> pathlib.Path:
     return path
 
 
+SMALL_CHECKPOINT_FILES = [
+    "config.json", "generation_config.json", "configuration_*.py", "modeling_*.py", "tokenizer.json",
+    "tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt", "added_tokens.json",
+    "chat_template.jinja",
+]
+
+
+def build_generated_fixture(generator: dict[str, Any], repo: str, revision: str, out: pathlib.Path) -> tuple[pathlib.Path, dict]:
+    """A deterministic random-weight fixture built inside the job from a released checkpoint's SMALL
+    files (config, remote-code modules, tokenizer; never the weights). Only ``tiny_mimo`` exists:
+    ``make_tiny_mimo.py`` keeps MiMo's attention geometry and vocabulary and shrinks depth/width.
+    The case may pin the expected safetensors digest; a different digest refuses the run."""
+    from huggingface_hub import snapshot_download
+
+    if generator.get("kind") != "tiny_mimo":
+        raise SystemExit(f"unknown model generator {generator.get('kind')!r}")
+    source = pathlib.Path(snapshot_download(repo_id=repo, revision=revision, allow_patterns=SMALL_CHECKPOINT_FILES))
+    if revision not in str(source):
+        raise RuntimeError(f"snapshot path {source} does not carry revision {revision}")
+    subprocess.check_call(
+        [sys.executable, str(pathlib.Path(__file__).with_name("make_tiny_mimo.py")), "--source", str(source), "--output", str(out), "--verify"]
+    )
+    report = json.loads((out / "tiny-mimo-manifest.json").read_text())
+    expected = generator.get("safetensors_sha256")
+    if expected and report["safetensors_sha256"] != expected:
+        raise SystemExit(f"generated fixture digest {report['safetensors_sha256']} != pinned {expected}")
+    return out, report
+
+
 def model_manifest(path: pathlib.Path, repo: str | None, revision: str | None) -> dict[str, Any]:
     files = {}
     for p in sorted(path.iterdir()):
@@ -726,8 +755,17 @@ def main() -> int:
     else:
         if not (args.checkpoint_repo and args.checkpoint_revision):
             raise SystemExit("--checkpoint or --checkpoint-repo/--checkpoint-revision is required")
-        model = fetch_checkpoint(args.checkpoint_repo, args.checkpoint_revision)
+        generator = ((case or {}).get("model") or {}).get("generator")
+        if generator:
+            model, fixture = build_generated_fixture(
+                generator, args.checkpoint_repo, args.checkpoint_revision, root / "model-fixture"
+            )
+        else:
+            fixture = None
+            model = fetch_checkpoint(args.checkpoint_repo, args.checkpoint_revision)
     manifest = model_manifest(model, args.checkpoint_repo, args.checkpoint_revision)
+    if not args.checkpoint and fixture:
+        manifest["generated_fixture"] = fixture
     write_json(root / "model-manifest.json", manifest)
     vocab_size = int(manifest["vocab_size"])
 
