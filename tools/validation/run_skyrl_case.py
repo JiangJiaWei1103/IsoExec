@@ -205,13 +205,34 @@ def build_train_json(prompts: pathlib.Path, out: pathlib.Path) -> dict[str, Any]
     return {"path": str(out), "n_prompts": len(rows), "prompt_ids": ids, "sha256": sha256_bytes(payload.encode())}
 
 
-def overrides_for(args, model: pathlib.Path, data: pathlib.Path, root: pathlib.Path, iterations: int, n_prompts: int):
+def overrides_for(
+    args,
+    model: pathlib.Path,
+    data: pathlib.Path,
+    root: pathlib.Path,
+    iterations: int,
+    n_prompts: int,
+    topo=None,
+    placement=None,
+    data_cfg=None,
+):
     engine_kwargs = {
         "max_model_len": args.max_model_len,
         "max_num_seqs": n_prompts * args.samples_per_prompt,
         "seed": args.seed,
         "compilation_config": {"mode": 0, "cudagraph_mode": "NONE"},
     }
+    topo = topo or {
+        "trainer": {"TP": 1, "PP": 1, "CP": 1, "dense_DP": 1, "EP": 1},
+        "inference": {"TP": 1, "PP": 1, "DP": 1, "EP": 1, "num_engines": 1},
+    }
+    placement = placement or {"policy_gpus": 1, "engine_gpus": 1, "asymmetric_colocation": False}
+    data_cfg = data_cfg or {}
+    tr, inf = topo["trainer"], topo["inference"]
+    policy_gpus = int(placement.get("policy_gpus", 1))
+    train_batch = int(data_cfg.get("train_batch_size", n_prompts))
+    mini_batch = int(data_cfg.get("policy_mini_batch_size", train_batch))
+    micro = int(data_cfg.get("micro_batch_per_gpu", 1))
     return {
         "data.train_data": str(data),
         "trainer.enable_isoexec": "true",
@@ -219,17 +240,22 @@ def overrides_for(args, model: pathlib.Path, data: pathlib.Path, root: pathlib.P
         "trainer.policy.model.path": str(model),
         "trainer.strategy": "megatron",
         "trainer.placement.colocate_all": "true",
-        "trainer.placement.policy_num_gpus_per_node": 1,
-        "trainer.placement.ref_num_gpus_per_node": 1,
+        "trainer.placement.asymmetric_colocation": "true" if placement.get("asymmetric_colocation") else "false",
+        "trainer.placement.policy_num_gpus_per_node": policy_gpus,
+        "trainer.placement.ref_num_gpus_per_node": policy_gpus,
+        "trainer.policy.megatron_config.tensor_model_parallel_size": int(tr.get("TP", 1)),
+        "trainer.policy.megatron_config.pipeline_model_parallel_size": int(tr.get("PP", 1)),
+        "trainer.policy.megatron_config.context_parallel_size": int(tr.get("CP", 1)),
+        "trainer.policy.megatron_config.expert_model_parallel_size": int(tr.get("EP", 1)),
         "trainer.remove_microbatch_padding": "true",
         "trainer.epochs": iterations,
         "trainer.eval_before_train": "false",
         "trainer.eval_interval": -1,
         "trainer.update_epochs_per_batch": 1,
-        "trainer.train_batch_size": n_prompts,
-        "trainer.policy_mini_batch_size": n_prompts,
-        "trainer.micro_forward_batch_size_per_gpu": 1,
-        "trainer.micro_train_batch_size_per_gpu": 1,
+        "trainer.train_batch_size": train_batch,
+        "trainer.policy_mini_batch_size": mini_batch,
+        "trainer.micro_forward_batch_size_per_gpu": micro,
+        "trainer.micro_train_batch_size_per_gpu": micro,
         "trainer.ckpt_interval": -1,
         "trainer.hf_save_interval": 1,
         "trainer.max_prompt_length": args.max_prompt_length,
@@ -245,8 +271,11 @@ def overrides_for(args, model: pathlib.Path, data: pathlib.Path, root: pathlib.P
         "trainer.ckpt_path": str(root / "checkpoints"),
         "trainer.export_path": str(root / "exports"),
         "generator.inference_engine.backend": "vllm",
-        "generator.inference_engine.num_engines": 1,
-        "generator.inference_engine.tensor_parallel_size": 1,
+        "generator.inference_engine.num_engines": int(inf.get("num_engines", 1)),
+        "generator.inference_engine.tensor_parallel_size": int(inf.get("TP", 1)),
+        "generator.inference_engine.pipeline_parallel_size": int(inf.get("PP", 1)),
+        "generator.inference_engine.data_parallel_size": int(inf.get("DP", 1)),
+        "generator.inference_engine.expert_parallel_size": int(inf.get("EP", 1)),
         "generator.inference_engine.run_engines_locally": "true",
         "generator.inference_engine.weight_sync_backend": "nccl",
         "generator.inference_engine.gpu_memory_utilization": args.gpu_memory_utilization,
@@ -286,8 +315,10 @@ def parse_log(text: str) -> dict[str, Any]:
         for p, c, s, d, t in CENSUS_RE.findall(text)
     ]
     refusal = REFUSAL_RE.search(text)
+    dp_lines = [(int(r), int(m)) for r, m in re.findall(r"dp_rank=(\d+) microbatches_this_step=(\d+)", text)]
     return {
         "training_done": "Training done!" in text,
+        "dp_rank_microbatches": dp_lines,
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
         "weights": weights,
@@ -381,6 +412,7 @@ def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: in
     width_violations = 0
     rows_checked = 0
     per_rank: dict[str, int] = {}
+    samples_by_rank: dict[str, set] = {}
     for rank_dir in sorted(rows_dir.glob("rank*")):
         ev_path = rank_dir / "events.jsonl"
         if not ev_path.exists():
@@ -400,6 +432,7 @@ def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: in
             for i in range(t.shape[0]):
                 rows_checked += 1
                 per_rank[rank_dir.name] = per_rank.get(rank_dir.name, 0) + 1
+                samples_by_rank.setdefault(rank_dir.name, set()).add((step, int(data["sample_index"][i])))
                 if not (np.isfinite(t[i]).all() and np.isfinite(e[i]).all()):
                     nonfinite_rows += 1
                 if not np.array_equal(t[i].view(np.int32), e[i].view(np.int32)):
@@ -439,6 +472,13 @@ def reconcile(driver_jsonl: pathlib.Path, rows_dir: pathlib.Path, vocab_size: in
         "steps": per_step,
         "rows_checked": rows_checked,
         "rows_by_rank": per_rank,
+        "samples_by_rank": {r: sorted(f"{st}:{si}" for st, si in v) for r, v in samples_by_rank.items()},
+        "ranks_with_rows": len(samples_by_rank),
+        "rank_samples_disjoint": all(
+            samples_by_rank[a].isdisjoint(samples_by_rank[b])
+            for i, a in enumerate(sorted(samples_by_rank))
+            for b in sorted(samples_by_rank)[i + 1 :]
+        ),
         "mismatched_rows": mismatched_rows,
         "nonfinite_rows": nonfinite_rows,
         "sampled_disagreements": sampled_disagree,
@@ -549,7 +589,24 @@ def main() -> int:
     ap.add_argument("--negative-control", dest="negative_control", action="store_true", default=True)
     ap.add_argument("--no-negative-control", dest="negative_control", action="store_false")
     ap.add_argument("--keep-exports", action="store_true")
+    ap.add_argument(
+        "--case-json", type=pathlib.Path, help="campaign case definition (topology, placement, data, negative control)"
+    )
     args = ap.parse_args()
+    case = json.loads(args.case_json.read_text()) if args.case_json else None
+    topo = (case or {}).get("requested_topology") or {
+        "trainer": {"TP": 1, "PP": 1, "CP": 1, "dense_DP": 1, "EP": 1, "ETP": 1, "SP": False},
+        "inference": {"TP": 1, "PP": 1, "DP": 1, "EP": 1, "PCP": 1, "DCP": 1, "num_engines": 1},
+    }
+    placement = (case or {}).get("placement") or {
+        "colocate_all": True,
+        "asymmetric_colocation": False,
+        "policy_gpus": 1,
+        "engine_gpus": 1,
+    }
+    data_cfg = (case or {}).get("data") or {}
+    ncfg = (case or {}).get("negative_control") or {"kind": "bitflip", "sample_index": 0, "expected_owner_rank": 0}
+    dense_dp = int(topo["trainer"]["dense_DP"])
 
     if not args.out.resolve().is_relative_to(pathlib.Path("/mnt/local_store").resolve()):
         raise ValueError("Output must be under /mnt/local_store")
@@ -611,9 +668,9 @@ def main() -> int:
         nroot.mkdir(parents=True, exist_ok=True)
         nenv = dict(base_env)
         nenv["ISOEXEC_VALIDATION_DUMP_DIR"] = str(nroot / "driver")
-        nenv["ISOEXEC_VALIDATION_INJECT_BITFLIP"] = "0:auto:auto"
+        nenv["ISOEXEC_VALIDATION_INJECT_BITFLIP"] = f"{int(ncfg.get('sample_index', 0))}:auto:auto"
         nenv["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(nroot / "rows")
-        noverrides = overrides_for(args, model, root / "train.json", nroot, 1, n_prompts)
+        noverrides = overrides_for(args, model, root / "train.json", nroot, 1, n_prompts, topo, placement, data_cfg)
         write_json(nroot / "argv.json", noverrides)
         ncode = launch(noverrides, cwd=cwd, env=nenv, log=nroot / "run.log")
         ntext = (nroot / "run.log").read_text(errors="replace")
@@ -639,6 +696,13 @@ def main() -> int:
             ev.get("event") == "compare" and ev.get("first_mismatch") and ev["first_mismatch"]["mismatch_count"] == 1
             for ev in rows_events
         )
+        refusing_ranks = sorted({ev["rank"] for ev in rows_events if ev.get("event") == "refusal"})
+        clean_ranks = sorted(
+            {ev["rank"] for ev in rows_events if ev.get("event") == "compare" and not ev.get("first_mismatch")}
+        )
+        expected_owner = int(ncfg.get("expected_owner_rank", 0))
+        owner_ok = refusing_ranks == [expected_owner]
+        others_ok = dense_dp == 1 or (len(clean_ranks) == dense_dp - 1 and expected_owner not in clean_ranks)
         negative = {
             "exit_code": ncode,
             "injection": injection,
@@ -647,6 +711,9 @@ def main() -> int:
             "optimizer_entered": optimizer_calls or nparsed["optimizer_started"],
             "exports_present": exports_present,
             "trainer_rank_recorded_first_mismatch": recorded_first_mismatch,
+            "refusing_ranks": refusing_ranks,
+            "expected_owner_rank": expected_owner,
+            "other_ranks_compared_clean": clean_ranks,
             "training_done": nparsed["training_done"],
             "passed": bool(
                 ncode != 0
@@ -656,6 +723,8 @@ def main() -> int:
                 and not exports_present
                 and recorded_first_mismatch
                 and not nparsed["training_done"]
+                and owner_ok
+                and others_ok
             ),
         }
         write_json(nroot / "result.json", negative)
@@ -667,7 +736,9 @@ def main() -> int:
     penv = dict(base_env)
     penv["ISOEXEC_VALIDATION_DUMP_DIR"] = str(root / "driver")
     penv["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(root / "rows")
-    poverrides = overrides_for(args, model, root / "train.json", root, args.iterations, n_prompts)
+    poverrides = overrides_for(
+        args, model, root / "train.json", root, args.iterations, n_prompts, topo, placement, data_cfg
+    )
     write_json(root / "argv.json", poverrides)
     code = launch(poverrides, cwd=cwd, env=penv, log=root / "run.log")
     text = (root / "run.log").read_text(errors="replace")
@@ -721,6 +792,12 @@ def main() -> int:
         f.startswith(str(args.source_root.resolve())) for f in worker_files
     )
     notes["worker_isoexec_files"] = worker_files
+    trained_ranks = sorted({r for r, m in parsed["dp_rank_microbatches"] if m > 0})
+    predicates["trainer_rank_count_matches_dp"] = bool(recon and recon["ranks_with_rows"] == dense_dp)
+    predicates["rank_sample_ownership_disjoint"] = bool(recon and recon["rank_samples_disjoint"])
+    predicates["all_dp_ranks_trained"] = (dense_dp == 1) or (trained_ranks == list(range(dense_dp)))
+    notes["dp_rank_microbatches"] = parsed["dp_rank_microbatches"]
+    notes["engine_worker_pids"] = sorted({c["pid"] for c in parsed["rowinv_census"]})
 
     # 7. changed weights
     weights = None
@@ -761,11 +838,15 @@ def main() -> int:
             "slurm": env["slurm"],
             "hostname": env["hostname"],
             "gpus": env["gpus"],
-            "requested_topology": {
-                "trainer": {"TP": 1, "PP": 1, "CP": 1, "dense_DP": 1, "EP": 1, "ETP": 1, "SP": False},
-                "inference": {"TP": 1, "PP": 1, "DP": 1, "EP": 1, "PCP": 1, "DCP": 1, "num_engines": 1},
+            "requested_topology": topo,
+            "placement": placement,
+            "observed": {
+                "trainer_ranks_with_evidence": (recon or {}).get("ranks_with_rows"),
+                "rows_by_rank": (recon or {}).get("rows_by_rank"),
+                "samples_by_rank": (recon or {}).get("samples_by_rank"),
+                "dp_rank_microbatches": parsed["dp_rank_microbatches"],
+                "engine_worker_pids": notes["engine_worker_pids"],
             },
-            "placement": "colocate_all on one H100",
             "config_hash": sha256_bytes(json.dumps(poverrides, sort_keys=True).encode()),
             "data_hash": data_info["sha256"],
             "environment_hash": sha256_bytes(json.dumps(env["packages"], sort_keys=True).encode()),
