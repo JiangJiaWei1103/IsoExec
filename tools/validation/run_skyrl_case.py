@@ -38,6 +38,10 @@ WEIGHTS_RE = re.compile(r"\[ISOEXEC-WEIGHTS\] (sent|applied) version=(\S+) sha25
 CENSUS_RE = re.compile(
     r"\[ISOEXEC-ROWINV-LOGPROB\] CENSUS pid=(\d+) calls=(\d+) served=(\d+) declined=(\d+) tokens=(\d+)"
 )
+EP_CENSUS_RE = re.compile(
+    r"\[ISOEXEC-MOE-EP\] CENSUS pid=(\d+) ep_rank=(\d+) ep=(\d+) calls=(\d+) "
+    r"routes_sent=\[([0-9, ]*)\] routes_received=\[([0-9, ]*)\]"
+)
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -322,6 +326,7 @@ def parse_log(text: str) -> dict[str, Any]:
     generate_by_server: dict[str, dict[int, int]] = {}
     census_by_worker: dict[str, dict[int, int]] = {}
     applied_by_version: dict[str, set] = {}
+    ep_census_by_worker: dict[str, dict[int, dict]] = {}
     for line in text.splitlines():
         if "Started: 'generate'" in line:
             step += 1
@@ -335,12 +340,23 @@ def parse_log(text: str) -> dict[str, Any]:
         m = re.search(r"\[ISOEXEC-WEIGHTS\] applied version=(\S+) sha256=[0-9a-f]+ pid=(\d+)", line)
         if m:
             applied_by_version.setdefault(m.group(1), set()).add(m.group(2))
+        m = EP_CENSUS_RE.search(line)
+        if m:
+            # Cumulative per trainer process; the last line inside a step is that step's total.
+            ep_census_by_worker.setdefault(m.group(1), {})[step] = {
+                "ep_rank": int(m.group(2)),
+                "ep": int(m.group(3)),
+                "calls": int(m.group(4)),
+                "routes_sent": [int(v) for v in m.group(5).split(",") if v.strip()],
+                "routes_received": [int(v) for v in m.group(6).split(",") if v.strip()],
+            }
     return {
         "training_done": "Training done!" in text,
         "dp_rank_microbatches": dp_lines,
         "generate_by_server": generate_by_server,
         "census_by_worker": census_by_worker,
         "applied_pids_by_version": {k: sorted(v) for k, v in applied_by_version.items()},
+        "ep_census_by_worker": ep_census_by_worker,
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
         "weights": weights,
@@ -885,6 +901,34 @@ def main() -> int:
     notes["generate_by_server"] = servers
     notes["census_by_worker"] = parsed["census_by_worker"]
     notes["applied_pids_by_version"] = parsed["applied_pids_by_version"]
+    trainer_ep = int(resolved["trainer"].get("EP", 1))
+    if trainer_ep > 1:
+        # Expert parallelism: every trainer rank prints a cumulative routing census per EP dispatch.
+        # Per step (delta of the cumulative vectors) every expert owner must have received routes
+        # and every rank must have sent some, i.e. routed tokens really cross the owner boundary.
+        ep_census = parsed["ep_census_by_worker"]
+        owners = sorted({c["ep_rank"] for by_step in ep_census.values() for c in by_step.values()})
+        per_step_recv: dict[int, list[int]] = {}
+        per_step_sent_all_positive = True
+        for pid, by_step in ep_census.items():
+            prev = None
+            for st in sorted(by_step):
+                cur = by_step[st]
+                recv = cur["routes_received"] if prev is None else [a - b for a, b in zip(cur["routes_received"], prev["routes_received"])]
+                sent = cur["routes_sent"] if prev is None else [a - b for a, b in zip(cur["routes_sent"], prev["routes_sent"])]
+                per_step_recv.setdefault(st, [0] * trainer_ep)
+                per_step_recv[st] = [a + b for a, b in zip(per_step_recv[st], recv)]
+                per_step_sent_all_positive = per_step_sent_all_positive and sum(sent) > 0
+                prev = cur
+        steps_with_census = sorted(per_step_recv)
+        predicates["expert_owner_count_matches_ep"] = owners == list(range(trainer_ep))
+        predicates["every_expert_owner_receives_routes_each_step"] = (
+            len(steps_with_census) >= args.iterations
+            and all(all(v > 0 for v in per_step_recv[st]) for st in steps_with_census)
+            and per_step_sent_all_positive
+        )
+        notes["ep_census_by_worker"] = ep_census
+        notes["ep_routes_received_by_owner_per_step"] = {str(st): v for st, v in per_step_recv.items()}
 
     # 7. changed weights
     weights = None

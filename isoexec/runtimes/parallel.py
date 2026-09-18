@@ -1421,6 +1421,51 @@ def token_shard(n_tokens: int, ds: int, ds_rank: int) -> tuple[int, int]:
     return n_tokens * ds_rank // ds, n_tokens * (ds_rank + 1) // ds
 
 
+_EP_CENSUS: dict[str, Any] = {"calls": 0, "routes_sent": None, "routes_received": None}
+_EP_CENSUS_ENV = "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"
+
+
+def ep_routing_census_state() -> dict[str, Any]:
+    """Copy of this process's cumulative expert-parallel routing tally (see ``ep_routing_census``)."""
+    return {
+        "calls": _EP_CENSUS["calls"],
+        "routes_sent": list(_EP_CENSUS["routes_sent"] or []),
+        "routes_received": list(_EP_CENSUS["routes_received"] or []),
+    }
+
+
+def ep_routing_census(send_counts, recv_counts, *, ep_rank: int, ep: int, emit: bool | None = None) -> str | None:
+    """Tally one EP dispatch: ``send_counts[r]`` routes this rank sent to owner ``r`` and
+    ``recv_counts[r]`` routes it received from requester ``r`` (the two ``all_to_all_single`` split
+    vectors). Cumulative per process. When evidence recording is on (``ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR``
+    set, or ``emit=True``) one line per call is printed for the campaign harness:
+
+        [ISOEXEC-MOE-EP] CENSUS pid=P ep_rank=R ep=N calls=C routes_sent=[..] routes_received=[..]
+
+    Nonzero entries are the proof that tokens really reach every expert owner; nothing here changes
+    routing. Returns the line (printed or not) so tests can check it."""
+    send = [int(v) for v in send_counts]
+    recv = [int(v) for v in recv_counts]
+    if len(send) != ep or len(recv) != ep:
+        raise ShardError(f"EP census: split vectors of length {len(send)}/{len(recv)} for ep={ep}")
+    if _EP_CENSUS["routes_sent"] is None or len(_EP_CENSUS["routes_sent"]) != ep:
+        _EP_CENSUS["routes_sent"] = [0] * ep
+        _EP_CENSUS["routes_received"] = [0] * ep
+        _EP_CENSUS["calls"] = 0
+    _EP_CENSUS["calls"] += 1
+    _EP_CENSUS["routes_sent"] = [a + b for a, b in zip(_EP_CENSUS["routes_sent"], send)]
+    _EP_CENSUS["routes_received"] = [a + b for a, b in zip(_EP_CENSUS["routes_received"], recv)]
+    line = (
+        f"[ISOEXEC-MOE-EP] CENSUS pid={os.getpid()} ep_rank={ep_rank} ep={ep} calls={_EP_CENSUS['calls']} "
+        f"routes_sent={_EP_CENSUS['routes_sent']} routes_received={_EP_CENSUS['routes_received']}"
+    )
+    if emit is None:
+        emit = bool(os.environ.get(_EP_CENSUS_ENV))
+    if emit:
+        print(line, flush=True)
+    return line
+
+
 def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement: Placement) -> OpBinding:
     """``moe.expert_mlp`` at EP>1: the TOKEN-OWNER all-to-all.
 
@@ -1490,6 +1535,9 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
         both = torch.stack([send, recv]).tolist()  # ONE device->host sync for both split vectors
         send_c, recv_c = both[0], both[1]
         n_recv = int(sum(recv_c))
+        # Evidence only (printed when the campaign evidence sink is on): which owners this rank's
+        # routes went to and whose routes it serves. Both vectors are already on the host.
+        ep_routing_census(send_c, recv_c, ep_rank=ep_rank, ep=ep)
         # (arange(tl*k) // k)[order] == order // k, an exact integer identity: arange(N)[i] == i.
         # Three tl*k int64 buffers and three launches collapse to one.
         tok = torch.div(order, k, rounding_mode="floor")
@@ -2171,6 +2219,8 @@ __all__ = [
     "make_ep_combine",
     "token_shard",
     "make_tree_all_reduce",
+    "ep_routing_census",
+    "ep_routing_census_state",
     "sharded_op_table",
     "EP_WIRE_DTYPE",
     "trivial_placement",
