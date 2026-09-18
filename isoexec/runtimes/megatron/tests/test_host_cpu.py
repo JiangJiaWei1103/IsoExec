@@ -933,6 +933,24 @@ def test_vpp_is_still_refused_on_both_doors(tiny):
     assert "vp_stage" in inspect.signature(H._build_megatron_host_model).parameters
 
 
+class _Ax:
+    def __init__(self, size=1, rank=0):
+        self.size, self.rank, self.group = size, rank, None
+
+
+_AXES_2 = {"tp": _Ax(2, 0), "pp": _Ax(), "dp": _Ax(), "ep": _Ax(), "etp": _Ax(2, 0), "cp": _Ax()}
+
+
+def test_the_host_refuses_a_topology_whose_sequence_parallel_flag_disagrees_with_the_placement():
+    """The forward reads ``placement.sp`` and the gradient stamping reads ``topo.sp``; an explicit
+    topology that disagrees would shard the stream and silently skip the stream norms' TP SUM (or sum
+    complete gradients tp times). The builder states the agreement next to its TP/PP checks."""
+    host = inspect.getsource(H._build_megatron_host_model)
+    assert 'bool(getattr(placement, "sp", False)) != bool(topo.sp)' in host
+    assert host.index("disagrees with HostTopology.sp") < host.index("_slice_stage(")  # before any sharding
+    assert HostTopology.from_placement(type("P", (), {"sp": True, **_AXES_2})()).sp is True
+
+
 def test_the_host_admits_joint_tensor_and_pipeline_parallelism():
     host = inspect.getsource(H._build_megatron_host_model)
     assert "TP>1 together with PP>1" not in host

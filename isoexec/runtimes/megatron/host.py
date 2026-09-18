@@ -861,6 +861,16 @@ def _build_megatron_host_model(
             f"placement.pp ({placement.pp.size}, rank {placement.pp.rank}) disagrees with the HostTopology "
             f"({topo.pp_size}, rank {topo.pp_rank}); the stage rows are planned from the placement"
         )
+    if placement is not None and bool(getattr(placement, "sp", False)) != bool(topo.sp):
+        # The forward reads ``placement.sp`` (the stream is sequence-sharded) and the stamping reads
+        # ``topo.sp`` (the stream norms' partial gradients join the TP SUM). A caller handing in an
+        # explicit topology that disagrees would shard the stream and silently skip that sum -- each
+        # norm replica stepping on its own token subset -- or sum complete gradients tp times.
+        raise HostInstallError(
+            f"placement.sp={bool(getattr(placement, 'sp', False))} disagrees with HostTopology.sp={bool(topo.sp)}; "
+            "sequence parallelism must be stated identically to the forward and to the gradient stamping "
+            "(build the topology with HostTopology.from_placement)"
+        )
     pre = topo.pp_rank == 0 if pre_process is None else bool(pre_process)
     post = topo.pp_rank == topo.pp_size - 1 if post_process is None else bool(post_process)
     tcfg = make_transformer_config(cfg, topo, carrier_dtype=carrier_dtype)
