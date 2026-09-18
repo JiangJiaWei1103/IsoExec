@@ -52,6 +52,7 @@ def config():
         weight_sync_backend="nccl",
         engine_init_kwargs={},
         tensor_parallel_size=4,
+        data_parallel_size=1,
         enable_prefix_caching=False,
         enable_chunked_prefill=True,
         enforce_eager=False,
@@ -258,3 +259,22 @@ def test_hybrid_prefix_capability_resolution_is_explicit(monkeypatch):
     assert result.enable_prefix_caching is False
     report = cfg.trainer._isoexec_feature_resolution["generator.inference_engine.enable_prefix_caching"]
     assert report == {"requested": True, "resolved": False, "reason": "IsoExec GDN prefix reuse is unsupported"}
+
+
+def test_engine_expert_parallelism_resolves_only_across_the_engines_data_parallel_ranks(monkeypatch):
+    """The blanket ``expert_parallel_size == 1`` pin refused the one shape the vLLM host can run (its own
+    dispatch over the DP ranks) before the host was asked; found by the login-node config preflight."""
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    engine = cfg.generator.inference_engine
+    engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = 1, 2, 2
+    assert resolve(cfg).engine_ep == 2
+    engine.tensor_parallel_size, engine.expert_parallel_size = 2, 4
+    assert resolve(cfg).engine_ep == 4
+    for tp, dp, ep in ((1, 1, 2), (1, 2, 4), (2, 2, 2)):
+        engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = tp, dp, ep
+        with pytest.raises(ValueError, match="only across the engine's data-parallel ranks"):
+            resolve(cfg)
+    engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = 1, 2, 0
+    with pytest.raises(ValueError, match="positive integer"):
+        resolve(cfg)

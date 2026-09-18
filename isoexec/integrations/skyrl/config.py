@@ -28,7 +28,6 @@ def resolve(cfg):
         "trainer.policy.model.fake_int4_qat.enabled": (trainer.policy.model.fake_int4_qat.enabled, False),
         "trainer.mtp.enabled": (trainer.mtp.enabled, False),
         "trainer.fused_lm_head_logprob": (trainer.fused_lm_head_logprob, False),
-        "generator.inference_engine.expert_parallel_size": (engine.expert_parallel_size, 1),
         "trainer.policy.megatron_config.moe_enable_routing_replay": (
             trainer.policy.megatron_config.moe_enable_routing_replay,
             False,
@@ -38,6 +37,22 @@ def resolve(cfg):
     for name, (actual, expected) in checks.items():
         if actual != expected:
             raise ValueError(f"trainer.enable_isoexec=true requires {name}={expected!r}, got {actual!r}")
+    # Engine expert parallelism is this host's OWN dispatch over the engine's data-parallel ranks (the
+    # vLLM host forces vLLM's enable_expert_parallel off and refuses it): the one degree it can host is
+    # DP x TP with DP > 1. The model-dependent half (MoE rows, eager, one stage) is the engine host's
+    # install refusals; the blanket ``== 1`` that stood here refused the shape before they were asked.
+    engine_ep = engine.expert_parallel_size
+    if not isinstance(engine_ep, int) or isinstance(engine_ep, bool) or engine_ep < 1:
+        raise ValueError(f"generator.inference_engine.expert_parallel_size must be a positive integer, got {engine_ep!r}")
+    if engine_ep != 1 and (
+        engine.data_parallel_size <= 1 or engine_ep != engine.data_parallel_size * engine.tensor_parallel_size
+    ):
+        raise ValueError(
+            "trainer.enable_isoexec=true hosts engine expert parallelism only across the engine's data-parallel "
+            f"ranks: generator.inference_engine.expert_parallel_size must be 1 or data_parallel_size x "
+            f"tensor_parallel_size with data_parallel_size > 1, got expert_parallel_size={engine_ep}, "
+            f"data_parallel_size={engine.data_parallel_size}, tensor_parallel_size={engine.tensor_parallel_size}"
+        )
     # Trainer pipeline parallelism is NOT pinned here: it is admitted per mesh by
     # ``integrations/skyrl/megatron.validate_mesh`` (which sees the live mpu state) and per model by the
     # Megatron host (A40: a tied embedding/head across stages refuses). A blanket ``== 1`` at this
