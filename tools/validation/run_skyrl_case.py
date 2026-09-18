@@ -819,6 +819,10 @@ def main() -> int:
     n_prompts = data_info["n_prompts"]
 
     base_env = dict(os.environ)
+    # This harness IS a qualification run: shapes listed in isoexec/checks/topology.QUALIFYING are
+    # admitted for it and only for it (every use prints one [ISOEXEC-TOPOLOGY] QUALIFYING line, which
+    # the receipt keeps). SkyRL forwards ISOEXEC* variables to every Ray actor, trainer and engine.
+    base_env["ISOEXEC_TOPOLOGY_QUALIFYING"] = "1"
     base_env.pop("ISOEXEC_VALIDATION_DUMP_DIR", None)
     base_env.pop("ISOEXEC_VALIDATION_INJECT_BITFLIP", None)
     base_env.pop("ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR", None)
