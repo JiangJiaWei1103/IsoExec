@@ -596,3 +596,62 @@ def test_the_live_ep_group_must_be_dp_major_tp_minor():
     assert "live EP group has world 4" in check(2, 2, 1, dp_rank=0, tp_rank=0, ep_world=4, ep_rank=0)
     # a TP-major group would give DP rank 1 / TP rank 0 the EP rank 1 instead of 2
     assert "DP-major, TP-minor" in check(4, 2, 2, dp_rank=1, tp_rank=0, ep_world=4, ep_rank=1)
+
+
+def _fake_vllm_groups(monkeypatch, *, tp=(1, 0), dp=(2, 1), ep=(2, 1)):
+    """``vllm.distributed`` stand-in: three group coordinators with the fields the host reads."""
+    import sys
+    import types
+
+    def group(world, rank):
+        return SimpleNamespace(world_size=world, rank_in_group=rank, device_group=object(), ranks=list(range(world)))
+
+    fake = types.ModuleType("vllm.distributed")
+    fake.get_tp_group = lambda: group(*tp)
+    fake.get_dp_group = lambda: group(*dp)
+    fake.get_ep_group = lambda: group(*ep)
+    parent = sys.modules.get("vllm") or types.ModuleType("vllm")
+    monkeypatch.setitem(sys.modules, "vllm", parent)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", fake)
+
+
+def _ep_host(cfg=None):
+    """Just enough of the wrapper to run its placement builder unbound."""
+    cls = next(
+        c for c in vars(wrapper_module).values()
+        if isinstance(c, type) and "_expert_parallel_placement" in vars(c)
+    )
+    host = SimpleNamespace(cfg=cfg or _moe_only_cfg())
+    host.cfg_experts = lambda: cls.cfg_experts(host)
+    return cls, host
+
+
+def test_the_live_expert_parallel_placement_is_vllms_ep_group(monkeypatch, capsys):
+    from isoexec.schema import Axis
+
+    _fake_vllm_groups(monkeypatch)
+    cls, host = _ep_host()
+    spec = PlacementSpec(tp=1, ep=2, dp=2, leaves=8, side="engine", etp=1)
+    placement = cls._expert_parallel_placement(host, spec, Axis(1, 0, None))
+    assert (placement.ep.size, placement.ep.rank, placement.dp.size, placement.dp.rank) == (2, 1, 2, 1)
+    assert placement.tp.size == 1 and placement.etp.size == 1 and placement.ep.group is not None
+    line = capsys.readouterr().out
+    assert "[ISOEXEC-ENGINE-EP] OWNER" in line and "ep_rank=1 ep=2 dp_rank=1 dp=2" in line and "experts=[2,4) of=4" in line
+
+
+def test_the_live_expert_parallel_placement_refuses_a_group_it_cannot_number(monkeypatch):
+    from isoexec.runtimes.vllm.bindings import BindingError
+    from isoexec.schema import Axis
+
+    cls, host = _ep_host()
+    spec = PlacementSpec(tp=1, ep=2, dp=2, leaves=8, side="engine", etp=1)
+    _fake_vllm_groups(monkeypatch, ep=(4, 1))
+    with pytest.raises(BindingError, match="live EP group has world 4"):
+        cls._expert_parallel_placement(host, spec, Axis(1, 0, None))
+    _fake_vllm_groups(monkeypatch, dp=(2, 0), ep=(2, 1))
+    with pytest.raises(BindingError, match="DP-major, TP-minor"):
+        cls._expert_parallel_placement(host, spec, Axis(1, 0, None))
+    # three owners cannot split four experts evenly
+    _fake_vllm_groups(monkeypatch, dp=(3, 1), ep=(3, 1))
+    with pytest.raises(BindingError, match="do not divide"):
+        cls._expert_parallel_placement(host, PlacementSpec(tp=1, ep=3, dp=3, leaves=8, side="engine", etp=1), Axis(1, 0, None))
