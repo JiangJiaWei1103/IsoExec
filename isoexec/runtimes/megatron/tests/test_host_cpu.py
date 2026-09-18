@@ -525,7 +525,7 @@ def test_refusals(tiny):
         m(torch.zeros(1, 4, dtype=torch.long), labels=torch.zeros(1, 4, dtype=torch.long), packed_seq_params=object())
     with pytest.raises(ValueError, match="packed"):
         m(torch.zeros(1, 4, dtype=torch.long))
-    with pytest.raises(ValueError, match="micro_batch_size"):
+    with pytest.raises(ValueError, match="first stage takes \\[1, T\\] packed token ids"):
         m(torch.zeros(2, 4, dtype=torch.long), packed_seq_params=object())
 
 
@@ -594,11 +594,16 @@ def test_a_non_first_stage_takes_the_packed_length_from_cu_seqlens_not_from_the_
     seq, T = stage._sequence_context(padded_ids, psp)
     assert T == 36 and seq.input_ids is None and seq.max_q == 20
     assert seq.cu_seqlens.tolist() == [0, 20, 36]
+    # ... and with more than one sample per microbatch those unread ids are [b, s], b > 1.
+    seq, T = stage._sequence_context(torch.zeros((2, 60), dtype=torch.long), psp)
+    assert T == 36 and seq.input_ids is None
 
     # The first stage still holds the two to each other: there the ids ARE the packed stream.
     first = _meta_host(cfg)
     with pytest.raises(ValueError, match="cu_seqlens end 36 != packed length 60"):
         first._sequence_context(padded_ids, psp)
+    with pytest.raises(ValueError, match="first stage takes \\[1, T\\] packed token ids"):
+        first._sequence_context(torch.zeros((2, 18), dtype=torch.long), psp)
     seq, T = first._sequence_context(torch.zeros((1, 36), dtype=torch.long), psp)
     assert T == 36 and seq.input_ids is not None and int(seq.input_ids.numel()) == 36
 

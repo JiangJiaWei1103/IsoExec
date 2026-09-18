@@ -520,10 +520,11 @@ class IsoExecModel(MegatronModule):
         return fn
 
     def _sequence_context(self, input_ids: torch.Tensor, packed_seq_params) -> tuple[SequenceContext, int]:
-        if input_ids.dim() != 2 or input_ids.shape[0] != 1:
-            raise ValueError(
-                f"the host takes [b=1, s] packed token ids, got {tuple(input_ids.shape)} (micro_batch_size must be 1)"
-            )
+        # Only the FIRST stage's ids are the packed stream ``[1, T]`` (packing folds the batch into one
+        # row). Behind it the worker passes its unpacked ``[b, s]`` batch, which this host never reads,
+        # so its shape -- including b > 1 -- is not this host's to judge.
+        if self.pre_process and (input_ids.dim() != 2 or input_ids.shape[0] != 1):
+            raise ValueError(f"the first stage takes [1, T] packed token ids, got {tuple(input_ids.shape)}")
         fmt = getattr(packed_seq_params, "qkv_format", None)
         if fmt != "thd":
             raise ValueError(f"packed_seq_params.qkv_format must be 'thd', got {fmt!r}")
