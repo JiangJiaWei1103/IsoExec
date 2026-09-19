@@ -6,6 +6,10 @@ The user approved F2-F4 on 2026-09-19, explicitly selecting isolated worktrees w
 four jobs stay queued. New GPU qualifications are sequential. One Fable bug review follows the
 complete refactor/basic checks; Codex independently adjudicates it before new H100 spending.
 Upstream weight-sync rebase and verl/slime implementation remain outside authorization.
+The user subsequently requested inference SP if present in vLLM. Source confirms norm-based
+TP+SP in the actual installed vLLM 0.28.0. This is now an additional authorized feature, NOT
+implemented by F2-F4. See `INFERENCE_SP_PLAN.md`; hold the final Fable review until that expanded
+patch is ready and refresh the existing F2-F4-only review prompt.
 
 Worktrees: `worktrees/framework-boundary-refactor/{IsoExec,SkyRL}`;
 both branches `codex/framework-boundary-refactor`. Main campaign checkouts and existing staged
@@ -42,14 +46,20 @@ CPU suites overlap; do not sum them into a unique-test total.
 | F4 focused local suites | IsoExec 57 PASS; SkyRL 54 PASS / 2 FAIL because local vLLM is absent |
 | Combined local package suite | 185 PASS / 3 missing-native-dependency SKIP |
 | Combined local SkyRL seams | 100 PASS |
-| PSC refactor container | IsoExec 190 PASS / no SKIP on the F4 source pair; SkyRL/IPC/dataflow still IN_PROGRESS. CPU-only, no Ray/CUDA work, frozen shared environment |
-| Fable | Official dry-run preflight PASS: first-party Claude Fable 5.1, max effort, tool-free/read-only/no fallback. Real review NOT_RUN; waits for complete basic checks |
+| PSC refactor container | IsoExec 190 PASS / no SKIP; SkyRL 112 PASS plus corrected async subset 16 PASS; dataflow corrected subset 4 PASS / 91 deselected. CPU-only on the F4 source pair, no Ray/CUDA work, frozen shared environment |
+| Fable | Official dry-run preflight PASS: first-party Claude Fable 5.1, max effort, tool-free/read-only/no fallback. Real review NOT_RUN; now waits for the user-added inference SP implementation |
 | New H100 qualification | NOT_SUBMITTED |
 
 The local command with the mistaken nonexistent `test_trainer_base.py` selected no tests; its
 exit-4 log is retained and is not counted. The corrected invocation selected actual source paths.
 Previous baseline inventory failure (MCore 0.19 literal vs actual pinned 0.20) remains visible;
 see `MCORE_AUDIT_2026-09-19.md`. No version assertion was suppressed or widened.
+The first container SkyRL/dataflow runs had 16 and 1 FAIL respectively because pytest-asyncio
+was absent: those async tests never ran. Preserve both logs and the initial outer exit 1.
+Rechecks loaded the existing pure-Python pytest-asyncio 1.4.0 under node-local `/tmp` only;
+the 16-test and 4-test commands both exited 0. No production source, assertions or shared
+environment were changed to obtain those passes. Tested dependency requirements were checked
+against actual pytest 9.1.1 and typing-extensions 4.16.0.
 
 Durable raw evidence: main checkout `test_examples/parallelism/refactor-2026-09-19/` (git-excluded).
 Local frozen executable is `/Users/future-outlier/miniconda3/envs/skyrl/bin/python`, invoked through
