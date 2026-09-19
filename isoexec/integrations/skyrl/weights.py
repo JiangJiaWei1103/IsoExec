@@ -1,15 +1,19 @@
 """Logical, dtype-preserving weight extraction using SkyRL's bounded transport."""
 
+import os
 import uuid
 import torch
 from isoexec import api
+from isoexec.checks import Refusal
 from isoexec.checks.weights import digest_stream, SENTINEL_HANDSHAKE, encode_json
-from skyrl.backends.skyrl_train.weight_sync.base import WeightChunk
+from isoexec.schema import PlacementSpec
+from isoexec.sync.receiver import destination_identity
+from skyrl.backends.skyrl_train.weight_sync.base import WeightChunk, cuda_uuid_to_str
 from skyrl.backends.skyrl_train.weight_sync import get_transfer_strategy
 from skyrl.backends.skyrl_train.weight_sync.weight_extractor import WeightExtractor
 from .buckets import yield_dtype_bucketed_chunks
 from .scoring import _find_isoexec_stage
-from .megatron import isoexec_placement_spec
+from .placement import pair_colocated_destinations
 
 
 class LogicalWeightExtractor(WeightExtractor):
@@ -25,9 +29,19 @@ class LogicalWeightExtractor(WeightExtractor):
             else "full"
         )
         target_tp = engine.tensor_parallel_size if self.layout == "local" else 1
-        self.destination = api.destination(
-            isoexec_placement_spec(target_tp, side="engine"),
-            rank=rank % target_tp,
+        target_ep = engine.expert_parallel_size if self.layout == "local" else 1
+        self.destination_spec = PlacementSpec(
+            tp=target_tp,
+            ep=target_ep,
+            dp=engine.data_parallel_size if target_ep > 1 else 1,
+            leaves=8,
+            side="engine",
+            etp=target_tp if target_ep == 1 else 1,
+        )
+        self.destination = None if self.layout == "local" else api.destination(self.destination_spec)
+        self.engine_shape = dict(
+            tp=target_tp, ep=target_ep, dp=engine.data_parallel_size,
+            pp=engine.pipeline_parallel_size, num_engines=engine.num_engines,
         )
         self.bucket_bytes = int(engine.weight_transfer_threshold_cuda_ipc_GB * 1024**3)
         run_id = [uuid.uuid4().hex if rank == 0 else None]
@@ -36,12 +50,47 @@ class LogicalWeightExtractor(WeightExtractor):
         self.run_id = run_id[0]
         self.version = 0
 
+    async def validate_placement(self, inference_client):
+        if self.layout != "local":
+            return
+        dist = torch.distributed
+        # Match SkyRL's broadcast placement guard: CUDA's current device is thread-local, while
+        # LOCAL_RANK records the GPU Ray assigned in the preserved physical device namespace.
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        uuid = cuda_uuid_to_str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
+        trainer_uuids = [uuid]
+        if dist.is_initialized():
+            trainer_uuids = [None] * dist.get_world_size()
+            dist.all_gather_object(trainer_uuids, uuid)
+        result = [None]
+        if self.rank == 0:
+            try:
+                reports = await inference_client.get_weight_sync_destinations()
+                result[0] = (pair_colocated_destinations(trainer_uuids, reports, **self.engine_shape), None)
+            except Exception as exc:
+                result[0] = (None, str(exc))
+        # Every trainer must refuse together, before any peer starts extraction collectives.
+        if dist.is_initialized():
+            dist.broadcast_object_list(result, src=0)
+        destinations, error = result[0]
+        if error is not None:
+            raise Refusal(f"weight_sync.destination: cannot pair colocated workers: {error}")
+        dst = destinations[self.rank]
+        self.destination = api.destination(self.destination_spec, rank=dst["tp"][0], ep_rank=dst["ep"][0])
+
     def _version(self):
         return f"{self.run_id}:{self.version + 1:020d}"
 
     def _header(self, device):
+        if self.destination is None:
+            raise Refusal("weight_sync.destination: colocated GPU pairing has not been validated")
         return encode_json(
-            {"handshake": api.handshake(self.stage), "weight_version": self._version(), "layout": self.layout},
+            {
+                "handshake": api.handshake(self.stage),
+                "weight_version": self._version(),
+                "layout": self.layout,
+                "destination": destination_identity(self.destination),
+            },
             device=device,
         )
 
@@ -65,11 +114,11 @@ class LogicalWeightExtractor(WeightExtractor):
             digest_stream(stream, weight_version=self._version(), receipt=receipt), self.bucket_bytes
         )
         api.record_weights(self.stage, digest=receipt["digest"], version=receipt["weight_version"])
-        # ``dst_tp`` is the destination rank this stream was CUT for; the receiver prints the rank it IS
-        # (``tp=``), so a log reader can tell a delivered stream from one delivered to the wrong worker.
+        # Both axes identify the worker these bytes were cut for, independently of their digest.
         print(
             f"[ISOEXEC-WEIGHTS] sent version={receipt['weight_version']} sha256={receipt['digest']} rank={self.rank} "
-            f"layout={self.layout} dst_tp={int(self.destination.tp.rank)}/{int(self.destination.tp.size)}",
+            f"layout={self.layout} dst_tp={int(self.destination.tp.rank)}/{int(self.destination.tp.size)} "
+            f"dst_ep={int(self.destination.ep.rank)}/{int(self.destination.ep.size)}",
             flush=True,
         )
         self.version += 1

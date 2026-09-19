@@ -40,7 +40,8 @@ def resolve(cfg):
     # Engine expert parallelism is this host's OWN dispatch over the engine's data-parallel ranks (the
     # vLLM host forces vLLM's enable_expert_parallel off and refuses it): the one degree it can host is
     # DP x TP with DP > 1. The model-dependent half (MoE rows, eager, one stage) is the engine host's
-    # install refusals; the blanket ``== 1`` that stood here refused the shape before they were asked.
+    # install refusals. Both full broadcast and colocated local streams carry this shape; local
+    # streams bind their TP/EP destination to the live worker's GPU UUID before extraction.
     engine_ep = engine.expert_parallel_size
     if not isinstance(engine_ep, int) or isinstance(engine_ep, bool) or engine_ep < 1:
         raise ValueError(f"generator.inference_engine.expert_parallel_size must be a positive integer, got {engine_ep!r}")

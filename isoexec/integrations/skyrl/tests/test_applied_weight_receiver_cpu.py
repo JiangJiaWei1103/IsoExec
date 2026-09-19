@@ -29,6 +29,9 @@ class Wrapper(nn.Module):
         self.core_model.lm.a = nn.Parameter(torch.zeros(2, 3, dtype=torch.bfloat16, device="cpu"))
         self.core_model.lm.b = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16, device="cpu"))
         self.core_model.cfg = SimpleNamespace(tied_head=False)
+        self.placement = self.core_model.placement = api.destination(
+            api.PlacementSpec(tp=1, ep=1, dp=1, leaves=8, side="engine", etp=1)
+        )
         self.core_model.shard_plan = {
             name: SimpleNamespace(ep_local=True) for name, _ in self.core_model.named_parameters()
         }

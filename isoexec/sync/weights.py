@@ -186,7 +186,7 @@ class CrossEPGather:
             )
         return out
 
-    def emit(self, ns: str, role: str, expert_id: int, dst: LocalSpec) -> torch.Tensor:
+    def emit(self, ns: str, role: str, expert_id: int, dst: LocalSpec) -> torch.Tensor | None:
         """The tensor to SHIP for ``expert_id`` at destination spec ``dst``, ready to hand on.
 
         The SWEEP entry point: every rank calls this for every expert of every group exactly once,
@@ -196,6 +196,8 @@ class CrossEPGather:
         row = self._stacked(key)[expert_id]
         sliced = key in self._sliced
         self._retire(key, expert_id)
+        if not dst.ep_local:
+            return None  # Participate and retire in lockstep; an unowned expert has no slice ranges.
         if sliced:
             return row  # already this destination's shard, and a contiguous row of the stack
         # `.clone()` when the destination is not sharded: `row` is a row of the (layer, role) stack,
@@ -260,7 +262,7 @@ class CrossEPGather:
         if self._dst_plan is None or self._peer_dst_ranks is None:
             return None
         d0 = self._dst_plan.get(f"{ns}.mlp.experts.{lo}.{role}")
-        if d0 is None or d0.dim is None:
+        if d0 is None or d0.dim is None or d0.tp == 1:
             return None
         ranges = [d0.ranges_for(r, d0.tp) for r in self._peer_dst_ranks]
         extents = {ranges_extent(rr) for rr in ranges}
@@ -331,13 +333,33 @@ def destination_plan(model, dst: PlacementSpec, *, dst_rank: int, dst_ep_rank: i
 def _gather_and_slice(
     name: str, tensor: torch.Tensor, source: LocalSpec, destination: LocalSpec, group,
     full_provider: FullProvider | None,
-) -> torch.Tensor:
+) -> torch.Tensor | None:
     # Keep the full allocation out of extract_weights' suspended generator frame. A consumer
     # that recuts a full stream can then release it before yielding its compact destination shard.
+    # The gather is a COLLECTIVE every TP peer enters, so it runs even for an expert this destination
+    # does not own (an EP destination); only the slice is skipped -- an unowned expert has no ranges.
     full = full_provider(name, tensor, source) if full_provider is not None else gather_full(tensor, source, group)
     if tuple(full.shape) != source.full_shape:
         raise ShardError(f"{name}: gathered {tuple(full.shape)} != logical {source.full_shape}")
+    if not destination.ep_local:
+        return None
     return destination.slice(full).contiguous()
+
+
+def _sync_groups(plan, destination_ep):
+    """At EP destinations, complete one expert role's collectives before yielding its owned bytes.
+
+    A consumer may enter IPC collectives between yields. Filtering the global expert walk inline
+    lets one owner enter IPC while another is still gathering experts. Each role instead yields the
+    same number of local experts on every destination; only one role's local tensors are retained.
+    Metadata uses this same order so pipeline stages advertise the stream they actually emit.
+    """
+    groups = {}
+    for name in plan:
+        expert_group = _expert_group(name) if destination_ep > 1 else None
+        key = expert_group[:2] if expert_group is not None else name
+        groups.setdefault(key, []).append(name)
+    return groups.values()
 
 
 def extract_weights(
@@ -364,59 +386,96 @@ def extract_weights(
         raise ShardError("extract_weights needs a model that went through shard()")
     cfg = model.cfg
     dst_plan = destination_plan(model, dst_placement_spec, dst_rank=dst_rank, dst_ep_rank=dst_ep_rank)
-    # Does any expert this rank does NOT hold have to be shipped? (Analytic on both sides, so the
-    # answer -- and therefore the collective schedule -- is the same on every rank of the EP group:
-    # with an EP=1 destination it is True everywhere, and with a matched EP placement False
-    # everywhere.) ``ep_gather`` is None whenever no cross-EP traffic is needed, and then not one
-    # collective is issued.
+    same_tp_rank = dst_rank == placement.tp.rank
+    if dst_placement_spec.ep > 1 and placement.tp.size == dst_placement_spec.tp > 1:
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            if not same_tp_rank:
+                raise ShardError("local EP weight sync: a different TP shard needs a live TP process group")
+        elif placement.tp.group is None:
+            raise ShardError("local EP weight sync needs the Placement's tp.group handle")
+        else:
+            same_ranks = [None] * placement.tp.size
+            dist.all_gather_object(same_ranks, same_tp_rank, group=placement.tp.group)
+            same_tp_rank = all(same_ranks)
+    # A destination EP rank may need remote experts while another needs only its own. Agree before
+    # constructing CrossEPGather: a rank-local decision would strand peers in its collectives.
     ep_gather = None
-    if placement.ep.size > 1 and any(dst_plan[n].ep_local and not s0.ep_local for n, s0 in plan.items()):
-        ep_gather = CrossEPGather(model, placement, dst_plan=dst_plan, dst_rank=dst_rank)
+    if placement.ep.size > 1:
+        needs_remote = any(dst_plan[n].ep_local and not s0.ep_local for n, s0 in plan.items())
+        if dst_placement_spec.ep > 1:
+            import torch.distributed as dist
+
+            if not dist.is_initialized():
+                if needs_remote:
+                    raise ShardError("cross-EP weight sync needs a live EP process group for remote experts")
+            elif placement.ep.group is None:
+                raise ShardError("cross-EP weight sync needs the Placement's ep.group handle")
+            else:
+                needs = [None] * placement.ep.size
+                dist.all_gather_object(needs, needs_remote, group=placement.ep.group)
+                needs_remote = any(needs)
+        if needs_remote:
+            ep_gather = CrossEPGather(model, placement, dst_plan=dst_plan, dst_rank=dst_rank)
     # Iterate the PLAN, not ``named_parameters()``. Since M4 the experts this rank does not own are
     # not registered at all (``shard_meta._prune_unheld_experts``), so ``named_parameters()`` is a
     # RANK-DEPENDENT sequence -- and every collective below is decided per name, in order, by every
     # rank of the group. The plan carries a row for every logical tensor of this stage on every rank,
     # in the declared table's order, which is the rank-independent walk the schedule needs.
     params = None if parameter_provider is not None else dict(model.named_parameters())
-    for name in plan:
-        if not emits_under_ties(name, ties_for(cfg)):
-            continue
-        s, d = plan[name], dst_plan[name]
-        p = parameter_provider(name) if parameter_provider is not None else params.get(name)
-        group = _expert_group(name) if ep_gather is not None else None
-        if group is not None:
-            # EVERY rank enters this for EVERY expert tensor, in name order, whether or not its own
-            # destination wants the result -- that is what keeps the collective schedule identical.
-            # `emit` retires the group's stack on its last expert, so this call must happen on
-            # every rank for every expert whether or not the result is shipped.
-            shard = ep_gather.emit(*group, d)
-            if not d.ep_local:
+    for names in _sync_groups(plan, dst_placement_spec.ep):
+        pending = []
+        for name in names:
+            if not emits_under_ties(name, ties_for(cfg)):
                 continue
-            yield name, shard
-            continue
-        if not d.ep_local:
-            continue  # the destination rank does not hold this expert
-        if not s.ep_local or p is None:
-            raise ShardError(
-                f"{name}: this rank does not hold the expert and no cross-EP gather was planned "
-                "(source EP>1 to a destination that wants it needs CrossEPGather)"
-            )
-        t = p.detach()
-        # Whether the gather (a COLLECTIVE) runs must be decided identically on every source rank: the
-        # only rank-independent "same layout" facts are "not sharded" and "same TP, same rank".
-        if not s.sharded:
-            yield name, d.slice(t) if d.sharded else t
-            continue
-        if s.tp == d.tp:
-            if dst_rank != placement.tp.rank:
+            s, d = plan[name], dst_plan[name]
+            p = parameter_provider(name) if parameter_provider is not None else params.get(name)
+            group = _expert_group(name) if ep_gather is not None else None
+            if group is not None:
+                # Every peer participates, including owners that discard this expert. Retirement
+                # follows the global expert id; no owner can advance to IPC halfway through a role.
+                shard = ep_gather.emit(*group, d)
+                if d.ep_local:
+                    pending.append((name, shard))
+                continue
+            if not d.ep_local and (not s.ep_local or not s.sharded):
+                continue
+            if not s.ep_local or p is None:
                 raise ShardError(
-                    f"{name}: matched-TP extraction (tp={s.tp}) must target this rank's own shard (dst_rank "
-                    f"{dst_rank} != {placement.tp.rank}); a cross-rank copy at matched TP would make the gather "
-                    "decision rank-dependent"
+                    f"{name}: this rank does not hold the expert and no cross-EP gather was planned "
+                    "(source EP>1 to a destination that wants it needs CrossEPGather)"
                 )
-            yield name, t  # identical layout on every rank: no collective, no copy
-            continue
-        yield name, _gather_and_slice(name, t, s, d, placement.tp.group, full_provider)
+            t = p.detach()
+            if not s.sharded:
+                value = d.slice(t) if d.sharded else t
+                # A storage provider can reclaim a parameter on the next lookup. A role batch must
+                # own retained bytes until it yields; ordinary one-tensor groups still borrow them.
+                if parameter_provider is not None and len(names) > 1:
+                    value = value.clone()
+                pending.append((name, value))
+                continue
+            if s.tp == d.tp and (dst_placement_spec.ep == 1 or same_tp_rank):
+                if dst_rank != placement.tp.rank:
+                    raise ShardError(
+                        f"{name}: matched-TP extraction (tp={s.tp}) must target this rank's own shard (dst_rank "
+                        f"{dst_rank} != {placement.tp.rank}); a cross-rank copy at matched TP would make the gather "
+                        "decision rank-dependent"
+                    )
+                pending.append((name, t))  # identical layout on every rank: no collective, no copy
+                continue
+            # EP=1 sources tensor-shard every expert. All TP peers gather even an unowned expert.
+            shard = _gather_and_slice(name, t, s, d, placement.tp.group, full_provider)
+            if shard is not None:
+                pending.append((name, shard))
+            # For an unsharded destination the "shard" IS the gathered full tensor. A loop local would
+            # keep it alive across the yields below, and the pipeline re-cut relies on the owner being
+            # able to release a full tensor as soon as it has been cut (test_pp_gather_cpu: retained full).
+            del shard
+        # Hand each tensor out WITHOUT keeping it in ``pending``: ``yield from pending`` would pin every
+        # tensor of the group until the group is exhausted.
+        while pending:
+            yield pending.pop(0)
     declared = tuple(synced_buffers)
     for name, b in model.named_buffers():
         if b is not None and is_synced_buffer(name, declared=declared):
@@ -437,10 +496,11 @@ def resharded_metadata(
     # reason (there is no local tensor to read it from), and it is the same dtype the parameter
     # holds: ``Stack`` allocates every parameter at ``torch_dtype(LogicalTensor.dtype)``.
     table = sub_tensor_table(model.cfg)
-    for name in plan:
-        if not emits_under_ties(name, ties_for(model.cfg)) or not dst_plan[name].ep_local:
-            continue
-        yield name, TORCH_DTYPE_NAMES[table[name].dtype], list(dst_plan[name].local_shape)
+    for names in _sync_groups(plan, dst_placement_spec.ep):
+        for name in names:
+            if not emits_under_ties(name, ties_for(model.cfg)) or not dst_plan[name].ep_local:
+                continue
+            yield name, TORCH_DTYPE_NAMES[table[name].dtype], list(dst_plan[name].local_shape)
     for name, b in model.named_buffers():
         if b is not None and is_synced_buffer(name, declared=DECLARED_SYNCED_BUFFERS):
             yield name, str(b.dtype).split(".")[-1], list(b.shape)

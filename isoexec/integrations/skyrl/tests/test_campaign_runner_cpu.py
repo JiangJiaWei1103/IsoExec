@@ -460,3 +460,63 @@ def json_policy(overrides):
     import json
 
     return json.loads(overrides["generator.inference_engine.router_init_kwargs"])["policy"]
+
+
+def _ep_weight_log(tp=1, *, full=False):
+    ep = 2 * tp
+    lines = []
+    for rank in range(ep):
+        lines.append(
+            f"[ISOEXEC-WEIGHTS] sent version=ep:1 sha256={'ff' if full else f'a{rank}'} rank={rank} "
+            f"layout={'full' if full else 'local'} dst_tp={0 if full else rank % tp}/{1 if full else tp} "
+            f"dst_ep={0 if full else rank}/{1 if full else ep}"
+        )
+        lines.append(
+            f"(VLLMServerActor pid={10 + rank // tp}) [ISOEXEC-WEIGHTS] applied version=ep:1 sha256=b{rank} "
+            f"pid={100 + rank} source_sha256={'ff' if full else f'a{rank}'} layout={'full' if full else 'local'} "
+            f"updated=7 tp={rank % tp}/{tp} pp=0/1 ep={rank}/{ep}"
+        )
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_engine_ep_stream_identity_and_coverage(runner, tp):
+    parsed = runner.parse_log(_ep_weight_log(tp))["weights"]
+    assert parsed[0]["dst_ep"] == [0, 2 * tp]
+    assert parsed[1]["ep"] == [0, 2 * tp]
+    pairs = runner.weight_sync_pairs(parsed)
+    assert pairs[0]["agree"]
+    assert runner.weight_ack_coverage(pairs, 2, 1, tp, engine_ep=2 * tp) is True
+    # Swapping same-TP workers across DP ranks must fail, including TP=1 (old 0/1 bypass).
+    parsed[1]["source"], parsed[2 * tp + 1]["source"] = parsed[2 * tp + 1]["source"], parsed[1]["source"]
+    assert not runner.weight_sync_pairs(parsed)[0]["agree"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "size", "tp_mismatch"])
+def test_ep_ack_coverage_refuses_bad_identity(runner, fault):
+    parsed = runner.parse_log(_ep_weight_log(2))["weights"]
+    if fault == "missing":
+        parsed[1].pop("ep", None)
+    elif fault == "duplicate":
+        parsed[5]["ep"] = [0, 4]
+    elif fault == "size":
+        parsed[1]["ep"] = [0, 8]
+    else:
+        parsed[1]["ep"], parsed[3]["ep"] = [1, 4], [0, 4]
+    pairs = runner.weight_sync_pairs(parsed)
+    assert runner.weight_ack_coverage(pairs, 2, 1, 2, engine_ep=4) is False
+
+
+def test_full_stream_remains_shared_by_all_ep_workers(runner):
+    pairs = runner.weight_sync_pairs(runner.parse_log(_ep_weight_log(2, full=True))["weights"])
+    assert pairs[0]["agree"] and not pairs[0]["misdelivered"]
+    assert runner.weight_ack_coverage(pairs, 2, 1, 2, engine_ep=4) is True
+
+
+def test_current_local_log_cannot_drop_ep_identity_or_lie_about_ep_size(runner):
+    parsed = runner.parse_log(_ep_weight_log())["weights"]
+    parsed[1].pop("ep", None)
+    assert not runner.weight_sync_pairs(parsed)[0]["agree"]
+    parsed = runner.parse_log(_ep_weight_log())["weights"]
+    parsed[1]["ep"] = [0, 4]
+    assert not runner.weight_sync_pairs(parsed)[0]["agree"]

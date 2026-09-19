@@ -13,10 +13,18 @@ from isoexec.checks.weights import (
     sentinel_bytes,
     is_newer,
 )
-from isoexec.sync.receiver import WeightUpdate
+from isoexec.sync.receiver import WeightUpdate, destination_identity
 
 
 class AppliedWeightReceiver:
+    def isoexec_weight_sync_destination(self):
+        placement = self.model_runner.model.placement
+        return {
+            "gpu_uuid": self.skyrl_get_gpu_uuid(),
+            "destination": destination_identity(placement),
+            "pp": [int(placement.pp.rank), int(placement.pp.size)],
+        }
+
     def skyrl_start_weight_update(self, is_checkpoint_format=True):
         if hasattr(self, "_skyrl_weight_update_active") and self._skyrl_weight_update_active:
             raise Refusal("weight_sync: update already active")
@@ -43,7 +51,10 @@ class AppliedWeightReceiver:
                 version = message["weight_version"]
                 if not is_newer(version, api.handshake(wrapper)["weight_version"]):
                     raise Refusal("weight_version: update does not advance the current model")
-                self._ix_update = WeightUpdate(wrapper.core_model, version=version, layout=message["layout"])
+                self._ix_update = WeightUpdate(
+                    wrapper.core_model, version=version, layout=message["layout"],
+                    destination=message.get("destination"),
+                )
             elif name == SENTINEL_VERSION:
                 if self._ix_version is not None:
                     raise Refusal("weight_version: duplicate sentinel")
@@ -72,7 +83,7 @@ class AppliedWeightReceiver:
         # stage); ``source_sha256`` is the digest of the stream it received, which `finish` has just
         # checked against the sender's -- the one a log reader can compare with a ``sent`` line. They
         # are the same number only for an unsharded, single-stage destination.
-        # ``tp=`` / ``pp=`` say WHICH worker acknowledged: the sender printed the rank it cut for (``dst_tp``).
+        # The live axes say WHICH worker acknowledged; the sender prints its ``dst_tp`` / ``dst_ep``.
         placement = getattr(self.model_runner.model, "placement", None)
         where = (
             ""

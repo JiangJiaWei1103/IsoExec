@@ -261,11 +261,13 @@ def test_hybrid_prefix_capability_resolution_is_explicit(monkeypatch):
     assert report == {"requested": True, "resolved": False, "reason": "IsoExec GDN prefix reuse is unsupported"}
 
 
-def test_engine_expert_parallelism_resolves_only_across_the_engines_data_parallel_ranks(monkeypatch):
+@pytest.mark.parametrize("colocated", [False, True])
+def test_engine_expert_parallelism_resolves_only_across_the_engines_data_parallel_ranks(monkeypatch, colocated):
     """The blanket ``expert_parallel_size == 1`` pin refused the one shape the vLLM host can run (its own
     dispatch over the DP ranks) before the host was asked; found by the login-node config preflight."""
     monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
     cfg = config()
+    cfg.trainer.placement = NS(colocate_all=colocated)
     engine = cfg.generator.inference_engine
     engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = 1, 2, 2
     assert resolve(cfg).engine_ep == 2

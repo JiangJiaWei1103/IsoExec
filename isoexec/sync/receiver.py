@@ -16,16 +16,54 @@ from .native_weight_sync import is_synced_buffer
 from .weights import DECLARED_SYNCED_BUFFERS, local_weights
 
 
+def destination_identity(placement) -> dict:
+    """The axes that select bytes in a local stream, from the receiving host's live placement."""
+    if placement is None:
+        raise Refusal("weight_sync.destination: receiving worker has no live placement")
+    return {axis: [int(getattr(placement, axis).rank), int(getattr(placement, axis).size)] for axis in ("tp", "ep")}
+
+
+def check_destination(placement, destination, *, layout: str) -> None:
+    """Legacy full streams are unsharded; legacy local streams are safe only at TP=EP=1."""
+    if layout not in ("local", "full"):
+        raise Refusal(f"weight_sync.layout: unsupported {layout!r}")
+    expected = {"tp": [0, 1], "ep": [0, 1]} if layout == "full" else destination_identity(placement)
+    if destination is None:
+        if layout == "full" or expected == {"tp": [0, 1], "ep": [0, 1]}:
+            return
+        raise Refusal("weight_sync.destination: missing TP/EP identity for a sharded local stream")
+    if not isinstance(destination, dict) or set(destination) != {"tp", "ep"}:
+        raise Refusal("weight_sync.destination: expected tp and ep rank/size pairs")
+    for axis in ("tp", "ep"):
+        pair = destination[axis]
+        if (
+            not isinstance(pair, (list, tuple)) or len(pair) != 2
+            or any(type(v) is not int for v in pair) or not 0 <= pair[0] < pair[1]
+        ):
+            raise Refusal(f"weight_sync.destination.{axis}: invalid rank/size {pair!r}")
+        if list(pair) != expected[axis]:
+            raise Refusal(
+                f"weight_sync.destination.{axis}: stream cut for {pair}, receiving layout requires {expected[axis]}"
+            )
+
+
+# In-process loaders already own their destination. Wire callers must explicitly pass the header
+# identity (including None for a legacy header), so absent wire metadata cannot bypass the gate.
+_IN_PROCESS = object()
+
+
 class WeightUpdate:
     """Verify a complete local-shard or full-logical update across bounded buckets."""
 
-    def __init__(self, model, *, version: str, layout: str = "local"):
+    def __init__(self, model, *, version: str, layout: str = "local", destination=_IN_PROCESS):
         from ..api import names
         from ..common.vocabulary import ties_for
         from .native_weight_sync import emits_under_ties
 
         if layout not in ("local", "full"):
             raise Refusal(f"weight_sync.layout: unsupported {layout!r}")
+        if destination is not _IN_PROCESS:
+            check_destination(getattr(model, "placement", None), destination, layout=layout)
         self.model = model
         self.version = version
         self.layout = layout

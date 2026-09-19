@@ -39,8 +39,8 @@ WEIGHTS_RE = re.compile(
     r"(?: (?:pid|rank)=(\d+))?(?: source_sha256=([0-9a-f]+))?"
 )
 #: identity carried by the newer weight lines: the rank a stream was cut for, and the worker that acknowledged
-WEIGHTS_DST_RE = re.compile(r" dst_tp=(\d+)/(\d+)")
-WEIGHTS_AT_RE = re.compile(r" tp=(\d+)/(\d+) pp=(\d+)/(\d+)")
+WEIGHTS_DST_RE = re.compile(r" dst_tp=(\d+)/(\d+)(?: dst_ep=(\d+)/(\d+))?")
+WEIGHTS_AT_RE = re.compile(r" tp=(\d+)/(\d+) pp=(\d+)/(\d+)(?: ep=(\d+)/(\d+))?")
 #: one replica = one server actor, or one ``EngineCore_DP<r>`` of an actor that runs vLLM data parallelism itself
 ENGINE_ACTOR_RE = re.compile(r"\(VLLMServerActor pid=(\d+)\)(?:.*?\(EngineCore_DP(\d+) pid=\d+\))?")
 CENSUS_RE = re.compile(
@@ -418,9 +418,16 @@ def parse_log(text: str) -> dict[str, Any]:
         replica = ENGINE_ACTOR_RE.search(line)
         if dst:
             entry["dst_tp"] = [int(dst.group(1)), int(dst.group(2))]
+            if dst.group(3) is not None:
+                entry["dst_ep"] = [int(dst.group(3)), int(dst.group(4))]
         if at:
             entry["tp"] = [int(at.group(1)), int(at.group(2))]
             entry["pp"] = [int(at.group(3)), int(at.group(4))]
+            if at.group(5) is not None:
+                entry["ep"] = [int(at.group(5)), int(at.group(6))]
+        layout = re.search(r" layout=(local|full)\b", line)
+        if layout:
+            entry["layout"] = layout.group(1)
         if replica and end == "applied":
             entry["replica"] = f"{replica.group(1)}:{replica.group(2) or 0}"
         weights.append(entry)
@@ -826,15 +833,21 @@ def weight_sync_pairs(weights: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_version: dict[str, dict[str, Any]] = {}
     for w in weights:
         entry = by_version.setdefault(
-            w["version"], {"version": w["version"], "sent": [], "acks": [], "sent_for": {}}
+            w["version"], {"version": w["version"], "sent": [], "acks": [], "sent_for": {},
+                           "sent_for_destination": {}, "full_streams": []}
         )
         if w["end"] == "sent":
             entry["sent"].append(w["sha256"])
             if w.get("dst_tp"):
                 entry["sent_for"].setdefault("/".join(map(str, w["dst_tp"])), set()).add(w["sha256"])
+            if w.get("dst_tp") and w.get("dst_ep"):
+                key = ",".join("/".join(map(str, w[axis])) for axis in ("dst_tp", "dst_ep"))
+                entry["sent_for_destination"].setdefault(key, set()).add(w["sha256"])
+            if w.get("layout") == "full" and w.get("dst_tp", [0, 1]) == w.get("dst_ep", [0, 1]) == [0, 1]:
+                entry["full_streams"].append(w["sha256"])
         else:
             ack = {"pid": w.get("who"), "applied": w["sha256"], "source": w.get("source") or w["sha256"]}
-            ack.update({k: w[k] for k in ("tp", "pp", "replica") if w.get(k) is not None})
+            ack.update({k: w[k] for k in ("tp", "pp", "ep", "replica", "layout") if w.get(k) is not None})
             entry["acks"].append(ack)
     pairs = []
     for version in sorted(by_version):
@@ -847,8 +860,20 @@ def weight_sync_pairs(weights: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # ``full`` layout) is the same bytes for every worker, so membership is the whole judgement.
         sent_for = {k: sorted(v) for k, v in e["sent_for"].items()}
         e["sent_for"] = sent_for
+        destinations = {k: sorted(v) for k, v in e["sent_for_destination"].items()}
+        e["sent_for_destination"] = destinations
+        e["full_streams"] = sorted(set(e["full_streams"]))
         misdelivered = []
         for a in e["acks"]:
+            if destinations:
+                # Full streams carry unsharded bytes for every receiver; a local TP=1 stream still
+                # selects one EP owner and must never take the historical 0/1 shortcut below.
+                if a.get("layout") == "full" and a["source"] in e["full_streams"]:
+                    continue
+                key = ",".join("/".join(map(str, a[axis])) for axis in ("tp", "ep")) if a.get("tp") and a.get("ep") else None
+                if a["source"] not in destinations.get(key, []):
+                    misdelivered.append(a["pid"])
+                continue
             if not sent_for or a.get("tp") is None or set(sent_for) == {"0/1"}:
                 continue
             if a["source"] not in sent_for.get("/".join(map(str, a["tp"])), []):
@@ -865,12 +890,15 @@ def weight_sync_pairs(weights: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return pairs
 
 
-def weight_ack_coverage(pairs: list[dict[str, Any]], engine_dp: int, engine_pp: int, engine_tp: int) -> bool | None:
+def weight_ack_coverage(
+    pairs: list[dict[str, Any]], engine_dp: int, engine_pp: int, engine_tp: int, engine_ep: int = 1
+) -> bool | None:
     """Every version acknowledged by exactly the workers ``replica x pp x tp`` names, once each.
 
     ``None`` when the log predates the identity fields (the count predicate is then the only judge)."""
-    if not pairs or any(a.get("tp") is None or a.get("replica") is None for p in pairs for a in p["acks"]):
-        return None
+    if not pairs or any(a.get("tp") is None or a.get("pp") is None or a.get("replica") is None
+                        for p in pairs for a in p["acks"]):
+        return False if engine_ep > 1 else None
     for p in pairs:
         seen = sorted((a["replica"], a["pp"][0], a["tp"][0]) for a in p["acks"])
         replicas = sorted({r for r, _, _ in seen})
@@ -878,6 +906,23 @@ def weight_ack_coverage(pairs: list[dict[str, Any]], engine_dp: int, engine_pp: 
         sizes_ok = all(a["tp"][1] == engine_tp and a["pp"][1] == engine_pp for a in p["acks"])
         if len(replicas) != engine_dp or seen != want or not sizes_ok:
             return False
+        if engine_ep > 1 or any(a.get("ep") is not None for a in p["acks"]):
+            if any(a.get("ep") is None or a["ep"][1] != engine_ep or not 0 <= a["ep"][0] < engine_ep
+                   for a in p["acks"]):
+                return False
+            if engine_ep > 1:
+                # Each server owns one DP rank's TP workers. Count EP owners across all deployments,
+                # and require every server's EP ranks to describe the same DP rank.
+                if engine_ep % engine_tp or (engine_dp * engine_tp) % engine_ep:
+                    return False
+                counts = {rank: sum(a["ep"][0] == rank for a in p["acks"]) for rank in range(engine_ep)}
+                if set(counts.values()) != {engine_dp * engine_tp * engine_pp // engine_ep}:
+                    return False
+                for replica in replicas:
+                    workers = [a for a in p["acks"] if a["replica"] == replica]
+                    if (any(a["ep"][0] % engine_tp != a["tp"][0] for a in workers)
+                            or len({a["ep"][0] // engine_tp for a in workers}) != 1):
+                        return False
     return True
 
 
@@ -1436,7 +1481,7 @@ def main() -> int:
     predicates["every_replica_applied_every_version"] = bool(parsed["applied_pids_by_version"]) and all(
         len(pids) == engine_workers for pids in parsed["applied_pids_by_version"].values()
     )
-    coverage = weight_ack_coverage(pairs, engine_dp, engine_pp, engine_tp)
+    coverage = weight_ack_coverage(pairs, engine_dp, engine_pp, engine_tp, engine_ep=resolved["inference"].get("EP", 1))
     if coverage is not None:
         predicates["weight_acks_cover_every_engine_worker_once"] = coverage
     notes["generate_by_server"] = servers
