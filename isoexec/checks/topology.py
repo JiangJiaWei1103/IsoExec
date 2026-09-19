@@ -106,6 +106,8 @@ _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     # engine expert parallelism OWNED by this host over engine DP (TP=1 x DP=2 x EP=2): I06-a02 non-colocated
     # (NCCL broadcast, full layout) and C17-a01 colocated (CUDA IPC, local layout cut per EP destination)
     ("vllm", "sm90", 1, 2, 1, 1, 1): (f"{_EVIDENCE}/I06.json", f"{_EVIDENCE}/C17.json"),
+    # the same at TP=2: TP=2 x DP=2 x EP=4, owners DP-major / TP-minor (C16-a02, colocated)
+    ("vllm", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C16.json",),
 }
 #: The same, for envelopes proved WITH trainer sequence parallelism (judged against ``ADMITTED_SP``).
 #: Both expert-TP spellings of one live shape graduate together, as the gate-proved rows above do.
@@ -331,8 +333,6 @@ QUALIFYING: Mapping[tuple, str] = {
     ("megatron", "sm90", 2, 1, 1, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
     # engine pipeline stages ALONE (PP=2 at TP=1, never run; TP=2 x PP=2 graduated with C5 / C7)
     ("vllm", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case I05 (engine PP=2)",
-    # engine expert parallelism OWNED by this host at TP=2 (TP=1 x DP=2 x EP=2 graduated with I06)
-    ("vllm", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C14 (engine TP=2 x DP=2 x EP=4)",
 }
 #: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
 #: hands to :func:`check_topology` as ``qualifying=True``.

@@ -258,7 +258,7 @@ def test_engine_owned_expert_parallelism_is_attested_from_the_resolved_config():
     assert owned.envelope == ("vllm", "sm90", 1, 2, 1, 1, 1)
     assert check_topology(owned) is owned  # graduated: campaign case I06 passed at TP=1 x DP=2 x EP=2
 
-    # the wider shape (TP=2 x DP=2 x EP=4) is still only under qualification
+    # the wider shape (TP=2 x DP=2 x EP=4) graduated with campaign case C16
     class _WideParallel(_DpParallel):
         tensor_parallel_size = 2
 
@@ -268,9 +268,19 @@ def test_engine_owned_expert_parallelism_is_attested_from_the_resolved_config():
 
     wide = resolved_topology("vllm", arch="sm90", vllm_config=_WideOwnedEp())
     assert wide.envelope == ("vllm", "sm90", 2, 4, 1, 1, 1)
-    with pytest.raises(Refusal, match="under qualification"):
-        check_topology(wide)
-    assert check_topology(wide, qualifying=True) is wide
+    assert check_topology(wide) is wide
+    assert TOPOLOGY_PROOFS[wide.envelope] == ("docs/validation/parallelism/C16.json",)
+
+    # a degree no run has proved (TP=4 x DP=2 x EP=8) is refused, qualification flag or not
+    class _WiderParallel(_DpParallel):
+        tensor_parallel_size = 4
+
+    class _WiderOwnedEp(_VllmConfig):
+        parallel_config = _WiderParallel()
+        additional_config = {"isoexec": {"engine_ep": 8}}
+
+    with pytest.raises(Refusal):
+        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=_WiderOwnedEp()), qualifying=True)
 
     class _NoIsoExec(_VllmConfig):
         parallel_config = _DpParallel()
