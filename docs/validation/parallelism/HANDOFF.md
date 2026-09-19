@@ -1,47 +1,56 @@
 # HANDOFF: SkyRL + IsoExec full-distribution parallelism campaign
 
-Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding agent can take over cold.
+Last updated: 2026-09-19T18:28:00Z by Codex (GPT-6). Earlier dated sections preserve Claude's handoff history.
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T16:40:38Z)
+## RESUME HERE (live queue checked 2026-09-19T18:26:50Z)
 
-Everything is committed and pushed (IsoExec `419bf64`+, SkyRL `945b3cff`). Every implemented axis has passed on 1-4 GPUs.
-FIVE jobs are pending: S1 (4 GPUs, released-MiMo soak) and four 8-GPU composites, of which C4 / C8 / C13 were RESTAGED onto HEAD with the vLLM sleep fix (C15-a01 / C16-a01 FAILED in a vLLM 0.28 sleep defect, diagnosed and fixed, see 3.2; C15-a02 and C16-a02 then PASSED; PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine, B-A-a01 the RELEASED MiMo-7B-RL at TP4+SP); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
+Published numerical receipts: IsoExec `ed406e0` (S1 summary), followed by `112f8b1` (S1 posted-cost reconciliation). SkyRL branch is now `7bf1dfa6`: only its regression test changed from production `945b3cff`. Both pushes/remote SHAs were checked. There are **24 tracked PASS summaries**, not a claim that all original PLAN rows passed. **Four 8-H100 jobs remain PENDING**. No GPU job was rerun during this takeover.
 
-| Attempt | Slurm | run_id | GPUs | TimeLimit | State at 01:07Z | What it proves |
-|---|---|---|---|---|---|---|
-| C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
-| C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (IsoExec 202e236 / SkyRL 4c4c6a47) | PLAN I10: trainer TP2+SP x DP2 EP4 -> ONE engine **TP2 x DP2 x EP4**, non-colocated (M) |
-| S1-a01 | 46457801 | 4f768f2cb1364308 | 4 | 01:45:00 | RUNNING on w010 since 2026-09-19 15:49Z (IsoExec bcd830c / SkyRL 945b3cff) | SOAK on the released MiMo-7B-RL (B-A shape): 8 prompts x 2 samples, 16 tokens, FOUR iterations (five weight versions) |
-| C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
-| C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (M) |
+| Attempt | Slurm | run_id | GPUs | Effective TimeLimit | Live state | Staged source (IsoExec / SkyRL) |
+|---|---|---|---:|---|---|---|
+| C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (Priority) | 3c26ab6 / 945b3cff |
+| C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (Priority) | 3c26ab6 / 945b3cff |
+| C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (Priority) | 3c26ab6 / 945b3cff |
+| C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (Priority) | 202e236 / 4c4c6a47 |
 
-Queue reality at 01:07Z: 303 pending H100 requests; our fair-share priority is ~0.59M against ~5.3M for other users, so
-Slurm's estimates slipped to 2026-09-20 22:00 .. 09-21 01:00 EDT (322 pending H100 requests, 22 running). Time limits were REDUCED with
-`scontrol update JobId=<id> TimeLimit=...` (users may only decrease) so the backfill scheduler can fit them earlier;
-earlier 4-GPU runs took ~32 minutes, 8-GPU ones are expected under an hour.
+**S1-a01 is DONE**: job `46457801`, run `4f768f2cb1364308`, `COMPLETED 0:0`, `01:13:12`, node `w010`. Real MiMo-7B-RL, trainer TP4+SP and engine TP4, four optimizer iterations/five acknowledged weight versions. Gate 31/31 and independent offline verifier PASS. 4,096 rank-owned vocabulary-slice comparisons cover 1,024 unique full response distributions at V=151680; zero bit mismatches. Local and Ocean mirror SHA256 verification passed. Signed summary commit `ed406e0` was pushed and the remote SHA checked. No new topology graduation is needed: B-A already admitted that envelope.
 
-C8 / C4 are COLOCATED (CUDA IPC): the later non-colocated / engine-EP fixes do not touch their path, so no restage is needed.
-If C8 fails, its parts C6 (TP2+SP x CP2), C7 (PP2 x CP2) and C5 (engine TP2 x PP2) have ALL passed on their own, so look
-first at what only C8 has: CP x PP x TP together, and two staged engines at once. C10-C12 list their own
-`bisect_on_failure` cases (all of which passed).
+Takeover findings that override the previous agent's contradictory final chat:
+- `f47e334` REALLY contains T10/T06/I05 summaries; `a138fe5` REALLY changes both topology.py and its test. The worktree was clean. All three preserved-array offline verifiers passed again, and regenerated summaries matched committed bytes. Do not duplicate these commits or rerun the GPU jobs.
+- All nine staged file hashes for EACH of C4/C8/C13 match their existing restage manifests. They really are at 3c26ab6/945b3cff. Later IsoExec commits only add validation documentation. No duplicate restage was necessary.
+- Config preflight was rerun against each of the four staged source pairs inside the container: all four PASS. CPU-only login-node vLLM CUDA warnings are not GPU runtime failures.
+- C4-a01 (`46365020`) was CANCELLED at 00:13:57; the active attempt is C4-a02. The ledger's missing a02 entry is now repaired.
+- The default local `python3` has no numpy. For local processing use `env PATH=/Users/future-outlier/miniconda3/envs/skyrl/bin:/opt/homebrew/bin:/usr/bin:/bin bash tools/ops/process_attempt.sh ...`.
+- GitHub keyring access fails in the sandbox but works through ordinary approved escalation. Use `env -u GITHUB_TOKEN git push` to the personal remote; do not change credentials.
+- `process_attempt.sh` now stops on retrieval failure. macOS checksums require `LC_ALL=C LANG=C`; a locale failure had skipped Ocean mirroring while the old wrapper continued. S1's mirror was completed and verified separately before publication. Retrieval reservations now read submission metadata instead of hardcoding 4 SU. New summaries distinguish slice comparisons from unique rows and derive iteration count from the case.
+- Config preflight now uses unique node-local `/tmp` clones; it no longer deletes its temporary clone directories on Ocean.
 
-TAKING OVER FROM ANOTHER AGENT: the previous agent's background watchers died with its session. Re-check the queue yourself
-(`squeue -u hchen61`, `sacct -j <ids> -X -n -P -o JobID,State,ExitCode,Elapsed,NodeList`) and process every job that is no longer
-PENDING/RUNNING with `bash tools/ops/process_attempt.sh <run_id> <job> <CASE> <ATTEMPT>`; a PASS also graduates its topology row
-(see USER DECISIONS). What comes AFTER the campaign is section 7.
+Budget at the live 18:26:50Z check: **342/505 SU**, with at least 100 SU reserved for the user. Four queued jobs reserve at most **84 SU**. S1 now has official `job_info SuCharged=9.76`; its 14-SU reservation was released and the tracked cost updated in `112f8b1`. Evidence: `attempts/S1/S1-a01/job_info-20260919T1828.txt`. The old cumulative `su_completed=11.96` is stale and is no longer presented as the campaign total. Ocean showed 233/300 GB available. Recheck before every new spend; 342-84-100=158 SU is only this snapshot's headroom, not a spending target.
 
-USER DECISIONS taken 2026-09-19 (do not re-ask): (1) graduate QUALIFYING rows -> ADMITTED: YES, done in IsoExec `9e9bc5a`
-for rows whose case passed at exactly that envelope (proof = the tracked evidence summary); pending / never-run rows stay
-QUALIFYING -- graduate each one when its case passes (move the key to `_CAMPAIGN_PROOFS` or `TOPOLOGY_PROOFS_SP` in
-`isoexec/checks/topology.py`, delete it from `QUALIFYING`, update `test_topology_cpu.py`). (2) SkyRL `4b821285` stays as is
-(the full-row comparison subsumes the action-token check; only `enable_isoexec` + `action` mode has no gate, by design).
-(3) B-A on the released MiMo-7B-RL: YES (queued). (4) No other allocation yet (user is applying): keep waiting.
+Current user priorities (2026-09-19):
+1. Finish these parallelism experiments and preserve per-case evidence/commit/push checkpoints.
+2. Current PR scope is vLLM + Megatron. Future verl/slime support should be easy through the IsoExec package and small framework hooks; do not implement those integrations now.
+3. Primary source-backed review and refactor/test-impact proposal are ready: `docs/validation/parallelism/{REVIEW_2026-09-19,REFACTOR_PLAN}.md`. One confirmed test gap was fixed/pushed as SkyRL `7bf1dfa6`: the old policy-only test never built a reference, so an actual method mutation sending full rows before reference forward still passed. The corrected test rejects it; normal data-flow tests pass. No numerical/model/parallelism production code changed. Validation is NOT all green: see the MCore inventory-version failure below.
+4. Audit Fable's claim about what must remain in SkyRL. Most reusable implementation belongs in IsoExec, but control/data seams must preserve all functionality. Read-only analysis is authorized; **discuss and obtain approval before refactoring/rebasing**.
+5. External Codex CLI independent review was rejected by automatic approval review for private-code disclosure. Explicit user authorization is pending; do not retry or bypass it. The primary agent's source review continues.
+6. In-app heartbeat `psc-parallelism-review` follows this same task every five minutes, quiet on unchanged state. Recheck live state; do not rely on an old process watcher.
+7. The user explicitly allows relevant tests on PSC Bridges-2. Login-node work remains CPU-only with no Ray or CUDA workload; GPU/Ray experiments go through H100 Slurm. After a refactor/bug fix, follow the proposal's change-to-experiment matrix, not a blanket rerun of all PASS cases.
 
-One command per finished job (retrieve + offline verify + tracked summary on PASS, prints the commit-message numbers):
-`bash tools/ops/process_attempt.sh <run_id> <slurm_job> <CASE> <ATTEMPT>`; then signed commit + push + ledger + this table.
-One monitor for everything: `python3 tools/ops/watch_all.py RUN:JOB:LABEL ...` (silent until something actionable).
+Review validation receipts are durably copied to excluded `test_examples/parallelism/review-2026-09-19/` (README + logs + the in-memory mutation reproducer). Local suites: 86 focused PASS; 206 contract PASS/3 SKIP; 126 compat PASS/5 SKIP; SkyRL 204 PASS/4 environment FAIL/1 CUDA SKIP; corrected data-flow 4 PASS. These suites overlap: do not sum into a unique-test count. PSC container (same product bytes as current HEAD): **137 PASS / 1 FAIL** in IsoExec, then **28 PASS** in SkyRL CLI/per-GPU IPC tests. No additional H100 proof was claimed.
+
+The container failure is `isoexec/runtimes/megatron/tests/test_host_cpu.py:673`: actual MCore `0.20.0` vs `compat.MCORE_VERSION_VERIFIED=0.19.0`. This constant predates the PR; all other selected tests passed. Keep the failure visible and perform an ABI/semantics inventory audit before updating qualified-version metadata. Do not simply change the string, suppress the test, or downgrade/mutate the shared environment. The first outer CPU command was interrupted during/after final reporting (exit 130); the completed pytest report is preserved, and the SkyRL suite was explicitly run separately to exit 0.
+
+Operational caution: use `tools/ops/cpu_review_inside.sh` and its no-Ray guard, with unique node-local `/tmp` directories. Legacy `remote_pytest*.sh` remove Ocean clone paths and must not be run as-is under the no-Ocean-deletion rule. The existing `restage_pending.sh` checks PENDING before/after per-file swaps but does not prevent a scheduler start between them; do not use it to mutate a startable job without a separately verified scheduler hold/atomic staging plan. No restage was needed or performed in this takeover. Retrieval mirroring now preserves an existing `job.log` and checks identical bytes instead of force-replacing it.
+
+GitHub was rechecked at head `7bf1dfa6`: PR #2223 remains draft/open/CONFLICTING. Vercel reports FAILURE with an authorization URL; Devin Review reports SUCCESS. This is not a full CI PASS. No PR body/comments/reviews were modified.
+
+Coverage cautions: I06 was repurposed to engine EP, not original inference CP; engine PCP/DCP remain refused. T10-a01 explicitly has SP=false. C13 uses EP4 and therefore is not proof of the original T12 expert-DP=2 envelope. A-tiny composite results are fixture results, not real-MiMo PP/CP certification. Keep these distinctions in the eventual PR description.
+
+Next actions: process only newly terminal jobs, classify/fix a failing case before its next attempt, and never rerun an unaffected passed GPU case. Each PASS requires gate + offline verifier + immutable artifacts + signed commit/push + verified remote SHA, then graduate only a newly proved exact topology. While queued, the remaining read-only work is the MCore inventory audit. Wait for the user's discussion/approval before the refactor/rebase. External CLI review authorization is separate and still pending.
+
+USER DECISIONS still apply: graduate a passed QUALIFYING row after exact-envelope evidence; do not restore the user's removed action-mode equality check; no new allocation; spend frugally above the 100-SU floor. Sections below retain the earlier dated history and analysis. Their stale queue/decision sentences do not override this block, current source, or the live ledger.
 
 ## 0. 快速摘要（給使用者）
 
