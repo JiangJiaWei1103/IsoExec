@@ -126,11 +126,11 @@ def test_sequence_parallelism_is_its_own_admission_dimension():
 def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualification_run(capsys):
     from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
 
-    class _Sp4(_SpPlacement):  # TP=4 + SP: under qualification by case B-A (the released MiMo-7B)
-        tp = _Axis(4)
-        etp = _Axis(4)
+    class _SpStagedCp(_SpPlacement):  # TP=2 + SP x PP=2 x CP=2: under qualification by composite C8
+        pp = _Axis(2)
+        cp = _Axis(2)
 
-    sp = resolved_topology("megatron", arch="sm90", placement=_Sp4())
+    sp = resolved_topology("megatron", arch="sm90", placement=_SpStagedCp())
     assert sp.envelope + (True,) in QUALIFYING and sp.envelope not in ADMITTED_SP
     with pytest.raises(Refusal, match="under qualification"):
         check_topology(sp)
