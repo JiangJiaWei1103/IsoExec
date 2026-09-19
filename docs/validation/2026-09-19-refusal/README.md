@@ -14,6 +14,7 @@ These reports were migrated at the user’s request to live branch `fix/refusal-
 | [All weight-sync cycles](sync52_level2-per-cycle.tsv) | Per-cycle comparison, mismatch, ULP, packed-buffer and epoch results. |
 | [Source-provenance audit](step13-provenance-causal-audit.md) | Exact saved fingerprints, affected router range and evidence-loss limitation. |
 | [Fingerprint difference audit](step13-investigation/fingerprint-sparsity-audit.md) | Rigorous lower bounds; saved fingerprints cannot establish sparse corruption. |
+| [Native backward error correction](step13-investigation/native-backward-error-fix.md) | Preserve native failures instead of silently changing a rank’s numerical provider. |
 | [Workspace startup correction](step13-investigation/workspace-startup-fix.md) | Measured stale settings, changed native gradients and validated early initialization. |
 | [Loaded-binary recorder correction](step13-investigation/loaded-binary-provenance-report.md) | Deleted/replaced ELF identity, strict replay provenance and serial Triton helper prewarming. |
 | [Native dW execution context](step13-investigation/native-dw-context-audit.md) | Workspace startup order, backend recovery paths and historical evidence. |

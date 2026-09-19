@@ -52,6 +52,8 @@ The [workspace startup correction](step13-investigation/workspace-startup-fix.md
 
 The [recorder correction](step13-investigation/loaded-binary-provenance-report.md) handles replaced/deleted mapped libraries without hashing a replacement as the original. Incomplete provenance is explicit and strict replay refuses it. Serial Triton helper prewarming prevents the observed concurrent cache-build replacement.
 
+The [native backward error correction](step13-investigation/native-backward-error-fix.md) removes silent MM/addmm/BMM retries through a different numerical provider. Successful routes are unchanged; original errors now propagate. The old code fails three injected-error regressions and the corrected code passes all nine routing/error tests. No evidence establishes that this fallback happened in the historical failed run.
+
 ## Next required evidence
 
 Validated [checks around gradient finalization and the optimizer update](step13-investigation/trainer-update-report.md) retain complete TP gradients, native DP-owned gradients, current CPU optimizer inputs, moments, counters, master parameters and model replicas. They compare existing replicas without altering numerical values. The consolidated CPU suite passed 152 tests (one empty parameterization skipped), and CPU/SM90 execution digests are unchanged. Native TP4/DP2 optimizer tests passed with identical diagnostics-on/off parameters and selected optimizer state; all six planted faults refused collectively at the intended boundary and saved exact injected bytes.
