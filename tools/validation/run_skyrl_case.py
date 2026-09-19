@@ -680,7 +680,11 @@ def trainer_stage_predicates(
 
 
 def expert_route_predicates(
-    ep_census: dict[str, dict[int, dict[str, Any]]], trainer_ep: int, iterations: int, expert_dp: int = 1
+    ep_census: dict[str, dict[int, dict[str, Any]]],
+    trainer_ep: int,
+    iterations: int,
+    expert_dp: int = 1,
+    pipeline_stages: int = 1,
 ) -> dict[str, Any]:
     """Judge expert-parallel routing from each worker's CUMULATIVE ``[ISOEXEC-MOE-EP] CENSUS`` lines.
 
@@ -692,7 +696,8 @@ def expert_route_predicates(
 
     With expert data parallelism there are ``expert_dp`` EP GROUPS and the same ``ep_rank`` exists once
     in each; coverage is judged per ``(group, owner)`` so an owner starved in one group cannot hide
-    behind its twin, and exactly ``expert_dp`` groups must have spoken."""
+    behind its twin. Every pipeline stage holds its own experts and therefore its own EP groups, so
+    exactly ``expert_dp x pipeline_stages`` groups must have spoken."""
     groups = sorted({c.get("group", "g0") for by_step in ep_census.values() for c in by_step.values()})
     owners_by_group = {
         g: sorted({c["ep_rank"] for by_step in ep_census.values() for c in by_step.values() if c.get("group", "g0") == g})
@@ -718,7 +723,7 @@ def expert_route_predicates(
     enough = len(steps) >= iterations
     return {
         "predicates": {
-            "expert_owner_count_matches_ep": len(groups) == int(expert_dp)
+            "expert_owner_count_matches_ep": len(groups) == int(expert_dp) * int(pipeline_stages)
             and all(owners == list(range(trainer_ep)) for owners in owners_by_group.values()),
             "every_expert_owner_receives_routes_each_step": enough
             and all(
@@ -1523,8 +1528,9 @@ def main() -> int:
         ep_census = parsed["ep_census_by_worker"]
         # replicas per expert shard: EP groups tile TP x dense DP (expert TP 1), so there are TP x DP / EP of them
         expert_dp = max(1, trainer_tp * dense_dp // trainer_ep)
-        judged = expert_route_predicates(ep_census, trainer_ep, args.iterations, expert_dp)
+        judged = expert_route_predicates(ep_census, trainer_ep, args.iterations, expert_dp, trainer_pp)
         notes["expert_dp"] = expert_dp
+        notes["ep_groups_expected"] = expert_dp * trainer_pp
         notes["ep_groups"] = judged["groups"]
         predicates.update(judged["predicates"])
         notes["ep_census_by_worker"] = ep_census

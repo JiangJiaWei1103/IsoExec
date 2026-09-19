@@ -307,6 +307,31 @@ def test_a_context_parallel_case_the_harness_cannot_judge_is_refused_before_the_
     assert runner.context_parallel_case_refusal({"TP": 2, "CP": 1, "dense_DP": 2}, {"micro_batch_per_gpu": 2}, True) is None
 
 
+def test_expert_groups_are_counted_per_pipeline_stage(runner):
+    """TP2 x PP2 with EP2 (C10): each stage owns its experts, so there is one EP group per stage
+    (g0 = ranks 0-1, g2 = ranks 2-3) although there is ONE replica per expert shard."""
+
+    def grouped(group, ep_rank, sent, received):
+        census = _census(ep_rank, sent, received)
+        for c in census.values():
+            c["group"] = group
+        return census
+
+    staged = {"10": grouped("g0", 0, [3, 5], [3, 4]), "11": grouped("g0", 1, [4, 2], [5, 2]),
+              "12": grouped("g2", 0, [1, 6], [1, 2]), "13": grouped("g2", 1, [2, 3], [6, 3])}
+    judged = runner.expert_route_predicates(staged, 2, 2, expert_dp=1, pipeline_stages=2)
+    assert all(judged["predicates"].values()) and judged["groups"] == ["g0", "g2"]
+    # a stage whose EP group never spoke is a failure, not a smaller topology
+    first_stage_only = {k: v for k, v in staged.items() if k in ("10", "11")}
+    assert not runner.expert_route_predicates(first_stage_only, 2, 2, expert_dp=1, pipeline_stages=2)["predicates"][
+        "expert_owner_count_matches_ep"
+    ]
+    # and the stage count is not a licence for extra groups on one stage
+    assert not runner.expert_route_predicates(staged, 2, 2, expert_dp=1, pipeline_stages=1)["predicates"][
+        "expert_owner_count_matches_ep"
+    ]
+
+
 def test_expert_data_parallel_groups_are_judged_separately(runner):
     """TP2 x DP2 with EP2: two EP groups (g0, g2), each with owners 0 and 1. An owner starved in g2
     must fail even though owner 1 of g0 is fed; and both groups must have spoken."""
