@@ -282,6 +282,8 @@ QUALIFYING: Mapping[tuple, str] = {
     ("megatron", "sm90", 2, 1, 2, 2, 1, True): f"{_CAMPAIGN} case T08",
     ("megatron", "sm90", 2, 1, 1, 2, 1, True): f"{_CAMPAIGN} case T08",
     ("megatron", "sm90", 2, 2, 1, 1, 1, True): f"{_CAMPAIGN} case T10",
+    # composite C10: TP=2 + SP x PP=2 with EP=2 (expert TP 1) -- the expert dispatch inside a pipeline stage
+    ("megatron", "sm90", 2, 2, 1, 2, 1, True): f"{_CAMPAIGN} composite C10 (TP=2 + SP x PP=2 x EP=2)",
     # composites: TP=2 x dense DP=2 with EP = TP x DP = 4 (expert TP 1), with and without SP
     ("megatron", "sm90", 2, 4, 1, 1, 1, True): f"{_CAMPAIGN} composite C2",
     ("megatron", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C2 (SP-free bisect)",
