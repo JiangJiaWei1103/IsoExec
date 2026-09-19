@@ -1,0 +1,435 @@
+{
+  "attempt_id": "T06-a01",
+  "campaign_id": "2026-09-17-parallelism",
+  "case_id": "T06",
+  "comparison": {
+    "bit_mismatches": 0,
+    "full_distribution": true,
+    "nonfinite_rows": 0,
+    "rows_compared": 384,
+    "rows_per_step": {
+      "1": {
+        "duplicates": 0,
+        "expected": 192,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 192
+      },
+      "2": {
+        "duplicates": 0,
+        "expected": 192,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 192
+      }
+    },
+    "sampled_entry_disagreements": 0,
+    "vocabulary_width": 151680
+  },
+  "context_parallel": {
+    "cp": 2,
+    "every_rank_reported": true,
+    "first_notes": [
+      {
+        "cp": 2,
+        "cp_rank": 0,
+        "global_tokens": 88,
+        "local_tokens": 44,
+        "sequences": 1
+      },
+      {
+        "cp": 2,
+        "cp_rank": 1,
+        "global_tokens": 88,
+        "local_tokens": 44,
+        "sequences": 1
+      },
+      {
+        "cp": 2,
+        "cp_rank": 1,
+        "global_tokens": 88,
+        "local_tokens": 44,
+        "sequences": 1
+      },
+      {
+        "cp": 2,
+        "cp_rank": 0,
+        "global_tokens": 88,
+        "local_tokens": 44,
+        "sequences": 1
+      }
+    ],
+    "layout": "gather_full_keep_owned (zigzag cut: rank r holds chunks r and 2cp-1-r)",
+    "local_streams_are_equal_shares": true,
+    "negative_control_ranks_expected_clean": [
+      0
+    ],
+    "rows_per_scoring_rank": {
+      "rank0000": 208,
+      "rank0001": 176
+    }
+  },
+  "cost": {
+    "h100_active": 2,
+    "h100_billed": 2,
+    "su_charged": 3.371,
+    "su_max": 8.0
+  },
+  "data_parallel": {
+    "dense_dp": 1,
+    "rank_samples_disjoint": false,
+    "ranks_with_rows": 2,
+    "samples_by_rank": {
+      "rank0000": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ],
+      "rank0001": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ]
+    },
+    "trained_ranks": [
+      0
+    ]
+  },
+  "engine": {
+    "requests_served_by_replica_per_step": {
+      "94848": {
+        "1": 4,
+        "2": 4
+      },
+      "94849": {
+        "1": 4,
+        "2": 4
+      }
+    },
+    "row_workers": 2,
+    "topology": {
+      "DP": 1,
+      "EP": 1,
+      "PP": 1,
+      "TP": 1,
+      "num_engines": 2
+    },
+    "weight_versions_applied_by": {
+      "ebff1effac46420eb695ab07e457d79e:00000000000000000001": 2,
+      "ebff1effac46420eb695ab07e457d79e:00000000000000000002": 2,
+      "ebff1effac46420eb695ab07e457d79e:00000000000000000003": 2
+    },
+    "workers": 2
+  },
+  "evidence": {
+    "attempt_sha256sums": "445344a3975bb8bb5bfafcc49389b71c5dfddc942074e6a8f652e42cdd62dae7",
+    "gate_json_sha256": "778c6f745c9e87bb7e6347cdbfca5e0e5eb96a0454d6ca332ae0d7bc3cb15ced",
+    "local_copy": "IsoExec/test_examples/parallelism/attempts/<case>/<attempt>/ (git-excluded)",
+    "ocean_mirror": "$PROJECT/hpc/parallelism-evidence/2026-09-17-parallelism/T06/T06-a01"
+  },
+  "expert_parallel": null,
+  "hardware": {
+    "cuda": "13.0",
+    "gpus": [
+      "GPU-c6edb341-aeb7-f418-7953-9d0b8a495a48, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-5330168e-3508-8d50-90fb-385fb1f7e444, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB"
+    ],
+    "node": "w010",
+    "packages": {
+      "megatron-core": "0.20.0+b3393bbb0",
+      "nvidia-cutlass-dsl": "4.5.2",
+      "ray": "2.51.1",
+      "transformers": "5.16.1",
+      "vllm": "0.28.0"
+    },
+    "torch": "2.13.0+cu130"
+  },
+  "lifecycle": {
+    "changed_weights": [
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.embed_tokens.weight",
+          "model.layers.0.mlp.down_proj.weight",
+          "model.layers.0.mlp.gate_proj.weight",
+          "model.layers.0.mlp.up_proj.weight",
+          "model.layers.0.self_attn.k_proj.bias",
+          "model.layers.0.self_attn.k_proj.weight",
+          "model.layers.0.self_attn.o_proj.weight"
+        ],
+        "changed_tensors": 42,
+        "common_tensors": 51,
+        "from": "W0",
+        "lm_head_or_embed_changed": true,
+        "to": "W1"
+      },
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.embed_tokens.weight",
+          "model.layers.0.mlp.down_proj.weight",
+          "model.layers.0.mlp.gate_proj.weight",
+          "model.layers.0.mlp.up_proj.weight",
+          "model.layers.0.self_attn.k_proj.bias",
+          "model.layers.0.self_attn.k_proj.weight",
+          "model.layers.0.self_attn.o_proj.weight"
+        ],
+        "changed_tensors": 42,
+        "common_tensors": 51,
+        "from": "W1",
+        "lm_head_or_embed_changed": true,
+        "to": "W2"
+      }
+    ],
+    "grad_norms": [
+      6.433132171630859,
+      5.145120143890381
+    ],
+    "iterations": 2,
+    "optimizer_calls": 2,
+    "weight_sync": [
+      {
+        "acks": [
+          {
+            "applied": "62d78ff40c3f3cdeb65c143eee4b0fae807ae3aede6edcc33e9662c5f2268a99",
+            "pid": "95664",
+            "source": "62d78ff40c3f3cdeb65c143eee4b0fae807ae3aede6edcc33e9662c5f2268a99"
+          },
+          {
+            "applied": "62d78ff40c3f3cdeb65c143eee4b0fae807ae3aede6edcc33e9662c5f2268a99",
+            "pid": "95663",
+            "source": "62d78ff40c3f3cdeb65c143eee4b0fae807ae3aede6edcc33e9662c5f2268a99"
+          }
+        ],
+        "sent": [
+          "62d78ff40c3f3cdeb65c143eee4b0fae807ae3aede6edcc33e9662c5f2268a99"
+        ],
+        "version": "ebff1effac46420eb695ab07e457d79e:00000000000000000001"
+      },
+      {
+        "acks": [
+          {
+            "applied": "266ba9fab94747cddbae834967a1a449c389cd73a118dc9dde42cf136cff14d4",
+            "pid": "95664",
+            "source": "266ba9fab94747cddbae834967a1a449c389cd73a118dc9dde42cf136cff14d4"
+          },
+          {
+            "applied": "266ba9fab94747cddbae834967a1a449c389cd73a118dc9dde42cf136cff14d4",
+            "pid": "95663",
+            "source": "266ba9fab94747cddbae834967a1a449c389cd73a118dc9dde42cf136cff14d4"
+          }
+        ],
+        "sent": [
+          "266ba9fab94747cddbae834967a1a449c389cd73a118dc9dde42cf136cff14d4"
+        ],
+        "version": "ebff1effac46420eb695ab07e457d79e:00000000000000000002"
+      },
+      {
+        "acks": [
+          {
+            "applied": "d6356a5d475604850b6e9c173cb348aaf58024408a4cf878018fb7906c357152",
+            "pid": "95664",
+            "source": "d6356a5d475604850b6e9c173cb348aaf58024408a4cf878018fb7906c357152"
+          },
+          {
+            "applied": "d6356a5d475604850b6e9c173cb348aaf58024408a4cf878018fb7906c357152",
+            "pid": "95663",
+            "source": "d6356a5d475604850b6e9c173cb348aaf58024408a4cf878018fb7906c357152"
+          }
+        ],
+        "sent": [
+          "d6356a5d475604850b6e9c173cb348aaf58024408a4cf878018fb7906c357152"
+        ],
+        "version": "ebff1effac46420eb695ab07e457d79e:00000000000000000003"
+      }
+    ]
+  },
+  "model": {
+    "repo": "XiaomiMiMo/MiMo-7B-RL",
+    "revision": "6299b5a2c45daf0c429285c92b8e61a5bd011c0d",
+    "safetensors_sha256": {
+      "model.safetensors": "e2626a094f701c88a8bea6d47d97343b07c9919c57b6c65d91d2f11c5a558e5c"
+    },
+    "tie_word_embeddings": false,
+    "tokenizer_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+    "vocab_size": 151680
+  },
+  "negative_control": {
+    "injection": {
+      "after_u32": 3243705441,
+      "before_u32": 3243705440,
+      "response_token_index": 0,
+      "sample_index": 0,
+      "vocab_index": 100000
+    },
+    "kind": "one-bit flip of a non-sampled engine vocabulary entry before dispatch",
+    "other_ranks_compared_clean": [
+      0
+    ],
+    "refused_before_optimizer": true,
+    "refusing_ranks": [
+      1
+    ]
+  },
+  "observations": {
+    "note": "SkyRL's training-step forward (policy_train) reports the max absolute difference between the rollout sampled logprob and the trainer's per-token logprob; the certified bit-exact evidence is the pre-update scoring forward's full rows. A nonzero value here is a separate, disclosed observation about the per-token training path, not a failure of the full-distribution gate.",
+    "stage_seconds_in_log_order": {
+      "compute_advantages_and_returns": [
+        0.04,
+        0.0
+      ],
+      "convert_to_training_input": [
+        0.56,
+        0.15,
+        0.14
+      ],
+      "fwd_logprobs_values_reward": [
+        27.92,
+        34.02,
+        10.79
+      ],
+      "generate": [
+        160.38,
+        105.44,
+        98.79
+      ],
+      "init_weight_sync_state": [
+        0.82,
+        0.71
+      ],
+      "log_train_results": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "policy_train": [
+        13.05,
+        0.35
+      ],
+      "postprocess_generator_output": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "save_hf_model": [
+        1.74,
+        1.78
+      ],
+      "step": [
+        189.03,
+        155.82,
+        112.77
+      ],
+      "sync_weights": [
+        0.71,
+        0.17,
+        1.22,
+        0.23
+      ],
+      "train_critic_and_policy": [
+        13.07,
+        0.35
+      ]
+    },
+    "training_step_sampled_logprob_abs_diff_max_per_step": [
+      0.0,
+      0.0
+    ]
+  },
+  "pipeline_parallel": null,
+  "placement": {
+    "asymmetric_colocation": false,
+    "colocate_all": true,
+    "engine_gpus": 2,
+    "partition": "GPU-shared",
+    "physical_h100": 2,
+    "policy_gpus": 2
+  },
+  "requested_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 1,
+      "num_engines": 2
+    },
+    "trainer": {
+      "CP": 2,
+      "EP": 1,
+      "ETP": 1,
+      "PP": 1,
+      "SP": false,
+      "TP": 1,
+      "dense_DP": 1
+    }
+  },
+  "resolved_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 1,
+      "num_engines": 2
+    },
+    "trainer": {
+      "CP": 2,
+      "EP": 1,
+      "ETP": 1,
+      "PP": 1,
+      "SP": false,
+      "TP": 1,
+      "dense_DP": 1
+    }
+  },
+  "schema_version": 1,
+  "scope_limits": [
+    "2 H100, Bisect case (run only on failure of C6/C7/C8): trainer CP=2 alone on A-tiny, two GPUs, two TP=1 engines; eager mode, synthetic checksum reward, two bounded iterations",
+    "no claim about production models, any topology other than the one named here, CUDA graphs, resume, or throughput"
+  ],
+  "slurm": {
+    "elapsed": "00:50:34",
+    "exit_code": "0:0",
+    "job_id": 46457620,
+    "partition": "GPU-shared",
+    "state": "COMPLETED",
+    "walltime": "02:00:00"
+  },
+  "source": {
+    "IsoExec": "bcd830c8fe19c534c81528b36a921b54443be326",
+    "IsoExec_tree": "91a076cf1cc318e533ef68ecb4edceae92489cf2",
+    "SkyRL": "945b3cffd0395d0d16f60734cb9c61f76059158d",
+    "SkyRL_tree": "a4e6d91dbbab650ad3860d6408be3e6d507c4076"
+  },
+  "status": "PASS",
+  "tensor_parallel": null
+}
