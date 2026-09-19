@@ -6,16 +6,16 @@ import os
 import time
 from pathlib import Path
 
-os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':16:8'
-os.environ['CUBLASLT_WORKSPACE_SIZE'] = '1'
-import torch
-import torch.distributed as dist
-from isoexec.ops.mm import batch_invariant_install, mm_fwd_scope
-
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--out', type=Path, required=True)
+parser.add_argument('--startup', choices=['early-pin', 'early-pin-host', 'host-order'], default='early-pin',
+                    help='Original early-pin probe, full host with early pins, or production host order with pins initially absent')
+parser.add_argument('--startup-only', action='store_true', help='Record effective settings after installation, then exit')
+parser.add_argument('--model', default='/mnt/local_storage/isoexec-bringup/models/Qwen3.5-35B-A3B-Base')
 parser.add_argument('--token-range', '--tokenrange', type=int, nargs=2,
                     metavar=('FIRST', 'LAST'), help='Inclusive token-count sweep')
+parser.add_argument('--token-counts', type=int, nargs='+', help='Explicit positive token counts; exclusive with token-range')
+parser.add_argument('--save-token-counts', type=int, nargs='+', default=[], help='Save rank0 exact operands and first dW for these counts')
 parser.add_argument('--repeats', type=int, default=20)
 parser.add_argument('--layouts', nargs='+', choices=['production', 'offset-alignment', 'padded-leading-dim'],
                     default=['production', 'offset-alignment', 'padded-leading-dim'])
@@ -27,10 +27,26 @@ if args.repeats < 1 or args.progress_interval < 1:
     parser.error('repeats and progress-interval must be positive')
 if args.token_range and not 1 <= args.token_range[0] <= args.token_range[1]:
     parser.error('token-range must satisfy 1 <= FIRST <= LAST')
-token_counts = (range(args.token_range[0], args.token_range[1] + 1) if args.token_range else
+if args.token_counts and (args.token_range or any(n < 1 for n in args.token_counts)):
+    parser.error('token-counts must be positive and cannot accompany token-range')
+token_counts = args.token_counts or (range(args.token_range[0], args.token_range[1] + 1) if args.token_range else
                 [1, 17, 128, 511, 1024, 2048, 4096, 8192, 10240, 16384])
+if any(n not in token_counts for n in args.save_token_counts):
+    parser.error('save-token-counts must be present in the sweep')
 if args.inject_rank is not None and args.inject_token_count not in token_counts:
     parser.error('inject-token-count must be present in the sweep')
+workspace_keys = ('CUBLAS_WORKSPACE_CONFIG', 'CUBLASLT_WORKSPACE_SIZE')
+if args.startup == 'host-order':
+    for key in workspace_keys:
+        os.environ.pop(key, None)
+else:
+    os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':16:8'
+    os.environ['CUBLASLT_WORKSPACE_SIZE'] = '1'
+initial_workspace_env = {key: os.environ.get(key) for key in workspace_keys}
+import torch
+import torch.distributed as dist
+from isoexec.ops.mm import batch_invariant_install, mm_fwd_scope
+
 root = args.out.resolve()
 if not root.is_relative_to(Path('/mnt/local_store').resolve()):
     raise ValueError('Output must be below /mnt/local_store')
@@ -40,7 +56,28 @@ torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
 dist.init_process_group('nccl', device_id=torch.device('cuda', int(os.environ['LOCAL_RANK'])))
 if args.inject_rank is not None and not 0 <= args.inject_rank < dist.get_world_size():
     raise ValueError('inject-rank is outside the process group')
-batch_invariant_install.install()
+if args.startup == 'early-pin':
+    batch_invariant_install.install()
+else:
+    from isoexec.runtimes.eager.host import install_trainer_kernels
+
+    install_trainer_kernels(args.model)
+# Do not call these getters before installation: their first read can itself
+# initialize Torch's cached parsers and alter the startup order under test.
+startup = {
+    'mode': args.startup,
+    'initial_workspace_env': initial_workspace_env,
+    'final_workspace_env': {key: os.environ.get(key) for key in workspace_keys},
+    'effective_cublas_workspace_bytes': torch.backends.cuda.cublas_workspace_size(),
+    'effective_cublaslt_workspace_bytes': torch.backends.cuda.cublaslt_workspace_size(),
+    'preferred_blas': str(torch.backends.cuda.preferred_blas_library()),
+    'unified_workspace_env': os.environ.get('TORCH_CUBLASLT_UNIFIED_WORKSPACE'),
+}
+(root / f'startup-r{rank}.json').write_text(json.dumps(startup, indent=2))
+if args.startup_only:
+    dist.barrier()
+    dist.destroy_process_group()
+    raise SystemExit(0)
 torch.set_num_threads(1)
 mm, _ = mm_fwd_scope.make_scoped_impls()
 calls = []
@@ -73,7 +110,7 @@ summary = {'rank': rank, 'torch': torch.__version__, 'git': torch.version.git_ve
            'blas': str(torch.backends.cuda.preferred_blas_library()),
            'tf32': torch.backends.cuda.matmul.allow_tf32,
            'precision': torch.get_float32_matmul_precision(),
-           'arguments': vars(args) | {'out': str(root)}, 'cases': []}
+           'arguments': vars(args) | {'out': str(root)}, 'startup': startup, 'cases': []}
 start = time.monotonic()
 total = 0
 bad = 0
@@ -144,6 +181,10 @@ for tokens in token_counts:
             bad += bool(cross_bad or repeat_bad or nonfinite)
             del trash, out, reference
         case['sha256'] = hashlib.sha256(first.cpu().numpy().tobytes()).hexdigest()
+        if rank == 0 and tokens in args.save_token_counts:
+            torch.save({'a': a.cpu(), 'b': b.cpu(), 'dw': first.cpu(),
+                        'case': case, 'startup': startup},
+                       root / f'snapshot-m{tokens}-{layout}.pt')
         summary['cases'].append(case)
         case_log.write(json.dumps(case) + '\n')
         if rank == 0 and (len(summary['cases']) % args.progress_interval == 0 or case.get('first_fault')):

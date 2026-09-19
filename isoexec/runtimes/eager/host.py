@@ -59,6 +59,10 @@ from ...schema import Mlp as MlpSpec
 # The production trainer flag set at TP=1/EP=1 (== examples/validation/record_oracle_trace.py
 # ORACLE_ENV, frozen in the oracle's env.json). Applied with setdefault by install_trainer_kernels.
 TRAINER_ENV: dict[str, str] = {
+    # ATen caches these on first native GEMM, including the installer's self-check.
+    # Fresh framework actors must inherit them before importing numerical runtimes.
+    "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+    "CUBLASLT_WORKSPACE_SIZE": "1",
     "ISOEXEC": "1",
     "ISOEXEC_LOCAL_SPEC": "1",
     "ISOEXEC_PIK": "1",

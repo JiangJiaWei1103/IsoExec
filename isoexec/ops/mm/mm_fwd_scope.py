@@ -27,8 +27,9 @@ graph task. Fail-closed: if that hook cannot be installed, the scoping is not in
 THE cuBLAS FALLTHROUGH is the ``.out`` overload. Calling ``torch.mm`` from inside an ``aten::mm``
 CUDA kernel recurses, and dispatch-key exclusion has no fallback for ``aten::mm.out``; but
 ``lib.impl("aten::mm", ...)`` registers the ``default`` overload only, so ``aten::mm.out`` still
-reaches ATen's native cuBLAS kernel. ``CUBLAS_WORKSPACE_CONFIG`` is already pinned process-wide, so
-the fallthrough is non-split-K and deterministic.
+reaches ATen's native cuBLAS kernel. The host pins workspace settings before this install's native
+self-check, and the reduction installer verifies the effective cached sizes. These settings limit
+native algorithm selection; they do not by themselves prove non-split-K or cross-rank determinism.
 
 INSTALL ORDER for the bmm half is the opposite of mm's: vLLM's ``enable_batch_invariant_mode``
 registers ``aten::bmm`` unconditionally and runs LATER than the mm install site, so a scoped bmm
