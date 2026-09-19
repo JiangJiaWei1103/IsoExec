@@ -1,12 +1,14 @@
 # Trainer router replicas diverge after an optimizer batch
 
-Status: confirmed replica inconsistency; numerical cause and causal fix still under investigation. Production has not been relaunched.
+Status: confirmed replica inconsistency; numerical cause and causal fix still under investigation. The diagnostic relaunch [sckdzlus](https://wandb.ai/zander-jiang/qwen3.5-35b-dapo/runs/sckdzlus), from runtime commit `89931e9`, exited 1 at 19:02 UTC after its first rollout: mapped-binary provenance tried to open a deleted Triton library path literally. It reached neither the first logprob gate nor an optimizer update. All GPUs were released; the recorder fix and a separate cuBLAS startup-order discrepancy are under validation. Fifty successful production steps remain outstanding.
 
 ## Observed failure
 
 The diagnostic production run [avoueh70](https://wandb.ai/zander-jiang/qwen3.5-35b-dapo/runs/avoueh70), configured from reference run 4jb7eaem, refused while preparing sync version 13 on 2026-09-19 at 16:53 UTC. This sync follows training batch 12. Batch 12 passed the exact engine/trainer logprob gate and finished optimizer work; the subsequent sync refused before final batch 12 metrics were logged. W&B retains 11 completed steps. Driver exited 1 and released all 8 GPUs. W&B's `finished` state is not a successful-run verdict.
 
-The newly added source-provenance check identified one conflicting logical fragment: `lm.layers.1.mlp.router.weight`, FP32 [256,2048], 2 MiB. Ranks 2/6 agree with each other; ranks 0/1/3/4/5/7 agree on another value. Two separately executed resident hash captures confirm the same split. Step 12 sync and scoring had equal router replicas. Thirty of 32 64KiB chunks differ, but hashes cannot recover numerical magnitude or changed-element count. Majority agreement does not establish which value is correct.
+The newly added source-provenance check identified one conflicting logical fragment: `lm.layers.1.mlp.router.weight`, FP32 [256,2048], 2 MiB. Ranks 2/6 agree with each other; ranks 0/1/3/4/5/7 agree on another value. Two separately executed resident hash captures confirm the same split. Step 12 sync and scoring had equal router replicas. Thirty of 32 64KiB chunk fingerprints differ. The [fingerprint audit](step13-investigation/fingerprint-sparsity-audit.md) establishes at least 44 changed bytes across at least 30 FP32 elements, but cannot recover numerical magnitude, exact changed-element count, or sparsity. Majority agreement does not establish which value is correct.
+
+The [replica-coverage audit](step13-investigation/replica-coverage.md) qualifies this localization: 251,904 fragments have one source owner, 4,240 have two DP copies, and only 220 have eight copies. One detected router disagreement does not establish that every other update was correct.
 
 The mismatch exists in trainer memory before numerical reshard extraction, transport or engine generation. It cannot be directly attributed to engine KV/GDN state in this run. A router-weight difference could alter near-tied expert choices and contaminate a few sequence histories, fitting the historical logprob symptom; historical causal identity remains unproven.
 
@@ -42,7 +44,7 @@ This fixes recompute scope selection but is **not yet established as the cause o
 
 The [native router dW sweep](step13-investigation/router-dw-all-k-report.md) also passes every token count 1–10,240, twice on eight GPUs: 163,840 outputs and zero differences/nonfinite values. A one-bit negative control was detected and saved exactly. This narrows reproducible shape-dependent GEMM defects; it does not establish that rare runtime corruption is absent.
 
-A new isolated snapshot, `IsoExec-checkpoint-fix`, contains exactly the five files changed by the checkpoint and source-dump commits. Its other 787 files match the failed snapshot byte for byte. The failed snapshot remains unchanged. At the user’s request, the replay bundle and reviewed fixes have now been ported to live branch `fix/refusal-replay-router`, after preserving the original live work in commit `c117efe`. Cleanup commits A–F were not applied. No production relaunch has occurred.
+A new isolated snapshot, `IsoExec-checkpoint-fix`, contains exactly the five files changed by the checkpoint and source-dump commits. Its other 787 files match the failed snapshot byte for byte. The failed snapshot remains unchanged. At the user’s request, the replay bundle and reviewed fixes have now been ported to live branch `fix/refusal-replay-router`, after preserving the original live work in commit `c117efe`. Cleanup commits A–F were not applied. The diagnostic relaunch started on 2026-09-19 at 18:34 UTC after the new boundary checks passed CPU and native GPU validation.
 
 ## Next required evidence
 

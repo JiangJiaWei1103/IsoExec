@@ -67,6 +67,7 @@ def main():
                 "trainer_faults": trainer["observed_faults"],
                 "refusals": current["refusal_lines"],
                 "exit": current["exit"],
+                "terminal_error": current["terminal_error"],
                 "trainer_pending_reads": trainer["pending_reads_retry_next_poll"],
                 "success": bool(
                     current["local_success"]

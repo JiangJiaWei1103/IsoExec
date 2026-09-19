@@ -7,6 +7,39 @@ import re
 from pathlib import Path
 
 
+def terminal_error(log, exited):
+    """Select the terminal traceback, excluding config dumps and late startup warnings."""
+    failures = list(re.finditer(r"Training failed at step (\d+) with ([^:\n]+):", log))
+    if failures:
+        failure = failures[-1]
+        result = {"step": int(failure[1]), "training_exception": failure[2]}
+        tail = log[failure.end() :]
+    elif exited and exited.get("exit_code") not in (None, 0) and "Traceback (most recent call last):" in log:
+        result = {"step": None, "training_exception": None}
+        tail = log.rsplit("Traceback (most recent call last):", 1)[1]
+    else:
+        return None
+    exception = re.compile(
+        r"^((?:[A-Za-z_]\w*\.)*(?:[A-Za-z_]\w*Error|[A-Za-z_]\w*Exception|"
+        r"Refusal|Exception|Error|SystemExit|KeyboardInterrupt)(?:\([^)]*\))?):\s*(.*)$"
+    )
+    for line in tail.splitlines():
+        line = re.sub(r"^\([^)]*\bpid=\d+[^)]*\)\s*", "", line)
+        match = exception.match(line)
+        if match:
+            # Only one exception line is retained; never include adjacent traceback/config lines.
+            message = re.sub(r"https?://[^\s\"']+", "[URL omitted]", match[2])
+            message = re.sub(
+                r"(?i)\b((?:[\w-]*[_-])?(?:api[_-]?key|token|secret|password|authorization))"
+                r"[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+                r"\1=[REDACTED]",
+                message,
+            )
+            message = re.sub(r"(?i)\bBearer\s+\S+|\b(?:wandb_v1_|sk-|hf_)[A-Za-z0-9_-]+", "[REDACTED]", message)
+            result.update(exception=match[1], message=message[:800])
+    return result
+
+
 def status(run, *, target_steps=50, expected_ranks=8):
     run = run.resolve()
     path = run / "run.log"
@@ -46,6 +79,7 @@ def status(run, *, target_steps=50, expected_ranks=8):
         "refusal_line_count": len(refusals),
         "phase": phases[-1] if phases else None,
         "pending_reads": pending,
+        "terminal_error": terminal_error(log, exited),
     }
     urls = re.findall(r"https://wandb.ai/([^/\s]+)/([^/\s]+)/runs/([a-zA-Z0-9]+)", log)
     if urls:
@@ -57,6 +91,7 @@ def status(run, *, target_steps=50, expected_ranks=8):
         and stopped
         and result["training_done_logged"]
         and not result["unclean_engine_steps"]
+        and not result["terminal_error"]
         and not refusals
         and not pending
         and int(stopped[-1]) >= target_steps >= 50

@@ -2,7 +2,7 @@
 
 Start with the [current bug report](BUG-REPORT-router-replica-divergence.md). Production `avoueh70` passed 12 logprob gates, then refused at sync version 13 because one trainer router tensor disagreed across replicas. Eleven completed steps reached W&B. The numerical cause remains unresolved, and a successful 50-step production run is still outstanding. The checkpoint-binding correction is a confirmed wiring fix, not a demonstrated causal fix.
 
-These reports were migrated at the user’s request to live branch `fix/refusal-replay-router`, after the original live work was preserved in `c117efe`. This directory contains durable reports and one small per-cycle table. Cleanup A–F was not imported. Production has not been relaunched. Full-model short and near-10,240-token backward tests now pass through real optimizer updates. The exhaustive 1–10,240-token native router dW sweep also passes. These bounded tests do not reproduce the historical divergence. The live port passed 163 CPU tests.
+These reports were migrated at the user’s request to live branch `fix/refusal-replay-router`, after the original live work was preserved in `c117efe`. This directory contains durable reports and one small per-cycle table. Cleanup A–F was not imported. Diagnostic relaunch [sckdzlus](https://wandb.ai/zander-jiang/qwen3.5-35b-dapo/runs/sckdzlus) exited before its first logprob gate because the provenance recorder could not read a deleted mapped Triton library. That diagnostic failure and a separate cuBLAS startup-order discrepancy are being investigated; 50 successful steps and the numerical cause remain unverified. Full-model short and near-10,240-token backward tests now pass through real optimizer updates. The exhaustive 1–10,240-token native router dW sweep also passes. These bounded tests do not reproduce the historical divergence. The live port passed 163 CPU tests.
 
 ## Validation and the observed failure
 
@@ -13,6 +13,10 @@ These reports were migrated at the user’s request to live branch `fix/refusal-
 | [Weight-sync report](WEIGHT-SYNC-REPORT.md) | 52 cycles: two controls and 50 clean uninjected cycles; sampled wake-check limitation. |
 | [All weight-sync cycles](sync52_level2-per-cycle.tsv) | Per-cycle comparison, mismatch, ULP, packed-buffer and epoch results. |
 | [Source-provenance audit](step13-provenance-causal-audit.md) | Exact saved fingerprints, affected router range and evidence-loss limitation. |
+| [Fingerprint difference audit](step13-investigation/fingerprint-sparsity-audit.md) | Rigorous lower bounds; saved fingerprints cannot establish sparse corruption. |
+| [Native dW execution context](step13-investigation/native-dw-context-audit.md) | Workspace startup order, backend recovery paths and historical evidence. |
+| [Post-update lifetime audit](step13-investigation/post-update-lifetime-audit.md) | Native optimizer completion, offload ownership and next-sync interval. |
+| [Replica coverage](step13-investigation/replica-coverage.md) | Distinguishes one detected inconsistency from correctness of unique-owner or DP-gathered updates. |
 | [Router trainer/update audit](step13-router-trainer-audit.md) | Rank-6 update ownership, DP propagation and native optimizer ordering. |
 | [Router numerical audit](step13-router-numerics-audit.md) | Full FP32 replica semantics, backward provider and 4,800-call native dW probe. |
 | [Native optimizer test](step13-investigation/optimizer-probe-report.md) | 128 controlled updates and a detected gradient bit-flip control; [method](step13-investigation/optimizer-probe-README.md). |
