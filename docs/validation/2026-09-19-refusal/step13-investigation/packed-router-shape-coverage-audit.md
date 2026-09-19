@@ -1,6 +1,6 @@
 # Packed router GEMM shape coverage correction
 
-Read-only source/log review; no runtime imports, GPU work or live source edits. The earlier all-K probe's description as covering the entire production token-count range was incorrect. It covered K1–10240; production's router gradient GEMM reduces over total packed tokens, often around20000, with an additional padding allowance.
+The initial source/log review below identified a coverage gap; completed GPU follow-up is recorded afterward. The earlier all-K probe's description as covering the entire production token-count range was incorrect. It covered K1–10240; production's router gradient GEMM reduces over total packed tokens, often around20000, with an additional padding allowance.
 
 ## Exact source path
 
@@ -36,4 +36,28 @@ Independent extracted metadata is `packed-router-shape-evidence.json` alongside 
 - Actual single-MoE backward probe: base maximum8192 plus at most17 DP/micro offsets; checkpoint variant similarly short.
 - Controlled native optimizer tests exercised full router parameter/buffer geometry using supplied gradients, not router GEMMs of production packed T.
 
-The `router-dw-all-k-report.md` title and interpretation have now been corrected after the failed production run released its GPUs. This reopens an untested native GEMM shape range; it is not evidence that any shape is nondeterministic or caused the historical rank2/6 split. No additional test was launched during this review.
+The `router-dw-all-k-report.md` title and interpretation were corrected after the failed production run released its GPUs. The source review identified an untested native GEMM shape range; it did not establish a nondeterministic shape or the historical rank2/6 cause. The follow-up below subsequently tested that range.
+
+
+## Completed expanded native dW sweeps
+
+Both immutable-source contexts passed every K=10241–21504, inclusive, with production layout and two repeats on all eight GPUs. Each context covers 11,264 cases and 22,528 compared outputs per rank; combined, this is **360,448 outputs with zero direct cross-rank/repeat differences and zero nonfinite values**. Both jobs exited 0, final coverage validators passed, and GPUs were released.
+
+| Context | Source commit | Startup | Effective cuBLAS / cuBLASLt workspace, verified on all eight ranks |
+|---|---|---|---|
+| Historical | `dfc0a2e1bab29b7ce4fba8ce28a326b9a947a81d` | `host-order` | 32 MiB / 1 MiB |
+| Fixed workspace | `8f5b8300e08caa277d55d242ee2b80aa4032bef1` | `early-pin-host` | 128 KiB / 1 KiB |
+
+The current probe/launcher ran against these archived sources through `--source`, with separate fresh source-private caches. The historical archive is necessary: today's fixed host would not recreate the old cached workspace state merely by selecting `host-order`. The fixed archive excludes the then-in-progress norm correction. Source/archive/tool SHA-256 receipts and exact commands are retained externally.
+
+Within each context, the probe compares every FP32 output's integer bit pattern against rank0 and its own first repeat; these are direct comparisons, not custom fingerprints. Rank0 sweep-body times were 64.00 seconds historical and 68.19 seconds fixed. The first-output raw-byte SHA-256 differs between contexts at all 11,264 K values, while each context is internally consistent. Full cross-context output tensors were not saved, so the sweep does not quantify those differences or identify which context caused the historical router divergence.
+
+Together with the earlier K1–10240 sweeps, this closes the **enumerated K coverage gap up to the conservative configured bound**, not the full-model execution-history gap. Inputs remain synthetic; packing determines this GEMM's K but the probe does not recreate historical backward operands, accumulation, Adam state or stream history. No historical router replica divergence was reproduced.
+
+Evidence: `/mnt/local_store/refusal-work-20260919/router-dw-expanded/report.md`, `prepared.json`, `{historical,fixed}-verified.json`, `cross-context.json`, and the two complete output directories and logs. All artifacts remain external.
+
+## Separate normalization defect and remaining validation
+
+Production `xzs2m2p4` passed its first logprob gate but refused before optimizer update1 because the 81 complete replicated normalization gradients disagreed. Saved FP32 tensor values and a direct GPU reproducer establish an unordered atomic weight-gradient reduction defect. Commit `dc9f753` replaces atomic accumulation with disjoint block partials followed by a fixed-order FP32 reduction, without adding TP averaging or relaxing comparisons. The correction passes direct replica/repeat controls and 69 GPU plus 8 CPU tests; see [the defect/fix report](norm-backward-replica-fix.md).
+
+That confirmed norm defect is separate from this router shape-coverage result. Its relationship to historical step13 router-weight divergence remains unproven. Full-model validation at 20,480 and 21,504 packed tokens passed on all eight ranks, capturing all complete replicated gradients including norms and completing native CPU Adam. See [full-model validation](full-model-backward-report.md). **Fifty successful production steps remain outstanding.**

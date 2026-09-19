@@ -30,4 +30,6 @@ The no-weight regression exercises raw gated forward/backward. An existing publi
 
 All kernel reproduction, source/library identities and logs are under `/mnt/local_store/refusal-work-20260919/norm-dw-fix/`, including `verified-summary.json`, `baseline-regression.log` and `final-tests-v2.log`.
 
-No new production run has been launched after this refusal. The required50 successful production steps remain outstanding.
+The expanded full-model test passed with 20,480 and 21,504 packed tokens on all eight GPUs: 1,523 captures per rank per microbatch, all complete gradients and valid finalized owned intervals equal, and one successful CPU Adam update with finite gradient norm 7.01155567. All 40 post-update router weights matched within TP groups. The process exited 0 and released every GPU. See [the full-model report](full-model-backward-report.md) for scope and limits.
+
+The [causal-chain audit](norm-router-causal-chain.md) explains why this defect could seed later router drift, but would require an unobserved model-visible norm-weight difference between historical syncs. A clean corrected run cannot establish that missing history. The required 50 successful production steps remain outstanding.
