@@ -4,20 +4,29 @@ Last updated: 2026-09-18 22:28Z (offline) by Claude (Fable 5.1). Written so ANY 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-18T23:14:59Z; the laptop was offline 22:28Z-22:45Z, nothing was lost)
+## RESUME HERE (rewritten 2026-09-19T00:41:48Z)
 
-Everything is committed and pushed (IsoExec `150c353`+, SkyRL `4c4c6a47`). Re-check `squeue -u hchen61` first.
+Everything is committed and pushed (IsoExec `2033484`+, SkyRL `4c4c6a47`). Every implemented axis has passed on 1-4 GPUs.
+Only the two 8-GPU composites are left; Slurm estimates their start at 2026-09-19 ~14:25 cluster time (slow GPU partition).
 
-| Attempt | Slurm | run_id | GPUs | State at 23:14Z | What it proves |
+| Attempt | Slurm | run_id | GPUs | State at 00:41Z | What it proves |
 |---|---|---|---|---|---|
-| C8-a01 | 46384246 | 34d61351ea804249 | 8 | PENDING | LARGEST: TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 |
-| C4-a02 | 46378822 | 8eca444b97374346 | 8 | PENDING | TP2+SP x PP2 x DP2 + 2 engines TP2 |
-| I01-a04 | 46396392 | 5307ef50571942e7 | 3 | RUNNING since 23:57Z | non-colocated engine TP2: same fix |
-| I06-a02 | 46396292 | e5f41efe8f5647bd | 3 | RUNNING since 23:45Z: OWNER lines [0,8)/[8,16), W1 applied by both DP ranks, negative control refused with mismatch_count=1 | first engine-EP run (DP2 x EP2); a01 showed vLLM's lockstep DP core starts |
+| C8-a01 | 46384246 | 34d61351ea804249 | 8 | PENDING (staged IsoExec e6fc62a / SkyRL 4c4c6a47) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
+| C4-a02 | 46378822 | 8eca444b97374346 | 8 | PENDING (staged IsoExec e6fc62a / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (model M) |
 
-NOTE: C8-a01, C4-a02, C9-a01 and C6-a02 were staged BEFORE the NCCL-receive fix; they are COLOCATED (CUDA IPC), which
-never used that path, so they do not need a restage. Ocean is at 46 GB used (54 GB free): close to the 50 GB floor --
-see "Open decisions" about deleting failed attempts' run outputs.
+Both are COLOCATED (CUDA IPC): the later non-colocated / engine-EP fixes do not touch their path, so no restage is needed.
+When they finish: section 4 step 1. If C8 fails, its parts C6 (TP2+SP x CP2) and C7 (PP2 x CP2) and C5 (engine TP2 x PP2)
+have ALL passed on their own, so look first at what only C8 has: CP x PP x TP together, and two staged engines at once.
+
+TWO THINGS NEED THE USER:
+1. `cd /Users/future-outlier/code/NovaSky-AI/hpc-tools && ./skyrl-isoexec login` -- the DTN ssh socket died in the 22:28Z
+   network drop (the login socket survived). Until then big downloads fail ("scp: Connection closed"). I06-a02 and I01-a04
+   were therefore verified ON OCEAN (`tools/ops/remote_verify.sh`: verifier inside the container + hard-link mirror + small
+   JSONs fetched); their full local copies are pending: after the login run
+   `bash tools/retrieve_attempt.sh e5f41efe8f5647bd 46396292 I06 I06-a02` and
+   `bash tools/retrieve_attempt.sh 5307ef50571942e7 46396392 I01 I01-a04` (see `attempts/*/LOCAL-COPY-PENDING.txt`).
+2. Ocean is at 45.6 GB used of 100 GB (54 GB free, floor 50 GB). Each 8-GPU attempt adds ~1.5-2.5 GB. Failed attempts'
+   run outputs are still on Ocean (I deleted nothing): decide whether `runs/<failed run>/output` may be removed.
 
 ## 0. 快速摘要（給使用者）
 
@@ -26,8 +35,9 @@ see "Open decisions" about deleting failed attempts' run outputs.
 - 已 PASS：B-D、T04（DP2）、ULP、T01（TP2）、B-M（MoE 單卡）、**C1**（TP2+SP×PP2 + engine TP2）、**C2**（TP2+SP×DP2、EP4、2 engines）、
   **C7**（trainer PP2×CP2 + engine TP2×PP2，第一個 CP 與第一個 engine PP 的 PASS）、
   **C5**（trainer TP2+SP×PP2 + engine TP2×PP2，V2 runner 修正後 PASS）、
-  **C9**（expert DP：TP2+SP×DP2、EP2，第一個 expert-DP PASS）、**I04**（non-colocated 2 replicas，第 8 次 PASS）、**C6**（TP2+SP×CP2 + 2 engines TP2）。
-- 正在跑／排隊：I06-a02、I01-a04（running）；C8-a01、C4-a02（pending，8 卡 queue 很慢）。
+  **C9**（expert DP：TP2+SP×DP2、EP2，第一個 expert-DP PASS）、**I04**（non-colocated 2 replicas）、**C6**（TP2+SP×CP2 + 2 engines TP2）、
+  **I01**（non-colocated engine TP2）、**I06**（engine EP：vLLM DP2 × IsoExec EP2，第一次完整執行就 PASS）。
+- 只剩兩個 8 卡組合在排隊：C8-a01、C4-a02（Slurm 預估 2026-09-19 14:25 才會開始）。其餘全部 PASS。
 - 已實作：trainer TP／DP／EP／PP／SP／CP(=2)／expert-DP；engine TP／dense DP／PP／EP-over-DP。
   未實作（刻意拒絕，理由見 `DESIGN-ENGINE-EP.md`）：engine PCP／DCP。
 - 接手的人要做的事：見第 4 節「Next actions」。所有程式都已 commit 並 push，沒有未 push 的東西。
@@ -85,7 +95,7 @@ HEADs at handoff: IsoExec `4514e69`+, SkyRL `4c4c6a47`. Both fully pushed.
 | Trainer | expert DP (EP groups that tile TP x DP) | GPU PASS (C9-a01) | 336dce9; SkyRL d128fd0a |
 | Engine | TP, dense DP (replicas) | GPU clean / PASS (C1, C2) | 367f824, 7ed95b1 |
 | Engine | PP (staged vLLM wrapper) | GPU PASS inside C7-a01 | c9555aa, 06fc242 |
-| Engine | EP owned by IsoExec over engine DP | code + CPU tests; GPU pending (I06) | 015779c, cafbff6; SkyRL 4c4c6a47 |
+| Engine | EP owned by IsoExec over engine DP | GPU PASS (I06-a02) | 015779c, cafbff6, 3ae5240; SkyRL 4c4c6a47 |
 | Engine | PCP / DCP | NOT implemented, refused by name | see DESIGN-ENGINE-EP.md |
 
 ### 3.2 Defects found and fixed this campaign (most recent first)
@@ -117,8 +127,10 @@ HEADs at handoff: IsoExec `4514e69`+, SkyRL `4c4c6a47`. Both fully pushed.
 | C6-a02 | trainer TP2+SP x CP2 + 2 engines TP2 (A-tiny) | **PASS** (gate 33/33, offline PASS, 768 rank-row comparisons V=151680) commit 640b79f (a01 was clean but failed two harness judgements) |
 | C1-a05 | trainer TP2+SP x PP2 + engine TP2 (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320) commit 150c353 (a04 was clean but failed the per-worker stage predicate) |
 | I04-a08 | serial trainer + 2 non-colocated replicas (D) | **PASS** (gate 29/29, offline PASS, 128 rows) commit 89adbce |
-| I04-a07 / I01-a03 | non-colocated | GPU placement fix worked; then `receive_weights(load_weights=...)` TypeError vs vLLM 0.28 -> fixed d64e18d -> **I04-a08 / I01-a04 queued** |
-| I06-a01 | engine DP2 x EP2 | port collision (DP RPC port +500) + my over-strict chunked-prefill refusal -> fixed (entrypoint offset 300, 3ae5240) -> **I06-a02 queued** |
+| I01-a04 | serial trainer + non-colocated engine TP2 (D) | **PASS** (gate 29/29, offline PASS on Ocean, 128 rows) commit 2033484 |
+| I06-a02 | serial trainer + engine DP2 x EP2 owned by IsoExec (M) | **PASS** (gate 33/33, offline PASS on Ocean, 128 rows; owners [0,8)/[8,16), 25832 / 20888 routes) commit e858b0b |
+| I04-a07 / I01-a03 | non-colocated | GPU placement fix worked; then `receive_weights(load_weights=...)` TypeError vs vLLM 0.28 -> fixed d64e18d -> fixed, both passed |
+| I06-a01 | engine DP2 x EP2 | port collision (DP RPC port +500) + my over-strict chunked-prefill refusal -> fixed (entrypoint offset 300, 3ae5240) -> fixed, I06-a02 passed |
 | C5-a02 | trainer TP2+SP x PP2 + engine TP2 x PP2 (A-tiny) | **PASS** (gate 41/41, offline PASS, 256 rows V=151680) commit 4514e69; C3 is subsumed (C3-a02 / C5-a01 were the V2-runner defect) |
 
 ### 3.4 Queue
