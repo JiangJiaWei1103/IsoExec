@@ -4,14 +4,13 @@ Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T07:47:05Z)
+## RESUME HERE (rewritten 2026-09-19T08:21:00Z)
 
 Everything is committed and pushed (IsoExec `419bf64`+, SkyRL `945b3cff`). Every implemented axis has passed on 1-4 GPUs.
-EIGHT jobs are pending or running (PASSED since submission: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
+SEVEN jobs are PENDING (PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
 
 | Attempt | Slurm | run_id | GPUs | TimeLimit | State at 01:07Z | What it proves |
 |---|---|---|---|---|---|---|
-| C12-a01 | 46405687 | 6fdda59574bd4d8c | 4 | 01:00:00 | PENDING (same pair) | trainer **PP2** -> non-colocated engine TP2 (M): the NCCL sender is the FIRST stage, the scorer the LAST |
 | C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (IsoExec f201856 / SkyRL 4c4c6a47) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
 | C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (IsoExec 202e236 / SkyRL 4c4c6a47) | PLAN I10: trainer TP2+SP x DP2 EP4 -> ONE engine **TP2 x DP2 x EP4**, non-colocated (M) |
 | B-A-a01 | 46409973 | 6305e270c00a4daa | 4 | 01:30:00 | PENDING (IsoExec c4e3b99 / SkyRL 4c4c6a47) | the RELEASED MiMo-7B-RL (weights prefetched on Ocean): trainer TP4+SP + engine TP4, colocated; real GEMM shapes, multi-bucket 15.7 GB weight sync, first TP degree 4 |
@@ -153,6 +152,7 @@ HEADs at handoff: IsoExec `419bf64`+, SkyRL `945b3cff`. Both fully pushed. NOTE:
 | C1-a05 | trainer TP2+SP x PP2 + engine TP2 (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320) commit 150c353 (a04 was clean but failed the per-worker stage predicate) |
 | I04-a08 | serial trainer + 2 non-colocated replicas (D) | **PASS** (gate 29/29, offline PASS, 128 rows) commit 89adbce |
 | I01-a04 | serial trainer + non-colocated engine TP2 (D) | **PASS** (gate 29/29, offline PASS on Ocean AND on the full local copy, 128 rows) commit 2033484 |
+| C12-a01 | trainer PP2 (TP1) -> engine TP2, non-colocated (M) | **PASS** (gate 33/33, offline PASS, 128 rows V=248320; sender = FIRST stage, scorer = LAST stage); PP2-at-TP1 row graduated |
 | C11-a01 | trainer TP2+SP -> engine DP2 x EP2, non-colocated (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320; first multi-rank trainer behind a non-colocated engine) |
 | C10-a01 | trainer TP2+SP x PP2 x EP2 + engine TP2 (M) | **PASS** (gate 38/38, offline PASS, 256 rows V=248320; EP groups g0 / g2, one per stage) commit 51856e1; row graduated 976a990 |
 | C17-a01 | trainer TP2+SP + engine DP2 x EP2 COLOCATED on the same 2 GPUs (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320; each trainer rank's stream cut per EP destination and applied by exactly that owner) commit bc3e779; TP2+SP rows graduated dc77e27 |
