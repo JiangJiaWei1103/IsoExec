@@ -1,32 +1,35 @@
 # HANDOFF: SkyRL + IsoExec full-distribution parallelism campaign
 
-Last updated: 2026-09-18 22:28Z (offline) by Claude (Fable 5.1). Written so ANY coding agent can take over cold.
+Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding agent can take over cold.
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T00:41:48Z)
+## RESUME HERE (rewritten 2026-09-19T01:07:52Z)
 
-Everything is committed and pushed (IsoExec `2033484`+, SkyRL `4c4c6a47`). Every implemented axis has passed on 1-4 GPUs.
-Only the two 8-GPU composites are left; Slurm estimates their start at 2026-09-19 ~14:25 cluster time (slow GPU partition).
+Everything is committed and pushed (IsoExec `cc5c7ff`+, SkyRL `4c4c6a47`). Every implemented axis has passed on 1-4 GPUs.
+FIVE jobs are PENDING. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
 
-| Attempt | Slurm | run_id | GPUs | State at 00:41Z | What it proves |
-|---|---|---|---|---|---|
-| C8-a01 | 46384246 | 34d61351ea804249 | 8 | PENDING (staged IsoExec e6fc62a / SkyRL 4c4c6a47) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
-| C4-a02 | 46378822 | 8eca444b97374346 | 8 | PENDING (staged IsoExec e6fc62a / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (model M) |
+| Attempt | Slurm | run_id | GPUs | TimeLimit | State at 01:07Z | What it proves |
+|---|---|---|---|---|---|---|
+| C10-a01 | 46405613 | 936598dd41e34b57 | 4 | 01:00:00 | PENDING (IsoExec cc5c7ff / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x **EP2** + engine TP2, colocated (M): expert dispatch INSIDE a pipeline stage |
+| C11-a01 | 46405658 | 8dd728d5d1fb492a | 4 | 01:00:00 | PENDING (same pair) | trainer TP2+SP -> **engine DP2 x EP2** non-colocated (M): TP-gathered weight stream into an expert-parallel engine |
+| C12-a01 | 46405687 | 6fdda59574bd4d8c | 4 | 01:00:00 | PENDING (same pair) | trainer **PP2** -> non-colocated engine TP2 (M): the NCCL sender is the FIRST stage, the scorer the LAST |
+| C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
+| C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (M) |
 
-Both are COLOCATED (CUDA IPC): the later non-colocated / engine-EP fixes do not touch their path, so no restage is needed.
-When they finish: section 4 step 1. If C8 fails, its parts C6 (TP2+SP x CP2) and C7 (PP2 x CP2) and C5 (engine TP2 x PP2)
-have ALL passed on their own, so look first at what only C8 has: CP x PP x TP together, and two staged engines at once.
+Queue reality at 01:07Z: 303 pending H100 requests; our fair-share priority is ~0.59M against ~5.3M for other users, so
+Slurm's estimates are 2026-09-19 10:00 EDT (C10) and 14:25 EDT (the rest). Time limits were REDUCED with
+`scontrol update JobId=<id> TimeLimit=...` (users may only decrease) so the backfill scheduler can fit them earlier;
+earlier 4-GPU runs took ~32 minutes, 8-GPU ones are expected under an hour.
 
-TWO THINGS NEED THE USER:
-1. `cd /Users/future-outlier/code/NovaSky-AI/hpc-tools && ./skyrl-isoexec login` -- the DTN ssh socket died in the 22:28Z
-   network drop (the login socket survived). Until then big downloads fail ("scp: Connection closed"). I06-a02 and I01-a04
-   were therefore verified ON OCEAN (`tools/ops/remote_verify.sh`: verifier inside the container + hard-link mirror + small
-   JSONs fetched); their full local copies are pending: after the login run
-   `bash tools/retrieve_attempt.sh e5f41efe8f5647bd 46396292 I06 I06-a02` and
-   `bash tools/retrieve_attempt.sh 5307ef50571942e7 46396392 I01 I01-a04` (see `attempts/*/LOCAL-COPY-PENDING.txt`).
-2. Ocean is at 45.6 GB used of 100 GB (54 GB free, floor 50 GB). Each 8-GPU attempt adds ~1.5-2.5 GB. Failed attempts'
-   run outputs are still on Ocean (I deleted nothing): decide whether `runs/<failed run>/output` may be removed.
+C8 / C4 are COLOCATED (CUDA IPC): the later non-colocated / engine-EP fixes do not touch their path, so no restage is needed.
+If C8 fails, its parts C6 (TP2+SP x CP2), C7 (PP2 x CP2) and C5 (engine TP2 x PP2) have ALL passed on their own, so look
+first at what only C8 has: CP x PP x TP together, and two staged engines at once. C10-C12 list their own
+`bisect_on_failure` cases (all of which passed).
+
+One command per finished job (retrieve + offline verify + tracked summary on PASS, prints the commit-message numbers):
+`bash tools/ops/process_attempt.sh <run_id> <slurm_job> <CASE> <ATTEMPT>`; then signed commit + push + ledger + this table.
+One monitor for everything: `python3 tools/ops/watch_all.py RUN:JOB:LABEL ...` (silent until something actionable).
 
 ## 0. 快速摘要（給使用者）
 
@@ -37,7 +40,9 @@ TWO THINGS NEED THE USER:
   **C5**（trainer TP2+SP×PP2 + engine TP2×PP2，V2 runner 修正後 PASS）、
   **C9**（expert DP：TP2+SP×DP2、EP2，第一個 expert-DP PASS）、**I04**（non-colocated 2 replicas）、**C6**（TP2+SP×CP2 + 2 engines TP2）、
   **I01**（non-colocated engine TP2）、**I06**（engine EP：vLLM DP2 × IsoExec EP2，第一次完整執行就 PASS）。
-- 只剩兩個 8 卡組合在排隊：C8-a01、C4-a02（Slurm 預估 2026-09-19 14:25 才會開始）。其餘全部 PASS。
+- 排隊中（共 5 個）：8 卡的 C8-a01、C4-a02，以及新增的 4 卡未測組合 C10（trainer PP 內做 EP）、C11（TP trainer → EP engine）、
+  C12（PP trainer → non-colocated TP engine）。叢集很忙（303 個 H100 請求在排），Slurm 預估 2026-09-19 10:00–14:25 EDT 開始；已把 time limit 調短以利 backfill。
+- 資源：SU 408／505；Ocean 配額已變成 300 GB、剩 254 GB（不再是限制）。
 - 已實作：trainer TP／DP／EP／PP／SP／CP(=2)／expert-DP；engine TP／dense DP／PP／EP-over-DP。
   未實作（刻意拒絕，理由見 `DESIGN-ENGINE-EP.md`）：engine PCP／DCP。
 - 接手的人要做的事：見第 4 節「Next actions」。所有程式都已 commit 並 push，沒有未 push 的東西。
@@ -56,7 +61,7 @@ TWO THINGS NEED THE USER:
 | Worktrees (merged, can be removed) | `worktrees/skyrl-noncolocated-gpu` (fix cherry-picked as SkyRL 3c2d15e3), `worktrees/isoexec-ep-empty-owner` (cherry-picked as IsoExec ea4d242). |
 | Ocean (cluster) | `HPC_ROOT=/ocean/projects/cis260291p/hchen61/hpc`; runs at `$HPC_ROOT/runs/<run_id>/{code,output,job.log}`; env `$HPC_ROOT/skyrl-isoexec` (bound at `/mnt/local_store`); evidence mirror `$HPC_ROOT/parallelism-evidence/2026-09-17-parallelism/<case>/<attempt>/` (hard links to the run dir). |
 
-HEADs at handoff: IsoExec `4514e69`+, SkyRL `4c4c6a47`. Both fully pushed.
+HEADs at handoff: IsoExec `cc5c7ff`+, SkyRL `4c4c6a47`. Both fully pushed.
 
 ## 2. Hard rules (the user's standing instructions)
 
@@ -68,8 +73,10 @@ HEADs at handoff: IsoExec `4514e69`+, SkyRL `4c4c6a47`. Both fully pushed.
    `codex exec --skip-git-repo-check -m gpt-6-astra -c model_reasoning_effort='"max"' -s read-only|workspace-write -C <dir> -o <out.md> - < prompt.md`
    Give it ONE file it may write and tell it to append findings incrementally (a run died on an API error at 260k tokens).
    Problems can be handed to Codex to fix in an isolated git worktree; review + container-test before merging.
-5. Budget: allocation 463/505 SU left at 20:49Z; campaign cap 400. GPU-shared = 2 SU per GPU-hour. Walltime 02:00:00.
-6. Ocean: keep >= 50 GB free of the 100 GB quota (42.9 GB used at handoff). One env, one code copy on Ocean.
+5. Budget: allocation 408/505 SU left at 2026-09-19 00:45Z; campaign cap 400. GPU-shared = 2 SU per GPU-hour. Submit with walltime
+   02:00:00, then REDUCE it with scontrol while pending when the queue is slow (backfill).
+6. Ocean: quota is now 300 GB with 254 GB free (2026-09-19); storage is no longer a constraint. One env, one code copy on Ocean.
+   The agent deleted nothing on Ocean.
 7. Shared venv on Ocean: never install into it while jobs run; test tools live in `env-current/tmp/pytest-site`.
 8. Login node: light work only, inside the container, `--noconftest` for SkyRL tests, never start Ray, never
    `pkill -f` a pattern your own ssh command line contains.
@@ -127,8 +134,8 @@ HEADs at handoff: IsoExec `4514e69`+, SkyRL `4c4c6a47`. Both fully pushed.
 | C6-a02 | trainer TP2+SP x CP2 + 2 engines TP2 (A-tiny) | **PASS** (gate 33/33, offline PASS, 768 rank-row comparisons V=151680) commit 640b79f (a01 was clean but failed two harness judgements) |
 | C1-a05 | trainer TP2+SP x PP2 + engine TP2 (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320) commit 150c353 (a04 was clean but failed the per-worker stage predicate) |
 | I04-a08 | serial trainer + 2 non-colocated replicas (D) | **PASS** (gate 29/29, offline PASS, 128 rows) commit 89adbce |
-| I01-a04 | serial trainer + non-colocated engine TP2 (D) | **PASS** (gate 29/29, offline PASS on Ocean, 128 rows) commit 2033484 |
-| I06-a02 | serial trainer + engine DP2 x EP2 owned by IsoExec (M) | **PASS** (gate 33/33, offline PASS on Ocean, 128 rows; owners [0,8)/[8,16), 25832 / 20888 routes) commit e858b0b |
+| I01-a04 | serial trainer + non-colocated engine TP2 (D) | **PASS** (gate 29/29, offline PASS on Ocean AND on the full local copy, 128 rows) commit 2033484 |
+| I06-a02 | serial trainer + engine DP2 x EP2 owned by IsoExec (M) | **PASS** (gate 33/33, offline PASS on Ocean AND on the full local copy, 128 rows; owners [0,8)/[8,16), 25832 / 20888 routes) commit e858b0b |
 | I04-a07 / I01-a03 | non-colocated | GPU placement fix worked; then `receive_weights(load_weights=...)` TypeError vs vLLM 0.28 -> fixed d64e18d -> fixed, both passed |
 | I06-a01 | engine DP2 x EP2 | port collision (DP RPC port +500) + my over-strict chunked-prefill refusal -> fixed (entrypoint offset 300, 3ae5240) -> fixed, I06-a02 passed |
 | C5-a02 | trainer TP2+SP x PP2 + engine TP2 x PP2 (A-tiny) | **PASS** (gate 41/41, offline PASS, 256 rows V=151680) commit 4514e69; C3 is subsumed (C3-a02 / C5-a01 were the V2-runner defect) |
@@ -139,6 +146,7 @@ The ONE queue table is at the top of this file ("RESUME HERE"); it is rewritten 
 `squeue -u hchen61` before acting on it.
 
 Defined but NOT submitted (bisect only): T06 (CP2 alone), T12 (expert DP without SP), I05 (engine PP2 alone), C3.
+C10 needed one new QUALIFYING topology row `("megatron","sm90",2,2,1,2,1,True)` (IsoExec cc5c7ff); C11 / C12 use rows that already existed.
 
 ## 4. Next actions (in order)
 
@@ -163,7 +171,7 @@ Defined but NOT submitted (bisect only): T06 (CP2 alone), T12 (expert DP without
    destination `ep_rank`); re-cutting a PP-gathered logical tensor per recipient (would admit trainer TP2 x PP2 ->
    engine TP4); engine PCP/DCP (needs a certified V2 adapter / attention-backend work); Codex watch items in
    `reviews-astra-approach.md` (CP gradients, optimizer save/resume under CP, SP stamping by name suffix).
-5. Open decisions for the user: delete failed/void attempts' `runs/<run>/output` on Ocean after local retrieval (needed to stay >= 50 GB free; I did NOT delete anything)? graduate QUALIFYING rows to ADMITTED after passes? restore the action-mode
+5. Open decisions for the user: graduate QUALIFYING rows to ADMITTED after passes? restore the action-mode
    equality gate (SkyRL 4b821285)? B-A on the real MiMo-7B (needs 2-4 GPUs)?
 
 ## 5. Ops cheat sheet (`tools/ops/`, all self-locating; run from anywhere)
@@ -173,7 +181,10 @@ cd /Users/future-outlier/code/NovaSky-AI/hpc-tools && ./skyrl-isoexec login     
 OPS=/Users/future-outlier/code/NovaSky-AI/IsoExec/test_examples/parallelism/tools/ops
 bash $OPS/submit_case.sh <CASE> <ATTEMPT> <GPUS>          # stage HEADs of both repos (trees must be clean) + hpc run + record attempt
 bash $OPS/restage_pending.sh <run_id> <job> <CASE> <ATTEMPT>   # swap code of a PENDING job in place, keeps queue position
-bash $OPS/watch_case.sh <run_id> <job>                    # filtered log follower (use as a Monitor; re-arm every 30 min)
+bash $OPS/watch_case.sh <run_id> <job>                    # filtered log follower for ONE job (use as a Monitor; re-arm every 30 min)
+python3 $OPS/watch_all.py RUN:JOB:LABEL ...              # ONE quiet monitor for many jobs (start, verdict lines, refusals, terminal state)
+bash $OPS/process_attempt.sh <run_id> <job> <CASE> <ATTEMPT>   # retrieve + offline verify + summary on PASS; prints commit-message numbers
+bash $OPS/remote_verify.sh <run_id> <job> <CASE> <ATTEMPT>     # same verification ON OCEAN when the DTN socket is down
 python3 $OPS/watch_queue.py                               # queue state changes
 bash $OPS/remote_pytest.sh <pytest args>                  # IsoExec tests inside the container on the login node (HEAD + dirty files)
 SKY_SRC=<skyrl checkout> bash $OPS/remote_pytest_skyrl.sh <pytest args>    # SkyRL tests (--noconftest)
