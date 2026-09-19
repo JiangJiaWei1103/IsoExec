@@ -7,9 +7,9 @@ kernel. (The kernel itself is now ours: ``ops/mm/mm_batch_invariant.py``, vendor
 kernel-ownership.md §5.3. This module decides WHEN it runs, not what it computes.) The IsoExec gate is a forward metric, so every
 forward stays on Triton bit for bit and the backward falls through to cuBLAS.
 
-POLARITY. A backward that stays on Triton is merely slow; a forward that reaches cuBLAS breaks the
-gate silently. So Triton is the default and cuBLAS is taken only on a positively identified backward
-kernel: every probe failure, unknown, or unhooked path degrades to Triton.
+POLARITY. A forward that reaches cuBLAS can break the gate. Triton is the default and cuBLAS is
+taken only on a positively identified backward kernel. Once selected, a native error propagates:
+retrying through another provider on one rank could change its gradient's reduction order.
 
 THE DISCRIMINATOR is ``torch._C._current_graph_task_id()`` -- per-thread autograd state, ``-1``
 outside a backward graph task. Neither grad mode nor a forward-thread flag works: both runtimes'
@@ -130,18 +130,12 @@ def make_scoped_impls():
     def mm_impl(a, b):
         if use_batch_invariant():
             return V.mm_batch_invariant(a, b)
-        try:
-            return _cublas_mm(a, b)
-        except Exception:  # noqa: BLE001  -- any odd layout falls back to the safe kernel
-            return V.mm_batch_invariant(a, b)
+        return _cublas_mm(a, b)
 
     def addmm_impl(bias, a, b, **kwargs):
         if use_batch_invariant():
             return V.addmm_batch_invariant(bias, a, b, **kwargs)
-        try:
-            return _cublas_addmm(bias, a, b, **kwargs)
-        except Exception:  # noqa: BLE001
-            return V.addmm_batch_invariant(bias, a, b, **kwargs)
+        return _cublas_addmm(bias, a, b, **kwargs)
 
     mm_impl._isoexec_fwd_scoped = True
     addmm_impl._isoexec_fwd_scoped = True
@@ -167,10 +161,7 @@ def make_scoped_bmm_impl():
             _bmm_probe["n"] += 1
         if use_batch_invariant():
             return V.bmm_batch_invariant(a, b)
-        try:
-            return _cublas_bmm(a, b)
-        except Exception:  # noqa: BLE001  -- any odd layout falls back to the safe kernel
-            return V.bmm_batch_invariant(a, b)
+        return _cublas_bmm(a, b)
 
     bmm_impl._isoexec_fwd_scoped = True
     return bmm_impl
