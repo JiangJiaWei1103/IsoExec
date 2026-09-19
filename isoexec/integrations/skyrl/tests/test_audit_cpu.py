@@ -98,6 +98,15 @@ def test_a_broken_diagnostic_never_replaces_the_refusal(monkeypatch):
     assert "diagnostic failed: ZeroDivisionError" in str(e.value)
 
 
+def test_composition_failure_preserves_known_difference_summary(monkeypatch):
+    monkeypatch.setattr(audit, "_composition", lambda: 1 / 0)
+    with pytest.raises(Refusal, match="exact-zero") as exc:
+        audit.check_difference(torch.tensor([0.0, 0.5]))
+    assert "1/2 masked tokens differ" in str(exc.value)
+    assert "max=5.000000e-01" in str(exc.value)
+    assert "diagnostic failed: ZeroDivisionError" in str(exc.value)
+
+
 def test_require_comparison_still_refuses_a_missing_operand_or_an_empty_mask():
     with pytest.raises(Refusal, match="requires rollout_logprobs"):
         audit.require_comparison({"rollout_logprobs": None}, torch.zeros(1))
@@ -105,3 +114,55 @@ def test_require_comparison_still_refuses_a_missing_operand_or_an_empty_mask():
         audit.require_comparison({"rollout_logprobs": torch.zeros(1)}, None)
     with pytest.raises(Refusal, match="no trainable response tokens"):
         audit.require_comparison({"rollout_logprobs": torch.zeros(4), "loss_mask": torch.zeros(4)}, torch.zeros(4))
+
+
+def test_request_tokens_for_mismatch_survive_three_clean_steps(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("ISOEXEC_REFUSAL_ROOT", str(tmp_path))
+    client = SimpleNamespace()
+    paths = []
+    for step in (1, 2, 3, 4):
+        audit.begin_requests(client, "run", step)
+        audit.record_request(
+            client,
+            {"token_ids": [1, 2], "request_id": f"external-{step}"},
+            {"request_id": "unrelated-response-default", "choices": [{"token_ids": [3, 4]}]},
+            f"session-{step}",
+        )
+        paths.append(
+            Path(
+                audit.finish_requests(
+                    client, request_aliases=[{f"request-{step}": f"external-{step}"}], mismatch=step == 1
+                )
+            )
+        )
+    assert (paths[0].parent / "mismatch").exists()
+    assert json.loads(paths[0].read_text()) == {
+        "request_id": "request-1",
+        "external_request_id": "external-1",
+        "session_id": "session-1",
+        "prompt_token_ids": [1, 2],
+        "output_token_ids": [3, 4],
+    }
+    assert not paths[1].exists()
+    assert paths[2].exists() and paths[3].exists()
+
+
+@pytest.mark.parametrize("aliases", [{}, {"internal-a": "external", "internal-b": "external"}])
+def test_request_identity_refuses_missing_or_ambiguous_authoritative_alias(tmp_path, monkeypatch, aliases):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("ISOEXEC_REFUSAL_ROOT", str(tmp_path))
+    client = SimpleNamespace()
+    audit.begin_requests(client, "run", 1)
+    audit.record_request(
+        client,
+        {"token_ids": [1], "request_id": "external"},
+        {"request_id": "unrelated-response-default", "choices": [{"token_ids": [2]}]},
+        "session",
+    )
+    with pytest.raises(Refusal, match="engine request identity"):
+        audit.finish_requests(client, request_aliases=[aliases])

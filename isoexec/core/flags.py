@@ -143,6 +143,8 @@ class Flag:
 # Ordered by concern rather than alphabetically, so the split-brain pairs sit together.
 
 FLAGS: List[Flag] = [
+    Flag("ISOEXEC_REFUSAL_ROOT", "/mnt/local_storage/isoexec-refusals", ("both",),
+         "refusal evidence output directory", DIAGNOSTIC, (TRAIN, ENGINE)),
     Flag(
         "ISOEXEC_MOE_SM90_BUILD_DIR", "", ("both",),
         "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
@@ -1772,6 +1774,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "ISOEXEC_REFUSAL_ROOT": "diagnostic output directory; selects no numerical kernel",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
     "SGLANG_ENABLE_METADATA_GLUE_GRAPH": (
         "SGLang-only metadata capture; install refuses enabled because replay preparation must remain on the host"

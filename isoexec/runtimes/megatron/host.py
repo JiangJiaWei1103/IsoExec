@@ -48,7 +48,7 @@ import torch
 import torch.nn as nn
 from megatron.core.enums import ModelType
 from megatron.core.optimizer import OptimizerConfig
-from megatron.core.tensor_parallel.random import checkpoint as mcore_checkpoint
+from megatron.core.tensor_parallel import random
 from megatron.core.tensor_parallel.random import is_checkpointing
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
@@ -504,7 +504,7 @@ class IsoExecModel(MegatronModule):
         # recompute: our own layer-span closures under mcore's checkpoint (distribute_saved_activations pinned off)
         span = max(1, self.recompute_span)
         for i in range(0, len(layers), span):
-            h = mcore_checkpoint(self._span_fn(layers[i : i + span], seq, aux), False, h)
+            h = random.checkpoint(self._span_fn(layers[i : i + span], seq, aux), False, h)
         return h
 
     def forward(

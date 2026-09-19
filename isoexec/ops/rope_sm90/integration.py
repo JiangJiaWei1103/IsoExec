@@ -42,6 +42,9 @@ class _TableSet:
     def __init__(self) -> None:
         self._tables: dict[tuple, Any] = {}
 
+    def resident_tensors(self):
+        return {repr(key): value.table for key, value in self._tables.items()}
+
     def get(self, device, theta: float, rotary_dim: int, sections=None, interleaved: bool = False):
         key = (device, float(theta), int(rotary_dim), tuple(sections) if sections else None, bool(interleaved))
         tab = self._tables.get(key)
@@ -93,6 +96,7 @@ def rope_apply(cfg):
                 pass
         return rope(q, k, seq.positions, tab, style=pairs, out_style="neox")
 
+    apply.resident_tensors = tables.resident_tensors
     apply.positions_only = True
     apply.accepts_interleaved_pairs = True
     return apply
@@ -111,6 +115,7 @@ def qk_norm_rope(cfg):
         tab = tables.get(q.device, rotary.theta, rotary.rotary_dim, spec.mrope_section, spec.mrope_interleaved)
         return op(q, k, wq, wk, seq.positions, tab, eps, zero_centered=zero_centered)
 
+    fused.resident_tensors = tables.resident_tensors
     fused.fused_qk_norm_rope = True
     return fused
 

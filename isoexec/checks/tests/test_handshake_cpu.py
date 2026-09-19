@@ -208,3 +208,11 @@ def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
     calls["mm"] = 0
     with pytest.raises(Refusal, match="engagement.mm"):
         check_engagement(model, table, side="engine", scores_requested=False)
+
+
+def test_peer_execution_receipt_survives_message_reuse():
+    local = _model()
+    peer = handshake(_model(host="vllm"))
+    check(local, peer)
+    peer["digests"]["execution"] = "changed after the exchange"
+    assert state_of(local).peer_handshake["digests"]["execution"] == "e" * 64
