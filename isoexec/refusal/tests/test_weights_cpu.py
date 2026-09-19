@@ -403,3 +403,47 @@ def test_trace_pairs_internal_ids_with_diagnostic_client_alias(tmp_path, monkeyp
     assert records[0]["request_aliases"] == {internal: external}
     assert records[0]["request_map"][internal] == {"uid": "session", "batch_idx": 3}
     assert records[1]["request_aliases"] == {}
+
+
+def _integer_fingerprint(tensor):
+    import hashlib
+
+    raw = tensor.contiguous().reshape(-1).view(torch.uint8).tolist()
+    mask = (1 << 64) - 1
+    chunks = []
+    for start in range(0, len(raw), CHUNK_BYTES):
+        values = raw[start : start + CHUNK_BYTES]
+        a = sum(v * (2 * i + 1) * 0x2545F4914F6CDD1D for i, v in enumerate(values)) & mask
+        b = sum(
+            (v ^ (((i + 1) * 0x1D8E4E27C47D124) & mask)) * 0x5851F42D4C957F2D
+            for i, v in enumerate(values)
+        ) & mask
+        chunks.append(f"{a:016x}{b:016x}")
+    result = {"shape": list(tensor.shape), "dtype": str(tensor.dtype), "nbytes": len(raw),
+              "chunk_bytes": CHUNK_BYTES, "chunks": chunks}
+    result["sha256"] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
+    return result
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16, torch.float32, torch.int64])
+def test_cpu_hash_matches_integer_oracle_across_chunks_and_views(dtype):
+    raw = (torch.arange(2 * CHUNK_BYTES + 16, dtype=torch.int64) * 179 + 255).to(torch.uint8)
+    tensor = raw.view(dtype).reshape(2, -1).t()
+    assert not tensor.is_contiguous()
+    items = [("strided", tensor), ("empty", tensor[:0]),
+             ("full", raw[:CHUNK_BYTES].view(dtype)), ("tail", raw[-8:].view(dtype))]
+    expected = {name: _integer_fingerprint(value) for name, value in items}
+    assert hash_tensors(items) == expected
+    assert hash_tensors(reversed(items)) == expected
+
+
+def test_cpu_hash_coefficients_are_reused_and_immutable():
+    from isoexec.refusal.weights import _cpu_hash_coefficients
+
+    arrays = _cpu_hash_coefficients(CHUNK_BYTES)
+    assert _cpu_hash_coefficients(CHUNK_BYTES) is arrays
+    assert sum(a.nbytes for a in arrays) == 2 * CHUNK_BYTES * 8
+    for array in arrays:
+        assert not array.flags.writeable
+        with pytest.raises(ValueError):
+            array[0] = 0

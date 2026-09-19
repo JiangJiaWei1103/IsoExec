@@ -6,6 +6,7 @@ import hashlib
 import json
 import time
 from collections import defaultdict
+from functools import lru_cache
 
 import numpy as np
 import torch
@@ -13,6 +14,15 @@ import torch
 CHUNK_BYTES = 65536
 _HASH_MASK = (1 << 64) - 1
 _K1, _K2 = 0x2545F4914F6CDD1D, 0x5851F42D4C957F2D
+
+
+@lru_cache(maxsize=1)
+def _cpu_hash_coefficients(chunk_bytes):
+    ix = np.arange(chunk_bytes, dtype=np.uint64)
+    odd = ix * 2 + 1
+    mask = (ix + 1) * np.uint64(0x1D8E4E27C47D124)
+    odd.flags.writeable = mask.flags.writeable = False
+    return odd, mask
 
 
 def hash_tensors(items):
@@ -45,14 +55,15 @@ def hash_tensors(items):
             hashes = output.cpu().tolist()
         elif device.type == "cpu":
             hashes = []
+            odd, mask = _cpu_hash_coefficients(CHUNK_BYTES)
             for _, tensor in group:
                 raw = tensor.reshape(-1).view(torch.uint8).numpy()
                 for start in range(0, raw.size, CHUNK_BYTES):
                     values = raw[start : start + CHUNK_BYTES].astype(np.uint64)
-                    ix = np.arange(values.size, dtype=np.uint64)
-                    a = (values * (ix * 2 + 1) * np.uint64(_K1)).sum(dtype=np.uint64)
-                    b = ((values ^ ((ix + 1) * np.uint64(0x1D8E4E27C47D124))) * np.uint64(_K2)).sum(dtype=np.uint64)
-                    hashes.append((int(a), int(b)))
+                    # Factor constants out of each sum modulo 2**64.
+                    a = int((values * odd[: values.size]).sum(dtype=np.uint64)) * _K1
+                    b = int((values ^ mask[: values.size]).sum(dtype=np.uint64)) * _K2
+                    hashes.append((a & _HASH_MASK, b & _HASH_MASK))
         elif descriptors:
             raise ValueError(f"refusal hashes require CPU or CUDA tensors, got {device}")
         else:
