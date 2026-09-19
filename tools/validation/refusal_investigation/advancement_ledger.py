@@ -1,6 +1,7 @@
 """Retain CPUAdam advancement evidence without changing training artifacts."""
 
 import argparse
+import ast
 import datetime
 import json
 import math
@@ -8,6 +9,191 @@ import os
 import re
 import time
 from pathlib import Path
+
+TRAIN_RECORD = re.compile(
+    r"^(?:\(skyrl_entrypoint pid=(?P<pid>\d+)\)\s+)?"
+    r"(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)\s*\|\s*INFO\s*\|\s*"
+    r"skyrl\.train\.trainer:train:\d+\s+-\s+(?P<message>.*)$"
+)
+PROGRESS = re.compile(
+    r"^(?:\(skyrl_entrypoint pid=(?P<pid>\d+)\)\s+)?Training\s*Batches\s*Processed:\s*"
+    r"\d+%\|.*\|\s*(?P<step>\d+)/(?P<total>\d+)\s+\[[^\r\n]*\]\s*$"
+)
+
+
+def metric_value(message):
+    """Read one top-level norm without executing logged expressions or nested text."""
+    try:
+        node = ast.parse(message, mode="eval").body
+        if not isinstance(node, ast.Dict):
+            raise TypeError("metrics must be a dictionary")
+        values = [
+            value
+            for key, value in zip(node.keys, node.values)
+            if isinstance(key, ast.Constant) and key.value in ("grad_norm", "policy/grad_norm")
+        ]
+        if len(values) != 1:
+            raise ValueError("expected exactly one top-level gradient norm")
+        value = values[0]
+        if isinstance(value, ast.Name) and value.id.lower() in (
+            "nan",
+            "inf",
+            "infinity",
+        ):
+            number = float(value.id)
+        elif (
+            isinstance(value, ast.UnaryOp)
+            and isinstance(value.op, (ast.USub, ast.UAdd))
+            and isinstance(value.operand, ast.Name)
+            and value.operand.id.lower() in ("nan", "inf", "infinity")
+        ):
+            number = float(value.operand.id) * (-1 if isinstance(value.op, ast.USub) else 1)
+        else:
+            literal = ast.literal_eval(value)
+            if isinstance(literal, bool) or not isinstance(literal, (int, float, str)):
+                raise ValueError("gradient norm is not numeric")
+            number = float(literal)
+        return {
+            "value": number if math.isfinite(number) else str(number),
+            "finite": math.isfinite(number),
+        }
+    except (ValueError, TypeError, SyntaxError, OverflowError) as exc:
+        return {"value": "malformed", "finite": False, "error": str(exc)}
+
+
+def completed_grad_norms(log, expected_steps):
+    """Pair trainer finish/status records with explicit completed progress, never ordinals."""
+    log = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log)
+    norms, errors, pending = {}, [], None
+    completed, legacy = 0, False
+    seen_finishes = set()
+    partial_line = False
+    for line_number, raw in enumerate(log.splitlines(keepends=True), 1):
+        if not raw.endswith(("\n", "\r")):
+            partial_line = True
+            break  # A concurrent append may finish this record on the next poll.
+        line = raw.rstrip("\r\n")
+        record = TRAIN_RECORD.fullmatch(line)
+        if record:
+            legacy = False
+            message, pid = record["message"], record["pid"]
+            if re.fullmatch(r"Finished: ['\"]step['\"], time cost: [0-9.]+s", message):
+                identity = (pid, record["timestamp"], message)
+                sequence_errors = []
+                if pending:
+                    sequence_errors.append("prior finished step was not associated")
+                    errors.append(
+                        {
+                            "line": line_number,
+                            "reason": "new finish before prior step was associated",
+                        }
+                    )
+                if identity in seen_finishes:
+                    sequence_errors.append("duplicate finished-step record")
+                    errors.append(
+                        {
+                            "line": line_number,
+                            "reason": "duplicate finished-step record",
+                        }
+                    )
+                seen_finishes.add(identity)
+                pending = {
+                    "pid": pid,
+                    "finished_at": record["timestamp"],
+                    "finish_line": line_number,
+                    "metrics": [],
+                    "errors": sequence_errors,
+                }
+                continue
+            old = re.fullmatch(r"Step (\d+):\s*(.*)", message)
+            if old:
+                if pending is not None:
+                    if pid != pending["pid"]:
+                        pending["errors"].append("trainer PID changed between finish and legacy header")
+                    if "declared_step" in pending:
+                        pending["errors"].append("duplicate legacy step header")
+                    pending["declared_step"] = int(old[1])
+                    legacy = True
+                message = old[2]
+            if message.startswith("{"):
+                if pending is None:
+                    if re.search(r"['\"](?:policy/)?grad_norm['\"]\s*:", message):
+                        errors.append(
+                            {
+                                "line": line_number,
+                                "reason": "norm metrics without a preceding finished step",
+                            }
+                        )
+                    continue
+                if pid != pending["pid"]:
+                    pending["errors"].append("trainer PID changed between finish and metrics")
+                if record["timestamp"] < pending["finished_at"]:
+                    pending["errors"].append("metrics timestamp precedes finished step")
+                pending["metrics"].append(
+                    metric_value(message) | {"metrics_line": line_number, "metrics_at": record["timestamp"]}
+                )
+            continue
+        progress = PROGRESS.fullmatch(line)
+        if progress:
+            legacy = False
+            if pending is None:
+                continue  # Startup/refresh bars alone cannot establish completion.
+            step, total = int(progress["step"]), int(progress["total"])
+            if step == completed and not pending["metrics"]:
+                continue  # Timer cleanup also prints Finished on a failed step.
+            problem = None
+            if total != expected_steps or not 1 <= step <= expected_steps:
+                problem = "progress total or step is outside expected run coverage"
+            elif step != completed + 1:
+                problem = "duplicate, regressing, or skipped completed-step progress"
+            if problem:
+                errors.append({"line": line_number, "step": step, "reason": problem})
+                if str(step) in norms:
+                    norms[str(step)]["valid"] = False
+                completed = max(completed, step)
+                pending = None
+                continue
+            reasons = pending["errors"]
+            if progress["pid"] is not None and progress["pid"] != pending["pid"]:
+                reasons.append("progress PID disagrees with trainer records")
+            if pending.get("declared_step", step) != step:
+                reasons.append("legacy step header disagrees with progress")
+            if len(pending["metrics"]) != 1:
+                reasons.append("completed step requires exactly one metrics record")
+            metric = pending["metrics"][0] if pending["metrics"] else {"value": "missing", "finite": False}
+            if not metric["finite"]:
+                reasons.append("completed gradient norm is malformed or nonfinite")
+            norms[str(step)] = metric | {
+                "valid": not reasons,
+                "pid": pending["pid"],
+                "finished_at": pending["finished_at"],
+                "finish_line": pending["finish_line"],
+                "progress_line": line_number,
+                "format": "legacy-policy" if "declared_step" in pending else "trainer-status",
+            }
+            errors.extend({"line": line_number, "step": step, "reason": reason} for reason in reasons)
+            completed, pending = step, None
+            continue
+        # Support the old field-only continuation only after a trusted trainer
+        # Step header, not a bare Step string printed inside a generated response.
+        if legacy and pending is not None and re.fullmatch(r"\s*['\"]policy/grad_norm['\"]\s*:.+", line):
+            pending["metrics"].append(
+                metric_value("{" + line.strip().rstrip(",") + "}") | {"metrics_line": line_number}
+            )
+        elif line.strip():
+            legacy = False
+    return (
+        norms,
+        errors,
+        {
+            "last_completed_progress": completed,
+            "partial_trailing_line": partial_line,
+            "unassociated_finish": None
+            if pending is None
+            else {key: value for key, value in pending.items() if key != "metrics"},
+            "pending_metrics_count": len(pending["metrics"]) if pending else 0,
+        },
+    )
 
 
 def positive_int(value):
@@ -176,21 +362,11 @@ def poll(args):
         if len(values) != 1:
             violations.append({"update": update, "reason": "ranks disagree on weight version"})
     log = (run / "run.log").read_text(errors="replace") if (run / "run.log").exists() else ""
-    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
-    norms = {}
-    pieces = re.split(r"Step (\d+):\s*\n", log)
-    for index in range(1, len(pieces), 2):
-        matches = re.findall(r"['\"]policy/grad_norm['\"]:\s*['\"]?([^,'\"\s}]+)", pieces[index + 1])
-        if matches:
-            try:
-                value = float(matches[-1])
-                norms[pieces[index]] = {
-                    "value": value if math.isfinite(value) else str(value),
-                    "finite": math.isfinite(value),
-                }
-            except ValueError:
-                norms[pieces[index]] = {"value": "malformed", "finite": False}
-    grad_complete = all(norms.get(str(step), {}).get("finite") for step in range(1, args.steps + 1))
+    norms, norm_errors, norm_pending = completed_grad_norms(log, args.steps)
+    grad_complete = not norm_errors and all(
+        norms.get(str(step), {}).get("finite") and norms[str(step)].get("valid")
+        for step in range(1, args.steps + 1)
+    )
     terminal = None
     try:
         terminal = json.loads((run / "exit.json").read_text())
@@ -210,6 +386,8 @@ def poll(args):
         "missing_rank_updates": gaps,
         "violations": violations,
         "grad_norm_by_training_step": norms,
+        "grad_norm_parse_errors": norm_errors,
+        "grad_norm_pending": norm_pending,
         "finite_grad_norm_all_steps": grad_complete,
         "final_grad_norm": norms.get(str(args.steps)),
         "terminal": terminal,
