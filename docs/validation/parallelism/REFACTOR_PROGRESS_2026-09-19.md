@@ -2,6 +2,19 @@
 
 ## Scope and authorization
 
+Latest user decision: finish the existing V1 PR before undertaking V2 migration.
+Inference CP/TP+CP is explicitly out of this PR and must be refused in admission;
+trainer CP stays unchanged. Deferred unwired prototypes are preserved only in the
+main excluded `refactor-2026-09-19/deferred-v2-cp/`, not shipped in source bundles.
+V1 inference TP2+SP is implemented in0d0533d/test-only06c6361, with local and frozen
+PSC CPU checks (325 package,128 SkyRL,4 dataflow PASS). New tests must use exactly
+one optimizer update, two sync acknowledgements and full comparisons at W0/W1.
+The final-comparison runner, Fable adjudication and H100 qualification remain open.
+Fresh admission regression suite:101PASS/2missing-native skips; verifies PCP-only,
+DCP-only and TP+CP refusal even in qualifying mode, while trainer CP remains admitted.
+No GPU rerun is needed solely for this refusal-only policy change; the final
+SP/refactor qualifications exercise the unchanged PCP=DCP=1 positive path.
+
 The user approved F2-F4 on 2026-09-19, explicitly selecting isolated worktrees while the original
 four jobs stay queued. New GPU qualifications are sequential. One Fable bug review follows the
 complete refactor/basic checks; Codex independently adjudicates it before new H100 spending.
@@ -24,7 +37,7 @@ not implement inference CP, standalone SP/EP, or the missing exact trainer cases
 | F3: codec and full-row batch helpers | `48262021fdaf767800662971668c1c499d773d11` | `aed39292b5c680daed6202b01de41a4f97a90cdd` | Signed, pushed, remote SHA checked |
 | F4: worker RPC, wake checks, broadcast preparation | `799ce79b351460557aa5079ab085be1c0b33e321` | `94a47bc96054c21d77c4e72bd67d6a478274b0c8` | Signed, pushed, remote SHA checked |
 
-No IsoExec `ops/`, `runtimes/`, `sync/`, topology table or GPU harness source changed relative to
+For F2-F4 ALONE, no IsoExec `ops/`, `runtimes/`, `sync/`, topology table or GPU harness source changed relative to
 `43252ab`; SkyRL `uv.lock` / `pyproject.toml` are byte-identical to `7bf1dfa6`. SkyRL production
 diff is +57/-281 lines across eight files, a net reduction of 224 lines, not a correctness metric.
 Two PR-only helpers without production callers were removed; the production comparator remains
@@ -109,8 +122,8 @@ Source-derived non-impact / boundaries:
 ## Acceptance and publication
 
 Apply `REFACTOR_PLAN.md` section 7 without weakening it: clean exact source/import identities,
-frozen runtime and NCCL ABI, real parallel work, two optimizer updates/three acknowledged weight
-versions, finite nonzero gradients and changed weights, zero full-row bit mismatches and complete
+frozen runtime and NCCL ABI, real parallel work, ONE optimizer update/two acknowledged AND compared
+weight versions W0/W1, finite nonzero gradients and changed weights, zero full-row bit mismatches and complete
 key/slice coverage. A one-bit negative control must refuse before any optimizer step without
 hanging. Require terminal success, `gate.json=PASS_LOCAL`, independent saved-array verifier PASS,
 local/Ocean SHA256 agreement, complete reproduce manifest and posted/reserved cost distinction.

@@ -244,6 +244,16 @@ def _from_vllm(vllm_config: Any) -> dict[str, int]:
     EP=1 for an engine that dispatches over two owners, and the qualifying row would be bypassed.
     """
     parallel_config = vllm_config.parallel_config
+    pcp = int(parallel_config.prefill_context_parallel_size)
+    dcp = int(parallel_config.decode_context_parallel_size)
+    if pcp != 1 or dcp != 1:
+        # This PR's V1 host does not implement inference CP. Never report cp=1
+        # for a resolved CP engine and let an ordinary TP row attest it.
+        raise Refusal(
+            "topology: inference context parallelism is not supported in this PR "
+            f"(prefill_context_parallel_size={pcp}, decode_context_parallel_size={dcp}); "
+            "both PCP and DCP must be 1, including when tensor parallelism is enabled"
+        )
     tp = int(parallel_config.tensor_parallel_size)
     owned_ep = int(((vllm_config.additional_config or {}).get("isoexec") or {}).get("engine_ep", 1) or 1)
     return {

@@ -66,6 +66,8 @@ class _ParallelConfig:
     pipeline_parallel_size = 1
     data_parallel_size = 1
     enable_expert_parallel = False
+    prefill_context_parallel_size = 1
+    decode_context_parallel_size = 1
 
 
 class _VllmConfig:
@@ -77,6 +79,36 @@ def test_vllm_topology_comes_from_the_resolved_parallel_config():
     topology = resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig())
     assert topology.envelope == ("vllm", "sm90", 4, 1, 1, 1, 1)
     check_topology(topology)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("pcp,dcp", [(2, 1), (1, 2), (2, 2)])
+def test_inference_cp_is_refused_instead_of_being_reported_as_cp_one(tp, pcp, dcp):
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+        ),
+        additional_config={},
+    )
+    with pytest.raises(Refusal, match="inference context parallelism is not supported"):
+        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=config), qualifying=True)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_no_inference_cp_row_can_be_enabled_by_the_qualification_switch(tp):
+    from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
+
+    rows = [*ADMITTED, *ADMITTED_SP, *(row[:-1] for row in QUALIFYING)]
+    assert not [row for row in rows if row[0] == "vllm" and row[6] != 1]
+    with pytest.raises(Refusal):
+        check_topology(Topology("vllm", "sm90", tp, 1, 1, 1, 2, 1), qualifying=True)
 
 
 class _Axis:

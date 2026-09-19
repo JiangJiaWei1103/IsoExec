@@ -1,6 +1,12 @@
 # Inference sequence parallelism: source-confirmed extension
 
-Status: **IMPLEMENTED / CPU_CHECKED / AWAITING_NATIVE_CONTAINER_REVIEW_AND_H100**, 2026-09-19.
+Status: **IMPLEMENTED / LOCAL_AND_PSC_CPU_CHECKED / AWAITING_FABLE_AND_H100**, 2026-09-19.
+
+Latest scope: this PR retains Model Runner V1. V2 migration and inference CP/TP+CP
+are explicitly deferred; topology/admission refuses inference PCP or DCP >1.
+Trainer CP is unchanged. New qualification uses ONE optimizer update and exactly
+two compared/acknowledged versions: W0 sync/ack/compare -> update -> W1 sync/ack/compare
+-> stop. The validation runner still needs that terminal comparison before submission.
 The user requested checking vLLM source and supporting inference SP if it exists. This adds
 feature implementation to the previously approved F2-F4 structural refactor. The old 30-60 minute
 remaining estimate applied to F2-F4 review only, not this extension. Hold the single final Fable
@@ -96,6 +102,9 @@ production ADMITTED: TP2, PP/DP/EP/PCP/DCP1, one engine, dense attention-only, n
 - Local related suite: **321 PASS / 6 native-dependency skips**. The independent offline SP
   verifier has **9 PASS**, including missing version/rank/phase, wrong ownership, full-size norm,
   duplicate and malformed record rejection. These are not H100 kernel qualifications.
+- Frozen PSC container at IsoExec0d0533d/SkyRL94a47bc9: **325 package PASS, 128 SkyRL
+  PASS, 4 dataflow PASS**. Stronger actual-token/NaN-padding test06c6361 passed locally;
+  its product bytes match0d0533d. These suites overlap and are not GPU qualifications.
 - New case `I-SP-TP2` preserves C15-a02's A-tiny fixture/revision/prompts, but uses trainer TP2
   SP off and inference TP2 SP on, one engine with `max_num_seqs=1`. That forces actual singleton
   decode and a padding-only rank; no reliance on random scheduler batching. Its 75-minute maximum
@@ -110,7 +119,7 @@ and all existing trainer-SP tests if shared binding code changes. Test real host
 only a config helper returning True.
 
 Initial H100 target: **2 H100**, existing A-tiny attention-only fixture, trainer TP2 with SP off
-and inference TP2 with SP on, colocated; two optimizer steps/three weight versions. This minimizes
+and inference TP2 with SP on, colocated; one optimizer update/two compared weight versions. This minimizes
 GPUs and isolates the new engine layout against an already qualified trainer TP path. It is not
 a claim of released MiMo, inference-only serial-trainer placement, GDN, MoE, PP or CP support.
 Suggested maximum: 01:15:00, **5 SU**, subject to fresh config/memory preflight and the 100-SU floor.
