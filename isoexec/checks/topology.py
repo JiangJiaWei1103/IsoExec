@@ -302,6 +302,7 @@ QUALIFYING: Mapping[tuple, str] = {
     ("vllm", "sm90", 2, 1, 1, 2, 1, False): f"{_CAMPAIGN} composite C5 (engine TP=2 x PP=2)",
     # engine expert parallelism OWNED by this host over engine data parallelism (TP=1 x DP=2 x EP=2)
     ("vllm", "sm90", 1, 2, 1, 1, 1, False): f"{_CAMPAIGN} case I06 (engine DP=2 x EP=2)",
+    ("vllm", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C14 (engine TP=2 x DP=2 x EP=4)",
 }
 #: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
 #: hands to :func:`check_topology` as ``qualifying=True``.
