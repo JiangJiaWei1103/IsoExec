@@ -118,6 +118,8 @@ TOPOLOGY_PROOFS_SP: Mapping[tuple, tuple[str, ...]] = {
     ("megatron", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C2.json",),
     # TP=2 + SP x dense DP=2 with EP=2: two replicas per expert shard (C9-a01)
     ("megatron", "sm90", 2, 2, 1, 1, 1): (f"{_EVIDENCE}/C9.json",),
+    # TP=2 + SP x PP=2 with EP=2, expert TP 1: the expert dispatch inside a pipeline stage (C10-a01)
+    ("megatron", "sm90", 2, 2, 1, 2, 1): (f"{_EVIDENCE}/C10.json",),
     # TP=2 + SP x CP=2 (C6-a02)
     ("megatron", "sm90", 2, 1, 2, 1, 2): (f"{_EVIDENCE}/C6.json",),
     ("megatron", "sm90", 2, 1, 1, 1, 2): (f"{_EVIDENCE}/C6.json",),
@@ -318,8 +320,7 @@ QUALIFYING: Mapping[tuple, str] = {
     # the released MiMo-7B at TP=4 with sequence parallelism (B-A, sharded because the serial state does not fit)
     ("megatron", "sm90", 4, 1, 4, 1, 1, True): f"{_CAMPAIGN} case B-A (TP=4 + SP, MiMo-7B-RL)",
     ("megatron", "sm90", 4, 1, 1, 1, 1, True): f"{_CAMPAIGN} case B-A (TP=4 + SP, MiMo-7B-RL)",
-    # composite C10: TP=2 + SP x PP=2 with EP=2 (expert TP 1) -- the expert dispatch inside a pipeline stage
-    ("megatron", "sm90", 2, 2, 1, 2, 1, True): f"{_CAMPAIGN} composite C10 (TP=2 + SP x PP=2 x EP=2)",
+    # TP=2 + SP x PP=2 x DP=2 with EP=4 (C13; the EP=2 shape without DP graduated with C10)
     ("megatron", "sm90", 2, 4, 1, 2, 1, True): f"{_CAMPAIGN} composite C13 (TP=2 + SP x PP=2 x DP=2, EP=4)",
     # TP=2 x dense DP=2 with EP = TP x DP = 4 WITHOUT SP (the SP row graduated with C2; this bisect shape never ran)
     ("megatron", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C2 (SP-free bisect)",
