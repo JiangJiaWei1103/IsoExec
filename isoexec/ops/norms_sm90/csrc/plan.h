@@ -23,7 +23,7 @@ inline Lanes fwd_lanes(int64_t n) {
   return {16, int(n / 128)};
 }
 
-// Backward lanes: an execution choice (the backward is outside the determinism contract).
+// Backward lanes: a shape-dependent execution choice; fixed for identical inputs.
 inline Lanes bwd_lanes(int64_t n) {
   if (n % 1024 == 0)
     return {128, int(n / 1024)};
@@ -48,9 +48,9 @@ struct Bands {
   int iters;
 };
 
-// EXECUTION PLAN (backward): 128-thread CTAs, each iterating `iters` times over 128/L rows (one row
-// for L = 128). Measured on H100 (logs/bwd_plan_sweep.txt): fewer than ~256 CTAs serializes rows,
-// more than ~1024 costs more in CTA setup and dw-atomic contention than it gains.
+// EXECUTION PLAN (backward): retain the existing measured band plan. Each 128-thread CTA
+// iterates `iters` times over 128/L rows (one row for L = 128). The deterministic dW change
+// does not retune this plan; its <=1024 bands bound FP32 partial storage to 4096*N bytes.
 inline Bands bwd_bands(Lanes l, int64_t rows, int64_t n, bool gated) {
   int64_t rpi = l.L <= 32 ? 128 / l.L : 1;
   int64_t units = (rows + rpi - 1) / rpi;

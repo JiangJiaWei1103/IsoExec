@@ -23,10 +23,16 @@ def main():
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--microbatches', type=int, default=2)
     p.add_argument('--tokens', type=int, default=128)
+    p.add_argument('--token-totals', type=int, nargs='+',
+                   help='Exact packed total per microbatch on both DP replicas; overrides --tokens jitter')
     p.add_argument('--no-optimizer-step', action='store_true')
     p.add_argument('--recorded-requests', type=Path)
     p.add_argument('--cpu-snapshots', action='store_true')
     args = p.parse_args()
+    if args.microbatches < 1 or args.tokens < 2:
+        raise ValueError('Positive microbatch count and at least two tokens required')
+    if args.token_totals is not None and (len(args.token_totals) != args.microbatches or min(args.token_totals) < 2):
+        raise ValueError('--token-totals must give one total >=2 per microbatch')
     if not args.out.resolve().is_relative_to(Path('/mnt/local_store').resolve()):
         raise ValueError('Generated outputs must remain below /mnt/local_store')
     args.out.mkdir(parents=True, exist_ok=True)
@@ -127,6 +133,37 @@ def main():
                 raise
         setattr(mm_fwd_scope, name, observed)
     accumulator_refs = []
+    replicated = {name: param for name, param in model.named_parameters()
+                  if param.requires_grad and getattr(param, 'isoexec_tp_replicated', False)}
+    complete = {name: param for name, param in replicated.items()
+                if not getattr(param, 'reduce_grad_over_tp', False)}
+    router_ids = {id(layer.mlp.router.weight) for layer in model.lm.layers}
+    norm_ids = {id(param) for layer in model.lm.layers
+                for param in (layer.pre_attn_norm.weight, layer.pre_mlp_norm.weight)}
+    norm_ids.add(id(model.lm.final_norm.weight))
+    if len(norm_ids) != 81 or len(router_ids) != 40 or not (norm_ids | router_ids) <= {id(p) for p in complete.values()}:
+        raise RuntimeError('Production coverage requires all81 seam/final norms and all40 routers as complete TP replicas')
+    gradient_prefixes = {}
+
+    def register_parameter_capture(param, prefix):
+        gradient_prefixes[id(param)] = prefix
+        def incoming(grad):
+            capture(f'{prefix}.backward.local_dw', grad)
+            capture(f'{prefix}.ddp.before_add', param.main_grad)
+            current['hook_order'].append({'ordinal': current['ordinal'], 'boundary': prefix+'.incoming',
+                'stream': torch.cuda.current_stream().cuda_stream})
+            current['ordinal'] += 1
+        def accumulated(*unused):
+            capture(f'{prefix}.ddp.after_add', param.main_grad)
+            current['hook_order'].append({'ordinal': current['ordinal'], 'boundary': prefix+'.after_add',
+                'stream': torch.cuda.current_stream().cuda_stream})
+            current['ordinal'] += 1
+        param.register_hook(incoming)
+        # Same node-hook class as native DDP, inserted after its main_grad.add_ hook.
+        grad_acc = param.expand_as(param).grad_fn.next_functions[0][0]
+        grad_acc.register_hook(accumulated)
+        accumulator_refs.append(grad_acc)
+
     for layer in model.lm.layers:
         index = layer.index
         prefix = f'layer{index:02d}'
@@ -161,23 +198,24 @@ def main():
             watch_grad(f'{_prefix}.backward.full_dprobs', result.probs)
             return result
         layer.mlp.route_score, layer.mlp.route_select = observed_score, observed_select
-        param = layer.mlp.router.weight
-        def incoming(grad, _param=param, _prefix=prefix):
-            capture(f'{_prefix}.backward.local_dw', grad)
-            capture(f'{_prefix}.ddp.before_add', _param.main_grad)
-            current['hook_order'].append({'ordinal': current['ordinal'], 'boundary': _prefix+'.incoming',
-                'stream': torch.cuda.current_stream().cuda_stream})
-            current['ordinal'] += 1
-        def accumulated(p, _prefix=prefix):
-            capture(f'{_prefix}.ddp.after_add', p.main_grad)
-            current['hook_order'].append({'ordinal': current['ordinal'], 'boundary': _prefix+'.after_add',
-                'stream': torch.cuda.current_stream().cuda_stream})
-            current['ordinal'] += 1
-        param.register_hook(incoming)
-        # Same node-hook class as DDP, inserted after its main_grad.add_ hook.
-        grad_acc = param.expand_as(param).grad_fn.next_functions[0][0]
-        grad_acc.register_hook(lambda *unused, _p=param, _fn=accumulated: _fn(_p))
-        accumulator_refs.append(grad_acc)
+        register_parameter_capture(layer.mlp.router.weight, prefix)
+    for name, param in complete.items():
+        if id(param) not in gradient_prefixes:
+            register_parameter_capture(param, f'replica.{name}')
+
+    # Native ownership ranges, not full main_grad buffers: after DP reduce-scatter
+    # only the optimizer-owned interval is meaningful. This includes TP partials
+    # after the existing finalize hook has completed their TP reduction.
+    from isoexec.refusal.trainer_update import _owned_parameters
+    owned_replicas, known_parameters = _owned_parameters(optimizer)
+    if any(param not in known_parameters for param in replicated.values()):
+        raise RuntimeError('Replicated parameter missing from native optimizer buffers')
+    owned_names = {name: param for name, param in replicated.items() if param in owned_replicas}
+    coverage = {'complete_replicated': len(complete), 'norms': len(norm_ids), 'routers': len(router_ids),
+                'partial_before_finalize': len(replicated) - len(complete),
+                'owned_after_finalize': len(owned_names),
+                'owned_partials_after_finalize': sum(getattr(p, 'reduce_grad_over_tp', False) for p in owned_names.values()),
+                'gradient_prefixes': {name: gradient_prefixes[id(param)] for name, param in complete.items()}}
 
     target = model.lm.layers[1].mlp.router.weight
     owner = None
@@ -212,7 +250,8 @@ def main():
         'host_alias_stale': hasattr(host, 'mcore_checkpoint') and host.mcore_checkpoint is not mcore_random.checkpoint,
         'channels': channels, 'installs': installs, 'optimizer_owner': owner is not None,
         'optimizer_config': vars(optimizer_config), 'ddp_config': vars(ddp_config),
-        'microbatches': args.microbatches, 'tokens': args.tokens}
+        'microbatches': args.microbatches, 'tokens': args.tokens,
+        'token_totals': args.token_totals, 'gradient_coverage': coverage}
     (rank_dir/'setup.json').write_text(json.dumps(setup, indent=2, default=str))
     if rank == 0:
         (args.out/'harness.py').write_text(Path(__file__).read_text())
@@ -220,10 +259,16 @@ def main():
     def compare(stage, batch):
         torch.cuda.synchronize()
         if stage.endswith('before-dp'):
-            missing = [f'layer{i:02d}.{boundary}' for i in range(40)
-                for boundary in ['backward.local_dw', 'ddp.before_add', 'ddp.after_add',
-                                 'backward.full_dprobs', 'backward.dlogits']
-                if f'layer{i:02d}.{boundary}' not in current['snapshots']]
+            expected = [f'{prefix}.{boundary}' for prefix in gradient_prefixes.values()
+                        for boundary in ['backward.local_dw', 'ddp.before_add', 'ddp.after_add']]
+            expected += [f'layer{i:02d}.{boundary}' for i in range(40)
+                         for boundary in ['backward.full_dprobs', 'backward.dlogits']]
+        elif stage == 'after-dp':
+            expected = [f'replica.{name}.after_finalize.owned_gradient' for name in owned_names]
+        else:
+            expected = []
+        if expected:
+            missing = [name for name in expected if name not in current['snapshots']]
             misses = [None]*8
             dist.all_gather_object(misses, missing, group=control)
             if any(misses):
@@ -255,6 +300,7 @@ def main():
             'nonfinite': nonfinite,
             'native_forward': current['native_forward'], 'native_exceptions': current['native_exceptions'],
             'calls': current['calls'], 'hook_order': current['hook_order'],
+            'gradient_coverage': coverage,
             'captured': len(current['snapshots']), 'seconds': time.monotonic()-started}
         (rank_dir/f'{stage}.json').write_text(json.dumps(note, indent=2))
         flags = [None]*8
@@ -272,7 +318,7 @@ def main():
     outcome = 'clean'
     for micro in range(args.microbatches):
         current.update(snapshots={}, calls={}, forward=None, native_forward=[], native_exceptions=[], ordinal=0, hook_order=[])
-        tokens = args.tokens + dp_rank*11 + micro*3
+        tokens = args.token_totals[micro] if args.token_totals is not None else args.tokens + dp_rank*11 + micro*3
         generator = torch.Generator().manual_seed(19819+dp_rank*100+micro)
         lengths = [tokens]
         if args.recorded_requests:
@@ -319,6 +365,9 @@ def main():
         current.update(snapshots={}, native_forward=[], native_exceptions=[], calls={}, hook_order=[])
         log('native-finalize')
         model.config.finalize_model_grads_func([ddp])
+        for name, param in owned_names.items():
+            _, _, lo, hi = owned_replicas[param]
+            capture(f'replica.{name}.after_finalize.owned_gradient', param.main_grad.reshape(-1)[lo:hi])
         if owner is not None:
             capture('optimizer.gpu_after_dp', target.main_grad)
         if compare('after-dp', {'ids': ids_cpu}):

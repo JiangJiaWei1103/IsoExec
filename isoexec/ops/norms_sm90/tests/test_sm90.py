@@ -280,8 +280,8 @@ def test_graph_replay_gated_and_backward():
         grads = torch.autograd.grad(O.gated_rms_norm(x, z, w, EPS, True), (x, z, w), gout)
     g.replay()
     torch.cuda.synchronize()
-    for a, b in zip(grads, eager):  # the backward is not bitwise-contracted, only correct
-        assert torch.allclose(a.float(), b.float(), rtol=2e-2, atol=1e-3)
+    for a, b in zip(grads, eager):
+        assert bitwise_equal(a, b)
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -366,3 +366,47 @@ def test_no_grad_forward_does_not_build_a_graph():
     with torch.no_grad():
         assert O.rms_norm(x, w, EPS, True).grad_fn is None
     assert O.rms_norm(x, w, EPS, True).grad_fn is not None
+
+
+@pytest.mark.parametrize("family", ("rms", "gated"))
+def test_weight_gradient_is_bitwise_repeatable(family):
+    """Replicated weights require equal gradients; CTA arrival order must be irrelevant.
+
+    FP32 weights expose the full accumulation result rather than hiding differences
+    behind a BF16 cast. The two-rank probe also tests production BF16 weights.
+    """
+    t, n = 20480, 2048 if family == "rms" else 128
+    x = rows(t if family == "rms" else t * 8, n, seed=29).requires_grad_(True)
+    w = weight(n, zero_centered=True, dtype=torch.float32).requires_grad_(True)
+    if family == "gated":
+        x = x.detach().view(t, 8, n).requires_grad_(True)
+        z = rows(t * 8, n, seed=30).view(t, 8, n).requires_grad_(True)
+    gout = rows(t, n if family == "rms" else 8 * n, seed=31)
+    first = None
+    for _ in range(20):
+        y = (O.rms_norm(x, w, EPS, True) if family == "rms"
+             else O.gated_rms_norm(x, z, w, EPS, True))
+        dw, = torch.autograd.grad(y, (w,), gout)
+        assert torch.isfinite(dw).all()
+        if first is None:
+            first = dw.clone()
+        else:
+            assert bitwise_equal(dw, first)
+
+
+def test_backward_gated_without_weight():
+    x = rows(33 * 3, 128, seed=32).view(33, 3, 128).requires_grad_(True)
+    z = rows(33 * 3, 128, seed=33).view(33, 3, 128).requires_grad_(True)
+    dy = rows(33, 3 * 128, seed=34)
+    # Exercise MODE0 directly; the optional-weight C++ autograd wrapper has a
+    # separate existing undefined-Tensor limitation, outside this dW change.
+    from isoexec.ops.norms_sm90._extension import extension
+
+    _, rstd = extension().raw_gated_fwd(x, z, None, EPS, True)
+    dx, dz, dw = extension().raw_gated_bwd(dy, x, z, rstd, None, True, 0)
+    assert dw is None
+    xd, zd = x.detach().double().requires_grad_(True), z.detach().double().requires_grad_(True)
+    yd = (xd * torch.rsqrt(xd.square().mean(-1, keepdim=True) + EPS)
+          * torch.nn.functional.silu(zd)).reshape(33, 3 * 128)
+    dxd, dzd = torch.autograd.grad(yd, (xd, zd), dy.double())
+    assert _rel(dx, dxd) < 5e-3 and _rel(dz, dzd) < 5e-3

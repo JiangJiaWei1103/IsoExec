@@ -20,6 +20,8 @@ Claim -> test. Every equality claim compares integer views (`ops/_testing.bitwis
 | backward: dx, dw vs float64 autograd | `test_sm90.py::test_backward_rms_matches_float64` |
 | backward: dx, dresidual, dw of the fused add form (both branches share the gradient) | `test_sm90.py::test_backward_add_rms_returns_x_residual_and_weight_grads` |
 | backward: dx, dz, dw of the gated norm vs float64 autograd | `test_sm90.py::test_backward_gated_matches_float64` |
+| repeated weight gradients are bitwise identical | `test_sm90.py::test_weight_gradient_is_bitwise_repeatable`, `replica_backward_probe.py` |
+| gated backward without affine weights needs no dW buffer | `test_sm90.py::test_backward_gated_without_weight` |
 | the backward's band count is an execution choice | `test_sm90.py::test_backward_plan_does_not_change_correctness` |
 | no autograd graph under `no_grad` | `test_sm90.py::test_no_grad_forward_does_not_build_a_graph` |
 | declarations, recipe widths, flag registration/forwarding, `bind()` per model | `test_contract_cpu.py` |

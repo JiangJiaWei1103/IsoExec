@@ -124,10 +124,13 @@ std::pair<Tensor, Tensor> rms_backward(const Tensor &dy, const Tensor &x, const 
   Bands b = bwd_bands(bwd_lanes(n), m, n, false);
   if (max_bands > 0)
     b = override_bands(bwd_lanes(n), m, max_bands);
-  Tensor dwp = at::zeros({n}, x2.options().dtype(at::kFloat));
+  Tensor dwp = at::empty({b.bands, n}, x2.options().dtype(at::kFloat));
   launch_rms_bwd(dy2, x2, rstd.reshape({m}), w, dr2, dx, dwp, mode, b.bands, b.iters);
-  if (w.defined())
-    dw = w.scalar_type() == at::kFloat ? dwp : dwp.to(w.scalar_type());
+  if (w.defined()) {
+    Tensor folded = at::empty({n}, dwp.options());
+    launch_dw_fold(dwp, folded);
+    dw = w.scalar_type() == at::kFloat ? folded : folded.to(w.scalar_type());
+  }
   return {dx.view(x.sizes()), dw};
 }
 
@@ -164,10 +167,13 @@ GatedGrads gated_backward(const Tensor &dy, const Tensor &x, const Tensor &z, co
     Bands b = bwd_bands(bwd_lanes(n), m, n, true);
     if (max_bands > 0)
       b = override_bands(bwd_lanes(n), m, max_bands);
-    Tensor dwp = at::zeros({n}, x2.options().dtype(at::kFloat));
+    Tensor dwp = w.defined() ? at::empty({b.bands, n}, x2.options().dtype(at::kFloat)) : Tensor();
     launch_gated_bwd(dy2, x2, z3, rstd.reshape({m}), w, g.dx, g.dz, dwp, mode, b.bands, b.iters);
-    if (w.defined())
-      g.dw = w.scalar_type() == at::kFloat ? dwp : dwp.to(w.scalar_type());
+    if (w.defined()) {
+      Tensor folded = at::empty({n}, dwp.options());
+      launch_dw_fold(dwp, folded);
+      g.dw = w.scalar_type() == at::kFloat ? folded : folded.to(w.scalar_type());
+    }
   } else if (w.defined()) {
     g.dw = at::zeros_like(w);
   }

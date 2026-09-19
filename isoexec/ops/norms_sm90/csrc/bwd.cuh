@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Backward kernels. Not part of the determinism contract: the lane count, the dot-product fold and
-// the weight-gradient partial order are free execution choices here.
+// Backward kernels. The execution plan fixes each band's row order; a separate deterministic
+// reduction combines the weight-gradient partials without cross-CTA floating-point atomics.
 //
 // A grid block is a band of rows. Each 128-thread CTA iterates the band `iters` times, handling
 // 128/L rows per iteration (L lanes per row). The weight gradient accumulates in lane registers,
 // the row groups of a CTA are merged through CTA shared memory, and each band then folds its
-// partial into the one fp32 dw row with 128-bit float atomics (dw must be zero-initialized).
+// partial into its own fp32 [band, N] row. No initialization of that fully written buffer is needed.
 #pragma once
 #include "common.cuh"
 
@@ -125,14 +125,13 @@ __global__ void rms_bwd(const __nv_bfloat16 *__restrict__ dy, int64_t sdy,
     }
   }
   if constexpr (MODE != 0) {
-    // Fold this band's partial into the single fp32 dw row with 128-bit float atomics (the
-    // backward carries no determinism contract, so contention order is free).
+    // Each band owns a complete output row; the second kernel fixes the inter-band fold.
     if (RPI == 1 || threadIdx.x < L) {
 #pragma unroll
       for (int k = 0; k < K; ++k) {
-        float4 *p = reinterpret_cast<float4 *>(dwp + k * 8 * L + 8 * lane);
-        atomicAdd(p, make_float4(dwa[8 * k], dwa[8 * k + 1], dwa[8 * k + 2], dwa[8 * k + 3]));
-        atomicAdd(p + 1, make_float4(dwa[8 * k + 4], dwa[8 * k + 5], dwa[8 * k + 6], dwa[8 * k + 7]));
+        float4 *p = reinterpret_cast<float4 *>(dwp + band * N + k * 8 * L + 8 * lane);
+        *p = make_float4(dwa[8 * k], dwa[8 * k + 1], dwa[8 * k + 2], dwa[8 * k + 3]);
+        *(p + 1) = make_float4(dwa[8 * k + 4], dwa[8 * k + 5], dwa[8 * k + 6], dwa[8 * k + 7]);
       }
     }
   }
@@ -239,14 +238,13 @@ __global__ void gated_bwd(const __nv_bfloat16 *__restrict__ dy, int64_t sdy,
     }
   }
   if constexpr (MODE != 0) {
-    // Fold this band's partial into the single fp32 dw row with 128-bit float atomics (the
-    // backward carries no determinism contract, so contention order is free).
+    // Each band owns a complete output row; the second kernel fixes the inter-band fold.
     if (RPI == 1 || threadIdx.x < L) {
 #pragma unroll
       for (int k = 0; k < K; ++k) {
-        float4 *p = reinterpret_cast<float4 *>(dwp + k * 8 * L + 8 * lane);
-        atomicAdd(p, make_float4(dwa[8 * k], dwa[8 * k + 1], dwa[8 * k + 2], dwa[8 * k + 3]));
-        atomicAdd(p + 1, make_float4(dwa[8 * k + 4], dwa[8 * k + 5], dwa[8 * k + 6], dwa[8 * k + 7]));
+        float4 *p = reinterpret_cast<float4 *>(dwp + band * N + k * 8 * L + 8 * lane);
+        *p = make_float4(dwa[8 * k], dwa[8 * k + 1], dwa[8 * k + 2], dwa[8 * k + 3]);
+        *(p + 1) = make_float4(dwa[8 * k + 4], dwa[8 * k + 5], dwa[8 * k + 6], dwa[8 * k + 7]);
       }
     }
   }

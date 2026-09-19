@@ -67,7 +67,7 @@ captured in, TP rank shapes (GDN heads per rank change the row count, not the ro
 rows are inert: the tail of the last block recomputes the last live row rather than reading beyond
 the batch.
 
-**Backward (no determinism contract).** It consumes the forward's saved `rstd` and recomputes
+**Backward (repeatable for identical inputs and shape).** It consumes the forward's saved `rstd` and recomputes
 nothing else:
 
 ```
@@ -77,11 +77,21 @@ gated:  a = silu(z), a' = s * (1 + z*(1 - s)), s = 1/(1 + exp(-z))
 add:    dx = dresidual = dnorm + dresidual_out
 ```
 
-Accumulation is fp32; the lane count, the dot fold, the band count and the order in which bands fold
-their weight-gradient partials into `dw` (128-bit float atomics) are free and vary with the batch.
-Grads are correct against float64 autograd (`tests/test_sm90.py`), not bitwise-reproducible.
+Accumulation is fp32. Each CTA writes a disjoint band partial; a second kernel folds bands in
+ascending order using explicit rounded additions. This keeps replicated weight gradients identical
+without relying on CTA arrival order. The existing shape-dependent lane/band plan is retained, so
+this does not promise gradient equality across different shapes or band overrides. Forward and
+input-gradient arithmetic are unchanged. Partial storage is at most1024*N fp32 values (8MiB at
+N=2048), and no partial buffer is allocated for a gated norm without affine weights. Grads remain
+correct against float64 autograd and pass exact repeated and CUDA-graph checks (`tests/test_sm90.py`).
 
 ## Performance (H100, CUDA graph, mean of 20)
+
+The table below is historical, measured before deterministic dW folding. Forward arithmetic is
+unchanged; its backward timings do not describe the corrected implementation. The two-rank
+T=20480 reproduction measured warm backward medians of0.186–0.192ms for RMS N=2048 and
+0.196–0.206ms for gated N=128/hv=8, versus0.158–0.171ms and0.148–0.165ms before the fix.
+Those CUDA-event measurements include the autograd call and are not this table's graph benchmark.
 
 Against the kernel each site actually dispatches — vLLM `_C` / Inductor / FLA on the engine,
 TransformerEngine and FLA `FusedRMSNormGated` on the trainer — and against the current IsoExec

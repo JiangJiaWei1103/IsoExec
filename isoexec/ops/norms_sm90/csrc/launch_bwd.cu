@@ -9,6 +9,17 @@
 namespace norms_sm90 {
 namespace {
 
+__global__ void fold_dw_bands(const float *__restrict__ partials, float *__restrict__ dw,
+                              int64_t bands, int64_t width) {
+  int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= width)
+    return;
+  float sum = 0.f;
+  for (int64_t band = 0; band < bands; ++band)
+    sum = __fadd_rn(sum, partials[band * width + col]);
+  dw[col] = sum;
+}
+
 struct RmsBwdArgs {
   const __nv_bfloat16 *dy, *x, *dres;
   int64_t sdy, sx, sdres;
@@ -57,6 +68,13 @@ void run_gated_bwd(const GatedBwdArgs &a) {
 #define GATED_BWD_WIDTHS(X) X(1, 16) X(3, 16) X(2, 32)
 
 } // namespace
+
+void launch_dw_fold(const at::Tensor &partials, const at::Tensor &dw) {
+  int64_t width = dw.numel();
+  fold_dw_bands<<<(width + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      partials.data_ptr<float>(), dw.data_ptr<float>(), partials.size(0), width);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 void launch_rms_bwd(const at::Tensor &dy, const at::Tensor &x, const at::Tensor &rstd,
                     const at::Tensor &w, const at::Tensor &dres, const at::Tensor &dx,

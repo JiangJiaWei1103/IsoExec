@@ -23,8 +23,8 @@ void launch_rms_fwd(const at::Tensor &x, const at::Tensor &r, const at::Tensor &
 void launch_gated_fwd(const at::Tensor &x, const at::Tensor &z, const at::Tensor &w,
                       const at::Tensor &out, const at::Tensor &rstd, double eps, int mode);
 
-// Backward. dy/x/dres [M, N] unit column stride; dx contiguous [M, N]; dwp is a zero-initialized
-// contiguous fp32 [N] the kernel adds the weight gradient into (unused for mode 0).
+// Backward. dy/x/dres [M, N] unit column stride; dx contiguous [M, N]; dwp is fully written
+// contiguous fp32 [bands, N] weight-gradient partials (unused for mode 0).
 void launch_rms_bwd(const at::Tensor &dy, const at::Tensor &x, const at::Tensor &rstd,
                     const at::Tensor &w, const at::Tensor &dres, const at::Tensor &dx,
                     const at::Tensor &dwp, int mode, int64_t bands, int iters);
@@ -32,5 +32,8 @@ void launch_gated_bwd(const at::Tensor &dy, const at::Tensor &x, const at::Tenso
                       const at::Tensor &rstd, const at::Tensor &w, const at::Tensor &dx,
                       const at::Tensor &dz, const at::Tensor &dwp, int mode, int64_t bands,
                       int iters);
+
+// Fold band partials in ascending band order, one independent FP32 accumulator per column.
+void launch_dw_fold(const at::Tensor &partials, const at::Tensor &dw);
 
 } // namespace norms_sm90

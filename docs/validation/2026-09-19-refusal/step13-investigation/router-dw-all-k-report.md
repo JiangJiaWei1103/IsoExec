@@ -1,4 +1,4 @@
-# Native FP32 router dW: every production token count
+# Native FP32 router dW: exhaustive K1–10240 sweep
 
 The bounded live-source sweep passed every token count K=1 through10240, with two repeats per size on all eight GPUs: **163,840 native GEMM outputs, zero cross-rank or repeat differences, zero nonfinite values**. Independent SHA256 comparison of each shape's first output also agreed across all8 ranks. Runtime was48.0–48.2seconds per rank, excluding process startup. The torchrun exited0 and GPUs were confirmed empty afterward.
 
@@ -26,4 +26,6 @@ Both artifact directories include rank JSON/JSONL records and8192-token profiler
 
 ## Interpretation limits
 
-This rules out a reproducible cross-rank or two-repeat discrepancy for these native GEMMs over the entire production token-count range and tested operand population. Inputs are synthetic BF16-derived FP32 hidden states and sparse synthetic FP32 dlogits. It does not recreate historical gradients, Adam moment history, long-running allocation/stream history, or the full model's asynchronous execution. This sweep uses normal production strides/alignment; previous sampled tests covered rank-skewed alignment and padded leading dimensions. Neither test identifies the production step13 cause or proves it fixed.
+This found no cross-rank or two-repeat discrepancy for these native GEMMs over K1–10240 and the tested operand population. The earlier claim that this was the entire production range was incorrect: token-based microbatching packs multiple sequences, and router dW reduces across total packed tokens. Historical windows average about20,000 tokens; alignment and dummy rows give a conservative configured bound of21,504. See the [packed-shape coverage correction](packed-router-shape-coverage-audit.md). The separately sampled K16,384 case does not fill the remaining range.
+
+Inputs are synthetic BF16-derived FP32 hidden states and sparse synthetic FP32 dlogits. This does not recreate historical gradients, Adam moment history, long-running allocation/stream history, or the full model's asynchronous execution. This sweep uses normal production strides/alignment; previous sampled tests covered rank-skewed alignment and padded leading dimensions. Neither test identifies the production step13 cause or proves it fixed.
