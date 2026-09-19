@@ -143,9 +143,10 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
     assert check_topology(pp2, qualifying=True) is pp2
 
 
-def test_engine_pipeline_stages_are_under_qualification_not_admitted():
-    """vLLM's RESOLVED pipeline degree reaches the envelope; PP=2 (alone and under TP=2) is a
-    qualifying row, so a production engine still refuses it and a qualification run admits it."""
+def test_engine_pipeline_stages_are_admitted_only_at_the_shape_a_run_proved():
+    """vLLM's RESOLVED pipeline degree reaches the envelope. TP=2 x PP=2 GRADUATED (campaign cases
+    C5 / C7 passed at exactly that envelope); PP=2 ALONE never ran, so a production engine still
+    refuses it and only a qualification run admits it."""
 
     class _StagedParallel(_ParallelConfig):
         tensor_parallel_size = 2
@@ -156,9 +157,22 @@ def test_engine_pipeline_stages_are_under_qualification_not_admitted():
 
     staged = resolved_topology("vllm", arch="sm90", vllm_config=_Staged())
     assert staged.envelope == ("vllm", "sm90", 2, 1, 1, 2, 1)
+    assert check_topology(staged) is staged  # no qualification flag needed any more
+    assert TOPOLOGY_PROOFS[staged.envelope] == (
+        "docs/validation/parallelism/C5.json",
+        "docs/validation/parallelism/C7.json",
+    )
+
+    class _StagesOnlyParallel(_StagedParallel):
+        tensor_parallel_size = 1
+
+    class _StagesOnly(_VllmConfig):
+        parallel_config = _StagesOnlyParallel()
+
+    alone = resolved_topology("vllm", arch="sm90", vllm_config=_StagesOnly())
     with pytest.raises(Refusal, match="under qualification"):
-        check_topology(staged)
-    assert check_topology(staged, qualifying=True) is staged
+        check_topology(alone)
+    assert check_topology(alone, qualifying=True) is alone
 
     class _DeeperParallel(_StagedParallel):
         pipeline_parallel_size = 4
@@ -168,6 +182,28 @@ def test_engine_pipeline_stages_are_under_qualification_not_admitted():
 
     with pytest.raises(Refusal):
         check_topology(resolved_topology("vllm", arch="sm90", vllm_config=_Deeper()), qualifying=True)
+
+
+def test_graduated_rows_carry_their_evidence_and_left_the_qualifying_table():
+    """A campaign row graduates WITH the evidence summary of the attempt that passed, and a graduated
+    row is no longer a qualifying one (one table answers for a shape, never two)."""
+    import pathlib
+
+    from isoexec.checks.topology import ADMITTED_SP, QUALIFYING, TOPOLOGY_PROOFS_SP
+
+    assert set(ADMITTED_SP) == set(TOPOLOGY_PROOFS_SP) and all(TOPOLOGY_PROOFS_SP.values())
+    repo = pathlib.Path(__file__).resolve().parents[3]
+    campaign = [proof for proofs in (*TOPOLOGY_PROOFS_SP.values(), *TOPOLOGY_PROOFS.values()) for proof in proofs
+                if proof.startswith("docs/validation/parallelism/")]
+    assert campaign and all((repo / proof).is_file() for proof in campaign)
+    for key in QUALIFYING:
+        assert key[:-1] not in (ADMITTED_SP if key[-1] else ADMITTED), key
+
+    class _SpStaged(_SpPlacement):  # TP=2 + SP x PP=2: campaign cases C1 / C5
+        pp = _Axis(2)
+
+    staged = resolved_topology("megatron", arch="sm90", placement=_SpStaged())
+    assert staged.sp is True and check_topology(staged) is staged
 
 
 def test_trainer_context_parallelism_is_under_qualification_at_degree_two():
@@ -208,9 +244,21 @@ def test_engine_owned_expert_parallelism_is_attested_from_the_resolved_config():
 
     owned = resolved_topology("vllm", arch="sm90", vllm_config=_OwnedEp())
     assert owned.envelope == ("vllm", "sm90", 1, 2, 1, 1, 1)
+    assert check_topology(owned) is owned  # graduated: campaign case I06 passed at TP=1 x DP=2 x EP=2
+
+    # the wider shape (TP=2 x DP=2 x EP=4) is still only under qualification
+    class _WideParallel(_DpParallel):
+        tensor_parallel_size = 2
+
+    class _WideOwnedEp(_VllmConfig):
+        parallel_config = _WideParallel()
+        additional_config = {"isoexec": {"engine_ep": 4}}
+
+    wide = resolved_topology("vllm", arch="sm90", vllm_config=_WideOwnedEp())
+    assert wide.envelope == ("vllm", "sm90", 2, 4, 1, 1, 1)
     with pytest.raises(Refusal, match="under qualification"):
-        check_topology(owned)
-    assert check_topology(owned, qualifying=True) is owned
+        check_topology(wide)
+    assert check_topology(wide, qualifying=True) is wide
 
     class _NoIsoExec(_VllmConfig):
         parallel_config = _DpParallel()

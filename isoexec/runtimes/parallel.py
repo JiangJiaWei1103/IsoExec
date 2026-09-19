@@ -1495,6 +1495,12 @@ def expert_data_parallel_degree(tp: int, dp: int, ep: int) -> int:
     return tp * dp // ep
 
 
+#: Replicas per expert shard a run has PROVED, with its evidence: campaign case C9 (TP=2 + SP x dense DP=2
+#: with EP=2, 256 full-vocabulary rows bitwise equal, negative control refused). Other degrees stay
+#: under qualification -- every earlier EP gate ran EP = TP x DP, where the expert-DP reduction is trivial.
+EXPERT_DP_PROVEN: dict[int, str] = {2: "docs/validation/parallelism/C9.json"}
+
+
 def expert_data_parallel_refusal(
     expert_dp: int, live_expert_dp: int, ep_group_ranks, tp_group_ranks, *, qualifying: bool
 ) -> str | None:
@@ -1515,11 +1521,11 @@ def expert_data_parallel_refusal(
             f"expert data parallelism: the EP group {sorted(ep_group_ranks)} does not contain this rank's TP group "
             f"{sorted(tp_group_ranks)}; TP peers hold the same tokens and must dispatch inside one EP group"
         )
-    if not qualifying:
+    if int(expert_dp) not in EXPERT_DP_PROVEN and not qualifying:
         return (
             f"expert data parallelism ({expert_dp} replicas per expert shard) is under qualification by the "
-            "SkyRL + IsoExec full-distribution campaign (case T12); set ISOEXEC_TOPOLOGY_QUALIFYING=1 only inside "
-            "that run. Every EP gate so far ran with EP = TP x DP, where the expert-DP reduction is trivial"
+            "SkyRL + IsoExec full-distribution campaign; set ISOEXEC_TOPOLOGY_QUALIFYING=1 only inside that run. "
+            f"Proved so far: {sorted(EXPERT_DP_PROVEN)} replicas ({', '.join(EXPERT_DP_PROVEN.values())})"
         )
     return None
 

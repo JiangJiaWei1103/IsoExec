@@ -87,6 +87,38 @@ _EAGER_SWEEP = ("gate_tensor_parallel.py --tps 1,2,4,8", "gate_ep.py")
 #:
 #: Read with :data:`TOPOLOGY_PROOFS`, which names the gate per row. Adding a shape here means running
 #: its gate at that shape; it never means widening a range because the next size up "should" work.
+#: Rows the SkyRL + IsoExec full-distribution campaign PROVED on Bridges-2 (8x H100, sm90) and that
+#: therefore GRADUATED from :data:`QUALIFYING`. A campaign proof is an end-to-end run, not a gate
+#: script: trainer (Megatron) and engine (vLLM) full-vocabulary logprob rows compared BITWISE at every
+#: weight version, judged by ``tools/validation/run_skyrl_case.py`` (``gate.json`` PASS_LOCAL), re-judged
+#: offline from the retrieved artifacts, with a negative control (one flipped bit must be refused by the
+#: owner rank before the optimizer step). The proof names the tracked evidence summary of the passing
+#: attempt; a row whose case is pending, failed or was never run at exactly this envelope stays in
+#: ``QUALIFYING``.
+_EVIDENCE = "docs/validation/parallelism"
+_CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
+    # trainer PP=2 x CP=2 at TP=1 (C7-a01, 384 rows x V=151680)
+    ("megatron", "sm90", 1, 1, 1, 2, 2): (f"{_EVIDENCE}/C7.json",),
+    # engine TP=2 x PP=2 (C5-a02 and C7-a01)
+    ("vllm", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C5.json", f"{_EVIDENCE}/C7.json"),
+    # engine expert parallelism OWNED by this host over engine DP (TP=1 x DP=2 x EP=2; I06-a02)
+    ("vllm", "sm90", 1, 2, 1, 1, 1): (f"{_EVIDENCE}/I06.json",),
+}
+#: The same, for envelopes proved WITH trainer sequence parallelism (judged against ``ADMITTED_SP``).
+#: Both expert-TP spellings of one live shape graduate together, as the gate-proved rows above do.
+TOPOLOGY_PROOFS_SP: Mapping[tuple, tuple[str, ...]] = {
+    # TP=2 + SP x PP=2 (C1-a05 on the MoE, C5-a02 on the dense model)
+    ("megatron", "sm90", 2, 1, 2, 2, 1): (f"{_EVIDENCE}/C1.json", f"{_EVIDENCE}/C5.json"),
+    ("megatron", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C1.json", f"{_EVIDENCE}/C5.json"),
+    # TP=2 + SP x dense DP=2 with EP = TP x DP = 4, expert TP 1 (C2-a04)
+    ("megatron", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C2.json",),
+    # TP=2 + SP x dense DP=2 with EP=2: two replicas per expert shard (C9-a01)
+    ("megatron", "sm90", 2, 2, 1, 1, 1): (f"{_EVIDENCE}/C9.json",),
+    # TP=2 + SP x CP=2 (C6-a02)
+    ("megatron", "sm90", 2, 1, 2, 1, 2): (f"{_EVIDENCE}/C6.json",),
+    ("megatron", "sm90", 2, 1, 1, 1, 2): (f"{_EVIDENCE}/C6.json",),
+}
+
 ADMITTED: frozenset[tuple] = frozenset(
     # -- eager: the reference composition, swept by gate_tensor_parallel (TP) and gate_ep (EP x TP x DP) ------
     _rows("eager", "sm90", (1,))
@@ -119,6 +151,8 @@ ADMITTED: frozenset[tuple] = frozenset(
     + _etp_rows("fsdp2", "sm90", (2,))
     # Classic FSDP: real DP1/DP2 storage, tied/untied and recompute proof.
     + _rows("fsdp", "sm90", (1,))
+    # -- graduated from QUALIFYING by the SkyRL + IsoExec full-distribution campaign (CAMPAIGN_PROOFS)
+    + tuple(_CAMPAIGN_PROOFS)
 )
 
 #: Which gate proved each row. Every ADMITTED row has an entry; a row with no gate is not admitted.
@@ -142,6 +176,7 @@ TOPOLOGY_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     ("fsdp2", "sm90", 1, 1, 1, 1, 1): ("gate_fsdp2.py",),
     ("fsdp", "sm90", 1, 1, 1, 1, 1): ("gate_fsdp_storage.py --nproc-per-node 1,2",),
     ("fsdp2", "sm90", 2, 1, 2, 1, 1): ("gate_fsdp2.py",),
+    **_CAMPAIGN_PROOFS,
 }
 
 
@@ -261,8 +296,8 @@ def _nearest(envelope: tuple) -> tuple | None:
     return min(same_host, key=lambda row: (sum(a != b for a, b in zip(row[2:], envelope[2:])), row))
 
 
-#: Envelopes proved WITH trainer sequence parallelism. Empty until an SP gate has passed at a shape.
-ADMITTED_SP: frozenset[tuple] = frozenset()
+#: Envelopes proved WITH trainer sequence parallelism: exactly the rows of :data:`TOPOLOGY_PROOFS_SP`.
+ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 
 #: Shapes UNDER QUALIFICATION: ``envelope + (sp,)`` -> the run that is qualifying it. A row here is
 #: admitted ONLY when the process declares ``ISOEXEC_TOPOLOGY_QUALIFYING=1`` -- which a qualification
@@ -276,35 +311,25 @@ QUALIFYING: Mapping[tuple, str] = {
     ("megatron", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case T05",
     # trainer TP=2 x EP=2, expert TP 1 (case T10 without SP)
     ("megatron", "sm90", 2, 2, 1, 1, 1, False): f"{_CAMPAIGN} case T10",
-    # trainer TP=2 + SP (case T07), TP=2 + SP + PP=2 (T08), TP=2 + SP + EP=2 (T10)
+    # trainer TP=2 + SP alone (case T07; its PP=2 / EP=2 / CP=2 compositions graduated, see TOPOLOGY_PROOFS_SP)
     ("megatron", "sm90", 2, 1, 2, 1, 1, True): f"{_CAMPAIGN} case T07",
     ("megatron", "sm90", 2, 1, 1, 1, 1, True): f"{_CAMPAIGN} case T07",
     # the released MiMo-7B at TP=4 with sequence parallelism (B-A, sharded because the serial state does not fit)
     ("megatron", "sm90", 4, 1, 4, 1, 1, True): f"{_CAMPAIGN} case B-A (TP=4 + SP, MiMo-7B-RL)",
     ("megatron", "sm90", 4, 1, 1, 1, 1, True): f"{_CAMPAIGN} case B-A (TP=4 + SP, MiMo-7B-RL)",
-    ("megatron", "sm90", 2, 1, 2, 2, 1, True): f"{_CAMPAIGN} case T08",
-    ("megatron", "sm90", 2, 1, 1, 2, 1, True): f"{_CAMPAIGN} case T08",
-    ("megatron", "sm90", 2, 2, 1, 1, 1, True): f"{_CAMPAIGN} case T10",
     # composite C10: TP=2 + SP x PP=2 with EP=2 (expert TP 1) -- the expert dispatch inside a pipeline stage
     ("megatron", "sm90", 2, 2, 1, 2, 1, True): f"{_CAMPAIGN} composite C10 (TP=2 + SP x PP=2 x EP=2)",
     ("megatron", "sm90", 2, 4, 1, 2, 1, True): f"{_CAMPAIGN} composite C13 (TP=2 + SP x PP=2 x DP=2, EP=4)",
-    # composites: TP=2 x dense DP=2 with EP = TP x DP = 4 (expert TP 1), with and without SP
-    ("megatron", "sm90", 2, 4, 1, 1, 1, True): f"{_CAMPAIGN} composite C2",
+    # TP=2 x dense DP=2 with EP = TP x DP = 4 WITHOUT SP (the SP row graduated with C2; this bisect shape never ran)
     ("megatron", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C2 (SP-free bisect)",
-    # trainer context parallelism, degree 2, dense attention-only model (A-tiny): alone (case T06), and
-    # composed with TP=2 + SP and with PP=2 (composites C6 / C7)
+    # trainer context parallelism, degree 2, dense attention-only model: alone (case T06, never run) and
+    # the largest composite C8; TP=2 + SP x CP=2 (C6) and PP=2 x CP=2 (C7) graduated
     ("megatron", "sm90", 1, 1, 1, 1, 2, False): f"{_CAMPAIGN} case T06 (CP=2)",
-    ("megatron", "sm90", 2, 1, 2, 1, 2, True): f"{_CAMPAIGN} composite C6 (TP=2 + SP x CP=2)",
-    ("megatron", "sm90", 2, 1, 1, 1, 2, True): f"{_CAMPAIGN} composite C6 (TP=2 + SP x CP=2)",
-    ("megatron", "sm90", 1, 1, 1, 2, 2, False): f"{_CAMPAIGN} composite C7 (PP=2 x CP=2)",
     ("megatron", "sm90", 2, 1, 2, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
     ("megatron", "sm90", 2, 1, 1, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
-    # engine pipeline stages (runtimes/vllm: a stage is a contiguous slice of the same Stack and the
-    # stream crosses the boundary as bytes), alone and under engine TP=2
+    # engine pipeline stages ALONE (PP=2 at TP=1, never run; TP=2 x PP=2 graduated with C5 / C7)
     ("vllm", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case I05 (engine PP=2)",
-    ("vllm", "sm90", 2, 1, 1, 2, 1, False): f"{_CAMPAIGN} composite C5 (engine TP=2 x PP=2)",
-    # engine expert parallelism OWNED by this host over engine data parallelism (TP=1 x DP=2 x EP=2)
-    ("vllm", "sm90", 1, 2, 1, 1, 1, False): f"{_CAMPAIGN} case I06 (engine DP=2 x EP=2)",
+    # engine expert parallelism OWNED by this host at TP=2 (TP=1 x DP=2 x EP=2 graduated with I06)
     ("vllm", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C14 (engine TP=2 x DP=2 x EP=4)",
 }
 #: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
