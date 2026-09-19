@@ -69,7 +69,7 @@ def test_loaded_extension_cannot_hide_behind_recorded_file(monkeypatch):
     from isoexec.refusal import replay
 
     manifest = {"process_receipts": [{"extensions": {"/old/cache/op.so": "original"}}]}
-    monkeypatch.setattr(replay, "loaded_extensions", lambda: {"/new/cache/op.so": "different"})
+    monkeypatch.setattr(replay, "loaded_extension_receipt", lambda: {"extensions": {"/new/cache/op.so": "different"}})
     with pytest.raises(Refusal, match="loaded extension sha256 differs"):
         replay.verify_loaded_extensions(manifest)
 

@@ -14,18 +14,46 @@ import torch
 
 from isoexec.checks import Refusal
 
-from .bundle import loaded_extensions, sha256
+from .bundle import loaded_extension_receipt, sha256
+
+
+def _extension_provenance_errors(receipt):
+    provenance = receipt.get("extension_provenance", {})
+    errors = [
+        f"extension provenance unavailable: {item['path']} inode={item['inode']}: {item.get('error', '')}"
+        for item in provenance.get("libraries", [])
+        if item.get("status") != "verified"
+    ]
+    if provenance.get("complete") is False and not errors and not provenance.get("conflicting_paths"):
+        errors.append("extension provenance is incomplete")
+    errors.extend(f"conflicting mapped extension versions: {path}" for path in provenance.get("conflicting_paths", []))
+    return errors
+
+
+def _extension_digests(receipt):
+    # Legacy receipts have only the path/digest dictionary. New receipts retain
+    # every mapped inode, including multiple versions at one logical pathname.
+    values = list(receipt.get("extensions", {}).items())
+    values.extend(
+        (item["path"], item["sha256"])
+        for item in receipt.get("extension_provenance", {}).get("libraries", [])
+        if item.get("status") == "verified"
+    )
+    return set(values)
 
 
 def verify_receipts(manifest, *, force=False):
     from isoexec.ops._dispatch import resolved
 
     errors, checked = [], set()
+    if manifest.get("extension_provenance_complete") is False:
+        errors.append("bundle extension provenance is incomplete")
     for receipt in manifest.get("process_receipts", []):
+        errors.extend(_extension_provenance_errors(receipt))
         implementations = receipt.get("arch_impls")
         if receipt.get("handshakes", {}).get("local") and implementations and implementations != resolved():
             errors.append(f"arch_impls: recorded={implementations}, current={resolved()}")
-        for name, digest in receipt.get("extensions", {}).items():
+        for name, digest in _extension_digests(receipt):
             if (name, digest) in checked:
                 continue
             checked.add((name, digest))
@@ -42,12 +70,14 @@ def verify_receipts(manifest, *, force=False):
 
 
 def verify_loaded_extensions(manifest, *, force=False):
-    recorded = {}
+    recorded, errors = {}, []
     for receipt in manifest.get("process_receipts", []):
-        for path, digest in receipt.get("extensions", {}).items():
+        errors.extend(_extension_provenance_errors(receipt))
+        for path, digest in _extension_digests(receipt):
             recorded.setdefault(Path(path).name, set()).add(digest)
-    errors = []
-    for path, digest in loaded_extensions().items():
+    current = loaded_extension_receipt()
+    errors.extend(_extension_provenance_errors(current))
+    for path, digest in _extension_digests(current):
         name = Path(path).name
         expected = recorded.get(name)
         jit = "site-packages" not in path and not path.startswith(("/usr/", "/lib/", "/lib64/"))

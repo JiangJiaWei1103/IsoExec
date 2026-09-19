@@ -1,6 +1,6 @@
 # Trainer router replicas diverge after an optimizer batch
 
-Status: confirmed replica inconsistency; numerical cause and causal fix still under investigation. The diagnostic relaunch [sckdzlus](https://wandb.ai/zander-jiang/qwen3.5-35b-dapo/runs/sckdzlus), from runtime commit `89931e9`, exited 1 at 19:02 UTC after its first rollout: mapped-binary provenance tried to open a deleted Triton library path literally. It reached neither the first logprob gate nor an optimizer update. All GPUs were released; the recorder fix and a separate cuBLAS startup-order discrepancy are under validation. Fifty successful production steps remain outstanding.
+Status: confirmed replica inconsistency; numerical cause and causal fix still under investigation. The diagnostic relaunch [sckdzlus](https://wandb.ai/zander-jiang/qwen3.5-35b-dapo/runs/sckdzlus), from runtime commit `89931e9`, exited 1 at 19:02 UTC after its first rollout: mapped-binary provenance tried to open a deleted Triton library path literally. It reached neither the first logprob gate nor an optimizer update. All GPUs were released; the recorder and a confirmed cuBLAS startup-order bug are corrected and under combined validation. Fifty successful production steps remain outstanding.
 
 ## Observed failure
 
@@ -45,6 +45,12 @@ This fixes recompute scope selection but is **not yet established as the cause o
 The [native router dW sweep](step13-investigation/router-dw-all-k-report.md) also passes every token count 1–10,240, twice on eight GPUs: 163,840 outputs and zero differences/nonfinite values. A one-bit negative control was detected and saved exactly. This narrows reproducible shape-dependent GEMM defects; it does not establish that rare runtime corruption is absent.
 
 A new isolated snapshot, `IsoExec-checkpoint-fix`, contains exactly the five files changed by the checkpoint and source-dump commits. Its other 787 files match the failed snapshot byte for byte. The failed snapshot remains unchanged. At the user’s request, the replay bundle and reviewed fixes have now been ported to live branch `fix/refusal-replay-router`, after preserving the original live work in commit `c117efe`. Cleanup commits A–F were not applied. The diagnostic relaunch started on 2026-09-19 at 18:34 UTC after the new boundary checks passed CPU and native GPU validation.
+
+## Additional confirmed fixes
+
+The [workspace startup correction](step13-investigation/workspace-startup-fix.md) ensures the intended workspace sizes take effect before native GEMMs. Old startup cached 32 MiB/1 MiB despite environment values for 128 KiB/1 KiB. The two configurations select different native kernels and produce different router gradients at 8,949 of 10,240 tested token counts. Both configurations remained equal across ranks in 327,680 tested outputs; this does not reproduce the historical rank split. Corrected actual-host startup uses the intended sizes on all eight GPUs and rejects stale cached settings.
+
+The [recorder correction](step13-investigation/loaded-binary-provenance-report.md) handles replaced/deleted mapped libraries without hashing a replacement as the original. Incomplete provenance is explicit and strict replay refuses it. Serial Triton helper prewarming prevents the observed concurrent cache-build replacement.
 
 ## Next required evidence
 

@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -55,31 +54,97 @@ def source_receipt(path) -> dict:
     return {"root": str(root), "head": head, "dirty_files": dirty}
 
 
+def _file_identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 @lru_cache(maxsize=2048)
-def _extension_hash(path, inode, size, mtime_ns) -> str:
-    return sha256(path)
+def _extension_hash(path, identity) -> str:
+    # Validate the opened inode, not a pathname checked before a possible replacement.
+    with open(path, "rb") as stream:
+        if _file_identity(os.fstat(stream.fileno())) != identity:
+            raise OSError("extension changed before hashing")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if _file_identity(os.fstat(stream.fileno())) != identity:
+            raise OSError("extension changed while hashing")
+        return digest
 
 
-def loaded_extensions() -> dict:
-    # /proc includes dlopen'd torch.ops libraries absent from sys.modules.
-    paths = {
-        str(Path(m.__file__).resolve())
-        for m in tuple(sys.modules.values())
-        if getattr(m, "__file__", None) and ".so" in m.__file__
-    }
-    mapped_inodes = {}
+def _mapped_extensions():
+    # Includes dlopen'd torch.ops libraries absent from sys.modules. Group segments
+    # by inode as well as name: atomic cache replacement can leave both versions mapped.
+    libraries = {}
     for line in Path("/proc/self/maps").read_text().splitlines():
         fields = line.split(None, 5)
         if len(fields) == 6 and fields[5].startswith("/") and ".so" in fields[5]:
-            paths.add(fields[5])
-            mapped_inodes[fields[5]] = int(fields[4])
-    result = {}
-    for path in sorted(paths):
-        stat = Path(path).stat()
-        if path in mapped_inodes and mapped_inodes[path] != stat.st_ino:
-            raise Refusal(f"loaded extension file was replaced after mapping: {path}")
-        result[path] = _extension_hash(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            mapped_path = fields[5]
+            path = mapped_path.removesuffix(" (deleted)")
+            device = os.makedev(*(int(part, 16) for part in fields[3].split(":")))
+            key = path, device, int(fields[4])
+            library = libraries.setdefault(
+                key,
+                {"path": path, "mapped_path": mapped_path, "device": device, "inode": key[2], "mappings": []},
+            )
+            library["mappings"].append(fields[0])
+    return list(libraries.values())
+
+
+def _mapped_extension_receipt(library):
+    result = dict(library, status="unavailable", deleted=library["mapped_path"].endswith(" (deleted)"))
+    failures = []
+
+    def read(candidate, source):
+        try:
+            with open(candidate, "rb") as stream:
+                stat = os.fstat(stream.fileno())
+                if (stat.st_dev, stat.st_ino) != (library["device"], library["inode"]):
+                    if source == "pathname":
+                        result["pathname_replaced"] = True
+                    raise OSError("pathname does not refer to the mapped device/inode")
+                identity = _file_identity(stat)
+                # Pin the opened file through /proc/self/fd across an atomic rename.
+                digest = _extension_hash(f"/proc/self/fd/{stream.fileno()}", identity)
+                if _file_identity(os.fstat(stream.fileno())) != identity:
+                    raise OSError("extension changed while collecting receipt")
+            result.update(status="verified", sha256=digest, source=source, file_identity=list(identity))
+            return True
+        except OSError as exc:
+            failures.append(f"{source}: {type(exc).__name__}: {exc}")
+            return False
+
+    if read(library["path"], "pathname"):
+        return result
+    for address in library["mappings"]:
+        if read(f"/proc/self/map_files/{address}", "mapped-file"):
+            return result
+    # map_files often requires unavailable capabilities; an existing open descriptor
+    # may still expose the original inode. Never substitute a replacement's contents.
+    for entry in Path("/proc/self/fd").iterdir():
+        try:
+            stat = entry.stat()
+        except OSError:
+            continue
+        if (stat.st_dev, stat.st_ino) == (library["device"], library["inode"]) and read(str(entry), "open-fd"):
+            return result
+    result["error"] = "; ".join(dict.fromkeys(failures))
     return result
+
+
+def loaded_extension_receipt() -> dict:
+    libraries = [_mapped_extension_receipt(library) for library in _mapped_extensions()]
+    by_path = {}
+    for library in libraries:
+        if library["status"] == "verified":
+            by_path.setdefault(library["path"], set()).add(library["sha256"])
+    conflicts = sorted(path for path, digests in by_path.items() if len(digests) > 1)
+    return {
+        "extensions": {path: next(iter(digests)) for path, digests in by_path.items() if len(digests) == 1},
+        "extension_provenance": {
+            "complete": not conflicts and all(library["status"] == "verified" for library in libraries),
+            "conflicting_paths": conflicts,
+            "libraries": libraries,
+        },
+    }
 
 
 def process_receipt(*, model=None) -> dict:
@@ -93,7 +158,7 @@ def process_receipt(*, model=None) -> dict:
         "rank": torch.distributed.get_rank() if torch.distributed.is_initialized() else os.environ.get("RANK"),
         "weight_bytes": sum(p.numel() * p.element_size() for p in model.parameters()) if model is not None else 0,
         "arch_impls": resolved(),
-        "extensions": loaded_extensions(),
+        **loaded_extension_receipt(),
         "source_receipts": {
             "isoexec": source_receipt(Path(isoexec.__file__).parent),
             "skyrl": source_receipt("/home/ray/default/SkyRL"),
@@ -204,6 +269,11 @@ def write_bundle(*, batch, trainer_logprobs, context, save_trainer_weights=None)
     manifest["environment"] = {k: v for k, v in os.environ.items() if k.startswith("ISOEXEC_")}
     receipt = attempt("process_receipt", process_receipt)
     manifest["process_receipts"] = [*context.get("process_receipts", []), *([receipt] if receipt else [])]
+    manifest["extension_provenance_complete"] = bool(receipt) and all(
+        item.get("extension_provenance", {}).get("complete", True)
+        and not item.get("extension_provenance", {}).get("conflicting_paths")
+        for item in manifest["process_receipts"]
+    )
     manifest["arch_impls"] = receipt["arch_impls"] if receipt else None
     for category in ("engine_artifacts", "trace"):
         for index, source in enumerate(context.get(category, [])):

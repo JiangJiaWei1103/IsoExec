@@ -4,4 +4,4 @@ Added `terminal_error` to the production status and watch summary. It retains th
 
 Read-only validation recovered the previous provenance Refusal (logged training step 12, artifact step 13) and the sckdzlus step-1 ClientResponseError with the missing mapped Triton `.so (deleted)` path. A synthetic clean 50-step run reports success without a terminal error. Fallback exception, credential redaction, and unrelated startup warning controls passed. No torch/CUDA import, monitor launch, runtime edits, or commit.
 
-Evidence: `result.json` and `validate.py` alongside this report.
+Evidence: `/mnt/local_store/refusal-work-20260919/monitor-terminal-validation/{result.json,validate.py}`.

@@ -36,6 +36,22 @@ export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S=3600
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export ISOEXEC_REFUSAL_ROOT=/mnt/local_store/isoexec-refusals
 export ISOEXEC_REFUSAL_UPDATES=1
+# Triton's helper cache uses atomic replacement without a compile lock. Populate
+# it once before parallel workers can map different inodes at the same pathname.
+CUDA_VISIBLE_DEVICES='' "$PY" - "$out" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+cache = Path(os.environ["TRITON_CACHE_DIR"]).resolve()
+if not root.is_relative_to(Path("/mnt/local_store/isoexec-sm90-prod").resolve()) or cache != root / "build/triton":
+    raise RuntimeError("Triton helper cache must be inside the private run output")
+from triton.backends.nvidia.driver import CudaUtils
+
+CudaUtils()
+print(f"Prewarmed Triton cuda_utils in {cache}", flush=True)
+PY
 exec "$PY" "$repo_root/tools/validation/run_dapo_production.py" \
     --baselines "$script_dir/baseline-4jb7eaem.json" \
     --baseline-id 4jb7eaem \
