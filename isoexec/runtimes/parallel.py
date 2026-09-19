@@ -1833,18 +1833,18 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
     trainer = placement.side == "trainer"
     sp = bool(getattr(placement, "sp", False))
     tp_copy_fn = None
-    if tp > 1 and trainer:
+    if tp > 1 and (trainer or sp):
         from ..ops.collectives.tp_bytes import make_all_gather, make_seq_all_gather, make_tp_copy
 
         # The two TRAINER-side TP wires. They are installed as ordinary table entries, so a module
-        # picks them up in ``bind()`` and ``describe()`` reports them; an engine table never gets
-        # them (it holds no gradients, and its below-units projections are replicated, not split).
+        # picks them up in ``bind()`` and ``describe()`` reports them. An SP engine uses the same
+        # input gather, but keeps its engine-side below-unit parameter replication policy.
         #
         # ``tp_copy_fn`` stays the SP-OFF wire even under sequence parallelism: it is what the MoE
         # seams are handed, and a MoE block runs on the GATHERED replicated stream (see
         # ``_install_sp_block_seams``). Only the TABLE entry -- what Attention / MLP / GDN / the head
         # resolve by name -- becomes the sequence all-gather.
-        tp_copy_fn = make_tp_copy(placement)
+        tp_copy_fn = make_tp_copy(placement) if trainer else None
         if sp:
             extra[TP_COPY] = OpBinding(
                 make_seq_all_gather(placement),
@@ -1867,16 +1867,17 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
                     "leaf_dtype": facts["leaf_dtype"],
                 },
             )
-        extra[ALL_GATHER] = OpBinding(
-            make_all_gather(placement),
-            "nccl_bytes_tree_rs_bwd",
-            pins={
-                "tp": tp,
-                "nccl_role": "byte_movement_only",
-                "backward": "collectives.tree_reduce_scatter",
-                "concat": "rank_order_last_dim",
-            },
-        )
+        if trainer:
+            extra[ALL_GATHER] = OpBinding(
+                make_all_gather(placement),
+                "nccl_bytes_tree_rs_bwd",
+                pins={
+                    "tp": tp,
+                    "nccl_role": "byte_movement_only",
+                    "backward": "collectives.tree_reduce_scatter",
+                    "concat": "rank_order_last_dim",
+                },
+            )
     if tp > 1:
         rp = make_row_parallel(placement)
         # Under sequence parallelism the TABLE's row-parallel is the reduce-scatter fold, its own

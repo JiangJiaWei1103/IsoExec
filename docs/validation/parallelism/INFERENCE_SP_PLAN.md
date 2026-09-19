@@ -1,6 +1,6 @@
 # Inference sequence parallelism: source-confirmed extension
 
-Status: **USER_REQUESTED / SOURCE_CONFIRMED / NOT_IMPLEMENTED**, 2026-09-19.
+Status: **IMPLEMENTED / CPU_CHECKED / AWAITING_NATIVE_CONTAINER_REVIEW_AND_H100**, 2026-09-19.
 The user requested checking vLLM source and supporting inference SP if it exists. This adds
 feature implementation to the previously approved F2-F4 structural refactor. The old 30-60 minute
 remaining estimate applied to F2-F4 review only, not this extension. Hold the single final Fable
@@ -76,8 +76,30 @@ Before code changes, complete the following producer-to-consumer mapping:
   refuse or separately qualify PP combinations rather than changing that boundary implicitly.
 
 Only source-backed invariants should become admission rules. Feature installation without
-reachable forward execution is not a PASS. No engine SP code or admission widening is committed
-by this design note.
+reachable forward execution is not a PASS. The implemented route is initially QUALIFYING, not
+production ADMITTED: TP2, PP/DP/EP/PCP/DCP1, one engine, dense attention-only, no capture/prefix cache.
+
+## Implementation checkpoint
+
+- `IsoExecConfig.engine_sp` is default-off. SkyRL's existing
+  `engine_init_kwargs.compilation_config.pass_config.enable_sp` reaches that package-owned option;
+  no new SkyRL production code is needed for this feature.
+- `runtimes/vllm/sequence_parallel.py` coordinates the actual layout and V1 runner padding.
+  The host scatters once before local norms, uses fixed-tree reduce-scatter projection outputs,
+  then restores full hidden rows before vLLM selects samples. The head explicitly avoids a second
+  token gather. Native Inductor SP is not enabled or claimed.
+- `Placement.sp` now expresses an engine layout; host-specific admission still limits the only
+  new row to an explicit qualification run. No SP row is graduated without H100 evidence.
+- The real host's `forward` and `compute_logits` methods run over two CPU Gloo processes in the
+  new test, using existing CPU twins for CUDA leaf GEMM/tree launch only. KV1/KV2, singleton,
+  odd/even counts, reordered sampled rows and actual per-layer norm shapes are checked.
+- Local related suite: **321 PASS / 6 native-dependency skips**. The independent offline SP
+  verifier has **9 PASS**, including missing version/rank/phase, wrong ownership, full-size norm,
+  duplicate and malformed record rejection. These are not H100 kernel qualifications.
+- New case `I-SP-TP2` preserves C15-a02's A-tiny fixture/revision/prompts, but uses trainer TP2
+  SP off and inference TP2 SP on, one engine with `max_num_seqs=1`. That forces actual singleton
+  decode and a padding-only rank; no reliance on random scheduler batching. Its 75-minute maximum
+  is 5 SU. The case is prepared but NOT submitted.
 
 ## Verification / cost impact
 

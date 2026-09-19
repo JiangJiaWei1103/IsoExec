@@ -118,6 +118,14 @@ def resolve(cfg):
             "IsoExec requires generator.inference_engine.engine_init_kwargs.compilation_config.mode=0; CUDA graphs remain supported"
         )
     mode = compilation.get("cudagraph_mode", "NONE" if engine.enforce_eager else "FULL_DECODE_ONLY")
+    passes = compilation.get("pass_config") or {}
+    if not isinstance(passes, dict):
+        raise ValueError("generator.inference_engine.engine_init_kwargs.compilation_config.pass_config must be a mapping")
+    engine_sp = passes.get("enable_sp", False)
+    if not isinstance(engine_sp, bool):
+        raise ValueError("generator.inference_engine.engine_init_kwargs.compilation_config.pass_config.enable_sp must be a bool")
+    if engine_sp and engine.num_engines != 1:
+        raise ValueError("engine SP initially requires generator.inference_engine.num_engines=1")
     options = IsoExecConfig(
         scoring="contracted",
         score_temperature=(
@@ -130,6 +138,7 @@ def resolve(cfg):
         full_distribution_comparison=getattr(trainer, "rollout_logprob_comparison", "action") == "full",
         engine_tp=engine.tensor_parallel_size,
         engine_ep=engine.expert_parallel_size,
+        engine_sp=engine_sp,
         enable_prefix_caching=prefix_caching,
         enable_chunked_prefill=overrides.get("enable_chunked_prefill", engine.enable_chunked_prefill),
         cudagraph_mode=mode,

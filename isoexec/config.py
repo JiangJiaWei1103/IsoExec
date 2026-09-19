@@ -46,6 +46,13 @@ class IsoExecConfig:
     """The engine's expert-parallel degree. Replaces ``ISOEXEC_ENGINE_EP``. The vLLM core_model
     host refuses its own expert parallelism, so anything but 1 is refused at the sync."""
 
+    engine_sp: bool = False
+    """Sequence-shard the vLLM host's residual/norm stream over TP ranks.
+
+    This is IsoExec's fixed-tree eager layout, not vLLM's Inductor rewrite.
+    The first qualifying envelope is TP2, PP/DP/EP1, dense attention-only, eager.
+    """
+
     enable_prefix_caching: bool = False
     """Reuse admitted prefix cache entries; hybrid hosts validate their state lattice."""
     enable_chunked_prefill: bool = False

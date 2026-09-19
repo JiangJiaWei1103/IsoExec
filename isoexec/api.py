@@ -526,6 +526,9 @@ def _register_vllm(
         enable_chunked_prefill=enable_chunked_prefill,
         cudagraph_mode=DEFAULT_CUDAGRAPH_MODE if cudagraph_mode is None else cudagraph_mode,
     )
+    from .runtimes.vllm.sequence_parallel import configure as configure_engine_sp
+
+    configure_engine_sp(after, cfg, enabled=getattr(isoexec_config, "engine_sp", False))
     return after
 
 

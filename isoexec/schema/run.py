@@ -82,7 +82,7 @@ class Placement:
     leaves: int
     leaf_dtype: str = "bf16"
     host_groups: "object | None" = None
-    #: Megatron-style SEQUENCE parallelism on the TP axis (trainer only): between layers each TP
+    #: SEQUENCE parallelism on the TP axis: between layers each TP
     #: rank holds its equal, rank-ordered chunk of the packed token stream; module inputs are
     #: gathered and row-parallel outputs are reduce-scattered with the same fixed tree the SP-off
     #: all-reduce evaluates, so the forward is bitwise the SP-off forward. A LAYOUT of the live
@@ -117,11 +117,11 @@ class Placement:
                 f"group={self.cp.group!r}): context parallelism is a trainer layout of the token stream, and "
                 "its attention gather communicates on that group"
             )
-        if self.sp and (self.side != "trainer" or self.tp.size < 2):
+        if self.sp and self.tp.size < 2:
             raise ValueError(
-                f"Placement.sp=True needs side='trainer' and tp.size >= 2 (got side={self.side!r}, "
+                f"Placement.sp=True needs tp.size >= 2 (got side={self.side!r}, "
                 f"tp.size={self.tp.size}): sequence parallelism shards the residual stream over the TP group, "
-                "and an engine never sees it"
+                "not an independent rank axis"
             )
         want_etp = self.tp.size if self.ep.size == 1 else 1
         if self.etp.size != want_etp:

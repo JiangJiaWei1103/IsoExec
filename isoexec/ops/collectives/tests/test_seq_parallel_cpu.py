@@ -246,13 +246,12 @@ def test_sequence_parallel_wire(results, claim):
         assert res[claim], (claim, rank)
 
 
-def test_placement_refuses_sequence_parallelism_off_the_trainer_tp_axis():
+def test_placement_requires_a_tp_axis_for_sequence_parallelism():
     from isoexec.schema import Axis, Placement
 
     one = Axis(1, 0, None)
     two = Axis(2, 0, object())
-    with pytest.raises(ValueError, match="sp=True needs side='trainer'"):
-        Placement(tp=two, ep=one, dp=one, pp=one, etp=two, cp=one, side="engine", leaves=8, sp=True)
-    with pytest.raises(ValueError, match="tp.size >= 2"):
-        Placement(tp=one, ep=one, dp=one, pp=one, etp=one, cp=one, side="trainer", leaves=8, sp=True)
-    assert Placement(tp=two, ep=one, dp=one, pp=one, etp=two, cp=one, side="trainer", leaves=8, sp=True).sp
+    for side in ("trainer", "engine"):
+        with pytest.raises(ValueError, match="tp.size >= 2"):
+            Placement(tp=one, ep=one, dp=one, pp=one, etp=one, cp=one, side=side, leaves=8, sp=True)
+        assert Placement(tp=two, ep=one, dp=one, pp=one, etp=two, cp=one, side=side, leaves=8, sp=True).sp

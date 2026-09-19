@@ -301,9 +301,13 @@ def resolved_topology(
         degrees = _from_server_args(server_args)
     else:
         degrees = degrees_from_placement(placement)
-    # Sequence parallelism is a LAYOUT of the live placement (``Placement.sp``), not a degree; only a
-    # placement can state it, and a framework-resolved source (mpu, vLLM, SGLang) never has it.
+    # SP is a layout, not a degree. The vLLM host explicitly declares its owned eager layout
+    # alongside the resolved engine config, just as it declares its owned expert parallelism.
     sp = bool(getattr(placement, "sp", False)) if placement is not None else False
+    if vllm_config is not None:
+        sp = ((vllm_config.additional_config or {}).get("isoexec") or {}).get("engine_sp", False)
+        if not isinstance(sp, bool):
+            raise Refusal("topology: additional_config.isoexec.engine_sp must be a bool")
     return Topology(host=host, arch=arch or detect_arch(), **degrees, sp=sp)
 
 
@@ -326,6 +330,7 @@ ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 #: are listed for the Megatron host (the Placement says ``tp`` at EP=1, mpu says 1).
 _CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
 QUALIFYING: Mapping[tuple, str] = {
+    ("vllm", "sm90", 2, 1, 1, 1, 1, True): f"{_CAMPAIGN} inference TP2 + SP (dense attention-only, eager)",
     # TP=2 + SP x PP=2 x DP=2 with EP=4 (C13; the EP=2 shape without DP graduated with C10)
     ("megatron", "sm90", 2, 4, 1, 2, 1, True): f"{_CAMPAIGN} composite C13 (TP=2 + SP x PP=2 x DP=2, EP=4)",
     # TP=2 x dense DP=2 with EP = TP x DP = 4 WITHOUT SP (the SP row graduated with C2; this bisect shape never ran)

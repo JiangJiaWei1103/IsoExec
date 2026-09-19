@@ -28,6 +28,71 @@ def _pairs(runner, text: str):
     return runner.weight_sync_pairs(weights)
 
 
+def _engine_sp_notes():
+    return [
+        {"pid": 80 + rank, "weight_version": version, "phase": phase, "tp": 2, "tp_rank": rank,
+         "actual_tokens": actual, "padded_tokens": total, "stream_tokens": total // 2,
+         "chunk": [rank * total // 2, (rank + 1) * total // 2], "reconstructed_tokens": total,
+         "norms": [{"layer": layer, "site": site, "tokens": total // 2}
+                   for layer in range(2) for site in ("attn.pre_norm", "mlp.pre_norm")]}
+        for version in ("v1", "v2", "v3") for phase, actual, total in (("prefill", 3, 4), ("decode", 1, 2))
+        for rank in range(2)
+    ]
+
+
+def test_engine_sp_requires_real_norm_work_on_every_version_and_phase(runner):
+    import json
+
+    notes = _engine_sp_notes()
+    parsed = runner.parse_log("\n".join("(VLLMServerActor pid=1) [ISOEXEC-ENGINE-SP] " + json.dumps(n) for n in notes))
+    assert parsed["engine_sp_notes"] == notes
+    checks = runner.engine_sequence_parallel_coverage(notes, {v: ["80", "81"] for v in ("v1", "v2", "v3")}, 2, 2)
+    assert all(checks.values()), checks
+
+
+def test_engine_sp_launch_overrides_select_real_layout_and_force_singleton_decode(runner):
+    import json
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(max_model_len=256, samples_per_prompt=2, seed=42, max_prompt_length=128,
+                           gpu_memory_utilization=0.3, max_num_batched_tokens=512, max_generate_length=8)
+    topo = {"trainer": {"TP": 2, "PP": 1, "CP": 1, "dense_DP": 1, "EP": 1, "SP": False},
+            "inference": {"TP": 2, "PP": 1, "DP": 1, "EP": 1, "SP": True, "num_engines": 1}}
+    values = runner.overrides_for(args, pathlib.Path("/model"), pathlib.Path("/data"), pathlib.Path("/out"),
+                                  2, 4, topo=topo, data_cfg={"engine_max_num_seqs": 1})
+    engine = json.loads(values["generator.inference_engine.engine_init_kwargs"])
+    assert engine["max_num_seqs"] == 1
+    assert engine["compilation_config"]["pass_config"] == {"enable_sp": True, "sp_min_token_num": 1}
+    assert values["generator.inference_engine.enable_prefix_caching"] == "false"
+
+
+@pytest.mark.parametrize("damage", ["missing_rank", "missing_version", "full_norm", "wrong_pid", "wrong_chunk",
+                                     "missing_layer", "duplicate", "no_padding", "malformed"])
+def test_engine_sp_configuration_banner_or_partial_evidence_cannot_pass(runner, damage):
+    notes = _engine_sp_notes()
+    if damage == "missing_rank":
+        notes = [n for n in notes if n["tp_rank"] == 0]
+    elif damage == "missing_version":
+        notes = [n for n in notes if n["weight_version"] != "v3"]
+    elif damage == "full_norm":
+        notes[0]["norms"][0]["tokens"] *= 2
+    elif damage == "wrong_pid":
+        notes[0]["pid"] = 999
+    elif damage == "wrong_chunk":
+        notes[1]["chunk"] = notes[0]["chunk"]
+    elif damage == "missing_layer":
+        notes[0]["norms"] = notes[0]["norms"][:2]
+    elif damage == "duplicate":
+        notes.append(notes[0])
+    elif damage == "no_padding":
+        for note in notes:
+            note["actual_tokens"] = note["padded_tokens"]
+    else:
+        notes.append({"malformed": True})
+    checks = runner.engine_sequence_parallel_coverage(notes, {v: ["80", "81"] for v in ("v1", "v2", "v3")}, 2, 2)
+    assert not all(checks.values()), damage
+
+
 SENT = "[ISOEXEC-WEIGHTS] sent version=run:01 sha256={sha} rank={rank}\n"
 ACK_OLD = "[ISOEXEC-WEIGHTS] applied version=run:01 sha256={sha} pid={pid}\n"
 ACK = "[ISOEXEC-WEIGHTS] applied version=run:01 sha256={sha} pid={pid} source_sha256={src} layout={layout} updated=7\n"

@@ -309,6 +309,10 @@ def overrides_for(
     placement = placement or {"policy_gpus": 1, "engine_gpus": 1, "asymmetric_colocation": False}
     data_cfg = data_cfg or {}
     tr, inf = topo["trainer"], topo["inference"]
+    if inf.get("SP"):
+        engine_kwargs["compilation_config"]["pass_config"] = {"enable_sp": True, "sp_min_token_num": 1}
+    if "engine_max_num_seqs" in data_cfg:
+        engine_kwargs["max_num_seqs"] = int(data_cfg["engine_max_num_seqs"])
     policy_gpus = int(placement.get("policy_gpus", 1))
     train_batch = int(data_cfg.get("train_batch_size", n_prompts))
     mini_batch = int(data_cfg.get("policy_mini_batch_size", train_batch))
@@ -379,6 +383,7 @@ def overrides_for(
         "generator.inference_engine.gpu_memory_utilization": args.gpu_memory_utilization,
         "generator.inference_engine.max_num_batched_tokens": args.max_num_batched_tokens,
         "generator.inference_engine.engine_init_kwargs": json.dumps(engine_kwargs),
+        **({"generator.inference_engine.enable_prefix_caching": "false"} if inf.get("SP") else {}),
         "generator.inference_engine.enforce_eager": "true",
         "generator.inference_engine.logprob_output": "full",
         "generator.batched": "true",
@@ -450,8 +455,16 @@ def parse_log(text: str) -> dict[str, Any]:
     engine_stages: dict[str, dict[str, dict]] = {}  # server actor pid -> worker pid -> stage
     engine_stage_forwards: dict[str, dict] = {}  # worker pid -> first forward seen
     sp_notes: list[dict] = []
+    engine_sp_notes: list[dict] = []
     cp_notes: list[dict] = []
     for line in text.splitlines():
+        if "[ISOEXEC-ENGINE-SP] " in line:
+            # Preserve malformed records as invalid evidence; never silently drop a failed observation.
+            try:
+                payload = re.sub(r"\x1b\[[0-9;]*m", "", line.split("[ISOEXEC-ENGINE-SP] ", 1)[1])
+                engine_sp_notes.append(json.loads(payload))
+            except (ValueError, TypeError):
+                engine_sp_notes.append({"malformed": True})
         if "Started: 'generate'" in line:
             step += 1
         m = re.search(r"\(VLLMServerActor pid=(\d+)\).*\"POST /skyrl/v1/generate HTTP/1.1\" 200", line)
@@ -552,6 +565,7 @@ def parse_log(text: str) -> dict[str, Any]:
         "engine_stages": engine_stages,
         "engine_stage_forwards": engine_stage_forwards,
         "sp_notes": sp_notes,
+        "engine_sp_notes": engine_sp_notes,
         "cp_notes": cp_notes,
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
@@ -575,6 +589,61 @@ def parse_log(text: str) -> dict[str, Any]:
         "cuda_invalid_argument": ("CUDA Error: invalid argument" in text)
         or ("cuMemMap" in text and "invalid argument" in text),
         "optimizer_started": "Started: 'train_critic_and_policy'" in text,
+    }
+
+
+def engine_sequence_parallel_coverage(observations, applied, tp: int, layers: int) -> dict[str, bool]:
+    """Judge actual norm execution and token ownership at every acknowledged weight version."""
+    expected_norms = {(layer, site) for layer in range(layers) for site in ("attn.pre_norm", "mlp.pre_norm")}
+    groups = {}
+    valid = bool(observations) and bool(applied) and tp > 1 and layers > 0
+    required = {"weight_version", "pid", "phase", "tp", "tp_rank", "actual_tokens", "padded_tokens",
+                "stream_tokens", "chunk", "norms", "reconstructed_tokens"}
+    for note in observations:
+        if not isinstance(note, dict) or not required <= note.keys():
+            valid = False
+            continue
+        version = note["weight_version"]
+        if version not in applied:
+            continue  # an unacknowledged profiling version cannot establish any required coverage
+        try:
+            rank, chunk, total, actual = (note[key] for key in ("tp_rank", "stream_tokens", "padded_tokens", "actual_tokens"))
+            shape_ok = (
+                all(type(value) is int for value in (rank, chunk, total, actual, note["tp"]))
+                and note["tp"] == tp and 0 <= rank < tp and chunk > 0 and chunk * tp == total
+                and 0 < actual <= total and note["chunk"] == [rank * chunk, (rank + 1) * chunk]
+                and note["reconstructed_tokens"] == total
+            )
+            norms_ok = len(note["norms"]) == len(expected_norms) and {
+                (item["layer"], item["site"]) for item in note["norms"]
+            } == expected_norms and all(item["tokens"] == chunk for item in note["norms"])
+            key = (version, note["phase"])
+            ranks = groups.setdefault(key, {})
+            if rank in ranks or note["phase"] not in ("prefill", "decode"):
+                valid = False
+            ranks[rank] = note
+            valid = valid and shape_ok and norms_ok
+        except (KeyError, TypeError, ValueError):
+            valid = False
+    covered = bool(applied)
+    single = padded = padding_only_rank = False
+    for version, pids in applied.items():
+        for phase in ("prefill", "decode"):
+            ranks = groups.get((version, phase), {})
+            covered = covered and set(ranks) == set(range(tp)) and {
+                str(note["pid"]) for note in ranks.values()
+            } == set(map(str, pids))
+            if ranks:
+                covered = covered and len({(n["actual_tokens"], n["padded_tokens"]) for n in ranks.values()}) == 1
+                single = single or any(n["actual_tokens"] == 1 for n in ranks.values())
+                padded = padded or any(n["actual_tokens"] < n["padded_tokens"] for n in ranks.values())
+                padding_only_rank = padding_only_rank or any(n["chunk"][0] >= n["actual_tokens"] for n in ranks.values())
+    return {
+        "engine_sp_every_version_phase_worker": bool(covered),
+        "engine_sp_norms_are_rank_local": bool(valid),
+        "engine_sp_single_token_executed": single,
+        "engine_sp_padded_stream_executed": padded,
+        "engine_sp_padding_only_rank_executed": padding_only_rank,
     }
 
 
@@ -1487,6 +1556,12 @@ def main() -> int:
     notes["generate_by_server"] = servers
     notes["census_by_worker"] = parsed["census_by_worker"]
     notes["applied_pids_by_version"] = parsed["applied_pids_by_version"]
+    if resolved["inference"].get("SP"):
+        predicates.update(engine_sequence_parallel_coverage(
+            parsed["engine_sp_notes"], parsed["applied_pids_by_version"], engine_tp,
+            int(manifest["num_hidden_layers"]),
+        ))
+        notes["engine_sp_notes"] = parsed["engine_sp_notes"]
     if resolved["trainer"].get("SP"):
         # Sequence parallelism: every TP rank reports its residual-stream chunk on its first forwards.
         # Each chunk must be the equal rank-ordered slice of the packed stream, and every TP rank of

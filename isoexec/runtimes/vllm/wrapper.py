@@ -609,6 +609,9 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             )
         except Exception as e:  # noqa: BLE001 -- the refusal text is the evidence
             out.append(f"engine args: {e}")
+    from .sequence_parallel import install_refusals as sequence_parallel_refusals
+
+    out.extend(sequence_parallel_refusals(vllm_config, cfg))
     return out
 
 
@@ -1308,6 +1311,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
         # The canonical config comes FIRST: the refusals that depend on which rows the model has
         # (spec decode over GDN state, engine DP over a fixed-order expert combine) refuse without it.
         self.cfg = model_config_for(self.model_path)
+        from .sequence_parallel import requested as engine_sp_requested
+
+        self.engine_sp = engine_sp_requested(vllm_config)
         refusals = install_refusals(vllm_config, self.run_config, self.cfg)
         if refusals:
             raise RuntimeError("[isoexec-vllm] REFUSED at install:\n  - " + "\n  - ".join(refusals))
@@ -1403,7 +1409,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
         if int(g.world_size) != spec.tp:
             raise BindingError(f"vLLM TP group world {g.world_size} != placement tp {spec.tp}")
         t = Axis(int(g.world_size), int(g.rank_in_group), g.device_group)
-        return placement_from_spec(spec, tp=t, ep=one, dp=one, pp=pp, etp=t, cp=one, host_groups=g)
+        return placement_from_spec(spec, tp=t, ep=one, dp=one, pp=pp, etp=t, cp=one, host_groups=g,
+                                   sp=getattr(self, "engine_sp", False))
 
     def _expert_parallel_placement(self, spec, pp: Axis):
         """EP>1: the EP axis is vLLM's OWN EP group -- which vLLM builds for every MoE model as the
@@ -1499,6 +1506,10 @@ class UnifiedModelVLLMWrapper(nn.Module):
               pack_experts_at_allocation=any(isinstance(mixer, MLA) for mixer, _ in self.cfg.layers),
               stage_rows=stage_rows)
         self.placement = placement
+        if placement.sp:
+            from .sequence_parallel import EngineSequenceParallel
+
+            self._engine_sp_layout = EngineSequenceParallel(placement)
         self.stage_rows = stage_rows
         self.is_first_stage = stage_rows is None or stage_rows.pre
         self.is_last_stage = stage_rows is None or stage_rows.post
@@ -1775,6 +1786,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
         )
         if not staged:
             h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
+            if getattr(self, "engine_sp", False):
+                from ...checks.handshake import state_of
+
+                return self._engine_sp_layout.forward(
+                    self.core_model, h, seq, actual_tokens=_n_actual, max_query_len=max_q,
+                    weight_version=state_of(self).weight_version,
+                )
             return self.core_model.forward(h, seq).hidden
         # A PIPELINE STAGE. The same layer loop ``Stack.forward`` runs, over this stage's rows only:
         # the first stage embeds, every other stage continues the stream the previous one sent, and
@@ -1822,7 +1840,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
         if not getattr(self, "is_last_stage", True):
             raise BindingError("compute_logits on a pipeline stage that does not own the head (A8)")
         h = self.core_model.lm_head_slice_fn(hidden_states)
-        local = self.core_model.head_output(h)
+        local = (self.core_model.head_output(h, replicated_tokens=True)
+                 if getattr(self, "engine_sp", False) else self.core_model.head_output(h))
         group = self.placement.tp.group if getattr(self, "placement", None) is not None else None
         return self.core_model.trim_to_vocab(gather_vocab(local, group).to(torch.float32))
 

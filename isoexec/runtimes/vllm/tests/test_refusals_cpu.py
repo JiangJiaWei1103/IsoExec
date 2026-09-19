@@ -85,7 +85,10 @@ def _vc(cudagraph_mode="NONE", **over):
         cache_config=cache_config,
         parallel_config=parallel_config,
         scheduler_config=scheduler_config,
-        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(name=cudagraph_mode)),
+        compilation_config=SimpleNamespace(
+            mode=0, cudagraph_mode=SimpleNamespace(name=cudagraph_mode),
+            pass_config=SimpleNamespace(enable_sp=False, sp_min_token_num=None, fuse_gemm_comms=False),
+        ),
         structured_outputs_config=SimpleNamespace(backend="auto"),
         lora_config=None,
         kv_transfer_config=None,

@@ -202,10 +202,10 @@ class Stack(nn.Module):
         v = self.cfg.vocab
         return logits if logits.shape[-1] == v else logits[..., :v]
 
-    def head_output(self, hidden: torch.Tensor) -> torch.Tensor:
-        """The raw head-GEMM output before the fp32 upcast (what the oracle records as model_output)."""
+    def head_output(self, hidden: torch.Tensor, *, replicated_tokens: bool = False) -> torch.Tensor:
+        """Raw head GEMM; an SP engine's sampler already hands it globally selected token rows."""
         w = self.lm.head.weight if self.lm.head is not None else self.lm.embed.weight
-        return self.head_fn(self.tp_copy(hidden), w)
+        return self.head_fn(hidden if replicated_tokens else self.tp_copy(hidden), w)
 
     def final_norm(self, h: torch.Tensor) -> torch.Tensor:
         """The stack's ``final_norm`` stage alone (a pipeline-stage host that iterates ``lm.layers``
