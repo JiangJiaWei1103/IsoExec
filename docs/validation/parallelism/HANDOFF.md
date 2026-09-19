@@ -10,11 +10,10 @@ Everything is committed and pushed (IsoExec `150c353`+, SkyRL `4c4c6a47`). Re-ch
 
 | Attempt | Slurm | run_id | GPUs | State at 23:14Z | What it proves |
 |---|---|---|---|---|---|
-| C6-a02 | 46390008 | c40563cce0e2491a | 4 | RUNNING since 23:20Z (negative control refused correctly) | TP2+SP x CP2 + 2 engines (a01 was numerically clean) |
 | C8-a01 | 46384246 | 34d61351ea804249 | 8 | PENDING | LARGEST: TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 |
 | C4-a02 | 46378822 | 8eca444b97374346 | 8 | PENDING | TP2+SP x PP2 x DP2 + 2 engines TP2 |
-| I01-a04 | 46396392 | 5307ef50571942e7 | 3 | PENDING | non-colocated engine TP2: same fix |
-| I06-a02 | 46396292 | e5f41efe8f5647bd | 3 | PENDING | first engine-EP run (DP2 x EP2); a01 showed vLLM's lockstep DP core starts |
+| I01-a04 | 46396392 | 5307ef50571942e7 | 3 | RUNNING since 23:57Z | non-colocated engine TP2: same fix |
+| I06-a02 | 46396292 | e5f41efe8f5647bd | 3 | RUNNING since 23:45Z: OWNER lines [0,8)/[8,16), W1 applied by both DP ranks, negative control refused with mismatch_count=1 | first engine-EP run (DP2 x EP2); a01 showed vLLM's lockstep DP core starts |
 
 NOTE: C8-a01, C4-a02, C9-a01 and C6-a02 were staged BEFORE the NCCL-receive fix; they are COLOCATED (CUDA IPC), which
 never used that path, so they do not need a restage. Ocean is at 46 GB used (54 GB free): close to the 50 GB floor --
@@ -27,8 +26,8 @@ see "Open decisions" about deleting failed attempts' run outputs.
 - 已 PASS：B-D、T04（DP2）、ULP、T01（TP2）、B-M（MoE 單卡）、**C1**（TP2+SP×PP2 + engine TP2）、**C2**（TP2+SP×DP2、EP4、2 engines）、
   **C7**（trainer PP2×CP2 + engine TP2×PP2，第一個 CP 與第一個 engine PP 的 PASS）、
   **C5**（trainer TP2+SP×PP2 + engine TP2×PP2，V2 runner 修正後 PASS）、
-  **C9**（expert DP：TP2+SP×DP2、EP2，第一個 expert-DP PASS）、**I04**（non-colocated 2 replicas，第 8 次 PASS）。
-- 正在跑／排隊：C6-a02（running）；C8-a01、C4-a02、I01-a04、I06-a02（pending）。
+  **C9**（expert DP：TP2+SP×DP2、EP2，第一個 expert-DP PASS）、**I04**（non-colocated 2 replicas，第 8 次 PASS）、**C6**（TP2+SP×CP2 + 2 engines TP2）。
+- 正在跑／排隊：I06-a02、I01-a04（running）；C8-a01、C4-a02（pending，8 卡 queue 很慢）。
 - 已實作：trainer TP／DP／EP／PP／SP／CP(=2)／expert-DP；engine TP／dense DP／PP／EP-over-DP。
   未實作（刻意拒絕，理由見 `DESIGN-ENGINE-EP.md`）：engine PCP／DCP。
 - 接手的人要做的事：見第 4 節「Next actions」。所有程式都已 commit 並 push，沒有未 push 的東西。
@@ -115,7 +114,7 @@ HEADs at handoff: IsoExec `4514e69`+, SkyRL `4c4c6a47`. Both fully pushed.
 | C2-a04 | trainer TP2+SP x DP2, EP4 + 2 engines TP1 (model M) | **PASS** (gate 32/32, offline PASS, 256 rows V=248320) commit 8464b89 |
 | C7-a01 | trainer PP2 x CP2 + engine TP2 x PP2 (A-tiny) | **PASS** (gate 41/41, offline PASS, 384 rows V=151680) commit c7592f8 |
 | C9-a01 | trainer TP2+SP x DP2, EP2 (expert DP 2) + 2 engines (M) | **PASS** (gate 34/34, offline PASS, 256 rows) commit 7f4bf9a |
-| C6-a01 | trainer TP2+SP x CP2 + 2 engines TP2 | numerics clean; FAILED on two harness defects (fixed) -> **C6-a02 queued** |
+| C6-a02 | trainer TP2+SP x CP2 + 2 engines TP2 (A-tiny) | **PASS** (gate 33/33, offline PASS, 768 rank-row comparisons V=151680) commit 640b79f (a01 was clean but failed two harness judgements) |
 | C1-a05 | trainer TP2+SP x PP2 + engine TP2 (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320) commit 150c353 (a04 was clean but failed the per-worker stage predicate) |
 | I04-a08 | serial trainer + 2 non-colocated replicas (D) | **PASS** (gate 29/29, offline PASS, 128 rows) commit 89adbce |
 | I04-a07 / I01-a03 | non-colocated | GPU placement fix worked; then `receive_weights(load_weights=...)` TypeError vs vLLM 0.28 -> fixed d64e18d -> **I04-a08 / I01-a04 queued** |
