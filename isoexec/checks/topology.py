@@ -101,12 +101,16 @@ _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     ("megatron", "sm90", 1, 1, 1, 2, 2): (f"{_EVIDENCE}/C7.json",),
     # engine TP=2 x PP=2 (C5-a02 and C7-a01)
     ("vllm", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C5.json", f"{_EVIDENCE}/C7.json"),
-    # engine expert parallelism OWNED by this host over engine DP (TP=1 x DP=2 x EP=2; I06-a02)
-    ("vllm", "sm90", 1, 2, 1, 1, 1): (f"{_EVIDENCE}/I06.json",),
+    # engine expert parallelism OWNED by this host over engine DP (TP=1 x DP=2 x EP=2): I06-a02 non-colocated
+    # (NCCL broadcast, full layout) and C17-a01 colocated (CUDA IPC, local layout cut per EP destination)
+    ("vllm", "sm90", 1, 2, 1, 1, 1): (f"{_EVIDENCE}/I06.json", f"{_EVIDENCE}/C17.json"),
 }
 #: The same, for envelopes proved WITH trainer sequence parallelism (judged against ``ADMITTED_SP``).
 #: Both expert-TP spellings of one live shape graduate together, as the gate-proved rows above do.
 TOPOLOGY_PROOFS_SP: Mapping[tuple, tuple[str, ...]] = {
+    # TP=2 + SP alone (C17-a01: the TP=2 + SP trainer behind a colocated expert-parallel engine)
+    ("megatron", "sm90", 2, 1, 2, 1, 1): (f"{_EVIDENCE}/C17.json",),
+    ("megatron", "sm90", 2, 1, 1, 1, 1): (f"{_EVIDENCE}/C17.json",),
     # TP=2 + SP x PP=2 (C1-a05 on the MoE, C5-a02 on the dense model)
     ("megatron", "sm90", 2, 1, 2, 2, 1): (f"{_EVIDENCE}/C1.json", f"{_EVIDENCE}/C5.json"),
     ("megatron", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C1.json", f"{_EVIDENCE}/C5.json"),
@@ -311,9 +315,6 @@ QUALIFYING: Mapping[tuple, str] = {
     ("megatron", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case T05",
     # trainer TP=2 x EP=2, expert TP 1 (case T10 without SP)
     ("megatron", "sm90", 2, 2, 1, 1, 1, False): f"{_CAMPAIGN} case T10",
-    # trainer TP=2 + SP alone (case T07; its PP=2 / EP=2 / CP=2 compositions graduated, see TOPOLOGY_PROOFS_SP)
-    ("megatron", "sm90", 2, 1, 2, 1, 1, True): f"{_CAMPAIGN} case T07",
-    ("megatron", "sm90", 2, 1, 1, 1, 1, True): f"{_CAMPAIGN} case T07",
     # the released MiMo-7B at TP=4 with sequence parallelism (B-A, sharded because the serial state does not fit)
     ("megatron", "sm90", 4, 1, 4, 1, 1, True): f"{_CAMPAIGN} case B-A (TP=4 + SP, MiMo-7B-RL)",
     ("megatron", "sm90", 4, 1, 1, 1, 1, True): f"{_CAMPAIGN} case B-A (TP=4 + SP, MiMo-7B-RL)",

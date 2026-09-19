@@ -107,11 +107,18 @@ def test_sequence_parallelism_is_its_own_admission_dimension():
     """A TP row proved with the replicated residual stream does not admit the sequence-sharded one."""
     plain = resolved_topology("megatron", arch="sm90", placement=_Placement())
     assert plain.sp is False and check_topology(plain) is plain  # (2,1,1,1,1) is an admitted TP row
-    sp = resolved_topology("megatron", arch="sm90", placement=_SpPlacement())
-    assert sp.sp is True and sp.envelope == ("megatron", "sm90", 2, 1, 2, 1, 1)
+    class _Sp8(_SpPlacement):  # TP=8 + SP: no run has proved the sequence-sharded stream at this degree
+        tp = _Axis(8)
+        etp = _Axis(8)
+
+    sp = resolved_topology("megatron", arch="sm90", placement=_Sp8())
+    assert sp.sp is True and sp.envelope == ("megatron", "sm90", 8, 1, 8, 1, 1)
     assert sp.envelope in ADMITTED  # ... the same envelope IS admitted without SP
     with pytest.raises(Refusal, match="WITH sequence parallelism"):
         check_topology(sp)
+    # TP=2 + SP graduated with campaign case C17: the SAME dimension, now proved at that shape
+    proved = resolved_topology("megatron", arch="sm90", placement=_SpPlacement())
+    assert proved.envelope == ("megatron", "sm90", 2, 1, 2, 1, 1) and check_topology(proved) is proved
     # only the framework-free placement can state it
     assert resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig()).sp is False
 
@@ -119,8 +126,14 @@ def test_sequence_parallelism_is_its_own_admission_dimension():
 def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualification_run(capsys):
     from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
 
-    sp = resolved_topology("megatron", arch="sm90", placement=_SpPlacement())
+    class _Sp4(_SpPlacement):  # TP=4 + SP: under qualification by case B-A (the released MiMo-7B)
+        tp = _Axis(4)
+        etp = _Axis(4)
+
+    sp = resolved_topology("megatron", arch="sm90", placement=_Sp4())
     assert sp.envelope + (True,) in QUALIFYING and sp.envelope not in ADMITTED_SP
+    with pytest.raises(Refusal, match="under qualification"):
+        check_topology(sp)
     assert check_topology(sp, qualifying=True) is sp
     assert "[ISOEXEC-TOPOLOGY] QUALIFYING" in capsys.readouterr().out
     # a shape nobody is qualifying stays refused, flag or no flag
