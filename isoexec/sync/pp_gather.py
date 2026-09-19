@@ -3,21 +3,22 @@
 ``api.weights`` yields this rank's stage: after ``_slice_stage`` a pipeline stage holds only its own
 rows, and the sync layer's collectives span the TP/EP groups, never the pipeline. A single sender
 (trainer rank 0 for the NCCL broadcast; the rank whose GPU the colocated engine opens for CUDA IPC)
-therefore never sees the other stages' tensors. ``pipeline_gathered_weights`` closes that gap
-without changing any byte: every stage advertises ``api.weights_metadata`` over the pipeline group,
-the ranks walk the stages in order, and each tensor is broadcast from the stage that owns it, so
-every pipeline rank yields the identical full stream in the identical order (and computes the same
-digest), exactly as the TP ranks of one stage already do.
+therefore never sees the other stages' tensors. ``pipeline_gathered_weights`` closes that gap:
+every stage advertises ``api.weights_metadata`` over the pipeline group and broadcasts its tensors
+in stage order. Agreeing destinations retain the owner's cuts byte for byte; differing TP ranks
+broadcast full logical tensors and each recipient applies the same ``LocalSpec`` cut as ``api.weights``.
 """
 
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from typing import Any, Iterable, Iterator, Sequence
 
 import torch
 
-from ..runtimes.parallel import ShardError
+from ..runtimes.parallel import ShardError, placement_spec_of
+from .weights import destination_plan
 
 Meta = tuple[str, str, list[int]]
 
@@ -70,16 +71,61 @@ def _torch_dtype(name: str) -> torch.dtype:
     return dtype
 
 
+def _needs_recut(placement, dst, identities) -> bool:
+    """Agree on the source stream without requiring different TP/DP columns to share a destination."""
+    import torch.distributed as dist
+
+    recut = len(set(identities)) > 1
+    refusals = set()
+    if placement.ep.size != 1:
+        refusals.add(f"source EP={placement.ep.size} (requires EP=1)")
+    if any(ep != 1 or ep_rank != 0 for _, _, ep, ep_rank, _, _ in identities):
+        refusals.add("destination EP layout (requires EP=1, ep_rank=0)")
+    if any(etp != tp or etp_rank != rank for tp, rank, _, _, etp, etp_rank in identities):
+        refusals.add("destination ETP layout (requires ETP=TP with the same rank)")
+    if len({identity[0] for identity in identities}) != 1:
+        refusals.add("different destination TP degrees within a pipeline group")
+    if dst.side != "engine":
+        refusals.add(f"destination side={dst.side!r} (requires engine)")
+
+    # A column may agree while its neighbor needs recutting. Both enter the same source TP/EP
+    # collectives, so they must select the same source stream before either iterator is opened.
+    # Propagate refusals too: raising in just one column would strand its source-group peers.
+    for axis in (placement.tp, placement.ep, placement.pp):
+        if int(axis.size) == 1:
+            continue
+        if axis.group is None:
+            raise ShardError("pipeline recut agreement needs live source TP/EP and pipeline groups")
+        peers: list[Any] = [None] * int(axis.size)
+        dist.all_gather_object(peers, (recut, sorted(refusals)), group=axis.group)
+        recut = any(needed for needed, _ in peers)
+        refusals = {reason for _, reasons in peers for reason in reasons}
+    if recut and refusals:
+        raise ShardError("pipeline gather: unsupported per-recipient recut: " + "; ".join(sorted(refusals)))
+    return recut
+
+
 def pipeline_gathered_weights(
     model, *, dst, synced_buffers: Iterable[str] | None = None, device: Any = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """``api.weights(model, dst=dst)`` completed across the pipeline: yields ``(logical name, tensor)``
     for the WHOLE model on every pipeline rank. At ``pp == 1`` it is ``api.weights`` itself.
 
-    Collective on the pipeline group (one ``all_gather_object`` for the schedule, one ``broadcast``
-    per tensor) and, through ``api.weights``, on the TP/EP groups; every rank of all three groups
-    must iterate it to exhaustion. The owner's tensor is broadcast as the bytes ``api.weights``
-    produced (contiguous); receivers allocate the advertised shape/dtype transiently."""
+    Collective on the pipeline group (metadata and one broadcast per tensor), with mode/refusal
+    votes over TP/EP/PP and, through ``api.weights``, source TP/EP gathers. Every rank must exhaust it.
+    When every pipeline group agrees, the original tensor path is unchanged. If any column needs
+    recutting, connected columns all use a full source stream to keep source gathers lockstep.
+
+    Recutting covers engine destinations differing only in TP rank within each pipeline group:
+    source and destination EP=1, destination ETP=TP with the same rank. Other EP/ETP layouts,
+    differing destination TP degrees within a pipeline group, and trainer destinations raise
+    ``ShardError`` before tensor collectives. Agreeing layouts retain their existing admission.
+
+    The recut path holds one full logical tensor while broadcasting/cutting it, never a full model.
+    A compact shard owns its storage before yield; full temporaries are released even on the owner.
+    Excluding resident weights and consumer buckets, the peak is one full tensor plus up to two
+    destination shards while slicing/cloning; source TP assembly also needs its existing gathered
+    shard workspace (one full tensor's worth). Replicated outputs are themselves full tensors."""
     import torch.distributed as dist
 
     from .. import api
@@ -94,19 +140,29 @@ def pipeline_gathered_weights(
         return
     if pp.group is None or not dist.is_initialized():
         raise ShardError("pipeline_gathered_weights at pp>1 needs the live pipeline process group")
-    local = [(name, dtype, list(shape)) for name, dtype, shape in api.weights_metadata(model, dst=dst)]
+    # Refuse unsupported layouts collectively BEFORE planning their shapes: one peer's invalid
+    # TP degree must not raise locally while the other peers are waiting on its advertisement.
+    identities: list[Any] = [None] * int(pp.size)
+    dist.all_gather_object(identities, destination_identity(dst), group=pp.group)
+    recut = _needs_recut(placement, dst, identities)
+    source_dst = dst
+    if recut:
+        dst_plan = destination_plan(model, placement_spec_of(dst), dst_rank=dst.tp.rank, dst_ep_rank=dst.ep.rank)
+        source_dst = api.destination(replace(placement_spec_of(dst), tp=1, ep=1, dp=1, etp=1))
+    else:
+        agreed_destination(identities)
+    local = [(name, dtype, list(shape)) for name, dtype, shape in api.weights_metadata(model, dst=source_dst)]
     if synced_buffers is not None:
         wanted = set(synced_buffers)
         held = {n for n, _ in model.named_buffers()}
         local = [m for m in local if m[0] not in held or m[0] in wanted]
     gathered: list[Any] = [None] * int(pp.size)
     dist.all_gather_object(gathered, (destination_identity(dst), local), group=pp.group)
-    agreed_destination([identity for identity, _ in gathered])
     schedule = stage_schedule([metas for _, metas in gathered])
     group_ranks = dist.get_process_group_ranks(pp.group)
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else "cpu"
-    mine = iter(api.weights(model, dst=dst, **kwargs))
+    mine = iter(api.weights(model, dst=source_dst, **kwargs))
     per_stage = [0] * int(pp.size)
     per_stage_bytes = [0] * int(pp.size)
     for stage, name, dtype, shape in schedule:
@@ -127,7 +183,16 @@ def pipeline_gathered_weights(
         dist.broadcast(buf, src=group_ranks[stage], group=pp.group)
         per_stage[stage] += 1
         per_stage_bytes[stage] += buf.numel() * buf.element_size()
+        if recut:
+            if name in dst_plan and dst_plan[name].sharded:
+                # A contiguous column slice may still alias the full tensor. Clone so a transport
+                # bucket cannot pin full weights; LocalSpec owns all stride/segment/unit arithmetic.
+                buf = dst_plan[name].slice(buf).clone(memory_format=torch.contiguous_format)
+            if stage == int(pp.rank):
+                del tensor
         yield name, buf
+        if recut:
+            del buf
     leftover = next(mine, None)
     if leftover is not None:
         raise ShardError(f"pipeline gather: stage {int(pp.rank)} yielded {leftover[0]!r} beyond its advertisement")

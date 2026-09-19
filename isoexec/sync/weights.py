@@ -328,6 +328,18 @@ def destination_plan(model, dst: PlacementSpec, *, dst_rank: int, dst_ep_rank: i
     )
 
 
+def _gather_and_slice(
+    name: str, tensor: torch.Tensor, source: LocalSpec, destination: LocalSpec, group,
+    full_provider: FullProvider | None,
+) -> torch.Tensor:
+    # Keep the full allocation out of extract_weights' suspended generator frame. A consumer
+    # that recuts a full stream can then release it before yielding its compact destination shard.
+    full = full_provider(name, tensor, source) if full_provider is not None else gather_full(tensor, source, group)
+    if tuple(full.shape) != source.full_shape:
+        raise ShardError(f"{name}: gathered {tuple(full.shape)} != logical {source.full_shape}")
+    return destination.slice(full).contiguous()
+
+
 def extract_weights(
     model,
     *,
@@ -404,10 +416,7 @@ def extract_weights(
                 )
             yield name, t  # identical layout on every rank: no collective, no copy
             continue
-        full = full_provider(name, t, s) if full_provider is not None else gather_full(t, s, placement.tp.group)
-        if tuple(full.shape) != s.full_shape:
-            raise ShardError(f"{name}: gathered {tuple(full.shape)} != logical {s.full_shape}")
-        yield name, d.slice(full).contiguous()
+        yield name, _gather_and_slice(name, t, s, d, placement.tp.group, full_provider)
     declared = tuple(synced_buffers)
     for name, b in model.named_buffers():
         if b is not None and is_synced_buffer(name, declared=declared):
