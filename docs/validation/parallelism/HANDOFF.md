@@ -4,16 +4,15 @@ Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T10:10:01Z)
+## RESUME HERE (rewritten 2026-09-19T10:48:48Z)
 
 Everything is committed and pushed (IsoExec `419bf64`+, SkyRL `945b3cff`). Every implemented axis has passed on 1-4 GPUs.
-FIVE jobs are pending (C15-a01 / C16-a01 FAILED in a vLLM 0.28 sleep defect and were diagnosed, see 3.2; C15-a02 then PASSED; PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine, B-A-a01 the RELEASED MiMo-7B-RL at TP4+SP); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
+FOUR jobs are pending, all 8-GPU (C15-a01 / C16-a01 FAILED in a vLLM 0.28 sleep defect, diagnosed and fixed, see 3.2; C15-a02 and C16-a02 then PASSED; PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine, B-A-a01 the RELEASED MiMo-7B-RL at TP4+SP); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
 
 | Attempt | Slurm | run_id | GPUs | TimeLimit | State at 01:07Z | What it proves |
 |---|---|---|---|---|---|---|
 | C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (IsoExec f201856 / SkyRL 4c4c6a47) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
 | C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (IsoExec 202e236 / SkyRL 4c4c6a47) | PLAN I10: trainer TP2+SP x DP2 EP4 -> ONE engine **TP2 x DP2 x EP4**, non-colocated (M) |
-| C16-a02 | 46442708 | 17de265dd01b4d53 | 4 | 01:00:00 | PENDING (IsoExec d777f44 / SkyRL 945b3cff) | colocated engine EP at full width WITH the cumem sleep fix; must print `[ISOEXEC-CUMEM-SLEEP] ... released N cached pool allocation(s)` and wake up |
 | C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
 | C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (M) |
 
@@ -112,7 +111,7 @@ HEADs at handoff: IsoExec `419bf64`+, SkyRL `945b3cff`. Both fully pushed. NOTE:
 | Engine | TP, dense DP (replicas) | GPU clean / PASS (C1, C2) | 367f824, 7ed95b1 |
 | Engine | PP (staged vLLM wrapper) | GPU PASS inside C7-a01 | c9555aa, 06fc242 |
 | Engine | EP owned by IsoExec over engine DP | GPU PASS (I06-a02) | 015779c, cafbff6, 3ae5240; SkyRL 4c4c6a47 |
-| Engine | EP colocated (CUDA IPC, `local` layout cut per TP and EP destination; checked GPU-UUID pairing) | GPU PASS (C17-a01, 2 GPUs); full width C16 queued | 419bf64; SkyRL 945b3cff |
+| Engine | EP colocated (CUDA IPC, `local` layout cut per TP and EP destination; checked GPU-UUID pairing) | GPU PASS (C17-a01 on 2 GPUs, C16-a02 at full width TP2 x DP2 x EP4) | 419bf64; SkyRL 945b3cff |
 | Sync | pipeline gather re-cut per recipient (trainer TP x PP -> wider engine TP) | GPU PASS (C15-a02) | 988ee1a |
 | Both | topology rows of PASSED cases graduated QUALIFYING -> ADMITTED / ADMITTED_SP (user decision) | done | 9e9bc5a |
 | Engine | PCP / DCP | NOT implemented, refused by name | see DESIGN-ENGINE-EP.md |
@@ -123,7 +122,7 @@ HEADs at handoff: IsoExec `419bf64`+, SkyRL `945b3cff`. Both fully pushed. NOTE:
   `empty_cache()`; a cached pool block released by that late call is a double `unmap_and_release` (INVALID_VALUE) that the C
   extension keeps in a sticky global `error_code` and raises at the NEXT Python entry point, the first `wake_up` (verified in
   `csrc/cumem_allocator.cpp` at tag v0.28.0). Worked around in IsoExec `d777f44` (`patch_vllm_cumem_sleep`: empty the cache BEFORE
-  the unmap, in every worker). GPU confirmation pending (C16-a02). My first hypothesis (upstream GDN CPR sleep arena) was WRONG:
+  the unmap, in every worker). CONFIRMED on GPU by C16-a02 (every worker: 'released 1 cached pool allocation(s) BEFORE the sleep unmap', all wake_ups fine). My first hypothesis (upstream GDN CPR sleep arena) was WRONG:
   C16 failed identically with every arena declined. Details: `attempts/C15/C15-a01/failures.json`.
 - Container-only lints (cannot run on macOS): campaign debt fixed in 3b55b71 (4 env reads classified). What still fails in
   `isoexec/checks/tests` inside the container is UPSTREAM's own (zanderjiang 3075001, `ops/moe_sm90`): 7 implicit tensor
@@ -158,6 +157,7 @@ HEADs at handoff: IsoExec `419bf64`+, SkyRL `945b3cff`. Both fully pushed. NOTE:
 | C1-a05 | trainer TP2+SP x PP2 + engine TP2 (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320) commit 150c353 (a04 was clean but failed the per-worker stage predicate) |
 | I04-a08 | serial trainer + 2 non-colocated replicas (D) | **PASS** (gate 29/29, offline PASS, 128 rows) commit 89adbce |
 | I01-a04 | serial trainer + non-colocated engine TP2 (D) | **PASS** (gate 29/29, offline PASS on Ocean AND on the full local copy, 128 rows) commit 2033484 |
+| C16-a02 | trainer TP2+SP x DP2 EP4 + engine TP2 x DP2 x EP4 COLOCATED on the same 4 GPUs (M) | **PASS** (gate 38/38, offline PASS, 256 rows V=248320; four streams cut per (tp, ep) destination; PLAN I10's engine shape; GPU confirmation of the vLLM sleep fix d777f44); engine row graduated e94be72 |
 | C15-a02 | trainer TP2+SP x PP2 -> engine TP4, colocated (A-tiny) | **PASS** (gate 35/35, offline PASS, 256 rows V=151680; four DISTINCT streams per version, rank r -> dst_tp=r/4, each applied by that engine TP rank): first GPU use of the pipeline re-cut 988ee1a |
 | B-A-a01 | the RELEASED MiMo-7B-RL: trainer TP4+SP + engine TP4, colocated | **PASS** (gate 31/31, offline PASS, 512 rows V=151680; 15.7 GB weight stream per version, first TP degree 4); TP4+SP rows graduated |
 | C12-a01 | trainer PP2 (TP1) -> engine TP2, non-colocated (M) | **PASS** (gate 33/33, offline PASS, 128 rows V=248320; sender = FIRST stage, scorer = LAST stage); PP2-at-TP1 row graduated |
