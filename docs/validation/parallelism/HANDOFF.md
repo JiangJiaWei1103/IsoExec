@@ -4,16 +4,15 @@ Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T08:21:00Z)
+## RESUME HERE (rewritten 2026-09-19T09:05:25Z)
 
 Everything is committed and pushed (IsoExec `419bf64`+, SkyRL `945b3cff`). Every implemented axis has passed on 1-4 GPUs.
-SEVEN jobs are PENDING (PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
+SIX jobs are pending or running (PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine, B-A-a01 the RELEASED MiMo-7B-RL at TP4+SP); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
 
 | Attempt | Slurm | run_id | GPUs | TimeLimit | State at 01:07Z | What it proves |
 |---|---|---|---|---|---|---|
 | C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (IsoExec f201856 / SkyRL 4c4c6a47) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
 | C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (IsoExec 202e236 / SkyRL 4c4c6a47) | PLAN I10: trainer TP2+SP x DP2 EP4 -> ONE engine **TP2 x DP2 x EP4**, non-colocated (M) |
-| B-A-a01 | 46409973 | 6305e270c00a4daa | 4 | 01:30:00 | PENDING (IsoExec c4e3b99 / SkyRL 4c4c6a47) | the RELEASED MiMo-7B-RL (weights prefetched on Ocean): trainer TP4+SP + engine TP4, colocated; real GEMM shapes, multi-bucket 15.7 GB weight sync, first TP degree 4 |
 | C15-a01 | 46409981 | 76bfb5e27f914468 | 4 | 01:00:00 | PENDING (same pair) | trainer TP2+SP x PP2 -> engine **TP4** colocated (M): first GPU use of the per-recipient pipeline re-cut (988ee1a) |
 | C16-a01 | 46414255 | 13589619b46847dc | 4 | 01:00:00 | PENDING (same pair) | colocated engine EP at full width: trainer TP2+SP x DP2 EP4 + engine TP2 x DP2 x EP4 on the same 4 GPUs |
 | C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
@@ -44,6 +43,8 @@ One monitor for everything: `python3 tools/ops/watch_all.py RUN:JOB:LABEL ...` (
 
 - 目標：在 PSC Bridges-2（H100）上驗證 SkyRL + IsoExec 各種 parallelism 組合下，trainer 與 engine 的
   full-vocabulary logprob rows **bit 對 bit 相等**。
+- 2026-09-19 新增 PASS（全部一次就過）：**C17**（colocated engine EP）、**C10**（PP stage 內的 trainer EP）、**C11**（TP trainer → non-colocated EP engine）、
+  **C12**（PP trainer → non-colocated TP engine）、**B-A**（真的 MiMo-7B-RL，TP4+SP + engine TP4，512 rows × V=151680）。
 - 已 PASS：B-D、T04（DP2）、ULP、T01（TP2）、B-M（MoE 單卡）、**C1**（TP2+SP×PP2 + engine TP2）、**C2**（TP2+SP×DP2、EP4、2 engines）、
   **C7**（trainer PP2×CP2 + engine TP2×PP2，第一個 CP 與第一個 engine PP 的 PASS）、
   **C5**（trainer TP2+SP×PP2 + engine TP2×PP2，V2 runner 修正後 PASS）、
@@ -152,6 +153,7 @@ HEADs at handoff: IsoExec `419bf64`+, SkyRL `945b3cff`. Both fully pushed. NOTE:
 | C1-a05 | trainer TP2+SP x PP2 + engine TP2 (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320) commit 150c353 (a04 was clean but failed the per-worker stage predicate) |
 | I04-a08 | serial trainer + 2 non-colocated replicas (D) | **PASS** (gate 29/29, offline PASS, 128 rows) commit 89adbce |
 | I01-a04 | serial trainer + non-colocated engine TP2 (D) | **PASS** (gate 29/29, offline PASS on Ocean AND on the full local copy, 128 rows) commit 2033484 |
+| B-A-a01 | the RELEASED MiMo-7B-RL: trainer TP4+SP + engine TP4, colocated | **PASS** (gate 31/31, offline PASS, 512 rows V=151680; 15.7 GB weight stream per version, first TP degree 4); TP4+SP rows graduated |
 | C12-a01 | trainer PP2 (TP1) -> engine TP2, non-colocated (M) | **PASS** (gate 33/33, offline PASS, 128 rows V=248320; sender = FIRST stage, scorer = LAST stage); PP2-at-TP1 row graduated |
 | C11-a01 | trainer TP2+SP -> engine DP2 x EP2, non-colocated (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320; first multi-rank trainer behind a non-colocated engine) |
 | C10-a01 | trainer TP2+SP x PP2 x EP2 + engine TP2 (M) | **PASS** (gate 38/38, offline PASS, 256 rows V=248320; EP groups g0 / g2, one per stage) commit 51856e1; row graduated 976a990 |
