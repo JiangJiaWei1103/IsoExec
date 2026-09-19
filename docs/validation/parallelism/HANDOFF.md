@@ -4,7 +4,7 @@ Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T15:50:04Z)
+## RESUME HERE (rewritten 2026-09-19T16:40:38Z)
 
 Everything is committed and pushed (IsoExec `419bf64`+, SkyRL `945b3cff`). Every implemented axis has passed on 1-4 GPUs.
 FIVE jobs are pending: S1 (4 GPUs, released-MiMo soak) and four 8-GPU composites, of which C4 / C8 / C13 were RESTAGED onto HEAD with the vLLM sleep fix (C15-a01 / C16-a01 FAILED in a vLLM 0.28 sleep defect, diagnosed and fixed, see 3.2; C15-a02 and C16-a02 then PASSED; PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine, B-A-a01 the RELEASED MiMo-7B-RL at TP4+SP); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
@@ -13,7 +13,7 @@ FIVE jobs are pending: S1 (4 GPUs, released-MiMo soak) and four 8-GPU composites
 |---|---|---|---|---|---|---|
 | C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
 | C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (IsoExec 202e236 / SkyRL 4c4c6a47) | PLAN I10: trainer TP2+SP x DP2 EP4 -> ONE engine **TP2 x DP2 x EP4**, non-colocated (M) |
-| S1-a01 | 46457801 | 4f768f2cb1364308 | 4 | 01:45:00 | PENDING (IsoExec bcd830c / SkyRL 945b3cff) | SOAK on the released MiMo-7B-RL (B-A shape): 8 prompts x 2 samples, 16 tokens, FOUR iterations (five weight versions) |
+| S1-a01 | 46457801 | 4f768f2cb1364308 | 4 | 01:45:00 | RUNNING on w010 since 2026-09-19 15:49Z (IsoExec bcd830c / SkyRL 945b3cff) | SOAK on the released MiMo-7B-RL (B-A shape): 8 prompts x 2 samples, 16 tokens, FOUR iterations (five weight versions) |
 | C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
 | C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (M) |
 
@@ -26,6 +26,11 @@ C8 / C4 are COLOCATED (CUDA IPC): the later non-colocated / engine-EP fixes do n
 If C8 fails, its parts C6 (TP2+SP x CP2), C7 (PP2 x CP2) and C5 (engine TP2 x PP2) have ALL passed on their own, so look
 first at what only C8 has: CP x PP x TP together, and two staged engines at once. C10-C12 list their own
 `bisect_on_failure` cases (all of which passed).
+
+TAKING OVER FROM ANOTHER AGENT: the previous agent's background watchers died with its session. Re-check the queue yourself
+(`squeue -u hchen61`, `sacct -j <ids> -X -n -P -o JobID,State,ExitCode,Elapsed,NodeList`) and process every job that is no longer
+PENDING/RUNNING with `bash tools/ops/process_attempt.sh <run_id> <job> <CASE> <ATTEMPT>`; a PASS also graduates its topology row
+(see USER DECISIONS). What comes AFTER the campaign is section 7.
 
 USER DECISIONS taken 2026-09-19 (do not re-ask): (1) graduate QUALIFYING rows -> ADMITTED: YES, done in IsoExec `9e9bc5a`
 for rows whose case passed at exactly that envelope (proof = the tracked evidence summary); pending / never-run rows stay
@@ -241,3 +246,39 @@ negative control refusal with `mismatch_count=1`.
 `DESIGN-CP-PLAN.md`, `DESIGN-ENGINE.md`, `DESIGN-ENGINE-EP.md`, `reviews-astra-approach.md` (whole-campaign review,
 open findings), `reviews-astra-engine-ep-plan-v1.md`, `reviews-astra-cp-plan-v1.md`, `probes/*.json`,
 `hpc-tools/AGENTS.md` (pitfalls), `attempts/*/*/failures.json`.
+
+## 7. After the campaign: slimming SkyRL PR #2223 and refactoring the IsoExec <-> SkyRL seam (analysis 2026-09-19, NOT started)
+
+The user wants the experiments finished FIRST, then this. Nothing below has been changed yet.
+
+- SkyRL PR https://github.com/NovaSky-AI/SkyRL/pull/2223 IS our branch (`Future-Outlier:codex/full-distribution-mode`, head `945b3cff`, draft, empty
+  description, +2627/-95, 46 files; production ~1200 lines, tests ~1400). It is CONFLICTING with upstream main (7 files) because upstream
+  #2142 "vLLM Stateful Weight Sync Sender" (46afa94f, 73 files) REPLACED SkyRL's weight-sync layer: `broadcast_strategy.py`, `cuda_ipc_strategy.py`,
+  `transfer_strategy.py`, `weight_extractor.py` are gone; senders/receivers are vLLM-native engines registered by name
+  (`weight_sync/register.py`, `weight_senders.py`, `weight_receivers.py`), extractors are `WeightSource`s (`sources.py`,
+  `megatron_worker._build_weight_source`). #2231 (RemoteInferenceGenerator) also touches `remote_inference_client.py`.
+- IsoExec imports SkyRL internals that upstream removed (`weights.py`: `weight_sync.base.WeightChunk`, `weight_extractor.WeightExtractor`,
+  `get_transfer_strategy`; `vllm.py`: `NewInferenceWorkerWrap`). A rebase must port IsoExec's integration to `WeightSource` + the engine registry.
+  UNVERIFIED: whether vLLM's native trainer engines have the defects fixed in the old senders (sender-thread CUDA device, rank-0-only IPC
+  metadata) and whether they allow a different stream per destination. All 23 PASSes used the OLD weight-sync layer: after a rebase re-qualify
+  4-5 representative cases (colocated TP / PP / EP, non-colocated).
+- OVER-IMPLEMENTED IN SKYRL (move / delete / split), in this order:
+  1. Move to IsoExec: `validate_logprob_comparison` rule table (`skyrl/train/utils/utils.py`, 139 lines, ~35 rules, mostly IsoExec admission policy)
+     + `tests/train/test_full_distribution_config.py` (358 lines); SkyRL keeps a 3-line hook. Every new parallel shape needed commits in BOTH
+     repos because of this table (SkyRL bdce909f, d128fd0a, 4c4c6a47, part of 945b3cff). Also: IsoExec-specific RPC names in
+     `remote_inference_client.py` (`uses_isoexec`, `isoexec_verify_after_wake`, `get_weight_sync_destinations`) -> one generic collective_rpc
+     method; the `startswith("isoexec.")` branch in `broadcast_strategy.py`.
+  2. Delete dead code (no callers in `skyrl/`): `skyrl/backends/skyrl_train/utils/full_distribution.py::check_full_logprobs` (+ test),
+     `model_utils.py::from_parallel_logits_to_full_logprobs` (+ test).
+  3. Split into separate upstream PRs (generic SkyRL fixes, not this feature): Modal example (~395 lines); non-colocated NCCL sender GPU binding +
+     UUID placement check + `get_gpu_uuids` (~420 lines, mostly tests); per-GPU IPC metadata (~190); vLLM port slots / DP port offset /
+     `router_init_kwargs` (~130); asymmetric-colocation GPU sizing (~70). (The two transport items patch files #2142 deleted: re-evaluate.)
+  4. Duplicate hook pair `channel_config` + `init_model` in `megatron_worker.py` (lines ~1120/1140 and ~2040/2060) -> one helper.
+- MUST STAY IN SKYRL (minimal set, ~300-350 production lines): config fields; the full-row DATA PATH (engine returns full logprobs,
+  `generate_wire` pack/unpack, generator -> training batch `rollout_full_logprobs` -> worker); ~9 hooks (call sites); engine-args hook and
+  `ISOEXEC*` env forwarding to Ray actors; process launch / placement / ports; sleep / wake initiation. Everything numeric or
+  parallelism-specific already lives in `isoexec/integrations/skyrl/` (1558 lines).
+- Process picture: IsoExec is a LIBRARY inside three kinds of process, it owns none: (1) driver (Ray task `run`): config resolve only;
+  (2) `MegatronPolicyWorkerBase` Ray actors, one per trainer GPU: trainer host, full-row verification before the optimizer, weight extractor,
+  colocated pairing; (3) `VLLMServerActor` -> `EngineCore` -> `Worker_TPx` processes: engine host, sampler full-row hook, weight receiver,
+  vLLM patches (entered through SkyRL-applied engine args + IsoExec's `vllm.general_plugins` entry point). The SkyRL driver owns ALL control flow.
