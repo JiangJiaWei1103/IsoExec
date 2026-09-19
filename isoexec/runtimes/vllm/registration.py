@@ -246,12 +246,15 @@ def register_plugin() -> None:
         varlen_backend,  # noqa: F401  -- @register_backend(CUSTOM)
     )
     from .vllm_patches import (
+        patch_vllm_cumem_sleep,
         patch_vllm_sampler_logprobs_rowinv,
         patch_vllm_sampler_temperature,
     )
 
     patch_vllm_sampler_logprobs_rowinv()
     patch_vllm_sampler_temperature()
+    # In every worker process, before any engine sleeps: see the patch for the vLLM 0.28 double unmap.
+    patch_vllm_cumem_sleep()
 
     # vLLM vetoes its own GDN_ATTN backend under VLLM_BATCH_INVARIANT because ITS GDN kernels are not
     # batch-invariant. Ours are (pinned FLA autotune configs + the cpr recurrence), and the backend class

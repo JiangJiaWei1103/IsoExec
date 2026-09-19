@@ -375,6 +375,68 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
     return True
 
 
+def patch_vllm_cumem_sleep() -> bool:
+    """Release the sleep-mode pool's CACHED blocks while they are still mapped.
+
+    vLLM 0.28's ``CuMemAllocator.sleep`` unmaps every allocation of its MemPool and only THEN runs
+    ``gc.collect(); torch.cuda.empty_cache()``. A block the caching allocator still holds in that pool
+    (a tensor built and freed inside the pool: a kernel self-check that raised, a declined arena, loader
+    scratch) is released by that late ``empty_cache`` -- through ``_python_free_callback``, which on CUDA
+    hands the C extension the handle of an allocation ``sleep`` has already unmapped (only ROCm is
+    special-cased there). ``cuMemUnmap`` answers CUDA_ERROR_INVALID_VALUE; the extension prints it and
+    keeps it in its sticky error slot, because the free callback is not a Python entry point; the NEXT
+    Python entry point raises it. So the engine dies two minutes later, in the first
+    ``wake_up(tags=["weights"])`` -> ``create_and_map``, with "CUDA Error: invalid argument at
+    cumem_allocator.cpp" -- an error that did not happen there. (Campaign cases C15-a01 and C16-a01: the
+    error line is printed AT the sleep, the exception is raised at the wake; every passing colocated run
+    had no cached pool block at its sleep.)
+
+    Emptying the cache BEFORE the unmap releases those blocks the ordinary way, while mapped, so the late
+    ``empty_cache`` finds nothing of the pool. No live tensor moves: numerics are untouched. Refuses
+    (stock behaviour, one line) when the allocator surface is not the one this was written against.
+    """
+    try:
+        import inspect
+
+        import torch
+        from vllm.device_allocator.cumem import CuMemAllocator
+    except Exception as e:
+        logger.warning("[isoexec] cannot patch vLLM cumem sleep: %s", e)
+        return False
+    if getattr(CuMemAllocator.sleep, "_isoexec_cumem_sleep", False):
+        return True
+    params = list(inspect.signature(CuMemAllocator.sleep).parameters)
+    if params != ["self", "offload_tags"] or not hasattr(CuMemAllocator, "_python_free_callback"):
+        print(
+            f"[ISOEXEC-CUMEM-SLEEP] NOT INSTALLED: CuMemAllocator.sleep{tuple(params)} is not the (self, offload_tags) "
+            "surface this patch wraps; stock vLLM sleep is kept",
+            flush=True,
+        )
+        return False
+    _orig_sleep = CuMemAllocator.sleep
+
+    def sleep(self, offload_tags=None):
+        import gc
+
+        table = getattr(self, "pointer_to_data", None)
+        before = len(table) if table is not None else -1
+        gc.collect()
+        torch.cuda.empty_cache()
+        released = before - len(table) if table is not None else 0
+        if released > 0:
+            # The evidence line of the defect: each of these would have been a double unmap after the sleep.
+            print(
+                f"[ISOEXEC-CUMEM-SLEEP] pid={os.getpid()} released {released} cached pool allocation(s) BEFORE the "
+                f"sleep unmap ({before} -> {len(table)} tracked)",
+                flush=True,
+            )
+        return _orig_sleep(self, offload_tags)
+
+    sleep._isoexec_cumem_sleep = True
+    CuMemAllocator.sleep = sleep
+    return True
+
+
 _TEMP_STATE = {"all_one": False, "n": -1, "seen": 0, "skipped": 0, "reported": 0}
 
 
