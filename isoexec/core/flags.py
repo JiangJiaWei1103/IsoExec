@@ -143,6 +143,8 @@ class Flag:
 # Ordered by concern rather than alphabetically, so the split-brain pairs sit together.
 
 FLAGS: List[Flag] = [
+    Flag("ISOEXEC_REFUSAL_UPDATES", "0", ("trainer",),
+         "replicated trainer state checks around optimizer updates", DIAGNOSTIC, (TRAIN,)),
     Flag("ISOEXEC_REFUSAL_ROOT", "/mnt/local_storage/isoexec-refusals", ("both",),
          "refusal evidence output directory", DIAGNOSTIC, (TRAIN, ENGINE)),
     Flag(
@@ -1774,6 +1776,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "ISOEXEC_REFUSAL_UPDATES": "trainer optimizer diagnostics; selects no numerical kernel",
     "ISOEXEC_REFUSAL_ROOT": "diagnostic output directory; selects no numerical kernel",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
     "SGLANG_ENABLE_METADATA_GLUE_GRAPH": (

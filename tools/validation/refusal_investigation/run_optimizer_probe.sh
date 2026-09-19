@@ -2,6 +2,11 @@
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source_root="${ISOEXEC_PROBE_SOURCE_ROOT:-$(cd -- "$script_dir/../../.." && pwd)}"
+probe_tool="${ISOEXEC_OPTIMIZER_PROBE_TOOL:-optimizer_pipeline_probe.py}"
+case "$probe_tool" in
+    optimizer_pipeline_probe.py|trainer_update_probe.py) ;;
+    *) printf '%s\n' "Unsupported optimizer probe: $probe_tool" >&2; exit 2 ;;
+esac
 artifact_root="${ISOEXEC_INVESTIGATION_ROOT:-/mnt/local_store/refusal-work-20260919/step13-investigation}"
 require_external_path() {
     case "$(realpath -m -- "$1")" in
@@ -43,5 +48,5 @@ for variable in UV_CACHE_DIR HF_HOME TORCH_HOME FLASHINFER_WORKSPACE_BASE SGLANG
 done
 mkdir -p "$TMPDIR" "$PYTHONPYCACHEPREFIX" "$build_root" "$probe_out"
 exec "$PY" -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=8 \
-  "$script_dir/optimizer_pipeline_probe.py" --config "$config" \
+  "$script_dir/$probe_tool" --config "$config" \
   --out "$probe_out" --updates "${OPTIMIZER_PROBE_UPDATES:-128}" "$@"

@@ -46,7 +46,7 @@ A new isolated snapshot, `IsoExec-checkpoint-fix`, contains exactly the five fil
 
 ## Next required evidence
 
-Checks around gradient finalization and the optimizer update are being validated to retain complete TP gradients, native DP-owned gradients, current CPU optimizer inputs, moments, counters, master parameters and model replicas. They compare existing replicas without altering numerical values.
+Validated [checks around gradient finalization and the optimizer update](step13-investigation/trainer-update-report.md) retain complete TP gradients, native DP-owned gradients, current CPU optimizer inputs, moments, counters, master parameters and model replicas. They compare existing replicas without altering numerical values. The consolidated CPU suite passed 152 tests (one empty parameterization skipped), and CPU/SM90 execution digests are unchanged. Native TP4/DP2 optimizer tests passed with identical diagnostics-on/off parameters and selected optimizer state; all six planted faults refused collectively at the intended boundary and saved exact injected bytes.
 
 Find the first unequal boundary through the actual backward/accumulation and update path; reproduce it, correct the underlying implementation, and validate both the reproducer and a new 50-step production run. The user explicitly authorized relaunch after the fix and requested this report. The goal remains incomplete.
 

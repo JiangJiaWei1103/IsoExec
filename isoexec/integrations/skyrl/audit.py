@@ -115,6 +115,9 @@ def trainer_receipt(worker):
         **stage._isoexec_trainer_scoring_receipt,
         "provenance": stage._isoexec_trainer_sync.get("provenance"),
     }
+    update = getattr(stage, "_isoexec_trainer_update", None)
+    if update is not None:
+        receipt["trainer_update"] = update
     return receipt
 
 
@@ -143,6 +146,10 @@ def _training_context(trainer):
         context["process_receipts"].extend(receipts)
         context["engine_artifacts"].extend(receipt["trainer_weights"]["artifact_dir"] for receipt in receipts)
         context["weight_hashes"].extend({"side": "trainer", **receipt["trainer_weights"]} for receipt in receipts)
+        for receipt in receipts:
+            if update := receipt.get("trainer_update"):
+                context["weight_hashes"].append({"side": "trainer-update", **update})
+                context["engine_artifacts"].append(update["artifact_dir"])
     except Exception as exc:  # noqa: BLE001 - receipt failure must not prevent exact model export
         context["errors"].append({"part": "trainer_receipts", "error": f"{type(exc).__name__}: {exc}"})
     if not context["weight_bytes"]:

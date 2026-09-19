@@ -17,6 +17,7 @@ These reports were migrated at the user’s request to live branch `fix/refusal-
 | [Router numerical audit](step13-router-numerics-audit.md) | Full FP32 replica semantics, backward provider and 4,800-call native dW probe. |
 | [Native optimizer test](step13-investigation/optimizer-probe-report.md) | 128 controlled updates and a detected gradient bit-flip control; [method](step13-investigation/optimizer-probe-README.md). |
 | [CPU fused Adam audit](step13-investigation/cpu-adam-report.md) | Exact scalar-tail exclusion and 240 cases × 8 updates across thread counts/alignment; denormal-mode limits. |
+| [Trainer update diagnostics](step13-investigation/trainer-update-report.md) | Three update boundaries, native CPU-offload state, collective refusals and tensor dumps; CPU/native GPU controls pass. |
 | [Full-model backward test](step13-investigation/full-model-backward-report.md) | Recorded production tokens, all 40 layers and real native optimizer updates; short and long tests pass. |
 | [Every-token-count router dW test](step13-investigation/router-dw-all-k-report.md) | 163,840 native outputs clean, plus a detected and saved one-bit control. |
 | [Actual MoE backward test](step13-investigation/moe-backward-report.md) | Production-shape distributed backward and checkpointed cases, controls and limitations. |
@@ -45,6 +46,7 @@ Source-only harnesses and the production launcher are retained under [tools/vali
 - [Full-model backward probe](../../../tools/validation/refusal_investigation/full_model_backward_probe.py) and [launcher](../../../tools/validation/refusal_investigation/run-full-model-backward.sh).
 - [Actual MoE backward probe](../../../tools/validation/refusal_investigation/moe_backward_probe.py) and [launcher](../../../tools/validation/refusal_investigation/run-moe-backward-probe.sh).
 - [Native optimizer probe](../../../tools/validation/refusal_investigation/optimizer_pipeline_probe.py) and [launcher](../../../tools/validation/refusal_investigation/run_optimizer_probe.sh).
+- [Trainer update diagnostic probe](../../../tools/validation/refusal_investigation/trainer_update_probe.py).
 - [CPU fused Adam probe](../../../tools/validation/refusal_investigation/cpu_adam_probe.py).
 - [Native router dW probe](../../../tools/validation/refusal_investigation/router_dw_probe.py).
 - [Source-fragment dump GPU control](../../../tools/validation/refusal_investigation/source_dump_gpu.py).

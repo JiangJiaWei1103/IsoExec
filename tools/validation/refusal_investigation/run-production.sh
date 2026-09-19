@@ -35,6 +35,7 @@ export SKYRL_PYTHONPATH_EXPORT=1 SKYRL_LD_LIBRARY_PATH_EXPORT=1
 export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S=3600
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export ISOEXEC_REFUSAL_ROOT=/mnt/local_store/isoexec-refusals
+export ISOEXEC_REFUSAL_UPDATES=1
 exec "$PY" "$repo_root/tools/validation/run_dapo_production.py" \
     --baselines "$script_dir/baseline-4jb7eaem.json" \
     --baseline-id 4jb7eaem \
