@@ -1,0 +1,550 @@
+{
+  "attempt_id": "C10-a01",
+  "campaign_id": "2026-09-17-parallelism",
+  "case_id": "C10",
+  "comparison": {
+    "bit_mismatches": 0,
+    "full_distribution": true,
+    "nonfinite_rows": 0,
+    "rows_compared": 256,
+    "rows_per_step": {
+      "1": {
+        "duplicates": 0,
+        "expected": 64,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 64
+      },
+      "2": {
+        "duplicates": 0,
+        "expected": 64,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 64
+      }
+    },
+    "sampled_entry_disagreements": 0,
+    "vocabulary_width": 248320
+  },
+  "context_parallel": null,
+  "cost": {
+    "h100_active": 4,
+    "h100_billed": 4,
+    "su_charged": null,
+    "su_max": 16.0
+  },
+  "data_parallel": {
+    "dense_dp": 1,
+    "rank_samples_disjoint": false,
+    "ranks_with_rows": 2,
+    "samples_by_rank": {
+      "rank0002": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ],
+      "rank0003": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ]
+    },
+    "trained_ranks": [
+      0
+    ]
+  },
+  "engine": {
+    "requests_served_by_replica_per_step": {
+      "26400": {
+        "1": 8,
+        "2": 8
+      }
+    },
+    "row_workers": 2,
+    "topology": {
+      "DP": 1,
+      "EP": 1,
+      "PP": 1,
+      "TP": 2,
+      "num_engines": 1
+    },
+    "weight_versions_applied_by": {
+      "3d187786feb044308d36ca1c0a9d2978:00000000000000000001": 2,
+      "3d187786feb044308d36ca1c0a9d2978:00000000000000000002": 2,
+      "3d187786feb044308d36ca1c0a9d2978:00000000000000000003": 2
+    },
+    "workers": 2
+  },
+  "evidence": {
+    "attempt_sha256sums": "9338087a7b51b0e1571b917eb5d5fd4650bc329a3a7b50f95b7849b7ce4205cd",
+    "gate_json_sha256": "93447cd2fef51be938e9fb80973506ea507fb0fbceb2be87e9b1da6abd218a93",
+    "local_copy": "IsoExec/test_examples/parallelism/attempts/<case>/<attempt>/ (git-excluded)",
+    "ocean_mirror": "$PROJECT/hpc/parallelism-evidence/2026-09-17-parallelism/C10/C10-a01"
+  },
+  "expert_parallel": {
+    "ep": 2,
+    "ep_groups": [
+      "g0",
+      "g2"
+    ],
+    "every_expert_owner_receives_routes_each_step": true,
+    "expert_owner_count_matches_ep": true,
+    "expert_routes_cross_ranks_each_step": true,
+    "replicas_per_expert_shard": 1,
+    "routes_received_by_owner_per_step": {
+      "1": {
+        "g0": [
+          3504,
+          3600
+        ],
+        "g2": [
+          3729,
+          3375
+        ]
+      },
+      "2": {
+        "g0": [
+          3435,
+          3669
+        ],
+        "g2": [
+          3705,
+          3399
+        ]
+      }
+    },
+    "routes_received_from_other_ranks_per_step": {
+      "1": {
+        "g0": [
+          1710,
+          1758
+        ],
+        "g2": [
+          1833,
+          1656
+        ]
+      },
+      "2": {
+        "g0": [
+          1647,
+          1764
+        ],
+        "g2": [
+          1809,
+          1656
+        ]
+      }
+    }
+  },
+  "hardware": {
+    "cuda": "13.0",
+    "gpus": [
+      "GPU-b40776bc-4878-1658-d534-caacea81b781, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-7853331a-f30f-f16f-d930-eb92fb9983b3, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-b16aa2fb-6045-ca5e-daab-d652b12d2618, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-e6082802-9ebb-31b2-b72a-4dbdf514a36f, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB"
+    ],
+    "node": "w001",
+    "packages": {
+      "megatron-core": "0.20.0+b3393bbb0",
+      "nvidia-cutlass-dsl": "4.5.2",
+      "ray": "2.51.1",
+      "transformers": "5.16.1",
+      "vllm": "0.28.0"
+    },
+    "torch": "2.13.0+cu130"
+  },
+  "lifecycle": {
+    "changed_weights": [
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.language_model.embed_tokens.weight",
+          "model.language_model.layers.0.input_layernorm.weight",
+          "model.language_model.layers.0.linear_attn.A_log",
+          "model.language_model.layers.0.linear_attn.conv1d.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+        ],
+        "changed_tensors": 69,
+        "common_tensors": 72,
+        "from": "W0",
+        "lm_head_or_embed_changed": true,
+        "to": "W1"
+      },
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.language_model.embed_tokens.weight",
+          "model.language_model.layers.0.input_layernorm.weight",
+          "model.language_model.layers.0.linear_attn.conv1d.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+          "model.language_model.layers.0.linear_attn.in_proj_z.weight"
+        ],
+        "changed_tensors": 63,
+        "common_tensors": 72,
+        "from": "W1",
+        "lm_head_or_embed_changed": true,
+        "to": "W2"
+      }
+    ],
+    "grad_norms": [
+      141.1273651123047,
+      116.14167022705078
+    ],
+    "iterations": 2,
+    "optimizer_calls": 2,
+    "weight_sync": [
+      {
+        "acks": [
+          {
+            "applied": "d370f5d9cc9ff4164efe84152d15a2e5e4084551edfaeedd44f23e4aea87de59",
+            "pid": "26981",
+            "source": "d370f5d9cc9ff4164efe84152d15a2e5e4084551edfaeedd44f23e4aea87de59"
+          },
+          {
+            "applied": "07e9b52268c34adf3f84d6d585c29cc50feaa3b2480c09820fba67ba62ac30d6",
+            "pid": "26982",
+            "source": "07e9b52268c34adf3f84d6d585c29cc50feaa3b2480c09820fba67ba62ac30d6"
+          }
+        ],
+        "sent": [
+          "07e9b52268c34adf3f84d6d585c29cc50feaa3b2480c09820fba67ba62ac30d6",
+          "d370f5d9cc9ff4164efe84152d15a2e5e4084551edfaeedd44f23e4aea87de59"
+        ],
+        "version": "3d187786feb044308d36ca1c0a9d2978:00000000000000000001"
+      },
+      {
+        "acks": [
+          {
+            "applied": "06a00a48895836381dd46574f8bb13207dc75b1e780ea471d71b4fe4a6c836bf",
+            "pid": "26981",
+            "source": "06a00a48895836381dd46574f8bb13207dc75b1e780ea471d71b4fe4a6c836bf"
+          },
+          {
+            "applied": "770cb3133dd833ea25d8dd5fbcce31db1a11a9118c17fd53dc8c156247c305b7",
+            "pid": "26982",
+            "source": "770cb3133dd833ea25d8dd5fbcce31db1a11a9118c17fd53dc8c156247c305b7"
+          }
+        ],
+        "sent": [
+          "06a00a48895836381dd46574f8bb13207dc75b1e780ea471d71b4fe4a6c836bf",
+          "770cb3133dd833ea25d8dd5fbcce31db1a11a9118c17fd53dc8c156247c305b7"
+        ],
+        "version": "3d187786feb044308d36ca1c0a9d2978:00000000000000000002"
+      },
+      {
+        "acks": [
+          {
+            "applied": "c96796c3a1159b1e4f8ba4dc88c9129158e20ae4bcff0db7035cacf1362cbc85",
+            "pid": "26981",
+            "source": "c96796c3a1159b1e4f8ba4dc88c9129158e20ae4bcff0db7035cacf1362cbc85"
+          },
+          {
+            "applied": "d49186fd926d96e96a808f8ccfaaccb228cc4340360acaa8bd046420d3261468",
+            "pid": "26982",
+            "source": "d49186fd926d96e96a808f8ccfaaccb228cc4340360acaa8bd046420d3261468"
+          }
+        ],
+        "sent": [
+          "c96796c3a1159b1e4f8ba4dc88c9129158e20ae4bcff0db7035cacf1362cbc85",
+          "d49186fd926d96e96a808f8ccfaaccb228cc4340360acaa8bd046420d3261468"
+        ],
+        "version": "3d187786feb044308d36ca1c0a9d2978:00000000000000000003"
+      }
+    ]
+  },
+  "model": {
+    "repo": "eatang/qwen3.5-moe-tiny-random",
+    "revision": "39d4131eca76da72ebf0df5fedcbfd9a00a93423",
+    "safetensors_sha256": {
+      "model.safetensors": "469939853e207ac5a84f58a537e305f8dd3aaf0e5849254fbf377454ca85cee2"
+    },
+    "tie_word_embeddings": false,
+    "tokenizer_sha256": "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4",
+    "vocab_size": 248320
+  },
+  "negative_control": {
+    "injection": {
+      "after_u32": 3249712495,
+      "before_u32": 3249712494,
+      "response_token_index": 0,
+      "sample_index": 0,
+      "vocab_index": 124165
+    },
+    "kind": "one-bit flip of a non-sampled engine vocabulary entry before dispatch",
+    "other_ranks_compared_clean": [
+      2
+    ],
+    "refused_before_optimizer": true,
+    "refusing_ranks": [
+      3
+    ]
+  },
+  "observations": {
+    "note": "SkyRL's training-step forward (policy_train) reports the max absolute difference between the rollout sampled logprob and the trainer's per-token logprob; the certified bit-exact evidence is the pre-update scoring forward's full rows. A nonzero value here is a separate, disclosed observation about the per-token training path, not a failure of the full-distribution gate.",
+    "stage_seconds_in_log_order": {
+      "compute_advantages_and_returns": [
+        0.05,
+        0.0
+      ],
+      "convert_to_training_input": [
+        0.28,
+        0.14,
+        0.15
+      ],
+      "fwd_logprobs_values_reward": [
+        12.17,
+        17.53,
+        11.43
+      ],
+      "generate": [
+        137.11,
+        105.48,
+        125.54
+      ],
+      "init_weight_sync_state": [
+        1.05,
+        1.09
+      ],
+      "log_train_results": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "policy_train": [
+        31.41,
+        0.55
+      ],
+      "postprocess_generator_output": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "save_hf_model": [
+        6.9,
+        4.5
+      ],
+      "step": [
+        150.17,
+        163.74,
+        143.52
+      ],
+      "sync_weights": [
+        2.9,
+        2.32,
+        1.64,
+        0.74
+      ],
+      "train_critic_and_policy": [
+        31.41,
+        0.55
+      ]
+    },
+    "training_step_sampled_logprob_abs_diff_max_per_step": [
+      0.0,
+      0.0
+    ]
+  },
+  "pipeline_parallel": {
+    "pp": 2,
+    "pp_one_first_one_last_stage": true,
+    "pp_stage_count_matches": true,
+    "pp_stage_workers_agree": true,
+    "pp_stages_tile_decoder": true,
+    "stages": [
+      {
+        "count": 2,
+        "offset": 0,
+        "post_process": false,
+        "pp_rank": 0,
+        "pre_process": true
+      },
+      {
+        "count": 2,
+        "offset": 0,
+        "post_process": false,
+        "pp_rank": 0,
+        "pre_process": true
+      },
+      {
+        "count": 2,
+        "offset": 2,
+        "post_process": true,
+        "pp_rank": 1,
+        "pre_process": false
+      },
+      {
+        "count": 2,
+        "offset": 2,
+        "post_process": true,
+        "pp_rank": 1,
+        "pre_process": false
+      }
+    ]
+  },
+  "placement": {
+    "asymmetric_colocation": true,
+    "colocate_all": true,
+    "engine_gpus": 2,
+    "partition": "GPU-shared",
+    "physical_h100": 4,
+    "policy_gpus": 4
+  },
+  "requested_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 2,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 1,
+      "EP": 2,
+      "ETP": 1,
+      "PP": 2,
+      "SP": true,
+      "TP": 2,
+      "dense_DP": 1
+    }
+  },
+  "resolved_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 2,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 1,
+      "EP": 2,
+      "ETP": 1,
+      "PP": 2,
+      "SP": true,
+      "TP": 2,
+      "dense_DP": 1
+    }
+  },
+  "schema_version": 1,
+  "scope_limits": [
+    "4 H100, Untested combination on the tiny MoE (model M), four GPUs: trainer TP=2 with sequence parallelism x PP=2 WITH expert parallelism EP=2 (expert TP 1: each stage's two TP ranks own half the experts) and one TP=2 engine colocated on policy GPUs 0-1; eager mode, synthetic checksum reward, two bounded iterations",
+    "no claim about production models, any topology other than the one named here, CUDA graphs, resume, or throughput"
+  ],
+  "slurm": {
+    "elapsed": "00:49:25",
+    "exit_code": "0:0",
+    "job_id": 46405613,
+    "partition": "GPU-shared",
+    "state": "COMPLETED",
+    "walltime": "02:00:00"
+  },
+  "source": {
+    "IsoExec": "72a8622d89e1c651a3afe61e2132192cfa008e59",
+    "IsoExec_tree": "6962ef595be9682a4f876d14951fa59b7d5cdf00",
+    "SkyRL": "4c4c6a47eb1ff52efa3600ca5bd100d85363f055",
+    "SkyRL_tree": "4ce602a711cce931f5428231dde2dc70557b7f9c"
+  },
+  "status": "PASS",
+  "tensor_parallel": {
+    "negative_control_refused_on_slice_owner": true,
+    "rows_per_rank": {
+      "rank0002": 128,
+      "rank0003": 128
+    },
+    "runtime_sequence_parallel": {
+      "chunks_are_equal_rank_ordered_slices": true,
+      "every_tp_rank_reported": true,
+      "first_notes": [
+        {
+          "chunk": [
+            0,
+            30
+          ],
+          "packed_tokens": 60,
+          "stream_tokens": 30,
+          "tp": 2,
+          "tp_rank": 0
+        },
+        {
+          "chunk": [
+            30,
+            60
+          ],
+          "packed_tokens": 60,
+          "stream_tokens": 30,
+          "tp": 2,
+          "tp_rank": 1
+        },
+        {
+          "chunk": [
+            0,
+            30
+          ],
+          "packed_tokens": 60,
+          "stream_tokens": 30,
+          "tp": 2,
+          "tp_rank": 0
+        },
+        {
+          "chunk": [
+            0,
+            18
+          ],
+          "packed_tokens": 36,
+          "stream_tokens": 18,
+          "tp": 2,
+          "tp_rank": 0
+        }
+      ],
+      "requested": true
+    },
+    "same_samples_on_every_tp_rank": true,
+    "slices_tile_vocabulary": true,
+    "trainer_tp": 2,
+    "vocab_slices_seen": [
+      [
+        0,
+        124160
+      ],
+      [
+        124160,
+        248320
+      ]
+    ]
+  }
+}
