@@ -4,16 +4,18 @@ Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T01:07:52Z)
+## RESUME HERE (rewritten 2026-09-19T01:20:56Z)
 
 Everything is committed and pushed (IsoExec `cc5c7ff`+, SkyRL `4c4c6a47`). Every implemented axis has passed on 1-4 GPUs.
-FIVE jobs are PENDING. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
+SEVEN jobs are PENDING; every one passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
 
 | Attempt | Slurm | run_id | GPUs | TimeLimit | State at 01:07Z | What it proves |
 |---|---|---|---|---|---|---|
-| C10-a01 | 46405613 | 936598dd41e34b57 | 4 | 01:00:00 | PENDING (IsoExec cc5c7ff / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x **EP2** + engine TP2, colocated (M): expert dispatch INSIDE a pipeline stage |
+| C10-a01 | 46405613 | 936598dd41e34b57 | 4 | 01:00:00 | PENDING (restaged to IsoExec 72a8622 / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x **EP2** + engine TP2, colocated (M): expert dispatch INSIDE a pipeline stage |
 | C11-a01 | 46405658 | 8dd728d5d1fb492a | 4 | 01:00:00 | PENDING (same pair) | trainer TP2+SP -> **engine DP2 x EP2** non-colocated (M): TP-gathered weight stream into an expert-parallel engine |
 | C12-a01 | 46405687 | 6fdda59574bd4d8c | 4 | 01:00:00 | PENDING (same pair) | trainer **PP2** -> non-colocated engine TP2 (M): the NCCL sender is the FIRST stage, the scorer the LAST |
+| C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (IsoExec f201856 / SkyRL 4c4c6a47) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
+| C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (IsoExec 202e236 / SkyRL 4c4c6a47) | PLAN I10: trainer TP2+SP x DP2 EP4 -> ONE engine **TP2 x DP2 x EP4**, non-colocated (M) |
 | C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
 | C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (M) |
 
@@ -107,6 +109,8 @@ HEADs at handoff: IsoExec `cc5c7ff`+, SkyRL `4c4c6a47`. Both fully pushed.
 
 ### 3.2 Defects found and fixed this campaign (most recent first)
 
+- Harness: the EP-route predicate expected `expert_dp` EP groups, but each pipeline stage has its own -> `expert_dp x PP`
+  (72a8622, found by reading the judge BEFORE C10 ran; C10 restaged in place).
 - Harness: negative control judged before slower ranks finished writing evidence; consistent_hash routing could
   send a whole step to one replica -> wait for quiescent evidence + `round_robin` (e6fc62a).
 - IsoExec one-flag config pinned engine `expert_parallel_size=1` (caught by the login-node preflight) (cafbff6).
@@ -167,7 +171,12 @@ C10 needed one new QUALIFYING topology row `("megatron","sm90",2,2,1,2,1,True)` 
    I06 = first engine-EP GPU run (highest risk: vLLM DP lockstep + IsoExec dispatch; on failure bisect I04, B-M).
    I04-a07 / I01-a03 test the non-colocated GPU-placement fix.
 3. When C8 passes, C6/C7 are subsumed; when it fails, bisect C6 -> C7 -> T06.
-4. Remaining engineering (none blocking): engine EP shape 2 (TP2 x DP2 x EP4, colocated local layout with
+4. IN PROGRESS (Codex gpt-6-astra, max effort, isolated worktrees under `/Users/future-outlier/code/NovaSky-AI/worktrees/`):
+   `pp-recut/` (pipeline weight gather that re-cuts per recipient -> admits trainer TP2 x PP2 -> engine TP4) and
+   `colocated-ep/` (colocated CUDA-IPC engine EP: destination `ep_rank`, destination identity checked by the receiver).
+   Each has `PROMPT.md` (the brief), `NOTES-*.md` (incremental findings), `CODEX-FINAL.md`, `codex.log`. NOTHING there is
+   merged: review the diff, run `tools/ops/remote_pytest.sh` / `remote_pytest_skyrl.sh` in the container, then cherry-pick.
+   Other remaining engineering (none blocking): engine EP shape 2 (TP2 x DP2 x EP4, colocated local layout with
    destination `ep_rank`); re-cutting a PP-gathered logical tensor per recipient (would admit trainer TP2 x PP2 ->
    engine TP4); engine PCP/DCP (needs a certified V2 adapter / attention-backend work); Codex watch items in
    `reviews-astra-approach.md` (CP gradients, optimizer save/resume under CP, SP stamping by name suffix).
