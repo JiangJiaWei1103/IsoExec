@@ -14,9 +14,16 @@ from skyrl.backends.skyrl_train.weight_sync.weight_extractor import WeightExtrac
 from .buckets import yield_dtype_bucketed_chunks
 from .scoring import _find_isoexec_stage
 from .placement import pair_colocated_destinations
+from .inference import weight_sync_destinations
 
 
 class LogicalWeightExtractor(WeightExtractor):
+    def prepare_broadcast(self):
+        """Install the weight-transfer channel contract before native group creation."""
+        from isoexec.runtimes.vllm.nccl_channels import install_pynccl_channel_policy
+
+        install_pynccl_channel_policy()
+
     def __init__(self, worker, engine):
         self.stage = _find_isoexec_stage(worker.actor_module)
         if self.stage is None:
@@ -65,7 +72,7 @@ class LogicalWeightExtractor(WeightExtractor):
         result = [None]
         if self.rank == 0:
             try:
-                reports = await inference_client.get_weight_sync_destinations()
+                reports = await weight_sync_destinations(inference_client)
                 result[0] = (pair_colocated_destinations(trainer_uuids, reports, **self.engine_shape), None)
             except Exception as exc:
                 result[0] = (None, str(exc))

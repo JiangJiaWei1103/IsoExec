@@ -104,10 +104,11 @@ def test_local_extractor_binds_live_ep_and_stamps_the_stream(extractor_module, m
         ),
     )
 
-    async def live_reports():
-        return reports()
+    async def live_reports(method):
+        assert method == "isoexec_weight_sync_destination"
+        return {url: {"body": {"results": workers}} for url, workers in reports().items()}
 
-    asyncio.run(extractor.validate_placement(NS(get_weight_sync_destinations=live_reports)))
+    asyncio.run(extractor.validate_placement(NS(server_urls=list(reports()), collective_rpc=live_reports)))
     chunks = list(extractor.extract_weights(torch.bfloat16))
     assert chunks[0].names == [SENTINEL_HANDSHAKE]
     header = decode_json(chunks[0].tensors[0])
@@ -134,3 +135,13 @@ def test_full_extractor_keeps_one_unsharded_stream_without_gpu_pairing(extractor
     asyncio.run(extractor.validate_placement(None))
     assert decode_json(extractor._header("cpu"))["destination"] == {"tp": [0, 1], "ep": [0, 1]}
     assert (extractor.destination_spec.dp, extractor.destination_spec.etp) == (1, 1)
+
+
+def test_extractor_owns_broadcast_channel_preparation(extractor_module, monkeypatch):
+    from isoexec.runtimes.vllm import nccl_channels
+
+    calls = []
+    monkeypatch.setattr(nccl_channels, "install_pynccl_channel_policy", lambda: calls.append("install"))
+    extractor = extractor_module.LogicalWeightExtractor.__new__(extractor_module.LogicalWeightExtractor)
+    extractor.prepare_broadcast()
+    assert calls == ["install"]
