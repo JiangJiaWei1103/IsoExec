@@ -145,15 +145,14 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
     wild = resolved_topology("megatron", arch="sm90", placement=_Wild())
     with pytest.raises(Refusal):
         check_topology(wild, qualifying=True)
-    # the pipeline-only trainer shape of the campaign: refused by default, named in the message
+    # the pipeline-only trainer shape GRADUATED with campaign case C12: no flag, and the proof is named
     class _Pp2:
         tp = _Axis(1)
         pp = _Axis(2)
 
     pp2 = resolved_topology("megatron", arch="sm90", placement=_Pp2())
-    with pytest.raises(Refusal, match="under qualification"):
-        check_topology(pp2)
-    assert check_topology(pp2, qualifying=True) is pp2
+    assert check_topology(pp2) is pp2
+    assert TOPOLOGY_PROOFS[pp2.envelope] == ("docs/validation/parallelism/C12.json",)
 
 
 def test_engine_pipeline_stages_are_admitted_only_at_the_shape_a_run_proved():

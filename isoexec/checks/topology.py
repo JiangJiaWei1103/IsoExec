@@ -97,6 +97,8 @@ _EAGER_SWEEP = ("gate_tensor_parallel.py --tps 1,2,4,8", "gate_ep.py")
 #: ``QUALIFYING``.
 _EVIDENCE = "docs/validation/parallelism"
 _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
+    # trainer PP=2 at TP=1 (C12-a01: the pipeline trainer behind a non-colocated TP=2 engine)
+    ("megatron", "sm90", 1, 1, 1, 2, 1): (f"{_EVIDENCE}/C12.json",),
     # trainer PP=2 x CP=2 at TP=1 (C7-a01, 384 rows x V=151680)
     ("megatron", "sm90", 1, 1, 1, 2, 2): (f"{_EVIDENCE}/C7.json",),
     # engine TP=2 x PP=2 (C5-a02 and C7-a01)
@@ -313,8 +315,6 @@ ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 #: are listed for the Megatron host (the Placement says ``tp`` at EP=1, mpu says 1).
 _CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
 QUALIFYING: Mapping[tuple, str] = {
-    # trainer PP=2 at TP=1 (case T05)
-    ("megatron", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case T05",
     # trainer TP=2 x EP=2, expert TP 1 (case T10 without SP)
     ("megatron", "sm90", 2, 2, 1, 1, 1, False): f"{_CAMPAIGN} case T10",
     # the released MiMo-7B at TP=4 with sequence parallelism (B-A, sharded because the serial state does not fit)
