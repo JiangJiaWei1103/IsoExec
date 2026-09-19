@@ -1,6 +1,6 @@
 # Trainer router replicas diverge after an optimizer batch
 
-Status: confirmed replica inconsistency; numerical cause and causal fix still under investigation. The diagnostic relaunch [sckdzlus](https://wandb.ai/zander-jiang/qwen3.5-35b-dapo/runs/sckdzlus), from runtime commit `89931e9`, exited 1 at 19:02 UTC after its first rollout: mapped-binary provenance tried to open a deleted Triton library path literally. It reached neither the first logprob gate nor an optimizer update. All GPUs were released; the recorder and a confirmed cuBLAS startup-order bug are corrected and under combined validation. Fifty successful production steps remain outstanding.
+Status: confirmed replica inconsistency; numerical cause and causal fix still under investigation. The diagnostic relaunch [sckdzlus](https://wandb.ai/zander-jiang/qwen3.5-35b-dapo/runs/sckdzlus), from runtime commit `89931e9`, exited 1 at 19:02 UTC after its first rollout: mapped-binary provenance tried to open a deleted Triton library path literally. It reached neither the first logprob gate nor an optimizer update. All GPUs were released; the recorder and a confirmed cuBLAS startup-order bug are corrected and passed combined validation: 197 CPU tests, 12 final startup/error regressions, and two tiny managed-Ray PPO end-to-end runs. The next authorized 50-step production attempt is ready for launch. Fifty successful production steps remain outstanding.
 
 ## Observed failure
 
