@@ -1,0 +1,547 @@
+{
+  "attempt_id": "B-A-a01",
+  "campaign_id": "2026-09-17-parallelism",
+  "case_id": "B-A",
+  "comparison": {
+    "bit_mismatches": 0,
+    "full_distribution": true,
+    "nonfinite_rows": 0,
+    "rows_compared": 512,
+    "rows_per_step": {
+      "1": {
+        "duplicates": 0,
+        "expected": 64,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 64
+      },
+      "2": {
+        "duplicates": 0,
+        "expected": 64,
+        "missing": 0,
+        "unknown": 0,
+        "verified": 64
+      }
+    },
+    "sampled_entry_disagreements": 0,
+    "vocabulary_width": 151680
+  },
+  "context_parallel": null,
+  "cost": {
+    "h100_active": 4,
+    "h100_billed": 4,
+    "su_charged": null,
+    "su_max": 16.0
+  },
+  "data_parallel": {
+    "dense_dp": 1,
+    "rank_samples_disjoint": false,
+    "ranks_with_rows": 4,
+    "samples_by_rank": {
+      "rank0000": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ],
+      "rank0001": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ],
+      "rank0002": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ],
+      "rank0003": [
+        "1:0",
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:5",
+        "1:6",
+        "1:7",
+        "2:0",
+        "2:1",
+        "2:2",
+        "2:3",
+        "2:4",
+        "2:5",
+        "2:6",
+        "2:7"
+      ]
+    },
+    "trained_ranks": [
+      0
+    ]
+  },
+  "engine": {
+    "requests_served_by_replica_per_step": {
+      "59193": {
+        "1": 8,
+        "2": 8
+      }
+    },
+    "row_workers": 4,
+    "topology": {
+      "DP": 1,
+      "EP": 1,
+      "PP": 1,
+      "TP": 4,
+      "num_engines": 1
+    },
+    "weight_versions_applied_by": {
+      "7c1f796697de48d28a1b978fe6d5af3b:00000000000000000001": 4,
+      "7c1f796697de48d28a1b978fe6d5af3b:00000000000000000002": 4,
+      "7c1f796697de48d28a1b978fe6d5af3b:00000000000000000003": 4
+    },
+    "workers": 4
+  },
+  "evidence": {
+    "attempt_sha256sums": "dac0f648edf6fdc8a1a3b54015d81268881b35845343c919dd63967f9d508f9e",
+    "gate_json_sha256": "d53a9273258a17ef32f890d8ed671151ff008c3fe797e2b9bd579e194520dd57",
+    "local_copy": "IsoExec/test_examples/parallelism/attempts/<case>/<attempt>/ (git-excluded)",
+    "ocean_mirror": "$PROJECT/hpc/parallelism-evidence/2026-09-17-parallelism/B-A/B-A-a01"
+  },
+  "expert_parallel": null,
+  "hardware": {
+    "cuda": "13.0",
+    "gpus": [
+      "GPU-1d0e2107-a66a-38ee-8244-3aa1d54c7329, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-b40776bc-4878-1658-d534-caacea81b781, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-7853331a-f30f-f16f-d930-eb92fb9983b3, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB",
+      "GPU-c9b7d223-a915-50ec-4eaf-a09dfec26fba, NVIDIA H100 80GB HBM3, 610.57.04, 81559 MiB"
+    ],
+    "node": "w001",
+    "packages": {
+      "megatron-core": "0.20.0+b3393bbb0",
+      "nvidia-cutlass-dsl": "4.5.2",
+      "ray": "2.51.1",
+      "transformers": "5.16.1",
+      "vllm": "0.28.0"
+    },
+    "torch": "2.13.0+cu130"
+  },
+  "lifecycle": {
+    "changed_weights": [
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.embed_tokens.weight",
+          "model.layers.0.input_layernorm.weight",
+          "model.layers.0.mlp.down_proj.weight",
+          "model.layers.0.mlp.gate_proj.weight",
+          "model.layers.0.mlp.up_proj.weight",
+          "model.layers.0.post_attention_layernorm.weight",
+          "model.layers.0.self_attn.k_proj.bias"
+        ],
+        "changed_tensors": 395,
+        "common_tensors": 435,
+        "from": "W0",
+        "lm_head_or_embed_changed": true,
+        "to": "W1"
+      },
+      {
+        "changed_examples": [
+          "lm_head.weight",
+          "model.embed_tokens.weight",
+          "model.layers.0.input_layernorm.weight",
+          "model.layers.0.mlp.down_proj.weight",
+          "model.layers.0.mlp.gate_proj.weight",
+          "model.layers.0.mlp.up_proj.weight",
+          "model.layers.0.post_attention_layernorm.weight",
+          "model.layers.0.self_attn.k_proj.bias"
+        ],
+        "changed_tensors": 389,
+        "common_tensors": 435,
+        "from": "W1",
+        "lm_head_or_embed_changed": true,
+        "to": "W2"
+      }
+    ],
+    "grad_norms": [
+      6.341839790344238,
+      10.55933666229248
+    ],
+    "iterations": 2,
+    "optimizer_calls": 2,
+    "weight_sync": [
+      {
+        "acks": [
+          {
+            "applied": "2288a90fdfb31aea16908782350efda1ccbd3c760994720d1e975323bc7729a6",
+            "pid": "60215",
+            "source": "2288a90fdfb31aea16908782350efda1ccbd3c760994720d1e975323bc7729a6"
+          },
+          {
+            "applied": "c079f594f698494c6291f7e82a4b17dc4534f2ebac0b25aeb9412be2dff3ced5",
+            "pid": "60217",
+            "source": "c079f594f698494c6291f7e82a4b17dc4534f2ebac0b25aeb9412be2dff3ced5"
+          },
+          {
+            "applied": "d2714877de060ee53b29ce3b42e7a0280fc65e0c6dfa9e25e11de8015b8759a7",
+            "pid": "60218",
+            "source": "d2714877de060ee53b29ce3b42e7a0280fc65e0c6dfa9e25e11de8015b8759a7"
+          },
+          {
+            "applied": "06f4201d6468dc833e62b2c5635917d7687aa83a0e2062997c45729b36885a32",
+            "pid": "60216",
+            "source": "06f4201d6468dc833e62b2c5635917d7687aa83a0e2062997c45729b36885a32"
+          }
+        ],
+        "sent": [
+          "06f4201d6468dc833e62b2c5635917d7687aa83a0e2062997c45729b36885a32",
+          "2288a90fdfb31aea16908782350efda1ccbd3c760994720d1e975323bc7729a6",
+          "c079f594f698494c6291f7e82a4b17dc4534f2ebac0b25aeb9412be2dff3ced5",
+          "d2714877de060ee53b29ce3b42e7a0280fc65e0c6dfa9e25e11de8015b8759a7"
+        ],
+        "version": "7c1f796697de48d28a1b978fe6d5af3b:00000000000000000001"
+      },
+      {
+        "acks": [
+          {
+            "applied": "76ee6a9d0d53e049e534dfff3c0c33a7c5624bce76cf743710d478c255259740",
+            "pid": "60215",
+            "source": "76ee6a9d0d53e049e534dfff3c0c33a7c5624bce76cf743710d478c255259740"
+          },
+          {
+            "applied": "a1a32f7d969cbe9d64ddaf116d6c61b6744ff57c023db464b60257cd88bdf801",
+            "pid": "60217",
+            "source": "a1a32f7d969cbe9d64ddaf116d6c61b6744ff57c023db464b60257cd88bdf801"
+          },
+          {
+            "applied": "ad4319f5b6859d311902b7e523362195cfef4f5f6aaec7de3f1c630f15201f9f",
+            "pid": "60218",
+            "source": "ad4319f5b6859d311902b7e523362195cfef4f5f6aaec7de3f1c630f15201f9f"
+          },
+          {
+            "applied": "73d38cc7db858d91ec94bd3d04cac7147bf7406fdcd8ad3fa48cd819fb40abad",
+            "pid": "60216",
+            "source": "73d38cc7db858d91ec94bd3d04cac7147bf7406fdcd8ad3fa48cd819fb40abad"
+          }
+        ],
+        "sent": [
+          "73d38cc7db858d91ec94bd3d04cac7147bf7406fdcd8ad3fa48cd819fb40abad",
+          "76ee6a9d0d53e049e534dfff3c0c33a7c5624bce76cf743710d478c255259740",
+          "a1a32f7d969cbe9d64ddaf116d6c61b6744ff57c023db464b60257cd88bdf801",
+          "ad4319f5b6859d311902b7e523362195cfef4f5f6aaec7de3f1c630f15201f9f"
+        ],
+        "version": "7c1f796697de48d28a1b978fe6d5af3b:00000000000000000002"
+      },
+      {
+        "acks": [
+          {
+            "applied": "5a9152503651035a9506053f4cd7a57039d01e224bb21cd98aa1cc91a6d292f9",
+            "pid": "60215",
+            "source": "5a9152503651035a9506053f4cd7a57039d01e224bb21cd98aa1cc91a6d292f9"
+          },
+          {
+            "applied": "4a2ce0677fe5fe3d221c1daf46931465698881ff2ddec24754e45ad98d5a0ad6",
+            "pid": "60217",
+            "source": "4a2ce0677fe5fe3d221c1daf46931465698881ff2ddec24754e45ad98d5a0ad6"
+          },
+          {
+            "applied": "5fced96dd2ca2c1aae9cafe50c1e4af41f1e5ca5282b927b902730eec8e9f497",
+            "pid": "60218",
+            "source": "5fced96dd2ca2c1aae9cafe50c1e4af41f1e5ca5282b927b902730eec8e9f497"
+          },
+          {
+            "applied": "6abcd5133715494d8acf67d95cc8609a8e0f37ea90bb746ee711b4395a852fde",
+            "pid": "60216",
+            "source": "6abcd5133715494d8acf67d95cc8609a8e0f37ea90bb746ee711b4395a852fde"
+          }
+        ],
+        "sent": [
+          "4a2ce0677fe5fe3d221c1daf46931465698881ff2ddec24754e45ad98d5a0ad6",
+          "5a9152503651035a9506053f4cd7a57039d01e224bb21cd98aa1cc91a6d292f9",
+          "5fced96dd2ca2c1aae9cafe50c1e4af41f1e5ca5282b927b902730eec8e9f497",
+          "6abcd5133715494d8acf67d95cc8609a8e0f37ea90bb746ee711b4395a852fde"
+        ],
+        "version": "7c1f796697de48d28a1b978fe6d5af3b:00000000000000000003"
+      }
+    ]
+  },
+  "model": {
+    "repo": "XiaomiMiMo/MiMo-7B-RL",
+    "revision": "6299b5a2c45daf0c429285c92b8e61a5bd011c0d",
+    "safetensors_sha256": {
+      "model-00001-of-00004.safetensors": "35e42b582755796a0f314bd565355ef9e35a6376e40158fa7fdb1d522ca8933d",
+      "model-00002-of-00004.safetensors": "ff50b6b2c1a3ec75c428cca736550043983dd85c05d1b422f7a5206a3a39173d",
+      "model-00003-of-00004.safetensors": "1198f24370251bfcce3e8b3209ad80d4d17ce6743f36d29b469c0c0455bb0f66",
+      "model-00004-of-00004.safetensors": "5a14d2b0b23228b92765eb50ff26d73dc67e54c5f884b8bd58e84bd28c566084"
+    },
+    "tie_word_embeddings": false,
+    "tokenizer_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+    "vocab_size": 151680
+  },
+  "negative_control": {
+    "injection": {
+      "after_u32": 3255693313,
+      "before_u32": 3255693312,
+      "response_token_index": 0,
+      "sample_index": 0,
+      "vocab_index": 124165
+    },
+    "kind": "one-bit flip of a non-sampled engine vocabulary entry before dispatch",
+    "other_ranks_compared_clean": [
+      0,
+      1,
+      2
+    ],
+    "refused_before_optimizer": true,
+    "refusing_ranks": [
+      3
+    ]
+  },
+  "observations": {
+    "note": "SkyRL's training-step forward (policy_train) reports the max absolute difference between the rollout sampled logprob and the trainer's per-token logprob; the certified bit-exact evidence is the pre-update scoring forward's full rows. A nonzero value here is a separate, disclosed observation about the per-token training path, not a failure of the full-distribution gate.",
+    "stage_seconds_in_log_order": {
+      "compute_advantages_and_returns": [
+        0.01,
+        0.0
+      ],
+      "convert_to_training_input": [
+        0.14,
+        0.08,
+        0.02
+      ],
+      "fwd_logprobs_values_reward": [
+        13.9,
+        36.03,
+        22.85
+      ],
+      "generate": [
+        122.18,
+        64.55,
+        76.3
+      ],
+      "init_weight_sync_state": [
+        0.99,
+        1.0
+      ],
+      "log_train_results": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "policy_train": [
+        8.5,
+        3.31
+      ],
+      "postprocess_generator_output": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "save_hf_model": [
+        21.1,
+        21.77
+      ],
+      "step": [
+        137.76,
+        146.34,
+        127.65
+      ],
+      "sync_weights": [
+        2.86,
+        1.05,
+        14.72,
+        2.09
+      ],
+      "train_critic_and_policy": [
+        8.51,
+        3.31
+      ]
+    },
+    "training_step_sampled_logprob_abs_diff_max_per_step": [
+      0.0,
+      0.0
+    ]
+  },
+  "pipeline_parallel": null,
+  "placement": {
+    "asymmetric_colocation": false,
+    "colocate_all": true,
+    "engine_gpus": 4,
+    "partition": "GPU-shared",
+    "physical_h100": 4,
+    "policy_gpus": 4
+  },
+  "requested_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 4,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 1,
+      "EP": 1,
+      "ETP": 4,
+      "PP": 1,
+      "SP": true,
+      "TP": 4,
+      "dense_DP": 1
+    }
+  },
+  "resolved_topology": {
+    "inference": {
+      "DCP": 1,
+      "DP": 1,
+      "EP": 1,
+      "PCP": 1,
+      "PP": 1,
+      "TP": 4,
+      "num_engines": 1
+    },
+    "trainer": {
+      "CP": 1,
+      "EP": 1,
+      "ETP": 4,
+      "PP": 1,
+      "SP": true,
+      "TP": 4,
+      "dense_DP": 1
+    }
+  },
+  "schema_version": 1,
+  "scope_limits": [
+    "4 H100, Model A as RELEASED: XiaomiMiMo/MiMo-7B-RL with its real weights (36 layers, hidden 4096, 32 query / 8 kv heads, V=151680), not the tiny random fixture every other model-A case uses; eager mode, synthetic checksum reward, two bounded iterations",
+    "no claim about production models, any topology other than the one named here, CUDA graphs, resume, or throughput"
+  ],
+  "slurm": {
+    "elapsed": "00:41:43",
+    "exit_code": "0:0",
+    "job_id": 46409973,
+    "partition": "GPU-shared",
+    "state": "COMPLETED",
+    "walltime": "02:00:00"
+  },
+  "source": {
+    "IsoExec": "c4e3b992c1e694f493f7e4ab0d88e5dcbe5e06db",
+    "IsoExec_tree": "854cd7afa3d4132c4447295dc4af4a16e60a2706",
+    "SkyRL": "4c4c6a47eb1ff52efa3600ca5bd100d85363f055",
+    "SkyRL_tree": "4ce602a711cce931f5428231dde2dc70557b7f9c"
+  },
+  "status": "PASS",
+  "tensor_parallel": {
+    "negative_control_refused_on_slice_owner": true,
+    "rows_per_rank": {
+      "rank0000": 128,
+      "rank0001": 128,
+      "rank0002": 128,
+      "rank0003": 128
+    },
+    "runtime_sequence_parallel": {
+      "chunks_are_equal_rank_ordered_slices": true,
+      "every_tp_rank_reported": true,
+      "first_notes": [
+        {
+          "chunk": [
+            0,
+            18
+          ],
+          "packed_tokens": 72,
+          "stream_tokens": 18,
+          "tp": 4,
+          "tp_rank": 0
+        },
+        {
+          "chunk": [
+            18,
+            36
+          ],
+          "packed_tokens": 72,
+          "stream_tokens": 18,
+          "tp": 4,
+          "tp_rank": 1
+        },
+        {
+          "chunk": [
+            36,
+            54
+          ],
+          "packed_tokens": 72,
+          "stream_tokens": 18,
+          "tp": 4,
+          "tp_rank": 2
+        },
+        {
+          "chunk": [
+            54,
+            72
+          ],
+          "packed_tokens": 72,
+          "stream_tokens": 18,
+          "tp": 4,
+          "tp_rank": 3
+        }
+      ],
+      "requested": true
+    },
+    "same_samples_on_every_tp_rank": true,
+    "slices_tile_vocabulary": true,
+    "trainer_tp": 4,
+    "vocab_slices_seen": [
+      [
+        0,
+        37920
+      ],
+      [
+        37920,
+        75840
+      ],
+      [
+        75840,
+        113760
+      ],
+      [
+        113760,
+        151680
+      ]
+    ]
+  }
+}
