@@ -4,10 +4,10 @@ Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T01:20:56Z)
+## RESUME HERE (rewritten 2026-09-19T02:51:47Z)
 
-Everything is committed and pushed (IsoExec `cc5c7ff`+, SkyRL `4c4c6a47`). Every implemented axis has passed on 1-4 GPUs.
-SEVEN jobs are PENDING; every one passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
+Everything is committed and pushed (IsoExec `419bf64`+, SkyRL `945b3cff`). Every implemented axis has passed on 1-4 GPUs.
+ELEVEN jobs are PENDING; all passed the login-node config preflight (C16 / C17 preflight was running at this edit). Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
 
 | Attempt | Slurm | run_id | GPUs | TimeLimit | State at 01:07Z | What it proves |
 |---|---|---|---|---|---|---|
@@ -16,11 +16,15 @@ SEVEN jobs are PENDING; every one passed the login-node config preflight. Nothin
 | C12-a01 | 46405687 | 6fdda59574bd4d8c | 4 | 01:00:00 | PENDING (same pair) | trainer **PP2** -> non-colocated engine TP2 (M): the NCCL sender is the FIRST stage, the scorer the LAST |
 | C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (IsoExec f201856 / SkyRL 4c4c6a47) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
 | C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (IsoExec 202e236 / SkyRL 4c4c6a47) | PLAN I10: trainer TP2+SP x DP2 EP4 -> ONE engine **TP2 x DP2 x EP4**, non-colocated (M) |
+| B-A-a01 | 46409973 | 6305e270c00a4daa | 4 | 01:30:00 | PENDING (IsoExec c4e3b99 / SkyRL 4c4c6a47) | the RELEASED MiMo-7B-RL (weights prefetched on Ocean): trainer TP4+SP + engine TP4, colocated; real GEMM shapes, multi-bucket 15.7 GB weight sync, first TP degree 4 |
+| C15-a01 | 46409981 | 76bfb5e27f914468 | 4 | 01:00:00 | PENDING (same pair) | trainer TP2+SP x PP2 -> engine **TP4** colocated (M): first GPU use of the per-recipient pipeline re-cut (988ee1a) |
+| C17-a01 | 46414247 | b5f76b8cf93f48e3 | **2** | 01:00:00 | PENDING (IsoExec 419bf64 / SkyRL 945b3cff) | SMALLEST colocated engine EP: trainer TP2+SP + engine DP2 x EP2 on the same 2 GPUs; should schedule first and give the first GPU signal on the colocated-EP path |
+| C16-a01 | 46414255 | 13589619b46847dc | 4 | 01:00:00 | PENDING (same pair) | colocated engine EP at full width: trainer TP2+SP x DP2 EP4 + engine TP2 x DP2 x EP4 on the same 4 GPUs |
 | C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
 | C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (M) |
 
 Queue reality at 01:07Z: 303 pending H100 requests; our fair-share priority is ~0.59M against ~5.3M for other users, so
-Slurm's estimates are 2026-09-19 10:00 EDT (C10) and 14:25 EDT (the rest). Time limits were REDUCED with
+Slurm's estimates slipped to 2026-09-20 22:00 .. 09-21 01:00 EDT (322 pending H100 requests, 22 running). Time limits were REDUCED with
 `scontrol update JobId=<id> TimeLimit=...` (users may only decrease) so the backfill scheduler can fit them earlier;
 earlier 4-GPU runs took ~32 minutes, 8-GPU ones are expected under an hour.
 
@@ -28,6 +32,13 @@ C8 / C4 are COLOCATED (CUDA IPC): the later non-colocated / engine-EP fixes do n
 If C8 fails, its parts C6 (TP2+SP x CP2), C7 (PP2 x CP2) and C5 (engine TP2 x PP2) have ALL passed on their own, so look
 first at what only C8 has: CP x PP x TP together, and two staged engines at once. C10-C12 list their own
 `bisect_on_failure` cases (all of which passed).
+
+USER DECISIONS taken 2026-09-19 (do not re-ask): (1) graduate QUALIFYING rows -> ADMITTED: YES, done in IsoExec `9e9bc5a`
+for rows whose case passed at exactly that envelope (proof = the tracked evidence summary); pending / never-run rows stay
+QUALIFYING -- graduate each one when its case passes (move the key to `_CAMPAIGN_PROOFS` or `TOPOLOGY_PROOFS_SP` in
+`isoexec/checks/topology.py`, delete it from `QUALIFYING`, update `test_topology_cpu.py`). (2) SkyRL `4b821285` stays as is
+(the full-row comparison subsumes the action-token check; only `enable_isoexec` + `action` mode has no gate, by design).
+(3) B-A on the released MiMo-7B-RL: YES (queued). (4) No other allocation yet (user is applying): keep waiting.
 
 One command per finished job (retrieve + offline verify + tracked summary on PASS, prints the commit-message numbers):
 `bash tools/ops/process_attempt.sh <run_id> <slurm_job> <CASE> <ATTEMPT>`; then signed commit + push + ledger + this table.
@@ -63,7 +74,7 @@ One monitor for everything: `python3 tools/ops/watch_all.py RUN:JOB:LABEL ...` (
 | Worktrees (merged, can be removed) | `worktrees/skyrl-noncolocated-gpu` (fix cherry-picked as SkyRL 3c2d15e3), `worktrees/isoexec-ep-empty-owner` (cherry-picked as IsoExec ea4d242). |
 | Ocean (cluster) | `HPC_ROOT=/ocean/projects/cis260291p/hchen61/hpc`; runs at `$HPC_ROOT/runs/<run_id>/{code,output,job.log}`; env `$HPC_ROOT/skyrl-isoexec` (bound at `/mnt/local_store`); evidence mirror `$HPC_ROOT/parallelism-evidence/2026-09-17-parallelism/<case>/<attempt>/` (hard links to the run dir). |
 
-HEADs at handoff: IsoExec `cc5c7ff`+, SkyRL `4c4c6a47`. Both fully pushed.
+HEADs at handoff: IsoExec `419bf64`+, SkyRL `945b3cff`. Both fully pushed. NOTE: from these commits on the two repos must be upgraded TOGETHER (per-GPU IPC metadata + destination identity in the stream header).
 
 ## 2. Hard rules (the user's standing instructions)
 
@@ -105,6 +116,9 @@ HEADs at handoff: IsoExec `cc5c7ff`+, SkyRL `4c4c6a47`. Both fully pushed.
 | Engine | TP, dense DP (replicas) | GPU clean / PASS (C1, C2) | 367f824, 7ed95b1 |
 | Engine | PP (staged vLLM wrapper) | GPU PASS inside C7-a01 | c9555aa, 06fc242 |
 | Engine | EP owned by IsoExec over engine DP | GPU PASS (I06-a02) | 015779c, cafbff6, 3ae5240; SkyRL 4c4c6a47 |
+| Engine | EP colocated (CUDA IPC, `local` layout cut per TP and EP destination; checked GPU-UUID pairing) | implemented, CPU + container tests; GPU cases C16 / C17 queued | 419bf64; SkyRL 945b3cff |
+| Sync | pipeline gather re-cut per recipient (trainer TP x PP -> wider engine TP) | implemented, CPU + container tests; GPU case C15 queued | 988ee1a |
+| Both | topology rows of PASSED cases graduated QUALIFYING -> ADMITTED / ADMITTED_SP (user decision) | done | 9e9bc5a |
 | Engine | PCP / DCP | NOT implemented, refused by name | see DESIGN-ENGINE-EP.md |
 
 ### 3.2 Defects found and fixed this campaign (most recent first)
@@ -171,11 +185,11 @@ C10 needed one new QUALIFYING topology row `("megatron","sm90",2,2,1,2,1,True)` 
    I06 = first engine-EP GPU run (highest risk: vLLM DP lockstep + IsoExec dispatch; on failure bisect I04, B-M).
    I04-a07 / I01-a03 test the non-colocated GPU-placement fix.
 3. When C8 passes, C6/C7 are subsumed; when it fails, bisect C6 -> C7 -> T06.
-4. IN PROGRESS (Codex gpt-6-astra, max effort, isolated worktrees under `/Users/future-outlier/code/NovaSky-AI/worktrees/`):
-   `pp-recut/` (pipeline weight gather that re-cuts per recipient -> admits trainer TP2 x PP2 -> engine TP4) and
-   `colocated-ep/` (colocated CUDA-IPC engine EP: destination `ep_rank`, destination identity checked by the receiver).
-   Each has `PROMPT.md` (the brief), `NOTES-*.md` (incremental findings), `CODEX-FINAL.md`, `codex.log`. NOTHING there is
-   merged: review the diff, run `tools/ops/remote_pytest.sh` / `remote_pytest_skyrl.sh` in the container, then cherry-pick.
+4. MERGED from Codex worktrees (both reviewed, CPU + container tested, NO GPU run yet -- their first GPU runs are queued):
+   pipeline weight gather re-cut per recipient (IsoExec `988ee1a`; case C15) and colocated engine EP (IsoExec `419bf64` +
+   SkyRL `945b3cff`; cases C16 / C17). Briefs + Codex notes: `reviews-and-prompts/codex-*-PROMPT.md` / `-NOTES.md`. The worktrees
+   under `/Users/future-outlier/code/NovaSky-AI/worktrees/{pp-recut,colocated-ep}` are merged and can be removed. Known open risk
+   (from Codex's notes): sleep / wake_up of several vLLM DP engine cores in lockstep under colocation -- C17 answers it.
    Other remaining engineering (none blocking): engine EP shape 2 (TP2 x DP2 x EP4, colocated local layout with
    destination `ep_rank`); re-cutting a PP-gathered logical tensor per recipient (would admit trainer TP2 x PP2 ->
    engine TP4); engine PCP/DCP (needs a certified V2 adapter / attention-backend work); Codex watch items in
