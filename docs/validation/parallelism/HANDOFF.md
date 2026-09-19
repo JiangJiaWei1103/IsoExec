@@ -4,17 +4,18 @@ Last updated: 2026-09-19T01:07:52Z by Claude (Fable 5.1). Written so ANY coding 
 Read this file first, then `PLAN.md`, then `ledger.json` (the machine-readable source of truth), then
 `/Users/future-outlier/code/NovaSky-AI/hpc-tools/AGENTS.md` (every operational pitfall hit so far).
 
-## RESUME HERE (rewritten 2026-09-19T10:48:48Z)
+## RESUME HERE (rewritten 2026-09-19T15:50:04Z)
 
 Everything is committed and pushed (IsoExec `419bf64`+, SkyRL `945b3cff`). Every implemented axis has passed on 1-4 GPUs.
-FOUR jobs are pending, all 8-GPU (C15-a01 / C16-a01 FAILED in a vLLM 0.28 sleep defect, diagnosed and fixed, see 3.2; C15-a02 and C16-a02 then PASSED; PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine, B-A-a01 the RELEASED MiMo-7B-RL at TP4+SP); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
+FIVE jobs are pending: S1 (4 GPUs, released-MiMo soak) and four 8-GPU composites, of which C4 / C8 / C13 were RESTAGED onto HEAD with the vLLM sleep fix (C15-a01 / C16-a01 FAILED in a vLLM 0.28 sleep defect, diagnosed and fixed, see 3.2; C15-a02 and C16-a02 then PASSED; PASSED since submission, all at the first attempt: C17-a01 colocated engine EP, C10-a01 trainer EP inside PP, C11-a01 TP trainer -> non-colocated EP engine, C12-a01 PP trainer -> non-colocated TP engine, B-A-a01 the RELEASED MiMo-7B-RL at TP4+SP); all passed the login-node config preflight. Nothing needs the user right now (both ssh sockets work; Ocean has 254 GB free of 300 GB).
 
 | Attempt | Slurm | run_id | GPUs | TimeLimit | State at 01:07Z | What it proves |
 |---|---|---|---|---|---|---|
-| C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (IsoExec f201856 / SkyRL 4c4c6a47) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
+| C13-a01 | 46407562 | 8125562227aa4e89 | 8 | 01:15:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | FULL trainer composite (PLAN T12): TP2+SP x PP2 x DP2 x **EP4** + 2 engines TP2 (M) = C4 + C10 + C2 |
 | C14-a01 | 46408259 | 4cb6cd19a6744223 | 8 | 01:15:00 | PENDING (IsoExec 202e236 / SkyRL 4c4c6a47) | PLAN I10: trainer TP2+SP x DP2 EP4 -> ONE engine **TP2 x DP2 x EP4**, non-colocated (M) |
-| C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
-| C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (IsoExec e6fc62a / SkyRL 4c4c6a47) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (M) |
+| S1-a01 | 46457801 | 4f768f2cb1364308 | 4 | 01:45:00 | PENDING (IsoExec bcd830c / SkyRL 945b3cff) | SOAK on the released MiMo-7B-RL (B-A shape): 8 prompts x 2 samples, 16 tokens, FOUR iterations (five weight versions) |
+| C8-a01 | 46384246 | 34d61351ea804249 | 8 | 01:30:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | LARGEST: trainer TP2+SP x PP2 x CP2 + 2 engines TP2 x PP2 (A-tiny) |
+| C4-a02 | 46378822 | 8eca444b97374346 | 8 | 01:15:00 | PENDING (RESTAGED to IsoExec 3c26ab6 / SkyRL 945b3cff) | trainer TP2+SP x PP2 x DP2 + 2 engines TP2 (M) |
 
 Queue reality at 01:07Z: 303 pending H100 requests; our fair-share priority is ~0.59M against ~5.3M for other users, so
 Slurm's estimates slipped to 2026-09-20 22:00 .. 09-21 01:00 EDT (322 pending H100 requests, 22 running). Time limits were REDUCED with
@@ -81,8 +82,8 @@ HEADs at handoff: IsoExec `419bf64`+, SkyRL `945b3cff`. Both fully pushed. NOTE:
    `codex exec --skip-git-repo-check -m gpt-6-astra -c model_reasoning_effort='"max"' -s read-only|workspace-write -C <dir> -o <out.md> - < prompt.md`
    Give it ONE file it may write and tell it to append findings incrementally (a run died on an API error at 260k tokens).
    Problems can be handed to Codex to fix in an isolated git worktree; review + container-test before merging.
-5. Budget: allocation 408/505 SU left at 2026-09-19 00:45Z; campaign cap 400. GPU-shared = 2 SU per GPU-hour. Submit with walltime
-   02:00:00, then REDUCE it with scontrol while pending when the queue is slow (backfill).
+5. Budget (user, 2026-09-19): may spend down to 100 SU remaining, BUT frugally -- only runs that add a new proof. Balance 360/505 at 14:20Z.
+   GPU-shared = 2 SU per GPU-hour. Submit with walltime 02:00:00, then REDUCE it with scontrol while pending when the queue is slow (backfill).
 6. Ocean: quota is now 300 GB with 254 GB free (2026-09-19); storage is no longer a constraint. One env, one code copy on Ocean.
    The agent deleted nothing on Ocean.
 7. Shared venv on Ocean: never install into it while jobs run; test tools live in `env-current/tmp/pytest-site`.
@@ -157,6 +158,7 @@ HEADs at handoff: IsoExec `419bf64`+, SkyRL `945b3cff`. Both fully pushed. NOTE:
 | C1-a05 | trainer TP2+SP x PP2 + engine TP2 (M) | **PASS** (gate 35/35, offline PASS, 256 rows V=248320) commit 150c353 (a04 was clean but failed the per-worker stage predicate) |
 | I04-a08 | serial trainer + 2 non-colocated replicas (D) | **PASS** (gate 29/29, offline PASS, 128 rows) commit 89adbce |
 | I01-a04 | serial trainer + non-colocated engine TP2 (D) | **PASS** (gate 29/29, offline PASS on Ocean AND on the full local copy, 128 rows) commit 2033484 |
+| T10-a01 / T06-a01 / I05-a01 | TP2 x EP2 without SP + engine TP1 ASYMMETRIC (M) / trainer CP2 alone (A-tiny) / engine PP2 alone (A-tiny); 2 GPUs each, at HEAD | **PASS** x3 (gates 32/32, 31/31, 35/35; offline PASS; 256 / 384 / 256 rows); rows graduated a138fe5; T10 is the first GPU run of HEAD's asymmetric GPU-UUID pairing |
 | C16-a02 | trainer TP2+SP x DP2 EP4 + engine TP2 x DP2 x EP4 COLOCATED on the same 4 GPUs (M) | **PASS** (gate 38/38, offline PASS, 256 rows V=248320; four streams cut per (tp, ep) destination; PLAN I10's engine shape; GPU confirmation of the vLLM sleep fix d777f44); engine row graduated e94be72 |
 | C15-a02 | trainer TP2+SP x PP2 -> engine TP4, colocated (A-tiny) | **PASS** (gate 35/35, offline PASS, 256 rows V=151680; four DISTINCT streams per version, rank r -> dst_tp=r/4, each applied by that engine TP rank): first GPU use of the pipeline re-cut 988ee1a |
 | B-A-a01 | the RELEASED MiMo-7B-RL: trainer TP4+SP + engine TP4, colocated | **PASS** (gate 31/31, offline PASS, 512 rows V=151680; 15.7 GB weight stream per version, first TP degree 4); TP4+SP rows graduated |
