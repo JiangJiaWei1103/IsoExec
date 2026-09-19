@@ -279,6 +279,9 @@ QUALIFYING: Mapping[tuple, str] = {
     # trainer TP=2 + SP (case T07), TP=2 + SP + PP=2 (T08), TP=2 + SP + EP=2 (T10)
     ("megatron", "sm90", 2, 1, 2, 1, 1, True): f"{_CAMPAIGN} case T07",
     ("megatron", "sm90", 2, 1, 1, 1, 1, True): f"{_CAMPAIGN} case T07",
+    # the released MiMo-7B at TP=4 with sequence parallelism (B-A, sharded because the serial state does not fit)
+    ("megatron", "sm90", 4, 1, 4, 1, 1, True): f"{_CAMPAIGN} case B-A (TP=4 + SP, MiMo-7B-RL)",
+    ("megatron", "sm90", 4, 1, 1, 1, 1, True): f"{_CAMPAIGN} case B-A (TP=4 + SP, MiMo-7B-RL)",
     ("megatron", "sm90", 2, 1, 2, 2, 1, True): f"{_CAMPAIGN} case T08",
     ("megatron", "sm90", 2, 1, 1, 2, 1, True): f"{_CAMPAIGN} case T08",
     ("megatron", "sm90", 2, 2, 1, 1, 1, True): f"{_CAMPAIGN} case T10",
