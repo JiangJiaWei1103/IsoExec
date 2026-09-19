@@ -99,8 +99,14 @@ _EVIDENCE = "docs/validation/parallelism"
 _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     # trainer PP=2 at TP=1 (C12-a01: the pipeline trainer behind a non-colocated TP=2 engine)
     ("megatron", "sm90", 1, 1, 1, 2, 1): (f"{_EVIDENCE}/C12.json",),
+    # trainer TP=2 x EP=2, expert TP 1, WITHOUT sequence parallelism (T10-a01)
+    ("megatron", "sm90", 2, 2, 1, 1, 1): (f"{_EVIDENCE}/T10.json",),
+    # trainer CP=2 alone (T06-a01)
+    ("megatron", "sm90", 1, 1, 1, 1, 2): (f"{_EVIDENCE}/T06.json",),
     # trainer PP=2 x CP=2 at TP=1 (C7-a01, 384 rows x V=151680)
     ("megatron", "sm90", 1, 1, 1, 2, 2): (f"{_EVIDENCE}/C7.json",),
+    # engine PP=2 alone (I05-a01)
+    ("vllm", "sm90", 1, 1, 1, 2, 1): (f"{_EVIDENCE}/I05.json",),
     # engine TP=2 x PP=2 (C5-a02 and C7-a01)
     ("vllm", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C5.json", f"{_EVIDENCE}/C7.json"),
     # engine expert parallelism OWNED by this host over engine DP (TP=1 x DP=2 x EP=2): I06-a02 non-colocated
@@ -320,19 +326,14 @@ ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 #: are listed for the Megatron host (the Placement says ``tp`` at EP=1, mpu says 1).
 _CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
 QUALIFYING: Mapping[tuple, str] = {
-    # trainer TP=2 x EP=2, expert TP 1 (case T10 without SP)
-    ("megatron", "sm90", 2, 2, 1, 1, 1, False): f"{_CAMPAIGN} case T10",
     # TP=2 + SP x PP=2 x DP=2 with EP=4 (C13; the EP=2 shape without DP graduated with C10)
     ("megatron", "sm90", 2, 4, 1, 2, 1, True): f"{_CAMPAIGN} composite C13 (TP=2 + SP x PP=2 x DP=2, EP=4)",
     # TP=2 x dense DP=2 with EP = TP x DP = 4 WITHOUT SP (the SP row graduated with C2; this bisect shape never ran)
     ("megatron", "sm90", 2, 4, 1, 1, 1, False): f"{_CAMPAIGN} composite C2 (SP-free bisect)",
-    # trainer context parallelism, degree 2, dense attention-only model: alone (case T06, never run) and
-    # the largest composite C8; TP=2 + SP x CP=2 (C6) and PP=2 x CP=2 (C7) graduated
-    ("megatron", "sm90", 1, 1, 1, 1, 2, False): f"{_CAMPAIGN} case T06 (CP=2)",
+    # trainer context parallelism, degree 2: only the largest composite C8 is still open (CP=2 alone, TP=2 + SP x CP=2
+    # and PP=2 x CP=2 graduated with T06 / C6 / C7)
     ("megatron", "sm90", 2, 1, 2, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
     ("megatron", "sm90", 2, 1, 1, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
-    # engine pipeline stages ALONE (PP=2 at TP=1, never run; TP=2 x PP=2 graduated with C5 / C7)
-    ("vllm", "sm90", 1, 1, 1, 2, 1, False): f"{_CAMPAIGN} case I05 (engine PP=2)",
 }
 #: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
 #: hands to :func:`check_topology` as ``qualifying=True``.

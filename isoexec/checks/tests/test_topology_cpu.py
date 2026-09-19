@@ -155,7 +155,7 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
     assert TOPOLOGY_PROOFS[pp2.envelope] == ("docs/validation/parallelism/C12.json",)
 
 
-def test_engine_pipeline_stages_are_admitted_only_at_the_shape_a_run_proved():
+def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
     """vLLM's RESOLVED pipeline degree reaches the envelope. TP=2 x PP=2 GRADUATED (campaign cases
     C5 / C7 passed at exactly that envelope); PP=2 ALONE never ran, so a production engine still
     refuses it and only a qualification run admits it."""
@@ -182,9 +182,8 @@ def test_engine_pipeline_stages_are_admitted_only_at_the_shape_a_run_proved():
         parallel_config = _StagesOnlyParallel()
 
     alone = resolved_topology("vllm", arch="sm90", vllm_config=_StagesOnly())
-    with pytest.raises(Refusal, match="under qualification"):
-        check_topology(alone)
-    assert check_topology(alone, qualifying=True) is alone
+    assert check_topology(alone) is alone  # PP=2 alone graduated with campaign case I05
+    assert TOPOLOGY_PROOFS[alone.envelope] == ("docs/validation/parallelism/I05.json",)
 
     class _DeeperParallel(_StagedParallel):
         pipeline_parallel_size = 4
@@ -218,16 +217,15 @@ def test_graduated_rows_carry_their_evidence_and_left_the_qualifying_table():
     assert staged.sp is True and check_topology(staged) is staged
 
 
-def test_trainer_context_parallelism_is_under_qualification_at_degree_two():
+def test_trainer_context_parallelism_is_admitted_at_degree_two_only():
     class _Cp2:
         tp = _Axis(1)
         cp = _Axis(2)
 
     cp2 = resolved_topology("megatron", arch="sm90", placement=_Cp2())
     assert cp2.envelope == ("megatron", "sm90", 1, 1, 1, 1, 2)
-    with pytest.raises(Refusal, match="under qualification"):
-        check_topology(cp2)
-    assert check_topology(cp2, qualifying=True) is cp2
+    assert check_topology(cp2) is cp2  # graduated with campaign case T06
+    assert TOPOLOGY_PROOFS[cp2.envelope] == ("docs/validation/parallelism/T06.json",)
 
     class _Cp4(_Cp2):
         cp = _Axis(4)
