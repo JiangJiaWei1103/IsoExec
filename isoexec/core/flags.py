@@ -2226,6 +2226,20 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
+    "ISOEXEC_TOPOLOGY_QUALIFYING": (
+        "admission only: lets a qualification harness run a shape listed in checks/topology.QUALIFYING; it selects no "
+        "kernel and no reduction order, and each host judges its own side's topology"
+    ),
+    "ISOEXEC_ENGINE_DENSE_DP": (
+        "admission only, engine side: admits replicated (dense) engine data parallelism; selects no kernel"
+    ),
+    "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR": (
+        "an evidence directory: turns on the [ISOEXEC-MOE-EP] routing census printout; selects no kernel"
+    ),
+    "CUDA_VISIBLE_DEVICES": (
+        "read only to LOG which devices a process sees when it joins a communicator (runtimes/vllm/nccl_channels); "
+        "device visibility is per process by construction and selects no kernel"
+    ),
     "SGLANG_ENABLE_METADATA_GLUE_GRAPH": (
         "SGLang-only metadata capture; install refuses enabled because replay preparation must remain on the host"
     ),
