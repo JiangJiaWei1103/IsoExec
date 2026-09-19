@@ -484,11 +484,15 @@ def owner_wire_sink(P: int, H: int, device):
     hangs rather than erroring. Every refusal is named in ``wire_stage_counts()['refused_by_reason']``.
 
     Pool sharing: the bf16 _SymInPool is keyed (device, world, wire dtype), so another sym_partial user
-    could share it. That is safe by order plus phase -- every dense site both stages and REDUCES (which
-    flips the pool) strictly before this layer's fc2, so an interleaved user leaves the exchange's
-    stage() on a different phase than the sink's and the pointer compare misses into the bit-identical
-    copy. A caller that staged into this pool between fc2 and the combine WITHOUT reducing would be
-    silently wrong; no such path exists today, and any new sym_partial caller must re-check this.
+    could share it. A caller that staged into this pool between fc2 and the combine WITHOUT reducing
+    would be silently wrong -- it would overwrite the wire bytes AND leave the phase matching, so the
+    exchange's pointer compare would hit. No such path exists: the only op between fc2 and the combine
+    is ``moe.shared_expert``, and at the owner placement its cross-rank tree is DEFERRED
+    (``make_row_parallel_partial``) while its producer staging is ``_SHARED_IN_SYM`` -- a separate
+    registry and a separate allocation, kept non-aliasing on purpose (see above). Every other user of
+    this pool (pik's row-parallel sites, and the reference path's deferred routed/shared trees) both
+    stages and REDUCES, which flips, so it cannot interleave. Any new sym_partial caller must re-check
+    this.
 
     Pool growth is a collective while the grant decision is rank-local, but disagreement cannot
     deadlock: a granting rank grows the pool in the sink and a refusing rank grows the same pool at its
@@ -1758,8 +1762,11 @@ class _UnifiedExchange:
         rinp, rh = rpool.stage()
         if self.routed_partial.dtype == rdt and self.routed_partial.data_ptr() == rinp.data_ptr():
             _ENGINE_COUNTS["routed_staged_hits"] += 1  # the fc2 leaf-tree's wire store WAS the staging
+            _WIRE_COUNTS["staged_hits"] += 1  # the census owner_wire_sink's grant banner points at
         else:
             _ENGINE_COUNTS["routed_copies"] += 1
+            if self.routed_partial.dtype == torch.bfloat16 and wire_stage_enabled():
+                _WIRE_COUNTS["copy_falls"] += 1
             rinp[: self.P * self.H].view(self.P, self.H).copy_(self.routed_partial)
         rpeers = [rh.get_buffer(r, (self.P * self.H,), rdt) for r in range(self.world)]
 

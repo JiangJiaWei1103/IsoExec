@@ -537,10 +537,12 @@ def engine_fused_norm_rope(entries: dict, base: OpTable, cfg: ModelConfig) -> No
     monkeypatch would not.
 
     ``norms.qk`` is deliberately left eager: the contract names ``eager_zero_centered`` on BOTH sides
-    there (``_qk_rule``), so fusing it would open a refusal rather than close one.
+    there (``_qk_rule``), so fusing it would open a refusal rather than close one. (An arch whose rope
+    package fuses q/k norm + rope binds it instead, through ``bind_arch_impls``, on both hosts.)
 
     Each binding keeps the eager callable as its shape fallback, so an unsupported width runs the
-    reference oracle's own function rather than a private transcription of it.
+    reference oracle's own function rather than a private transcription of it. Anything the arch
+    selects a package for is rebound over these by ``bind_arch_impls``, which runs last.
     """
     from ...ops.norms.fused_outnorm import (
         engine_gated_out_zero_centered,
@@ -548,8 +550,9 @@ def engine_fused_norm_rope(entries: dict, base: OpTable, cfg: ModelConfig) -> No
     )
     from ...ops.rope.rope_fused import engine_rope_apply
 
-    r = base["rope.apply"]
-    entries["rope.apply"] = OpBinding(engine_rope_apply(r.fn), "fused", pins=dict(r.pins or {}))
+    if "rope.apply" in base:  # absent when the reference table's fused q/k norm already subsumed it
+        r = base["rope.apply"]
+        entries["rope.apply"] = OpBinding(engine_rope_apply(r.fn), "fused", pins=dict(r.pins or {}))
     if cfg.norm != "rms_zero_centered":
         # `fused` is the zero-centred kernel (`1.0 + weight` formed in registers) and `_norms_rule`
         # names `eager_torch_rms` on BOTH sides for a plain-gamma model. Binding it there would run a
@@ -595,9 +598,6 @@ def engine_fused_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
     if m.impl_id != "sigmoid_noaux_bias_select":
         entries["moe.route_mechanics"] = OpBinding(engine_route_mechanics_o2(m.fn), "fused_o2", pins=dict(m.pins or {}))
     e = base["moe.expert_mlp"]
-    if e.impl_id == "cuda_wgmma_v1":
-        entries["moe.expert_mlp"] = e
-        return
     # `leaves` is the ETP=1 fc2 leaf count the contract pins on this very entry; `shard()` divides it
     # by ETP and hands the result back through the `n_leaves` seam at ETP>1.
     leaves = int((e.pins or {}).get("leaves", 8))
@@ -731,6 +731,12 @@ def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None =
     entries["logprobs.lm_head_slice"] = OpBinding(lm_head_slice_sampled_rows, "sampled_rows")
     lp = base["logprobs.log_softmax"]
     entries["logprobs.log_softmax"] = OpBinding(log_softmax_rowinv_full, "rowinv_leaftree", pins=dict(lp.pins))
+    # LAST: the engine seams above rebuild their entries from scratch and would overwrite a retag.
+    # The same seam the trainer calls (eager/host.trainer_op_table), so both tables name one recipe;
+    # the callables stay the engine's, which resolve the rebound kernels at call time.
+    from ...ops._dispatch import bind_arch_impls
+
+    bind_arch_impls(entries, cfg)
     return OpTable(entries)
 
 
@@ -835,8 +841,14 @@ def state_layer_cls():
             """
             from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
+            from ...ops._dispatch import selected
             from ...ops.gdn.gdn_cpr_state import build_cpr_gdn
+            from ...ops.gdn.gdn_sm90_state import build_sm90_gdn
 
+            # On sm90 the pool is the token recurrence's -- running fp32 state + conv window and
+            # nothing else (no entry chain, no open-chunk buffers, no boundary resync). Same
+            # constructor surface, same on_alloc registration, same slot->row map.
+            build_pool = build_sm90_gdn if selected("gdn") else build_cpr_gdn
             if int(FLA_CHUNK_SIZE) != self.chunk_size:
                 raise BindingError(
                     f"{self.prefix}: GDN.chunk_size {self.chunk_size} != the cpr kernel's pinned chunk {FLA_CHUNK_SIZE}"
@@ -851,7 +863,7 @@ def state_layer_cls():
             dk, dv = m.dk, m.dv
             hk_local = int(m.k.shape[0]) // dk  # the LIVE (sharded) head counts, off the parameters
             hv_local = int(m.v.shape[0]) // dv
-            cc = build_cpr_gdn(
+            cc = build_pool(
                 max_num_seqs=self.max_num_seqs,
                 chunk_size=self.chunk_size,
                 on_alloc=self._register_pool_tensor,
@@ -871,8 +883,9 @@ def state_layer_cls():
             # (``install_cpr_lazy_driver``), which the wrapper installs at bind.
             cc.lazy_resync = True
             logger.info(
-                "[isoexec-vllm] %s: cpr pool built in __init__ (C=%d, capacity=%d, slot_map=%d)",
+                "[isoexec-vllm] %s: %s pool built in __init__ (C=%d, capacity=%d, slot_map=%d)",
                 self.prefix,
+                type(cc).__name__,
                 self.chunk_size,
                 self.max_num_seqs,
                 int(cc.slot2row.numel()),

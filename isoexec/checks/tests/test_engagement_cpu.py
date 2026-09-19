@@ -31,9 +31,16 @@ def test_the_decliners_are_all_covered_or_explained():
     and a WRITTEN reason for each of the plan's eight that has no usable counter."""
     assert set(eng.CENSUS) == {
         ("logprobs.log_softmax", "rowinv_leaftree"),
+        # The SM90 log-softmax adapters decline the same way rowinv does (unsupported vocabulary or
+        # layout -> None, caller keeps the incumbent), so they owe the same engagement proof.
+        ("logprobs.log_softmax", "sm90_online_leaf8_v1"),
         ("moe.route_mechanics", "fused_o2"),
         ("moe.expert_mlp", "fused"),
         ("moe.expert_mlp", "batched_bmm"),
+        # The two SM90 expert impls (plain and the trainer's EP>1 all-to-all wrapper) share one
+        # counter: they are the same kernel, and moe_sm90 switches internal paths per geometry.
+        ("moe.expert_mlp", "cuda_wgmma_v1"),
+        ("moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"),
         ("collectives.tree_all_reduce", "pik_tree"),
         ("gdn.core", "native_fused_sigmoid"),
         ("mm", "cublaslt_pinned"),

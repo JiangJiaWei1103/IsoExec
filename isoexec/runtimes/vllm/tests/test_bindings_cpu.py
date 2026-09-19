@@ -33,6 +33,18 @@ from isoexec.runtimes.vllm.wrapper import (
 from isoexec.schema import col, replicated
 
 
+#: This module asserts the LEGACY engine composition -- `logprobs.log_softmax:rowinv_leaftree`,
+#: `rope.apply` / `norms.*:fused`, `moe.expert_mlp:fused`. That is the composition of a host with no
+#: accelerator, so state the arch instead of chasing per-family overrides; what each SM90 package
+#: binds when the arch selects it is covered by `ops/*_sm90/tests/` and `ops/tests/`.
+@pytest.fixture(autouse=True)
+def _legacy_composition(monkeypatch):
+    from isoexec.core.arch import NON_ACCELERATOR_ARCH
+    from isoexec.ops import _dispatch
+
+    monkeypatch.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
+
+
 def _moe():
     return tiny_configs()["tiny_moe"]
 

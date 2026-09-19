@@ -61,8 +61,6 @@ from ...schema import Mlp as MlpSpec
 TRAINER_ENV: dict[str, str] = {
     "ISOEXEC": "1",
     "ISOEXEC_LOCAL_SPEC": "1",
-    "ISOEXEC_TE_PRIMITIVES": "1",
-    "ISOEXEC_SPLIT_LM_HEAD": "1",
     "ISOEXEC_PIK": "1",
     "ISOEXEC_PIK_FASTLAUNCH": "1",
     "ISOEXEC_MM_CUBLASLT": "1",
@@ -70,8 +68,6 @@ TRAINER_ENV: dict[str, str] = {
     "ISOEXEC_MM_TILES_DECODE_BUCKET": "1",
     "ISOEXEC_MM_FWD_ONLY": "1",
     "ISOEXEC_MM_FWD_ONLY_BMM": "1",
-    "ISOEXEC_FUSED_ADD_NORM": "1",
-    "ISOEXEC_FUSED_ROPE": "1",
     "ISOEXEC_NATIVE_NORM_MEMO": "1",
     "ISOEXEC_GDN": "1",
     "ISOEXEC_GDN_KERNEL": "cpr",
@@ -81,17 +77,12 @@ TRAINER_ENV: dict[str, str] = {
     "ISOEXEC_GDN_CPR_SLEEP": "1",
     "ISOEXEC_GDN_FLA_BACKWARD": "1",
     "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
-    "ISOEXEC_GDN_VALIDATE_ONCE": "1",
     "ISOEXEC_GDN_FUSED_OUTNORM": "1",
-    "ISOEXEC_GDN_SCORING_FUSED_OUTNORM": "1",
     "ISOEXEC_MOE_ROUTER_O2": "1",
-    "ISOEXEC_MOE_PREAMBLE_O12": "1",
     "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
     "ISOEXEC_MOE_PIK_FC2": "1",
     "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
     "ISOEXEC_MOE_FC2_INGEMM": "1",
-    "ISOEXEC_MOE_FUSED_COMBINE": "1",
-    "ISOEXEC_MOE_FUSED_COMBINE_TRAINER": "1",
     "ISOEXEC_MOE_FUSED_LEAFCOMBINE": "1",
     "ISOEXEC_MOE_FUSED_BLOCKMAP": "1",
     "ISOEXEC_MOE_FUSED_EPILOGUE": "1",
@@ -100,12 +91,9 @@ TRAINER_ENV: dict[str, str] = {
     "ISOEXEC_MOE_COMBINE_SORT": "1",
     "ISOEXEC_MOE_CHUNK_SORT": "1",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND": "1",
-    "ISOEXEC_MOE_A2A_BF16_WIRE": "1",
     "ISOEXEC_EXACT_VOCAB_PIPELINE": "1",
     "ISOEXEC_EXACT_SAMPLED_LOGPROBS": "1",
-    "ISOEXEC_SCORING_LOGITS_BF16": "1",
     "ISOEXEC_LOGPROB_GATHER_BF16_WIRE": "1",
-    "ISOEXEC_LOGPROB_BWD_REDUCED_COMM": "1",
     "VLLM_BATCH_INVARIANT": "1",
 }
 
@@ -156,6 +144,12 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     from ...ops.moe.moe_batch_invariant import _install_moe_matmul_invariance
 
     rec: dict[str, Any] = {"env": applied}
+    # Host-time only: memoize the device-derived half of torch _native's F.rms_norm admission
+    # predicate (gated by ISOEXEC_NATIVE_NORM_MEMO; bitwise-neutral -- the kernel choice cannot move).
+    # Every engine worker and trainer rank reaches this function, so this is its single install point.
+    from ...ops.norms.native_rmsnorm_memo import install_native_rmsnorm_memo
+
+    rec["native_norm_memo"] = bool(install_native_rmsnorm_memo())
     _install_moe_matmul_invariance()  # aten::mm / aten::addmm -> mm_fwd_scope (returns None)
     from ...ops.moe import moe_batch_invariant as _mbi
 
@@ -167,6 +161,20 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     rec["fa3"] = activate_trainer_flash_attention_impl()
     ensure_pik()
     rec["pik"] = True
+    # The arch-selected families whose seam is a module-attribute rebind rather than an OpTable entry.
+    # BOTH runtimes reach this function (the engine at runtimes/vllm/wrapper.UnifiedModelVLLMWrapper
+    # .__init__, the trainer at integrations/skyrl/megatron.init_model and api._register_trainer), so
+    # this is their single install point and the one place the two sides cannot fall out of step.
+    #
+    # ORDER IS LOAD-BEARING for logprobs: the engine's live producer is the V1
+    # `Sampler.compute_logprobs` hook, and `patch_vllm_sampler_logprobs_rowinv` captures
+    # `rowinv_full_logprobs` BY VALUE into its closure. The wrapper installs the hook AFTER this call,
+    # so the hook picks up the SM90 adapter; installing later would leave the engine's sampler on the
+    # Kahan fold while the op table attested the SM90 recipe.
+    from ...ops._dispatch import install_arch_impls, resolved
+
+    rec["arch_impls"] = resolved()  # the whole resolution, in the launch receipt
+    rec.update(install_arch_impls())
     _INSTALLED.update(rec)
     return dict(rec)
 
@@ -372,6 +380,14 @@ def gdn_core_native_cpr(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_
     """``ops/gdn/gdn_ops.gdn_native_cpr`` (the fla shim's ``chunk_gated_delta_rule`` target under
     GDN_KERNEL=cpr): l2norm + sigmoid/softplus gating in-kernel (fp32), chunked CPR with fp32 state.
     Inputs in mcore's layout: q/k GQA-expanded to hv, ``[1, T, hv, d]``; alpha/beta raw ``[1, T, hv]``."""
+    from ...ops._dispatch import selected
+
+    if selected("gdn"):
+        # The SM90 CUDA token recurrence (ops/gdn_sm90, arithmetic v1) instead of the CPR chain. It
+        # takes q/k un-expanded (GQA is a head mapping inside the kernel) and owns its own chunking.
+        from ...ops.gdn_sm90.integration import gdn_sm90_core
+
+        return gdn_sm90_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens.to(torch.int32))
     from ...ops.gdn.gdn_ops import fla_chunk_size, gdn_native_cpr
 
     if int(fla_chunk_size()) != int(chunk_size):
@@ -609,14 +625,12 @@ def head_bf16(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     A36 FREEZES ``boundary_out_dtype="fp32"`` on this region, and that is satisfied: the region's
     boundary is where the logits reach ``logprobs.log_softmax``, and every host widens there --
     ``common/stack.compute_logits`` returns ``head_output(h).to(fp32)``; the vLLM and SGLang wrappers
-    return ``gather_vocab(local, group).to(fp32)``; the Megatron host widens unless
-    SCORING_LOGITS_BF16 defers it to ``ChunkedDistributedLogprob``, which widens per chunk.
+    return ``gather_vocab(local, group).to(fp32)``; the Megatron host widens.
 
     A36 does NOT ask for an fp32 head GEMM, and nothing in the reference stack has ever run one:
     * mcore's ``fp32_output`` is a ``Float16Module.forward`` keyword that applies
-      ``float16_to_fp32`` to an ALREADY-bf16 output -- an exact widening, which is why
-      ISOEXEC_SCORING_LOGITS_BF16 is classified DEPLOYMENT ("moves WHERE an exact widening
-      happens, not whether it happens");
+      ``float16_to_fp32`` to an ALREADY-bf16 output -- an exact widening, which moves WHERE the
+      widening happens, not whether it happens;
     * vLLM's ``head_dtype: float32`` is refused for generative runners in the pinned wheel
       ("currently only supports pooling models"); its ``LogitsProcessor._get_logits`` runs the head
       in model dtype and the sampler widens;
@@ -812,14 +826,12 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         e["moe.route_mechanics"] = OpBinding(sigmoid_noaux_bias_select, "sigmoid_noaux_bias_select")
     elif routing - {"softmax_renorm"}:
         raise ValueError(f"mixed or unsupported router mechanics: {routing}")
-    from ...core.arch import ARCH
-    if ARCH == "sm90" and routing:
-        from ...ops.moe_sm90.integration import expert_mlp
+    # The arch selects; the engine reaches the same seam, so the two tables cannot fall out of step.
+    # `conv.short` and `gdn.core` are absent by design -- the engine subsumes the first and does not
+    # move the second, so check 3 compares the resolved selection instead (ops/_dispatch.resolved).
+    from ...ops._dispatch import bind_arch_impls
 
-        e["moe.expert_mlp"] = OpBinding(
-            expert_mlp, "cuda_wgmma_v1",
-            pins={"leaves": PIK_LEAVES, "leaf_dtype": "bf16", "act": "cuda_silu_mul_v1"},
-        )
+    bind_arch_impls(e, cfg)
     return OpTable(e)
 
 

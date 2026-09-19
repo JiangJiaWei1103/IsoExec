@@ -211,6 +211,20 @@ _UNIFIED_ONLY = (
     "would digest nothing the old path runs and duplicate what the new path records."
 )
 NOT_HOOKED: Dict[str, str] = {
+    "logprobs_sm90.log_softmax": (
+        "the standalone declaration of the SM90 fp32 log-softmax (ops/logprobs_sm90, recipe v1). No "
+        "door: no OpTable binds THIS op id. Both hosts bind the SAME impl on the existing "
+        "`logprobs.log_softmax` seam instead (ops/logprobs_sm90/integration.bind, reached from "
+        "ops/_dispatch), and that region carries its own door -- so a door here would digest "
+        "the same kernel twice under a name no table resolves. The op id is kept because it is what "
+        "the family's contract test reads its ImplSpec off."
+    ),
+    "norms_sm90.add_rms": (
+        "the standalone fused residual-add + RMSNorm of ops/norms_sm90 (recipe v1). No door: no "
+        "OpTable binds it yet -- common/block.py adds the residual in its own `residual.add.*` op, "
+        "so the fused form has no seam to be installed at, and the trainer/engine norm sites that "
+        "ARE bound (norms.rms.*, norms.mla, norms.gated_out) carry their own doors."
+    ),
     "moe.route_score": (
         "the schema-3 SCORE half -- mcore TopKRouter.gating's fp32 `torch.mm`, and nothing else. "
         "No door: it is a bare aten call inside a method, so the only wrappable callable is the "

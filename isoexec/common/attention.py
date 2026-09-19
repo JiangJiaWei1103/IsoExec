@@ -84,7 +84,10 @@ class Attention(nn.Module):
         if self.spec.qk_norm is not None:
             check_convention(table, "norms.qk", self.spec.qk_norm)
             self.qk_norm = require(table, "norms.qk", f"{site}.qk_norm")
-        self.rope = require(table, "rope.apply", f"{site}.positional")
+        # A ``norms.qk`` binding that SUBSUMES ``rope.apply`` is the fused q/k-norm + rope kernel
+        # (ops/rope_sm90, selected by arch): forward calls it once, and there is no rope entry.
+        fused = self.spec.qk_norm is not None and "rope.apply" in table["norms.qk"].subsumes
+        self.rope = None if fused else require(table, "rope.apply", f"{site}.positional")
         self.core = require(table, "attention.core.gqa", f"{site}.core")
         if self.gate is not None:
             self.attn_gate = require(table, "attention.gate", f"{site}.out_gate")
@@ -108,11 +111,15 @@ class Attention(nn.Module):
             q = q + self.q_bias.view(hq, d)
             k = k + self.kv_gather(self.k_bias.view(1, -1)).view(hk, d)
             v = v + self.kv_gather(self.v_bias.view(1, -1)).view(hk, d)
-        if self.spec.qk_norm is not None:
-            q = self.qk_norm(q, self.q_norm, self.eps)
-            k = self.qk_norm(k, self.k_norm, self.eps)
-        angles = ensure_rope_freqs(seq, self.rotary)  # computed ONCE per forward, carried on seq
-        q, k = self.rope(q, k, angles, style=self.rotary.style, rotary_dim=self.rotary.rotary_dim, seq=seq)
+        if self.rope is None:  # fused q/k norm + rope (norms.qk subsumes rope.apply)
+            q, k = self.qk_norm(q, k, self.q_norm, self.k_norm, self.eps, seq=seq, rotary=self.rotary, spec=self.spec)
+        else:
+            if self.spec.qk_norm is not None:
+                q = self.qk_norm(q, self.q_norm, self.eps)
+                k = self.qk_norm(k, self.k_norm, self.eps)
+            # computed ONCE per forward, carried on seq; a positions-only binding does not read it
+            angles = None if getattr(self.rope, "positions_only", False) else ensure_rope_freqs(seq, self.rotary)
+            q, k = self.rope(q, k, angles, style=self.rotary.style, rotary_dim=self.rotary.rotary_dim, seq=seq)
         o = self.core(q, k, v, seq.cu_seqlens, seq.max_q, self.scale)
         if gate is not None:
             o = self.attn_gate(o, gate)
@@ -144,7 +151,7 @@ class Attention(nn.Module):
 
     def describe(self) -> dict[str, str]:
         """``{op id: impl id}`` of the ops this module resolved (report material)."""
-        ops = ["mm", "attention.core.gqa", "rope.apply"]
+        ops = ["mm", "attention.core.gqa"] + (["rope.apply"] if self.rope is not None else [])
         if self.spec.qk_norm is not None:
             ops.append("norms.qk")
         if self.gate is not None:

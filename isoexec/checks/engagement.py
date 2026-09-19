@@ -33,6 +33,21 @@ def _rowinv() -> dict:
     return stats()
 
 
+def _logprobs_sm90() -> dict:
+    """``logprobs.log_softmax:sm90_online_leaf8_v1``: the SM90 adapters count their own serves.
+
+    The counters are the adapters' (``full_calls`` for the engine's full row, ``sampled_calls`` for the
+    trainer's sampled/TP-shard path), not the kernel's, because the ADAPTER is what can decline: an
+    unsupported vocabulary or layout returns ``None`` and the caller keeps the incumbent, which is
+    exactly the silent one-sided composition change this check exists for. ``decline_reason`` rides
+    along so a red verdict names the geometry it refused.
+    """
+    from ..ops.logprobs_sm90.integration import stats
+
+    counts = stats()
+    return {"served": counts["full_calls"] + counts["sampled_calls"], **counts}
+
+
 def _router_o2() -> dict:
     from ..ops.moe.moe_router_o2_kernel import engine_router_o2_counts
 
@@ -104,6 +119,7 @@ def _cublaslt() -> dict:
 #: ``(op_id, impl_id) -> () -> {"served": int, ...}``. The impls that can silently decline.
 CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("logprobs.log_softmax", "rowinv_leaftree"): _rowinv,
+    ("logprobs.log_softmax", "sm90_online_leaf8_v1"): _logprobs_sm90,
     ("moe.route_mechanics", "fused_o2"): _router_o2,
     ("moe.expert_mlp", "fused"): _fused_experts,
     ("moe.expert_mlp", "batched_bmm"): _batched_leaftree,

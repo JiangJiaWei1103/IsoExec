@@ -13,8 +13,7 @@ megatron offers is a process-global rebind, and under ``VLLM_ENABLE_V1_MULTIPROC
 the trainer share the process -- handing the trainer this bare ``no_grad`` kernel would sever the MoE
 backward while the forward-only IsoExec gate stayed green. Since a free function has no ``self`` to mark,
 the mark goes on the DISPATCHER and a scope wrapper on its combine entry points publishes it for the
-duration of the call. Everything unmarked keeps ``_deterministic_unpermute``, or with
-``ISOEXEC_MOE_FUSED_COMBINE_TRAINER=1`` the autograd-wrapped variant.
+duration of the call. Everything unmarked keeps ``_deterministic_unpermute``.
 
 Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
 M6.4 deleted; the registry keeps only the pins a host must set):

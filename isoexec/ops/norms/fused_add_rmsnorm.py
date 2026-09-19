@@ -31,11 +31,9 @@ THIS KERNEL HAS NO CALLER TODAY, AND THAT IS RECORDED HERE RATHER THAN FIXED BY 
 only free functions from mcore), so the rebind matched nothing, and its only caller was
 ``moe_batch_invariant.enable_moe_deterministic_ops``, which had none of its own.
 
-THE FLAG IS THE REASON THE KERNEL STAYS. ``ISOEXEC_FUSED_ADD_NORM=1`` is exported by BOTH
-production launchers and set in ``runtimes/eager/host.py``'s ``TRAINER_ENV``. That is the exact
-signature of ``install_mm_tiles`` (§20.5) -- a measured feature that was UNWIRED rather than dead --
-so the kernel and its GPU gate are kept rather than discarded with the patch. The difference from
-mm_tiles, and the reason this is NOT a regression to repair in a deletion step: mm_tiles had a live
+THE KERNEL STAYS BECAUSE IT IS MEASURED AND UNWIRED, not because it is dead -- the exact
+signature of ``install_mm_tiles`` (§20.5) -- so the kernel and its GPU gate are kept rather than
+discarded with the patch. The difference from mm_tiles: mm_tiles had a live
 consumer and a registry clause (``output_tiles_shape_keyed``) it was failing to honour, whereas the
 consumer here was mcore's ``TransformerLayer``, and ``ops/residual/_register.py`` says the unified
 seam's fused span is still RESERVED -- "``residual.add.attn`` and ``residual.add.mlp`` are the S=1
@@ -43,8 +41,7 @@ seam's two adds, split so a FUTURE fused add+RMSNorm span owns exactly its stage
 to re-attach to yet.
 
 TO WIRE IT: give ``residual.add.{attn,mlp}`` a fused ImplSpec that spans both stages, bind it in the
-op table, and gate it against the eager pair -- not by re-adding a class rebind. Until then the flag
-is inert and reads as enabled in the flag census, which the status note records as a follow-up.
+op table, and gate it against the eager pair -- not by re-adding a class rebind.
 
 Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
 M6.4 deleted; the registry keeps only the pins a host must set):

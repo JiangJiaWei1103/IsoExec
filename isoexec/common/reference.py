@@ -18,8 +18,7 @@ M6.4 deleted; the registry keeps only the pins a host must set):
     WHERE THE fp32 IS: `boundary_out_dtype` is the dtype that LEAVES the region, and the GEMM itself is bf16
     (`gemm_dtype`, an interior fact) with an exact widening at the boundary. Nothing in the reference stack runs
     an fp32 head GEMM: mcore's `fp32_output` is a Float16Module.forward keyword applying float16_to_fp32 to an
-    already-bf16 output (hence ISOEXEC_SCORING_LOGITS_BF16 being DEPLOYMENT-classified -- it moves WHERE
-    the exact widening happens); vLLM's head_dtype=float32 is refused for generative runners in the pinned wheel
+    already-bf16 output, an exact widening; vLLM's head_dtype=float32 is refused for generative runners in the pinned wheel
     and its LogitsProcessor runs the head in model dtype; and the A19 oracle binds this region as
     `ref.head_bf16` (common/reference.ref_head -> ref_mm). A binding that declared `bf16->fp32` under the
     `boundary_out_dtype` key was describing the interior under the boundary's name.

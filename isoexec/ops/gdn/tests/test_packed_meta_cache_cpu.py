@@ -44,7 +44,6 @@ def _cu(lens, dtype=torch.int32):
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.delenv("ISOEXEC_PACKED_META_CACHE", raising=False)
-    monkeypatch.delenv("ISOEXEC_GDN_VALIDATE_ONCE", raising=False)
     pmc._CACHE.clear()
     _reset_packed_meta_census()
     yield

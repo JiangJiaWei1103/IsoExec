@@ -45,8 +45,17 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
     Loud on purpose: each of these silently reinterprets ``ssm_state`` and would produce a
     plausible-looking, non-bitwise rollout.
     """
+    from ...ops._dispatch import selected
     from ...ops.gdn.gdn_ops import cpr_mode, recurrent_mode
     from ...ops.gdn.gdn_recurrent_state import chunked_prefill_enabled
+    from ...ops.gdn.gdn_sm90_state import refuse_incompatible_flags
+
+    # Refuse the cpr-only switches the SM90 state machine has no machinery for. Here as well as in the
+    # pool constructor so the answer arrives with the rest of the engine-args verdict rather than at
+    # the first bind.
+    sm90_gdn = selected("gdn") is not None
+    if sm90_gdn:
+        refuse_incompatible_flags()
 
     # Chunked prefill is bitwise-safe under recurrent/cpr GDN with the resume flag on, since a
     # continuation chunk resumes from the carried state.
@@ -73,11 +82,21 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
     elif capturing and not recurrent_mode() and os.environ.get("ISOEXEC_GDN_PADDED_DECODE") != "1":
         bad.append("CUDA graph capture without ISOEXEC_GDN_PADDED_DECODE=1")
     if bad:
-        raise ValueError(
-            f"[isoexec-gdn] ISOEXEC_GDN=1 but the engine was configured with {bad}. "
-            "Chunk-consistent GDN decode redefines ssm_state[slot] as the state at the last CHUNK "
+        # With the SM90 core the STATED reason does not hold -- ssm_state[slot] is the exact state
+        # after the last token consumed, not a chunk-boundary state -- so name the reason that does.
+        why = (
+            "ssm_state[slot] is the exact per-token state under the SM90 GDN core, so a CONTINUATION is "
+            "exact; what these features need is state for tokens this PRIVATE pool never scanned (a "
+            "reused prefix), or a rollback of tokens it did scan (speculative decode), and it has "
+            "neither a boundary-checkpoint store nor an undo"
+            if sm90_gdn
+            else "Chunk-consistent GDN decode redefines ssm_state[slot] as the state at the last CHUNK "
             "BOUNDARY; these features read or advance it on their own terms and would break bitwise "
-            "IsoExec. Disable the listed unsupported engine features for this GDN model."
+            "IsoExec"
+        )
+        raise ValueError(
+            f"[isoexec-gdn] ISOEXEC_GDN=1 but the engine was configured with {bad}. {why}. "
+            "Disable the listed unsupported engine features for this GDN model."
         )
 
 
@@ -129,7 +148,13 @@ def _get_layer_state(self):
     if cc is None and cpr_mode():
         # Private pool sized by the scheduler's concurrency cap, NOT by kv_cache rows: an open-chunk
         # buffer per slot at thousands of slots is tens of GiB per layer.
-        cc = build_cpr_gdn(
+        # The same arch seam the unimodel wrapper reads, so the two engine entry points cannot end
+        # up running different GDN state machines in one deployment.
+        from ...ops._dispatch import selected
+        from ...ops.gdn.gdn_sm90_state import build_sm90_gdn
+
+        build_pool = build_sm90_gdn if selected("gdn") else build_cpr_gdn
+        cc = build_pool(
             max_num_seqs=getattr(self, "_isoexec_max_num_seqs", None) or self.kv_cache[1].shape[0],
             slot_map_hint=slot_map_hint,
             chunk_size=FLA_CHUNK_SIZE,
@@ -149,8 +174,9 @@ def _get_layer_state(self):
         cc.lazy_resync = True
         self._isoexec_gdn = cc
         logger.info(
-            "[isoexec-gdn] %s: CPR decode+prefill (LAZY resync every %d), capacity=%d",
+            "[isoexec-gdn] %s: %s decode+prefill (LAZY resync every %d), capacity=%d",
             self.prefix,
+            type(cc).__name__,
             FLA_CHUNK_SIZE,
             cc.capacity,
         )

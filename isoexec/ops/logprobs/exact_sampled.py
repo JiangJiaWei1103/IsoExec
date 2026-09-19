@@ -9,7 +9,7 @@ Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec
 M6.4 deleted; the registry keeps only the pins a host must set):
 
 ``logprobs.lm_head_slice:sampled_rows``
-    ISOEXEC_SPLIT_LM_HEAD: flip post_process off after build so compute_logits applies lm_head to the rows
+    ``post_process`` off after build, so compute_logits applies lm_head to the rows
     vLLM actually samples (last token per sequence) instead of every token, removing nearly all of the prefill
     logprob work. Bitwise-neutral -- selects rows, does not alter the logprob math. THE EQUIVALENCE this
     site-asymmetry owes, against the trainer's `identity`: the head GEMM is the `mm` region's batch-invariant

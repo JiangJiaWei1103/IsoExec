@@ -43,15 +43,21 @@ class LatentAttention(nn.Module):
         c, k_pe = kv.split((s.kv_lora_rank, s.qk_rope_head_dim), dim=-1)
         c = self.tp_copy(self.norm(c, self.kv_norm, self.eps))
         k_pe = self.tp_copy(k_pe).unsqueeze(1)
-        angles = ensure_rope_freqs(seq, self.rotary)
-        if s.rope_style == "interleaved":
-            # MLA checkpoints store rotary lanes as adjacent (real, imaginary)
-            # pairs. HF's MLA interleave operation first gathers the even and
-            # odd lanes into rotate-half coordinates, then applies NeoX RoPE.
-            # Keep that exact coordinate order in both queries and cached keys.
-            q_pe = q_pe.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-            k_pe = k_pe.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-        q_pe, k_pe = self.rope(q_pe, k_pe, angles, style="neox", rotary_dim=s.rotary_dim, seq=seq)
+        if getattr(self.rope, "accepts_interleaved_pairs", False):
+            # rope_sm90 (selected by arch): reads the raw lanes and writes the same rotate-half
+            # order the gather below produces, without the gather copies or the angle table.
+            q_pe, k_pe = self.rope(q_pe, k_pe, None, style="neox", rotary_dim=s.rotary_dim, seq=seq,
+                                   input_pairs=s.rope_style)
+        else:
+            angles = ensure_rope_freqs(seq, self.rotary)
+            if s.rope_style == "interleaved":
+                # MLA checkpoints store rotary lanes as adjacent (real, imaginary)
+                # pairs. HF's MLA interleave operation first gathers the even and
+                # odd lanes into rotate-half coordinates, then applies NeoX RoPE.
+                # Keep that exact coordinate order in both queries and cached keys.
+                q_pe = q_pe.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
+                k_pe = k_pe.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
+            q_pe, k_pe = self.rope(q_pe, k_pe, angles, style="neox", rotary_dim=s.rotary_dim, seq=seq)
         weight = self.kv_up.view(heads, s.qk_nope_head_dim + s.v_head_dim, s.kv_lora_rank)
         out = self.core(q_nope, q_pe, c, k_pe.squeeze(1), weight[:, :s.qk_nope_head_dim],
                         weight[:, s.qk_nope_head_dim:], seq, self.scale)

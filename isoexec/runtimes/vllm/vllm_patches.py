@@ -141,9 +141,12 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
 
     # Lazy import, fail-to-incumbent: a missing rowinv module leaves the aten-order path in charge.
     try:
-        from isoexec.ops.logprobs.rowinv import (
-            rowinv_sampled_logprobs as _rowinv_sampled_logprobs,
-        )
+        # Through the module, not by value -- same reason as the V1 full-row hook below: this patch
+        # can be installed before `install_trainer_kernels` rebinds the rowinv entry points.
+        from isoexec.ops.logprobs import rowinv as _rowinv_module_sampled
+
+        def _rowinv_sampled_logprobs(*args, **kwargs):
+            return _rowinv_module_sampled.rowinv_sampled_logprobs(*args, **kwargs)
 
         _rowinv_available = True
     except ImportError as _rowinv_import_error:
@@ -268,9 +271,14 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
     if getattr(raw, "_isoexec_rowinv_full_row_hook", False):
         return True
     try:
-        from isoexec.ops.logprobs.rowinv import (
-            rowinv_full_logprobs as _rowinv_full_logprobs,
-        )
+        # Resolved through the MODULE, never captured by value: in production this hook is installed
+        # at worker import, which is BEFORE `install_trainer_kernels` rebinds
+        # `rowinv.rowinv_full_logprobs` to the SM90 adapter. A by-value capture here left the engine's
+        # live producer on the Kahan fold while the op table attested the SM90 recipe, and the
+        # engagement boundary refused the run at the first `sample_tokens` with `served=0` -- exactly
+        # what that check is for. Where the seam does not select logprobs_sm90 this is the same
+        # function object either way, so bits do not move.
+        from isoexec.ops.logprobs import rowinv as _rowinv_module
     except ImportError as e:
         logger.error("[isoexec] rowinv import failed; V1 sampler hook not installed: %r", e)
         print(
@@ -288,7 +296,7 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
 
         src_dtype = logits.dtype
         _CL_STATE["calls"] += 1
-        got = _rowinv_full_logprobs(
+        got = _rowinv_module.rowinv_full_logprobs(
             logits,
             # The dtype the row arrives in, before any fp32 widening.
             src_dtype=src_dtype,

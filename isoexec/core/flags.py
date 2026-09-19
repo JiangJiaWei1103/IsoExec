@@ -221,16 +221,6 @@ FLAGS: List[Flag] = [
         "existing IsoExec composition.",
     ),
     Flag(
-        "ISOEXEC_TE_PRIMITIVES",
-        "0",
-        ("trainer",),
-        "TE multi-tensor trainer primitives with the exact local-spec model unchanged",
-        FUNCTION,
-        (TRAIN,),
-        notes="Requires LOCAL_SPEC=1, SELECTIVE_TE=0 and the pinned TE package trio, and fails closed if any TE model "
-        "module owns the instantiated graph. Admits only the TE multi-tensor L2/grad-norm implementation.",
-    ),
-    Flag(
         "VLLM_BATCH_INVARIANT",
         "0",
         ("both",),
@@ -336,15 +326,6 @@ FLAGS: List[Flag] = [
         (TRAIN,),
     ),
     Flag("ISOEXEC_VARLEN_PAGED", "0", ("both",), "paged varlen attention selection", FUNCTION, (TRAIN,)),
-    Flag(
-        "ISOEXEC_SPLIT_LM_HEAD",
-        "0",
-        ("engine",),
-        "apply lm_head to sampled rows only",
-        FUNCTION,
-        (TRAIN,),
-        notes="Engine-read; the ladder harness re-injects it from IX_SPLIT_LM_HEAD, a known alias trap.",
-    ),
     Flag("ISOEXEC_SCORING_FORWARD", "1", ("trainer",), "no_grad scoring-mode forward", FUNCTION, (TRAIN,)),
     # GDN.
     Flag("ISOEXEC_GDN", "0", ("both",), "install fla shim (trainer) + GDN engine patch", FUNCTION, (TRAIN,)),
@@ -576,18 +557,6 @@ FLAGS: List[Flag] = [
         (TRAIN,),
     ),
     Flag(
-        "ISOEXEC_GDN_SCORING_FUSED_OUTNORM",
-        "0",
-        ("trainer",),
-        "no-grad Megatron scoring gated out-norm fusion (bitwise-equal)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Default OFF. The scoring shim required eval mode, disabled autograd, CUDA bf16, contiguous "
-        "operands, silu/swish and ZeroCenteredTorchRMSNorm; training and grad paths stayed eager. DEAD since "
-        "v4 M1: that shim was runtimes/megatron/gdn_fla_shim.py's rebind of mcore GatedDeltaNet, the BRIDGE "
-        "model's class.",
-    ),
-    Flag(
         "FLA_TILELANG",
         "1",
         ("trainer",),
@@ -629,37 +598,6 @@ FLAGS: List[Flag] = [
         "bitwise-neutral is a record contradicting its own mechanism.",
     ),
     Flag(
-        "ISOEXEC_MOE_RECOMPUTE",
-        "1",
-        ("trainer",),
-        "honour recompute_modules=[...,moe] (kill switch)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Bitwise-neutral: recompute re-runs the same kernels on the same inputs under a restored RNG state. "
-        'Inert unless recompute_modules contains "moe".',
-    ),
-    Flag(
-        "ISOEXEC_TRAINER_EP_BALANCE",
-        "0",
-        ("trainer",),
-        "length-balanced DP striping + microbatch sort -- kills the EP-skew per-layer barrier tax",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Two sites, one flag: a within-mini-batch length stripe across DP ranks in the trainer driver and a "
-        "shard length sort before microbatch chunking in the policy actor, so it must reach both. Scheduling "
-        "only -- the per-token contract is untouched, but the fp32 grad-accumulation grouping changes, the same "
-        "class as changing the micro-batch size. Declines on token-based batching, non-DP-divisible mini- "
-        "batches and a missing attention mask.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_FUSED_COMBINE",
-        "0",
-        ("engine",),
-        "fused top-k combine (engine, bitwise-equal, marked)",
-        DEPLOYMENT,
-        (TRAIN,),
-    ),
-    Flag(
         "ISOEXEC_MOE_PERMUTE_SORT",
         "0",
         ("engine",),
@@ -688,27 +626,6 @@ FLAGS: List[Flag] = [
         (TRAIN,),
     ),
     Flag(
-        "ISOEXEC_MOE_ROUTER_CAST_CACHE",
-        "1",
-        ("engine",),
-        "cache the router's fp32 weight cast between weight syncs (engine-only, bitwise)",
-        DEPLOYMENT,
-        (TRAIN, ENGINE),
-        notes="The fp32 cast VALUE is contract -- it is what makes routing batch-invariant under "
-        "moe_router_dtype=fp32 -- and only its recomputation is waste; a widening cast is exact, so the cached "
-        "bytes are the recomputed bytes. Engine-only by instance rebind, because the trainer cast is grad- "
-        "carrying and a detached cached copy would zero the router weight gradient. The buffer is re-cast in "
-        "place at the weight-sync epoch bump, since a captured decode graph holds its address.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_PREAMBLE_O12",
-        "0",
-        ("engine",),
-        "MoE preamble + shared-expert (engine-only, bitwise)",
-        DEPLOYMENT,
-        (TRAIN,),
-    ),
-    Flag(
         "ISOEXEC_MOE_FUSED_BLOCKMAP",
         "0",
         ("engine",),
@@ -723,18 +640,6 @@ FLAGS: List[Flag] = [
         "stable counting-sort combine (integer permutation)",
         DEPLOYMENT,
         (TRAIN,),
-    ),
-    Flag(
-        "ISOEXEC_MOE_DENSE_SCATTER",
-        "0",
-        ("engine",),
-        "one-kernel dense (routing_probs, routing_map) build from the top-k form",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="DEPLOYMENT, not FUNCTION: it does not touch the score chain, only the dense (routing_probs, "
-        "routing_map) build after it. No arithmetic -- tl.where is a select, so NaN, subnormal and -0.0 "
-        "payloads move as bit patterns. Engine-only on marked instances, because the kernel has no "
-        "autograd.Function.",
     ),
     Flag(
         "ISOEXEC_MOE_ROUTER_SCORE",
@@ -809,14 +714,6 @@ FLAGS: List[Flag] = [
         "1",
         ("engine",),
         "in-kernel fc2 leaf tree (engine-only)",
-        DEPLOYMENT,
-        (TRAIN,),
-    ),
-    Flag(
-        "ISOEXEC_MOE_FUSED_COMBINE_TRAINER",
-        "0",
-        ("trainer",),
-        "opt trainer INTO fused combine (memory, not speed)",
         DEPLOYMENT,
         (TRAIN,),
     ),
@@ -930,68 +827,6 @@ FLAGS: List[Flag] = [
         "any mismatch. Grads are NOT bitwise against the gather path (the tile reduction rounds per sub-chunk), "
         "which carries no bitwise contract. Scope: fc1, plain fc2 and single-leaf pik-fc2; the multi-leaf tree "
         "keeps the gather.",
-    ),
-    Flag(
-        "ISOEXEC_EP_A2A_CHANNELS",
-        "0",
-        ("trainer",),
-        "per-communicator NCCL channel count for the MoE expert all-to-all group ('ep'); 0 = off, "
-        "keep the process-wide NCCL_MAX_NCHANNELS for every group",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="NCCL_MAX_NCHANNELS is process-wide, so it buys channels on every communicator to speed up essentially "
-        "one collective and charges memory for the rest; a per-group count overrides the process-wide env. It "
-        "cannot move a bit: an all-to-all performs no arithmetic, so channel count decides how bytes are "
-        "routed, never what they are. The all-reduce pin is untouched, and the module warns loudly if the flag "
-        "is pointed at a reducing group.",
-    ),
-    Flag(
-        "ISOEXEC_EP_A2A_CHANNEL_GROUPS",
-        "",
-        ("trainer",),
-        "comma-separated megatron process-group names to apply EP_A2A_CHANNELS to (default 'ep', the "
-        "expert all-to-all)",
-        DIAGNOSTIC,
-        (TRAIN,),
-        notes="The expert all-to-all group is the only one the byte-copy legality argument covers. The expert tensor- "
-        "parallel and expert data-parallel groups carry reductions, so widening them is a reduction-order "
-        "change needing its own bitwise A/B; the module warns loudly rather than refusing, so an experiment is "
-        "possible but never accidental.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_CHANNEL_PLAN",
-        "",
-        ("trainer",),
-        "budgeted per-communicator NCCL channel plan, 'group:channels' comma-separated (e.g. 'ep:24'); "
-        "empty = off, keep the process-wide NCCL_MAX_NCHANNELS for every group",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Supersedes ISOEXEC_EP_A2A_CHANNELS and ignores it when both are set. A plan is admitted only "
-        "within ISOEXEC_NCCL_CHANNEL_BUDGET_GIB, and widening a group that carries an NCCL reduction "
-        "additionally requires ISOEXEC_NCCL_CHANNEL_ACK_REDUCE. NCCL allocates per (channel, connection) "
-        "and the connection count depends on the patterns a communicator ran, not just its world size.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_CHANNEL_BUDGET_GIB",
-        "0",
-        ("trainer",),
-        "GiB/rank of extra un-reclaimable NCCL buffer memory the channel plan may spend; 0 refuses " "every plan",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="The budget is a declaration, not a measurement, because only the launcher knows how much the "
-        "gpu_memory_utilization setting left free. 0 refuses every plan.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_CHANNEL_ACK_REDUCE",
-        "0",
-        ("trainer",),
-        "allow ISOEXEC_NCCL_CHANNEL_PLAN to widen a group that carries a NCCL REDUCTION "
-        "(tp/dp/mp/ep_tp/ep_dp) -- a composition event, never a production setting",
-        DIAGNOSTIC,
-        (TRAIN,),
-        notes="Channel count decides how NCCL splits a collective, and for a reduction a different split is a "
-        "different summation order -- so widening a reducing group needs a manifest pin and a gate re-freeze, "
-        "not a flag. Kept as an explicit acknowledgement rather than a hard ban so the A/B stays possible.",
     ),
     Flag(
         "ISOEXEC_MOE_FUSED_LEAFCOMBINE",
@@ -1172,6 +1007,65 @@ FLAGS: List[Flag] = [
         "resolves through -- no re-registration and no change to the kernel that runs.",
     ),
     Flag(
+        "ISOEXEC_ROPE_SM90_MAX_POSITIONS",
+        "262144",
+        ("both",),
+        "rope_sm90 cos/sin table capacity (positions beyond it are a device assert)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Capacity only: a row's bits are the same for every capacity that contains its position.",
+    ),
+    Flag(
+        "ISOEXEC_ROPE_SM90_BUILD_DIR", "", ("both",),
+        "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+        default_dynamic=True,
+        notes="Path only; kernel sources, compiler flags and arithmetic are unchanged.",
+    ),
+    Flag(
+        "ISOEXEC_ROPE_SM90_BUILD_VERBOSE", "0", ("both",),
+        "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
+    Flag(
+        "ISOEXEC_NORMS_SM90_BUILD_DIR", "", ("both",),
+        "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+        default_dynamic=True,
+        notes="Path only; kernel sources, compiler flags and arithmetic are unchanged.",
+    ),
+    Flag(
+        "ISOEXEC_NORMS_SM90_BUILD_VERBOSE", "0", ("both",),
+        "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
+    Flag(
+        "ISOEXEC_CONV_SM90_BUILD_DIR", "", ("both",),
+        "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+        default_dynamic=True,
+        notes="Path only; kernel sources, compiler flags and arithmetic are unchanged.",
+    ),
+    Flag(
+        "ISOEXEC_CONV_SM90_BUILD_VERBOSE", "0", ("both",),
+        "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
+    Flag(
+        "ISOEXEC_LOGPROBS_SM90_BUILD_DIR", "", ("both",),
+        "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+        default_dynamic=True,
+        notes="Path only; kernel sources, compiler flags and arithmetic are unchanged.",
+    ),
+    Flag(
+        "ISOEXEC_LOGPROBS_SM90_BUILD_VERBOSE", "0", ("both",),
+        "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
+    Flag(
+        "ISOEXEC_GDN_SM90_BUILD_DIR", "", ("both",),
+        "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+        default_dynamic=True,
+        notes="Path only; kernel sources, compiler flags and arithmetic are unchanged.",
+    ),
+    Flag(
+        "ISOEXEC_GDN_SM90_BUILD_VERBOSE", "0", ("both",),
+        "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
+    Flag(
         "ISOEXEC_PIK_FASTLAUNCH",
         "0",
         ("both",),
@@ -1257,105 +1151,6 @@ FLAGS: List[Flag] = [
         "not enough.",
     ),
     Flag(
-        "ISOEXEC_NCCL_CAPABILITY_MODE",
-        "off",
-        ("trainer",),
-        "declared NCCL transport ownership: off, census, or fail-closed enforce",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Default off preserves the complete prewarm. census tracks subsequent c10d operation ownership without "
-        "skipping transports; enforce requires every active physical Megatron group to have unanimous explicit "
-        "owner declarations, omits the expensive A2A warm only where no owner declares it, then refuses an "
-        "unexpected A2A before c10d can lazily allocate it.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_CAPABILITY_MANIFEST",
-        "",
-        ("trainer",),
-        "reviewed active-owner operation manifest for NCCL capability enforce mode",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Required only when CAPABILITY_MODE=enforce. JSON rows name an active owner, a Megatron process-group "
-        "getter plus kwargs, and the exact public c10d operations it may issue; resolved membership and owner "
-        "signatures are Store-voted before any transport is skipped.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_INCUMBENT_CONFIG",
-        "",
-        ("trainer",),
-        "reviewed Megatron NCCL YAML applied to incumbent physical process groups",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Applies a reviewed YAML through MCore native communicator-config path, then reads the raw min/max CTA "
-        "values and members back off the original TP/EP ProcessGroupNCCL objects. The census creates no group, "
-        "traffic or memory gate. Pair with NCCL_INCUMBENT_CONFIG_SHA256 to bind the production source.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_INCUMBENT_CONFIG_SHA256",
-        "",
-        ("trainer",),
-        "expected SHA-256 of the MCore incumbent communicator YAML",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="When set together with INCUMBENT_CONFIG, every trainer rank hashes the consumed YAML and refuses "
-        "before model forward on drift.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_INCUMBENT_CONTRACT",
-        "",
-        ("trainer",),
-        "hash-bound physical-group/readback/memory contract for incumbent NCCL YAML",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Default OFF. JSON binds the YAML, capability manifest, transport boundary "
-        "requirements, process-wide channel environment, requested group getters, exact raw "
-        "min/max CTA values, and post-prewarm memory limits.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_TRANSPORT_BOUNDARY_REQUIREMENTS",
-        "",
-        ("trainer",),
-        "physical process-group operation counts required at real scoring/backward boundaries",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Required in capability enforce mode for runtime engagement gates. Requirements are "
-        "group alias plus operation plus minimum served count; they use physical served counts, "
-        "not claimant labels, and are WORLD Store-voted before a boundary may continue.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_MAX_POST_LAZY_GROWTH_MIB",
-        "",
-        ("trainer",),
-        "maximum device-global non-Torch growth after prewarm at a real transport boundary",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Required only by the default-off transport boundary gate. This is an explicit "
-        "launcher safety rail, not a framework default; every rank reports and Store-votes its "
-        "measurement.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_MAX_ABSOLUTE_NONTORCH_MIB",
-        "",
-        ("trainer",),
-        "maximum device-global non-Torch residency at a real transport boundary",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Required only by the default-off transport boundary gate. The estimate subtracts "
-        "the trainer process's Torch reservation but includes colocated processes and custom "
-        "libraries, so production launchers must set a workload-calibrated value.",
-    ),
-    Flag(
-        "ISOEXEC_NCCL_MIN_DEVICE_FREE_MIB",
-        "",
-        ("trainer",),
-        "minimum raw device headroom at a real transport boundary",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Required only by the default-off transport boundary gate. It is checked per rank "
-        "alongside absolute non-Torch residency and does not replace the post-train engine wake "
-        "gate.",
-    ),
-    Flag(
         "ISOEXEC_ENGINE_NCCL_UNPIN",
         "0",
         ("engine",),
@@ -1375,54 +1170,8 @@ FLAGS: List[Flag] = [
         "for the same reason the unpin is: pik owns the invariant reduction. Set empty to restore the full "
         "unpin.",
     ),
-    Flag(
-        "ISOEXEC_PIN_WORKER_DEVICE",
-        "1",
-        ("engine",),
-        "pin each vLLM worker to its own GPU before plugin import (kills the GPU-0 context leak)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Read in the vLLM worker subprocess, which inherits the engine actor env, which comes from the ray.init "
-        "job runtime_env -- i.e. the TRAIN channel. Forwarding is required: a launch-shell export that is in "
-        "neither allowlist is unset in both the actor and its subprocess, which makes the flag unsettable "
-        "rather than merely unforwarded.",
-    ),
-    Flag(
-        "ISOEXEC_ENGINE_EMPTY_CACHE",
-        "1",
-        ("engine",),
-        "release the engine's cached blocks at sleep so the trainer's floor measurement sees them",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Read in the engine Ray actor sleep path, so it needs the TRAIN channel to be settable from a launch "
-        "shell. It frees only cached, unallocated blocks and so cannot move a bit, but it does change the "
-        "allocator layout the trainer then trains into, which is why it stays independently gateable.",
-    ),
-    Flag(
-        "ISOEXEC_SLEEP_SKIP_WEIGHTS_BACKUP",
-        "0",
-        ("engine",),
-        "engine sleep discards the sync-covered weight bytes instead of backing them up D2H",
-        DEPLOYMENT,
-        (TRAIN, ENGINE),
-        notes="Read in the vLLM worker. In a colocated run the launch-shell value must cross TWO Ray runtime-env "
-        "boundaries: TRAIN delivers it to the controller that builds the engine runtime env, then ENGINE "
-        "delivers it to the engine actor and its nested workers -- marking only ENGINE leaves the controller "
-        "observing it as unset, so the stock D2H backup is silently retained.",
-    ),
     # Parallelism topology / resharding.
     # Engine-arg policy: proven bitwise-safe, hence deployment-half.
-    Flag(
-        "ISOEXEC_FUSED_ADD_NORM",
-        "0",
-        ("both",),
-        "fused residual-add + zero-centered RMSNorm (within-layer seam, both runtimes)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Bit-equal at the shipped hidden size: the in-kernel add rounds exactly like the eager add, then the "
-        "norm chain runs on registers. NOT bit-equal at other widths, which must be re-classified FUNCTION "
-        "before use there. Class-patches the transformer layer forward halves with a hard fallback.",
-    ),
     Flag(
         "ISOEXEC_MOE_PIK_OWNER_COMBINE",
         "0",
@@ -1507,31 +1256,6 @@ FLAGS: List[Flag] = [
         "it. A first-call losslessness self-check falls back permanently; fires only when world == G.",
     ),
     Flag(
-        "ISOEXEC_MOE_A2A_BF16_WIRE",
-        "0",
-        ("trainer",),
-        "BACKWARD leg of the MoE combine all-to-all ships bf16 and widens back to fp32; forward "
-        "wire untouched. 'probe' = census only (both directions tested, no wire changed)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Installed on the EP>1 trainer combine dispatcher, which the engine allgather flow never reaches. "
-        "DEPLOYMENT because no stored float value moves and the direction that could move one is untouched: the "
-        "forward payload is an fp32 leaf-tree root that is not bf16-representable, so only the backward leg "
-        'narrows. "probe" runs the census in both directions without changing any wire.',
-    ),
-    Flag(
-        "ISOEXEC_SCORING_LOGITS_BF16",
-        "0",
-        ("trainer",),
-        "the SCORING forward passes Megatron's own fp32_output=False, so the logits reach the logprob "
-        "head in model precision and ChunkedDistributedLogprob widens per chunk as designed",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Read in the policy Ray actor, so it must be forwarded or a launch-shell value is a silent no-op. "
-        "DEPLOYMENT because it moves WHERE an exact widening happens, not whether it happens: the logprob head "
-        "widens per chunk as designed instead of the pipeline output being upcast wholesale.",
-    ),
-    Flag(
         "ISOEXEC_LOGPROB_GATHER_BF16_WIRE",
         "0",
         ("trainer",),
@@ -1570,74 +1294,6 @@ FLAGS: List[Flag] = [
         "rank-ordered fp32 full row and runs the existing amax / fused sub-exp / sum / log schedule, so no "
         "floating reduction is distributed; the size dispatch keeps the replicated all-gather below a wire-size "
         "threshold and selects owner A2A above it.",
-    ),
-    Flag(
-        "ISOEXEC_LOGPROB_BWD_REDUCED_COMM",
-        "0",
-        ("trainer",),
-        "the log-softmax BACKWARD recompute drops the IsoExec full-vocab all_gather + cat and uses "
-        "all_reduce(MAX)+all_reduce(SUM) on [B,chunk,1]; the FORWARD still gathers",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="The forward is left statement for statement alone -- only the backward recompute takes the reduced- "
-        "communication path -- so the gate, a forward quantity, cannot see this flag.",
-    ),
-    Flag(
-        "ISOEXEC_SYNC_PIPELINE",
-        "1",
-        ("trainer",),
-        "overlap the engine-side apply of chunk k with the trainer-side extract+pack of chunk k+1",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Transport scheduling only: same chunks, same packing, same per-tensor copies, exactly one apply in "
-        "flight, and buffer retirement still gated on that apply returning.",
-    ),
-    Flag(
-        "ISOEXEC_SYNC_BUCKET_MB",
-        "512",
-        ("trainer",),
-        "IPC in-flight chunk size (transport, neutral)",
-        DEPLOYMENT,
-        (TRAIN,),
-    ),
-    Flag(
-        "ISOEXEC_ENGINE_LOAD_WEIGHTS",
-        "1",
-        ("engine",),
-        "engine loads its own weights (bypass native sync)",
-        DEPLOYMENT,
-        (TRAIN, ENGINE),
-    ),
-    Flag(
-        "ISOEXEC_ENGINE_ATTN_SKIP_GDN",
-        "1",
-        ("engine",),
-        "do NOT register a paged Attention on linear-attention (GDN) layers",
-        DEPLOYMENT,
-        (TRAIN, ENGINE),
-        notes="Moves no bits and frees KV pool. On a hybrid model the GDN layers sit in the self_attention slot "
-        "without a core_attention, so the generic swap creates a paged Attention on them that registers a KV- "
-        "cache spec and is never called. The trainer twin swap has always refused them.",
-    ),
-    Flag(
-        "ISOEXEC_ATTN_QKV_SUBGROUP_AG",
-        "1",
-        ("engine",),
-        "megatron's fused-QKV gather runs over the num_query_groups subgroup, not the whole tp group",
-        DEPLOYMENT,
-        (TRAIN, ENGINE),
-        notes="Transport only -- an all-gather performs no arithmetic, so this cannot move a bit. When "
-        "num_query_groups is smaller than the TP world, megatron gathers the whole fused-QKV width across the "
-        "whole TP group and then keeps one slice of it; gathering over the query-group subgroup delivers the "
-        "same bytes.",
-    ),
-    Flag(
-        "ISOEXEC_FUSED_ROPE",
-        "0",
-        ("engine",),
-        "fused attention RoPE (engine-only, bitwise-equal)",
-        DEPLOYMENT,
-        (TRAIN,),
     ),
     # MLA.
     # Backward tuning knobs: trainer-only, and the backward carries no bitwise contract.
@@ -1708,16 +1364,6 @@ FLAGS: List[Flag] = [
         notes="A sizing constant of the shipped path, read at two sites that must not drift apart -- which is why it "
         "needs one forwarded value rather than two defaults.",
     ),
-    Flag(
-        "ISOEXEC_MOE_FIXED_DISPATCH",
-        "1",
-        ("both",),
-        "fixed-shape permuted probs in dispatch_postprocess instead of megatron's masked_select",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Installed on both runtimes. The two forms are bitwise-equal, so the only difference is speed: the "
-        "masked_select it replaces has a data-dependent, uncapturable shape.",
-    ),
     # A flag absent from this table is in neither actor allowlist, so a launch-shell export reaches
     # only the launcher process. Every governed env read owes an entry here.
     #
@@ -1754,18 +1400,6 @@ FLAGS: List[Flag] = [
         notes="Companion of MOE_INDEXED_BMM and deliberately far below MOE_BMM_MAX_ELEMS: that module exists for peak "
         "memory, and a large budget hands part of the saved gather back as backward transients. Pure transient "
         "sizing, bitwise-neutral.",
-    ),
-    Flag(
-        "ISOEXEC_EP_NCCL_DIR",
-        "",
-        ("trainer",),
-        "directory the per-group NCCL channel YAML is written to",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Companion of EP_A2A_CHANNELS / EP_A2A_CHANNEL_GROUPS, read in the policy actor at setup_distributed. "
-        "The code default is tempfile.gettempdir(), which is per-process rather than a literal -- and that is "
-        "exactly why it must be forwardable: every local rank has to agree on the file.",
-        default_dynamic=True,
     ),
     Flag(
         "ISOEXEC_PIK_AR_CROSSOVER",
@@ -1823,45 +1457,6 @@ FLAGS: List[Flag] = [
         notes="Memoizes the host reads of a packed thd forward -- the cu_seqlens .tolist() / .cpu() calls that each "
         "land in pageable host memory and therefore block -- once per forward instead of once per layer. Host- "
         "side only: no device op changes.",
-    ),
-    Flag(
-        "ISOEXEC_PACKED_META_DIV_HOIST",
-        "1",
-        ("trainer",),
-        "serve `_unpack_sequence(x, cu_seqlens_q // cp_size)`'s host list from a per-forward proof "
-        "instead of reading it once per GDN layer",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="A surgical kill switch for the one part of ISOEXEC_PACKED_META_CACHE that is not identity-keyed: "
-        "the divisor expression allocates a fresh tensor at each call site, so no identity memo can hit it and "
-        "the value is proved per forward instead. Setting 0 restores the per-layer host read and leaves the "
-        "identity-keyed memo engaged. DEAD since v4 M1: the proof lived in runtimes/megatron/gdn_fla_shim.py, "
-        "which patched mcore's GatedDeltaNet -- the BRIDGE model's class. The identity-keyed memo it is a switch "
-        "for (ops/gdn/packed_meta_cache) is still live and still reached by ISOEXEC_PACKED_META_CACHE.",
-    ),
-    Flag(
-        "ISOEXEC_GDN_VALIDATE_ONCE",
-        "0",
-        ("trainer",),
-        "run GatedDeltaNet's cp-divisibility validation once per forward instead of 4x per layer",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Deliberately off, and the distinction is the point: the rest of ISOEXEC_PACKED_META_CACHE removes "
-        "memcpys and no kernels, while this one deletes the per-layer validation launches. Those kernels write "
-        "only temporaries the host reads and discards, but the raw kernel sequence does get shorter, which is a "
-        "full-treatment change rather than a host-only one. DEAD since v4 M1 for the same reason as "
-        "ISOEXEC_PACKED_META_DIV_HOIST: the validation it shortened is mcore GatedDeltaNet's.",
-    ),
-    Flag(
-        "ISOEXEC_ARCH_FROM_HUB",
-        "0",
-        ("both",),
-        "allow model-architecture resolution to hit the network instead of the local HF cache only",
-        DEPLOYMENT,
-        (TRAIN, ENGINE),
-        notes="Off by default, and the default is the safety property: manifest construction runs on the launcher and "
-        "in every worker, so a resolution step that can block on a network call is one that can hang the whole "
-        "job on a DNS timeout. Registered on both channels because both sides resolve.",
     ),
     Flag(
         "ISOEXEC_DEBUG_TRACE",
@@ -2183,6 +1778,19 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     ),
     "ISOEXEC_MM_CUBLASLT_CACHE": "a filesystem cache location",
     "ISOEXEC_MM_CUBLASLT_VERBOSE": "a logging level; selects no kernel",
+    "ISOEXEC_ROPE_SM90_MAX_POSITIONS": "rope_sm90 table capacity; a row's bits do not depend on it",
+    "ISOEXEC_ROPE_SM90_BUILD_DIR": "a filesystem cache location",
+    "ISOEXEC_ROPE_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
+    "ISOEXEC_NORMS_SM90_BUILD_DIR": "a filesystem cache location",
+    "ISOEXEC_NORMS_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
+    "ISOEXEC_CONV_SM90_BUILD_DIR": "a filesystem cache location",
+    "ISOEXEC_CONV_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
+    "ISOEXEC_LOGPROBS_SM90_BUILD_DIR": "a filesystem cache location",
+    "ISOEXEC_LOGPROBS_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
+    "ISOEXEC_GDN_SM90_BUILD_DIR": "a filesystem cache location",
+    "ISOEXEC_GDN_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
+    "ISOEXEC_MOE_SM90_BUILD_DIR": "a filesystem cache location",
+    "ISOEXEC_MOE_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "NCCL_ALGO": "reported inside the nccl sub-map (checks/toolchain.NOT_COMPARED)",
     "NCCL_MAX_NCHANNELS": "reported inside the nccl sub-map (checks/toolchain.NOT_COMPARED)",
     "NCCL_MIN_NCHANNELS": "reported inside the nccl sub-map (checks/toolchain.NOT_COMPARED)",

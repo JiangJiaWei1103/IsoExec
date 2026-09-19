@@ -156,3 +156,20 @@ def test_flag_registered_default_off_and_forwarded():
     assert cat["ISOEXEC_NATIVE_NORM_MEMO"].default == "0"
     assert "ISOEXEC_NATIVE_NORM_MEMO" in actor_forwarding_tuple(TRAIN)
     assert "ISOEXEC_NATIVE_NORM_MEMO" in actor_forwarding_tuple(ENGINE)
+
+
+def test_installer_wired_into_process_wide_install():
+    """The installer is live only if something calls it: ``install_trainer_kernels`` is the one
+    process-wide install every engine worker (vLLM/SGLang wrappers) and trainer rank runs, and its
+    production env (``TRAINER_ENV``) turns the flag on."""
+    import ast
+    import inspect
+
+    from isoexec.runtimes.eager import host
+
+    src = inspect.getsource(host.install_trainer_kernels)
+    calls = {
+        n.func.id for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    assert "install_native_rmsnorm_memo" in calls
+    assert host.TRAINER_ENV.get("ISOEXEC_NATIVE_NORM_MEMO") == "1"

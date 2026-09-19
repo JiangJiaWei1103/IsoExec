@@ -15,7 +15,17 @@ from .registry import Registry
 # its ops INSTALLED keys that every model manifest must then cover, so "quant" is deliberately
 # absent: no current target model executes block-FP8, and naming an impl no fingerprint could
 # confirm is worse than leaving the family out.
-_FAMILIES = ("mm", "attention", "rope", "norms", "logprobs", "gdn", "moe", "collectives", "embed", "residual", "mlp")
+# ``logprobs_sm90`` is listed directly after ``logprobs`` because it ADDS an impl to an op that family
+# registers (``logprobs.log_softmax``, the table seam both hosts bind), so the order is load-bearing.
+# ``conv_sm90`` is deliberately ABSENT, for the same reason "quant" is: it binds no table seam. The
+# engine's ``conv.short`` never enters its table -- ``gdn.core`` SUBSUMES it (the cpr state machine owns
+# the conv, its window and the core), so there is no engine binding for a ``conv.short`` impl to be
+# attested by, and a trainer-only retag would diverge from the engine's ``gdn.cpr`` subsumption class.
+# What makes a one-sided conv selection refuse is check 3's comparison of ``ops/_dispatch.resolved()``;
+# see ops/conv_sm90/integration.py.
+_FAMILIES = ("mm", "attention", "rope", "norms", "rope_sm90", "norms_sm90", "logprobs", "logprobs_sm90",
+             "gdn", "moe", "collectives", "embed", "residual",
+             "mlp")
 
 # The isoexec package root, derived from this module's name so family imports are absolute: a
 # relative import_module here misresolves the level, since the anchor is a module, not a package.

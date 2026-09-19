@@ -17,12 +17,12 @@ it the engine and trainer forwards see different column orders. It used to be fo
 forcing is now unconditional in our own code -- ``route_mechanics_megatron`` and ``moe_router_o2_kernel``
 both call ``torch.topk(..., sorted=True)`` outright, which ``tests/test_router_chain_cpu.py`` pins.
 
-Two flags, both default OFF and both engine-only on instances marked by
-:func:`mark_engine_routing_mechanics`: ``ISOEXEC_MOE_DENSE_SCATTER`` (:func:`fused_dense_from_topk`,
-one kernel for the dense probs/map build) and ``ISOEXEC_MOE_PERMUTE_SORT`` (reuses
-``moe_router_o2_kernel``'s ``fused_permute_index`` counting sort, which requires ``ep_size == 1``; see
-:func:`permute_sort_active`). Neither kernel has an ``autograd.Function``, so on a colocated trainer they
-would sever the MoE backward -- the instance mark is what scopes the class patch to the engine.
+``ISOEXEC_MOE_PERMUTE_SORT``, default OFF and engine-only on instances marked by
+:func:`mark_engine_routing_mechanics`, reuses ``moe_router_o2_kernel``'s ``fused_permute_index``
+counting sort, which requires ``ep_size == 1``; see :func:`permute_sort_active`. The dense probs/map
+build (:func:`fused_dense_from_topk`) is reached through ``moe_router_chain_kernel``'s fused router
+tail. Neither kernel has an ``autograd.Function``, so on a colocated trainer they would sever the MoE
+backward -- the instance mark is what scopes the class patch to the engine.
 """
 
 from __future__ import annotations

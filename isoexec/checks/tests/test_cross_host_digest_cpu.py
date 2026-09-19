@@ -26,6 +26,15 @@ from isoexec.models.qwen3_5_35b_a3b.config import (
 from isoexec.runtimes.eager.host import trainer_op_table
 
 
+@pytest.fixture(autouse=True)
+def _no_sm90_norm(monkeypatch):
+    """The oracle track's synthetic fixtures have a 32-wide GDN value head, which norms_sm90 has no
+    kernel for and REFUSES; every other family the arch selects is exercised here as it ships."""
+    from isoexec.ops import _dispatch
+
+    monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, _dispatch.ARCH, None)
+
+
 def _engine_op_table():
     pytest.importorskip("vllm", reason="the engine table is built by the vLLM wrapper")
     from isoexec.runtimes.vllm.wrapper import (

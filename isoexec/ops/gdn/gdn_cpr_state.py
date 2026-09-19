@@ -324,6 +324,9 @@ def layer_batched_resync(layers: list["CprGDN"], slot_pos: list[tuple[int, int]]
     The kernels are sequence-local, so stacking preserves each lane's arithmetic. Dedup is on
     ``(row, pos)`` via layer 0's ``_entry_pos``; the mirrors are lockstepped and all are updated.
     """
+    # A state machine with no chunk boundary declares so on the class (``gdn_sm90_state.Sm90GDN``);
+    # it has no entry state and no k/v/g/beta buffers, so there is nothing here to re-run for it.
+    layers = [ly for ly in layers if ly.needs_boundary_resync]
     if not layers:
         return 0
     l0 = layers[0]
@@ -404,6 +407,10 @@ def build_cpr_gdn(*, max_num_seqs: int, chunk_size: int, **kw) -> "CprGDN":
 
 class CprGDN(RecurrentGDN):
     """RecurrentGDN + per-slot open-chunk buffers, fp32 entry states, and the boundary resync."""
+
+    #: ``ssm_state[row]`` is the state at the last CHUNK BOUNDARY, so every boundary the decode stream
+    #: crosses must be re-run from the fp32 entry state (``layer_batched_resync``).
+    needs_boundary_resync = True
 
     _entry_state_dev = None
 

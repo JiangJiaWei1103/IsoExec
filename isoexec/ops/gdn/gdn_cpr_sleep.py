@@ -162,7 +162,11 @@ def _reset_layer(layer, zero_arena: bool) -> None:
     """
     if zero_arena:
         layer._flat_arena.zero_()  # the state tensors are views of it
-    layer.pos.zero_()
+    # ``pos`` is cpr's open-chunk phase counter; the sm90 state machine has no chunk phase and so no
+    # such tensor. Row COUNT therefore comes off the state pool itself, which every layer has.
+    pos = getattr(layer, "pos", None)
+    if pos is not None:
+        pos.zero_()
     for attr in ("slot2row", "last_used"):
         t = getattr(layer, attr, None)
         if t is not None:
@@ -175,15 +179,24 @@ def _reset_layer(layer, zero_arena: bool) -> None:
     pending = getattr(layer, "_slot_pending", None)
     if pending is not None:
         pending.clear()
-    # Read off the pool, not re-derived from ``capacity``: the pool holds capacity + 1 rows (row 0 is null).
-    rows = int(layer.pos.numel())
+    # Read off a row-indexed tensor, not re-derived from ``capacity``: the pool holds capacity + 1 rows
+    # (row 0 is null). The state pool is the one every layer has; ``pos`` is the fallback for a caller
+    # that hands this function a stand-in without one (examples/validation/gate_cpr_tagged_sleep).
+    rowed = getattr(layer, "ssm_state", None)
+    if rowed is None:
+        rowed = layer.pos
+    rows = int(rowed.shape[0])
     layer._free = list(range(1, rows))
     # Inverse ownership indices must be reset with the maps they describe.
     if hasattr(layer, "_row2slot"):
         layer._row2slot.clear()
     if hasattr(layer, "_free_set"):
         layer._free_set = set(layer._free)
-    layer._entry_pos.clear()
+    # Both are cpr side state (the boundary chain's position mirror, the APC checkpoint stash); the
+    # sm90 state machine keeps neither.
+    entry_pos = getattr(layer, "_entry_pos", None)
+    if entry_pos is not None:
+        entry_pos.clear()
     row_pos = getattr(layer, "_row_pos", None)
     if row_pos is not None:
         row_pos.clear()
@@ -193,7 +206,9 @@ def _reset_layer(layer, zero_arena: bool) -> None:
         layer._last_used_host[:] = [0] * rows
         layer._clock_host = 0
         layer._host_lru_valid = True
-    layer._apc_pending.clear()
+    apc_pending = getattr(layer, "_apc_pending", None)
+    if apc_pending is not None:
+        apc_pending.clear()
 
 
 def install_worker_sleep_hooks() -> None:

@@ -46,6 +46,15 @@ model = api.build(
 mixer = model.lm.layers[0].mixer
 from isoexec.ops.gdn import gdn_cpr_state
 from isoexec.ops.gdn.gdn_cpr_state import build_cpr_gdn
+from isoexec.ops._dispatch import selected
+from isoexec.ops.gdn.gdn_sm90_state import build_sm90_gdn
+
+# The arch seam puts the SM90 token-recurrence state machine on the engine side of this comparison,
+# against the trainer binding it selects on the same row. The gate itself is unchanged: both arms still
+# run the REAL conv (varlen for prefill, the single-token update for decode), so a bitwise result here
+# covers the conv handoff as well as the core.
+build_engine_pool = build_sm90_gdn if selected("gdn") else build_cpr_gdn
+print(f"[gate-vllm-gdn] engine pool = {build_engine_pool.__name__} (gdn -> {selected('gdn') or 'legacy'})", flush=True)
 
 torch.manual_seed(1)
 H = cfg.hidden
@@ -74,7 +83,7 @@ for n in lens:
         tv = y[:, 2 * kd :].reshape(T, mixer.hv, mixer.dv)
         o_tr = gdn_core_native_cpr(tq, tk, tv, alpha, beta, mixer.A_log, mixer.dt_bias, cu, mixer.chunk_size)
         # engine: cpr pool prefill(n) + NDEC decodes
-        cc = build_cpr_gdn(
+        cc = build_engine_pool(
             max_num_seqs=4,
             slot_map_hint=64,
             chunk_size=mixer.chunk_size,

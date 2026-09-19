@@ -40,8 +40,6 @@ except ImportError:  # pragma: no cover
 from ...core.triton_nonftz import div_rn as _nonftz_div_rn
 from ...core.triton_nonftz import sigmoid as _nonftz_sigmoid
 
-_ENV = "ISOEXEC_MOE_PREAMBLE_O12"
-
 # Pinned tiles, never autotuned.
 _GLU_BLOCK_T = 32
 # BLOCK_F=64 because the production shared FFN is 512/TP8 = 64 wide; a wider tile masks off half of
