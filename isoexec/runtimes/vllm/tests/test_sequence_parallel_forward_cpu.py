@@ -64,20 +64,33 @@ def _worker(rank, port, directory):
                     host._engine_sp_layout = EngineSequenceParallel(live)
                 models.append(host)
             trace = io.StringIO()
-            for actual, phase in ((1, "decode"), (3, "prefill"), (6, "prefill"), (3, "decode")):
+            cases = [
+                (actual, phase, exact_metadata)
+                for exact_metadata in (False, True)
+                for actual, phase in ((1, "decode"), (3, "prefill"), (6, "prefill"), (3, "decode"))
+            ]
+            for actual, phase, exact_metadata in cases:
                 padded = (actual + 1) // 2 * 2
                 torch.manual_seed(42 + actual)
                 hidden = torch.randn(padded, cfg.hidden).to(torch.bfloat16)
+                if exact_metadata:
+                    # Native metadata ends at ACTUAL tokens, even though the runner pads model inputs.
+                    # Poison unused rows to catch any accidental cross-row dependence.
+                    hidden[actual:] = float("nan")
+                metadata_tokens = actual if exact_metadata else padded
                 positions = torch.arange(padded)
                 metadata = NS(
-                    query_start_loc=(torch.arange(padded + 1) if phase == "decode" else torch.tensor([0, padded])),
-                    max_query_len=1 if phase == "decode" else padded,
-                    max_seq_len=padded,
+                    query_start_loc=(
+                        torch.arange(metadata_tokens + 1) if phase == "decode" else torch.tensor([0, metadata_tokens])
+                    ),
+                    max_query_len=1 if phase == "decode" else metadata_tokens,
+                    max_seq_len=metadata_tokens,
                     num_actual_tokens=actual,
                 )
                 results = []
                 for host in models:
                     host._step_metadata = lambda: metadata
+                    host._isoexec_checks.weight_version = "cpu-v2" if exact_metadata else "cpu-v1"
                     with torch.inference_mode(), contextlib.redirect_stdout(trace):
                         out = host.forward(positions=positions, inputs_embeds=hidden)
                         # vLLM selects global rows BEFORE calling the host head. Reorder as well.
@@ -85,8 +98,13 @@ def _worker(rank, port, directory):
                         logits = host.compute_logits(out[selected])
                     results.append((out, logits))
                 assert results[0][0].shape == results[1][0].shape == hidden.shape
-                assert torch.equal(results[0][0].view(torch.uint8), results[1][0].view(torch.uint8))
+                compared = actual if exact_metadata else padded
+                assert torch.isfinite(results[1][0][:actual]).all()
+                assert torch.equal(
+                    results[0][0][:compared].view(torch.uint8), results[1][0][:compared].view(torch.uint8)
+                )
                 assert results[1][1].shape == (len(selected), cfg.vocab), "head must not gather token rows twice"
+                assert torch.isfinite(results[1][1]).all()
                 assert torch.equal(results[0][1].view(torch.uint8), results[1][1].view(torch.uint8))
                 assert all(block.trace is None for block in models[1].core_model.lm.layers)
             notes = [
@@ -95,12 +113,13 @@ def _worker(rank, port, directory):
                 if line.startswith("[ISOEXEC-ENGINE-SP]")
             ]
             assert {note["phase"] for note in notes} == {"prefill", "decode"}
+            assert {note["weight_version"] for note in notes} == {"cpu-v1", "cpu-v2"}
             for note in notes:
                 chunk = note["padded_tokens"] // 2
                 assert note["chunk"] == [rank * chunk, (rank + 1) * chunk]
                 assert len(note["norms"]) == 4
                 assert all(item["tokens"] == chunk for item in note["norms"])
-            records.append({"kv_heads": kv_heads, "cases": 4, "bit_mismatches": 0, "notes": notes})
+            records.append({"kv_heads": kv_heads, "cases": 8, "bit_mismatches": 0, "notes": notes})
         Path(directory, f"rank{rank}.json").write_text(json.dumps(records))
     finally:
         dist.destroy_process_group()
@@ -121,7 +140,7 @@ def test_engine_sp_reconstructs_full_hidden_before_sample_selection(tmp_path):
         for rank in range(2):
             reports = json.loads((tmp_path / f"rank{rank}.json").read_text())
             assert [report["kv_heads"] for report in reports] == [1, 2]
-            assert all(report["cases"] == 4 and report["bit_mismatches"] == 0 for report in reports)
+            assert all(report["cases"] == 8 and report["bit_mismatches"] == 0 for report in reports)
     finally:
         for process in processes:
             if process.is_alive():
