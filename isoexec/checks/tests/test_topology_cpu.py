@@ -156,9 +156,8 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
 
 
 def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
-    """vLLM's RESOLVED pipeline degree reaches the envelope. TP=2 x PP=2 GRADUATED (campaign cases
-    C5 / C7 passed at exactly that envelope); PP=2 ALONE never ran, so a production engine still
-    refuses it and only a qualification run admits it."""
+    """vLLM's RESOLVED pipeline degree reaches the envelope. TP=2 x PP=2 graduated with campaign cases
+    C5 / C7 and PP=2 alone with I05; a deeper pipeline no run has proved stays refused."""
 
     class _StagedParallel(_ParallelConfig):
         tensor_parallel_size = 2
