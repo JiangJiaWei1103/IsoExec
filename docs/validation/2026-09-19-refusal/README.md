@@ -2,7 +2,7 @@
 
 Start with the [current bug report](BUG-REPORT-router-replica-divergence.md). Production `avoueh70` passed 12 logprob gates, then refused at sync version 13 because one trainer router tensor disagreed across replicas. Eleven completed steps reached W&B. The numerical cause remains unresolved, and a successful 50-step production run is still outstanding. The checkpoint-binding correction is a confirmed wiring fix, not a demonstrated causal fix.
 
-These reports were migrated at the user’s request to live branch `fix/refusal-replay-router`, after the original live work was preserved in `c117efe`. This directory contains durable reports and one small per-cycle table. Cleanup A–F was not imported. Production has not been relaunched. Full-model backward probe v4 passed two short microbatches and post-DP comparisons, then stopped on a scalar byte-view error in the harness during post-optimizer comparison. A follow-up from the live branch is pending; no completed post-update verdict is claimed. The live port passed 163 CPU tests.
+These reports were migrated at the user’s request to live branch `fix/refusal-replay-router`, after the original live work was preserved in `c117efe`. This directory contains durable reports and one small per-cycle table. Cleanup A–F was not imported. Production has not been relaunched. Full-model short and near-10,240-token backward tests now pass through real optimizer updates. The exhaustive 1–10,240-token native router dW sweep also passes. These bounded tests do not reproduce the historical divergence. The live port passed 163 CPU tests.
 
 ## Validation and the observed failure
 
@@ -17,6 +17,8 @@ These reports were migrated at the user’s request to live branch `fix/refusal-
 | [Router numerical audit](step13-router-numerics-audit.md) | Full FP32 replica semantics, backward provider and 4,800-call native dW probe. |
 | [Native optimizer test](step13-investigation/optimizer-probe-report.md) | 128 controlled updates and a detected gradient bit-flip control; [method](step13-investigation/optimizer-probe-README.md). |
 | [CPU fused Adam audit](step13-investigation/cpu-adam-report.md) | Exact scalar-tail exclusion and 240 cases × 8 updates across thread counts/alignment; denormal-mode limits. |
+| [Full-model backward test](step13-investigation/full-model-backward-report.md) | Recorded production tokens, all 40 layers and real native optimizer updates; short and long tests pass. |
+| [Every-token-count router dW test](step13-investigation/router-dw-all-k-report.md) | 163,840 native outputs clean, plus a detected and saved one-bit control. |
 | [Actual MoE backward test](step13-investigation/moe-backward-report.md) | Production-shape distributed backward and checkpointed cases, controls and limitations. |
 
 ## Source and lifecycle audits
