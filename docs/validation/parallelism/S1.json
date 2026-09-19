@@ -46,10 +46,10 @@
   "cost": {
     "h100_active": 4,
     "h100_billed": 4,
-    "su_charged": null,
+    "su_charged": 9.76,
     "su_estimated_from_elapsed": 9.76,
     "su_max": 16.0,
-    "su_reservation_current": 14.0
+    "su_reservation_current": 0.0
   },
   "data_parallel": {
     "dense_dp": 1,
