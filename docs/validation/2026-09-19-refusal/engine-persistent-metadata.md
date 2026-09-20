@@ -31,7 +31,7 @@ serialization, absence without lazy initialization, and evidence preservation
 under inventory and disk errors. The complete refusal CPU suite passes 96 tests.
 A synthetic collection-plus-JSON check measured 0.584 ms for 64 graph entries
 and 5.478 ms for 1,000, before adding the retained request-map field. These are
-not real engine or disk timings. Actual tiny-engine integration remains pending.
+not real engine or disk timings. The real tiny-engine validation results follow below.
 
 External evidence and the planned tiny validation are under
 `/mnt/local_store/refusal-work-20260919/worker-inventory-candidate/`.
@@ -51,3 +51,22 @@ reads no device values. A hybrid attention/conv/recurrent regression fails on
 the original implementation and passes after the fix; snapshot durability is
 also checked. A fresh tiny rerun with an independent copy of the quiescent
 warm cache will validate the correction end to end.
+
+The corrected `tiny-worker-inventory-v2` completed one real graph-enabled
+SkyRL/Megatron/vLLM PPO step with exit 0: four requests, 12 scheduler iterations,
+clean engine/trainer scoring and all three optimizer phases, and 66 changed
+weight tensors. Both inventory boundaries succeeded, each serializing to
+11,454 bytes, with five graph entries, four hybrid KV groups and 31 pinned
+provider algorithms. Collection took 0.281 ms post-sync and 0.475 ms pre-sleep.
+Both request maps were empty, as observed at those boundaries. These are tiny
+model observations, not full production timings or multi-step lifecycle proof.
+
+The same real inventory exposed an environment-forwarding omission: the engine
+loaded its MM helper from `/home/ray/.cache/isoexec_mm_cublaslt/` even though the
+launcher supplied a private `ISOEXEC_MM_CUBLASLT_CACHE`. That setting exists only
+in the side-local flag catalog, so the registered-flag forwarding loop skipped
+it. The explicit runtime cache allowlist now includes the key, with a regression
+assertion in the existing environment-resolution test. Other kernel cache paths
+were private in the completed tiny receipt. No helper source or numerical kernel
+changed. This does not establish that shared-cache activity caused the historical
+mismatch. A fresh warm tiny run will verify the actual loaded helper path.
