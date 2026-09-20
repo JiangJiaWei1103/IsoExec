@@ -106,7 +106,12 @@ class SingleUpdateValidation:
             raise ValueError("single-update validation requires a fresh evidence path")
         trim, forward = trainer._remove_tail_data, trainer.fwd_logprobs_values_reward
         optimize, sync = trainer.dispatch.optim_step, trainer.dispatch.save_weights_for_sampler
-        sleep, train = trainer.inference_engine_client.sleep, trainer.train
+        initialize, sleep, train = (
+            trainer.init_weight_sync_state,
+            trainer.inference_engine_client.sleep,
+            trainer.train,
+        )
+        sleep_installed = False
 
         def capture_prompts(entries):
             selected = trim(entries)
@@ -155,6 +160,21 @@ class SingleUpdateValidation:
                 return await self.final_compare(lambda: sleep(*args, **kwargs))
             return await sleep(*args, **kwargs)
 
+        def checked_initialize(*args, **kwargs):
+            nonlocal sleep_installed
+            # SkyRL serializes the inference client to policy actors inside
+            # init_weight_sync_state. Mutating client.sleep before that point
+            # makes the client carry this validation closure (and the trainer's
+            # queues), which Ray correctly refuses to pickle. Install the
+            # terminal seam only after the native serialization completed.
+            result = initialize(*args, **kwargs)
+            if trainer.colocate_all:
+                if sleep_installed:
+                    raise RuntimeError("single-update validation saw repeated weight-sync initialization")
+                self.replace(trainer.inference_engine_client, "sleep", terminal_sleep)
+                sleep_installed = True
+            return result
+
         async def checked_train():
             try:
                 result = await train()
@@ -169,7 +189,6 @@ class SingleUpdateValidation:
         self.replace(trainer, "fwd_logprobs_values_reward", checked_forward)
         self.replace(trainer.dispatch, "optim_step", checked_optimizer)
         self.replace(trainer.dispatch, "save_weights_for_sampler", checked_sync)
-        if trainer.colocate_all:
-            self.replace(trainer.inference_engine_client, "sleep", terminal_sleep)
+        self.replace(trainer, "init_weight_sync_state", checked_initialize)
         self.replace(trainer, "train", checked_train)
         return self

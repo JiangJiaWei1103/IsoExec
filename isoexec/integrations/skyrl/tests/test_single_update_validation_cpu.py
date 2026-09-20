@@ -1,12 +1,21 @@
 """Actual optimizer dispatch count and terminal comparison ordering, without Ray/CUDA."""
 
 import asyncio
+import importlib.util
 import json
+import pathlib
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
 
-from tools.validation.single_update import SingleUpdateValidation, lifecycle_predicates
+SINGLE_UPDATE = pathlib.Path(__file__).resolve().parents[4] / "tools" / "validation" / "single_update.py"
+SPEC = importlib.util.spec_from_file_location("isoexec_single_update_validation", SINGLE_UPDATE)
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MODULE
+SPEC.loader.exec_module(MODULE)
+SingleUpdateValidation = MODULE.SingleUpdateValidation
+lifecycle_predicates = MODULE.lifecycle_predicates
 
 
 class _Trainer:
@@ -20,8 +29,21 @@ class _Trainer:
         self.trace, self.weights, self.engine_weights, self.synced = [], 0, None, 0
         self.fail_compare, self.fail_sync = fail_compare, fail_sync
         self.extra_update, self.omit_sleep = extra_update, omit_sleep
-        self.inference_engine_client = NS(sleep=self.sleep)
+        class _Client:
+            def __init__(client, owner):
+                client.owner = owner
+
+            async def sleep(client):
+                await client.owner.sleep()
+
+        self.inference_engine_client = _Client(self)
         self.dispatch = NS(optim_step=self.optimize, save_weights_for_sampler=self.sync)
+
+    def init_weight_sync_state(self):
+        # The real method serializes this client to policy actors. An instance
+        # override here would carry the validation closure into Ray.
+        assert "sleep" not in vars(self.inference_engine_client)
+        self.trace.append(("init_weight_sync_state",))
 
     def _remove_tail_data(self, entries):
         return entries
@@ -60,6 +82,7 @@ class _Trainer:
         return 0.5
 
     async def train(self):
+        self.init_weight_sync_state()
         await self.dispatch.save_weights_for_sampler()
         self.global_step = 1
         self._remove_tail_data(self.train_dataloader[0])
@@ -94,11 +117,13 @@ def test_one_real_update_two_compares_native_cleanup_and_exact_sleep_count(tmp_p
     assert asyncio.run(trainer.train()) == "native result"
     assert (state.syncs, state.updates, state.comparisons) == (2, 1, 2)
     assert trainer.weights == 1 and trainer.synced == 2
+    assert trainer.trace[0] == ("init_weight_sync_state",)
     assert [e for e in trainer.trace if e[0] == "compare"] == [("compare", 1, 0), ("compare", 2, 1)]
     assert len([e for e in trainer.trace if e[0] == "sleep"]) == (2 if colocate else 0)
     assert trainer.trace[-1] == ("native_cleanup",)
     assert trainer.all_metrics == {"policy/full_logprobs_verified_rows": 11}
-    assert "train" not in vars(trainer) and not state.originals
+    assert "train" not in vars(trainer) and "sleep" not in vars(trainer.inference_engine_client)
+    assert not state.originals
     assert all(lifecycle_predicates(_events(tmp_path)).values())
 
 
@@ -136,6 +161,23 @@ def test_missing_native_terminal_sleep_cannot_silently_skip_w1_compare(tmp_path)
     _install(trainer, tmp_path)
     with pytest.raises(RuntimeError, match="without the complete"):
         asyncio.run(trainer.train())
+
+
+def test_real_inference_client_stays_ray_serializable_until_native_initialization(tmp_path):
+    client_module = pytest.importorskip(
+        "skyrl.backends.skyrl_train.inference_servers.remote_inference_client"
+    )
+    cloudpickle = pytest.importorskip("ray.cloudpickle")
+    trainer = _Trainer(True)
+    trainer.inference_engine_client = client_module.RemoteInferenceClient(
+        proxy_url="http://router", server_urls=["http://engine"], data_parallel_size=1
+    )
+    state = _install(trainer, tmp_path)
+    try:
+        assert "sleep" not in vars(trainer.inference_engine_client)
+        cloudpickle.dumps(trainer.inference_engine_client)
+    finally:
+        state.restore()
 
 
 @pytest.mark.parametrize("field,value", [("epochs", 2), ("update_epochs_per_batch", 2),

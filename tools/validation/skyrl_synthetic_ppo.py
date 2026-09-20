@@ -215,7 +215,7 @@ def run(cfg, hooks=None):
     register(id="isoexec_synthetic_checksum", entry_point=ResponseChecksumEnv)
     _install_validation_hooks(hooks)
     if (hooks or {}).get("single_update"):
-        from tools.validation.single_update import SingleUpdateValidation
+        from single_update import SingleUpdateValidation
 
         class ValidationExp(BasePPOExp):
             def _setup_trainer(self):

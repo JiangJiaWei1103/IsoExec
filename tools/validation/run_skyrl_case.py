@@ -1513,7 +1513,7 @@ def main() -> int:
     )
     lifecycle_events = []
     if args.single_update:
-        from tools.validation.single_update import lifecycle_predicates
+        from single_update import lifecycle_predicates
 
         lifecycle_path = root / "driver" / "single-update-lifecycle.jsonl"
         if lifecycle_path.exists():
