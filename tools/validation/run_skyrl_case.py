@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import pathlib
 import platform
@@ -31,6 +32,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ENTRY = HERE / "skyrl_synthetic_ppo.py"
 METRICS_RE = re.compile(r"(\{'policy_entropy':.*?\})")
 VERIFIED_RE = re.compile(r"'policy/full_logprobs_verified_rows':\s*(\d+)")
+PRESCORE_RE = re.compile(r"\[ISOEXEC-PRESCORE\] PASS (\{.*\})")
 REFUSAL_RE = re.compile(
     r"full_distribution\.bits: row=(\d+) token=(\d+) trainer=0x([0-9a-f]{8}) engine=0x([0-9a-f]{8}) mismatch_count=(\d+)"
 )
@@ -412,6 +414,12 @@ def parse_log(text: str) -> dict[str, Any]:
             metrics.append(ast.literal_eval(m.group(1)))
         except Exception:  # noqa: BLE001
             pass
+    online_prescore = []
+    for match in PRESCORE_RE.finditer(text):
+        try:
+            online_prescore.append(json.loads(match.group(1)))
+        except (TypeError, ValueError):
+            online_prescore.append({"malformed": True})
     weights = []
     for line in text.splitlines():
         m = WEIGHTS_RE.search(line)
@@ -465,7 +473,7 @@ def parse_log(text: str) -> dict[str, Any]:
                 engine_sp_notes.append(json.loads(payload))
             except (ValueError, TypeError):
                 engine_sp_notes.append({"malformed": True})
-        if "Started: 'generate'" in line:
+        if "Started: 'generate'" in line or "[ISOEXEC-VALIDATION] START terminal_compare" in line:
             step += 1
         m = re.search(r"\(VLLMServerActor pid=(\d+)\).*\"POST /skyrl/v1/generate HTTP/1.1\" 200", line)
         if m:
@@ -569,6 +577,7 @@ def parse_log(text: str) -> dict[str, Any]:
         "cp_notes": cp_notes,
         "metrics": metrics,
         "verified_rows_per_step": [int(v) for v in VERIFIED_RE.findall(text)],
+        "online_prescore": online_prescore,
         "weights": weights,
         "rowinv_census": census,
         "generate_200": len(re.findall(r'"POST /skyrl/v1/generate HTTP/1.1" 200', text)),
@@ -645,6 +654,39 @@ def engine_sequence_parallel_coverage(observations, applied, tp: int, layers: in
         "engine_sp_padded_stream_executed": padded,
         "engine_sp_padding_only_rank_executed": padding_only_rank,
     }
+
+
+def online_prescore_predicates(receipts, comparison_passes: int, vocab_size: int, shape: list[int]) -> dict[str, bool]:
+    """Judge the live gate's compact receipts, never merely its PASS banner."""
+    try:
+        versions = [receipt.get("trainer_weight_version") for receipt in receipts]
+        version_runs = [version.rsplit(":", 1)[0] for version in versions]
+        plan_ids = [receipt.get("plan_id") for receipt in receipts]
+        valid = (
+            len(receipts) == comparison_passes
+            and [receipt.get("global_step") for receipt in receipts] == list(range(1, comparison_passes + 1))
+            and len(set(plan_ids)) == comparison_passes
+            and all(isinstance(plan_id, str) and plan_id for plan_id in plan_ids)
+            and len(set(version_runs)) == 1
+            and all(
+                receipt.get("status") == "PASS"
+                and type(receipt.get("rows")) is int
+                and receipt["rows"] > 0
+                and receipt.get("vocab_size") == vocab_size
+                and receipt.get("compared_elements") == receipt.get("rows") * vocab_size
+                and receipt.get("shape_dp_pp_cp_tp") == shape
+                and type(receipt.get("forward_calls")) is int
+                and receipt["forward_calls"] > 0
+                and receipt.get("participant_completions") == math.prod(shape) * receipt["forward_calls"]
+                and isinstance(receipt.get("trainer_weight_version"), str)
+                and int(receipt["trainer_weight_version"].rsplit(":", 1)[-1])
+                == receipt.get("weight_version") == receipt.get("global_step")
+                for receipt in receipts
+            )
+        )
+    except (AttributeError, IndexError, TypeError, ValueError):
+        valid = False
+    return {"online_prescore_every_compared_version": bool(valid)}
 
 
 def context_parallel_case_refusal(trainer: dict, data_cfg: dict, negative_control: bool) -> str | None:
@@ -1239,6 +1281,7 @@ def main() -> int:
     ap.add_argument("--expect-skyrl-sha")
     ap.add_argument("--expect-isoexec-sha")
     ap.add_argument("--iterations", type=int, default=2)
+    ap.add_argument("--single-update", action="store_true", help="One optimizer update, full compares at W0 and W1")
     ap.add_argument("--samples-per-prompt", type=int, default=2)
     ap.add_argument("--max-generate-length", type=int, default=8)
     ap.add_argument("--max-prompt-length", type=int, default=128)
@@ -1269,6 +1312,10 @@ def main() -> int:
         "engine_gpus": 1,
     }
     data_cfg = (case or {}).get("data") or {}
+    args.single_update = args.single_update or data_cfg.get("validation_mode") == "single_update"
+    if args.single_update and args.iterations != 1:
+        raise ValueError("single-update validation requires --iterations=1; it performs two comparison passes")
+    comparison_passes = args.iterations + int(args.single_update)
     ncfg = (case or {}).get("negative_control") or {"kind": "bitflip", "sample_index": 0, "expected_owner_rank": 0}
     dense_dp = int(resolved["trainer"]["dense_DP"])
     trainer_tp = int(resolved["trainer"].get("TP", 1))
@@ -1344,6 +1391,7 @@ def main() -> int:
     base_env.pop("ISOEXEC_VALIDATION_DUMP_DIR", None)
     base_env.pop("ISOEXEC_VALIDATION_INJECT_BITFLIP", None)
     base_env.pop("ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR", None)
+    base_env.pop("ISOEXEC_VALIDATION_SINGLE_UPDATE", None)
     cwd = args.source_root / "SkyRL"
     predicates: dict[str, bool] = {}
     notes: dict[str, Any] = {}
@@ -1448,6 +1496,8 @@ def main() -> int:
     penv = dict(base_env)
     penv["ISOEXEC_VALIDATION_DUMP_DIR"] = str(root / "driver")
     penv["ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"] = str(root / "rows")
+    if args.single_update:
+        penv["ISOEXEC_VALIDATION_SINGLE_UPDATE"] = "1"
     poverrides = overrides_for(
         args, model, root / "train.json", root, args.iterations, n_prompts, resolved, placement, data_cfg
     )
@@ -1458,9 +1508,20 @@ def main() -> int:
     write_json(root / "log-summary.json", {k: v for k, v in parsed.items()})
     predicates["positive_exit_zero"] = code == 0
     predicates["training_done"] = parsed["training_done"]
-    predicates["two_optimizer_updates"] = len(parsed["metrics"]) == args.iterations and all(
+    predicates["optimizer_updates_complete"] = len(parsed["metrics"]) == args.iterations and all(
         ("grad_norm" in m and m["grad_norm"] > 0 and m["grad_norm"] == m["grad_norm"]) for m in parsed["metrics"]
     )
+    lifecycle_events = []
+    if args.single_update:
+        from tools.validation.single_update import lifecycle_predicates
+
+        lifecycle_path = root / "driver" / "single-update-lifecycle.jsonl"
+        if lifecycle_path.exists():
+            lifecycle_events = [json.loads(line) for line in lifecycle_path.read_text().splitlines() if line.strip()]
+        predicates.update(lifecycle_predicates(lifecycle_events))
+        parsed["verified_rows_per_step"] = [
+            e["verified_rows"] for e in lifecycle_events if e.get("event") == "comparison_complete"
+        ]
     calls_path = root / "driver" / "optimizer-calls.jsonl"
     optimizer_calls = (
         [json.loads(line) for line in calls_path.read_text().splitlines() if line.strip()]
@@ -1472,9 +1533,15 @@ def main() -> int:
     predicates["rowinv_never_declined"] = bool(parsed["rowinv_census"]) and all(
         c["declined"] == 0 for c in parsed["rowinv_census"]
     )
+    expected_trainer_shape = [dense_dp, int(resolved["trainer"].get("PP", 1)), trainer_cp, trainer_tp]
+    online = parsed["online_prescore"]
+    predicates.update(online_prescore_predicates(online, comparison_passes, vocab_size, expected_trainer_shape))
+    notes["online_prescore"] = online
     pairs = weight_sync_pairs(parsed["weights"])
     predicates["weight_sync_receiver_acks"] = len(pairs) >= args.iterations + 1 and all(p["agree"] for p in pairs)
-    predicates["generate_calls_returned_200"] = parsed["generate_200"] >= args.iterations
+    if args.single_update:
+        predicates["exactly_two_weight_versions"] = len(pairs) == 2
+    predicates["generate_calls_returned_200"] = parsed["generate_200"] >= comparison_passes
     notes["weight_sync"] = pairs
     notes["sleep_wake"] = {k: parsed[k] for k in ("sleep_200", "wake_weights_200", "wake_kv_200")}
 
@@ -1486,7 +1553,7 @@ def main() -> int:
         write_json(root / "reconciliation.json", recon)
     predicates["rows_bit_exact"] = bool(recon and recon["bit_exact"])
     predicates["coverage_exact_per_step"] = bool(
-        recon and recon["coverage_exact"] and len(recon["steps"]) == args.iterations
+        recon and recon["coverage_exact"] and len(recon["steps"]) == comparison_passes
     )
     predicates["rows_finite"] = bool(recon and recon["nonfinite_rows"] == 0)
     predicates["sampled_entry_agrees"] = bool(recon and recon["sampled_disagreements"] == 0)
@@ -1538,7 +1605,7 @@ def main() -> int:
     predicates["engine_replica_count_matches_dp"] = len(servers) == engine_dp
     predicates["every_replica_served_every_step"] = (
         bool(servers)
-        and len(steps_seen) >= args.iterations
+        and len(steps_seen) >= comparison_passes
         and all(counts.get(st, 0) > 0 for counts in servers.values() for st in steps_seen)
     )
     workers_served = {
@@ -1648,7 +1715,7 @@ def main() -> int:
         ep_census = parsed["ep_census_by_worker"]
         # replicas per expert shard: EP groups tile TP x dense DP (expert TP 1), so there are TP x DP / EP of them
         expert_dp = max(1, trainer_tp * dense_dp // trainer_ep)
-        judged = expert_route_predicates(ep_census, trainer_ep, args.iterations, expert_dp, trainer_pp)
+        judged = expert_route_predicates(ep_census, trainer_ep, comparison_passes, expert_dp, trainer_pp)
         notes["expert_dp"] = expert_dp
         notes["ep_groups_expected"] = expert_dp * trainer_pp
         notes["ep_groups"] = judged["groups"]
@@ -1713,6 +1780,8 @@ def main() -> int:
             "data_hash": data_info["sha256"],
             "environment_hash": sha256_bytes(json.dumps(env["packages"], sort_keys=True).encode()),
             "iterations": args.iterations,
+            "validation_mode": "single_update" if args.single_update else "legacy",
+            "comparison_passes": comparison_passes,
             "wall_seconds": time.time() - started,
         },
         "comparison": {
@@ -1724,6 +1793,7 @@ def main() -> int:
             "rowinv_census": parsed["rowinv_census"],
         },
         "lifecycle": {
+            "native_call_events": lifecycle_events,
             "metrics_per_step": parsed["metrics"],
             "optimizer_calls": optimizer_calls,
             "weight_sync": pairs,

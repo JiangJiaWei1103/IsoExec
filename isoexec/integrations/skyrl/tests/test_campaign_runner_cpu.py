@@ -28,6 +28,91 @@ def _pairs(runner, text: str):
     return runner.weight_sync_pairs(weights)
 
 
+def test_online_prescore_receipts_parse_strict_json_and_preserve_malformed_records(runner):
+    import json
+
+    receipt = {"status": "PASS", "global_step": 1, "rows": 8, "vocab_size": 16,
+               "compared_elements": 128, "participant_completions": 4,
+               "forward_calls": 1, "shape_dp_pp_cp_tp": [1, 1, 1, 4]}
+    parsed = runner.parse_log(
+        "[ISOEXEC-PRESCORE] PASS " + json.dumps(receipt) + "\n"
+        "[ISOEXEC-PRESCORE] PASS {not json}\n"
+    )
+    assert parsed["online_prescore"] == [receipt, {"malformed": True}]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing",
+        "wrong_step",
+        "wrong_shape",
+        "wrong_vocab",
+        "short_elements",
+        "missing_participant",
+        "zero_rows",
+        "stale_version",
+        "malformed_version",
+        "changed_run",
+        "duplicate_plan",
+        "no_forward_call",
+    ],
+)
+def test_online_prescore_receipt_cannot_pass_on_counts_or_pass_string_alone(runner, damage):
+    base = {"status": "PASS", "plan_id": "plan-1", "global_step": 1, "weight_version": 1,
+            "trainer_weight_version": "run:00000000000000000001", "rows": 8, "vocab_size": 16,
+            "compared_elements": 128, "participant_completions": 2,
+            "forward_calls": 1, "shape_dp_pp_cp_tp": [1, 1, 1, 2]}
+    receipts = [dict(base), {**base, "global_step": 2, "weight_version": 2,
+                            "trainer_weight_version": "run:00000000000000000002", "plan_id": "plan-2"}]
+    if damage == "missing":
+        receipts.pop()
+    elif damage == "wrong_step":
+        receipts[1]["global_step"] = 3
+    elif damage == "wrong_shape":
+        receipts[0]["shape_dp_pp_cp_tp"] = [1, 1, 1, 1]
+    elif damage == "wrong_vocab":
+        receipts[0]["vocab_size"] = 8
+    elif damage == "short_elements":
+        receipts[0]["compared_elements"] -= 1
+    elif damage == "missing_participant":
+        receipts[0]["participant_completions"] = 1
+    elif damage == "zero_rows":
+        receipts[0]["rows"] = 0
+    elif damage == "stale_version":
+        receipts[0]["trainer_weight_version"] = "run:00000000000000000000"
+    elif damage == "malformed_version":
+        receipts[0]["trainer_weight_version"] = "bad"
+    elif damage == "changed_run":
+        receipts[1]["trainer_weight_version"] = "other:00000000000000000002"
+    elif damage == "duplicate_plan":
+        receipts[1]["plan_id"] = "plan-1"
+    else:
+        receipts[0]["forward_calls"] = 0
+    assert not all(runner.online_prescore_predicates(receipts, 2, 16, [1, 1, 1, 2]).values())
+
+
+def test_online_prescore_receipts_pass_only_with_both_exact_versions(runner):
+    receipts = [
+        {"status": "PASS", "plan_id": f"plan-{step}", "global_step": step, "weight_version": step,
+         "trainer_weight_version": f"run:{step:020d}", "rows": 8, "vocab_size": 16,
+         "compared_elements": 128, "participant_completions": 2,
+         "forward_calls": 1, "shape_dp_pp_cp_tp": [1, 1, 1, 2]}
+        for step in (1, 2)
+    ]
+    assert all(runner.online_prescore_predicates(receipts, 2, 16, [1, 1, 1, 2]).values())
+
+
+def test_terminal_compare_marker_starts_a_distinct_generation_step(runner):
+    parsed = runner.parse_log(
+        "Started: 'generate'\n"
+        '(VLLMServerActor pid=7) "POST /skyrl/v1/generate HTTP/1.1" 200\n'
+        "[ISOEXEC-VALIDATION] START terminal_compare global_step=2\n"
+        '(VLLMServerActor pid=7) "POST /skyrl/v1/generate HTTP/1.1" 200\n'
+    )
+    assert parsed["generate_by_server"] == {"7": {1: 1, 2: 1}}
+
+
 def _engine_sp_notes():
     return [
         {"pid": 80 + rank, "weight_version": version, "phase": phase, "tp": 2, "tp_rank": rank,

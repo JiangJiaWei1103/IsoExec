@@ -36,6 +36,7 @@ def main():
     hooks = {
         "dump_dir": os.environ.get("ISOEXEC_VALIDATION_DUMP_DIR"),
         "inject": os.environ.get("ISOEXEC_VALIDATION_INJECT_BITFLIP"),
+        "single_update": os.environ.get("ISOEXEC_VALIDATION_SINGLE_UPDATE") == "1",
     }
     initialize_ray(cfg)
     if hooks["dump_dir"]:
@@ -213,7 +214,18 @@ def run(cfg, hooks=None):
 
     register(id="isoexec_synthetic_checksum", entry_point=ResponseChecksumEnv)
     _install_validation_hooks(hooks)
-    BasePPOExp(cfg).run()
+    if (hooks or {}).get("single_update"):
+        from tools.validation.single_update import SingleUpdateValidation
+
+        class ValidationExp(BasePPOExp):
+            def _setup_trainer(self):
+                trainer = super()._setup_trainer()
+                SingleUpdateValidation(trainer, pathlib.Path(hooks["dump_dir"])).install()
+                return trainer
+
+        ValidationExp(cfg).run()
+    else:
+        BasePPOExp(cfg).run()
 
 
 if __name__ == "__main__":
