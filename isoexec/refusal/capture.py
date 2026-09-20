@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 
 from .bundle import output_path, process_receipt, root_dir
+from .runtime_inventory import worker_inventory
 from .trace import StepTrace, install_trace_hook
 from .weights import compare_hashes, resident_constants, resident_weights, storage_receipt, timed_hash
 
@@ -81,7 +82,7 @@ class EngineCapture:
         ):
             (self.path / "mismatch").touch()
         self._dump(self.sync_mismatches | self.cross_step_storage_changes | self.constant_sync_changes, "post-sync")
-        self._save("post-sync.json", self.report)
+        self._save_boundary("post-sync.json", "post_sync_runtime")
         self.trace = StepTrace(self.path / "trace.jsonl", request_map or {})
         install_trace_hook()
         runner._isoexec_refusal_capture = self
@@ -89,6 +90,19 @@ class EngineCapture:
 
     def _save(self, name, document):
         (self.path / name).write_text(json.dumps(document, sort_keys=True))
+
+    def _save_boundary(self, name, inventory_key):
+        try:
+            self.report[inventory_key] = worker_inventory(self.runner)
+        except Exception as exc:
+            # Keep the completed weight/trace evidence, then propagate the inventory failure.
+            self.report[inventory_key] = {"error": f"{type(exc).__name__}: {exc}"}
+            try:
+                self._save(name, self.report)
+            except Exception as persistence_error:
+                exc.add_note(f"Boundary evidence persistence failed: {persistence_error}")
+            raise
+        self._save(name, self.report)
 
     def _dump(self, mismatches, stage):
         if not mismatches:
@@ -168,7 +182,7 @@ class EngineCapture:
             trace=trace_receipt,
             process_receipt=process,
         )
-        self._save("pre-sleep.json", self.report)
+        self._save_boundary("pre-sleep.json", "pre_sleep_runtime")
         self.receipt = {
             "step": self.step,
             "verdict": verdict,

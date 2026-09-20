@@ -23,6 +23,7 @@ for family in MOE GDN NORMS CONV LOGPROBS ROPE; do
 done
 export TORCH_EXTENSIONS_DIR="$out/build/torch"
 export TRITON_CACHE_DIR="$out/build/triton"
+export TORCHINDUCTOR_CACHE_DIR="$out/build/inductor"
 export PIK_CACHE="$out/build/pik"
 export ISOEXEC_MM_CUBLASLT_CACHE="$out/build/cublaslt"
 export CUDA_CACHE_PATH="$out/build/cuda"

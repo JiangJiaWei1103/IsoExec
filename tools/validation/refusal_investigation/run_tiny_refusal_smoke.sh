@@ -38,6 +38,8 @@ for family in MOE GDN NORMS CONV LOGPROBS ROPE; do
     export "ISOEXEC_${family}_SM90_BUILD_DIR=$out/build/${family,,}"
 done
 export TORCH_EXTENSIONS_DIR="$out/build/torch" TRITON_CACHE_DIR="$out/build/triton"
+export TORCHINDUCTOR_CACHE_DIR="$out/build/inductor"
+export ISOEXEC_MM_CUBLASLT_CACHE="$out/build/cublaslt"
 export PIK_CACHE="$out/build/pik" CUDA_CACHE_PATH="$out/build/cuda"
 export PYTHONPYCACHEPREFIX="$out/build/pycache" ISOEXEC_REFUSAL_ROOT="$out/refusals"
 export TMPDIR
@@ -51,7 +53,8 @@ from pathlib import Path
 out = Path(sys.argv[1])
 keys = [f'ISOEXEC_{f}_SM90_BUILD_DIR' for f in ('MOE','GDN','NORMS','CONV','LOGPROBS','ROPE')]
 keys += ['CUDA_VISIBLE_DEVICES','PYTHONPATH','PYTHONPYCACHEPREFIX','TMPDIR','ISOEXEC_REFUSAL_UPDATES',
-         'ISOEXEC_REFUSAL_ROOT','TRITON_CACHE_DIR','TORCH_EXTENSIONS_DIR','PIK_CACHE','CUDA_CACHE_PATH']
+         'ISOEXEC_REFUSAL_ROOT','TRITON_CACHE_DIR','TORCH_EXTENSIONS_DIR','TORCHINDUCTOR_CACHE_DIR',
+         'ISOEXEC_MM_CUBLASLT_CACHE','PIK_CACHE','CUDA_CACHE_PATH']
 (out / 'launch-plan.json').write_text(json.dumps({'command':sys.argv[2:],
     'environment':{k:os.environ[k] for k in keys}, 'topology':'TP1/EP1, one colocated GPU',
     'gpu_ownership':'Full-node exclusive; managed Ray chooses physical GPU, assignments recorded while active'}, indent=2)+'\n')
