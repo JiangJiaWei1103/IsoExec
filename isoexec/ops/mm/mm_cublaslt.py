@@ -524,7 +524,7 @@ def install_mm_cublaslt() -> bool:
     _WRAPPER = matmul_persistent_cublaslt
     # Re-point the engine's own entry points at the chain we just extended. Without this the
     # provider would only be reached through registrations that WE made, and vLLM's own
-    # `mm_batch_invariant` -- the unscoped fallback in ops/moe/moe_batch_invariant.py -- would keep
+    # `mm_batch_invariant` -- the unscoped fallback in ops/moe_sm90/moe_batch_invariant.py -- would keep
     # resolving upstream's kernel.
     seam.install_vendored_mm()
 

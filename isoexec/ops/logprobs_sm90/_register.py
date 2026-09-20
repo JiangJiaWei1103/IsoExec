@@ -1,23 +1,22 @@
-"""Standalone declaration for the SM90 logprobs family. Declarations only.
+"""Registry declarations for the logprob head, row selection and SM90 log-softmax.
 
-``logprobs_sm90.log_softmax`` is a class of one (arithmetic version 1, see ``ops.py``). Its engine full-row
-kernel and trainer sampled/TP-shard path are one impl: the same leaf states and merge, proven bitwise by
-``tests/test_logprobs_sm90_gpu.py``. It is NOT bitwise equal to ``logprobs.log_softmax:rowinv_leaftree``
-(Kahan BLOCK=4096 leaves, Triton fold) nor to ATen, so selecting it is a composition change for BOTH
-runtimes; the engine and trainer must switch together.
+``logprobs.log_softmax`` registers the variant ``aten_reference`` and its pinned
+alternative ``sm90_online_leaf8_v1``. The same SM90 implementation is declared for
+``logprobs_sm90.log_softmax``. It has no twin class: trainer and engine must both
+bind this recipe, which does not claim bitwise equality with ATen. Its full-row,
+sampled and TP-shard paths use the same leaf states and merge, covered by
+``tests/test_logprobs_sm90_gpu.py``.
 
-The SAME impl is also added to the EXISTING ``logprobs.log_softmax`` op, which is the table seam both
-hosts bind (``runtimes/eager/host.trainer_op_table`` and ``runtimes/vllm/wrapper.engine_op_table``, both
-through :func:`integration.bind`). Without that declaration the digest refuses the binding
-(``checks/execution.UnregisteredImpl``), which is the same shape ``norms_sm90`` / ``rope_sm90`` use --
-they add impls to the existing ``norms.*`` / ``rope.apply`` ops rather than inventing a parallel op id.
-It carries NO ``twin_class``: it is a class of one, so the digest hashes
-``logprobs.log_softmax:sm90_online_leaf8_v1`` and the two hosts agree only by both binding it.
+The recipe pins ``leaves``, ``strip``, ``lanes`` and accumulation because they affect
+rounding. Rows per CTA, grid and graph shape are execution choices; changing the
+row recipe requires a version bump.
 
-Pins are the leaf plan (``leaves``, ``strip``, ``lanes``) and the accumulation, because all four change
-bits. The execution plan (rows per CTA, grid, graph shape) does not and is not pinned; changing the row
-recipe requires a version bump.
+``logprobs.head:eager`` pins the bf16 GEMM and fp32 output boundary.
+``logprobs.lm_head_slice`` groups ``identity`` and ``sampled_rows`` in
+``logprobs.row_select``: the runtime selects rows before calling the output head,
+and the gate compares the shared rows produced by the same subsequent chain.
 """
+
 
 from ...core.registry import ImplSpec, OneOf, OpSpec
 
@@ -35,8 +34,45 @@ def _op(reg, name):
     return reg.get_op(name) if reg.has_op(name) else reg.register_op(OpSpec(name=name))
 
 
-def register(reg):
+def register(reg) -> None:
+    reg.register_op(
+        OpSpec(name="logprobs.log_softmax")
+        .add_impl(
+            ImplSpec(
+                impl_id="aten_reference",
+                version=1,
+                supported_archs=_SM90,
+                invariance="variant",
+                pinned_alternative=IMPL,
+            )
+        )
+    )
+    reg.register_op(
+        OpSpec(name="logprobs.head").add_impl(
+            ImplSpec(
+                impl_id="eager",
+                version=1,
+                supported_archs=_SM90,
+                pins={
+                    "boundary_out_dtype": OneOf("fp32"),
+                    "gemm_dtype": OneOf("bf16"),
+                    "gemm_region": OneOf("mm"),
+                },
+            )
+        )
+    )
+    reg.register_op(
+        OpSpec(name="logprobs.lm_head_slice")
+        .add_impl(ImplSpec(impl_id="identity", version=1, supported_archs=_SM90, twin_class="logprobs.row_select"))
+        .add_impl(
+            ImplSpec(
+                impl_id="sampled_rows",
+                version=1,
+                supported_archs=_SM90,
+                twin_class="logprobs.row_select",
+            )
+        )
+    )
     reg.register_op(OpSpec(name="logprobs_sm90.log_softmax").add_impl(_impl()))
-    # The table seam both hosts actually bind (registered by ops/logprobs/_register.py; this family
-    # is ordered after it in core/registry_build._FAMILIES).
+    # Add the selected recipe to the table seam both hosts bind.
     _op(reg, "logprobs.log_softmax").add_impl(_impl())

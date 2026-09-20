@@ -87,7 +87,7 @@ def send(worker, items):
 
 def finish(worker, items):
     send(worker, sentinels("receiver:1", digest_of(items), device=torch.device("cpu")))
-    from isoexec.refusal.weights import hash_tensors
+    from isoexec.debug.refusal.weights import hash_tensors
 
     send(worker, [(SENTINEL_CHUNK_HASHES, encode_json(hash_tensors(items), device="cpu"))])
     worker.skyrl_finish_weight_update()
@@ -170,7 +170,7 @@ def test_post_wake_check_requires_completed_sync(receiver):
 
 
 def test_worker_refreshes_decode_caches_once_after_final_wake(receiver, monkeypatch):
-    from isoexec.ops.moe import param_storage
+    from isoexec.ops.moe_sm90 import param_storage
 
     calls = []
     monkeypatch.setattr(param_storage, "bump_sync_epoch", lambda: calls.append("refresh"))
@@ -184,7 +184,7 @@ def test_worker_refreshes_decode_caches_once_after_final_wake(receiver, monkeypa
 
 
 def test_chunk_manifest_proves_pre_transport_trainer_bytes(receiver):
-    from isoexec.refusal.weights import hash_tensors
+    from isoexec.debug.refusal.weights import hash_tensors
 
     items = payload()
     source_hashes = hash_tensors(items)

@@ -17,7 +17,7 @@ objects in the two places the engine owns state:
   varlen_custom`` discharge therefore cannot be issued for this geometry; the remedy is the seam M5
   adopted in vLLM --- the engine owns the KV write (``token_to_kv_pool.set_kv_buffer``), our kernel
   reads its paged cache.
-* **GDN state** goes to ``bindings.SGLangGDNStateLayer`` --- the same ``ops/gdn/gdn_cpr_state`` pool the
+* **GDN state** goes to ``bindings.SGLangGDNStateLayer`` --- the same ``ops/gdn_sm90/gdn_cpr_state`` pool the
   vLLM host drives (A28: chunk phase anchored at per-request position 0), keyed by SGLang's
   ``req_pool_indices``. SGLang's own mamba pool is allocated (its hybrid config class, not the
   architecture name, is what selects the hybrid scheduler and the KV configurator) and left unused.
@@ -412,7 +412,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
     def _bind(self) -> None:
         gdn = gdn_rows(self.cfg)
         if gdn:
-            from ...ops.gdn.gdn_batch_invariant import (
+            from ...ops.gdn_sm90.gdn_batch_invariant import (
                 pin_fla_autotune_configs,
                 pin_gdn_rmsnorm_rows_per_block,
             )

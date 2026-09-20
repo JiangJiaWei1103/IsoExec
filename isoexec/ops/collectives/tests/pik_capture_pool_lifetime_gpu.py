@@ -7,7 +7,7 @@ all four symmetric data pool registries with their actual CUDA allocations.
 import os
 import torch
 import torch.distributed as dist
-from isoexec.ops.moe import moe_pik_combine_owner as owner
+from isoexec.ops.moe_sm90 import moe_pik_combine_owner as owner
 
 
 def main():

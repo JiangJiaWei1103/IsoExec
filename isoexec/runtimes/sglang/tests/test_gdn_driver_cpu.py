@@ -148,7 +148,7 @@ def test_the_slot_is_the_request_pool_index_verbatim():
 
 def _spy(monkeypatch):
     calls = []
-    from isoexec.ops.gdn import gdn_cpr_state
+    from isoexec.ops.gdn_sm90 import gdn_cpr_state
 
     def fake(layers, slot_pos):
         calls.append((tuple(layers), list(slot_pos)))

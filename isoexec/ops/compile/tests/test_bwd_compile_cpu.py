@@ -3,9 +3,6 @@
 ``bwd_compile.py`` claims this file exists and asserts each table entry against its target's call
 sites: *"This table is the scope proof; ``tests/test_bwd_compile_cpu.py`` asserts each entry against
 the target's call sites, so adding a site without extending that test fails."*
-``ops/moe/moe_backward_kernel.py`` repeats the claim, and records that a file was kept from deletion
-because removing it "would have broken a test in" this one.
-
 It did not exist. Written 2026-09-05 (STATUS section 24.8) to make the claim true rather than to
 delete it, because the claim is load-bearing: ``call_region`` reassociates backward reductions, which
 is legal ONLY because every registered site is unreachable from a forward. Nothing but this file

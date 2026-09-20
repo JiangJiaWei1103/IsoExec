@@ -4,7 +4,7 @@ The saved step-13 router fingerprints prove replica inequality, assuming the rec
 
 All nine proposed single low-byte ±1 explanations satisfy both lane differences for some old byte values. Those explanations remain conditional: the original bytes were not dumped, and the constraints do not uniquely recover them. A CPU control changes 65,535 of 65,536 bytes, including every FP32 word, while preserving both hash lanes exactly.
 
-This audit used only Python integer arithmetic and synthetic CPU byte arrays. It did not import model/runtime modules, use GPUs, modify runtime sources, or interfere with production. The reproduction tool is [fingerprint_sparsity_audit.py](../../../../tools/validation/refusal_investigation/fingerprint_sparsity_audit.py).
+This audit used only Python integer arithmetic and synthetic CPU byte arrays. It did not import model/runtime modules, use GPUs, modify runtime sources, or interfere with production. The reproduction tool is [fingerprint_sparsity_audit.py](../../../../isoexec/debug/tools/refusal_investigation/fingerprint_sparsity_audit.py).
 
 ## Evidence and exact arithmetic
 
@@ -12,7 +12,7 @@ Input: `/mnt/local_store/refusal-work-20260919/step13-provenance-decoded.json`.
 
 Independent results, source SHA-256 values, exhaustive candidate old-byte sets, and CPU controls: `/mnt/local_store/refusal-work-20260919/step13-investigation/fingerprint-sparsity-audit.json`. All 30 recomputed signed differences agree with the earlier `fingerprint-difference-bounds.json` in that directory.
 
-The [CPU implementation](../../../../isoexec/refusal/weights.py:49) and [GPU implementation](../../../../isoexec/refusal/weight_hash_kernel.py:16) use the following formula, independently for each 65,536-byte chunk. Positions `i` restart at zero in each chunk:
+The [CPU implementation](../../../../isoexec/debug/refusal/weights.py:49) and [GPU implementation](../../../../isoexec/debug/refusal/weight_hash_kernel.py:16) use the following formula, independently for each 65,536-byte chunk. Positions `i` restart at zero in each chunk:
 
 ```text
 M  = 2^64
@@ -123,7 +123,7 @@ Consequently, small observed lane differences cannot establish sparse changes or
 
 ```bash
 CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 python \
-  tools/validation/refusal_investigation/fingerprint_sparsity_audit.py \
+  isoexec/debug/tools/refusal_investigation/fingerprint_sparsity_audit.py \
   --decoded /mnt/local_store/refusal-work-20260919/step13-provenance-decoded.json \
   --out /mnt/local_store/refusal-work-20260919/step13-investigation/fingerprint-sparsity-audit.json
 ```

@@ -167,7 +167,7 @@ class FSDPUnifiedModel(ShardedUnifiedModel):
 def apply_fsdp(model, mesh, *, reshard_after_forward=True, mp_policy=None, cpu_offload=False):
     from torch.distributed.fsdp import CPUOffload, FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy
     from ...ops.mm.packed_proj import release_to_storage_owner as release_projections
-    from ...ops.moe.packed_experts import release_to_storage_owner as release_experts
+    from ...ops.moe_sm90.packed_experts import release_to_storage_owner as release_experts
 
     _check_storage_options(reshard_after_forward, cpu_offload)
     if model.mesh is not None:

@@ -249,7 +249,7 @@ def test_the_gdn_state_machine_still_owns_prefix_caching_over_gdn_rows(monkeypat
     """
     # A third composition exists (ops/gdn_sm90, which the arch selects on sm90) and refuses both
     # ISOEXEC_GDN_KERNEL=recurrent and ISOEXEC_GDN_NATIVE_STATE=1 by name; the module fixture holds it
-    # off. Its own refusals are pinned by ops/gdn/tests/test_gdn_sm90_state_cpu.py.
+    # off. Its own refusals are pinned by ops/gdn_sm90/tests/test_gdn_sm90_state_cpu.py.
     monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
     monkeypatch.setenv("ISOEXEC_GDN_CHUNKED_PREFILL", "1")
     cpr = install_refusals(_prefix_cached(), _rc(), CFG_HYBRID_MOE)

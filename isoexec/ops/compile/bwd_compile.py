@@ -19,11 +19,9 @@ GATE_VERSION = 1
 #: table is the scope proof; ``tests/test_bwd_compile_cpu.py`` asserts each entry against the
 #: target's call sites, so adding a site without extending that test fails.
 _BACKWARD_ONLY_SITES: dict[str, str] = {
-    "gdn.conv_vjp.dz_chunk": "isoexec/ops/gdn/gdn_ops.py",
-    "gdn.conv_vjp.act_chunk": "isoexec/ops/gdn/gdn_ops.py",
-    "gdn.conv_vjp.dxdw_chunk": "isoexec/ops/gdn/gdn_ops.py",
-    "moe.fastbwd.epilogue_hs_chunk": "isoexec/ops/moe/moe_backward_kernel.py",
-    "moe.fastbwd.epilogue_vjp_chunk": "isoexec/ops/moe/moe_backward_kernel.py",
+    "gdn.conv_vjp.dz_chunk": "isoexec/ops/gdn_sm90/gdn_ops.py",
+    "gdn.conv_vjp.act_chunk": "isoexec/ops/gdn_sm90/gdn_ops.py",
+    "gdn.conv_vjp.dxdw_chunk": "isoexec/ops/gdn_sm90/gdn_ops.py",
 }
 
 _COUNT_TEMPLATE: dict[str, int] = {

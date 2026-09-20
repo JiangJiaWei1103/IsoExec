@@ -15,7 +15,7 @@ def run(out):
     import torch
     from vllm.device_allocator.cumem import CuMemAllocator
     from vllm.v1.worker import gpu_worker
-    from isoexec.ops.gdn import gdn_cpr_sleep as sleep
+    from isoexec.ops.gdn_sm90 import gdn_cpr_sleep as sleep
 
     os.environ["ISOEXEC_GDN_CPR_SLEEP"] = "1"
     device = torch.device("cuda", 0)

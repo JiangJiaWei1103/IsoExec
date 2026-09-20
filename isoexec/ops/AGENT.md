@@ -20,7 +20,7 @@ adapter derives passthrough for the absorbed names. Classify the arithmetic befo
 
 ## 2. Register (`_register.py`)
 
-Declarations only — no behavior in this file. Follow the existing pattern (see `rope/_register.py`):
+Declarations only — no behavior in this file. Follow the existing pattern (see `rope_sm90/_register.py`):
 
 ```python
 reg.register_op(OpSpec(name="family.op", sites=[...]))          # ONLY the sites the op has;

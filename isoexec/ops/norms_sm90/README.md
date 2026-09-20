@@ -27,7 +27,7 @@ rounding schedule from the eager/fused impls it replaces.
 ## Numerical contract
 
 The family has its own arithmetic identity, **recipe version 1**. It does **not** claim bitwise
-equality with the eager (`F.rms_norm` → quack CuTe), the Triton `fused_outnorm`, TE or FLA kernels.
+equality with the eager (`F.rms_norm` → quack CuTe), TE or FLA kernels.
 Both runtimes execute this identity or neither does.
 
 `reference.py` is the executable statement of the recipe; `tests/test_sm90.py::test_matches_the_declared_recipe`

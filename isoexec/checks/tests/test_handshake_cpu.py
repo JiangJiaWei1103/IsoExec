@@ -167,11 +167,11 @@ def test_score_temperature_is_compared_and_changes_scoring_digest():
 
 
 def test_temperature_dispatch_policy_is_part_of_peer_agreement(monkeypatch):
-    from isoexec.ops.logprobs import rowinv
+    from isoexec.ops.logprobs_sm90 import integration
 
     model = _model()
     peer = handshake(model)
-    monkeypatch.setattr(rowinv, "TEMPERATURE_FUSION_POLICY", "different-rounding-schedule")
+    monkeypatch.setattr(integration, "TEMPERATURE_FUSION_POLICY", "different-rounding-schedule")
     with pytest.raises(Refusal, match="scoring"):
         check(model, peer)
 
@@ -192,15 +192,15 @@ def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
     calls = {"mm": 1, "logprobs.log_softmax": 0}
     table = OpTable({
         "mm": OpBinding(lambda: None, "cublaslt_pinned"),
-        "logprobs.log_softmax": OpBinding(lambda: None, "rowinv_leaftree"),
+        "logprobs.log_softmax": OpBinding(lambda: None, "sm90_online_leaf8_v1"),
     })
     monkeypatch.setattr(eng, "CENSUS", {
         ("mm", "cublaslt_pinned"): lambda: {"served": calls["mm"]},
-        ("logprobs.log_softmax", "rowinv_leaftree"): lambda: {"served": calls["logprobs.log_softmax"]},
+        ("logprobs.log_softmax", "sm90_online_leaf8_v1"): lambda: {"served": calls["logprobs.log_softmax"]},
     })
     model = _model(reached=frozenset(calls))
     result = check_engagement(model, table, side="engine", scores_requested=False)
-    assert result["logprobs.log_softmax:rowinv_leaftree"]["owed"] is False
+    assert result["logprobs.log_softmax:sm90_online_leaf8_v1"]["owed"] is False
     with pytest.raises(Refusal, match="logprobs.log_softmax"):
         check_engagement(model, table, side="engine", scores_requested=True)
     calls["logprobs.log_softmax"] = 1

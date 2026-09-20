@@ -64,7 +64,7 @@ def _compact_root(h, down, plan):
     removes a copy of identical bytes; ``owner_wire_sink`` returns None (the allocating path) whenever
     it cannot prove that, and P/H come from the plan, never from an assumed routing width.
     """
-    from ..moe.moe_pik_combine_owner import owner_wire_sink
+    from .moe_pik_combine_owner import owner_wire_sink
 
     return ops.fc2_compact_root(h, down, plan, out=owner_wire_sink(plan.rows, down.size(1), h.device))
 
@@ -77,7 +77,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False):
     output and the existing VJP even when that storage option is requested.
     """
     from ...common.moe.layer import ExpertOutputs
-    from ..moe.moe_fused_permute import compact_route_positions_topk, route_to_permuted_rows
+    from .moe_fused_permute import compact_route_positions_topk, route_to_permuted_rows
 
     if not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
         if routing.indices.numel() <= 256 and gate_up.size(0) <= 256:
@@ -115,7 +115,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False):
 expert_mlp.supports_compact_root = True
 
 
-#: The registered impl id (``ops/moe/_register.py``) and the pins it declares.
+#: The registered impl id (``ops/moe_sm90/_register.py``) and the pins it declares.
 IMPL = "cuda_wgmma_v1"
 
 

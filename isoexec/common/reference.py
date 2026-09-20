@@ -14,7 +14,7 @@ M6.4 deleted; the registry keeps only the pins a host must set):
 
 ``logprobs.head:eager``
     logits = hidden @ lm.head.weight^T with fp32 output (the fp32 residual of Megatron's output layer / vLLM's
-    compute_logits). Consumed only by logprobs.log_softmax:rowinv_leaftree, which owns the vocab reduction.
+    compute_logits). Consumed only by logprobs.log_softmax, which owns the vocab reduction.
     WHERE THE fp32 IS: `boundary_out_dtype` is the dtype that LEAVES the region, and the GEMM itself is bf16
     (`gemm_dtype`, an interior fact) with an exact widening at the boundary. Nothing in the reference stack runs
     an fp32 head GEMM: mcore's `fp32_output` is a Float16Module.forward keyword applying float16_to_fp32 to an

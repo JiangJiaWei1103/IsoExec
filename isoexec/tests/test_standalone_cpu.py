@@ -56,7 +56,7 @@ def test_owned_reduction_kernels_match_recorded_source_bytes():
 
 
 def test_owned_conv_metadata_preserves_recorded_source():
-    root = Path(__file__).resolve().parents[1] / "ops/gdn"
+    root = Path(__file__).resolve().parents[1] / "ops/gdn_sm90"
     source = (root / "conv_metadata.py").read_text()
     recorded = json.loads((root / "conv_metadata.json").read_text())
     node = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef))
@@ -67,16 +67,35 @@ def test_owned_conv_metadata_preserves_recorded_source():
     assert hashlib.sha256(function.encode()).hexdigest() == recorded["sha256"]
 
 
-def test_framework_imports_stay_inside_their_adapters():
-    root = Path(__file__).resolve().parents[1]
+def _framework_import_violations(root):
     violations = []
     for path in root.rglob("*.py"):
         relative = path.relative_to(root)
-        if relative.parts[0] == "integrations":
+        # Standalone diagnostic executables moved here from repository tools/.
+        # Core debug and refusal modules remain subject to the library boundary.
+        if relative.parts[0] == "integrations" or relative.parts[:2] == ("debug", "tools"):
             continue
         for node in ast.walk(ast.parse(path.read_text())):
             targets = ([node.module] if isinstance(node, ast.ImportFrom)
                        else [item.name for item in node.names] if isinstance(node, ast.Import) else [])
             if any(name and name.split(".")[0] in ("skyrl", "verl") for name in targets):
                 violations.append(f"{relative}:{node.lineno}")
+    return violations
+
+
+def test_framework_imports_stay_inside_their_adapters():
+    violations = _framework_import_violations(Path(__file__).resolve().parents[1])
     assert not violations, violations
+
+
+def test_framework_import_boundary_still_covers_debug_runtime(tmp_path):
+    for relative in (
+        "debug/refusal/capture.py", "debug/install.py",
+        "debug/tools/investigation.py", "integrations/skyrl/adapter.py",
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("import skyrl\n")
+    assert set(_framework_import_violations(tmp_path)) == {
+        "debug/refusal/capture.py:1", "debug/install.py:1",
+    }

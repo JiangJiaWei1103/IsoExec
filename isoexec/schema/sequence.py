@@ -41,13 +41,8 @@ class SequenceContext:
     itself -- the Megatron and FSDP2 stage modules do -- by the first ``Attention.forward``), through
     the one helper ``common/rope.py::ensure_rope_freqs``.
 
-    ``rope_cos_sin`` is the same table one step further down, in the form the FUSED engine kernel
-    consumes: the ``(cos, sin)`` pair of ``cat((rope_freqs, rope_freqs), -1)`` widened to megatron's
-    ``[T, 1, 1, rotary_dim]`` bshd layout and rounded to the model dtype
-    (``ops/rope/rope_fused.py::cos_sin_bshd``). It is filled by the FIRST fused ``rope.apply`` call of
-    the forward and read by the rest -- and only by them: the eager twin computes cos/sin inside the
-    vendored mcore function, so filling this on a trainer forward would be seven launches nothing
-    reads. A host leaves it None, exactly like ``rope_freqs``.
+    ``rope_cos_sin`` has no writer: no bound ``rope.apply`` derives a second table. It stays until its
+    removal from this pytree can be checked against CUDA-graph capture on the engine.
 
     Those two are the ONLY fields this model mutates; each is written at most once per context, and a
     context is built fresh per forward on every host, so nothing can be served a previous forward's

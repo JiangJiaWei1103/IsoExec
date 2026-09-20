@@ -120,29 +120,29 @@ DOORS: Tuple[Tuple[str, str, str, bool, dict], ...] = (
     ("collectives.tree_all_reduce", f"{_IX}.ops.collectives.pik.allreduce", "tree_all_reduce", True, {}),
     ("collectives.tree_all_reduce", f"{_IX}.ops.collectives.pik.linear", "tree_all_reduce", True, {}),
     # -- gdn -------------------------------------------------------------------------------
-    ("conv.short", f"{_IX}.ops.gdn.gdn_ops", "gdn_causal_conv", True, {}),
-    ("conv.short", f"{_IX}.ops.gdn.gdn_ops", "gdn_causal_conv_batched", True, {}),
-    ("conv.short", f"{_IX}.ops.gdn.gdn_ops", "gdn_native_conv", True, {}),
-    ("conv.short", f"{_IX}.ops.gdn.gdn_recurrent_state", "gdn_causal_conv", True, {}),
-    ("conv.short", f"{_IX}.ops.gdn.gdn_cpr_state", "gdn_causal_conv", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_ops", "gdn_core", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_ops", "gdn_native_core", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_ops", "gdn_native_cpr", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_ops", "gdn_recurrent_kernel", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_ops", "gdn_native_core_kernel", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_recurrent_state", "gdn_core", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_recurrent_state", "gdn_recurrent_kernel", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_recurrent_state", "gdn_native_core_kernel", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_cpr", "gdn_native_cpr", True, {}),
-    ("gdn.core", f"{_IX}.ops.gdn.gdn_cpr_state", "gdn_native_cpr", True, {}),
-    ("gdn.gating", f"{_IX}.ops.gdn.gdn_ops", "gdn_gate_and_beta", True, {}),
-    ("gdn.gating", f"{_IX}.ops.gdn.gdn_recurrent_state", "gdn_gate_and_beta", True, {}),
-    ("gdn.gating", f"{_IX}.ops.gdn.gdn_cpr", "native_matched_prep", True, {}),
+    ("conv.short", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_causal_conv", True, {}),
+    ("conv.short", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_causal_conv_batched", True, {}),
+    ("conv.short", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_native_conv", True, {}),
+    ("conv.short", f"{_IX}.ops.gdn_sm90.gdn_recurrent_state", "gdn_causal_conv", True, {}),
+    ("conv.short", f"{_IX}.ops.gdn_sm90.gdn_cpr_state", "gdn_causal_conv", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_core", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_native_core", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_native_cpr", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_recurrent_kernel", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_native_core_kernel", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_recurrent_state", "gdn_core", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_recurrent_state", "gdn_recurrent_kernel", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_recurrent_state", "gdn_native_core_kernel", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_cpr", "gdn_native_cpr", True, {}),
+    ("gdn.core", f"{_IX}.ops.gdn_sm90.gdn_cpr_state", "gdn_native_cpr", True, {}),
+    ("gdn.gating", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_gate_and_beta", True, {}),
+    ("gdn.gating", f"{_IX}.ops.gdn_sm90.gdn_recurrent_state", "gdn_gate_and_beta", True, {}),
+    ("gdn.gating", f"{_IX}.ops.gdn_sm90.gdn_cpr", "native_matched_prep", True, {}),
     ("gdn.gating", "megatron.core.ssm.gated_delta_net", "GatedDeltaNet._compute_g_and_beta", True, {}),
-    ("gdn.l2norm", f"{_IX}.ops.gdn.gdn_ops", "gdn_l2norm", True, {}),
-    ("gdn.l2norm", f"{_IX}.ops.gdn.gdn_recurrent_state", "gdn_l2norm", True, {}),
-    ("gdn.state", f"{_IX}.ops.gdn.gdn_cpr", "chunk_boundary_states", True, {}),
-    ("gdn.state", f"{_IX}.ops.gdn.gdn_cpr_state", "entry_read", True, {}),
+    ("gdn.l2norm", f"{_IX}.ops.gdn_sm90.gdn_ops", "gdn_l2norm", True, {}),
+    ("gdn.l2norm", f"{_IX}.ops.gdn_sm90.gdn_recurrent_state", "gdn_l2norm", True, {}),
+    ("gdn.state", f"{_IX}.ops.gdn_sm90.gdn_cpr", "chunk_boundary_states", True, {}),
+    ("gdn.state", f"{_IX}.ops.gdn_sm90.gdn_cpr_state", "entry_read", True, {}),
     # -- logprobs --------------------------------------------------------------------------
     (
         "logprobs.lm_head_slice",
@@ -162,7 +162,6 @@ DOORS: Tuple[Tuple[str, str, str, bool, dict], ...] = (
     # -- mm (allow-listed off by default: fires on every projection of every layer) ---------
     ("mm", "vllm.model_executor.layers.batch_invariant", "matmul_persistent", False, {}),
     # -- moe -------------------------------------------------------------------------------
-    ("moe.blockmap", f"{_IX}.ops.moe.moe_fused_experts", "_block_map", True, {}),
     ("moe.combine", "megatron.core.transformer.moe.moe_utils", "unpermute", True, {}),
     ("moe.combine", "megatron.core.transformer.moe.token_dispatcher", "unpermute", True, {}),
     (
@@ -174,7 +173,7 @@ DOORS: Tuple[Tuple[str, str, str, bool, dict], ...] = (
     ),
     (
         "moe.epilogue",
-        f"{_IX}.ops.moe.moe_epilogue_kernel",
+        f"{_IX}.ops.moe_sm90.moe_epilogue_kernel",
         "invoke_fused_moe_fc1_glu_kernel",
         True,
         {"out_fn": _out_kwarg("C")},
@@ -194,13 +193,10 @@ DOORS: Tuple[Tuple[str, str, str, bool, dict], ...] = (
         {},
     ),
     ("moe.route_mechanics", "megatron.core.transformer.moe.router", "TopKRouter.routing", True, {}),
-    ("moe.weights", f"{_IX}.ops.moe.moe_fused_weights", "fused_expert_weights", True, {}),
+    ("moe.weights", f"{_IX}.ops.moe_sm90.moe_fused_weights", "fused_expert_weights", True, {}),
     # -- norms -----------------------------------------------------------------------------
     ("norms.gated_out", "megatron.core.ssm.gated_delta_net", "GatedDeltaNet._apply_gated_norm", True, {}),
     ("rope.apply", "megatron.core.models.common.embeddings.rope_utils", "_apply_rotary_pos_emb_bshd", True, {}),
-    ("norms.gated_out", f"{_IX}.ops.norms.fused_outnorm", "fused_gated_out_norm", True, {}),
-    ("norms.rms", f"{_IX}.ops.norms.zero_centered_norm", "ZeroCenteredTorchRMSNorm.forward", True, {}),
-    ("norms.rms", f"{_IX}.ops.norms.fused_outnorm", "fused_rms_norm_gamma", True, {}),
 )
 
 # Region -> why there is no door. Read together with DOORS this covers every registry region.
@@ -218,6 +214,55 @@ NOT_HOOKED: Dict[str, str] = {
         "ops/_dispatch), and that region carries its own door -- so a door here would digest "
         "the same kernel twice under a name no table resolves. The op id is kept because it is what "
         "the family's contract test reads its ImplSpec off."
+    ),
+    "gdn_sm90.core": (
+        "the standalone declaration of the SM90 token recurrence (ops/gdn_sm90, recipe v1). No door: no "
+        "OpTable binds THIS op id. Both hosts bind the existing `gdn.core` seam instead -- which SUBSUMES "
+        "the conv, the l2norm and the gating -- and that region carries its own doors, so a door here "
+        "would digest the same kernel again under a name no table resolves. The op id is kept because it "
+        "is what the family's contract test reads its ImplSpec off."
+    ),
+    "moe_sm90.fc1": (
+        "the first expert GEMM without the GLU epilogue (backward recompute) (ops/moe_sm90, recipe v1). No door: no OpTable binds THIS op id -- it is a "
+        "SUB-STAGE of the `moe.expert_mlp` / `moe.combine` regions, which are what both hosts bind "
+        "and which carry their own doors. A door here would digest the same kernel again under a "
+        "name no table resolves. The op id is kept because it is what the family's contract test "
+        "reads its ImplSpec off."
+    ),
+    "moe_sm90.fc1_glu": (
+        "the fused first expert GEMM + SiLU-mul + probs epilogue (ops/moe_sm90, recipe v1). No door: no OpTable binds THIS op id -- it is a "
+        "SUB-STAGE of the `moe.expert_mlp` / `moe.combine` regions, which are what both hosts bind "
+        "and which carry their own doors. A door here would digest the same kernel again under a "
+        "name no table resolves. The op id is kept because it is what the family's contract test "
+        "reads its ImplSpec off."
+    ),
+    "moe_sm90.fc2": (
+        "the second expert GEMM with the fixed-width fc2 leaf tree (ops/moe_sm90, recipe v1). No door: no OpTable binds THIS op id -- it is a "
+        "SUB-STAGE of the `moe.expert_mlp` / `moe.combine` regions, which are what both hosts bind "
+        "and which carry their own doors. A door here would digest the same kernel again under a "
+        "name no table resolves. The op id is kept because it is what the family's contract test "
+        "reads its ImplSpec off."
+    ),
+    "moe_sm90.route": (
+        "the routing plan build (counts, offsets, permuted row ids) (ops/moe_sm90, recipe v1). No door: no OpTable binds THIS op id -- it is a "
+        "SUB-STAGE of the `moe.expert_mlp` / `moe.combine` regions, which are what both hosts bind "
+        "and which carry their own doors. A door here would digest the same kernel again under a "
+        "name no table resolves. The op id is kept because it is what the family's contract test "
+        "reads its ImplSpec off."
+    ),
+    "moe_sm90.dispatch": (
+        "the row gather into permuted order (ops/moe_sm90, recipe v1). No door: no OpTable binds THIS op id -- it is a "
+        "SUB-STAGE of the `moe.expert_mlp` / `moe.combine` regions, which are what both hosts bind "
+        "and which carry their own doors. A door here would digest the same kernel again under a "
+        "name no table resolves. The op id is kept because it is what the family's contract test "
+        "reads its ImplSpec off."
+    ),
+    "moe_sm90.combine": (
+        "the k-order fp32 fold back to token order (ops/moe_sm90, recipe v1). No door: no OpTable binds THIS op id -- it is a "
+        "SUB-STAGE of the `moe.expert_mlp` / `moe.combine` regions, which are what both hosts bind "
+        "and which carry their own doors. A door here would digest the same kernel again under a "
+        "name no table resolves. The op id is kept because it is what the family's contract test "
+        "reads its ImplSpec off."
     ),
     "norms_sm90.add_rms": (
         "the standalone fused residual-add + RMSNorm of ops/norms_sm90 (recipe v1). No door: no "
@@ -257,6 +302,9 @@ NOT_HOOKED: Dict[str, str] = {
     "logprobs.head": _UNIFIED_ONLY,
     "moe.shared_expert": _UNIFIED_ONLY,
     "norms.qk": _UNIFIED_ONLY,
+    "norms.rms.pre_attn": _UNIFIED_ONLY,
+    "norms.rms.pre_mlp": _UNIFIED_ONLY,
+    "norms.rms.final": _UNIFIED_ONLY,
     "norms.mla": _UNIFIED_ONLY,
     "residual.add.attn": _UNIFIED_ONLY,
     "residual.add.mlp": _UNIFIED_ONLY,
@@ -269,20 +317,12 @@ PARTIAL: Dict[str, str] = {
         "mutated IN PLACE in the private pool / vLLM mamba kv-cache; every write door returns "
         "None or a row count, so there is no value to digest at the write."
     ),
-    "gdn.gating": "subsumed by the native fused core when gdn.core=native_fused_sigmoid (registry subsumption).",
-    "gdn.l2norm": "subsumed by the native fused core when gdn.core=native_fused_sigmoid (registry subsumption).",
-    "norms.rms": (
-        "FAMILY door: the bridge path's one class-level RMSNorm binding serves the three stage-level "
-        "regions norms.rms.{pre_attn,pre_mlp,final} (A34) and the stage is not resolvable at the class "
-        "level, so records carry the family label `norms.rms` on both sides. Also: the engine shadows "
-        "the class method with a per-instance m.forward (ops/norms/fused_outnorm.py "
-        "install_engine_fused_norms), so the class-attribute door sees trainer calls plus the "
-        "engine's fused_rms_norm_gamma door, not the engine's per-instance bindings."
-    ),
+    "gdn.gating": "subsumed by gdn.core in both of its impls (registry subsumption).",
+    "gdn.l2norm": "subsumed by gdn.core in both of its impls (registry subsumption).",
     "moe.expert_mlp": (
-        "the engine's fused stages (moe.weights / moe.epilogue / moe.blockmap -- fused_stages of "
-        "moe.expert_mlp:fused, no longer regions) keep their own door labels so per-stage digests "
-        "stay comparable; the trainer's SequentialMLP.forward door is the region-level one."
+        "the fused stages (moe.weights / moe.epilogue, no longer regions) keep their own door "
+        "labels so per-stage digests stay comparable; the trainer's SequentialMLP.forward door is "
+        "the region-level one."
     ),
     "logprobs.lm_head_slice": "engine only, and a pure passthrough unless SPLIT_LM_HEAD is on.",
     "mm": "hooked but OFF by default -- see trace.HIGH_VOLUME_REGIONS; enable with ISOEXEC_DEBUG_REGIONS=+mm.",
@@ -341,7 +381,6 @@ def _install_door(region: str, module_path: str, attr: str, import_ok: bool, kw:
 FOLDED_DOOR_LABELS: Dict[str, str] = {
     "moe.weights": "moe.expert_mlp",
     "moe.epilogue": "moe.expert_mlp",
-    "moe.blockmap": "moe.expert_mlp",
     # M6.4 retired the `gdn.state` OpSpec: state is HOST-owned (design 00 section 2.5), so it was a
     # binding that no OpTable could hold and no digest could see. Its two read doors survive and are
     # attributed to the region whose kernel owns the state -- which is what `region_ids` said too.

@@ -16,6 +16,7 @@ PYTHONPATH=. $PY isoexec/ops/logprobs_sm90/tests/test_contract_cpu.py
 | Backward vs float64 autograd (fp32, bf16, ignored targets) and shard-local VJP == slice of the full VJP | `test_backward_vs_float64` |
 | Zero rows (forward + autograd), unsupported vocabulary refused | `test_degenerate` |
 | Standalone registration, geometry support table, CPU refusal / adapter decline | `test_contract_cpu.py` |
+| No adapter reference evaluation or additional collectives across 513 calls; counters, temperature, autograd and declines preserved; V1 hook resolves adapters at call time | `test_adapter_cpu.py` |
 
 The TP test emulates ranks in one process (only GPU 5 was available): each rank's leaf-state kernel runs on
 its own contiguous shard and the collectives are replaced by their exact byte semantics (`all_gather`

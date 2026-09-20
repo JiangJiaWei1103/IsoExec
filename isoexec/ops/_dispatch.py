@@ -22,9 +22,8 @@ class ArchSelectionError(RuntimeError):
 class Family:
     """One op family's arch table.
 
-    ``verbs`` is how the seam applies the selected package: ``bind`` rebinds host-table entries,
-    ``install`` rebinds module attributes process-wide, and ``()`` means callers only ask
-    :func:`selected` (the choice is an object they construct, not an entry). ``archs`` maps arch ->
+    ``verbs`` is how the seam applies the selected package: ``bind`` rebinds host-table entries and
+    ``install`` rebinds module attributes process-wide. ``archs`` maps arch ->
     ops package, ``None`` being this tree's legacy/reference impls.
     """
 
@@ -33,9 +32,9 @@ class Family:
 
 
 FAMILIES: dict[str, Family] = {
-    "conv": Family(("install",), {"sm90": "conv_sm90", "cpu": None}),
-    "gdn": Family((), {"sm90": "gdn_sm90", "cpu": None}),
-    "logprobs": Family(("bind", "install"), {"sm90": "logprobs_sm90", "cpu": None}),
+    "conv": Family(("bind", "install"), {"sm90": "conv_sm90", "cpu": None}),
+    "gdn": Family(("bind",), {"sm90": "gdn_sm90", "cpu": None}),
+    "logprobs": Family(("bind",), {"sm90": "logprobs_sm90", "cpu": None}),
     "moe": Family(("bind",), {"sm90": "moe_sm90", "cpu": None}),
     "norms": Family(("bind",), {"sm90": "norms_sm90", "cpu": None}),
     "rope": Family(("bind",), {"sm90": "rope_sm90", "cpu": None}),
@@ -105,10 +104,8 @@ def install_arch_impls() -> dict[str, bool]:
 def resolved() -> dict[str, str]:
     """``{family: package or "legacy"}`` -- what this process resolved, COMPARED by check 3.
 
-    The impl ids of ``gdn`` and ``conv`` do not move when their kernels do (the registry's
-    single-valued ``twin_class`` cannot say "owns the conv stage, twin of nothing"), so the execution
-    digest cannot tell the two compositions apart. This map can, and a peer that reports a different
-    resolution -- or none, being an older revision -- refuses at the handshake.
+    The execution digest already names every family's impl; this map also catches a peer that
+    resolved a family differently by override or revision, or reports none, being older.
     """
     return {family: selected(family) or "legacy" for family in sorted(FAMILIES)}
 

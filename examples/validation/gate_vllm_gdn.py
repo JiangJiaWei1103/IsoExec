@@ -44,10 +44,10 @@ model = api.build(
     device=dev,
 )
 mixer = model.lm.layers[0].mixer
-from isoexec.ops.gdn import gdn_cpr_state
-from isoexec.ops.gdn.gdn_cpr_state import build_cpr_gdn
+from isoexec.ops.gdn_sm90 import gdn_cpr_state
+from isoexec.ops.gdn_sm90.gdn_cpr_state import build_cpr_gdn
 from isoexec.ops._dispatch import selected
-from isoexec.ops.gdn.gdn_sm90_state import build_sm90_gdn
+from isoexec.ops.gdn_sm90.gdn_sm90_state import build_sm90_gdn
 
 # The arch seam puts the SM90 token-recurrence state machine on the engine side of this comparison,
 # against the trainer binding it selects on the same row. The gate itself is unchanged: both arms still

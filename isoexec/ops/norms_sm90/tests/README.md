@@ -37,3 +37,9 @@ Run (one GPU):
 source /mnt/local_storage/isoexec-build-clean/env.sh
 CUDA_VISIBLE_DEVICES=3 $PY -m pytest -q isoexec/ops/norms_sm90/tests
 ```
+# norms/tests
+
+Claim -> test:
+- `norms.rms:fused` `bitwise_equal_to: eager_zero_centered` -> `fused_outnorm_gpu.py` (1 GPU; torch.equal incl. subnormal/signed-zero probes)
+- `norms.gated_out:fused` `bitwise_equal_to: eager` -> `fused_outnorm_gpu.py`
+- native RMSNorm memoization envelope -> `test_native_rmsnorm_memo_cpu.py` (CPU, pytest)

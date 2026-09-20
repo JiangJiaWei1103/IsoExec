@@ -12,11 +12,12 @@ from isoexec.ops.rope_sm90 import reference as R
 
 
 def test_registers_impls_on_existing_ops():
-    from isoexec.ops.norms._register import register as register_norms
-    from isoexec.ops.rope._register import register as register_rope
+    """This package declares ``rope.apply`` and adds the fused impl to the norm family's
+    ``norms.qk``, which the fused kernel spans -- so the norms family registers first, exactly as
+    ``core/registry_build._FAMILIES`` orders them."""
+    from isoexec.ops.norms_sm90._register import register as register_norms
 
     reg = Registry()
-    register_rope(reg)
     register_norms(reg)
     _register.register(reg)
     rope = reg.get_op("rope.apply").impls[_register.ROPE_IMPL]

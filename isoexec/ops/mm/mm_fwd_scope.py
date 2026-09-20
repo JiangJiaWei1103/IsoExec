@@ -437,7 +437,7 @@ def install(lib) -> bool:
     on. That attempt is independent of the mm flag and of the mm result.
 
     UNCONDITIONALLY installs the vendored-mm runtime seam first. This is the one function that
-    ``ops/moe/moe_batch_invariant._install_moe_matmul_invariance`` always calls, on BOTH runtimes,
+    ``ops/moe_sm90/moe_batch_invariant._install_moe_matmul_invariance`` always calls, on BOTH runtimes,
     before it decides between the scoped and unscoped registrations -- so it is the only place where
     "the engine's `mm` is our copy" can be made true regardless of which branch wins and regardless
     of every flag below. Doing it inside ``make_scoped_impls`` instead would have left the default

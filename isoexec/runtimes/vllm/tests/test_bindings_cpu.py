@@ -33,9 +33,9 @@ from isoexec.runtimes.vllm.wrapper import (
 from isoexec.schema import col, replicated
 
 
-#: This module asserts the LEGACY engine composition -- `logprobs.log_softmax:rowinv_leaftree`,
-#: `rope.apply` / `norms.*:fused`, `moe.expert_mlp:fused`. That is the composition of a host with no
-#: accelerator, so state the arch instead of chasing per-family overrides; what each SM90 package
+#: This module asserts the engine composition before the arch seam binds -- the eager references,
+#: `logprobs.log_softmax:aten_reference`. That is the composition of a host with no accelerator, so
+#: state the arch instead of chasing per-family overrides; what each SM90 package
 #: binds when the arch selects it is covered by `ops/*_sm90/tests/` and `ops/tests/`.
 @pytest.fixture(autouse=True)
 def _legacy_composition(monkeypatch):
@@ -182,24 +182,19 @@ def test_engine_op_table_rebinds_seams_and_subsumes_conv():
     )
     assert table["attention.core.gqa"].pins["kernel"] == "torch.nn.attention.varlen.varlen_attn_out"
     assert table["logprobs.lm_head_slice"].impl_id == "sampled_rows"
-    assert table["logprobs.log_softmax"].impl_id == "rowinv_leaftree"
-    # The fused engine kernels the contract's engine half names (models/build_contract: rope.apply
-    # and the zero-centred norm sites are `_split(eager, fused)`). `norms.qk` is NOT among them --
-    # the contract names `eager_zero_centered` on both sides there.
-    for op in ("rope.apply", "norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final", "norms.gated_out"):
-        assert table[op].impl_id == "fused", op
-        assert table[op].fn is not base[op].fn, op
-        assert table[op].pins == base[op].pins, op  # the convention pin must survive the rebind
-    assert table["norms.qk"] is base["norms.qk"]
-    # The two MoE regions the contract's engine half names (`_mechanics_rule` is
-    # `_split(deterministic_sorted_topk, fused_o2)` and `moe.expert_mlp` is
-    # `_split(batched_bmm, fused)`), bound by `engine_fused_moe` for the same reason and in the same
-    # way as the norms and rope above: the kernels are in this tree, their installers reach a seam a
-    # unified host does not have, and `OpBinding.impl_id` is what `record_installs` attests.
-    for op, impl in (("moe.route_mechanics", "fused_o2"), ("moe.expert_mlp", "fused")):
-        assert table[op].impl_id == impl, op
-        assert table[op].fn is not base[op].fn, op
-        assert table[op].pins == base[op].pins, op
+    assert table["logprobs.log_softmax"].impl_id == "aten_reference"
+    # The norm, rope and expert sites keep the trainer's binding: no engine-only twin exists for them,
+    # and the arch seam moves them on both hosts at once.
+    for op in ("rope.apply", "norms.qk", "norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final",
+               "norms.gated_out", "moe.expert_mlp"):
+        assert table[op] is base[op], op
+    # The one MoE region the contract's engine half names (`_mechanics_rule` is
+    # `_split(deterministic_sorted_topk, fused_o2)`), bound by `engine_fused_moe`: the kernel is in
+    # this tree, its installer reaches a seam a unified host does not have, and `OpBinding.impl_id` is
+    # what `record_installs` attests.
+    assert table["moe.route_mechanics"].impl_id == "fused_o2"
+    assert table["moe.route_mechanics"].fn is not base["moe.route_mechanics"].fn
+    assert table["moe.route_mechanics"].pins == base["moe.route_mechanics"].pins
     # `moe.combine` and `moe.shared_expert` take the OWNER COMBINE (`engine_owner_moe`): the SAME
     # registered impl ids the contract names on both sides (`pik_leaf_tree`, `eager`) and the same
     # pins, because the function is the same -- the fixed trees, the k-order fp32 fold and the single
@@ -227,13 +222,7 @@ def test_engine_op_table_rebinds_seams_and_subsumes_conv():
         "gdn.core",
         "logprobs.lm_head_slice",
         "logprobs.log_softmax",
-        "rope.apply",
-        "norms.rms.pre_attn",
-        "norms.rms.pre_mlp",
-        "norms.rms.final",
-        "norms.gated_out",
         "moe.route_mechanics",
-        "moe.expert_mlp",
         "moe.combine",
         "moe.shared_expert",
     }

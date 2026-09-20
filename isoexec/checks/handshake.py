@@ -227,7 +227,7 @@ def handshake(model: Any) -> dict:
     import json
     import math
 
-    from isoexec.ops.logprobs.rowinv import TEMPERATURE_FUSION_POLICY
+    from isoexec.ops.logprobs_sm90.integration import TEMPERATURE_FUSION_POLICY
 
     state = state_of(model)
     if not math.isfinite(state.score_temperature) or state.score_temperature <= 0:

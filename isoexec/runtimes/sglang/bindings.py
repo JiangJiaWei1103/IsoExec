@@ -19,7 +19,7 @@ the seams are the same: the StateSpec projections (``project_gdn_state`` / ``pro
   M7 probe (``examples/validation/gate_sglang_attention.py``) found sgl-kernel's FA3 decode-shaped
   call (q_len 1) diverges from the trainer kernel at head_dim 64 beyond 128 keys -- the same class of red
   M5 found in vLLM's fork -- while head_dim 128 was bitwise at every probed length.
-* **GDN state.** ``SGLangGDNStateLayer`` owns one record's cpr pool (``ops/gdn/gdn_cpr_state``, REUSED:
+* **GDN state.** ``SGLangGDNStateLayer`` owns one record's cpr pool (``ops/gdn_sm90/gdn_cpr_state``, REUSED:
   chunk phase anchored at per-request position 0, A28) keyed by SGLang's ``req_pool_indices`` as the
   slot id, and drives ``prefill`` / ``decode`` straight off the step facts (no vLLM metadata shim).
 
@@ -700,7 +700,7 @@ class SGLangGDNStateLayer(nn.Module):
         """
         from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
-        from ...ops.gdn.gdn_cpr_state import build_cpr_gdn
+        from ...ops.gdn_sm90.gdn_cpr_state import build_cpr_gdn
 
         if int(FLA_CHUNK_SIZE) != self.chunk_size:
             raise BindingError(
@@ -825,7 +825,7 @@ class SGLangGDNStateLayer(nn.Module):
     @torch.no_grad()
     def core(self, mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor, facts: StepFacts) -> torch.Tensor:
         """``mixed_qkv [T, D]`` PRE-conv (q|k|v), ``a``/``b`` ``[T, HV]`` -> ``o [T, HV, DV]``."""
-        from ...ops.gdn.gdn_fused_split import defer_ab
+        from ...ops.gdn_sm90.gdn_fused_split import defer_ab
 
         cc = self._state()
         if not defer_ab(cc):

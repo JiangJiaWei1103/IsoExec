@@ -2,24 +2,15 @@
 
 The recipe differs from the vendored vLLM Triton pair, so both hosts switch together. :func:`install`
 rebinds the module attributes every IsoExec call site resolves at call time
-(``ops.conv.vendored.causal_conv1d.causal_conv1d_fn/update`` for the engine's CprGDN, and
-``ops.gdn.gdn_ops.gdn_native_conv`` for the trainer binding ``host.conv_short_native``); it is
+(``ops.conv_sm90.vendored.causal_conv1d.causal_conv1d_fn/update`` for the engine's CprGDN, and
+``ops.gdn_sm90.gdn_ops.gdn_native_conv`` for the trainer binding ``host.conv_short_native``); it is
 idempotent and runs from the one per-process install point both runtimes reach,
 ``runtimes/eager/host.install_trainer_kernels``.
 
-WHY THERE IS NO OpTable BINDING (unlike ``norms_sm90`` / ``rope_sm90`` / ``logprobs_sm90``). The engine
-table has no ``conv.short`` entry at all: ``runtimes/vllm/wrapper.engine_op_table`` drops it and
-``gdn.core`` SUBSUMES it, because the cpr state machine owns the conv, its window and the core in one
-binding. So there is no engine binding for a ``conv.short`` impl id to be attested by, and
-``checks/execution.execution_view`` gives the engine's subsumed ``conv.short`` the OWNER's twin class
-(``gdn.cpr``). Retagging the trainer's ``conv.short`` to a class of one would make the two execution
-digests DISAGREE on a pair running the same kernel. Putting ``sm90_cuda_v1`` INSIDE ``gdn.cpr`` is not
-available either: that class's claim is bitwise equality, and this recipe is explicitly not bitwise
-equal to the Triton pair (README).
-
-What guards the pair instead is check 3: ``ops/_dispatch.resolved()`` reports the RESOLVED selection
-and ``checks/toolchain`` compares it, so two hosts that resolve ``conv`` differently -- by override or
-by revision -- refuse at the handshake even though their tables agree.
+:func:`bind` is the table half. The engine table has no ``conv.short`` entry (``gdn.core`` SUBSUMES
+it: the state machine owns the conv, its window and the core), so only the trainer's standalone entry
+is retagged, to ``sm90_cuda_v1`` in the ``gdn.sm90`` class -- the class the engine's ``gdn.core``
+carries once ``gdn_sm90.integration.bind`` has retagged it, so the two views still hash equal.
 """
 
 from __future__ import annotations
@@ -117,12 +108,27 @@ def gdn_native_conv(x, weight, bias, *, cu_seqlens, activation="silu"):
     return ops.conv(x, weight, bias, cu_seqlens=cu_seqlens, activation=activation)
 
 
+#: The registered impl id on ``conv.short`` (``ops/gdn_sm90/_register.py``).
+IMPL = "sm90_cuda_v1"
+
+
+def bind(entries: dict, cfg=None) -> None:
+    """Retag the trainer's ``conv.short`` IN PLACE (call through ``ops/_dispatch``); the callable is
+    unchanged -- it resolves the conv :func:`install` rebound."""
+    from ...common.bindings import OpBinding
+
+    b = entries.get("conv.short")
+    if b is None:
+        return
+    entries["conv.short"] = OpBinding(b.fn, IMPL, subsumes=b.subsumes, pins=dict(b.pins or {}))
+
+
 def install() -> bool:
     """Rebind IsoExec's conv call sites to the SM90 kernels. Idempotent; returns True once active."""
     if _INSTALLED:
         return True
-    from ..conv.vendored import causal_conv1d as vendored
-    from ..gdn import gdn_ops
+    from ..gdn_sm90 import gdn_ops
+    from .vendored import causal_conv1d as vendored
 
     _INSTALLED["fn"] = vendored.causal_conv1d_fn
     _INSTALLED["update"] = vendored.causal_conv1d_update
@@ -137,8 +143,8 @@ def install() -> bool:
 def uninstall() -> None:
     if not _INSTALLED:
         return
-    from ..conv.vendored import causal_conv1d as vendored
-    from ..gdn import gdn_ops
+    from ..gdn_sm90 import gdn_ops
+    from .vendored import causal_conv1d as vendored
 
     vendored.causal_conv1d_fn = _INSTALLED.pop("fn")
     vendored.causal_conv1d_update = _INSTALLED.pop("update")

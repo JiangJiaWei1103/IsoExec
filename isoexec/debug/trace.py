@@ -57,7 +57,6 @@ CALL_ORDER_LAYER_REGIONS = frozenset(
         "gdn.gating",
         "gdn.l2norm",
         "gdn.state",
-        "moe.blockmap",
         "moe.combine",
         "moe.route_mechanics",
         "moe.epilogue",

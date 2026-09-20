@@ -257,7 +257,7 @@ def sync_to_engine(trainer, wrapper, *, weight_version: str, tamper_weights: boo
     # a rollout that resumed one across an update would be scoring a different model (A32).
     flushed = 0
     try:
-        from isoexec.ops.gdn.gdn_cpr_state import CPR_LAYERS
+        from isoexec.ops.gdn_sm90.gdn_cpr_state import CPR_LAYERS
 
         for ly in CPR_LAYERS:
             for buf in ("ssm_state", "conv_state"):
@@ -336,10 +336,10 @@ def apply_tamper(kind: str, trainer, wrapper) -> str:
         # FREEZE one kernel's census at its install count: the shape of a bound impl that declines
         # every call. `rowinv` is the right one to freeze -- it is the binding the whole logprob
         # claim rests on, and it is on both sides.
-        key = ("logprobs.log_softmax", "rowinv_leaftree")
+        key = ("logprobs.log_softmax", "sm90_online_leaf8_v1")
         frozen = dict(eng.CENSUS[key]())
         eng.CENSUS = {**eng.CENSUS, key: lambda frozen=frozen: dict(frozen)}
-        return "engagement.logprobs.log_softmax:rowinv_leaftree"
+        return "engagement.logprobs.log_softmax:sm90_online_leaf8_v1"
     if kind in ("weights", "logprob"):
         return {"weights": "digests.weights", "logprob": "scoring"}[kind]
     raise SystemExit(f"unknown --tamper {kind!r}; one of {list(TAMPERS)}")
@@ -508,7 +508,7 @@ def main() -> int:
         "execution": "digests.execution",
         "toolchain": "toolchain.engine_switches.ISOEXEC_PIK_LEAVES",
         "topology": "topology",
-        "engagement": "engagement.logprobs.log_softmax:rowinv_leaftree",
+        "engagement": "engagement.logprobs.log_softmax:sm90_online_leaf8_v1",
         "weights": "digests.weights",
         "logprob": "scoring",
     }.get(args.tamper)

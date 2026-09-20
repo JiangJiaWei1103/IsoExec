@@ -67,7 +67,7 @@ class AppliedWeightReceiver:
                     raise Refusal("handshake: no handshake message from the peer before weight payload")
                 payload.append((name, tensor))
         if payload:
-            from isoexec.refusal.weights import hash_tensors
+            from isoexec.debug.refusal.weights import hash_tensors
             from isoexec.sync.weights import local_weights
 
             source = hash_tensors(payload)
@@ -92,7 +92,7 @@ class AppliedWeightReceiver:
                 raise Refusal("digests.weights: trainer per-chunk hashes differ from received source")
             receipt = self._ix_update.finish(self._ix_digest, refresh=False)
         except Refusal as refusal:
-            from isoexec.refusal.capture import logger, save_sync_failure
+            from isoexec.debug.refusal.capture import logger, save_sync_failure
 
             try:
                 save_sync_failure(
@@ -119,7 +119,7 @@ class AppliedWeightReceiver:
         return self._ix_update.verify_after_wake()
 
     def isoexec_refusal_begin_step(self, run_name, step, request_map=None):
-        from isoexec.refusal.capture import EngineCapture
+        from isoexec.debug.refusal.capture import EngineCapture
 
         capture = getattr(self.model_runner, "_isoexec_refusal_capture", None)
         if capture is not None and capture.step == int(step):

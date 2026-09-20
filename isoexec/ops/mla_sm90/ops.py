@@ -21,15 +21,54 @@ and ``lse`` (no recompute), plus cuBLAS projection gradients (``bwd.mla_sm90_att
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Sequence
 
 import torch
 
-from ..mla.absorbed import _lengths, pack_latent
-
 PAGE = 64
 LATENT = 512
 ROPE = 64
+
+
+def _lengths(seq_lens: Sequence[int], total: int) -> tuple[int, ...]:
+    if isinstance(seq_lens, torch.Tensor):
+        raise TypeError("seq_lens must contain host integers, not a device tensor")
+    try:
+        lens = tuple(operator.index(n) for n in seq_lens)
+    except TypeError as exc:
+        raise TypeError("seq_lens must contain host integers") from exc
+    if not lens or any(n <= 0 for n in lens) or sum(lens) != total:
+        raise ValueError(f"positive sequence lengths must sum to {total}, got {lens}")
+    return lens
+
+
+def pack_latent(c_kv, k_pe, seq_lens: Sequence[int], page: int = 64):
+    """Pack each sequence into its own page-aligned [latent | rotary] range.
+
+    The returned block table cannot address another sequence through padding.
+    Padding is initialized to zero: FA3 masks its probability but may still read
+    its value, and zero times NaN would contaminate output. Engine hosts must
+    preserve finite padding as well.
+"""
+    if type(page) is not int or page <= 0 or page % 16:
+        raise ValueError("FA3 MLA page size must be a positive multiple of 16")
+    if c_kv.ndim != 2 or k_pe.ndim != 2 or c_kv.shape[0] != k_pe.shape[0]:
+        raise ValueError("c_kv and k_pe must have matching [tokens, width] shapes")
+    if c_kv.dtype != k_pe.dtype or c_kv.device != k_pe.device:
+        raise ValueError("latent and rotary cache must share dtype and device")
+    lens = _lengths(seq_lens, c_kv.shape[0])
+    counts = [(n + page - 1) // page for n in lens]
+    latent = torch.cat((c_kv, k_pe), dim=-1)
+    cache = latent.new_zeros(sum(counts) * page, latent.shape[-1])
+    table = []
+    source, block = 0, 0
+    for n, count in zip(lens, counts):
+        cache[block * page : block * page + n] = latent[source : source + n]
+        table.append(list(range(block, block + count)) + [0] * (max(counts) - count))
+        source += n
+        block += count
+    return cache.view(sum(counts), page, -1), torch.tensor(table, device=latent.device, dtype=torch.int32)
 
 
 _BMM_MAX_NUMEL = 2**31 - 1

@@ -25,7 +25,7 @@ from . import ops
 def _fla_chunk():
     """The real FLA ``chunk_gated_delta_rule`` (fused Triton backward), loaded once."""
     try:  # the GDN family already owns a loader that survives the trainer's ``fla`` shim
-        from ..gdn.gdn_fla_backward import get_fla_chunk_backward
+        from .gdn_fla_backward import get_fla_chunk_backward
 
         return get_fla_chunk_backward()
     except Exception:  # pragma: no cover - standalone checkouts without ops/gdn
@@ -90,3 +90,23 @@ def gdn_sm90_core(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, plan=None, max_s
         return _Core.apply(q, k, v, a, b, A_log, dt_bias, cu_seqlens, plan, max_seqlen)
     with torch.no_grad():
         return ops.prefill(q, k, v, a, b, A_log, dt_bias, cu_seqlens, plan=plan, max_seqlen=max_seqlen)
+
+
+#: The registered impl id on ``gdn.core`` (``_register.py``).
+IMPL = "cuda_recurrence_v1"
+
+
+def bind(entries: dict, cfg=None) -> None:
+    """Retag ``gdn.core`` on a host table IN PLACE (call through ``ops/_dispatch``).
+
+    The callables are unchanged: the trainer's already dispatches to :func:`gdn_sm90_core` and the
+    engine's builds ``Sm90GDN`` on the arch that selects this package; this names what they run. Pins
+    are kept as the host set them -- the digest reads only the keys this impl declares, and it declares
+    none.
+    """
+    from ...common.bindings import OpBinding
+
+    b = entries.get("gdn.core")
+    if b is None:
+        return
+    entries["gdn.core"] = OpBinding(b.fn, IMPL, subsumes=b.subsumes, pins=dict(b.pins or {}))

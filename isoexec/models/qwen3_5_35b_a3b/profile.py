@@ -167,7 +167,7 @@ TOPOLOGY: tuple[TopologyAxisFact, ...] = (
         kind="pinned",
         degree=1,
         collective_plan="none",
-        proof="ops/gdn/tests/test_packed_meta_cache_cpu.py",
+        proof="ops/gdn_sm90/tests/test_packed_meta_cache_cpu.py",
     ),
 )
 

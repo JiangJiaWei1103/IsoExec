@@ -174,9 +174,9 @@ def source_digests() -> dict:
 # VENDORED REGION -- BYTE FOR BYTE. DO NOT EDIT, DO NOT REFORMAT.
 #
 # `# fmt: off` rather than a [tool.black]/[tool.ruff] exclude, for the same reason as
-# ops/rope/rope_reference.py: this is a PARTIAL-file vendoring. The repo's convention, now that a
+# ops/rope_sm90/rope_reference.py: this is a PARTIAL-file vendoring. The repo's convention, now that a
 # third kernel has been vendored (§22.8 item 3 asked for it to be settled here): a whole vendored
-# FILE gets a formatter exclude (ops/gdn/vendored_fla, ops/conv/vendored); vendored SYMBOLS inside
+# FILE gets a formatter exclude (ops/gdn_sm90/vendored_fla, ops/conv_sm90/vendored); vendored SYMBOLS inside
 # one of our own modules get `# fmt: off`. Upstream's layout is part of the digest either way.
 #
 # The class exists ONLY to hold the method at upstream's indentation. It is never instantiated:

@@ -115,7 +115,7 @@ def test_partial_row_parallel_seam_shape():
 
 
 def test_nondeferred_expert_rows_survive_next_borrowed_pool_reduce(monkeypatch):
-    from isoexec.ops.moe import moe_batch_invariant
+    from isoexec.ops.moe_sm90 import moe_batch_invariant
 
     pool = torch.empty(4, 8)
 

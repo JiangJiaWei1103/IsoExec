@@ -15,7 +15,7 @@ from isoexec.integrations.skyrl import audit, megatron, scoring
 
 @pytest.fixture
 def update_core(monkeypatch):
-    module = ModuleType("isoexec.refusal.trainer_update")
+    module = ModuleType("isoexec.debug.refusal.trainer_update")
     calls = []
 
     def check(stage, optimizer, phase):
@@ -60,7 +60,7 @@ def test_disabled_check_does_not_inspect_worker_or_import_core(monkeypatch, valu
         monkeypatch.delenv("ISOEXEC_REFUSAL_UPDATES", raising=False)
     else:
         monkeypatch.setenv("ISOEXEC_REFUSAL_UPDATES", value)
-    monkeypatch.setitem(sys.modules, "isoexec.refusal.trainer_update", None)
+    monkeypatch.setitem(sys.modules, "isoexec.debug.refusal.trainer_update", None)
     assert megatron.check_optimizer_update(object(), "before-finalize") is None
 
 
@@ -121,7 +121,7 @@ def test_inference_only_worker_refuses_before_diagnostic_or_finalize(monkeypatch
 
 def test_trainer_receipt_attaches_update_evidence(monkeypatch):
     from isoexec.common import vocabulary
-    from isoexec.refusal import bundle
+    from isoexec.debug.refusal import bundle
 
     update = {"artifact_dir": "/external/update", "verdict": "clean", "update": 3}
     stage = SimpleNamespace(

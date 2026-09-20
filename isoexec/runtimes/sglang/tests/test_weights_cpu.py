@@ -314,7 +314,7 @@ def _stream_send(model, phase, payload=(), version="run:1", expected=None):
 
 
 def test_stream_verifies_all_buckets_and_refreshes_once_at_end(monkeypatch):
-    from isoexec.ops.moe import param_storage
+    from isoexec.ops.moe_sm90 import param_storage
 
     model = _stream_model()
     refreshes = []
@@ -331,7 +331,7 @@ def test_stream_verifies_all_buckets_and_refreshes_once_at_end(monkeypatch):
 
 @pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong_digest", "wrong_dtype"])
 def test_failed_stream_cannot_publish_or_refresh(monkeypatch, fault):
-    from isoexec.ops.moe import param_storage
+    from isoexec.ops.moe_sm90 import param_storage
 
     model = _stream_model()
     refreshes = []

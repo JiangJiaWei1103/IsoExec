@@ -79,7 +79,7 @@ def check_difference(difference, *, batch=None, trainer_logprobs=None, context=N
         detail += f" | (diagnostic failed: {type(exc).__name__}: {exc})"
     try:
         if batch is not None:
-            from isoexec.refusal.bundle import write_bundle
+            from isoexec.debug.refusal.bundle import write_bundle
 
             path = write_bundle(
                 batch=batch,
@@ -101,7 +101,7 @@ def trainer_receipt(worker):
     from math import prod
 
     from isoexec.common.vocabulary import sub_tensor_table, torch_dtype
-    from isoexec.refusal.bundle import process_receipt
+    from isoexec.debug.refusal.bundle import process_receipt
 
     from .scoring import _find_isoexec_stage
 
@@ -198,8 +198,8 @@ def begin_requests(client, run_name, step):
     import shutil
     from pathlib import Path
 
-    from isoexec.refusal.bundle import output_path, root_dir
-    from isoexec.refusal.trace import StepTrace
+    from isoexec.debug.refusal.bundle import output_path, root_dir
+    from isoexec.debug.refusal.trace import StepTrace
 
     active = getattr(client, "_isoexec_requests", None)
     if active is not None:

@@ -70,7 +70,7 @@ More workspace can admit additional heuristic candidates because ATen supplies i
 
 ### Probe and getter APIs
 
-The existing `tools/validation/refusal_investigation/router_dw_probe.py` now accepts:
+The existing `isoexec/debug/tools/refusal_investigation/router_dw_probe.py` now accepts:
 
 - `--startup early-pin`: preserves its previous early-pin setup.
 - `--startup early-pin-host`: pins before importing Torch, then calls the actual full host installer.
@@ -79,7 +79,7 @@ The existing `tools/validation/refusal_investigation/router_dw_probe.py` now acc
 
 The no-argument getter APIs are `torch.backends.cuda.cublas_workspace_size()` and `torch.backends.cuda.cublaslt_workspace_size()`, backed by `_cuda_getCublasWorkspaceSize` and `_cuda_getCublasLtWorkspaceSize`. **The probe does not call either before installation:** the getter itself can initialize the lazy parser. `startup-r<N>.json` records initial/final strings, effective sizes and preferred backend; full sweeps also embed this receipt.
 
-The reusable launcher is `tools/validation/refusal_investigation/run-router-dw.sh`. It resolves the repository from its own location, accepts a `--source` override, requires a source-private external `ROUTER_DW_CACHE`, and keeps temporary/build/output state outside the workspace. `--token-counts` selects a small explicit shape set, and `--save-token-counts` saves exact rank0 operands and first dW. Default early-pin behavior, original ten shapes, twenty repeats and three layouts remain unchanged. CPU argument parsing, shell syntax and whitespace checks passed.
+The reusable launcher is `isoexec/debug/tools/refusal_investigation/run-router-dw.sh`. It resolves the repository from its own location, accepts a `--source` override, requires a source-private external `ROUTER_DW_CACHE`, and keeps temporary/build/output state outside the workspace. `--token-counts` selects a small explicit shape set, and `--save-token-counts` saves exact rank0 operands and first dW. Default early-pin behavior, original ten shapes, twenty repeats and three layouts remain unchanged. CPU argument parsing, shell syntax and whitespace checks passed.
 
 ### Measured result after production exited
 
@@ -109,7 +109,7 @@ Reproduce the full comparison in fresh processes using each `MODE` value `host-o
 
 ```bash
 ROUTER_DW_CACHE=/mnt/local_store/<source-private-cache> \
-  bash tools/validation/refusal_investigation/run-router-dw.sh \
+  bash isoexec/debug/tools/refusal_investigation/run-router-dw.sh \
   --startup "$MODE" --out /mnt/local_store/<fresh-output> \
   --token-range 1 10240 --repeats 2 --layouts production --progress-interval 256
 ```

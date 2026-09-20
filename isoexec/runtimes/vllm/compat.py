@@ -140,7 +140,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "vllm.model_executor.layers.fla.ops.utils",
         "FLA_CHUNK_SIZE",
         VENDOR,
-        used_by="gdn_engine_patch / ops.gdn.gdn_ops / ops.gdn.gdn_cpr",
+        used_by="gdn_engine_patch / ops.gdn_sm90.gdn_ops / ops.gdn_sm90.gdn_cpr",
         note="the chunk width the chunk-consistent decode grid is built on",
     ),
     VLLMSymbol(
@@ -324,26 +324,6 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         PATCH,
         used_by="gdn_batch_invariant.pin_gdn_rmsnorm_rows_per_block",
         note="rebound to a constant so RMSNormGated's fp32 tile is M-invariant (decode==prefill)",
-    ),
-    VLLMSymbol(
-        "vllm.envs",
-        "VLLM_BATCH_INVARIANT",
-        READ,
-        used_by="moe_fused_experts._bi_config (guard)",
-    ),
-    VLLMSymbol(
-        "vllm.model_executor.layers.fused_moe.fused_moe",
-        "get_default_config",
-        VENDOR,
-        accepts=("M", "E", "N", "K", "topk", "dtype"),
-        used_by="moe_fused_experts._bi_config",
-    ),
-    VLLMSymbol(
-        "vllm.model_executor.layers.fused_moe.fused_moe",
-        "invoke_fused_moe_triton_kernel",
-        VENDOR,
-        used_by="moe_fused_experts (leaf-tree fc2 kernel, vendored from vLLM 0.23 fused_moe_kernel)",
-        note="config block sizes are also vendored as constants in moe_preamble_o12 (configs[float32])",
     ),
     VLLMSymbol(
         "vllm.model_executor.layers.batch_invariant",

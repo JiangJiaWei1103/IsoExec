@@ -31,3 +31,9 @@ Every equality claim compares integer bit views (`ops._testing.bitwise_equal`), 
 | Model modules call the kernels | `test_integration_gpu.py` | `Attention` fused path == `qk_norm_rope` on its projections and is pack invariant; `LatentAttention` hands raw interleaved views; flag off keeps `eager` bindings |
 
 Backward makes no invariance claim; its tests are accuracy and connectivity only.
+# rope/tests
+
+Claim -> test:
+- `rope.rope:fused` `bitwise_equal_to: eager` -> `rope_fused_gpu.py` (1 GPU; torch.equal at every
+  installed shape, plus the declared `signed_zero` / `subnormals` / `non_contiguous` hazards and a
+  CUDA-graph decode replay). `_ftz_check.py` is a vendored helper that fails a vacuous FTZ check.

@@ -76,7 +76,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
             # Native ref offload replaces each Parameter's storage independently;
             # it cannot preserve aliases into an on-device projection/expert buffer.
             from isoexec.ops.mm.packed_proj import release_to_storage_owner as release_projections
-            from isoexec.ops.moe.packed_experts import release_to_storage_owner as release_experts
+            from isoexec.ops.moe_sm90.packed_experts import release_to_storage_owner as release_experts
             release_projections(model)
             release_experts(model)
         self.tf_config = model.config
@@ -129,7 +129,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
     def to(self, device, model=True, optimizer=True, grad=True):
         super().to(device, model=model, optimizer=optimizer, grad=grad)
         if model:
-            from isoexec.ops.moe.param_storage import bump_epoch, bump_sync_epoch
+            from isoexec.ops.moe_sm90.param_storage import bump_epoch, bump_sync_epoch
             if device == "cuda":
                 bump_sync_epoch()
             else:

@@ -139,7 +139,7 @@ faster. See `PERFORMANCE.md` for the full three-model table.
 one row. The **trainer** core binding (`runtimes/eager/host.gdn_core_native_cpr`, the target of mcore's
 `chunk_gated_delta_rule` shim) asks the seam and calls `integration.gdn_sm90_core`; the forward is bitwise
 the standalone `prefill`. The **engine** side is `runtimes/vllm/wrapper.GDNStateLayer._build_pool` ->
-`ops/gdn/gdn_sm90_state.Sm90GDN`, which replaces `ops/gdn/gdn_cpr_state.CprGDN`'s conv state, open-chunk
+`ops/gdn_sm90/gdn_sm90_state.Sm90GDN`, which replaces `ops/gdn_sm90/gdn_cpr_state.CprGDN`'s conv state, open-chunk
 buffers and resync driver with the running state alone. The op table does not move, so the cross-host
 guard is check 3's comparison of `ops/_dispatch.resolved()`.
 

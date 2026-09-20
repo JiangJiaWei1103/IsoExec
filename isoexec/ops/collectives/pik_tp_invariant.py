@@ -462,14 +462,14 @@ def pik_status() -> dict:
         out["launch_structure"] = f"unavailable: {type(e).__name__}: {e}"
     # The MoE owner combine rendezvouses itself, so its counters live outside pik.
     try:
-        from ..moe.moe_pik_combine_owner import fused_owner_counts
+        from ..moe_sm90.moe_pik_combine_owner import fused_owner_counts
 
         out["fused_owner_combine"] = fused_owner_counts()
     except Exception as e:  # noqa: BLE001 -- status must never break a caller
         out["fused_owner_combine"] = f"unavailable: {type(e).__name__}: {e}"
     # The owner combine's producer-side staging counters.
     try:
-        from ..moe.moe_pik_combine_owner import wire_stage_counts
+        from ..moe_sm90.moe_pik_combine_owner import wire_stage_counts
 
         out["moe_wire_stage"] = wire_stage_counts()
     except Exception as e:  # noqa: BLE001 -- status must never break a caller

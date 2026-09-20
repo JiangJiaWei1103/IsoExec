@@ -10,9 +10,11 @@ from isoexec.ops.gdn_sm90._register import register
 
 
 def test_declarations():
+    """This package owns the ``gdn.*`` family (and ``conv.short``, which ``gdn.core`` subsumes) as
+    well as its own ``gdn_sm90.core`` recipe."""
     reg = Registry()
     register(reg)
-    assert set(reg.ops) == {"gdn_sm90.core"}
+    assert set(reg.ops) == {"gdn_sm90.core", "gdn.core", "gdn.l2norm", "gdn.gating", "conv.short"}
     (impl,) = list(reg.ops["gdn_sm90.core"].impls.values())
     assert impl.impl_id == "cuda_recurrence_v1"
     assert impl.version == 1

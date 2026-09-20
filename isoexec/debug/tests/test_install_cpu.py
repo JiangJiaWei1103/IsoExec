@@ -55,8 +55,10 @@ def test_every_registry_region_is_hooked_or_explained():
     # could hold), and its two read doors are attributed to `gdn.core` through
     # `install.FOLDED_DOOR_LABELS` -- which already carried doors, so the door COUNT is unchanged
     # and one fewer REGION carries them. The same arithmetic as the earlier 20 -> 19, when the five
-    # routing doors moved from `moe.route_score` to `moe.route_mechanics`.
-    assert len(hooked) >= 18, sorted(regions - hooked)
+    # routing doors moved from `moe.route_score` to `moe.route_mechanics`. 18 -> 15: the three
+    # `norms.rms.*` regions were carried by two family doors, one on the deleted Triton twin and one on
+    # `ZeroCenteredTorchRMSNorm.forward`, a class nothing installed -- neither could fire.
+    assert len(hooked) >= 15, sorted(regions - hooked)
     for region in not_hooked:
         assert len(cov[region]["note"] or "") > 40, region  # a reason, not a shrug
     for region in hooked:

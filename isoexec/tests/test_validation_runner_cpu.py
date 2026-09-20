@@ -16,7 +16,7 @@ def _runner():
 
 @pytest.mark.parametrize('rc,log,expected', [
     (0, '12 passed in 1.0s', 'PASS'),
-    (1, 'FAILED ops/gdn/tests/test_native_conv_backward_cpu.py::test_native_conv_custom_function_backward_moves_served_census\n1 failed, 12 passed', 'FAIL'),
+    (1, 'FAILED ops/gdn_sm90/tests/test_native_conv_backward_cpu.py::test_native_conv_custom_function_backward_moves_served_census\n1 failed, 12 passed', 'FAIL'),
     (2, 'Interrupted: 1 error during collection', 'ERROR'),
     (5, 'no tests ran', 'ERROR'),
 ])

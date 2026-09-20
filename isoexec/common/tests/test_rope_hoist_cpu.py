@@ -3,9 +3,8 @@
 This is the test whose absence let ``938372b`` delete the hoist in silence. A redundant recompute of
 a pure function is bit-neutral by construction, so no bitwise gate can see it -- the only thing that
 can is a call counter. ``rotary_freqs`` is 8 kernel launches (``arange``, ``div``, ``pow`` x2,
-``reciprocal``, ``mul``, ``_to_copy``, ``outer``) and on the engine it drags 7 more behind it through
-``ops/rope/rope_fused.py::cos_sin_bshd``, so "once per row" instead of "once per forward" costs
-+56 launches per 9B trainer forward and +105 per decode step.
+``reciprocal``, ``mul``, ``_to_copy``, ``outer``), so "once per row" instead of "once per forward"
+costs +56 launches per 9B forward.
 
 Two call paths are covered because two exist: ``Stack.forward`` (the engines, the eager host) fills
 the field before the layer loop, and a host that drives the layer loop itself (the Megatron and
@@ -14,7 +13,6 @@ FSDP2 stage modules) gets the same one table from its first ``Attention.forward`
 
 from dataclasses import replace
 
-import pytest
 import torch
 
 from isoexec.common import (
@@ -144,38 +142,6 @@ def test_a_config_whose_rows_disagree_on_rope_refuses_at_build():
         assert "disagree" in str(e) and "rope_theta" in str(e), str(e)
     else:
         raise AssertionError("a mixed-rope config must refuse at build")
-
-
-def test_the_fused_paths_cos_sin_also_ride_the_context_and_nothing_is_cached_elsewhere():
-    """``ops/rope/rope_fused.py`` derives a second per-forward table (the bshd cos/sin the Triton
-    kernel reads) from the angle table. It parks it on ``SequenceContext.rope_cos_sin`` -- not on the
-    freqs tensor and not in a module-level slot, both of which this tree has had and both of which
-    are hidden per-forward state. Runs on CPU: `cos_sin_bshd` is two torch expressions."""
-    rf = pytest.importorskip("isoexec.ops.rope.rope_fused", reason="needs triton importable")
-    freqs = torch.outer(torch.arange(6, dtype=torch.float32), torch.tensor([1.0, 0.5, 0.25, 0.125]))
-    seq = make_sequence_context(torch.arange(6, dtype=torch.int64), torch.tensor([0, 6], dtype=torch.int32), max_q=6)
-    seq.rope_freqs = freqs
-    assert seq.rope_cos_sin is None
-
-    rf.HOIST_STATS.update(calls=0, computes=0)
-    got = [rf.cos_sin_bshd(freqs, torch.bfloat16, 8, seq=seq) for _ in range(9)]  # 9 rows, one forward
-    assert rf.HOIST_STATS == {"calls": 9, "computes": 1}, rf.HOIST_STATS
-    assert seq.rope_cos_sin is not None and all(p[0] is got[0][0] and p[1] is got[0][1] for p in got)
-
-    # No context => nowhere to park => every call computes. If this ever hoists, a module-level cache
-    # is back; the two named ones must also stay gone.
-    rf.HOIST_STATS.update(calls=0, computes=0)
-    for _ in range(9):
-        rf.cos_sin_bshd(freqs, torch.bfloat16, 8)
-    assert rf.HOIST_STATS["computes"] == 9, rf.HOIST_STATS
-    assert not hasattr(rf, "_HOIST_ENTRY") and not hasattr(rf, "_BSHD_CACHE_ATTR")
-    assert "_ix_rope_bshd_cos_sin" not in getattr(freqs, "__dict__", {})
-
-    # A new forward is a new context, so it recomputes rather than inheriting.
-    seq2 = make_sequence_context(torch.arange(6, dtype=torch.int64), torch.tensor([0, 6], dtype=torch.int32), max_q=6)
-    rf.HOIST_STATS.update(calls=0, computes=0)
-    rf.cos_sin_bshd(freqs, torch.bfloat16, 8, seq=seq2)
-    assert rf.HOIST_STATS["computes"] == 1
 
 
 def test_the_fields_default_empty_and_are_the_only_things_the_model_writes():

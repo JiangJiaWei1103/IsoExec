@@ -82,8 +82,7 @@ def case(e, m, h, inter, leaves, triton_baseline=True):
     if triton_baseline:
         import triton.language as tl
 
-        from ..moe.moe_epilogue_kernel import invoke_fused_moe_fc1_glu_kernel
-        from ..moe.moe_fused_leaftree import invoke_fused_moe_leaftree_kernel
+        from .moe_epilogue_kernel import invoke_fused_moe_fc1_glu_kernel
 
         padded_m = (m + 63) // 64 * 64
         token_ids = torch.full((e * padded_m,), e * m, device="cuda", dtype=torch.int32)
@@ -96,9 +95,6 @@ def case(e, m, h, inter, leaves, triton_baseline=True):
         cfg = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}
         fns["triton_fc1_glu"] = lambda: invoke_fused_moe_fc1_glu_kernel(
             x, gu, outg, p, token_ids, expert_ids, total, cfg, tl.bfloat16
-        )
-        fns["triton_fc2_tree"] = lambda: invoke_fused_moe_leaftree_kernel(
-            a2, down, out2.view(e * m, 1, h), token_ids, expert_ids, total, leaves, cfg, tl.bfloat16
         )
 
     times = {name: round(time_us(fn), 3) for name, fn in fns.items()}

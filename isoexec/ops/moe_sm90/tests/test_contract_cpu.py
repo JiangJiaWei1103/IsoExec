@@ -7,16 +7,26 @@ from isoexec.core.registry import Registry
 from isoexec.ops.moe_sm90 import fc1, make_plan, route
 from isoexec.ops.moe_sm90._register import register
 
+#: This package's own SM90 primitives, each a class of one.
+PRIMITIVES = {f"moe_sm90.{n}" for n in ("fc1", "fc1_glu", "fc2", "route", "dispatch", "combine")}
+#: The table ops of the moe family, whose declarations this package also owns.
+FAMILY = {"moe.route_score", "moe.route_mechanics", "moe.expert_mlp", "moe.combine", "moe.shared_expert"}
+
 
 def test_standalone_declarations():
     reg = Registry()
     register(reg)
-    assert set(reg.ops) == {f"moe_sm90.{name}" for name in ("fc1", "fc1_glu", "fc2", "route", "dispatch", "combine")}
-    for op in reg.ops.values():
-        for impl in op.impls.values():
+    assert set(reg.ops) == PRIMITIVES | FAMILY
+    for name in PRIMITIVES:
+        for impl in reg.ops[name].impls.values():
             assert impl.version == 1
             assert impl.supported_archs == frozenset({"sm90"})
             assert not impl.twin_class
+    # The family's impls carry the twin classes check 2 sees the host asymmetry through, so they are
+    # NOT required to be classes of one.
+    for name in FAMILY:
+        for impl in reg.ops[name].impls.values():
+            assert impl.supported_archs == frozenset({"sm90"})
 
 
 def test_cpu_inputs_are_rejected_before_loading_extension():

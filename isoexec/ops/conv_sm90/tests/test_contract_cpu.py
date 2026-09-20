@@ -25,7 +25,7 @@ def test_cpu_inputs_refused_and_the_arch_seam_selects_the_family():
     from isoexec.ops import _dispatch
 
     assert _dispatch.FAMILIES["conv"].archs == {"sm90": "conv_sm90", "cpu": None}
-    assert _dispatch.FAMILIES["conv"].verbs == ("install",)  # no OpTable seam; a module-attribute rebind
+    assert _dispatch.FAMILIES["conv"].verbs == ("bind", "install")  # retags conv.short; rebinds the conv
 
 
 if __name__ == "__main__":

@@ -1147,9 +1147,9 @@ def main() -> int:
 
     # ---------------- diagnostics ----------------
     try:
-        from isoexec.ops.logprobs import rowinv
+        from isoexec.ops.logprobs_sm90 import integration as lp
 
-        report["rowinv_census_driver"] = rowinv.stats()
+        report["rowinv_census_driver"] = lp.stats()
     except Exception as e:  # noqa: BLE001
         report["rowinv_census_driver"] = {"error": repr(e)}
 

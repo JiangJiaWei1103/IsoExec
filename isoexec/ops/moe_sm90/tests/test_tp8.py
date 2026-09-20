@@ -5,9 +5,9 @@ import torch
 
 from isoexec.common.moe.routing import RoutingResult
 from isoexec.ops._testing import bitwise_equal
-from isoexec.ops.moe.moe_fused_permute import route_to_permuted_rows
 from isoexec.ops.moe_sm90 import ops
 from isoexec.ops.moe_sm90.integration import expert_mlp
+from isoexec.ops.moe_sm90.moe_fused_permute import route_to_permuted_rows
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="SM90 required"

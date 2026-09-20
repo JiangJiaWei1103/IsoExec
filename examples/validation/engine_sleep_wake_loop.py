@@ -233,7 +233,6 @@ def main() -> int:
     os.environ.setdefault("ISOEXEC_MODEL_PATH", args.ckpt)
     os.environ.setdefault("ISOEXEC_ENGINE_TP", str(args.tp))
     os.environ.setdefault("ISOEXEC_ENGINE_EP", "1")
-    os.environ.setdefault("ISOEXEC_NCCL_PREWARM", "1")
     # production (run_qwen35_35b_dapo_isoexec.sh:494) runs chunked prefill under cpr GDN
     os.environ.setdefault("ISOEXEC_GDN_CHUNKED_PREFILL", "1")
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")

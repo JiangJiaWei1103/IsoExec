@@ -31,7 +31,7 @@
   "source_sha256": {
     "isoexec/ops/moe_sm90/integration.py": "5c302f10af57c27758d230c18cbc7d9298eb3007c66cd4df83a02e299ecd4fec",
     "isoexec/ops/moe_sm90/csrc/gemm.cu": "af801dc12404b8e528dd2849b6bde3a325c2cc347c217723ff951eb24f81b2d8",
-    "isoexec/ops/gdn/gdn_cpr_rows.py": "3047c4339c1839b05c32f1294cf6e965c504656c8a5dc4979a801629cd1dcfcc",
+    "isoexec/ops/gdn_sm90/gdn_cpr_rows.py": "3047c4339c1839b05c32f1294cf6e965c504656c8a5dc4979a801629cd1dcfcc",
     "isoexec/runtimes/eager/host.py": "cf94ec9a037ff742f438f71025f1c480bf02bf09005cb2b9c7cded5f7dde8ad4",
     "isoexec/runtimes/vllm/wrapper.py": "9d3d4f0e6ec4aed38ec7055b73411448d3d7042c33be2a75e14c3b0ff47f28d9",
     "isoexec/runtimes/parallel.py": "d42a43f8b646ea2a89d82aa7b84dfc923226e863042b69f7e548f0f1c1e511cf"

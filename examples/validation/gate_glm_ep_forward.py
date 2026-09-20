@@ -95,7 +95,7 @@ def main():
             if phase == "native_after_offload":
                 from verl.utils.megatron_utils import load_megatron_model_to_gpu, offload_megatron_model_to_cpu
 
-                from isoexec.ops.moe.param_storage import bump_epoch, bump_sync_epoch
+                from isoexec.ops.moe_sm90.param_storage import bump_epoch, bump_sync_epoch
 
                 offload_megatron_model_to_cpu([model])
                 bump_epoch()

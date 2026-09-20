@@ -9,11 +9,8 @@ config digest, and carry no state at all. ``style`` ("neox" | "interleaved") is 
 ``rope.apply`` binding, never inferred.
 
 THE TABLE IS COMPUTED ONCE PER FORWARD, NOT ONCE PER ROW. ``rotary_freqs`` is
-``arange -> div -> pow -> reciprocal -> mul -> _to_copy -> outer``: EIGHT kernel launches, and on the
-engine, where ``rope.apply`` binds the fused kernel, another seven (``cat``, ``cos``, ``sin``, two
-bf16 rounds, two mscale multiplies) because ``ops/rope/rope_fused.py::cos_sin_bshd`` hoists off the
-angle table it is handed. A per-row recompute therefore costs 8 launches per extra attention row on
-the trainer and 15 on the engine -- +56/forward and +105/decode step on the 9B, measured
+``arange -> div -> pow -> reciprocal -> mul -> _to_copy -> outer``: EIGHT kernel launches. A per-row
+recompute therefore costs 8 launches per extra attention row -- +56/forward on the 9B, measured
 (`launch-audit`, §2.3). An earlier docstring here claimed "two tiny fp32 launches and no lifetime to
 reason about"; that reasoning is what deleted the hoist, and it was wrong by 4x.
 

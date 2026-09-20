@@ -34,10 +34,10 @@ fills on non-owners (exact). No max all-reduce, no cross-rank float reduction. B
 `dx = g*(onehot - exp(x - lse))`, `lse = M + logS` (double) saved from the forward; one read and one
 write per column, no intermediates; no bitwise contract.
 
-Version bump: this is NOT bitwise equal to `ops/logprobs/rowinv` (Kahan leaves, BLOCK=4096) or ATen.
-Engine and trainer switch together (`integration.bind` / `integration.install()`, reached from
-`ops/_dispatch` on the arch whose `FAMILIES["logprobs"]` row names this package; install runs before the
-vLLM sampler hook).
+This recipe is not bitwise equal to ATen or the removed Kahan leaf-tree recipe. Engine and trainer
+call the same adapters directly; `integration.bind`, reached through `ops/_dispatch`, records the
+selected recipe on both host tables. The adapters do not evaluate reference functions or introduce
+periodic checks. Existing callers handle unsupported-layout declines.
 
 ## Recipe choice: measured alternatives (H100, V = 248320, CUDA-graph mean of 20 incl. ~9 us replay floor)
 

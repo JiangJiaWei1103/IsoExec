@@ -102,7 +102,7 @@ Importing the package does not build.
 
 Selected by `ops/_dispatch` on the arch whose `FAMILIES["rope"]` row names this package, on both hosts at
 once. `integration.bind` rebinds the host tables
-(`runtimes/eager/host.trainer_op_table`, `runtimes/vllm/wrapper.engine_fused_norm_rope`):
+(`runtimes/eager/host.trainer_op_table`, `runtimes/vllm/wrapper.engine_op_table`):
 
 * models with q/k norm: `norms.qk -> sm90_qk_norm_rope_v1`, subsuming `rope.apply`;
   `common/attention.py` calls the fused kernel once per layer and computes no angle table.

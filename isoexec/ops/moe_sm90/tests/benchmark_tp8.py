@@ -20,10 +20,10 @@ import torch.distributed as dist
 
 from isoexec.common.bindings import OpBinding
 from isoexec.common.moe.routing import RoutingResult
-from isoexec.ops.moe.moe_combine_backward import fused_combine
-from isoexec.ops.moe.moe_pik_combine_owner import _engine_owner_dispatch, engine_owner_counts
 from isoexec.ops.moe_sm90 import ops
 from isoexec.ops.moe_sm90.integration import expert_mlp
+from isoexec.ops.moe_sm90.moe_combine_backward import fused_combine
+from isoexec.ops.moe_sm90.moe_pik_combine_owner import _engine_owner_dispatch, engine_owner_counts
 from isoexec.runtimes.parallel import ExpertParallel, make_expert_reduce
 
 p = argparse.ArgumentParser()

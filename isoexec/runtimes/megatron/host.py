@@ -393,7 +393,7 @@ class IsoExecModel(MegatronModule):
     ) -> torch.Tensor:
         """The unified model's OWN logprob chain, surfaced on the stage module.
 
-        ``logprobs.log_softmax`` (``rowinv_leaftree``: G=8 fixed vocab leaves, BLOCK=4096, Kahan fp32,
+        ``logprobs.log_softmax`` (the arch-selected recipe: fixed vocab leaves, fp32 accumulation,
         the seam ``shard()`` filled with the TP group at TP>1) applied to ``logits / T`` BEFORE any
         truncation (A25). This is the SAME callable the engine host, the eager host and every gate
         run -- exposing it here is what lets the SkyRL trainer's scoring/loss path call the model's

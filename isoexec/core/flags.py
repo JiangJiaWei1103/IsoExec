@@ -207,24 +207,6 @@ FLAGS: List[Flag] = [
     ),
     # Spec / attention backend: function-half, must match on both sides.
     Flag(
-        "ISOEXEC_LOCAL_SPEC",
-        "0",
-        ("both",),
-        "local no-TE Megatron layer spec on both runtimes",
-        FUNCTION,
-        (TRAIN, ENGINE),
-    ),
-    Flag(
-        "ISOEXEC_SELECTIVE_TE",
-        "0",
-        ("trainer",),
-        "capability-driven selective TE spec: TE standard ops, local IsoExec rows and experts",
-        FUNCTION,
-        (TRAIN,),
-        notes="Version-pinned and fail-closed; the first admitted profile is hybrid GDN+MoE. The engine stays on the "
-        "existing IsoExec composition.",
-    ),
-    Flag(
         "VLLM_BATCH_INVARIANT",
         "0",
         ("both",),
@@ -232,18 +214,6 @@ FLAGS: List[Flag] = [
         FUNCTION,
         (TRAIN, ENGINE, VLLM_ENV),
         notes="also hard-set to 1 in ISOEXEC_VLLM_ENV (in-process, pre-init)",
-    ),
-    Flag(
-        "ISOEXEC_BATCH_INVARIANT",
-        "1",
-        ("trainer",),
-        "TRAINER half of the batch-invariant kernel path (vLLM's enable_batch_invariant_mode, "
-        "applied to the megatron worker's non-attention ops)",
-        FUNCTION,
-        (TRAIN,),
-        notes="Read inside the policy Ray actor, so it must be forwarded for a launch-shell value to take effect. "
-        "VLLM_BATCH_INVARIANT is its engine twin; both must move together or an arm measures a split-brain "
-        "instead of a contract.",
     ),
     Flag(
         "VARLEN_FORCE_NUM_SPLITS_1",
@@ -330,7 +300,6 @@ FLAGS: List[Flag] = [
         (TRAIN,),
     ),
     Flag("ISOEXEC_VARLEN_PAGED", "0", ("both",), "paged varlen attention selection", FUNCTION, (TRAIN,)),
-    Flag("ISOEXEC_SCORING_FORWARD", "1", ("trainer",), "no_grad scoring-mode forward", FUNCTION, (TRAIN,)),
     # GDN.
     Flag("ISOEXEC_GDN", "0", ("both",), "install fla shim (trainer) + GDN engine patch", FUNCTION, (TRAIN,)),
     Flag(
@@ -341,7 +310,7 @@ FLAGS: List[Flag] = [
         FUNCTION,
         (TRAIN,),
         notes="Default and vocabulary are core/gdn_kernel_env's, which both the declaration site (models/qwen3_5) "
-        "and the executing sites (ops/gdn/gdn_ops) now parse through. 'chunk' was the executing default while no "
+        "and the executing sites (ops/gdn_sm90/gdn_ops) now parse through. 'chunk' was the executing default while no "
         "model declares a chunk composition, so unset named a function the process did not run.",
     ),
     Flag(
@@ -523,17 +492,6 @@ FLAGS: List[Flag] = [
         "different reduction orders.",
     ),
     Flag(
-        "ISOEXEC_GDN_EAGER_PREP",
-        "1",
-        ("trainer",),
-        "keep g/beta + qkv prep out of torch.compile",
-        FUNCTION,
-        (TRAIN,),
-        notes="DEAD since v4 M1: its only reader was runtimes/megatron/gdn_fla_shim.py, which patched mcore's "
-        "GatedDeltaNet -- the BRIDGE model's class, which this branch never builds. Kept declared so the flag "
-        "census stays a complete record of the surface until the table is rebuilt (M6).",
-    ),
-    Flag(
         "ISOEXEC_GDN_FLA_BACKWARD",
         "0",
         ("trainer",),
@@ -551,14 +509,6 @@ FLAGS: List[Flag] = [
         (TRAIN,),
         notes="TRAIN allowlist only; read trainer-side. Empty means the installed ``fla`` package is used "
         "instead of a source tree; set it only to point at a checkout that is not on sys.path.",
-    ),
-    Flag(
-        "ISOEXEC_GDN_FUSED_OUTNORM",
-        "0",
-        ("engine",),
-        "fused gated out-norm (engine-only, bitwise-equal)",
-        DEPLOYMENT,
-        (TRAIN,),
     ),
     Flag(
         "FLA_TILELANG",
@@ -585,21 +535,6 @@ FLAGS: List[Flag] = [
         "ETP-invariant MoE fc2 leaf-tree (contract constant)",
         FUNCTION,
         (TRAIN, ENGINE),
-    ),
-    Flag(
-        "ISOEXEC_MOE_BLOCK_M",
-        "",
-        ("both",),
-        "fixed BLOCK_SIZE_M for expert GEMMs (pinned constant)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="MUST be a fixed per-process constant, never token-count-derived. DEPLOYMENT, not FUNCTION "
-        "(reclassified 2026-09-05): `moe_fused_experts._bi_config` argues that BLOCK_SIZE_K sets the fp32 "
-        "accumulation ORDER and BLOCK_SIZE_N is an output-column split, while M is neither -- each output "
-        "element runs its own K-loop, so moving M relabels which program owns a row and nothing else. It is "
-        "deliberately excluded from the pinned block tuple the contract compares, and that file says outright "
-        "that trainer and engine MAY legitimately differ here. A FUNCTION label on a knob the code argues is "
-        "bitwise-neutral is a record contradicting its own mechanism.",
     ),
     Flag(
         "ISOEXEC_MOE_PERMUTE_SORT",
@@ -630,55 +565,12 @@ FLAGS: List[Flag] = [
         (TRAIN,),
     ),
     Flag(
-        "ISOEXEC_MOE_FUSED_BLOCKMAP",
-        "0",
-        ("engine",),
-        "fused expert block map (integer, no fp)",
-        DEPLOYMENT,
-        (TRAIN,),
-    ),
-    Flag(
         "ISOEXEC_MOE_COMBINE_SORT",
         "0",
         ("engine",),
         "stable counting-sort combine (integer permutation)",
         DEPLOYMENT,
         (TRAIN,),
-    ),
-    Flag(
-        "ISOEXEC_MOE_ROUTER_SCORE",
-        "0",
-        ("engine",),
-        "one-kernel pre-transform score function + expert-bias add",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="DEPLOYMENT because every operation is a single correctly-rounded fp32 primitive on one element (the "
-        "non-FTZ sigmoid / sqrt / log1p from core.triton_nonftz), so there is no association order to get "
-        'wrong. Serves the property "score function is an elementwise pre-selection map", not a model; engine- '
-        "only on marked instances, admitted per shape against megatron own function.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_ROUTER_TAIL",
-        "0",
-        ("engine",),
-        "one-kernel normalisation tail (eps + divide + scale) fused into the dense build",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="The denominator is an INPUT: ATen row-sum runs unchanged upstream and its output is consumed, never "
-        "re-associated -- that is what separates this from a re-associated normalisation. Three roundings, each "
-        "with one correct answer: IEEE add, div.rn.f32 via inline PTX, IEEE mul. With no denominator, eps or "
-        "scale it reduces to the dense-scatter kernel, which is asserted rather than claimed.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_PERMUTE_INDEX_1K",
-        "0",
-        ("engine",),
-        "counting-sort index build in ONE kernel (counts folded into the permute pass)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Requires ISOEXEC_MOE_PERMUTE_SORT (or _ROUTER_O2) to select the counting sort at all -- this only "
-        "chooses which form of it runs -- and refuses above a size bound, falling back to the two-kernel form. "
-        "Integer-exact and order-free; the probs are gathered, never arithmetic-ed.",
     ),
     Flag(
         "ISOEXEC_MOE_COMBINE_SORT_BLOCK_P",
@@ -713,14 +605,6 @@ FLAGS: List[Flag] = [
         (TRAIN,),
     ),
     Flag("ISOEXEC_MOE_COMBINE_WARPS", "4", ("engine",), "combine warps (neutral)", DEPLOYMENT, (TRAIN,)),
-    Flag(
-        "ISOEXEC_MOE_FUSED_LEAFTREE",
-        "1",
-        ("engine",),
-        "in-kernel fc2 leaf tree (engine-only)",
-        DEPLOYMENT,
-        (TRAIN,),
-    ),
     Flag(
         "ISOEXEC_MOE_COMBINE_FOLD_ROUND",
         "0",
@@ -764,20 +648,6 @@ FLAGS: List[Flag] = [
         notes="Swaps xp[tile_idx, row_idx] for index_copy_ / index_select.",
     ),
     Flag(
-        "ISOEXEC_MOE_CHUNK_SORT",
-        "0",
-        ("both",),
-        "megatron's sort_chunks_by_idxs cat-loop replaced by ONE row gather (bitwise fwd AND bwd; "
-        "admitted per shape on live operands)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="The chunk reordering is a bijection on rows, so the identical bytes come out of one 1-D index_select, "
-        "and because the map is bijective the VJP is the inverse gather rather than an index_add_ -- "
-        "deliberately, since a scatter-add formulation flips signed zeros. Admitted per (splits, hidden, dtype, "
-        "rows) at first use on the live operands: forward bits, row provenance against a marker, backward bits, "
-        "round-trip bijectivity, determinism. A failing key runs megatron cat and no bits move.",
-    ),
-    Flag(
         "ISOEXEC_MOE_WEIGHT_CACHE",
         "1",
         ("both",),
@@ -803,7 +673,7 @@ FLAGS: List[Flag] = [
         "cat/stack would have. Off restores the exact torch.stack expression. Packing is REFUSED unless every "
         "expert parameter privately owns its whole storage, so a DDP / distributed-optimizer / FSDP bucket is "
         "never severed (A41); a break is observed by the moe_fused_weights mutation epoch and falls back to "
-        "torch.stack, and a re-pack is licensed once per weight sync. See ops/moe/packed_experts.py.",
+        "torch.stack, and a re-pack is licensed once per weight sync. See ops/moe_sm90/packed_experts.py.",
     ),
     Flag(
         "ISOEXEC_MOE_TILE_CAP",
@@ -1142,19 +1012,6 @@ FLAGS: List[Flag] = [
         "latency saturates long before memory does.",
     ),
     Flag(
-        "ISOEXEC_NCCL_PREWARM",
-        "0",
-        ("trainer",),
-        "force every trainer NCCL communicator to allocate at init_model (memory accounting)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="NCCL allocates lazily per communicator AND per transport, so under colocate_all the trainer "
-        "communicators appear after vLLM has sized its KV pool. This fires every collective type on every "
-        "megatron group at the end of init_model so the cost is paid once, up front, and printed as an input to "
-        "the memory budget. Bitwise-neutral -- it only touches scratch buffers -- and firing one all_reduce is "
-        "not enough.",
-    ),
-    Flag(
         "ISOEXEC_ENGINE_NCCL_UNPIN",
         "0",
         ("engine",),
@@ -1272,45 +1129,8 @@ FLAGS: List[Flag] = [
         "widened from and widening back on arrival reproduces the gathered fp32 buffer exactly. Both the "
         "forward and the backward recompute call sites declare the source dtype.",
     ),
-    Flag(
-        "ISOEXEC_EXACT_SAMPLED_LOGPROBS",
-        "0",
-        ("trainer",),
-        "the scoring-only IsoExec logprob head gathers the sampled raw target before the required "
-        "full-vocabulary buffer is overwritten, fuses fp32 sub+exp, and never materializes the "
-        "local-vocabulary logprob tensor",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Reached only from the scoring-only logprob head (inference_only=True). The full-vocabulary all_gather, "
-        "amax, fp32 sum tree, log and sampled arithmetic are retained exactly; the twin removes one full- "
-        "vocabulary pass by fusing sub and exp, captures the sampled raw value before the buffer is "
-        "overwritten, and drops the local-shard result passes and the selected-value all_reduce.",
-    ),
-    Flag(
-        "ISOEXEC_EXACT_VOCAB_PIPELINE",
-        "0",
-        ("trainer",),
-        "scoring-only exact sampled-logprob path gathers low-precision vocabulary shards to one "
-        "TP owner in rank order and broadcasts only the sampled FP32 result",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Read only inside the exact-sampled path after its unanimous admission. The owner reconstructs the same "
-        "rank-ordered fp32 full row and runs the existing amax / fused sub-exp / sum / log schedule, so no "
-        "floating reduction is distributed; the size dispatch keeps the replicated all-gather below a wire-size "
-        "threshold and selects owner A2A above it.",
-    ),
     # MLA.
     # Backward tuning knobs: trainer-only, and the backward carries no bitwise contract.
-    Flag(
-        "ISOEXEC_MOE_BWD_POINTWISE_ROWS",
-        "16384",
-        ("trainer",),
-        "analytic expert VJP pointwise row chunk size (backward-only)",
-        DIAGNOSTIC,
-        (TRAIN,),
-        notes="Backward-only chunk size; larger routed batches stay bounded to this many rows per fp32 temporary "
-        "chunk.",
-    ),
     # Shipping-path kill switches and off-by-default alternatives.
     Flag(
         "ISOEXEC_GDN_PADDED_DECODE",
@@ -1372,28 +1192,6 @@ FLAGS: List[Flag] = [
     # only the launcher process. Every governed env read owes an entry here.
     #
     # Trainer-side kill switches read inside the policy actor.
-    Flag(
-        "ISOEXEC_VARLEN_ATTN",
-        "1",
-        ("trainer",),
-        "LOCAL-SPEC path: swap the trainer's core_attention to the torch varlen_attn kernel the "
-        "engine uses (num_splits=1, causal via window=(-1,0))",
-        FUNCTION,
-        (TRAIN,),
-        notes="Reachable only under LOCAL_SPEC=1. The local-spec default is torch SDPA, a different kernel that "
-        "leaves large per-token rollout-vs-train outliers; this swap is what drives the bitwise arm abs_diff to "
-        "0.",
-    ),
-    Flag(
-        "ISOEXEC_SPEC_PROVIDER",
-        "0",
-        ("trainer",),
-        "generic IsoExec spec provider (subclasses LocalSpecProvider) instead of the hand-built spec",
-        FUNCTION,
-        (TRAIN,),
-        notes="Read in the policy actor. Its CPU-level claim is the strongest available offline, so the live gate is "
-        "what promotes it -- which requires that a launch shell can turn it on.",
-    ),
     Flag(
         "ISOEXEC_MOE_INDEXED_BMM_DW_ELEMS",
         "268435456",
@@ -1669,8 +1467,6 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_BWD_COMPILE_LEDGER",
     "ISOEXEC_BWD_COMPILE_ROLE",
     "ISOEXEC_COMPILE",
-    "ISOEXEC_EXACT_SAMPLED_LOGPROBS",
-    "ISOEXEC_EXACT_VOCAB_PIPELINE",
     "ISOEXEC_GDN",
     "ISOEXEC_GDN_ANALYTIC_CONV_BWD",
     "ISOEXEC_GDN_CHUNKED_PREFILL",
@@ -1685,7 +1481,6 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_GDN_CPR_SLEEP",
     "ISOEXEC_GDN_FLA_BACKWARD",
     "ISOEXEC_GDN_FUSED_CONV_BWD",
-    "ISOEXEC_GDN_FUSED_OUTNORM",
     "ISOEXEC_GDN_FUSED_SPLIT",
     "ISOEXEC_GDN_GROUP_ALIAS",
     "ISOEXEC_GDN_KERNEL",
@@ -1697,7 +1492,6 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_GDN_PIN_CONFIGS",
     "ISOEXEC_GDN_SEQ_META_CACHE",
     "ISOEXEC_GDN_SLOT_MAP_SIZE",
-    "ISOEXEC_LOCAL_SPEC",
     "ISOEXEC_LOGPROB_GATHER_BF16_WIRE",
     "ISOEXEC_MM_CUBLASLT",
     "ISOEXEC_MM_FWD_ONLY",
@@ -1705,10 +1499,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MM_TILES",
     "ISOEXEC_MM_TILES_DECODE_BUCKET",
     "ISOEXEC_MODEL_PATH",
-    "ISOEXEC_MOE_BLOCK_M",
     "ISOEXEC_MOE_BMM_MAX_ELEMS",
-    "ISOEXEC_MOE_BWD_POINTWISE_ROWS",
-    "ISOEXEC_MOE_CHUNK_SORT",
     "ISOEXEC_MOE_COMBINE_BLOCK_H",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND",
     "ISOEXEC_MOE_COMBINE_SORT",
@@ -1722,25 +1513,20 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MOE_FC2_INGEMM_STAGES",
     "ISOEXEC_MOE_FC2_INGEMM_WARPS",
     "ISOEXEC_MOE_FLAT_STAGE",
-    "ISOEXEC_MOE_FUSED_BLOCKMAP",
     "ISOEXEC_MOE_FUSED_EPILOGUE",
     "ISOEXEC_MOE_FUSED_EPILOGUE_TRAINER",
     "ISOEXEC_MOE_FUSED_LEAFCOMBINE",
-    "ISOEXEC_MOE_FUSED_LEAFTREE",
     "ISOEXEC_MOE_INDEXED_BMM",
     "ISOEXEC_MOE_INDEXED_BMM_DW_ELEMS",
     "ISOEXEC_MOE_LEAFCOMBINE_BLOCK",
     "ISOEXEC_MOE_OC_ROWS32",
     "ISOEXEC_MOE_OC_WIRE_STAGE",
     "ISOEXEC_MOE_PACKED_EXPERTS",
-    "ISOEXEC_MOE_PERMUTE_INDEX_1K",
     "ISOEXEC_MOE_PERMUTE_SORT",
     "ISOEXEC_MOE_PIK_BF16_WIRE",
     "ISOEXEC_MOE_PIK_FC2",
     "ISOEXEC_MOE_PIK_OWNER_COMBINE",
     "ISOEXEC_MOE_ROUTER_O2",
-    "ISOEXEC_MOE_ROUTER_SCORE",
-    "ISOEXEC_MOE_ROUTER_TAIL",
     "ISOEXEC_MOE_STATIC_DECODE",
     "ISOEXEC_MOE_STATIC_MAX_ROWS",
     "ISOEXEC_MOE_TILE_CAP",

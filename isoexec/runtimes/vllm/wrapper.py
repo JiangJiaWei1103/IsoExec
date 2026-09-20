@@ -503,107 +503,47 @@ def gather_vocab(logits_local: torch.Tensor, group) -> torch.Tensor:
 def log_softmax_rowinv_full(
     logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0, *, group=None
 ):
-    """The engine's logprob chain as a callable: ``rowinv_full_logprobs`` (the same leaf-tree denominator
+    """The engine's logprob chain as a callable: ``logprobs_sm90.full_logprobs`` (the same denominator
     the V1 Sampler hook runs) on ``logits / T``, gathered at ``targets`` when given (A25: before any
     truncation). ``group`` is shard()'s vocab-parallel seam: the local shard is gathered to the full row
     first (the engine's sampler always sees the gathered row; leaf boundaries depend only on G). The live
     site in a vLLM worker is the Sampler hook; this binding serves harnesses."""
-    from ...ops.logprobs.rowinv import rowinv_full_logprobs
+    from ...ops.logprobs_sm90.integration import full_logprobs
 
     logits_fp32 = gather_vocab(logits_fp32, group)
     # The divide is the engines' divide, by a float32 tensor -- see common.stack.temperature_divide.
     x = temperature_divide(logits_fp32, temperature)
-    full = rowinv_full_logprobs(
-        x, src_dtype=x.dtype, reference=lambda: torch.log_softmax(x, dim=-1, dtype=torch.float32)
-    )
+    full = full_logprobs(x, src_dtype=x.dtype, reference=lambda: torch.log_softmax(x, dim=-1, dtype=torch.float32))
     if full is None:
-        raise RuntimeError("rowinv declined the full-row layout; refusing to serve silently different bits")
+        raise RuntimeError("logprobs_sm90 declined the full-row layout; refusing to serve silently different bits")
     if targets is None:
         return full
     return full.gather(-1, targets.to(torch.long).unsqueeze(-1)).squeeze(-1)
 
 
-def engine_fused_norm_rope(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
-    """Rebind ``rope.apply`` and the zero-centred norm sites to the fused engine twins, IN PLACE.
-
-    These four kernels are ours (``ops/rope/rope_fused``, ``ops/norms/fused_outnorm``); each declares
-    ``bitwise_equal_to`` the eager impl it replaces in its own ``_register.py``, and the contract's
-    engine half has always named them (``models/build_contract.py``: ``rope.apply`` and
-    ``norms.rms.*`` / ``norms.gated_out`` are ``_split(eager, fused)``). They stopped being bound
-    when the bridge died: their installers reach the engine by patching a megatron module and by a
-    mark stamped on ``freqs`` -- two seams a unified host has neither of. The table IS the seam here,
-    which is also why it is the right one: ``OpBinding.impl_id`` is what ``record_installs`` attests,
-    so binding through the table closes the fingerprint obligation and swapping the kernel behind a
-    monkeypatch would not.
-
-    ``norms.qk`` is deliberately left eager: the contract names ``eager_zero_centered`` on BOTH sides
-    there (``_qk_rule``), so fusing it would open a refusal rather than close one. (An arch whose rope
-    package fuses q/k norm + rope binds it instead, through ``bind_arch_impls``, on both hosts.)
-
-    Each binding keeps the eager callable as its shape fallback, so an unsupported width runs the
-    reference oracle's own function rather than a private transcription of it. Anything the arch
-    selects a package for is rebound over these by ``bind_arch_impls``, which runs last.
-    """
-    from ...ops.norms.fused_outnorm import (
-        engine_gated_out_zero_centered,
-        engine_rms_zero_centered,
-    )
-    from ...ops.rope.rope_fused import engine_rope_apply
-
-    if "rope.apply" in base:  # absent when the reference table's fused q/k norm already subsumed it
-        r = base["rope.apply"]
-        entries["rope.apply"] = OpBinding(engine_rope_apply(r.fn), "fused", pins=dict(r.pins or {}))
-    if cfg.norm != "rms_zero_centered":
-        # `fused` is the zero-centred kernel (`1.0 + weight` formed in registers) and `_norms_rule`
-        # names `eager_torch_rms` on BOTH sides for a plain-gamma model. Binding it there would run a
-        # different function AND open a refusal.
-        return
-    for op_id in ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final"):
-        b = base[op_id]
-        entries[op_id] = OpBinding(engine_rms_zero_centered(b.fn), "fused", pins=dict(b.pins or {}))
-    g = base["norms.gated_out"]
-    entries["norms.gated_out"] = OpBinding(engine_gated_out_zero_centered(g.fn), "fused", pins=dict(g.pins or {}))
-
-
 def engine_fused_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
-    """Bind the two MoE regions the contract's engine half has always named: ``moe.route_mechanics``
-    -> ``fused_o2`` and ``moe.expert_mlp`` -> ``fused``.
+    """Bind ``moe.route_mechanics`` -> ``fused_o2``, the MoE region the contract's engine half names.
 
-    Same class as ``engine_fused_norm_rope`` and closed the same way. Both kernels are in this tree
-    and both declare ``bitwise_equal_to`` the eager impl they replace; both stopped being bound when
-    the bridge died, because both installers reach the engine through a seam a unified host does not
-    have -- ``mark_engine_router_o2`` walks megatron ``router`` / ``token_dispatcher`` submodules,
-    and ``install_fused_experts`` rebinds ``SequentialMLP.forward`` and reads ``local_experts`` off
-    it. Neither exists on this path, so neither installer has a caller and no flag could turn them
-    on. The table is the seam, and it is the right one: ``OpBinding.impl_id`` is the string
-    ``record_installs`` attests, so a monkeypatch would move the kernel and leave the ledger red.
+    The kernel is in this tree and declares ``bitwise_equal_to`` the eager impl it replaces. Its old
+    installer walked megatron ``router`` / ``token_dispatcher`` submodules, a seam a unified host does
+    not have; the table is the seam, and ``OpBinding.impl_id`` is what ``record_installs`` attests.
 
-    ENGINE-ONLY BY CONSTRUCTION -- only the vLLM/SGLang wrapper builds this table -- which also
-    removes the hazard both installers were fenced against: neither kernel has an
+    ENGINE-ONLY BY CONSTRUCTION -- only the vLLM/SGLang wrapper builds this table: the kernel has no
     ``autograd.Function``, and a class-level rebind under ``VLLM_ENABLE_V1_MULTIPROCESSING=0`` would
     reach the trainer and sever the MoE backward while the forward-only gate stayed green.
 
-    Each binding keeps ``base[op].fn`` -- the reference oracle's own callable -- as its fallback, so
-    a shape either kernel declines runs the twin the manifest's ``bitwise_equal_to`` points at, bit
-    for bit, rather than a private transcription of it.
+    The binding keeps ``base[op].fn`` -- the reference oracle's own callable -- as its fallback, so a
+    shape the kernel declines runs the twin ``bitwise_equal_to`` points at, bit for bit.
 
     Skipped entirely for a dense config: a model with no MoE record has neither region in the table.
     """
-    if "moe.route_mechanics" not in base or "moe.expert_mlp" not in base:
+    if "moe.route_mechanics" not in base:
         return
-    from ...ops.moe.moe_fused_experts import engine_expert_mlp_fused
-    from ...ops.moe.moe_router_o2_kernel import engine_route_mechanics_o2
+    from ...ops.moe_sm90.moe_router_o2_kernel import engine_route_mechanics_o2
 
     m = base["moe.route_mechanics"]
     if m.impl_id != "sigmoid_noaux_bias_select":
         entries["moe.route_mechanics"] = OpBinding(engine_route_mechanics_o2(m.fn), "fused_o2", pins=dict(m.pins or {}))
-    e = base["moe.expert_mlp"]
-    # `leaves` is the ETP=1 fc2 leaf count the contract pins on this very entry; `shard()` divides it
-    # by ETP and hands the result back through the `n_leaves` seam at ETP>1.
-    leaves = int((e.pins or {}).get("leaves", 8))
-    entries["moe.expert_mlp"] = OpBinding(
-        engine_expert_mlp_fused(e.fn, default_leaves=leaves), "fused", pins=dict(e.pins or {})
-    )
 
 
 def engine_shared_expert_owner(eager_fn):
@@ -629,7 +569,7 @@ def engine_shared_expert_owner(eager_fn):
     import inspect
 
     from ...common.moe.layer import SharedExpertPartial
-    from ...ops.moe.moe_preamble_o12 import engine_shared_glu_epilogue
+    from ...ops.moe_sm90.moe_preamble_o12 import engine_shared_glu_epilogue
     from ..eager.host import (
         row_parallel_trainer,
         shared_expert_gate_score,
@@ -651,7 +591,7 @@ def engine_shared_expert_owner(eager_fn):
             if eager_takes_glu:
                 return eager_fn(x, gate, up, down, expert_gate, row_parallel=row_parallel, glu_epilogue=glu)
             return eager_fn(x, gate, up, down, expert_gate, row_parallel=row_parallel)
-        from ...ops.moe.moe_pik_combine_owner import stage_shared_partial
+        from ...ops.moe_sm90.moe_pik_combine_owner import stage_shared_partial
 
         h = shared_expert_glu(x, gate, up, epilogue=glu)
         T, H = int(h.shape[0]), int(down.shape[0])
@@ -666,14 +606,14 @@ def engine_shared_expert_owner(eager_fn):
 
 
 def engine_owner_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
-    """Bind ``moe.combine`` to the OWNER COMBINE (``ops/moe/moe_pik_combine_owner.engine_combine_owner``)
+    """Bind ``moe.combine`` to the OWNER COMBINE (``ops/moe_sm90/moe_pik_combine_owner.engine_combine_owner``)
     and ``moe.shared_expert`` to its owner-aware twin. Impl ids unchanged -- ``pik_leaf_tree`` and
     ``eager`` -- because the FUNCTION is unchanged: the same fixed leaf tree, the same k-order fp32
     fold, the same bf16 root round of the shared expert, the same single round of the sum, executed
     for each token by the rank that owns it instead of by every rank, over one symmetric-memory push
     instead of a [P,H] tree all-reduce plus a second all-reduce for the shared expert's fc2.
 
-    Same class as ``engine_fused_moe`` and closed the same way. The bridge ran this (its recipe set
+    Closed the same way as ``engine_fused_moe``. The bridge ran this (its recipe set
     ISOEXEC_MOE_PIK_OWNER_COMBINE=1 and MOE_SHARED_OWNER_FUSION=1), through two mcore instance
     seams a unified host does not have -- a dispatcher mark the ``combine`` wrapper looked for, and a
     ``SharedExpertMLP.forward`` rebind that stashed the shared partial on that dispatcher. Both died
@@ -689,7 +629,7 @@ def engine_owner_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
     trees. ``OpBinding.impl_id`` is what ``record_installs`` attests; the pins say where the trees run."""
     if "moe.combine" not in base or "moe.expert_mlp" not in base:
         return
-    from ...ops.moe.moe_pik_combine_owner import engine_combine_owner
+    from ...ops.moe_sm90.moe_pik_combine_owner import engine_combine_owner
 
     c = base["moe.combine"]
     entries["moe.combine"] = OpBinding(
@@ -711,12 +651,10 @@ def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None =
     """``base`` (the reference host's table) with the engine seams: ``conv.short`` leaves the table
     (``gdn.core`` SUBSUMES it -- the cpr state machine owns the conv, its state, and the core), the two
     seam ops become per-layer placeholders until ``bind()``, the head-slice / log_softmax stages
-    take their engine impl ids, the rope / zero-centred-norm sites (``engine_fused_norm_rope``)
-    and the two MoE sites (``engine_fused_moe``) take the fused engine kernels the contract names,
+    take their engine impl ids, ``moe.route_mechanics`` takes the fused router (``engine_fused_moe``),
     and ``moe.combine`` / ``moe.shared_expert`` take the owner combine (``engine_owner_moe``)."""
     C = chunk_size if chunk_size is not None else (cpr_chunk_size(cfg) if gdn_rows(cfg) else None)
     entries = {k: base[k] for k in base.op_ids() if k not in ("conv.short", "gdn.l2norm", "gdn.gating")}
-    engine_fused_norm_rope(entries, base, cfg)
     engine_fused_moe(entries, base, cfg)
     engine_owner_moe(entries, base, cfg)
     entries["attention.core.gqa"] = OpBinding(
@@ -729,8 +667,7 @@ def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None =
         pins={"kernel": "cpr", "state": "cpr_pool", "chunk_size": C, "ssm_state_dtype": "fp32"},
     )
     entries["logprobs.lm_head_slice"] = OpBinding(lm_head_slice_sampled_rows, "sampled_rows")
-    lp = base["logprobs.log_softmax"]
-    entries["logprobs.log_softmax"] = OpBinding(log_softmax_rowinv_full, "rowinv_leaftree", pins=dict(lp.pins))
+    entries["logprobs.log_softmax"] = OpBinding(log_softmax_rowinv_full, "aten_reference")
     # LAST: the engine seams above rebuild their entries from scratch and would overwrite a retag.
     # The same seam the trainer calls (eager/host.trainer_op_table), so both tables name one recipe;
     # the callables stay the engine's, which resolve the rebound kernels at call time.
@@ -815,7 +752,7 @@ def state_layer_cls():
 
         def get_state_shape(self):
             if self.min_pages:
-                from ...ops.gdn.gdn_ops import GDN_CPR_MIN_STATE_SHAPES
+                from ...ops.gdn_sm90.gdn_ops import GDN_CPR_MIN_STATE_SHAPES
 
                 return GDN_CPR_MIN_STATE_SHAPES
             return (self.projection.conv_shape, self.projection.ssm_shape)
@@ -842,8 +779,8 @@ def state_layer_cls():
             from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
             from ...ops._dispatch import selected
-            from ...ops.gdn.gdn_cpr_state import build_cpr_gdn
-            from ...ops.gdn.gdn_sm90_state import build_sm90_gdn
+            from ...ops.gdn_sm90.gdn_cpr_state import build_cpr_gdn
+            from ...ops.gdn_sm90.gdn_sm90_state import build_sm90_gdn
 
             # On sm90 the pool is the token recurrence's -- running fp32 state + conv window and
             # nothing else (no entry chain, no open-chunk buffers, no boundary resync). Same
@@ -1113,7 +1050,7 @@ def _check_vllm_surface() -> None:
 
 
 def _min_pages() -> bool:
-    from ...ops.gdn.gdn_ops import gdn_cpr_min_pages
+    from ...ops.gdn_sm90.gdn_ops import gdn_cpr_min_pages
 
     return bool(gdn_cpr_min_pages())
 
@@ -1130,7 +1067,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config):
         if _min_pages():
-            from ...ops.gdn.gdn_ops import GDN_CPR_MIN_STATE_SHAPES
+            from ...ops.gdn_sm90.gdn_ops import GDN_CPR_MIN_STATE_SHAPES
 
             return GDN_CPR_MIN_STATE_SHAPES
         cfg = model_config_for(vllm_config.model_config.model)
@@ -1188,8 +1125,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
         # api.register reaches this constructor without the legacy environment-
         # gated general plugin. Lazy MoE packing still must use the native
         # weights pool, or it duplicates pinned allocations and survives sleep.
-        from ...ops.moe.moe_fused_weights import alloc_sleepable
-        from ...ops.moe.param_storage import set_buffer_allocator
+        from ...ops.moe_sm90.moe_fused_weights import alloc_sleepable
+        from ...ops.moe_sm90.param_storage import set_buffer_allocator
 
         set_buffer_allocator(alloc_sleepable)
 
@@ -1288,7 +1225,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         cache_config = vc.cache_config
         gdn = gdn_rows(self.cfg)
         if gdn:
-            from ...ops.gdn.gdn_batch_invariant import (
+            from ...ops.gdn_sm90.gdn_batch_invariant import (
                 pin_fla_autotune_configs,
                 pin_gdn_rmsnorm_rows_per_block,
             )

@@ -55,17 +55,17 @@ These reports are evidence scoped to the inspected sources and configurations. P
 
 ## Reproducible investigation tools
 
-Source-only harnesses and the production launcher are retained under [tools/validation/refusal_investigation](../../../tools/validation/refusal_investigation/):
+Source-only harnesses and the production launcher are retained under [isoexec/debug/tools/refusal_investigation](../../../isoexec/debug/tools/refusal_investigation/):
 
-- [Full-model backward probe](../../../tools/validation/refusal_investigation/full_model_backward_probe.py) and [launcher](../../../tools/validation/refusal_investigation/run-full-model-backward.sh).
-- [Actual MoE backward probe](../../../tools/validation/refusal_investigation/moe_backward_probe.py) and [launcher](../../../tools/validation/refusal_investigation/run-moe-backward-probe.sh).
-- [Native optimizer probe](../../../tools/validation/refusal_investigation/optimizer_pipeline_probe.py) and [launcher](../../../tools/validation/refusal_investigation/run_optimizer_probe.sh).
-- [Trainer update diagnostic probe](../../../tools/validation/refusal_investigation/trainer_update_probe.py).
-- [CPU fused Adam probe](../../../tools/validation/refusal_investigation/cpu_adam_probe.py).
-- [Native router dW probe](../../../tools/validation/refusal_investigation/router_dw_probe.py).
-- [Source-fragment dump GPU control](../../../tools/validation/refusal_investigation/source_dump_gpu.py).
-- [Reference 4jb7eaem configuration](../../../tools/validation/refusal_investigation/baseline-4jb7eaem.json).
-- [Production launcher](../../../tools/validation/refusal_investigation/run-production.sh), which defaults to repository source, private external build directories and a short external temporary path. It supports `--prepare-only`; copying this launcher is not a production launch or validation result.
+- [Full-model backward probe](../../../isoexec/debug/tools/refusal_investigation/full_model_backward_probe.py) and [launcher](../../../isoexec/debug/tools/refusal_investigation/run-full-model-backward.sh).
+- [Actual MoE backward probe](../../../isoexec/debug/tools/refusal_investigation/moe_backward_probe.py) and [launcher](../../../isoexec/debug/tools/refusal_investigation/run-moe-backward-probe.sh).
+- [Native optimizer probe](../../../isoexec/debug/tools/refusal_investigation/optimizer_pipeline_probe.py) and [launcher](../../../isoexec/debug/tools/refusal_investigation/run_optimizer_probe.sh).
+- [Trainer update diagnostic probe](../../../isoexec/debug/tools/refusal_investigation/trainer_update_probe.py).
+- [CPU fused Adam probe](../../../isoexec/debug/tools/refusal_investigation/cpu_adam_probe.py).
+- [Native router dW probe](../../../isoexec/debug/tools/refusal_investigation/router_dw_probe.py).
+- [Source-fragment dump GPU control](../../../isoexec/debug/tools/refusal_investigation/source_dump_gpu.py).
+- [Reference 4jb7eaem configuration](../../../isoexec/debug/tools/refusal_investigation/baseline-4jb7eaem.json).
+- [Production launcher](../../../isoexec/debug/tools/refusal_investigation/run-production.sh), which defaults to repository source, private external build directories and a short external temporary path. It supports `--prepare-only`; copying this launcher is not a production launch or validation result.
 
 ## External artifact locations
 

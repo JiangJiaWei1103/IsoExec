@@ -19,15 +19,18 @@ def test_declarations():
         "norms.rms.pre_mlp",
         "norms.rms.final",
         "norms.mla",
+        "norms.qk",
         "norms.gated_out",
         "norms_sm90.add_rms",
     }
+    SM90 = {RMS_IMPL, GATED_IMPL, "cuda_v1"}
     for op in reg.ops.values():
         for impl in op.impls.values():
-            assert impl.version == VERSION
             assert impl.supported_archs == frozenset({"sm90"})
-            # a class of one: recipe v1 reproduces no other impl's bits, so it claims no twin
-            assert not impl.twin_class
+            if impl.impl_id in SM90:
+                assert impl.version == VERSION
+                # a class of one: recipe v1 reproduces no other impl's bits, so it claims no twin
+                assert not impl.twin_class
 
 
 def test_recipe_widths():

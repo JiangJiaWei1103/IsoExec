@@ -1,22 +1,23 @@
-"""Registry declarations for norms_sm90 (declarations only; no behaviour).
+"""Registry declarations for RMS, q/k, gated and standalone SM90 norms.
 
-Adds impls to EXISTING ops, so it registers after the ``attention`` (``norms.mla``) and ``norms``
-families (``core/registry_build._FAMILIES``):
+This module owns the RMS-stage, q/k and gated-out ops and their eager references.
+It adds ``sm90_rms_v1`` to the RMS stages and ``norms.mla`` (declared by attention),
+and ``sm90_gated_v1`` to gated-out. These SM90 recipes have no twin classes: they
+claim no bitwise equality with the eager references. The q/k eager declaration is
+extended separately by ``rope_sm90``'s fused norm/rope implementation.
 
-* ``norms.rms.{pre_attn,pre_mlp,final}:sm90_rms_v1`` and ``norms.mla:sm90_rms_v1`` -- recipe v1
-  (README.md): per-row fp32 sum of squares folded as L lane chains + butterfly (L, K fixed by N),
-  correctly rounded ``div``/``add``/``rsqrt``, ``y = rnd_bf16((x * rstd) * g)`` with ``g = w`` or
-  ``1 + w`` formed in fp32. A class of one: no twin claim against the eager / fused (quack / Triton)
-  impls, whose bits it does not reproduce.
-* ``norms.gated_out:sm90_gated_v1`` -- the same row recipe times ``silu(z) = z / (1 + expf(-z))`` in
-  fp32, one RN narrowing. A class of one.
-* ``norms_sm90.add_rms`` -- standalone fused residual add + norm (``h = rnd_bf16(x + r)``, then
-  ``sm90_rms_v1`` on ``h``); no table seam uses it yet.
+RMS recipe v1 folds each row's fp32 sum of squares through lane chains and a
+butterfly (lane count and chain length fixed by width), then correctly rounded
+div/add/rsqrt and ``rnd_bf16((x * rstd) * g)``, with fp32 ``g = w`` or ``1 + w``.
+Gated RMS multiplies by fp32 ``silu(z) = z / (1 + expf(-z))`` before one RN narrowing.
+``norms_sm90.add_rms`` declares standalone residual add plus RMS:
+``h = rnd_bf16(x + r)`` followed by the same row recipe.
 
-Pins: only the norm ``convention``. Execution-plan choices (rows per CTA, threads per CTA, grid, graph
-shape; everything in the backward) are proved free by the battery and are not pins. Changing the row
-recipe (``csrc/plan.h::fwd_lanes`` or ``csrc/fwd.cuh``) requires a version bump.
+Gamma convention is the host pin. Execution-plan choices are not pins; the tests
+cover their invariance. Changing ``csrc/plan.h::fwd_lanes`` or the rounding schedule
+in ``csrc/fwd.cuh`` requires a recipe version bump.
 """
+
 
 from __future__ import annotations
 
@@ -42,9 +43,32 @@ HAZARDS = (
 
 def _op(reg, name):
     return reg.get_op(name) if reg.has_op(name) else reg.register_op(OpSpec(name=name))
+RMS_STAGES = ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final")
+_ZC = {"convention": "rms_zero_centered"}
+_GATED = {"convention": "gated_rms_zero_centered"}
 
 
 def register(reg) -> None:
+    for stage in RMS_STAGES:
+        reg.register_op(
+            OpSpec(name=stage)
+            .add_impl(
+                ImplSpec(impl_id="eager_zero_centered", version=1, supported_archs=_SM90, pins=dict(_ZC))
+            )
+            # The plain-gamma form. A DIFFERENT function from the zero-centred one, so a class of
+            # one: nothing is proved bitwise-equal to it and nothing may be substituted for it.
+            .add_impl(ImplSpec(impl_id="eager_torch_rms", version=1, supported_archs=_SM90))
+        )
+    reg.register_op(
+        OpSpec(name="norms.qk").add_impl(
+            ImplSpec(impl_id="eager_zero_centered", version=1, supported_archs=_SM90, pins=dict(_ZC))
+        )
+    )
+    reg.register_op(
+        OpSpec(name="norms.gated_out").add_impl(
+            ImplSpec(impl_id="eager", version=1, supported_archs=_SM90, pins=dict(_GATED))
+        )
+    )
     for stage in ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final"):
         _op(reg, stage).add_impl(
             ImplSpec(

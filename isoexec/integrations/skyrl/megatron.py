@@ -253,7 +253,7 @@ def check_optimizer_update(worker, phase):
 
     if os.environ.get("ISOEXEC_REFUSAL_UPDATES", "0") != "1":
         return None
-    from isoexec.refusal.trainer_update import check_update
+    from isoexec.debug.refusal.trainer_update import check_update
 
     from .scoring import _find_isoexec_stage
 

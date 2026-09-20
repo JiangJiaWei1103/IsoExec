@@ -19,7 +19,7 @@ The old receipt code treated the kernel's literal ` (deleted)` suffix as part of
 
 ## Receipt and replay changes
 
-[Bundle provenance](../../../../isoexec/refusal/bundle.py:57) now groups `/proc/self/maps` segments by **pathname, device and inode**. It keeps each mapping identity, including simultaneous old/new versions at one pathname. For each identity it:
+[Bundle provenance](../../../../isoexec/debug/refusal/bundle.py:57) now groups `/proc/self/maps` segments by **pathname, device and inode**. It keeps each mapping identity, including simultaneous old/new versions at one pathname. For each identity it:
 
 - Opens the pathname and verifies the opened device/inode against the mapping.
 - If necessary, tries `/proc/self/map_files/<range>` and existing open descriptors for the original inode.
@@ -28,7 +28,7 @@ The old receipt code treated the kernel's literal ` (deleted)` suffix as part of
 
 The existing `extensions` path/digest dictionary remains for unambiguous verified entries. The new `extension_provenance.libraries` list is authoritative for individual mappings. `complete` is false for any unavailable original or distinct verified versions at one pathname; `conflicting_paths` identifies the latter. The bundle's aggregate `extension_provenance_complete` also accounts for saved engine receipts, not just the driver's current libraries.
 
-An incomplete receipt is persisted without turning a clean generation into a diagnostic exception. [Replay](../../../../isoexec/refusal/replay.py:20) refuses incomplete or conflicting recorded/current provenance unless `--force` is explicitly supplied. Override results retain the errors. Existing manifests containing only the legacy extension digest dictionary remain supported. Two different inodes with identical binary bytes are retained separately and do not create a false version conflict.
+An incomplete receipt is persisted without turning a clean generation into a diagnostic exception. [Replay](../../../../isoexec/debug/refusal/replay.py:20) refuses incomplete or conflicting recorded/current provenance unless `--force` is explicitly supplied. Override results retain the errors. Existing manifests containing only the legacy extension digest dictionary remain supported. Two different inodes with identical binary bytes are retained separately and do not create a false version conflict.
 
 This is provenance of the backing ELF file, not a checksum of relocated executable pages or arbitrary live process memory. It does not claim that hashing an ELF proves the runtime's numerical behavior.
 
@@ -49,7 +49,7 @@ A search of the installed Triton package finds no other NVIDIA `compile_module_f
 
 ## Validation
 
-Focused CPU suite: **32 passed in 9.05 seconds**, covering existing bundle/replay behavior plus nine new cases in [test_extension_provenance.py](../../../../isoexec/refusal/tests/test_extension_provenance.py). The cases use actual Linux `mmap`, `unlink` and atomic `os.replace`, with controlled descriptors and map-file permission denial. They cover:
+Focused CPU suite: **32 passed in 9.05 seconds**, covering existing bundle/replay behavior plus nine new cases in [test_extension_provenance.py](../../../../isoexec/debug/refusal/tests/test_extension_provenance.py). The cases use actual Linux `mmap`, `unlink` and atomic `os.replace`, with controlled descriptors and map-file permission denial. They cover:
 
 - Unchanged mapped-file hashing and exact original-byte recovery after replacement through a retained descriptor.
 - Unlinked/replaced inaccessible originals, including a previously cached digest, remaining explicitly unavailable.
@@ -63,8 +63,8 @@ A fresh CPU process also collected **90 mapped libraries, complete=true, zero co
 ```bash
 CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 \
   /mnt/local_store/isoexec-build-clean/envs/core/bin/python -m pytest \
-  isoexec/refusal/tests/test_extension_provenance.py \
-  isoexec/refusal/tests/test_bundle.py isoexec/refusal/tests/test_replay.py \
-  --confcutdir=isoexec/refusal/tests -p no:cacheprovider \
+  isoexec/debug/refusal/tests/test_extension_provenance.py \
+  isoexec/debug/refusal/tests/test_bundle.py isoexec/debug/refusal/tests/test_replay.py \
+  --confcutdir=isoexec/debug/refusal/tests -p no:cacheprovider \
   --basetemp=/mnt/local_store/refusal-work-20260919/extension-provenance-pytest-final -q
 ```

@@ -14,7 +14,7 @@ Three things live here, all host-side and free of model math:
 * **The two bindings.** ``PagedAttentionBinding`` runs vLLM's paged attention (the CUSTOM varlen-ns1
   backend, ``ops/attention/varlen_backend.py``) through the exact seam vLLM's own ``Attention.forward``
   uses -- KV-cache write + ``unified_attention_with_output`` -- into a CALLER-ALLOCATED ``out`` (A12
-  narrowing). ``CprStatePoolBinding`` exposes the cpr state machine's pools (``ops/gdn/gdn_cpr_state``)
+  narrowing). ``CprStatePoolBinding`` exposes the cpr state machine's pools (``ops/gdn_sm90/gdn_cpr_state``)
   through the ``StatePoolBinding`` read/write protocol, keyed by layer_ref and state name.
 
 Importing this module has no side effects (A20); vLLM is imported lazily inside the functions that

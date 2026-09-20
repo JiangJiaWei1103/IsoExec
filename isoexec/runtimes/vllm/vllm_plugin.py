@@ -31,14 +31,14 @@ def register() -> None:
         return
     _installed = True
 
-    # Aliased expert-weight buffers (ops/moe/moe_fused_weights.py and ops/moe/packed_experts.py)
+    # Aliased expert-weight buffers (ops/moe_sm90/moe_fused_weights.py and ops/moe_sm90/packed_experts.py)
     # must come from vLLM's sleepable CuMem pool: a plain torch.empty lands outside it, so level-1
     # sleep cannot offload the expert weights and they stay resident through the whole training
     # window. That policy needs `vllm.device_allocator.cumem`, which `common/` may not import, so it
     # is injected here rather than called -- and here rather than at either module's import, because
     # a layer packs on its FIRST forward and neither module is guaranteed to be imported by then.
-    from ...ops.moe.moe_fused_weights import alloc_sleepable
-    from ...ops.moe.param_storage import set_buffer_allocator
+    from ...ops.moe_sm90.moe_fused_weights import alloc_sleepable
+    from ...ops.moe_sm90.param_storage import set_buffer_allocator
 
     set_buffer_allocator(alloc_sleepable)
 

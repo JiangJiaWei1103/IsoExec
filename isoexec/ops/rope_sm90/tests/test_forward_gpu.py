@@ -114,7 +114,7 @@ def test_qk_norm_rope_matches_recipe(dtype, wdtype, d, rot, zc):
 def test_recipe_is_not_the_old_recipe():
     """Version bump witness: rope_sm90 v1 bits differ from rope.apply eager (bf16 three rounds)."""
     from isoexec.common.rope import rotary_freqs
-    from isoexec.ops.rope.rope_reference import rope_apply_eager
+    from isoexec.ops.rope_sm90.rope_reference import rope_apply_eager
 
     tab = table(1e7, 64, 70000)
     T = 512

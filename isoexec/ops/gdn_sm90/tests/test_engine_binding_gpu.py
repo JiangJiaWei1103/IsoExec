@@ -4,7 +4,7 @@
 trainer forward, for every execution plan, split point and batch composition. What it does not touch
 is the two-host binding path -- the trainer's ``gdn.core`` callable
 (``runtimes/eager/host.gdn_core_native_cpr`` on the arch that selects this family) against the engine's state
-machine (``ops/gdn/gdn_sm90_state.Sm90GDN``), at DIFFERENT tensor-parallel degrees. That is this file.
+machine (``ops/gdn_sm90/gdn_sm90_state.Sm90GDN``), at DIFFERENT tensor-parallel degrees. That is this file.
 
 Production geometry (Qwen3.5-35B-A3B: ``linear_num_key_heads`` 16, ``linear_num_value_heads`` 32,
 both head dims 128, conv width 4):
@@ -20,7 +20,7 @@ they leave in the pool, are BITWISE the trainer rank's.
 ``y = 1.0 * x[t]`` exactly, on both the varlen and the single-token form). That is what isolates the
 wiring under test: the engine's prefill conv (``causal_conv1d_fn``) and its decode conv
 (``causal_conv1d_update``) are NOT bitwise each other in general -- that pair is a separate claim of
-the ``gdn.cpr`` twin class, proved by ``ops/gdn/tests``' conv battery -- and letting it into these
+the ``gdn.cpr`` twin class, proved by ``ops/gdn_sm90/tests``' conv battery -- and letting it into these
 assertions would turn a GDN-core equality into a conv equality. So this file proves the GDN core and
 the state pool across the two hosts and the two TP degrees, and proves nothing about the conv.
 """
@@ -108,7 +108,7 @@ def _identity_conv_weight(dim):
 
 
 def _engine_pool(capacity, dim):
-    from isoexec.ops.gdn.gdn_sm90_state import build_sm90_gdn
+    from isoexec.ops.gdn_sm90.gdn_sm90_state import build_sm90_gdn
 
     return build_sm90_gdn(
         max_num_seqs=capacity,
@@ -324,7 +324,7 @@ def test_the_pool_has_no_cpr_side_state():
 
     A boundary resync driver that found these attributes would happily run against them.
     """
-    from isoexec.ops.gdn.gdn_cpr_state import layer_batched_resync
+    from isoexec.ops.gdn_sm90.gdn_cpr_state import layer_batched_resync
 
     pool = _engine_pool(2, 2 * HK_ENGINE * D + HV_ENGINE * D)
     for gone in ("entry_state", "k_buf", "v_buf", "g_buf", "b_buf", "pos", "_entry_pos", "_apc_pending"):
@@ -365,7 +365,7 @@ def test_the_shared_lifecycle_driver_surface_works_on_this_pool():
     assert pool.require_row(21) == row
     assert pool.release_slot(21) == row
     assert pool.release_slot(21) is None
-    from isoexec.ops.gdn.gdn_recurrent_state import flush_slot_maps
+    from isoexec.ops.gdn_sm90.gdn_recurrent_state import flush_slot_maps
 
     assert flush_slot_maps([pool]) >= 0
 
@@ -378,7 +378,7 @@ def test_the_sleep_wake_reset_leaves_the_pool_as_freshly_built():
     ``_apc_pending``) unconditionally. A wake that raised there would abort the worker between a train
     step and the next rollout.
     """
-    from isoexec.ops.gdn.gdn_cpr_sleep import _reset_layer
+    from isoexec.ops.gdn_sm90.gdn_cpr_sleep import _reset_layer
 
     lens = [16]
     d = _inputs(lens, seed=5)

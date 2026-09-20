@@ -70,7 +70,7 @@ def test_direct_expert_materialization_preserves_full_logical_weight_updates():
     from isoexec.common.reference import reference_table
     from isoexec.models.qwen3_5_35b_a3b import tiny_configs
     from isoexec.runtimes.parallel import shard, trivial_placement
-    from isoexec.ops.moe import packed_experts
+    from isoexec.ops.moe_sm90 import packed_experts
 
     cfg = tiny_configs()['tiny_moe']
     model = build_unified_model(cfg, reference_table())

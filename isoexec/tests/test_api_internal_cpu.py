@@ -43,7 +43,7 @@ NAMED_ELSEWHERE = {
     "isoexec/__init__.py",
     # A census test whose DATA is (host file, build function, calls it must make) -- it reads the
     # source of each host's build and asserts the packing hook is attached on every path.
-    "isoexec/ops/moe/tests/test_expert_views_attached_cpu.py",
+    "isoexec/ops/moe_sm90/tests/test_expert_views_attached_cpu.py",
     # This file.
     "isoexec/tests/test_api_internal_cpu.py",
 }

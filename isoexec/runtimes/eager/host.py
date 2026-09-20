@@ -10,7 +10,7 @@ THIS HOST IMPORTS NEITHER MEGATRON NOR VLLM. `rope.apply` and `attention.gate` u
 `megatron.core` from inside their bindings -- function-local imports, so the dependency fired on the
 FIRST FORWARD rather than at startup, and the A19 reference oracle could not arbitrate a
 disagreement without one of the runtimes it arbitrates being installed (kernel-ownership.md §3.2).
-Both functions are now vendored under `ops/rope/rope_reference.py` and
+Both functions are now vendored under `ops/rope_sm90/rope_reference.py` and
 `ops/attention/attention_gate.py`, byte for byte, with provenance and a re-diff.
 
 `mm` closed the same way in v4 M1: `matmul_persistent` is read off the VENDORED
@@ -19,7 +19,7 @@ are the same callable in a process where anything was installed -- `install_mm_c
 `install_mm_tiles` rebind the vendored module's attribute and `mm_runtime_seam.install_vendored_mm`
 points vLLM's at a proxy that delegates to it -- and where nothing was, the vendored chain is the
 one the contract pins. `route_mechanics_megatron`'s fp32 softmax was the LAST remaining borrow: it
-called `ops/moe/moe_batch_invariant.softmax_batch_invariant`, which forwarded into vLLM, so this
+called `ops/moe_sm90/moe_batch_invariant.softmax_batch_invariant`, which forwarded into vLLM, so this
 host -- the reference trainer every gate compares against -- could not be built in a process without
 vLLM installed. That symbol is now vendored beside the other eight in
 `ops/mm/mm_batch_invariant.py` (kernel-ownership.md §2a), verbatim and with the same per-symbol
@@ -52,7 +52,7 @@ from ...common.moe.routing import RoutingResult
 # host-level wrapper would add a frame and put a function the manifest does not name between
 # `record_installs` and the callable it attests. Both are pure torch and import no runtime.
 from ...ops.attention.attention_gate import attention_gate_sigmoid, attention_gate_swish
-from ...ops.rope.rope_reference import rope_apply_eager
+from ...ops.rope_sm90.rope_reference import rope_apply_eager
 from ...schema import Attn, ModelConfig
 from ...schema import Mlp as MlpSpec
 
@@ -64,7 +64,6 @@ TRAINER_ENV: dict[str, str] = {
     "CUBLAS_WORKSPACE_CONFIG": ":16:8",
     "CUBLASLT_WORKSPACE_SIZE": "1",
     "ISOEXEC": "1",
-    "ISOEXEC_LOCAL_SPEC": "1",
     "ISOEXEC_PIK": "1",
     "ISOEXEC_PIK_FASTLAUNCH": "1",
     "ISOEXEC_MM_CUBLASLT": "1",
@@ -81,22 +80,17 @@ TRAINER_ENV: dict[str, str] = {
     "ISOEXEC_GDN_CPR_SLEEP": "1",
     "ISOEXEC_GDN_FLA_BACKWARD": "1",
     "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
-    "ISOEXEC_GDN_FUSED_OUTNORM": "1",
     "ISOEXEC_MOE_ROUTER_O2": "1",
     "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
     "ISOEXEC_MOE_PIK_FC2": "1",
     "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
     "ISOEXEC_MOE_FC2_INGEMM": "1",
     "ISOEXEC_MOE_FUSED_LEAFCOMBINE": "1",
-    "ISOEXEC_MOE_FUSED_BLOCKMAP": "1",
     "ISOEXEC_MOE_FUSED_EPILOGUE": "1",
     "ISOEXEC_MOE_INDEXED_BMM": "1",
     "ISOEXEC_MOE_FLAT_STAGE": "1",
     "ISOEXEC_MOE_COMBINE_SORT": "1",
-    "ISOEXEC_MOE_CHUNK_SORT": "1",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND": "1",
-    "ISOEXEC_EXACT_VOCAB_PIPELINE": "1",
-    "ISOEXEC_EXACT_SAMPLED_LOGPROBS": "1",
     "ISOEXEC_LOGPROB_GATHER_BF16_WIRE": "1",
     "VLLM_BATCH_INVARIANT": "1",
 }
@@ -145,17 +139,17 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     from ...ops.collectives.pik_bootstrap import ensure_pik
     from ...ops.mm import mm_shapes
     from ...ops.mm.mm_cublaslt import install_mm_cublaslt
-    from ...ops.moe.moe_batch_invariant import _install_moe_matmul_invariance
+    from ...ops.moe_sm90.moe_batch_invariant import _install_moe_matmul_invariance
 
     rec: dict[str, Any] = {"env": applied}
     # Host-time only: memoize the device-derived half of torch _native's F.rms_norm admission
     # predicate (gated by ISOEXEC_NATIVE_NORM_MEMO; bitwise-neutral -- the kernel choice cannot move).
     # Every engine worker and trainer rank reaches this function, so this is its single install point.
-    from ...ops.norms.native_rmsnorm_memo import install_native_rmsnorm_memo
+    from ...ops.norms_sm90.native_rmsnorm_memo import install_native_rmsnorm_memo
 
     rec["native_norm_memo"] = bool(install_native_rmsnorm_memo())
     _install_moe_matmul_invariance()  # aten::mm / aten::addmm -> mm_fwd_scope (returns None)
-    from ...ops.moe import moe_batch_invariant as _mbi
+    from ...ops.moe_sm90 import moe_batch_invariant as _mbi
 
     rec["moe_matmul_invariance"] = getattr(_mbi, "_matmul_invariance_lib", None) is not None
     rec["trainer_batch_invariant"] = bool(enable_trainer_batch_invariant())
@@ -169,12 +163,6 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     # BOTH runtimes reach this function (the engine at runtimes/vllm/wrapper.UnifiedModelVLLMWrapper
     # .__init__, the trainer at integrations/skyrl/megatron.init_model and api._register_trainer), so
     # this is their single install point and the one place the two sides cannot fall out of step.
-    #
-    # ORDER IS LOAD-BEARING for logprobs: the engine's live producer is the V1
-    # `Sampler.compute_logprobs` hook, and `patch_vllm_sampler_logprobs_rowinv` captures
-    # `rowinv_full_logprobs` BY VALUE into its closure. The wrapper installs the hook AFTER this call,
-    # so the hook picks up the SM90 adapter; installing later would leave the engine's sampler on the
-    # Kahan fold while the op table attested the SM90 recipe.
     from ...ops._dispatch import install_arch_impls, resolved
 
     rec["arch_impls"] = resolved()  # the whole resolution, in the launch receipt
@@ -302,8 +290,8 @@ def tree_all_reduce_trainer(partial: torch.Tensor, group=None) -> torch.Tensor:
 
 
 def rms_zero_centered(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    """``ZeroCenteredTorchRMSNorm.forward`` (ops/norms/zero_centered_norm.py): the trainer's
-    input/pre-mlp/final norms and (per head) q/k norms."""
+    """The zero-centred torch RMSNorm (``rms_norm(x) * (1 + w)``): the trainer's input/pre-mlp/final
+    norms and (per head) q/k norms."""
     return F.rms_norm(x, (x.shape[-1],), None, eps) * (1.0 + w)
 
 
@@ -316,7 +304,7 @@ def rms_plain(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
 def gated_out_norm_zero_centered(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     """TRANSCRIBED from ``gdn_fla_shim._eager_apply_gated_norm``, the trainer's rebind of mcore
     ``GatedDeltaNet._apply_gated_norm`` (deleted with the shim in v4 M1; this transcription is now
-    the definition), with ``out_norm`` = ``ZeroCenteredTorchRMSNorm(value_head_dim)``:
+    the definition), with ``out_norm`` the zero-centred RMSNorm over ``value_head_dim``:
     ``rms_norm * (1+w)`` (bf16), ``* silu(gate.float())`` (fp32), one bf16 round; -> [T, hv*dv]."""
     T, hv, dv = x.shape
     x_dtype = x.dtype
@@ -373,15 +361,15 @@ def _out_gate_kind(cfg) -> str:
 
 
 def conv_short_native(x: torch.Tensor, w: torch.Tensor, cu_seqlens) -> torch.Tensor:
-    """``ops/gdn/gdn_ops.gdn_native_conv`` (vLLM ``causal_conv1d_fn``, silu, varlen) -- what the fla
+    """``ops/gdn_sm90/gdn_ops.gdn_native_conv`` (vLLM ``causal_conv1d_fn``, silu, varlen) -- what the fla
     shim's ``causal_conv1d`` runs for mcore's conv1d under GDN_NATIVE_KERNELS/cpr."""
-    from ...ops.gdn.gdn_ops import gdn_native_conv
+    from ...ops.gdn_sm90.gdn_ops import gdn_native_conv
 
     return gdn_native_conv(x.contiguous(), w.squeeze(1), None, cu_seqlens=cu_seqlens.to(torch.int32), activation="silu")
 
 
 def gdn_core_native_cpr(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size: int) -> torch.Tensor:
-    """``ops/gdn/gdn_ops.gdn_native_cpr`` (the fla shim's ``chunk_gated_delta_rule`` target under
+    """``ops/gdn_sm90/gdn_ops.gdn_native_cpr`` (the fla shim's ``chunk_gated_delta_rule`` target under
     GDN_KERNEL=cpr): l2norm + sigmoid/softplus gating in-kernel (fp32), chunked CPR with fp32 state.
     Inputs in mcore's layout: q/k GQA-expanded to hv, ``[1, T, hv, d]``; alpha/beta raw ``[1, T, hv]``."""
     from ...ops._dispatch import selected
@@ -392,7 +380,7 @@ def gdn_core_native_cpr(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_
         from ...ops.gdn_sm90.integration import gdn_sm90_core
 
         return gdn_sm90_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens.to(torch.int32))
-    from ...ops.gdn.gdn_ops import fla_chunk_size, gdn_native_cpr
+    from ...ops.gdn_sm90.gdn_ops import fla_chunk_size, gdn_native_cpr
 
     if int(fla_chunk_size()) != int(chunk_size):
         raise ValueError(f"GDN.chunk_size {chunk_size} != the kernel's pinned chunk {fla_chunk_size()}")
@@ -436,7 +424,7 @@ def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_fu
     """mcore ``topk_routing_with_score_function`` (softmax, pre_softmax=False) under IsoExec's
     ``_make_sorted_topk_routing``: ``torch.topk(logits, k, dim=1, sorted=True)`` then
     ``torch.softmax(scores, -1, dtype=fp32)`` -> ``softmax_batch_invariant`` (the aten override the
-    trainer has installed; reached through ``ops/moe/moe_batch_invariant``, which owns the borrow).
+    trainer has installed; reached through ``ops/moe_sm90/moe_batch_invariant``, which owns the borrow).
     ``scores_full`` (aux) by the same decomposition."""
     from ...ops.mm.mm_batch_invariant import softmax_batch_invariant
 
@@ -467,8 +455,8 @@ def expert_mlp_batched(
     * fc2 ``moe_batched_experts._leaftree_fc2`` (owner: the in-GEMM pik-fc2 leaf tree, 8 fp32 leaves);
     * the ``[R, H]`` fp32 expert-order rows handed to the combine.
     """
-    from ...ops.moe import moe_batched_experts as mbe
-    from ...ops.moe.moe_fused_permute import route_to_permuted_rows
+    from ...ops.moe_sm90 import moe_batched_experts as mbe
+    from ...ops.moe_sm90.moe_fused_permute import route_to_permuted_rows
 
     T, k = routing.indices.shape
     E, twoI, H = gate_up.shape
@@ -509,7 +497,7 @@ def expert_mlp_batched(
     # ---- the bmm pair + epilogue (== _batched_experts_gemm) ----
     w1 = gate_up.transpose(1, 2)  # [E, H, 2I]
     w2 = down.transpose(1, 2)  # [E, I, H]
-    from ...ops.moe.moe_indexed_bmm import indexed_bmm, indexed_bmm_ready
+    from ...ops.moe_sm90.moe_indexed_bmm import indexed_bmm, indexed_bmm_ready
 
     use_indexed = indexed_bmm_ready(dev)
     # n_leaves == _fc2_n_leaves(): PIK_LEAVES at ETP=1, G // ETP when shard() hands it down
@@ -596,12 +584,12 @@ def combine_fixed_order(routed: ExpertOutputs, shared: torch.Tensor | None) -> t
     """``moe_combine_backward.fused_combine`` (what the trainer's rebound ``unpermute`` runs:
     ascending-expert k-order fp32 sum, no rounding) then mcore ``MoELayer.postprocess``'s
     ``output + shared_expert_output`` (fp32 + bf16 -> fp32). The bf16 round is the residual seam's."""
-    from ...ops.moe.moe_combine_backward import fused_combine
+    from ...ops.moe_sm90.moe_combine_backward import fused_combine
 
     if routed.layout != "permuted":
         raise ValueError(f"combine_fixed_order expects permuted expert rows, got layout {routed.layout!r}")
     T = routed.routing.indices.shape[0]
-    from ...ops.moe.moe_combine_kernel import build_combine_rows
+    from ...ops.moe_sm90.moe_combine_kernel import build_combine_rows
 
     rows = build_combine_rows(routed.extra, T, rows=routed.combine_rows)
     out = fused_combine(routed.rows, routed.extra, T, rows=rows)
@@ -646,13 +634,12 @@ def head_bf16(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float, *, group=None):
-    """``ops/logprobs/rowinv.rowinv_sampled_logprobs`` (G=8, BLOCK=4096, Kahan fp32) -- the trainer's
-    logprob chain at TP=1 (``model_utils._ix_try_rowinv_logprobs``, one chunk when T <= 1024).
-    ``logits`` are the fp32 upcast of the bf16 head output: rowinv widens bf16 to fp32 itself, so the
-    kernel input bits are identical. Returns per-token logprobs [T] fp32 (target = next token).
-    ``group`` is the seam ``shard()`` fills at TP>1: ``logits`` are then this rank's contiguous vocab
-    shard and the chain runs its leaf tree over the group (the probe's reference gathers the full row)."""
-    from ...ops.logprobs.rowinv import rowinv_sampled_logprobs
+    """``ops/logprobs_sm90/integration.sampled_logprobs`` -- the trainer's logprob chain at TP=1
+    (``model_utils._ix_try_rowinv_logprobs``, one chunk when T <= 1024). ``logits`` are the fp32 upcast
+    of the bf16 head output. Returns per-token logprobs [T] fp32 (target = next token). ``group`` is the
+    seam ``shard()`` fills at TP>1: ``logits`` are then this rank's contiguous vocab shard and the chain
+    runs its leaf tree over the group (the probe's reference gathers the full row)."""
+    from ...ops.logprobs_sm90.integration import sampled_logprobs
 
     if targets is None:
         raise NotImplementedError("the trainer chain is sampled-only; full-vocab logprobs are not bound")
@@ -680,12 +667,13 @@ def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, 
         lp = torch.log_softmax(full, dim=-1)
         return torch.gather(lp, -1, tg.unsqueeze(-1)).squeeze(-1)
 
-    out = rowinv_sampled_logprobs(
+    out = sampled_logprobs(
         lg, tg, vocab_start_index=vs, vocab_end_index=ve, group=group, src_dtype=torch.bfloat16, reference=reference
     )
     if out is None:
         raise RuntimeError(
-            "rowinv declined the layout; the trainer chain would have fallen back -- refusing silently different bits"
+            "logprobs_sm90 declined the layout; the trainer chain would have fallen back -- refusing "
+            "silently different bits"
         )
     return out.squeeze(0)
 
@@ -812,9 +800,8 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         "logprobs.head": OpBinding(
             head_bf16, "eager", pins={"boundary_out_dtype": "fp32", "gemm_dtype": "bf16", "gemm_region": "mm"}
         ),
-        "logprobs.log_softmax": OpBinding(
-            log_softmax_rowinv, "rowinv_leaftree", pins={"leaves": 8, "block": 4096, "accum": "kahan_fp32"}
-        ),
+        # The eager reference every caller supplies; the arch seam retags it to the selected recipe.
+        "logprobs.log_softmax": OpBinding(log_softmax_rowinv, "aten_reference"),
         # A REGISTERED impl at the trainer sites, not an unnamed binding: `common/stack.compute_logits`
         # calls this stage unconditionally, so the trainer reaches the region and owes an entry.
         "logprobs.lm_head_slice": OpBinding(lm_head_slice_identity, "identity"),

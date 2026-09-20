@@ -1,8 +1,9 @@
-"""Debug mode: per-region output tracing that localizes train/inference mismatch.
+"""Tracing, refusal diagnostics, replay, and investigation tools.
 
-Regions are digested on-device (``thash``), recorded per process (``trace``/``install``), compared
-offline (``compare``). Inert unless ``ISOEXEC_DEBUG_TRACE`` is set; re-exports are lazy and
-this module imports nothing, so the comparator CLI stays stdlib-only (no torch, no CUDA).
+Per-region output tracing is enabled by ``ISOEXEC_DEBUG_TRACE``. Refusal capture
+and trainer checks use their own integration hooks and settings. The exports
+below are lazy tracing helpers; importing this package loads no runtime, Torch,
+or CUDA modules, so standalone comparison tools remain stdlib-only.
 """
 
 _LAZY = {

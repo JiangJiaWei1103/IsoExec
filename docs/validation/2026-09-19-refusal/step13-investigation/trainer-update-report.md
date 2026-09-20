@@ -4,7 +4,7 @@ Status: implemented with 10 passing CPU tests and a passing eight-GPU native opt
 
 ## Contract and placement
 
-The [core](../../../../isoexec/refusal/trainer_update.py) compares exact hashes and finite counts without modifying numerical tensors or broadcasting reference values. Parameter attributes select trainable `isoexec_tp_replicated` tensors; names and model families play no role.
+The [core](../../../../isoexec/debug/refusal/trainer_update.py) compares exact hashes and finite counts without modifying numerical tensors or broadcasting reference values. Parameter attributes select trainable `isoexec_tp_replicated` tensors; names and model families play no role.
 
 | Phase | Compared state | Interpretation of a first discrepancy |
 |---|---|---|
@@ -26,7 +26,7 @@ Artifacts live under external `.trainer/rank…/update<N>/` directories, alongsi
 
 ## CPU validation
 
-[Tests](../../../../isoexec/refusal/tests/test_trainer_update.py): **10 passed in 3.53 seconds** with CUDA disabled and all temporary state external. Ruff and `git diff --check` passed.
+[Tests](../../../../isoexec/debug/refusal/tests/test_trainer_update.py): **10 passed in 3.53 seconds** with CUDA disabled and all temporary state external. Ruff and `git diff --check` passed.
 
 Coverage includes complete/partial/sharded selection; native owned subranges and selected-but-nonowned parameters; lazy scalar Adam state; unchanged-counter stale-buffer exclusion; changed owner/master rejection; empty/missing coverage; bounded noncontiguous hashing; scalar hashing; output-path refusal; phase ordering and retention. One real two-process Gloo suite exercises ten scenarios: clean replicas, TP1 independent data shards, gradient corruption, identical NaNs, post-finalization owned-gradient corruption, moment corruption, missing-name/shape mismatches, a one-rank tensor dump failure, and a one-rank metadata-write failure. All fault cases coordinate refusal, and successfully written tensor dumps reproduce their captured hashes.
 
@@ -34,7 +34,7 @@ These CPU fixtures reproduce the pinned optimizer interfaces; the separate nativ
 
 ## Native eight-GPU validation
 
-[Probe](../../../../tools/validation/refusal_investigation/trainer_update_probe.py): **passed, torchrun exit 0**, with all eight GPUs subsequently confirmed empty. The probe uses production TP4/DP2/EP8/ETP1, all40 FP32 routers of shape `[256,2048]`, exact native FP32 buffer geometry and router1 ownership, native distributed gradient finalization, mixed-dtype clipping, and precision-aware CPU-offloaded fused AdamW. Small dense/expert BF16 carriers exercise chained optimizer paths. A2048-element BF16 TP-replicated carrier declares `reduce_grad_over_tp`; unequal TP-local partial gradients are correctly excluded before finalization and summed by the actual native finalize hook.
+[Probe](../../../../isoexec/debug/tools/refusal_investigation/trainer_update_probe.py): **passed, torchrun exit 0**, with all eight GPUs subsequently confirmed empty. The probe uses production TP4/DP2/EP8/ETP1, all40 FP32 routers of shape `[256,2048]`, exact native FP32 buffer geometry and router1 ownership, native distributed gradient finalization, mixed-dtype clipping, and precision-aware CPU-offloaded fused AdamW. Small dense/expert BF16 carriers exercise chained optimizer paths. A2048-element BF16 TP-replicated carrier declares `reduce_grad_over_tp`; unequal TP-local partial gradients are correctly excluded before finalization and summed by the actual native finalize hook.
 
 Fresh unaudited and audited cases each perform two controlled updates. **All model parameters and the selected replicated parameters' owned masters, moments, counters and retained CPU gradients match byte for byte with auditing on versus off.** This does not claim comparison of the unrelated dense/expert carriers' optimizer moments. Native HDO `state[GPU shard]` was asserted to be the exact dictionary exposed as `CPU optimizer.state[CPU master]`. The BF16 carrier is wholly owned by DP-rank1 (global ranks4–7), with BF16 GPU shard, FP32 CPU master, FP32 retained gradient, and state keys `exp_avg`, `exp_avg_sq`, `master_param`, `step`.
 
@@ -58,7 +58,7 @@ The source launcher delegates the existing optimizer launcher, which resolves th
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 OPTIMIZER_PROBE_OUT=/mnt/local_store/refusal-tests/trainer-update-new \
-bash tools/validation/refusal_investigation/run_trainer_update_probe.sh
+bash isoexec/debug/tools/refusal_investigation/run_trainer_update_probe.sh
 ```
 
 `OPTIMIZER_PROBE_CONFIG` selects the existing production configuration JSON; `ISOEXEC_PROBE_SOURCE_ROOT` optionally selects a source snapshot. The default is the current repository and two updates per case. No production job is launched by this probe.

@@ -76,20 +76,24 @@ TWIN_PROOFS: Dict[str, tuple] = {
     # standalone. Bitwise at every length, including the fp32 state round-trip through the pool.
     "gdn.cpr": (
         "examples/validation/gate_vllm_gdn.py",
-        "isoexec/ops/gdn/tests/gdn_native_kernel_parity_test_gpu.py",
+        "isoexec/ops/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
     ),
-    # Sorted top-k with the (score desc, index asc) tie rule: the fused O2 router and the chunked
-    # sort-gather produce the same selection and the same probs as the dense reference.
+    # The SM90 chain: one conv impl at every site, and a token recurrence the trainer and the engine's
+    # state pool evaluate bitwise at different TP degrees (the binding test holds the conv at identity,
+    # the conv battery proves its sites one impl).
+    "gdn.sm90": (
+        "isoexec/ops/gdn_sm90/tests/test_engine_binding_gpu.py",
+        "isoexec/ops/gdn_sm90/tests/test_sm90_gpu.py",
+        "isoexec/ops/conv_sm90/tests/test_conv_sm90_gpu.py",
+    ),
+    # Sorted top-k with the (score desc, index asc) tie rule: the fused O2 router produces the same
+    # selection and the same probs as the dense reference.
     "moe.route.sorted_topk": (
-        "isoexec/ops/moe/tests/moe_router_fused_o2_gpu.py",
-        "isoexec/ops/moe/tests/test_chunk_sort_bitwise.py",
+        "isoexec/ops/moe_sm90/tests/moe_router_fused_o2_gpu.py",
     ),
-    # Fixed-shape batched expert GEMMs with the fc2 leaf tree: the fused kernel, the bmm form, and
-    # the EP owner-exchange form all evaluate the same tree in the same order.
-    "moe.expert_mlp.leaftree": (
-        "isoexec/ops/moe/tests/moe_fused_vs_bmm_gpu.py",
-        "examples/validation/gate_ep.py",
-    ),
+    # Fixed-shape batched expert GEMMs with the fc2 leaf tree: the bmm form and the EP owner-exchange
+    # form evaluate the same tree in the same order.
+    "moe.expert_mlp.leaftree": ("examples/validation/gate_ep.py",),
     "moe.expert_mlp.sm90_wgmma_v1": (
         "isoexec/ops/moe_sm90/tests/test_sm90.py",
         "isoexec/ops/moe_sm90/tests/test_integration.py",
@@ -98,12 +102,9 @@ TWIN_PROOFS: Dict[str, tuple] = {
     # k-order fp32 combine over global expert ids, with or without the EP owner fold.
     "moe.combine.korder_fp32": (
         "examples/validation/gate_ep.py",
-        "isoexec/ops/moe/tests/test_combine_fold_cpu.py",
-        "isoexec/ops/moe/tests/test_owner_combine_unified_cpu.py",
+        "isoexec/ops/moe_sm90/tests/test_combine_fold_cpu.py",
+        "isoexec/ops/moe_sm90/tests/test_owner_combine_unified_cpu.py",
     ),
-    "rope.neox_partial_fp32": ("isoexec/ops/rope/tests/rope_fused_gpu.py",),
-    "norms.rms_zero_centered": ("isoexec/ops/norms/tests/fused_add_rmsnorm_gpu.py",),
-    "norms.gated_rms_zero_centered": ("isoexec/ops/norms/tests/fused_outnorm_gpu.py",),
     # The engine slices the head input to the sampled rows; the trainer keeps every row. The rows
     # both sides return are produced by the same chain, which is what the engine gate compares.
     "logprobs.row_select": ("examples/validation/gate_vllm_engine.py",),

@@ -63,8 +63,8 @@ class LogicalWeightExtractor(WeightExtractor):
         raise RuntimeError("IsoExec weight metadata rides each bounded chunk; use derives_metadata_from_chunks")
 
     def extract_weights(self, dtype):
-        from isoexec.refusal.provenance import ReshardProof, collectively, model_plan
-        from isoexec.refusal.weights import record_trainer_sync, record_trainer_transport
+        from isoexec.debug.refusal.provenance import ReshardProof, collectively, model_plan
+        from isoexec.debug.refusal.weights import record_trainer_sync, record_trainer_transport
 
         collectively(
             lambda: record_trainer_sync(self.stage, self._version(), run_name=self.run_name),
@@ -76,7 +76,7 @@ class LogicalWeightExtractor(WeightExtractor):
             )
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         proof = ReshardProof(self.stage, self.provenance_plan, rank)
-        from isoexec.refusal.weights import resident_weights
+        from isoexec.debug.refusal.weights import resident_weights
 
         def source_tensors():
             resident, _ = resident_weights(self.stage.unified)
@@ -87,7 +87,7 @@ class LogicalWeightExtractor(WeightExtractor):
         yield WeightChunk([SENTINEL_HANDSHAKE], ["torch.uint8"], [list(header.shape)], [header])
         receipt = {}
         stream = api.weights(self.stage.unified, dst=self.destination)
-        from isoexec.refusal.weights import hash_tensors
+        from isoexec.debug.refusal.weights import hash_tensors
 
         chunk_hashes = {}
         for chunk in yield_dtype_bucketed_chunks(
