@@ -43,6 +43,7 @@ def config():
         policy=policy,
         mtp=NS(enabled=False),
         fused_lm_head_logprob=False,
+        recompute_old_logprobs_per_minibatch=True,
     )
     engine = NS(
         backend="vllm",
@@ -99,6 +100,19 @@ def test_full_distribution_mode_is_forwarded_to_isoexec(monkeypatch):
     cfg.trainer.rollout_logprob_comparison = "full"
 
     assert resolve(cfg).full_distribution_comparison is True
+
+
+def test_full_distribution_requires_native_minibatch_recompute(monkeypatch):
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    cfg.trainer.rollout_logprob_comparison = "full"
+    cfg.trainer.recompute_old_logprobs_per_minibatch = False
+
+    with pytest.raises(ValueError, match="recompute_old_logprobs_per_minibatch=true"):
+        resolve(cfg)
+
+    cfg.trainer.rollout_logprob_comparison = "action"
+    assert resolve(cfg).full_distribution_comparison is False
 
 
 def test_unsupported_model_and_backend_fail_before_build(monkeypatch):

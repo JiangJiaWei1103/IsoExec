@@ -341,4 +341,16 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
             f"trainer=0x{mismatch.trainer_u32:08x} engine=0x{mismatch.engine_u32:08x} "
             f"mismatch_count={mismatch.mismatch_count}"
         )
+    from .online_prescore import record_compared_rows
+
+    record_compared_rows(
+        sequences=sequences,
+        attention_mask=attention_mask,
+        row_indices=row_indices,
+        response_columns=response_columns,
+        target_columns=target_columns,
+        sample_indices=data.get("sample_indices"),
+        vocab_start=vocab_start,
+        vocab_end=vocab_end,
+    )
     return int(coordinates.shape[0])

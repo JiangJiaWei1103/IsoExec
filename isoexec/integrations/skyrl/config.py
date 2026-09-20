@@ -37,6 +37,12 @@ def resolve(cfg):
     for name, (actual, expected) in checks.items():
         if actual != expected:
             raise ValueError(f"trainer.enable_isoexec=true requires {name}={expected!r}, got {actual!r}")
+    full_distribution = getattr(trainer, "rollout_logprob_comparison", "action") == "full"
+    if full_distribution and not trainer.recompute_old_logprobs_per_minibatch:
+        raise ValueError(
+            "trainer.enable_isoexec=true with full comparison requires "
+            "trainer.recompute_old_logprobs_per_minibatch=true so the driver's exact call plan matches native prescore"
+        )
     # Engine expert parallelism is this host's OWN dispatch over the engine's data-parallel ranks (the
     # vLLM host forces vLLM's enable_expert_parallel off and refuses it): the one degree it can host is
     # DP x TP with DP > 1. The model-dependent half (MoE rows, eager, one stage) is the engine host's
@@ -135,7 +141,7 @@ def resolve(cfg):
         ),
         logprob_bound=0.0,
         logprob_gate_interval=1,
-        full_distribution_comparison=getattr(trainer, "rollout_logprob_comparison", "action") == "full",
+        full_distribution_comparison=full_distribution,
         engine_tp=engine.tensor_parallel_size,
         engine_ep=engine.expert_parallel_size,
         engine_sp=engine_sp,

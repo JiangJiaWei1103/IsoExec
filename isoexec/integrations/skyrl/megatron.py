@@ -308,6 +308,10 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
     worker.profiler = build_profiler_from_policy_cfg(worker.cfg)
     worker.empty_cuda_cache = model_section.megatron_config.empty_cuda_cache
     worker._set_expandable_segments(True)
+    if section == "policy" and training:
+        from .online_prescore import install_worker
+
+        install_worker(worker)
 
 
 def finish_optimizer_step(worker):

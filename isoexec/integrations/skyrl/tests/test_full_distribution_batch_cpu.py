@@ -51,7 +51,16 @@ def test_invalid_rollout_rows_are_not_attached(rows, ids):
     assert "rollout_full_logprobs" in generated
 
 
-def test_prescore_rows_keep_sample_identity_and_are_released_after_use():
+def test_prescore_rows_keep_sample_identity_and_are_released_after_online_gate(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "isoexec.integrations.skyrl.online_prescore.begin_online_prescore",
+        lambda training, forward: calls.append(("begin", training, forward)),
+    )
+    monkeypatch.setattr(
+        "isoexec.integrations.skyrl.online_prescore.finish_online_prescore",
+        lambda training, forward: calls.append(("finish", training, forward)) or {"rows": 3},
+    )
     training = Batch(
         rollout_full_logprobs=torch.ones((2, 2, 3)),
         rollout_logprobs=torch.ones((2, 2)),
@@ -65,6 +74,7 @@ def test_prescore_rows_keep_sample_identity_and_are_released_after_use():
     assert forward["sample_indices"].tolist() == [6, 7]
     assert forward.metadata["global_step"] == 4
     assert release_prescore_rows(training, forward) == 3
+    assert [call[0] for call in calls] == ["begin", "finish"]
     assert "rollout_full_logprobs" not in training
     assert "rollout_full_logprobs" not in forward
     assert "sample_indices" not in training
