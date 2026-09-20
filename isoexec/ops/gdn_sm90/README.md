@@ -56,7 +56,7 @@ per value row r, from the fp32 state row S_r (128 elements):
 * Nothing in the recipe reads batch size, batch composition, packing, position in the pack, chunk split
   point, window size, rows per thread, threads per block, grid shape or kernel. Those are the execution
   plan, and `tests/test_sm90_gpu.py` proves bit equality across all of them.
-* Version 1 does **not** claim bit equality with FLA, vLLM, FlashInfer or the existing `ops/gdn` CPR
+* Version 1 does **not** claim bit equality with FLA, vLLM, FlashInfer or the retained `gdn_sm90/gdn_cpr.py` CPR
   chain. It is a class of one; its sites agree with each other by construction.
 
 ### Execution plans (free)
@@ -85,7 +85,7 @@ The tension is the one in `docs/dtir.md` §7: prefill wants to parallelize over 
   token per worker of pure arithmetic (micro-benchmark, 32 lanes, fused two-token schedule) plus
   ≈ 30 ns per lane-varying shared-memory load, i.e. ~110-160 ns per token; 2048 tokens ≈ 0.32 ms, which
   is where the 2.7-4.6× graph-mode gap to FlashInfer's chunked form comes from (`PERFORMANCE.md`).
-* **Rejected — chunk (WY/UT) form with decode resynchronization** (what `ops/gdn`'s CPR does today).
+* **Rejected — chunk (WY/UT) form with decode resynchronization** (the retained `gdn_sm90/gdn_cpr.py` CPR path).
   It parallelizes prefill over chunks, but a token's bits then depend on the chunk boundary, so decode
   must reproduce the chunk arithmetic at every boundary. Measured cost of that boundary pass in the
   current implementation: **0.88-1.7 ms per 64 decode steps** (`gdn.cpr:boundary_resync`,

@@ -41,7 +41,8 @@ an average score of 0.3770833 and pass@32 of 0.9333333.
 The run used live IsoExec `509df081d264da8dd06b8caa83451757408e2666` and SkyRL
 `b92829e9b36ccf59a988d8b4a13e2d970da49d70` plus its launch-recorded working changes.
 The cleanup implementation `91aa430` was isolated in a sibling worktree and was
-**not** used by this production run. Its deferred GPU validation remains pending.
+**not** used by this production run. Subsequent cleanup GPU validation is recorded
+separately in `2026-09-20-cleanup.md`.
 
 The driver exited naturally at the configured 50-step limit. All live processes
 recorded as belonging to this run retired and released their GPUs. Eight exited
