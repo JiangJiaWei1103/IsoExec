@@ -70,3 +70,21 @@ assertion in the existing environment-resolution test. Other kernel cache paths
 were private in the completed tiny receipt. No helper source or numerical kernel
 changed. This does not establish that shared-cache activity caused the historical
 mismatch. A fresh warm tiny run will verify the actual loaded helper path.
+
+Final `tiny-worker-inventory-v3`, frozen runtime commit `195c534`, passed the
+complete real PPO test with exit 0 and all GPUs released. All reported logprob
+gap statistics were zero, all three optimizer phases passed, 66 weight tensors
+changed and gradient norm was finite (41.36926). Both real inventories and their
+exact journal projections passed: four KV groups/seven tensor leaves, five
+graph entries, 11,497 bytes per inventory and 0.288/0.354 ms collection time.
+Graph/static/KV/block-table/zeroer metadata remained stable; only provider
+counters changed. This is a single-step integration check, not a prolonged run.
+
+The live worker's 12 checked cache settings were private. Its actual mapped MM
+helper was under the run's `build/cublaslt`, with mapped and current inode equal
+(82679898244), and the same binary SHA256 as the earlier helper. The saved
+inventory independently recorded that private path. Evidence is under
+`/mnt/local_store/refusal-work-20260919/tiny-worker-inventory-v3/`:
+`runtime-inventory-validation.json`, `live-engine-cache-receipt.json`,
+`refusal-integration-gate.json` and `gpu-release.json`. The earlier v1 schema
+failure and v2 cache-isolation failure remain preserved as separate attempts.
