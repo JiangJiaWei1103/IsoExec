@@ -157,6 +157,34 @@ FLAGS: List[Flag] = [
         "ISOEXEC_MOE_SM90_BUILD_VERBOSE", "0", ("both",),
         "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
     ),
+    Flag(
+        "ISOEXEC_MLA_SM90_PROFILE", "fast", ("both",),
+        "MLA forward compiler arithmetic profile", FUNCTION, (TRAIN, ENGINE),
+        notes="Selects FTZ and division policy; strict and fast are distinct numerical identities.",
+    ),
+    Flag(
+        "ISOEXEC_MLA_SM90_CUDA_HOME", "/mnt/local_storage/isoexec-moe-sm90/cuda13/nvidia/cu13", ("both",),
+        "CUDA toolkit used to build MLA forward kernels", FUNCTION, (TRAIN, ENGINE),
+        notes="Compared conservatively: this path selects compiler binaries and headers, not just a cache.",
+    ),
+    Flag(
+        "ISOEXEC_MLA_SM90_CUTLASS", "/mnt/local_storage/flashmla-build/src/csrc/cutlass", ("both",),
+        "CUTLASS headers used to build MLA forward kernels", FUNCTION, (TRAIN, ENGINE),
+        notes="Compared conservatively: selecting another header tree can change generated numerical code.",
+    ),
+    Flag(
+        "ISOEXEC_MLA_SM90_BUILD_DIR", "/mnt/local_storage/isoexec-mla-sm90/build/fwd", ("both",),
+        "external MLA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+    ),
+    Flag(
+        "ISOEXEC_MLA_SM90_BUILD_VERBOSE", "0", ("both",),
+        "MLA compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
+    Flag(
+        "ISOEXEC_MLA_SM90_PARTIAL_BYTES", "1073741824", ("both",),
+        "maximum MLA partial-tree scratch bytes", DEPLOYMENT, (TRAIN, ENGINE),
+        notes="Bounds published canonical-tree nodes; changes scheduling, not the tree or its merge order.",
+    ),
     # Master switch.
     Flag(
         "ISOEXEC",
@@ -1493,6 +1521,9 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_GDN_SEQ_META_CACHE",
     "ISOEXEC_GDN_SLOT_MAP_SIZE",
     "ISOEXEC_LOGPROB_GATHER_BF16_WIRE",
+    "ISOEXEC_MLA_SM90_CUDA_HOME",
+    "ISOEXEC_MLA_SM90_CUTLASS",
+    "ISOEXEC_MLA_SM90_PROFILE",
     "ISOEXEC_MM_CUBLASLT",
     "ISOEXEC_MM_FWD_ONLY",
     "ISOEXEC_MM_FWD_ONLY_BMM",
@@ -1562,6 +1593,10 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "ISOEXEC_MLA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
+    "ISOEXEC_MLA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
+    "ISOEXEC_MLA_SM90_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
+    "PATH": "build executable discovery tail after the explicitly selected CUDA toolkit bin directory",
     "ISOEXEC_REFUSAL_UPDATES": "trainer optimizer diagnostics; selects no numerical kernel",
     "ISOEXEC_REFUSAL_ROOT": "diagnostic output directory; selects no numerical kernel",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",

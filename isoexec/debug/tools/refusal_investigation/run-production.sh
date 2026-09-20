@@ -57,6 +57,7 @@ PY
 exec "$PY" "$repo_root/tools/validation/run_dapo_production.py" \
     --baselines "$script_dir/baseline-4jb7eaem.json" \
     --baseline-id 4jb7eaem \
+    --skyrl "$skyrl_source" \
     --checkpoint /mnt/local_storage/isoexec-bringup/models/Qwen3.5-35B-A3B-Base \
     --data-dir /mnt/local_storage/skyrl-mtp/production/data \
     --out "$out" --steps 50 "$@"

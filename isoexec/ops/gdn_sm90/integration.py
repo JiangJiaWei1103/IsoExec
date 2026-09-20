@@ -12,8 +12,6 @@ Gradients are returned for q, k, v, a, b, A_log and dt_bias; the initial state i
 
 from __future__ import annotations
 
-import os
-import sys
 from functools import lru_cache
 
 import torch
@@ -24,18 +22,9 @@ from . import ops
 @lru_cache(None)
 def _fla_chunk():
     """The real FLA ``chunk_gated_delta_rule`` (fused Triton backward), loaded once."""
-    try:  # the GDN family already owns a loader that survives the trainer's ``fla`` shim
-        from .gdn_fla_backward import get_fla_chunk_backward
+    from .gdn_fla_backward import get_fla_chunk_backward
 
-        return get_fla_chunk_backward()
-    except Exception:  # pragma: no cover - standalone checkouts without ops/gdn
-        import importlib
-
-        src = os.environ.get("ISOEXEC_FLA_SOURCE", "").strip()
-        if src and src not in sys.path:
-            sys.path.insert(0, src)
-        os.environ.setdefault("FLA_DISABLE_BACKEND_DISPATCH", "1")
-        return importlib.import_module("fla.ops.gated_delta_rule").chunk_gated_delta_rule
+    return get_fla_chunk_backward()
 
 
 def _fla_grads(q, k, v, a, b, A_log, dt_bias, cu_seqlens, do):

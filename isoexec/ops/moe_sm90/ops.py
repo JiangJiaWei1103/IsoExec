@@ -168,10 +168,11 @@ def route(indices: torch.Tensor, num_experts: int) -> RoutePlan:
         or indices.numel() >= 2**31 - 256
     ):
         raise ValueError("require int32 E > 0, topk in [1,32], and fewer than 2**31-256 routes")
-    kw = {"device": indices.device, "dtype": torch.int32}
-    counts, cursors = torch.empty(num_experts, **kw), torch.empty(num_experts, **kw)
-    offsets = torch.empty(num_experts + 1, **kw)
-    inverse, restore = torch.empty(indices.numel(), **kw), torch.empty_like(indices)
+    counts = torch.empty(num_experts, device=indices.device, dtype=torch.int32)
+    cursors = torch.empty(num_experts, device=indices.device, dtype=torch.int32)
+    offsets = torch.empty(num_experts + 1, device=indices.device, dtype=torch.int32)
+    inverse = torch.empty(indices.numel(), device=indices.device, dtype=torch.int32)
+    restore = torch.empty_like(indices)
     extension().route(indices, counts, offsets, cursors, inverse, restore)
     return RoutePlan(make_plan(offsets, indices.numel()), indices, inverse, restore)
 
@@ -271,10 +272,9 @@ def small_route_plan(indices, probs, experts):
     rows = indices.numel()
     bm = 16 if rows <= experts * 16 else 64 if rows <= experts * 64 else 128
     bound = min(rows, (rows + bm - 1) // bm + experts - 1)
-    kw = {"device": indices.device, "dtype": torch.int32}
-    offsets = torch.empty(experts + 1, **kw)
-    tiles = torch.empty((bound, 3), **kw)
-    total = torch.empty((), **kw)
+    offsets = torch.empty(experts + 1, device=indices.device, dtype=torch.int32)
+    tiles = torch.empty((bound, 3), device=indices.device, dtype=torch.int32)
+    total = torch.empty((), device=indices.device, dtype=torch.int32)
     sorted_indices = torch.empty(rows, device=indices.device, dtype=torch.int64)
     pp = torch.empty(rows, device=indices.device, dtype=torch.float32)
     combine_rows = torch.empty_like(indices, dtype=torch.int32)

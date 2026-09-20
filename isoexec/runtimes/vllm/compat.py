@@ -121,22 +121,6 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         note="the per-forward metadata whose field names the GDN plumbing reads by hand",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-        "QwenGatedDeltaNetAttention",
-        PATCH,
-        fields=("_forward_core",),
-        used_by="gdn_engine_patch.install_gdn_engine_patch",
-        note="_forward_core + __init__ rebound; enable_packed_recurrent_decode set False (write target)",
-    ),
-    VLLMSymbol(
-        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-        "QwenGatedDeltaNetAttention.__init__",
-        PATCH,
-        accepts=("config", "vllm_config", "prefix", "gqa_interleaved_layout"),
-        used_by="gdn_engine_patch.install_gdn_engine_patch",
-        note="our _init wrapper forwards exactly these positional args to the original __init__",
-    ),
-    VLLMSymbol(
         "vllm.model_executor.layers.fla.ops.utils",
         "FLA_CHUNK_SIZE",
         VENDOR,
@@ -147,7 +131,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "vllm.model_executor.layers.mamba.mamba_utils",
         "is_conv_state_dim_first",
         VENDOR,
-        used_by="gdn_engine_patch._get_layer_state (native state orientation)",
+        used_by="wrapper._conv_layout (Mamba state projection)",
     ),
     VLLMSymbol(
         "vllm.forward_context",

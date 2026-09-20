@@ -28,6 +28,7 @@ use tolerances, never bits — the oracle is the mathematical function, not the 
 | Gradients agree with upstream FLA's chunked backward | `test_backward_agrees_with_fla_chunk` (≤ 5e-2 relative) |
 | Forward bits do not depend on grad mode | `test_forward_bits_do_not_depend_on_grad_mode` |
 | Declarations load; CPU inputs are refused before the extension builds | `test_contract_cpu.py` |
+| Owned backward loader result is cached; loader failures propagate without alternate imports | `test_backward_loader_cpu.py` |
 
 What the battery does **not** license: any arch other than sm_90a, any compiler profile other than the
 one in `_extension.PROFILE`, head dimensions other than 128, bitwise agreement with FLA / vLLM /

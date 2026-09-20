@@ -159,3 +159,26 @@ The extension builds on first use into `$ISOEXEC_GDN_SM90_BUILD_DIR` (default
 `/mnt/local_storage/isoexec-gdn-sm90/build/<torch>-<abi>`), never inside the repository.
 `ISOEXEC_GDN_SM90_BUILD_VERBOSE=1` prints the ptxas resource report (the kernels use 32-121 registers,
 no spills). sm_90a only; other architectures are rejected by the loader's gencode.
+
+## Shared implementation ownership
+
+The SM90 trainer runs `integration.gdn_sm90_core`: CUDA recurrence forward and the
+owned FLA loader's chunked backward. Loader errors propagate; there is no second
+import path that can bypass its source selection and initialization.
+
+The vLLM wrapper constructs `Sm90GDN`, which inherits allocation, slot ownership,
+reset and buffer publication from `RecurrentGDN`. `gdn_cpr_state` supplies shared
+layer registration and lifecycle helpers; `gdn_cpr_sleep` owns arena discard and
+reset across the weight-transfer window. These remain active SM90 machinery.
+
+SGLang still constructs `CprGDN`. Its CPR boundary reconstruction, recurrent
+kernels, matched preparation, row/scatter kernels and vendored FLA forward code
+remain necessary. Changing SGLang to the SM90 recurrence is a separate numerical
+change requiring GPU validation. Conv's vendored module remains the installed
+fn/update binding surface and a provenance/parity reference. Reference VJPs and
+vendor comparison tests are retained; they are not alternate production SM90
+kernels merely because they share this directory.
+
+The unused native-vLLM `QwenGatedDeltaNetAttention` monkey-patch installer and its
+private model-state bridge have been removed. The unified wrapper's GDN core,
+metadata handling and scheduler lifecycle driver remain unchanged.

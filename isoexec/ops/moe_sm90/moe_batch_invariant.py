@@ -1,28 +1,18 @@
-"""Install the shared, deterministic IsoExec MoE recipe on Megatron and vLLM.
+"""Shared MoE combine references and deterministic matmul installation.
 
-The package requires per-token results to be independent of unrelated batch rows and of runtime grad
-mode. This module pins supported provider settings, builds the local no-TE layer spec, replaces
-Megatron's atomic combine with a stable ordered combine, forces router top-k ordering, and installs
-the qualified optional kernels in a fixed ownership order.
-
-Expert routing bias is supported only when the native weight-sync buffer registry carries
-``mlp.router.expert_bias`` in FP32. Input jitter and token dropping remain disallowed because they
-make routing depend on runtime randomness or batch capacity.
+The unified hosts use the stable ascending-expert combine reference, scoped
+matmul provider installation and differentiable PIK tree reduction defined here.
+Owner combine shares the bf16-wire predicate and its losslessness receipt.
+Foreign Megatron layer-spec and dispatcher patching are not part of this module.
 """
 
 from __future__ import annotations
 
-import logging
 import os
-from typing import TYPE_CHECKING
 
 import torch
 
-if TYPE_CHECKING:
-    from megatron.core.transformer.transformer_config import TransformerConfig
 
-
-logger = logging.getLogger(__name__)
 # The bridge-era spec machinery that lived here -- ``force_isoexec_moe_config`` (pinning a foreign
 # builder onto this recipe), ``make_isoexec_local_layer_spec`` and their helpers -- was DELETED
 # earlier: the unified model declares the recipe as data (an ``Mlp`` row) and the staged executor runs
@@ -39,7 +29,7 @@ logger = logging.getLogger(__name__)
 # WHAT REMAINS IS THE LIBRARY, and it is what every host actually binds: ``_fixed_order_combine``
 # (the ascending-expert reference the fused combine and the leaf tree are gated against),
 # ``_install_moe_matmul_invariance`` (LIVE, called unguarded from ``runtimes/eager/host.py``),
-# ``_PikTreeAllReduce`` (LIVE from ``runtimes/parallel.py``), and the pik-fc2 predicates.
+# ``_PikTreeAllReduce`` (LIVE from ``runtimes/parallel.py``), and the bf16-wire predicate.
 
 # How many distinct (num_tokens, topk) shapes ``_fixed_order_combine`` structurally validates before
 # trusting the row layout. Each validation costs one device->host sync.
@@ -159,10 +149,6 @@ def _install_moe_matmul_invariance() -> None:
 # ``runtimes/eager/host.py`` imports it from there now; nothing else called it.
 
 
-def _moe_pik_fc2_on() -> bool:
-    return os.environ.get("ISOEXEC_MOE_PIK_FC2") == "1"
-
-
 # bf16-wire / fp32-root fast path (kill switch ISOEXEC_MOE_PIK_BF16_WIRE=0). When world == G
 # each rank's combine partial is one leaf, already rounded through bf16 by the leaf-tree fc2, so bf16
 # on the wire is lossless and halves the combine's bytes. The ROOT must stay fp32: the downstream
@@ -228,26 +214,3 @@ class _PikTreeAllReduce(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g):
         return g, None
-
-
-def _nogather_active(disp) -> bool:
-    """The engine no-gather fast path applies to THIS dispatcher call iff every condition holds.
-
-    With SP off and TP>1 the allgather dispatcher gathers hidden/probs/routing_map across the tp_ep
-    group, but each rank already holds the full batch, so the gather produces TP identical copies and
-    every rank does TP times the work. Under pik-fc2 the gather buys nothing, because expert outputs
-    are combined by pik's ``tree_all_reduce`` to a bit-identical result on every rank. Bitwise-neutral
-    by construction: every gathered copy's rows were identical. ENGINE-ONLY (marked instances) -- the
-    trainer's gathered path has autograd semantics tied to the gather's backward.
-    """
-    config: TransformerConfig = disp.config
-    return (
-        _moe_pik_fc2_on()
-        and getattr(disp, "_isoexec_engine_nogather", False)
-        and getattr(disp, "tp_size", 1) > 1
-        and getattr(disp, "ep_size", 1) == 1
-        and not config.sequence_parallel
-    )
-
-
-_pik_fc2_alltoall_patched = False

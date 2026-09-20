@@ -258,7 +258,7 @@ def register_plugin() -> None:
     # we inherit from vLLM supplies page/slot metadata only -- never the recurrence. The veto is resolved
     # in `Platform.update_block_size_for_backend`, which runs in EVERY executor (uniproc, multiproc, ray)
     # before any model is built, so the lift belongs here in the per-process plugin rather than in the
-    # engine actor: `install_gdn_engine_patch()` in vllm_engine.py runs too late for the worker procs.
+    # engine actor: backend selection runs inside the worker processes.
     # The bridge host lifted it from `vllm_plugin.register_isoexec_plugin`; the unified host must too.
     if os.environ.get("ISOEXEC_GDN") == "1":
         from .gdn_engine_patch import lift_gdn_batch_invariance_veto

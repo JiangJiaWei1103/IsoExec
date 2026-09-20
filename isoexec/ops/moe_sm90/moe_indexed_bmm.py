@@ -14,21 +14,6 @@ is a per-tile bmm followed by a deterministic fp32 segment sum that relies on ``
 expert-major. Wired into ``_batched_experts_gemm`` for fc1, plain fc2 and the single-leaf pik-fc2 case; the
 multi-leaf pik-fc2 tree keeps the gather, and ``tile_expert is None`` paths never had one.
 
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``moe.expert_mlp:grouped_cublaslt``
-    TRAINER-ONLY, DEFAULT OFF, and BITWISE-NEUTRAL BY CONSTRUCTION. The launcher pin moe_grouped_gemm=false
-    rests on 'grouped GEMM's tile schedule depends on the per-expert token counts'; that is a property of
-    split-K and of size-keyed heuristic algo selection, not of grouping. TE 2.11's te_general_grouped_gemm is
-    itself one cublasLtMatmul per expert over 4 streams (nvte_multi_tensor_gemm; the CUTLASS grouped kernel is
-    compiled in but dark behind NVTE_USE_CUTLASS_GROUPED_GEMM=1) -- i.e. this impl minus the pin. Admission runs
-    five live-operand gates per (K,N): bit-equality vs batched_bmm's staged-tile bmm, GROUP-SIZE invariance,
-    M-invariance within an expert, determinism, and the splitK/reduction read-back. A shape that fails is
-    dropped loudly and permanently and the caller runs batched_bmm unchanged, so the engine's `fused` impl needs
-    no counterpart and the site asymmetry's equivalence proof is untouched. Gradients carry no bitwise contract:
-    dgrad/wgrad are one aten::mm each per expert, which also removes the fp32 tile-axis segment-sum
-    moe_indexed_bmm's wgrad needs.
 """
 
 from __future__ import annotations

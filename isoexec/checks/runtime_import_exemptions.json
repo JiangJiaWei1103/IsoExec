@@ -258,6 +258,18 @@
       "prefix": "vllm.v1.attention",
       "category": "gate",
       "reason": "Gate test, of the class check 8 exists for: it imports the pinned wheel's own `FlashAttentionBackend` / `FlashAttentionMetadataBuilder` / `AttentionCGSupport` / `AttentionBackendEnum` in order to assert that the three class facts the CUSTOM backend owes vLLM are still what the WHEEL says -- `forward_includes_kv_cache_update=False` and `supports_batch_invariance()->True` are INHERITED, and re-declaring them on our side to avoid this import is exactly the failure mode the test exists to prevent (our copy would then agree with itself forever). Assertions only: nothing here builds a backend, allocates, or runs a kernel. Mirrors ops/attention/tests/varlen_vllm_flash_ns1_gpu.py."
+    },
+    {
+      "path": "ops/mla_sm90/tests/_harness.py",
+      "prefix": "vllm.third_party.flashmla.flash_mla_interface.flash_mla_with_kvcache",
+      "category": "gate",
+      "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
+    },
+    {
+      "path": "ops/mla_sm90/tests/_harness.py",
+      "prefix": "vllm.third_party.flashmla.flash_mla_interface.get_mla_metadata",
+      "category": "gate",
+      "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
     }
   ]
 }

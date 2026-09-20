@@ -182,7 +182,7 @@ STATES: tuple[StateFact, ...] = (
         state_id="gdn_recurrent_state",
         invalidated_by=("weight_sync", "sleep_wake"),
         replay_safe=True,
-        ref="runtimes/vllm/gdn_engine_patch.py::_get_layer_state",
+        ref="ops/gdn_sm90/gdn_cpr_sleep.py::_reset_layer",
     ),
 )
 

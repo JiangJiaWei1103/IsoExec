@@ -3,8 +3,8 @@
 Expert MLPs have two distinct twin classes: ``moe.expert_mlp.sm90_wgmma_v1`` pairs
 CUDA WGMMA with its EP owner-exchange form; ``moe.expert_mlp.leaftree`` pairs batched
 BMM with its EP owner-exchange form. Neither class claims equality with the other.
-Grouped cuBLASLt has no twin claim. The registry's ``TWIN_PROOFS`` names the evidence
-for each class; version 1 SM90 arithmetic is documented in ``ops.py`` and ``csrc/``.
+The registry's ``TWIN_PROOFS`` names the evidence for each class; version 1 SM90
+arithmetic is documented in ``ops.py`` and ``csrc/``.
 
 ``moe.route.sorted_topk`` pairs dense sorted top-k and the fused O2 router under the
 (score descending, index ascending) tie rule. Sigmoid/no-aux selection is separate.
@@ -79,15 +79,6 @@ def register(reg) -> None:
                 supported_archs=_SM90,
                 pins=dict(_EXPERT_PINS),
                 twin_class=LEAFTREE,
-            )
-        )
-        # Grouped cuBLASLt. NOT in the leaftree class: the claim has no colocated battery, and a
-        # twin class with no proof is the thing this design deleted the contract to stop declaring.
-        .add_impl(
-            ImplSpec(
-                impl_id="grouped_cublaslt",
-                version=1,
-                supported_archs=_SM90,
             )
         )
     )

@@ -24,19 +24,10 @@ as the same native ``causal_conv1d_fn`` / ``causal_conv1d_update`` pair the cpr 
 ``-1`` padding contract for CUDA-graph replay lanes, and the discard-at-sleep arena
 (``ISOEXEC_GDN_CPR_SLEEP``) -- now holding only the running state and the conv window.
 
-**What the SELECTION does not move, and why.** The op table still declares
-``gdn.core:native_fused_sigmoid`` with ``pins.kernel="cpr"`` on both hosts, so the execution digest
-(check 2) cannot tell an sm90 run from a cpr run. That is a limit of the registry's twin-class model,
-not an oversight. ``execution_view`` gives every SUBSUMED op the owner's twin class, and the engine's
-``gdn.core`` must keep subsuming ``conv.short`` -- the state machine owns the conv and its per-slot
-window, and ``common/gdn.py`` runs the conv itself the moment ``conv.short`` appears in the table, so
-binding it standalone on the engine would convolve twice. The trainer binds ``conv.short`` standalone
-with twin class ``gdn.cpr``, so the engine's ``gdn.core`` impl has to carry ``gdn.cpr`` for the two
-views to hash equal -- and ``cuda_recurrence_v1`` is a class of ONE (the package claims no bit
-equality with the CPR chain). An ``ImplSpec`` holds a single ``twin_class``, so there is no way to say
-"owns the conv stage, twin of nothing" today. Until that model grows the distinction, the guard is
-``ops/_dispatch.resolved()``: check 3 REPORTS the resolved family -> package map from both processes
-and COMPARES it, so a pair that resolved ``gdn`` differently refuses there.
+**Selection and identity.** Both host tables record ``gdn.core:cuda_recurrence_v1``
+in the ``gdn.sm90`` class. The engine core subsumes conv, l2norm and gating; the trainer's
+standalone SM90 conv carries the same class so their execution views agree. The arch seam
+selects the implementation and check 3 compares that selection across hosts.
 
 Rounding schedules recorded on this module's ops:
 

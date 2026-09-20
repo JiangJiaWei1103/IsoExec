@@ -16,11 +16,11 @@ hot path and leaves the whole combine CUDA-graph capturable.
 BITS ARE UNCHANGED throughout: same peer partials, same tree order, same ascending-expert fp32 adds,
 same single bf16 round. Only the executing rank and the transport moved.
 
-Gated by ISOEXEC_MOE_PIK_OWNER_COMBINE (default off) and only ever acts on dispatchers the
-engine build marked ``_isoexec_engine_nogather`` under pik-fc2 nogather; the trainer's alltoall path is
-untouched, and any unsupported shape falls back to the landed combine. Shapes are static (T from
-restore_shape, host-known; H, world, k constant), the barrier is stream-ordered, and there is no host
-sync in the hot path.
+Gated by ISOEXEC_MOE_PIK_OWNER_COMBINE (default off). The unified engine table binds
+``engine_combine_owner`` and receives its group through the explicit ``owner_group`` seam;
+it does not depend on a foreign dispatcher marker. Unsupported shapes use the eager
+composition. Shapes are static (T, H, world and k are host-known); transport barriers
+are stream-ordered.
 
 Two optional refinements sit on top, both integer/plumbing-only:
 
@@ -1546,18 +1546,8 @@ def _build_rows(sorted_indices, T, k, rows=None):
     return order.view(T, k)
 
 
-_patched = False
-
-
 def owner_combine_enabled() -> bool:
     return os.environ.get("ISOEXEC_MOE_PIK_OWNER_COMBINE", "0") == "1"
-
-
-def _owner_active(disp) -> bool:
-    """True iff the landed nogather path applies to this dispatcher and the owner flag is on."""
-    from .moe_batch_invariant import _nogather_active
-
-    return owner_combine_enabled() and _nogather_active(disp)
 
 
 def _wire_bf16(partial, group) -> bool:

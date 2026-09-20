@@ -345,13 +345,12 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
     if max_n > MAX_TREE_LEAVES and combine > 0:
         raise ValueError(f"{max_n} segments per row exceed the combine kernel's {MAX_TREE_LEAVES}; raise seg_tokens")
 
-    i32 = dict(dtype=torch.int32, device=dev)
     plan = MlaSm90Plan(
-        items=torch.zeros(max(items, 1), 8, **i32),
-        heads=torch.zeros(workers, **i32),
-        combine_rows=torch.zeros(combine, 4, **i32),
-        counts=torch.zeros(8, **i32),
-        scratch=torch.zeros(9 * max(mblocks, 1) + 3 * workers, **i32),
+        items=torch.zeros(max(items, 1), 8, dtype=torch.int32, device=dev),
+        heads=torch.zeros(workers, dtype=torch.int32, device=dev),
+        combine_rows=torch.zeros(combine, 4, dtype=torch.int32, device=dev),
+        counts=torch.zeros(8, dtype=torch.int32, device=dev),
+        scratch=torch.zeros(9 * max(mblocks, 1) + 3 * workers, dtype=torch.int32, device=dev),
         h_q=h_q, seg_tokens=seg, num_seqs=b, max_seqlen_q=max_seqlen_q, slot_cap=slots, max_n=max_n,
         workers=workers, exact=exact,
         combine_config=combine_config, debug_flags=debug_flags, may_empty=may_empty,
@@ -471,10 +470,10 @@ def mla_sm90_fwd_selfcheck(seg_tokens: int, h_q: int, lengths=None, seed: int = 
         B = len(spans)
         blocks = [-(-u // PAGE) for (_, _, u) in spans]
         nb = sum(blocks) + 2
-        cache = torch.full((nb, PAGE, HEAD_DIM_K), float("nan"), dtype=torch.bfloat16)
+        cache = torch.full((nb, PAGE, HEAD_DIM_K), float("nan"), dtype=torch.bfloat16, device="cpu")
         pg = torch.Generator().manual_seed(perm_seed)
         perm = torch.randperm(nb, generator=pg)
-        table = torch.zeros(B, max(blocks), dtype=torch.int32)
+        table = torch.zeros(B, max(blocks), dtype=torch.int32, device="cpu")
         cur = 0
         for i, (a, e, u) in enumerate(spans):
             ids = perm[cur:cur + blocks[i]]
