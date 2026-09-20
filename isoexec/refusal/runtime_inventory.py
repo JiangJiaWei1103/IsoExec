@@ -35,6 +35,12 @@ def _buffer(value):
     return _tensor(value)
 
 
+def _kv_cache_metadata(value):
+    if isinstance(value, (list, tuple)):
+        return [_kv_cache_metadata(item) for item in value]
+    return _tensor(value)
+
+
 def _graphs(model):
     result, seen = [], set()
     while model is not None:
@@ -116,7 +122,7 @@ def worker_inventory(runner):
     result = {
         "schema": 1, "runner_object_id": id(runner),
         "static_buffers": {name: _buffer(fields.get(name)) for name in _BUFFERS},
-        "kv_buffers": [_tensor(tensor) for tensor in fields.get("kv_caches", ())],
+        "kv_buffers": _kv_cache_metadata(fields.get("kv_caches", ())),
         "graphs": _graphs(fields.get("model")), "block_tables": tables, "kv_zeroer": zero,
         "worker_request_count": len(request_map),
         "worker_request_indices": request_map,

@@ -338,14 +338,14 @@ class Journal:
                   "pending": self.pending, "historical_raw_receipt_gaps": missing,
                   "initial_inventory": next((e["inventory"] for e in self.events if e["event"] == "baseline-inventory"), {}),
                   "coverage_limits": [
-                      "Only existing weight/constants and selected TP-replicated optimizer state receipts are available.",
-                      "No scheduler free-list order, CUDA graph/static input/zeroer identities, runtime provider cache/admission state, or workspace slot/stream inventory.",
+                      "Existing weight/constants and selected TP-replicated optimizer state receipts are retained; engine host metadata is retained when present in the source receipt.",
+                      "Older receipts lack engine host metadata. No scheduler free-list order, private GDN/conv arena ownership maps, full graph-node bindings, or native workspace slot/stream inventory.",
                       "Engine KV/GDN numerical state is discarded before the scoring gate; later refusal cannot dump all earlier state.",
                       "Custom tensor fingerprints are not cryptographic byte-equality proof; archive SHA256 covers receipt bytes/projections only.",
                       "No clean historical traces, client outputs, transient gradient hashes, or comprehensive persistent-state inventory.",
                   ],
                   "anomalies": self.anomalies, "terminal": terminal,
-                  "scope": "Late-start persistent-state receipt projections only. No historical clean traces/client outputs/gradient payloads, new tensors, numerical KV/GDN contents, complete earlier history, or run-success verdict."}
+                  "scope": "Existing persistent-state receipt projections only. No historical clean traces/client outputs/gradient payloads, new tensors, numerical KV/GDN contents, guaranteed earlier history, or run-success verdict."}
         atomic_json(self.output / "status.json", status)
         lines = ["# Existing-state journal", "", status["scope"], "",
                  f"Archived {self.used:,} bytes; {len(self.latest)} receipt sources; no historical clean trace/client retention.",

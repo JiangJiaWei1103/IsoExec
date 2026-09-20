@@ -26,12 +26,28 @@ and stream identities, and native algorithm keys. Those gaps are explicit in
 every receipt. Engine sleep discards numerical KV/GDN state before the trainer's
 contract gate; gate-time dumps cannot recover earlier recycled state.
 
-Nine CPU tests cover explicit metadata access, snapshot durability, JSON
+Ten CPU tests cover explicit metadata access, snapshot durability, JSON
 serialization, absence without lazy initialization, and evidence preservation
-under inventory and disk errors. The complete refusal CPU suite passes 95 tests.
+under inventory and disk errors. The complete refusal CPU suite passes 96 tests.
 A synthetic collection-plus-JSON check measured 0.584 ms for 64 graph entries
 and 5.478 ms for 1,000, before adding the retained request-map field. These are
 not real engine or disk timings. Actual tiny-engine integration remains pending.
 
 External evidence and the planned tiny validation are under
 `/mnt/local_store/refusal-work-20260919/worker-inventory-candidate/`.
+
+The first real hybrid tiny run (`tiny-worker-inventory-v1`) exposed a metadata
+schema error: the installed runner binds recurrent KV entries as lists of
+state tensors, despite its flat tensor type annotation. The inventory attempted
+`data_ptr()` on a list and stopped at the first post-sync boundary before
+generation. Its failure path preserved the base receipt, including 327 resident
+and 209 source hashes, empty sync/physical mismatch sets, and the original error.
+All test workers exited. This was a new diagnostic error, not evidence of the
+historical numerical mismatch.
+
+The inventory now recursively handles explicit list/tuple KV groups, retaining
+their grouping and the unchanged flat tensor metadata representation. It still
+reads no device values. A hybrid attention/conv/recurrent regression fails on
+the original implementation and passes after the fix; snapshot durability is
+also checked. A fresh tiny rerun with an independent copy of the quiescent
+warm cache will validate the correction end to end.

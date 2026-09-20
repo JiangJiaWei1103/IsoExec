@@ -110,6 +110,21 @@ def test_snapshot_retains_old_metadata_after_pointer_change():
     assert after["static_buffers"]["positions"]["data_ptr"] == 8192
 
 
+def test_hybrid_kv_groups_preserve_nested_metadata_without_device_reads():
+    attention, conv, recurrent = Tensor(4096), Tensor(8192), Tensor(12288)
+    states = [conv, recurrent]
+    runner = SimpleNamespace(kv_caches=[attention, states, (attention, (recurrent,))])
+    result = module.worker_inventory(runner)
+    flat = module.worker_inventory(SimpleNamespace(kv_caches=[attention]))
+    assert result["kv_buffers"][0] == flat["kv_buffers"][0]
+    assert [row["data_ptr"] for row in result["kv_buffers"][1]] == [8192, 12288]
+    assert result["kv_buffers"][2][1][0]["data_ptr"] == 12288
+    encoded = json.dumps(result, sort_keys=True)
+    states.clear()
+    recurrent.pointer = 16384
+    assert json.dumps(result, sort_keys=True) == encoded
+
+
 def test_loaded_provider_uses_only_existing_count_getter(monkeypatch):
     calls = []
     provider = ModuleType("isoexec.ops.mm.mm_cublaslt")
