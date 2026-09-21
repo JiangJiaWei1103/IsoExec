@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare or run native verl DAPO with the IsoExec Megatron/vLLM integration.
+"""Prepare or run verl DAPO with IsoExec or native Megatron/vLLM.
 
 Source the validated environment first. Preparation resolves Hydra on CPU;
 training requires its unchanged preparation receipt. Ray remains externally managed.
@@ -24,14 +24,43 @@ from run_verl_qwen35_compare import (  # noqa: E402
 )
 
 
-def main() -> int:
+def argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-root", type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--build-cache", type=Path,
                         help="Explicitly reuse a completed external cache with unchanged numerical source/ABI")
     parser.add_argument("--rollout-memory-fraction", type=float, default=0.45)
-    args = parser.parse_args()
+    parser.add_argument("--steps", type=int, default=None,
+                        help="Native training-step cap; omitted keeps the full ten-epoch run")
+    parser.add_argument("--implementation", choices=("isoexec", "native"), default="isoexec")
+    parser.add_argument("--native-sequence-parallel", action="store_true",
+                        help="Explicit native-only exception: enable sequence parallelism required by native TP4 MoE")
+    return parser
+
+
+def parse_arguments(argv=None):
+    parser = argument_parser()
+    args = parser.parse_args(argv)
+    if args.steps is not None and args.steps < 1:
+        parser.error("--steps must be positive")
+    if args.native_sequence_parallel and args.implementation != "native":
+        parser.error("--native-sequence-parallel requires --implementation native")
+    return parser, args
+
+
+def isolate_implementation_environment(env: dict[str, str], implementation: str) -> None:
+    """Select the plugin explicitly and keep the native arm free of IsoExec flags."""
+    if implementation == "native":
+        for key in list(env):
+            if key.startswith("ISOEXEC_") or key in {"ISOEXEC", "PIK_CACHE"}:
+                del env[key]
+    env["VLLM_PLUGINS"] = "isoexec" if implementation == "isoexec" else ""
+
+
+def main() -> int:
+    parser, args = parse_arguments()
+    isoexec_enabled = args.implementation == "isoexec"
     mounted = Path("/mnt/local_store").resolve(strict=True)
     out = args.out_root.resolve()
     if not out.is_relative_to(mounted):
@@ -60,8 +89,11 @@ def main() -> int:
     else:
         token = uuid.uuid4().hex[:12]
         identity = {"run_id": token, "namespace": f"verl-dapo35-{token}",
-                    "experiment_name": f"qwen35-35b-isoexec-dapo-{token}"}
+                    "experiment_name": f"qwen35-35b-{args.implementation}-dapo-{token}",
+                    "implementation": args.implementation}
         write_json(identity_path, identity)
+    if identity.get("implementation", "isoexec") != args.implementation:
+        parser.error("prepared run belongs to another implementation; use a fresh --out-root")
     env = {key: os.environ[key] for key in INHERITED if key in os.environ}
     env.pop("NVTE_FLASH_ATTN", None)
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", os.defpath)
@@ -80,6 +112,9 @@ def main() -> int:
         "TMPDIR": mounted / "vp-tmp" / identity["run_id"],
         "ISOEXEC_SCORE_FAILURE_DIR": out / "score-failure",
     }
+    if not isoexec_enabled:
+        directories = {key: path for key, path in directories.items()
+                       if not key.startswith("ISOEXEC_") and key != "PIK_CACHE"}
     for key, path in directories.items():
         path.mkdir(parents=True, exist_ok=True)
         env[key] = str(path)
@@ -91,8 +126,8 @@ def main() -> int:
         "WANDB_ENTITY": "zander-jiang", "WANDB_PROJECT": "isoexec-verl-qwen35-35b-dapo",
         "WANDB_RUN_ID": identity["run_id"], "WANDB_NAME": identity["experiment_name"],
         "WANDB_MODE": "online", "VERL_FILE_LOGGER_PATH": str(out / "metrics.jsonl"),
-        "VLLM_PLUGINS": "isoexec",
     })
+    isolate_implementation_environment(env, args.implementation)
     runtime_env = {key: value for key, value in env.items()
                    if key not in {"RAY_ADDRESS", "CUDA_VISIBLE_DEVICES"}}
     settings = {
@@ -100,7 +135,7 @@ def main() -> int:
         "data.prompt_key": "prompt", "data.train_batch_size": 128,
         "data.max_prompt_length": 2048, "data.max_response_length": 8192,
         "data.truncation": "left", "data.filter_overlong_prompts": True, "data.seed": 42,
-        "actor_rollout_ref.model.path": str(model), "actor_rollout_ref.model.enable_isoexec": True,
+        "actor_rollout_ref.model.path": str(model), "actor_rollout_ref.model.enable_isoexec": isoexec_enabled,
         "actor_rollout_ref.model.use_remove_padding": True, "actor_rollout_ref.model.use_fused_kernels": False,
         "actor_rollout_ref.actor.ppo_mini_batch_size": 32,
         "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": 1,
@@ -117,7 +152,7 @@ def main() -> int:
         "actor_rollout_ref.actor.megatron.expert_tensor_parallel_size": 1,
         "actor_rollout_ref.actor.megatron.pipeline_model_parallel_size": 1,
         "actor_rollout_ref.actor.megatron.context_parallel_size": 1,
-        "actor_rollout_ref.actor.megatron.sequence_parallel": False,
+        "actor_rollout_ref.actor.megatron.sequence_parallel": args.native_sequence_parallel,
         "actor_rollout_ref.actor.megatron.param_offload": True,
         "actor_rollout_ref.actor.megatron.optimizer_offload": True,
         "actor_rollout_ref.actor.megatron.use_mbridge": True,
@@ -148,13 +183,18 @@ def main() -> int:
         "reward.reward_manager.name": "dapo",
         "trainer.logger": ["console", "file", "wandb"], "trainer.project_name": env["WANDB_PROJECT"],
         "trainer.experiment_name": identity["experiment_name"], "trainer.n_gpus_per_node": 8,
-        "trainer.nnodes": 1, "trainer.total_epochs": 10, "trainer.total_training_steps": None,
+        "trainer.nnodes": 1, "trainer.total_epochs": 10, "trainer.total_training_steps": args.steps,
         "trainer.use_v1": True,
         "trainer.save_freq": -1, "trainer.test_freq": 10, "trainer.val_before_train": False,
         "trainer.resume_mode": "disable", "trainer.default_local_dir": str(out / "checkpoints"),
         "trainer.log_val_generations": 10,
         "ray_kwargs.ray_init.runtime_env.py_executable": sys.executable,
     }
+    if args.steps is not None:
+        # The native driver replaces optim.total_training_steps with the run cap.
+        # Keep this recipe's production decay horizon, including ten warmup steps;
+        # MCore requires lr_warmup_steps < lr_decay_steps even for constant decay.
+        settings["actor_rollout_ref.actor.optim.lr_decay_steps"] = 1350
     additions = {
         "actor_rollout_ref.actor.optim.override_optimizer_config": {
             "optimizer_cpu_offload": True, "optimizer_offload_fraction": 1.0,
@@ -188,14 +228,25 @@ def main() -> int:
     write_json(out / "source-receipts.json", sources)
     write_json(out / "environment.json", {"driver": env, "ray_workers": runtime_env})
     write_json(out / "manifest.json", {**identity, **recipe, "created_utc": datetime.now(UTC).isoformat(),
+               "implementation": args.implementation, "step_cap": args.steps,
+               "comparison_exceptions": ([{
+                   "setting": "actor_rollout_ref.actor.megatron.sequence_parallel",
+                   "isoexec_value": False, "native_value": True,
+                   "reason": "Explicit native-only option; installed Megatron requires sequence parallelism for TP4 MoE training."
+               }] if args.native_sequence_parallel else []),
+               "scheduler": {"lr_warmup_steps": 10,
+                             "explicit_lr_decay_steps": 1350 if args.steps is not None else None,
+                             "note": "Capped runs retain the production decay horizon; native total_training_steps follows the cap. "
+                                     "The resolved constant LR and weight-decay schedules match production through the first ten steps."},
                "cwd": str(out), "build_cache": str(cache), "cache_reuse_requested": bool(args.build_cache),
                "recipe_source": str(example), "deployment_changes": [
                    "35B-A3B-Base checkpoint and existing cleaned DAPO/AIME data",
                    "8 H100; TP4 EP8 ETP1 PP1 CP1;128 prompts instead of512;micro1 instead of2",
-                   "IsoExec trainer/engine and strict raw sampled-logprob equality gate",
+                   ("IsoExec trainer/engine and strict raw sampled-logprob equality gate" if isoexec_enabled
+                    else "Native Megatron/vLLM; IsoExec disabled and no vLLM plugin"),
                    "Full V1 DAPO group filtering by acc, one inflight generation batch",
                    "CPU precision-aware optimizer;vLLM TP8,maxseq512,explicit memory fraction",
-                   "No hard step cap;10epochs;checkpoints off;fresh run;validation every10steps",
+                   f"Native step cap {args.steps}; ten epochs; checkpoints off; fresh run; validation every ten steps",
                ]})
     (out / "command.txt").write_text(shlex.join(command) + "\n")
     print(f"{'prepare' if args.prepare_only else 'train'}: {out}", flush=True)
