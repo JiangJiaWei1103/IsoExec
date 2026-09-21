@@ -15,7 +15,7 @@ import inspect
 import torch
 
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
-from isoexec.ops.moe_sm90 import moe_preamble_o12 as O12
+from isoexec.ops.moe import moe_preamble_o12 as O12
 from isoexec.runtimes.eager.host import (
     shared_expert_glu,
     shared_expert_megatron,

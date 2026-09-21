@@ -44,7 +44,7 @@ class LatentAttention(nn.Module):
         c = self.tp_copy(self.norm(c, self.kv_norm, self.eps))
         k_pe = self.tp_copy(k_pe).unsqueeze(1)
         if getattr(self.rope, "accepts_interleaved_pairs", False):
-            # rope_sm90 (selected by arch): reads the raw lanes and writes the same rotate-half
+            # The selected rope provider: reads the raw lanes and writes the same rotate-half
             # order the gather below produces, without the gather copies or the angle table.
             q_pe, k_pe = self.rope(q_pe, k_pe, None, style="neox", rotary_dim=s.rotary_dim, seq=seq,
                                    input_pairs=s.rope_style)

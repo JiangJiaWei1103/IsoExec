@@ -131,5 +131,12 @@ the numerical kernels. `runtimes` connects them to each host. `sync` and `checks
 provide weight transport primitives and conformance checks. `integrations`
 contains the framework adapters, keeping framework repository changes small.
 
+Op families expose architecture-neutral APIs, such as `isoexec.ops.moe`.
+Their device-specific implementations live underneath, such as
+`isoexec/ops/moe/moe_sm90/`. The device map in `isoexec/ops/_dispatch.py` selects
+the implementation and checks its declared hardware support. Additional
+architectures require their own implementation and validation; unsupported
+devices are refused.
+
 The GPU gates are in `examples/validation`. Logs, traces, checkpoints, build caches,
 and environments belong outside the source tree.

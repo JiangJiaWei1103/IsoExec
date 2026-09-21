@@ -5,7 +5,7 @@ import torch
 def finish_optimizer_step(optimizer, modules):
     """Drain CPU-master copy-back before model offload or logical weight extraction."""
     from megatron.core.optimizer import ChainedOptimizer
-    from isoexec.ops.moe_sm90.param_storage import bump_sync_epoch
+    from isoexec.ops.moe import bump_sync_epoch
 
     # Only the pinned CPU-offload optimizer needs the copy-back repair. Native
     # GPU optimizers already copy masters and dispatch their parameter gather.

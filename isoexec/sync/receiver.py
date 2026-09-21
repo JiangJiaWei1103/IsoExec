@@ -159,7 +159,7 @@ class WeightUpdate:
             raise
 
     def _refresh(self):
-        from ..ops.moe_sm90.param_storage import bump_sync_epoch
+        from ..ops.moe import bump_sync_epoch
 
         if not self.refreshed:
             bump_sync_epoch()

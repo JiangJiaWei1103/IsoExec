@@ -39,17 +39,12 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
     Loud on purpose: each of these silently reinterprets ``ssm_state`` and would produce a
     plausible-looking, non-bitwise rollout.
     """
-    from ...ops._dispatch import selected
-    from ...ops.gdn_sm90.gdn_ops import cpr_mode, recurrent_mode
-    from ...ops.gdn_sm90.gdn_recurrent_state import chunked_prefill_enabled
-    from ...ops.gdn_sm90.gdn_sm90_state import refuse_incompatible_flags
+    from ...ops.gdn import cpr_mode, recurrent_mode
+    from ...ops.gdn import chunked_prefill_enabled
+    from ...ops.gdn import refuse_incompatible_flags
 
-    # Refuse the cpr-only switches the SM90 state machine has no machinery for. Here as well as in the
-    # pool constructor so the answer arrives with the rest of the engine-args verdict rather than at
-    # the first bind.
-    sm90_gdn = selected("gdn") is not None
-    if sm90_gdn:
-        refuse_incompatible_flags()
+    # Validate provider-specific switches before constructing the engine or pool.
+    refuse_incompatible_flags()
 
     # Chunked prefill is bitwise-safe under recurrent/cpr GDN with the resume flag on, since a
     # continuation chunk resumes from the carried state.
@@ -58,7 +53,7 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
         incompatible = tuple(k for k in incompatible if k != "enable_chunked_prefill")
     # The native composition resumes at any token boundary from vLLM's own state blocks, so chunked
     # prefill and prefix caching are both sound there; speculative decode stays incompatible.
-    from ...ops.gdn_sm90.gdn_ops import gdn_native_kernels_enabled
+    from ...ops.gdn import gdn_native_kernels_enabled
 
     if recurrent_mode() and gdn_native_kernels_enabled():
         incompatible = tuple(k for k in incompatible if k not in ("enable_chunked_prefill", "enable_prefix_caching"))
@@ -76,17 +71,8 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
     elif capturing and not recurrent_mode() and os.environ.get("ISOEXEC_GDN_PADDED_DECODE") != "1":
         bad.append("CUDA graph capture without ISOEXEC_GDN_PADDED_DECODE=1")
     if bad:
-        # With the SM90 core the STATED reason does not hold -- ssm_state[slot] is the exact state
-        # after the last token consumed, not a chunk-boundary state -- so name the reason that does.
         why = (
-            "ssm_state[slot] is the exact per-token state under the SM90 GDN core, so a CONTINUATION is "
-            "exact; what these features need is state for tokens this PRIVATE pool never scanned (a "
-            "reused prefix), or a rollback of tokens it did scan (speculative decode), and it has "
-            "neither a boundary-checkpoint store nor an undo"
-            if sm90_gdn
-            else "Chunk-consistent GDN decode redefines ssm_state[slot] as the state at the last CHUNK "
-            "BOUNDARY; these features read or advance it on their own terms and would break bitwise "
-            "IsoExec"
+            "These features require state reuse or rollback that the selected GDN pool does not support"
         )
         raise ValueError(
             f"[isoexec-gdn] ISOEXEC_GDN=1 but the engine was configured with {bad}. {why}. "
@@ -211,12 +197,12 @@ def _step_cpu(md, n_dec: int, n_pre: int) -> dict:
         # A prefill normally starts at position 0, so an initial state means prefix caching or
         # chunked prefill snuck on -- except for a resume-flagged chunked-prefill continuation.
         if step["pre_has_init"] is not None and any(step["pre_has_init"]):
-            from ...ops.gdn_sm90.gdn_ops import (
+            from ...ops.gdn import (
                 cpr_mode,
                 gdn_native_kernels_enabled,
                 recurrent_mode,
             )
-            from ...ops.gdn_sm90.gdn_recurrent_state import chunked_prefill_enabled
+            from ...ops.gdn import chunked_prefill_enabled
 
             # Under native kernels an initial state is routine (both continuations and prefix-cache
             # hits resume from vLLM's state blocks); the raise below guards the other compositions.
@@ -238,7 +224,7 @@ def _step_cpu(md, n_dec: int, n_pre: int) -> dict:
         step["qsl"] = fed["qsl"] if use_fed else md.prefill_query_start_loc.tolist()
         # Build causal-conv's sequence metadata once for the whole forward; every GDN layer sees the
         # same metadata object. None here leaves causal_conv1d_fn's own internal builder in charge.
-        from ...ops.gdn_sm90.packed_meta_cache import causal_conv1d_metadata
+        from ...ops.gdn import causal_conv1d_metadata
 
         step["conv_metadata"] = causal_conv1d_metadata(
             md.prefill_query_start_loc,
@@ -309,7 +295,7 @@ def gdn_layer_core(state, md, mixed_qkv, a, b):
     Single owner of the alpha/beta compaction decision: the native core materialises them inside its
     fused q/k/v split, every other mode gets them compacted here.
     """
-    from ...ops.gdn_sm90.gdn_fused_split import defer_ab
+    from ...ops.gdn import defer_ab
 
     if not defer_ab(state):
         a, b = a.contiguous(), b.contiguous()
@@ -402,7 +388,7 @@ def gdn_alias_active() -> bool:
     """
     if _group_alias_mode() != "1":
         return False
-    from ...ops.gdn_sm90.gdn_recurrent_state import native_state_enabled
+    from ...ops.gdn import native_state_enabled
 
     return not native_state_enabled()
 
@@ -619,7 +605,7 @@ def install_cpr_lazy_driver() -> bool:
         global _DRIVER_HOST_STEP
         _DRIVER_HOST_STEP = None  # fail closed on every early return below; this step must re-arm it
 
-        from ...ops.gdn_sm90.gdn_cpr_state import (
+        from ...ops.gdn import (
             CPR_LAYERS,
         )
 
@@ -653,7 +639,7 @@ def install_cpr_lazy_driver() -> bool:
 
         # Position mirror over the prefill suffix only. If the split cannot be validated, clear each
         # mirror so a continuation falls back to the exact D2H read.
-        from ...ops.gdn_sm90.gdn_recurrent_state import _HOST_BOOKKEEPING_STATS
+        from ...ops.gdn import _HOST_BOOKKEEPING_STATS
 
         if n:
             nst = getattr(sched_out, "num_scheduled_tokens", None) if sched_out is not None else None
@@ -695,7 +681,7 @@ def install_cpr_lazy_driver() -> bool:
 
         # Publish the step's slot-map edits while still on the host and outside capture. Rebinds
         # above only touched the numpy mirror, so this must sit above every return path below.
-        from ...ops.gdn_sm90.gdn_recurrent_state import flush_slot_maps
+        from ...ops.gdn import flush_slot_maps
 
         flush_slot_maps(CPR_LAYERS)
 
@@ -707,7 +693,7 @@ def install_cpr_lazy_driver() -> bool:
             return
         # The batched resync dedups per (row, pos), so prefill-serviced boundaries are no-ops.
         pairs = [(int(slots[i]), int(nct[i])) for i in hits]
-        from ...ops.gdn_sm90.gdn_cpr_state import layer_batched_resync
+        from ...ops.gdn import layer_batched_resync
 
         layer_batched_resync(CPR_LAYERS, pairs)
 

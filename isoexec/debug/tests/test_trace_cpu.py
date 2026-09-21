@@ -253,7 +253,7 @@ _GDN_OPS_DOORS = sorted({a for r, m, a, _i, _k in install.DOORS if r == "gdn.cor
 
 def test_gdn_core_install_on_real_gdn_ops():
     d = _tmpdir()
-    from isoexec.ops.gdn_sm90 import gdn_ops
+    from isoexec.ops.gdn.gdn_sm90 import gdn_ops
 
     originals = {n: getattr(gdn_ops, n) for n in _GDN_OPS_DOORS if hasattr(gdn_ops, n)}
     try:

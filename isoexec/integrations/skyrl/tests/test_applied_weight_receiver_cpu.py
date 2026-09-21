@@ -170,7 +170,7 @@ def test_post_wake_check_requires_completed_sync(receiver):
 
 
 def test_worker_refreshes_decode_caches_once_after_final_wake(receiver, monkeypatch):
-    from isoexec.ops.moe_sm90 import param_storage
+    from isoexec.ops.moe import param_storage
 
     calls = []
     monkeypatch.setattr(param_storage, "bump_sync_epoch", lambda: calls.append("refresh"))

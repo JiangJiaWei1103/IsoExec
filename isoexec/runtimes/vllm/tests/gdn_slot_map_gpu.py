@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import torch
 
-from isoexec.ops.gdn_sm90.gdn_recurrent_state import RecurrentGDN
-from isoexec.ops.gdn_sm90 import gdn_cpr_state
+from isoexec.ops.gdn import RecurrentGDN
+from isoexec.ops.gdn import gdn_cpr_state
 from isoexec.runtimes.vllm.gdn_slot_map import wrap_cache_initialization
 from vllm.device_allocator.cumem import CuMemAllocator
 

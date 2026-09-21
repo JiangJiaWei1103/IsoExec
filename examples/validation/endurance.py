@@ -257,7 +257,7 @@ def sync_to_engine(trainer, wrapper, *, weight_version: str, tamper_weights: boo
     # a rollout that resumed one across an update would be scoring a different model (A32).
     flushed = 0
     try:
-        from isoexec.ops.gdn_sm90.gdn_cpr_state import CPR_LAYERS
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr_state import CPR_LAYERS
 
         for ly in CPR_LAYERS:
             for buf in ("ssm_state", "conv_state"):

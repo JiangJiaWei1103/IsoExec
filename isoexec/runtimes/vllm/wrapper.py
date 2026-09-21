@@ -503,19 +503,19 @@ def gather_vocab(logits_local: torch.Tensor, group) -> torch.Tensor:
 def log_softmax_rowinv_full(
     logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0, *, group=None
 ):
-    """The engine's logprob chain as a callable: ``logprobs_sm90.full_logprobs`` (the same denominator
+    """The engine's logprob chain as a callable: ``ops.logprobs.full_logprobs`` (the same denominator
     the V1 Sampler hook runs) on ``logits / T``, gathered at ``targets`` when given (A25: before any
     truncation). ``group`` is shard()'s vocab-parallel seam: the local shard is gathered to the full row
     first (the engine's sampler always sees the gathered row; leaf boundaries depend only on G). The live
     site in a vLLM worker is the Sampler hook; this binding serves harnesses."""
-    from ...ops.logprobs_sm90.integration import full_logprobs
+    from ...ops.logprobs import full_logprobs
 
     logits_fp32 = gather_vocab(logits_fp32, group)
     # The divide is the engines' divide, by a float32 tensor -- see common.stack.temperature_divide.
     x = temperature_divide(logits_fp32, temperature)
     full = full_logprobs(x, src_dtype=x.dtype, reference=lambda: torch.log_softmax(x, dim=-1, dtype=torch.float32))
     if full is None:
-        raise RuntimeError("logprobs_sm90 declined the full-row layout; refusing to serve silently different bits")
+        raise RuntimeError("selected logprobs provider declined the full-row layout; refusing to serve silently different bits")
     if targets is None:
         return full
     return full.gather(-1, targets.to(torch.long).unsqueeze(-1)).squeeze(-1)
@@ -539,7 +539,7 @@ def engine_fused_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
     """
     if "moe.route_mechanics" not in base:
         return
-    from ...ops.moe_sm90.moe_router_o2_kernel import engine_route_mechanics_o2
+    from ...ops.moe import engine_route_mechanics_o2
 
     m = base["moe.route_mechanics"]
     if m.impl_id != "sigmoid_noaux_bias_select":
@@ -569,7 +569,7 @@ def engine_shared_expert_owner(eager_fn):
     import inspect
 
     from ...common.moe.layer import SharedExpertPartial
-    from ...ops.moe_sm90.moe_preamble_o12 import engine_shared_glu_epilogue
+    from ...ops.moe import engine_shared_glu_epilogue
     from ..eager.host import (
         row_parallel_trainer,
         shared_expert_gate_score,
@@ -591,7 +591,7 @@ def engine_shared_expert_owner(eager_fn):
             if eager_takes_glu:
                 return eager_fn(x, gate, up, down, expert_gate, row_parallel=row_parallel, glu_epilogue=glu)
             return eager_fn(x, gate, up, down, expert_gate, row_parallel=row_parallel)
-        from ...ops.moe_sm90.moe_pik_combine_owner import stage_shared_partial
+        from ...ops.moe import stage_shared_partial
 
         h = shared_expert_glu(x, gate, up, epilogue=glu)
         T, H = int(h.shape[0]), int(down.shape[0])
@@ -606,7 +606,7 @@ def engine_shared_expert_owner(eager_fn):
 
 
 def engine_owner_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
-    """Bind ``moe.combine`` to the OWNER COMBINE (``ops/moe_sm90/moe_pik_combine_owner.engine_combine_owner``)
+    """Bind ``moe.combine`` to the OWNER COMBINE (``ops/moe/moe_sm90/moe_pik_combine_owner.engine_combine_owner``)
     and ``moe.shared_expert`` to its owner-aware twin. Impl ids unchanged -- ``pik_leaf_tree`` and
     ``eager`` -- because the FUNCTION is unchanged: the same fixed leaf tree, the same k-order fp32
     fold, the same bf16 root round of the shared expert, the same single round of the sum, executed
@@ -629,7 +629,7 @@ def engine_owner_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
     trees. ``OpBinding.impl_id`` is what ``record_installs`` attests; the pins say where the trees run."""
     if "moe.combine" not in base or "moe.expert_mlp" not in base:
         return
-    from ...ops.moe_sm90.moe_pik_combine_owner import engine_combine_owner
+    from ...ops.moe import engine_combine_owner
 
     c = base["moe.combine"]
     entries["moe.combine"] = OpBinding(
@@ -752,7 +752,7 @@ def state_layer_cls():
 
         def get_state_shape(self):
             if self.min_pages:
-                from ...ops.gdn_sm90.gdn_ops import GDN_CPR_MIN_STATE_SHAPES
+                from ...ops.gdn import GDN_CPR_MIN_STATE_SHAPES
 
                 return GDN_CPR_MIN_STATE_SHAPES
             return (self.projection.conv_shape, self.projection.ssm_shape)
@@ -778,14 +778,8 @@ def state_layer_cls():
             """
             from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
-            from ...ops._dispatch import selected
-            from ...ops.gdn_sm90.gdn_cpr_state import build_cpr_gdn
-            from ...ops.gdn_sm90.gdn_sm90_state import build_sm90_gdn
+            from ...ops.gdn import build_state_pool as build_pool
 
-            # On sm90 the pool is the token recurrence's -- running fp32 state + conv window and
-            # nothing else (no entry chain, no open-chunk buffers, no boundary resync). Same
-            # constructor surface, same on_alloc registration, same slot->row map.
-            build_pool = build_sm90_gdn if selected("gdn") else build_cpr_gdn
             if int(FLA_CHUNK_SIZE) != self.chunk_size:
                 raise BindingError(
                     f"{self.prefix}: GDN.chunk_size {self.chunk_size} != the cpr kernel's pinned chunk {FLA_CHUNK_SIZE}"
@@ -1050,7 +1044,7 @@ def _check_vllm_surface() -> None:
 
 
 def _min_pages() -> bool:
-    from ...ops.gdn_sm90.gdn_ops import gdn_cpr_min_pages
+    from ...ops.gdn import gdn_cpr_min_pages
 
     return bool(gdn_cpr_min_pages())
 
@@ -1067,7 +1061,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config):
         if _min_pages():
-            from ...ops.gdn_sm90.gdn_ops import GDN_CPR_MIN_STATE_SHAPES
+            from ...ops.gdn import GDN_CPR_MIN_STATE_SHAPES
 
             return GDN_CPR_MIN_STATE_SHAPES
         cfg = model_config_for(vllm_config.model_config.model)
@@ -1125,8 +1119,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
         # api.register reaches this constructor without the legacy environment-
         # gated general plugin. Lazy MoE packing still must use the native
         # weights pool, or it duplicates pinned allocations and survives sleep.
-        from ...ops.moe_sm90.moe_fused_weights import alloc_sleepable
-        from ...ops.moe_sm90.param_storage import set_buffer_allocator
+        from ...ops.moe import alloc_sleepable
+        from ...ops.moe import set_buffer_allocator
 
         set_buffer_allocator(alloc_sleepable)
 
@@ -1225,7 +1219,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         cache_config = vc.cache_config
         gdn = gdn_rows(self.cfg)
         if gdn:
-            from ...ops.gdn_sm90.gdn_batch_invariant import (
+            from ...ops.gdn import (
                 pin_fla_autotune_configs,
                 pin_gdn_rmsnorm_rows_per_block,
             )

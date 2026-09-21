@@ -15,7 +15,7 @@ def request_state(runner, scheduler_output):
     ids = ib.req_ids[: ib.num_reqs]
     positions = ib.num_computed_tokens_cpu[: ib.num_reqs]
     record = {"request_ids": ids, "num_computed_tokens": positions.tolist()}
-    from ...ops.gdn_sm90.gdn_cpr_state import CPR_LAYERS
+    from ...ops.gdn.gdn_sm90.gdn_cpr_state import CPR_LAYERS
 
     if CPR_LAYERS:
         from ...runtimes.vllm.gdn_engine_patch import _DRIVER_SLOT_BY_REQ, _slot_ids

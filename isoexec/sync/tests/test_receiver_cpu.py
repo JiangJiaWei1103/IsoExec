@@ -32,7 +32,7 @@ def _digest(payload):
 
 
 def test_full_broadcast_verifies_the_local_applied_shard(monkeypatch):
-    from isoexec.ops.moe_sm90 import param_storage
+    from isoexec.ops.moe.moe_sm90 import param_storage
 
     refreshes = []
     monkeypatch.setattr(param_storage, "bump_sync_epoch", lambda: refreshes.append(1))
@@ -55,7 +55,7 @@ def test_full_broadcast_verifies_the_local_applied_shard(monkeypatch):
 
 
 def test_post_wake_corruption_refuses_before_refresh(monkeypatch):
-    from isoexec.ops.moe_sm90 import param_storage
+    from isoexec.ops.moe.moe_sm90 import param_storage
 
     refreshes = []
     monkeypatch.setattr(param_storage, "bump_sync_epoch", lambda: refreshes.append(1))
@@ -114,7 +114,7 @@ def test_local_update_hashes_only_destination_once(monkeypatch):
 
 
 def test_local_corruption_never_publishes_or_refreshes(monkeypatch):
-    from isoexec.ops.moe_sm90 import param_storage
+    from isoexec.ops.moe.moe_sm90 import param_storage
 
     refreshes = []
     monkeypatch.setattr(param_storage, "bump_sync_epoch", lambda: refreshes.append(1))

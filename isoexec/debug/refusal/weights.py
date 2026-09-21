@@ -146,7 +146,7 @@ def timed_hash(items):
 
 
 def storage_receipt(model, tensors):
-    from ...ops.moe_sm90 import param_storage
+    from ...ops.moe.moe_sm90 import param_storage
 
     pointers = {
         name: {

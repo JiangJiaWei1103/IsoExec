@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from isoexec.ops.gdn_sm90.gdn_recurrent_state import RecurrentGDN
+from isoexec.ops.gdn import RecurrentGDN
 from isoexec.runtimes.vllm.gdn_slot_map import wrap_cache_initialization
 
 
@@ -57,7 +57,7 @@ def test_no_growth_also_freezes_the_graph_address(monkeypatch):
 
 def test_original_cache_init_observes_final_map_profiling_does_not_freeze(monkeypatch):
     _, pool = make_pool(monkeypatch)
-    from isoexec.ops.gdn_sm90 import gdn_cpr_state
+    from isoexec.ops.gdn import gdn_cpr_state
 
     monkeypatch.setattr(gdn_cpr_state, "CPR_LAYERS", [pool])
     calls = []

@@ -1,6 +1,6 @@
 """``ops/mm/packed_proj.py``: the alias holds, the invalidation fires, and the fallback is exact.
 
-The sibling of ``ops/moe_sm90/tests/test_packed_experts_cpu.py``, for the column-parallel projection
+The sibling of ``ops/moe/moe_sm90/tests/test_packed_experts_cpu.py``, for the column-parallel projection
 sites (GDN in_proj, attention q|k|v|gate, dense fc1). Duck-typed on a stand-in module, so it tests
 the MECHANISM without building a model: the real kinds are covered end to end by ``gate_eager_oracle``.
 
@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 
 from isoexec.ops.mm import packed_proj as PP
-from isoexec.ops.moe_sm90 import param_storage as PS
+from isoexec.ops.moe.moe_sm90 import param_storage as PS
 
 ROLES = ("q", "k", "v", "z", "beta", "alpha")
 WIDTHS = (12, 12, 24, 24, 3, 3)

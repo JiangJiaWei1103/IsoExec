@@ -167,7 +167,7 @@ def test_score_temperature_is_compared_and_changes_scoring_digest():
 
 
 def test_temperature_dispatch_policy_is_part_of_peer_agreement(monkeypatch):
-    from isoexec.ops.logprobs_sm90 import integration
+    from isoexec.ops.logprobs.logprobs_sm90 import integration
 
     model = _model()
     peer = handshake(model)

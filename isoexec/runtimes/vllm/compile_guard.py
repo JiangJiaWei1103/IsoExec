@@ -131,7 +131,7 @@ def check_required_inductor_config(required: dict[str, Any] | None = None) -> li
 
 def _bi_overrides_installed() -> bool | None:
     try:
-        from ...ops.moe_sm90 import moe_batch_invariant as ix_bi
+        from ...ops.moe import moe_batch_invariant as ix_bi
     except Exception:
         ix_bi = None
     if ix_bi is not None and getattr(ix_bi, "_matmul_invariance_lib", None) is not None:

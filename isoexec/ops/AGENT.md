@@ -20,7 +20,7 @@ adapter derives passthrough for the absorbed names. Classify the arithmetic befo
 
 ## 2. Register (`_register.py`)
 
-Declarations only — no behavior in this file. Follow the existing pattern (see `rope_sm90/_register.py`):
+Declarations only — no behavior in this file. Follow the existing pattern (see `rope/rope_sm90/_register.py`):
 
 ```python
 reg.register_op(OpSpec(name="family.op", sites=[...]))          # ONLY the sites the op has;
@@ -108,8 +108,13 @@ both table builders call `bind_arch_impls` while `install_trainer_kernels` calls
 `install_arch_impls`. An arch with no row REFUSES, and so does a row whose package declares
 `supported_archs` without that arch -- a proof does not travel, so neither does a selection.
 
-To add an SM100 family: build `ops/<family>_sm100/` as above, declare `supported_archs={"sm100"}`,
-then add `"sm100": "<family>_sm100"` to that family's row. Nothing in `runtimes/` changes. To widen
+Keep the public API under `ops/<family>/`; callers import that API rather than a concrete backend.
+Architecture-specific kernels, declarations and tests live under `ops/<family>/<family>_sm90/`.
+The family API resolves its provider through the device table.
+
+To add an SM100 family: build `ops/<family>/<family>_sm100/` with the same family API,
+declare `supported_archs={"sm100"}`, and add `"sm100": "<family>.<family>_sm100"`
+to that family's row. Nothing in `runtimes/` changes. To widen
 an existing package to a second arch, rerun its battery there and widen the declaration -- editing
 the declaration without the battery is the one thing the selector is there to catch.
 

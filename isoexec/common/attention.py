@@ -85,7 +85,7 @@ class Attention(nn.Module):
             check_convention(table, "norms.qk", self.spec.qk_norm)
             self.qk_norm = require(table, "norms.qk", f"{site}.qk_norm")
         # A ``norms.qk`` binding that SUBSUMES ``rope.apply`` is the fused q/k-norm + rope kernel
-        # (ops/rope_sm90, selected by arch): forward calls it once, and there is no rope entry.
+        # (ops/rope/rope_sm90, selected by arch): forward calls it once, and there is no rope entry.
         fused = self.spec.qk_norm is not None and "rope.apply" in table["norms.qk"].subsumes
         self.rope = None if fused else require(table, "rope.apply", f"{site}.positional")
         self.core = require(table, "attention.core.gqa", f"{site}.core")

@@ -48,7 +48,7 @@ def test_every_owned_pool_tensor_is_allocated_through_publish():
     owns, in the native-state branch, are not allocations and are deliberately not published: those
     are vLLM's kv_cache pages, not ours to register.)
     """
-    from isoexec.ops.gdn_sm90 import (
+    from isoexec.ops.gdn import (
         gdn_cpr_state,
         gdn_recurrent_state,
     )
@@ -62,7 +62,7 @@ def test_every_owned_pool_tensor_is_allocated_through_publish():
 
 
 def test_publish_is_the_single_seam_and_calls_the_hook():
-    from isoexec.ops.gdn_sm90.gdn_recurrent_state import (
+    from isoexec.ops.gdn import (
         RecurrentGDN,
     )
 

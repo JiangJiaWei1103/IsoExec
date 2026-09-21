@@ -13,7 +13,7 @@ def test_explicit_registration_exports_bootstrap_even_when_already_installed(mon
 
 @pytest.mark.parametrize('legacy,explicit,expected', [('0', '1', True), ('1', '0', True), ('0', '0', False)])
 def test_worker_plugin_accepts_explicit_or_legacy_marker(monkeypatch, legacy, explicit, expected):
-    from isoexec.ops.moe_sm90 import param_storage
+    from isoexec.ops.moe import param_storage
     from isoexec.runtimes.vllm import vllm_patches
     monkeypatch.setenv('ISOEXEC', legacy)
     monkeypatch.setenv('VLLM_ISOEXEC_REGISTERED', explicit)

@@ -142,7 +142,7 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
     # Lazy import, fail-to-incumbent: a missing module leaves the aten-order path in charge.
     try:
         # Through the module at call time, like the V1 full-row hook below.
-        from isoexec.ops.logprobs_sm90 import integration as _rowinv_module_sampled
+        from isoexec.ops.logprobs import integration as _rowinv_module_sampled
 
         def _rowinv_sampled_logprobs(*args, **kwargs):
             return _rowinv_module_sampled.sampled_logprobs(*args, **kwargs)
@@ -151,7 +151,7 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
     except ImportError as _rowinv_import_error:
         _err = repr(_rowinv_import_error)
         _rowinv_available = False
-        logger.error("[isoexec] logprobs_sm90 import failed; engine keeps the incumbent: %s", _err)
+        logger.error("[isoexec] logprobs provider import failed; engine keeps the incumbent: %s", _err)
         print(
             f"[ISOEXEC-ROWINV-LOGPROB] REFUSED: module import failed; engine keeps the incumbent ({_err})",
             flush=True,
@@ -203,7 +203,7 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
 
 
 #: Census of the V1 ``Sampler.compute_logprobs`` hook: where calls go, not whether the chain engaged.
-#: Engagement truth stays with ``ops/logprobs_sm90/integration.stats()``.
+#: Engagement truth stays with ``ops/logprobs/logprobs_sm90/integration.stats()``.
 _CL_STATE = {"calls": 0, "rowinv_owned": 0, "incumbent": 0, "reported": 0}
 
 
@@ -240,7 +240,7 @@ def sampler_logprobs_hook_state() -> dict:
     except Exception as e:  # noqa: BLE001 -- no vllm means no evidence, and the record says so
         state["error"] = repr(e)
     try:
-        from isoexec.ops.logprobs_sm90 import integration  # noqa: F401
+        from isoexec.ops.logprobs import integration  # noqa: F401
 
         state["rowinv_available"] = True
     except Exception as e:  # noqa: BLE001
@@ -253,7 +253,7 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
 
     This single site produces both sampled-token and prompt logprobs. Unlike the V2 site's
     gather-only contract it must return the FULL fp32 row (``gather_logprobs`` needs it for top-k
-    and ranks), so it routes through ``logprobs_sm90.integration.full_logprobs``. Installed
+    and ranks), so it routes through ``ops.logprobs.full_logprobs``. Installed
     unconditionally; a failed import or a DECLINE falls back to the incumbent with bits unchanged.
     """
     try:
@@ -274,9 +274,9 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
         # entry point that was rebound after this hook installed left the engine's producer on the
         # wrong chain in production. Nothing rebinds these names now, but the hook is installed at
         # worker import and the lookup costs one attribute access.
-        from isoexec.ops.logprobs_sm90 import integration as _rowinv_module
+        from isoexec.ops.logprobs import integration as _rowinv_module
     except ImportError as e:
-        logger.error("[isoexec] logprobs_sm90 import failed; V1 sampler hook not installed: %r", e)
+        logger.error("[isoexec] logprobs provider import failed; V1 sampler hook not installed: %r", e)
         print(
             f"[ISOEXEC-ROWINV-LOGPROB] V1 sampler hook REFUSED: import failed ({e!r}); "
             "the engine keeps the incumbent and the census stays served=0, which the engagement "

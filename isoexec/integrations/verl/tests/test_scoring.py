@@ -16,8 +16,8 @@ def scorer(device, vocab):
         assert logits.dtype == torch.float32
         scaled = temperature_divide(logits, temperature)
         if device == "cuda":
-            from isoexec.ops.logprobs_sm90.ops import sampled_logprobs
-            return sampled_logprobs(scaled, targets)
+            from isoexec.ops.logprobs import ops
+            return ops.sampled_logprobs(scaled, targets)
         return scaled.log_softmax(-1).gather(1, targets.unsqueeze(1)).squeeze(1)
     return SimpleNamespace(compute_logprobs=compute,
                            cfg=SimpleNamespace(vocab=vocab, padded_vocab=vocab),

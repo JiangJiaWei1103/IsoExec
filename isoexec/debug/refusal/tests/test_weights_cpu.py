@@ -242,7 +242,7 @@ def test_capture_constants_lazy_init_and_corruption(tmp_path, monkeypatch):
 
 
 def test_rope_table_diagnostic_exposure_does_not_initialize():
-    from isoexec.ops.rope_sm90.integration import _TableSet
+    from isoexec.ops.rope.rope_sm90.integration import _TableSet
 
     tables = _TableSet()
     assert tables.resident_tensors() == {}

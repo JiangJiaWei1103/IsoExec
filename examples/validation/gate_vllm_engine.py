@@ -1308,13 +1308,13 @@ def main() -> int:
             "trainer": (getattr(eager, "_isoexec_checks", None).engagement if _has_checks(eager) else None),
         }
     try:
-        from isoexec.ops.logprobs_sm90 import integration as lp
+        from isoexec.ops.logprobs.logprobs_sm90 import integration as lp
 
         report["rowinv_census"] = lp.stats()
     except Exception as e:  # noqa: BLE001
         report["rowinv_census"] = {"error": repr(e)}
     try:
-        from isoexec.ops.gdn_sm90.gdn_cpr_state import CPR_LAYERS
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr_state import CPR_LAYERS
 
         report["cpr_layers"] = [
             {

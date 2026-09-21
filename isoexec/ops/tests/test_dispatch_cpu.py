@@ -17,13 +17,13 @@ from isoexec.ops import _dispatch
 def test_every_family_has_a_cpu_row_and_an_sm90_package():
     for name, fam in _dispatch.FAMILIES.items():
         assert fam.archs[NON_ACCELERATOR_ARCH] is None, name
-        assert fam.archs["sm90"] == f"{name}_sm90", name
+        assert fam.archs["sm90"] == f"{name}.{name}_sm90", name
         assert set(fam.verbs) <= {"bind", "install"}, name
 
 
 def test_sm90_selects_every_package(monkeypatch):
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
-    assert _dispatch.resolved() == {name: f"{name}_sm90" for name in _dispatch.FAMILIES}
+    assert _dispatch.resolved() == {name: f"{name}.{name}_sm90" for name in _dispatch.FAMILIES}
 
 
 def test_no_accelerator_selects_the_reference_impls(monkeypatch):
@@ -44,7 +44,7 @@ def test_a_row_without_the_declarations_to_back_it_still_refuses(monkeypatch):
     """`supported_archs` is enforced BY THE SELECTOR, so adding a row is not enough to run sm90 bits
     on sm100 -- the battery has to be rerun and the declaration widened."""
     monkeypatch.setattr(_dispatch, "ARCH", "sm100")
-    monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, "sm100", "norms_sm90")
+    monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, "sm100", "norms.norms_sm90")
     with pytest.raises(_dispatch.ArchSelectionError) as e:
         _dispatch.selected("norms")
     assert "supported_archs" in str(e.value) and "sm90_rms_v1" in str(e.value)

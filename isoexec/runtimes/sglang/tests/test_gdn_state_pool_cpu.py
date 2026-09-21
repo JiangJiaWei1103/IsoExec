@@ -221,36 +221,22 @@ def test_init_builds_the_pool_and_build_pool_passes_on_alloc():
     assert "max_num_seqs" in kw, "the capacity must be passed explicitly, never defaulted"
 
 
-@pytest.mark.parametrize("family", ["gdn_sm90", None])
-def test_pool_factory_matches_architecture_provider(monkeypatch, family):
-    """Execute the real factory on CPU; only GPU allocation constructors are replaced.
-
-    The SM90 op-table tag assumes an SM90 state pool. A CPR pool has the same interface but
-    different arithmetic, so checking only registered buffers cannot catch a mismatched provider.
-    """
-    from isoexec.ops import _dispatch
+def test_pool_factory_uses_family_provider(monkeypatch):
+    """The runtime delegates construction to the same family as its op-table bindings."""
+    from isoexec.ops import gdn
 
     calls = []
 
-    def builder(provider, **kw):
-        calls.append((provider, kw))
+    def builder(**kw):
+        calls.append(kw)
         return _StubPool(kw["on_alloc"], rows=kw["max_num_seqs"] + 1)
 
-    monkeypatch.setattr(_dispatch, "selected", lambda name: family if name == "gdn" else None)
+    monkeypatch.setattr(gdn, "build_state_pool", builder)
     monkeypatch.setitem(
         sys.modules,
         "vllm.model_executor.layers.fla.ops.utils",
         SimpleNamespace(FLA_CHUNK_SIZE=CHUNK),
     )
-    for module, name, provider in (
-        ("gdn_cpr_state", "build_cpr_gdn", "cpr"),
-        ("gdn_sm90_state", "build_sm90_gdn", "cuda_recurrence_v1"),
-    ):
-        monkeypatch.setitem(
-            sys.modules,
-            f"isoexec.ops.gdn_sm90.{module}",
-            SimpleNamespace(**{name: lambda _provider=provider, **kw: builder(_provider, **kw)}),
-        )
     mixer = SimpleNamespace(
         chunk_size=CHUNK,
         conv_w=torch.zeros(512, 1, 4, dtype=torch.bfloat16),
@@ -263,13 +249,7 @@ def test_pool_factory_matches_architecture_provider(monkeypatch, family):
     )
     layer = SGLangGDNStateLayer(prefix="test.state", mixer=mixer, projection=None, capacity=4)
     assert len(calls) == 1
-    provider, kw = calls[0]
-    if family:
-        from isoexec.ops.gdn_sm90.integration import IMPL
-
-        assert provider == IMPL
-    else:
-        assert provider == "cpr"
+    kw = calls[0]
     assert kw["slot_map_hint"] == kw["max_num_seqs"] == 4
     assert kw["num_k_heads"] == kw["num_v_heads"] == 2
     assert kw["A_log"] is mixer.A_log and kw["dt_bias"] is mixer.dt_bias

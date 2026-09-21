@@ -17,7 +17,7 @@ Two halves, both host-side:
   (vLLM batch-invariant + cuBLASLt provider + MoE matmul invariance); it is REFUSED (replaced by a recorded
   no-op, and torn down if already on). (2) The sampler's and the input-logprob processor's ``log_softmax``
   sites are the live producers of sampled and prompt logprobs; they are routed through the SM90
-  chain (``ops/logprobs_sm90/integration.full_logprobs``, the same denominator ``trainer_score``
+  chain (``ops/logprobs/logprobs_sm90/integration.full_logprobs``, the same denominator ``trainer_score``
   uses) by giving those two modules a ``torch`` namespace proxy whose ``log_softmax`` is ours -- everything
   else resolves to the real torch. (SGLang's ``--rl-on-policy-target`` choices are NOT extended any more:
   the host runs with the flag unset, so there is no value of ours for SGLang to accept -- see the refusal.)
@@ -593,7 +593,7 @@ def rowinv_log_softmax(input: torch.Tensor, dim: int = -1, dtype=None, *args, **
     """``torch.nn.functional.log_softmax`` for the sampler / input-logprob sites: the SM90 full-row chain
     on ``[N, V]`` rows (the SAME denominator ``trainer_score`` uses), the incumbent kernel for any other
     shape or a decline (counted; judge by ``LOG_SOFTMAX_STATS['rowinv'] > 0``)."""
-    from ...ops.logprobs_sm90.integration import full_logprobs
+    from ...ops.logprobs import full_logprobs
 
     LOG_SOFTMAX_STATS["calls"] += 1
     if input.dim() == 2 and dim in (-1, 1) and dtype in (None, torch.float32) and not args and not kwargs:

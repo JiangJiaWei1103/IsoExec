@@ -317,7 +317,7 @@ def apply_fsdp2(
     # FSDP owns both its persistent shards and its transient all-gather storage.
     # Lazy packing must not mistake the temporary full parameters for free storage.
     from ...ops.mm.packed_proj import release_to_storage_owner as release_projections
-    from ...ops.moe_sm90.packed_experts import release_to_storage_owner as release_experts
+    from ...ops.moe import release_to_storage_owner as release_experts
 
     release_projections(model)
     release_experts(model)

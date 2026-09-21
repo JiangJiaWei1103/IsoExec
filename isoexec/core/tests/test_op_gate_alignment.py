@@ -43,10 +43,10 @@ def _family_registries():
 
 def _tests_sources(fam: str) -> dict:
     """{filename: source text} for the family's colocated tests (helpers included)."""
-    d = _OPS_DIR / fam / "tests"
+    d = _OPS_DIR / fam
     if not d.is_dir():
         return {}
-    return {p.name: p.read_text(errors="replace") for p in sorted(d.glob("*.py"))}
+    return {str(p.relative_to(d)): p.read_text(errors="replace") for p in sorted(d.glob("**/tests/*.py"))}
 
 
 def _iter_impls():
@@ -123,7 +123,7 @@ def test_every_family_with_claims_has_tests_dir():
     missing = []
     for fam, reg in fams.items():
         claims = any(impl.twin_class for op in reg.ops.values() for impl in op.impls.values())
-        if claims and not (_OPS_DIR / fam / "tests").is_dir():
+        if claims and not _tests_sources(fam):
             missing.append(fam)
     _print_table([(f, "no tests/ directory") for f in missing], "claiming families without tests/")
     if _STRICT_COVERAGE:

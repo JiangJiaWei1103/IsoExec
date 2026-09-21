@@ -113,7 +113,7 @@ class CprBoundaryDriver:
         Never fails soft: a missed boundary moves logprobs silently, so an exception here aborts the
         step rather than letting the forward run against a state that was not brought forward.
         """
-        from ...ops.gdn_sm90.gdn_cpr_state import layer_batched_resync
+        from ...ops.gdn import layer_batched_resync
 
         self.stats["steps"] += 1
         pairs = self.pending(facts)

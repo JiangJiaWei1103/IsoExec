@@ -36,26 +36,26 @@ def _logprobs_sm90() -> dict:
     exactly the silent one-sided composition change this check exists for. ``decline_reason`` rides
     along so a red verdict names the geometry it refused.
     """
-    from ..ops.logprobs_sm90.integration import stats
+    from ..ops.logprobs import stats
 
     counts = stats()
     return {"served": counts["full_calls"] + counts["sampled_calls"], **counts}
 
 
 def _router_o2() -> dict:
-    from ..ops.moe_sm90.moe_router_o2_kernel import engine_router_o2_counts
+    from ..ops.moe import engine_router_o2_counts
 
     return engine_router_o2_counts()
 
 
 def _batched_leaftree() -> dict:
-    from ..ops.moe_sm90.moe_batched_experts import leaftree_fold_stats
+    from ..ops.moe import leaftree_fold_stats
 
     return leaftree_fold_stats()
 
 
 def _sm90_experts() -> dict:
-    from ..ops.moe_sm90.integration import stats
+    from ..ops.moe import stats
 
     counts = stats()
     return {"served": counts["forward"], **counts}
@@ -81,10 +81,10 @@ def _gdn_core() -> dict:
     tiny model while the core runs on every layer -- which is what made check 6 refuse a green
     smoke_worker run before the entry counter existed.
     """
-    from ..ops.gdn_sm90.gdn_cpr_rows import fused_rows_census
-    from ..ops.gdn_sm90.gdn_fused_split import fused_split_census
-    from ..ops.gdn_sm90.gdn_native_core_bv64 import native_core_census
-    from ..ops.gdn_sm90.gdn_ops import native_cpr_entry_census
+    from ..ops.gdn import fused_rows_census
+    from ..ops.gdn import fused_split_census
+    from ..ops.gdn import native_core_census
+    from ..ops.gdn import native_cpr_entry_census
 
     parts = {
         "native_cpr_entry": native_cpr_entry_census(),

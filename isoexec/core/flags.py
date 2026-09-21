@@ -338,7 +338,7 @@ FLAGS: List[Flag] = [
         FUNCTION,
         (TRAIN,),
         notes="Default and vocabulary are core/gdn_kernel_env's, which both the declaration site (models/qwen3_5) "
-        "and the executing sites (ops/gdn_sm90/gdn_ops) now parse through. 'chunk' was the executing default while no "
+        "and the executing sites (ops/gdn/gdn_sm90/gdn_ops) now parse through. 'chunk' was the executing default while no "
         "model declares a chunk composition, so unset named a function the process did not run.",
     ),
     Flag(
@@ -701,7 +701,7 @@ FLAGS: List[Flag] = [
         "cat/stack would have. Off restores the exact torch.stack expression. Packing is REFUSED unless every "
         "expert parameter privately owns its whole storage, so a DDP / distributed-optimizer / FSDP bucket is "
         "never severed (A41); a break is observed by the moe_fused_weights mutation epoch and falls back to "
-        "torch.stack, and a re-pack is licensed once per weight sync. See ops/moe_sm90/packed_experts.py.",
+        "torch.stack, and a re-pack is licensed once per weight sync. See ops/moe/moe_sm90/packed_experts.py.",
     ),
     Flag(
         "ISOEXEC_MOE_TILE_CAP",

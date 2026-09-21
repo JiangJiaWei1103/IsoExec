@@ -29,15 +29,16 @@ class Family:
 
     verbs: tuple[str, ...]
     archs: dict[str, str | None]
+    reference_package: str
 
 
 FAMILIES: dict[str, Family] = {
-    "conv": Family(("bind", "install"), {"sm90": "conv_sm90", "cpu": None}),
-    "gdn": Family(("bind",), {"sm90": "gdn_sm90", "cpu": None}),
-    "logprobs": Family(("bind",), {"sm90": "logprobs_sm90", "cpu": None}),
-    "moe": Family(("bind",), {"sm90": "moe_sm90", "cpu": None}),
-    "norms": Family(("bind",), {"sm90": "norms_sm90", "cpu": None}),
-    "rope": Family(("bind",), {"sm90": "rope_sm90", "cpu": None}),
+    "conv": Family(("bind", "install"), {"sm90": "conv.conv_sm90", "cpu": None}, "conv.conv_sm90"),
+    "gdn": Family(("bind",), {"sm90": "gdn.gdn_sm90", "cpu": None}, "gdn.gdn_sm90"),
+    "logprobs": Family(("bind",), {"sm90": "logprobs.logprobs_sm90", "cpu": None}, "logprobs.logprobs_sm90"),
+    "moe": Family(("bind",), {"sm90": "moe.moe_sm90", "cpu": None}, "moe.moe_sm90"),
+    "norms": Family(("bind",), {"sm90": "norms.norms_sm90", "cpu": None}, "norms.norms_sm90"),
+    "rope": Family(("bind",), {"sm90": "rope.rope_sm90", "cpu": None}, "rope.rope_sm90"),
 }
 
 
@@ -73,6 +74,37 @@ def selected(family: str) -> str | None:
     if pkg is not None:
         _assert_proven(pkg, ARCH)
     return pkg
+
+
+def declarations(family: str):
+    """Import declaration metadata without claiming that this CPU/GPU can execute it."""
+    pkg = selected(family) or FAMILIES[family].reference_package
+    return importlib.import_module(f"{__package__}.{pkg}._register")
+
+
+def backend_module(family: str, module: str, *, reference: bool = False):
+    """Resolve a family module through the architecture table.
+
+    CPU inspection and reference helpers may import the declaration package, just as callers could
+    before nesting it. This does not select a GPU implementation on CPU: ``selected`` still returns
+    None, and bind/install remain inactive. Unsupported accelerator architectures always refuse.
+    """
+    pkg = selected(family)
+    if pkg is None:
+        if not reference:
+            raise ArchSelectionError(f"op family {family!r} has no accelerator implementation on arch {ARCH!r}")
+        pkg = FAMILIES[family].reference_package
+    suffix = f".{module}" if module else ""
+    return importlib.import_module(f"{__package__}.{pkg}{suffix}")
+
+
+def exported(family: str, name: str, exports: dict):
+    """Resolve an explicitly declared facade name without importing unrelated kernel modules."""
+    if name not in exports:
+        raise AttributeError(f"op family {family!r} has no public export {name!r}")
+    module, symbol = exports[name]
+    provider = backend_module(family, module, reference=True)
+    return provider if symbol is None else getattr(provider, symbol)
 
 
 def _integration(pkg: str):
@@ -115,7 +147,10 @@ __all__ = [
     "FAMILIES",
     "ArchSelectionError",
     "Family",
+    "backend_module",
     "bind_arch_impls",
+    "declarations",
+    "exported",
     "install_arch_impls",
     "resolved",
     "selected",

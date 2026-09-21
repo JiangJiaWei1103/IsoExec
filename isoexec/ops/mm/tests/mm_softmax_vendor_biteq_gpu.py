@@ -4,7 +4,7 @@ The sibling of ``mm_vendor_biteq_gpu.py``, for the ninth vendored symbol (kernel
 section 2a). ``softmax_batch_invariant`` is the MoE router's fp32 softmax -- the one the aten
 ``softmax`` / ``_softmax`` override installs on BOTH runtimes, so the trainer's router probabilities
 and the engine's have to be the same function. It used to be reached through a forwarder into vLLM
-(``ops/moe_sm90/moe_batch_invariant.py``); it is now copied verbatim into ``ops/mm/mm_batch_invariant.py``
+(``ops/moe/moe_sm90/moe_batch_invariant.py``); it is now copied verbatim into ``ops/mm/mm_batch_invariant.py``
 and this is the gate that says the copy did not change a bit.
 
 WHAT IS COMPARED. For every (shape x input population), on GPU and on CPU:

@@ -26,7 +26,7 @@ from vllm.model_executor.layers import batch_invariant as bi
 
 from isoexec.ops.mm import mm_batch_invariant as V
 from isoexec.ops.mm import mm_tiles
-from isoexec.ops.moe_sm90.moe_batch_invariant import (
+from isoexec.ops.moe.moe_sm90.moe_batch_invariant import (
     _install_moe_matmul_invariance,
 )
 

@@ -92,46 +92,46 @@
       "reason": "INVERTED DIRECTION: this file REPLACES the runtime's numerics with ours, so the import is the patch TARGET, not a borrowed kernel. Vendoring cannot remove it -- the whole point is to reach into the runtime and overwrite its arithmetic. Here: the scatter used inside the pik row-parallel forward body. Live via the same installer. The unified/engine path imports only get_plan/ensure_pik from this module, so this is trainer-side only."
     },
     {
-      "path": "ops/gdn_sm90/gdn_batch_invariant.py",
+      "path": "ops/gdn/gdn_sm90/gdn_batch_invariant.py",
       "prefix": "vllm.model_executor.layers.fla.ops",
       "category": "c",
-      "reason": "INVERTED direction, and the two live imports are the only ones left in ops/gdn_sm90/ after kernel-ownership.md \u00a75.4 vendored the FLA kernels into ops/gdn_sm90/vendored_fla. Neither can be vendored away, because neither reads upstream numerics -- both WRITE ours into vLLM's modules. (1) pin_gdn_rmsnorm_rows_per_block rebinds `fla.ops.layernorm_guard.calc_rows_per_block` to a constant so vLLM's own RMSNormGated (layers.layernorm.RMSNormGated.forward_cuda -> layernorm_guard.rmsnorm_fn) stops sizing its fp32 tile from the row count; the engine keeps that norm, only _forward_core is rebound. (2) _import_upstream pins vLLM's copies of the nine autotuned FLA kernels to the same config index as ours, because QwenGatedDeltaNetAttention._warmup_prefill_kernels still launches them during V1 profiling and our _forward_core rebind does not reach it. A copy of either would pin nothing."
+      "reason": "INVERTED direction, and the two live imports are the only ones left in ops/gdn/gdn_sm90/ after kernel-ownership.md \u00a75.4 vendored the FLA kernels into ops/gdn/gdn_sm90/vendored_fla. Neither can be vendored away, because neither reads upstream numerics -- both WRITE ours into vLLM's modules. (1) pin_gdn_rmsnorm_rows_per_block rebinds `fla.ops.layernorm_guard.calc_rows_per_block` to a constant so vLLM's own RMSNormGated (layers.layernorm.RMSNormGated.forward_cuda -> layernorm_guard.rmsnorm_fn) stops sizing its fp32 tile from the row count; the engine keeps that norm, only _forward_core is rebound. (2) _import_upstream pins vLLM's copies of the nine autotuned FLA kernels to the same config index as ours, because QwenGatedDeltaNetAttention._warmup_prefill_kernels still launches them during V1 profiling and our _forward_core rebind does not reach it. A copy of either would pin nothing."
     },
     {
-      "path": "ops/gdn_sm90/gdn_cpr_sleep.py",
+      "path": "ops/gdn/gdn_sm90/gdn_cpr_sleep.py",
       "prefix": "vllm.device_allocator.cumem",
       "category": "c",
       "reason": "vLLM's sleep/wake memory allocator. Memory plumbing, explicitly named in kernel-ownership.md \u00a72c."
     },
     {
-      "path": "ops/gdn_sm90/gdn_cpr_sleep.py",
+      "path": "ops/gdn/gdn_sm90/gdn_cpr_sleep.py",
       "prefix": "vllm.v1.worker",
       "category": "c",
       "reason": "vLLM GPU worker lifecycle hook for sleep/wake. Process plumbing, named in kernel-ownership.md \u00a72c."
     },
     {
-      "path": "ops/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
+      "path": "ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
       "prefix": "vllm.model_executor.layers.fla.ops",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Parity of our native GDN kernels against vLLM's FLA -- exactly the gate \u00a75.4 will need."
     },
     {
-      "path": "ops/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
+      "path": "ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
       "prefix": "vllm.model_executor.layers.mamba.ops.causal_conv1d",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Parity of the conv path against vLLM's causal_conv1d."
     },
     {
-      "path": "ops/gdn_sm90/tests/gdn_vendor_biteq_gpu.py",
+      "path": "ops/gdn/gdn_sm90/tests/gdn_vendor_biteq_gpu.py",
       "prefix": "vllm.model_executor.layers.fla.ops",
       "category": "gate",
-      "reason": "THE gate that licenses ops/gdn_sm90/vendored_fla: every vendored FLA kernel compared against vLLM's own copy on the real 35B-A3B and tiny-oracle GDN geometries, by torch.equal AND by raw bit pattern. Binding upstream here is the point, and is more necessary after vendoring than before -- without it the copy is a fork nobody is checking (kernel-ownership.md \u00a72a, \u00a75.4)."
+      "reason": "THE gate that licenses ops/gdn/gdn_sm90/vendored_fla: every vendored FLA kernel compared against vLLM's own copy on the real 35B-A3B and tiny-oracle GDN geometries, by torch.equal AND by raw bit pattern. Binding upstream here is the point, and is more necessary after vendoring than before -- without it the copy is a fork nobody is checking (kernel-ownership.md \u00a72a, \u00a75.4)."
     },
     {
-      "path": "ops/gdn_sm90/tests/gdn_vendor_biteq_gpu.py",
+      "path": "ops/gdn/gdn_sm90/tests/gdn_vendor_biteq_gpu.py",
       "prefix": "vllm.model_executor.layers.mamba.ops.causal_conv1d",
       "category": "gate",
-      "reason": "Same gate, for ops/conv_sm90/vendored: causal_conv1d_fn (varlen prefill) and causal_conv1d_update (in-place decode window slide) against vLLM's copies, output and conv_state both."
+      "reason": "Same gate, for ops/conv/conv_sm90/vendored: causal_conv1d_fn (varlen prefill) and causal_conv1d_update (in-place decode window slide) against vLLM's copies, output and conv_state both."
     },
     {
       "path": "ops/mm/mm_fwd_scope.py",
@@ -200,34 +200,34 @@
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. NUM_SMS is a tl.constexpr and therefore part of the launch geometry the copy must reproduce exactly; this asserts our torch-only re-expression still equals vLLM's answer on the live device."
     },
     {
-      "path": "ops/moe_sm90/moe_batched_experts.py",
+      "path": "ops/moe/moe_sm90/moe_batched_experts.py",
       "prefix": "megatron.core.parallel_state",
       "category": "c",
       "reason": "mcore process-group plumbing: reads rank/world topology to size a collective. No numerics and no rounding schedule; a host may query its own runtime's parallel state (kernel-ownership.md \u00a72c). Its holder _fc2_n_leaves has no live caller as of 2026-09-04 (the host takes n_leaves as a parameter), so deleting it is harmless -- but it is plumbing, not debt."
     },
     {
-      "path": "ops/moe_sm90/moe_fused_weights.py",
+      "path": "ops/moe/moe_sm90/moe_fused_weights.py",
       "prefix": "vllm.device_allocator.cumem",
       "category": "c",
       "reason": "vLLM's sleep/wake memory allocator. Memory plumbing, explicitly named in kernel-ownership.md \u00a72c."
     },
     {
-      "path": "ops/moe_sm90/tests/moe_router_fused_o2_gpu.py",
+      "path": "ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
       "prefix": "megatron.core.transformer.moe.moe_utils",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Compares our router against mcore's topk_routing_with_score_function, the thing it must match."
     },
     {
-      "path": "ops/moe_sm90/tests/moe_router_fused_o2_gpu.py",
+      "path": "ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
       "prefix": "vllm.model_executor.layers.batch_invariant",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Router O2 kernel gated under batch-invariant mode."
     },
     {
-      "path": "ops/rope_sm90/tests/test_rope_vendor_provenance_cpu.py",
+      "path": "ops/rope/rope_sm90/tests/test_rope_vendor_provenance_cpu.py",
       "prefix": "megatron.core.models.common.embeddings.rope_utils",
       "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. The scheduled RE-DIFF for ops/rope_sm90/rope_reference.py (kernel-ownership.md \u00a74): re-slices _rotate_half and _apply_rotary_pos_emb_bshd out of the installed megatron-core and fails when they no longer match the recorded digests."
+      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. The scheduled RE-DIFF for ops/rope/rope_sm90/rope_reference.py (kernel-ownership.md \u00a74): re-slices _rotate_half and _apply_rotary_pos_emb_bshd out of the installed megatron-core and fails when they no longer match the recorded digests."
     },
     {
       "path": "ops/attention/tests/test_attention_gate_provenance_cpu.py",
@@ -242,10 +242,10 @@
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Pins the ONE substitution the gate vendoring makes: megatron resolves `jit_fuser` here, and the vendored copy asserts both the upstream statement's text and that mcore's resolved object IS torch.compile. The decorator is part of the rounding schedule -- an undecorated copy differs from it by one ulp of sigmoid."
     },
     {
-      "path": "ops/rope_sm90/tests/rope_vendor_biteq_gpu.py",
+      "path": "ops/rope/rope_sm90/tests/rope_vendor_biteq_gpu.py",
       "prefix": "megatron.core.models.common.embeddings.rope_utils",
       "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Rebuilds the PRE-SWAP binding (host.rope_megatron) around mcore's _apply_rotary_pos_emb_bshd and compares it with ops/rope_sm90/rope_reference.rope_apply_eager on both models' real per-rank geometry, by torch.equal AND raw bit pattern."
+      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Rebuilds the PRE-SWAP binding (host.rope_megatron) around mcore's _apply_rotary_pos_emb_bshd and compares it with ops/rope/rope_sm90/rope_reference.rope_apply_eager on both models' real per-rank geometry, by torch.equal AND raw bit pattern."
     },
     {
       "path": "ops/attention/tests/attention_gate_biteq_gpu.py",
@@ -260,13 +260,13 @@
       "reason": "Gate test, of the class check 8 exists for: it imports the pinned wheel's own `FlashAttentionBackend` / `FlashAttentionMetadataBuilder` / `AttentionCGSupport` / `AttentionBackendEnum` in order to assert that the three class facts the CUSTOM backend owes vLLM are still what the WHEEL says -- `forward_includes_kv_cache_update=False` and `supports_batch_invariance()->True` are INHERITED, and re-declaring them on our side to avoid this import is exactly the failure mode the test exists to prevent (our copy would then agree with itself forever). Assertions only: nothing here builds a backend, allocates, or runs a kernel. Mirrors ops/attention/tests/varlen_vllm_flash_ns1_gpu.py."
     },
     {
-      "path": "ops/mla_sm90/tests/_harness.py",
+      "path": "ops/mla/mla_sm90/tests/_harness.py",
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.flash_mla_with_kvcache",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
     },
     {
-      "path": "ops/mla_sm90/tests/_harness.py",
+      "path": "ops/mla/mla_sm90/tests/_harness.py",
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.get_mla_metadata",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."

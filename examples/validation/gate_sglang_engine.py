@@ -1147,7 +1147,7 @@ def main() -> int:
 
     # ---------------- diagnostics ----------------
     try:
-        from isoexec.ops.logprobs_sm90 import integration as lp
+        from isoexec.ops.logprobs.logprobs_sm90 import integration as lp
 
         report["rowinv_census_driver"] = lp.stats()
     except Exception as e:  # noqa: BLE001

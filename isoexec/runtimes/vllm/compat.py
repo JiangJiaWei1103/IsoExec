@@ -124,7 +124,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "vllm.model_executor.layers.fla.ops.utils",
         "FLA_CHUNK_SIZE",
         VENDOR,
-        used_by="gdn_engine_patch / ops.gdn_sm90.gdn_ops / ops.gdn_sm90.gdn_cpr",
+        used_by="gdn_engine_patch / ops.gdn.gdn_sm90.gdn_ops / ops.gdn.gdn_sm90.gdn_cpr",
         note="the chunk width the chunk-consistent decode grid is built on",
     ),
     VLLMSymbol(
