@@ -1473,7 +1473,7 @@ FLAGS.extend(
         ("FLA_USE_FAST_OPS", "0", "FLA fast op dispatch"),
         ("FLA_USE_TMA", "0", "FLA tensor memory access path"),
         ("GDN_RECOMPUTE_SUPPRESS_LEVEL", "0", "GDN backward recomputation"),
-        ("PIK_AUTOTUNE_M_BUCKET_FLOOR", "384", "pik row-count autotune bucket floor"),
+        ("PIK_AUTOTUNE_M_BUCKET_FLOOR", "1", "pik row-count autotune bucket floor"),
         ("ISOEXEC_GDN_FUSED_CONV_BWD", "1", "GDN fused convolution backward"),
         ("USE_DEFAULT_FLA_NORM", "0", "FLA norm implementation"),
     )

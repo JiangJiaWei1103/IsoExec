@@ -168,9 +168,9 @@ register("_leaf_partial", _leaf_partial_kernel)
 
 
 _WORKSPACE: dict = {}
-# Buffers replaced by a grow are retired here, never freed: a CUDA graph captured while the old buffer was
-# current holds raw pointers into it, and replaying it after a free is silent corruption. A retired buffer is
-# still valid scratch for the graph that captured it, and growth is monotonic, so the total stays bounded.
+# Only captured generations need permanent ownership: graphs hold their raw pointers. Geometric growth
+# bounds their combined capacity below the current buffer. Eager-only generations use PyTorch's ordinary
+# stream-aware allocator lifetime and must not accumulate over a run's increasing sequence lengths.
 _WORKSPACE_RETIRED: list = []
 
 
@@ -183,11 +183,23 @@ def _workspace(leaves: int, m: int, n: int, device, dtype=torch.float32) -> torc
     need = leaves * m * n
     key = (device, dtype)
     buf = _WORKSPACE.get(key)
+    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
     if buf is None or buf.numel() < need:
-        if buf is not None:
-            _WORKSPACE_RETIRED.append(buf)  # keep it alive for graphs that captured it
-        buf = torch.empty(need, device=device, dtype=dtype)
+        if capturing:
+            raise RuntimeError("GEMM workspace growth during CUDA capture: warm this shape eagerly first")
+        capacity = max(need, 2 * buf.numel() if buf is not None else 0)
+        previous = buf
+        buf = torch.empty(capacity, device=device, dtype=dtype)
+        buf._pik_captured = False
         _WORKSPACE[key] = buf
+        if previous is not None and previous._pik_captured:
+            _WORKSPACE_RETIRED.append(previous)
+    if capturing:
+        buf._pik_captured = True
+    elif not buf._pik_captured and buf.is_cuda:
+        # The cache can be warmed on one stream and used on another. Recording eager use keeps a
+        # released generation alive until its queued work finishes, without retaining it forever.
+        buf.record_stream(torch.cuda.current_stream(device))
     return buf[:need].view(leaves, m, n)
 
 
@@ -663,16 +675,14 @@ def _admit_schedules(x, w, out, leaf_k: int, m_leaves: int, cands: list[str], le
     return admitted
 
 
-def _bench_schedules(x, w, out, leaf_k: int, m_leaves: int, cands: list[str]) -> str:
+def _bench_schedules(x, w, out, leaf_k: int, m_leaves: int, cands: list[str], leaf_dtype) -> str:
     """Wall-clock pick among candidate schedules. Every candidate here has already been admitted by
     `_admit_schedules`, so this decides speed only -- it never decides correctness."""
     best, best_t = None, float("inf")
     for s in cands:
         try:
             t = triton.testing.do_bench(
-                lambda s=s: _dispatch(
-                    x, w, out, leaf_k, m_leaves, s, out.dtype if out.dtype == torch.bfloat16 else torch.float32
-                ),
+                lambda s=s: _dispatch(x, w, out, leaf_k, m_leaves, s, leaf_dtype),
                 warmup=5,
                 rep=20,
                 quantiles=(0.5,),
@@ -699,7 +709,18 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
     small M favours split-K, whose leaf parallelism fills the machine.
     """
 
-    key = _sched_key(x.shape[0], w.shape[0], leaf_k, m_leaves)
+    if leaf_dtype is None:
+        leaf_dtype = out.dtype if out.dtype == torch.bfloat16 else torch.float32
+    # The output of multiple BF16 leaves is FP32; output dtype alone does not identify the plan.
+    # Admission and timings belong to this device and precision, not just the GEMM dimensions.
+    key = (
+        *_sched_key(x.shape[0], w.shape[0], leaf_k, m_leaves),
+        x.device,
+        x.dtype,
+        w.dtype,
+        out.dtype,
+        leaf_dtype,
+    )
     hit = _SCHED_CACHE.get(key)
     if hit is not None:
         return hit
@@ -711,10 +732,8 @@ def _pick_schedule(x, w, out, leaf_k: int, m_leaves: int, leaf_dtype=None) -> st
     else:
         # Correctness first, speed second: a candidate that does not compute the reference's answer is
         # not a slower candidate, it is not a candidate. See `_admit_schedules`.
-        if leaf_dtype is None:
-            leaf_dtype = out.dtype if out.dtype == torch.bfloat16 else torch.float32
         cands = _admit_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
-        best = _bench_schedules(x, w, out, leaf_k, m_leaves, cands)
+        best = _bench_schedules(x, w, out, leaf_k, m_leaves, cands, leaf_dtype)
 
     _SCHED_CACHE[key] = best
     return best

@@ -109,7 +109,7 @@ ADMITTED: frozenset[tuple] = frozenset(
     #    and `_from_vllm` pins etp=1, so tp is the only axis a row can differ in.
     + _rows("vllm", "sm90", (1, 2, 4, 8))
     # -- sglang: `_from_server_args` pins etp=1 and ep>1 is refused.
-    + _rows("sglang", "sm90", (1, 2, 8))
+    + _rows("sglang", "sm90", (1, 2, 4, 8))
     # -- fsdp2: the mesh's tp axis IS the expert-tensor axis (placement_from_mesh); dp is free.
     + _rows("fsdp2", "sm90", (1,))
     + _etp_rows("fsdp2", "sm90", (2,))
@@ -135,6 +135,10 @@ TOPOLOGY_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     ("megatron", "sm90", 4, 8, 1, 1, 1): ("gate_ep.py", "gate_megatron.py"),
     **{row: ("gate_vllm_engine.py --tp", "gate_trainer_engine.py") for row in _rows("vllm", "sm90", (1, 2, 4, 8))},
     **{row: ("gate_sglang_engine.py",) for row in _rows("sglang", "sm90", (1, 2, 8))},
+    ("sglang", "sm90", 4, 1, 1, 1, 1): (
+        "gate_sglang_engine.py --tp 4 --capture --streaming-weight-sync "
+        "--weight-sync-perturb --sleep-cycle --sleep-kv-cache",
+    ),
     ("fsdp2", "sm90", 1, 1, 1, 1, 1): ("gate_fsdp2.py",),
     ("fsdp", "sm90", 1, 1, 1, 1, 1): ("gate_fsdp_storage.py --nproc-per-node 1,2",),
     ("fsdp2", "sm90", 2, 1, 2, 1, 1): ("gate_fsdp2.py",),

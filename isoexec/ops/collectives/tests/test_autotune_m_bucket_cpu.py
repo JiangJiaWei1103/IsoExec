@@ -4,13 +4,15 @@ The mechanism being pinned: Triton's Autotuner caches the winning config per EXA
 tuple whose element 0 is M (``_AUTOTUNE_KEY`` in gemm.py). A vLLM engine runs eager
 prefill at essentially unique token counts, so without bucketing every admission step
 is a cache miss = a full config-space benchmark. ``autotune_cache._BucketedCache``
-collapses all M above ``PIK_AUTOTUNE_M_BUCKET_FLOOR`` into power-of-two buckets so a
-process pays at most one sweep per (site, bucket).
+collapses all positive M into power-of-two buckets by default so a process pays
+at most one sweep per (site, bucket). An explicit floor preserves exact keys at
+and below that floor; zero disables bucketing.
 
 What can be pinned without a GPU is the KEY ALGEBRA -- which is the entire fix; the
 kernels and their bits are untouched by construction:
 
-  1. Exact identity at and below the floor (captured-decode territory is untouched).
+  1. Small and large token counts share buckets by default, while actual launch
+     arguments remain exact, including at CUDA-graph capture shapes.
   2. Power-of-two bucketing above the floor, on lookup, store, and containment --
      i.e. the exact three operations Triton's Autotuner.run performs.
   3. Floor 0 disables bucketing (the A/B arm).
@@ -58,7 +60,7 @@ def test_exact_below_floor_bucketed_above(monkeypatch):
     ac = _fresh_cache_module(monkeypatch, "384")
     c = ac._BucketedCache()
 
-    # 1) captured-decode territory: exact keys, no aliasing
+    # 1) an explicit legacy floor still preserves exact keys below it
     c[(96,) + _TAIL] = "cfg96"
     assert (96,) + _TAIL in c
     assert (104,) + _TAIL not in c
@@ -74,6 +76,62 @@ def test_exact_below_floor_bucketed_above(monkeypatch):
 
     # store canonicalizes too: items() yields the bucket key, not the exact M
     assert list(c.keys()) == [(96,) + _TAIL, (2048,) + _TAIL]
+
+
+def test_default_buckets_small_and_large_token_counts(monkeypatch):
+    ac = _fresh_cache_module(monkeypatch, None)
+    c = ac._BucketedCache()
+    for m in (1, 2, 3, 4, 64, 65, 66, 76, 82, 93, 99, 127, 128, 129, 384, 385, 1046):
+        c[(m,) + _TAIL] = f"cfg-{1 << (m - 1).bit_length()}"
+    for m in (65, 66, 76, 82, 93, 99, 127, 128):
+        assert c[(m,) + _TAIL] == "cfg-128"
+    assert c[(64,) + _TAIL] == "cfg-64"
+    assert c[(129,) + _TAIL] == "cfg-256"
+    assert list(c) == [(m,) + _TAIL for m in (1, 2, 4, 64, 128, 256, 512, 2048)]
+
+
+def test_default_keeps_shape_and_dtype_parts_distinct(monkeypatch):
+    ac = _fresh_cache_module(monkeypatch, None)
+    c = ac._BucketedCache()
+    c[(65,) + _TAIL] = "cfg"
+    # N, leaf width, leaf count, and every tensor dtype remain part of the key.
+    for index, value in enumerate(_TAIL):
+        changed = list(_TAIL)
+        changed[index] = value + 1 if isinstance(value, int) else "torch.float64"
+        assert (99,) + tuple(changed) not in c
+
+
+def test_real_autotuner_reuses_bucket_without_rounding_launch_arguments(monkeypatch):
+    ac = _fresh_cache_module(monkeypatch, None)
+
+    @triton.autotune(
+        configs=[triton.Config({"BLOCK": 32}), triton.Config({"BLOCK": 64})],
+        key=["M"],
+    )
+    @triton.jit
+    def k(M, BLOCK: triton.language.constexpr):  # pragma: no cover - never launched
+        pass
+
+    # Exercise Triton's actual cache lookup/store and config selection on CPU;
+    # replace only GPU benchmarking and the final GPU launch.
+    benches, launches = [], []
+
+    def bench(*args, config, **kwargs):
+        benches.append((args[0], config.kwargs["BLOCK"]))
+        return [float(config.kwargs["BLOCK"])] * 3
+
+    monkeypatch.setattr(k, "_bench", bench)
+    monkeypatch.setattr(k.fn, "run", lambda *args, **kwargs: launches.append((args[0], kwargs["BLOCK"])))
+    ac.register("cpu_bucket_launch", k)
+    try:
+        shapes = (65, 66, 76, 82, 93, 99, 127, 128, 64, 129)
+        for m in shapes:
+            k.run(m)
+        assert benches == [(m, block) for m in (65, 64, 129) for block in (32, 64)]
+        assert launches == [(m, 32) for m in shapes]
+        assert list(k.cache) == [(128,), (64,), (256,)]
+    finally:
+        ac._REGISTRY.clear()
 
 
 def test_floor_zero_disables(monkeypatch):
@@ -104,7 +162,7 @@ def test_register_installs_and_seeds(monkeypatch):
         key=["M"],
     )
     @triton.jit
-    def k(x_ptr, M, BLOCK: "triton.language.constexpr"):  # pragma: no cover - never launched
+    def k(x_ptr, M, BLOCK: triton.language.constexpr):  # pragma: no cover - never launched
         pass
 
     assert isinstance(k, triton.runtime.Autotuner)

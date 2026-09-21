@@ -691,7 +691,7 @@ class SGLangGDNStateLayer(nn.Module):
         return self._cc
 
     def _build_pool(self):
-        """Allocate this layer's cpr pool. Called once, from ``__init__``, after ``shard()``.
+        """Allocate this layer's GDN pool. Called once, from ``__init__``, after ``shard()``.
 
         Every size comes from the LIVE sharded parameters (``m.k`` / ``m.v`` head counts) and from the
         pinned capacity; nothing here needs SGLang's ``req_to_token_pool``, which is built after
@@ -700,8 +700,12 @@ class SGLangGDNStateLayer(nn.Module):
         """
         from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
+        from ...ops._dispatch import selected
         from ...ops.gdn_sm90.gdn_cpr_state import build_cpr_gdn
+        from ...ops.gdn_sm90.gdn_sm90_state import build_sm90_gdn
 
+        # Match the trainer and the implementation declared by engine_op_table, as vLLM does.
+        build_pool = build_sm90_gdn if selected("gdn") else build_cpr_gdn
         if int(FLA_CHUNK_SIZE) != self.chunk_size:
             raise BindingError(
                 f"{self.prefix}: GDN.chunk_size {self.chunk_size} != the cpr kernel's pinned chunk {FLA_CHUNK_SIZE}"
@@ -716,7 +720,7 @@ class SGLangGDNStateLayer(nn.Module):
         dk, dv = m.dk, m.dv
         hk_local = int(m.k.shape[0]) // dk  # the LIVE (sharded) head counts, off the parameters
         hv_local = int(m.v.shape[0]) // dv
-        cc = build_cpr_gdn(
+        cc = build_pool(
             max_num_seqs=self.capacity,
             slot_map_hint=self.capacity,
             chunk_size=self.chunk_size,
@@ -741,9 +745,10 @@ class SGLangGDNStateLayer(nn.Module):
         # wrapper at bind, never an env read.
         cc.lazy_resync = self.lazy_resync
         logger.info(
-            "[isoexec-sglang] %s: cpr pool built in __init__ "
+            "[isoexec-sglang] %s: %s pool built in __init__ "
             "(C=%d, capacity=%d, buffers=%d, bytes=%d, lazy_resync=%s)",
             self.prefix,
+            type(cc).__name__,
             self.chunk_size,
             self.capacity,
             len(self._pool_buffers),

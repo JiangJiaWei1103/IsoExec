@@ -120,7 +120,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         maximum = int(lengths.max().item())
         packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu,
                                  max_seqlen_q=maximum, max_seqlen_kv=maximum)
-        logits = model(ids.unsqueeze(0), packed_seq_params=packed).squeeze(0)
+        logits = model(ids.unsqueeze(0), packed_seq_params=packed, fp32_output=False).squeeze(0)
         from verl.utils.megatron_utils import unwrap_model
         unwrapped = unwrap_model(model)
         output = score_outputs(unwrapped.unified, logits, targets, offsets, temperature, batch)

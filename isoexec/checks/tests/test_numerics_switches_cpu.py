@@ -188,5 +188,5 @@ def test_unset_and_explicit_default_compare_equal(monkeypatch):
     name = "PIK_AUTOTUNE_M_BUCKET_FLOOR"
     monkeypatch.delenv(name, raising=False)
     unset = engine_switches(host="eager")
-    monkeypatch.setenv(name, "384")
+    monkeypatch.setenv(name, "1")
     assert unset == engine_switches(host="eager")
