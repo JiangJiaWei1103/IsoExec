@@ -155,6 +155,24 @@ def test_sequence_parallelism_is_its_own_admission_dimension():
     assert resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig()).sp is False
 
 
+def test_vllm_tp2_sequence_parallelism_graduated_with_online_evidence():
+    from isoexec.checks.topology import ADMITTED_SP, QUALIFYING, TOPOLOGY_PROOFS_SP
+
+    class _EngineSpParallel(_ParallelConfig):
+        tensor_parallel_size = 2
+
+    class _EngineSp(_VllmConfig):
+        parallel_config = _EngineSpParallel()
+        additional_config = {"isoexec": {"engine_sp": True}}
+
+    topology = resolved_topology("vllm", arch="sm90", vllm_config=_EngineSp())
+    assert topology.sp is True
+    assert topology.envelope in ADMITTED_SP
+    assert topology.envelope + (True,) not in QUALIFYING
+    assert check_topology(topology) is topology
+    assert TOPOLOGY_PROOFS_SP[topology.envelope] == ("docs/validation/parallelism/O-ISP2.json",)
+
+
 def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualification_run(capsys):
     from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
 

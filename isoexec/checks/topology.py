@@ -115,9 +115,13 @@ _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     # the same at TP=2: TP=2 x DP=2 x EP=4, owners DP-major / TP-minor (C16-a02, colocated)
     ("vllm", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C16.json",),
 }
-#: The same, for envelopes proved WITH trainer sequence parallelism (judged against ``ADMITTED_SP``).
+#: The same, for envelopes proved WITH the host-owned sequence-parallel layout
+#: (judged against ``ADMITTED_SP``).
 #: Both expert-TP spellings of one live shape graduate together, as the gate-proved rows above do.
 TOPOLOGY_PROOFS_SP: Mapping[tuple, tuple[str, ...]] = {
+    # vLLM TP=2 + IsoExec eager norm-SP (O-ISP2-a02): padded prefill and
+    # singleton decode on both ranks at both acknowledged weight versions.
+    ("vllm", "sm90", 2, 1, 1, 1, 1): (f"{_EVIDENCE}/O-ISP2.json",),
     # TP=4 + SP (B-A-a01: the RELEASED MiMo-7B-RL, 512 rows x V=151680, engine TP=4)
     ("megatron", "sm90", 4, 1, 4, 1, 1): (f"{_EVIDENCE}/B-A.json",),
     ("megatron", "sm90", 4, 1, 1, 1, 1): (f"{_EVIDENCE}/B-A.json",),
@@ -340,7 +344,6 @@ ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 #: are listed for the Megatron host (the Placement says ``tp`` at EP=1, mpu says 1).
 _CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
 QUALIFYING: Mapping[tuple, str] = {
-    ("vllm", "sm90", 2, 1, 1, 1, 1, True): f"{_CAMPAIGN} inference TP2 + SP (dense attention-only, eager)",
     # TP=2 + SP x PP=2 x DP=2 with EP=4 (C13; the EP=2 shape without DP graduated with C10)
     ("megatron", "sm90", 2, 4, 1, 2, 1, True): f"{_CAMPAIGN} composite C13 (TP=2 + SP x PP=2 x DP=2, EP=4)",
     # TP=2 x dense DP=2 with EP = TP x DP = 4 WITHOUT SP (the SP row graduated with C2; this bisect shape never ran)
