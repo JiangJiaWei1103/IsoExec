@@ -126,6 +126,17 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         output = score_outputs(unwrapped.unified, logits, targets, offsets, temperature, batch)
         return output, partial(postprocess_micro_batch_func, data=batch, local_cp_size=None)
 
+    def postprocess_micro_batch_func(self, output, data, forward_only, loss_function, local_cp_size=None):
+        result = super().postprocess_micro_batch_func(
+            output, data, forward_only, loss_function, local_cp_size=local_cp_size)
+        # MCore retains this reporting payload for the whole accumulation window.
+        # Keep the native loss graph, but do not keep checkpoint closures (and
+        # their router-score tensors) alive through already-consumed outputs.
+        report = result[-1]
+        if "model_output" in report:
+            report["model_output"] = {key: value.detach() for key, value in report["model_output"].items()}
+        return result
+
     def to(self, device, model=True, optimizer=True, grad=True):
         super().to(device, model=model, optimizer=optimizer, grad=grad)
         if model:

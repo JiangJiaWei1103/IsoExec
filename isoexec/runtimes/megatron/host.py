@@ -484,11 +484,14 @@ class IsoExecModel(MegatronModule):
         calls = 0
 
         def run(h: torch.Tensor) -> torch.Tensor:
-            nonlocal calls
+            nonlocal calls, aux
             calls += 1
             if not is_checkpointing():
                 raise RuntimeError("layer span entered outside tensor_parallel.checkpoint while recompute is on")
             span_aux = aux if calls == 1 else {}
+            # CheckpointFunction keeps this closure after backward when a caller
+            # retains its outputs. Only the first call needs the shared aux dict.
+            aux = None
             for layer in layers:
                 h = layer(h, seq, span_aux)
             return h
