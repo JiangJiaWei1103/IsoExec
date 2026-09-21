@@ -9,3 +9,6 @@ build/
 dist/
 third_party/
 wandb/
+
+# Machine-local experiment reports; validation tools remain versioned.
+/docs/validation/

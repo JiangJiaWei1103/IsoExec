@@ -1,7 +1,7 @@
 # Refusal investigation probes
 
-The [investigation report](../../../../docs/validation/2026-09-19-refusal/README.md)
-records results, limitations and external artifact locations. These are bounded
+Investigation reports, results and external artifact locations are retained
+locally under the ignored `docs/validation/` directory. These are bounded
 diagnostics for the observed production configuration; a clean probe does not
 establish that the historical mismatch is fixed.
 

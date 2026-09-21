@@ -125,7 +125,7 @@ exited 0 after `Training done!`. Receipt:
 `/mnt/local_store/isoexec-bringup/logs/skyrl-ppo-tiny-r2.log`.
 That historical run logged unclosed aiohttp sessions during teardown; it still
 exited cleanly. The subsequent owning-loop cleanup correction and client tests
-are recorded in the [35B validation report](../../docs/validation/2026-09-10-dapo35.md).
+are recorded in the local 2026-09-10 35B validation report.
 
 Add `--synthetic-reward` to use a deterministic continuous response-checksum
 reward and require a nonzero gradient plus changed LM-head weights in the native
@@ -168,6 +168,6 @@ run's datasets.
 `compare_dapo_runs.py --root ... --run-dir ... --watch` writes the W&B history,
 matched-step metric report and optional Matplotlib plot. Its PASS status covers
 successful completion, finite nonzero gradients and exact pre-update scores;
-historical throughput and reward parity require separate assessment. See the
-[35B validation report](../../docs/validation/2026-09-10-dapo35.md) for baseline
-identifiers, the full workload and comparison limitations.
+historical throughput and reward parity require separate assessment. The local
+2026-09-10 35B validation report records baseline identifiers, the full workload
+and comparison limitations.

@@ -85,15 +85,15 @@ Cleanup receipts are under `/mnt/local_store/isoexec-bringup/naming-cleanup`.
 
 ## Evidence and history
 
-- [35B production DAPO investigation](docs/validation/2026-09-10-dapo35.md):
+- 35B production DAPO investigation (local report, 2026-09-10):
   completed five-step run, historical W&B comparison and package quality corrections.
   Total step time is 1.35% higher than the September 8 predecessor over shared
   steps; generation throughput is 9.91% lower. Performance parity is not established.
 
-- [Native RL validation, 2026-09-10](docs/validation/2026-09-10-native-rl.md):
+- Native RL validation (local report, 2026-09-10):
   all four completed five-step results, configurations and resolved failures.
 
-- [Fresh-machine validation, 2026-09-09](docs/validation/2026-09-09-bringup.md):
+- Fresh-machine validation (local report, 2026-09-09):
   detailed checks, configurations, receipts and OOM investigation.
 - [Historical standalone bringup status](docs/history/standalone-bringup-status.md):
   earlier results, superseded matrix entries and previous-machine hardware issues.
@@ -101,4 +101,5 @@ Cleanup receipts are under `/mnt/local_store/isoexec-bringup/naming-cleanup`.
   original file hashes; this is provenance, not a checksum of the current package.
 
 Receipts and logs are under `/mnt/local_store/isoexec-bringup`; they are local
-validation artifacts. Reproducible scripts remain in `tools/` and `examples/`.
+validation artifacts. Experiment reports are kept locally in the ignored
+`docs/validation/` directory. Reproducible scripts remain in `tools/` and `examples/`.
