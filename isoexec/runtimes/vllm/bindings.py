@@ -125,8 +125,8 @@ def project_gdn_state(
         heads, dim, taps_full = local_state_shape(s, tp)
         if taps_full != W:
             raise BindingError(f"{name}: declared window {taps_full} != conv_kernel {W}")
-        if s.granularity != "per_request_slot" or s.reuse != "align":
-            raise BindingError(f"{name}: cpr pools need per_request_slot/align, got {s.granularity}/{s.reuse}")
+        if s.granularity != "per_request" or s.reuse != "align":
+            raise BindingError(f"{name}: cpr pools need per_request/align, got {s.granularity}/{s.reuse}")
         channels += heads * dim
         conv_dtypes.add(s.dtype)
     if len(conv_dtypes) != 1:
@@ -134,8 +134,8 @@ def project_gdn_state(
     ssm = by_name["ssm"]
     # declared order (num_value_heads, key_head_dim, value_head_dim)
     hv_local, dk, dv = local_state_shape(ssm, tp)
-    if ssm.granularity != "per_request_slot" or ssm.reuse != "align":
-        raise BindingError(f"ssm: cpr pools need per_request_slot/align, got {ssm.granularity}/{ssm.reuse}")
+    if ssm.granularity != "per_request" or ssm.reuse != "align":
+        raise BindingError(f"ssm: cpr pools need per_request/align, got {ssm.granularity}/{ssm.reuse}")
     taps = W - 1
     conv_shape = (channels, taps) if conv_layout == "DS" else (taps, channels)
     hk_local = local_state_shape(by_name["conv_q"], tp)[0]
@@ -183,8 +183,8 @@ def project_attention_kv(cfg: ModelConfig, index: int, spec: Attn, *, tp: int) -
     (kv,) = attention_state_specs(spec)
     if kv.dtype != KV_DTYPE:
         raise BindingError(f"attention.core kv_dtype pin is {KV_DTYPE!r}; the spec declares {kv.dtype} (A36)")
-    if kv.granularity != "per_token_paged":
-        raise BindingError(f"kv: paged attention needs per_token_paged, got {kv.granularity}")
+    if kv.granularity != "per_token":
+        raise BindingError(f"kv: paged attention needs per_token, got {kv.granularity}")
     hk_local, d = local_state_shape(kv, tp)
     hq_local = divide_sharded(spec.num_q_heads, tp, col())
     return ProjectedAttentionKV(

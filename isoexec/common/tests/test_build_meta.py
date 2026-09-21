@@ -47,10 +47,12 @@ def test_regions_and_state_specs_are_plan_level_not_model_methods():
     assert spans(cfg) == ()
     ss = state_specs(cfg)
     assert [s.name for s in ss["lm.layers.0"]] == ["conv_q", "conv_k", "conv_v", "ssm"]
+    assert {s.granularity for s in ss["lm.layers.0"]} == {"per_request"}
     assert ss["lm.layers.0"][3].dtype == "fp32" and ss["lm.layers.0"][3].reuse == "align"
     assert ss["lm.layers.0"][0].shape == (4, 32, 4) and ss["lm.layers.0"][3].shape == (8, 32, 32)
     # ONE kv spec: the key and the value entry share (kv heads, head dim) on every shipped model
     assert [s.name for s in ss["lm.layers.3"]] == ["kv"]
+    assert ss["lm.layers.3"][0].granularity == "per_token"
     assert ss["lm.layers.3"][0].shape == (2, 64) and ss["lm.layers.3"][0].reuse == "all"
     assert ss["lm.layers.3"][0].shard.units == 2
     # dense records declare no state and are omitted, not present-and-empty

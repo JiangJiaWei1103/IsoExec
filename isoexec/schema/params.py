@@ -82,12 +82,14 @@ class StateSpec:
     point, ``"align"`` = only the chunk boundaries are, ``"none"`` = no resume. A joint resume point
     lies in the INTERSECTION of every declared reuse lattice (hybrid profiles therefore need
     ``block_size_tokens % chunk == 0``).
+    ``granularity`` describes whether state is indexed per token or per request. The host determines
+    its storage organization.
     """
 
     name: str  # "kv", "conv_q", "conv_k", "conv_v", "ssm"
     shape: tuple[int, ...]
     dtype: str  # kv/conv: bf16; ssm: fp32 (a region pin of gdn.core, never a knob)
-    granularity: Literal["per_token_paged", "per_request_slot"]
+    granularity: Literal["per_token", "per_request"]
     reuse: Literal["none", "align", "all"]
     shard: ShardAxis = ShardAxis("replicated")
 
