@@ -34,7 +34,6 @@ def test_the_decliners_are_all_covered_or_explained():
         # the incumbent), so they owe an engagement proof.
         ("logprobs.log_softmax", "sm90_online_leaf8_v1"),
         ("moe.route_mechanics", "fused_o2"),
-        ("moe.expert_mlp", "batched_bmm"),
         # The two SM90 expert impls (plain and the trainer's EP>1 all-to-all wrapper) share one
         # counter: they are the same kernel, and moe_sm90 switches internal paths per geometry.
         ("moe.expert_mlp", "cuda_wgmma_v1"),
@@ -51,23 +50,23 @@ def test_the_decliners_are_all_covered_or_explained():
 
 
 def test_an_op_this_config_never_reaches_owes_nothing():
-    """The 9B is DENSE and its table still carries `moe.expert_mlp:batched_bmm`, because a host's op table
+    """The 9B is DENSE and its table still carries `moe.expert_mlp:cuda_wgmma_v1`, because a host's op table
     is the whole family's op set while `schema.region_ids_used(cfg)` is what THIS config resolves.
     Measured on gate_vllm_engine 9B, 2026-09-07: refusing there refused a green engine for a kernel the model
     has no layer for."""
     reached = frozenset({"logprobs.log_softmax"})
-    assert not eng.owes_engagement("moe.expert_mlp", "batched_bmm", None, reached)
+    assert not eng.owes_engagement("moe.expert_mlp", "cuda_wgmma_v1", None, reached)
     assert eng.owes_engagement("logprobs.log_softmax", "sm90_online_leaf8_v1", None, reached)
     table = OpTable(
         {
             "logprobs.log_softmax": OpBinding(_fn, "sm90_online_leaf8_v1"),
-            "moe.expert_mlp": OpBinding(_fn, "batched_bmm"),
+            "moe.expert_mlp": OpBinding(_fn, "cuda_wgmma_v1"),
         }
     )
     counts = eng.check_engagement(
         table, side="engine", since={"logprobs.log_softmax:sm90_online_leaf8_v1": -1}, reached=reached
     )
-    assert counts["moe.expert_mlp:batched_bmm"]["owed"] is False
+    assert counts["moe.expert_mlp:cuda_wgmma_v1"]["owed"] is False
 
 
 def test_a_topology_conditional_entry_owes_nothing_at_degree_one():

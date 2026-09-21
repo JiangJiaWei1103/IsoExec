@@ -43,3 +43,5 @@ CUDA_VISIBLE_DEVICES='' "$PY" -B -m unittest discover -s "$TOOLS" -p 'test_*.py'
 ```
 
 Tests cover input/source/loader guards, packing, exact historical restoration, complete optimizer-counter coverage, occupied-GPU refusal using mocked queries, report validation and standalone imports. Actual CUDA execution remains a separate validation step.
+
+Both cache-copy CLIs share `cache_copy.py` for verified independent files and Triton group relocation. The tiny-smoke CLI still requires a successful refusal gate; the performance CLI still excludes the native cuBLAS helper. Neither copier authorizes modifying a live build cache or establishes source/ABI compatibility.

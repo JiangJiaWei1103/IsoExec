@@ -3,7 +3,6 @@
 cuBLAS bmm uses uniform expert populations and is a favorable native baseline.
 Its full-K FC2 is a throughput reference, not the rounded-tree operation. The
 separate cuBLAS tree baseline implements the leaf rounding/tree with HBM leaves.
-The existing Triton kernels implement the fixed-order operation without HBM leaves.
 """
 
 import argparse
@@ -39,7 +38,7 @@ def time_us(fn, repeat=20):
     return statistics.median(samples)
 
 
-def case(e, m, h, inter, leaves, triton_baseline=True):
+def case(e, m, h, inter, leaves):
     x = torch.randn((e * m, h), device="cuda", dtype=torch.bfloat16)
     gu = torch.randn((e, inter * 2, h), device="cuda", dtype=x.dtype)
     down = torch.randn((e, h, inter), device="cuda", dtype=x.dtype)
@@ -79,24 +78,6 @@ def case(e, m, h, inter, leaves, triton_baseline=True):
         "cublas_fc2_fp32_full_k": lambda: extension().native_bmm(a2, down, out2),
         "cublas_fc2_tree": cublas_tree,
     }
-    if triton_baseline:
-        import triton.language as tl
-
-        from .moe_epilogue_kernel import invoke_fused_moe_fc1_glu_kernel
-
-        padded_m = (m + 63) // 64 * 64
-        token_ids = torch.full((e * padded_m,), e * m, device="cuda", dtype=torch.int32)
-        for expert in range(e):
-            token_ids[expert * padded_m : expert * padded_m + m] = torch.arange(
-                expert * m, (expert + 1) * m, device="cuda", dtype=torch.int32
-            )
-        expert_ids = torch.arange(e, device="cuda", dtype=torch.int32).repeat_interleave(padded_m // 64)
-        total = torch.tensor(e * padded_m, device="cuda", dtype=torch.int32)
-        cfg = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}
-        fns["triton_fc1_glu"] = lambda: invoke_fused_moe_fc1_glu_kernel(
-            x, gu, outg, p, token_ids, expert_ids, total, cfg, tl.bfloat16
-        )
-
     times = {name: round(time_us(fn), 3) for name, fn in fns.items()}
     return {
         "experts": e,
@@ -113,7 +94,6 @@ def case(e, m, h, inter, leaves, triton_baseline=True):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shape", action="append", help="E,M,H,I,L; can be repeated")
-    parser.add_argument("--no-triton", action="store_true")
     parser.add_argument("--output")
     args = parser.parse_args()
     shapes = args.shape or [
@@ -133,7 +113,7 @@ def main():
     print(json.dumps({k: v for k, v in report.items() if k != "cases"}), flush=True)
     with torch.no_grad():
         for spec in shapes:
-            result = case(*map(int, spec.split(",")), triton_baseline=not args.no_triton)
+            result = case(*map(int, spec.split(",")))
             print(json.dumps(result), flush=True)
             report["cases"].append(result)
     if args.output:

@@ -48,8 +48,10 @@ from gate_vllm_engine import (  # noqa: E402 -- REUSED verbatim: same prompts, s
     cmp_vec,
     print_rows,
     trainer_score,
-    wait_for_gpu,
 )
+
+
+from gpu_utils import wait_for_gpu
 
 
 def _log(msg: str) -> None:
@@ -439,7 +441,7 @@ def main() -> int:
         return 2
     torch.cuda.set_device(0)
     dev = torch.device("cuda", 0)
-    free_mib = wait_for_gpu(args.min_free_mib, args.wait_s)
+    free_mib = wait_for_gpu(args.min_free_mib, args.wait_s, log=_log)
     if free_mib < args.min_free_mib:
         print(f"REFUSAL: only {free_mib} MiB free after {args.wait_s}s (need {args.min_free_mib})", file=sys.stderr)
         return 3

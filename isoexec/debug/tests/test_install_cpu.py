@@ -20,6 +20,21 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from isoexec.debug import install, trace  # noqa: E402
 
 
+# These shared trainer operations must remain observable as implementation doors change.
+_REQUIRED_HOOKS = {
+    "attention.core.gqa",
+    "conv.short",
+    "gdn.core",
+    "gdn.gating",
+    "gdn.l2norm",
+    "moe.combine",
+    "moe.expert_mlp",
+    "moe.route_mechanics",
+    "norms.gated_out",
+    "rope.apply",
+}
+
+
 @contextlib.contextmanager
 def _env(**kv):
     old = {k: os.environ.get(k) for k in kv}
@@ -51,14 +66,7 @@ def test_every_registry_region_is_hooked_or_explained():
     hooked = {r for r, e in cov.items() if e["status"] in ("hooked", "partial")}
     not_hooked = {r for r, e in cov.items() if e["status"] == "not_hooked"}
     assert hooked | not_hooked == regions
-    # 18, not 19: M6.4 retired the `gdn.state` OpSpec (state is host-owned; it was an op no OpTable
-    # could hold), and its two read doors are attributed to `gdn.core` through
-    # `install.FOLDED_DOOR_LABELS` -- which already carried doors, so the door COUNT is unchanged
-    # and one fewer REGION carries them. The same arithmetic as the earlier 20 -> 19, when the five
-    # routing doors moved from `moe.route_score` to `moe.route_mechanics`. 18 -> 15: the three
-    # `norms.rms.*` regions were carried by two family doors, one on the deleted Triton twin and one on
-    # `ZeroCenteredTorchRMSNorm.forward`, a class nothing installed -- neither could fire.
-    assert len(hooked) >= 15, sorted(regions - hooked)
+    assert _REQUIRED_HOOKS <= hooked, sorted(_REQUIRED_HOOKS - hooked)
     for region in not_hooked:
         assert len(cov[region]["note"] or "") > 40, region  # a reason, not a shrug
     for region in hooked:
@@ -101,7 +109,7 @@ def test_install_arms_many_regions_and_is_idempotent():
             n = install.install_debug_hooks()
             assert n >= 20
             tr = trace.get_tracer()
-            assert len(tr.regions_hooked) >= 15
+            assert _REQUIRED_HOOKS <= tr.regions_hooked
             assert "mm" not in tr.regions_hooked  # high volume, opt-in only
             assert install.install_debug_hooks() == 0  # every door already wrapped
     finally:

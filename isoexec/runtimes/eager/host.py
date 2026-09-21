@@ -82,13 +82,7 @@ TRAINER_ENV: dict[str, str] = {
     "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
     "ISOEXEC_MOE_ROUTER_O2": "1",
     "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
-    "ISOEXEC_MOE_PIK_FC2": "1",
     "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
-    "ISOEXEC_MOE_FC2_INGEMM": "1",
-    "ISOEXEC_MOE_FUSED_LEAFCOMBINE": "1",
-    "ISOEXEC_MOE_FUSED_EPILOGUE": "1",
-    "ISOEXEC_MOE_INDEXED_BMM": "1",
-    "ISOEXEC_MOE_FLAT_STAGE": "1",
     "ISOEXEC_MOE_COMBINE_SORT": "1",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND": "1",
     "ISOEXEC_LOGPROB_GATHER_BF16_WIRE": "1",
@@ -107,7 +101,7 @@ _INSTALLED: dict[str, Any] = {}
 
 def apply_trainer_env(model_path: str | None) -> dict[str, str]:
     """``setdefault`` the production flag set (import-time readers such as the fla shim and
-    ``moe_batched_experts`` consult it) and the model path the mm census derives shapes from."""
+    the kernels consult it) and the model path the mm census derives shapes from."""
     applied = {}
     for k, v in TRAINER_ENV.items():
         os.environ.setdefault(k, v)
@@ -295,7 +289,6 @@ def rms_zero_centered(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Ten
     return F.rms_norm(x, (x.shape[-1],), None, eps) * (1.0 + w)
 
 
-
 def rms_plain(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     """The registered plain-gamma torch RMSNorm convention."""
     return F.rms_norm(x, (x.shape[-1],), w, eps)
@@ -404,95 +397,6 @@ def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_fu
     probs = softmax_batch_invariant(vals, -1, torch.float32)
     full = softmax_batch_invariant(logits, -1, torch.float32) if want_scores_full else None
     return RoutingResult(indices=idx.to(torch.int32), probs=probs.contiguous(), scores_full=full)
-
-
-def expert_mlp_batched(
-    x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor, *, n_leaves: int = PIK_LEAVES
-) -> ExpertOutputs:
-    """The trainer's routed-expert path at TP=1/EP=1, calling the production functions:
-
-    ``n_leaves`` is the seam ``runtimes/parallel.py::shard()`` fills at ETP>1 (``G // ETP`` leaves of
-    the local fc2 K-shard; the cross-rank tree is added outside); the default is the ETP=1 fold.
-
-    * dispatch index build + permute: ``moe_fused_permute.route_to_permuted_rows``
-      (``compact_route_positions`` / ``permute_rows(..., emit_combine_rows=True)`` -- what
-      ``install_fused_permute`` rebinds mcore's ``permute`` to -- with the probs gathered as
-      ``_fused_permute`` does). Shared with the engine's ``fused`` impl, which runs the same
-      prologue and differs only in the GEMM pair below;
-    * TRANSCRIBED fixed-capacity tile staging of ``moe_batched_experts._batched_experts_forward``
-      (static-decode branch, FLAT_STAGE; pure index arithmetic);
-    * fc1 ``moe_indexed_bmm.indexed_bmm`` (vLLM batch-invariant bmm, expert stack indexed in-kernel);
-    * the verbatim mcore epilogue ``silu(x_glu) * (x_linear + 0.0)``, ``(inter * probs).to(bf16)``
-      (probs PRE-fc2);
-    * fc2 ``moe_batched_experts._leaftree_fc2`` (owner: the in-GEMM pik-fc2 leaf tree, 8 fp32 leaves);
-    * the ``[R, H]`` fp32 expert-order rows handed to the combine.
-    """
-    from ...ops.moe import moe_batched_experts as mbe
-    from ...ops.moe import route_to_permuted_rows
-
-    T, k = routing.indices.shape
-    E, twoI, H = gate_up.shape
-    dev = x.device
-    R = T * k
-    # The region prologue, shared verbatim with the engine's `fused` impl -- one transcription of
-    # the dispatch index build, so the two impls of `moe.expert_mlp` cannot drift in it.
-    permuted, permuted_probs, counts, sorted_indices, combine_rows = route_to_permuted_rows(x, routing, E)
-
-    # ---- staging (TRANSCRIBED from _batched_experts_forward, static-decode branch) ----
-    cap, _ = mbe._tile_cap(R, E)
-    cu = torch.zeros(E + 1, device=dev, dtype=torch.long)
-    cu[1:] = counts.cumsum(0)
-    ridx = torch.arange(R, device=dev)
-    tok_expert = torch.searchsorted(cu[1:], ridx, right=True).clamp_(max=E - 1)
-    off = ridx - cu[tok_expert]
-    if not (mbe._STATIC_DECODE and R <= mbe._STATIC_MAX_ROWS):
-        raise RuntimeError("eager host transcribes the static-decode staging branch only")
-    # `ceil(R/cap) + min(R, E)`: only an expert that received a row costs a partial tile, and at most
-    # min(R, E) can have. Transcribed from `_batched_experts_forward`, which carries the argument.
-    n_tiles = -(-R // cap) + min(R, E)
-    n_tiles_e = (counts + cap - 1) // cap
-    tile_cu = torch.zeros(E + 1, device=dev, dtype=torch.long)
-    tile_cu[1:] = n_tiles_e.cumsum(0)
-    tile_idx = tile_cu[tok_expert] + off // cap
-    row_idx = off % cap
-    tile_expert = torch.searchsorted(tile_cu[1:], torch.arange(n_tiles, device=dev), right=True).clamp_(max=E - 1)
-    if not mbe._FLAT_STAGE:
-        raise RuntimeError("eager host expects ISOEXEC_MOE_FLAT_STAGE=1 (the production flag set)")
-    flat = mbe._flat_tile_offsets(tile_idx, row_idx, cap)
-    xp_flat = permuted.new_zeros(n_tiles * cap, H)
-    xp_flat.index_copy_(0, flat, permuted)
-    xp = xp_flat.view(n_tiles, cap, H)
-    pp_flat = permuted_probs.new_zeros(n_tiles * cap)
-    pp_flat.index_copy_(0, flat, permuted_probs)
-    pp = pp_flat.view(n_tiles, cap)
-
-    # ---- the bmm pair + epilogue (== _batched_experts_gemm) ----
-    w1 = gate_up.transpose(1, 2)  # [E, H, 2I]
-    w2 = down.transpose(1, 2)  # [E, I, H]
-    from ...ops.moe import indexed_bmm, indexed_bmm_ready
-
-    use_indexed = indexed_bmm_ready(dev)
-    # n_leaves == _fc2_n_leaves(): PIK_LEAVES at ETP=1, G // ETP when shard() hands it down
-    per_tile = max(cap * H, w1.shape[1] * w1.shape[2], cap * w1.shape[2])
-    tiles_per_chunk = max(1, mbe._BMM_MAX_ELEMS // max(1, per_tile))
-    outs = []
-    for s in range(0, n_tiles, tiles_per_chunk):
-        e = min(s + tiles_per_chunk, n_tiles)
-        if use_indexed:
-            inter = indexed_bmm(xp[s:e], w1, tile_expert[s:e])
-        else:
-            inter = torch.ops.aten.bmm(xp[s:e], w1[tile_expert[s:e]])
-        x_glu, x_linear = torch.chunk(inter, 2, dim=-1)
-        inter = F.silu(x_glu) * (x_linear + 0.0)
-        original_dtype = inter.dtype
-        inter = inter * pp[s:e].unsqueeze(-1)
-        inter = inter.to(original_dtype)
-        outs.append(mbe._leaftree_fc2(inter, None, n_leaves, w2_stack=w2, idx=tile_expert[s:e]))
-    out = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
-    output_local = out.reshape(n_tiles * cap, out.shape[-1]).index_select(0, flat)  # [R, H] fp32, expert order
-    return ExpertOutputs(
-        rows=output_local, layout="permuted", routing=routing, extra=sorted_indices, combine_rows=combine_rows
-    )
 
 
 def shared_glu_epilogue(inter: torch.Tensor) -> torch.Tensor:
@@ -693,6 +597,8 @@ def mla_core_absorbed(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
 
 def trainer_op_table(cfg: ModelConfig) -> OpTable:
     """The OpTable binding every v1 op id to the production trainer callable."""
+    from ...ops.moe import integration as moe_provider
+
     zc = {"convention": "rms_zero_centered"}
     norm = (
         OpBinding(rms_zero_centered, "eager_zero_centered", pins=zc)
@@ -747,15 +653,9 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
             route_score_fp32, "deterministic_fp32_gemm", pins={"router_dtype": "fp32", "boundary_out_dtype": "fp32"}
         ),
         "moe.route_mechanics": OpBinding(route_mechanics_megatron, "deterministic_sorted_topk"),
-        # `batched_bmm` IS the pik-fc2 path: its registered schedule declares "under
-        # ISOEXEC_MOE_PIK_FC2 the fc2 bmm reduces the moe_intermediate as a fixed fp32 leaf
-        # tree (leaves=8)". The "+pik_fc2_ingemm" suffix named no registered impl and so could
-        # never match the manifest; the leaf plan it was trying to say is in the pins, which is
-        # where `parallel.validate_placement` already reads it from.
         "moe.expert_mlp": OpBinding(
-            expert_mlp_batched,
-            "batched_bmm",
-            pins={"leaves": PIK_LEAVES, "leaf_dtype": "fp32", "act": "silu_mul@1"},
+            moe_provider.expert_mlp, moe_provider.IMPL,
+            pins={"leaves": PIK_LEAVES, "leaf_dtype": "bf16", "act": "cuda_silu_mul_v1"},
         ),
         "moe.shared_expert": OpBinding(shared_expert_megatron, "eager"),
         "moe.combine": OpBinding(

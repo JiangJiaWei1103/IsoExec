@@ -44,20 +44,13 @@ def _has_checks(model) -> bool:
     return getattr(model, "_isoexec_checks", None) is not None
 
 
+from gpu_utils import wait_for_gpu
+
+
 def _log(msg: str) -> None:
     print(f"[gate-vllm] {msg}", flush=True)
 
 
-def wait_for_gpu(min_free_mib: int, wait_s: int) -> int:
-    import torch
-
-    deadline = time.time() + wait_s
-    while True:
-        free, total = torch.cuda.mem_get_info()
-        if free >> 20 >= min_free_mib or time.time() > deadline:
-            _log(f"GPU free={free >> 20} MiB of {total >> 20} MiB (wanted >= {min_free_mib})")
-            return free >> 20
-        time.sleep(5)
 
 
 # ------------------------------------------------------------------------------------------------------
@@ -729,7 +722,7 @@ def main() -> int:
         return 2
     torch.cuda.set_device(0)
     dev = torch.device("cuda", 0)
-    free_mib = wait_for_gpu(args.min_free_mib, args.wait_s)
+    free_mib = wait_for_gpu(args.min_free_mib, args.wait_s, log=_log)
     if free_mib < args.min_free_mib:
         print(
             f"REFUSAL: only {free_mib} MiB free after {args.wait_s}s (need {args.min_free_mib}); not raising pressure on the shared GPU",

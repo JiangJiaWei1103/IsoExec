@@ -1554,15 +1554,10 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
         return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
 
     f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_a2a"
-    # The REGISTERED impl id (`ops/moe/moe_sm90/_register.py::batched_bmm_ep_owner_a2a`), not a synthesized
-    # one -- the same rule `make_ep_combine` states below. This line used to read
-    # `base.impl_id + "+ep_owner_a2a"`, which names no registered impl, so `record_installs`
-    # compared "batched_bmm+ep_owner_a2a" against a manifest that can only ever say "batched_bmm"
-    # and `fingerprint:moe.expert_mlp:trainer_*` refused at EVERY placement with EP>1. It was
-    # invisible to every gate because they all run EP=1.
+    # The selected family declares its expert-provider EP counterpart under this suffix.
     return OpBinding(
         f,
-        "cuda_wgmma_v1_ep_owner_a2a" if base.impl_id == "cuda_wgmma_v1" else "batched_bmm_ep_owner_a2a",
+        f"{base.impl_id}_ep_owner_a2a",
         subsumes=base.subsumes,
         pins={
             **base.pins,

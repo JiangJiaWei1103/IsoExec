@@ -1128,9 +1128,9 @@ def worker(args) -> int:
     rank, tp = args.rank, args.tp
     torch.cuda.set_device(0)
     dev = torch.device("cuda", 0)
-    from gate_eager_oracle import wait_for_gpu
+    from gpu_utils import wait_for_gpu
 
-    wait_for_gpu(args.min_free_mib, args.wait_s)
+    wait_for_gpu(args.min_free_mib, args.wait_s, log=_log)
     from datetime import timedelta
 
     # a short timeout: a rank-asymmetric collective sequence must fail fast, not hang for 10 minutes

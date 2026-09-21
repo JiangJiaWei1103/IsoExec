@@ -91,9 +91,6 @@ TWIN_PROOFS: Dict[str, tuple] = {
     "moe.route.sorted_topk": (
         "isoexec/ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
     ),
-    # Fixed-shape batched expert GEMMs with the fc2 leaf tree: the bmm form and the EP owner-exchange
-    # form evaluate the same tree in the same order.
-    "moe.expert_mlp.leaftree": ("examples/validation/gate_ep.py",),
     "moe.expert_mlp.sm90_wgmma_v1": (
         "isoexec/ops/moe/moe_sm90/tests/test_sm90.py",
         "isoexec/ops/moe/moe_sm90/tests/test_integration.py",

@@ -48,12 +48,6 @@ def _router_o2() -> dict:
     return engine_router_o2_counts()
 
 
-def _batched_leaftree() -> dict:
-    from ..ops.moe import leaftree_fold_stats
-
-    return leaftree_fold_stats()
-
-
 def _sm90_experts() -> dict:
     from ..ops.moe import stats
 
@@ -108,7 +102,6 @@ def _cublaslt() -> dict:
 CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("logprobs.log_softmax", "sm90_online_leaf8_v1"): _logprobs_sm90,
     ("moe.route_mechanics", "fused_o2"): _router_o2,
-    ("moe.expert_mlp", "batched_bmm"): _batched_leaftree,
     ("moe.expert_mlp", "cuda_wgmma_v1"): _sm90_experts,
     ("moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"): _sm90_experts,
     ("collectives.tree_all_reduce", "pik_tree"): _pik_transport,

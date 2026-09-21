@@ -171,13 +171,6 @@ DOORS: Tuple[Tuple[str, str, str, bool, dict], ...] = (
         True,
         {},
     ),
-    (
-        "moe.epilogue",
-        f"{_IX}.ops.moe.moe_sm90.moe_epilogue_kernel",
-        "invoke_fused_moe_fc1_glu_kernel",
-        True,
-        {"out_fn": _out_kwarg("C")},
-    ),
     ("moe.expert_mlp", "megatron.core.transformer.moe.experts", "SequentialMLP.forward", True, {"out_fn": _first}),
     # SELECTION, not scoring: `topk_routing_with_score_function` and `TopKRouter.routing` both
     # take LOGITS and return the routing map, which schema 3 puts in `moe.route_mechanics`. The
@@ -193,7 +186,6 @@ DOORS: Tuple[Tuple[str, str, str, bool, dict], ...] = (
         {},
     ),
     ("moe.route_mechanics", "megatron.core.transformer.moe.router", "TopKRouter.routing", True, {}),
-    ("moe.weights", f"{_IX}.ops.moe.moe_sm90.moe_fused_weights", "fused_expert_weights", True, {}),
     # -- norms -----------------------------------------------------------------------------
     ("norms.gated_out", "megatron.core.ssm.gated_delta_net", "GatedDeltaNet._apply_gated_norm", True, {}),
     ("rope.apply", "megatron.core.models.common.embeddings.rope_utils", "_apply_rotary_pos_emb_bshd", True, {}),

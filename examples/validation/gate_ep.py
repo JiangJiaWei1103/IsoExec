@@ -316,7 +316,7 @@ def worker(args) -> int:
     apply_trainer_env(args.ckpt)
     import torch
     import torch.distributed as dist
-    from gate_eager_oracle import wait_for_gpu
+    from gpu_utils import wait_for_gpu
     from gate_tensor_parallel import _param_digests, traced_forward_tp
 
     a = axes(args.config)
@@ -324,7 +324,7 @@ def worker(args) -> int:
     rank = args.rank
     torch.cuda.set_device(0)
     dev = torch.device("cuda", 0)
-    wait_for_gpu(args.min_free_mib, args.wait_s)
+    wait_for_gpu(args.min_free_mib, args.wait_s, log=_log)
     from datetime import timedelta
 
     # Always a real process group, world=1 included: the traced forward's cross-rank checks and the

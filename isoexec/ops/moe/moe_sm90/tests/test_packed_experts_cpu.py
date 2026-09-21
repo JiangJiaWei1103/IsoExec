@@ -368,3 +368,33 @@ def test_sync_refuses_an_expert_rebound_into_foreign_storage(layer):
     param.data = bucket[: param.numel()].view(param.shape)
     with pytest.raises(RuntimeError, match="refresh failed"):
         P.refresh_all_packed()
+
+
+
+def test_public_sync_boundary_refreshes_packed_buffers(layer):
+    from isoexec.ops.moe import bump_sync_epoch
+
+    assert bump_sync_epoch is PS.bump_sync_epoch
+    assert P._ps is PS
+    assert P.refresh_all_packed in PS._SYNC_HOOKS
+    assert P.pack_layer(layer) is not None
+    before = PS.SYNC_EPOCH
+    assert bump_sync_epoch() == before + 1
+    assert PS.SYNC_EPOCH == before + 1
+
+
+def test_packed_buffers_use_the_injected_allocator(layer):
+    """Engine sleep must own packed allocations; trainers retain the default allocator."""
+    seen = []
+
+    def recording(shape, dtype, device):
+        seen.append(tuple(shape))
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    PS.set_buffer_allocator(recording)
+    try:
+        assert P.pack_layer(layer, force=True) is not None
+        assert seen, "packed weights bypassed the engine's allocator"
+    finally:
+        PS.set_buffer_allocator(None)
+    assert PS.alloc_param_buffer((2, 3), torch.float32, torch.device("cpu")).shape == (2, 3)

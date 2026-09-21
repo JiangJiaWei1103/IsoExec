@@ -557,14 +557,6 @@ FLAGS: List[Flag] = [
     # `moe_router_o2_kernel` both call `torch.topk(..., sorted=True)` outright -- so the flag could
     # not have changed anything even if something had read it.
     Flag(
-        "ISOEXEC_MOE_PIK_FC2",
-        "0",
-        ("both",),
-        "ETP-invariant MoE fc2 leaf-tree (contract constant)",
-        FUNCTION,
-        (TRAIN, ENGINE),
-    ),
-    Flag(
         "ISOEXEC_MOE_PERMUTE_SORT",
         "0",
         ("engine",),
@@ -581,14 +573,6 @@ FLAGS: List[Flag] = [
         "0",
         ("engine",),
         "fused router + permute-sort (engine-only, bitwise)",
-        DEPLOYMENT,
-        (TRAIN,),
-    ),
-    Flag(
-        "ISOEXEC_MOE_FUSED_EPILOGUE",
-        "0",
-        ("engine",),
-        "fused fc1+glu+probs epilogue (engine-only, bitwise)",
         DEPLOYMENT,
         (TRAIN,),
     ),
@@ -649,45 +633,6 @@ FLAGS: List[Flag] = [
         "support, and the caller own cast is kept unconditionally.",
     ),
     Flag(
-        "ISOEXEC_MOE_FUSED_EPILOGUE_TRAINER",
-        "0",
-        ("trainer",),
-        "admit no-grad trainer standalone expert epilogue (bitwise, default OFF pending live proof)",
-        DEPLOYMENT,
-        (TRAIN,),
-    ),
-    Flag(
-        "ISOEXEC_MOE_BMM_MAX_ELEMS",
-        "1073741824",
-        ("trainer",),
-        "chunk expert bmm below the int32 element limit",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="the 2^31 bmm-overflow guard",
-    ),
-    Flag("ISOEXEC_MOE_TILE_ROWS", "128", ("both",), "expert tile row count", DEPLOYMENT, (TRAIN,)),
-    Flag(
-        "ISOEXEC_MOE_FLAT_STAGE",
-        "0",
-        ("both",),
-        "1-D addressing for the staged expert tiles (bitwise; 1.9x fwd+bwd on the stage/unstage pair)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Swaps xp[tile_idx, row_idx] for index_copy_ / index_select.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_WEIGHT_CACHE",
-        "1",
-        ("both",),
-        "memoize the stacked expert weights across forwards instead of re-stacking every forward",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Pure memoization -- same bytes, same layout, same kernels -- so bitwise-neutral by construction; the "
-        "only question is staleness. Validity is a per-parameter (id, data_ptr, _version) probe plus a global "
-        "epoch bumped at the optimizer step and the weight sync, because a write through param.data or a DDP "
-        "param buffer leaves _version untouched. A new weight-mutation site must call invalidate_all().",
-    ),
-    Flag(
         "ISOEXEC_MOE_PACKED_EXPERTS",
         "1",
         ("both",),
@@ -700,94 +645,8 @@ FLAGS: List[Flag] = [
         "-- same layout, same values, same kernels, and under grad the backward hands each parameter the slice "
         "cat/stack would have. Off restores the exact torch.stack expression. Packing is REFUSED unless every "
         "expert parameter privately owns its whole storage, so a DDP / distributed-optimizer / FSDP bucket is "
-        "never severed (A41); a break is observed by the moe_fused_weights mutation epoch and falls back to "
+        "never severed (A41); a break is observed by the param_storage mutation epoch and falls back to "
         "torch.stack, and a re-pack is licensed once per weight sync. See ops/moe/moe_sm90/packed_experts.py.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_TILE_CAP",
-        "",
-        ("both",),
-        "rows per expert tile derived from the batch ('auto') or pinned to an int; '' = today's 128",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Companion to ISOEXEC_MOE_TILE_ROWS, which pins the cap for decode; the trainer forward is the "
-        'opposite regime. "auto" derives the cap from the host-known token count with no sync, and when the '
-        "grid lands at one tile per expert the per-tile weight gather is skipped entirely. Default off: the cap "
-        "sets the bmm M and so changes the launch grid of the GEMM the gate signature is computed from.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_INDEXED_BMM",
-        "0",
-        ("both",),
-        "expert bmm indexes the weight stack in-kernel (w + tile_expert[pid]*stride) instead of "
-        "materializing w[tile_expert] before the GEMM",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="The indexed kernel is vLLM bmm_kernel with only the B-operand base pointer computed from tile_expert "
-        "in-kernel: identical loads, identical fixed-order K reduction, so the forward is bitwise the gather "
-        "path by construction and a fail-closed first-use self-check falls through to the gather permanently on "
-        "any mismatch. Grads are NOT bitwise against the gather path (the tile reduction rounds per sub-chunk), "
-        "which carries no bitwise contract. Scope: fc1, plain fc2 and single-leaf pik-fc2; the multi-leaf tree "
-        "keeps the gather.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_FUSED_LEAFCOMBINE",
-        "0",
-        ("both",),
-        "pik-fc2 leaf tree folded in ONE in-register pass instead of G fp32 leaf buffers + G-1 "
-        "eager adds (same leaves, same tree, same rounding)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Same leaves, same tree, same rounding: the G leaf products are folded in one in-register pass instead "
-        "of G fp32 leaf buffers plus G-1 eager adds.",
-    ),
-    *[
-        Flag(
-            name,
-            "",
-            ("both",),
-            f"fc2 in-GEMM leaf-tree {what} -- SCHEDULE knob, empty = inherit vLLM's bmm config",
-            DEPLOYMENT,
-            (TRAIN, ENGINE),
-            notes="A SCHEDULE knob, not an arithmetic one: the reduction runs over K only, so M and N index "
-            "independent output elements and a BLOCK along either cannot change the accumulation. BLOCK_SIZE_K is "
-            "deliberately NOT exposed, because it sets the K-tiling and therefore the accumulation order. An empty "
-            "value is today's geometry byte for byte, and an override still passes the same fail-closed first-use "
-            "self-check at the overridden geometry, so it can only make a run faster or slower. BLOCK_N also accepts "
-            "'auto', which derives the widest power-of-two tile whose live fp32 accumulators stay inside the measured "
-            "register-spill frontier, using no model dimension.",
-        )
-        for name, what in (
-            ("ISOEXEC_MOE_FC2_INGEMM_BLOCK_M", "BLOCK_SIZE_M override"),
-            ("ISOEXEC_MOE_FC2_INGEMM_BLOCK_N", "BLOCK_SIZE_N override"),
-            ("ISOEXEC_MOE_FC2_INGEMM_WARPS", "num_warps override"),
-            ("ISOEXEC_MOE_FC2_INGEMM_STAGES", "num_stages override"),
-        )
-    ],
-    Flag(
-        "ISOEXEC_MOE_FC2_INGEMM",
-        "0",
-        ("both",),
-        "pik-fc2 leaf tree run INSIDE one indexed expert GEMM -- no weight gather, no per-leaf "
-        "staging copies, no leaf buffers, no separate combine",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Unifies ISOEXEC_MOE_INDEXED_BMM, which scoped itself out of the multi-leaf tree, and "
-        "ISOEXEC_MOE_FUSED_LEAFCOMBINE, which left the GEMM half alone. Bitwise, and the subtle part is "
-        "where the rounding lives: the buffer path leaf is a bf16 tensor, so the kernel materializes each leaf "
-        "bf16 round in register before folding -- an in-GEMM tree over the raw fp32 accumulators would be "
-        "strictly more accurate and therefore wrong.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_LEAFCOMBINE_BLOCK",
-        "4096",
-        ("both",),
-        "elements per program in the fused leaf-tree combine (bitwise-neutral tuning knob)",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Companion tuning knob to ISOEXEC_MOE_FUSED_LEAFCOMBINE, read at import time. Each program folds a "
-        "disjoint contiguous range of elements and every element tree is independent, so the block size cannot "
-        "reach the arithmetic.",
     ),
     Flag(
         "ISOEXEC_MM_TILES",
@@ -1196,41 +1055,10 @@ FLAGS: List[Flag] = [
         "alias the layers disagree on state slot ids and decode folds the unmapped ones onto null row 0. 0 "
         'refuses a multi-group geometry loudly; "unsafe" is the diagnostic repro arm.',
     ),
-    Flag(
-        "ISOEXEC_MOE_STATIC_DECODE",
-        "1",
-        ("both",),
-        "sync-free, shape-static expert path whenever the routed-row count fits a bounded tile grid",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="The shipped decode path and the CUDA-graph unlock. Prefill and the trainer forward fall through to the "
-        "dynamic tile path by design. Installs on both runtimes.",
-    ),
-    Flag(
-        "ISOEXEC_MOE_STATIC_MAX_ROWS",
-        "131072",
-        ("both",),
-        "routed-row ceiling under which STATIC_DECODE takes the bounded-tile path",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="A sizing constant of the shipped path, read at two sites that must not drift apart -- which is why it "
-        "needs one forwarded value rather than two defaults.",
-    ),
     # A flag absent from this table is in neither actor allowlist, so a launch-shell export reaches
     # only the launcher process. Every governed env read owes an entry here.
     #
     # Trainer-side kill switches read inside the policy actor.
-    Flag(
-        "ISOEXEC_MOE_INDEXED_BMM_DW_ELEMS",
-        "268435456",
-        ("both",),
-        "transient element budget for the indexed-bmm wgrad's per-tile [chunk, K, N] product",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Companion of MOE_INDEXED_BMM and deliberately far below MOE_BMM_MAX_ELEMS: that module exists for peak "
-        "memory, and a large budget hands part of the saved gather back as backward transients. Pure transient "
-        "sizing, bitwise-neutral.",
-    ),
     Flag(
         "ISOEXEC_PIK_AR_CROSSOVER",
         "legacy",
@@ -1530,7 +1358,6 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MM_TILES",
     "ISOEXEC_MM_TILES_DECODE_BUCKET",
     "ISOEXEC_MODEL_PATH",
-    "ISOEXEC_MOE_BMM_MAX_ELEMS",
     "ISOEXEC_MOE_COMBINE_BLOCK_H",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND",
     "ISOEXEC_MOE_COMBINE_SORT",
@@ -1538,31 +1365,13 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MOE_COMBINE_SORT_MAX_WORK",
     "ISOEXEC_MOE_COMBINE_SORT_WARPS",
     "ISOEXEC_MOE_COMBINE_WARPS",
-    "ISOEXEC_MOE_FC2_INGEMM",
-    "ISOEXEC_MOE_FC2_INGEMM_BLOCK_M",
-    "ISOEXEC_MOE_FC2_INGEMM_BLOCK_N",
-    "ISOEXEC_MOE_FC2_INGEMM_STAGES",
-    "ISOEXEC_MOE_FC2_INGEMM_WARPS",
-    "ISOEXEC_MOE_FLAT_STAGE",
-    "ISOEXEC_MOE_FUSED_EPILOGUE",
-    "ISOEXEC_MOE_FUSED_EPILOGUE_TRAINER",
-    "ISOEXEC_MOE_FUSED_LEAFCOMBINE",
-    "ISOEXEC_MOE_INDEXED_BMM",
-    "ISOEXEC_MOE_INDEXED_BMM_DW_ELEMS",
-    "ISOEXEC_MOE_LEAFCOMBINE_BLOCK",
     "ISOEXEC_MOE_OC_ROWS32",
     "ISOEXEC_MOE_OC_WIRE_STAGE",
     "ISOEXEC_MOE_PACKED_EXPERTS",
     "ISOEXEC_MOE_PERMUTE_SORT",
     "ISOEXEC_MOE_PIK_BF16_WIRE",
-    "ISOEXEC_MOE_PIK_FC2",
     "ISOEXEC_MOE_PIK_OWNER_COMBINE",
     "ISOEXEC_MOE_ROUTER_O2",
-    "ISOEXEC_MOE_STATIC_DECODE",
-    "ISOEXEC_MOE_STATIC_MAX_ROWS",
-    "ISOEXEC_MOE_TILE_CAP",
-    "ISOEXEC_MOE_TILE_ROWS",
-    "ISOEXEC_MOE_WEIGHT_CACHE",
     "ISOEXEC_NATIVE_NORM_MEMO",
     "ISOEXEC_NCCL_PIN",
     "ISOEXEC_PACKED_META_CACHE",

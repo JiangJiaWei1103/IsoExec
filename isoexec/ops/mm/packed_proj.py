@@ -67,7 +67,7 @@ way ``packed_experts`` answers it, in the same three places, with the same share
     that Megatron's DDP, its distributed optimizer or FSDP has already re-pointed into a flat bucket
     is a view into a LARGER storage and fails that test, and the site stays unfused forever
     (:data:`_GIVEUP_ATTR`). We never steal storage another owner handed out. This is why the win is
-    NOT realized on a Megatron-DDP trainer -- the same limitation ``moe_fused_weights`` exists to
+    NOT realized on a Megatron-DDP trainer -- the same limitation the packed-expert alias guard exists to
     work around for mcore's own layout, and ``smoke_worker_isoexec`` at TP=4 is the gate that
     exercises the give-up path.
   * Once packed, every mutation that could break the aliasing is observable: Parameter OBJECT

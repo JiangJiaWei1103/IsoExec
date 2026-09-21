@@ -2,7 +2,7 @@
 
 It lives HERE, beside the kernels that consume the buffers it builds, because it is not model math:
 it decides how a layer's expert parameters are LAID OUT in memory and it shares its epoch / verify /
-refresh machinery with ``moe_fused_weights``. ``common/`` may not import ``ops/`` (lint L2), so the
+refresh machinery with packed projections through ``param_storage``. ``common/`` may not import ``ops/`` (lint L2), so the
 dependency is inverted: :func:`attach` installs a closure on each ``MoE`` module's ``expert_views``
 hook, and a layer with no hook installed stacks -- correct, just slower.
 
@@ -15,13 +15,9 @@ built as ``torch.stack([torch.cat(...) for e in experts])``. Those are not views
 copies: 2E+2 kernel launches and a full re-materialization of the layer's expert weights on EVERY
 forward (at the 35B production shape, 258 launches and ~200 MiB written per layer per forward).
 
-This module makes the stack FREE, exactly the way ``moe_fused_weights`` does for mcore's
-``SequentialMLP``, but for a layout that module structurally cannot produce: mcore holds
-``linear_fc1/linear_fc2`` submodules with a ``.weight`` each and needs one ``[E, *param_shape]``
-buffer per role, whereas ``_Expert`` holds three BARE ``nn.Parameter``s and the fc1 half is the
-PACKED ``cat(gate, up)`` -- two parameters inside one slot. So the buffer is written here; the
-epoch / verify / refresh machinery is imported from ``ops/moe/moe_sm90/param_storage.py`` and shared with
-``moe_fused_weights``, so one global mutation epoch covers both and one sync boundary refreshes both.
+The epoch, mutation watches and refresh callbacks come from ``param_storage.py``,
+shared with packed projections. One mutation epoch and sync boundary cover all
+aliased parameter buffers.
 
 The layout is the target one: ONE contiguous ``[E, 2I, H]`` buffer with ``gate_e = buf[e, :I]`` and
 ``up_e = buf[e, I:]``, and one ``[E, H, I]`` buffer with ``down_e = buf[e]``. Every ``_Expert``'s
@@ -242,7 +238,7 @@ def _private_storage(p: torch.nn.Parameter) -> bool:
 
     This is the A41 guard. Megatron's DDP / distributed optimizer and FSDP hand a parameter a view
     into a flat multi-parameter bucket; packing there would sever THEIR aliasing, which is why
-    ``moe_fused_weights`` keeps the trainer on ``torch.stack``. A view into a larger storage, a
+    the alias guard keeps the trainer on ``torch.stack``. A view into a larger storage, a
     non-zero storage offset, a tensor subclass (DTensor) or a non-strided layout all fail here.
     """
     d = p.data

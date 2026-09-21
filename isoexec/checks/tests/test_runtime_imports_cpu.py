@@ -226,17 +226,17 @@ def test_the_whole_tree_check_covers_layering():
         # `MoE.expert_views` is a hook the packer INSTALLS rather than a module the layer imports.
         ("common/moe/layer.py", "from ...ops.moe.moe_sm90 import packed_experts as _pack\n", "relative"),
         # ... and every way round it
-        ("common/moe/layer.py", "import isoexec.ops.moe.moe_sm90.moe_fused_weights\n", "absolute"),
+        ("common/moe/layer.py", "import isoexec.ops.moe.moe_sm90.packed_experts\n", "absolute"),
         (
             "common/moe/layer.py",
-            "from isoexec.ops.moe.moe_sm90 import moe_fused_weights\n",
+            "from isoexec.ops.moe.moe_sm90 import packed_experts\n",
             "absolute from",
         ),
-        ("common/x.py", "def f():\n    from ..ops.moe.moe_sm90 import moe_fused_weights\n", "function-local"),
+        ("common/x.py", "def f():\n    from ..ops.moe.moe_sm90 import packed_experts\n", "function-local"),
         (
             "common/x.py",
             "import importlib\n\n\ndef f():\n    return importlib.import_module("
-            '"isoexec.ops.moe.moe_sm90.moe_fused_weights")\n',
+            '"isoexec.ops.moe.moe_sm90.packed_experts")\n',
             "importlib",
         ),
     ],
@@ -282,7 +282,7 @@ def test_layering_has_no_exemption_mechanism(sandbox):
     """The runtime rule has a ledger; this one does not, on purpose. An entry naming the import
     must not silence it -- it is refused as a forbidden exemption AND the import still fails."""
     root, ledger = sandbox
-    (root / "common" / "sneaky.py").write_text("from ..ops.moe.moe_sm90 import moe_fused_weights\n")
+    (root / "common" / "sneaky.py").write_text("from ..ops.moe.moe_sm90 import packed_experts\n")
     data = json.loads(open(ledger).read())
     data["exemptions"].append(
         {
@@ -299,7 +299,7 @@ def test_layering_has_no_exemption_mechanism(sandbox):
 
 def test_cli_exits_nonzero_on_a_layering_violation(sandbox, monkeypatch):
     root, ledger = sandbox
-    (root / "common" / "fresh.py").write_text("from ..ops.moe.moe_sm90 import moe_fused_weights\n")
+    (root / "common" / "fresh.py").write_text("from ..ops.moe.moe_sm90 import packed_experts\n")
     monkeypatch.setattr(ri, "ISOEXEC_DIR", str(root))
     monkeypatch.setattr(ri, "EXEMPTIONS_PATH", ledger)
     assert ri.main([]) == 1

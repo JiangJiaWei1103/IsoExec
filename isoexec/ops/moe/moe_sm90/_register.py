@@ -1,9 +1,7 @@
 """Registry declarations for unified MoE regions and standalone SM90 primitives.
 
-Expert MLPs have two distinct twin classes: ``moe.expert_mlp.sm90_wgmma_v1`` pairs
-CUDA WGMMA with its EP owner-exchange form; ``moe.expert_mlp.leaftree`` pairs batched
-BMM with its EP owner-exchange form. Neither class claims equality with the other.
-The registry's ``TWIN_PROOFS`` names the evidence for each class; version 1 SM90
+``moe.expert_mlp.sm90_wgmma_v1`` pairs CUDA WGMMA with its EP owner-exchange form.
+The registry's ``TWIN_PROOFS`` names its evidence; version 1 SM90
 arithmetic is documented in ``ops.py`` and ``csrc/``.
 
 ``moe.route.sorted_topk`` pairs dense sorted top-k and the fused O2 router under the
@@ -21,7 +19,6 @@ ordering pins and have no twin classes. Execution details remain kernel properti
 from ....core.registry import PER_MODEL, ImplSpec, OneOf, OpSpec
 
 _SM90 = frozenset({"sm90"})
-LEAFTREE = "moe.expert_mlp.leaftree"
 KORDER = "moe.combine.korder_fp32"
 SORTED_TOPK = "moe.route.sorted_topk"
 #: The fc2 leaf-tree plan plus the activation the expert MLP calls (`mlp.act` owns its arithmetic).
@@ -67,20 +64,7 @@ def register(reg) -> None:
             impl_id="cuda_wgmma_v1_ep_owner_a2a", version=1, supported_archs=_SM90,
             pins=dict(_EXPERT_PINS), twin_class="moe.expert_mlp.sm90_wgmma_v1",
         ))
-        .add_impl(
-            ImplSpec(
-                impl_id="batched_bmm", version=1, supported_archs=_SM90, pins=dict(_EXPERT_PINS), twin_class=LEAFTREE
-            )
-        )
-        .add_impl(
-            ImplSpec(
-                impl_id="batched_bmm_ep_owner_a2a",
-                version=1,
-                supported_archs=_SM90,
-                pins=dict(_EXPERT_PINS),
-                twin_class=LEAFTREE,
-            )
-        )
+
     )
     reg.register_op(
         OpSpec(name="moe.combine")

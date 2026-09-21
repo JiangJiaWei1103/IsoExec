@@ -360,7 +360,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "CuMemAllocator",
         VENDOR,
         fields=("instance", "use_memory_pool"),
-        used_by="moe_fused_weights (sleepable-pool alloc; already try/except-guarded)",
+        used_by="vllm_plugin.alloc_sleepable (sleepable-pool allocation; guarded)",
         optional=True,
     ),
     VLLMSymbol(

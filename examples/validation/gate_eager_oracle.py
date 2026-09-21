@@ -36,20 +36,13 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 
+from gpu_utils import wait_for_gpu
+
+
 def _log(msg: str) -> None:
     print(f"[gate-eager-oracle] {msg}", flush=True)
 
 
-def wait_for_gpu(min_free_mib: int, wait_s: int) -> None:
-    import torch
-
-    deadline = time.time() + wait_s
-    while True:
-        free, total = torch.cuda.mem_get_info()
-        if free >> 20 >= min_free_mib or time.time() > deadline:
-            _log(f"GPU free={free >> 20} MiB of {total >> 20} MiB (wanted {min_free_mib})")
-            return
-        time.sleep(5)
 
 
 # ------------------------------------------------------------------------------------------------------
@@ -420,7 +413,7 @@ def main() -> int:
         return 2
     torch.cuda.set_device(0)
     dev = torch.device("cuda", 0)
-    wait_for_gpu(args.min_free_mib, args.wait_s)
+    wait_for_gpu(args.min_free_mib, args.wait_s, log=_log)
     t0 = time.time()
 
     from isoexec import api

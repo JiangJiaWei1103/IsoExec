@@ -200,18 +200,6 @@
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. NUM_SMS is a tl.constexpr and therefore part of the launch geometry the copy must reproduce exactly; this asserts our torch-only re-expression still equals vLLM's answer on the live device."
     },
     {
-      "path": "ops/moe/moe_sm90/moe_batched_experts.py",
-      "prefix": "megatron.core.parallel_state",
-      "category": "c",
-      "reason": "mcore process-group plumbing: reads rank/world topology to size a collective. No numerics and no rounding schedule; a host may query its own runtime's parallel state (kernel-ownership.md \u00a72c). Its holder _fc2_n_leaves has no live caller as of 2026-09-04 (the host takes n_leaves as a parameter), so deleting it is harmless -- but it is plumbing, not debt."
-    },
-    {
-      "path": "ops/moe/moe_sm90/moe_fused_weights.py",
-      "prefix": "vllm.device_allocator.cumem",
-      "category": "c",
-      "reason": "vLLM's sleep/wake memory allocator. Memory plumbing, explicitly named in kernel-ownership.md \u00a72c."
-    },
-    {
       "path": "ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
       "prefix": "megatron.core.transformer.moe.moe_utils",
       "category": "gate",

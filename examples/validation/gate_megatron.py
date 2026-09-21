@@ -76,20 +76,13 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 
+from gpu_utils import wait_for_gpu
+
+
 def _log(msg: str) -> None:
     print(f"[gate-megatron] {msg}", flush=True)
 
 
-def wait_for_gpu(min_free_mib: int, wait_s: int) -> None:
-    import torch
-
-    deadline = time.time() + wait_s
-    while True:
-        free, total = torch.cuda.mem_get_info()
-        if free >> 20 >= min_free_mib or time.time() > deadline:
-            _log(f"GPU free={free >> 20} MiB of {total >> 20} MiB (wanted {min_free_mib})")
-            return
-        time.sleep(5)
 
 
 def _free_port() -> int:
@@ -510,7 +503,7 @@ def tp_worker(args) -> int:
 
     torch.cuda.set_device(0)
     dev = torch.device("cuda", 0)
-    wait_for_gpu(args.min_free_mib, args.wait_s)
+    wait_for_gpu(args.min_free_mib, args.wait_s, log=_log)
     from datetime import timedelta
 
     # PER-COMMUNICATOR channels (M4): no process-wide NCCL pin, an eight-CTA ceiling on the TP
@@ -1220,7 +1213,7 @@ def main() -> int:
         return 2
     torch.cuda.set_device(0)
     dev = torch.device("cuda", 0)
-    wait_for_gpu(args.min_free_mib, args.wait_s)
+    wait_for_gpu(args.min_free_mib, args.wait_s, log=_log)
     t0 = time.time()
     random.seed(args.seed)
     torch.manual_seed(args.seed)

@@ -171,13 +171,14 @@ reset and buffer publication from `RecurrentGDN`. `gdn_cpr_state` supplies share
 layer registration and lifecycle helpers; `gdn_cpr_sleep` owns arena discard and
 reset across the weight-transfer window. These remain active SM90 machinery.
 
-SGLang still constructs `CprGDN`. Its CPR boundary reconstruction, recurrent
-kernels, matched preparation, row/scatter kernels and vendored FLA forward code
-remain necessary. Changing SGLang to the SM90 recurrence is a separate numerical
-change requiring GPU validation. Conv's vendored module remains the installed
-fn/update binding surface and a provenance/parity reference. Reference VJPs and
-vendor comparison tests are retained; they are not alternate production SM90
-kernels merely because they share this directory.
+SGLang and vLLM both construct the state pool through the architecture-neutral
+GDN factory, which selects `Sm90GDN` on SM90. The older CPR implementation and
+vendored FLA forward kernels remain in reference paths and comparison tests;
+their presence does not mean the current engine uses CPR. Some state lifecycle
+helpers are shared with the SM90 implementation. Conv's vendored module remains
+the installed fn/update binding surface and a provenance/parity reference.
+See [the CPR follow-up](vendored_fla/TODO.md) for the dependency audit and the
+requirements for reconsidering chunked forward execution.
 
 The unused native-vLLM `QwenGatedDeltaNetAttention` monkey-patch installer and its
 private model-state bridge have been removed. The unified wrapper's GDN core,

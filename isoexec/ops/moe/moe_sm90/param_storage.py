@@ -1,12 +1,8 @@
 """Parameter-storage bookkeeping: one mutation epoch, one sync boundary, one buffer allocator.
 
-Two places in this tree give a set of per-expert parameters a shared contiguous layout so that the
-``torch.stack`` over them becomes a free alias: ``ops/moe/moe_sm90/moe_fused_weights.py`` (mcore's
-``SequentialMLP``: one ``[E, *param_shape]`` buffer per role) and ``ops/moe/moe_sm90/packed_experts.py``
-(the unified model's ``_Expert``: one ``[E, 2I, H]`` buffer whose slots are ``cat(gate, up)``). The
-layouts are different and neither module can express the other's. What they share is not the layout
-but the BOOKKEEPING around it, and that bookkeeping has to be shared literally rather than
-duplicated:
+Packed experts and packed projections give model parameters a shared contiguous
+layout so stacking becomes a free alias. Their layouts differ, but the bookkeeping
+must be shared literally:
 
   * **One mutation epoch.** :data:`EPOCH` is bumped by every parameter mutation that can break an
     alias -- Parameter OBJECT replacement (:class:`WatchedParamDict`) and ``.data =`` / ``set_`` /
@@ -25,9 +21,8 @@ duplicated:
     has a single trigger.
 
 None of this names an op, a rounding schedule or an impl id: it is bookkeeping about where a
-Parameter's bytes live, which is model composition, not op numerics. Hence ``common/``, which the
-``ops/`` side is free to import (``ops -> common`` is the permitted direction;
-``checks/lint.py`` fails the reverse).
+Parameter's bytes live. Runtime adapters inject allocation policy; this module
+imports no runtime.
 
 ``common/`` may not import a runtime, and this module does not: the vLLM-specific allocation policy
 (place the buffer in the sleepable CuMem pool so level-1 sleep can offload the expert weights) is
@@ -167,7 +162,7 @@ _ALLOCATOR: Callable[..., torch.Tensor] | None = None
 def set_buffer_allocator(fn: Callable[..., torch.Tensor] | None) -> None:
     """Install the process's allocator for aliased parameter buffers. Idempotent.
 
-    ``runtimes/vllm/vllm_plugin.py`` registers ``ops.moe.moe_sm90.moe_fused_weights.alloc_sleepable`` here at
+    ``runtimes/vllm/vllm_plugin.py`` registers its ``alloc_sleepable`` callback here at
     worker start: in a vLLM process the buffer must come from the sleepable CuMem pool, or level-1
     sleep cannot offload the expert weights and they stay resident through the training window.
     That policy needs ``vllm.device_allocator.cumem``, which ``common/`` may not import -- hence the

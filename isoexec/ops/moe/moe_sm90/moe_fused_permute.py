@@ -839,10 +839,8 @@ def route_to_permuted_rows(x: torch.Tensor, routing, num_experts: int):
     this, and ``torch.equal`` (not a tolerance) is the acceptance criterion for every kernel under
     it.
 
-    IT LIVES HERE BECAUSE EVERY IMPL OF THE REGION RUNS IT. ``batched_bmm``
-    (``runtimes/eager/host.expert_mlp_batched``) and the SM90 experts (``integration.expert_mlp``)
-    differ ONLY in the GEMM pair that follows; a second transcription of the prologue would be a place
-    for the two sides to drift while every bitwise gate stayed green.
+    Both hosts call this shared prologue through ``integration.expert_mlp``; its
+    integer routing and gathers are independent of the grouped GEMM implementation.
 
     THE DENSE ROUND TRIP IS WHAT MAKES THE ROUTER'S TIE COLUMN ORDER UNOBSERVABLE. ``scatter_`` with
     the top-k's DISTINCT column indices is a bijection onto the written positions, so the two dense

@@ -9,8 +9,8 @@ is exactly where that failure lives.
 
 Three rules make the digest comparable across hosts that legitimately bind different callables:
 
-**Twin classes.** A trainer at EP=8 binds ``moe.expert_mlp:batched_bmm_ep_owner_a2a`` where an
-engine at EP=1 binds ``fused``. They are bitwise-equal on the shared domain, proved by a colocated
+**Twin classes.** A trainer at EP=8 binds ``moe.expert_mlp:cuda_wgmma_v1_ep_owner_a2a`` where an
+engine at EP=1 binds ``cuda_wgmma_v1``. They are bitwise-equal on the shared domain, proved by a colocated
 battery, and the registry says so with ``ImplSpec.twin_class``. The digest hashes the CLASS, never
 the member. An impl that declares no class is a class of one, spelled ``"{op}:{impl_id}"``, so
 "these two are the same kernel" is always an explicit registry claim backed by a test.

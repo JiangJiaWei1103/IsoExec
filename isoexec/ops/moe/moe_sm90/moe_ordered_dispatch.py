@@ -8,12 +8,12 @@ are untouched.
 Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
 M6.4 deleted; the registry keeps only the pins a host must set):
 
-``moe.expert_mlp:batched_bmm_ep_owner_a2a``
+``moe.expert_mlp:cuda_wgmma_v1_ep_owner_a2a``
     The EP>1 TRAINER expert region. Rows are dispatched to the rank owning the routed expert by a variable-size
-    all-to-all, run through the UNCHANGED batched_bmm callable there as a k == 1 pseudo-batch, and returned by
+    all-to-all, run through the UNCHANGED cuda_wgmma_v1 callable there as a k == 1 pseudo-batch, and returned by
     the inverse all-to-all; the receive-order restore and the term-buffer scatter are index_copy_ of a
     permutation, i.e. byte placement, not arithmetic. No float operation is added, removed or reassociated
-    relative to batched_bmm, which is why the discharge below is bitwise rather than a tolerance. Paired with
+    relative to cuda_wgmma_v1, which is why the discharge below is bitwise rather than a tolerance. Paired with
     moe.combine's pik_leaf_tree_ep_owner_fold, which folds the k terms at the owner before the rows return.
 """
 
