@@ -92,28 +92,28 @@ _EAGER_SWEEP = ("gate_tensor_parallel.py --tps 1,2,4,8", "gate_ep.py")
 #: script: trainer (Megatron) and engine (vLLM) full-vocabulary logprob rows compared BITWISE at every
 #: weight version, judged by ``tools/validation/run_skyrl_case.py`` (``gate.json`` PASS_LOCAL), re-judged
 #: offline from the retrieved artifacts, with a negative control (one flipped bit must be refused by the
-#: owner rank before the optimizer step). The proof names the tracked evidence summary of the passing
-#: attempt; a row whose case is pending, failed or was never run at exactly this envelope stays in
+#: owner rank before the optimizer step). The proof names the case in the local, git-excluded campaign
+#: ledger; a row whose case is pending, failed or was never run at exactly this envelope stays in
 #: ``QUALIFYING``.
-_EVIDENCE = "docs/validation/parallelism"
+_EVIDENCE = "qualification:psc-bridges2/2026-09-17-parallelism"
 _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     # trainer PP=2 at TP=1 (C12-a01: the pipeline trainer behind a non-colocated TP=2 engine)
-    ("megatron", "sm90", 1, 1, 1, 2, 1): (f"{_EVIDENCE}/C12.json",),
+    ("megatron", "sm90", 1, 1, 1, 2, 1): (f"{_EVIDENCE}/C12",),
     # trainer TP=2 x EP=2, expert TP 1, WITHOUT sequence parallelism (T10-a01)
-    ("megatron", "sm90", 2, 2, 1, 1, 1): (f"{_EVIDENCE}/T10.json",),
+    ("megatron", "sm90", 2, 2, 1, 1, 1): (f"{_EVIDENCE}/T10",),
     # trainer CP=2 alone (T06-a01)
-    ("megatron", "sm90", 1, 1, 1, 1, 2): (f"{_EVIDENCE}/T06.json",),
+    ("megatron", "sm90", 1, 1, 1, 1, 2): (f"{_EVIDENCE}/T06",),
     # trainer PP=2 x CP=2 at TP=1 (C7-a01, 384 rows x V=151680)
-    ("megatron", "sm90", 1, 1, 1, 2, 2): (f"{_EVIDENCE}/C7.json",),
+    ("megatron", "sm90", 1, 1, 1, 2, 2): (f"{_EVIDENCE}/C7",),
     # engine PP=2 alone (I05-a01)
-    ("vllm", "sm90", 1, 1, 1, 2, 1): (f"{_EVIDENCE}/I05.json",),
+    ("vllm", "sm90", 1, 1, 1, 2, 1): (f"{_EVIDENCE}/I05",),
     # engine TP=2 x PP=2 (C5-a02 and C7-a01)
-    ("vllm", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C5.json", f"{_EVIDENCE}/C7.json"),
+    ("vllm", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C5", f"{_EVIDENCE}/C7"),
     # engine expert parallelism OWNED by this host over engine DP (TP=1 x DP=2 x EP=2): I06-a02 non-colocated
     # (NCCL broadcast, full layout) and C17-a01 colocated (CUDA IPC, local layout cut per EP destination)
-    ("vllm", "sm90", 1, 2, 1, 1, 1): (f"{_EVIDENCE}/I06.json", f"{_EVIDENCE}/C17.json"),
+    ("vllm", "sm90", 1, 2, 1, 1, 1): (f"{_EVIDENCE}/I06", f"{_EVIDENCE}/C17"),
     # the same at TP=2: TP=2 x DP=2 x EP=4, owners DP-major / TP-minor (C16-a02, colocated)
-    ("vllm", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C16.json",),
+    ("vllm", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C16",),
 }
 #: The same, for envelopes proved WITH the host-owned sequence-parallel layout
 #: (judged against ``ADMITTED_SP``).
@@ -121,25 +121,25 @@ _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
 TOPOLOGY_PROOFS_SP: Mapping[tuple, tuple[str, ...]] = {
     # vLLM TP=2 + IsoExec eager norm-SP (O-ISP2-a02): padded prefill and
     # singleton decode on both ranks at both acknowledged weight versions.
-    ("vllm", "sm90", 2, 1, 1, 1, 1): (f"{_EVIDENCE}/O-ISP2.json",),
+    ("vllm", "sm90", 2, 1, 1, 1, 1): (f"{_EVIDENCE}/O-ISP2",),
     # TP=4 + SP (B-A-a01: the RELEASED MiMo-7B-RL, 512 rows x V=151680, engine TP=4)
-    ("megatron", "sm90", 4, 1, 4, 1, 1): (f"{_EVIDENCE}/B-A.json",),
-    ("megatron", "sm90", 4, 1, 1, 1, 1): (f"{_EVIDENCE}/B-A.json",),
+    ("megatron", "sm90", 4, 1, 4, 1, 1): (f"{_EVIDENCE}/B-A",),
+    ("megatron", "sm90", 4, 1, 1, 1, 1): (f"{_EVIDENCE}/B-A",),
     # TP=2 + SP alone (C17-a01: the TP=2 + SP trainer behind a colocated expert-parallel engine)
-    ("megatron", "sm90", 2, 1, 2, 1, 1): (f"{_EVIDENCE}/C17.json",),
-    ("megatron", "sm90", 2, 1, 1, 1, 1): (f"{_EVIDENCE}/C17.json",),
+    ("megatron", "sm90", 2, 1, 2, 1, 1): (f"{_EVIDENCE}/C17",),
+    ("megatron", "sm90", 2, 1, 1, 1, 1): (f"{_EVIDENCE}/C17",),
     # TP=2 + SP x PP=2 (C1-a05 on the MoE, C5-a02 on the dense model)
-    ("megatron", "sm90", 2, 1, 2, 2, 1): (f"{_EVIDENCE}/C1.json", f"{_EVIDENCE}/C5.json"),
-    ("megatron", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C1.json", f"{_EVIDENCE}/C5.json"),
+    ("megatron", "sm90", 2, 1, 2, 2, 1): (f"{_EVIDENCE}/C1", f"{_EVIDENCE}/C5"),
+    ("megatron", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C1", f"{_EVIDENCE}/C5"),
     # TP=2 + SP x dense DP=2 with EP = TP x DP = 4, expert TP 1 (C2-a04)
-    ("megatron", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C2.json",),
+    ("megatron", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C2",),
     # TP=2 + SP x dense DP=2 with EP=2: two replicas per expert shard (C9-a01)
-    ("megatron", "sm90", 2, 2, 1, 1, 1): (f"{_EVIDENCE}/C9.json",),
+    ("megatron", "sm90", 2, 2, 1, 1, 1): (f"{_EVIDENCE}/C9",),
     # TP=2 + SP x PP=2 with EP=2, expert TP 1: the expert dispatch inside a pipeline stage (C10-a01)
-    ("megatron", "sm90", 2, 2, 1, 2, 1): (f"{_EVIDENCE}/C10.json",),
+    ("megatron", "sm90", 2, 2, 1, 2, 1): (f"{_EVIDENCE}/C10",),
     # TP=2 + SP x CP=2 (C6-a02)
-    ("megatron", "sm90", 2, 1, 2, 1, 2): (f"{_EVIDENCE}/C6.json",),
-    ("megatron", "sm90", 2, 1, 1, 1, 2): (f"{_EVIDENCE}/C6.json",),
+    ("megatron", "sm90", 2, 1, 2, 1, 2): (f"{_EVIDENCE}/C6",),
+    ("megatron", "sm90", 2, 1, 1, 1, 2): (f"{_EVIDENCE}/C6",),
 }
 
 ADMITTED: frozenset[tuple] = frozenset(

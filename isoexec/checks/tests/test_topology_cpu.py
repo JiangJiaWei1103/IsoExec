@@ -170,7 +170,9 @@ def test_vllm_tp2_sequence_parallelism_graduated_with_online_evidence():
     assert topology.envelope in ADMITTED_SP
     assert topology.envelope + (True,) not in QUALIFYING
     assert check_topology(topology) is topology
-    assert TOPOLOGY_PROOFS_SP[topology.envelope] == ("docs/validation/parallelism/O-ISP2.json",)
+    assert TOPOLOGY_PROOFS_SP[topology.envelope] == (
+        "qualification:psc-bridges2/2026-09-17-parallelism/O-ISP2",
+    )
 
 
 def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualification_run(capsys):
@@ -202,7 +204,9 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
 
     pp2 = resolved_topology("megatron", arch="sm90", placement=_Pp2())
     assert check_topology(pp2) is pp2
-    assert TOPOLOGY_PROOFS[pp2.envelope] == ("docs/validation/parallelism/C12.json",)
+    assert TOPOLOGY_PROOFS[pp2.envelope] == (
+        "qualification:psc-bridges2/2026-09-17-parallelism/C12",
+    )
 
 
 def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
@@ -220,8 +224,8 @@ def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
     assert staged.envelope == ("vllm", "sm90", 2, 1, 1, 2, 1)
     assert check_topology(staged) is staged  # no qualification flag needed any more
     assert TOPOLOGY_PROOFS[staged.envelope] == (
-        "docs/validation/parallelism/C5.json",
-        "docs/validation/parallelism/C7.json",
+        "qualification:psc-bridges2/2026-09-17-parallelism/C5",
+        "qualification:psc-bridges2/2026-09-17-parallelism/C7",
     )
 
     class _StagesOnlyParallel(_StagedParallel):
@@ -232,7 +236,9 @@ def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
 
     alone = resolved_topology("vllm", arch="sm90", vllm_config=_StagesOnly())
     assert check_topology(alone) is alone  # PP=2 alone graduated with campaign case I05
-    assert TOPOLOGY_PROOFS[alone.envelope] == ("docs/validation/parallelism/I05.json",)
+    assert TOPOLOGY_PROOFS[alone.envelope] == (
+        "qualification:psc-bridges2/2026-09-17-parallelism/I05",
+    )
 
     class _DeeperParallel(_StagedParallel):
         pipeline_parallel_size = 4
@@ -245,17 +251,18 @@ def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
 
 
 def test_graduated_rows_carry_their_evidence_and_left_the_qualifying_table():
-    """A campaign row graduates WITH the evidence summary of the attempt that passed, and a graduated
+    """A campaign row graduates WITH the evidence ID of the attempt that passed, and a graduated
     row is no longer a qualifying one (one table answers for a shape, never two)."""
-    import pathlib
-
     from isoexec.checks.topology import ADMITTED_SP, QUALIFYING, TOPOLOGY_PROOFS_SP
 
     assert set(ADMITTED_SP) == set(TOPOLOGY_PROOFS_SP) and all(TOPOLOGY_PROOFS_SP.values())
-    repo = pathlib.Path(__file__).resolve().parents[3]
-    campaign = [proof for proofs in (*TOPOLOGY_PROOFS_SP.values(), *TOPOLOGY_PROOFS.values()) for proof in proofs
-                if proof.startswith("docs/validation/parallelism/")]
-    assert campaign and all((repo / proof).is_file() for proof in campaign)
+    campaign = [
+        proof
+        for proofs in (*TOPOLOGY_PROOFS_SP.values(), *TOPOLOGY_PROOFS.values())
+        for proof in proofs
+        if proof.startswith("qualification:psc-bridges2/")
+    ]
+    assert campaign and all(proof.rsplit("/", 1)[-1] for proof in campaign)
     for key in QUALIFYING:
         assert key[:-1] not in (ADMITTED_SP if key[-1] else ADMITTED), key
 
@@ -274,7 +281,9 @@ def test_trainer_context_parallelism_is_admitted_at_degree_two_only():
     cp2 = resolved_topology("megatron", arch="sm90", placement=_Cp2())
     assert cp2.envelope == ("megatron", "sm90", 1, 1, 1, 1, 2)
     assert check_topology(cp2) is cp2  # graduated with campaign case T06
-    assert TOPOLOGY_PROOFS[cp2.envelope] == ("docs/validation/parallelism/T06.json",)
+    assert TOPOLOGY_PROOFS[cp2.envelope] == (
+        "qualification:psc-bridges2/2026-09-17-parallelism/T06",
+    )
 
     class _Cp4(_Cp2):
         cp = _Axis(4)
@@ -316,7 +325,9 @@ def test_engine_owned_expert_parallelism_is_attested_from_the_resolved_config():
     wide = resolved_topology("vllm", arch="sm90", vllm_config=_WideOwnedEp())
     assert wide.envelope == ("vllm", "sm90", 2, 4, 1, 1, 1)
     assert check_topology(wide) is wide
-    assert TOPOLOGY_PROOFS[wide.envelope] == ("docs/validation/parallelism/C16.json",)
+    assert TOPOLOGY_PROOFS[wide.envelope] == (
+        "qualification:psc-bridges2/2026-09-17-parallelism/C16",
+    )
 
     # a degree no run has proved (TP=4 x DP=2 x EP=8) is refused, qualification flag or not
     class _WiderParallel(_DpParallel):

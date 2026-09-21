@@ -30,7 +30,9 @@ def test_the_live_mesh_must_agree_and_an_unproved_degree_needs_a_qualification_r
     ok = dict(expert_dp=2, live_expert_dp=2, ep_group_ranks=[0, 1], tp_group_ranks=[0, 1])
     assert P.expert_data_parallel_refusal(**ok, qualifying=True) is None
     # two replicas per shard GRADUATED (campaign case C9 passed): no qualification flag needed
-    assert P.EXPERT_DP_PROVEN == {2: "docs/validation/parallelism/C9.json"}
+    assert P.EXPERT_DP_PROVEN == {
+        2: "qualification:psc-bridges2/2026-09-17-parallelism/C9"
+    }
     assert P.expert_data_parallel_refusal(**ok, qualifying=False) is None
     # a degree no run has proved is still admitted only inside a qualification run
     four = dict(expert_dp=4, live_expert_dp=4, ep_group_ranks=[0, 1], tp_group_ranks=[0, 1])

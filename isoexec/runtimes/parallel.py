@@ -1498,7 +1498,9 @@ def expert_data_parallel_degree(tp: int, dp: int, ep: int) -> int:
 #: Replicas per expert shard a run has PROVED, with its evidence: campaign case C9 (TP=2 + SP x dense DP=2
 #: with EP=2, 256 full-vocabulary rows bitwise equal, negative control refused). Other degrees stay
 #: under qualification -- every earlier EP gate ran EP = TP x DP, where the expert-DP reduction is trivial.
-EXPERT_DP_PROVEN: dict[int, str] = {2: "docs/validation/parallelism/C9.json"}
+EXPERT_DP_PROVEN: dict[int, str] = {
+    2: "qualification:psc-bridges2/2026-09-17-parallelism/C9"
+}
 
 
 def expert_data_parallel_refusal(
