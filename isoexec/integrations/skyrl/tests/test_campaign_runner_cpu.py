@@ -606,6 +606,29 @@ def test_replicated_engines_are_routed_round_robin(runner, tmp_path):
     assert "generator.inference_engine.router_init_kwargs" not in runner.overrides_for(args, tmp_path, tmp_path / "t.json", tmp_path, 2, 4, topo=topo)
 
 
+def test_wandb_is_online_for_positive_attempt_only(runner, tmp_path):
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(
+        max_model_len=256, samples_per_prompt=2, seed=42, max_prompt_length=128,
+        gpu_memory_utilization=0.3, max_num_batched_tokens=512, max_generate_length=8,
+        out=tmp_path, wandb_project="qwen3.5-35b-dapo", case_id="O-C17", attempt_id="O-C17-a03",
+    )
+    positive = runner.overrides_for(
+        args, tmp_path, tmp_path / "train.json", tmp_path, 1, 4,
+        data_cfg={"temperature": 0.7},
+    )
+    assert positive["trainer.logger"] == "wandb"
+    assert positive["trainer.project_name"] == "qwen3.5-35b-dapo"
+    assert positive["trainer.run_name"] == "O-C17-O-C17-a03"
+    assert positive["trainer.algorithm.temperature"] == 0.7
+    assert positive["generator.sampling_params.temperature"] == 0.7
+    assert "WANDB_API_KEY" not in str(positive)
+    negative = runner.overrides_for(args, tmp_path, tmp_path / "train.json", tmp_path / "negative", 1, 4)
+    assert negative["trainer.logger"] == "console"
+    assert "trainer.project_name" not in negative
+
+
 def json_policy(overrides):
     import json
 

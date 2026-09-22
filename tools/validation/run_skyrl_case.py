@@ -319,6 +319,12 @@ def overrides_for(
     train_batch = int(data_cfg.get("train_batch_size", n_prompts))
     mini_batch = int(data_cfg.get("policy_mini_batch_size", train_batch))
     micro = int(data_cfg.get("micro_batch_per_gpu", 1))
+    score_temperature = float(data_cfg.get("temperature", 1.0))
+    if not math.isfinite(score_temperature) or score_temperature <= 0.0:
+        raise ValueError("case temperature must be finite and positive")
+    wandb_project = getattr(args, "wandb_project", None)
+    positive_run = pathlib.Path(root).resolve() == pathlib.Path(getattr(args, "out", root)).resolve()
+    wandb_enabled = bool(wandb_project) and positive_run
     return {
         "data.train_data": str(data),
         "trainer.enable_isoexec": "true",
@@ -359,9 +365,14 @@ def overrides_for(
         "trainer.algorithm.advantage_estimator": "grpo",
         "trainer.algorithm.use_kl_loss": "false",
         "trainer.algorithm.kl_loss_coef": 0,
-        "trainer.algorithm.temperature": 1.0,
+        "trainer.algorithm.temperature": score_temperature,
         "trainer.enable_ray_gpu_monitor": "false",
-        "trainer.logger": "console",
+        "trainer.logger": "wandb" if wandb_enabled else "console",
+        **({"trainer.project_name": wandb_project} if wandb_enabled else {}),
+        **(
+            {"trainer.run_name": f"{args.case_id}-{args.attempt_id}"}
+            if wandb_enabled else {}
+        ),
         "trainer.resume_mode": "null",
         "trainer.log_path": str(root / "logs"),
         "trainer.ckpt_path": str(root / "checkpoints"),
@@ -391,7 +402,7 @@ def overrides_for(
         "generator.batched": "true",
         "generator.n_samples_per_prompt": args.samples_per_prompt,
         "generator.sampling_params.max_generate_length": args.max_generate_length,
-        "generator.sampling_params.temperature": 1.0,
+        "generator.sampling_params.temperature": score_temperature,
         "generator.sampling_params.logprobs": 1,
         "environment.env_class": "isoexec_synthetic_checksum",
     }
@@ -1292,10 +1303,19 @@ def main() -> int:
     ap.add_argument("--negative-control", dest="negative_control", action="store_true", default=True)
     ap.add_argument("--no-negative-control", dest="negative_control", action="store_false")
     ap.add_argument("--keep-exports", action="store_true")
+    ap.add_argument("--wandb-project", default=os.environ.get("WANDB_PROJECT"))
+    ap.add_argument("--wandb-entity", default=os.environ.get("WANDB_ENTITY"))
     ap.add_argument(
         "--case-json", type=pathlib.Path, help="campaign case definition (topology, placement, data, negative control)"
     )
     args = ap.parse_args()
+    if args.wandb_project:
+        if not args.wandb_entity or not os.environ.get("WANDB_API_KEY"):
+            raise ValueError("W&B qualification requires WANDB_ENTITY and an available WANDB_API_KEY")
+        if os.environ.get("WANDB_MODE", "online") != "online":
+            raise ValueError("W&B qualification requires WANDB_MODE=online")
+        os.environ["WANDB_ENTITY"] = args.wandb_entity
+        os.environ["WANDB_PROJECT"] = args.wandb_project
     case = json.loads(args.case_json.read_text()) if args.case_json else None
     topo = (case or {}).get("requested_topology") or {
         "trainer": {"TP": 1, "PP": 1, "CP": 1, "dense_DP": 1, "EP": 1, "ETP": 1, "SP": False},
