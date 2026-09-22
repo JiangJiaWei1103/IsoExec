@@ -24,6 +24,7 @@ from typing import Any, Mapping
 
 from ..core import flags as _flags
 from ..core.arch import detect_arch
+from ..ops import _dispatch
 from . import Refusal
 
 UNAVAILABLE = "unavailable"
@@ -239,6 +240,9 @@ def engine_switches(
         "per_communicator": {str(k): int(v) for k, v in sorted((nccl_channels or {}).items())},
     }
     out["aten_overrides"] = aten_override_owner(server_args=server_args)
+    # Which kernel package each op family RESOLVED to. Compared, and the only thing that can refuse a
+    # pair whose `gdn` / `conv` selections differ: those impl ids do not move when their kernels do.
+    out["arch_impls"] = _dispatch.resolved()
     if host == "sglang":
         out["sglang"] = _sglang_switches(server_args)
     return out

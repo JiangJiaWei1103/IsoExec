@@ -1,6 +1,7 @@
-"""Hard gate on the pre-update rollout versus trainer measurement."""
+"""Mandatory exact pre-update rollout/trainer score gate."""
 
 import torch
+
 from isoexec.checks import Refusal
 
 
@@ -16,3 +17,9 @@ def check_difference(difference):
         raise Refusal(
             "scoring: trainer.enable_isoexec requires exact-zero pre-update rollout/trainer logprob differences"
         )
+
+
+def check_training_batch(batch, logprobs, difference):
+    """Keep the SkyRL gate API without capturing operands or exporting model weights."""
+    require_comparison(batch, logprobs)
+    check_difference(difference)

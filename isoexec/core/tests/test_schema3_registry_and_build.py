@@ -105,7 +105,7 @@ def test_production_registry_is_lint_clean_and_fully_declared():
     # THE variant site names its pinned twin. `collectives.nccl_pin` carried the other three
     # (`unpinned`/`cap8`/`engine_cap8` -> `pinned`) and went in M6.4: a process-wide environment
     # tuple is not an op, no host ever bound it, and `checks/toolchain.py` carries the identity.
-    assert reg.get_op("logprobs.log_softmax").impls["aten_reference"].pinned_alternative == "rowinv_leaftree"
+    assert reg.get_op("logprobs.log_softmax").impls["aten_reference"].pinned_alternative == "sm90_online_leaf8_v1"
 
 
 def test_site_vocabulary_matches_schema_cases():

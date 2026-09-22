@@ -40,6 +40,15 @@ from isoexec.schema import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _cpr_gdn(monkeypatch):
+    """These refusals are the cpr / recurrent state machine's; the SM90 core has its own battery and
+    refuses several of the cpr switches this fixture leaves at their defaults."""
+    from isoexec.ops import _dispatch
+
+    monkeypatch.setitem(_dispatch.FAMILIES["gdn"].archs, _dispatch.ARCH, None)
+
+
 def _cfg(*, gdn: bool, moe: bool) -> ModelConfig:
     """A one-row ``ModelConfig`` whose row kinds are the two facts the refusals read."""
     mixer = (
@@ -238,6 +247,9 @@ def test_the_gdn_state_machine_still_owns_prefix_caching_over_gdn_rows(monkeypat
     * recurrent + native kernels + native state resumes from vLLM's own state blocks at any token
       boundary -- admitted.
     """
+    # A third composition exists (ops/gdn/gdn_sm90, which the arch selects on sm90) and refuses both
+    # ISOEXEC_GDN_KERNEL=recurrent and ISOEXEC_GDN_NATIVE_STATE=1 by name; the module fixture holds it
+    # off. Its own refusals are pinned by ops/gdn/gdn_sm90/tests/test_gdn_sm90_state_cpu.py.
     monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
     monkeypatch.setenv("ISOEXEC_GDN_CHUNKED_PREFILL", "1")
     cpr = install_refusals(_prefix_cached(), _rc(), CFG_HYBRID_MOE)

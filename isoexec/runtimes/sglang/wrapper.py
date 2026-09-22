@@ -10,14 +10,14 @@ objects in the two places the engine owns state:
   trainer's kernels --- with exactly the two engine seams rebound per layer.
 * **Attention** goes to the REGISTERED ``isoexec`` attention backend (``attn_backend.py``, M7-S1),
   which drives ``bindings.TorchVarlenOverSGLangKV`` --- NOT to SGLang's FA3. The M7 seam gate
-  (``examples/validation/gate_sglang_attention.py``) measured sgl-kernel's FA3 under
+  (the SGLang attention gate retained on the ``debug`` branch) measured sgl-kernel's FA3 under
   ``--enable-deterministic-inference`` against the trainer's varlen reference and found it **not
   bitwise for decode past 128 keys at head_dim 64** (red x24), while the pinned torch FA3-ns1 kernel
   over the same paged cache is bitwise everywhere. Design 04 section 4's phase-1 ``bitwise_equal_to:
   varlen_custom`` discharge therefore cannot be issued for this geometry; the remedy is the seam M5
   adopted in vLLM --- the engine owns the KV write (``token_to_kv_pool.set_kv_buffer``), our kernel
   reads its paged cache.
-* **GDN state** goes to ``bindings.SGLangGDNStateLayer`` --- the same ``ops/gdn/gdn_cpr_state`` pool the
+* **GDN state** goes to ``bindings.SGLangGDNStateLayer`` --- the same ``ops/gdn/gdn_sm90/gdn_cpr_state`` pool the
   vLLM host drives (A28: chunk phase anchored at per-request position 0), keyed by SGLang's
   ``req_pool_indices``. SGLang's own mamba pool is allocated (its hybrid config class, not the
   architecture name, is what selects the hybrid scheduler and the KV configurator) and left unused.
@@ -412,7 +412,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
     def _bind(self) -> None:
         gdn = gdn_rows(self.cfg)
         if gdn:
-            from ...ops.gdn.gdn_batch_invariant import (
+            from ...ops.gdn import (
                 pin_fla_autotune_configs,
                 pin_gdn_rmsnorm_rows_per_block,
             )

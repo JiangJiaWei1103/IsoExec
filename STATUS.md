@@ -37,7 +37,8 @@ The final wheel verified 535 packaged source files and isolated public imports.
 The final HTTP-client suite passed 77 tests. A subsequent native tiny PPO run
 checked the final source: exact scores, nonzero gradient, 47 changed weight
 tensors, export and clean HTTP teardown.
-See the [rebuild instructions](tools/validation/README.md).
+Historical rebuild instructions and validation tools are preserved on the `debug` branch.
+The production environment bootstrap remains in `tools/bootstrap_env.py`.
 
 The classic FSDP/SGLang OOM regression now passes two native Qwen9B updates.
 Fixes release FSDP gathered layer weights before backward, move sleeping SGLang
@@ -85,15 +86,15 @@ Cleanup receipts are under `/mnt/local_store/isoexec-bringup/naming-cleanup`.
 
 ## Evidence and history
 
-- [35B production DAPO investigation](docs/validation/2026-09-10-dapo35.md):
+- 35B production DAPO investigation (local report, 2026-09-10):
   completed five-step run, historical W&B comparison and package quality corrections.
   Total step time is 1.35% higher than the September 8 predecessor over shared
   steps; generation throughput is 9.91% lower. Performance parity is not established.
 
-- [Native RL validation, 2026-09-10](docs/validation/2026-09-10-native-rl.md):
+- Native RL validation (local report, 2026-09-10):
   all four completed five-step results, configurations and resolved failures.
 
-- [Fresh-machine validation, 2026-09-09](docs/validation/2026-09-09-bringup.md):
+- Fresh-machine validation (local report, 2026-09-09):
   detailed checks, configurations, receipts and OOM investigation.
 - [Historical standalone bringup status](docs/history/standalone-bringup-status.md):
   earlier results, superseded matrix entries and previous-machine hardware issues.
@@ -101,4 +102,6 @@ Cleanup receipts are under `/mnt/local_store/isoexec-bringup/naming-cleanup`.
   original file hashes; this is provenance, not a checksum of the current package.
 
 Receipts and logs are under `/mnt/local_store/isoexec-bringup`; they are local
-validation artifacts. Reproducible scripts remain in `tools/` and `examples/`.
+validation artifacts. Experiment reports are kept locally in the ignored
+`docs/validation/` directory. Debug instrumentation and reproducible validation
+scripts are preserved on the `debug` branch.

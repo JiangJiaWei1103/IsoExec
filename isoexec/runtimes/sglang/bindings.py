@@ -16,10 +16,10 @@ the seams are the same: the StateSpec projections (``project_gdn_state`` / ``pro
   ``page_size``-sized pages (``page_table`` from ``req_to_token``) into the CALLER'S ``out`` (A12).
   ``SGLangFA3Binding`` (impl ``sgl_fa3_kvcache_ns1``) rides SGLang's FA3 backend as design 04 section 4
   item 3 allows, but only where the seam gate certified it bitwise (``SGL_FA3_BITWISE_HEAD_DIMS``): the
-  M7 probe (``examples/validation/gate_sglang_attention.py``) found sgl-kernel's FA3 decode-shaped
+  M7 probe (the SGLang attention gate retained on the ``debug`` branch) found sgl-kernel's FA3 decode-shaped
   call (q_len 1) diverges from the trainer kernel at head_dim 64 beyond 128 keys -- the same class of red
   M5 found in vLLM's fork -- while head_dim 128 was bitwise at every probed length.
-* **GDN state.** ``SGLangGDNStateLayer`` owns one record's cpr pool (``ops/gdn/gdn_cpr_state``, REUSED:
+* **GDN state.** ``SGLangGDNStateLayer`` owns one record's cpr pool (``ops/gdn/gdn_sm90/gdn_cpr_state``, REUSED:
   chunk phase anchored at per-request position 0, A28) keyed by SGLang's ``req_pool_indices`` as the
   slot id, and drives ``prefill`` / ``decode`` straight off the step facts (no vLLM metadata shim).
 
@@ -691,7 +691,7 @@ class SGLangGDNStateLayer(nn.Module):
         return self._cc
 
     def _build_pool(self):
-        """Allocate this layer's cpr pool. Called once, from ``__init__``, after ``shard()``.
+        """Allocate this layer's GDN pool. Called once, from ``__init__``, after ``shard()``.
 
         Every size comes from the LIVE sharded parameters (``m.k`` / ``m.v`` head counts) and from the
         pinned capacity; nothing here needs SGLang's ``req_to_token_pool``, which is built after
@@ -700,7 +700,7 @@ class SGLangGDNStateLayer(nn.Module):
         """
         from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
-        from ...ops.gdn.gdn_cpr_state import build_cpr_gdn
+        from ...ops.gdn import build_state_pool as build_pool
 
         if int(FLA_CHUNK_SIZE) != self.chunk_size:
             raise BindingError(
@@ -716,7 +716,7 @@ class SGLangGDNStateLayer(nn.Module):
         dk, dv = m.dk, m.dv
         hk_local = int(m.k.shape[0]) // dk  # the LIVE (sharded) head counts, off the parameters
         hv_local = int(m.v.shape[0]) // dv
-        cc = build_cpr_gdn(
+        cc = build_pool(
             max_num_seqs=self.capacity,
             slot_map_hint=self.capacity,
             chunk_size=self.chunk_size,
@@ -741,9 +741,10 @@ class SGLangGDNStateLayer(nn.Module):
         # wrapper at bind, never an env read.
         cc.lazy_resync = self.lazy_resync
         logger.info(
-            "[isoexec-sglang] %s: cpr pool built in __init__ "
+            "[isoexec-sglang] %s: %s pool built in __init__ "
             "(C=%d, capacity=%d, buffers=%d, bytes=%d, lazy_resync=%s)",
             self.prefix,
+            type(cc).__name__,
             self.chunk_size,
             self.capacity,
             len(self._pool_buffers),
@@ -825,7 +826,7 @@ class SGLangGDNStateLayer(nn.Module):
     @torch.no_grad()
     def core(self, mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor, facts: StepFacts) -> torch.Tensor:
         """``mixed_qkv [T, D]`` PRE-conv (q|k|v), ``a``/``b`` ``[T, HV]`` -> ``o [T, HV, DV]``."""
-        from ...ops.gdn.gdn_fused_split import defer_ab
+        from ...ops.gdn import defer_ab
 
         cc = self._state()
         if not defer_ab(cc):

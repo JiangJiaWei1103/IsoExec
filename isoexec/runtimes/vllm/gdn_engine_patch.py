@@ -14,10 +14,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-_patched = False
 
-
-# Engagement count for both native-vLLM and Megatron-in-vLLM GDN call paths.
+# Engagement count for unified vLLM GDN calls.
 CALL_COUNT = 0
 
 
@@ -27,10 +25,6 @@ INCOMPATIBLE_ENGINE_ARGS = (
     "enable_chunked_prefill",
     "speculative_config",
 )
-
-
-def gdn_engine_patch_enabled() -> bool:
-    return os.environ.get("ISOEXEC_GDN") == "1"
 
 
 def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
@@ -45,8 +39,12 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
     Loud on purpose: each of these silently reinterprets ``ssm_state`` and would produce a
     plausible-looking, non-bitwise rollout.
     """
-    from ...ops.gdn.gdn_ops import cpr_mode, recurrent_mode
-    from ...ops.gdn.gdn_recurrent_state import chunked_prefill_enabled
+    from ...ops.gdn import cpr_mode, recurrent_mode
+    from ...ops.gdn import chunked_prefill_enabled
+    from ...ops.gdn import refuse_incompatible_flags
+
+    # Validate provider-specific switches before constructing the engine or pool.
+    refuse_incompatible_flags()
 
     # Chunked prefill is bitwise-safe under recurrent/cpr GDN with the resume flag on, since a
     # continuation chunk resumes from the carried state.
@@ -55,7 +53,7 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
         incompatible = tuple(k for k in incompatible if k != "enable_chunked_prefill")
     # The native composition resumes at any token boundary from vLLM's own state blocks, so chunked
     # prefill and prefix caching are both sound there; speculative decode stays incompatible.
-    from ...ops.gdn.gdn_ops import gdn_native_kernels_enabled
+    from ...ops.gdn import gdn_native_kernels_enabled
 
     if recurrent_mode() and gdn_native_kernels_enabled():
         incompatible = tuple(k for k in incompatible if k not in ("enable_chunked_prefill", "enable_prefix_caching"))
@@ -73,11 +71,12 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
     elif capturing and not recurrent_mode() and os.environ.get("ISOEXEC_GDN_PADDED_DECODE") != "1":
         bad.append("CUDA graph capture without ISOEXEC_GDN_PADDED_DECODE=1")
     if bad:
+        why = (
+            "These features require state reuse or rollback that the selected GDN pool does not support"
+        )
         raise ValueError(
-            f"[isoexec-gdn] ISOEXEC_GDN=1 but the engine was configured with {bad}. "
-            "Chunk-consistent GDN decode redefines ssm_state[slot] as the state at the last CHUNK "
-            "BOUNDARY; these features read or advance it on their own terms and would break bitwise "
-            "IsoExec. Disable the listed unsupported engine features for this GDN model."
+            f"[isoexec-gdn] ISOEXEC_GDN=1 but the engine was configured with {bad}. {why}. "
+            "Disable the listed unsupported engine features for this GDN model."
         )
 
 
@@ -90,112 +89,6 @@ def lift_gdn_batch_invariance_veto() -> None:
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
     GDNAttentionBackend.supports_batch_invariance = classmethod(lambda cls: True)
-
-
-def _get_layer_state(self):
-    """Lazily build this layer's GDN core -- CprGDN or RecurrentGDN, per the kernel mode.
-
-    Weights are re-read every call rather than captured: weight sync rebinds ``.data``, and a stale
-    reference would silently roll back the policy update.
-    """
-    from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
-
-    from ...ops.gdn.gdn_cpr_state import build_cpr_gdn
-    from ...ops.gdn.gdn_ops import cpr_mode, recurrent_mode
-    from ...ops.gdn.gdn_recurrent_state import build_recurrent_gdn, native_state_enabled
-
-    conv_weight = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
-    conv_bias = getattr(self.conv1d, "bias", None)
-
-    cc = getattr(self, "_isoexec_gdn", None)
-    # Native state: re-check the kv_cache binding every call, since a core built against the
-    # discarded profiling cache overflows on real block ids.
-    if cc is not None and getattr(cc, "_native", False):
-        kv = self.kv_cache
-        key = (kv[1].data_ptr(), tuple(kv[1].shape)) if len(kv) > 1 and kv[1].numel() else None
-        if key != getattr(self, "_isoexec_gdn_kv_key", None):
-            logger.info("[isoexec-gdn] %s: NATIVE kv_cache rebound, rebuilding state core", self.prefix)
-            cc = self._isoexec_gdn = None
-    # The bound mamba page tensor is sized by the actual block-id space, so measure the slot map
-    # from it rather than from an env default. Guarded: a harness may bind no kv_cache.
-    _kvh = getattr(self, "kv_cache", None)
-    slot_map_hint = 0
-    try:
-        if _kvh is not None and len(_kvh) > 1 and _kvh[1].dim() > 0:
-            slot_map_hint = int(_kvh[1].shape[0])
-    except Exception:  # pragma: no cover - profiling dummies with exotic shapes
-        slot_map_hint = 0
-
-    if cc is None and cpr_mode():
-        # Private pool sized by the scheduler's concurrency cap, NOT by kv_cache rows: an open-chunk
-        # buffer per slot at thousands of slots is tens of GiB per layer.
-        cc = build_cpr_gdn(
-            max_num_seqs=getattr(self, "_isoexec_max_num_seqs", None) or self.kv_cache[1].shape[0],
-            slot_map_hint=slot_map_hint,
-            chunk_size=FLA_CHUNK_SIZE,
-            conv_weight=conv_weight,
-            conv_bias=conv_bias,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            num_k_heads=self.num_k_heads // self.tp_size,
-            head_k_dim=self.head_k_dim,
-            num_v_heads=self.num_v_heads // self.tp_size,
-            head_v_dim=self.head_v_dim,
-            activation=self.activation,
-            dtype=conv_weight.dtype,
-            device=conv_weight.device,
-        )
-        # Decode stays pure device work; boundaries are serviced pre-forward by the builder wrap.
-        cc.lazy_resync = True
-        self._isoexec_gdn = cc
-        logger.info(
-            "[isoexec-gdn] %s: CPR decode+prefill (LAZY resync every %d), capacity=%d",
-            self.prefix,
-            FLA_CHUNK_SIZE,
-            cc.capacity,
-        )
-    elif cc is None and recurrent_mode():
-        ssm_state = conv_state = None
-        if native_state_enabled():
-            # State lives in vLLM's own mamba kv_cache blocks. kv_cache is (conv, ssm); orient conv
-            # to (num_blocks, D, W-1) via vLLM's SD/DS flag, as the native _forward_core does.
-            from vllm.model_executor.layers.mamba.mamba_utils import (
-                is_conv_state_dim_first,
-            )
-
-            ssm_state = self.kv_cache[1]
-            conv_state = self.kv_cache[0] if is_conv_state_dim_first() else self.kv_cache[0].transpose(-1, -2)
-            self._isoexec_gdn_kv_key = (ssm_state.data_ptr(), tuple(ssm_state.shape))
-            logger.info(
-                "[isoexec-gdn] %s: NATIVE state ssm=%s %s conv oriented=%s (layout=%s)",
-                self.prefix,
-                tuple(ssm_state.shape),
-                ssm_state.dtype,
-                tuple(conv_state.shape),
-                "DS" if is_conv_state_dim_first() else "SD",
-            )
-        cc = build_recurrent_gdn(
-            max_num_seqs=getattr(self, "_isoexec_max_num_seqs", None) or self.kv_cache[1].shape[0],
-            slot_map_hint=slot_map_hint,
-            ssm_state=ssm_state,
-            conv_state=conv_state,
-            conv_weight=conv_weight,
-            conv_bias=conv_bias,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            num_k_heads=self.num_k_heads // self.tp_size,
-            head_k_dim=self.head_k_dim,
-            num_v_heads=self.num_v_heads // self.tp_size,
-            head_v_dim=self.head_v_dim,
-            activation=self.activation,
-            dtype=conv_weight.dtype,
-            device=conv_weight.device,
-        )
-        self._isoexec_gdn = cc
-        logger.info("[isoexec-gdn] %s: recurrent decode+prefill, capacity=%d", self.prefix, cc.capacity)
-    cc.conv_weight, cc.conv_bias = conv_weight, conv_bias
-    cc.A_log, cc.dt_bias = self.A_log, self.dt_bias
-    return cc
 
 
 # Per-forward host-side step data (decode/prefill slot ids and offsets), computed once and shared by
@@ -304,12 +197,12 @@ def _step_cpu(md, n_dec: int, n_pre: int) -> dict:
         # A prefill normally starts at position 0, so an initial state means prefix caching or
         # chunked prefill snuck on -- except for a resume-flagged chunked-prefill continuation.
         if step["pre_has_init"] is not None and any(step["pre_has_init"]):
-            from ...ops.gdn.gdn_ops import (
+            from ...ops.gdn import (
                 cpr_mode,
                 gdn_native_kernels_enabled,
                 recurrent_mode,
             )
-            from ...ops.gdn.gdn_recurrent_state import chunked_prefill_enabled
+            from ...ops.gdn import chunked_prefill_enabled
 
             # Under native kernels an initial state is routine (both continuations and prefix-cache
             # hits resume from vLLM's state blocks); the raise below guards the other compositions.
@@ -331,7 +224,7 @@ def _step_cpu(md, n_dec: int, n_pre: int) -> dict:
         step["qsl"] = fed["qsl"] if use_fed else md.prefill_query_start_loc.tolist()
         # Build causal-conv's sequence metadata once for the whole forward; every GDN layer sees the
         # same metadata object. None here leaves causal_conv1d_fn's own internal builder in charge.
-        from ...ops.gdn.packed_meta_cache import causal_conv1d_metadata
+        from ...ops.gdn import causal_conv1d_metadata
 
         step["conv_metadata"] = causal_conv1d_metadata(
             md.prefill_query_start_loc,
@@ -402,7 +295,7 @@ def gdn_layer_core(state, md, mixed_qkv, a, b):
     Single owner of the alpha/beta compaction decision: the native core materialises them inside its
     fused q/k/v split, every other mode gets them compacted here.
     """
-    from ...ops.gdn.gdn_fused_split import defer_ab
+    from ...ops.gdn import defer_ab
 
     if not defer_ab(state):
         a, b = a.contiguous(), b.contiguous()
@@ -428,20 +321,6 @@ def gdn_metadata(prefix: str):
     md = md[_GDN_CANON_PREFIX[0]] if gdn_alias_active() else md[prefix]
     assert isinstance(md, GDNAttentionMetadata)
     return md
-
-
-@torch.no_grad()
-def _isoexec_forward_core(self, mixed_qkv, b, a, core_attn_out):
-    """Drop-in ``QwenGatedDeltaNetAttention._forward_core``: one code path, both phases."""
-    md = gdn_metadata(self.prefix)  # CALL_COUNT is bumped by recurrent_core, below
-    if md is None:
-        # V1 profiling run: vLLM warms its own chunk kernel here, which we never call, and a single
-        # pinned autotune config means there is nothing to benchmark. Nothing to warm.
-        return
-
-    out = gdn_layer_core(_get_layer_state(self), md, mixed_qkv, a, b)
-    if out is not None:
-        core_attn_out[: out.shape[0]] = out
 
 
 # Mamba-group geometry: where the GDN state slot id lives in the block table.
@@ -509,7 +388,7 @@ def gdn_alias_active() -> bool:
     """
     if _group_alias_mode() != "1":
         return False
-    from ...ops.gdn.gdn_recurrent_state import native_state_enabled
+    from ...ops.gdn import native_state_enabled
 
     return not native_state_enabled()
 
@@ -726,7 +605,7 @@ def install_cpr_lazy_driver() -> bool:
         global _DRIVER_HOST_STEP
         _DRIVER_HOST_STEP = None  # fail closed on every early return below; this step must re-arm it
 
-        from ...ops.gdn.gdn_cpr_state import (
+        from ...ops.gdn import (
             CPR_LAYERS,
         )
 
@@ -760,7 +639,7 @@ def install_cpr_lazy_driver() -> bool:
 
         # Position mirror over the prefill suffix only. If the split cannot be validated, clear each
         # mirror so a continuation falls back to the exact D2H read.
-        from ...ops.gdn.gdn_recurrent_state import _HOST_BOOKKEEPING_STATS
+        from ...ops.gdn import _HOST_BOOKKEEPING_STATS
 
         if n:
             nst = getattr(sched_out, "num_scheduled_tokens", None) if sched_out is not None else None
@@ -802,7 +681,7 @@ def install_cpr_lazy_driver() -> bool:
 
         # Publish the step's slot-map edits while still on the host and outside capture. Rebinds
         # above only touched the numpy mirror, so this must sit above every return path below.
-        from ...ops.gdn.gdn_recurrent_state import flush_slot_maps
+        from ...ops.gdn import flush_slot_maps
 
         flush_slot_maps(CPR_LAYERS)
 
@@ -814,7 +693,7 @@ def install_cpr_lazy_driver() -> bool:
             return
         # The batched resync dedups per (row, pos), so prefill-serviced boundaries are no-ops.
         pairs = [(int(slots[i]), int(nct[i])) for i in hits]
-        from ...ops.gdn.gdn_cpr_state import layer_batched_resync
+        from ...ops.gdn import layer_batched_resync
 
         layer_batched_resync(CPR_LAYERS, pairs)
 
@@ -833,65 +712,5 @@ def install_cpr_lazy_driver() -> bool:
     logger.info(
         "[isoexec-gdn] CPR LAZY resync driver installed on GPUModelRunner._prepare_inputs "
         "(host-state only, no device syncs)"
-    )
-    return True
-
-
-def install_gdn_engine_patch(*, force: bool = False) -> bool:
-    """Rebind ``QwenGatedDeltaNetAttention._forward_core``. Idempotent; no-op unless ISOEXEC_GDN=1."""
-    global _patched
-
-    if _patched:
-        return True
-    if not (force or gdn_engine_patch_enabled()):
-        return False
-
-    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-        QwenGatedDeltaNetAttention,
-    )
-
-    from ...ops.gdn.gdn_batch_invariant import (
-        pin_fla_autotune_configs,
-        pin_gdn_rmsnorm_rows_per_block,
-    )
-
-    pin_fla_autotune_configs()
-    from ...ops.gdn.gdn_ops import cpr_mode as _cpr_mode
-
-    if _cpr_mode():
-        # The lazy driver removes the per-step host sync even for eager engines, and is what makes
-        # decode capturable under graphs.
-        install_cpr_lazy_driver()
-    # RMSNormGated sizes its Triton tile from the row count, so its fp32 reduction order differs
-    # between decode and prefill; chunk-consistent decode is pointless while that stands.
-    pin_gdn_rmsnorm_rows_per_block()
-
-    # `get_current_vllm_config()` is a contextvar that is only set while the model is being built,
-    # so capture max_num_seqs there and read it back at first forward.
-    _orig_init = QwenGatedDeltaNetAttention.__init__
-
-    def _init(self, config, vllm_config, prefix="", gqa_interleaved_layout=False):
-        _orig_init(self, config, vllm_config, prefix, gqa_interleaved_layout)
-        self._isoexec_max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-
-    QwenGatedDeltaNetAttention.__init__ = _init
-    QwenGatedDeltaNetAttention._forward_core = _isoexec_forward_core
-
-    lift_gdn_batch_invariance_veto()
-    # vLLM's packed recurrent decode fast path is a different kernel from the one both modes use.
-    # `_forward_core` never consults the flag, but leaving it True misleads.
-    QwenGatedDeltaNetAttention.enable_packed_recurrent_decode = False
-    _patched = True
-
-    from ...ops.gdn.gdn_ops import gdn_kernel_mode
-
-    mode = gdn_kernel_mode()
-    _desc = {
-        "recurrent": "recurrent prefill+decode",
-        "cpr": "CPR prefill + recurrent decode w/ boundary resync",
-    }.get(mode, "chunk-consistent decode")
-    print(
-        f"[ISOEXEC-GDN] engine: QwenGatedDeltaNetAttention._forward_core -> {mode} ({_desc})",
-        flush=True,
     )
     return True

@@ -8,7 +8,6 @@ import pytest
 import torch
 from torch import nn
 
-from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver as WorkerWrap
 from isoexec import api
 from isoexec.checks import Refusal
 from isoexec.checks.handshake import (
@@ -16,9 +15,10 @@ from isoexec.checks.handshake import (
     attach,
     state_of,
 )
-from isoexec.checks.topology import Topology
 from isoexec.checks.toolchain import toolchain_fingerprint
-from isoexec.checks.weights import digest_of, sentinels, SENTINEL_HANDSHAKE, encode_json
+from isoexec.checks.topology import Topology
+from isoexec.checks.weights import SENTINEL_HANDSHAKE, digest_of, encode_json, sentinels
+from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver as WorkerWrap
 
 
 class Wrapper(nn.Module):
@@ -177,3 +177,15 @@ def test_worker_refreshes_decode_caches_once_after_final_wake(receiver, monkeypa
     receiver.isoexec_verify_after_wake()
     receiver.isoexec_verify_after_wake()
     assert calls == ["refresh"]
+
+
+def test_sender_digest_proves_pre_transport_trainer_bytes(receiver):
+    items = payload()
+    original_digest = digest_of(items)
+    items[0][1].view(torch.uint8).flatten()[0] ^= 1
+    send(receiver, items)
+    send(receiver, sentinels("receiver:1", original_digest, device="cpu"))
+    with pytest.raises(Refusal, match="completed stream differs"):
+        receiver.skyrl_finish_weight_update()
+    assert state_of(receiver.model_runner.model).weight_version == "0"
+    assert receiver._skyrl_weight_update_active

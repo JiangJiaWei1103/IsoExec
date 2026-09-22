@@ -1,7 +1,24 @@
-"""`conv.short` -- the width-4 causal depthwise convolution in front of the GDN core.
+"""Architecture-neutral conv API; importing the facade does not load kernel providers."""
 
-Split out of `ops/gdn/` per kernel-ownership.md 5.4: the kernel is shared by the chunked, the
-recurrent and the CPR compositions, and by the engine's decode-side window slide, so it is its own
-op rather than a detail of any one of them. The op id and its registrations stay in
-`ops/gdn/_register.py`, which is where the sites that use it are declared.
-"""
+from .._dispatch import exported as _exported
+
+_EXPORTS = {
+    "RECIPE_VERSION": ("ops", "RECIPE_VERSION"),
+    "bwd_plan": ("ops", "bwd_plan"),
+    "conv": ("ops", "conv"),
+    "fwd_plan": ("ops", "fwd_plan"),
+    "integration": ("integration", None),
+    "ops": ("ops", None),
+    "update": ("ops", "update"),
+    "varlen": ("ops", "varlen"),
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    return _exported("conv", name, _EXPORTS)
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

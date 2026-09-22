@@ -25,6 +25,7 @@ which is a different comparison and lives at the weight-sync site.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
@@ -73,6 +74,7 @@ class CheckState:
     reached: frozenset = frozenset()
     #: Host-owned live capture census, read only when a receipt is requested.
     capture_facts: Callable[[], dict] | None = None
+    peer_handshake: dict = field(default_factory=dict)
 
 
 #: The model this process installed. A weight-sync RECEIVER runs in the engine's worker process with
@@ -225,7 +227,7 @@ def handshake(model: Any) -> dict:
     import json
     import math
 
-    from isoexec.ops.logprobs.rowinv import TEMPERATURE_FUSION_POLICY
+    from isoexec.ops.logprobs import TEMPERATURE_FUSION_POLICY
 
     state = state_of(model)
     if not math.isfinite(state.score_temperature) or state.score_temperature <= 0:
@@ -281,6 +283,7 @@ def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
             "running unchecked code, which is not the same as a peer that agreed"
         )
     ours = handshake(model)
+    state_of(model).peer_handshake = copy.deepcopy(dict(peer))
     peer_schema = _peer_field(peer, "schema_version")
     if peer_schema != ours["schema_version"]:
         raise Refusal(f"schema_version: local={ours['schema_version']!r} peer={peer_schema!r}")

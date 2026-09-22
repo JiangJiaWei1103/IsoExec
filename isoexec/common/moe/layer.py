@@ -30,7 +30,7 @@ bf16 -- the same bits the fp32 answer rounds to, so the seam's ``.to(h.dtype)`` 
 Expert weights are bind-time PHYSICAL views of the logical per-expert tensors, derived from the live
 parameters per forward (A16/A41): ``gate_up[e] = cat(gate_e, up_e)`` and ``down[e] = down_e``. The
 exact derivation is ``torch.stack``, which COPIES the whole expert weight set on every forward.
-``expert_views`` is the hook that makes it free: ``ops/moe/packed_experts.attach(model)`` installs a
+``expert_views`` is the hook that makes it free: ``ops/moe/moe_sm90/packed_experts.attach(model)`` installs a
 closure that returns the two packed buffers when every expert parameter's storage is a slice of
 them, and ``None`` the moment that cannot be verified. A model with no hook installed stacks -- the
 same bits, more launches.
@@ -137,7 +137,7 @@ class MoE(nn.Module):
         # Layout-free by default (R1); ``runtimes/parallel.py::shard()`` sets it at EP>1, where the
         # experts outside the range are held at zero extent.
         self.ep_range: tuple[int, int] | None = None
-        #: The free-alias hook. ``None`` until a build path calls ``ops/moe/packed_experts.attach``;
+        #: The free-alias hook. ``None`` until a build path calls ``ops/moe/moe_sm90/packed_experts.attach``;
         #: it returns ``(gate_up, down)`` or ``None``, and ``None`` means "stack".
         self.expert_views: Callable[[], tuple[torch.Tensor, torch.Tensor] | None] | None = None
         self.bind(table)

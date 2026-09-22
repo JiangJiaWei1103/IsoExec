@@ -173,7 +173,7 @@ def scan_file(abspath: str, relpath: str) -> list[Violation]:
     Dynamic imports count too. ``importlib.import_module("vllm.x")`` and
     ``importlib.import_module(f"vllm.x.{name}")`` bind a runtime just as hard as an ``import``
     statement does, and an import-statement-only scan would wave them through -- there is a live
-    one in ``ops/gdn/gdn_batch_invariant.py``. Only the literal prefix is resolvable, so that is
+    one in ``ops/gdn/gdn_sm90/gdn_batch_invariant.py``. Only the literal prefix is resolvable, so that is
     what gets recorded; a fully computed module name is unresolvable and is reported as such.
     """
     with open(abspath, "r", encoding="utf-8") as fh:
@@ -245,9 +245,9 @@ def _resolved_root(relpath: str, level: int, module: str) -> str | None:
 
     Relative (``level > 0``) resolves against the importing file's package: from
     ``common/moe/layer.py``, ``level=1`` is ``common.moe``, ``level=2`` is ``common``, ``level=3`` is
-    the isoexec package itself -- so ``from ...ops.moe import x`` resolves to root ``ops``. Absolute
+    the isoexec package itself -- so ``from ...ops.moe.moe_sm90 import x`` resolves to root ``ops``. Absolute
     is only an isoexec import if it goes through the package name, e.g.
-    ``isoexec.ops.moe``.
+    ``isoexec.ops.moe.moe_sm90``.
     """
     if level:
         base = _package_parts(relpath)

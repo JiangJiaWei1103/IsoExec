@@ -11,7 +11,7 @@ def wrap_cache_initialization(initialize):
     @wraps(initialize)
     def wrapped(runner, kv_cache_config, is_profiling=False):
         if not is_profiling:
-            from ...ops.gdn.gdn_cpr_state import CPR_LAYERS
+            from ...ops.gdn import CPR_LAYERS
 
             pools = [pool for pool in CPR_LAYERS if not pool._native]
             allocation = nullcontext()

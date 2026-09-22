@@ -15,6 +15,31 @@ logger = logging.getLogger(__name__)
 _installed = False
 
 
+def alloc_sleepable(shape, dtype, device):
+    """Allocate an aliased-parameter buffer inside vLLM's sleepable CuMem pool when sleep mode is live.
+
+    A plain ``torch.empty`` lands outside the sleepable pool, so level-1 sleep cannot offload it and
+    the expert weights stay resident through the whole training window. ``use_memory_pool`` also gives
+    the virtual-address stability vLLM's graph-captured weights rely on. ``CuMemAllocator.instance`` is
+    read without ``get_instance()`` on purpose: the getter would create the singleton (and its
+    free-callback hooks) in processes that never enabled sleep mode.
+
+    Injected through the neutral family's buffer allocator before any model is built.
+    """
+    import torch
+
+    try:
+        from vllm.device_allocator.cumem import CuMemAllocator
+
+        alloc = CuMemAllocator.instance
+        if alloc is not None:
+            with alloc.use_memory_pool(tag="weights"):
+                return torch.empty(shape, dtype=dtype, device=device)
+    except Exception as e:  # pragma: no cover - vLLM absent or pool unavailable
+        logger.info("[isoexec-moe-fw] sleepable-pool alloc unavailable (%s); plain alloc", e)
+    return torch.empty(shape, dtype=dtype, device=device)
+
+
 def register() -> None:
     """vLLM general-plugin entry point: register the unified-model host in this worker process.
 
@@ -31,14 +56,13 @@ def register() -> None:
         return
     _installed = True
 
-    # Aliased expert-weight buffers (ops/moe/moe_fused_weights.py and ops/moe/packed_experts.py)
+    # Aliased expert-weight buffers (ops/moe/moe_sm90/packed_experts.py)
     # must come from vLLM's sleepable CuMem pool: a plain torch.empty lands outside it, so level-1
     # sleep cannot offload the expert weights and they stay resident through the whole training
     # window. That policy needs `vllm.device_allocator.cumem`, which `common/` may not import, so it
     # is injected here rather than called -- and here rather than at either module's import, because
-    # a layer packs on its FIRST forward and neither module is guaranteed to be imported by then.
-    from ...ops.moe.moe_fused_weights import alloc_sleepable
-    from ...ops.moe.param_storage import set_buffer_allocator
+    # a layer packs on its first forward.
+    from ...ops.moe import set_buffer_allocator
 
     set_buffer_allocator(alloc_sleepable)
 

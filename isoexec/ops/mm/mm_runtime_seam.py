@@ -15,7 +15,7 @@ Kernel-ownership.md §6's acceptance -- "`grep` returns only category (c)" -- is
 describes.
 
 WHY THE REBIND IS LOAD-BEARING AND NOT COSMETIC. On SM90, which is what this cluster runs,
-`enable_batch_invariant_mode` does NOT register mm/addmm; `ops/moe/moe_batch_invariant.py` does,
+`enable_batch_invariant_mode` does NOT register mm/addmm; `ops/moe/moe_sm90/moe_batch_invariant.py` does,
 and it has two branches. The scoped branch (`mm_fwd_scope.install`) now calls our vendored
 functions directly. The unscoped fallback registers vLLM's `bi.mm_batch_invariant` BY VALUE, and
 that function resolves `matmul_persistent` through vLLM's module globals at call time -- so after

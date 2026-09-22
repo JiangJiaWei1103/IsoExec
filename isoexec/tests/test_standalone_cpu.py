@@ -56,7 +56,7 @@ def test_owned_reduction_kernels_match_recorded_source_bytes():
 
 
 def test_owned_conv_metadata_preserves_recorded_source():
-    root = Path(__file__).resolve().parents[1] / "ops/gdn"
+    root = Path(__file__).resolve().parents[1] / "ops/gdn/gdn_sm90"
     source = (root / "conv_metadata.py").read_text()
     recorded = json.loads((root / "conv_metadata.json").read_text())
     node = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef))
@@ -67,8 +67,7 @@ def test_owned_conv_metadata_preserves_recorded_source():
     assert hashlib.sha256(function.encode()).hexdigest() == recorded["sha256"]
 
 
-def test_framework_imports_stay_inside_their_adapters():
-    root = Path(__file__).resolve().parents[1]
+def _framework_import_violations(root):
     violations = []
     for path in root.rglob("*.py"):
         relative = path.relative_to(root)
@@ -79,4 +78,22 @@ def test_framework_imports_stay_inside_their_adapters():
                        else [item.name for item in node.names] if isinstance(node, ast.Import) else [])
             if any(name and name.split(".")[0] in ("skyrl", "verl") for name in targets):
                 violations.append(f"{relative}:{node.lineno}")
+    return violations
+
+
+def test_framework_imports_stay_inside_their_adapters():
+    violations = _framework_import_violations(Path(__file__).resolve().parents[1])
     assert not violations, violations
+
+
+def test_framework_import_boundary_covers_shared_runtime(tmp_path):
+    for relative in (
+        "core/model.py", "runtimes/eager/host.py",
+        "integrations/skyrl/adapter.py",
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("import skyrl\n")
+    assert set(_framework_import_violations(tmp_path)) == {
+        "core/model.py:1", "runtimes/eager/host.py:1",
+    }

@@ -173,6 +173,7 @@ def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl
     monkeypatch.setenv("NCCL_MAX_NCHANNELS", "1")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/pinned/cudnn/lib")
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", "/mnt/local_store/inductor")
+    monkeypatch.setenv("ISOEXEC_MM_CUBLASLT_CACHE", "/mnt/local_store/private-mm")
     before = dict(os.environ)
     env = engine_runtime_env(NS(model="model-path"))
     assert env["ISOEXEC"] == "1"
@@ -184,6 +185,7 @@ def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl
     assert env["VLLM_BATCH_INVARIANT"] == "1"
     assert env["LD_LIBRARY_PATH"] == "/pinned/cudnn/lib"
     assert env["TORCHINDUCTOR_CACHE_DIR"] == "/mnt/local_store/inductor"
+    assert env["ISOEXEC_MM_CUBLASLT_CACHE"] == "/mnt/local_store/private-mm"
     assert not {"NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"} & env.keys()
     assert dict(os.environ) == before
 

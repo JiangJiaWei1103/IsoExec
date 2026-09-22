@@ -42,39 +42,5 @@ def check_scores(batch):
     if not torch.isfinite(a).all() or not torch.isfinite(b).all():
         raise IntegrationError("rollout_log_probs/old_log_probs: non-finite score")
     if not torch.equal(a, b):
-        _dump_score_failure(tensors, mask)
         raise IntegrationError(f"rollout_log_probs/old_log_probs: IsoExec mismatch, max_abs={(a-b).abs().max().item()}")
     return {"isoexec/logprob_max_abs": 0.0, "isoexec/verified_tokens": int(mask.sum().item())}
-
-
-def _dump_score_failure(tensors, mask):
-    """Preserve at most 32 failing sequences without changing the strict gate."""
-    import json
-    import os
-    import warnings
-    from pathlib import Path
-
-    directory = os.environ.get("ISOEXEC_SCORE_FAILURE_DIR")
-    if not directory:
-        return
-    try:
-        root = Path(directory).resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        rollout, trainer = tensors["rollout_log_probs"], tensors["old_log_probs"]
-        differing = mask & (rollout != trainer)
-        rows = differing.any(dim=-1).nonzero().flatten()[:32]
-        saved = {"batch_row_indices": rows.cpu()}
-        for key in ("input_ids", "responses", "rollout_log_probs", "old_log_probs", "response_mask"):
-            if key in tensors:
-                saved[key] = tensors[key][rows].detach().cpu()
-        torch.save(saved, root / "score-failure.pt")
-        summary = {
-            "verified_tokens": int(mask.sum().item()),
-            "differing_tokens": int(differing.sum().item()),
-            "max_abs": float((rollout[mask] - trainer[mask]).abs().max().item()),
-            "saved_rows": rows.cpu().tolist(),
-            "first_mismatches": differing.nonzero()[:32].cpu().tolist(),
-        }
-        (root / "score-failure.json").write_text(json.dumps(summary, indent=2) + "\n")
-    except Exception as error:
-        warnings.warn(f"Could not write IsoExec score diagnostics: {error}", stacklevel=2)

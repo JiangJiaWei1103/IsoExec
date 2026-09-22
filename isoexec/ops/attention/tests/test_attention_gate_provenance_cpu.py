@@ -161,7 +161,7 @@ def test_upstream_has_not_moved_under_the_vendored_copy():
         f"  {p['url']}\n"
         "Nothing is broken -- our bits are frozen and gated. Take the change (re-extract, bump "
         "_VENDORED_FROM, re-run ops/attention/tests/attention_gate_biteq_gpu.py AND "
-        "examples/validation/gate_eager_oracle.py, whose M0 trace was recorded through mcore's "
+        "debug branch: examples/validation/gate_eager_oracle.py, whose M0 trace was recorded through mcore's "
         "own model) or record why we are staying put. Editing the digest alone is never the fix."
     )
 

@@ -1,15 +1,22 @@
 """Logical, dtype-preserving weight extraction using SkyRL's bounded transport."""
 
 import uuid
+
 import torch
+
 from isoexec import api
-from isoexec.checks.weights import digest_stream, SENTINEL_HANDSHAKE, encode_json
-from skyrl.backends.skyrl_train.weight_sync.base import WeightChunk
+from isoexec.checks.weights import (
+    SENTINEL_HANDSHAKE,
+    digest_stream,
+    encode_json,
+)
 from skyrl.backends.skyrl_train.weight_sync import get_transfer_strategy
+from skyrl.backends.skyrl_train.weight_sync.base import WeightChunk
 from skyrl.backends.skyrl_train.weight_sync.weight_extractor import WeightExtractor
+
 from .buckets import yield_dtype_bucketed_chunks
-from .scoring import _find_isoexec_stage
 from .megatron import isoexec_placement_spec
+from .scoring import _find_isoexec_stage
 
 
 class LogicalWeightExtractor(WeightExtractor):

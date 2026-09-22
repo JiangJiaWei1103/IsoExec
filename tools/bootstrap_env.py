@@ -223,7 +223,7 @@ def main() -> None:
             env=env,
         )
         patch_receipt = subprocess.check_output(
-            [str(py), str(REPO / "tools/validation/patch_transfer_queue.py")], env=env, text=True
+            [str(py), str(REPO / "tools/patch_transfer_queue.py")], env=env, text=True
         )
         (root / "transfer-queue-patch.json").write_text(patch_receipt)
         run("uv", "pip", "install", "--python", str(py), "--no-deps", "-e", str(args.verl_source.resolve()), env=env)

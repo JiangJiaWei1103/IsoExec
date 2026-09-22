@@ -1,4 +1,6 @@
 MiMo-7B-RL decoder bringup
+
+Validation scripts referenced below are preserved on the `debug` branch.
 =======================
 
 The importer consumes the released XiaomiMiMo/MiMo-7B-RL architecture: 36 dense

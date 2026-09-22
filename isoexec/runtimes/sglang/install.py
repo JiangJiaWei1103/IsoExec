@@ -16,8 +16,8 @@ Two halves, both host-side:
   library AFTER ``load_model`` and would clobber the pinned trainer kernels the unified model installed
   (vLLM batch-invariant + cuBLASLt provider + MoE matmul invariance); it is REFUSED (replaced by a recorded
   no-op, and torn down if already on). (2) The sampler's and the input-logprob processor's ``log_softmax``
-  sites are the live producers of sampled and prompt logprobs; they are routed through the rowinv
-  leaf-tree chain (``ops/logprobs/rowinv.rowinv_full_logprobs``, the same denominator ``trainer_score``
+  sites are the live producers of sampled and prompt logprobs; they are routed through the SM90
+  chain (``ops/logprobs/logprobs_sm90/integration.full_logprobs``, the same denominator ``trainer_score``
   uses) by giving those two modules a ``torch`` namespace proxy whose ``log_softmax`` is ours -- everything
   else resolves to the real torch. (SGLang's ``--rl-on-policy-target`` choices are NOT extended any more:
   the host runs with the flag unset, so there is no value of ours for SGLang to accept -- see the refusal.)
@@ -590,15 +590,15 @@ _F_LOG_SOFTMAX = torch.nn.functional.log_softmax
 
 
 def rowinv_log_softmax(input: torch.Tensor, dim: int = -1, dtype=None, *args, **kwargs):
-    """``torch.nn.functional.log_softmax`` for the sampler / input-logprob sites: the rowinv full-row
-    leaf-tree chain on ``[N, V]`` rows (the SAME denominator ``trainer_score`` uses), the incumbent kernel
-    for any other shape or a rowinv decline (counted; judge by ``LOG_SOFTMAX_STATS['rowinv'] > 0``)."""
-    from ...ops.logprobs.rowinv import rowinv_full_logprobs
+    """``torch.nn.functional.log_softmax`` for the sampler / input-logprob sites: the SM90 full-row chain
+    on ``[N, V]`` rows (the SAME denominator ``trainer_score`` uses), the incumbent kernel for any other
+    shape or a decline (counted; judge by ``LOG_SOFTMAX_STATS['rowinv'] > 0``)."""
+    from ...ops.logprobs import full_logprobs
 
     LOG_SOFTMAX_STATS["calls"] += 1
     if input.dim() == 2 and dim in (-1, 1) and dtype in (None, torch.float32) and not args and not kwargs:
         x = input if input.dtype == torch.float32 else input.to(torch.float32)
-        got = rowinv_full_logprobs(x, src_dtype=input.dtype, reference=lambda: _F_LOG_SOFTMAX(x, dim=-1))
+        got = full_logprobs(x, src_dtype=input.dtype, reference=lambda: _F_LOG_SOFTMAX(x, dim=-1))
         if got is not None:
             LOG_SOFTMAX_STATS["rowinv"] += 1
             return got
@@ -649,7 +649,10 @@ def pin_deterministic_mode() -> dict:
     _PINS["sglang_batch_invariant_mode"] = refuse_sglang_batch_invariant_library()
     _PINS["log_softmax_sites"] = pin_logprob_sites()
     _PINS["rl_on_policy_target"] = "unset (refused; SGLang's RL_ON_POLICY_TARGET_CHOICES is left alone)"
-    _PINS["logprob_chain"] = "rowinv_leaftree (ops/logprobs/rowinv.rowinv_full_logprobs)"
+    # The chain is whatever the arch seam installed behind the entry point this host calls.
+    from ...ops._dispatch import selected
+
+    _PINS["logprob_chain"] = selected("logprobs") or "aten_reference"
     _PINS["done"] = True
     return dict(_PINS)
 

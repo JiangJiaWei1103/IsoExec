@@ -26,6 +26,15 @@ from isoexec.models.qwen3_5_35b_a3b.config import (
 from isoexec.runtimes.eager.host import trainer_op_table
 
 
+@pytest.fixture(autouse=True)
+def _no_sm90_norm(monkeypatch):
+    """The oracle track's synthetic fixtures have a 32-wide GDN value head, which norms_sm90 has no
+    kernel for and REFUSES; every other family the arch selects is exercised here as it ships."""
+    from isoexec.ops import _dispatch
+
+    monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, _dispatch.ARCH, None)
+
+
 def _engine_op_table():
     pytest.importorskip("vllm", reason="the engine table is built by the vLLM wrapper")
     from isoexec.runtimes.vllm.wrapper import (
@@ -59,7 +68,7 @@ def test_the_engine_fuses_stages_the_trainer_binds_standalone():
     assert set(engine["gdn.core"].subsumes) == {"conv.short", "gdn.l2norm", "gdn.gating"}
     from isoexec.core.arch import ARCH
 
-    expert_ids = ("cuda_wgmma_v1", "cuda_wgmma_v1") if ARCH == "sm90" else ("batched_bmm", "fused")
+    expert_ids = ("cuda_wgmma_v1", "cuda_wgmma_v1")
     assert (trainer["moe.expert_mlp"].impl_id, engine["moe.expert_mlp"].impl_id) == expert_ids
     assert (trainer["logprobs.lm_head_slice"].impl_id, engine["logprobs.lm_head_slice"].impl_id) == (
         "identity",
@@ -67,7 +76,5 @@ def test_the_engine_fuses_stages_the_trainer_binds_standalone():
     )
     registry = build_registry()
     view = execution_view(engine, registry)
-    assert view["conv.short"] == {"twin_class": "gdn.cpr", "pins": {}}
-    assert view["moe.expert_mlp"]["twin_class"] == (
-        "moe.expert_mlp.sm90_wgmma_v1" if ARCH == "sm90" else "moe.expert_mlp.leaftree"
-    )
+    assert view["conv.short"] == {"twin_class": "gdn.sm90" if ARCH == "sm90" else "gdn.cpr", "pins": {}}
+    assert view["moe.expert_mlp"]["twin_class"] == "moe.expert_mlp.sm90_wgmma_v1"

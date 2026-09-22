@@ -3,7 +3,7 @@
 ``runtimes/eager/host.py`` is the reference trainer every gate compares against, and until
 ``softmax_batch_invariant`` was vendored (``ops/mm/mm_batch_invariant.py``, kernel-ownership.md
 section 2a) it could not be built in a process without vLLM: ``route_mechanics_megatron`` reached
-the MoE router's fp32 softmax through a forwarder in ``ops/moe/moe_batch_invariant.py`` that did
+the MoE router's fp32 softmax through a forwarder in ``ops/moe/moe_sm90/moe_batch_invariant.py`` that did
 ``from vllm.model_executor.layers import batch_invariant``.
 
 ``runtimes/eager/tests/test_host_no_megatron_cpu.py`` holds the STATIC line -- no ``import vllm``

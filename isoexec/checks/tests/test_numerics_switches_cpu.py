@@ -31,7 +31,7 @@ NUMERICS_ROOTS = ("ops", "runtimes", "common")
 def _string_constants(tree: ast.AST) -> dict[str, str]:
     """``{name: value}`` for every ``NAME = "literal"`` in the module, at module or class level.
 
-    Half the numerics knobs are not read through a literal. ``ops/gdn/gdn_ops.py`` writes
+    Half the numerics knobs are not read through a literal. ``ops/gdn/gdn_sm90/gdn_ops.py`` writes
     ``_NATIVE_CONV_ENV = "ISOEXEC_GDN_NATIVE_CONV"`` and reads ``os.environ.get(_NATIVE_CONV_ENV)``;
     a scanner that only saw literals would report that file as reading nothing, which is the exact
     shape of hole this test exists to close.
@@ -188,5 +188,5 @@ def test_unset_and_explicit_default_compare_equal(monkeypatch):
     name = "PIK_AUTOTUNE_M_BUCKET_FLOOR"
     monkeypatch.delenv(name, raising=False)
     unset = engine_switches(host="eager")
-    monkeypatch.setenv(name, "384")
+    monkeypatch.setenv(name, "1")
     assert unset == engine_switches(host="eager")

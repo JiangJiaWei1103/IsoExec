@@ -24,6 +24,17 @@ def install() -> None:
         raise RuntimeError("IsoExec trainer installation requires a certified SM90 or newer CUDA device")
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
     os.environ["CUBLASLT_WORKSPACE_SIZE"] = "1"
+    # Setting the environment cannot repair parsers initialized by an earlier GEMM.
+    workspace = (
+        torch.backends.cuda.cublas_workspace_size(),
+        torch.backends.cuda.cublaslt_workspace_size(),
+    )
+    if workspace != (131072, 1024):
+        raise RuntimeError(
+            f"IsoExec cuBLAS workspace sizes are {workspace} bytes, expected (131072, 1024); "
+            "restart with CUBLAS_WORKSPACE_CONFIG=:16:8 and CUBLASLT_WORKSPACE_SIZE=1 "
+            "set before the first native GEMM"
+        )
     gemm.configure_fp16_block_size_n(torch.cuda.current_device())
     library = torch.library.Library("aten", "IMPL")
     for name, function in (
