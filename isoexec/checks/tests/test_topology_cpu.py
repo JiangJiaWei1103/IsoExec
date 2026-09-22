@@ -61,6 +61,18 @@ def test_sglangs_resolved_ep_is_read_not_the_request():
         check_topology(topology)
 
 
+def test_sglang_tp4_gate_admits_only_the_proved_parallelism():
+    args = _ServerArgs()
+    args.tp_size, args.ep_size = 4, 1
+    topology = resolved_topology("sglang", arch="sm90", server_args=args)
+    assert topology.envelope == ("sglang", "sm90", 4, 1, 1, 1, 1)
+    check_topology(topology)
+    assert "--tp 4" in TOPOLOGY_PROOFS[topology.envelope][0]
+    args.tp_size = 3
+    with pytest.raises(Refusal, match="topology"):
+        check_topology(resolved_topology("sglang", arch="sm90", server_args=args))
+
+
 class _ParallelConfig:
     tensor_parallel_size = 4
     pipeline_parallel_size = 1

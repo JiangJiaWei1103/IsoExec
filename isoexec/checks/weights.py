@@ -46,8 +46,9 @@ SENTINEL_DIGEST = SENTINEL_PREFIX + "weights_digest"
 #: named tensors and nothing else, and the model lives in the scheduler SUBPROCESS, so the payload is
 #: the only channel from the trainer to the process that resolved the engine's table.
 SENTINEL_HANDSHAKE = SENTINEL_PREFIX + "handshake"
+SENTINEL_CHUNK_HASHES = SENTINEL_PREFIX + "chunk_hashes"
 #: Every ``__isoexec__/`` name a receiver may see. One elsewhere is a sender this build does not know.
-KNOWN_SENTINELS = (SENTINEL_VERSION, SENTINEL_DIGEST, SENTINEL_HANDSHAKE)
+KNOWN_SENTINELS = (SENTINEL_VERSION, SENTINEL_DIGEST, SENTINEL_HANDSHAKE, SENTINEL_CHUNK_HASHES)
 
 #: Two odd 64-bit multipliers (MMIX and PCG's, both odd, so multiplication is a bijection on the
 #: 64-bit ring and no lane collapses). Two independent lanes give a 128-bit leaf.
@@ -342,6 +343,7 @@ def digest_received(items: Sequence[tuple[str, torch.Tensor]]) -> tuple[WeightDi
 
 __all__ = [
     "KNOWN_SENTINELS",
+    "SENTINEL_CHUNK_HASHES",
     "SENTINEL_DIGEST",
     "SENTINEL_HANDSHAKE",
     "SENTINEL_PREFIX",

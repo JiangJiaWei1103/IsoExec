@@ -48,7 +48,7 @@ import torch
 import torch.nn as nn
 from megatron.core.enums import ModelType
 from megatron.core.optimizer import OptimizerConfig
-from megatron.core.tensor_parallel.random import checkpoint as mcore_checkpoint
+from megatron.core.tensor_parallel import random
 from megatron.core.tensor_parallel.random import is_checkpointing
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
@@ -435,7 +435,7 @@ class IsoExecModel(MegatronModule):
     ) -> torch.Tensor:
         """The unified model's OWN logprob chain, surfaced on the stage module.
 
-        ``logprobs.log_softmax`` (``rowinv_leaftree``: G=8 fixed vocab leaves, BLOCK=4096, Kahan fp32,
+        ``logprobs.log_softmax`` (the arch-selected recipe: fixed vocab leaves, fp32 accumulation,
         the seam ``shard()`` filled with the TP group at TP>1) applied to ``logits / T`` BEFORE any
         truncation (A25). This is the SAME callable the engine host, the eager host and every gate
         run -- exposing it here is what lets the SkyRL trainer's scoring/loss path call the model's
@@ -623,11 +623,14 @@ class IsoExecModel(MegatronModule):
         calls = 0
 
         def run(h: torch.Tensor) -> torch.Tensor:
-            nonlocal calls
+            nonlocal calls, aux
             calls += 1
             if not is_checkpointing():
                 raise RuntimeError("layer span entered outside tensor_parallel.checkpoint while recompute is on")
             span_aux = aux if calls == 1 else {}
+            # CheckpointFunction keeps this closure after backward when a caller
+            # retains its outputs. Only the first call needs the shared aux dict.
+            aux = None
             for layer in layers:
                 h = layer(h, seq, span_aux)
             return h
@@ -643,7 +646,7 @@ class IsoExecModel(MegatronModule):
         # recompute: our own layer-span closures under mcore's checkpoint (distribute_saved_activations pinned off)
         span = max(1, self.recompute_span)
         for i in range(0, len(layers), span):
-            h = mcore_checkpoint(self._span_fn(layers[i : i + span], seq, aux), False, h)
+            h = random.checkpoint(self._span_fn(layers[i : i + span], seq, aux), False, h)
         return h
 
     def forward(

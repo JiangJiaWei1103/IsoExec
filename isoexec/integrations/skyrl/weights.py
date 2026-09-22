@@ -2,19 +2,22 @@
 
 import os
 import uuid
+
 import torch
+
 from isoexec import api
 from isoexec.checks import Refusal
-from isoexec.checks.weights import digest_stream, SENTINEL_HANDSHAKE, encode_json
+from isoexec.checks.weights import SENTINEL_CHUNK_HASHES, SENTINEL_HANDSHAKE, SENTINEL_PREFIX, digest_stream, encode_json
 from isoexec.schema import PlacementSpec
 from isoexec.sync.receiver import destination_identity
-from skyrl.backends.skyrl_train.weight_sync.base import WeightChunk, cuda_uuid_to_str
 from skyrl.backends.skyrl_train.weight_sync import get_transfer_strategy
+from skyrl.backends.skyrl_train.weight_sync.base import WeightChunk, cuda_uuid_to_str
 from skyrl.backends.skyrl_train.weight_sync.weight_extractor import WeightExtractor
+
 from .buckets import yield_dtype_bucketed_chunks
-from .scoring import _find_isoexec_stage
-from .placement import pair_colocated_destinations
 from .inference import weight_sync_destinations
+from .placement import pair_colocated_destinations
+from .scoring import _find_isoexec_stage
 
 
 class LogicalWeightExtractor(WeightExtractor):
@@ -56,6 +59,8 @@ class LogicalWeightExtractor(WeightExtractor):
             torch.distributed.broadcast_object_list(run_id, src=0)
         self.run_id = run_id[0]
         self.version = 0
+        self.run_name = worker.cfg.run_name
+        self.provenance_plan = None
 
     async def validate_placement(self, inference_client):
         if self.layout != "local":
@@ -109,6 +114,26 @@ class LogicalWeightExtractor(WeightExtractor):
         raise RuntimeError("IsoExec weight metadata rides each bounded chunk; use derives_metadata_from_chunks")
 
     def extract_weights(self, dtype):
+        from isoexec.debug.refusal.provenance import ReshardProof, collectively, model_plan
+        from isoexec.debug.refusal.weights import (
+            hash_tensors,
+            record_trainer_sync,
+            record_trainer_transport,
+            resident_weights,
+        )
+
+        collectively(lambda: record_trainer_sync(self.stage, self._version(), run_name=self.run_name), "trainer-sync")
+        if self.provenance_plan is None:
+            self.provenance_plan = collectively(
+                lambda: model_plan(self.stage.unified, self.destination), "provenance-plan-status"
+            )
+        proof = ReshardProof(self.stage, self.provenance_plan, self.rank)
+
+        def source_tensors():
+            resident, _ = resident_weights(self.stage.unified)
+            yield from ((name, tensor) for name, tensor in resident.items() if name in self.provenance_plan.source[self.rank])
+
+        proof.prepare(source_tensors())
         header = self._header(torch.device("cuda", torch.cuda.current_device()))
         yield WeightChunk([SENTINEL_HANDSHAKE], ["torch.uint8"], [list(header.shape)], [header])
         receipt = {}
@@ -117,10 +142,27 @@ class LogicalWeightExtractor(WeightExtractor):
         from isoexec.sync.pp_gather import pipeline_gathered_weights
 
         stream = pipeline_gathered_weights(self.stage.unified, dst=self.destination)
-        yield from yield_dtype_bucketed_chunks(
+        chunk_hashes = {}
+        for chunk in yield_dtype_bucketed_chunks(
             digest_stream(stream, weight_version=self._version(), receipt=receipt), self.bucket_bytes
-        )
-        api.record_weights(self.stage, digest=receipt["digest"], version=receipt["weight_version"])
+        ):
+            payload = [
+                (name, tensor)
+                for name, tensor in zip(chunk.names, chunk.tensors, strict=True)
+                if not name.startswith(SENTINEL_PREFIX)
+            ]
+            proof.check(payload)
+            chunk_hashes.update(hash_tensors(payload))
+            yield chunk
+        proof.finish()
+        encoded = encode_json(chunk_hashes, device=header.device)
+        yield WeightChunk([SENTINEL_CHUNK_HASHES], ["torch.uint8"], [list(encoded.shape)], [encoded])
+
+        def complete():
+            api.record_weights(self.stage, digest=receipt["digest"], version=receipt["weight_version"])
+            record_trainer_transport(self.stage, receipt)
+
+        collectively(complete, "provenance-transport-complete")
         # Both axes identify the worker these bytes were cut for, independently of their digest.
         print(
             f"[ISOEXEC-WEIGHTS] sent version={receipt['weight_version']} sha256={receipt['digest']} rank={self.rank} "

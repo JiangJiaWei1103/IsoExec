@@ -7,9 +7,9 @@ kernel. (The kernel itself is now ours: ``ops/mm/mm_batch_invariant.py``, vendor
 kernel-ownership.md §5.3. This module decides WHEN it runs, not what it computes.) The IsoExec gate is a forward metric, so every
 forward stays on Triton bit for bit and the backward falls through to cuBLAS.
 
-POLARITY. A backward that stays on Triton is merely slow; a forward that reaches cuBLAS breaks the
-gate silently. So Triton is the default and cuBLAS is taken only on a positively identified backward
-kernel: every probe failure, unknown, or unhooked path degrades to Triton.
+POLARITY. A forward that reaches cuBLAS can break the gate. Triton is the default and cuBLAS is
+taken only on a positively identified backward kernel. Once selected, a native error propagates:
+retrying through another provider on one rank could change its gradient's reduction order.
 
 THE DISCRIMINATOR is ``torch._C._current_graph_task_id()`` -- per-thread autograd state, ``-1``
 outside a backward graph task. Neither grad mode nor a forward-thread flag works: both runtimes'
@@ -27,8 +27,9 @@ graph task. Fail-closed: if that hook cannot be installed, the scoping is not in
 THE cuBLAS FALLTHROUGH is the ``.out`` overload. Calling ``torch.mm`` from inside an ``aten::mm``
 CUDA kernel recurses, and dispatch-key exclusion has no fallback for ``aten::mm.out``; but
 ``lib.impl("aten::mm", ...)`` registers the ``default`` overload only, so ``aten::mm.out`` still
-reaches ATen's native cuBLAS kernel. ``CUBLAS_WORKSPACE_CONFIG`` is already pinned process-wide, so
-the fallthrough is non-split-K and deterministic.
+reaches ATen's native cuBLAS kernel. The host pins workspace settings before this install's native
+self-check, and the reduction installer verifies the effective cached sizes. These settings limit
+native algorithm selection; they do not by themselves prove non-split-K or cross-rank determinism.
 
 INSTALL ORDER for the bmm half is the opposite of mm's: vLLM's ``enable_batch_invariant_mode``
 registers ``aten::bmm`` unconditionally and runs LATER than the mm install site, so a scoped bmm
@@ -129,18 +130,12 @@ def make_scoped_impls():
     def mm_impl(a, b):
         if use_batch_invariant():
             return V.mm_batch_invariant(a, b)
-        try:
-            return _cublas_mm(a, b)
-        except Exception:  # noqa: BLE001  -- any odd layout falls back to the safe kernel
-            return V.mm_batch_invariant(a, b)
+        return _cublas_mm(a, b)
 
     def addmm_impl(bias, a, b, **kwargs):
         if use_batch_invariant():
             return V.addmm_batch_invariant(bias, a, b, **kwargs)
-        try:
-            return _cublas_addmm(bias, a, b, **kwargs)
-        except Exception:  # noqa: BLE001
-            return V.addmm_batch_invariant(bias, a, b, **kwargs)
+        return _cublas_addmm(bias, a, b, **kwargs)
 
     mm_impl._isoexec_fwd_scoped = True
     addmm_impl._isoexec_fwd_scoped = True
@@ -166,10 +161,7 @@ def make_scoped_bmm_impl():
             _bmm_probe["n"] += 1
         if use_batch_invariant():
             return V.bmm_batch_invariant(a, b)
-        try:
-            return _cublas_bmm(a, b)
-        except Exception:  # noqa: BLE001  -- any odd layout falls back to the safe kernel
-            return V.bmm_batch_invariant(a, b)
+        return _cublas_bmm(a, b)
 
     bmm_impl._isoexec_fwd_scoped = True
     return bmm_impl
@@ -445,7 +437,7 @@ def install(lib) -> bool:
     on. That attempt is independent of the mm flag and of the mm result.
 
     UNCONDITIONALLY installs the vendored-mm runtime seam first. This is the one function that
-    ``ops/moe/moe_batch_invariant._install_moe_matmul_invariance`` always calls, on BOTH runtimes,
+    ``ops/moe/moe_sm90/moe_batch_invariant._install_moe_matmul_invariance`` always calls, on BOTH runtimes,
     before it decides between the scoped and unscoped registrations -- so it is the only place where
     "the engine's `mm` is our copy" can be made true regardless of which branch wins and regardless
     of every flag below. Doing it inside ``make_scoped_impls`` instead would have left the default

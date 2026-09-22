@@ -302,7 +302,7 @@ def test_pick_schedule_admits_before_it_benches(gemm, monkeypatch):
         lambda *a, **k: (calls.append("admit"), ["cublas"])[1],
     )
     monkeypatch.setattr(
-        gemm, "_bench_schedules", lambda x, w, o, lk, m, c: (calls.append(("bench", tuple(c))), c[0])[1]
+        gemm, "_bench_schedules", lambda x, w, o, lk, m, c, ld: (calls.append(("bench", tuple(c))), c[0])[1]
     )
     assert gemm._pick_schedule(x, w, out, 16, 2) == "cublas"
     assert calls == ["admit", ("bench", ("cublas",))]
@@ -313,6 +313,55 @@ def test_pick_schedule_admits_before_it_benches(gemm, monkeypatch):
     monkeypatch.setattr(gemm, "_SCHED_CACHE", {})
     assert gemm._pick_schedule(x, w, out, 16, 1) == "cublas"
     assert calls == []
+
+
+def test_benchmark_preserves_bf16_leaf_plan_with_fp32_output(gemm, monkeypatch):
+    """A BF16 leaf tree has FP32 internal nodes; benchmark the same arithmetic as execution."""
+    import torch
+    import triton.testing
+
+    x, w, out = _operands()
+    assert out.dtype == torch.float32
+    dispatched = []
+    monkeypatch.setattr(gemm, "_dispatch", lambda *args: dispatched.append(args[-1]))
+
+    def bench(fn, **kwargs):
+        fn()
+        return 1.0
+
+    monkeypatch.setattr(triton.testing, "do_bench", bench)
+    assert gemm._bench_schedules(x, w, out, 16, 2, ["fused"], torch.bfloat16) == "fused"
+    assert dispatched == [torch.bfloat16]
+
+
+def test_schedule_reuse_isolated_by_device_and_leaf_plan(gemm, monkeypatch):
+    """Same shape on another device or rounding plan must pass its own admission and timing."""
+    import torch
+
+    x, w, out = _operands()
+    monkeypatch.setattr(gemm, "_SCHED_CACHE", {})
+    monkeypatch.setattr(gemm, "_sched_candidates", lambda m, lk: ["fused"])
+    admitted, timed = [], []
+
+    def admit(x, w, out, lk, m, candidates, dtype):
+        admitted.append((x.device, dtype))
+        return candidates
+
+    def bench(x, w, out, lk, m, candidates, dtype):
+        timed.append((x.device, dtype))
+        return candidates[0]
+
+    monkeypatch.setattr(gemm, "_admit_schedules", admit)
+    monkeypatch.setattr(gemm, "_bench_schedules", bench)
+    for device in (torch.device("cuda", 0), torch.device("cuda", 1)):
+        # Geometry-only operands avoid allocating CUDA memory in a CPU regression.
+        operand = types.SimpleNamespace(shape=x.shape, dtype=x.dtype, device=device)
+        for dtype in (torch.bfloat16, torch.float32):
+            for _ in range(2):
+                assert gemm._pick_schedule(operand, w, out, 16, 2, dtype) == "fused"
+    expected = [(torch.device("cuda", i), dtype) for i in (0, 1) for dtype in (torch.bfloat16, torch.float32)]
+    assert admitted == expected
+    assert timed == expected
 
 
 # --------------------------------------------------------------------------------------------------
@@ -400,10 +449,11 @@ def test_register_seeds_only_what_the_current_pruner_would_have_produced(tmp_pat
         monkeypatch,
         {"k": {"[230, 256, 16, 8]": _POISONED, "[230, 256, 128, 8]": _LEGAL}},
     )
+    monkeypatch.setattr(ac, "_BUCKET_FLOOR", 1)
 
     class _Autotuner(triton.runtime.Autotuner):
         def __init__(self):  # a bare shell; only `.cache` is exercised
             self.cache = {}
 
     kern = ac.register("k", _Autotuner())
-    assert [k for k in kern.cache] == [(230, 256, 128, 8)]
+    assert [k for k in kern.cache] == [(256, 256, 128, 8)]

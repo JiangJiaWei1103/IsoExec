@@ -135,7 +135,7 @@ def test_nondeferred_expert_rows_survive_next_borrowed_pool_reduce(monkeypatch):
         return ExpertOutputs(rows=x, layout="permuted", routing=routing, extra=None)
 
     xp = P.ExpertParallel(ep=1, ep_rank=0, etp=2, etp_rank=0, group=object())
-    binding = P.make_expert_reduce(OpBinding(experts, "batched_bmm"), xp, 8)
+    binding = P.make_expert_reduce(OpBinding(experts, "cuda_wgmma_v1"), xp, 8)
     value = torch.arange(32, dtype=torch.float32).reshape(4, 8).requires_grad_()
     out = binding.fn(value, None, None, None)
     # Model the subsequent shared-expert reduction reusing the same output pool.

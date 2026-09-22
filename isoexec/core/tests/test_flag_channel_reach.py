@@ -59,7 +59,6 @@ FIXED_BY_HAND: tuple = ()
 #: Both sets are CEILINGS, not targets. Shrinking them is the point; growing either fails.
 KNOWN_WRONG_CHANNEL = frozenset(
     {
-        "ISOEXEC_FUSED_ADD_NORM",
         "ISOEXEC_GDN",
         "ISOEXEC_GDN_CONFIG_INDEX",
         "ISOEXEC_GDN_KERNEL",
@@ -68,21 +67,7 @@ KNOWN_WRONG_CHANNEL = frozenset(
         "ISOEXEC_MM_TILES",
         "ISOEXEC_MM_TILES_DECODE_BUCKET",
         "ISOEXEC_MODEL_PATH",
-        "ISOEXEC_MOE_BLOCK_M",
-        "ISOEXEC_MOE_CHUNK_SORT",
-        "ISOEXEC_MOE_FC2_INGEMM",
-        "ISOEXEC_MOE_FIXED_DISPATCH",
-        "ISOEXEC_MOE_FLAT_STAGE",
-        "ISOEXEC_MOE_FUSED_LEAFCOMBINE",
-        "ISOEXEC_MOE_INDEXED_BMM",
-        "ISOEXEC_MOE_INDEXED_BMM_DW_ELEMS",
-        "ISOEXEC_MOE_LEAFCOMBINE_BLOCK",
         "ISOEXEC_MOE_PACKED_EXPERTS",
-        "ISOEXEC_MOE_STATIC_DECODE",
-        "ISOEXEC_MOE_STATIC_MAX_ROWS",
-        "ISOEXEC_MOE_TILE_CAP",
-        "ISOEXEC_MOE_TILE_ROWS",
-        "ISOEXEC_MOE_WEIGHT_CACHE",
         "ISOEXEC_PIK_ONESHOT_MB",
         "ISOEXEC_PIK_P2P",
         "ISOEXEC_VARLEN_OUT",
@@ -92,11 +77,8 @@ KNOWN_WRONG_CHANNEL = frozenset(
 
 KNOWN_UNREACHED_SINGLE_SIDED = frozenset(
     {
-        "ISOEXEC_ENGINE_EMPTY_CACHE",
         "ISOEXEC_ENGINE_NCCL_MAX_NCHANNELS",
         "ISOEXEC_ENGINE_NCCL_UNPIN",
-        "ISOEXEC_FUSED_ROPE",
-        "ISOEXEC_GDN_FUSED_OUTNORM",
         "ISOEXEC_GDN_GROUP_ALIAS",
         "ISOEXEC_GDN_PADDED_DECODE",
         "ISOEXEC_GDN_SLOT_MAP_SIZE",
@@ -106,24 +88,13 @@ KNOWN_UNREACHED_SINGLE_SIDED = frozenset(
         "ISOEXEC_MOE_COMBINE_SORT_MAX_WORK",
         "ISOEXEC_MOE_COMBINE_SORT_WARPS",
         "ISOEXEC_MOE_COMBINE_WARPS",
-        "ISOEXEC_MOE_DENSE_SCATTER",
-        "ISOEXEC_MOE_FUSED_BLOCKMAP",
-        "ISOEXEC_MOE_FUSED_COMBINE",
-        "ISOEXEC_MOE_FUSED_EPILOGUE",
-        "ISOEXEC_MOE_FUSED_LEAFTREE",
         "ISOEXEC_MOE_OC_ROWS32",
         "ISOEXEC_MOE_OC_WIRE_STAGE",
-        "ISOEXEC_MOE_PERMUTE_INDEX_1K",
         "ISOEXEC_MOE_PERMUTE_SORT",
         "ISOEXEC_MOE_PIK_BF16_WIRE",
         "ISOEXEC_MOE_PIK_OWNER_COMBINE",
-        "ISOEXEC_MOE_PREAMBLE_O12",
         "ISOEXEC_MOE_ROUTER_O2",
-        "ISOEXEC_MOE_ROUTER_SCORE",
-        "ISOEXEC_MOE_ROUTER_TAIL",
         "ISOEXEC_MOE_SHARED_OWNER_FUSION",
-        "ISOEXEC_PIN_WORKER_DEVICE",
-        "ISOEXEC_SPLIT_LM_HEAD",
         "ISOEXEC_VARLEN_VLLM_FLASH",
     }
 )
@@ -189,11 +160,9 @@ def test_the_malformed_sides_list_does_not_grow():
 #: Of the five corrected on 2026-09-05, the three that still have a reader, with the file that
 #: establishes each one's side. The BWD_COMPILE flags are trainer-only by the scope proof in
 #: ``ops/compile/tests/test_bwd_compile_cpu.py``: every `call_region` site is reachable only from an
-#: `autograd.Function.backward`, and the engine runs no backward. The other two
-#: (ISOEXEC_PACKED_META_DIV_HOIST, ISOEXEC_GDN_VALIDATE_ONCE) were established by
-#: ``runtimes/megatron/gdn_fla_shim.py``, deleted in v4 M1: they now have no reader on either side,
-#: so there is no longer a side for this test to establish. They stay declared (see their flags.py
-#: notes) but are dropped from here rather than pointed at a file that does not exist.
+#: `autograd.Function.backward`, and the engine runs no backward. The other two were established by
+#: ``runtimes/megatron/gdn_fla_shim.py``, deleted in v4 M1; having then lost every reader, they are
+#: deleted too.
 CORRECTED_TO_TRAINER = {
     "ISOEXEC_BWD_COMPILE": "ops/compile/bwd_compile.py",
     "ISOEXEC_BWD_COMPILE_LEDGER": "ops/compile/bwd_compile.py",
@@ -344,11 +313,10 @@ def test_a_single_sided_flag_is_not_reported_as_a_split_brain():
     assert not two_sided.is_unreached_single_sided
 
 
-def test_moe_block_m_is_deployment_not_function():
-    """Reclassified 2026-09-05: `moe_fused_experts._bi_config` argues M only relabels row ownership
-    while BLOCK_K sets accumulation order, excludes it from the pinned block tuple, and says
-    trainer and engine may legitimately differ. A FUNCTION label contradicted its own mechanism."""
-    assert F.get("ISOEXEC_MOE_BLOCK_M").disposition == F.DEPLOYMENT
+def test_moe_block_m_declaration_is_gone():
+    """Deleted with the engine's fused expert kernel, its only reader."""
+    with pytest.raises(KeyError):
+        F.get("ISOEXEC_MOE_BLOCK_M")
 
 
 def test_moe_deterministic_declaration_is_gone():
@@ -356,3 +324,23 @@ def test_moe_deterministic_declaration_is_gone():
     notes described a mechanism that no longer exists. A forwarded flag nothing consumes."""
     with pytest.raises(KeyError):
         F.get("ISOEXEC_MOE_DETERMINISTIC")
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "ISOEXEC_BATCH_INVARIANT",
+        "ISOEXEC_GDN_EAGER_PREP",
+        "ISOEXEC_LOCAL_SPEC",
+        "ISOEXEC_NCCL_PREWARM",
+        "ISOEXEC_SCORING_FORWARD",
+        "ISOEXEC_SELECTIVE_TE",
+        "ISOEXEC_SPEC_PROVIDER",
+        "ISOEXEC_VARLEN_ATTN",
+    ),
+)
+def test_retired_bridge_flags_are_not_forwarded(name):
+    """These flags lost their consumers when the bridge model path was removed."""
+    with pytest.raises(KeyError):
+        F.get(name)
+    assert name not in F.NUMERICS_SWITCHES

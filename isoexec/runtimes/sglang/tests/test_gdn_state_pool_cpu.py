@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import ast
 import inspect
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -206,9 +208,9 @@ def test_init_builds_the_pool_and_build_pool_passes_on_alloc():
     calls = [
         n
         for n in ast.walk(build)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "build_cpr_gdn"
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "build_pool"
     ]
-    assert len(calls) == 1, "_build_pool must call build_cpr_gdn exactly once"
+    assert len(calls) == 1, "_build_pool must call the selected GDN constructor exactly once"
     kw = {k.arg: k.value for k in calls[0].keywords}
     assert "on_alloc" in kw, (
         "_build_pool must pass on_alloc= so RecurrentGDN._publish registers each tensor as a buffer AT "
@@ -217,6 +219,42 @@ def test_init_builds_the_pool_and_build_pool_passes_on_alloc():
     on_alloc = kw["on_alloc"]
     assert isinstance(on_alloc, ast.Attribute) and on_alloc.attr == "_register_pool_tensor"
     assert "max_num_seqs" in kw, "the capacity must be passed explicitly, never defaulted"
+
+
+def test_pool_factory_uses_family_provider(monkeypatch):
+    """The runtime delegates construction to the same family as its op-table bindings."""
+    from isoexec.ops import gdn
+
+    calls = []
+
+    def builder(**kw):
+        calls.append(kw)
+        return _StubPool(kw["on_alloc"], rows=kw["max_num_seqs"] + 1)
+
+    monkeypatch.setattr(gdn, "build_state_pool", builder)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.layers.fla.ops.utils",
+        SimpleNamespace(FLA_CHUNK_SIZE=CHUNK),
+    )
+    mixer = SimpleNamespace(
+        chunk_size=CHUNK,
+        conv_w=torch.zeros(512, 1, 4, dtype=torch.bfloat16),
+        k=torch.empty(256, 8),
+        v=torch.empty(256, 8),
+        dk=128,
+        dv=128,
+        A_log=torch.zeros(2),
+        dt_bias=torch.zeros(2),
+    )
+    layer = SGLangGDNStateLayer(prefix="test.state", mixer=mixer, projection=None, capacity=4)
+    assert len(calls) == 1
+    kw = calls[0]
+    assert kw["slot_map_hint"] == kw["max_num_seqs"] == 4
+    assert kw["num_k_heads"] == kw["num_v_heads"] == 2
+    assert kw["A_log"] is mixer.A_log and kw["dt_bias"] is mixer.dt_bias
+    assert kw["dtype"] == torch.bfloat16
+    layer.assert_pool_buffers_current()
 
 
 def test_state_asserts_the_buffers_before_handing_the_pool_out():

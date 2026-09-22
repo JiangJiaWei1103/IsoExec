@@ -10,8 +10,8 @@ grandfathered legacy shapes predate that gate and are admitted on the soundness 
 
 The provider's own contract: M-invariant (the key excludes M), cross-bucket identical, deterministic
 (pinned algo, no split-K), graph-safe (workspace allocated at init), installed in BOTH runtimes or
-not at all, and fail-safe -- any doubt routes to the Triton fallthrough. The fp32 router and the N=1
-gate scalar are excluded structurally: legal cuBLASLt is far slower there, and the fp32 router's
+not at all. Ineligible calls retain Triton routing; admitted-call errors propagate. The fp32 router
+and the N=1 gate scalar are excluded structurally: legal cuBLASLt is far slower there, and the fp32 router's
 non-invariance under stock cuBLAS is the reason the batch-invariant override exists at all.
 
 Flag: ``ISOEXEC_MM_CUBLASLT=1`` (default off, ``("both",)`` scope). Composes with
@@ -50,9 +50,9 @@ _DISABLED = False  # set permanently True if the init-time self-check fails -> p
 _WRAPPER = None  # stable identity of OUR installed wrapper (for true idempotency).
 
 # The engagement census (`checks/engagement.py`, check 6). This provider is SELECTED by the op
-# table's `mm` binding and DECLINES silently: an unadmitted shape, a non-production layout or any
-# driver refusal falls through to Triton, which is a different kernel with different bits. The impl
-# id in the table therefore proves the binding and never the execution; `served > 0` is the only
+# table's `mm` binding and DECLINES ineligible calls: an unadmitted shape or a non-production layout
+# falls through to Triton, which is a different kernel with different bits. Admitted driver errors
+# propagate. The impl id in the table proves the binding and never the execution; `served > 0` is the only
 # evidence the pinned cuBLASLt kernel actually ran, and a one-sided serve is precisely the
 # split-brain composition behind a matching handshake.
 _STATS = {"served": 0, "declined": 0}
@@ -511,13 +511,10 @@ def install_mm_cublaslt() -> bool:
                 and b.stride() == (1, a.shape[1])  # b == W.t(): [K,N] stride (1, K) production layout
             )
             if take:
-                try:
-                    out = _call(ext, a, b)
-                    _STATS["served"] += 1
-                    return out
-                except Exception:  # noqa: BLE001 -- any driver refusal (e.g. split-K pin) -> fallthrough
-                    _STATS["declined"] += 1
-                    return prev(a, b, bias=bias)
+                # An admitted provider failure must not change the rounding implementation.
+                out = _call(ext, a, b)
+                _STATS["served"] += 1
+                return out
         _STATS["declined"] += 1
         return prev(a, b, bias=bias)
 
@@ -527,7 +524,7 @@ def install_mm_cublaslt() -> bool:
     _WRAPPER = matmul_persistent_cublaslt
     # Re-point the engine's own entry points at the chain we just extended. Without this the
     # provider would only be reached through registrations that WE made, and vLLM's own
-    # `mm_batch_invariant` -- the unscoped fallback in ops/moe/moe_batch_invariant.py -- would keep
+    # `mm_batch_invariant` -- the unscoped fallback in ops/moe/moe_sm90/moe_batch_invariant.py -- would keep
     # resolving upstream's kernel.
     seam.install_vendored_mm()
 

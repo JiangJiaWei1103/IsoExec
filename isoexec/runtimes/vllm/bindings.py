@@ -14,7 +14,7 @@ Three things live here, all host-side and free of model math:
 * **The two bindings.** ``PagedAttentionBinding`` runs vLLM's paged attention (the CUSTOM varlen-ns1
   backend, ``ops/attention/varlen_backend.py``) through the exact seam vLLM's own ``Attention.forward``
   uses -- KV-cache write + ``unified_attention_with_output`` -- into a CALLER-ALLOCATED ``out`` (A12
-  narrowing). ``CprStatePoolBinding`` exposes the cpr state machine's pools (``ops/gdn/gdn_cpr_state``)
+  narrowing). ``CprStatePoolBinding`` exposes the cpr state machine's pools (``ops/gdn/gdn_sm90/gdn_cpr_state``)
   through the ``StatePoolBinding`` read/write protocol, keyed by layer_ref and state name.
 
 Importing this module has no side effects (A20); vLLM is imported lazily inside the functions that
@@ -127,8 +127,8 @@ def project_gdn_state(
         heads, dim, taps_full = local_state_shape(s, tp)
         if taps_full != W:
             raise BindingError(f"{name}: declared window {taps_full} != conv_kernel {W}")
-        if s.granularity != "per_request_slot" or s.reuse != "align":
-            raise BindingError(f"{name}: cpr pools need per_request_slot/align, got {s.granularity}/{s.reuse}")
+        if s.granularity != "per_request" or s.reuse != "align":
+            raise BindingError(f"{name}: cpr pools need per_request/align, got {s.granularity}/{s.reuse}")
         channels += heads * dim
         conv_dtypes.add(s.dtype)
     if len(conv_dtypes) != 1:
@@ -136,8 +136,8 @@ def project_gdn_state(
     ssm = by_name["ssm"]
     # declared order (num_value_heads, key_head_dim, value_head_dim)
     hv_local, dk, dv = local_state_shape(ssm, tp)
-    if ssm.granularity != "per_request_slot" or ssm.reuse != "align":
-        raise BindingError(f"ssm: cpr pools need per_request_slot/align, got {ssm.granularity}/{ssm.reuse}")
+    if ssm.granularity != "per_request" or ssm.reuse != "align":
+        raise BindingError(f"ssm: cpr pools need per_request/align, got {ssm.granularity}/{ssm.reuse}")
     taps = W - 1
     conv_shape = (channels, taps) if conv_layout == "DS" else (taps, channels)
     hk_local = local_state_shape(by_name["conv_q"], tp)[0]
@@ -185,8 +185,8 @@ def project_attention_kv(cfg: ModelConfig, index: int, spec: Attn, *, tp: int) -
     (kv,) = attention_state_specs(spec)
     if kv.dtype != KV_DTYPE:
         raise BindingError(f"attention.core kv_dtype pin is {KV_DTYPE!r}; the spec declares {kv.dtype} (A36)")
-    if kv.granularity != "per_token_paged":
-        raise BindingError(f"kv: paged attention needs per_token_paged, got {kv.granularity}")
+    if kv.granularity != "per_token":
+        raise BindingError(f"kv: paged attention needs per_token, got {kv.granularity}")
     hk_local, d = local_state_shape(kv, tp)
     hq_local = divide_sharded(spec.num_q_heads, tp, col())
     return ProjectedAttentionKV(
@@ -358,7 +358,7 @@ class PagedAttentionBinding:
     Why the torch kernel and not vLLM's ``vllm_flash_attn`` FA3 (the bridge engine's kernel): TWO
     reasons, and the second is the one that holds for this model.
 
-    * 2026-09-03 (M5, 98ac272): the seam probe ``examples/validation/gate_vllm_attention.py``
+    * 2026-09-03 (M5, 98ac272): the seam probe the vLLM attention gate retained on the ``debug`` branch
       showed the fork's decode-shaped call (q_len 1) diverging from the trainer's varlen at KV > 128
       keys for head_dim 64 (paged) and at any head_dim non-paged. That hazard is REAL but it is a
       head_dim-64 fact: Qwen3.5-35B-A3B and -9B have head_dim 256, and the 2026-09-06 re-probe at the

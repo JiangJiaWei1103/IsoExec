@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import json
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace as NS
@@ -11,7 +12,8 @@ import torch
 
 from isoexec import api
 from isoexec.checks import Refusal
-from isoexec.checks.weights import SENTINEL_HANDSHAKE, SENTINEL_PREFIX, decode_json
+from isoexec.checks.weights import SENTINEL_CHUNK_HASHES, SENTINEL_HANDSHAKE, SENTINEL_PREFIX, decode_json, sentinel_bytes
+from isoexec.debug.refusal.weights import hash_tensors
 from isoexec.integrations.skyrl.tests.test_applied_weight_receiver_cpu import Wrapper
 from isoexec.integrations.skyrl.tests.test_colocated_destination_cpu import reports
 from isoexec.integrations.skyrl.tests.test_colocated_ipc_cpu import skyrl_checkout
@@ -22,7 +24,8 @@ from isoexec.sync.weights import local_weights
 
 
 @pytest.fixture
-def extractor_module(monkeypatch):
+def extractor_module(monkeypatch, tmp_path):
+    monkeypatch.setenv("ISOEXEC_REFUSAL_ROOT", str(tmp_path))
     root = skyrl_checkout() / "skyrl"
     # Load the real lightweight interfaces without weight_sync.__init__ importing optional GPU backends.
     for suffix in ("", ".backends", ".backends.skyrl_train", ".backends.skyrl_train.weight_sync"):
@@ -67,7 +70,7 @@ def _extractor(module, monkeypatch, *, colocated=True):
         weight_sync_backend="nccl",
         weight_transfer_threshold_cuda_ipc_GB=0.00001,
     )
-    worker = NS(actor_module=stage, cfg=NS(placement=NS(colocate_all=colocated)))
+    worker = NS(actor_module=stage, cfg=NS(placement=NS(colocate_all=colocated), run_name="cpu-extractor"))
     extractor = module.LogicalWeightExtractor(worker, engine)
     return extractor, source
 
@@ -120,6 +123,14 @@ def test_local_extractor_binds_live_ep_and_stamps_the_stream(extractor_module, m
         for name, t in zip(chunk.names, chunk.tensors)
         if not name.startswith(SENTINEL_PREFIX)
     }
+    hash_chunks = [
+        tensor
+        for chunk in chunks
+        for name, tensor in zip(chunk.names, chunk.tensors, strict=True)
+        if name == SENTINEL_CHUNK_HASHES
+    ]
+    assert len(hash_chunks) == 1
+    assert json.loads(sentinel_bytes(SENTINEL_CHUNK_HASHES, hash_chunks[0])) == hash_tensors(sent.items())
     target = P.materialize(P.shard_meta(_meta(source.cfg), _placement(2, 1, ep=4, ep_rank=3, dp=2)), "cpu")
     expected = dict(local_weights(target, api.weights(source, dst=source.placement)))
     assert sent.keys() == expected.keys()

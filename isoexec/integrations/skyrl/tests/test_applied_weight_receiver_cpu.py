@@ -8,7 +8,6 @@ import pytest
 import torch
 from torch import nn
 
-from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver as WorkerWrap
 from isoexec import api
 from isoexec.checks import Refusal
 from isoexec.checks.handshake import (
@@ -16,9 +15,11 @@ from isoexec.checks.handshake import (
     attach,
     state_of,
 )
-from isoexec.checks.topology import Topology
 from isoexec.checks.toolchain import toolchain_fingerprint
-from isoexec.checks.weights import digest_of, sentinels, SENTINEL_HANDSHAKE, encode_json
+from isoexec.checks.topology import Topology
+from isoexec.checks.weights import SENTINEL_CHUNK_HASHES, SENTINEL_HANDSHAKE, digest_of, encode_json, sentinels
+from isoexec.debug.refusal.weights import hash_tensors
+from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver as WorkerWrap
 
 
 class Wrapper(nn.Module):
@@ -55,8 +56,9 @@ class Wrapper(nn.Module):
 
 
 @pytest.fixture
-def receiver(monkeypatch):
+def receiver(monkeypatch, tmp_path):
     monkeypatch.setenv("ISOEXEC", "1")
+    monkeypatch.setenv("ISOEXEC_REFUSAL_ROOT", str(tmp_path))
     config = ModuleType("vllm.config")
     config.set_current_vllm_config = lambda _: nullcontext()
     monkeypatch.setitem(sys.modules, "vllm.config", config)
@@ -88,6 +90,7 @@ def send(worker, items):
 
 
 def finish(worker, items):
+    send(worker, [(SENTINEL_CHUNK_HASHES, encode_json(hash_tensors(items), device=torch.device("cpu")))])
     send(worker, sentinels("receiver:1", digest_of(items), device=torch.device("cpu")))
     worker.skyrl_finish_weight_update()
 
@@ -136,6 +139,22 @@ def test_honestly_hashed_partial_stream_is_refused(receiver):
         finish(receiver, items)
 
 
+def test_missing_or_incorrect_chunk_hashes_refuse_before_version_advances(receiver):
+    items = payload()
+    send(receiver, items)
+    send(receiver, sentinels("receiver:1", digest_of(items), device="cpu"))
+    with pytest.raises(Refusal, match="per-chunk hashes missing"):
+        receiver.skyrl_finish_weight_update()
+    assert state_of(receiver.model_runner.model).weight_version == "0"
+
+    hashes = hash_tensors(items)
+    hashes["lm.a"] = "0" * len(hashes["lm.a"])
+    send(receiver, [(SENTINEL_CHUNK_HASHES, encode_json(hashes, device=torch.device("cpu")))])
+    with pytest.raises(Refusal, match="per-chunk hashes differ"):
+        receiver.skyrl_finish_weight_update()
+    assert state_of(receiver.model_runner.model).weight_version == "0"
+
+
 @pytest.mark.parametrize("fault", ["name", "dtype", "shape", "duplicate"])
 def test_invalid_payload_refuses_before_copy(receiver, fault):
     name, value = payload()[0]
@@ -180,3 +199,16 @@ def test_worker_refreshes_decode_caches_once_after_final_wake(receiver, monkeypa
     receiver.isoexec_verify_after_wake()
     receiver.isoexec_verify_after_wake()
     assert calls == ["refresh"]
+
+
+def test_sender_digest_proves_pre_transport_trainer_bytes(receiver):
+    items = payload()
+    original_digest = digest_of(items)
+    items[0][1].view(torch.uint8).flatten()[0] ^= 1
+    send(receiver, items)
+    send(receiver, [(SENTINEL_CHUNK_HASHES, encode_json(hash_tensors(items), device=torch.device("cpu")))])
+    send(receiver, sentinels("receiver:1", original_digest, device="cpu"))
+    with pytest.raises(Refusal, match="completed stream differs"):
+        receiver.skyrl_finish_weight_update()
+    assert state_of(receiver.model_runner.model).weight_version == "0"
+    assert receiver._skyrl_weight_update_active

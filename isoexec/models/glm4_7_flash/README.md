@@ -1,5 +1,7 @@
 # GLM-4.7-Flash decoder bringup
 
+Validation scripts referenced below are preserved on the `debug` branch.
+
 The importer owns the released `zai-org/GLM-4.7-Flash` decoder: 47 layers,
 2048 hidden width, 20 MLA heads, query rank 768, KV rank 512, nonrotary/rotary
 head widths 192/64, and value width 256. Layer zero is dense; the remaining

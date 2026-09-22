@@ -27,32 +27,29 @@ from ..common.bindings import OpTable
 from . import Refusal
 
 
-def _rowinv() -> dict:
-    from ..ops.logprobs.rowinv import stats
+def _logprobs_sm90() -> dict:
+    """``logprobs.log_softmax:sm90_online_leaf8_v1``: the SM90 adapters count their own serves.
 
-    return stats()
+    The counters are the adapters' (``full_calls`` for the engine's full row, ``sampled_calls`` for the
+    trainer's sampled/TP-shard path), not the kernel's, because the ADAPTER is what can decline: an
+    unsupported vocabulary or layout returns ``None`` and the caller keeps the incumbent, which is
+    exactly the silent one-sided composition change this check exists for. ``decline_reason`` rides
+    along so a red verdict names the geometry it refused.
+    """
+    from ..ops.logprobs import stats
+
+    counts = stats()
+    return {"served": counts["full_calls"] + counts["sampled_calls"], **counts}
 
 
 def _router_o2() -> dict:
-    from ..ops.moe.moe_router_o2_kernel import engine_router_o2_counts
+    from ..ops.moe import engine_router_o2_counts
 
     return engine_router_o2_counts()
 
 
-def _fused_experts() -> dict:
-    from ..ops.moe.moe_fused_experts import engine_fused_experts_counts
-
-    return engine_fused_experts_counts()
-
-
-def _batched_leaftree() -> dict:
-    from ..ops.moe.moe_batched_experts import leaftree_fold_stats
-
-    return leaftree_fold_stats()
-
-
 def _sm90_experts() -> dict:
-    from ..ops.moe_sm90.integration import stats
+    from ..ops.moe import stats
 
     counts = stats()
     return {"served": counts["forward"], **counts}
@@ -78,10 +75,10 @@ def _gdn_core() -> dict:
     tiny model while the core runs on every layer -- which is what made check 6 refuse a green
     smoke_worker run before the entry counter existed.
     """
-    from ..ops.gdn.gdn_cpr_rows import fused_rows_census
-    from ..ops.gdn.gdn_fused_split import fused_split_census
-    from ..ops.gdn.gdn_native_core_bv64 import native_core_census
-    from ..ops.gdn.gdn_ops import native_cpr_entry_census
+    from ..ops.gdn import fused_rows_census
+    from ..ops.gdn import fused_split_census
+    from ..ops.gdn import native_core_census
+    from ..ops.gdn import native_cpr_entry_census
 
     parts = {
         "native_cpr_entry": native_cpr_entry_census(),
@@ -103,14 +100,14 @@ def _cublaslt() -> dict:
 
 #: ``(op_id, impl_id) -> () -> {"served": int, ...}``. The impls that can silently decline.
 CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
-    ("logprobs.log_softmax", "rowinv_leaftree"): _rowinv,
+    ("logprobs.log_softmax", "sm90_online_leaf8_v1"): _logprobs_sm90,
     ("moe.route_mechanics", "fused_o2"): _router_o2,
-    ("moe.expert_mlp", "fused"): _fused_experts,
-    ("moe.expert_mlp", "batched_bmm"): _batched_leaftree,
     ("moe.expert_mlp", "cuda_wgmma_v1"): _sm90_experts,
     ("moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"): _sm90_experts,
     ("collectives.tree_all_reduce", "pik_tree"): _pik_transport,
     ("gdn.core", "native_fused_sigmoid"): _gdn_core,
+    # Same witnesses the sm90 engine was checked against before its impl id was corrected.
+    ("gdn.core", "cuda_recurrence_v1"): _gdn_core,
     ("mm", "cublaslt_pinned"): _cublaslt,
 }
 

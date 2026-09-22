@@ -1296,7 +1296,7 @@ def make_expert_reduce(
     group = xp.group
 
     def reduce(rows: torch.Tensor) -> torch.Tensor:
-        from ..ops.moe.moe_batch_invariant import _PikTreeAllReduce
+        from ..ops.moe import _PikTreeAllReduce
 
         rows = rows if rows.dtype == torch.float32 else rows.to(torch.float32)
         return _PikTreeAllReduce.apply(rows, group)
@@ -1727,15 +1727,10 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
         return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
 
     f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_a2a"
-    # The REGISTERED impl id (`ops/moe/_register.py::batched_bmm_ep_owner_a2a`), not a synthesized
-    # one -- the same rule `make_ep_combine` states below. This line used to read
-    # `base.impl_id + "+ep_owner_a2a"`, which names no registered impl, so `record_installs`
-    # compared "batched_bmm+ep_owner_a2a" against a manifest that can only ever say "batched_bmm"
-    # and `fingerprint:moe.expert_mlp:trainer_*` refused at EVERY placement with EP>1. It was
-    # invisible to every gate because they all run EP=1.
+    # The selected family declares its expert-provider EP counterpart under this suffix.
     return OpBinding(
         f,
-        "cuda_wgmma_v1_ep_owner_a2a" if base.impl_id == "cuda_wgmma_v1" else "batched_bmm_ep_owner_a2a",
+        f"{base.impl_id}_ep_owner_a2a",
         subsumes=base.subsumes,
         pins={
             **base.pins,
@@ -1796,7 +1791,7 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
     seam (fc2 leaf GEMM, tree deferred), and ``moe.combine`` is handed the group. The combine then
     evaluates the contract's own trees -- same leaves, same fixed tree, same k-order fp32 fold, same
     single bf16 round -- with each rank reducing only its own tokens' rows, read from its peers
-    (``ops/moe/moe_pik_combine_owner.py``). Every impl id is unchanged; the pins record the move."""
+    (``ops/moe/moe_sm90/moe_pik_combine_owner.py``). Every impl id is unchanged; the pins record the move."""
     tp = placement.tp.size
     cp = placement.cp.size
     xp = expert_parallel(placement)
@@ -2338,7 +2333,7 @@ def materialize(model: Stack, device, *, pack_experts_at_allocation: bool = Fals
     if pack_experts_at_allocation:
         if model.placement.side != 'engine':
             raise ShardError('direct packed expert allocation is an engine storage policy')
-        from ..ops.moe.packed_experts import materialize_meta_experts
+        from ..ops.moe import materialize_meta_experts
 
         count = materialize_meta_experts(model, device)
         model._apply(lambda tensor: torch.empty_like(tensor, device=device) if tensor.is_meta else tensor)
@@ -2349,7 +2344,7 @@ def materialize(model: Stack, device, *, pack_experts_at_allocation: bool = Fals
 
 
 def _attach_packed_experts(model: Stack) -> Any:
-    from ..ops.moe.packed_experts import attach
+    from ..ops.moe import attach
 
     return attach(model)
 

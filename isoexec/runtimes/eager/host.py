@@ -10,7 +10,7 @@ THIS HOST IMPORTS NEITHER MEGATRON NOR VLLM. `rope.apply` and `attention.gate` u
 `megatron.core` from inside their bindings -- function-local imports, so the dependency fired on the
 FIRST FORWARD rather than at startup, and the A19 reference oracle could not arbitrate a
 disagreement without one of the runtimes it arbitrates being installed (kernel-ownership.md §3.2).
-Both functions are now vendored under `ops/rope/rope_reference.py` and
+Both functions are now vendored under `ops/rope/rope_sm90/rope_reference.py` and
 `ops/attention/attention_gate.py`, byte for byte, with provenance and a re-diff.
 
 `mm` closed the same way in v4 M1: `matmul_persistent` is read off the VENDORED
@@ -19,7 +19,7 @@ are the same callable in a process where anything was installed -- `install_mm_c
 `install_mm_tiles` rebind the vendored module's attribute and `mm_runtime_seam.install_vendored_mm`
 points vLLM's at a proxy that delegates to it -- and where nothing was, the vendored chain is the
 one the contract pins. `route_mechanics_megatron`'s fp32 softmax was the LAST remaining borrow: it
-called `ops/moe/moe_batch_invariant.softmax_batch_invariant`, which forwarded into vLLM, so this
+called `ops/moe/moe_sm90/moe_batch_invariant.softmax_batch_invariant`, which forwarded into vLLM, so this
 host -- the reference trainer every gate compares against -- could not be built in a process without
 vLLM installed. That symbol is now vendored beside the other eight in
 `ops/mm/mm_batch_invariant.py` (kernel-ownership.md §2a), verbatim and with the same per-symbol
@@ -52,17 +52,18 @@ from ...common.moe.routing import RoutingResult
 # host-level wrapper would add a frame and put a function the manifest does not name between
 # `record_installs` and the callable it attests. Both are pure torch and import no runtime.
 from ...ops.attention.attention_gate import attention_gate_sigmoid, attention_gate_swish
-from ...ops.rope.rope_reference import rope_apply_eager
+from ...ops.rope import rope_apply_eager
 from ...schema import Attn, ModelConfig
 from ...schema import Mlp as MlpSpec
 
-# The production trainer flag set at TP=1/EP=1 (== examples/validation/record_oracle_trace.py
-# ORACLE_ENV, frozen in the oracle's env.json). Applied with setdefault by install_trainer_kernels.
+# The production trainer flag set at TP=1/EP=1, recorded with the original oracle.
+# Applied with setdefault by install_trainer_kernels.
 TRAINER_ENV: dict[str, str] = {
+    # ATen caches these on first native GEMM, including the installer's self-check.
+    # Fresh framework actors must inherit them before importing numerical runtimes.
+    "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+    "CUBLASLT_WORKSPACE_SIZE": "1",
     "ISOEXEC": "1",
-    "ISOEXEC_LOCAL_SPEC": "1",
-    "ISOEXEC_TE_PRIMITIVES": "1",
-    "ISOEXEC_SPLIT_LM_HEAD": "1",
     "ISOEXEC_PIK": "1",
     "ISOEXEC_PIK_FASTLAUNCH": "1",
     "ISOEXEC_MM_CUBLASLT": "1",
@@ -70,8 +71,6 @@ TRAINER_ENV: dict[str, str] = {
     "ISOEXEC_MM_TILES_DECODE_BUCKET": "1",
     "ISOEXEC_MM_FWD_ONLY": "1",
     "ISOEXEC_MM_FWD_ONLY_BMM": "1",
-    "ISOEXEC_FUSED_ADD_NORM": "1",
-    "ISOEXEC_FUSED_ROPE": "1",
     "ISOEXEC_NATIVE_NORM_MEMO": "1",
     "ISOEXEC_GDN": "1",
     "ISOEXEC_GDN_KERNEL": "cpr",
@@ -81,31 +80,12 @@ TRAINER_ENV: dict[str, str] = {
     "ISOEXEC_GDN_CPR_SLEEP": "1",
     "ISOEXEC_GDN_FLA_BACKWARD": "1",
     "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
-    "ISOEXEC_GDN_VALIDATE_ONCE": "1",
-    "ISOEXEC_GDN_FUSED_OUTNORM": "1",
-    "ISOEXEC_GDN_SCORING_FUSED_OUTNORM": "1",
     "ISOEXEC_MOE_ROUTER_O2": "1",
-    "ISOEXEC_MOE_PREAMBLE_O12": "1",
     "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
-    "ISOEXEC_MOE_PIK_FC2": "1",
     "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
-    "ISOEXEC_MOE_FC2_INGEMM": "1",
-    "ISOEXEC_MOE_FUSED_COMBINE": "1",
-    "ISOEXEC_MOE_FUSED_COMBINE_TRAINER": "1",
-    "ISOEXEC_MOE_FUSED_LEAFCOMBINE": "1",
-    "ISOEXEC_MOE_FUSED_BLOCKMAP": "1",
-    "ISOEXEC_MOE_FUSED_EPILOGUE": "1",
-    "ISOEXEC_MOE_INDEXED_BMM": "1",
-    "ISOEXEC_MOE_FLAT_STAGE": "1",
     "ISOEXEC_MOE_COMBINE_SORT": "1",
-    "ISOEXEC_MOE_CHUNK_SORT": "1",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND": "1",
-    "ISOEXEC_MOE_A2A_BF16_WIRE": "1",
-    "ISOEXEC_EXACT_VOCAB_PIPELINE": "1",
-    "ISOEXEC_EXACT_SAMPLED_LOGPROBS": "1",
-    "ISOEXEC_SCORING_LOGITS_BF16": "1",
     "ISOEXEC_LOGPROB_GATHER_BF16_WIRE": "1",
-    "ISOEXEC_LOGPROB_BWD_REDUCED_COMM": "1",
     "VLLM_BATCH_INVARIANT": "1",
 }
 
@@ -121,7 +101,7 @@ _INSTALLED: dict[str, Any] = {}
 
 def apply_trainer_env(model_path: str | None) -> dict[str, str]:
     """``setdefault`` the production flag set (import-time readers such as the fla shim and
-    ``moe_batched_experts`` consult it) and the model path the mm census derives shapes from."""
+    the kernels consult it) and the model path the mm census derives shapes from."""
     applied = {}
     for k, v in TRAINER_ENV.items():
         os.environ.setdefault(k, v)
@@ -153,9 +133,15 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     from ...ops.collectives.pik_bootstrap import ensure_pik
     from ...ops.mm import mm_shapes
     from ...ops.mm.mm_cublaslt import install_mm_cublaslt
-    from ...ops.moe.moe_batch_invariant import _install_moe_matmul_invariance
+    from ...ops.moe import _install_moe_matmul_invariance
 
     rec: dict[str, Any] = {"env": applied}
+    # Host-time only: memoize the device-derived half of torch _native's F.rms_norm admission
+    # predicate (gated by ISOEXEC_NATIVE_NORM_MEMO; bitwise-neutral -- the kernel choice cannot move).
+    # Every engine worker and trainer rank reaches this function, so this is its single install point.
+    from ...ops.norms import install_native_rmsnorm_memo
+
+    rec["native_norm_memo"] = bool(install_native_rmsnorm_memo())
     _install_moe_matmul_invariance()  # aten::mm / aten::addmm -> mm_fwd_scope (returns None)
     from ...ops.moe import moe_batch_invariant as _mbi
 
@@ -167,6 +153,14 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     rec["fa3"] = activate_trainer_flash_attention_impl()
     ensure_pik()
     rec["pik"] = True
+    # The arch-selected families whose seam is a module-attribute rebind rather than an OpTable entry.
+    # BOTH runtimes reach this function (the engine at runtimes/vllm/wrapper.UnifiedModelVLLMWrapper
+    # .__init__, the trainer at integrations/skyrl/megatron.init_model and api._register_trainer), so
+    # this is their single install point and the one place the two sides cannot fall out of step.
+    from ...ops._dispatch import install_arch_impls, resolved
+
+    rec["arch_impls"] = resolved()  # the whole resolution, in the launch receipt
+    rec.update(install_arch_impls())
     _INSTALLED.update(rec)
     return dict(rec)
 
@@ -290,10 +284,9 @@ def tree_all_reduce_trainer(partial: torch.Tensor, group=None) -> torch.Tensor:
 
 
 def rms_zero_centered(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    """``ZeroCenteredTorchRMSNorm.forward`` (ops/norms/zero_centered_norm.py): the trainer's
-    input/pre-mlp/final norms and (per head) q/k norms."""
+    """The zero-centred torch RMSNorm (``rms_norm(x) * (1 + w)``): the trainer's input/pre-mlp/final
+    norms and (per head) q/k norms."""
     return F.rms_norm(x, (x.shape[-1],), None, eps) * (1.0 + w)
-
 
 
 def rms_plain(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -304,7 +297,7 @@ def rms_plain(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
 def gated_out_norm_zero_centered(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     """TRANSCRIBED from ``gdn_fla_shim._eager_apply_gated_norm``, the trainer's rebind of mcore
     ``GatedDeltaNet._apply_gated_norm`` (deleted with the shim in v4 M1; this transcription is now
-    the definition), with ``out_norm`` = ``ZeroCenteredTorchRMSNorm(value_head_dim)``:
+    the definition), with ``out_norm`` the zero-centred RMSNorm over ``value_head_dim``:
     ``rms_norm * (1+w)`` (bf16), ``* silu(gate.float())`` (fp32), one bf16 round; -> [T, hv*dv]."""
     T, hv, dv = x.shape
     x_dtype = x.dtype
@@ -361,38 +354,18 @@ def _out_gate_kind(cfg) -> str:
 
 
 def conv_short_native(x: torch.Tensor, w: torch.Tensor, cu_seqlens) -> torch.Tensor:
-    """``ops/gdn/gdn_ops.gdn_native_conv`` (vLLM ``causal_conv1d_fn``, silu, varlen) -- what the fla
+    """``ops/gdn/gdn_sm90/gdn_ops.gdn_native_conv`` (vLLM ``causal_conv1d_fn``, silu, varlen) -- what the fla
     shim's ``causal_conv1d`` runs for mcore's conv1d under GDN_NATIVE_KERNELS/cpr."""
-    from ...ops.gdn.gdn_ops import gdn_native_conv
+    from ...ops.gdn import gdn_native_conv
 
     return gdn_native_conv(x.contiguous(), w.squeeze(1), None, cu_seqlens=cu_seqlens.to(torch.int32), activation="silu")
 
 
 def gdn_core_native_cpr(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size: int) -> torch.Tensor:
-    """``ops/gdn/gdn_ops.gdn_native_cpr`` (the fla shim's ``chunk_gated_delta_rule`` target under
-    GDN_KERNEL=cpr): l2norm + sigmoid/softplus gating in-kernel (fp32), chunked CPR with fp32 state.
-    Inputs in mcore's layout: q/k GQA-expanded to hv, ``[1, T, hv, d]``; alpha/beta raw ``[1, T, hv]``."""
-    from ...ops.gdn.gdn_ops import fla_chunk_size, gdn_native_cpr
+    """Delegate the trainer recurrence and input-layout contract to the GDN family."""
+    from ...ops.gdn import gdn_core
 
-    if int(fla_chunk_size()) != int(chunk_size):
-        raise ValueError(f"GDN.chunk_size {chunk_size} != the kernel's pinned chunk {fla_chunk_size()}")
-    T, hk, dk = q.shape
-    hv = v.shape[1]
-    rep = hv // hk
-    if rep > 1:
-        q = q.repeat_interleave(rep, dim=1)
-        k = k.repeat_interleave(rep, dim=1)
-    o = gdn_native_cpr(
-        q.unsqueeze(0).contiguous(),
-        k.unsqueeze(0).contiguous(),
-        v.unsqueeze(0).contiguous(),
-        alpha.unsqueeze(0).contiguous(),
-        beta.unsqueeze(0).contiguous(),
-        A_log,
-        dt_bias,
-        cu_seqlens=cu_seqlens.to(torch.int32),
-    )
-    return o.squeeze(0)
+    return gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size)
 
 
 def silu_mul_megatron(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
@@ -416,7 +389,7 @@ def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_fu
     """mcore ``topk_routing_with_score_function`` (softmax, pre_softmax=False) under IsoExec's
     ``_make_sorted_topk_routing``: ``torch.topk(logits, k, dim=1, sorted=True)`` then
     ``torch.softmax(scores, -1, dtype=fp32)`` -> ``softmax_batch_invariant`` (the aten override the
-    trainer has installed; reached through ``ops/moe/moe_batch_invariant``, which owns the borrow).
+    trainer has installed; reached through ``ops/moe/moe_sm90/moe_batch_invariant``, which owns the borrow).
     ``scores_full`` (aux) by the same decomposition."""
     from ...ops.mm.mm_batch_invariant import softmax_batch_invariant
 
@@ -424,95 +397,6 @@ def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_fu
     probs = softmax_batch_invariant(vals, -1, torch.float32)
     full = softmax_batch_invariant(logits, -1, torch.float32) if want_scores_full else None
     return RoutingResult(indices=idx.to(torch.int32), probs=probs.contiguous(), scores_full=full)
-
-
-def expert_mlp_batched(
-    x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor, *, n_leaves: int = PIK_LEAVES
-) -> ExpertOutputs:
-    """The trainer's routed-expert path at TP=1/EP=1, calling the production functions:
-
-    ``n_leaves`` is the seam ``runtimes/parallel.py::shard()`` fills at ETP>1 (``G // ETP`` leaves of
-    the local fc2 K-shard; the cross-rank tree is added outside); the default is the ETP=1 fold.
-
-    * dispatch index build + permute: ``moe_fused_permute.route_to_permuted_rows``
-      (``compact_route_positions`` / ``permute_rows(..., emit_combine_rows=True)`` -- what
-      ``install_fused_permute`` rebinds mcore's ``permute`` to -- with the probs gathered as
-      ``_fused_permute`` does). Shared with the engine's ``fused`` impl, which runs the same
-      prologue and differs only in the GEMM pair below;
-    * TRANSCRIBED fixed-capacity tile staging of ``moe_batched_experts._batched_experts_forward``
-      (static-decode branch, FLAT_STAGE; pure index arithmetic);
-    * fc1 ``moe_indexed_bmm.indexed_bmm`` (vLLM batch-invariant bmm, expert stack indexed in-kernel);
-    * the verbatim mcore epilogue ``silu(x_glu) * (x_linear + 0.0)``, ``(inter * probs).to(bf16)``
-      (probs PRE-fc2);
-    * fc2 ``moe_batched_experts._leaftree_fc2`` (owner: the in-GEMM pik-fc2 leaf tree, 8 fp32 leaves);
-    * the ``[R, H]`` fp32 expert-order rows handed to the combine.
-    """
-    from ...ops.moe import moe_batched_experts as mbe
-    from ...ops.moe.moe_fused_permute import route_to_permuted_rows
-
-    T, k = routing.indices.shape
-    E, twoI, H = gate_up.shape
-    dev = x.device
-    R = T * k
-    # The region prologue, shared verbatim with the engine's `fused` impl -- one transcription of
-    # the dispatch index build, so the two impls of `moe.expert_mlp` cannot drift in it.
-    permuted, permuted_probs, counts, sorted_indices, combine_rows = route_to_permuted_rows(x, routing, E)
-
-    # ---- staging (TRANSCRIBED from _batched_experts_forward, static-decode branch) ----
-    cap, _ = mbe._tile_cap(R, E)
-    cu = torch.zeros(E + 1, device=dev, dtype=torch.long)
-    cu[1:] = counts.cumsum(0)
-    ridx = torch.arange(R, device=dev)
-    tok_expert = torch.searchsorted(cu[1:], ridx, right=True).clamp_(max=E - 1)
-    off = ridx - cu[tok_expert]
-    if not (mbe._STATIC_DECODE and R <= mbe._STATIC_MAX_ROWS):
-        raise RuntimeError("eager host transcribes the static-decode staging branch only")
-    # `ceil(R/cap) + min(R, E)`: only an expert that received a row costs a partial tile, and at most
-    # min(R, E) can have. Transcribed from `_batched_experts_forward`, which carries the argument.
-    n_tiles = -(-R // cap) + min(R, E)
-    n_tiles_e = (counts + cap - 1) // cap
-    tile_cu = torch.zeros(E + 1, device=dev, dtype=torch.long)
-    tile_cu[1:] = n_tiles_e.cumsum(0)
-    tile_idx = tile_cu[tok_expert] + off // cap
-    row_idx = off % cap
-    tile_expert = torch.searchsorted(tile_cu[1:], torch.arange(n_tiles, device=dev), right=True).clamp_(max=E - 1)
-    if not mbe._FLAT_STAGE:
-        raise RuntimeError("eager host expects ISOEXEC_MOE_FLAT_STAGE=1 (the production flag set)")
-    flat = mbe._flat_tile_offsets(tile_idx, row_idx, cap)
-    xp_flat = permuted.new_zeros(n_tiles * cap, H)
-    xp_flat.index_copy_(0, flat, permuted)
-    xp = xp_flat.view(n_tiles, cap, H)
-    pp_flat = permuted_probs.new_zeros(n_tiles * cap)
-    pp_flat.index_copy_(0, flat, permuted_probs)
-    pp = pp_flat.view(n_tiles, cap)
-
-    # ---- the bmm pair + epilogue (== _batched_experts_gemm) ----
-    w1 = gate_up.transpose(1, 2)  # [E, H, 2I]
-    w2 = down.transpose(1, 2)  # [E, I, H]
-    from ...ops.moe.moe_indexed_bmm import indexed_bmm, indexed_bmm_ready
-
-    use_indexed = indexed_bmm_ready(dev)
-    # n_leaves == _fc2_n_leaves(): PIK_LEAVES at ETP=1, G // ETP when shard() hands it down
-    per_tile = max(cap * H, w1.shape[1] * w1.shape[2], cap * w1.shape[2])
-    tiles_per_chunk = max(1, mbe._BMM_MAX_ELEMS // max(1, per_tile))
-    outs = []
-    for s in range(0, n_tiles, tiles_per_chunk):
-        e = min(s + tiles_per_chunk, n_tiles)
-        if use_indexed:
-            inter = indexed_bmm(xp[s:e], w1, tile_expert[s:e])
-        else:
-            inter = torch.ops.aten.bmm(xp[s:e], w1[tile_expert[s:e]])
-        x_glu, x_linear = torch.chunk(inter, 2, dim=-1)
-        inter = F.silu(x_glu) * (x_linear + 0.0)
-        original_dtype = inter.dtype
-        inter = inter * pp[s:e].unsqueeze(-1)
-        inter = inter.to(original_dtype)
-        outs.append(mbe._leaftree_fc2(inter, None, n_leaves, w2_stack=w2, idx=tile_expert[s:e]))
-    out = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
-    output_local = out.reshape(n_tiles * cap, out.shape[-1]).index_select(0, flat)  # [R, H] fp32, expert order
-    return ExpertOutputs(
-        rows=output_local, layout="permuted", routing=routing, extra=sorted_indices, combine_rows=combine_rows
-    )
 
 
 def shared_glu_epilogue(inter: torch.Tensor) -> torch.Tensor:
@@ -576,12 +460,12 @@ def combine_fixed_order(routed: ExpertOutputs, shared: torch.Tensor | None) -> t
     """``moe_combine_backward.fused_combine`` (what the trainer's rebound ``unpermute`` runs:
     ascending-expert k-order fp32 sum, no rounding) then mcore ``MoELayer.postprocess``'s
     ``output + shared_expert_output`` (fp32 + bf16 -> fp32). The bf16 round is the residual seam's."""
-    from ...ops.moe.moe_combine_backward import fused_combine
+    from ...ops.moe import fused_combine
 
     if routed.layout != "permuted":
         raise ValueError(f"combine_fixed_order expects permuted expert rows, got layout {routed.layout!r}")
     T = routed.routing.indices.shape[0]
-    from ...ops.moe.moe_combine_kernel import build_combine_rows
+    from ...ops.moe import build_combine_rows
 
     rows = build_combine_rows(routed.extra, T, rows=routed.combine_rows)
     out = fused_combine(routed.rows, routed.extra, T, rows=rows)
@@ -609,14 +493,12 @@ def head_bf16(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     A36 FREEZES ``boundary_out_dtype="fp32"`` on this region, and that is satisfied: the region's
     boundary is where the logits reach ``logprobs.log_softmax``, and every host widens there --
     ``common/stack.compute_logits`` returns ``head_output(h).to(fp32)``; the vLLM and SGLang wrappers
-    return ``gather_vocab(local, group).to(fp32)``; the Megatron host widens unless
-    SCORING_LOGITS_BF16 defers it to ``ChunkedDistributedLogprob``, which widens per chunk.
+    return ``gather_vocab(local, group).to(fp32)``; the Megatron host widens.
 
     A36 does NOT ask for an fp32 head GEMM, and nothing in the reference stack has ever run one:
     * mcore's ``fp32_output`` is a ``Float16Module.forward`` keyword that applies
-      ``float16_to_fp32`` to an ALREADY-bf16 output -- an exact widening, which is why
-      ISOEXEC_SCORING_LOGITS_BF16 is classified DEPLOYMENT ("moves WHERE an exact widening
-      happens, not whether it happens");
+      ``float16_to_fp32`` to an ALREADY-bf16 output -- an exact widening, which moves WHERE the
+      widening happens, not whether it happens;
     * vLLM's ``head_dtype: float32`` is refused for generative runners in the pinned wheel
       ("currently only supports pooling models"); its ``LogitsProcessor._get_logits`` runs the head
       in model dtype and the sampler widens;
@@ -628,13 +510,12 @@ def head_bf16(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float, *, group=None):
-    """``ops/logprobs/rowinv.rowinv_sampled_logprobs`` (G=8, BLOCK=4096, Kahan fp32) -- the trainer's
-    logprob chain at TP=1 (``model_utils._ix_try_rowinv_logprobs``, one chunk when T <= 1024).
-    ``logits`` are the fp32 upcast of the bf16 head output: rowinv widens bf16 to fp32 itself, so the
-    kernel input bits are identical. Returns per-token logprobs [T] fp32 (target = next token).
-    ``group`` is the seam ``shard()`` fills at TP>1: ``logits`` are then this rank's contiguous vocab
-    shard and the chain runs its leaf tree over the group (the probe's reference gathers the full row)."""
-    from ...ops.logprobs.rowinv import rowinv_sampled_logprobs
+    """``ops/logprobs/logprobs_sm90/integration.sampled_logprobs`` -- the trainer's logprob chain at TP=1
+    (``model_utils._ix_try_rowinv_logprobs``, one chunk when T <= 1024). ``logits`` are the fp32 upcast
+    of the bf16 head output. Returns per-token logprobs [T] fp32 (target = next token). ``group`` is the
+    seam ``shard()`` fills at TP>1: ``logits`` are then this rank's contiguous vocab shard and the chain
+    runs its leaf tree over the group (the probe's reference gathers the full row)."""
+    from ...ops.logprobs import sampled_logprobs
 
     if targets is None:
         raise NotImplementedError("the trainer chain is sampled-only; full-vocab logprobs are not bound")
@@ -662,12 +543,13 @@ def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, 
         lp = torch.log_softmax(full, dim=-1)
         return torch.gather(lp, -1, tg.unsqueeze(-1)).squeeze(-1)
 
-    out = rowinv_sampled_logprobs(
+    out = sampled_logprobs(
         lg, tg, vocab_start_index=vs, vocab_end_index=ve, group=group, src_dtype=torch.bfloat16, reference=reference
     )
     if out is None:
         raise RuntimeError(
-            "rowinv declined the layout; the trainer chain would have fallen back -- refusing silently different bits"
+            "selected logprobs provider declined the layout; the trainer chain would have fallen back -- refusing "
+            "silently different bits"
         )
     return out.squeeze(0)
 
@@ -676,24 +558,18 @@ def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, 
 def compute_full_logprobs_for_check(
     logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the trainer's full ``[N, V]`` logprob rows and exact fp32 temperature scalar.
-
-    This check-only TP=1 seam is intentionally distinct from sampled ``compute_logprobs``. It
-    reuses the production temperature expression, then asks rowinv's read-only observer to evaluate
-    the already-tempered rows. The returned scalar is the exact tensor handed to
-    ``temperature_divide``; the comparison artifact derives its integer bits from this producer
-    value instead of reconstructing them from caller metadata.
-    """
+    """Evaluate the trainer's full rows with the engine's selected SM90 provider."""
     temperature_fp32 = torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
     if temperature_fp32.ndim != 0:
         raise ValueError(f"temperature must be a scalar, got shape={tuple(temperature_fp32.shape)}")
     if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
         raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
-    tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
+    from ...ops.logprobs import full_logprobs
 
-    from ...ops.logprobs.rowinv import rowinv_full_logprobs_for_check
-
-    return rowinv_full_logprobs_for_check(tempered), temperature_fp32
+    rows = full_logprobs(logits_fp32.contiguous(), temperature=temperature_fp32)
+    if rows is None:
+        raise RuntimeError("selected logprobs provider declined trainer full-row verification")
+    return rows, temperature_fp32
 
 
 def compute_full_logprobs_for_check_shard(
@@ -704,23 +580,34 @@ def compute_full_logprobs_for_check_shard(
     vocab_end_index: int,
     group,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """This rank's ``[N, V_local]`` slice of the full logprob rows, plus the exact temperature scalar.
+    """All-gather logits in token-ID order, then select this rank's full-row slice.
 
-    The TP>1 counterpart of :func:`compute_full_logprobs_for_check`: the same production temperature
-    expression, then rowinv's sharded read-only observer (global normalizer, local subtraction).
+    The observer uses the same ``full_logprobs`` provider as the engine. The TP
+    collective transfers logits without a floating-point reduction; the provider
+    computes one identical global denominator on every rank.
     """
-    temperature_fp32 = torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
-    if temperature_fp32.ndim != 0:
-        raise ValueError(f"temperature must be a scalar, got shape={tuple(temperature_fp32.shape)}")
-    if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
-        raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
-    tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
-    from ...ops.logprobs.rowinv import rowinv_full_logprobs_for_check_sharded
+    import torch.distributed as dist
 
-    rows = rowinv_full_logprobs_for_check_sharded(
-        tempered, vocab_start_index=vocab_start_index, vocab_end_index=vocab_end_index, group=group
-    )
-    return rows, temperature_fp32
+    from isoexec.checks import Refusal
+
+    if group is None or not dist.is_initialized():
+        raise Refusal("full_distribution: TP-sharded observer requires a live TP group")
+    world, rank = dist.get_world_size(group=group), dist.get_rank(group=group)
+    if logits_fp32.ndim != 2 or logits_fp32.dtype is not torch.float32 or not logits_fp32.is_cuda:
+        raise Refusal("full_distribution: TP-sharded observer requires CUDA fp32 [rows, vocab_local] logits")
+    rows, local_vocab = logits_fp32.shape
+    metadata = torch.tensor([rows, local_vocab], dtype=torch.int64, device=logits_fp32.device)
+    peers = [torch.empty_like(metadata) for _ in range(world)]
+    dist.all_gather(peers, metadata, group=group)
+    if rows == 0 or any(not torch.equal(peer, metadata) for peer in peers):
+        raise Refusal("full_distribution: TP ranks disagree on selected row count or local vocabulary width")
+    if (vocab_start_index, vocab_end_index) != (rank * local_vocab, (rank + 1) * local_vocab):
+        raise Refusal("full_distribution: TP vocabulary bounds do not match rank-ordered logits")
+    local = logits_fp32.contiguous()
+    parts = [torch.empty_like(local) for _ in range(world)]
+    dist.all_gather(parts, local, group=group)
+    full_rows, temperature_fp32 = compute_full_logprobs_for_check(torch.cat(parts, dim=-1), temperature)
+    return full_rows[:, vocab_start_index:vocab_end_index].contiguous(), temperature_fp32
 
 
 def lm_head_slice_identity(h: torch.Tensor) -> torch.Tensor:
@@ -766,6 +653,8 @@ def mla_core_absorbed(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
 
 def trainer_op_table(cfg: ModelConfig) -> OpTable:
     """The OpTable binding every v1 op id to the production trainer callable."""
+    from ...ops.moe import integration as moe_provider
+
     zc = {"convention": "rms_zero_centered"}
     norm = (
         OpBinding(rms_zero_centered, "eager_zero_centered", pins=zc)
@@ -820,15 +709,9 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
             route_score_fp32, "deterministic_fp32_gemm", pins={"router_dtype": "fp32", "boundary_out_dtype": "fp32"}
         ),
         "moe.route_mechanics": OpBinding(route_mechanics_megatron, "deterministic_sorted_topk"),
-        # `batched_bmm` IS the pik-fc2 path: its registered schedule declares "under
-        # ISOEXEC_MOE_PIK_FC2 the fc2 bmm reduces the moe_intermediate as a fixed fp32 leaf
-        # tree (leaves=8)". The "+pik_fc2_ingemm" suffix named no registered impl and so could
-        # never match the manifest; the leaf plan it was trying to say is in the pins, which is
-        # where `parallel.validate_placement` already reads it from.
         "moe.expert_mlp": OpBinding(
-            expert_mlp_batched,
-            "batched_bmm",
-            pins={"leaves": PIK_LEAVES, "leaf_dtype": "fp32", "act": "silu_mul@1"},
+            moe_provider.expert_mlp, moe_provider.IMPL,
+            pins={"leaves": PIK_LEAVES, "leaf_dtype": "bf16", "act": "cuda_silu_mul_v1"},
         ),
         "moe.shared_expert": OpBinding(shared_expert_megatron, "eager"),
         "moe.combine": OpBinding(
@@ -845,9 +728,8 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         "logprobs.head": OpBinding(
             head_bf16, "eager", pins={"boundary_out_dtype": "fp32", "gemm_dtype": "bf16", "gemm_region": "mm"}
         ),
-        "logprobs.log_softmax": OpBinding(
-            log_softmax_rowinv, "rowinv_leaftree", pins={"leaves": 8, "block": 4096, "accum": "kahan_fp32"}
-        ),
+        # The eager reference every caller supplies; the arch seam retags it to the selected recipe.
+        "logprobs.log_softmax": OpBinding(log_softmax_rowinv, "aten_reference"),
         # A REGISTERED impl at the trainer sites, not an unnamed binding: `common/stack.compute_logits`
         # calls this stage unconditionally, so the trainer reaches the region and owes an entry.
         "logprobs.lm_head_slice": OpBinding(lm_head_slice_identity, "identity"),
@@ -863,14 +745,12 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         e["moe.route_mechanics"] = OpBinding(sigmoid_noaux_bias_select, "sigmoid_noaux_bias_select")
     elif routing - {"softmax_renorm"}:
         raise ValueError(f"mixed or unsupported router mechanics: {routing}")
-    from ...core.arch import ARCH
-    if ARCH == "sm90" and routing:
-        from ...ops.moe_sm90.integration import expert_mlp
+    # The arch selects; the engine reaches the same seam, so the two tables cannot fall out of step.
+    # `conv.short` and `gdn.core` are absent by design -- the engine subsumes the first and does not
+    # move the second, so check 3 compares the resolved selection instead (ops/_dispatch.resolved).
+    from ...ops._dispatch import bind_arch_impls
 
-        e["moe.expert_mlp"] = OpBinding(
-            expert_mlp, "cuda_wgmma_v1",
-            pins={"leaves": PIK_LEAVES, "leaf_dtype": "bf16", "act": "cuda_silu_mul_v1"},
-        )
+    bind_arch_impls(e, cfg)
     return OpTable(e)
 
 

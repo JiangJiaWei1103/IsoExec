@@ -314,10 +314,27 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
         install_worker(worker)
 
 
+def check_optimizer_update(worker, phase):
+    """Capture replicated optimizer state only when update diagnostics are enabled."""
+    import os
+
+    if os.environ.get("ISOEXEC_REFUSAL_UPDATES", "0") != "1":
+        return None
+    from isoexec.debug.refusal.trainer_update import check_update
+
+    from .scoring import _find_isoexec_stage
+
+    stage = _find_isoexec_stage(worker.actor_module)
+    if stage is None:
+        raise RuntimeError("ISOEXEC_REFUSAL_UPDATES requires an IsoExec Megatron stage")
+    return check_update(stage, worker.optimizer, phase)
+
+
 def finish_optimizer_step(worker):
     from isoexec.runtimes.megatron.optimizer_sync import finish_optimizer_step as finish
 
     finish(worker.optimizer, worker.actor_module)
+    check_optimizer_update(worker, "after-step")
 
 
 def save_hf_model(worker, export_dir, tokenizer):

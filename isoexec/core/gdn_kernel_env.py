@@ -1,6 +1,6 @@
 """The GDN delta-rule kernel selector: one vocabulary, one default, one parser.
 
-Both the declaration site (``models/qwen3_5.build``) and the read sites (``ops/gdn/gdn_ops``)
+Both the declaration site (``models/qwen3_5.build``) and the read sites (``ops/gdn/gdn_sm90/gdn_ops``)
 must parse ``ISOEXEC_GDN_KERNEL`` identically, so parsing lives here.
 """
 

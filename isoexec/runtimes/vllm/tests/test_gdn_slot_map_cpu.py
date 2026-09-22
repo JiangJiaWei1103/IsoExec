@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from isoexec.ops.gdn.gdn_recurrent_state import RecurrentGDN
+from isoexec.ops.gdn import RecurrentGDN
 from isoexec.runtimes.vllm.gdn_slot_map import wrap_cache_initialization
 
 
