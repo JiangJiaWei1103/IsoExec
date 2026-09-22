@@ -348,6 +348,8 @@ ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 #: are listed for the Megatron host (the Placement says ``tp`` at EP=1, mpu says 1).
 _CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
 QUALIFYING: Mapping[tuple, str] = {
+    # Local Qwen3.5-35B sanity run only; this row has no production admission.
+    ("megatron", "sm90", 4, 8, 1, 1, 1, True): "PR15 Qwen3.5-35B TP4/EP8/SP sanity qualification",
     # TP=2 + SP x PP=2 x DP=2 with EP=4 (C13; the EP=2 shape without DP graduated with C10)
     ("megatron", "sm90", 2, 4, 1, 2, 1, True): f"{_CAMPAIGN} composite C13 (TP=2 + SP x PP=2 x DP=2, EP=4)",
     # TP=2 x dense DP=2 with EP = TP x DP = 4 WITHOUT SP (the SP row graduated with C2; this bisect shape never ran)
