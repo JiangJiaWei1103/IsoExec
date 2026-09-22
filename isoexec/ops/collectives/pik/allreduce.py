@@ -940,14 +940,19 @@ def _root_cast_admit(key, partial: torch.Tensor, group) -> bool:
 
 
 def _tree_reduce(stacked: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    """stacked: [C, ...] fp32 contiguous -> out: [...] fp32, combined by the tree."""
+    """Combine rank-ordered bf16 leaves or fp32 nodes into an fp32 root.
+
+    A bf16 input is widened at load, never between tree nodes. The wire
+    dtype does not alter the tree or the separate root rounding operation.
+    """
     import triton
 
     c = stacked.shape[0]
     n = out.numel()
     # Through the memoized launcher; with ISOEXEC_PIK_FASTLAUNCH off this is the plain bracket call.
     fastlaunch(
-        tree_reduce_kernel(c), (triton.cdiv(n, 1024),), stacked, out, n, stacked.stride(0), BLOCK=1024, num_warps=4
+        tree_reduce_kernel(c, in_bf16=stacked.dtype == torch.bfloat16),
+        (triton.cdiv(n, 1024),), stacked, out, n, stacked.stride(0), BLOCK=1024, num_warps=4
     )
     return out
 
@@ -1175,10 +1180,9 @@ def tree_reduce_scatter(
     )
 
     partial = partial.contiguous()
-    want_bf16_root = (root_dtype or partial.dtype) == torch.bfloat16
-    if partial.dtype == torch.bfloat16:
-        # Exact upcast: the tree adds in fp32 on every transport.
-        partial = partial.to(torch.float32)
+    # bf16 partials are already rounded leaves. Transport their original bytes
+    # and widen in the tree kernel, avoiding a full-stream cast and twice the
+    # all-to-all payload. Internal fp32 nodes stay fp32 on the wire.
 
     n = partial.numel()
     chunk = n // world  # first-dim divisibility above implies numel divisibility
@@ -1187,7 +1191,7 @@ def tree_reduce_scatter(
 
     # The two-shot of _tree_all_reduce_nccl without the trailing all-gather: all_to_all delivers rank r's
     # copy of this rank's slice, the tree combines them, and this rank keeps the result.
-    recv = torch.empty((world, chunk), device=partial.device, dtype=torch.float32)
+    recv = torch.empty((world, chunk), device=partial.device, dtype=partial.dtype)
     dist.all_to_all_single(recv.view(-1), flat, group=group)  # recv[r] = rank r's slice `me`
 
     mine = torch.empty(chunk, device=partial.device, dtype=torch.float32)
@@ -1195,4 +1199,4 @@ def tree_reduce_scatter(
 
     _note_transport("nccl", _tree_reduce)
     res = mine.view(out_shape)
-    return res.to(torch.bfloat16) if want_bf16_root else res
+    return res.to(torch.bfloat16) if (root_dtype or partial.dtype) == torch.bfloat16 else res

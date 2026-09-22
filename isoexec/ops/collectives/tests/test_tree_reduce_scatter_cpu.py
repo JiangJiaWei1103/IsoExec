@@ -64,7 +64,7 @@ def _reference_tree(stacked: torch.Tensor, combine_order) -> torch.Tensor:
     c = stacked.shape[0]
     if c == 1:
         return stacked[0].clone()
-    slots = [stacked[i].clone() for i in range(c)]
+    slots = [stacked[i].float().clone() for i in range(c)]
     for dst, lhs, rhs in combine_order(c):
         slots[dst] = slots[lhs] + slots[rhs]
     return slots[0]
@@ -138,15 +138,31 @@ def _worker(rank: int, results):
             ref = _reference_tree(torch.stack(partials), plan.combine_order)
             check(f"ar==ref rows={rows} oneshot={oneshot_mb}", torch.equal(full, ref))
 
+        # Record the actual all-to-all dtype: widening before transport doubles
+        # the payload even though each bf16 leaf can be widened exactly at load.
+        wire_dtypes = []
+        original_a2a = dist.all_to_all_single
+
+        def capture_a2a(out, inp, **kwargs):
+            wire_dtypes.append((inp.dtype, out.dtype))
+            return original_a2a(out, inp, **kwargs)
+
+        dist.all_to_all_single = capture_a2a
+
         # (4) bf16 leaf wire: fp32 adds, bf16 root, equal to AR's bf16 root sliced
         parts_bf = [_adversarial((8, _N_COLS), 77 + r).to(torch.bfloat16) for r in range(_WORLD)]
         full_bf = ar.tree_all_reduce(parts_bf[rank].clone(), group=None, backend="nccl")
+        wire_dtypes.clear()
         sliced_bf = ar.tree_reduce_scatter(parts_bf[rank].clone(), group=None)
+        check("bf16 stays bf16 on wire", wire_dtypes == [(torch.bfloat16, torch.bfloat16)])
         check("bf16 dtype", sliced_bf.dtype == torch.bfloat16)
         check("bf16 rs==ar_slice", torch.equal(sliced_bf, full_bf[2 * rank : 2 * rank + 2]))
         # decoupled root: bf16 wire + fp32 root
         full_f = ar.tree_all_reduce(parts_bf[rank].clone(), group=None, backend="nccl", root_dtype=torch.float32)
+        wire_dtypes.clear()
         sliced_f = ar.tree_reduce_scatter(parts_bf[rank].clone(), group=None, root_dtype=torch.float32)
+        check("fp32 root keeps bf16 wire", wire_dtypes == [(torch.bfloat16, torch.bfloat16)])
+        dist.all_to_all_single = original_a2a
         check("bf16->fp32 root dtype", sliced_f.dtype == torch.float32)
         check("bf16->fp32 rs==ar_slice", torch.equal(sliced_f, full_f[2 * rank : 2 * rank + 2]))
 
@@ -180,3 +196,14 @@ def test_tree_reduce_scatter_algebra_gloo():
 if __name__ == "__main__":
     test_tree_reduce_scatter_algebra_gloo()
     print("OK")
+
+
+def test_tree_kernel_widens_bf16_leaves_before_adding(monkeypatch):
+    ar, _ = _load_pik_cpu()
+    calls = []
+    monkeypatch.setattr(ar, "tree_reduce_kernel", lambda size, **kw: calls.append((size, kw)))
+    monkeypatch.setattr(ar, "fastlaunch", lambda *args, **kw: None)
+    for wire in (torch.float32, torch.bfloat16):
+        out = torch.empty(8, dtype=torch.float32)
+        assert ar._tree_reduce(torch.empty(4, 8, dtype=wire), out) is out
+        assert calls[-1] == (4, {"in_bf16": wire == torch.bfloat16})

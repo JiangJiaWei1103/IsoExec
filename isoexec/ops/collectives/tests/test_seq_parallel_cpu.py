@@ -59,7 +59,7 @@ def _install_cpu_shims():
         if c == 1:
             out.copy_(stacked[0])
             return out
-        slots = [stacked[i].clone() for i in range(c)]
+        slots = [stacked[i].float().clone() for i in range(c)]
         for dst, lhs, rhs in PP.combine_order(c):
             slots[dst] = slots[lhs] + slots[rhs]
         out.copy_(slots[0])
