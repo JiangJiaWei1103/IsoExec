@@ -1,19 +1,4 @@
-"""L0 (CPU): the unified-model vLLM host's install-time refusals against a namespace-shaped vLLM
-config, and the RunConfig derivation.
-
-The FIELD NAMES this function reads are checked against the real wheel classes by
-``test_refusal_fields_cpu.py``; this file checks the LOGIC -- which deployments are refused,
-which are admitted, and with what message.
-
-Two properties the namespace fixture encodes on purpose:
-
-* it carries NO ``enforce_eager``. The capture regime is derived from
-  ``compilation_config.cudagraph_mode`` alone (M7 V13), which is what vLLM's runner dispatches on and
-  what ``VllmConfig.__post_init__`` folds ``enforce_eager`` into before either is read.
-* it carries every field the function reads, with no ``None`` stand-ins for objects that vLLM always
-  builds. ``install_refusals`` reads plain attributes and no ``getattr`` default, so a fixture that
-  omitted one would raise here -- which is the point.
-"""
+"""CPU tests for vLLM configuration compatibility and execution-mode resolution."""
 
 from types import SimpleNamespace
 
@@ -220,11 +205,7 @@ def test_each_refusal(over, needle):
 
 
 def test_the_processed_modes_are_exactly_the_wheels_non_raw_ones():
-    """Named by literal because the pinned wheel has no ``PROCESSED_LOGPROBS_MODES`` to import.
-
-    If a wheel bump adds a mode, this fails rather than letting the new mode through the ``elif``
-    that only says "not a logprob".
-    """
+    """Check processed logprob modes explicitly when the installed wheel exports no shared constant."""
     model = pytest.importorskip("vllm.config.model", reason="the literal is a claim about the pinned wheel")
     import typing
 
@@ -233,12 +214,7 @@ def test_the_processed_modes_are_exactly_the_wheels_non_raw_ones():
 
 
 def test_the_blanket_logit_processor_refusal_is_gone():
-    """V11: under ``raw_logprobs`` a processor changes which token is SAMPLED, not what is REPORTED.
-
-    The sampled token is an input to the trainer, not a number it has to reproduce. Only the grammar
-    bitmask -- applied to ``logits`` in the runner, before the sampler -- corrupts the returned
-    logprob, and it is refused on its own.
-    """
+    """Raw logprobs must remain independent of sampling-only logit processors."""
     vc = _vc()
     vc.model_config.logits_processors = ["my.pkg.MyLogitsProcessor"]
     assert install_refusals(vc, _rc(), CFG_HYBRID_MOE) == []
@@ -260,11 +236,7 @@ def _non_gdn_refusals(out):
 
 
 def test_the_mamba_lattice_conditions_on_prefix_caching():
-    """V11's headline reversal, and the two conditions it comes with.
-
-    The GDN state machine's answer is filtered out here and asserted separately below: it depends on
-    which GDN kernel composition the process is configured for, and this test is about the lattice.
-    """
+    """Validate the Mamba cache layout required by prefix caching."""
     assert _non_gdn_refusals(install_refusals(_prefix_cached(), _rc(), CFG_HYBRID_MOE)) == []
     # chunked prefill on its own, no prefix caching: no lattice condition applies at all.
     chunked_only = _vc(**{"scheduler_config.enable_chunked_prefill": True})
@@ -280,19 +252,8 @@ def test_the_mamba_lattice_conditions_on_prefix_caching():
 
 
 def test_the_gdn_state_machine_still_owns_prefix_caching_over_gdn_rows(monkeypatch):
-    """``install_refusals`` no longer refuses the FEATURE; it asks the state machine, and forwards.
-
-    Before V11 this call passed ``enable_prefix_caching: False`` as a literal, so the state machine
-    was never actually asked. It is asked now, and its answer depends on the GDN composition:
-
-    * cpr (the default) redefines ``ssm_state[slot]`` as the state at the last CHUNK BOUNDARY, which
-      a reused prefix does not land on -- refused;
-    * recurrent + native kernels + native state resumes from vLLM's own state blocks at any token
-      boundary -- admitted.
-    """
-    # A third composition exists (ops/gdn/gdn_sm90, which the arch selects on sm90) and refuses both
-    # ISOEXEC_GDN_KERNEL=recurrent and ISOEXEC_GDN_NATIVE_STATE=1 by name; the module fixture holds it
-    # off. Its own refusals are pinned by ops/gdn/gdn_sm90/tests/test_gdn_sm90_state_cpu.py.
+    """Delegate GDN prefix-cache compatibility to the recurrent state implementation."""
+    # Isolate the alternative GDN composition from the SM90-only configuration in this fixture.
     monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
     monkeypatch.setenv("ISOEXEC_GDN_CHUNKED_PREFILL", "1")
     cpr = install_refusals(_prefix_cached(), _rc(), CFG_HYBRID_MOE)
@@ -305,12 +266,7 @@ def test_the_gdn_state_machine_still_owns_prefix_caching_over_gdn_rows(monkeypat
 
 
 def test_prefix_caching_over_attention_only_rows_needs_no_mamba_lattice(monkeypatch):
-    """No GDN rows: no state to resume, no lattice to pick, and the GDN state machine is not asked.
-
-    Under cpr -- the composition that refuses prefix caching for a hybrid model -- an attention-only
-    model is still admitted, which is what makes the attention-only tiny the first checkpoint the
-    prefix-cache L3 case lands on.
-    """
+    """Attention-only prefix caching must not require a GDN state layout."""
     monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
     vc = _vc(**{"cache_config.enable_prefix_caching": True})
     assert install_refusals(vc, _rc(), CFG_ATTENTION_ONLY) == []
@@ -408,10 +364,7 @@ def test_dense_engine_data_parallel_is_admitted_only_with_the_declared_flag(monk
 
 
 def test_async_scheduling_is_not_read_at_all():
-    """V12: it reorders when the scheduler builds the next step's input, not what a kernel computes.
-
-    The fixture's ``scheduler_config`` has no ``async_scheduling`` attribute, so a read would raise.
-    """
+    """Async scheduling must not alter numerical compatibility checks."""
     vc = _vc()
     assert not hasattr(vc.scheduler_config, "async_scheduling")
     assert install_refusals(vc, _rc(), CFG_HYBRID_MOE) == []
@@ -428,8 +381,7 @@ def test_run_config_refusals():
     assert any("must equal data_parallel_size x tensor_parallel_size" in r for r in reasons)
     assert any("needs a model with MoE rows" in r for r in reasons)
     assert any("host" in r for r in install_refusals(_vc(), _rc(host="sglang")))
-    # A RunConfig pinned against a different deployment than the engine actually resolved. The
-    # comparison is regime-vs-regime now (both sides off `cudagraph_mode`), not regime-vs-enforce_eager.
+    # Reject differences between requested and resolved engine settings.
     assert any(
         "disagrees with the regime this engine resolved" in r
         for r in install_refusals(_vc(cudagraph_mode="FULL_DECODE_ONLY"), _rc(capture_regime="none"))
@@ -441,13 +393,7 @@ def test_run_config_refusals():
 
 
 def test_full_capture_is_admitted():
-    """The veto this whole change exists to lift.
-
-    A non-eager build used to collect TWO refusals unconditionally -- "phase 1 of the unified-model
-    host is enforce_eager only" and "capture_regime='cudagraph'; phase 1 admits only 'none'" -- so no
-    vLLM configuration whatsoever could host the model with graphs. FULL / FULL_DECODE_ONLY need no
-    compilation, so the captured graph replays the instruction stream the eager pass emitted.
-    """
+    """Allow supported full CUDA graph capture."""
     for mode in ("FULL", "FULL_DECODE_ONLY"):
         vc = _vc(cudagraph_mode=mode)
         rc = run_config_from_vllm(vc)
@@ -456,12 +402,7 @@ def test_full_capture_is_admitted():
 
 
 def test_piecewise_capture_is_refused_for_the_compiler_not_the_capture():
-    """PIECEWISE is the one mode refused, and for a numerics reason rather than a phase one.
-
-    vLLM: "piecewise cudagraphs require piecewise compilation (mode=VLLM_COMPILE and non-empty
-    splitting_ops), full cudagraphs are supported with and without compilation". VLLM_COMPILE puts
-    Inductor between the contracted op bindings and the GPU.
-    """
+    """Reject piecewise capture because it changes the compiler's numerical path."""
     for mode in ("PIECEWISE", "FULL_AND_PIECEWISE"):
         vc = _vc(cudagraph_mode=mode)
         rc = run_config_from_vllm(vc)
@@ -476,14 +417,7 @@ def test_eager_is_still_admitted():
 
 
 def test_no_enforce_eager_is_read_off_the_config():
-    """M7 V13: the regime comes from ``cudagraph_mode`` ONLY.
-
-    The cross-check this replaced (``enforce_eager != (regime == 'none')``) compared a value against
-    itself: ``capture_regime_from_vllm`` had already derived the regime from the mode vLLM resolved,
-    and vLLM resolves ``enforce_eager=True`` into ``cudagraph_mode=NONE`` before either read. These
-    configs have no ``enforce_eager`` attribute at all, so a surviving read raises ``AttributeError``
-    rather than quietly defaulting to the old answer.
-    """
+    """Derive capture mode from the resolved CUDA graph configuration."""
     for mode, regime in (("NONE", "none"), ("FULL_DECODE_ONLY", "full"), ("FULL", "full")):
         vc = _vc(cudagraph_mode=mode)
         assert not hasattr(vc.model_config, "enforce_eager")

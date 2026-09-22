@@ -43,11 +43,7 @@ def resolve(cfg):
             "trainer.enable_isoexec=true with full comparison requires "
             "trainer.recompute_old_logprobs_per_minibatch=true so the driver's exact call plan matches native prescore"
         )
-    # Engine expert parallelism is this host's OWN dispatch over the engine's data-parallel ranks (the
-    # vLLM host forces vLLM's enable_expert_parallel off and refuses it): the one degree it can host is
-    # DP x TP with DP > 1. The model-dependent half (MoE rows, eager, one stage) is the engine host's
-    # install refusals. Both full broadcast and colocated local streams carry this shape; local
-    # streams bind their TP/EP destination to the live worker's GPU UUID before extraction.
+    # IsoExec owns engine expert dispatch across DP and TP groups.
     engine_ep = engine.expert_parallel_size
     if not isinstance(engine_ep, int) or isinstance(engine_ep, bool) or engine_ep < 1:
         raise ValueError(f"generator.inference_engine.expert_parallel_size must be a positive integer, got {engine_ep!r}")
@@ -60,20 +56,13 @@ def resolve(cfg):
             f"tensor_parallel_size with data_parallel_size > 1, got expert_parallel_size={engine_ep}, "
             f"data_parallel_size={engine.data_parallel_size}, tensor_parallel_size={engine.tensor_parallel_size}"
         )
-    # Trainer pipeline parallelism is NOT pinned here: it is admitted per mesh by
-    # ``integrations/skyrl/megatron.validate_mesh`` (which sees the live mpu state) and per model by the
-    # Megatron host (A40: a tied embedding/head across stages refuses). A blanket ``== 1`` at this
-    # level refused every PP composition before either of them could be asked.
-    # Engine pipeline parallelism is admitted by the engine host itself (runtimes/vllm install
-    # refusals: untied head, one decoder row per stage at least, no draft model) and by the topology
-    # check; here it only has to be a sane degree.
+    # Validate pipeline parallelism against the live mesh and model capabilities.
     engine_pp = engine.pipeline_parallel_size
     if not isinstance(engine_pp, int) or isinstance(engine_pp, bool) or engine_pp < 1:
         raise ValueError(
             f"generator.inference_engine.pipeline_parallel_size must be a positive integer, got {engine_pp!r}"
         )
-    # Context parallelism: degree 1 or 2 (``megatron.validate_mesh`` and the Placement say why); the
-    # model-dependent half -- dense softmax-attention rows only -- is judged by shard() on the rows.
+    # Validate both the CP degree and the model's supported row types.
     cp = trainer.policy.megatron_config.context_parallel_size
     if cp not in (1, 2) or isinstance(cp, bool):
         raise ValueError(

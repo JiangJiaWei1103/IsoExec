@@ -1,16 +1,4 @@
-"""``Stack``: embed -> blocks -> final_norm, with ``compute_logits`` SEPARATE (design 00 section 2.2,
-A25). ``build_unified_model(cfg, table)`` constructs it on ``torch.device("meta")`` at full logical
-shapes; ``named_parameters()`` are exactly the logical FQNs of ``vocabulary.py`` (checked at
-construction).
-
-Ops the stack itself calls: ``embed.lookup``, ``norms.rms.final``, ``logprobs.head``,
-``logprobs.log_softmax``, ``logprobs.lm_head_slice``; every block resolves its own. ``bind(table)``
-re-resolves the whole tree -- ``shard()`` calls it once the placement's collectives are in the table.
-``forward(h, seq, aux)`` threads the trainer's aux dict (or ``None`` on an engine) through the blocks.
-
-MTP rows (v1): their parameters are built (so weights load and sync) but ``forward`` does not run
-them -- the oracle drops MTP; ``mtp_hidden`` is None.
-"""
+"""Model stack with separate embedding, decoder, head, and logprob operations."""
 
 from __future__ import annotations
 
@@ -96,10 +84,7 @@ class _LM(nn.Module):
 
 
 class Stack(nn.Module):
-    """The RUNTIME-FACING surface over a ``ModelConfig``: embed / forward / compute_logits /
-    compute_logprobs / positions_fn. What a host needs in order to PLAN is not here --
-    ``schema.kinds.regions(cfg, prof)``, ``spans(cfg, prof)`` and ``common.state.state_specs(cfg)``
-    answer before a model exists (A47)."""
+    """Expose model execution and logprob computation to runtime adapters."""
 
     def __init__(self, cfg: ModelConfig, table: OpTable, *, device: torch.device | str) -> None:
         super().__init__()
@@ -107,9 +92,7 @@ class Stack(nn.Module):
         if not isinstance(table, OpTable):
             raise TypeError(f"the unified model takes an OpTable, got {type(table).__name__}")
         self.cfg, self.eps = cfg, cfg.rms_eps
-        # The ONE rope angle table this model's softmax rows share (None for a model with no softmax
-        # row). Resolved here, at build, so a config whose rows disagreed REFUSES rather than
-        # silently recomputing per row -- see common/rope.py::stack_rope_tables.
+        # Share one validated rotary table across the model's attention rows.
         self.rope_tables = stack_rope_tables(cfg)
         self.lm = _LM(cfg, table, device)
         self.mtp = nn.ModuleList()
@@ -127,9 +110,7 @@ class Stack(nn.Module):
 
     def _bind_stack(self, table: OpTable) -> None:
         self.ops = table
-        # The head GEMM is COLUMN-parallel over the (padded) vocab, so this rank's dx w.r.t. the
-        # final hidden state is one term of a sum over the vocab blocks. ``identity`` at TP=1 and on
-        # engines; a placement installs the fixed-tree SUM backward.
+        # The vocabulary-sharded head needs a fixed-tree sum of its partial input gradients.
         self.tp_copy = table[TP_COPY].fn if TP_COPY in table else identity
         self.embed_fn = require(table, "embed.lookup", "lm.embed")
         check_convention(table, "norms.rms.final", self.cfg.norm)
@@ -162,10 +143,7 @@ class Stack(nn.Module):
         self, inputs_embeds: torch.Tensor, seq: SequenceContext, aux: dict[str, torch.Tensor] | None = None
     ) -> ForwardOutput:
         h = inputs_embeds
-        # The forward's rope angle table, computed ONCE here and carried on ``seq`` (mutating the
-        # field once per forward is the documented contract -- schema/sequence.py). A host that
-        # drives the layer loop itself instead of calling this method gets the same table from the
-        # first ``Attention.forward``; both go through ``ensure_rope_freqs``.
+        # Compute rotary frequencies once per forward and carry them in the sequence context.
         if self.rope_tables is not None:
             ensure_rope_freqs(seq, self.rope_tables)
         for layer in self.lm.layers:
@@ -174,31 +152,12 @@ class Stack(nn.Module):
         return ForwardOutput(hidden=h, aux=aux if aux is not None else {}, telemetry={}, mtp_hidden=None)
 
     def compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """``[rows, vocab]`` fp32 logits over the rows the CALLER hands in: the head GEMM in the
-        binding's declared out dtype, upcast to fp32 (frozen region out, A36), with the padding
-        columns dropped.
-
-        Row selection is the caller's, not this method's (design section 3.1): vLLM slices the sampled
-        rows with its own ``logits_indices`` before it calls, SGLang's ``LogitsProcessor`` prunes
-        before it calls, and a trainer hands in every row. ``logprobs.lm_head_slice`` is the
-        registered NAME of that site-asymmetry -- ``identity`` on the trainer, ``sampled_rows`` on an
-        engine -- and both impls are pure functions of ``hidden``; neither has ever read a
-        ``SequenceContext``, which is why the argument is gone."""
+        """Compute FP32 logits for the requested rows and remove vocabulary padding."""
         h = self.lm_head_slice_fn(hidden)
         return self.trim_to_vocab(self.head_output(h).to(torch.float32))
 
     def trim_to_vocab(self, logits: torch.Tensor) -> torch.Tensor:
-        """Drop the head's padding columns: ``compute_logits`` returns ``vocab`` columns, never
-        ``padded_vocab``.
-
-        The head is built at ``padded_vocab`` rows so its GEMM has a friendly width and so a TP group
-        divides it evenly; the rows beyond ``vocab`` are not tokens. Leaving them in would put them in
-        the softmax normalizer of every logprob, which is why the two engine hosts used to rewrite the
-        CONFIG (``COMPARE_AT_UNPADDED_VOCAB``) to build an unpadded head instead. Truncating here says
-        the same thing once, at the boundary that owns it, and does it identically on every host.
-
-        No shipped config is padded (248320 and 2048 are both multiples of 128), so this is the
-        identity today and moves no bits."""
+        """Drop the head's padding columns: `compute_logits` returns `vocab` columns, never `padded_vocab`."""
         v = self.cfg.vocab
         return logits if logits.shape[-1] == v else logits[..., :v]
 
@@ -213,10 +172,7 @@ class Stack(nn.Module):
         return self.final_norm_fn(h, self.lm.final_norm.weight, self.eps)
 
     def compute_logprobs(self, logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0):
-        """``logprobs.log_softmax`` on ``logits / T`` BEFORE any truncation (A25).
-
-        The divide itself is ``temperature_divide`` -- see there for why the Python-scalar form is a
-        different number from the one both engines' samplers produce."""
+        """`logprobs.log_softmax` on `logits / T` before any truncation."""
         return self.log_softmax_fn(logits_fp32, targets, temperature)
 
     def positions_fn(self, token_ids, grid_thw=None) -> torch.Tensor:
@@ -232,20 +188,7 @@ class Stack(nn.Module):
 
 
 def temperature_divide(logits_fp32: torch.Tensor, temperature: float) -> torch.Tensor:
-    """``logits / T`` the way BOTH engines' samplers do it: by a float32 TENSOR, never a Python float.
-
-    torch lowers ``tensor / <python float>`` to a multiply by the reciprocal and ``tensor / <tensor>`` to
-    a true divide, and the two are NOT bitwise equal -- ~1 in 10 fp32 logits differs by one ULP. The
-    engines both divide by a ``[B, 1]`` float32 tensor (SGLang ``sampler.py:220``
-    ``logits.div_(sampling_info.temperatures)``, built at ``sampling_batch_info.py:94`` with
-    ``dtype=torch.float``; vLLM ``Sampler.apply_temperature`` -> ``logits.div_(temp)``), so a trainer that
-    divides by the Python float disagrees with the rollout at every temperature except 1.0 -- which is
-    exactly the temperature every gate ran at, so nothing saw it until ``gate_sglang_engine``'s temperature
-    case (M7-S3). A 0-dim CUDA float32 tensor is bitwise-equal to the engines' ``[B, 1]`` broadcast:
-    elementwise division does not depend on the divisor's shape, only on its being a tensor.
-
-    T == 1.0 short-circuits: both forms are the identity there, and returning the input keeps its storage.
-    """
+    """Divide by an FP32 tensor temperature; scalar reciprocal multiplication changes bits."""
     if temperature == 1.0:
         return logits_fp32
     return logits_fp32 / torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
@@ -261,11 +204,7 @@ def _positions_for_lengths(lengths, device) -> torch.Tensor:
 
 
 def positions_fn(token_ids, grid_thw=None) -> torch.Tensor:
-    """Pure text positions, flattened in sequence order; input token values are unchanged.
-
-    A one-dimensional tensor is one sequence; a two-dimensional tensor is a rectangular batch.
-    A tuple/list of one-dimensional tensors represents an explicitly packed ragged batch.
-    """
+    """Pure text positions, flattened in sequence order; input token values are unchanged."""
     if grid_thw is not None:
         raise ValueError("grid_thw: visual token markers are not declared; pass explicit [3,T] SequenceContext.positions")
     if isinstance(token_ids, torch.Tensor):

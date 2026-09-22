@@ -1,11 +1,4 @@
-"""Real P2P/NCCL tree-kernel regression for sequence reduce-scatter transport.
-
-Run with ``python -m torch.distributed.run --standalone --nproc_per_node=4
-isoexec/ops/collectives/tests/rs_bf16_wire_gpu.py``. Compares integer views of
-all outputs against the previous fp32-wire expression, including signed zeros,
-large exponent differences and cancellation. Interleaved AR/RS/gather calls
-also stress the shared input-buffer lifetime. No model or checkpoint is needed.
-"""
+"""Real P2P/NCCL tree-kernel regression for sequence reduce-scatter transport."""
 
 from __future__ import annotations
 

@@ -60,22 +60,15 @@ def validate_full_distribution_config(cfg):
         (trainer.algorithm.dynamic_sampling.type is None, "no dynamic sampling"),
         (trainer.policy.model.lora.rank == 0, "no LoRA"),
         (placement.policy_num_nodes == 1, "a single policy node"),
-        # -- trainer mesh: TP x PP divides the policy GPUs and the rest is dense data parallelism. Every
-        # last-stage rank scores rows: DP replicas their own samples, TP ranks their own vocabulary slice;
-        # pipeline stages other than the last hold no head and compare nothing.
+        # Require TP and PP to divide the available policy GPUs.
         (
             dense_dp >= 1,
             f"tensor x pipeline x context parallel size ({tp} x {pp} x {cp}) dividing the {policy_gpus} policy GPUs",
         ),
-        # IsoExec runs context parallelism at degree 2 on dense softmax-attention models (every CP rank
-        # scores the rows whose predictor token it holds; the ranks' rows are disjoint and tile the
-        # batch). The model-dependent half is refused by IsoExec at build, where the rows are known.
+        # CP=2 is supported for dense attention; each rank scores its own predictor-token rows.
         (cp in (1, 2), "context_parallel_size in (1, 2)"),
         (cp == 1 or ep == 1, "expert_model_parallel_size=1 under context parallelism"),
-        # IsoExec's expert mesh at expert TP 1: every TP rank owns experts, so an EP group is a union of
-        # WHOLE TP groups that tile TP x dense DP. EP = TP x dense DP is one replica per expert shard;
-        # a smaller such EP leaves TP x DP / EP replicas (expert data parallelism), which IsoExec
-        # admits only inside its own qualification run.
+        # Expert groups must contain whole TP groups and tile the dense TP/DP mesh.
         (
             ep == 1
             or (
@@ -101,17 +94,13 @@ def validate_full_distribution_config(cfg):
         # -- engines
         (engine.run_engines_locally, "inference_engine.run_engines_locally=true"),
         (not engine.enable_pd, "no prefill/decode disaggregation"),
-        # Engine pipeline stages are admitted by the IsoExec engine host itself (a stage is a contiguous
-        # slice of the model; the stream crosses the boundary as bytes and only the last stage serves
-        # rows). Every engine worker -- any TP rank of any stage -- still receives the weight stream.
+        # The engine host validates pipeline stage ownership and residual-stream transfers.
         (
             isinstance(engine.pipeline_parallel_size, int)
             and engine.pipeline_parallel_size >= 1,
             "inference_engine.pipeline_parallel_size >= 1",
         ),
-        # Engine expert parallelism is IsoExec's own dispatch over the engine's data-parallel ranks (vLLM's
-        # all2all stays off; IsoExec forces enable_expert_parallel=False and carries the degree itself): the
-        # only shape it hosts is EP = data_parallel_size x tensor_parallel_size with DP > 1.
+        # Use host-owned engine EP across DP and TP; keep vLLM's own dispatch disabled.
         (
             engine.expert_parallel_size == 1
             or (
@@ -136,11 +125,7 @@ def validate_full_distribution_config(cfg):
         ),
     ]
     if placement.colocate_all:
-        # Colocated weight sync is CUDA IPC keyed by GPU: every engine worker opens the buffer of the
-        # trainer rank that shares its GPU, and every trainer rank publishes the whole model (TP gathers,
-        # pipeline stages are completed, DP replicas are whole), resharded for the engine TP/EP ranks
-        # verified on its GPU. The engines may occupy any PREFIX of the
-        # policy GPUs; a strict subset needs placement.asymmetric_colocation.
+        # Pair colocated engine and trainer ranks by GPU, then reshard the complete model for that destination.
         requirements += [
             (
                 engine_gpus <= policy_gpus,
@@ -161,8 +146,7 @@ def validate_full_distribution_config(cfg):
             ),
         ]
     else:
-        # Non-colocated: trainer rank 0 broadcasts full logical tensors over NCCL; every engine rank
-        # slices its own shard, so tensor-parallel or replicated engines are served by any trainer mesh.
+        # Broadcast full logical weights from trainer rank zero; each remote engine extracts its own shard.
         requirements += [
             (
                 engine.weight_sync_backend == "nccl",

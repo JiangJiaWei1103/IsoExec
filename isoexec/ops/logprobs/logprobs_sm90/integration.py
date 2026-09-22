@@ -1,16 +1,4 @@
-"""Host adapters for the SM90 logprobs kernels, selected by ``ops/_dispatch`` (arch ``sm90``).
-
-The v1 recipe is a different fp32 function than ATen, so both runtimes switch together. Every host
-call site -- the trainer binding, ``runtimes/vllm/wrapper.py``, the vLLM sampler hooks and SGLang --
-calls :func:`full_logprobs` / :func:`sampled_logprobs` directly. Both return ``None`` to DECLINE a
-layout they do not serve. The optional ``reference`` argument is not evaluated: adapter calls add
-no comparison, collective or latch. Callers retain their existing decline handling. A non-CUDA tensor
-declines, and a CUDA host whose arch is not ``sm90`` refused at the arch seam.
-
-:func:`bind` is the table half: it retags ``logprobs.log_softmax`` on BOTH hosts so the execution
-digest names the recipe that runs, so a pair that resolved it differently refuses.
-
-"""
+"""Host adapters for the SM90 logprobs kernels, selected by `ops/_dispatch` (arch `sm90`)."""
 
 from __future__ import annotations
 
@@ -63,11 +51,7 @@ def sampled_logprobs(logits, target, *, vocab_start_index, vocab_end_index, grou
 
 @torch.no_grad()
 def full_logprobs_for_check(logits_fp32):
-    """Observe already-tempered rows using the production recipe, without counting a serve.
-
-    The SM90 provider has no legacy probe/admission cache. Its supported layouts are checked by
-    the kernel API; engagement remains evidence from production adapter calls only.
-    """
+    """Observe already-tempered rows using the production recipe, without counting a serve."""
     if logits_fp32.ndim != 2:
         raise RuntimeError("logprobs check observer requires a non-empty [N, V_local] matrix")
     return full_logprobs_for_check_sharded(
@@ -103,23 +87,7 @@ PINS = {"leaves": ops.LEAVES, "strip": ops.STRIP, "lanes": ops.LANES, "accum": "
 
 
 def bind(entries: dict, cfg=None) -> None:
-    """Retag ``logprobs.log_softmax`` on a host table IN PLACE (call through ``ops/_dispatch``).
-
-    The CALLABLE is left alone: both hosts' bindings already call this module's adapters. What this
-    adds is the LEDGER --
-    ``OpBinding.impl_id`` is the string ``record_installs`` attests and ``checks/execution`` digests,
-    so leaving it at ``aten_reference`` would attest ATen in a process running the online leaf-8
-    recipe. Binding it here also makes the switch a CROSS-HOST one: the trainer
-    and the engine both reach this through ``bind_arch_impls``, so the execution digest REFUSES a pair
-    that resolved the family differently.
-
-    ``cfg`` is accepted and unused, so the seam calls every family's ``bind`` the same way.
-
-    Vocabulary support is NOT checked here: the head width is ``cfg.padded_vocab`` but the operand a
-    rank actually hands the kernel depends on the placement (``shard()`` has not run yet at bind
-    time) and on whether the caller gathered first. ``ops.supports`` is enforced per call by the
-    adapters above, which DECLINE rather than serve different bits.
-    """
+    """Bind the architecture-selected log-softmax implementation to a host table."""
     from ....common.bindings import OpBinding
 
     b = entries.get("logprobs.log_softmax")

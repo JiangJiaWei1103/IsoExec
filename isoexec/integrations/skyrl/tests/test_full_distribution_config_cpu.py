@@ -272,8 +272,7 @@ def test_full_mode_admits_expert_parallel_trainer_only_with_asymmetric_colocatio
     cfg.trainer.placement.asymmetric_colocation = True
     validate_logprob_comparison(cfg)
 
-    # EP spans exactly the policy GPUs (IsoExec: EP = TP x dense DP, expert TP 1); TP may be 1
-    # (dense-DP replicas) or the policy GPUs (one TP group whose ranks are also the expert owners).
+    # Expert owners tile the policy mesh at expert TP=1.
     cfg.trainer.policy.megatron_config.tensor_model_parallel_size = 2
     validate_logprob_comparison(cfg)
     cfg.trainer.policy.megatron_config.tensor_model_parallel_size = 1

@@ -1,33 +1,4 @@
-"""vLLM host for the unified model: ``UnifiedModelVLLMWrapper`` (design 04 section 2).
-
-Successor to ``gptmodel_vllm.GPTModelVLLMWrapper`` -- the SAME seams, our model inside:
-
-* **Construction** on ``torch.device("meta")`` from the checkpoint's own ``config.json`` through
-  ``models/qwen3_5_35b_a3b.import_hf``; the OpTable is the reference host's (``runtimes/eager/host.py``:
-  the production trainer's kernels, so the engine runs the trainer's numerics everywhere) with exactly
-  the two engine seams rebound per layer: ``attention.core.gqa`` -> vLLM paged attention through the
-  CUSTOM varlen-ns1 backend (``PagedAttentionBinding``), and ``gdn.core`` (subsuming ``conv.short`` /
-  ``gdn.l2norm`` / ``gdn.gating``) -> the cpr state machine the old engine runs (``gdn_cpr_state`` +
-  ``gdn_engine_patch``, REUSED: chunk phase anchored at per-request position 0, A28).
-* **Materialize + load** through M4's ``runtimes/parallel.py::shard(model, Placement(tp=vLLM TP group, ep=1))``
-  -- meta -> sharded, materialized, LOADED (dialect map o recipes o ShardAxis slice), with the contracted
-  collectives installed; the worker world is the TP group (A8). vLLM's own weight iterator is left
-  unconsumed (the model is already loaded); logical names (native sync) copy into the live parameters.
-* **Contract** through M3's generic ``models/build_contract.py::build_contract(config, run_config,
-  registry)`` with cases {engine_prefill, engine_decode}; the built contract is installed as THE process
-  contract so the ledger arms against it; handshake via ``handshake_for`` + toolchain fingerprint.
-* **Refusals at install** (schema section 8 / 04 section 7): unmerged LoRA (A31), logit processors
-  (A30), post-truncation logprob modes (A25), prefix caching (v1), speculative decoding, engine DP/PP
-  (A8: worker world == TP group), piecewise capture (it needs Inductor), non-bf16 KV (A36).
-* **Sampler pins** stay the existing ones (``patch_vllm_sampler_logprobs_rowinv`` -- the V1
-  ``Sampler.compute_logprobs`` site is the live producer of prompt AND sampled logprobs -- and
-  ``patch_vllm_sampler_temperature``); ``compute_logits`` is the model's own head chain.
-
-The host is configured by ``RunConfig`` (schema section 12), derived from the vLLM config or supplied via
-``configure(run_config)``; the ONLY env reads are the existing kernel installers' own flags (applied
-with setdefault by the reference host's ``install_trainer_kernels``). Importing this module has no
-side effects (A20); vLLM's string registration imports it lazily in each worker.
-"""
+"""vLLM host for the unified model: `UnifiedModelVLLMWrapper`."""
 
 from __future__ import annotations
 
@@ -111,12 +82,7 @@ def configure(run_config: RunConfig | None) -> None:
     _RUN_CONFIG_OVERRIDE = run_config
 
 
-#: vLLM's ``CUDAGraphMode`` -> the contract's ``RUN_CAPTURE_REGIMES`` member. vLLM is the authority on
-#: which mode it runs; this table is the translation, and it is the only place in the tree that names a
-#: vLLM capture mode. ``FULL_DECODE_ONLY = (FULL, NONE)`` replays a full graph for pure-decode batches
-#: and runs mixed ones eagerly, so its regime is ``full``: the regime names WHICH KIND of graph is
-#: replayed, not how many batch shapes reach it. Any mode with a PIECEWISE half maps to ``piecewise``,
-#: the stronger constraint of the two.
+#: Translate vLLM's resolved graph mode into the shared capture vocabulary.
 VLLM_CUDAGRAPH_MODE_TO_REGIME = {
     "NONE": "none",
     "FULL": "full",
@@ -127,20 +93,7 @@ VLLM_CUDAGRAPH_MODE_TO_REGIME = {
 
 
 def capture_regime_from_vllm(vllm_config) -> str:
-    """vLLM's resolved capture mode as a ``RUN_CAPTURE_REGIMES`` member.
-
-    ``compilation_config.cudagraph_mode`` is the ONLY input. It is what vLLM dispatches on
-    (``gpu_model_runner``), and ``VllmConfig.__post_init__`` always leaves it a resolved
-    ``CUDAGraphMode`` member: the optimization level supplies the default
-    (``_apply_optimization_level_defaults``, vllm/config/vllm.py:1134), ``enforce_eager=True`` is
-    folded into ``CUDAGraphMode.NONE`` there (``:1044-1045`` and again ``:1256-1259``), and a
-    piecewise mode without piecewise compilation is downgraded (``:1142-1153``). So a second read of
-    ``enforce_eager`` could only restate the same fact one resolution step earlier -- and one step
-    less true, since every downgrade above happens *after* it.
-
-    An unknown mode refuses rather than defaulting: a mode this adapter cannot name is a mode it
-    cannot carry replay evidence for.
-    """
+    """Return the capture regime selected by vLLM's resolved configuration."""
     name = vllm_config.compilation_config.cudagraph_mode.name
     try:
         return VLLM_CUDAGRAPH_MODE_TO_REGIME[name]
@@ -159,13 +112,7 @@ def owned_engine_ep(vllm_config) -> int:
 
 
 def engine_ep_rank_refusal(ep: int, dp: int, tp: int, dp_rank: int, tp_rank: int, ep_world: int, ep_rank: int) -> str | None:
-    """Why vLLM's live EP group cannot carry this host's dispatch, or ``None``.
-
-    The dispatch numbers expert owners by EP-group rank and cuts a DP rank's TP-replicated tokens over
-    its TP ranks, so the group must be exactly ``DP x TP`` ranks ordered DP-major, TP-minor -- which is
-    how vLLM 0.28 builds it (``parallel_state.py``: ``all_ranks.transpose(1, 2).reshape(-1, dp*pcp*tp)``).
-    Checked against the live group before any collective, because a reordered group would route every
-    token to a rank that does not hold its expert."""
+    """Reject EP groups whose rank order does not match expert dispatch ownership."""
     if ep != dp * tp:
         return f"engine expert parallelism: ep={ep} must equal data_parallel_size x tensor_parallel_size = {dp * tp}"
     if ep_world != ep:
@@ -182,9 +129,7 @@ def run_config_from_vllm(vllm_config) -> RunConfig:
     """The RunConfig the vLLM deployment implies (no env reads)."""
     par = vllm_config.parallel_config
     tp = int(getattr(par, "tensor_parallel_size", 1) or 1)
-    # Expert parallelism OWNED by this host (Placement.ep over vLLM's EP group; vLLM's own switch is
-    # off and refused): at EP>1 every rank owns whole experts (expert TP 1) and the EP group spans the
-    # engine's DP ranks, so the spec carries that DP degree. At EP=1 nothing changes.
+    # Use host-owned EP with whole experts and an explicit engine DP degree.
     ep = owned_engine_ep(vllm_config)
     dp = int(getattr(par, "data_parallel_size", 1) or 1) if ep > 1 else 1
     return RunConfig(
@@ -228,37 +173,21 @@ def model_config_for(model_path: str) -> ModelConfig:
     return cfg
 
 
-# ======================================================================================================
-# install-time refusals
-# ======================================================================================================
+# Deployment compatibility checks.
 
 
-#: The two ``LogprobsMode`` members that make the returned logprob a DIFFERENT number from
-#: ``log_softmax(logits)``: vLLM computes them after ``apply_logits_processors`` and after
-#: ``apply_temperature`` (``v1/sample/sampler.py``), so a grammar mask or a top-k truncation is
-#: already in the value. Named by literal rather than imported: the pinned wheel has no
-#: ``PROCESSED_LOGPROBS_MODES`` tuple (it landed after this wheel), and an import of one would be an
-#: ``ImportError`` at install rather than a refusal.
+#: Processed logprob modes include sampling transformations and violate the raw-logprob contract.
 PROCESSED_LOGPROBS_MODES = ("processed_logits", "processed_logprobs")
 
-#: The mode this host asks for, and the only one whose returned value is the contract's logprob.
-#: ``raw_logits`` is pre-processor too, but it is not a logprob at all -- nothing normalizes it -- so
-#: the gate's comparison against ``trainer_score`` would be comparing two different quantities.
+#: Require normalized raw logprobs; raw logits are not interchangeable.
 ADMITTED_LOGPROBS_MODE = "raw_logprobs"
 
-#: ``speculative_config.method`` values whose runner asks the model for Eagle3-style AUXILIARY hidden
-#: states (``gpu_model_runner.py:595-612`` sets ``use_aux_hidden_state_outputs``, and ``:4285-4287``
-#: then unpacks ``forward``'s return as a 2-tuple). Our ``forward`` returns one tensor; a deployment
-#: that asked for these would get a TypeError deep in the runner rather than a refusal here.
+#: Identify speculative methods requiring unsupported auxiliary hidden-state outputs.
 AUX_HIDDEN_STATE_SPEC_METHODS = ("eagle3", "dflash", "extract_hidden_states")
 
 
 def _model_row_kinds(cfg: ModelConfig | None) -> tuple[bool | None, bool | None]:
-    """``(has GDN rows, has MoE rows)`` -- or ``(None, None)`` when the caller could not supply a config.
-
-    ``None`` is not "no": every refusal that reads these treats an unknown answer as the refusing one,
-    because the alternative is a deployment admitted on a fact nobody checked.
-    """
+    """Detect GDN and MoE rows; return unknown values when configuration is unavailable."""
     if cfg is None:
         return None, None
     rows = decoder_rows(cfg)
@@ -267,10 +196,7 @@ def _model_row_kinds(cfg: ModelConfig | None) -> tuple[bool | None, bool | None]
 
 
 def logits_gather_mode() -> str:
-    """How vLLM's LogitsProcessor assembles the full vocabulary row at TP>1: ``"all_gather"`` (every
-    rank holds the complete row, ``current_platform.use_all_gather()``), ``"gather"`` (rank 0 only),
-    or ``"unavailable"`` when vLLM cannot be imported (a CPU harness). A platform method, not a
-    config field, so it is read here and never defaulted inside a refusal."""
+    """Report whether vLLM gathers logits onto every rank, rank zero, or neither."""
     try:
         from vllm.platforms import current_platform
     except ImportError:
@@ -279,37 +205,7 @@ def logits_gather_mode() -> str:
 
 
 def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None = None) -> list[str]:
-    """Every reason this deployment may NOT host the unified model under the contract; empty = admit.
-
-    Every vLLM config field is read as a plain attribute, never through a ``getattr`` default: a
-    refusal that defaults is a refusal upstream can delete by renaming a field, silently (check 8
-    rule 3, ``checks/lint.refusal_field_violations``). An ``AttributeError`` here is the correct,
-    loud answer to "vLLM renamed the knob this refusal is about". Every name is pinned against the
-    live wheel by ``tests/test_refusal_fields_cpu.py``.
-
-    ``cfg`` is the canonical ``ModelConfig``; the two refusals that depend on which ROWS the model has
-    (spec decode over GDN state, engine DP over a fixed-order expert combine) refuse when it is
-    absent rather than admit.
-
-    **Admitted here, and each is a deliberate reversal:**
-
-    * ``enable_prefix_caching``. Design section 3.1: allowed, with ``mamba_cache_mode="align"`` --
-      vLLM's joint lattice for a hybrid model -- which vLLM itself resolves from the model's
-      ``supports_mamba_prefix_caching`` (False for this host) and which requires chunked prefill
-      (``models/config.py:370-372`` asserts it). What this function checks is that the resolution
-      landed where the contract needs it, not that the feature is off.
-    * ``enable_chunked_prefill``. The cpr chain resumes a continuation chunk from the carried state;
-      ``gdn_engine_patch.assert_engine_args_compatible`` owns that judgement and still runs.
-    * **logit processors generally.** The blanket refusal was over-broad: under
-      ``logprobs_mode="raw_logprobs"`` vLLM computes the returned logprobs BEFORE
-      ``apply_logits_processors`` and before temperature, so a processor changes which token is
-      SAMPLED and not what is REPORTED -- and the sampled token is an input to the trainer, not a
-      number it must reproduce. The one exception is the grammar bitmask, which is applied to
-      ``logits`` in the runner (``gpu_model_runner.py:4410``) before the sampler ever sees them, and
-      it is refused on its own below.
-    * ``scheduler_config.async_scheduling``. Deliberately unread: it reorders when the scheduler
-      builds the next step's input, not what any kernel computes.
-    """
+    """Return unsupported deployment settings, reading resolved fields without silent defaults."""
     out: list[str] = []
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
@@ -341,12 +237,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             "return is a different memory and transport regime that nothing here is sized for"
         )
     if full_distribution_comparison and parallel_config.tensor_parallel_size != 1:
-        # The full row is produced by the V1 Sampler hook, which sees the logits AFTER the
-        # LogitsProcessor gathered the vocab-parallel shards (rank order = token-id order, then
-        # pruned to org_vocab_size). Under all-gather every TP rank holds that complete [N, V] row,
-        # so the TP=1 full-row entry (rowinv_full_logprobs, world=1) serves unchanged and every
-        # rank's census attests it. A gather-to-rank-0 platform would leave the other ranks with
-        # no row to serve (logits=None), which the evidence contract cannot attribute; refuse it.
+        # Observe full vocabulary rows after the engine has gathered and unpadded logits.
         gather = logits_gather_mode()
         if gather != "all_gather":
             out.append(
@@ -355,11 +246,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 f"(current_platform.use_all_gather()); this platform reports {gather!r}"
             )
     if vllm_config.use_v2_model_runner:
-        # vLLM resolves Model Runner V2 by default for a dense attention-only architecture
-        # (config/vllm.py::use_v2_model_runner). Its sampler (v1/worker/gpu/sample) never calls
-        # Sampler.compute_logprobs, and its runner is not the GPUModelRunner whose sample_tokens
-        # carries the engagement check, so the hooks install and never engage: the engine would
-        # return vLLM's own log-softmax, one fp32 ULP away from the trainer's row on some rows.
+        # Require the qualified V1 sampler path even when vLLM defaults to V2.
         out.append(
             "vLLM resolved Model Runner V2 (VllmConfig.use_v2_model_runner); the full-row "
             "Sampler.compute_logprobs hook and the sample_tokens engagement check live on the V1 "
@@ -398,12 +285,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
     dp = int(parallel_config.data_parallel_size)
     world = int(parallel_config.world_size)
     if pp != 1:
-        # ADMITTED as a stage partition. A pipeline stage is a contiguous slice of the same Stack
-        # (``parallel.slice_stage``, the cut the Megatron stage makes); the boundary moves the [T, H]
-        # residual stream between stages as bytes (vLLM's send/recv of ``IntermediateTensors``, and at
-        # TP>1 a slice-per-rank send + rank-ordered all-gather of a stream that is bitwise replicated
-        # over the TP group), so no reduction changes and the last stage's rows are the PP=1 rows.
-        # What is refused is what a stage cut cannot express yet.
+        # Validate pipeline parallelism as a partition of model stages.
         if cfg is None:
             out.append(
                 f"A8: engine pipeline parallel (pipeline_parallel_size={pp}) plans its stages from the model's "
@@ -430,11 +312,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
     owned_ep = int(run_config.placement.ep)
     if dp != 1:
         if has_moe is True and owned_ep == dp * tp:
-            # DP over an MoE model WITH this host's own expert parallelism across the DP ranks: the
-            # combine order is owned by Placement (fixed ascending-expert fold), and vLLM keeps the DP
-            # ranks in lockstep for a model its config classifies as MoE (DPEngineCoreProc runs a dummy
-            # batch on an idle rank). Both halves are checked: the classification here, the live group
-            # in _placement().
+            # Require host-owned expert dispatch to preserve combine order across engine DP ranks.
             if not model_config.is_moe:
                 out.append(
                     f"engine expert parallelism over data_parallel_size={dp}: vLLM does not classify this "
@@ -530,8 +408,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             f"RunConfig.placement.tp={run_config.placement.tp} disagrees with the engine tensor_parallel_size={tp}"
         )
     if owned_ep != 1:
-        # This host's own expert parallelism: the first qualified shape is eager, single-stage, over the
-        # engine's DP ranks. Everything else it could compose with is refused until it has its own gate.
+        # Admit engine EP only within the qualified eager, single-stage topology.
         if has_moe is not True:
             out.append(f"engine expert parallelism (ep={owned_ep}) needs a model with MoE rows; this one has none")
         if owned_ep != dp * tp:
@@ -548,9 +425,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 "engine expert parallelism is qualified eager only: a captured graph would freeze the "
                 "variable-split all-to-all's sizes"
             )
-        # Chunked prefill is NOT refused: it is vLLM's V1 default and every qualified deployment of this
-        # host runs with it on; it changes which tokens share a step, which the row-invariant expert
-        # kernels already have to tolerate with or without expert parallelism (I06-a01 refused itself here).
+        # Allow chunked prefill because numerical kernels are invariant to the token batch layout.
         if cache_config.enable_prefix_caching:
             out.append(
                 "engine expert parallelism is qualified without prefix caching "
@@ -558,22 +433,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             )
     if run_config.host != HOST:
         out.append(f"RunConfig.host={run_config.host!r} is not {HOST!r}")
-    # CAPTURE. Not a blanket veto: capture is the runtime's decision and the model's job is to be
-    # compatible with it (design section 2.9, "Capture -- host-owned"). What is refused is the ONE
-    # mode that would take a numerics decision away from the contract.
-    #
-    # `piecewise` is that mode. vLLM: "piecewise cudagraphs require piecewise compilation
-    # (mode=VLLM_COMPILE and non-empty splitting_ops), full cudagraphs are supported with and without
-    # compilation" (vllm/config/compilation.py). VLLM_COMPILE puts Inductor between our op bindings
-    # and the GPU, and Inductor generates float code: it is free to re-associate the chains the
-    # contract pins, and shape-specialized compiled kernels are what produced the TP=2 gated-norm bug
-    # the bridge recorded. Design 2.9 says "Compile == eager ... therefore piecewise capture is safe",
-    # but it says so CONDITIONED on the pointwise glue compiling under the pinned Inductor config, and
-    # nothing in `ops/` registers a `torch.library` custom op yet -- so the precondition is
-    # unimplemented, not merely unmeasured. Refuse until there is a compiled-vs-eager bitwise test.
-    #
-    # `full` is admitted: FULL / FULL_DECODE_ONLY need no compilation at all, so the captured graph
-    # replays the very instruction stream the eager pass emitted.
+    # Reject capture modes that require compilation to change the numerical path.
     if run_config.capture_regime == "piecewise":
         out.append(
             "capture_regime='piecewise' requires vLLM's piecewise COMPILATION (mode=VLLM_COMPILE + "
@@ -589,21 +449,10 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             f"was pinned against a different deployment"
         )
 
-    # --- the GDN state machine's own judgement -----------------------------------------------------
-    # Consulted only when the model HAS GDN rows (or when the caller could not say, which is the
-    # refusing answer): its subject is what a continuation chunk or a reused prefix does to
-    # ``ssm_state``, and an attention-only model has none. That is what makes the attention-only
-    # config the first place prefix caching lands (design section 3.1; M5-M7 plan section 7.1 V11).
+    # Consult GDN state compatibility only for models that contain recurrent rows.
     capturing = run_config.capture_regime != "none"
     if has_gdn is not False and (prefix_caching or chunked or capturing):
-        # The cpr state machine supports continuations only under its own resume flag, and it has its
-        # own judgement about CUDA graphs; the existing engine compatibility assert owns both (it
-        # reads the installer's flags). `capturing` comes from the capture REGIME, i.e. from
-        # `cudagraph_mode`, so this assert is asked about the deployment vLLM actually resolved.
-        # Under cpr the assert also INSTALLS the lazy resync driver as a side effect, which is what
-        # makes decode capturable, so a capturing build has to reach it -- hence `or capturing`.
-        # Both feature flags are now passed as they ARE rather than as constants: this function no
-        # longer refuses them up front, so the state machine is the one that gets to answer.
+        # Use the state implementation's continuation and capture checks, including its resync setup.
         try:
             from .gdn_engine_patch import assert_engine_args_compatible
 
@@ -623,9 +472,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
     return out
 
 
-# ======================================================================================================
-# the engine OpTable: the reference host's kernels + the two engine seams
-# ======================================================================================================
+# Engine operator table.
 
 
 def _unbound_attention(*args, **kwargs):
@@ -637,11 +484,7 @@ def _unbound_gdn_core(*args, **kwargs):
 
 
 def lm_head_slice_sampled_rows(h: torch.Tensor) -> torch.Tensor:
-    """``logprobs.lm_head_slice:sampled_rows``: vLLM has already sliced the sampled rows with its own
-    ``logits_indices`` (``gpu_model_runner`` indexes the hidden states before calling
-    ``compute_logits``), so the op is the identity and only NAMES the site-asymmetry against the
-    trainer's ``identity`` -- the equivalence it owes is row-subset invariance of the head GEMM, which
-    ``gate_vllm_engine`` measures end to end every run."""
+    """Keep sampled hidden rows unchanged; vLLM has already selected them."""
     return h
 
 
@@ -660,11 +503,7 @@ def gather_vocab(logits_local: torch.Tensor, group) -> torch.Tensor:
 def log_softmax_rowinv_full(
     logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0, *, group=None
 ):
-    """The engine's logprob chain as a callable: ``ops.logprobs.full_logprobs`` (the same denominator
-    the V1 Sampler hook runs) on ``logits / T``, gathered at ``targets`` when given (A25: before any
-    truncation). ``group`` is shard()'s vocab-parallel seam: the local shard is gathered to the full row
-    first (the engine's sampler always sees the gathered row; leaf boundaries depend only on G). The live
-    site in a vLLM worker is the Sampler hook; this binding serves harnesses."""
+    """Compute full engine logprobs, or select requested tokens, using the shared numerical recipe."""
     from ...ops.logprobs import full_logprobs
 
     logits_fp32 = gather_vocab(logits_fp32, group)
@@ -679,21 +518,7 @@ def log_softmax_rowinv_full(
 
 
 def engine_fused_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
-    """Bind ``moe.route_mechanics`` -> ``fused_o2``, the MoE region the contract's engine half names.
-
-    The kernel is in this tree and declares ``bitwise_equal_to`` the eager impl it replaces. Its old
-    installer walked megatron ``router`` / ``token_dispatcher`` submodules, a seam a unified host does
-    not have; the table is the seam, and ``OpBinding.impl_id`` is what ``record_installs`` attests.
-
-    ENGINE-ONLY BY CONSTRUCTION -- only the vLLM/SGLang wrapper builds this table: the kernel has no
-    ``autograd.Function``, and a class-level rebind under ``VLLM_ENABLE_V1_MULTIPROCESSING=0`` would
-    reach the trainer and sever the MoE backward while the forward-only gate stayed green.
-
-    The binding keeps ``base[op].fn`` -- the reference oracle's own callable -- as its fallback, so a
-    shape the kernel declines runs the twin ``bitwise_equal_to`` points at, bit for bit.
-
-    Skipped entirely for a dense config: a model with no MoE record has neither region in the table.
-    """
+    """Bind the engine's deterministic fused router."""
     if "moe.route_mechanics" not in base:
         return
     from ...ops.moe import engine_route_mechanics_o2
@@ -704,25 +529,7 @@ def engine_fused_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
 
 
 def engine_shared_expert_owner(eager_fn):
-    """``moe.shared_expert`` for the engine table: the eager ``shared_expert_megatron`` (impl id
-    ``eager``, unchanged -- every GEMM of the region is still the eager one) that can hand its fc2
-    K-reduction to the owner combine.
-
-    ``row_parallel`` is the seam ``shard()`` fills. Given the eager seam (``make_row_parallel``, or
-    the TP=1 default) this IS ``eager_fn``. Given ``make_row_parallel_partial`` -- marked
-    ``partial_only``, what ``sharded_op_table`` hands out at the owner placement -- it runs the same
-    fc1 + glu (``shared_expert_glu``, the one transcription both share), the same fc2 leaf GEMM over
-    this rank's K-shard with the store aimed at the owner combine's symmetric buffer when the sink
-    grants one, and the same bf16 sigmoid gate, and returns a ``SharedExpertPartial`` carrying the
-    seam's own ``finish`` -- so ``.eager()`` is the eager answer bit for bit, and the combine either
-    executes that tree per owned token or calls ``finish``. The ``accepts_partial_row_parallel`` mark
-    is what ``sharded_op_table`` checks before it defers the tree.
-
-    Both paths fill ``shared_expert_glu``'s ``epilogue`` seam with the bridge's one-launch glu
-    (``moe_preamble_o12.engine_shared_glu_epilogue``: ``fused_shared_glu`` admitted per width by an
-    int16 compare against the eager chain, eager on refusal and under capture-before-admission). The
-    kernel was in this tree and live on the bridge under MOE_PREAMBLE_O12=1; its installer rebound
-    ``SharedExpertMLP.forward`` on mcore instances and had no unified caller."""
+    """Compute shared-expert partials with the reduction seam supplied by the placement."""
     import inspect
 
     from ...common.moe.layer import SharedExpertPartial
@@ -734,9 +541,7 @@ def engine_shared_expert_owner(eager_fn):
         shared_glu_epilogue,
     )
 
-    # The glu seam: the bridge's one-launch `_glu_kernel` (MOE_PREAMBLE_O12), admitted per width
-    # against the eager chain it replaces. Handed to the eager twin too (TP=1), when it takes it --
-    # the A19 reference oracle's `ref_shared_expert` does not, and keeps its own glu.
+    # Admit fused GLU per width against the eager rounding sequence.
     glu = engine_shared_glu_epilogue(shared_glu_epilogue)
     try:
         eager_takes_glu = "glu_epilogue" in inspect.signature(eager_fn).parameters
@@ -763,27 +568,7 @@ def engine_shared_expert_owner(eager_fn):
 
 
 def engine_owner_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
-    """Bind ``moe.combine`` to the OWNER COMBINE (``ops/moe/moe_sm90/moe_pik_combine_owner.engine_combine_owner``)
-    and ``moe.shared_expert`` to its owner-aware twin. Impl ids unchanged -- ``pik_leaf_tree`` and
-    ``eager`` -- because the FUNCTION is unchanged: the same fixed leaf tree, the same k-order fp32
-    fold, the same bf16 root round of the shared expert, the same single round of the sum, executed
-    for each token by the rank that owns it instead of by every rank, over one symmetric-memory push
-    instead of a [P,H] tree all-reduce plus a second all-reduce for the shared expert's fc2.
-
-    Closed the same way as ``engine_fused_moe``. The bridge ran this (its recipe set
-    ISOEXEC_MOE_PIK_OWNER_COMBINE=1 and MOE_SHARED_OWNER_FUSION=1), through two mcore instance
-    seams a unified host does not have -- a dispatcher mark the ``combine`` wrapper looked for, and a
-    ``SharedExpertMLP.forward`` rebind that stashed the shared partial on that dispatcher. Both died
-    with the bridge; the kernels stayed and never ran, and the flag's default of "1" turned nothing
-    on. The table is the seam: this binding exposes ``owner_group``, and ``runtimes/parallel.py::
-    sharded_op_table`` -- seeing it -- defers both fc2 cross-rank trees to the combine at ETP>1 / EP=1
-    and hands it the group. At TP=1 (and on any table the placement did not wire) both bindings ARE
-    the eager callables they wrap.
-
-    ENGINE-ONLY BY CONSTRUCTION (only the vLLM/SGLang wrappers build this table), and bit-neutral by
-    MEASUREMENT: every geometry is admitted by an int16 compare of the two compositions on live
-    operands with a group-wide verdict before it is served, and refused geometries run the in-place
-    trees. ``OpBinding.impl_id`` is what ``record_installs`` attests; the pins say where the trees run."""
+    """Bind the owner-side expert combine and its matching shared-expert implementation."""
     if "moe.combine" not in base or "moe.expert_mlp" not in base:
         return
     from ...ops.moe import engine_combine_owner
@@ -805,11 +590,7 @@ def engine_owner_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
 
 
 def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None = None) -> OpTable:
-    """``base`` (the reference host's table) with the engine seams: ``conv.short`` leaves the table
-    (``gdn.core`` SUBSUMES it -- the cpr state machine owns the conv, its state, and the core), the two
-    seam ops become per-layer placeholders until ``bind()``, the head-slice / log_softmax stages
-    take their engine impl ids, ``moe.route_mechanics`` takes the fused router (``engine_fused_moe``),
-    and ``moe.combine`` / ``moe.shared_expert`` take the owner combine (``engine_owner_moe``)."""
+    """Adapt the trainer operator table to the engine's cache, sampler, and expert-combine interfaces."""
     C = chunk_size if chunk_size is not None else (cpr_chunk_size(cfg) if gdn_rows(cfg) else None)
     entries = {k: base[k] for k in base.op_ids() if k not in ("conv.short", "gdn.l2norm", "gdn.gating")}
     engine_fused_moe(entries, base, cfg)
@@ -825,18 +606,14 @@ def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None =
     )
     entries["logprobs.lm_head_slice"] = OpBinding(lm_head_slice_sampled_rows, "sampled_rows")
     entries["logprobs.log_softmax"] = OpBinding(log_softmax_rowinv_full, "aten_reference")
-    # LAST: the engine seams above rebuild their entries from scratch and would overwrite a retag.
-    # The same seam the trainer calls (eager/host.trainer_op_table), so both tables name one recipe;
-    # the callables stay the engine's, which resolve the rebound kernels at call time.
+    # Apply architecture retagging after rebuilding engine-specific bindings.
     from ...ops._dispatch import bind_arch_impls
 
     bind_arch_impls(entries, cfg)
     return OpTable(entries)
 
 
-# ======================================================================================================
-# the GDN state layer (vLLM-visible MambaBase; owns nothing but the pool and the metadata seam)
-# ======================================================================================================
+# GDN state ownership and engine cache metadata.
 
 
 def _state_layer_base():
@@ -859,30 +636,7 @@ def state_layer_cls():
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
     class GDNStateLayer(nn.Module, MambaBase):
-        """One GDN record's engine state: the cpr pool (fp32 entry chain + open-chunk buffers + conv
-        window), vLLM's mamba pages as the slot-id source, and the ``gdn.core`` call routed through the
-        old engine's state machine (``gdn_engine_patch.gdn_layer_core``).
-
-        The pool is built HERE, in ``__init__``, and every device tensor in it is a registered buffer
-        (design 00 section 2.5 "Pools": *allocated in materialize as a registered buffer, never lazily
-        on first forward*). Two engine mechanisms depend on that and on nothing else:
-
-        * **weight accounting.** ``gpu_worker`` measures the memory an engine's weights cost as the
-          delta across ``load_model``, and sizes the KV cache with what is left. A pool built on the
-          first forward is invisible to that measurement and is then taken out of the KV budget at
-          runtime instead -- the pool is real either way, so the only question is whether vLLM knows
-          about it when it does the arithmetic. Moving the allocation MOVES the reported KV block
-          count. That is the point, not a regression.
-        * **sleep/wake.** Registered buffers retain ownership across sleep. Ordinary buffers
-          follow vLLM's snapshot/restore path. Exclusive CPR arenas have their own discard-only
-          cumem tag; the sleep adapter excludes their registered views from CPU snapshots and
-          remaps/zeros them at KV wake. A weights-only wake must never restore their unmapped pages.
-
-        And spec collection becomes trivially idempotent: ``get_kv_cache_spec`` (inherited from
-        ``MambaBase``) reads only ``get_state_shape``/``get_state_dtype``, both pure over the
-        projection, and vLLM runs it twice on a cudagraph startup (``v1/engine/core.py``, then
-        ``gpu_model_runner``). With a lazy pool the two runs straddled a build.
-        """
+        """Store one GDN layer's recurrent pool and vLLM cache-slot mapping."""
 
         def __init__(self, *, vllm_config, prefix: str, mixer: GDN, projection: ProjectedGDNState, min_pages: bool):
             super().__init__()
@@ -924,15 +678,7 @@ def state_layer_cls():
             return self._cc
 
         def _build_pool(self):
-            """Allocate this layer's cpr pool. Called once, from ``__init__``, after ``shard()``.
-
-            Every size comes from the LIVE sharded parameters (``m.k``/``m.v`` head counts) and from
-            ``max_num_seqs``; nothing here needs vLLM's kv_cache, which is bound later. The slot->row
-            map starts with the ``ISOEXEC_GDN_SLOT_MAP_SIZE`` reservation.
-            The native cache-initialization boundary finalizes it against resolved
-            ``num_blocks`` after profiling and before capture. Its address is then
-            frozen; the forward audit refuses any later incompatible KV geometry.
-            """
+            """Allocate the layer's recurrent pool from live shard dimensions and sequence capacity."""
             from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
             from ...ops.gdn import build_state_pool as build_pool
@@ -981,34 +727,13 @@ def state_layer_cls():
             return cc
 
         def _register_pool_tensor(self, name: str, tensor: torch.Tensor) -> None:
-            """``on_alloc`` for the pool: register one owned device tensor as a buffer of THIS module.
-
-            Called by ``RecurrentGDN._publish`` at the moment each tensor is allocated, so the model
-            owns its state as registered buffers at the point of allocation (design 00 section 2.2 /
-            2.5) rather than by mirroring a hand-written list of the pool's attribute names afterwards.
-            Two consequences worth naming: the set of buffers cannot drift from the set of tensors the
-            pool allocates, and a re-publication (``CprGDN`` replaces the two tensors its base class
-            allocated) re-registers instead of leaving this module holding the discarded one --
-            ``register_buffer`` overwrites an existing buffer name.
-
-            ``persistent=False``: this is engine state, not checkpoint content, and must not appear in
-            ``state_dict()`` -- weight sync matches on parameter names and a persistent buffer would
-            put per-request scratch into that namespace.
-            """
+            """Register each newly allocated recurrent-state tensor as a module buffer."""
             buf = "cpr_" + name.lstrip("_")
             self.register_buffer(buf, tensor, persistent=False)
             self._pool_buffers[name] = buf
 
         def assert_pool_buffers_current(self) -> None:
-            """Every registered buffer IS still the pool's tensor of that name.
-
-            Cheap (a dict lookup and an identity test per tensor, no device work, capture-safe) and run
-            from ``_state()``, i.e. once per layer per forward, and again after a wake. Allocation-time
-            registration is the mechanism; this is the check that the mechanism was not bypassed by a
-            direct ``pool.<attr> = ...`` somewhere that does not go through ``_publish``. A stale buffer
-            would be a silent fault: sleep/wake would export and restore a tensor the kernels no longer
-            read.
-            """
+            """Verify that registered buffers still reference the recurrent pool's current tensors."""
             for name, buf in self._pool_buffers.items():
                 if getattr(self._cc, name) is not self._buffers[buf]:
                     raise BindingError(
@@ -1030,12 +755,7 @@ def state_layer_cls():
             return total
 
         def _state(self):
-            """The pool, with the mixer's LIVE weights rebound.
-
-            Read every call rather than captured at build: weight sync rebinds ``.data``, and a
-            captured tensor would pin the pre-update weights (design 04 section 6: derived caches
-            follow weight_version). Allocates nothing.
-            """
+            """Return recurrent state with current weights rebound after synchronization."""
             self.assert_pool_buffers_current()
             m = self._mixer[0]
             self._cc.conv_weight, self._cc.conv_bias = m.conv_w.squeeze(1), None
@@ -1057,9 +777,7 @@ def state_layer_cls():
     return _STATE_CLS
 
 
-# ======================================================================================================
-# per-layer twins (what bind() installs as each mixer's ``core``)
-# ======================================================================================================
+# Per-layer engine core bindings.
 
 
 def _attention_stage_fn(binding: PagedAttentionBinding, layer_ref: str):
@@ -1077,13 +795,7 @@ def _attention_stage_fn(binding: PagedAttentionBinding, layer_ref: str):
 
 
 def adjacent_columns(*parts: torch.Tensor) -> torch.Tensor | None:
-    """The one ``[T, sum(widths)]`` row-major view the ``parts`` already are, or ``None``.
-
-    True when every part is a 2-D unit-last-stride view of the SAME storage, all with the same row
-    stride and row count, and each one starts exactly where the previous one ends -- which is what
-    the fused GDN in_proj hands out (``common/gdn.py::_in_proj``: column slices of one GEMM output).
-    Then the concatenation is a view, not a copy: no bytes move, the consumer reads the same
-    addresses the copy would have held. Anything else returns ``None`` and the caller cats."""
+    """Return one storage-sharing view when projected columns are adjacent; otherwise return None."""
     base = parts[0]
     if base.dim() != 2 or base.stride(1) != 1:
         return None
@@ -1112,23 +824,14 @@ def adjacent_columns(*parts: torch.Tensor) -> torch.Tensor | None:
 
 
 def _install_core(mixer, placeholder, twin) -> None:
-    """``mixer.core = twin`` -- the one host seam of the flat model (design 00 section 2.2).
-
-    Runs once per layer, AFTER ``shard()``: ``Stack.bind`` resets ``core`` to the table's placeholder,
-    so a bind that preceded it would be undone, and a bind that ran twice would wrap a twin."""
+    """Bind the engine core once per layer after sharding."""
     if mixer.core is not placeholder:
         raise BindingError(f"{mixer.ns}: core is already bound ({mixer.core!r}); bind() runs once, after shard()")
     mixer.core = twin
 
 
 def _gdn_core_stage_fn(state_layer):
-    """``gdn.core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size) -> o[T, hv, dv]``.
-
-    ``conv.short`` is subsumed (identity), so ``q/k/v`` arrive PRE-conv; the cpr state machine
-    consumes the ``[T, q|k|v]`` channel layout. Since the in_proj is one GEMM, q|k|v are adjacent
-    column views of its output and that layout is a VIEW (``adjacent_columns``); the conv kernels
-    read their token stride from the tensor (``causal_conv1d_fn`` / ``_update`` take ``x.stride()``),
-    so no copy is made. Parts that are not adjacent are cat-ed as before (pure data movement)."""
+    """Run the GDN core using adjacent pre-convolution projections and the bound recurrent state."""
 
     def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size):
         del A_log, dt_bias, cu_seqlens, chunk_size  # read live off the mixer by the state layer
@@ -1150,9 +853,7 @@ def _gdn_core_stage_fn(state_layer):
     return core
 
 
-# ======================================================================================================
-# the wrapper
-# ======================================================================================================
+# Engine model wrapper.
 
 
 def _checks_receipt(model) -> dict | None:
@@ -1185,12 +886,7 @@ _SURFACE_CHECKED = False
 
 
 def _check_vllm_surface() -> None:
-    """Run ``compat.check_vllm_compat`` once per process, from inside the model build.
-
-    It resolves every symbol by importing the module that defines it, and some of those imports
-    create a CUDA context (vLLM's FLA ops reach triton's ``get_current_target``). That is fine here --
-    ``__init__`` runs inside ``load_model``, after the worker's device is set -- and it is not fine in
-    the general plugin, which runs before vLLM has chosen a device."""
+    """Check vLLM compatibility during model construction, after the worker device is selected."""
     global _SURFACE_CHECKED
     if _SURFACE_CHECKED:
         return
@@ -1214,11 +910,9 @@ def _min_pages() -> bool:
 class UnifiedModelVLLMWrapper(nn.Module):
     """vLLM model class hosting the unified model (dense capability tuple: not hybrid)."""
 
-    # A config declaring rope_parameters.mrope_section makes vLLM require SupportsMRoPE; for text-only
-    # requests all three rows coincide (sharp edge 5), so the protocol is satisfied and the rows collapsed.
+    # Collapse identical text-only MRoPE rows while satisfying vLLM's required interface.
     supports_mrope = True
-    # Duck-typed ``SupportsPP`` (vllm/model_executor/models/interfaces.py: the class needs the flag, a
-    # ``make_empty_intermediate_tensors`` attribute and a ``forward`` that accepts ``intermediate_tensors``).
+    # Expose the pipeline-stage methods required by vLLM.
     supports_pp = True
     ARCH = ARCH_DENSE
 
@@ -1279,21 +973,15 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self._param_cache: tuple[dict, set[str]] | None = None
         self._sync_names: set[str] = set()
 
-        # vLLM 0.28 moved its vendored FLA tree without changing the kernels'
-        # module layout. Install a process-local alias after CUDA device setup;
-        # older vLLM builds retain their original modules unchanged.
+        # Alias the relocated FLA package after CUDA device selection.
         from .fla_compat import install_fla_namespace_compat
 
         install_fla_namespace_compat()
 
-        # The vLLM surface inventory (`compat.VLLM_SYMBOLS`). Here rather than in the plugin: resolving
-        # those symbols imports vLLM modules that initialize CUDA through triton, and the plugin must
-        # not. Warn-only unless ISOEXEC_COMPAT_STRICT=1. Idempotent per process.
+        # Check vLLM compatibility during construction, when CUDA imports are safe.
         _check_vllm_surface()
 
-        # api.register reaches this constructor without the legacy environment-
-        # gated general plugin. Lazy MoE packing still must use the native
-        # weights pool, or it duplicates pinned allocations and survives sleep.
+        # Install native-pool MoE packing even when registration bypasses the general plugin.
         _install_sleepable_moe_allocator()
 
         # The reference host's process-wide installs (explicit, once; the SAME kernels the trainer runs).
@@ -1325,10 +1013,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self.attn_layers = nn.ModuleList()
         self.state_layers = nn.ModuleList()
 
-        # INSTALL. It used to be sequenced by a `ContractAdapter`: build the authored contract,
-        # check its claims, bind, then close a phase of an obligation ledger. Install is just
-        # install now -- `shard()` then `_bind()` -- and what the adapter's sequence existed to
-        # produce is the `CheckState` `_bind` attaches at its end.
+        # Shard first, then bind engine operations and attach the resolved checks.
         self._install()
 
     # -- install = shard() (materialize + load + collectives) then bind (the two engine seams) ----------------
@@ -1337,12 +1022,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self._bind()
 
     def _placement(self):
-        """The live Placement from vLLM's TP group (worker world == TP group, A8).
-
-        ``side="engine"``: the engine branch of decision 1 -- a projection with fewer units than TP
-        ranks is REPLICATED over the ranks that share a unit, which is what a paged KV cache needs
-        (each rank owns whole kv heads). The trainer splits it instead and gathers the activation.
-        ``etp`` is the TP axis: at EP=1 every rank tensor-shards every expert over the TP group."""
+        """Build the engine placement from the live TP group and whole-unit replication policy."""
         spec = self.run_config.placement
         pp = self._pp_axis()
         if spec.ep > 1:
@@ -1362,10 +1042,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
                                    sp=getattr(self, "engine_sp", False))
 
     def _expert_parallel_placement(self, spec, pp: Axis):
-        """EP>1: the EP axis is vLLM's OWN EP group -- which vLLM builds for every MoE model as the
-        DP x TP ranks of a pipeline stage whether or not its own expert parallelism is on -- validated
-        against the dispatch's numbering before any collective runs on it. Expert TP is 1: every rank
-        owns whole experts; the dense TP axis (if any) is unchanged."""
+        """Use vLLM's validated DP-major/TP-minor EP group with whole experts on each owner."""
         from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 
         one = Axis(1, 0, None)
@@ -1435,14 +1112,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         device = torch.device("cuda", torch.cuda.current_device())
         placement = self._placement()
         if placement.tp.size > 1:
-            # Transport for pik's tree all-reduce over vLLM's TP group. The engine is one rank per GPU, so
-            # the symmetric-memory P2P path the bridge ran for 97 colocated steps (`TRANSPORT RESOLVED:
-            # p2p` on all 8 engine ranks of jo6lw4wt) applies here too; `_disable_pik_p2p` exists for the
-            # TRAINER, whose colocated ranks abort the rendezvous. Until this line the unified host forced
-            # NCCL unconditionally (e63f713), so every row-parallel all-reduce in `generate` rode 16 NCCL
-            # channels at NCCL_NTHREADS=1 -- a transport the bridge never put that traffic on. Bitwise
-            # neutral either way: both transports evaluate the same fixed leaf tree (gate_vllm_engine --tp).
-            # ISOEXEC_PIK_P2P=0 forces NCCL, as it does for apply_pik_tp_invariant.
+            # Use P2P on one-rank-per-GPU engine groups unless explicitly disabled.
             from ...ops.collectives.pik_tp_invariant import select_engine_transport
 
             self.pik_transport_intent = select_engine_transport("ENGINE")
@@ -1575,15 +1245,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         )
 
     def _attach_checks(self) -> None:
-        """THE END OF INSTALL on this host: the table is post-``shard()`` and post-``_bind``.
-
-        Everything the peer will judge is resolved exactly here -- the paged attention seam, the cpr
-        state pool, the placement's collectives -- so this is where the process states what it bound.
-        The topology is read off vLLM's own RESOLVED ``parallel_config`` rather than off the run
-        config: ``enable_expert_parallel`` and the pipeline degree are decided while vLLM builds its
-        engine config, and reading the request instead of the resolution is how a launch that asked
-        for one shape and ran another passes a check.
-        """
+        """Attach compatibility checks after sharding and all engine bindings are complete."""
         from ...checks.handshake import attach, state_for
         from ...models import precision_for
         from .nccl_channels import channel_limits
@@ -1649,14 +1311,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         return md
 
     def make_empty_intermediate_tensors(self, batch_size: int, dtype: torch.dtype, device: torch.device):
-        """The receive buffer vLLM allocates on a non-first stage (``gpu_model_runner``: once, at
-        ``max_num_tokens`` rows) and copies every received stream into before ``forward``.
-
-        ONE tensor, the residual stream: the unified block carries no separate ``residual``. The
-        buffer's dtype is the RUNNER's (``model_config.dtype``) and the copy into it converts
-        silently, so a stream sent in any other dtype would be re-rounded at every stage boundary.
-        The SENDING stage refuses that (``forward``); here the buffer is only required to be the
-        dtype the senders are held to."""
+        """Allocate the residual-stream receive buffer for a non-first pipeline stage."""
         from vllm.sequence import IntermediateTensors
 
         if dtype != self._stream_dtype():
@@ -1701,9 +1356,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
             T = int(inputs_embeds.shape[0])
         else:
             T = int(intermediate_tensors["hidden_states"].shape[0])
-        # vLLM computed max_query_len / max_seq_len on the HOST when it built the batch, so
-        # SequenceContext carries them: recovering max_q with `cu_seqlens.diff().max().item()` would
-        # be a device sync per attention layer per step, on a value the paged seam then discards.
+        # Reuse host-computed sequence lengths to avoid per-layer GPU synchronization.
         md = self._step_metadata()
         qsl, max_q, max_kv, _n_actual = metadata_facts(md)
         seq = engine_sequence_context(
@@ -1725,11 +1378,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
                     weight_version=state_of(self).weight_version,
                 )
             return self.core_model.forward(h, seq).hidden
-        # A PIPELINE STAGE. The same layer loop ``Stack.forward`` runs, over this stage's rows only:
-        # the first stage embeds, every other stage continues the stream the previous one sent, and
-        # only the last applies the final norm (``Stack.final_norm`` is that stage alone). The rope
-        # table is a function of ``seq`` and is built per stage by ``ensure_rope_freqs``, exactly as
-        # the Megatron stage does it.
+        # Embed on the first stage, run local decoder rows, and normalize only on the final stage.
         if self.is_first_stage:
             h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
             source = "embed"
@@ -1760,14 +1409,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         return self.core_model.final_norm(h)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The model's OWN head chain (fp32 out, A36) on the sampled rows vLLM hands in; at TP>1 the
-        vocab-parallel head shards are gathered in rank order (a byte copy) so the sampler sees the full
-        row -- the row the trainer's leaf-tree chain sees too (leaf boundaries depend only on G) -- and
-        the padding columns are dropped, exactly as the trainer's ``compute_logits`` drops them.
-
-        One positional argument, matching the wheel's call
-        (``gpu_model_runner._compute_logits`` -> ``model.compute_logits(sample_hidden_states)``): the
-        ``sampling_metadata`` parameter older vLLM passed was dropped upstream and was dead here."""
+        """Compute the model's FP32 logits, gather vocabulary shards in rank order, and remove padding."""
         if not getattr(self, "is_last_stage", True):
             raise BindingError("compute_logits on a pipeline stage that does not own the head (A8)")
         h = self.core_model.lm_head_slice_fn(hidden_states)
@@ -1778,22 +1420,11 @@ class UnifiedModelVLLMWrapper(nn.Module):
 
     # -- weights ----------------------------------------------------------------------------------------------
     def _name_map(self) -> tuple[dict, set[str]]:
-        """``(logical name -> Parameter, vLLM-prefixed names)``, built once per materialization.
-
-        Both were rebuilt on EVERY call of ``load_weights``, which the weight-transfer engine invokes
-        once per CHUNK: two full ``named_parameters()`` traversals plus one string concat per tensor,
-        measured at 47.3 ms/call over this model's 32,189 parameters -- +3.7 s on every weight sync,
-        spent re-deriving a map that cannot have changed. ``load_weights`` only ever ``copy_``s into
-        the parameters it finds, so nothing between two chunks can move a name; ``_materialize`` is
-        the one event that can, and it drops the entry.
-        """
+        """Cache logical parameter names and vLLM prefixes for repeated weight-sync chunks."""
         if self._param_cache is None:
             params = dict(self.core_model.named_parameters())
             self._param_cache = (params, {"core_model." + n for n in params})
-            # The names a weight SYNC may address: the parameters plus the declared synced buffers
-            # (the fp32 router `expert_bias`). `load_weights` copies through `api.load`, which writes
-            # both; the set is what keeps an unrecognized name a LOUD refusal there rather than a
-            # chunked receiver's silent skip.
+            # Include declared synchronized buffers and reject unknown weight names.
             self._sync_names = set(params) | {n for n, b in self.core_model.named_buffers() if b is not None}
         return self._param_cache
 
@@ -1803,32 +1434,14 @@ class UnifiedModelVLLMWrapper(nn.Module):
         return set(self._name_map()[1])
 
     def load_weights(self, weights) -> set[str]:
-        """RL weight sync ONLY: logical names, this rank's shards, copied into the live parameters.
-
-        Checkpoint loading does not arrive here. ``shard()`` loads the checkpoint at install through
-        the dialect map, and the registered ``isoexec`` model loader (``loader.py``, selected
-        by ``load_format="isoexec"``) is the no-op that says so to vLLM -- so vLLM's default loader
-        never opens a safetensors file for this model and never offers an HF-named iterator.
-
-        The copy itself is ``api.load`` (``sync/weights.load_weights``) -- the SAME function the
-        sender's own round trip is checked against and the same one the SGLang host loads through.
-        What stood here was a second copy loop over the same logical names with its own shape and
-        dtype refusals, which is exactly the shape of a thing that drifts: it saw only
-        ``named_parameters()``, so a declared synced BUFFER in the stream (the fp32 router
-        ``expert_bias``) was refused as "not a logical tensor of this model" rather than loaded.
-        ``strict=False`` because the weight-transfer engine calls this once per CHUNK and no chunk
-        carries the whole model; the sender's end-of-sync check is what closes that.
-
-        """
+        """Load synchronized logical shards into live parameters; checkpoint loading uses a separate path."""
         if not self._materialized:
             raise RuntimeError("[isoexec-vllm] weight sync arrived before the model was materialized")
         from ... import api
 
         self._name_map()  # fills `_sync_names`
         known = self._sync_names
-        # A pipeline stage is offered the whole-model stream and copies the rows it holds; a tensor of
-        # another stage is skipped BY NAME RULE (``parallel.other_stage_prefixes``), so a name that no
-        # stage has still refuses below.
+        # Skip tensors belonging to other stages by declared name rules; reject unknown names.
         from ..parallel import other_stage_prefixes
 
         other = other_stage_prefixes(self.cfg, self.stage_rows) if self.stage_rows is not None else ()
@@ -1899,19 +1512,7 @@ class UnifiedModelVLLMHybridWrapper(UnifiedModelVLLMWrapper):
 
     @classmethod
     def get_mamba_state_copy_func(cls):
-        """The (conv, ssm) slice layout of one mamba block, consulted only under
-        ``mamba_cache_mode='align'`` -- which is to say, only once prefix caching is on over GDN rows.
-
-        V8 + V11. ``install_refusals`` no longer refuses align: design section 3.1 admits it and
-        ``_engine_kwargs_for_model`` asks vLLM for it whenever a hybrid model turns prefix caching
-        on. What refuses align on a hybrid checkpoint TODAY is downstream of this method and is
-        measured rather than assumed: under cpr, ``gdn_engine_patch.assert_engine_args_compatible``
-        refuses prefix caching outright (the chunk-anchored ``ssm_state`` has no state at an
-        arbitrary reused prefix); under recurrent + native state, vLLM's align lattice splits the
-        mamba layers across several KV-cache groups and the GDN metadata bookkeeping refuses
-        fail-closed because only cpr installs the canonical-group alias. So this func is correct and
-        currently unreached on a hybrid model, and it is reached on no other -- an attention-only
-        checkpoint has no mamba pages at all, which is where prefix caching is gated today."""
+        """Return Mamba state-copy functions for aligned prefix-cache operation."""
         from vllm.model_executor.layers.mamba.mamba_utils import (
             MambaStateCopyFuncCalculator,
         )

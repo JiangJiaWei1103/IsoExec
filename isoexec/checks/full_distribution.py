@@ -1,8 +1,4 @@
-"""Bit-exact comparison for SkyRL's trainer and engine full-logprob rows.
-
-SkyRL owns row transport and response-token alignment. IsoExec owns the numerical
-producers and compares each aligned CPU ``float32[V]`` pair without tolerance.
-"""
+"""Bit-exact comparison for SkyRL's trainer and engine full-logprob rows."""
 
 from __future__ import annotations
 
@@ -62,11 +58,7 @@ def compare_full_distribution(
     trainer: torch.Tensor,
     engine: torch.Tensor,
 ) -> FullDistributionMismatch | None:
-    """Compare two owned ``[V]`` fp32 rows by every raw bit.
-
-    ``None`` is the exact-match result. A non-``None`` record is diagnostic
-    evidence; no tolerance or ULP threshold can turn it into a pass.
-    """
+    """Compare two owned `[V]` fp32 rows by every raw bit."""
 
     _validate_row(trainer, field="full_distribution.trainer")
     _validate_row(engine, field="full_distribution.engine")

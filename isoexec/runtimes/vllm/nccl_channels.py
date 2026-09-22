@@ -1,9 +1,4 @@
-"""Channel bounds on vLLM's original communicators, without process-wide pins.
-
-The ctypes layout is the pinned NCCL 2.30.7 public ncclConfig_t ABI. An ABI test
-compares its size, field offsets, and initializer against the installed header.
-No communicator, tensor, or CUDA context is created by importing this module.
-"""
+"""Channel bounds on vLLM's original communicators, without process-wide pins."""
 
 from __future__ import annotations
 
@@ -98,9 +93,7 @@ def _initialize_rank(library, world_size, unique_id, rank, cap):
                           type(unique_id), ctypes.c_int, ctypes.POINTER(_NcclConfig)]
     config = _NcclConfig(cap)
     communicator = ctypes.c_void_p()
-    # WHO joins WHAT, before the call that can fail: NCCL answers a duplicate GPU or a mismatched peer
-    # with a bare "invalid usage" on every rank, and the device each rank brought is the first thing
-    # needed to read it (I01-a02: the three-rank weight-transfer group refused at exactly this call).
+    # Report group membership before initialization so duplicate-device errors are diagnosable.
     print(f"[ISOEXEC-NCCL] InitRankConfig pid={os.getpid()} world={world_size} rank={rank} max_ctas={cap} "
           f"device={_device_identity()}", flush=True)
     library.NCCL_CHECK(initialize(ctypes.byref(communicator), world_size, unique_id, rank, ctypes.byref(config)))
@@ -111,11 +104,7 @@ def _initialize_rank(library, world_size, unique_id, rank, cap):
 
 
 def install_pynccl_channel_policy(cap=None):
-    """Use InitRankConfig for the original PyNccl communicator, including transfer.
-
-    A trainer calls this at its vLLM weight-transport boundary, never during its
-    runtime-free model installation. The engine installs it before its first group.
-    """
+    """Use InitRankConfig for the original PyNccl communicator, including transfer."""
     global _CAP
     if cap is None:
         from ...ops.collectives.nccl_identity import engine_channel_cap

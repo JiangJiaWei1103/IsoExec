@@ -1,30 +1,4 @@
-"""vLLM attention backend registered as ``CUSTOM`` that runs varlen FlashAttention at
-``num_splits=1``, making the paged decode path query-length invariant and bitwise-equal to
-full-sequence prefill. Adapted from TorchTitan's torchtitan/experiments/rl/models/attention.py.
-
-Installation requires importing this module before the vLLM engine is constructed (registration is
-an import side effect), passing ``attention_backend="CUSTOM"``, and running the engine in-process
-so the registration is visible. Requires torch>=2.14 and FA3 (SM 9.0+); on older stacks this module
-is not importable and is never imported.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``attention.core.gqa:torch_varlen_fa3_ns1_paged``
-    torch.nn.attention.varlen.varlen_attn_out(num_splits=1, FA3) over the engine's paged KV cache: vLLM's CUSTOM
-    varlen backend (block_table / seqused_k from the metadata, KV written via unified_kv_cache_update) and
-    SGLang's token pool both bind THIS kernel, which is the same kernel TorchVarlenCoreAttn runs trainer-side.
-    Discharged BITWISE against varlen_custom by debug branch: examples/validation/gate_sglang_attention.py
-    (torch_paged1 bitwise at every probed geometry and length) and by the M5 engine gate's
-    prefill+decode==trainer_score rows.
-
-``attention.core.gqa:vllm_flash_ns1``
-    vllm.vllm_flash_attn.flash_attn_varlen_func(num_splits=1, fa_version=3): same FA3 num_splits=1 reduction as
-    varlen_custom, and faster. Engine sites only (varlen_backend fast path, gate=ISOEXEC_VARLEN_VLLM_FLASH
-    default 1; OFF falls back to the torch kernel -- pure perf knob, bitwise-interchangeable). Trainer keeps
-    varlen_custom (grad-capable). Fixing num_splits>1 instead is not legal: split placement follows launch
-    geometry, so decode!=prefill at d~1e-3 once splits engage.
-"""
+"""Query-length invariant paged attention using varlen FlashAttention with one split."""
 
 import logging
 import os
@@ -61,9 +35,7 @@ logger = logging.getLogger(__name__)
 # Force num_splits=1 so the varlen kernel is query-length-invariant (bitwise decode==prefill).
 _FORCE_NUM_SPLITS_1 = os.environ.get("VARLEN_FORCE_NUM_SPLITS_1", "1") == "1"
 
-# vLLM's flash_attn_varlen_func at num_splits=1/fa_version=3 is bitwise-identical to torch
-# varlen_attn_out(num_splits=1) and faster. Engine-side only; the trainer keeps torch varlen for
-# autograd, so trainer==engine is preserved. Pure perf knob -- OFF falls back to the torch kernel.
+# Single-split FA3 matches the trainer's varlen attention bits at higher throughput.
 _USE_VLLM_FLASH_NS1 = os.environ.get("ISOEXEC_VARLEN_VLLM_FLASH", "1") == "1"
 try:
     from vllm.vllm_flash_attn import (
@@ -81,34 +53,14 @@ def _has_sm90() -> bool:
 
 
 class PyTorchVarlenAttentionMetadataBuilder(FlashAttentionMetadataBuilder):
-    """The stock FA metadata builder with ONE class attribute changed: how much of a cudagraph this
-    backend admits.
-
-    ``UNIFORM_BATCH`` is what design section 3.1 asks for ("``AttentionCGSupport.UNIFORM_BATCH`` or
-    better") and what our kernel actually supports: every row in the batch shares one query length,
-    which is the invariant the ``num_splits=1`` varlen reduction needs to stay bitwise-equal to
-    prefill. It admits query length k+1 -- spec-decode verify -- where the previous
-    ``UNIFORM_SINGLE_TOKEN_DECODE`` admitted only query length 1. It does NOT admit a mixed
-    prefill/decode batch, which is why we do not simply inherit the base class's value
-    (``AttentionCGSupport.ALWAYS`` under FA3, ``flash_attn.py:313-317``): that would let vLLM capture
-    a graph over a batch whose rows have different query lengths.
-
-    A module-level class, not one synthesized inside ``get_builder_cls``: that form returned a NEW
-    class object on every call, so no two callers could compare builder types and a test could not
-    name the class it is asserting about."""
+    """Reuse FlashAttention metadata while restricting CUDA graph capture to supported modes."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
 
 @register_backend(AttentionBackendEnum.CUSTOM)
 class PyTorchVarlenAttentionBackend(FlashAttentionBackend):
-    """Inherited from ``FlashAttentionBackend`` and NOT re-declared here, because the wheel already
-    states them and a wheel bump that flips one must be caught rather than masked:
-    ``forward_includes_kv_cache_update = False`` (``flash_attn.py:96``) -- so vLLM emits the separate
-    ``unified_kv_cache_update`` scatter and our twin reads the paged cache through the block table --
-    and ``supports_batch_invariance() -> True`` (``:108-110``).
-    ``ops/attention/tests/test_varlen_backend_contract_cpu.py`` asserts all three against the pinned
-    wheel."""
+    """Inherit vLLM's cache-update and batch-invariance declarations so incompatible changes remain visible."""
 
     @staticmethod
     def get_name():

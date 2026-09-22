@@ -1,20 +1,4 @@
-"""Check 7 -- the topology envelope: the resolved degrees against the domain the gates proved.
-
-A bitwise claim is a claim about a domain. ``collectives.tree_all_reduce:pik_tree`` is proved
-invariant across TP {1,2,4,8} because those are the shapes a gate ran; TP=3 is not "probably fine",
-it is unproven, and an unproven parallelism is exactly where a reduction order changes.
-
-Two properties make this more than a range check:
-
-* It reads the host's **resolved** configuration, not what the operator asked for. SGLang's
-  all-to-all MoE backends silently set ``ep_size = tp_size`` inside ``ServerArgs.__post_init__``, so
-  a launch that says ``--ep-size 1`` runs at EP=2. Reading the request would have said "admitted".
-* ``ADMITTED`` names the proving gate per row (:data:`TOPOLOGY_PROOFS`). A row with no gate is not a
-  row: adding a shape to the envelope means running the gate at that shape, and the table is the
-  place that stays honest about which shapes were actually run.
-
-``dp`` is free on every row: data parallelism replicates, it does not change a reduction order.
-"""
+"""Validate parallel placements against the tested topology envelope."""
 
 from __future__ import annotations
 
@@ -37,9 +21,7 @@ class Topology(NamedTuple):
     pp: int
     cp: int
     dp: int
-    #: Trainer sequence parallelism (``Placement.sp``): a LAYOUT on the TP axis. It is an admission
-    #: dimension of its own -- a TP row proved with the replicated residual stream says nothing about
-    #: the sequence-sharded one -- so it is judged against :data:`ADMITTED_SP`, never ``ADMITTED``.
+    #: Qualify the sequence-sharded layout separately from replicated TP execution.
     sp: bool = False
 
     @property
@@ -57,44 +39,14 @@ def _rows(host: str, arch: str, tps, *, ep: int = 1, etp: int = 1, pp: int = 1, 
 
 
 def _etp_rows(host: str, arch: str, tps):
-    """The same rows with ``etp == tp`` -- what a ``Placement`` reports at EP=1.
-
-    TWO SPELLINGS OF ONE SHAPE, and they are not a contradiction. ``etp`` in this envelope means
-    "how many ranks does one expert's weight matrix span". mcore answers with
-    ``get_expert_tensor_parallel_world_size()``, which this host PINS to 1
-    (``TransformerConfig.expert_tensor_parallel_size``, ``HostTopology.etp_size``); the unified
-    ``Placement.etp`` answers ``tp`` at EP=1, because ``shard()`` splits every expert's fc1 columns
-    and fc2 rows over the TP group whatever mcore's own field says. So the SAME running process
-    reports ``etp=1`` through ``_from_mpu`` and ``etp=tp`` through ``degrees_from_placement``, and
-    both readings are admitted for the shapes the gates ran -- what a row admits is a proven domain,
-    not a preferred vocabulary.
-    """
+    """The same rows with `etp == tp` -- what a `Placement` reports at EP=1."""
     return tuple((host, arch, tp, 1, tp, 1, 1) for tp in tps)
 
 
-#: The proof CHAIN a trainer-host row rides on, stated once because every such row uses it.
-#:
-#: ``gate_tensor_parallel`` and ``gate_ep`` run the EAGER host, not Megatron and not FSDP2 -- the eager host is
-#: a COMPOSITION (which kernels, at which placement), and those two gates sweep it across TP and EP.
-#: ``gate_megatron`` gate (a) proves the Megatron host's forward is BITWISE the eager host's at the
-#: same placement, and ``gate_fsdp2`` does the same for FSDP2. So a trainer row at a shape swept by
-#: gate_tensor_parallel/gate_ep and closed by gate_megatron/gate_fsdp2 is proven, and the chain is named rather than
-#: implied -- the previous table credited ``gate_tensor_parallel.py`` directly to the Megatron host, which that
-#: gate never builds.
+#: Trainer hosts inherit numerical qualification through their eager-reference equivalence checks.
 _EAGER_SWEEP = ("gate_tensor_parallel.py --tps 1,2,4,8", "gate_ep.py")
 
-#: Every ``(host, arch, tp, ep, etp, pp, cp)`` a gate has actually run. Nothing else is admitted.
-#:
-#: Read with :data:`TOPOLOGY_PROOFS`, which names the gate per row. Adding a shape here means running
-#: its gate at that shape; it never means widening a range because the next size up "should" work.
-#: Rows the SkyRL + IsoExec full-distribution campaign PROVED on Bridges-2 (8x H100, sm90) and that
-#: therefore GRADUATED from :data:`QUALIFYING`. A campaign proof is an end-to-end run, not a gate
-#: script: trainer (Megatron) and engine (vLLM) full-vocabulary logprob rows compared BITWISE at every
-#: weight version, judged by ``tools/validation/run_skyrl_case.py`` (``gate.json`` PASS_LOCAL), re-judged
-#: offline from the retrieved artifacts, with a negative control (one flipped bit must be refused by the
-#: owner rank before the optimizer step). The proof names the case in the local, git-excluded campaign
-#: ledger; a row whose case is pending, failed or was never run at exactly this envelope stays in
-#: ``QUALIFYING``.
+#: Admit only placements backed by the recorded topology checks.
 _EVIDENCE = "qualification:psc-bridges2/2026-09-17-parallelism"
 _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     # trainer PP=2 at TP=1 (C12-a01: the pipeline trainer behind a non-colocated TP=2 engine)
@@ -109,15 +61,12 @@ _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     ("vllm", "sm90", 1, 1, 1, 2, 1): (f"{_EVIDENCE}/I05",),
     # engine TP=2 x PP=2 (C5-a02 and C7-a01)
     ("vllm", "sm90", 2, 1, 1, 2, 1): (f"{_EVIDENCE}/C5", f"{_EVIDENCE}/C7"),
-    # engine expert parallelism OWNED by this host over engine DP (TP=1 x DP=2 x EP=2): I06-a02 non-colocated
-    # (NCCL broadcast, full layout) and C17-a01 colocated (CUDA IPC, local layout cut per EP destination)
+    # Qualified engine EP uses host-owned dispatch across engine DP ranks.
     ("vllm", "sm90", 1, 2, 1, 1, 1): (f"{_EVIDENCE}/I06", f"{_EVIDENCE}/C17"),
     # the same at TP=2: TP=2 x DP=2 x EP=4, owners DP-major / TP-minor (C16-a02, colocated)
     ("vllm", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C16",),
 }
-#: The same, for envelopes proved WITH the host-owned sequence-parallel layout
-#: (judged against ``ADMITTED_SP``).
-#: Both expert-TP spellings of one live shape graduate together, as the gate-proved rows above do.
+#: Record SP qualification separately, including equivalent expert-TP spellings.
 TOPOLOGY_PROOFS_SP: Mapping[tuple, tuple[str, ...]] = {
     # vLLM TP=2 + IsoExec eager norm-SP (O-ISP2-a02): padded prefill and
     # singleton decode on both ranks at both acknowledged weight versions.
@@ -208,14 +157,7 @@ TOPOLOGY_PROOFS: Mapping[tuple, tuple[str, ...]] = {
 
 
 def degrees_from_placement(placement: Any) -> dict[str, int]:
-    """The parallel degrees a ``Placement`` carries.
-
-    Since M4 ``schema/run.Placement`` carries all six axes (``tp``/``ep``/``dp``/``pp``/``etp``/
-    ``cp``) as ``Axis`` objects, and this reads them. It is the only reader of a placement object in
-    ``checks/``, which is why widening the Placement changed nothing else in the package. A missing
-    axis still reads 1 so a caller can hand in a partial stand-in (the handshake's replayed
-    receipts).
-    """
+    """The parallel degrees a `Placement` carries."""
     out = {"tp": 1, "ep": 1, "etp": 1, "pp": 1, "cp": 1, "dp": 1}
     if placement is None:
         return out
@@ -240,17 +182,7 @@ def _from_mpu(mpu: Any) -> dict[str, int]:
 
 
 def _from_vllm(vllm_config: Any) -> dict[str, int]:
-    """vLLM's resolved ``parallel_config``. ``enable_expert_parallel`` makes EP equal TP.
-
-    Plain attribute reads, and the local is NAMED ``parallel_config`` so ``checks/lint.py``'s
-    refusal-field rule sees them: this function is a comparison against the pinned wheel's resolved
-    config, and a field the wheel renames must make it raise rather than quietly answer a default.
-
-    Expert parallelism this host OWNS (``Placement.ep`` over vLLM's EP group, vLLM's own switch off)
-    is stated in the same resolved object, ``additional_config["isoexec"]["engine_ep"]``; the host
-    validates it against the live EP group before it attaches. Without it the handshake would say
-    EP=1 for an engine that dispatches over two owners, and the qualifying row would be bypassed.
-    """
+    """Read resolved topology directly from vLLM configuration."""
     parallel_config = vllm_config.parallel_config
     pcp = int(parallel_config.prefill_context_parallel_size)
     dcp = int(parallel_config.decode_context_parallel_size)
@@ -275,12 +207,7 @@ def _from_vllm(vllm_config: Any) -> dict[str, int]:
 
 
 def _from_server_args(server_args: Any) -> dict[str, int]:
-    """SGLang's ``ServerArgs`` AFTER ``__post_init__`` -- where the A2A backends set ep_size=tp_size.
-
-    Plain attribute reads for the same reason as :func:`_from_vllm`. ``dp_size`` used to be read
-    through ``getattr(..., 1)``: a rename would have silently answered 1 and retired the comparison,
-    inside the module whose entire job is to compare a RESOLVED engine configuration.
-    """
+    """Read resolved topology after SGLang has finalized its server arguments."""
     return {
         "tp": int(server_args.tp_size),
         "ep": int(server_args.ep_size),
@@ -300,12 +227,7 @@ def resolved_topology(
     vllm_config: Any = None,
     server_args: Any = None,
 ) -> Topology:
-    """This process's resolved topology, read from whichever surface the host resolves it on.
-
-    Exactly one source may be given. ``placement`` is the host-built object every runtime already
-    carries; ``mpu`` / ``vllm_config`` / ``server_args`` are the frameworks' own resolved state and
-    are preferred when present, because they are what the framework will actually run.
-    """
+    """This process's resolved topology, read from whichever surface the host resolves it on."""
     if host not in HOSTS:
         raise Refusal(f"topology: unknown host {host!r}; the vocabulary is {list(HOSTS)}")
     sources = [s for s in (mpu, vllm_config, server_args, placement) if s is not None]
@@ -340,12 +262,7 @@ def _nearest(envelope: tuple) -> tuple | None:
 #: Envelopes proved WITH trainer sequence parallelism: exactly the rows of :data:`TOPOLOGY_PROOFS_SP`.
 ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 
-#: Shapes UNDER QUALIFICATION: ``envelope + (sp,)`` -> the run that is qualifying it. A row here is
-#: admitted ONLY when the process declares ``ISOEXEC_TOPOLOGY_QUALIFYING=1`` -- which a qualification
-#: harness sets and a production deployment never does -- because the gate that would prove the row
-#: is the very run that needs it admitted. A row graduates to ``ADMITTED`` / ``ADMITTED_SP`` (with its
-#: ``TOPOLOGY_PROOFS`` entry) when that run passes, and is deleted when it fails. Both etp spellings
-#: are listed for the Megatron host (the Placement says ``tp`` at EP=1, mpu says 1).
+#: Permit these experimental placements only with the explicit topology-qualification flag.
 _CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
 QUALIFYING: Mapping[tuple, str] = {
     # Local Qwen3.5-35B sanity run only; this row has no production admission.
@@ -366,10 +283,7 @@ _QUALIFYING_NOTED: set[tuple] = set()
 
 
 def check_topology(topology: Topology, *, qualifying: bool = False) -> Topology:
-    """Refuse a topology outside the proven domain, naming the tuple and the nearest admitted row.
-
-    ``qualifying=True`` is the host's statement that THIS run is a qualification run; it admits the
-    rows of :data:`QUALIFYING` and nothing else."""
+    """Refuse a topology outside the proven domain, naming the tuple and the nearest admitted row."""
     envelope = topology.envelope
     sp = bool(topology.sp)
     if envelope in (ADMITTED_SP if sp else ADMITTED):

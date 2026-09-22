@@ -1,17 +1,4 @@
-"""L1 (CPU, gloo): the trainer's CONTEXT-PARALLEL wires on a real two-rank process group.
-
-1. ``gather`` turns the two CP-local zigzag streams into the GLOBAL packed stream (bytes), also with
-   autograd off.
-2. Its adjoint un-permutes and SUMS over the group; each rank gets the rows of its own tokens.
-3. ``make_cp_attention_core`` wraps an UNCHANGED full-sequence attention core: the rows a rank keeps
-   are bit for bit the rows a CP=1 call computes, for every rank, and their union is every row.
-4. Gradients through the wrapped core equal the CP=1 gradients (float64, to rounding), and are
-   identical when the same step is run twice.
-5. Degrees other than 2 and a placement without a CP group refuse before any collective.
-
-The attention core here is a plain eager causal GQA attention: what is proved is the wires, not a
-kernel's bits.
-"""
+"""Context-parallel forward/backward tests using two CPU Gloo ranks."""
 
 from __future__ import annotations
 

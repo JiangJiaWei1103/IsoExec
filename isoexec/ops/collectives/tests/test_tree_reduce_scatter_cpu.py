@@ -1,28 +1,4 @@
-"""CPU-side guarantees for ``pik.allreduce.tree_reduce_scatter`` (trainer sequence parallelism).
-
-The GPU halves -- real payload classes, the triton tree kernel, and the full SP layer forward --
-live in the private repo's nightly ``trainer_sp_battery.py``. What CAN be pinned without a GPU is
-the TRANSPORT/SLICING ALGEBRA, which is exactly the part Megatron's convention constrains:
-
-  1. RS == AR-then-slice, bitwise, on BOTH all-reduce transports (one-shot gather and two-shot
-     all_to_all), at payloads on each side of ONESHOT_MAX_BYTES. tree_reduce_scatter uses the
-     fixed per-element tree -- size must never change the expression tree -- so
-     this is the check that the one-shot path a small SP-off payload takes is still the same
-     expression the RS evaluates.
-  2. The slice is Megatron's sequence-parallel convention: FIRST dim, equal chunks, RANK order
-     (``_reduce_scatter_along_first_dim`` / ``_split_along_first_dim``).
-  3. Divisibility is refused, not mis-sliced: first dim not divisible by world -> AssertionError.
-  4. bf16-leaf wire semantics mirror tree_all_reduce: bf16 partial -> fp32 adds -> bf16 root.
-
-The triton ``_tree_reduce`` kernel cannot run on CPU; it is stubbed with a torch reference that
-evaluates the same balanced tree (pik.plan.combine_order over the stacked rank axis) in BOTH the
-AR and RS paths, so what this file proves is the algebra AROUND the tree, on real gloo
-collectives (gloo's all_to_all_single/all_gather move bytes exactly like NCCL's: rank order).
-
-Run (CPU only):
-    uv run --isolated --extra dev python -m pytest \
-        isoexec/ops/collectives/tests/test_tree_reduce_scatter_cpu.py -q
-"""
+"""CPU tests for sequence reduce-scatter geometry, dtypes, and transport selection."""
 
 from __future__ import annotations
 

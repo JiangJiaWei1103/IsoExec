@@ -1,8 +1,4 @@
-"""L1 (CPU, gloo): EP forward/backward with an empty expert owner or TP token shard.
-
-The expert and combine bindings are plain torch on both sides of the comparison;
-the dispatch, return and TP restoration are the real runtime wires.
-"""
+"""CPU Gloo tests for EP gradients with empty expert owners or token shards."""
 
 from __future__ import annotations
 

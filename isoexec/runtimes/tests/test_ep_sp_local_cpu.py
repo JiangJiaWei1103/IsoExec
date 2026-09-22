@@ -1,9 +1,4 @@
-"""Real Gloo EP/SP wires preserve MoE outputs and parameter-gradient ownership.
-
-Compare the existing replicated-output graph with the local-output graph using
-nonzero, rank-distinct loss gradients, including an expert owner with no routes.
-Only the small expert/router/shared arithmetic is a CPU reference binding.
-"""
+"""Real Gloo EP/SP wires preserve MoE outputs and parameter-gradient ownership."""
 from __future__ import annotations
 
 from datetime import timedelta

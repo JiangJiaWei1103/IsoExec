@@ -1,28 +1,4 @@
-"""L1 (CPU, gloo): the trainer's SEQUENCE-PARALLEL wires on a real process group.
-
-``Placement.sp`` shards the residual stream into equal rank-ordered token chunks. Four callables
-move it, and each claim below is one that would be silently wrong if it were not checked:
-
-1. ``seq_all_gather`` forward is the RANK-ORDERED first-dim concat, and it runs with autograd OFF
-   too -- unlike ``tp_copy``, whose forward is the identity and may be skipped, this forward moves
-   data the scoring pass needs.
-2. Its ADJOINT is the fixed-tree SUM over the group of every rank's gradient, of which rank ``r``
-   keeps chunk ``r``: ``tp_copy``'s all-reduce followed by a slice.
-3. ``seq_all_gather_replicated`` has the same forward and a SLICE backward (no sum): the consumer's
-   ``dx`` is already complete on every rank, and a sum would count it ``tp`` times.
-4. ``seq_scatter`` forward is this rank's chunk as a COPY (the residual stream is written in place
-   downstream); its backward all-gathers the chunk gradients -- bytes, so ``-0.0`` survives.
-5. A packed stream that does not divide the group refuses, by name, before any collective.
-6. ``make_row_parallel_rs`` is ``make_row_parallel`` under reconstruction: the rank-ordered
-   all-gather of its chunks is the all-reduce form's output bit for bit, and with consistent
-   upstream gradients it returns the same ``dx`` and ``dw``.
-
-Claim 6 runs the REAL autograd Functions and the REAL ``tree_all_reduce`` / ``tree_reduce_scatter``
-over gloo; the leaf GEMM (a CUDA kernel) is replaced by a plain matmul twin in BOTH forms, so what is
-proved is the fold's layout and the adjoints, not the GEMM's bits -- those are the GPU gates' subject.
-
-Same two CPU shims and the same spawn discipline as ``test_tp_bytes_cpu.py``.
-"""
+"""Sequence-parallel forward/backward tests using real CPU process groups."""
 
 from __future__ import annotations
 

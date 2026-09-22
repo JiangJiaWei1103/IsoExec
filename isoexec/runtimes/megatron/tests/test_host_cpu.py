@@ -1,7 +1,4 @@
-"""CPU tests for the Megatron stage-module host (M6): the config pin table, the qk_layernorm
-name-collision lint, the attribute protocol stamped from ShardAxis, replica_id derivation, the
-declaration-driven sharded_state_dict (keep_vars identity on meta params), PP slicing through mcore's
-free functions, the stage-module ABI surface, and the A26 compat inventory count."""
+"""CPU tests for Megatron stage interfaces, parameter attributes, and checkpoint layouts."""
 
 from __future__ import annotations
 
@@ -71,11 +68,7 @@ def test_pin_table_materializes_and_is_verified(tiny):
 
 
 def test_the_set_is_first_microbatch_predicate_is_pinned_by_construction(tiny):
-    """audit A5: fp8 / fp4 / mtp_num_layers / overlap_moe_expert_parallel_comm used to be asserted
-    against mcore's DEFAULTS -- the pin held by luck. They are written by the constructor now, so a
-    default change in a future mcore raises at ``check_pins`` instead of silently changing the
-    schedule (overlap_moe_expert_parallel_comm=True REPLACES the schedule with combined_1f1b) or the
-    fp8 autocast. The dataclass field is asserted to be the value the CONSTRUCTOR passed."""
+    """Pin precision, MTP, and communication settings explicitly rather than relying on upstream defaults."""
     import dataclasses
 
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -113,14 +106,7 @@ def test_schedule_read_config_fields_are_present_on_the_host_config(tiny):
 
 
 def test_overlap_grad_reduce_is_on_at_ep1_and_off_but_allowed_above(tiny):
-    """M-9 / audit B5, as amended by M4. At EP=1 overlap_grad_reduce is bitwise-neutral (measured:
-    167/167 main_grads bit-identical over two steps) and is the default.
-
-    At EP>1 it was REFUSED, because the model carried zero-extent non-owned expert parameters whose
-    backward post-hook never fires, so an overlapped bucket's grad-ready count could never reach its
-    golden value. ``shard_meta`` unregisters those parameters now, so the refusal is gone: EP>1
-    still DEFAULTS to off (no gate has run an EP>1 step with it on) but an explicit request is
-    honoured rather than raised on."""
+    """Permit gradient overlap at EP=1 and disable it for expert-parallel execution."""
     assert H.default_ddp_config().overlap_grad_reduce is True
     assert H.default_ddp_config(ep_size=1).overlap_grad_reduce is True
     assert H.default_ddp_config(ep_size=8).overlap_grad_reduce is False
@@ -170,10 +156,7 @@ def _lt(name, kind, dim=None, units=None, stride=1, reduce="none"):
 
 
 def test_sequence_parallelism_marks_the_stream_norms_for_the_tp_grad_sum():
-    """Under ``Placement.sp`` a replicated norm applied ON the sequence-sharded residual stream sees
-    only this rank's tokens, so its gradient is a partial sum and joins the TP SUM in finalize; the
-    norms that run AFTER the gather (q/k, the GDN out-norm) keep their own reason, and nothing else
-    that is replicated is touched."""
+    """Sum sequence-sharded norm gradients over TP without marking fully replicated consumers."""
     off, on = HostTopology(tp_size=2), HostTopology(tp_size=2, sp=True)
     for name in ("lm.layers.3.pre_attn_norm.weight", "lm.layers.3.pre_mlp_norm.weight", "lm.final_norm.weight"):
         assert param_attributes(_lt(name, "replicated"), off)["reduce_grad_over_tp"] is False, name
@@ -211,9 +194,7 @@ def test_attributes_from_shard_axis_follow_mcore_conventions():
     # expert params route to DDP's expert buffers only under EP>1 (mcore's own convention)
     assert param_attributes(_lt("e", "expert"), topo)["allreduce"] is True
     assert param_attributes(_lt("e", "expert"), HostTopology(ep_size=2, ep_rank=1))["allreduce"] is False
-    # ... and `allreduce` is therefore NOT the "is this TP-replicated?" bit: at EP=1 it reads True
-    # for an expert tensor that ETP=TP has split across the very TP group. `isoexec_tp_replicated`
-    # is that bit, and it is False for an expert tensor at EVERY placement.
+    # Megatron's allreduce attribute does not indicate identical TP replicas.
     assert rep["isoexec_tp_replicated"] is True
     assert param_attributes(_lt("e", "expert"), topo)["isoexec_tp_replicated"] is False
     assert param_attributes(_lt("e", "expert"), HostTopology(ep_size=2, ep_rank=1))["isoexec_tp_replicated"] is False
@@ -230,10 +211,7 @@ def test_attributes_from_shard_axis_follow_mcore_conventions():
 
 
 def test_shared_embedding_is_stamped_only_at_pp_gt_1(tiny):
-    """audit A3 + language_module.py:242-273. ``shared_embedding`` selects a DistOpt bucket
-    (distrib_optimizer.py:508 ``_does_param_require_new_bucket``); mcore stamps it ONLY at PP>1,
-    on the pp-first owner (:259) and on the head/MTP replica (:273). At PP=1 it returns early
-    (:246-250) and stamps nothing. We used to stamp every TieDecl-named tensor at every PP size."""
+    """Mark embedding replicas only when pipeline stages need them."""
     pp1 = HostTopology()
     pp2_first = HostTopology(pp_rank=0, pp_size=2)
     pp2_last = HostTopology(pp_rank=1, pp_size=2)
@@ -277,11 +255,7 @@ def test_grad_norm_group_is_stamped_on_trained_mtp_rows_only(tiny):
 
 
 def test_grad_norm_group_matches_whichever_megatron_is_installed():
-    """VERSION DRIFT (M7-M-2). The Megatron-LM source checkout and the installed wheel both call
-    themselves 0.19.0; only the source has ``grad_norm_group``. If the installed mcore has the
-    machinery, our value must be one it accepts (``_validate_grad_norm_group`` raises otherwise);
-    if it does not, the stamp is inert and this test records that -- so a wheel bump that ADDS the
-    machinery with a different vocabulary fails here instead of silently mis-clipping."""
+    """Use the gradient-norm group supported by the installed Megatron version."""
     from megatron.core.optimizer import optimizer as mcore_optimizer
 
     from isoexec.runtimes.megatron.checkpoint import (
@@ -315,16 +289,7 @@ def test_stamping_covers_every_parameter_and_refuses_unknown_names(tiny):
 
 
 def test_stage_rows_pp2_tp2_meta_plan(tiny):
-    """PP=2 x TP=2, on META: the four (pp_rank, tp_rank) stages plan over THEIR OWN rows.
-
-    The combination the host refused outright until M4 ("shard() plans over the full layer table").
-    It does not any more: ``shard_meta`` takes the stage's ``StageRows``, filters the logical table
-    by the same rule ``_slice_stage`` applies to the module tree, and ASSERTS the bijection between
-    the two -- so a stage that sliced its modules one way and planned another cannot exist.
-
-    Meta only: no storage, no groups, no collectives. What is being checked is the PLAN, and the
-    plan is a pure function of (cfg, placement, stage_rows).
-    """
+    """Plan only the decoder rows owned by each pipeline/tensor-parallel stage."""
     import torch.nn as nn
 
     from isoexec.common import build_unified_model
@@ -338,10 +303,7 @@ def test_stage_rows_pp2_tp2_meta_plan(tiny):
     from isoexec.schema import Axis, Placement
 
     cfg = tiny["tiny_moe"]
-    # The reference table plus the four keyword-only SEAMS shard() fills at TP>1 (the reference math
-    # ignores every one of them; what is under test here is the PLAN, not the arithmetic). A binding
-    # without a seam is refused BY NAME, which is the behaviour ``test_refusals`` pins -- so the
-    # seams have to be added here rather than the refusal relaxed.
+    # Use reference arithmetic to test placement binding independently of kernel behavior.
     _t = reference_table()
     _se, _em, _ls = _t["moe.shared_expert"].fn, _t["moe.expert_mlp"].fn, _t["logprobs.log_softmax"].fn
     table = _t.with_entries(
@@ -364,9 +326,7 @@ def test_stage_rows_pp2_tp2_meta_plan(tiny):
             pre, post = pp_rank == 0, pp_rank == 1
             u = build_unified_model(cfg, table)
             H._slice_stage(u, offset, count, pre, post)
-            # A handle SENTINEL, not None: ``sharded_op_table`` BUILDS the placement's collectives
-            # at TP>1 and every one of them refuses a null group by name (shard() never creates
-            # groups). Nothing is called on a meta model, so the object only has to exist.
+            # Use non-null group sentinels because placement helpers never create process groups.
             t, one = Axis(2, tp_rank, _GROUP), Axis(1, 0, None)
             pl = Placement(
                 tp=t,
@@ -430,9 +390,7 @@ def test_tp_rank_offsets():
     assert tp_rank_offsets(row(), topo, prepend_axis_num=1) == ((2, 1, 2),)
     assert tp_rank_offsets(replicated(), topo) == ()
     assert tp_rank_offsets(col(units=2), HostTopology(tp_size=2, tp_rank=0)) == ((0, 0, 2),)
-    # units < tp: the ENGINE policy replicates the unit over tp//units ranks and has no rank-offset
-    # spelling at all; the TRAINER policy splits the dim into tp equal pieces, which IS the ordinary
-    # grid, so the ordinary offsets describe it (decision 1).
+    # Engine placement replicates whole units; trainer placement may split them with a gather.
     with pytest.raises(NotImplementedError):
         tp_rank_offsets(col(units=2), HostTopology(tp_size=4, tp_rank=0))
     with pytest.raises(NotImplementedError):
@@ -677,18 +635,7 @@ def test_compat_inventory_resolves_on_installed_mcore():
 
 
 def _grid_shardings(cfg, ranks, *, stage_rows_of=None):
-    """Run ``build_sharded_state_dict`` for every rank of a placement grid and return
-    ``{checkpoint key: [(rank, ShardedTensor)]}`` plus ``{kind: n keys}``.
-
-    ``ranks`` is a list of ``(tp_size, tp_rank, ep_size, ep_rank, dp_size, dp_rank, expt_dp_rank)``
-    mirroring mcore's OWN rank layout (order ``tp-cp-ep-dp-pp``, ``expert_tensor_parallel_size=1``:
-    ``tp_rank = r % tp``, ``dp_rank = r // tp``, and for the expert grid ``ep_rank = r % ep``,
-    ``expt_dp_rank = r // ep``). Getting that layout wrong is not a detail -- it is what decides
-    which ranks are replicas of each other. The
-    parameters are FAKE: one empty CPU tensor per ``LocalSpec.local_shape``, which is exactly what
-    ``shard()`` would materialize -- the point of the test is the METADATA, and building five real
-    models per case would only add mcore's constructor to the blast radius.
-    """
+    """Build checkpoint entries across a placement grid for consistency checks."""
     from megatron.core.dist_checkpointing.mapping import apply_factories
 
     from isoexec.common.vocabulary import (
@@ -864,11 +811,7 @@ def test_conv_w_segment_factory_round_trips_through_mcores_merge(tiny):
 
 
 def test_the_expert_and_segment_keys_describe_the_SAME_global_tensor_at_every_degree(tiny):
-    """The reshard claim the keying exists for: a checkpoint written at EP=2 / TP=2 is the same set
-    of global tensors as one written at EP=1 / TP=1, so it loads at the other degree.
-
-    This is the metadata half (key set + global shapes + exactly-once coverage); the byte half is
-    the multi-process `gate_megatron --tp 2` / `--ep 2` round trip."""
+    """Checkpoint keys must describe the same global tensors across TP and EP degrees."""
     cfg = tiny["tiny_moe"]
     grids = {
         "tp1ep1": [(1, 0, 1, 0, 1, 0, 0)],
@@ -895,10 +838,7 @@ def test_the_expert_and_segment_keys_describe_the_SAME_global_tensor_at_every_de
 
 
 def test_pg_collection_names_all_exist_on_the_installed_mcore_dataclass():
-    """The twelve fields are mcore's, not ours: every name must be a real
-    ``ProcessGroupCollection`` field on the INSTALLED wheel, and every consumer line the table
-    records must be a field mcore actually reads. A wheel bump that renames one fails here rather
-    than routing a reduction onto a default communicator."""
+    """Every declared process-group field must exist in the installed Megatron API."""
     import dataclasses
 
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -927,11 +867,7 @@ def test_pg_collection_names_all_exist_on_the_installed_mcore_dataclass():
 
 
 def test_pg_collection_report_is_present_or_none_for_every_field():
-    """``mpu_process_groups`` needs a live mesh, so the CPU test asserts the CONTRACT on a
-    hand-built collection: present-or-None for all twelve, and a MISSING field refused loudly here
-    rather than as an ``AttributeError`` frames deep inside DDP (mcore distinguishes the two --
-    ``process_groups_config.py:361-366`` says "Please explicitly set it to None if you don't need
-    it")."""
+    """Require each process-group field to be present or explicitly None."""
     from megatron.core.process_groups_config import ProcessGroupCollection
 
     pgc = ProcessGroupCollection(**{name: None for name in H.PG_COLLECTION_FIELDS})
@@ -949,10 +885,7 @@ def test_pg_collection_report_is_present_or_none_for_every_field():
 
 
 def test_the_pg_collection_is_threaded_to_both_consumers():
-    """``pg_collection`` reaches the stage module AND the DDP/optimizer wrap. Asserted on the
-    SIGNATURES plus the worker's call sites, because the failure mode of a dropped argument is
-    mcore silently falling back to the ``parallel_state`` globals -- same values today, and no
-    error ever."""
+    """Pass the same process-group collection to the model and optimizer wrappers."""
     import inspect
 
     assert "pg_collection" in inspect.signature(H.IsoExecModel.__init__).parameters
@@ -964,11 +897,7 @@ def test_the_pg_collection_is_threaded_to_both_consumers():
 
 
 def test_a_custom_pipeline_layout_is_refused_not_merely_defaulted(tiny):
-    """audit B2. With `pipeline_model_parallel_layout` set, `get_num_layers_to_build`
-    (`transformer_block.py:84-87`) IGNORES the `pp_rank` the host passes and delegates to
-    `PipelineParallelLayerLayout`, which reads the `parallel_state` globals
-    (`pipeline_parallel_layer_layout.py:159-160`) -- so the stage slice would stop being a function
-    of `HostTopology`. Pinned to None by construction AND refused on a config from any caller."""
+    """Reject unsupported custom pipeline layouts explicitly."""
     cfg = tiny["tiny_moe"]
     tcfg = H.make_transformer_config(cfg, HostTopology())
     assert tcfg.pipeline_model_parallel_layout is None
@@ -1023,11 +952,7 @@ def test_the_host_admits_joint_tensor_and_pipeline_parallelism():
 
 
 def test_the_mtp_embedding_replica_is_required_by_mtp_not_by_a_tie(tiny):
-    """mcore allocates the head-stage embedding copy whenever `mtp_num_layers > 0`, TIED OR NOT
-    (`language_module.py:242-244`: the early return is skipped for
-    `share_embeddings_and_output_weights` OR `mtp_num_layers`), because the MTP rows embed their
-    shifted tokens with the word embedding and live on the last stage. The tiny checkpoints are
-    untied, so a rule keyed on `TieDecl`s alone would allocate nothing."""
+    """Create the head-stage embedding replica whenever MTP needs it, including untied models."""
     import dataclasses
 
     cfg = tiny["tiny_moe"]
@@ -1113,8 +1038,7 @@ def test_the_replica_matches_the_owners_tp_local_shape(tiny):
     from isoexec.runtimes.parallel import shard_plan
     from isoexec.schema import Axis, Placement
 
-    # `install_mtp_embedding_replica` reads the OWNER's row out of a plan over the FULL table, so
-    # the shape claim is testable without building the TP>1 stage (which needs live group handles).
+    # Check the MTP owner shape through the full logical plan without constructing a live TP stage.
     for tp_rank in (0, 1):
         t, one = Axis(2, tp_rank, None), Axis(1, 0, None)
         pl = Placement(tp=t, ep=one, dp=one, pp=Axis(2, 1, None), etp=t, cp=one, side="trainer", leaves=8)
@@ -1157,10 +1081,7 @@ def test_weights_emits_the_embedding_exactly_once_across_the_pp_group(tiny):
 
 
 def test_the_shard_plan_entry_is_required_where_the_shape_depends_on_it(tiny):
-    """`plan_needs` / `plan_entry`: the plan row is READ as a `LocalSpec`, and a name whose shape
-    depends on it and has no row is refused. The three shapes are the expert axis at ETP>1, a
-    col/row axis with fewer units than TP ranks (decision 1), and a segmented axis with a segment
-    below TP; everything else is describable from the declaration alone and admits no plan."""
+    """Require shard-plan entries whenever local shapes depend on placement."""
     from isoexec.runtimes.megatron.checkpoint import (
         plan_entry,
         plan_needs,

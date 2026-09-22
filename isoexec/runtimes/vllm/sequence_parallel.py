@@ -1,8 +1,4 @@
-"""Fixed-tree engine SP, with vLLM owning token padding and sampled-row selection.
-
-The native ``enable_sp`` flag is used for V1 runner padding only. IsoExec owns
-the model's sequence layout; native Inductor lowering is not enabled or certified.
-"""
+"""Fixed-tree engine SP, with vLLM owning token padding and sampled-row selection."""
 
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass

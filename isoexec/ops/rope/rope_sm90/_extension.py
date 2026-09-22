@@ -1,8 +1,4 @@
-"""Build the SM90 rope extension lazily with PyTorch's CUDA C++ loader.
-
-FMA contraction and FTZ are disabled for the whole translation unit: the numerical contract
-(README.md) spells every rounding explicitly and must not be rewritten by the compiler.
-"""
+"""Build the SM90 rope extension lazily with PyTorch's CUDA C++ loader."""
 
 import os
 import sys

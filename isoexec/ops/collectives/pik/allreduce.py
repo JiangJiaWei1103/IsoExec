@@ -1,13 +1,4 @@
-"""Deterministic all-reduce: the upper levels of the same combine tree.
-
-``pik.gemm`` leaves each rank holding the root of its subtree of leaves; what remains is to combine the C rank
-partials with the top ``log2(C)`` levels of the fixed balanced tree (left operand = lower rank), so that it
-composes with the intra-rank tree into one global tree independent of C, and so that every rank evaluates the
-same expression rather than trusting a collective's internal reduction order. NCCL is therefore never asked to
-reduce: it only moves bytes (all-gather / all-to-all) and the arithmetic is always the local tree kernel, which
-keeps determinism independent of NCCL's algorithm, topology, protocol, and channel count. The payload is fp32
-because the tree's intermediate nodes are fp32 at TP=1, where there is no all-reduce at all.
-"""
+"""Deterministic all-reduce: the upper levels of the same combine tree."""
 
 from __future__ import annotations
 
@@ -26,36 +17,22 @@ from .fastlaunch import launch as fastlaunch
 
 logger = logging.getLogger(__name__)
 
-# Below this many bytes a single all-gather beats a two-shot: one collective, one kernel, minimal latency.
-# Above it, the C-fold read amplification dominates. Tunable via ISOEXEC_PIK_ONESHOT_MB.
+# Use one-shot gathering for small payloads to avoid an extra collective.
 ONESHOT_MAX_BYTES = int(os.environ.get("ISOEXEC_PIK_ONESHOT_MB", "2")) << 20
 
-# Same crossover for the P2P path: below it every rank reads every peer and computes the whole tensor (one
-# barrier, no push); above it each rank owns a slice and pushes. It must read the same env var as
-# ONESHOT_MAX_BYTES, since the engine keeps the symmetric-memory path and never reaches the NCCL constant.
-# Both branches evaluate the identical tree, so this is a pure perf knob; see pik/ar_branch.py for the
-# derivable alternatives to this byte threshold.
+# Switch large P2P payloads to owned-slice reduction and peer writes.
 P2P_ONESHOT_MAX_BYTES = int(os.environ.get("ISOEXEC_PIK_ONESHOT_MB", "2")) << 20
 
 
 _SYM: dict = {}
 _SYM_IN: dict = {}
 _SYM_OUT: dict = {}
-# Capacity at least doubles on growth, so retained capacity per registry/key is
-# less than the active capacity. Ordinary eager-only pools are never retained.
-# CUDA graphs contain raw peer pointers; symmetric allocations are external to
-# PyTorch's graph allocator and therefore need explicit ownership after growth.
+# Geometric growth bounds retained buffers while keeping captured pointers valid.
 _CAPTURED_POOLS: list = []
 
 
 def _get_sym_pool(registry, key, n, device, group, dtype, pool_type):
-    """Keep captured symmetric pointers alive across later eager pool growth.
-
-    The engine owns CUDA graph destruction, outside this cache's lifetime API.
-    Captured generations therefore live until process teardown, with geometric
-    capacity growth bounding their combined storage below the current generation.
-    This retains allocations, never copies their contents or adds collectives.
-    """
+    """Keep captured symmetric pointers alive across later eager pool growth."""
     pool = registry.get(key)
     if pool is None or pool.cap < n:
         if _capturing():
@@ -75,17 +52,7 @@ def _get_sym_pool(registry, key, n, device, group, dtype, pool_type):
 
 
 class _SymInPool(torch.nn.Module):
-    """Symmetric staging buffers, double-buffered, keyed by (device, world, wire dtype).
-
-    The two alternating buffers let the one-shot path use a single barrier instead of two: the trailing
-    barrier only existed to stop a rank overwriting its staging buffer while peers were still reading it, and
-    ``barrier()`` is stream-ordered, so a rank cannot clear barrier N+1 until every peer has issued its read of
-    buffer N -- making buffer N safe to reuse at N+2.
-
-    The key deliberately excludes the root dtype: the staging buffer holds the partial, and keying on the root
-    dtype would split the pool so that ``sym_partial`` staged into a different buffer than the reduce reads,
-    reintroducing the whole-partial copy this pool exists to remove.
-    """
+    """Double-buffer symmetric inputs; the leading barrier protects outstanding peer reads."""
 
     def __init__(self, n: int, device, group, dtype=torch.float32):
         super().__init__()
@@ -109,12 +76,7 @@ class _SymInPool(torch.nn.Module):
 
 
 class _SymOutPool(torch.nn.Module):
-    """Symmetric output buffer, single-buffered, keyed by the root dtype alone.
-
-    The two-shot trailing barrier (or the fused kernel's trailing handshake) protects it, and sharing it
-    across wire dtypes is safe: a site's consumer reads the buffer before any rank can pass the next site's
-    leading barrier, since arrival there is stream-ordered after everything earlier.
-    """
+    """Store symmetric outputs separately from input buffers, keyed by root dtype."""
 
     def __init__(self, n: int, device, group, out_dtype=torch.float32):
         super().__init__()
@@ -129,11 +91,7 @@ class _SymOutPool(torch.nn.Module):
 
 
 class _SymPool(torch.nn.Module):
-    """Self-contained pool: double-buffered staging plus an output buffer.
-
-    Not used by this file's own ``_sym_pool``, which composes the dtype-keyed pools above, but kept for the
-    modules that borrow it with their own registries and aliasing rules.
-    """
+    """Self-contained pool: double-buffered staging plus an output buffer."""
 
     def __init__(self, n: int, device, group, dtype=torch.float32, out_dtype=None):
         super().__init__()
@@ -160,11 +118,7 @@ class _SymPool(torch.nn.Module):
 
 
 class _PoolView:
-    """A view pairing one staging pool with one output pool.
-
-    Two views whose wire dtype agrees share staging buffers whatever their root dtypes are, which is what the
-    zero-copy path needs.
-    """
+    """A view pairing one staging pool with one output pool."""
 
     def __init__(self, inp: _SymInPool, outp: _SymOutPool):
         self._in = inp
@@ -216,9 +170,7 @@ def _sym_out_pool(n: int, device, group, out_dtype) -> _SymOutPool:
 
 
 def _sym_pool(n: int, device, group, dtype=torch.float32, out_dtype=None) -> _PoolView:
-    # out_dtype=None means "same as dtype", resolved here as everywhere else in this file.
-    # The view is cached so repeated lookups (and the CPU identity tests) get one object per
-    # (wire, root) pair, but the BUFFERS underneath are keyed per-dtype -- see _SymInPool.
+    # Default the root dtype to the input dtype.
     if out_dtype is None:
         out_dtype = dtype
     inp = _sym_in_pool(n, device, group, dtype)
@@ -241,14 +193,7 @@ def p2p_available(group=None) -> bool:
 
 
 def sym_partial(shape, device, group=None, dtype=torch.float32, out_dtype=None) -> torch.Tensor:
-    """A view of the requested shape into this rank's current symmetric staging buffer.
-
-    Hand this to ``ti_gemm`` as ``out=`` and the GEMM writes its subtree partial straight into peer-visible
-    memory; without it the P2P path must copy the partial in, a full extra pass over the payload.
-
-    ``out_dtype`` no longer selects a buffer -- the staging pool is keyed by the wire dtype alone -- and is
-    kept only for caller compatibility.
-    """
+    """A view of the requested shape into this rank's current symmetric staging buffer."""
     n = 1
     for s in shape:
         n *= s
@@ -257,28 +202,13 @@ def sym_partial(shape, device, group=None, dtype=torch.float32, out_dtype=None) 
 
 
 def _p2p_shot(n: int, elt: int, world: int) -> bool:
-    """True selects two-shot (own a slice and push it); False selects one-shot (read every peer, compute all).
-
-    The budget is compared against bytes read, not payload: one-shot reads every other peer's full ``n`` on
-    top of computing the whole output, so its cost grows with world size while two-shot's does not. Both
-    branches evaluate the same tree, so the choice cannot move a bit. Split out so the fused single-launch
-    path makes the identical branch choice as the unfused one, and delegated to ``pik.ar_branch``, which can
-    consult a measured arch-keyed crossover or a warmup calibration instead of the byte threshold.
-    """
+    """Select two-shot slice reduction or one-shot full reduction."""
     from .ar_branch import two_shot
 
     return two_shot(n, elt, world, P2P_ONESHOT_MAX_BYTES)
 
 
-# Element-to-thread layout of the reduce kernel (``vec``), admitted per shape. Giving each thread ``vec``
-# contiguous elements -- a ``(BLOCK//vec, vec)`` arange instead of a 1-D one -- lets Triton emit 128-bit
-# vector accesses, which pays off on the remote-store side of the two-shot push.
-#
-# It is bit-safe because it moves only which thread computes an element: the element set, the load sources,
-# the tree association and the single rounding are unchanged. Every (world, numel, wire, root, branch) still
-# re-proves the layout against the vec=1 reference on live operands with a bit-pattern compare before first
-# use, and a mismatch is a remembered per-shape fallback to vec=1. The verdict is AND-ed across the group so
-# that all ranks run the same kernel, avoiding unattributable rank skew.
+# Admit each vector layout only after bitwise validation on that shape.
 _AR_VEC_ENV = "ISOEXEC_PIK_AR_VEC"
 
 
@@ -323,11 +253,7 @@ def _vec_reject(key, reason: str, detail: str = "") -> None:
 
 
 def _vec_admit(key, partial: torch.Tensor, group, root_dtype, want: int) -> int:
-    """Prove the vec layout bitwise-equal to the vec=1 reference at this shape, on live operands.
-
-    Reference first, cloned, then re-run and bit-compared, with the verdict AND-ed across the group before it
-    is recorded. Returns the vec to use.
-    """
+    """Admit vectorization only after a group-wide bitwise comparison on live operands."""
     device = partial.device
     reason = detail = ""
     ref = _p2p_unfused(partial, group, None, root_dtype, _vec=1).clone()
@@ -378,19 +304,7 @@ def _vec_resolved(world, n, dt_in, dt_out, branch_push, partial, group, root_dty
 
 
 def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None, _vec=None):
-    """One kernel: read every rank's partial over NVLink, apply the tree, and write back.
-
-    Replaces all_to_all -> reduce kernel -> all_gather with a single pass. "Unfused" names the launch
-    structure, not the arithmetic: the barriers are still their own kernels (2 launches one-shot, 3 two-shot),
-    and ``_p2p_fused`` folds them in. This is the reference path the fused path must prove itself against.
-
-    ``root_dtype`` is the dtype the tree root is emitted in, defaulting to ``partial.dtype``. A bf16 partial
-    with an fp32 root halves the bytes read in shot 1 while leaving the root bit-identical to the fp32-wire
-    root, since the adds and their order are unchanged and the leaf is bf16-representable.
-
-    ``_vec`` is internal: the admission path pins the layout so its two arms are exactly the kernels being
-    compared. Callers leave it None.
-    """
+    """One kernel: read every rank's partial over NVLink, apply the tree, and write back."""
     import triton
 
     world = dist.get_world_size(group)
@@ -441,21 +355,7 @@ def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dt
     return pool.out[:n].view(*shape)  # no copy-out: hand back the symmetric buffer
 
 
-# Fused barrier + reduce: one launch per site. pik cannot use NCCL's reduction -- that is the invariance
-# contract -- so a site otherwise costs barrier + kernel [+ barrier], 2 or 3 launches against NATIVE's single
-# fused ncclAllReduce. Fusion removes launches without changing which expression is evaluated: ``_p2p_shot``
-# still makes the one-shot/two-shot choice for both paths, so there is no payload threshold to tune. The only
-# gates are structural -- symmetric memory present, world a power of two, and a per-shape bitwise proof on
-# live operands.
-#
-# Rank invariance is a correctness requirement here. The reference path's barriers are separate rendezvous
-# kernels while the fused path's are inside the reduce kernel on a different flag buffer, so two ranks
-# disagreeing about which path to run hang rather than run slowly: one parked at a barrier no peer will
-# reach, the other spinning on a flag no peer will publish. Every input to the decision is therefore either
-# group-wide by construction (world size, numel, dtype, the branch, the grid and hence the flag stride, and
-# SPMD graph capture) or made group-wide by a collective: ``_fused_group_on`` AND-s the env flag across the
-# group, and ``_agree`` AND-s each per-shape admission verdict before it is recorded. Nothing in the decision
-# is data-dependent, rank-local, or timing-dependent.
+# Fuse barriers with the fixed reduction tree only after numerical qualification.
 _FUSED_ENV = "ISOEXEC_PIK_FUSED_BARRIER"
 
 
@@ -465,9 +365,7 @@ def _env_on(name: str, default: str = "0") -> bool:
 
 _FUSED_ON = _env_on(_FUSED_ENV)
 
-# Per (world, numel, dt_in, dt_out) admission verdict: True = proven bitwise-equal to ``_p2p_unfused`` on
-# live operands at this shape, False = proven different or the fused path raised. Never populated from inside
-# a graph capture, since the compare needs a host sync.
+# Cache the group-agreed fused-kernel verdict for each shape and dtype combination.
 _FUSED_ADMIT: dict = {}
 _FUSED_COUNTS = {"calls": 0, "admitted": 0, "rejected": 0, "errors": 0, "capture_skips": 0, "peer_vetoes": 0}
 _FUSED_FIRST_REJECT: dict = {}
@@ -504,11 +402,7 @@ def _group_key(group):
 
 
 def _agree(local_ok: bool, group, device) -> bool:
-    """AND a per-rank verdict across the group, so no rank acts on its own answer.
-
-    If one rank admitted a shape and another refused it, they would run different launch structures and both
-    wait forever; a MIN all-reduce takes the whole group down to the reference path instead.
-    """
+    """Require every rank to agree before selecting a collective implementation."""
     if not dist.is_initialized() or dist.get_world_size(group) < 2:
         return local_ok
     t = torch.tensor([1 if local_ok else 0], device=device, dtype=torch.int32)
@@ -517,13 +411,7 @@ def _agree(local_ok: bool, group, device) -> bool:
 
 
 def _fused_group_on(group, device) -> bool:
-    """Has this group agreed the fused path may be attempted? One collective, once, ever.
-
-    ``_FUSED_ON`` comes from an env var, which can end up set on some ranks and not others, and that mismatch
-    deadlocks -- so enablement is settled by a collective every rank runs whatever its own flag says, which is
-    why this is called before the ``_FUSED_ON`` test. Under graph capture the handshake cannot run, so the
-    group keeps the reference path and is resolved the next time it is entered eagerly.
-    """
+    """Has this group agreed the fused path may be attempted?"""
     key = _group_key(group)
     got = _FUSED_GROUP.get(key)
     if got is not None:
@@ -562,11 +450,7 @@ def _capturing() -> bool:
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
-    """A tensor's bit pattern as an integer tensor.
-
-    ``torch.equal`` on floats is not a bit compare -- it calls -0.0 and 0.0 equal and NaN unequal -- so every
-    admission compare in this file goes through here.
-    """
+    """A tensor's bit pattern as an integer tensor."""
     if t.dtype == torch.float32:
         return t.view(torch.int32)
     if t.dtype == torch.bfloat16:
@@ -587,22 +471,7 @@ def flag_wait_base(region: int, world: int, nb: int) -> int:
 
 
 class _FlagPool:
-    """Symmetric int32 flag matrix plus local epoch counters for the in-kernel barrier.
-
-    Layout, sized entirely from world size, payload, and BLOCK::
-
-        flags[region, src_rank, block]   region 0 = leading, 1 = trailing; symmetric memory
-        epoch[region, block]             local, never read by a peer
-
-    ``nb`` is the flag stride, i.e. the largest grid this rank will launch; it grows geometrically with the
-    largest payload seen and stays a small fraction of the payload, so it needs no cap.
-
-    One pool is shared by every pik site in the process, which is why the epochs are compared with
-    ``v - seq >= 0`` rather than ``==``: ranks run the same SPMD program and agree on the order, but a rank
-    may be a full call ahead of a peer and must not strand it on a flag that already moved. Reallocation
-    retires the previous pool rather than freeing it, since a kernel launched before the growth may still be
-    spinning on the old flags and symmetric allocations are not stream-aware.
-    """
+    """Symmetric int32 flag matrix plus local epoch counters for the in-kernel barrier."""
 
     def __init__(self, nb: int, device, group):
         from torch.distributed import _symmetric_memory as symm_mem
@@ -656,17 +525,7 @@ def _flag_pool(nb: int, device, group) -> _FlagPool:
 
 
 def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None):
-    """``_p2p_unfused`` with the barriers folded into the reduce kernel: one launch.
-
-    The arithmetic is unchanged -- same ``_p2p_shot`` branch, same generated tree (``codegen._ar_core`` is
-    emitted byte-for-byte into both kernels), same intermediates, dtypes, rank order, BLOCK and num_warps.
-    Only the flag traffic moves, from separate barrier kernels into this kernel's prologue and epilogue.
-
-    The double-buffer argument still holds with the barrier at the front of the kernel: a rank passes the
-    leading wait of call N+1 only once every peer has started its call-N+1 kernel, hence retired its call-N
-    kernel and its reads of staging buffer N%2. The next write to that buffer is stream-ordered after the
-    call-N+1 kernel, so it is free at N+2 exactly as before.
-    """
+    """Fuse synchronization into the peer reduction kernel."""
     import triton
 
     world = dist.get_world_size(group)
@@ -682,8 +541,7 @@ def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtyp
 
     if partial.data_ptr() != inp.data_ptr():
         inp[:n].copy_(partial.view(-1))  # caller didn't stage; see sym_partial
-    # No h_in.barrier() here: the kernel's own prologue is the barrier, and the copy above is still ordered
-    # before it, since a block of the kernel runs only after the copy kernel retired.
+    # The kernel barrier runs after the staging copy; no separate input barrier is needed.
 
     peers_in = [h_in.get_buffer(r, (n,), dt_in) for r in range(world)]
     push = _p2p_shot(n, partial.element_size(), world)
@@ -747,18 +605,7 @@ def _fused_reject(key, reason: str, detail: str = "") -> None:
 
 
 def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
-    """Prove the fused kernel bitwise-equal to the reference at this shape, on these operands.
-
-    A bit-pattern compare, not allclose, because a reduction that reassociated is usually still allclose; and
-    per (world, numel, dtype, dtype), because the kernel is generated per world size and wire form.
-
-    Both paths run back to back on the live partial, reference first and cloned, then re-staged. The two pool
-    flips cancel, so the caller's double-buffer phase ends up where it would have been. Every rank runs this
-    at the same call on the same shape, keeping the barrier sequences matched.
-
-    The verdict is AND-ed across the group before it is recorded -- including on the exception path, so a rank
-    whose kernel failed to launch still joins the collective its peers are running.
-    """
+    """Admit fused reduction only after a group-wide bitwise comparison on live operands."""
     device = partial.device
     reason = detail = ""
     ref = _p2p_unfused(partial, group, None, root_dtype)
@@ -789,8 +636,7 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
     _FUSED_ADMIT[key] = True
     _FUSED_COUNTS["admitted"] += 1
     if _FUSED_COUNTS["admitted"] == 1:
-        # Announce the first admission too: silence on the success path is indistinguishable from the flag
-        # never reaching this process, or from every shape being first seen under graph capture.
+        # Log the first successful admission so active optimizations are observable.
         msg = (
             f"[ISOEXEC-PIK] FUSED barrier+reduce ADMITTED (first shape {key}): this shape now runs "
             f"as ONE launch instead of barrier+kernel[+barrier]. Bit patterns were compared against "
@@ -805,13 +651,7 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
 
 
 def _tree_all_reduce_p2p(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None):
-    """Symmetric-memory tree all-reduce: dispatch to the reference launch structure or the fused one.
-
-    ``_p2p_unfused`` is the default and the reference; ``_p2p_fused`` is used only for a shape proven
-    bitwise-identical to it on live operands in this process. Every branch here is taken identically on every
-    rank of ``group``; the one input that is not invariant by construction, the env flag, is settled by
-    ``_fused_group_on`` before it is read.
-    """
+    """Symmetric-memory tree all-reduce: dispatch to the reference launch structure or the fused one."""
     world = dist.get_world_size(group)
     if not _fused_group_on(group, partial.device):
         return _p2p_unfused(partial, group, out, root_dtype)
@@ -838,20 +678,7 @@ def _tree_all_reduce_p2p(partial: torch.Tensor, group, out: torch.Tensor | None,
     return _p2p_fused(partial, group, out, root_dtype)
 
 
-# Absorbing the root's fp32 -> bf16 round into the reduce kernel. With fp32 leaves against a bf16 residual
-# stream, every row-parallel site ends with ``tree_all_reduce(part).to(bf16)``, and that trailing cast is a
-# separate elementwise launch over the whole [M, N] -- elements the reduce kernel already loads and stores,
-# and for which codegen already emits an ``out_bf16`` store.
-#
-# Rounding the root is TP-independent: the root, like a leaf and unlike an internal node, is the same node
-# however K was sharded. Moving the round into the reduce's store is therefore legal provided nothing happens
-# in between, which puts two conditions on the caller: there must be no bias (with one, the tail is
-# ``(root + bias).to(bf16)`` in fp32, and rounding first would have TP>1 add the bias in bf16 where TP=1 adds
-# it in fp32), and the round must be the next operation on the root.
-#
-# torch's fp32->bf16 and Triton's ``cvt.rn.bf16.f32`` are both round-to-nearest-even, but the narrowing root
-# is still admitted per shape against ``reference_fp32_root.to(bf16)``, with the verdict agreed across the
-# group. This gets its own flag because, unlike fusion, it moves a rounding point.
+# Qualify the fused FP32-to-BF16 root cast against the separate cast.
 _ROOT_CAST_ENV = "ISOEXEC_PIK_FUSED_ROOT_CAST"
 # Default on: with the staging/output pools split by dtype the copy-in this used to reintroduce is gone.
 # Admission is unchanged, and a refusal simply leaves the round where it was.
@@ -875,12 +702,7 @@ def tree_all_reduce_rounded(
     group=None,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """``tree_all_reduce(partial).to(out_dtype)``, with the round inside the kernel where it is proven.
-
-    The caller must guarantee, and this cannot check, that the round is the very next thing to happen to the
-    root -- in particular that no bias comes between them, since a bias added after a bf16 round is a
-    TP-dependent expression. Returns the same bits either way.
-    """
+    """Fuse the output cast only for shapes with proven bitwise equivalence."""
     want_narrow = partial.dtype == torch.float32 and out_dtype == torch.bfloat16
     world = dist.get_world_size(group) if dist.is_initialized() else 1
     if not (_ROOT_CAST_ON and want_narrow and world > 1):
@@ -900,11 +722,7 @@ def tree_all_reduce_rounded(
 
 
 def _root_cast_admit(key, partial: torch.Tensor, group) -> bool:
-    """Prove the in-kernel round equals the separate-kernel round at this shape, on live operands.
-
-    The reference is ``reduce(fp32 root).to(bf16)``, the expression being replaced, rather than
-    ``reduce(bf16 root)``, which would compare the new path to itself.
-    """
+    """Verify the fused cast against the separate cast on live operands."""
     ref = tree_all_reduce(partial, group=group).to(torch.bfloat16).clone()
     try:
         got = tree_all_reduce(partial, group=group, root_dtype=torch.bfloat16).clone()
@@ -940,11 +758,7 @@ def _root_cast_admit(key, partial: torch.Tensor, group) -> bool:
 
 
 def _tree_reduce(stacked: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    """Combine rank-ordered bf16 leaves or fp32 nodes into an fp32 root.
-
-    A bf16 input is widened at load, never between tree nodes. The wire
-    dtype does not alter the tree or the separate root rounding operation.
-    """
+    """Combine rank-ordered bf16 leaves or fp32 nodes into an fp32 root."""
     import triton
 
     c = stacked.shape[0]
@@ -957,14 +771,7 @@ def _tree_reduce(stacked: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     return out
 
 
-# Transport observability. ``tree_all_reduce`` falls back from the P2P path to NCCL on any exception, and
-# because both transports evaluate the identical tree the fallback is bitwise-safe -- which is exactly why it
-# is invisible. Its only symptom is latency, roughly 2x per row-parallel combine, so the fallback is loud once
-# (naming the exception) and counted: ``transport_counts()`` / ``transport_state()`` make the live transport a
-# readable fact rather than an inference from an install banner.
-#
-# A host may register a hook that fires whenever the resolved transport state changes -- first call, and again
-# the first time a P2P process degrades. Pure Python, no CUDA, so it is safe inside graph capture.
+# Report the transport actually used, including P2P fallbacks.
 _TRANSPORT_COUNTS = {"p2p_calls": 0, "nccl_calls": 0, "p2p_fallbacks": 0}
 _FIRST_FALLBACK: dict = {}
 _TRANSPORT_HOOKS: list = []
@@ -972,11 +779,7 @@ _LAST_STATE: str = "none"
 
 
 def transport_state() -> str:
-    """Which transport this process's tree all-reduce has actually been running on.
-
-    ``p2p_fallback`` means the P2P path was selected and then threw, so the run pays NCCL latency while the
-    install banner says P2P. ``p2p_and_nccl`` without a fallback is normal only when both were asked for.
-    """
+    """Which transport this process's tree all-reduce has actually been running on."""
     c = _TRANSPORT_COUNTS
     if c["p2p_fallbacks"]:
         return "p2p_fallback"
@@ -995,11 +798,7 @@ def transport_counts() -> dict:
 
 
 def register_transport_hook(fn) -> None:
-    """Call ``fn(state, impl_fn)`` whenever the resolved transport state changes.
-
-    Fires immediately if a transport already resolved in this process, so registration order does not matter.
-    Hook exceptions are swallowed.
-    """
+    """Notify registered hooks when the active collective transport changes."""
     _TRANSPORT_HOOKS.append(fn)
     if _LAST_STATE != "none":
         impl = _tree_all_reduce_p2p if _LAST_STATE == "p2p" else _tree_reduce
@@ -1058,24 +857,13 @@ def tree_all_reduce(
     backend: str | None = None,
     root_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Combine per-rank subtree partials into the full tree, on every rank.
-
-    Takes this rank's ``ti_gemm`` output and returns a result bit-identical on all ranks and across all TP
-    sizes. Both backends realize the same tree, so ``backend`` is a pure performance knob.
-
-    ``root_dtype`` is the dtype of the emitted root, defaulting to ``partial.dtype``. A caller whose
-    downstream re-reduces the root must request fp32: a bf16 root turns round-after-sum into sum-of-rounded.
-    """
-    # An fp32 partial is an internal tree node (or fp32 leaves) and must stay fp32. A bf16 partial means the
-    # rank's partial is itself a leaf, legal on the wire because the leaf is the only TP-independent rounding
-    # point; the tree still adds in fp32.
+    """Combine per-rank subtree partials into the full tree, on every rank."""
+    # Keep internal FP32 tree nodes on an FP32 wire.
     assert partial.dtype in (
         torch.float32,
         torch.bfloat16,
     ), f"partial must be fp32 (internal node) or bf16 (leaf, m=1), got {partial.dtype}"
-    # Legal root dtypes: the partial's own, fp32 (widening a bf16 leaf wire), or bf16 (narrowing the root).
-    # Narrowing is sound because the root is the same node at every TP size, but the caller must ensure the
-    # round is the next operation, which is why ``tree_all_reduce_rounded`` is the entry point for it.
+    # Validate input and root dtypes before selecting the reduction path.
     assert root_dtype in (None, partial.dtype, torch.float32, torch.bfloat16), (
         f"root_dtype={root_dtype} with partial dtype {partial.dtype}: the root may be the "
         "partial's dtype, fp32 (widened bf16 leaf wire), or bf16 (narrowed root round)"
@@ -1108,8 +896,7 @@ def _tree_all_reduce_nccl(partial: torch.Tensor, group, out: torch.Tensor | None
     """The NCCL transport: all_gather / all_to_all move bytes, ``_tree_reduce`` does the arithmetic."""
     world = dist.get_world_size(group)
 
-    # This path runs the tree in fp32 whatever the wire dtype: upcast a bf16 leaf (exact), then round the
-    # root only if the caller asked for bf16. Same adds, same order, same single rounding point as P2P.
+    # Evaluate the tree in FP32 and round only at the requested root.
     want_bf16_root = (root_dtype or partial.dtype) == torch.bfloat16
     if partial.dtype == torch.bfloat16:
         partial = partial.to(torch.float32)
@@ -1143,13 +930,7 @@ def _tree_all_reduce_nccl(partial: torch.Tensor, group, out: torch.Tensor | None
 
 
 def _tree_reduce_scatter_p2p(partial: torch.Tensor, group) -> torch.Tensor:
-    """Read only this rank's root slice, using the existing scalar fixed-tree kernel.
-
-    The shared staging pool's leading barrier and double buffering protect peer reads exactly as
-    in the one-shot all-reduce. The result is ordinary local storage: no peer broadcast or trailing
-    barrier is needed. Pinning vec=1 and an fp32 root retains the reference layout and leaves the
-    original PyTorch root cast outside the kernel.
-    """
+    """Reduce this rank's slice with the scalar tree and an FP32 root; keep the final cast separate."""
     import triton
 
     world, rank = dist.get_world_size(group), dist.get_rank(group)
@@ -1178,18 +959,7 @@ def tree_reduce_scatter(
     group=None,
     root_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """The two-shot tree all-reduce minus the trailing all-gather: each rank keeps its slice.
-
-    Returns this rank's contiguous first-dim slice of the full tree root, in rank order (rank r owns rows
-    ``[r*M/world, (r+1)*M/world)``), which is Megatron's sequence-parallel slicing convention -- so this is a
-    drop-in replacement for ``reduce_scatter_to_sequence_parallel_region``'s NCCL SUM, with pik's fixed tree
-    doing the arithmetic. All-gathering the per-rank outputs across ``group`` reproduces
-    ``tree_all_reduce(partial)`` bit for bit at every payload size: transport and payload size must never
-    change the per-element expression tree.
-
-    Use the same P2P availability decision as all-reduce. Unified trainers can keep P2P enabled;
-    forcing their SP path through NCCL adds transport overhead. NCCL remains the fallback.
-    """
+    """Return this rank's equal row slice of the fixed-tree reduction, using P2P when available."""
     assert partial.dtype in (
         torch.float32,
         torch.bfloat16,
@@ -1203,8 +973,7 @@ def tree_reduce_scatter(
         # No reduce and no scatter: the whole tensor is this rank's slice. The bf16 -> fp32 upcast is exact.
         return partial.to(root_dtype) if root_dtype is not None else partial
 
-    # Megatron scatters the first dim in equal chunks, and a flat world-way split only coincides with
-    # first-dim blocks when the first dim divides evenly. Refuse anything else rather than mis-slice.
+    # Require equal first-dimension slices so flat splitting preserves token ownership.
     assert partial.shape[0] % world == 0, (
         f"tree_reduce_scatter: first dim {partial.shape[0]} not divisible by world {world} "
         f"(shape {tuple(partial.shape)}). Megatron sequence parallelism requires the sequence "
@@ -1223,16 +992,13 @@ def tree_reduce_scatter(
             res = mine.view(out_shape)
             return res.to(torch.bfloat16) if (root_dtype or partial.dtype) == torch.bfloat16 else res
 
-    # bf16 partials are already rounded leaves. Transport their original bytes
-    # and widen in the tree kernel, avoiding a full-stream cast and twice the
-    # all-to-all payload. Internal fp32 nodes stay fp32 on the wire.
+    # Send BF16 leaves unchanged and widen inside the tree; internal nodes stay FP32.
 
     n = partial.numel()
     chunk = n // world  # first-dim divisibility above implies numel divisibility
     flat = partial.view(-1)
 
-    # The two-shot of _tree_all_reduce_nccl without the trailing all-gather: all_to_all delivers rank r's
-    # copy of this rank's slice, the tree combines them, and this rank keeps the result.
+    # Exchange owned slices, reduce each with the fixed tree, and omit the final gather.
     recv = torch.empty((world, chunk), device=partial.device, dtype=partial.dtype)
     dist.all_to_all_single(recv.view(-1), flat, group=group)  # recv[r] = rank r's slice `me`
 

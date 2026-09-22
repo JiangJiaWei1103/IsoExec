@@ -6,12 +6,7 @@ import torch
 
 
 def _canonicalize_singleton_dim_strides(tensor: torch.Tensor) -> torch.Tensor:
-    """Return canonical size-one strides without copying storage.
-
-    vLLM 0.28 applies the same normalization before FA3 because Hopper TMA
-    requires aligned non-outermost strides. Older layouts are unchanged unless
-    they contain a degenerate size-one dimension.
-    """
+    """Return canonical size-one strides without copying storage."""
     if 1 not in tensor.shape:
         return tensor
     strides = list(tensor.stride())
@@ -31,13 +26,7 @@ def split_paged_kv_cache(
     num_kv_heads: int,
     head_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return FA3 ``(B, N, H, D)`` key/value views for old and new vLLM.
-
-    vLLM through 0.22 stored an explicit K/V axis as
-    ``(B, 2, N, H, D)``. vLLM 0.28 packs K and V into the last dimension of
-    logical ``(B, H, N, 2*D)`` storage. The latter must be transposed before
-    splitting or FA3 interprets the block dimension as the KV-head count.
-    """
+    """Return FA3 `(B, N, H, D)` key/value views for old and new vLLM."""
     if kv_cache.ndim == 5 and kv_cache.shape[1] == 2:
         key_cache, value_cache = kv_cache.unbind(1)
     elif (

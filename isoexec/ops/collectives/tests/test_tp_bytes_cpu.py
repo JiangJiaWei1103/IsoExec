@@ -1,44 +1,4 @@
-"""L1 (CPU, gloo): the two trainer TP wires -- ``tp_copy`` and ``all_gather`` -- on a real process
-group, with real transport.
-
-Five claims, each one a thing that would be silently wrong if it were not checked:
-
-1. ``all_gather`` forward is the RANK-ORDERED concat along the last dim. If it were not, a kv gather
-   would assemble a head out of the right bytes in the wrong order and the forward would still look
-   plausible -- same norm, same dtype, same shape.
-2. ``select=(lo, hi)`` keeps exactly the rank slots asked for, and ``make_kv_gather`` picks THIS
-   rank's head window (``step = tp // kv_heads``, head ``rank // step``).
-3. ``all_gather``'s ADJOINT is the reduce-scatter of the scattered gradient: rank ``r`` receives the
-   sum of exactly the peers whose ``select`` window covered ``r``, and nothing from the rest. A
-   wrong slot map here would add another head's gradient into this head's, which is invisible in
-   the forward.
-4. ``tp_copy`` forward is a VIEW -- same storage, no copy, no kernel -- and its backward reduces this
-   rank's contiguous gradient over the TP group and returns the sum.
-5. ``T == 0`` returns empty on every rank without a collective. A rank-DEPENDENT decision to skip a
-   collective is a hang, so the short-circuit has to be driven by a replicated quantity.
-
-NOT here: the TP=1 identity. It cannot be stated inside a world-4 process group (a ``group=None``
-placement would reduce over the DEFAULT group, which is the four ranks) and it is not a property of
-these callables anyway -- at TP=1 ``sharded_op_table`` installs NO entry, so the module attribute
-stays ``common.bindings.identity`` and neither Function is ever constructed.
-``runtimes/tests/test_shard_names_cpu.py`` is where that is asserted, against a real table.
-
-TWO CPU SHIMS, the same two ``test_tree_reduce_scatter_cpu.py`` uses, and for the same reasons:
-
-* pik's ``_tree_reduce`` is a triton kernel and cannot run on CPU. It is replaced by the torch twin
-  that evaluates the SAME balanced tree (``pik.plan.combine_order`` over the stacked rank axis) in
-  fp32. So the arithmetic under test here is the tree's shape, not its kernel -- the kernel is its
-  own battery's subject.
-* gloo's ``all_gather_into_tensor`` insists the output chunk has the INPUT's rank; NCCL treats the
-  output as flat. Both pik and ``tp_bytes`` allocate flat and view, so only pik's internal one-shot
-  buffer needs the shim.
-
-Everything else is the real thing: real gloo collectives moving real bytes in rank order, the real
-``_AllGather``/``_TpCopy`` autograd Functions, the real slot arithmetic.
-
-The processes are SPAWNED, not forked: a gloo group in a forked child inherits the parent's torch
-state and the failures are unreadable.
-"""
+"""Tensor-parallel forward/backward tests using real CPU process groups."""
 
 from __future__ import annotations
 
@@ -119,9 +79,7 @@ def _body(rank: int, world: int, out: dict, rendezvous: str) -> None:
     u = rank // 2  # world=4, 2 kv heads -> step 2
     res["kv_gather_head"] = bool(torch.equal(make_kv_gather(pl, 2)(x).detach(), want[:, u * 2 * N : (u + 1) * 2 * N]))
 
-    # (3) the ADJOINT. Every rank feeds ones and weights the gathered output by its own (rank+1), so
-    #     rank r's dx is sum over the peers p whose window [LO, HI) contains r of (p+1) -- which is
-    #     0 for a rank outside every peer's window, and world*(...) for one inside all of them.
+    # Check the backward adjoint as well as forward reconstruction.
     x2 = torch.ones(T, N, requires_grad=True)
     (ag(x2, select=(LO, HI)) * float(rank + 1)).sum().backward()
     inside = float(sum(p + 1 for p in range(world))) if LO <= rank < HI else 0.0

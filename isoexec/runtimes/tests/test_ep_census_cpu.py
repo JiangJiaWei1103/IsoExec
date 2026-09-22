@@ -1,5 +1,4 @@
-"""The expert-parallel routing census (runtimes/parallel.ep_routing_census): a cumulative tally
-of the two all_to_all split vectors, printed only under the campaign evidence sink."""
+"""CPU tests for optional expert-routing counters and their reported split vectors."""
 
 import os
 import re

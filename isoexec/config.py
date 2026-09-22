@@ -4,13 +4,7 @@ from dataclasses import dataclass
 
 @dataclass
 class IsoExecConfig:
-    """Execution choices resolved from a framework's existing configuration.
-
-    Framework adapters enable IsoExec through their ``enable_isoexec`` field and
-    supply the engine topology and execution settings. The standalone default
-    requires exact agreement at every step. Legacy bridge scoring remains an
-    explicit choice for conformance gates.
-    """
+    """Execution choices resolved from a framework's existing configuration."""
 
     score_temperature: float = 1.0
     """Temperature of reported policy scores; independent of sampling truncation."""
@@ -19,39 +13,24 @@ class IsoExecConfig:
     """Scoring owner; contracted scoring uses the same binding on both hosts."""
 
     logprob_bound: float = 0.0
-    """Maximum admitted scoring difference. Zero requires exact agreement.
-
-    A negative value resolves the legacy bound from the chosen scoring owner.
-    Framework integrations always declare zero explicitly.
-    """
+    """Maximum scoring difference; zero requires exact agreement, negative uses the scoring owner’s legacy bound."""
 
     logprob_gate_interval: int = 1
-    """Audit the gate every Nth step (step 1 always). Replaces
-    ``ISOEXEC_SCORING_AUDIT_INTERVAL``. A step the interval does not audit records no
-    receipt -- it does not record a passing one."""
+    """Audit step 1 and every Nth step; skipped audits produce no receipt."""
 
     full_distribution_comparison: bool = False
-    """Return and compare complete fp32 vocabulary rows for a bounded diagnostic run.
-
-    The default remains sampled-token scoring. Framework adapters must opt in
-    explicitly because full rows have ``O(tokens * vocabulary)`` memory and wire cost.
-    """
+    """Opt in to full FP32 vocabulary rows for diagnostics; memory and transfer cost scale with tokens ×
+    vocabulary."""
 
     engine_tp: int = 0
-    """The engine's tensor-parallel degree, which is the DESTINATION of the weight sync's reshard.
-    ``0`` means "the trainer's own TP" (no reshard). Replaces ``ISOEXEC_ENGINE_TP``; check 7
-    compares it against the topology the engine itself declares."""
+    """Destination tensor-parallel degree for weight sync; zero uses the trainer’s degree."""
 
     engine_ep: int = 1
     """The engine's expert-parallel degree. Replaces ``ISOEXEC_ENGINE_EP``. The vLLM core_model
     host refuses its own expert parallelism, so anything but 1 is refused at the sync."""
 
     engine_sp: bool = False
-    """Sequence-shard the vLLM host's residual/norm stream over TP ranks.
-
-    This is IsoExec's fixed-tree eager layout, not vLLM's Inductor rewrite.
-    The first qualifying envelope is TP2, PP/DP/EP1, dense attention-only, eager.
-    """
+    """Sequence-shard residuals and norms using fixed-tree eager execution; admitted for dense TP2, PP/DP/EP1."""
 
     enable_prefix_caching: bool = False
     """Reuse admitted prefix cache entries; hybrid hosts validate their state lattice."""

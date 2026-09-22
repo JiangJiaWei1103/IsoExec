@@ -1,24 +1,4 @@
-"""Optional on-disk evidence for SkyRL full-distribution comparisons.
-
-The comparison itself lives in :mod:`isoexec.integrations.skyrl.scoring`; this module only
-records what that comparison saw, so that an offline verifier can re-derive the bit equality
-and the row coverage without a GPU. Recording is enabled by setting
-``ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR`` and never changes the comparison's outcome.
-
-Each trainer rank writes under ``<root>/rank<NNNN>/``:
-
-* ``rows-<seq>.npz``: the exact CPU ``float32[n, V]`` trainer and engine rows of one
-  micro-batch plus the per-row key columns, saved before the refusal (if any) is raised;
-* ``events.jsonl``: one ``compare`` event per micro-batch (row count, vocabulary width,
-  first divergence when present) and one ``refusal`` event per early refusal.
-
-Row keys follow the campaign contract: ``sample_index`` (the driver's global sample index
-when SkyRL forwards ``sample_indices``, otherwise the micro-batch local row), the response
-token index, the token id, the SHA-256 digest of the real token prefix that predicts it,
-the weight version / global step when forwarded, the vocabulary width and the float32 bits
-of the scoring temperature. The sampled-token alignment (``rollout_logprobs`` versus the
-engine row at ``token_id``) is recorded as a diagnostic column; it is not the gate.
-"""
+"""Optional on-disk evidence for SkyRL full-distribution comparisons."""
 
 from __future__ import annotations
 
@@ -39,11 +19,7 @@ TEMPERATURE_ONE_BITS = struct.unpack("<I", struct.pack("<f", 1.0))[0]
 
 
 def prefix_digest(token_ids: Sequence[int]) -> str:
-    """SHA-256 over the little-endian int32 bytes of a real-token prefix.
-
-    The driver (expected rows) and the trainer rank (verified rows) both call this on the
-    same real tokens, so a key matches only when the two sides agree on the exact prefix.
-    """
+    """SHA-256 over the little-endian int32 bytes of a real-token prefix."""
     arr = np.asarray(list(token_ids), dtype="<i4")
     return hashlib.sha256(arr.tobytes()).hexdigest()
 
@@ -87,12 +63,7 @@ def build_row_keys(
     vocab_start: int = 0,
     vocab_end: Optional[int] = None,
 ) -> RowKeys:
-    """Keys for the selected rows, computed from the same tensors the comparison used.
-
-    ``engine_rows`` are the FULL ``[n, V]`` engine rows; ``trainer_rows`` are this rank's
-    ``[n, vocab_end - vocab_start]`` slice (the whole row at TP=1). The trainer's sampled-entry
-    bits are recorded only on the rank whose slice owns the sampled token.
-    """
+    """Keys for the selected rows, computed from the same tensors the comparison used."""
     seqs = sequences.detach().to("cpu")
     mask = attention_mask.detach().to("cpu").to(torch.bool)
     rows = row_indices.detach().to("cpu").tolist()
@@ -180,11 +151,7 @@ class FullDistributionEvidence:
         mismatch: Optional[tuple[int, Any]],
         context: Optional[dict[str, Any]] = None,
     ) -> str:
-        """Save the exact rows and keys of one micro-batch; return the artifact path.
-
-        ``mismatch`` is ``(selected_index, FullDistributionMismatch)`` for the first unequal
-        row, or None when every row matched. The arrays are written before the caller raises.
-        """
+        """Save the exact rows and keys of one micro-batch; return the artifact path."""
         if trainer_rows.dtype is not torch.float32 or engine_rows.dtype is not torch.float32:
             raise ValueError("evidence rows must be float32")
         if trainer_rows.shape != engine_rows.shape or trainer_rows.ndim != 2:

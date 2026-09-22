@@ -43,17 +43,7 @@ def install_fla_namespace_compat(
     import_module: Callable[[str], ModuleType] = importlib.import_module,
     modules: MutableMapping[str, ModuleType] | None = None,
 ) -> bool:
-    """Alias vLLM 0.28's FLA package onto the pre-0.28 import path.
-
-    Older supported vLLM builds keep ``model_executor.layers.fla`` and are left
-    untouched. Newer builds moved the same internal package under
-    ``third_party.flash_linear_attention``. IsoExec's established imports and
-    compatibility inventory continue to name the old path, so one process-local
-    alias preserves both versions without changing either runtime package.
-
-    This must run only after vLLM has selected the worker CUDA device: importing
-    FLA leaf modules can initialize Triton.
-    """
+    """Alias vLLM 0.28's FLA package onto the pre-0.28 import path."""
     target_modules = sys.modules if modules is None else modules
     try:
         import_module(_OLD_OPS)

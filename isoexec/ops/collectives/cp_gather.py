@@ -1,30 +1,4 @@
-"""The TRAINER-side context-parallel wires: gather a CP-local stream into the global packed order,
-and run attention so that every row a CP rank keeps is the row a CP=1 trainer computes.
-
-Context parallelism cuts every packed sequence into ``2*cp`` chunks and gives rank ``r`` chunks
-``r`` and ``2cp-1-r`` (``cp_layout.py``). Everything per-token (norms, MLP, embed, head, logprobs)
-runs on the local tokens unchanged. Attention does not: a token attends to its whole causal prefix,
-most of which lives on other ranks.
-
-**The layout this module installs (``gather_full_keep_owned``).** Each rank all-gathers q, k and v
-over the CP group, puts them back in GLOBAL packed order, runs the UNCHANGED full-sequence attention
-core on them -- the very call a CP=1 trainer makes on the same packed batch -- and keeps the rows
-of its own tokens. The forward is therefore the CP=1 forward BY CONSTRUCTION: no kernel is asked to
-be invariant under a new query/key geometry. It buys per-token activation memory, not attention
-compute (every rank computes every row and discards ``(cp-1)/cp`` of them); the chunk-over-prefix
-layout that would also save compute needs the kernel property ``tools/validation/probe_cp_attention.py``
-measures, and is a second impl of this op if that probe passes.
-
-**Backward.** Each rank's loss touches only its own rows, so its gradient w.r.t. the gathered
-``Q_g/K_g/V_g`` is that rank's PARTIAL: exact zeros on other ranks' query rows, a partial sum on the
-key/value rows its queries read. The gather's adjoint un-permutes and reduce-scatters with SUM over
-the CP group. At ``cp == 2`` that SUM is ONE addition per element, which is commutative bit for bit,
-so NCCL's reduction order cannot change the result; any other degree is refused here, where the
-argument is made, rather than trusted to an admission table. Gradients are correct and repeatable;
-they are NOT promised to equal a CP=1 run's bits (the partial sums associate differently).
-
-Import-time rule (A20): ``torch.distributed`` is imported inside the functions that use it.
-"""
+"""Gather context-parallel tokens into packed order while preserving CP=1 attention results."""
 
 from __future__ import annotations
 
@@ -72,13 +46,7 @@ def build_layout(cu_seqlens: "list[int]", cp: int, rank: int, device) -> CpLayou
     )
 
 
-#: ``id(cu_seqlens tensor)`` -> (weak reference to that tensor, its layout). Keyed by the very OBJECT a
-#: ``SequenceContext`` carries: a pipeline schedule keeps several microbatches in flight and recompute
-#: re-enters a forward long after later microbatches started, so "the current layout" is not a
-#: thing; the boundary tensor each attention call is handed identifies its microbatch. The entry dies
-#: with the tensor, and the identity check below makes a recycled ``id`` a miss, never a stale hit.
-#: (Not a ``WeakKeyDictionary``: its key comparison falls back to ``tensor == tensor``, which is
-#: elementwise and has no truth value.)
+#: Cache layouts by tensor identity using weak references.
 _LAYOUTS: "dict[int, tuple[weakref.ref, CpLayout]]" = {}
 
 
@@ -170,11 +138,7 @@ def make_cp_gather(placement: Placement) -> Callable[[torch.Tensor, CpLayout], t
 
 
 def make_cp_attention_core(inner: Callable[..., torch.Tensor], placement: Placement) -> Callable[..., torch.Tensor]:
-    """``core(q, k, v, cu_seqlens, max_q, scale)`` with the SAME signature as the core it wraps.
-
-    ``q/k/v`` are CP-local (already roped at the GLOBAL positions the host put in the
-    ``SequenceContext``); ``cu_seqlens`` and ``max_q`` describe the GLOBAL padded batch, which is
-    exactly what the unchanged inner core is then called with."""
+    """Wrap attention with context-parallel gathering and local query selection."""
     axis = _cp_axis(placement)
     gather = make_cp_gather(placement)
 

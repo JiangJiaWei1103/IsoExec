@@ -1,35 +1,4 @@
-"""Check 2 -- the execution digest: what each side ACTUALLY bound, after install.
-
-This is the strongest of the eight and the one that replaces the most machinery. The authored
-contract compared each side against a specification derived from config and source; two processes on
-the same commit cannot disagree about that, so it could never catch the failure it was built for --
-a by-value bind leaving the engine on a different kernel than the trainer. The execution digest
-compares the two *resolved op tables*, after ``shard()`` and after every host-specific rebind, which
-is exactly where that failure lives.
-
-Three rules make the digest comparable across hosts that legitimately bind different callables:
-
-**Twin classes.** A trainer at EP=8 binds ``moe.expert_mlp:cuda_wgmma_v1_ep_owner_a2a`` where an
-engine at EP=1 binds ``cuda_wgmma_v1``. They are bitwise-equal on the shared domain, proved by a colocated
-battery, and the registry says so with ``ImplSpec.twin_class``. The digest hashes the CLASS, never
-the member. An impl that declares no class is a class of one, spelled ``"{op}:{impl_id}"``, so
-"these two are the same kernel" is always an explicit registry claim backed by a test.
-
-**Declared pins only.** Hosts decorate a binding with report material -- ``tp``, ``ep``, ``seams``,
-``dispatch_shard``, ``glu_epilogue``, the kernel-path string a paged attention binding carries. None
-of that is numerics, and no two hosts spell it the same way. Only the keys the impl's ``ImplSpec``
-declares enter the digest; a declared key the binding did NOT set is a refusal, because a pin the
-host was required to make and did not make is exactly the silent divergence this check exists for.
-
-**Subsumption closure.** The engine's ``gdn.core`` subsumes ``conv.short``, ``gdn.l2norm`` and
-``gdn.gating``; the trainer binds ``conv.short`` standalone. Both sides expand to the same four keys
-because every one of those impls declares ``twin_class="gdn.cpr"``, so the two tables agree without
-either side having to know how the other fused its layer.
-
-The precision dict rides in the same document: it is what makes a one-sided cuBLASLt self-check
-failure (``ops/mm/mm_cublaslt._DISABLED``) a refusal rather than a silent bit divergence, since the
-``mm`` provider is read off the installed kernel, not off a config field.
-"""
+"""Compare the operators and numerical settings actually bound by each runtime."""
 
 from __future__ import annotations
 
@@ -44,12 +13,7 @@ from . import Refusal
 
 
 class UnregisteredImpl(Refusal):
-    """A table binds an op id or an impl id the registry does not declare.
-
-    Nothing can be said about a kernel with no registry entry: it has no twin class, no declared
-    pins and no battery. A table that reaches ``execution_view`` with one is unhashable, not
-    partially hashable.
-    """
+    """A table binds an op id or an impl id the registry does not declare."""
 
 
 class MissingPin(Refusal):
@@ -122,45 +86,14 @@ def _digested_pins(op_id: str, binding: OpBinding, spec: ImplSpec) -> dict[str, 
     return out
 
 
-#: Ops the digest does NOT cover, and the only ones. Both are M4's TRAINER-side TP movement pair,
-#: installed by ``sharded_op_table`` at TP>1 and absent everywhere else -- an engine holds no
-#: gradients, so there is nothing for ``tp_copy``'s backward to sum, and its below-units projections
-#: are REPLICATED rather than split (decision 1), so there is nothing for ``all_gather`` to
-#: reassemble. Both declare ``tp`` as a pin.
-#:
-#: WHY THEY ARE OUT, and the run that showed it. A production deployment is mismatched-TP by design
-#: -- the 9B recipe trains at TP=4 and rolls out at TP=8 -- so the trainer's table carries these two
-#: keys with ``tp=4`` and the engine's carries neither. Including them made the digest a function of
-#: the placement, and ``gate_trainer_engine`` tiny TP=4 refused a pair whose every kernel agreed
-#: (measured 2026-09-07: ``digests.execution: local=d4d5dfdb... peer=3d111bac...``). A refusal that
-#: fires on a green deployment is a bug in the check.
-#:
-#: What is given up is nothing the digest could have said: ``tp_copy``'s FORWARD is ``x.view_as(x)``
-#: and ``all_gather``'s is one gather plus a reshape copy (M4 ``ops/collectives/tp_bytes.py``), so
-#: neither computes a value the peer also computes. Their content is the BACKWARD, which is
-#: outside the forward bitwise contract and is what ``gate_tensor_parallel --grad-check`` measures.
-#: They are still validated LOCALLY: ``check_pins`` runs over the whole table, so an illegal
-#: ``tp``/``leaves``/``leaf_dtype`` on either refuses at install on the side that has them.
-#:
-#: ``collectives.cp_gather`` joins them for the same reason: it is the TRAINER's context-parallel
-#: movement (``ops/collectives/cp_gather.py``), bound only at ``cp > 1``; its forward is a rank-ordered
-#: all-gather plus a permutation -- bytes -- and the attention core it feeds stays the digested
-#: ``attention.core.gqa`` binding, called on the same global packed batch a CP=1 trainer calls it on.
+#: Exclude trainer-only byte movements from the numerical execution digest.
 PLACEMENT_SCOPED: frozenset[str] = frozenset(
     {"collectives.tp_copy", "collectives.all_gather", "collectives.cp_gather"}
 )
 
 
 def execution_view(table: OpTable, registry: Registry) -> dict[str, dict]:
-    """``{op_id: {"twin_class", "pins"}}`` over the table's subsumption CLOSURE.
-
-    A bound op contributes its impl's twin class and the values of exactly the keys its ``ImplSpec``
-    declares. Every op a binding ``subsumes`` contributes the OWNER's twin class and no pins, so a
-    host that fused three stages into one kernel and a host that ran them separately produce the
-    same view when the registry says those kernels are twins.
-
-    :data:`PLACEMENT_SCOPED` is excluded -- see there for which two ops and why.
-    """
+    """Describe registered operator equivalence classes and numerical pins, including fused operations."""
     view: dict[str, dict] = {}
     for op_id in table.op_ids():
         binding = table[op_id]
@@ -209,14 +142,7 @@ def _precision_view(precision: Mapping[str, Any]) -> dict[str, dict]:
 
 
 def per_op_digests(table: OpTable, registry: Registry | None = None) -> dict[str, str]:
-    """``{op_id: 12 hex}`` -- one short digest per op of the view, so a mismatch can NAME its ops.
-
-    A refusal that says only "these two 64-hex strings differ" is a stop, not a diagnosis, and this
-    package's house rule is that every refusal names the field it disagreed about. Thirty short
-    strings ride the message beside the root digest and cost nothing; when the roots differ,
-    :func:`~.handshake.check` sets them against each other and reports the ops, which is the
-    difference between "your composition differs" and "your ``moe.expert_mlp`` differs".
-    """
+    """Return a short digest per operator to identify execution mismatches."""
     if registry is None:
         from ..core.registry_build import build_registry
 
@@ -246,11 +172,7 @@ def diff_per_op(local: Mapping[str, str], peer: Mapping[str, str]) -> str:
 
 
 def execution_digest(table: OpTable, precision: Mapping[str, Any], registry: Registry | None = None) -> str:
-    """sha256 over ``{"ops": execution_view(...), "precision": ...}``.
-
-    ``registry`` defaults to the process registry; pass one explicitly in tests so the digest is a
-    pure function of its inputs.
-    """
+    """Hash the resolved operators and precision settings."""
     if registry is None:
         from ..core.registry_build import build_registry
 
@@ -260,12 +182,7 @@ def execution_digest(table: OpTable, precision: Mapping[str, Any], registry: Reg
 
 
 def check_pins(table: OpTable, registry: Registry) -> None:
-    """Install-time: every declared key is set, and set to a value the impl admits.
-
-    ``execution_view`` already refuses a missing key -- it has to, since it cannot hash what is not
-    there. This adds the value judgement (a literal, ``PER_MODEL``, or ``OneOf(...)``), which the
-    digest deliberately does not make: two sides can agree on an illegal value.
-    """
+    """Install-time: every declared key is set, and set to a value the impl admits."""
     for op_id in table.op_ids():
         binding = table[op_id]
         spec = _spec(registry, op_id, binding.impl_id)

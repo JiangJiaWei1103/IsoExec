@@ -37,11 +37,7 @@ def _isoexec_logprobs_packed_sequences(
         _packed_subseq_row_indices_offsets_and_lens,
     )
 
-    # Context parallelism: the logits are this CP rank's tokens (zigzag slice), the targets and the
-    # boundaries are GLOBAL. Exactly SkyRL's own CP branch (``model_utils.from_parallel_logits_to_
-    # logprobs_packed_sequences``): pick this rank's rolled targets by the owner/local-index map, score
-    # locally through the unified chain, then restore the global packed order with SkyRL's gather --
-    # whose backward SELECTS this rank's entries (no CP sum: the loss is already per-token).
+    # Select this CP rank's targets while retaining global sequence boundaries.
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
     cp_rank = 0 if cp_group is None else torch.distributed.get_rank(cp_group)
     if cp_size > 1:
@@ -177,16 +173,7 @@ def _evidence_context(data) -> dict:
 
 @torch.no_grad()
 def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
-    """Compare trainable response rows using IsoExec's trainer producer and comparator.
-
-    SkyRL owns batch padding and transport. IsoExec owns both numerical rows:
-    vLLM's rowinv hook produced ``rollout_full_logprobs`` and the Megatron stage
-    produces the selected trainer rows here from the same contracted logprob chain.
-
-    When ``ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR`` is set, the exact compared rows,
-    their keys and every refusal are also written to disk (see ``evidence.py``);
-    recording never changes the outcome.
-    """
+    """Compare trainable response rows using IsoExec's trainer producer and comparator."""
     from isoexec.checks import Refusal
     from .evidence import FullDistributionEvidence
 
@@ -251,10 +238,7 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
     packed_logits = logits.squeeze(0)
     cp = getattr(getattr(getattr(stage, "unified", None), "placement", None), "cp", None)
     if cp is not None and int(cp.size) > 1:
-        # CONTEXT PARALLELISM: ``packed_logits`` holds this CP rank's tokens only. A selected row is
-        # compared by the rank that OWNS its predictor token, at that token's LOCAL index; the other
-        # CP ranks skip it and compare their own. The ranks' key sets are disjoint and their union is
-        # the driver's expected set (the campaign verifier unions ranks). A rank may own none.
+        # Map global predictor positions onto this rank's context-parallel logits.
         from isoexec.ops.collectives.cp_gather import layout_for
 
         layout = layout_for(packed_seq_params.cu_seqlens_q_padded, int(cp.size), int(cp.rank))
@@ -293,8 +277,7 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
             f"full_distribution: trainer vocabulary slice [{vocab_start}, {vocab_end}) does not fit "
             f"the engine vocabulary {vocab_size} or the trainer rows {tuple(trainer_rows.shape)}"
         )
-    # Under tensor parallelism each rank owns one contiguous vocabulary shard and compares it against
-    # the same slice of the engine's full row; the union of the ranks' slices is the whole row.
+    # Compare each TP vocabulary slice against the matching engine columns.
     selected_engine_rows = engine_rows[selected][:, vocab_start:vocab_end].contiguous()
     if trainer_rows.shape != selected_engine_rows.shape:
         raise Refusal(

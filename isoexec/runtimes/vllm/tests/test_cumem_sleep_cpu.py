@@ -1,8 +1,4 @@
-"""``patch_vllm_cumem_sleep``: cached pool blocks are released BEFORE vLLM's sleep unmaps the pool.
-
-Fakes ``vllm.device_allocator.cumem`` (no vLLM, no GPU): the fake allocator models the defect -- a cached
-block released AFTER the unmap is a double unmap -- so the test fails without the early release.
-"""
+"""CPU tests for releasing cached memory before vLLM sleep unmaps its pool."""
 
 import sys
 import types

@@ -1,9 +1,4 @@
-"""Real host forward / sampling boundary over two CPU Gloo ranks.
-
-The model/block/normalization code and byte collectives are real. Only CUDA's
-leaf GEMM and fixed-tree launch are replaced by the existing CPU test twins.
-This proves layout and call-path correctness, not H100 kernel bit equivalence.
-"""
+"""Real host forward / sampling boundary over two CPU Gloo ranks."""
 
 import contextlib
 from dataclasses import replace

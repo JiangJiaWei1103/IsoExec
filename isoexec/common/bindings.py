@@ -1,55 +1,4 @@
-"""The OpTable: op id -> bound callable, resolved once at construction (design 01 section 2.1/5.2).
-
-An ``OpBinding`` is one callable for one region id, with its impl id, its machine-assertable pins
-and -- for fused kernels -- the tuple of neighbouring region ids whose stages it SUBSUMES (A35 /
-``subsumes``: the fused GDN core owns ``gdn.l2norm``, ``gdn.gating`` and -- on the engines --
-``conv.short``; the module then skips the step it does not own and the census still counts the
-site).
-
-Stage-function contracts (what the executor passes to each op id; the host must bind callables with
-these signatures -- ``reference.py`` is the torch-only model of every one):
-
-  mm(x[T,K], w[N,K]) -> [T,N]                              column / replicated projection sites
-  collectives.row_parallel(x[T,K], w[N,K]) -> [T,N]        ROW-parallel sites (o_proj, fc2, shared
-                                                           fc2): the contracted K-reduction (leaf
-                                                           tree) that shard() installs; the TP=1
-                                                           host binds the same callable
-  norms.rms.{pre_attn,pre_mlp,final}(x[T,H], w[H], eps) -> [T,H]
-  norms.qk(x[T,heads,d], w[d], eps) -> [T,heads,d]
-  norms.gated_out(x[T,hv,dv], z[T,hv,dv], w[dv], eps) -> [T, hv*dv]
-  rope.apply(q[T,hq,d], k[T,hk,d], freqs[T,r], *, style, rotary_dim, seq) -> (q, k)  r = rotary_dim//2;
-           freqs are the fp32 angles ``common/rope.py`` resolves off the row, computed ONCE per
-           forward and handed to every row as the same object (``seq.rope_freqs``); cos/sin rounding
-           is the binding's schedule. ``seq`` is the forward's SequenceContext: an impl that derives
-           a second per-forward table from freqs (the fused kernel's bshd cos/sin) parks it on
-           ``seq.rope_cos_sin`` instead of memoizing it somewhere invisible. Impls that do not,
-           ignore it; it defaults to None so a direct caller need not pass one.
-  attention.core.gqa(q, k, v, cu_seqlens[R+1], max_seqlen: int, scale: float) -> o[T,hq,dv]
-  attention.gate(o[T,hq,dv], gate[T,hq,dv]) -> o
-  conv.short(x[T,C], w[C,1,K], cu_seqlens) -> [T,C]         causal depthwise conv + silu (thd)
-  gdn.core(q[T,hk,dk], k[T,hk,dk], v[T,hv,dv], alpha[T,hv], beta[T,hv], A_log[hv], dt_bias[hv],
-           cu_seqlens, chunk_size) -> o[T,hv,dv]
-  mlp.act(gate[T,I], up[T,I]) -> [T,I]                     silu_mul reference function (A37)
-  moe.route_score(x[T,H], router_w) -> scores[T,E] fp32     (the fp32 router GEMM; for softmax_renorm
-           the score IS the logit -- the softmax happens over the selected set in mechanics)
-  moe.route_mechanics(scores[T,E], spec: Mlp, want_scores_full: bool) -> RoutingResult
-           (top-k select + renorm + the integer index build; scores_full only when asked)
-  moe.expert_mlp(x[T,H], routing, gate_up[E,2I,H], down[E,H,I]) -> ExpertOutputs (per-slot fp32,
-           probs applied PRE-fc2; SP+EP may return combined_local [T/TP,H] owner-folded rows)
-  moe.shared_expert(x[T,H], gate[I,H], up[I,H], down[H,I], expert_gate[1,H] | None) -> [T,H]
-  moe.combine(expert_outputs, shared[T,H] | None) -> [T,H] fp32   (k-order fp32 sum, NO round: the
-           bf16 round is the residual seam's boundary cast. At an owner placement -- the engine at
-           TP>1 -- the two fc2 cross-rank trees are deferred INTO this region (common/moe/layer.py:
-           ``permuted_partial`` / ``SharedExpertPartial``) and it returns the seam's bf16, the bits
-           that fp32 answer rounds to, so the seam's cast is the identity. For combined_local,
-           shared and output have [T/TP,H] and the join remains fp32 before the residual cast)
-  residual.add.{attn,mlp}(h[T,H], y[T,H]) -> h'[T,H] in h.dtype (one bf16 round)
-  embed.lookup(ids[T], w[V,H]) -> [T,H]
-  logprobs.head(h[T,H], w[V,H]) -> logits[T,V]              dtype = the head binding's declared out
-  logprobs.log_softmax(logits[T,V] fp32, targets[T] | None, temperature) -> per-token logprobs
-  logprobs.lm_head_slice(h[T,H]) -> h                       identity on both sides; the region id
-           names WHICH rows the caller selected, not a selection this op performs
-"""
+"""Bind registered operators to model operations and record their numerical settings."""
 
 from __future__ import annotations
 
@@ -63,23 +12,16 @@ class UnboundOpError(KeyError):
     """A module's op id has no binding in the table (and is not subsumed by a neighbour)."""
 
 
-#: The op id of the trainer's column-parallel input wire: identity forward, SUM over the TP group in
-#: the backward. Spelled once here because four modules resolve it off the table by name.
+#: Column-parallel inputs use identity forward and a fixed-tree TP gradient sum.
 TP_COPY = "collectives.tp_copy"
-#: The op id of the trainer's rank-ordered activation concat (``Attention.kv_gather``'s callable).
-#: No module resolves it by name -- it is geometry-bearing and ``shard_meta`` assigns the partially
-#: applied form as an attribute -- but the table entry is what the execution digest reads.
+#: Reassemble split activation columns in rank order.
 ALL_GATHER = "collectives.all_gather"
-#: The TRAINER's context-parallel movement (``ops/collectives/cp_gather.py``): CP-local q/k/v -> the
-#: global packed stream, adjoint = un-permute + SUM over the CP group. Bound only at ``cp > 1``.
+#: Gather context-parallel tokens; backward restores local order and sums CP contributions.
 CP_GATHER = "collectives.cp_gather"
 
 
 def identity(x: Any) -> Any:
-    """The callable a per-module wire holds when the placement needs no movement.
-
-    Both per-module wires default to it and stay it at TP=1 and on every engine: ``tp_copy`` (there
-    are no gradients to sum) and ``Attention.kv_gather`` (the kv head is whole on this rank)."""
+    """The callable a per-module wire holds when the placement needs no movement."""
     return x
 
 
@@ -139,11 +81,7 @@ class OpTable:
         return OpTable(merged)
 
     def describe(self) -> dict[str, dict[str, Any]]:
-        """Describe the binding and its registered equivalence class; no digest inputs change.
-
-        Unregistered reference/test bindings have no proven twin class and report ``None``.
-        The registry builder imports declarations only, never kernel implementations.
-        """
+        """Describe the binding and its registered equivalence class; no digest inputs change."""
         from ..core.registry_build import build_registry
 
         registry = build_registry(strict=True)

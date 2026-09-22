@@ -1,15 +1,4 @@
-"""Check the first completed live step, outside graph capture and profiling.
-
-vLLM's graph warmups call the model with attention metadata but never call
-GPUModelRunner.sample_tokens. The live sampling method consumes execute_model_state;
-an empty state is a transport-only step and carries no model execution to certify.
-
-A pipeline stage that is not the last never gets that far: ``GPUModelRunner.execute_model``
-returns its residual stream (``IntermediateTensors``) to the worker, which sends it on, and
-``execute_model_state`` stays empty. Its live boundary is that return -- profiling and graph
-capture go through ``_dummy_run``, never through ``execute_model`` -- so the stage is checked there,
-against the ops ``stage_reached_ops`` says it holds.
-"""
+"""Check the first completed live step, outside graph capture and profiling."""
 
 from functools import wraps
 

@@ -37,10 +37,7 @@ def isoexec_placement_spec(tp, ep=1, dp=1, *, side="trainer", etp=None):
 def validate_mesh(worker, mc, lora_config):
     if lora_config is not None:
         raise ValueError("trainer.enable_isoexec does not support trainer.policy.model.lora")
-    # Context parallelism is a trainer layout of the token stream (ops/collectives/cp_gather.py): degree
-    # 2 only (the attention gather's adjoint SUM is order-free only for two contributors), and only
-    # for dense softmax-attention models -- shard() judges the model's rows and refuses GDN / MLA /
-    # MoE rows by name. Expert parallelism is refused here because its mesh rule counts DP replicas.
+    # Qualify CP degree and model rows separately; only the supported two-rank layout is admitted.
     cp = mc.context_parallel_size
     if cp not in (1, 2):
         raise ValueError(f"trainer.enable_isoexec admits context_parallel_size 1 or 2, got {cp!r}")
@@ -49,20 +46,14 @@ def validate_mesh(worker, mc, lora_config):
             "trainer.enable_isoexec: context_parallel_size=2 with expert_model_parallel_size="
             f"{mc.expert_model_parallel_size} is unqualified (expert dispatch under a CP-cut token set)"
         )
-    # Pipeline stages are host-owned (HostTopology -> stage_rows; pre/post_process on the stage
-    # module); weight sync and the HF export complete the stream across stages (sync.pp_gather).
-    # A tied embedding/head across stages is refused by the host at build (A40).
+    # Weight synchronization and HF export gather the stages into a complete model stream.
     ep, tp = mc.expert_model_parallel_size, mc.tensor_model_parallel_size
     etp = mc.expert_tensor_parallel_size
     expected = tp if ep == 1 else 1
     if etp is not None and etp != expected:
         raise ValueError(f"expert_tensor_parallel_size={etp} must be {expected} for expert_model_parallel_size={ep}")
     if ep > 1:
-        # EP = TP x DP is the mesh every EP gate ran on (one replica per expert shard). A smaller EP
-        # that still tiles the mesh with whole TP groups leaves TP x DP / EP replicas per shard --
-        # expert DATA parallelism: the same dispatch inside each EP group, mcore's expert-DP reduction
-        # across them. The arithmetic is judged by parallel.expert_data_parallel_degree; the live
-        # grouping and the qualification switch by expert_data_parallel_refusal.
+        # Validate expert-data-parallel replication against the qualified degrees.
         from isoexec.runtimes.megatron.host import _topology_qualifying_declared
         from isoexec.runtimes.parallel import expert_data_parallel_degree, expert_data_parallel_refusal
 
@@ -124,9 +115,7 @@ def validate_model_options(mc):
             if not isinstance(value, int) or value < 1:
                 raise ValueError("megatron_config.transformer_config_kwargs.recompute_num_layers must be positive")
         elif name == "sequence_parallel":
-            # The REQUEST for IsoExec's own sequence-parallel layout (``Placement.sp``); it never
-            # reaches an mcore TransformerConfig -- the host pins that field False, because mcore's
-            # layer code does not run and its finalize must not reduce a second time.
+            # Request IsoExec SP without enabling Megatron's separate SP gradient reductions.
             if not isinstance(value, bool):
                 raise ValueError("megatron_config.transformer_config_kwargs.sequence_parallel must be a bool")
             if value and mc.tensor_model_parallel_size < 2:
@@ -196,9 +185,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         etp=tp_axis if ep == 1 else Axis(1, 0, None),
         cp=_context_parallel_axis(),
         host_groups=mpu_process_groups(),
-        # IsoExec's own sequence-parallel layout, requested through transformer_config_kwargs
-        # (validate_model_options); SkyRL's provider-level "SP whenever TP > 1" never applies here
-        # because the provider model is not the executed one.
+        # Honor the explicit IsoExec SP request rather than SkyRL's provider-model defaults.
         sp=bool(mc.transformer_config_kwargs.get("sequence_parallel", False)),
     )
     pg_collection = placement.host_groups

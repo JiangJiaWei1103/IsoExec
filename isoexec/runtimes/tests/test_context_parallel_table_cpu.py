@@ -60,10 +60,7 @@ def test_the_gather_is_registered_and_placement_scoped():
     sharded = P.sharded_op_table(table, placement, P.validate_placement(placement, table))
     registry = build_registry()
     assert "all_gather_unzigzag_fwd_sum_rs_bwd" in set(registry.get_op("collectives.cp_gather").impls)
-    # The digest is sha256 over the table's execution view and the precision map. The precision map is
-    # the caller's and is the same object on both sides, so the view is the half a CP table could
-    # move: the gather is placement scoped (absent from the view) and the wrapped attention core keeps
-    # its impl id and pins.
+    # Compare numerical execution settings after resolving placement-specific bindings.
     assert CP_GATHER not in execution_view(sharded, registry)
     assert execution_view(sharded, registry) == execution_view(table, registry)
     assert execution_digest(sharded, {}, registry) == execution_digest(table, {}, registry)

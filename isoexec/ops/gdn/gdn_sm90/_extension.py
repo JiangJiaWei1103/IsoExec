@@ -1,8 +1,4 @@
-"""Build the SM90 GDN extension lazily with PyTorch's CUDA C++ loader.
-
-The compiler profile is part of the arithmetic identity (README "Numerical contract"): every kernel of the
-family is compiled in one translation-unit set with sm_90a, FMA contraction off and FTZ off.
-"""
+"""Build the SM90 GDN extension lazily with PyTorch's CUDA C++ loader."""
 
 import os
 import sys

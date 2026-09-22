@@ -1,11 +1,4 @@
-"""IsoExec-owned online coverage gate over SkyRL's existing full-mode hooks.
-
-The driver creates one bounded collector and an exact plan. Every trainer rank
-preflights before entering the native Megatron schedule, then reports only after
-that schedule completed. The driver releases the full rows only after the live
-collector proves exact row, rank and vocabulary coverage for the applied weight
-version. No probability tensor is gathered here.
-"""
+"""IsoExec-owned online coverage gate over SkyRL's existing full-mode hooks."""
 
 from __future__ import annotations
 
@@ -177,9 +170,7 @@ def begin_online_prescore(training_input, data_fwd_pass):
     import ray
 
     if not ray.is_initialized():
-        # SkyRL production always runs the trainer in Ray. Its CPU contract
-        # tests intentionally call this isolated method without a cluster; do
-        # not start hidden infrastructure from a data-alignment helper.
+        # Production trainers use Ray; standalone checks may lack its actor lifecycle.
         token = {"disabled": "no Ray runtime (CPU contract test only)"}
         data_fwd_pass.metadata["isoexec_online_prescore"] = token
         return token
@@ -245,9 +236,7 @@ def record_compared_rows(*, sequences, attention_mask, row_indices, response_col
     """Called only after every raw bit in these actual slices compared equal."""
     active = _ACTIVE.get()
     if active is None:
-        # Standalone numerical gates may call the scorer without SkyRL's batch
-        # lifecycle. Production full mode still fails closed at finalization if
-        # the installed worker adapter recorded no shards.
+        # Standalone scorers may run without SkyRL's batch lifecycle.
         return
     batch = {
         "sequences": sequences,

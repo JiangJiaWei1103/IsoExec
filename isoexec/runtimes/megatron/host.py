@@ -1,42 +1,4 @@
-"""Megatron HOST for the unified model at STAGE-MODULE altitude (design 04 section 3; rulings A38-A43
-and the config-field contract; A4 / A26 / A29 retained inside A38).
-
-``IsoExecModel(MegatronModule)`` implements the ABI every mcore model implements --
-``set_input_tensor``, ``model_type``, a real mutable ``config``, ``pre_process`` / ``post_process`` /
-``vp_stage`` / ``pg_collection``, ``share_embeddings_and_output_weights`` +
-``shared_embedding_or_output_weight()``, ``sharded_state_dict`` -- with OUR layers inside and
-mcore's schedules / DDP / distributed optimizer / dist-checkpointing ABOVE it. Nothing of mcore runs
-inside the module: our ``Block``s are called with a ``SequenceContext`` built ONCE per
-microbatch; the ``[s, b=1, h] <-> [T, h]`` view happens once at the module boundary
-(``micro_batch_size > 1`` refused at install); the stage output leaves through
-``make_viewless_tensor``; PP slicing reuses mcore's two free functions; recompute wraps our own
-layer-span closures via ``tensor_parallel.checkpoint`` with ``is_checkpointing()`` asserting the
-``trainer_recompute`` case.
-
-The host never uses ``megatron/training.get_model`` / ``Float16Module``: it owns model setup and
-dtype policy and constructs DDP + the optimizer directly (``wrap_ddp_and_optimizer``).
-
-mcore facts this file relies on (megatron-core 0.19.0, file:line in the installed package):
-  schedules.py:462 ``set_input_tensor = get_attr_wrapped_model(model, "set_input_tensor")`` (every
-  schedule, PP=1 included); :699/1003 ``get_model_type`` (raising); :688 ``get_model_config`` (raising);
-  :244-351 loss-scale writes into the MoE/MTP/DSA autoscalers (static tensors, read only inside
-  their own backwards); utils.py:717 ``make_viewless_tensor`` and schedules.py:186 ``assert
-  out._base is None`` under ``deallocate_pipeline_outputs``; distributed_data_parallel.py:104-125
-  DDP collects ``named_parameters()`` with ``requires_grad``; param_and_grad_buffer.py:1212-1214
-  ``param.data = new_param_data; assert old_param_data._base is None`` (A41); DDP:449-478 the backward
-  post-hook ``param.main_grad.add_(param.grad.data); param.grad = None`` (main_grad without
-  gradient_accumulation_fusion); optimizer/__init__.py:349 ``is_expert_parallel = not getattr(param,
-  'allreduce', True)``; :123 decoupled_lr reads ``is_embedding_or_output_parameter``; :205 MuP reads
-  ``shared_embedding``; distrib_optimizer.py:454 wrapped params must be fp32/fp16/bf16 CUDA tensors;
-  clip_grads.py:247-248 grad-norm dedupe via ``shared`` + ``tensor_model_parallel``;
-  finalize_model_grads.py:403-404 ``config.qk_layernorm and ("q_layernorm" in name or "k_layernorm"
-  in name)`` TP-all-reduces those grads (the pin + lint); :146-147 tied-embedding weight fetched via
-  ``share_embeddings_and_output_weights`` / ``shared_embedding_or_output_weight()`` only when the
-  embd group has size > 1; random.py:555-650 ``CheckpointFunction`` sets ``IS_CHECKPOINTING`` in BOTH
-  its no-grad forward and its recompute backward; transformer_block.py:69 / transformer_layer.py:46
-  the slicing free functions read ``num_layers`` / ``pipeline_model_parallel_size`` /
-  ``num_layers_in_{first,last}_pipeline_stage`` / ``account_for_*`` / ``pipeline_model_parallel_layout``.
-"""
+"""Megatron stage-module adapter for the unified model."""
 
 from __future__ import annotations
 
@@ -82,9 +44,7 @@ class HostInstallError(RuntimeError):
     """A refusal at install (never a silent fallback)."""
 
 
-# ======================================================================================================
-# config: the pin table, materialized
-# ======================================================================================================
+# Resolved Megatron configuration.
 
 
 def _attention_row(cfg: ModelConfig) -> Attn | None:
@@ -149,12 +109,7 @@ def make_transformer_config(
         # schedule and DDP read the carrier config beside the ``cp`` / ``dp_cp`` groups.
         context_parallel_size=topo.cp_size,
         virtual_pipeline_model_parallel_size=None,
-        # A custom PP layout is REFUSED, not just left at its default (audit B2). With it set,
-        # ``get_num_layers_to_build`` (transformer_block.py:84-87) ignores the ``pp_rank`` the host
-        # passes and delegates to ``PipelineParallelLayerLayout``, which reads the ``parallel_state``
-        # GLOBALS (pipeline_parallel_layer_layout.py:159-160) -- so the stage slice would stop being
-        # a function of ``HostTopology`` and start depending on process state the host does not own.
-        # ``stage_rows`` exists precisely to keep that a pure read.
+        # Reject custom pipeline layouts that bypass the explicit stage topology.
         pipeline_model_parallel_layout=None,
         # the pin table
         qk_layernorm=False,
@@ -172,14 +127,7 @@ def make_transformer_config(
         calculate_per_token_loss=False,
         hidden_dropout=0.0,
         attention_dropout=0.0,
-        # The four below were in the pin table but never WRITTEN: ``check_pins`` asserted them
-        # against mcore's own defaults, so the pin held by luck and a default change in a future
-        # mcore would have flipped the composition silently instead of raising here. Written now,
-        # so the constructor is the single source and ``check_pins`` verifies a value we chose.
-        # (audit A5 "config pins missing from 3.3"; each reason is in PINNED_CONFIG_FIELDS.)
-        # ``use_kitchen`` is the fifth member of that predicate and is deliberately NOT written:
-        # it is not a TransformerConfig field mcore's schedules read on our path, and its pin is
-        # verified by ``check_pins`` against the mcore default -- recorded, not forgotten.
+        # Write pinned settings explicitly so upstream default changes cannot alter execution.
         fp8=None,
         fp4=None,
         mtp_num_layers=None,
@@ -232,23 +180,10 @@ def stage_rows(tcfg: TransformerConfig, topo: HostTopology) -> tuple[int, int]:
     return int(off), int(n)
 
 
-# ======================================================================================================
-# the process-group collection (M7-M-1, audit A2)
-# ======================================================================================================
+# Native process-group collection.
 
 
-#: The ``ProcessGroupCollection`` fields the unified host's consumers actually read, each with the
-#: consumer that reads it, verified against the INSTALLED megatron-core wheel. Twelve names, and
-#: they are named rather than taken wholesale because ``use_mpu_process_groups()`` with no argument
-#: builds ALL 20 -- including four (``hcp``, ``tp_cp``, ``dp_cp_ag``, ``expt_dp_ag``) whose getters
-#: are either unused on our schedule or hard-coded to ``None``, and building a group we never use is
-#: a communicator we then have to reason about.
-#:
-#: A field is present-or-``None``: mcore distinguishes "not provided" (``hasattr`` False -> it
-#: raises, e.g. ``process_groups_config.py:361-366`` for ``expt_dp`` and ``:414-419`` for
-#: ``tp_ep_pp``, both of which say "Please explicitly set it to None if you don't need it") from
-#: "provided as None" (a documented, admitted value). ``use_mpu_process_groups`` sets every
-#: requested name, so every one of the twelve is present even where mpu answers ``None``.
+#: Build only the process-group fields used by the installed Megatron consumers.
 PG_COLLECTION_FIELDS: dict[str, str] = {
     # -- the schedule (audit A2) --------------------------------------------------------------
     "tp": "schedules.py:685-686 (loss reduction), param_and_grad_buffer.py:986, optimizer/__init__.py:691",
@@ -268,18 +203,7 @@ PG_COLLECTION_FIELDS: dict[str, str] = {
 
 
 def mpu_process_groups(*, required: Iterable[str] | None = None):
-    """mcore's ``ProcessGroupCollection`` for THIS rank, built from the live ``parallel_state`` mesh.
-
-    Passing this to ``DistributedDataParallel`` / ``get_megatron_optimizer`` / ``IsoExecModel``
-    replaces mcore's own fallback -- which is to reach for the ``parallel_state`` globals at each
-    call site -- with one object built once, at a known point, from a mesh the caller has already
-    validated. The VALUES are the same globals; what changes is that the set is explicit, so a
-    reduction riding the wrong communicator is a diff in this table rather than an invisible
-    difference between two call sites' defaults.
-
-    Built with mcore's own ``use_mpu_process_groups`` (``process_groups_config.py:167-260``) so the
-    per-field getter (and its ``check_initialized=False``) is mcore's, not a transcription.
-    """
+    """Build this rank's process-group collection from Megatron's live mesh."""
     from megatron.core.process_groups_config import ProcessGroupCollection
 
     names = list(PG_COLLECTION_FIELDS if required is None else required)
@@ -306,9 +230,7 @@ def pg_collection_report(pgc) -> dict[str, int | None]:
     return out
 
 
-# ======================================================================================================
-# the stage module
-# ======================================================================================================
+# Pipeline stage module.
 
 
 _SP_NOTES: dict[int, int] = {}
@@ -352,12 +274,7 @@ def _note_sequence_parallel(stage, *, T: int, T_stream: int, tp: int, rank: int)
 
 
 class IsoExecModel(MegatronModule):
-    """One pipeline stage of the unified model, speaking the mcore stage-module ABI.
-
-    ``self.lm`` / ``self.mtp`` ARE the unified model's submodules (registered here directly so
-    ``named_parameters()`` yields the LOGICAL FQNs -- the checkpoint keys). The unified model object
-    itself is kept un-registered (``_unified``) for its protocol methods.
-    """
+    """One pipeline stage of the unified model, speaking the mcore stage-module ABI."""
 
     @property
     def logical_model(self):
@@ -433,17 +350,7 @@ class IsoExecModel(MegatronModule):
     def compute_logprobs(
         self, logits_fp32: torch.Tensor, targets: torch.Tensor, temperature: float = 1.0
     ) -> torch.Tensor:
-        """The unified model's OWN logprob chain, surfaced on the stage module.
-
-        ``logprobs.log_softmax`` (the arch-selected recipe: fixed vocab leaves, fp32 accumulation,
-        the seam ``shard()`` filled with the TP group at TP>1) applied to ``logits / T`` BEFORE any
-        truncation (A25). This is the SAME callable the engine host, the eager host and every gate
-        run -- exposing it here is what lets the SkyRL trainer's scoring/loss path call the model's
-        chain instead of the framework's own vocab-parallel gather.
-
-        ``logits_fp32`` is ``[T, V_local]`` (this rank's contiguous vocab shard), ``targets`` is
-        ``[T]`` of next-token ids in the GLOBAL vocabulary; returns ``[T]`` fp32.
-        """
+        """Expose the unified model's logprob computation through the stage module."""
         if not self.post_process:
             raise RuntimeError("compute_logprobs is a last-stage operation (no head on this stage)")
         return self.unified.compute_logprobs(logits_fp32, targets, temperature)
@@ -451,11 +358,7 @@ class IsoExecModel(MegatronModule):
     def compute_full_logprobs_for_check(
         self, logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Surface the TP=1 trainer's side-effect-free full-distribution check observation.
-
-        Returns ``(rows [N,V] fp32, temperature scalar fp32)``. The producer scalar is carried with
-        the rows so the gate can key exact temperature bits without trusting caller metadata.
-        """
+        """Surface the TP=1 trainer's side-effect-free full-distribution check observation."""
         if not self.post_process:
             raise RuntimeError("compute_full_logprobs_for_check is a last-stage operation (no head on this stage)")
         from ..eager.host import compute_full_logprobs_for_check
@@ -465,13 +368,7 @@ class IsoExecModel(MegatronModule):
     def compute_full_logprobs_for_check_shard(
         self, logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int]]:
-        """This rank's slice of the full-distribution check rows: ``(rows [N, V_local], temperature, (start, end))``.
-
-        At TP=1 it is :meth:`compute_full_logprobs_for_check` with bounds ``(0, V)``; at TP>1 the
-        rows are normalized with the sampled path's global denominator over the TP group and only
-        this rank's contiguous vocabulary shard is returned. Every TP rank must call it for the same
-        rows (SkyRL replicates the micro-batch across TP ranks).
-        """
+        """Return this TP rank's full-logprob columns, temperature, and vocabulary bounds."""
         if not self.post_process:
             raise RuntimeError("compute_full_logprobs_for_check_shard is a last-stage operation (no head on this stage)")
         placement = getattr(self.unified, "placement", None)
@@ -490,13 +387,7 @@ class IsoExecModel(MegatronModule):
         return rows, temperature_fp32, (start, end)
 
     def shared_embedding_or_output_weight(self) -> torch.Tensor | None:
-        """mcore's ABI name for "the weight the embedding group keeps in sync across PP stages".
-
-        Two callers, both mcore's: ``language_module`` (which we do not run) and
-        ``finalize_model_grads._get_shared_word_embedding_weight`` (``:132-148``), which asks for it
-        when ``share_embeddings_and_output_weights`` OR ``config.mtp_num_layers``. Ours answers for
-        the MTP replica too -- the whole point of M7-M-8 -- even though the tiny checkpoints are
-        untied."""
+        """Return the weight synchronized by the pipeline embedding group."""
         if self.mtp_embed_replica is not None:
             return self.lm.embed.weight  # the zero-init MTP replica on the head stage (M7-M-8)
         if not self.share_embeddings_and_output_weights:
@@ -506,12 +397,7 @@ class IsoExecModel(MegatronModule):
         return self.lm.head.weight  # the (refused-in-v1) replica on a head-only stage
 
     def sharded_state_dict(self, prefix: str = "", sharded_offsets=(), metadata=None) -> dict:
-        """From the declarations: one ``ShardedTensor`` (or, for a segmented axis, one
-        ``ShardedTensorFactory``) per LOCAL parameter, ``.data`` the live param.
-
-        The TP>1 refusal of segment-wise split tensors (GDN ``conv_w``) is GONE: M7-M-4 emits them
-        on mcore's own ``apply_swiglu_sharded_factory`` idiom, one regular grid per segment.
-        """
+        """Build declaration-based checkpoint entries referencing each live local parameter."""
         del metadata  # dp_cp group is derived from the topology, not fetched from parallel_state
         plan = getattr(self.unified, "shard_plan", None)
         return build_sharded_state_dict(
@@ -540,9 +426,7 @@ class IsoExecModel(MegatronModule):
         return fn
 
     def _sequence_context(self, input_ids: torch.Tensor, packed_seq_params) -> tuple[SequenceContext, int]:
-        # Only the FIRST stage's ids are the packed stream ``[1, T]`` (packing folds the batch into one
-        # row). Behind it the worker passes its unpacked ``[b, s]`` batch, which this host never reads,
-        # so its shape -- including b > 1 -- is not this host's to judge.
+        # Validate packed token IDs only on the first pipeline stage.
         if self.pre_process and (input_ids.dim() != 2 or input_ids.shape[0] != 1):
             raise ValueError(f"the first stage takes [1, T] packed token ids, got {tuple(input_ids.shape)}")
         fmt = getattr(packed_seq_params, "qkv_format", None)
@@ -554,9 +438,7 @@ class IsoExecModel(MegatronModule):
         if cu is None:
             raise ValueError("packed_seq_params carries no cu_seqlens_q(_padded)")
         cu = cu.to(device=input_ids.device, dtype=torch.int32)
-        # ``PackedSeqParams`` carries no max_seqlen_q, so the host computes it here -- ONCE per
-        # microbatch, beside the cu_seqlens end check that already syncs, rather than once per
-        # attention layer inside the model.
+        # Compute maximum sequence length once per microbatch, avoiding per-layer device synchronization.
         lengths = (cu[1:] - cu[:-1]).tolist()
         placement = getattr(self.unified, "placement", None)
         cp = int(placement.cp.size) if placement is not None else 1
@@ -568,12 +450,7 @@ class IsoExecModel(MegatronModule):
                 raise ValueError(f"cu_seqlens end {sum(lengths)} != packed length {T}")
             ids = input_ids[0]
         else:
-            # A NON-FIRST pipeline stage is handed the worker's UNPACKED ``[b, s]`` ids: SkyRL's
-            # ``preprocess_packed_seqs(pre_process=False)`` returns its input untouched, because mcore
-            # never reads token ids behind the first stage. Their width is the padded batch width,
-            # not the packed token count (C1-a03: "cu_seqlens end 36 != packed length 60" on the
-            # first microbatch that carried padding). The packed length of this stage's stream is the
-            # cu_seqlens end, and ``forward`` checks it against the tensor the previous stage sent.
+            # For later stages, derive packed length from sequence boundaries, not the unused token-ID batch.
             T = int(sum(lengths))
             ids = None
         seq = SequenceContext(
@@ -585,13 +462,7 @@ class IsoExecModel(MegatronModule):
         return seq, T
 
     def _context_parallel_sequence_context(self, input_ids, cu, lengths, placement) -> tuple[SequenceContext, int]:
-        """CP>1: the boundaries stay GLOBAL (that is what the attention seam calls the unchanged core
-        with), the token count and the positions are this rank's.
-
-        SkyRL hands a CP rank its zigzag slice of every sequence -- chunk ``r`` then chunk
-        ``2cp-1-r`` -- and the global padded ``cu_seqlens``. The positions rope reads are therefore the
-        GLOBAL positions of those local tokens, and the layout is registered on the boundary tensor
-        so every attention row of this microbatch finds it without another host sync."""
+        """Keep global sequence boundaries while selecting this context-parallel rank's tokens and positions."""
         from ...ops.collectives.cp_gather import build_layout, register_layout
 
         cp, rank = int(placement.cp.size), int(placement.cp.rank)
@@ -665,12 +536,7 @@ class IsoExecModel(MegatronModule):
         loss_mask: torch.Tensor | None = None,
         fp32_output: bool | None = None,
     ) -> torch.Tensor:
-        """The worker's call: ``model(packed_ids[1,T], None, None, packed_seq_params=psp, [fp32_output=False])``.
-
-        Returns logits ``[b=1, s, V]`` on the last stage (fp32 upcast of the pinned head chain, or the raw
-        head-GEMM dtype when ``fp32_output is False`` -- the worker's scoring path), else the viewless
-        stage hidden ``[s, b=1, h]``.
-        """
+        """Run the pipeline stage on packed tokens or the previous stage's residual stream."""
         if labels is not None or loss_mask is not None:
             raise NotImplementedError(
                 "A39: the loss is composed by the trainer loop from logits / aux, never inside the stage module"
@@ -689,9 +555,7 @@ class IsoExecModel(MegatronModule):
         seq, T = self._sequence_context(input_ids, packed_seq_params)
         aux: dict[str, torch.Tensor] = {}  # per forward; the router's scores_full land here
         H = self.hidden_size
-        # Sequence parallelism: between the TP seams the stream is this rank's equal rank-ordered
-        # chunk. ``seq`` always describes the WHOLE packed stream -- the mixers run on the gathered
-        # activation -- so only the residual stream's row count changes.
+        # Keep global sequence metadata while the residual stream holds only this SP rank's rows.
         placement = getattr(self.unified, "placement", None)
         sp = bool(getattr(placement, "sp", False))
         T_stream = T
@@ -710,9 +574,7 @@ class IsoExecModel(MegatronModule):
             else:
                 h = self.unified.embed_input_ids(seq.input_ids)
             if sp:
-                # The first-stage input boundary: the replicated ``[T, H]`` stream becomes this rank's
-                # chunk exactly once, whichever of the two produced it (placement movement: forward
-                # slice, all-gather backward -- ``ops/collectives/tp_bytes._SeqScatter``).
+                # Scatter the first-stage residual stream exactly once, regardless of its input source.
                 h = self._sp_scatter_fn(placement)(h)
         else:
             if self.input_tensor is None:
@@ -725,16 +587,9 @@ class IsoExecModel(MegatronModule):
                 )
             h = self.input_tensor.view(T_stream, H)  # [s, b=1, h] -> [T_stream, h]: a free view at b=1
         h = self.run_layers(h, seq, aux)
-        # A39: aux terms are collected per STAGE and handed to the trainer loop (never across a PP
-        # boundary); the loop composes coeff * aux_stage locally. Under recompute the dict is filled
-        # by the checkpoint's no-grad forward, so ``last_aux`` carries grad only without recompute.
+        # Collect auxiliary terms within the stage; checkpointed collection occurs without gradients.
         self.last_aux = aux
-        # FIRST_FORWARD used to close HERE (`close_first_forward`), which is where the trainer's
-        # install fingerprint was compared against the manifest. There is no phase to close now:
-        # what the compare was for -- "the bindings this rank resolved are the ones the pair agreed
-        # on" -- is the execution digest, taken once at the end of install and judged by the peer,
-        # and check 6 (engagement) is what asks whether the bound kernels actually ran. Neither
-        # needs a hook on the forward path.
+        # Execution identity is checked after binding; engagement is checked after a real forward.
         if not self.post_process:
             out = h.view(T_stream, 1, H)
             return make_viewless_tensor(out, requires_grad=True, keep_graph=True)
@@ -744,16 +599,11 @@ class IsoExecModel(MegatronModule):
         return make_viewless_tensor(logits.unsqueeze(0), requires_grad=True, keep_graph=True)
 
 
-# ======================================================================================================
-# the host's OpTable: the eager host's trainer bindings, with the TRAINING-side seam it lacks
-# ======================================================================================================
+# Trainer operator table.
 
 
 def megatron_trainer_op_table(cfg: ModelConfig) -> OpTable:
-    """The eager host's production-callable table (``runtimes/eager/host.py::trainer_op_table``); the
-    autograd gap in ``moe.route_score`` the M6 A42 monitor found is fixed there at the source (the fp32
-    router GEMM goes through ``torch.mm`` -> the installed ``aten::mm`` override, same bits, grads kept).
-    ``install_trainer_kernels`` must have run (the aten overrides are process-wide)."""
+    """Return the eager host's trainer operator table with native autograd support."""
     from ..eager import host as eager_host
 
     if not eager_host._INSTALLED:
@@ -762,14 +612,7 @@ def megatron_trainer_op_table(cfg: ModelConfig) -> OpTable:
 
 
 def _nccl_channel_caps(placement) -> dict[str, int]:
-    """``{mcore group name: max_ctas}`` for this rank's mesh -- receipt material for check 3.
-
-    Carried, never compared: the engine runs a process-wide cap and the trainer runs per-communicator
-    ceilings, and both are green because every contracted reduction is pik's fixed leaf tree
-    (``checks/toolchain.NOT_COMPARED``). It is in the message so a run's channel plan is READABLE
-    beside the composition it ran with, which is what the NCCL investigations kept having to
-    reconstruct from launcher logs.
-    """
+    """Return communicator channel limits for the resolved mesh."""
     if placement is None:
         return {}
     from ...ops.collectives.nccl_channels import channel_plan
@@ -778,9 +621,7 @@ def _nccl_channel_caps(placement) -> dict[str, int]:
     return {group: int(row["max_ctas"]) for group, row in plan.items()}
 
 
-# ======================================================================================================
-# building: meta -> stage slice -> materialize + load -> attributes -> module
-# ======================================================================================================
+# Build, shard, load, and annotate the stage.
 
 
 def _slice_stage(unified: Stack, offset: int, count: int, pre_process: bool, post_process: bool) -> None:
@@ -794,25 +635,7 @@ def _slice_stage(unified: Stack, offset: int, count: int, pre_process: bool, pos
         raise HostInstallError(str(exc)) from exc
 
 
-#: The zero-initialized word-embedding copy the MTP / head stage carries at PP>1 (M7-M-8, audit B3).
-#:
-#: mcore allocates it whenever ``mtp_num_layers > 0`` -- tied or NOT
-#: (``language_module.py:242-244``: the early return is skipped for
-#: ``share_embeddings_and_output_weights`` OR ``mtp_num_layers``) -- because the MTP rows embed
-#: their shifted tokens with the word embedding and they live on the last stage
-#: (``gpt_model.py:149-156``: ``mtp_process`` puts an ``embedding`` on that rank). At PP == 1 mcore
-#: returns early (``:246-250``) and there is nothing to allocate: one stage holds both.
-#:
-#: The copy is: zero-filled, ``shared = True``, ``shared_embedding = True`` (``:271-273``, mcore's
-#: ONLY ``shared = True`` site), all-reduced over the EMBEDDING group at init so it starts equal to
-#: the owner's bytes (``:294-297``), and all-reduced over the same group per step on the GRADIENT
-#: side (``finalize_model_grads.py:189-201``).
-#:
-#: It is NEVER weight-synced: ``weights()`` iterates the shard PLAN, which on this stage has no
-#: ``lm.embed.weight`` row at all, so the embedding leaves the trainer exactly once, from its owner
-#: on the pipeline-first stage (design 2.3's exemption -- a replica is not a second source of
-#: truth). And it is never the checkpoint writer either: ``replica_id`` for a replica role is
-#: ``(1, 0, dp)``, which ``is_main_replica`` rejects.
+#: Create the head-stage MTP embedding replica for both tied and untied models.
 MTP_EMBED_REPLICA = "lm.embed.weight"
 
 
@@ -822,19 +645,7 @@ def needs_mtp_embedding_replica(cfg: ModelConfig, *, pp_size: int, pre_process: 
 
 
 def install_mtp_embedding_replica(unified: Stack, placement, device, *, trainable: bool) -> torch.Tensor:
-    """Allocate the zero-initialized replica on this stage and return its weight.
-
-    Installed AFTER ``shard()``, deliberately. ``shard_meta`` asserts a bijection between this
-    stage's ``named_parameters()`` and the sub-table ``stage_names`` selects, and ``lm.embed.*`` is
-    in that set only on the pipeline-FIRST stage -- which is correct, because the plan is the
-    weight-sync's source of truth and the replica must not be a second source. So the replica is not
-    planned; it is allocated beside the plan, and the one place that has to know is the attribute
-    stamping (``extra_replicas``).
-
-    The local shape is the OWNER's local shape at this placement: the embedding is a ``col`` axis,
-    so at TP > 1 each rank's replica must match the vocab shard its TP peer on the first stage
-    holds, or the init all-reduce over the embedding group would not typecheck.
-    """
+    """Allocate the zero-initialized replica on this stage and return its weight."""
     from ...common.stack import _Embed
     from ..parallel import shard_plan
 
@@ -883,14 +694,7 @@ def _build_megatron_host_model(
     scoring: str = "contracted",
     checks: bool = True,
 ) -> IsoExecModel:
-    """meta-build -> slice to this PP stage (mcore's free functions) -> ``shard()`` (the ONE transform:
-    plan, localize, materialize, sliced load, contracted collectives) -> stamp the attribute protocol
-    -> the stage module. ``placement`` is the live ``schema.Placement`` (group handles from the host)
-    and is required for TP>1 **and for EP>1** (the expert all-to-all needs the EP group handle); at
-    the trivial placement ``shard()`` reduces to materialize + a whole-tensor load. Under PP>1 the
-    stage's ``StageRows`` is passed through, so the plan is built over THIS stage's logical tensors
-    and the bijection with its ``named_parameters()`` is asserted. Refusals: micro_batch_size != 1,
-    VPP, ETP>1, EP>1 without a Placement, unknown names."""
+    """Build, shard, load, and annotate this rank's Megatron pipeline stage."""
     if micro_batch_size != 1:
         raise HostInstallError(
             f"micro_batch_size={micro_batch_size}: the [s, b, h] <-> [T, h] flatten is a free view only at b=1"
@@ -912,9 +716,7 @@ def _build_megatron_host_model(
     if topo.tp_size > 1 and placement is None:
         raise HostInstallError("TP>1 needs the live schema.Placement (tp group handle) for shard()")
     if topo.ep_size > 1 and _mlp_dims(cfg)[1] is None:
-        # mcore raises `num_moe_experts must be non None to use expert-parallel` five frames deeper,
-        # in TransformerConfig.__post_init__. Say what it means here: EP partitions expert weights,
-        # and a dense checkpoint has none.
+        # Reject EP for dense models before constructing Megatron configuration.
         raise HostInstallError(
             "expert parallelism (ep>1) on a DENSE checkpoint: this model declares no MoE experts, so "
             "there is nothing for EP to partition. Run it at expert_model_parallel_size=1."
@@ -935,10 +737,7 @@ def _build_megatron_host_model(
             f"({topo.cp_size}, rank {topo.cp_rank}); build the topology with HostTopology.from_placement"
         )
     if placement is not None and bool(getattr(placement, "sp", False)) != bool(topo.sp):
-        # The forward reads ``placement.sp`` (the stream is sequence-sharded) and the stamping reads
-        # ``topo.sp`` (the stream norms' partial gradients join the TP SUM). A caller handing in an
-        # explicit topology that disagrees would shard the stream and silently skip that sum -- each
-        # norm replica stepping on its own token subset -- or sum complete gradients tp times.
+        # Require placement and gradient topology to agree on SP, preventing missing or duplicate norm sums.
         raise HostInstallError(
             f"placement.sp={bool(getattr(placement, 'sp', False))} disagrees with HostTopology.sp={bool(topo.sp)}; "
             "sequence parallelism must be stated identically to the forward and to the gradient stamping "
@@ -955,11 +754,7 @@ def _build_megatron_host_model(
 
     unified = build_unified_model(cfg, table)  # meta, full logical shapes, zero bytes
     _slice_stage(unified, offset, count, pre, post)
-    # ONE build path at every placement, including the trivial one. The TP=1/EP=1 branch used to run
-    # the eager host's ``materialize_and_load`` instead and then attach a trivial-placement plan
-    # afterwards, because the sync layer reads ``placement`` / ``shard_plan`` off the model and that
-    # branch produced neither. That was a second transcription of the same transform asserted equal
-    # by comment; it is the same call now.
+    # Use the same build and sharding path at every placement.
     unified = shard(
         unified,
         placement if placement is not None else trivial_placement(side="trainer"),
@@ -969,16 +764,11 @@ def _build_megatron_host_model(
     )
     unified.load_report = {k: v for k, v in unified.shard_report.items() if k != "ignored_hf_keys"}
     if freeze_mtp:
-        # v1: forward excludes the MTP rows (oracle dropped MTP); a parameter that never produces a
-        # gradient would break A42 (DDP grad-ready counts) -- so the rows are frozen, not silently absent.
+        # Freeze unused MTP rows so DDP does not wait for gradients they cannot produce.
         for n, p in unified.named_parameters():
             if n.startswith("mtp."):
                 p.requires_grad_(False)
-    # M7-M-8 / audit B3. The MTP rows embed their shifted tokens with the word embedding and live on
-    # the head stage, so at PP>1 that stage needs its own copy -- required whenever `mtp` is set,
-    # tied or not. `trainable` follows `freeze_mtp` for the same A42 reason the rows do: with the
-    # MTP forward not run, the copy produces no gradient, and a trainable parameter that never does
-    # is precisely what breaks DDP's grad-ready counts under `overlap_grad_reduce` (audit B5).
+    # Match the MTP embedding replica's trainability to the MTP rows.
     replicas: tuple[str, ...] = ()
     if bool(cfg.mtp) and topo.pp_size > 1:
         holds_replica = needs_mtp_embedding_replica(cfg, pp_size=topo.pp_size, pre_process=pre)
@@ -992,18 +782,12 @@ def _build_megatron_host_model(
             replicas = (MTP_EMBED_REPLICA,)
         else:
             w = unified.lm.embed.weight  # the OWNER, on the pipeline-first stage
-        # The init reduce runs on BOTH ends, exactly as mcore's does (`language_module.py:294-297`
-        # is reached by any rank `_is_in_embd_group()` admits, which is the pipeline-FIRST stage as
-        # well as the head/MTP one). Calling it only where the replica lives would be a collective
-        # over a group whose other member never enters it -- measured: the PP=2 x TP=2 lane hung
-        # there for nine minutes before this was fixed.
+        # Both the embedding owner and replica must enter the initialization collective.
         embd = getattr(pg_collection, "embd", None) if pg_collection is not None else None
         # False means nothing copied the owner's bytes into the replica -- no embedding group was
         # supplied, or this rank is not in it. Recorded rather than assumed.
         reduced = sync_mtp_embedding_replica(w, embd)
-        # Everything keyed on `mtp_embed_replica is not None` -- the replica role in the attribute
-        # stamping and the checkpoint, the per-step embedding-group grad reduce -- is about the
-        # stage that HOLDS a replica. The owner stage only participates in the collective.
+        # Only the replica stage owns replica metadata; the owner still joins synchronization.
         unified.mtp_embed_replica = (
             {
                 "installed": True,
@@ -1030,12 +814,7 @@ def _build_megatron_host_model(
     )
     model.load_report = unified.load_report
     model.stage = {"offset": offset, "count": count, "pre_process": pre, "post_process": post}
-    # THE END OF INSTALL. Everything the checks read is resolved exactly here and nowhere earlier:
-    # the table is post-`shard()` (the placement's collectives, the EP owner-fold combine, the
-    # vocab-parallel embed), and the pins the digest hashes are the ones `shard()` set. This
-    # replaced `record_trainer_installs`, which reported each binding into a ledger that a later
-    # phase compared against an authored manifest derived from the same source; the resolved table
-    # IS the statement now, and the peer's copy of it is what judges it.
+    # Attach checks after sharding and rebinding have resolved the final operator table.
     if checks:
         attach(
             model,
@@ -1062,29 +841,10 @@ def _topology_qualifying_declared() -> bool:
     return os.environ.get("ISOEXEC_TOPOLOGY_QUALIFYING", "0") == "1"
 
 
-# ======================================================================================================
-# mcore ABOVE the module
-# ======================================================================================================
+# Megatron DDP and optimizer integration.
 
 
-#: What ``overlap_grad_reduce`` at EP>1 used to be refused for (audit B5), kept as the record of the
-#: precondition and of what makes it hold now.
-#:
-#: The refusal read: at EP>1 the model carries per-rank parameters of ZERO EXTENT -- experts this
-#: rank does not own. They were in ``named_parameters()`` with ``requires_grad``, so DDP put them in
-#: ``self.params`` of a bucket group, but they never produced a gradient, so their backward post-hook
-#: never called ``register_grad_ready`` and they never appeared in ``per_param_grad_ready_counts``.
-#: With overlap OFF that was survivable. With overlap ON the first batch's ``reset()`` tripped
-#: ``assert len(self.per_param_grad_ready_counts) == len(self.params)``
-#: (param_and_grad_buffer.py:270-274), and past that the dispatch condition
-#: ``per_param_grad_ready_counts == golden_per_param_grad_ready_counts`` (:816-820) could never be
-#: satisfied, so the bucket's collective was never issued and :759-763's "Communication call has not
-#: been issued for this bucket" fired instead: a hard failure at the end of step 1.
-#:
-#: The precondition holds because ``runtimes/parallel.shard_meta`` UNREGISTERS the experts
-#: this rank does not own (``_prune_unheld_experts``), so ``MoE.experts`` holds only owned experts
-#: and every parameter DDP sees produces a gradient. The refusal is gone; the DEFAULT stays off at
-#: EP>1 until a gate has run a full EP>1 step with it on -- see ``default_ddp_config``.
+#: Unregister unowned experts so every DDP bucket parameter can produce a gradient.
 OVERLAP_GRAD_REDUCE_EP_PRECONDITION = (
     "overlap_grad_reduce=True at EP>1 needed the zero-extent expert parameters gone (audit B5). "
     "shard_meta() no longer registers non-owned experts, so the precondition holds; the default "
@@ -1093,35 +853,7 @@ OVERLAP_GRAD_REDUCE_EP_PRECONDITION = (
 
 
 def default_ddp_config(*, ep_size: int = 1, **overrides):
-    """mcore's DDP config with the host's pins. ``ep_size`` selects ``overlap_grad_reduce``.
-
-    ``overlap_grad_reduce=True`` at EP=1 is BITWISE-NEUTRAL and was measured that way, not assumed:
-    two independent builds on the same weights and the same batch, overlap off vs on, two
-    forward/backward + step pairs each -- 167/167 parameters' ``main_grad`` bit-identical by
-    sha256 (max |delta| 0.0), identical losses (7.660434246063232, 7.6549506187438965) and identical
-    clip-grad norms (17.922513961791992, 17.633569717407227). It is on by default at EP=1 because it
-    overlaps the DP reduce-scatter with the backward instead of paying it in one lump at
-    ``finish_grad_sync``, and nothing in the host's composition depends on the serial order.
-
-    At EP>1 it is defaulted OFF and no longer refused. The thing it was refused for -- zero-extent
-    expert parameters in the DDP buckets -- is gone: ``runtimes/parallel.shard_meta`` unregisters the
-    experts this rank does not own, so every parameter in a bucket produces a gradient
-    (``OVERLAP_GRAD_REDUCE_EP_PRECONDITION`` records the failure mode and what fixed it). It stays
-    OFF by default because "every parameter produces a gradient" is what mcore's assertion needs, not
-    what an EP>1 training step has been MEASURED to survive: turning it on changes the bucketing and
-    the moment each reduce is dispatched, and no gate has run an EP>1 step with it on. A caller that
-    wants it passes ``overlap_grad_reduce=True`` explicitly.
-
-    Two consequences worth writing down. (1) Turning overlap on makes mcore pick its default
-    ``bucket_size=40000000`` instead of ``None``, so the DDP grad buffer is split into buckets it was
-    not split into before. The dist-checkpoint the gate writes is ``fully_reshardable`` -- per
-    model-parameter ShardedTensors, resharding-agnostic by design -- so this should not affect
-    checkpoint portability, but a checkpoint written under one bucketing and read under the other has
-    NOT been tested. (2) A backward that does NOT run through mcore's schedule now dispatches the
-    bucket's reduce from inside itself and nothing awaits the handle; such a backward must be wrapped
-    in ``ddp.no_sync()`` or the next scheduled backward asserts "Should not have multiple
-    communication calls outstanding at once" (param_and_grad_buffer.py:588). ``gate_megatron``'s
-    plain-autograd comparison in gate (b) is the one place in the tree that does this."""
+    """mcore's DDP config with the host's pins."""
     from megatron.core.distributed import DistributedDataParallelConfig
 
     if ep_size < 1:
@@ -1130,17 +862,7 @@ def default_ddp_config(*, ep_size: int = 1, **overrides):
         use_distributed_optimizer=True,
         overlap_grad_reduce=ep_size == 1,
         overlap_param_gather=False,
-        # mcore's own default (distributed_data_parallel_config.py:39). This used to be True, which
-        # is a per-step debug tax nothing in the composition asks for: `start_grad_sync` ->
-        # `check_grads` (param_and_grad_buffer.py:599-603, :313-322) takes an L2 norm over the WHOLE
-        # of each bucket's `grad_data` and then forces two device syncs, because
-        # `rerun_state_machine.py:518-520` evaluates `if rejection_func(result):` on a 0-dim CUDA
-        # bool. MEASURED on this node against the production per-rank fp32 grad buffer (17.5 GiB at
-        # 35B / TP4 / EP8): 6.377 ms per call (2.74 TiB/s, i.e. pure HBM bandwidth), x 4 optimizer
-        # steps per training step (train_batch_size=128 / policy_mini_batch_size=32) = ~25 ms and
-        # 24 device syncs per step. Nothing is lost: the distributed optimizer already computes the
-        # clipping grad norm over the same buffers every step, so a NaN still surfaces there.
-        # Pass `check_for_nan_in_grad=True` explicitly to get the old behaviour back when debugging.
+        # Use Megatron's standard DDP defaults where no host constraint overrides them.
         check_for_nan_in_grad=False,
     )
     kw.update(overrides)
@@ -1165,17 +887,7 @@ def default_optimizer_config(*, carrier_dtype: torch.dtype = torch.bfloat16, **o
 
 
 def dtype_uniform_param_group_overrides(optimizer_config: "OptimizerConfig") -> dict:
-    """mcore's standard overrides PLUS a key that puts fp32-HELD parameters (our router weights) in
-    their own optimizer param group with unchanged hyperparameters (``lr_mult=1.0`` is the default).
-
-    Why (megatron-core 0.19.0 fact): ``DistributedOptimizer._build_model_and_main_param_groups``
-    (distrib_optimizer.py:464) rewrites each group's ``params`` as ``[*fp32_shards,
-    *fp32_from_float16_shards]`` -- REORDERED BY DTYPE -- while ``model_param_group_index_map``
-    (:306-314) records each param's order in the ORIGINAL group. A group mixing bf16 and fp32 params
-    therefore mis-indexes ``_get_main_param_and_optimizer_states`` (:1047) and every checkpoint path
-    built on it (dp_zero / dp_reshardable / fully_reshardable / state_dict:936). Stock GPTModels
-    never mix dtypes inside a group (Float16Module casts everything), so the bug is latent there;
-    dtype-uniform groups make the two orders agree. The optimizer STEP does not use the map."""
+    """Keep FP32 parameters in separate optimizer groups without changing hyperparameters."""
     from megatron.core.optimizer import get_standard_config_overrides
     from megatron.core.optimizer.optimizer_config import ParamKey, ParamPredicate
     from megatron.core.optimizer_param_scheduler import ParamGroupOverride
@@ -1188,39 +900,7 @@ def dtype_uniform_param_group_overrides(optimizer_config: "OptimizerConfig") -> 
 
 @contextlib.contextmanager
 def leaf_fp32_optimizer_shards(enabled: bool):
-    """Make the distributed optimizer's **fp32** parameter shards LEAF tensors while the optimizer is
-    built. Yields the list of shard shapes it had to repair (empty when it repaired nothing).
-
-    Why this exists (megatron-core 0.19.0, measured):
-    ``DistributedOptimizer._build_model_and_main_param_groups`` (distrib_optimizer.py:389 vs :438)
-    builds the per-rank shard of a **bf16** model param as ``model_param.detach().view(-1)[a:b]`` but
-    the shard of an **fp32** model param as ``model_param.view(-1)[a:b]`` -- no ``detach()``. Since
-    every model param has ``requires_grad=True`` (:371 asserts it), the fp32 shard is an autograd VIEW:
-    ``is_leaf == False``. mcore then installs the shards by ASSIGNING ``optimizer.param_groups``
-    (:758), which bypasses ``torch.optim.Optimizer.add_param_group`` -- so the non-leaf shard is
-    latent and harmless. (mcore even annotates it: ":2523 shard_fp32_groups  # throws grad-access
-    warning".)
-
-    ``optimizer_cpu_offload=true`` is the one configuration that does NOT bypass the check: at :753
-    the ``HybridDeviceOptimizer`` is RE-CONSTRUCTED over the shard groups, and
-    ``torch.optim.Optimizer.__init__`` -> ``add_param_group`` raises
-    ``ValueError: can't optimize a non-leaf Tensor`` (torch optimizer.py:1155).
-
-    Stock mcore never hits this because ``Float16Module`` casts every parameter to the carrier dtype,
-    so ``shard_fp32_groups`` is empty. The unified model holds the **MoE router weight in fp32 by
-    design** (the fp32 router GEMM is what makes routing bitwise), so its fp32 shards are exactly the
-    tensors that trip it -- which is why the production 35B-A3B recipe's offload kwargs have never
-    worked on this path.
-
-    The repair is the one the bf16 branch already applies: replace the shard with
-    ``shard.detach()`` -- the SAME storage (verified: ``data_ptr()`` equal), a leaf,
-    ``requires_grad=False``. mcore's own use of these tensors is ``.grad`` / ``.decoupled_grad``
-    assignment (:2695), ``copy_`` (:2795) and the optimizer step, none of which needs autograd. The
-    swap is done in BOTH places that must agree -- ``shard_fp32_groups`` (what
-    ``_copy_model_grads_to_main_grads`` writes the grad onto) and ``opt_group_ranges[i]["orig_group"]
-    ["params"]`` (what the inner optimizer steps) -- so the two keep holding the same objects.
-    ``copy_tensor_model_parallel_attributes`` is re-stamped because ``detach()`` does not carry it and
-    ``clip_grads.py:247`` dedupes the grad norm on it."""
+    """Keep optimizer FP32 shards as leaf tensors during optimizer construction."""
     if not enabled:
         yield []
         return
@@ -1284,12 +964,7 @@ def wrap_ddp_and_optimizer(
     pg_collection: Any = None,
     use_gloo_process_groups: bool = False,
 ):
-    """``DistributedDataParallel(config, ddp_config, module)`` and ``get_megatron_optimizer(config, [ddp])``
-    constructed DIRECTLY (never ``megatron/training.get_model`` / ``Float16Module``), then the loop's
-    callbacks written into ``model.config`` the way ``megatron/training`` does. Returns ``(ddp, optimizer)``.
-
-    A41: DDP replaces ``param.data`` with slices of its contiguous buffers -- nothing may hold a view
-    taken before this call (our layers derive packed views from the live params per forward)."""
+    """Wrap the stage in native Megatron DDP and optimizer objects, then install training callbacks."""
     from megatron.core.distributed import DistributedDataParallel
     from megatron.core.optimizer import get_megatron_optimizer
 
@@ -1300,16 +975,12 @@ def wrap_ddp_and_optimizer(
 
         install_mixed_dtype_grad_kernels()
     ddp_config = ddp_config or default_ddp_config(ep_size=model.topo.ep_size)
-    # The audit-B5 refusal that stood here (overlap_grad_reduce at EP>1) is gone with its
-    # precondition: shard_meta() unregisters non-owned experts, so no bucket holds a parameter that
-    # never produces a gradient. See OVERLAP_GRAD_REDUCE_EP_PRECONDITION.
+    # Expert parallelism no longer leaves unused zero-extent parameters in DDP buckets.
     for p in model.parameters():
         if p.data._base is not None:
             raise HostInstallError("A41: a parameter is a view before the DDP wrap; DDP asserts dense non-view storage")
     ddp = DistributedDataParallel(model.config, ddp_config, model, pg_collection=pg_collection)
-    # ``optimizer_cpu_offload`` is the only path that re-constructs the inner optimizer over the
-    # distributed optimizer's shard groups, and it is therefore the only one that runs torch's
-    # leaf check over them. See ``leaf_fp32_optimizer_shards`` -- our fp32 routers are what trips it.
+    # CPU optimizer offload reconstructs shard groups and therefore checks FP32 leaf tensors.
     with leaf_fp32_optimizer_shards(opt_cfg.optimizer_cpu_offload) as repaired:
         optimizer = get_megatron_optimizer(
             opt_cfg,
@@ -1320,10 +991,7 @@ def wrap_ddp_and_optimizer(
         )
     optimizer.isoexec_leaf_repaired_fp32_shards = list(repaired)
     cfg = model.config
-    # The MARKER the SkyRL worker's ``MegatronModelWrapper`` reads: its ``__init__`` unconditionally
-    # writes mcore's plain ``finalize_model_grads`` into the model config, which would silently drop
-    # the host's own finalize-side protocol (the TP SUM all-reduce over per-unit replicated params
-    # installed below). Anything that would overwrite these callbacks must check this flag first.
+    # Preserve the host gradient-finalization callback when SkyRL wraps the model.
     cfg.isoexec_enabled = True
     cfg.grad_scale_func = optimizer.scale_loss
     cfg.no_sync_func = ddp.no_sync
@@ -1335,47 +1003,12 @@ def wrap_ddp_and_optimizer(
 
 
 def make_finalize_model_grads(model: IsoExecModel):
-    """mcore's ``finalize_model_grads`` preceded by the host's own finalize-side protocol: the SUM
-    all-reduce over the TP group of the grads of per-unit replicated params (``reduce_grad_over_tp``,
-    stamped from the declarations) -- the counterpart of mcore's ``qk_layernorm`` / ``sequence_parallel``
-    branches (finalize_model_grads.py:403), which the pin table switches off. Identity at TP=1.
-
-    THE ORDER, and it is mcore's. The SUM runs AFTER ``finalize_model_grads``, which is where
-    mcore runs its own ``_allreduce_non_tensor_model_parallel_grads`` (finalize_model_grads.py:497
-    does the DP reduce-scatter through ``finish_grad_sync``, :519 the TP all-reduce). So this
-    computes ``tp_sum(dp_reduce(g))``.
-
-    It used to compute ``dp_reduce(tp_sum(g))`` -- the same value mathematically, a DIFFERENT value
-    bitwise, and nobody chose it: it fell out of writing this as a wrapper that did its own work and
-    then called mcore. The M6 docstring recorded the deviation and declined to flip it, because
-    flipping changes gradient bits and no gate covered it (gate_megatron ran at TP=1, where this whole
-    function is the identity). M4 flips it and gates it: ``gate_megatron.py --tp 2`` runs a
-    two-rank DDP + distributed-optimizer step and asserts that every ``reduce_grad_over_tp`` grad is
-    bitwise identical across the TP ranks before the step and that the clip-grad norm is bitwise
-    identical after it.
-
-    Why the order is safe on a reduce-scattered buffer: ``finish_grad_sync`` leaves only this rank's
-    DP shard of ``main_grad`` meaningful. The TP group shares a ``dp_rank`` (TP and DP are orthogonal
-    axes), so the valid shard is the SAME slice on every TP peer -- the all-reduce sums matching
-    slices, and the garbage outside them is never read by the distributed optimizer.
-
-    Grad-norm counting needs nothing added. ``clip_grads.py:247-248`` counts a
-    ``tensor_model_parallel=False`` parameter on TP rank 0 only
-    (``param_is_not_tensor_parallel_duplicate``, tensor_parallel/layers.py:92-101); after this SUM
-    every rank holds the same grad for exactly those parameters, so "counted once" is true and the
-    norm agrees across ranks.
-    """
+    """Reduce declared replicated-parameter gradients before Megatron's normal finalization."""
     from megatron.core.distributed import finalize_model_grads
 
     placement = getattr(model.unified, "placement", None)
     group = placement.tp.group if placement is not None and placement.tp.size > 1 else None
-    # M7-M-8: the embedding-group SUM over the MTP replica's gradient, ours rather than mcore's.
-    # mcore does exactly this at `finalize_model_grads.py:189-201` -- but only reaches it when
-    # `_get_shared_word_embedding_weight` returns non-None (`:146`), which needs
-    # `share_embeddings_and_output_weights` or `config.mtp_num_layers`. `mtp_num_layers` is PINNED
-    # to None here (M-3: mcore must not build its own MTP block; the rows are ours), and the tiny
-    # checkpoints are untied -- so mcore's branch is dead for us by construction and the reduce has
-    # to live in the host's own finalize hook, where the TP SUM already does.
+    # Reduce MTP embedding gradients even when embeddings are untied.
     embd = getattr(model.pg_collection, "embd", None) if model.pg_collection is not None else None
     replica = model.shared_embedding_or_output_weight() if model.mtp_embed_replica is not None else None
     if replica is not None and replica.requires_grad and embd is not None and torch.distributed.is_initialized():
@@ -1387,21 +1020,7 @@ def make_finalize_model_grads(model: IsoExecModel):
     params = [p for _, p in model.named_parameters() if p.requires_grad and getattr(p, "reduce_grad_over_tp", False)]
 
     def _tp_sum() -> None:
-        # COALESCED, exactly as mcore's own counterpart does it (finalize_model_grads.py:418-437):
-        # flatten per (dtype, device), ONE all-reduce, unflatten back. This used to issue one NCCL
-        # all-reduce per param -- at the 35B/TP4 shape 50 params totalling 35.8 KiB, i.e. 50
-        # latency-bound collectives per optimizer step (200 per training step at
-        # policy_mini_batch_size=32 / train_batch_size=128), every one of them on the
-        # process-wide ONE-CHANNEL communicator where the cost is launch overhead, not bytes. The
-        # repo already made exactly this fix in the weight-sync path
-        # (`megatron_worker.py::_isoexec_sync_replicated_params`) and did not apply it here.
-        #
-        # MEASURED bitwise-neutral, not assumed: under the production pin (NCCL_MAX_NCHANNELS=1,
-        # NCCL_ALGO=allreduce:tree, TP world 4) 50 x {179, 512, 2048} fp32 tensors x 5 trials
-        # compared separate-vs-coalesced element by element -> 0 mismatched elements at every size.
-        # A tree all-reduce sums each element down the same fixed rank tree whatever the buffer
-        # chunking, so flattening moves bytes, never a summation order. Same measurement:
-        # 2.3725 ms -> 0.5060 ms per call at the exact production shape (4.69x).
+        # Coalesce gradients by dtype and device before the TP sum.
         by_kind: dict[tuple[torch.dtype, torch.device], list[torch.Tensor]] = {}
         for p in params:
             g = getattr(p, "main_grad", None)
@@ -1421,9 +1040,7 @@ def make_finalize_model_grads(model: IsoExecModel):
                 g.copy_(synced)
 
     def _embd_sum() -> None:
-        # mcore's own spelling (`_allreduce_embedding_grad`, finalize_model_grads.py:250-258): read
-        # `main_grad` when DDP owns one, else `.grad`, all-reduce in place over the embedding group,
-        # never rebind (the buffer is a view into DDP's flat grad buffer).
+        # Reduce the existing gradient buffer in place; do not detach it from DDP storage.
         g = getattr(replica, "main_grad", None)
         if g is None:
             g = replica.grad
@@ -1443,9 +1060,7 @@ def make_finalize_model_grads(model: IsoExecModel):
     return finalize
 
 
-# ======================================================================================================
-# conformance: A42 participation invariance
-# ======================================================================================================
+# Participation and gradient ownership checks.
 
 
 class ParticipationMonitor:

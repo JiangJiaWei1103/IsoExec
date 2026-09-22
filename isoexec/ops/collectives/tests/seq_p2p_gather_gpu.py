@@ -1,9 +1,4 @@
-"""Eight-rank, two-TP-group byte and shared-buffer lifetime checks.
-
-Run from the repository root:
-  torchrun --standalone --nproc_per_node=8 isoexec/ops/collectives/tests/seq_p2p_gather_gpu.py
-Requires eight CUDA GPUs with direct peer access.
-"""
+"""Eight-rank, two-TP-group byte and shared-buffer lifetime checks."""
 import json
 import os
 

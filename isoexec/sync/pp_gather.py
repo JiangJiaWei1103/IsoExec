@@ -1,13 +1,4 @@
-"""The whole model's weight stream on every pipeline rank.
-
-``api.weights`` yields this rank's stage: after ``_slice_stage`` a pipeline stage holds only its own
-rows, and the sync layer's collectives span the TP/EP groups, never the pipeline. A single sender
-(trainer rank 0 for the NCCL broadcast; the rank whose GPU the colocated engine opens for CUDA IPC)
-therefore never sees the other stages' tensors. ``pipeline_gathered_weights`` closes that gap:
-every stage advertises ``api.weights_metadata`` over the pipeline group and broadcasts its tensors
-in stage order. Agreeing destinations retain the owner's cuts byte for byte; differing TP ranks
-broadcast full logical tensors and each recipient applies the same ``LocalSpec`` cut as ``api.weights``.
-"""
+"""Gather pipeline stages into a complete logical weight stream on every rank."""
 
 from __future__ import annotations
 
@@ -47,13 +38,7 @@ def destination_identity(dst) -> tuple[int, ...]:
 
 
 def agreed_destination(identities: Sequence[Sequence[int]]) -> tuple[int, ...]:
-    """Every pipeline peer must cut its stage for the SAME destination rank.
-
-    The gather hands each peer the other stages' tensors exactly as their owner cut them. A peer that
-    asked for a different destination rank (a trainer whose ``TP x CP x DP`` is not a multiple of the
-    engine TP pairs pipeline peers with different engine TP ranks under the ``local`` layout) would
-    forward another rank's slice: a self-consistent stream with a matching digest and the wrong
-    weights. Refuse instead of sending it."""
+    """Require pipeline peers to agree on the destination shard before gathering weights."""
     distinct = sorted({tuple(int(v) for v in identity) for identity in identities})
     if len(distinct) != 1:
         raise ShardError(
@@ -88,9 +73,7 @@ def _needs_recut(placement, dst, identities) -> bool:
     if dst.side != "engine":
         refusals.add(f"destination side={dst.side!r} (requires engine)")
 
-    # A column may agree while its neighbor needs recutting. Both enter the same source TP/EP
-    # collectives, so they must select the same source stream before either iterator is opened.
-    # Propagate refusals too: raising in just one column would strand its source-group peers.
+    # Agree on recutting and refusals across source groups before opening any collective iterator.
     for axis in (placement.tp, placement.ep, placement.pp):
         if int(axis.size) == 1:
             continue
@@ -108,24 +91,7 @@ def _needs_recut(placement, dst, identities) -> bool:
 def pipeline_gathered_weights(
     model, *, dst, synced_buffers: Iterable[str] | None = None, device: Any = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """``api.weights(model, dst=dst)`` completed across the pipeline: yields ``(logical name, tensor)``
-    for the WHOLE model on every pipeline rank. At ``pp == 1`` it is ``api.weights`` itself.
-
-    Collective on the pipeline group (metadata and one broadcast per tensor), with mode/refusal
-    votes over TP/EP/PP and, through ``api.weights``, source TP/EP gathers. Every rank must exhaust it.
-    When every pipeline group agrees, the original tensor path is unchanged. If any column needs
-    recutting, connected columns all use a full source stream to keep source gathers lockstep.
-
-    Recutting covers engine destinations differing only in TP rank within each pipeline group:
-    source and destination EP=1, destination ETP=TP with the same rank. Other EP/ETP layouts,
-    differing destination TP degrees within a pipeline group, and trainer destinations raise
-    ``ShardError`` before tensor collectives. Agreeing layouts retain their existing admission.
-
-    The recut path holds one full logical tensor while broadcasting/cutting it, never a full model.
-    A compact shard owns its storage before yield; full temporaries are released even on the owner.
-    Excluding resident weights and consumer buckets, the peak is one full tensor plus up to two
-    destination shards while slicing/cloning; source TP assembly also needs its existing gathered
-    shard workspace (one full tensor's worth). Replicated outputs are themselves full tensors."""
+    """Yield the complete model weight stream collectively across pipeline stages."""
     import torch.distributed as dist
 
     from .. import api
@@ -196,8 +162,7 @@ def pipeline_gathered_weights(
     leftover = next(mine, None)
     if leftover is not None:
         raise ShardError(f"pipeline gather: stage {int(pp.rank)} yielded {leftover[0]!r} beyond its advertisement")
-    # One line per completed gather per rank: which stage contributed how many tensors/bytes. The
-    # campaign reads it to show that every stage really contributed and every rank saw the union.
+    # Record each stage's contribution to the completed weight gather.
     print(
         f"[ISOEXEC-PP-GATHER] pid={os.getpid()} pp_rank={int(pp.rank)} pp={int(pp.size)} "
         f"group_ranks={list(group_ranks)} tensors_by_stage={per_stage} bytes_by_stage={per_stage_bytes} "

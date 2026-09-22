@@ -1,34 +1,4 @@
-"""The two TRAINER-side TP collectives ``shard()`` installs: ``tp_copy`` and ``all_gather``.
-
-Both exist for the same reason, and it is a gradient reason. A column-parallel projection
-``y_local = mm(x, W_local)`` is correct in the forward -- every rank holds the whole ``x`` and its
-own columns of ``W`` -- and WRONG in the backward: ``dx_local = dy_local @ W_local`` is this rank's
-PARTIAL derivative with respect to ``x``, one term of a sum over the ``tp`` column blocks, and until
-M4 nothing summed those terms. The trainer therefore stepped on ``1/tp`` of every activation
-gradient that fed a column-parallel site (R0). ``tp_copy`` is the missing half of that pair: the
-identity in the forward, the SUM over the TP group in the backward -- Megatron's
-``copy_to_tensor_model_parallel_region`` ``f``, stated as an op the composition can attest.
-
-``all_gather`` is the movement decision 1 needs. On a trainer, a projection with fewer declared
-units than TP ranks (kv heads below TP) is SPLIT finer than a unit rather than replicated, so a rank
-holds a fraction of a kv head and must gather the whole head's activation back from the peers that
-share it. Its adjoint is the matching reduce-scatter.
-
-**Why neither uses an NCCL reduction.** IsoExec does not impose a process-wide
-``NCCL_MAX_NCHANNELS=1`` / ``NCCL_ALGO=allreduce:tree`` pin on the trainer, so an NCCL SUM's
-per-element addition order becomes a function of the channel count and the payload size. Both
-backward reductions here are therefore pik's FIXED tree (``ops/collectives/pik/allreduce.py``): bf16
-leaves, fp32 adds down a balanced binary tree over rank order, one root round. Identical bits on
-every rank, identical bits at every channel count, identical bits run to run. NCCL moves bytes.
-
-**Forward cost.** ``tp_copy`` forward is ``x.view_as(x)`` -- metadata, no kernel, no copy.
-``all_gather`` forward is one ``all_gather_into_tensor`` plus one permute/reshape copy, and nothing
-else. At TP=1 neither is installed at all: the module attribute stays ``common.bindings.identity``
-and the aten graph is the TP=1 graph it has always been.
-
-Import-time rule (A20): pik and ``torch.distributed`` are imported inside the functions that use
-them, never at module scope.
-"""
+"""Tensor- and sequence-parallel byte movement with fixed-tree gradient reductions."""
 
 from __future__ import annotations
 
@@ -64,18 +34,7 @@ def _tp(placement: Placement) -> tuple[int, int, object]:
 
 
 class _TpCopy(torch.autograd.Function):
-    """Identity forward, fixed-tree SUM backward over the TP group.
-
-    The forward is ``x.view_as(x)``: a new tensor object over the same storage, so the graph gets a
-    node to hang the backward on at the cost of a metadata operation and no kernel launch. Returning
-    ``x`` itself would make the output the same object as the input, which autograd treats as a
-    marked-dirty in-place result -- a different (and wrong) meaning.
-
-    The backward SUMs this rank's partial ``dx`` with every peer's. It is pik's fixed tree, not
-    ``dist.all_reduce``: see the module docstring. ``g`` arrives bf16 on every wrapped site (the
-    residual stream carries bf16), which is a legal leaf wire -- the tree still adds in fp32 and
-    rounds once at the root.
-    """
+    """Keep inputs unchanged; sum partial gradients with the fixed TP tree."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, group):  # type: ignore[override]
@@ -90,12 +49,7 @@ class _TpCopy(torch.autograd.Function):
 
 
 def make_tp_copy(placement: Placement) -> Callable[[torch.Tensor], torch.Tensor]:
-    """``collectives.tp_copy`` at TP>1: identity forward, fixed-tree SUM backward.
-
-    One call per module INPUT, not per GEMM: the four attention projections read the same ``xc``, so
-    autograd accumulates their four partial ``dx`` into ``xc``'s grad before this one tree runs. That
-    is the same total as one SUM per projection and it costs one collective instead of four.
-    """
+    """Build an identity-forward, fixed-tree-gradient TP operation."""
     tp, _rank, group = _tp(placement)
 
     def tp_copy(x: torch.Tensor) -> torch.Tensor:
@@ -108,26 +62,7 @@ def make_tp_copy(placement: Placement) -> Callable[[torch.Tensor], torch.Tensor]
 
 
 class _AllGather(torch.autograd.Function):
-    """Concatenate this rank's ``[T, n]`` block with its peers' along the last dim, in RANK ORDER.
-
-    ``select=(lo, hi)`` keeps only a contiguous range of rank slots, which is what a kv gather wants:
-    the ``tp // kv_heads`` ranks that share one kv head, and nobody else.
-
-    Forward: one ``all_gather_into_tensor`` into ``[tp, T, n]`` (NCCL moves bytes; there is no
-    arithmetic to order), then ONE permute+reshape copy to ``[T, (hi-lo)*n]``. Column ``j`` of the
-    result is column ``lo*n + j`` of the full logical projection, so ``kv_gather(mm(x, W_local))``
-    equals the corresponding column slice of ``mm(x, W_full)`` bitwise -- the batch-invariant GEMM's
-    K-reduction does not depend on N.
-
-    Backward: the adjoint of a rank-ordered concat is a reduce-scatter of the scattered gradient.
-    This rank's ``g`` is placed into slots ``[lo, hi)`` of a zeroed ``[tp, T, n]`` buffer and
-    ``tree_reduce_scatter`` returns rank ``r``'s equal first-dim chunk of the tree root -- i.e. the
-    fixed-tree fp32 sum of exactly the peers whose select range covers ``r``. Zeros elsewhere
-    contribute exact ``+0.0``.
-
-    ``T == 0`` short-circuits on every rank without a collective. The decision is rank-independent
-    (the token count is replicated over the TP group), so no rank can be left waiting.
-    """
+    """Concatenate peer columns in rank order; reduce-scatter their gradients."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, tp: int, group, lo: int, hi: int):  # type: ignore[override]
@@ -139,9 +74,7 @@ class _AllGather(torch.autograd.Function):
             return x.new_empty((0, (hi - lo) * n))
         if x.device.type == "meta":  # shape propagation (meta build, fake-tensor tracing): no wire
             return x.new_empty((T, (hi - lo) * n))
-        # The destination is allocated FLAT and then viewed as [tp, T, n]: gloo's allgather refuses
-        # an output whose rank differs from the input's, and the two allocations are the same
-        # contiguous bytes, so NCCL sees no difference either.
+        # Allocate a flat receive buffer for Gloo, then reshape the same bytes.
         flat = x.new_empty(tp * T, n)
         dist.all_gather_into_tensor(flat, x.contiguous(), group=group)
         return flat.view(tp, T, n)[lo:hi].permute(1, 0, 2).reshape(T, (hi - lo) * n)
@@ -161,11 +94,7 @@ class _AllGather(torch.autograd.Function):
 
 
 def make_all_gather(placement: Placement) -> Callable[..., torch.Tensor]:
-    """``collectives.all_gather`` at TP>1: rank-ordered last-dim concat with a reduce-scatter adjoint.
-
-    ``all_gather(x[T, n], select=(lo, hi))`` returns ``[T, (hi-lo)*n]``; ``select=None`` is the whole
-    group, ``[T, tp*n]``.
-    """
+    """Build a column gather with a fixed-tree reduce-scatter adjoint."""
     tp, _rank, group = _tp(placement)
 
     def all_gather(x: torch.Tensor, *, select: tuple[int, int] | None = None) -> torch.Tensor:
@@ -181,18 +110,7 @@ def make_all_gather(placement: Placement) -> Callable[..., torch.Tensor]:
 
 
 def make_kv_gather(placement: Placement, hk_total: int) -> Callable[[torch.Tensor], torch.Tensor]:
-    """``Attention.kv_gather`` for a row whose declared kv-head count is BELOW the TP degree.
-
-    Decision 1 on the trainer side: the k/v projections are split into ``tp`` equal column blocks
-    (the ordinary stride-1 grid), so this rank holds ``d * hk_total / tp`` columns -- a fraction of a
-    kv head. The ``step = tp // hk_total`` ranks whose blocks make up head ``u = rank // step`` gather
-    each other's blocks and nobody else's, which is exactly the activation the local attention core
-    needs (``_set_local_dims`` sets ``num_kv_heads`` to the ACTIVATION count, 1 here).
-
-    The engine does the other half of decision 1 -- it replicates the whole kv head onto every rank
-    that shares it, because its paged KV cache is addressed by whole heads -- and therefore never
-    installs this: its ``kv_gather`` stays ``identity``.
-    """
+    """Gather split KV heads when the TP degree exceeds the head count."""
     tp, rank, _group = _tp(placement)
     if hk_total < 1 or tp % hk_total != 0:
         raise TpBytesError(f"tp={tp} is not a multiple of the {hk_total} declared kv heads (cannot gather a head)")
@@ -206,18 +124,7 @@ def make_kv_gather(placement: Placement, hk_total: int) -> Callable[[torch.Tenso
     return fn
 
 
-# ======================================================================================================
-# sequence parallelism (trainer, TP axis): three byte movements, one fixed-tree reduction
-# ======================================================================================================
-#
-# Under ``Placement.sp`` the residual stream between layers is this rank's equal, rank-ordered chunk of
-# the packed token stream: rank ``r`` owns rows ``[r*T/tp, (r+1)*T/tp)`` -- Megatron's convention, and
-# the one ``pik.allreduce.tree_reduce_scatter`` slices by. Every forward movement below is pure
-# transport (NCCL carries bytes, there is no arithmetic to order), so the forward values are the
-# SP-off values. The only arithmetic is in the backward of ``seq_all_gather``: the column-parallel
-# consumers' partial ``dx`` are summed over the TP group by pik's fixed tree and this rank keeps its
-# chunk -- ``tp_copy``'s ``tree_all_reduce`` followed by a slice, bit for bit
-# (``tests/test_tree_reduce_scatter_cpu.py``).
+# Sequence parallelism uses rank-ordered token slices and fixed-tree gradient reductions.
 
 
 def _seq_chunk(total: int, tp: int, what: str) -> int:
@@ -279,11 +186,7 @@ def _gather_dim0(x: torch.Tensor, tp: int, group) -> torch.Tensor:
 
 
 class _SeqAllGather(torch.autograd.Function):
-    """Module-INPUT seam under SP, for consumers whose ``dx`` is a per-rank PARTIAL (column-parallel
-    GEMMs): chunk ``[T/tp, ...]`` -> whole stream ``[T, ...]``, chunks in RANK ORDER along dim 0.
-
-    Backward: ``tree_reduce_scatter`` of the gathered-input gradient -- the fixed-tree SUM over the
-    TP group of every rank's partial ``dx``, of which this rank keeps its chunk."""
+    """Gather sequence chunks for column-parallel consumers; reduce-scatter their partial gradients."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, tp: int, group):  # type: ignore[override]
@@ -314,10 +217,7 @@ class _SeqAllGatherReplicated(torch.autograd.Function):
 
 
 class _SeqScatter(torch.autograd.Function):
-    """Replicated stream ``[T, ...]`` -> this rank's chunk ``[T/tp, ...]`` (after the embedding, and
-    after a block that returns the replicated stream). Backward: all-gather the chunk gradients back
-    into the whole-stream gradient -- bytes only. It is deliberately NOT zero-fill plus SUM: that
-    adds ``+0.0`` to every entry and turns a ``-0.0`` gradient into ``+0.0``."""
+    """Copy this rank's sequence slice; gather complete gradients without floating-point addition."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, tp: int, rank: int, group):  # type: ignore[override]

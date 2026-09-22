@@ -45,10 +45,7 @@ def test_native_ipc_routes_metadata_to_the_registered_host(monkeypatch):
 
 
 def test_native_nccl_receive_is_the_frameworks_and_routes_tensors_to_the_registered_host(monkeypatch):
-    """I04-a07: IsoExec overrode ``update_weights_nccl`` with a call to
-    ``receive_weights(update, load_weights=...)``, a callback vLLM dropped in 0.26, and every engine worker
-    raised ``TypeError`` on the first non-colocated payload. The receive is the framework's; the host only
-    supplies the loader it dispatches to."""
+    """Preserve vLLM's native NCCL receiver while loading tensors through the registered host."""
     module = pytest.importorskip("skyrl.backends.skyrl_train.inference_servers.new_inference_worker_wrap")
     pytest.importorskip("skyrl.backends.skyrl_train.inference_servers.spec_decode_utils")
     try:

@@ -1,9 +1,4 @@
-"""Stream logical Megatron weights into the family's declared HF packing layout.
-
-All ranks consume the existing TP/EP reshard stream; only rank zero copies weights to CPU and
-writes safetensors. At most one unfinished layer and one output shard are buffered on CPU.
-Writer errors are voted through the CPU Store after draining the collective stream.
-"""
+"""Stream logical Megatron weights into the family's declared HF packing layout."""
 
 from __future__ import annotations
 
@@ -152,11 +147,7 @@ def _vote_error(tag, error):
 
 
 def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3):
-    """Write a complete language-model export; install the HF index only after all shards.
-
-    Rank 0 writes. At PP>1 the stream is completed across the pipeline stages
-    (``sync.pp_gather.pipeline_gathered_weights``): rank 0 is stage 0, so without the gather it
-    would hold only the first stage's rows."""
+    """Write a complete language-model export; install the HF index only after all shards."""
     from safetensors.torch import save_file
 
     from ... import api

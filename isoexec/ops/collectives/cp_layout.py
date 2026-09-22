@@ -1,22 +1,4 @@
-"""The zigzag context-parallel LAYOUT as index arithmetic: who holds which token, and what each
-local query chunk may attend to.
-
-SkyRL's packing (``megatron_utils.preprocess_packed_seqs``) pads every sequence to a multiple of
-``2 * cp`` (times TP), cuts it into ``2 * cp`` equal chunks and hands context-parallel rank ``r``
-chunk ``r`` followed by chunk ``2*cp - 1 - r``. The model then sees ``T / cp`` local tokens and the
-GLOBAL padded ``cu_seqlens``. Everything a host needs to run attention over that layout is a
-function of ``(cu_seqlens, cp, rank)`` alone, so it lives here as pure integer code with no process
-group, no device and no kernel -- the part that can be tested exhaustively on a CPU.
-
-* :func:`local_to_global` -- for each local token, its index in the global packed stream; with
-  :func:`local_positions` (its position inside its own sequence) this is what rope needs.
-* :func:`gathered_to_global` -- the permutation that turns the rank-ordered all-gather of the local
-  streams back into the global packed stream (the inverse of the zigzag cut).
-* :func:`prefix_entries` -- one varlen entry per (sequence, local chunk): the local query rows, and
-  the sequence PREFIX ``[0, chunk_end)`` of keys they attend under a causal mask aligned bottom-right.
-
-Padding sits at the END of a sequence, so a prefix never puts a pad key in front of a real query.
-"""
+"""Map zigzag context-parallel token slices to their permitted attention prefixes."""
 
 from __future__ import annotations
 
@@ -30,11 +12,7 @@ class CpLayoutError(ValueError):
 
 @dataclass(frozen=True)
 class PrefixEntry:
-    """One varlen attention entry of a context-parallel rank.
-
-    ``q_start`` / ``q_len`` address the LOCAL stream (the chunk's rows are contiguous there);
-    ``kv_start`` / ``kv_len`` address the GLOBAL packed stream: the owning sequence from its first
-    token to the end of this chunk."""
+    """One varlen attention entry of a context-parallel rank."""
 
     sequence: int
     chunk: int

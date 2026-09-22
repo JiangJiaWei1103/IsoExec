@@ -1,8 +1,4 @@
-"""Bounded weight receiver shared by engine transports.
-
-A receiver retains digest metadata, never incoming tensor storage. The caller owns
-pausing generation, the peer handshake, and transporting the final source digest.
-"""
+"""Bounded weight receiver shared by engine transports."""
 
 from __future__ import annotations
 
@@ -47,8 +43,7 @@ def check_destination(placement, destination, *, layout: str) -> None:
             )
 
 
-# In-process loaders already own their destination. Wire callers must explicitly pass the header
-# identity (including None for a legacy header), so absent wire metadata cannot bypass the gate.
+# Require explicit wire identity so missing metadata cannot bypass receiver checks.
 _IN_PROCESS = object()
 
 
@@ -85,11 +80,7 @@ class WeightUpdate:
             if layout == "full"
             else self.required
         )
-        # A PIPELINE STAGE receives the whole-model stream (one sender feeds every engine worker) and
-        # applies only the rows it holds. A tensor of ANOTHER stage is hashed into the source digest
-        # from its incoming bytes -- the sender's final digest covers the whole stream, and this
-        # worker must be able to say it received exactly that stream -- and is never written or
-        # counted as applied. A name that belongs to no stage is still a refusal.
+        # Hash the complete incoming stream while applying only this stage's tensors.
         from ..runtimes.parallel import other_stage_prefixes, stage_rows_of
 
         stage = stage_rows_of(model)

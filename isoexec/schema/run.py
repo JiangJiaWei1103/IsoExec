@@ -1,24 +1,4 @@
-"""How a model is PLACED and RUN: the tensor/expert/pipeline/data parallel placement a host builds,
-and the ``RunConfig`` that is the only input to a contract build besides the profile.
-
-``Placement`` carries live process-group handles and is host-built -- never read out of
-``torch.distributed`` globals -- while ``PlacementSpec`` is its serializable half, the one that
-rides a ``RunConfig`` from the trainer to the engine by file.
-
-Six axes, one side. ``tp``/``ep``/``dp`` were there from v1; M4 adds ``pp`` (so a pipeline stage's
-``shard_meta`` can plan over its own rows rather than the whole table), ``etp`` (the UNIFIED
-expert-tensor-parallel degree, which v1 re-derived from Megatron's ``tp*dp == ep*etp`` identity --
-an identity that only holds at expert-DP == 1, so FSDP2 had to hand ``shard()`` a doctored
-placement) and ``cp`` (the context-parallel axis: 1, or 2 on a trainer with a live group; any other
-degree is REFUSED by name rather than silently planned as if cp were 1). ``side`` is the one field that changes what ``shard()`` computes: a
-trainer splits a below-units axis finer than a unit and gathers the activation back, an engine
-replicates the unit (design decision 1).
-
-The invariants are enforced in ``__post_init__`` rather than by a validator someone must remember
-to call: a Placement that exists is a Placement that is expressible.
-
-Import-time rule (lint L2): stdlib only.
-"""
+"""Describe runtime placements, parallel groups, and execution settings."""
 
 from __future__ import annotations
 
@@ -49,28 +29,7 @@ class Axis:
 
 @dataclass(frozen=True)
 class Placement:
-    """The live placement of a model on this rank.
-
-    ``leaves``/``leaf_dtype`` carry the leaf-tree all-reduce plan but do not own it: both stay
-    pinned constants on ``collectives.tree_all_reduce``. ``host_groups`` is whatever handle
-    collection the host wants to keep next to the axes (a ``DeviceMesh``, mcore's
-    ``ProcessGroupCollection``); nothing in ``runtimes/`` reads it -- the axes carry the groups the
-    collectives need.
-
-    The refusals, all by construction:
-
-    * ``side`` is one of :data:`SIDES`;
-    * ``cp.size`` is 1, or 2 on the TRAINER with a live group -- context parallelism is a layout of the
-      token stream (``ops/collectives/cp_gather.py``: every CP rank runs the unchanged full-sequence
-      attention on the gathered q/k/v and keeps its own rows, so the forward is the CP=1 forward by
-      construction). Degree 2 only, because the gather's adjoint SUM is order-free only for two
-      contributors; an engine never sees it;
-    * ``etp.size == tp.size`` at ``ep.size == 1`` and ``etp.size == 1`` at ``ep.size > 1`` -- the
-      2-D expert grid (expert-MODEL and expert-TENSOR parallel together) needs a handle for the
-      pair, and a row would have to reach every ETP rank holding a slice of its expert;
-    * when ``etp.size == tp.size`` the two axes ARE the same axis, so the rank and the group must
-      agree; a mismatch means the host built one of them from the wrong global.
-    """
+    """The live placement of a model on this rank."""
 
     tp: Axis
     ep: Axis
@@ -82,12 +41,7 @@ class Placement:
     leaves: int
     leaf_dtype: str = "bf16"
     host_groups: "object | None" = None
-    #: SEQUENCE parallelism on the TP axis: between layers each TP
-    #: rank holds its equal, rank-ordered chunk of the packed token stream; module inputs are
-    #: gathered and row-parallel outputs are reduce-scattered with the same fixed tree the SP-off
-    #: all-reduce evaluates, so the forward is bitwise the SP-off forward. A LAYOUT of the live
-    #: placement, not part of the serialized ``PlacementSpec``: it changes no destination shape and
-    #: no value either side computes.
+    #: SP partitions the TP residual stream by tokens without changing weight-shard shapes.
     sp: bool = False
 
     def __post_init__(self) -> None:
@@ -100,9 +54,7 @@ class Placement:
             raise ValueError(f"Placement.side must be one of {list(SIDES)}, got {self.side!r}")
         if self.leaf_dtype not in LEAF_DTYPES:
             raise ValueError(f"Placement.leaf_dtype must be one of {list(LEAF_DTYPES)}, got {self.leaf_dtype!r}")
-        # ``leaves`` is checked (power of two, divisible by tp) by ``parallel.validate_placement``,
-        # against the composition's own pins -- a leaf count is only wrong relative to what the
-        # bindings were built for, and this dataclass has no bindings.
+        # Validate leaf counts against operator pins during placement validation.
         if not isinstance(self.leaves, int) or self.leaves < 1:
             raise ValueError(f"Placement.leaves must be an int >= 1, got {self.leaves!r}")
         if self.cp.size not in (1, 2):
@@ -142,13 +94,7 @@ class Placement:
 
 @dataclass(frozen=True)
 class PlacementSpec:
-    """The serializable half of a ``Placement`` (no handles).
-
-    ``side`` and ``etp`` are keyword-required WITHOUT defaults on purpose: both decide how expert
-    and below-units tensors are laid out, and a default silently reshards a destination the sync is
-    about to write into. PP and CP are not carried: PP does not change any rank's local shapes (it
-    selects which rows a stage holds, which ``StageRows`` says) and CP is refused.
-    """
+    """The serializable half of a `Placement` (no handles)."""
 
     tp: int
     ep: int

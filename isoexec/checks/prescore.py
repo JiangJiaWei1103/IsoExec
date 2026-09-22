@@ -1,9 +1,4 @@
-"""Framework-free exact coverage for an online, already-compared prescore batch.
-
-Numerical equality is established by compare_full_distribution on each actual
-shard. This checker joins identities and completion records, never substitutes
-row counts, sampled values or hashes for those comparisons.
-"""
+"""Framework-free exact coverage for an online, already-compared prescore batch."""
 
 from dataclasses import dataclass
 from itertools import product
@@ -28,9 +23,7 @@ class RowIdentity:
 @dataclass(frozen=True)
 class PrescorePlan:
     id: str
-    # SkyRL's synchronous client increments once per applied version. The
-    # trainer reports the independently recorded full IsoExec version string;
-    # its numeric suffix must match this counter.
+    # The trainer's recorded version suffix must match the engine's applied-version counter.
     version: int
     step: int
     vocab: int
@@ -144,12 +137,7 @@ def verify_preflight(plan: PrescorePlan, reports: list[PrescoreReport], call: in
 
 
 def verify_prescore(plan: PrescorePlan, reports: list[PrescoreReport]) -> dict:
-    """Fail closed on any missing, duplicate, foreign or incomplete participant.
-
-Non-last PP ranks must report no numerical rows, but must finish their native
-forward. An empty CP/DP owner also reports completion. For each row, exactly one
-CP owner must supply one nonoverlapping slice from every TP rank, covering [0,V).
-    """
+    """Fail closed on any missing, duplicate, foreign or incomplete participant."""
     def refuse(reason):
         raise Refusal("prescore.coverage: " + reason)
 

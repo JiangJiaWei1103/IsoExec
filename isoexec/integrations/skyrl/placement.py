@@ -5,11 +5,7 @@ from isoexec.checks import Refusal
 
 
 def pair_colocated_destinations(trainer_uuids, reports, *, tp, ep, dp, pp, num_engines):
-    """Resolve the engine on each trainer GPU, independent of server/executor list order.
-
-    Spare trainers in asymmetric colocation still enter extraction collectives. They repeat a
-    verified destination from the engine prefix; no engine opens those spare GPU handles.
-    """
+    """Resolve the engine on each trainer GPU, independent of server/executor list order."""
 
     def refuse(reason):
         raise Refusal(f"weight_sync.destination: {reason}")

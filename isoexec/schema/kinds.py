@@ -1,18 +1,4 @@
-"""Region ids, the per-row site fold, and the census.
-
-A SITE is one op call: a ``(site FQN, op family id)`` pair. The census is literally the fold of
-every row's sites, and it is what the contract build composes over and what the op table is checked
-against -- so it must be answerable from the config alone, before a model exists.
-
-There are no optional stages left to rule on. Every field that used to make a stage conditional
-(``pos is not None``, ``qk_l2norm``, ``rel_bias``, an indexer, a compression, ``n_streams > 1``) was
-a field with one legal value on every shipped model, and they went with the v3 config: a softmax row
-ropes, a GDN row l2-normalizes, a mixture row with a ``shared_intermediate`` runs the shared expert.
-The one remaining condition is ``Attn.out_gate``, which the 27B sets to ``swish`` and a future
-ungated model could set to ``None``.
-
-Import-time rule (lint L2): stdlib only.
-"""
+"""Region ids, the per-row site fold, and the census."""
 
 from __future__ import annotations
 
@@ -20,9 +6,7 @@ from dataclasses import dataclass
 
 from .model import GDN, Attn, Mlp, ModelConfig, Row, layer_ns
 
-# --- Normative id data (design 00 A2). Op-id granularity: ids are STAGE-LEVEL wherever one family
-# serves several stages with different fusion neighbours; `mm` stays ONE family for plain projection
-# sites; the head GEMM is its own region.
+# Declare stable operator IDs for numerical stages.
 REGION_IDS: frozenset[str] = frozenset(
     {
         "mm",
@@ -55,10 +39,7 @@ REGION_IDS: frozenset[str] = frozenset(
         "collectives.tree_all_reduce",
         "collectives.row_parallel",
         "collectives.nccl_pin",
-        # The two TRAINER-side TP wires M4 installs (``ops/collectives/tp_bytes.py``). They are
-        # region ids because a host BINDS them into the OpTable, but no census site emits them: they
-        # are placement movement, not a stage of a row, so ``regions()`` never names them and
-        # ``build_contract`` selects nothing for them.
+        # Register placement movements without adding them to the model's numerical site census.
         "collectives.tp_copy",
         "collectives.all_gather",
         # The TRAINER's context-parallel wire (``ops/collectives/cp_gather.py``), bound at cp > 1 only:
@@ -195,11 +176,7 @@ def regions(cfg: ModelConfig, prof: object | None = None) -> tuple[RegionDecl, .
 
 
 def spans(cfg: ModelConfig, prof: object | None = None) -> tuple[()]:
-    """Compiled-span candidates derived from the same census fold (07 section 2, A47).
-
-    Empty in v1 and typed as such: no span is admitted, and v4 M1 deleted the hand-registered site
-    list this seam was written to replace. It stays a plan-level function because an admitted span
-    is an impl the contract build would have to name before a model exists."""
+    """Return compiled-span candidates from the operator census; no spans are currently admitted."""
     del cfg, prof
     return ()
 
