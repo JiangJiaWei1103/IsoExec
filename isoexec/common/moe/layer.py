@@ -21,6 +21,11 @@ Bound-op contracts (see ``bindings.py``):
 engines pass ``None`` and the table is never materialized. ``expert_mlp`` / ``combine`` are plain
 attributes ``shard()`` re-resolves when the placement wires EP or ETP into them.
 
+With SP and EP>1, ``expert_mlp`` returns ``combined_local``: the already-folded rows of this
+rank's equal token slice. The shared expert still computes the full stream; scatter it before
+the pointwise fp32 join. This avoids restoring the routed stream only to scatter it again, and
+the shared scatter's gather adjoint supplies the same complete shared gradient as before.
+
 At an OWNER placement (the engine at TP>1, ``runtimes/parallel.py::sharded_op_table``) the two fc2
 cross-rank trees are deferred to ``moe.combine`` and executed there per owned token: ``expert_mlp``
 hands back ``layout="permuted_partial"`` rows with the tree as ``ExpertOutputs.reduce``, and
@@ -59,6 +64,8 @@ class ExpertOutputs:
     """What ``moe.expert_mlp`` hands to ``moe.combine``. ``rows`` is fp32; ``layout`` says how:
     ``"per_slot"`` -> [T, k, H] in routing order (row t, slot j = token t's j-th selected expert),
     ``"combined"`` -> [T, H] already k-summed by a fused kernel (combine then only adds shared),
+    ``"combined_local"`` -> [T/TP, H] already k-summed for this SP rank's equal token slice;
+    the EP combine accepts a matching shared slice, while routing retains the full token stream,
     ``"permuted"`` -> [T*k, H] expert-order rows (the production layouts of both hosts),
     ``"permuted_partial"`` -> ``"permuted"`` rows that are still THIS RANK's fc2 leaf-subtree partial:
     the ETP cross-rank tree has been deferred to the combine, and ``reduce(rows)`` is that tree exactly
@@ -216,6 +223,14 @@ class MoE(nn.Module):
         if self.shared_expert is not None:
             s = self.shared
             shared = self.shared_expert(x, s.gate, s.up, s.down, s.expert_gate)
+        if routed.layout == "combined_local":
+            if shared is not None and not isinstance(shared, torch.Tensor):
+                raise TypeError("combined_local needs a full shared Tensor or None")
+            local_shared = None if shared is None else self.sp_scatter(shared)
+            combined = self.combine(routed, local_shared)
+            # The old outer scatter returned fresh storage. Preserve that ownership when the
+            # combine is an identity, including autograd outputs used by in-place residual joins.
+            return combined.clone() if shared is None else combined
         return self.sp_scatter(self.combine(routed, shared))
 
     def describe(self) -> dict[str, str]:

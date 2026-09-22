@@ -1613,12 +1613,14 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
          terms -- the identical single-rank kernel, ascending global expert id, fp32, no round;
       7. **restore replication**: the folded ``[T_local, H]`` fp32 blocks are gathered back over the
          TP group (``_EPRowExchange``: gather + place) into ``[T, H]``, so the layer returns the
-         replicated activation the residual stream expects.
+         replicated activation the residual stream expects. With SP the residual stream already
+         owns the same equal token slices: return ``combined_local`` directly instead. The MoE
+         layer scatters the shared branch before the pointwise join, preserving its gather adjoint.
 
     Unlike the v1 gather transport this has NO replicated-EP-group precondition: the ranks of the EP
     group may hold entirely different token sets (the production ``TP=4 / EP=8 / ETP=1 / DP=2`` shape,
     where the EP group spans both DP replicas). Nothing is broadcast; every row goes only where it is
-    needed. The shared expert is untouched: it stays replicated and joins in ``moe.combine``.
+    needed. The shared expert's computation stays replicated and joins in ``moe.combine``.
     """
     inner = base.fn
     ep, ep_rank, ep_group = xp.ep, xp.ep_rank, xp.ep_group
@@ -1638,6 +1640,8 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
             )
         dev = x.device
         T, k = int(routing.indices.shape[0]), int(routing.indices.shape[1])
+        if placement.sp and T % ds:
+            raise ShardError(f"SP expert output needs equal TP token slices; got {T} tokens over TP={ds}")
         e_local, H = int(gate_up.shape[0]), int(x.shape[-1])
         t0, t1 = token_shard(T, ds, ds_rank)
         tl = t1 - t0
@@ -1716,7 +1720,11 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
         else:
             # An empty token shard must keep the return exchange reachable through TP restoration.
             folded = buf
-        # (7) restore the TP replication the residual stream expects
+        # SP owns exactly these token_shard slices. Restoring the full routed stream only to
+        # scatter it after the pointwise shared join adds communication without changing bytes.
+        if placement.sp:
+            return ExpertOutputs(rows=folded, layout="combined_local", routing=routing, extra=None)
+        # (7) restore the TP replication the non-SP residual stream expects
         if ds == 1:
             full = folded
         else:
@@ -1749,13 +1757,16 @@ def make_ep_combine(base: OpBinding, xp: ExpertParallel) -> OpBinding:
     added after the routed sum and before the single bf16 round, exactly as at EP=1.
 
     The ``order`` / ``accum`` pins carry through unchanged -- they still describe the fold that
-    happened -- and the entry keeps delegating for any non-``combined`` layout, so a host that hands
-    this binding permuted rows still gets the single-rank behaviour."""
+    happened. ``combined_local`` has the same fold on the SP rank's equal token slice; the caller
+    supplies the matching shared slice. Other layouts still delegate to the single-rank binding."""
     inner = base.fn
 
     def f(routed: ExpertOutputs, shared):
-        if routed.layout != "combined":
+        if routed.layout not in ("combined", "combined_local"):
             return inner(routed, shared)
+        if routed.layout == "combined_local" and shared is not None:
+            if not isinstance(shared, torch.Tensor) or shared.shape != routed.rows.shape:
+                raise ShardError("combined_local needs a shared Tensor with the same local row shape")
         return routed.rows if shared is None else routed.rows + shared
 
     f.__name__ = f.__qualname__ = f"combine_ep{xp.ep}_owner_fold"

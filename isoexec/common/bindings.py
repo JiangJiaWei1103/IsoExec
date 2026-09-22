@@ -35,13 +35,14 @@ these signatures -- ``reference.py`` is the torch-only model of every one):
   moe.route_mechanics(scores[T,E], spec: Mlp, want_scores_full: bool) -> RoutingResult
            (top-k select + renorm + the integer index build; scores_full only when asked)
   moe.expert_mlp(x[T,H], routing, gate_up[E,2I,H], down[E,H,I]) -> ExpertOutputs (per-slot fp32,
-           probs applied PRE-fc2)
+           probs applied PRE-fc2; SP+EP may return combined_local [T/TP,H] owner-folded rows)
   moe.shared_expert(x[T,H], gate[I,H], up[I,H], down[H,I], expert_gate[1,H] | None) -> [T,H]
   moe.combine(expert_outputs, shared[T,H] | None) -> [T,H] fp32   (k-order fp32 sum, NO round: the
            bf16 round is the residual seam's boundary cast. At an owner placement -- the engine at
            TP>1 -- the two fc2 cross-rank trees are deferred INTO this region (common/moe/layer.py:
            ``permuted_partial`` / ``SharedExpertPartial``) and it returns the seam's bf16, the bits
-           that fp32 answer rounds to, so the seam's cast is the identity)
+           that fp32 answer rounds to, so the seam's cast is the identity. For combined_local,
+           shared and output have [T/TP,H] and the join remains fp32 before the residual cast)
   residual.add.{attn,mlp}(h[T,H], y[T,H]) -> h'[T,H] in h.dtype (one bf16 round)
   embed.lookup(ids[T], w[V,H]) -> [T,H]
   logprobs.head(h[T,H], w[V,H]) -> logits[T,V]              dtype = the head binding's declared out
