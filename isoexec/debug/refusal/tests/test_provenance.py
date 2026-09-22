@@ -64,6 +64,56 @@ def test_missing_coverage_refuses():
         p.IntersectionPlan([{"w": spec([(0, 2)])}], [{"w": spec([(0, 4)])}])
 
 
+@pytest.mark.parametrize("report_stage", [False, True])
+def test_model_plan_accepts_complete_serial_source_with_or_without_stage_rows(monkeypatch, report_stage):
+    from isoexec import api
+    from isoexec.models.qwen3_5_35b_a3b import tiny_configs
+    from isoexec.runtimes import parallel
+    from isoexec.runtimes.tests.test_shard_names_cpu import _meta, _placement
+    from isoexec.schema import PlacementSpec, decoder_rows
+
+    config = tiny_configs()["tiny_moe"]
+    rows = parallel.StageRows(range(len(decoder_rows(config))), True, True) if report_stage else None
+    model = _meta(config)
+    if rows is not None:
+        parallel.slice_stage(model, rows)
+    parallel.shard_meta(model, _placement(1, 0, side="trainer"), stage_rows=rows)
+    destination = api.destination(PlacementSpec(tp=1, ep=1, dp=1, leaves=8, side="engine", etp=1))
+    monkeypatch.setattr(p, "exchange", lambda value, _tag: [value])
+
+    plan = p.model_plan(model, destination)
+    assert set(plan.source[0]) == set(plan.target[0])
+    assert plan.fragments
+
+
+@pytest.mark.parametrize("bad_stage", [
+    lambda n: (range(0, n - 1), True, True),
+    lambda n: (range(1, n), True, True),
+    lambda n: (range(0, n, 2), True, True),
+    lambda n: (range(0, n), False, True),
+    lambda n: (range(0, n), True, False),
+    lambda n: (range(0, n), 1, True),
+])
+def test_model_plan_refuses_incomplete_or_malformed_serial_stage_rows(monkeypatch, bad_stage):
+    from isoexec import api
+    from isoexec.models.qwen3_5_35b_a3b import tiny_configs
+    from isoexec.runtimes import parallel
+    from isoexec.runtimes.tests.test_shard_names_cpu import _meta, _placement
+    from isoexec.schema import PlacementSpec, decoder_rows
+
+    config = tiny_configs()["tiny_moe"]
+    n_rows = len(decoder_rows(config))
+    model = _meta(config)
+    parallel.shard_meta(model, _placement(1, 0, side="trainer"))
+    destination = api.destination(PlacementSpec(tp=1, ep=1, dp=1, leaves=8, side="engine", etp=1))
+    stage = parallel.StageRows(*bad_stage(n_rows))
+    metadata = (p._bare(model.placement), p._bare(destination), [], stage)
+    monkeypatch.setattr(p, "exchange", lambda _value, _tag: [(metadata, None)])
+
+    with pytest.raises(Refusal, match="serial source has incomplete pipeline stage rows"):
+        p.model_plan(model, destination)
+
+
 def test_model_plan_uses_disjoint_pipeline_stage_ownership(monkeypatch):
     from dataclasses import replace
 

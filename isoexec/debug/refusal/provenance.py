@@ -209,7 +209,7 @@ def model_plan(model, destination):
     from dataclasses import replace
 
     from isoexec.common.vocabulary import sub_tensor_table, ties_for
-    from isoexec.runtimes.parallel import LocalSpec, shard_plan, stage_names, stage_rows_of
+    from isoexec.runtimes.parallel import LocalSpec, StageRows, shard_plan, stage_names, stage_rows_of
     from isoexec.schema import decoder_rows
     from isoexec.sync.native_weight_sync import emits_under_ties, is_synced_buffer
     from isoexec.sync.weights import DECLARED_SYNCED_BUFFERS
@@ -231,11 +231,20 @@ def model_plan(model, destination):
     if any(d.pp.size != 1 for _, d, _, _ in peers):
         raise Refusal("reshard-provenance: destination pipeline stages require stage-specific receiver proof")
     stages = {}
+    n_rows = len(decoder_rows(model.cfg))
     for source, _destination, _buffers, stage in peers:
         if source.pp.size > 1 and stage is None:
             raise Refusal("reshard-provenance: pipeline source has no stage ownership report")
-        if source.pp.size == 1 and stage is not None:
-            raise Refusal("reshard-provenance: serial source unexpectedly has pipeline stage rows")
+        if source.pp.size == 1 and stage is not None and not (
+            isinstance(stage, StageRows)
+            and isinstance(stage.rows, range)
+            and stage.rows.start == 0
+            and stage.rows.stop == n_rows
+            and stage.rows.step == 1
+            and stage.pre is True
+            and stage.post is True
+        ):
+            raise Refusal("reshard-provenance: serial source has incomplete pipeline stage rows")
         previous = stages.setdefault(source.pp.rank, stage)
         if previous != stage:
             raise Refusal("reshard-provenance: pipeline peers disagree on stage ownership")
@@ -249,7 +258,7 @@ def model_plan(model, destination):
             if stage.rows.start != cursor or bool(stage.pre) != (rank == 0) or bool(stage.post) != (rank == pp - 1):
                 raise Refusal("reshard-provenance: pipeline stage rows do not tile the model")
             cursor = stage.rows.stop
-        if cursor != len(decoder_rows(model.cfg)):
+        if cursor != n_rows:
             raise Refusal("reshard-provenance: pipeline stage rows do not cover the decoder")
     buffer_owners = {}
     for source, _destination, local_buffers, _stage in peers:
