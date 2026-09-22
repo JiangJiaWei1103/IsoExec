@@ -1,6 +1,6 @@
 # Historical standalone bringup status
 
-Archived during the 2026-09-10 documentation cleanup. This preserves the earlier bringup record, including superseded matrix results and previous-machine hardware issues. For current qualification, see [current status](../../STATUS.md); for the subsequent fresh-machine checks, see the [2026-09-09 validation report](../validation/2026-09-09-bringup.md).
+Archived during the 2026-09-10 documentation cleanup. This preserves the earlier bringup record, including superseded matrix results and previous-machine hardware issues. For current qualification, see [current status](../../STATUS.md); the subsequent fresh-machine checks are recorded in the local 2026-09-09 validation report.
 
 Updated 2026-09-08 23:10 UTC. Controlled training is validated for the configurations below; general production readiness is not yet established. Carried reds remain. No commits or pushes have been made.
 

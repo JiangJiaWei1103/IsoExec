@@ -117,7 +117,7 @@ def load(engine, local_path, hdfs_path, del_local_after_load):
     if metadata["strategy"] != engine.engine_config.strategy:
         raise IntegrationError("checkpoint.strategy: restore requires the saved trainer backend")
     _load_state(engine, root / "isoexec")
-    from isoexec.ops.moe.param_storage import bump_sync_epoch
+    from isoexec.ops.moe import bump_sync_epoch
     bump_sync_epoch()
     rng = torch.load(root / f"isoexec_rng_rank{dist.get_rank()}.pt", map_location="cpu", weights_only=False)
     import random

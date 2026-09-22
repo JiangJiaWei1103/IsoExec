@@ -76,7 +76,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
             # Native ref offload replaces each Parameter's storage independently;
             # it cannot preserve aliases into an on-device projection/expert buffer.
             from isoexec.ops.mm.packed_proj import release_to_storage_owner as release_projections
-            from isoexec.ops.moe.packed_experts import release_to_storage_owner as release_experts
+            from isoexec.ops.moe import release_to_storage_owner as release_experts
             release_projections(model)
             release_experts(model)
         self.tf_config = model.config
@@ -120,16 +120,27 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         maximum = int(lengths.max().item())
         packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu,
                                  max_seqlen_q=maximum, max_seqlen_kv=maximum)
-        logits = model(ids.unsqueeze(0), packed_seq_params=packed).squeeze(0)
+        logits = model(ids.unsqueeze(0), packed_seq_params=packed, fp32_output=False).squeeze(0)
         from verl.utils.megatron_utils import unwrap_model
         unwrapped = unwrap_model(model)
         output = score_outputs(unwrapped.unified, logits, targets, offsets, temperature, batch)
         return output, partial(postprocess_micro_batch_func, data=batch, local_cp_size=None)
 
+    def postprocess_micro_batch_func(self, output, data, forward_only, loss_function, local_cp_size=None):
+        result = super().postprocess_micro_batch_func(
+            output, data, forward_only, loss_function, local_cp_size=local_cp_size)
+        # MCore retains this reporting payload for the whole accumulation window.
+        # Keep the native loss graph, but do not keep checkpoint closures (and
+        # their router-score tensors) alive through already-consumed outputs.
+        report = result[-1]
+        if "model_output" in report:
+            report["model_output"] = {key: value.detach() for key, value in report["model_output"].items()}
+        return result
+
     def to(self, device, model=True, optimizer=True, grad=True):
         super().to(device, model=model, optimizer=optimizer, grad=grad)
         if model:
-            from isoexec.ops.moe.param_storage import bump_epoch, bump_sync_epoch
+            from isoexec.ops.moe import bump_epoch, bump_sync_epoch
             if device == "cuda":
                 bump_sync_epoch()
             else:

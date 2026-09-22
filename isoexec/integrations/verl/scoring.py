@@ -6,6 +6,10 @@ from verl.utils import tensordict_utils as tu
 
 from .config import IntegrationError
 
+# Match the SkyRL boundary: retain raw head precision and promote bounded row
+# blocks for scoring, including its backward. Vocabulary arithmetic stays FP32.
+_SCORE_CHUNK_SIZE = 1024
+
 
 def packed_batch(batch):
     ids = batch["input_ids"]
@@ -33,21 +37,39 @@ def score_outputs(unified, logits, targets, offsets, temperature, batch, *, log_
     for name in ("distillation_use_topk", "distillation_only"):
         if tu.get_non_tensor_data(batch, key=name, default=False):
             raise IntegrationError(f"{name}=True is not supported by the IsoExec verl adapter")
-    if log_probs is None:
-        log_probs = unified.compute_logprobs(logits, targets, temperature)
-    output = {"log_probs": torch.nested.nested_tensor_from_jagged(log_probs, offsets)}
     entropy = tu.get_non_tensor_data(batch, key="calculate_entropy", default=False)
     sum_squared = tu.get_non_tensor_data(batch, key="calculate_sum_pi_squared", default=False)
     if entropy or sum_squared:
         from isoexec.common.stack import temperature_divide
-        scaled = temperature_divide(logits, temperature)
         if unified.cfg.padded_vocab != unified.cfg.vocab:
             raise IntegrationError("model.padded_vocab: policy statistics require an unpadded vocabulary")
         from .policy_stats import policy_statistics
         group = unified.placement.tp.group if unified.placement.tp.size > 1 else None
-        entropy_value, squared_value = policy_statistics(scaled, group, entropy=entropy, sum_squared=sum_squared)
-        if entropy:
-            output["entropy"] = torch.nested.nested_tensor_from_jagged(entropy_value, offsets)
-        if sum_squared:
-            output["sum_pi_squared"] = torch.nested.nested_tensor_from_jagged(squared_value, offsets)
-    return output
+    parts = {}
+    if log_probs is None:
+        parts["log_probs"] = []
+    if entropy:
+        parts["entropy"] = []
+    if sum_squared:
+        parts["sum_pi_squared"] = []
+    if parts:
+        # Optional statistics retain their original shared FP32 graph: ATen's
+        # reductions need not be bitwise invariant to a different row count.
+        # The usual logprob-only training path bounds each scoring allocation.
+        chunk_size = max(1, logits.shape[0]) if entropy or sum_squared else _SCORE_CHUNK_SIZE
+        for raw, target in zip(logits.split(chunk_size), targets.split(chunk_size)):
+            chunk = raw.float().contiguous()
+            if log_probs is None:
+                parts["log_probs"].append(unified.compute_logprobs(chunk, target, temperature))
+            if entropy or sum_squared:
+                scaled = temperature_divide(chunk, temperature)
+                entropy_value, squared_value = policy_statistics(
+                    scaled, group, entropy=entropy, sum_squared=sum_squared)
+                if entropy:
+                    parts["entropy"].append(entropy_value)
+                if sum_squared:
+                    parts["sum_pi_squared"].append(squared_value)
+    values = {key: chunks[0] if len(chunks) == 1 else torch.cat(chunks) for key, chunks in parts.items()}
+    if log_probs is not None:
+        values["log_probs"] = log_probs
+    return {key: torch.nested.nested_tensor_from_jagged(value, offsets) for key, value in values.items()}

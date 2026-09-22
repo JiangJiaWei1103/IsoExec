@@ -14,7 +14,7 @@ M6.4 deleted; the registry keeps only the pins a host must set):
     torch.nn.attention.varlen.varlen_attn_out(num_splits=1, FA3) over the engine's paged KV cache: vLLM's CUSTOM
     varlen backend (block_table / seqused_k from the metadata, KV written via unified_kv_cache_update) and
     SGLang's token pool both bind THIS kernel, which is the same kernel TorchVarlenCoreAttn runs trainer-side.
-    Discharged BITWISE against varlen_custom by examples/validation/gate_sglang_attention.py
+    Discharged BITWISE against varlen_custom by debug branch: examples/validation/gate_sglang_attention.py
     (torch_paged1 bitwise at every probed geometry and length) and by the M5 engine gate's
     prefill+decode==trainer_score rows.
 

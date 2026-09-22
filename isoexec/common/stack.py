@@ -175,8 +175,8 @@ class Stack(nn.Module):
 
     def compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         """``[rows, vocab]`` fp32 logits over the rows the CALLER hands in: the head GEMM in the
-        binding's declared out dtype (the trainer's bf16 head under SCORING_LOGITS_BF16 / fp32
-        elsewhere), upcast to fp32 (frozen region out, A36), with the padding columns dropped.
+        binding's declared out dtype, upcast to fp32 (frozen region out, A36), with the padding
+        columns dropped.
 
         Row selection is the caller's, not this method's (design section 3.1): vLLM slices the sampled
         rows with its own ``logits_indices`` before it calls, SGLang's ``LogitsProcessor`` prunes

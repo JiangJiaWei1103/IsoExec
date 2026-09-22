@@ -27,15 +27,6 @@ _OPS_DIR = pathlib.Path(__file__).resolve().parents[2] / "ops"
 # Flip to True once every claim has a colocated test naming the impl that makes it.
 _STRICT_COVERAGE = False
 
-# Twin members whose EQUAL is an upstream baseline rather than a registered impl: no registry
-# cross-check can validate these, only the colocated bitwise battery
-# (`ops/moe/tests/test_chunk_sort_bitwise.py` names `megatron_cat_chunk_loop`). Kept as the record of
-# which claims rest on a battery alone.
-_EXTERNAL_BASELINES = {
-    ("moe.route_mechanics", "chunk_sort_gather", "megatron_cat_chunk_loop"),
-}
-
-
 def _family_registries():
     """{family: Registry with only that family's ops} -- attributes each op to its directory."""
     out = {}
@@ -52,10 +43,10 @@ def _family_registries():
 
 def _tests_sources(fam: str) -> dict:
     """{filename: source text} for the family's colocated tests (helpers included)."""
-    d = _OPS_DIR / fam / "tests"
+    d = _OPS_DIR / fam
     if not d.is_dir():
         return {}
-    return {p.name: p.read_text(errors="replace") for p in sorted(d.glob("*.py"))}
+    return {str(p.relative_to(d)): p.read_text(errors="replace") for p in sorted(d.glob("**/tests/*.py"))}
 
 
 def _iter_impls():
@@ -132,7 +123,7 @@ def test_every_family_with_claims_has_tests_dir():
     missing = []
     for fam, reg in fams.items():
         claims = any(impl.twin_class for op in reg.ops.values() for impl in op.impls.values())
-        if claims and not (_OPS_DIR / fam / "tests").is_dir():
+        if claims and not _tests_sources(fam):
             missing.append(fam)
     _print_table([(f, "no tests/ directory") for f in missing], "claiming families without tests/")
     if _STRICT_COVERAGE:

@@ -6,7 +6,6 @@ from types import SimpleNamespace as NS
 import pytest
 
 from isoexec import api
-from isoexec.checks import Refusal
 from isoexec.checks.topology import check_topology, resolved_topology
 from isoexec.config import IsoExecConfig
 from isoexec.runtimes.vllm.sequence_parallel import configure, install_refusals, requested
@@ -103,8 +102,8 @@ def test_resolved_config_and_topology_record_the_real_sp_layout():
     assert install_refusals(vc, CFG_ATTENTION_ONLY) == []
     topology = resolved_topology("vllm", arch="sm90", vllm_config=vc)
     assert topology.sp
-    with pytest.raises(Refusal, match="WITH sequence parallelism"):
-        check_topology(topology)
+    # The O-ISP2 campaign promoted TP2/SP from qualification into ADMITTED_SP.
+    assert check_topology(topology) is topology
     assert check_topology(topology, qualifying=True) is topology
     vc.compilation_config.pass_config.enable_sp = False
     assert "runner SP padding" in " ".join(install_refusals(vc, CFG_ATTENTION_ONLY))

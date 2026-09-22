@@ -1,9 +1,9 @@
 """Persist autotuned Triton configs to disk and bucket M in the tuning key.
 
 Triton's autotuner cache is per-process, so without persistence every rank re-tunes from scratch at startup.
-Above ``PIK_AUTOTUNE_M_BUCKET_FLOOR`` (default 384) M is rounded up to a power of two for config selection, so
-that engines running a different token count every prefill step stop missing the cache; decode-sized M values
-keep exact keys because they run inside CUDA graphs captured at discrete sizes. Neither is a correctness knob:
+Above ``PIK_AUTOTUNE_M_BUCKET_FLOOR`` (default 1) M is rounded up to a power of two for config selection, so
+that changing token counts share tuning results in both prefill and decode. The actual M, launch grid, and
+CUDA-graph shapes remain exact; only the selected tile configuration is shared. Neither is a correctness knob:
 block sizes, warps, and stages cannot perturb the K-order, so a cache miss or a mis-bucketed config costs time
 at most, never a bit.
 """
@@ -26,8 +26,9 @@ _LOCK = threading.Lock()
 _LOADED: dict = {}
 _dirty = False
 
-# M <= floor keeps exact keys (CUDA-graph capture territory); above it M is bucketed. 0 disables bucketing.
-_BUCKET_FLOOR = int(os.environ.get("PIK_AUTOTUNE_M_BUCKET_FLOOR", "384"))
+# M <= floor keeps exact keys; above it M is bucketed. The default covers every positive M, with M=1
+# already its own power-of-two bucket. 0 disables bucketing; an explicit older floor remains supported.
+_BUCKET_FLOOR = int(os.environ.get("PIK_AUTOTUNE_M_BUCKET_FLOOR", "1"))
 
 
 def _canon(key):

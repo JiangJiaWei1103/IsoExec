@@ -26,7 +26,7 @@ def attention_state_specs(spec: Attn) -> tuple[StateSpec, ...]:
             "kv",
             (spec.num_kv_heads, spec.head_dim),
             "bf16",
-            "per_token_paged",
+            "per_token",
             "all",
             shard=col(units=spec.num_kv_heads),
         ),
@@ -46,10 +46,10 @@ def gdn_state_specs(spec: GdnSpec) -> tuple[StateSpec, ...]:
     )
     colk, colv = col(units=hk), col(units=hv)
     return (
-        StateSpec("conv_q", (hk, dk, w), "bf16", "per_request_slot", "align", shard=colk),
-        StateSpec("conv_k", (hk, dk, w), "bf16", "per_request_slot", "align", shard=colk),
-        StateSpec("conv_v", (hv, dv, w), "bf16", "per_request_slot", "align", shard=colv),
-        StateSpec("ssm", (hv, dk, dv), "fp32", "per_request_slot", "align", shard=colv),
+        StateSpec("conv_q", (hk, dk, w), "bf16", "per_request", "align", shard=colk),
+        StateSpec("conv_k", (hk, dk, w), "bf16", "per_request", "align", shard=colk),
+        StateSpec("conv_v", (hv, dv, w), "bf16", "per_request", "align", shard=colv),
+        StateSpec("ssm", (hv, dk, dv), "fp32", "per_request", "align", shard=colv),
     )
 
 
@@ -58,7 +58,7 @@ def row_state_specs(layer: Row) -> tuple[StateSpec, ...]:
     m = layer[0]
     if isinstance(m, MLA):
         return (StateSpec("kv_latent", (m.kv_lora_rank + m.qk_rope_head_dim,), "bf16",
-                          "per_token_paged", "all", shard=replicated()),)
+                          "per_token", "all", shard=replicated()),)
     if isinstance(m, Attn):
         return attention_state_specs(m)
     if isinstance(m, GdnSpec):

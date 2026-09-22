@@ -56,4 +56,3 @@ def test_sequence_parallel_is_a_request_for_isoexecs_own_layout():
                 {base + "tensor_model_parallel_size": 2, base + "transformer_config_kwargs.sequence_parallel": "yes"}
             ).trainer.policy.megatron_config
         )
-

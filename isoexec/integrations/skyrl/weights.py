@@ -2,19 +2,22 @@
 
 import os
 import uuid
+
 import torch
+
 from isoexec import api
 from isoexec.checks import Refusal
-from isoexec.checks.weights import digest_stream, SENTINEL_HANDSHAKE, encode_json
+from isoexec.checks.weights import SENTINEL_HANDSHAKE, digest_stream, encode_json
 from isoexec.schema import PlacementSpec
 from isoexec.sync.receiver import destination_identity
-from skyrl.backends.skyrl_train.weight_sync.base import WeightChunk, cuda_uuid_to_str
 from skyrl.backends.skyrl_train.weight_sync import get_transfer_strategy
+from skyrl.backends.skyrl_train.weight_sync.base import WeightChunk, cuda_uuid_to_str
 from skyrl.backends.skyrl_train.weight_sync.weight_extractor import WeightExtractor
+
 from .buckets import yield_dtype_bucketed_chunks
-from .scoring import _find_isoexec_stage
-from .placement import pair_colocated_destinations
 from .inference import weight_sync_destinations
+from .placement import pair_colocated_destinations
+from .scoring import _find_isoexec_stage
 
 
 class LogicalWeightExtractor(WeightExtractor):

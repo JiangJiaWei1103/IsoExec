@@ -136,16 +136,3 @@ def check_prefix_cache_flush_on_sync(use_prefix_cache: bool, should_flush: bool,
             )
 
     _guard(_c)
-
-
-def kv_rebind_contract() -> str:
-    """Pointer to invariant 5, which is implemented in ``runtimes/vllm/gdn_engine_patch.py`` rather
-    than duplicated here.
-
-    vLLM's colocate sleep/wake re-allocates the mamba kv_cache storage on each wake, so the GDN state
-    core must re-check ``(kv_cache.data_ptr(), kv_cache.shape)`` on every call and rebuild when it
-    changes; a cached reference would write the policy update onto freed storage."""
-    return (
-        "isoexec/runtimes/vllm/gdn_engine_patch.py"
-        "::_get_layer_state (_isoexec_gdn_kv_key rebind-on-(data_ptr,shape)-change)"
-    )

@@ -246,7 +246,7 @@ def test_tp_shards_keep_names_divide_shapes_and_assemble_bitwise(tiny, tp):
     assert attn.row_parallel is m0.ops[ROW_PARALLEL].fn and gdn.row_parallel is m0.ops[ROW_PARALLEL].fn
     assert attn.mm is m0.ops[MM].fn and m0.ops[ROW_PARALLEL].impl_id == "pik_tree"
     # The sharded bindings keep the REGISTERED impl id and record the placement as PINS. A
-    # decorated id ("eager|vocab_parallel_select", "batched_bmm+pik_tree_etp") names no registered
+    # decorated id ("eager|vocab_parallel_select", "cuda_wgmma_v1+pik_tree_etp") names no registered
     # impl, so the FIRST_FORWARD fingerprint compare -- string equality against a manifest that can
     # only name registered impls -- could never match it on any TP>1 deployment. What the
     # decoration was distinguishing is still distinguished, in the field the comparator reads.

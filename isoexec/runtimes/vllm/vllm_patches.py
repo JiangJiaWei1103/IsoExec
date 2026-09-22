@@ -150,17 +150,19 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
     if getattr(_lp, "_isoexec_logprob_patched", False):
         return True
 
-    # Lazy import, fail-to-incumbent: a missing rowinv module leaves the aten-order path in charge.
+    # Lazy import, fail-to-incumbent: a missing module leaves the aten-order path in charge.
     try:
-        from isoexec.ops.logprobs.rowinv import (
-            rowinv_sampled_logprobs as _rowinv_sampled_logprobs,
-        )
+        # Through the module at call time, like the V1 full-row hook below.
+        from isoexec.ops.logprobs import integration as _rowinv_module_sampled
+
+        def _rowinv_sampled_logprobs(*args, **kwargs):
+            return _rowinv_module_sampled.sampled_logprobs(*args, **kwargs)
 
         _rowinv_available = True
     except ImportError as _rowinv_import_error:
         _err = repr(_rowinv_import_error)
         _rowinv_available = False
-        logger.error("[isoexec] rowinv import failed; engine keeps the incumbent: %s", _err)
+        logger.error("[isoexec] logprobs provider import failed; engine keeps the incumbent: %s", _err)
         print(
             f"[ISOEXEC-ROWINV-LOGPROB] REFUSED: module import failed; engine keeps the incumbent ({_err})",
             flush=True,
@@ -179,7 +181,7 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
         return logprobs.gather(-1, token_ids)
 
     def _batch_invariant_compute_token_logprobs(logits, token_ids):
-        # rowinv first, incumbent on DECLINE (None). The engine receives an already-gathered full
+        # the SM90 chain first, incumbent on DECLINE (None). The engine receives an already-gathered full
         # [N, V] row, so it passes group=None and computes all G leaves locally while the trainer
         # hands in its TP shard; leaf boundaries depend only on G, so the bits agree.
         if _rowinv_available:
@@ -211,8 +213,8 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
     return True
 
 
-#: Census of the V1 ``Sampler.compute_logprobs`` hook: where calls go, not whether rowinv engaged.
-#: Engagement truth stays with ``ops/logprobs/rowinv.py::stats()['served']``.
+#: Census of the V1 ``Sampler.compute_logprobs`` hook: where calls go, not whether the chain engaged.
+#: Engagement truth stays with ``ops/logprobs/logprobs_sm90/integration.stats()``.
 _CL_STATE = {"calls": 0, "rowinv_owned": 0, "incumbent": 0, "reported": 0}
 
 
@@ -249,7 +251,7 @@ def sampler_logprobs_hook_state() -> dict:
     except Exception as e:  # noqa: BLE001 -- no vllm means no evidence, and the record says so
         state["error"] = repr(e)
     try:
-        from isoexec.ops.logprobs import rowinv  # noqa: F401
+        from isoexec.ops.logprobs import integration  # noqa: F401
 
         state["rowinv_available"] = True
     except Exception as e:  # noqa: BLE001
@@ -315,10 +317,6 @@ def _install_vllm_sampler_compute_logprobs(
         prepare_logits,
         temperature_tensor,
     )
-    from ...debug.trace import wrap_region
-
-    wrapped = wrap_region("logprobs.log_softmax", wrapped)
-    wrapped._isoexec_orig = raw
     sampler_cls.compute_logprobs = staticmethod(wrapped)
     return True
 
@@ -328,8 +326,8 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
 
     This single site produces both sampled-token and prompt logprobs. Unlike the V2 site's
     gather-only contract it must return the FULL fp32 row (``gather_logprobs`` needs it for top-k
-    and ranks), so it routes through ``rowinv.rowinv_full_logprobs``. Installed unconditionally; a
-    failed import or a rowinv DECLINE falls back to the incumbent with bits unchanged.
+    and ranks), so it routes through ``ops.logprobs.full_logprobs``. Installed
+    unconditionally; a failed import or a DECLINE falls back to the incumbent with bits unchanged.
     """
     try:
         from vllm.v1.sample.sampler import Sampler
@@ -344,17 +342,21 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
     if getattr(raw, "_isoexec_rowinv_full_row_hook", False):
         return True
     try:
-        from isoexec.ops.logprobs.rowinv import rowinv_full_logprobs as _rowinv_full_logprobs
+        # Resolve the provider at call time so the sampler follows the live adapter.
+        from isoexec.ops.logprobs import integration as _rowinv_module
     except ImportError as e:
-        logger.error("[isoexec] rowinv import failed; V1 sampler hook not installed: %r", e)
+        logger.error("[isoexec] logprobs provider import failed; V1 sampler hook not installed: %r", e)
         print(
-            f"[ISOEXEC-ROWINV-LOGPROB] V1 sampler hook REFUSED: rowinv import failed ({e!r}); "
+            f"[ISOEXEC-ROWINV-LOGPROB] V1 sampler hook REFUSED: import failed ({e!r}); "
             "the engine keeps the incumbent and the census stays served=0, which the engagement "
             "boundary refuses",
             flush=True,
         )
         return False
     from .scoring_temperature import prepare_logits, temperature_tensor
+
+    def _rowinv_full_logprobs(*args, **kwargs):
+        return _rowinv_module.full_logprobs(*args, **kwargs)
 
     installed = _install_vllm_sampler_compute_logprobs(
         Sampler,

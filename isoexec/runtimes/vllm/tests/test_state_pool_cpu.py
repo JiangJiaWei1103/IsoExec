@@ -62,7 +62,7 @@ def test_every_owned_pool_tensor_is_allocated_through_publish():
 
 
 def test_publish_is_the_single_seam_and_calls_the_hook():
-    from isoexec.ops.gdn.gdn_recurrent_state import (
+    from isoexec.ops.gdn import (
         RecurrentGDN,
     )
 

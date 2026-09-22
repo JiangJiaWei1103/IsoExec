@@ -15,7 +15,11 @@ from .registry import Registry
 # its ops INSTALLED keys that every model manifest must then cover, so "quant" is deliberately
 # absent: no current target model executes block-FP8, and naming an impl no fingerprint could
 # confirm is worse than leaving the family out.
-_FAMILIES = ("mm", "attention", "rope", "norms", "logprobs", "gdn", "moe", "collectives", "embed", "residual", "mlp")
+# Facades register the selected backend's declarations, with CPU-safe metadata inspection.
+# Norms precedes rope because the fused q/k norm + rope implementation adds to norms.qk.
+# Conv remains absent: it has no independent engine table seam; gdn.core subsumes it.
+_FAMILIES = ("mm", "attention", "norms", "rope", "logprobs", "gdn", "moe",
+             "collectives", "embed", "residual", "mlp")
 
 # The isoexec package root, derived from this module's name so family imports are absolute: a
 # relative import_module here misresolves the level, since the anchor is a module, not a package.

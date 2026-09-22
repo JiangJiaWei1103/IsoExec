@@ -19,7 +19,7 @@ constants, same weights, measured*. That is eight comparisons, one module each:
 Every failure is a :class:`Refusal`. There is no severity ladder, no strict/lenient mode, no debug
 demotion and no per-check kill switch: a check that can be turned off is not a check, and this
 repository has already produced one green run that diverged by three orders of magnitude behind
-exactly such a switch. ``debug/`` tracing observes; it never changes an outcome.
+exactly such a switch. Diagnostic tooling lives on the ``debug`` branch; these checks always enforce.
 
 House rules for this package, both enforced by ``checks/tests/test_no_env_reads_cpu.py``:
 

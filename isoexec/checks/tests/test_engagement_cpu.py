@@ -30,12 +30,17 @@ def test_the_decliners_are_all_covered_or_explained():
     """One entry per impl that can serve a call and decline it silently (design 00 section 2.8) --
     and a WRITTEN reason for each of the plan's eight that has no usable counter."""
     assert set(eng.CENSUS) == {
-        ("logprobs.log_softmax", "rowinv_leaftree"),
+        # The SM90 log-softmax adapters decline (unsupported vocabulary or layout -> None, caller keeps
+        # the incumbent), so they owe an engagement proof.
+        ("logprobs.log_softmax", "sm90_online_leaf8_v1"),
         ("moe.route_mechanics", "fused_o2"),
-        ("moe.expert_mlp", "fused"),
-        ("moe.expert_mlp", "batched_bmm"),
+        # The two SM90 expert impls (plain and the trainer's EP>1 all-to-all wrapper) share one
+        # counter: they are the same kernel, and moe_sm90 switches internal paths per geometry.
+        ("moe.expert_mlp", "cuda_wgmma_v1"),
+        ("moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"),
         ("collectives.tree_all_reduce", "pik_tree"),
         ("gdn.core", "native_fused_sigmoid"),
+        ("gdn.core", "cuda_recurrence_v1"),
         ("mm", "cublaslt_pinned"),
     }
     assert set(eng.NOT_CENSUSED) == {("moe.combine", "pik_leaf_tree")}
@@ -45,23 +50,23 @@ def test_the_decliners_are_all_covered_or_explained():
 
 
 def test_an_op_this_config_never_reaches_owes_nothing():
-    """The 9B is DENSE and its table still carries `moe.expert_mlp:fused`, because a host's op table
+    """The 9B is DENSE and its table still carries `moe.expert_mlp:cuda_wgmma_v1`, because a host's op table
     is the whole family's op set while `schema.region_ids_used(cfg)` is what THIS config resolves.
     Measured on gate_vllm_engine 9B, 2026-09-07: refusing there refused a green engine for a kernel the model
     has no layer for."""
     reached = frozenset({"logprobs.log_softmax"})
-    assert not eng.owes_engagement("moe.expert_mlp", "fused", None, reached)
-    assert eng.owes_engagement("logprobs.log_softmax", "rowinv_leaftree", None, reached)
+    assert not eng.owes_engagement("moe.expert_mlp", "cuda_wgmma_v1", None, reached)
+    assert eng.owes_engagement("logprobs.log_softmax", "sm90_online_leaf8_v1", None, reached)
     table = OpTable(
         {
-            "logprobs.log_softmax": OpBinding(_fn, "rowinv_leaftree"),
-            "moe.expert_mlp": OpBinding(_fn, "fused"),
+            "logprobs.log_softmax": OpBinding(_fn, "sm90_online_leaf8_v1"),
+            "moe.expert_mlp": OpBinding(_fn, "cuda_wgmma_v1"),
         }
     )
     counts = eng.check_engagement(
-        table, side="engine", since={"logprobs.log_softmax:rowinv_leaftree": -1}, reached=reached
+        table, side="engine", since={"logprobs.log_softmax:sm90_online_leaf8_v1": -1}, reached=reached
     )
-    assert counts["moe.expert_mlp:fused"]["owed"] is False
+    assert counts["moe.expert_mlp:cuda_wgmma_v1"]["owed"] is False
 
 
 def test_a_topology_conditional_entry_owes_nothing_at_degree_one():
@@ -69,7 +74,7 @@ def test_a_topology_conditional_entry_owes_nothing_at_degree_one():
     gate (measured 2026-09-07, gate_vllm_engine tiny and endurance)."""
     assert not eng.owes_engagement("collectives.tree_all_reduce", "pik_tree", {"tp": 1})
     assert eng.owes_engagement("collectives.tree_all_reduce", "pik_tree", {"tp": 4})
-    assert eng.owes_engagement("logprobs.log_softmax", "rowinv_leaftree", {"tp": 1})
+    assert eng.owes_engagement("logprobs.log_softmax", "sm90_online_leaf8_v1", {"tp": 1})
 
 
 def test_an_unbound_impl_owes_nothing():
@@ -79,16 +84,16 @@ def test_an_unbound_impl_owes_nothing():
 
 
 def test_a_bound_impl_that_served_zero_calls_refuses(monkeypatch):
-    table = OpTable({"logprobs.log_softmax": OpBinding(_fn, "rowinv_leaftree")})
-    monkeypatch.setitem(eng.CENSUS, ("logprobs.log_softmax", "rowinv_leaftree"), lambda: {"calls": 9, "served": 0})
-    with pytest.raises(Refusal, match=r"engagement\.logprobs\.log_softmax:rowinv_leaftree: the trainer"):
+    table = OpTable({"logprobs.log_softmax": OpBinding(_fn, "sm90_online_leaf8_v1")})
+    monkeypatch.setitem(eng.CENSUS, ("logprobs.log_softmax", "sm90_online_leaf8_v1"), lambda: {"calls": 9, "served": 0})
+    with pytest.raises(Refusal, match=r"engagement\.logprobs\.log_softmax:sm90_online_leaf8_v1: the trainer"):
         eng.check_engagement(table, side="trainer")
 
 
 def test_a_bound_impl_that_served_passes_and_returns_the_census(monkeypatch):
-    table = OpTable({"logprobs.log_softmax": OpBinding(_fn, "rowinv_leaftree")})
-    monkeypatch.setitem(eng.CENSUS, ("logprobs.log_softmax", "rowinv_leaftree"), lambda: {"served": 3})
-    assert eng.check_engagement(table, side="engine") == {"logprobs.log_softmax:rowinv_leaftree": {"served": 3}}
+    table = OpTable({"logprobs.log_softmax": OpBinding(_fn, "sm90_online_leaf8_v1")})
+    monkeypatch.setitem(eng.CENSUS, ("logprobs.log_softmax", "sm90_online_leaf8_v1"), lambda: {"served": 3})
+    assert eng.check_engagement(table, side="engine") == {"logprobs.log_softmax:sm90_online_leaf8_v1": {"served": 3}}
 
 
 def test_the_cublaslt_provider_now_has_a_counter():

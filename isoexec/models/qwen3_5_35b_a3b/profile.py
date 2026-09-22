@@ -167,7 +167,7 @@ TOPOLOGY: tuple[TopologyAxisFact, ...] = (
         kind="pinned",
         degree=1,
         collective_plan="none",
-        proof="ops/gdn/tests/test_packed_meta_cache_cpu.py",
+        proof="ops/gdn/gdn_sm90/tests/test_packed_meta_cache_cpu.py",
     ),
 )
 
@@ -182,7 +182,7 @@ STATES: tuple[StateFact, ...] = (
         state_id="gdn_recurrent_state",
         invalidated_by=("weight_sync", "sleep_wake"),
         replay_safe=True,
-        ref="runtimes/vllm/gdn_engine_patch.py::_get_layer_state",
+        ref="ops/gdn/gdn_sm90/gdn_cpr_sleep.py::_reset_layer",
     ),
 )
 
@@ -215,9 +215,9 @@ GRAPH_REPLAY: tuple[tuple[str, str, str], ...] = (
     (
         "engine_decode",
         "full",
-        "examples/validation/gate_vllm_engine.py --cudagraph: engine==trainer_score bitwise "
+        "debug branch: examples/validation/gate_vllm_engine.py --cudagraph: engine==trainer_score bitwise "
         "with vLLM FULL_DECODE_ONLY capture, all four batch compositions. AND "
-        "examples/validation/gate_sglang_engine.py --capture (M7-S1 part 3): SGLang whole-graph "
+        "debug branch: examples/validation/gate_sglang_engine.py --capture (M7-S1 part 3): SGLang whole-graph "
         "DECODE capture (cuda_graph_backend_decode='full', prefill 'disabled', no padding) == the "
         "same gate with capture off == trainer_score, bitwise on tiny_qwen35_{attn,moe,dense}; the "
         "two hybrids run the pre-forward cpr boundary driver, and the negative control (driver "

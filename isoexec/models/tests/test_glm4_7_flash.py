@@ -9,6 +9,7 @@ from isoexec.models.dialect import DialectError
 from isoexec.schema import config_json, config_from_json, census, SequenceContext
 from isoexec.common.vocabulary import sub_tensor_table
 from isoexec.common.moe.routing import sigmoid_noaux_bias_select
+from isoexec.common.state import state_specs
 
 
 HF = dict(model_type='glm4_moe_lite', architectures=['Glm4MoeLiteForCausalLM'],
@@ -30,6 +31,8 @@ def test_config_vocabulary_and_roundtrip():
     assert config_from_json(config_json(cfg)) == cfg
     assert cfg.mtp is None and len(cfg.layers) == 2
     assert not cfg.layers[0][1].is_moe and cfg.layers[1][1].is_moe
+    (kv,) = state_specs(cfg)["lm.layers.0"]
+    assert (kv.name, kv.granularity) == ("kv_latent", "per_token")
     vocabulary = sub_tensor_table(cfg)
     dialect = hf_dialect_map(cfg)
     assert set(vocabulary) == {name for name, _ in dialect.renames}

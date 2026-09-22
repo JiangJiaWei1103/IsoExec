@@ -5,13 +5,13 @@ import os
 from isoexec import api
 from isoexec.checks import Refusal
 from isoexec.checks.weights import (
-    SENTINEL_HANDSHAKE,
     SENTINEL_DIGEST,
-    SENTINEL_VERSION,
+    SENTINEL_HANDSHAKE,
     SENTINEL_PREFIX,
+    SENTINEL_VERSION,
     decode_json,
-    sentinel_bytes,
     is_newer,
+    sentinel_bytes,
 )
 from isoexec.sync.receiver import WeightUpdate, destination_identity
 

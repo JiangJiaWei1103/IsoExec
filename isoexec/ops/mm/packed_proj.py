@@ -1,7 +1,7 @@
 """Free packing for the COLUMN-parallel projection weights the flat kinds hold as separate params.
 
 It lives HERE, beside the GEMM that consumes the buffer it builds, for the reason
-``ops/moe/packed_experts.py`` lives beside the expert kernels: it is not model math, it decides how
+``ops/moe/moe_sm90/packed_experts.py`` lives beside the expert kernels: it is not model math, it decides how
 a module's projection parameters are LAID OUT in memory. ``common/`` may not import ``ops/``
 (lint L2), so the dependency is inverted exactly as it is there -- :func:`attach` installs a closure
 on each module's ``packed_proj`` hook, and a module with no hook installed takes the unfused path
@@ -51,7 +51,7 @@ invalidated whenever a member's VALUE changes, and there is no sound key for tha
 
 ``param.data.copy_(t)`` -- which is how ``sync/weights.py::load_weights`` and the vLLM
 wrapper deliver fresh weights -- moves neither the data pointer nor ``_version``, so a copy keyed on
-``(data_ptr, _version)`` would serve STALE weights after every sync. (``ops/moe/param_storage.py``
+``(data_ptr, _version)`` would serve STALE weights after every sync. (``ops/moe/moe_sm90/param_storage.py``
 records the same fact from the other side: ``_version`` does not bump on a ``.data`` rebind either.)
 An alias has no staleness class at all: the parameter's bytes ARE the buffer, so a write anywhere --
 weight sync, in-place optimizer step, a bucket owner writing through its own view -- is seen with no
@@ -61,13 +61,13 @@ the packed-projection version-counter regression tests.
 
 A41 -- "DDP replaces ``param.data``, so a cached view would alias stale storage" -- is answered the
 way ``packed_experts`` answers it, in the same three places, with the same shared bookkeeping from
-``ops/moe/param_storage.py`` (one mutation epoch, one sync boundary, one buffer allocator):
+``ops/moe/moe_sm90/param_storage.py`` (one mutation epoch, one sync boundary, one buffer allocator):
 
   * The pack is REFUSED unless every member parameter privately owns its whole storage. A parameter
     that Megatron's DDP, its distributed optimizer or FSDP has already re-pointed into a flat bucket
     is a view into a LARGER storage and fails that test, and the site stays unfused forever
     (:data:`_GIVEUP_ATTR`). We never steal storage another owner handed out. This is why the win is
-    NOT realized on a Megatron-DDP trainer -- the same limitation ``moe_fused_weights`` exists to
+    NOT realized on a Megatron-DDP trainer -- the same limitation the packed-expert alias guard exists to
     work around for mcore's own layout, and ``smoke_worker_isoexec`` at TP=4 is the gate that
     exercises the give-up path.
   * Once packed, every mutation that could break the aliasing is observable: Parameter OBJECT
