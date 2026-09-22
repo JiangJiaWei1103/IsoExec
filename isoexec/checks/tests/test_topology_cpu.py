@@ -187,7 +187,7 @@ def test_vllm_tp2_sequence_parallelism_graduated_with_online_evidence():
     )
 
 
-def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualification_run(capsys):
+def test_explicit_unverified_rows_are_admitted_without_a_qualification_flag(capsys):
     from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
 
     class _SpStagedCp(_SpPlacement):  # TP=2 + SP x PP=2 x CP=2: under qualification by composite C8
@@ -196,11 +196,10 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
 
     sp = resolved_topology("megatron", arch="sm90", placement=_SpStagedCp())
     assert sp.envelope + (True,) in QUALIFYING and sp.envelope not in ADMITTED_SP
-    with pytest.raises(Refusal, match="under qualification"):
-        check_topology(sp)
+    assert check_topology(sp) is sp
     assert check_topology(sp, qualifying=True) is sp
-    assert "[ISOEXEC-TOPOLOGY] QUALIFYING" in capsys.readouterr().out
-    # a shape nobody is qualifying stays refused, flag or no flag
+    assert "[ISOEXEC-TOPOLOGY] ADMITTED_UNVERIFIED" in capsys.readouterr().out
+    # An unlisted shape remains refused, flag or no flag.
     class _Wild(_SpPlacement):
         tp = _Axis(8)
         etp = _Axis(8)
@@ -209,8 +208,7 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
     wild = resolved_topology("megatron", arch="sm90", placement=_Wild())
     with pytest.raises(Refusal):
         check_topology(wild, qualifying=True)
-    # Additional PP/expert combinations are runnable by an explicit qualification
-    # attempt, but none acquires a production proof by borrowing C10 or C13.
+    # Explicit PP/expert candidates are runnable without borrowing C10 or C13's proof.
     for envelope in (
         ("megatron", "sm90", 1, 2, 1, 2, 1),
         ("megatron", "sm90", 1, 4, 1, 2, 1),
@@ -219,9 +217,13 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
         ("vllm", "sm90", 4, 1, 1, 2, 1),
     ):
         candidate = Topology(*envelope, dp=1, sp=False)
-        with pytest.raises(Refusal, match="under qualification"):
-            check_topology(candidate)
+        assert check_topology(candidate) is candidate
         assert check_topology(candidate, qualifying=True) is candidate
+        assert envelope not in (ADMITTED_SP if candidate.sp else ADMITTED)
+    for key in QUALIFYING:
+        candidate = Topology(*key[:-1], dp=1, sp=key[-1])
+        assert check_topology(candidate) is candidate
+        assert candidate.envelope not in (ADMITTED_SP if candidate.sp else ADMITTED)
     # the pipeline-only trainer shape GRADUATED with campaign case C12: no flag, and the proof is named
     class _Pp2:
         tp = _Axis(1)
