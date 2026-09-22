@@ -1367,6 +1367,8 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "TORCH_EXTENSIONS_DIR": "a filesystem cache root; compiler inputs are classified separately",
+    "XDG_CACHE_HOME": "a user filesystem cache root; selects no numerical recipe",
     "ISOEXEC_MLA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
     "ISOEXEC_MLA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
