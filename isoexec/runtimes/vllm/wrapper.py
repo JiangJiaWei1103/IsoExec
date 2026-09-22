@@ -1286,8 +1286,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
         # api.register reaches this constructor without the legacy environment-
         # gated general plugin. Lazy MoE packing still must use the native
         # weights pool, or it duplicates pinned allocations and survives sleep.
-        from ...ops.moe import alloc_sleepable
         from ...ops.moe import set_buffer_allocator
+        from .vllm_plugin import alloc_sleepable
 
         set_buffer_allocator(alloc_sleepable)
 
