@@ -92,6 +92,23 @@ def write_json(path: pathlib.Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
 
 
+def write_artifact_hashes(root: pathlib.Path) -> None:
+    """Hash owned files; record W&B links without following targets outside the attempt."""
+    links = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            name = path.relative_to(root).as_posix()
+            if not name.startswith("wandb/"):
+                raise ValueError(f"Only W&B telemetry may be a symlink: {name}")
+            links[name] = os.readlink(path)
+    write_json(root / "SYMLINKS.json", {"schema_version": 1, "links": links})
+    sums = []
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink() and path.name != "SHA256SUMS":
+            sums.append(f"{sha256_file(path)}  {path.relative_to(root)}")
+    (root / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+
+
 def run_logged(cmd: list[str], *, cwd: pathlib.Path, env: dict[str, str], log: pathlib.Path) -> int:
     log.parent.mkdir(parents=True, exist_ok=True)
     print(f"[case] $ {' '.join(cmd)}", flush=True)
@@ -1825,11 +1842,7 @@ def main() -> int:
         "integrity": {"worker_isoexec_files": worker_files, "notes": notes},
     }
     write_json(root / "gate.json", receipt)
-    sums = []
-    for p in sorted(root.rglob("*")):
-        if p.is_file() and p.name != "SHA256SUMS":
-            sums.append(f"{sha256_file(p)}  {p.relative_to(root)}")
-    (root / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+    write_artifact_hashes(root)
     print(f"[case] status={status} failed={receipt['failed_predicates']}", flush=True)
     print(json.dumps({k: receipt[k] for k in ("status", "failed_predicates", "predicates")}, indent=2), flush=True)
     return 0 if status == "PASS_LOCAL" else 1

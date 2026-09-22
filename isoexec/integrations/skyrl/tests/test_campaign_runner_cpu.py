@@ -629,6 +629,25 @@ def test_wandb_is_online_for_positive_attempt_only(runner, tmp_path):
     assert "trainer.project_name" not in negative
 
 
+def test_attempt_hashes_record_wandb_links_without_following_external_cache(runner, tmp_path):
+    import json
+
+    root = tmp_path / "attempt"
+    root.mkdir()
+    (root / "gate.json").write_text('{"status":"FAIL"}')
+    logs = root / "wandb" / "logs"
+    logs.mkdir(parents=True)
+    external = tmp_path / "shared-cache.log"
+    external.write_text("outside the attempt")
+    (logs / "debug-core.log").symlink_to(external)
+    runner.write_artifact_hashes(root)
+    listed = (root / "SHA256SUMS").read_text()
+    assert "gate.json" in listed and "SYMLINKS.json" in listed
+    assert "debug-core.log" not in listed
+    links = json.loads((root / "SYMLINKS.json").read_text())["links"]
+    assert links == {"wandb/logs/debug-core.log": str(external)}
+
+
 def json_policy(overrides):
     import json
 
