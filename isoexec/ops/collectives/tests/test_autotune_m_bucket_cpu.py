@@ -121,6 +121,9 @@ def test_real_autotuner_reuses_bucket_without_rounding_launch_arguments(monkeypa
         return [float(config.kwargs["BLOCK"])] * 3
 
     monkeypatch.setattr(k, "_bench", bench)
+    # Disk-cache keys query the active GPU backend; this test exercises the
+    # in-memory cache even when the launcher's environment enables disk caching.
+    monkeypatch.setattr(k, "cache_results", False)
     monkeypatch.setattr(k.fn, "run", lambda *args, **kwargs: launches.append((args[0], kwargs["BLOCK"])))
     ac.register("cpu_bucket_launch", k)
     try:

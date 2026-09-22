@@ -11,11 +11,11 @@ import pytest
 def skyrl_checkout() -> Path:
     """The SkyRL source tree these tests read lightweight modules from, BY PATH (importing ``skyrl`` would
     pull the GPU training stack, and under pytest's rootdir insertion the name can even resolve to
-    ``isoexec/integrations/skyrl``). Looked for next to the IsoExec checkout, in ``SKYRL_SRC``, then on
+    ``isoexec/integrations/skyrl``). Looked for in ``SKYRL_SRC``, next to the IsoExec checkout, then on
     ``sys.path`` (how the cluster container ships it); skipped when none has the weight-sync sources."""
     marker = "skyrl/backends/skyrl_train/weight_sync/base.py"
-    candidates = [Path(__file__).resolve().parents[5] / "SkyRL"]
-    candidates += [Path(p) for p in os.environ.get("SKYRL_SRC", "").split(os.pathsep) if p]
+    candidates = [Path(p) for p in os.environ.get("SKYRL_SRC", "").split(os.pathsep) if p]
+    candidates += [Path(__file__).resolve().parents[5] / "SkyRL"]
     candidates += [Path(p) for p in sys.path if p]
     for candidate in candidates:
         if (candidate / marker).is_file():

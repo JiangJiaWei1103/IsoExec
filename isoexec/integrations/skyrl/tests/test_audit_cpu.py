@@ -59,7 +59,7 @@ def test_native_skyrl_scoring_refuses_before_training(difference):
         return torch.tensor([[0.0, difference]])
 
     trainer = SimpleNamespace(
-        cfg=SimpleNamespace(trainer=SimpleNamespace(enable_isoexec=True)),
+        cfg=SimpleNamespace(trainer=SimpleNamespace(enable_isoexec=True, rollout_logprob_comparison="action")),
         has_critic=False,
         ref_model=None,
         _skip_policy_forward=lambda batch: False,

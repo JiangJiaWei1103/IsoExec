@@ -43,7 +43,6 @@ state and the failures are unreadable.
 from __future__ import annotations
 
 import multiprocessing as mp
-import os
 
 import pytest
 import torch
@@ -91,7 +90,7 @@ def _install_cpu_shims():
     return PA
 
 
-def _body(rank: int, world: int, out: dict) -> None:
+def _body(rank: int, world: int, out: dict, rendezvous: str) -> None:
     import torch.distributed as dist
 
     from isoexec.ops.collectives.tp_bytes import (
@@ -100,7 +99,7 @@ def _body(rank: int, world: int, out: dict) -> None:
         make_tp_copy,
     )
 
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world)
     _install_cpu_shims()
     group = dist.group.WORLD
     pl = _placement(world, rank, group)
@@ -152,23 +151,18 @@ def _body(rank: int, world: int, out: dict) -> None:
     dist.destroy_process_group()
 
 
-def _run(rank, world, out, addr, port):
-    os.environ.update({"MASTER_ADDR": addr, "MASTER_PORT": str(port), "RANK": str(rank), "WORLD_SIZE": str(world)})
-    _body(rank, world, out)
+def _run(rank, world, out, rendezvous):
+    _body(rank, world, out, rendezvous)
 
 
 @pytest.fixture(scope="module")
-def results():
-    import socket
-
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+def results(tmp_path_factory):
+    # A bind/close "free port" probe races other jobs before rank 0 starts.
+    rendezvous = str(tmp_path_factory.mktemp("tp-bytes-rendezvous") / "store")
     ctx = mp.get_context("spawn")
     mgr = ctx.Manager()
     out = mgr.dict()
-    procs = [ctx.Process(target=_run, args=(r, WORLD, out, "127.0.0.1", port)) for r in range(WORLD)]
+    procs = [ctx.Process(target=_run, args=(r, WORLD, out, rendezvous)) for r in range(WORLD)]
     for p in procs:
         p.start()
     for p in procs:
