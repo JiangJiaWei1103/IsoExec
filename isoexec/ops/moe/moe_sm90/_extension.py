@@ -7,6 +7,8 @@ from pathlib import Path
 from threading import Lock
 from unittest.mock import patch
 
+from isoexec.ops.build_cache import sm90_build_dir
+
 _BUILD_LOCK = Lock()
 
 
@@ -17,7 +19,7 @@ def extension():
 
     src = Path(__file__).resolve().parent / "csrc"
     tag = f"torch-{torch.__version__}-py{sys.version_info.major}{sys.version_info.minor}"
-    build = Path(os.environ.get("ISOEXEC_MOE_SM90_BUILD_DIR", f"/mnt/local_store/isoexec-moe-sm90/build/{tag}"))
+    build = sm90_build_dir("ISOEXEC_MOE_SM90_BUILD_DIR", "moe-sm90", tag, src)
     build.mkdir(parents=True, exist_ok=True)
     version = tuple(int(v) for v in torch.__version__.split("+")[0].split(".")[:2])
     standard = "c++20" if version >= (2, 11) else "c++17"

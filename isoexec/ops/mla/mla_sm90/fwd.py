@@ -27,6 +27,8 @@ from unittest.mock import patch
 
 import torch
 
+from isoexec.ops.build_cache import sm90_build_dir
+
 __all__ = ["MlaSm90Plan", "mla_sm90_fwd", "mla_sm90_plan", "mla_sm90_fwd_selfcheck", "PROFILES", "SEG_TABLE",
            "EXEC_OVERRIDE_VARIANTS", "profile_digest", "seg_table_digest", "seg_tokens_for"]
 
@@ -158,7 +160,7 @@ def extension(profile: str | None = None):
     cuda_home = os.environ.get("ISOEXEC_MLA_SM90_CUDA_HOME", "/mnt/local_storage/isoexec-moe-sm90/cuda13/nvidia/cu13")
     cutlass = Path(os.environ.get("ISOEXEC_MLA_SM90_CUTLASS", "/mnt/local_storage/flashmla-build/src/csrc/cutlass"))
     tag = f"torch-{torch.__version__}-py{sys.version_info.major}{sys.version_info.minor}-{name}-{profile_digest(name)}"
-    build = Path(os.environ.get("ISOEXEC_MLA_SM90_BUILD_DIR", "/mnt/local_storage/isoexec-mla-sm90/build/fwd")) / tag
+    build = sm90_build_dir("ISOEXEC_MLA_SM90_BUILD_DIR", "mla-sm90", tag, _SRC, append_tag_to_override=True)
     build.mkdir(parents=True, exist_ok=True)
     include = [str(_SRC), str(cutlass / "include"), str(cutlass / "tools" / "util" / "include"),
                str(Path(cuda_home) / "targets" / "x86_64-linux" / "include" / "cccl"),
