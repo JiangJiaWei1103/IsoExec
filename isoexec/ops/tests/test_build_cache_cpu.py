@@ -18,8 +18,9 @@ def test_default_cache_is_writable_and_source_isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("ISOEXEC_GDN_SM90_BUILD_DIR", raising=False)
 
     first = sm90_build_dir("ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90", "torch-test", source)
+    # The requested cache itself may legitimately live under /mnt/local_storage.
+    # Portability means honoring that root, not forbidding a particular mount.
     assert first.is_relative_to(cache / "isoexec" / "gdn-sm90")
-    assert "/mnt/local_storage" not in str(first)
     same_sources = tmp_path / "second-checkout"
     same_sources.mkdir()
     (same_sources / "kernel.cu").write_text("version one")
