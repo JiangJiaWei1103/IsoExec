@@ -96,9 +96,13 @@ def row_parallel_linear_rs(
     )
     x2 = x.reshape(-1, k_local)
 
-    # ti_gemm already emits the correct wire dtype. No symmetric-memory staging: tree_reduce_scatter is
-    # NCCL-transport by design.
-    part = ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full)
+    # Match the all-reduce path's direct staging: the P2P reduce-scatter can consume the GEMM
+    # destination without copying the full stream into its peer-visible input buffer.
+    dst = None
+    if tp_size > 1 and p2p_available(group):
+        wire_dtype = torch.bfloat16 if plan.bf16_leaves and plan.leaves_per_rank(tp_size) == 1 else torch.float32
+        dst = sym_partial((x2.shape[0], w.shape[0]), x2.device, group, dtype=wire_dtype)
+    part = ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full, out=dst)
 
     if tp_size > 1:
         sliced = tree_reduce_scatter(part.view(lead[0], -1), group=group)

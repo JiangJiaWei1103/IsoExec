@@ -33,7 +33,8 @@ them, never at module scope.
 from __future__ import annotations
 
 import functools
-from typing import Callable
+import logging
+from collections.abc import Callable
 
 import torch
 
@@ -42,6 +43,15 @@ from ...schema import Placement
 
 class TpBytesError(ValueError):
     """A geometry or placement these collectives refuse."""
+
+
+_SEQ_GATHER_COUNTS = {"p2p_calls": 0, "nccl_calls": 0, "p2p_fallbacks": 0}
+_SEQ_GATHER_FIRST_FALLBACK: dict = {}
+
+
+def seq_gather_transport_counts() -> dict:
+    """SP byte-gather telemetry, separate from the fixed-tree reduction engagement hooks."""
+    return {**_SEQ_GATHER_COUNTS, "first_fallback": dict(_SEQ_GATHER_FIRST_FALLBACK) or None}
 
 
 def _tp(placement: Placement) -> tuple[int, int, object]:
@@ -219,14 +229,52 @@ def _seq_chunk(total: int, tp: int, what: str) -> int:
     return total // tp
 
 
+def _gather_dim0_p2p(x: torch.Tensor, tp: int, group) -> torch.Tensor:
+    """Rank-ordered byte concatenation from the existing double-buffered P2P input pool."""
+    from .pik import allreduce as ar
+
+    n = x.numel()
+    pool = ar._sym_in_pool(n, x.device, group, x.dtype)
+    inp, handle = pool.stage()
+    if x.data_ptr() != inp.data_ptr():
+        inp[:n].copy_(x.view(-1))
+    handle.barrier()
+    peers = [handle.get_buffer(rank, tuple(x.shape), x.dtype) for rank in range(tp)]
+    # Same-dtype cat copies bytes, including signed zero and NaN payloads. It also avoids a
+    # generated kernel specialization for every packed token count seen during training.
+    out = torch.cat(peers, dim=0)
+    pool.flip()
+    return out
+
+
 def _gather_dim0(x: torch.Tensor, tp: int, group) -> torch.Tensor:
     import torch.distributed as dist
 
     x = x.contiguous()
-    out = x.new_empty((tp * int(x.shape[0]), *x.shape[1:]))
-    if x.device.type == "meta" or out.numel() == 0:  # shape propagation / empty stream: no wire
-        return out
+    shape = (tp * int(x.shape[0]), *x.shape[1:])
+    if x.device.type == "meta" or x.numel() == 0:  # shape propagation / empty stream: no wire
+        return x.new_empty(shape)
+    if x.is_cuda:
+        from .pik import allreduce as ar
+
+        if ar.p2p_available(group):
+            try:
+                gathered = _gather_dim0_p2p(x, tp, group)
+            except Exception as exc:  # noqa: BLE001 -- retain the NCCL byte-copy fallback
+                _SEQ_GATHER_COUNTS["p2p_fallbacks"] += 1
+                if not _SEQ_GATHER_FIRST_FALLBACK:
+                    _SEQ_GATHER_FIRST_FALLBACK.update(
+                        exception=repr(exc), shape=tuple(x.shape), dtype=str(x.dtype), world=tp
+                    )
+                    logging.getLogger(__name__).warning(
+                        "SP P2P byte-gather failed; using NCCL: %r. Read seq_gather_transport_counts().", exc
+                    )
+            else:
+                _SEQ_GATHER_COUNTS["p2p_calls"] += 1
+                return gathered
+    out = x.new_empty(shape)
     dist.all_gather_into_tensor(out, x, group=group)
+    _SEQ_GATHER_COUNTS["nccl_calls"] += 1
     return out
 
 

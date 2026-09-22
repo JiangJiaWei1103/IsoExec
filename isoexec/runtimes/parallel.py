@@ -1078,12 +1078,11 @@ def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.
 
         @staticmethod
         def backward(ctx, dy):
-            import torch.distributed as dist
+            from ..ops.collectives.tp_bytes import _gather_dim0
 
             x, w = ctx.saved_tensors
             dy = dy.contiguous()
-            full = dy.new_empty((tp * dy.shape[0], dy.shape[1]))
-            dist.all_gather_into_tensor(full, dy, group=group)  # bytes: rank-ordered chunks of dY
+            full = _gather_dim0(dy, tp, group)  # bytes: rank-ordered chunks of dY
             dx = torch.ops.aten.mm.out(
                 full, w, out=torch.empty(full.shape[0], w.shape[1], dtype=full.dtype, device=full.device)
             )

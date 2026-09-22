@@ -6,7 +6,7 @@ the TRANSPORT/SLICING ALGEBRA, which is exactly the part Megatron's convention c
 
   1. RS == AR-then-slice, bitwise, on BOTH all-reduce transports (one-shot gather and two-shot
      all_to_all), at payloads on each side of ONESHOT_MAX_BYTES. tree_reduce_scatter uses the
-     two-shot structure UNCONDITIONALLY -- size must never change the expression tree -- so
+     fixed per-element tree -- size must never change the expression tree -- so
      this is the check that the one-shot path a small SP-off payload takes is still the same
      expression the RS evaluates.
   2. The slice is Megatron's sequence-parallel convention: FIRST dim, equal chunks, RANK order
@@ -32,6 +32,7 @@ import pathlib
 import sys
 import types
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -73,6 +74,64 @@ def _reference_tree(stacked: torch.Tensor, combine_order) -> torch.Tensor:
 def _adversarial(shape, seed) -> torch.Tensor:
     g = torch.Generator().manual_seed(seed)
     return (torch.randn(*shape, generator=g) * torch.exp(torch.randn(*shape, generator=g) * 12)).float()
+
+
+@pytest.mark.parametrize("rank", range(4))
+@pytest.mark.parametrize("wire", [torch.bfloat16, torch.float32])
+def test_p2p_scatter_reads_owned_peer_slices(monkeypatch, rank, wire):
+    """The GPU kernel is stubbed; real tensor views verify offsets and staging/barrier order."""
+    ar, _ = _load_pik_cpu()
+    peers = [(torch.arange(48) + 100 * peer).to(wire) for peer in range(4)]
+    events = []
+
+    class Handle:
+        def barrier(self):
+            events.append("barrier")
+
+        def get_buffer(self, peer, shape, dtype):
+            assert shape == (48,) and dtype == wire
+            return peers[peer]
+
+    class Pool:
+        def stage(self):
+            return peers[rank], Handle()
+
+        def flip(self):
+            events.append("flip")
+
+    class Kernel:
+        def __getitem__(self, grid):
+            assert grid == (1,)
+
+            def run(*args, **kwargs):
+                events.append("kernel")
+                inputs, out, base, count = args[:4], args[4], args[5], args[6]
+                assert base == 0 and count == 12
+                assert kwargs == {"BLOCK": 1024, "num_warps": 4}
+                for peer, tensor in enumerate(inputs):
+                    assert torch.equal(tensor, peers[peer][rank * 12 : (rank + 1) * 12])
+                a, b, c, d = [tensor.float() for tensor in inputs]
+                out.copy_((a + b) + (c + d))
+
+            return run
+
+    def kernel(world, **kwargs):
+        assert world == 4
+        assert kwargs == {"push": False, "in_bf16": wire == torch.bfloat16, "out_bf16": False, "vec": 1}
+        return Kernel()
+
+    monkeypatch.setitem(sys.modules, "triton", types.SimpleNamespace(cdiv=lambda x, y: (x + y - 1) // y))
+    monkeypatch.setattr(ar.dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(ar.dist, "get_rank", lambda group: rank)
+    monkeypatch.setattr(ar, "_sym_in_pool", lambda *args: Pool())
+    monkeypatch.setattr(ar, "p2p_allreduce_kernel", kernel)
+    partial = (peers[rank] + 3).view(12, 4)
+    got = ar._tree_reduce_scatter_p2p(partial, object())
+    a, b, c, d = [tensor.float() for tensor in peers]
+    want = ((a + b) + (c + d))[rank * 12 : (rank + 1) * 12]
+    assert got.dtype == torch.float32
+    assert torch.equal(got, want)
+    assert events == ["barrier", "kernel", "flip"]
 
 
 def _worker(rank: int, results):

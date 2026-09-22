@@ -1026,7 +1026,9 @@ def _note_transport(kind: str, impl_fn) -> None:
         _fire_transport_hooks(state, impl_fn)
 
 
-def _note_p2p_fallback(exc: BaseException, partial: torch.Tensor, world: int) -> None:
+def _note_p2p_fallback(
+    exc: BaseException, partial: torch.Tensor, world: int, *, operation: str = "all-reduce"
+) -> None:
     """Count the fallback and report it once per process, naming the exception."""
     global _FIRST_FALLBACK
     _TRANSPORT_COUNTS["p2p_fallbacks"] += 1
@@ -1039,11 +1041,10 @@ def _note_p2p_fallback(exc: BaseException, partial: torch.Tensor, world: int) ->
         "world": world,
     }
     msg = (
-        "[ISOEXEC-PIK] WARNING: pik symmetric-memory P2P all-reduce FAILED and fell back to the "
+        f"[ISOEXEC-PIK] WARNING: pik symmetric-memory P2P {operation} FAILED and fell back to the "
         f"NCCL transport -- {exc!r} (first seen at shape={tuple(partial.shape)} "
         f"dtype={partial.dtype} world={world}). The RESULT is unaffected (both transports "
-        "evaluate the identical tree), but every subsequent all-reduce in this process pays NCCL "
-        "latency (~2x at decode payloads) while the engine banner claims P2P is kept. Read "
+        "preserve the contracted values), but this collective pays NCCL latency. Read "
         "pik.allreduce.transport_counts() for the running tally."
     )
     print(msg, flush=True)
@@ -1141,6 +1142,37 @@ def _tree_all_reduce_nccl(partial: torch.Tensor, group, out: torch.Tensor | None
     return out.to(torch.bfloat16) if want_bf16_root else out
 
 
+def _tree_reduce_scatter_p2p(partial: torch.Tensor, group) -> torch.Tensor:
+    """Read only this rank's root slice, using the existing scalar fixed-tree kernel.
+
+    The shared staging pool's leading barrier and double buffering protect peer reads exactly as
+    in the one-shot all-reduce. The result is ordinary local storage: no peer broadcast or trailing
+    barrier is needed. Pinning vec=1 and an fp32 root retains the reference layout and leaves the
+    original PyTorch root cast outside the kernel.
+    """
+    import triton
+
+    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    n = partial.numel()
+    chunk = n // world
+    pool = _sym_in_pool(n, partial.device, group, partial.dtype)
+    inp, handle = pool.stage()
+    if partial.data_ptr() != inp.data_ptr():
+        inp[:n].copy_(partial.view(-1))
+    handle.barrier()
+    peers = [
+        handle.get_buffer(r, (n,), partial.dtype).narrow(0, rank * chunk, chunk)
+        for r in range(world)
+    ]
+    out = torch.empty(chunk, device=partial.device, dtype=torch.float32)
+    kernel = p2p_allreduce_kernel(
+        world, push=False, in_bf16=partial.dtype == torch.bfloat16, out_bf16=False, vec=1
+    )
+    kernel[(triton.cdiv(chunk, 1024),)](*peers, out, 0, chunk, BLOCK=1024, num_warps=4)
+    pool.flip()
+    return out
+
+
 def tree_reduce_scatter(
     partial: torch.Tensor,
     group=None,
@@ -1152,11 +1184,11 @@ def tree_reduce_scatter(
     ``[r*M/world, (r+1)*M/world)``), which is Megatron's sequence-parallel slicing convention -- so this is a
     drop-in replacement for ``reduce_scatter_to_sequence_parallel_region``'s NCCL SUM, with pik's fixed tree
     doing the arithmetic. All-gathering the per-rank outputs across ``group`` reproduces
-    ``tree_all_reduce(partial)`` bit for bit at every payload size, which is why the two-shot structure is used
-    unconditionally: payload size must never change the expression tree.
+    ``tree_all_reduce(partial)`` bit for bit at every payload size: transport and payload size must never
+    change the per-element expression tree.
 
-    NCCL transport only. The trainer is the only caller -- sequence parallelism is a trainer-side layout -- and
-    it runs with the P2P symmetric-memory path disabled.
+    Use the same P2P availability decision as all-reduce. Unified trainers can keep P2P enabled;
+    forcing their SP path through NCCL adds transport overhead. NCCL remains the fallback.
     """
     assert partial.dtype in (
         torch.float32,
@@ -1180,13 +1212,23 @@ def tree_reduce_scatter(
     )
 
     partial = partial.contiguous()
+    out_shape = (partial.shape[0] // world, *partial.shape[1:])
+    if partial.is_cuda and partial.numel() and p2p_available(group):
+        try:
+            mine = _tree_reduce_scatter_p2p(partial, group)
+        except Exception as exc:  # noqa: BLE001 -- same visible fallback as all-reduce
+            _note_p2p_fallback(exc, partial, world, operation="reduce-scatter")
+        else:
+            _note_transport("p2p", _tree_reduce_scatter_p2p)
+            res = mine.view(out_shape)
+            return res.to(torch.bfloat16) if (root_dtype or partial.dtype) == torch.bfloat16 else res
+
     # bf16 partials are already rounded leaves. Transport their original bytes
     # and widen in the tree kernel, avoiding a full-stream cast and twice the
     # all-to-all payload. Internal fp32 nodes stay fp32 on the wire.
 
     n = partial.numel()
     chunk = n // world  # first-dim divisibility above implies numel divisibility
-    out_shape = (partial.shape[0] // world, *partial.shape[1:])
     flat = partial.view(-1)
 
     # The two-shot of _tree_all_reduce_nccl without the trailing all-gather: all_to_all delivers rank r's
