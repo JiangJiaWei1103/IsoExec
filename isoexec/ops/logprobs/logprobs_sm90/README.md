@@ -1,8 +1,8 @@
 # logprobs_sm90: deterministic fp32 log-softmax on SM90 (H100)
 
 Hand-written CUDA (PTX) kernels for the engine's full-row fp32 logprobs and the trainer's sampled-token
-logprob with a fast VJP. No Triton. The extension builds lazily on first call into
-`/mnt/local_storage/isoexec-conv-logprobs-sm90/build/logprobs-*` (override:
+logprob with a fast VJP. No Triton. The extension builds lazily on first call under
+`TORCH_EXTENSIONS_DIR/isoexec/logprobs-sm90` (override:
 `ISOEXEC_LOGPROBS_SM90_BUILD_DIR`) with `sm_90a`, `--fmad=false --ftz=false`.
 
 ```python

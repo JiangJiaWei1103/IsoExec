@@ -1,33 +1,10 @@
-"""The message the two sides exchange, and the comparison that judges it (checks 1, 2, 3, 7).
-
-One JSON document, one comparison function, no ledger, no verdict file, no phases. It rides the
-host framework's weight-sync init structure; a framework with no such field needs one field added,
-and that -- not :func:`check` -- is the integration's only mandatory change.
-
-    {"schema_version": "4",
-     "digests": {"config": "...", "execution": "...", "weights": "..." | null},
-     "toolchain": {"torch": ..., "triton": ..., "cuda": ..., "nccl": ..., "wheels": ...,
-                   "arch": ..., "engine_switches": {...}},
-     "topology": {"host": "vllm", "arch": "sm90", "tp": 4, "ep": 8, "etp": 1, "pp": 1, "cp": 1, "dp": 1},
-     "scoring": "contracted" | "framework_owned",
-     "weight_version": "run-7:1234"}
-
-:func:`check` refuses on the FIRST field that disagrees, in a fixed order, and the refusal names the
-field. The order runs cheapest-to-diagnose first: a config mismatch explains an execution mismatch,
-and an execution mismatch explains everything downstream, so reporting the outermost disagreement
-first is what makes the message a diagnosis.
-
-``topology`` is NOT compared for equality: a trainer at TP=4/EP=8 and an engine at TP=8/EP=1 are a
-legitimate pair. Each side admits its OWN topology locally (``checks.topology.check_topology``) and
-the sender additionally asserts that its destination placement matches the peer's declared block,
-which is a different comparison and lives at the weight-sync site.
-"""
+"""Exchange and verify runtime compatibility and weight-state records."""
 
 from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 from . import Refusal
 from .toolchain import check_toolchain
@@ -43,12 +20,7 @@ STATE_ATTR = "_isoexec_checks"
 
 @dataclass
 class CheckState:
-    """Everything a process knows about its own composition, filled in as it is resolved.
-
-    ``config`` and ``topology`` are known at build; ``execution`` and ``precision`` only after
-    ``shard()`` and every host-specific rebind, which is why :func:`attach` runs at the END of
-    install and not at construction. ``weights`` and ``weight_version`` are updated by each sync.
-    """
+    """Track the resolved model, execution settings, and applied weight version."""
 
     host: str
     config: str
@@ -60,28 +32,20 @@ class CheckState:
     precision: dict = field(default_factory=dict)
     weights: str | None = None
     weight_version: str = "0"
-    #: ``{"op:impl": served}`` at install (``checks.engagement.baseline``). Check 6 asks that every
-    #: censused binding served MORE than this, not merely more than zero: kernels that probe
-    #: themselves at install (the cuBLASLt shape census) would otherwise pass without running once.
+    #: Record install-time counters so probes cannot count as real model engagement.
     engagement_floor: dict = field(default_factory=dict)
     #: The receipt of the last engagement check, so a gate can print what it judged.
     engagement: dict = field(default_factory=dict)
     #: ``{op_id: 12 hex}`` of the execution view, so a digest mismatch can NAME its ops.
     per_op: dict = field(default_factory=dict)
-    #: ``schema.region_ids_used(cfg)`` -- the op ids some stage of THIS config resolves. A host's op
-    #: table is the whole FAMILY's op set, so a dense model carries ``moe.expert_mlp`` and never
-    #: calls it; check 6 asks for serves only from the ops this config reaches.
+    #: Check engagement only for operators this model configuration can actually reach.
     reached: frozenset = frozenset()
     #: Host-owned live capture census, read only when a receipt is requested.
     capture_facts: Callable[[], dict] | None = None
     peer_handshake: dict = field(default_factory=dict)
 
 
-#: The model this process installed. A weight-sync RECEIVER runs in the engine's worker process with
-#: no reference to the model object -- it is handed an ``init_info`` and nothing else -- so the one
-#: model a process built has to be findable by name. Set by :func:`attach`, which every host calls
-#: exactly once at the end of install; a second install in the same process replaces it, which is
-#: what a rebuilt engine actually did.
+#: Keep the installed model accessible to receiver callbacks in the same worker.
 _PROCESS_MODEL: list = []
 
 
@@ -94,12 +58,7 @@ def attach(model: Any, state: CheckState) -> CheckState:
 
 
 def process_model() -> Any:
-    """The model :func:`attach` last recorded, or ``None`` if this process installed none.
-
-    ``None`` is not a pass anywhere: a caller that needs a model refuses on it. It exists so a
-    framework process that legitimately built no IsoExec model (a bridge-path worker, a CPU test)
-    can tell the difference between "no model here" and "a model that will not say what it bound".
-    """
+    """The model `attach` last recorded, or `None` if this process installed none."""
     return _PROCESS_MODEL[0] if _PROCESS_MODEL else None
 
 
@@ -119,19 +78,10 @@ def state_for(
     nccl_channels: Mapping[str, int] | None = None,
     arch: str | None = None,
     precision_variant: str = "",
+    qualifying_topology: bool = False,
+    reached: "Collection[str] | None" = None,
 ) -> CheckState:
-    """Everything this process can state about itself, with the local judgements MADE.
-
-    Three of the eight checks are local and are run HERE rather than deferred to the handshake,
-    because a process that cannot state a legal composition must not get as far as comparing one:
-    :func:`~.execution.check_pins` (every declared pin set, and set legally),
-    :func:`~.topology.check_topology` (the resolved degrees are inside the domain the gates proved),
-    and the digests themselves, which refuse an unregistered impl. The peer comparison
-    (:func:`check`) then judges only what needs two sides.
-
-    ``table`` must be the RESOLVED table -- after ``shard()`` and after every host-specific rebind --
-    which is why every caller is at the end of install and none is at construction.
-    """
+    """Describe the process after validating its local execution settings."""
     from ..core.registry_build import build_registry
     from .config import config_digest
     from .execution import check_pins, execution_digest, per_op_digests
@@ -148,7 +98,8 @@ def state_for(
             mpu=mpu,
             vllm_config=vllm_config,
             server_args=server_args,
-        )
+        ),
+        qualifying=qualifying_topology,
     )
     from ..schema import region_ids_used
     from .engagement import baseline
@@ -167,7 +118,8 @@ def state_for(
         },
         per_op=per_op_digests(table, registry),
         engagement_floor=baseline(table),
-        reached=frozenset(region_ids_used(cfg)),
+        # Check only the operators reachable from this pipeline stage.
+        reached=frozenset(region_ids_used(cfg)) if reached is None else frozenset(reached),
     )
 
 
@@ -183,13 +135,7 @@ def state_of(model: Any) -> CheckState:
 
 
 def check_engagement(model: Any, table: Any, *, side: str, scores_requested: bool = True) -> dict:
-    """Run check 6 against the floor this model recorded at install, and keep the receipt.
-
-    Called once, after the FIRST REAL forward -- not after the first call of a forward function. On
-    an engine that is the first non-dummy batch (vLLM profiles with a dummy run before any request),
-    and it is one step later than the naive latch would fire, because the sampler that drives
-    ``logprobs.log_softmax`` runs AFTER the model forward returns.
-    """
+    """Verify kernel engagement after the first real forward and retain the result."""
     from .engagement import check_engagement as _check
 
     state = state_of(model)
@@ -209,12 +155,7 @@ def check_engagement(model: Any, table: Any, *, side: str, scores_requested: boo
 
 
 def record_weights(model: Any, *, digest: str, version: str) -> CheckState:
-    """Record the digest and version of the sync this process just emitted or applied.
-
-    The two sides keep the same two fields, filled at the two ends of one movement: the sender after
-    it has streamed the payload, the receiver after :func:`~.weights.verify` accepted it. That is
-    what makes ``weight_version`` in the next handshake mean "the weights I am scoring with".
-    """
+    """Record the digest and version of the sync this process just emitted or applied."""
     state = state_of(model)
     state.weights = digest
     state.weight_version = version
@@ -270,13 +211,7 @@ def _peer_field(peer: Mapping[str, Any], *path: str) -> Any:
 
 
 def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
-    """Judge a peer's message against ours; returns the receipt, raises :class:`Refusal` on the first
-    disagreeing field.
-
-    ``peer is None`` is a refusal, not a pass. A peer that stamped nothing is a peer running code
-    that predates the check, and "the other side said nothing" has already been mistaken for "the
-    other side agreed" once in this repository's history.
-    """
+    """Verify a peer record and raise Refusal on the first mismatch."""
     if peer is None:
         raise Refusal(
             "handshake: no handshake message from the peer; a peer that stamped nothing is a peer "
@@ -323,14 +258,7 @@ def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
 
 
 def compare(local: Any, peer: Any) -> dict:
-    """Judge two in-process models against each other and return the receipt both gates print.
-
-    BOTH DIRECTIONS. ``check`` is symmetric on every field but one -- ``weight_version``, where the
-    question "is the peer behind me" has a different answer from each side -- so running it once
-    would leave one of the two askable questions unasked. In a gate the two models are the engine
-    wrapper and the eager oracle in one process, which is the tightest form the comparison takes:
-    same interpreter, same environment, so a disagreement can only be composition.
-    """
+    """Compare both models in both directions, including their weight versions."""
     local_msg, peer_msg = handshake(local), handshake(peer)
     check(local, peer_msg)
     check(peer, local_msg)

@@ -37,10 +37,13 @@ def _isoexec_logprobs_packed_sequences(
         _packed_subseq_row_indices_offsets_and_lens,
     )
 
+    # Select this CP rank's targets while retaining global sequence boundaries.
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
+    cp_rank = 0 if cp_group is None else torch.distributed.get_rank(cp_group)
     if cp_size > 1:
-        raise NotImplementedError(
-            f"enable_isoexec=true with context_parallel_size={cp_size}: the unified host builds ONE SequenceContext per microbatch from cu_seqlens (un-split), so a CP-sharded logprob has no counterpart here. The worker refuses CP>1 before the build; this is the second gate."
+        from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
+            _packed_cp_rank_and_local_indices,
+            allgather_cp_sharded_packed_tensor,
         )
     vocab_parallel_logits = vocab_parallel_logits.squeeze(0)
     target = target.squeeze(0)
@@ -52,6 +55,19 @@ def _isoexec_logprobs_packed_sequences(
     )
     next_offsets = torch.remainder(seq_offsets + 1, seq_lens_padded[seq_indices])
     rolled_targets = target[cu_seqlens_padded[seq_indices] + next_offsets]
+    if cp_size > 1:
+        owner, local_index = _packed_cp_rank_and_local_indices(
+            cu_seqlens_padded, seq_indices, seq_offsets, seq_lens_padded, cp_size
+        )
+        if int(vocab_parallel_logits.shape[0]) * cp_size != int(target.shape[0]):
+            raise ValueError(
+                f"context parallel scoring: {int(vocab_parallel_logits.shape[0])} local logit rows x cp={cp_size} "
+                f"!= {int(target.shape[0])} packed targets"
+            )
+        mine = owner == cp_rank
+        local_targets = torch.empty(target.shape[0] // cp_size, dtype=target.dtype, device=target.device)
+        local_targets[local_index[mine]] = rolled_targets[mine]
+        rolled_targets = local_targets
     seq_len_local = int(vocab_parallel_logits.shape[0])
     use_chunked = chunk_size is not None and int(chunk_size) < seq_len_local
     step = seq_len_local if not use_chunked else int(chunk_size)
@@ -61,6 +77,8 @@ def _isoexec_logprobs_packed_sequences(
     probs = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
     if probs.dim() != 1:
         raise ValueError(f"expected 1D per-token logprobs from the unified chain, got shape {tuple(probs.shape)}")
+    if cp_size > 1:
+        probs = allgather_cp_sharded_packed_tensor(probs, cu_seqlens_padded, cp_group)
     out_logprobs = torch.zeros((batch_size, unpacked_seqlen - 1), dtype=probs.dtype, device=probs.device)
     _, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
         cu_seqlens_padded, probs.shape[0], probs.device
@@ -103,7 +121,7 @@ def bind(wrapper, model_config):
         raise ValueError("trainer.enable_isoexec requires trainer.remove_microbatch_padding=true")
     wrapper._packed_logprobs = partial(packed_logprobs, stage)
     wrapper._forward_kwargs = {"fp32_output": False}
-    wrapper._finalize_grads = model_config.finalize_model_grads_func
+    wrapper._scale_logits = scale_logits
 
 
 def packed_logprobs(
@@ -140,3 +158,182 @@ def scale_logits(logits, temperature):
     from isoexec.common import temperature_divide
 
     return temperature_divide(logits.float(), temperature)
+
+
+def _evidence_context(data) -> dict:
+    """JSON-safe scalars SkyRL forwards beside the rows (absent keys stay None)."""
+    context = {}
+    for key in ("global_step", "weight_version", "num_actions"):
+        value = data.get(key)
+        if isinstance(value, torch.Tensor):
+            value = value.item() if value.numel() == 1 else None
+        context[key] = value if isinstance(value, (int, float, str)) or value is None else str(value)
+    return context
+
+
+@torch.no_grad()
+def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
+    """Compare trainable response rows using IsoExec's trainer producer and comparator."""
+    from isoexec.checks import Refusal
+    from .evidence import FullDistributionEvidence
+
+    evidence = FullDistributionEvidence.from_env()
+    try:
+        return _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence)
+    except Refusal as exc:
+        if evidence is not None:
+            evidence.record_refusal(str(exc), context=_evidence_context(data))
+        raise
+
+
+def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence) -> int:
+    from isoexec.checks import Refusal
+    from isoexec.checks.full_distribution import compare_full_distribution
+
+    stage = _find_isoexec_stage(wrapper.actor_module)
+    if stage is None:
+        raise Refusal("full_distribution: no IsoExec Megatron stage is active")
+    if packed_seq_params is None:
+        raise Refusal("full_distribution: the local SkyRL integration requires packed THD scoring")
+    if data.get("sub_seq_lengths_list") is not None:
+        raise Refusal("full_distribution: controller sub-sequence packing is not supported")
+
+    engine_rows = data.get("rollout_full_logprobs")
+    mask = data.get("full_logprob_mask")
+    rollout_logprobs = data.get("rollout_logprobs")
+    sequences = data["sequences"]
+    attention_mask = data["attention_mask"].to(dtype=torch.bool)
+    if engine_rows is None or mask is None or rollout_logprobs is None:
+        raise Refusal("full_distribution: rollout rows, sampled logprobs, and loss mask are required")
+    if (
+        engine_rows.dtype is not torch.float32
+        or engine_rows.ndim != 3
+        or mask.shape != engine_rows.shape[:2]
+        or rollout_logprobs.shape != mask.shape
+    ):
+        raise Refusal(
+            "full_distribution: expected float32 [batch,response,vocab] rows with aligned mask and sampled scores"
+        )
+
+    selected = mask > 0
+    coordinates = selected.nonzero(as_tuple=False)
+    if coordinates.numel() == 0:
+        return 0
+    batch_size, response_length, vocab_size = engine_rows.shape
+    if sequences.shape[0] != batch_size or response_length <= 0 or vocab_size <= 0:
+        raise Refusal("full_distribution: response rows do not align with trainer sequences")
+
+    row_indices = coordinates[:, 0]
+    response_columns = coordinates[:, 1]
+    target_columns = sequences.shape[1] - response_length + response_columns
+    if bool((target_columns <= 0).any()) or not bool(attention_mask[row_indices, target_columns].all()):
+        raise Refusal("full_distribution: selected response token has no real predecessor")
+
+    token_ordinals = attention_mask.to(torch.long).cumsum(dim=1) - 1
+    target_ordinals = token_ordinals[row_indices, target_columns]
+    cu_seqlens = packed_seq_params.cu_seqlens_q_padded.to(device=logits.device, dtype=torch.long)
+    if cu_seqlens.numel() != batch_size + 1:
+        raise Refusal("full_distribution: packed sequence ledger does not match the SkyRL batch")
+    predictor_indices = cu_seqlens[row_indices] + target_ordinals - 1
+    packed_logits = logits.squeeze(0)
+    cp = getattr(getattr(getattr(stage, "unified", None), "placement", None), "cp", None)
+    if cp is not None and int(cp.size) > 1:
+        # Map global predictor positions onto this rank's context-parallel logits.
+        from isoexec.ops.collectives.cp_gather import layout_for
+
+        layout = layout_for(packed_seq_params.cu_seqlens_q_padded, int(cp.size), int(cp.rank))
+        if int(cu_seqlens[-1]) != layout.total or packed_logits.ndim != 2 or packed_logits.shape[0] != layout.local:
+            raise Refusal(
+                f"full_distribution: context-parallel layout ({layout.total} global / {layout.local} local tokens) "
+                f"does not match the packed ledger ({int(cu_seqlens[-1])}) or the logits {tuple(packed_logits.shape)}"
+            )
+        # ``perm[g]`` is the slot of GLOBAL token g in the rank-ordered gather (rank * local + local index).
+        slot = layout.perm.to(predictor_indices.device)[predictor_indices]
+        owned = torch.div(slot, layout.local, rounding_mode="floor") == int(cp.rank)
+        if not bool(owned.any()):
+            return 0
+        coordinates, row_indices = coordinates[owned], row_indices[owned]
+        response_columns, target_columns = response_columns[owned], target_columns[owned]
+        predictor_indices = torch.remainder(slot[owned], layout.local)
+        selected = torch.zeros_like(selected)
+        selected[row_indices, response_columns] = True
+    if packed_logits.ndim != 2 or bool((predictor_indices >= packed_logits.shape[0]).any()):
+        raise Refusal("full_distribution: response-to-packed-logit mapping is out of bounds")
+
+    shard_check = getattr(stage, "compute_full_logprobs_for_check_shard", None)
+    if shard_check is not None:
+        trainer_rows, _temperature, (vocab_start, vocab_end) = shard_check(
+            packed_logits[predictor_indices].float().contiguous(),
+            1.0,
+        )
+    else:
+        trainer_rows, _temperature = stage.compute_full_logprobs_for_check(
+            packed_logits[predictor_indices].float().contiguous(),
+            1.0,
+        )
+        vocab_start, vocab_end = 0, int(trainer_rows.shape[1])
+    if not (0 <= vocab_start < vocab_end <= vocab_size) or vocab_end - vocab_start != int(trainer_rows.shape[1]):
+        raise Refusal(
+            f"full_distribution: trainer vocabulary slice [{vocab_start}, {vocab_end}) does not fit "
+            f"the engine vocabulary {vocab_size} or the trainer rows {tuple(trainer_rows.shape)}"
+        )
+    # Compare each TP vocabulary slice against the matching engine columns.
+    selected_engine_rows = engine_rows[selected][:, vocab_start:vocab_end].contiguous()
+    if trainer_rows.shape != selected_engine_rows.shape:
+        raise Refusal(
+            f"full_distribution: trainer rows {tuple(trainer_rows.shape)} do not match "
+            f"engine rows {tuple(selected_engine_rows.shape)} for vocabulary slice [{vocab_start}, {vocab_end})"
+        )
+
+    trainer_cpu = trainer_rows.detach().to(device="cpu", copy=True).contiguous()
+    engine_cpu = selected_engine_rows.detach().to(device="cpu", copy=True).contiguous()
+    first_mismatch = None
+    for selected_index, (trainer_row, engine_row) in enumerate(zip(trainer_cpu, engine_cpu, strict=True)):
+        mismatch = compare_full_distribution(trainer_row, engine_row)
+        if mismatch is not None:
+            first_mismatch = (selected_index, mismatch)
+            break
+    if evidence is not None:
+        from .evidence import build_row_keys
+
+        keys = build_row_keys(
+            sequences=sequences,
+            attention_mask=attention_mask,
+            row_indices=row_indices,
+            response_columns=response_columns,
+            target_columns=target_columns,
+            rollout_logprobs=rollout_logprobs,
+            engine_rows=engine_rows[selected].detach().to(device="cpu", copy=True).contiguous(),
+            trainer_rows=trainer_cpu,
+            sample_indices=data.get("sample_indices"),
+            vocab_start=vocab_start,
+            vocab_end=vocab_end,
+        )
+        evidence.record_compare(
+            keys=keys,
+            trainer_rows=trainer_cpu,
+            engine_rows=engine_cpu,
+            mismatch=first_mismatch,
+            context=_evidence_context(data),
+        )
+    if first_mismatch is not None:
+        selected_index, mismatch = first_mismatch
+        raise Refusal(
+            "full_distribution.bits: "
+            f"row={selected_index} token={vocab_start + mismatch.first_token} "
+            f"trainer=0x{mismatch.trainer_u32:08x} engine=0x{mismatch.engine_u32:08x} "
+            f"mismatch_count={mismatch.mismatch_count}"
+        )
+    from .online_prescore import record_compared_rows
+
+    record_compared_rows(
+        sequences=sequences,
+        attention_mask=attention_mask,
+        row_indices=row_indices,
+        response_columns=response_columns,
+        target_columns=target_columns,
+        sample_indices=data.get("sample_indices"),
+        vocab_start=vocab_start,
+        vocab_end=vocab_end,
+    )
+    return int(coordinates.shape[0])

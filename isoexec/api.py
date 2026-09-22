@@ -1,15 +1,4 @@
-"""Public model construction, registration, weight transfer and conformance APIs.
-
-Frameworks call ``build`` and ``register`` to install a model, ``weights`` and
-``load`` to transfer logical tensors, and ``names``, ``handshake`` and ``check``
-to verify compatible execution and weight state. Receiver integrations use
-``process_model`` and ``record_weights`` to access and attest the installed model.
-
-Runtime imports stay inside function bodies. Importing this module must not
-import a training or inference framework or initialize CUDA, because inference
-plugins can load it before a worker has selected its device. Host constructors
-and weight-transfer implementations remain in their respective modules.
-"""
+"""Public model construction, registration, weight transfer and conformance APIs."""
 
 from __future__ import annotations
 
@@ -24,8 +13,7 @@ from .checks.handshake import (  # noqa: F401 -- public re-exports
 from .models.precision import DEFAULT_VARIANT
 from .schema import Axis, ModelConfig, Placement, PlacementSpec
 
-#: The hosts ``build`` / ``register`` know. Two of them (``vllm``, ``sglang``) are ENGINE hosts: the
-#: framework constructs the model, so ``build()`` is never called for them and ``register()`` is.
+#: Engine hosts use registration; trainer hosts construct models directly.
 HOSTS = ("eager", "megatron", "fsdp", "fsdp2", "vllm", "sglang")
 
 #: Hosts whose model object this process constructs.
@@ -34,26 +22,12 @@ TRAINER_HOSTS = ("eager", "megatron", "fsdp", "fsdp2")
 #: Hosts whose model object the serving framework constructs from its own config.
 ENGINE_HOSTS = ("vllm", "sglang")
 
-#: ``precision`` -> the CARRIER dtype the host allocates its parameters at.
-#:
-#: ``bf16`` is the deployment carrier -- what the host's config-field contract pins
-#: (``params_dtype``/``pipeline_dtype``) and what every recorded oracle was produced at. ``fp32`` is
-#: not a second deployment: it is the finite-difference REFERENCE carrier (``gate_megatron``'s
-#: check (f) builds the model in fp32 against the reference OpTable, because a bf16 carrier cannot
-#: resolve a directional derivative). A third value is a new gate, not a new argument.
+#: Use BF16 for deployment and FP32 for finite-difference reference checks.
 PRECISIONS = {"bf16": "bfloat16", "fp32": "float32"}
 
-#: ``build(host=...)`` -> the CLOSED set of extra keyword arguments that host accepts.
-#:
-#: Closed on purpose. The alternative -- ``**host_opts`` forwarded straight into the constructor --
-#: turns every typo into a ``TypeError`` five frames deep in a host module, and every REMOVED
-#: constructor parameter into a silently ignored argument at the call site that still passes it.
-#: Each key here is a genuinely host-shaped input that is not a model fact and not an axis: how the
-#: host recomputes, which stage ends it owns, which mesh it shards its storage over.
+#: Accept only the declared host options so stale arguments and typos fail early.
 BUILD_OPTS: dict[str, tuple[str, ...]] = {
-    # ``table`` is on every trainer host: a gate hands in an INSTRUMENTED OpTable (gate_fsdp2's
-    # ``observed_table``) to record which binding each region actually reached, and that has to be
-    # expressible without reaching past the surface for the constructor.
+    # Allow instrumented operator tables in numerical checks.
     "eager": ("table", "precision_variant", "scoring", "checks"),
     "megatron": (
         "table",
@@ -66,9 +40,7 @@ BUILD_OPTS: dict[str, tuple[str, ...]] = {
         "pg_collection",
         "vp_stage",
         "freeze_mtp",
-        # What the deployment DECLARES about itself, carried to `checks.handshake.state_for` at the
-        # end of install: which published precision variant both sides materialize, and who owns the
-        # scoring chain. Neither is a model fact and neither is an axis, so neither can be derived.
+        # Carry the declared precision variant and scoring owner into the final compatibility record.
         "precision_variant",
         "scoring",
         "checks",
@@ -98,9 +70,7 @@ class ApiError(ValueError):
     types and their own messages, which name the fix."""
 
 
-# ======================================================================================================
 # helpers
-# ======================================================================================================
 
 
 def _check_host(host: str, *, admitted: tuple[str, ...] = HOSTS) -> str:
@@ -162,14 +132,7 @@ def _device(device):
 
 
 def destination(spec: PlacementSpec, *, rank: int = 0, ep_rank: int = 0) -> Placement:
-    """The handle-less ``Placement`` of ONE destination rank -- what :func:`weights` takes as ``dst``.
-
-    ``weights()`` used to take the spec, the tp rank and the ep rank as three separate arguments, so
-    a caller could pass a rank that belonged to a different spec. They are one object here, and it
-    is the same object the source side is described by, which is what lets ``destination_plan`` read
-    it directly. No group handles: a destination plan is pure layout arithmetic and issues no
-    collective, so there is nothing for a handle to be used for (and a handle to a group this
-    process is not in is exactly what one would have to invent)."""
+    """Describe one destination rank without process-group handles."""
     from .runtimes.parallel import placement_from_spec
 
     one = Axis(1, 0, None)
@@ -184,9 +147,7 @@ def destination(spec: PlacementSpec, *, rank: int = 0, ep_rank: int = 0) -> Plac
     )
 
 
-# ======================================================================================================
 # build
-# ======================================================================================================
 
 
 def build(
@@ -200,31 +161,7 @@ def build(
     score_temperature: float = 1.0,
     **host_opts,
 ) -> object:
-    """Build the unified model on ``host`` at ``placement`` and return THE HOST'S OWN OBJECT.
-
-    Not a wrapper, not a facade: ``build(host="megatron")`` returns the ``IsoExecModel`` mcore's DDP
-    and distributed optimizer expect, ``build(host="fsdp2")`` returns the ``FSDP2UnifiedModel``, and
-    ``build(host="eager")`` returns the ``Stack``. A framework that has to reach for a host-specific
-    method still can; what this signature removes is having to know the constructor.
-
-    ``model`` is the checkpoint directory (its ``config.json`` is imported through the model folder's
-    own ``import_hf``) or a ``ModelConfig`` already in hand. ``checkpoint`` is where the WEIGHTS come
-    from and defaults to ``model`` when that is a path: a safetensors file or directory, an HF-keyed
-    state dict, or ``None`` for a model that will be weight-synced before it is run. ``placement`` is
-    the live :class:`~.schema.Placement` -- every axis with its size, its rank and its group handle.
-    ``host_opts`` is CLOSED per host (:data:`BUILD_OPTS`); an unknown key refuses by name.
-
-    **``build`` does not install anything.** The process-wide trainer installs -- the aten mm/addmm
-    overrides, batch-invariant mode, the cuBLASLt pinned provider census, FA3, pik -- are
-    ``api.register(host, model=...)``'s job, and the split is not cosmetic: a caller can legitimately
-    want the model WITHOUT them. ``gate_megatron``'s finite-difference check (f) is exactly that
-    caller. It builds an fp32 reference in a subprocess whose whole point is "no trainer kernel
-    installs; tf32 off; float32_matmul_precision=highest", because a finite difference has to be
-    taken against arithmetic that is not the deployment's. An earlier draft of this function called
-    ``install_trainer_kernels`` for the caller's convenience; it moved (f)'s fp32 reference loss from
-    7.6530692818931545 to 7.652985869000137 and turned the gate red. Convenience that changes
-    arithmetic is not convenience.
-    """
+    """Build and return the framework-native model at the requested placement."""
     _check_host(host)
     if host in ENGINE_HOSTS:
         raise ApiError(
@@ -278,15 +215,7 @@ def _build_eager(
     scoring: str = "contracted",
     checks: bool = True,
 ):
-    """The A19 reference oracle's composition: ``build_unified_model`` with the trainer OpTable, then
-    the ONE ``shard()`` transform at ``placement``.
-
-    At the trivial placement this IS the oracle -- the single-process reference every other host is
-    compared against. At TP>1 / EP>1 it is the same composition on a parallel placement, which is
-    what ``gate_tensor_parallel`` and ``gate_ep`` measure: the eager host is a COMPOSITION (which kernels), not
-    a topology, and pinning it to one axis size is what made both gates write the three-line body out
-    by hand. ``host="megatron"`` / ``host="fsdp2"`` differ from this by their op TABLE and by the
-    framework module they hand back, not by their placement."""
+    """Build the eager reference model with the trainer operators and shared sharding rules."""
     from .runtimes.eager.host import PIK_LEAVES, _build_eager_model
 
     if placement.pp.size != 1:
@@ -377,10 +306,7 @@ def _build_fsdp2(
     mp_policy=None,
     freeze_mtp: bool = True,
 ):
-    """The FSDP2 host. The mesh is ``placement.host_groups`` -- which is where
-    ``fsdp2.placement_from_mesh`` put it -- so the two objects cannot disagree; a caller with only a
-    mesh passes ``device_mesh=`` and lets the host derive the Placement from it, which is the same
-    derivation."""
+    """Build the FSDP2 host using the placement derived from its device mesh."""
     from .runtimes.fsdp2.host import _build_fsdp2_model
 
     mesh = device_mesh if device_mesh is not None else placement.host_groups
@@ -407,32 +333,11 @@ def _build_fsdp2(
     )
 
 
-# ======================================================================================================
 # register
-# ======================================================================================================
 
 
 def register(host: str, **build_kwargs) -> dict[str, Any]:
-    """Install this host in THIS process and return the engine kwargs the framework must set.
-
-    The return value is the whole point. An engine host is not built by us -- vLLM resolves the
-    architecture while building its engine config, SGLang's loader instantiates the entry class the
-    registry names -- so the only lever we have on what gets built is the engine's own configuration,
-    and it is not optional: the CUSTOM varlen backend, the ``isoexec`` no-op loader, the raw
-    (pre-truncation) logprobs, the capture posture, the mamba cache lattice. Handing those back as a
-    dict makes them the CALLER's to apply, and a framework that cannot apply them is refused there
-    rather than served a model whose numerics are nobody's contract (design section 3.0).
-
-    Idempotent and per-process: vLLM's plugin runs it again in every worker, and SGLang's registry
-    must be pointed at this package before ``sglang.srt.models.registry`` is first imported.
-
-    ``register()`` initializes NO CUDA and has no import-time side effect: it is called from inside a
-    vLLM plugin, before the worker's device is chosen.
-
-    The three trainer hosts answer ``{}`` -- there is no engine to configure -- but they are still
-    registered here, because ``install_trainer_kernels`` is the same kind of per-process install and
-    a symmetric entry point is what lets a framework treat the four hosts alike.
-    """
+    """Register this process and return the required engine settings."""
     _check_host(host)
     if host in ("vllm", "sglang"):
         from inspect import signature
@@ -468,11 +373,7 @@ def _register_vllm(
     placement: Placement | None = None,
     isoexec_config: Any = None,
 ) -> dict[str, Any]:
-    """Register the host and resolve engine kwargs from explicit deployment settings.
-
-    Production actors pass ``trainer.isoexec`` directly. Standalone gates can supply the same
-    settings as keyword arguments; both paths use the same builder and never inherit env posture.
-    """
+    """Register the host and resolve engine kwargs from explicit deployment settings."""
     from .runtimes.vllm.registration import (
         DEFAULT_CUDAGRAPH_MODE,
         _engine_kwargs_for_model,
@@ -500,6 +401,12 @@ def _register_vllm(
         additional = dict(after.get("additional_config") or {})
         settings = dict(additional.get("isoexec") or {})
         settings["score_temperature"] = float(temperature)
+        if isoexec_config.full_distribution_comparison:
+            settings["full_distribution_comparison"] = True
+        if int(isoexec_config.engine_ep or 1) > 1:
+            # Use IsoExec expert dispatch over the engine group; disable vLLM's separate dispatch.
+            settings["engine_ep"] = int(isoexec_config.engine_ep)
+            after["enable_expert_parallel"] = False
         additional["isoexec"] = settings
         after["additional_config"] = additional
         enable_prefix_caching = isoexec_config.enable_prefix_caching
@@ -518,6 +425,9 @@ def _register_vllm(
         enable_chunked_prefill=enable_chunked_prefill,
         cudagraph_mode=DEFAULT_CUDAGRAPH_MODE if cudagraph_mode is None else cudagraph_mode,
     )
+    from .runtimes.vllm.sequence_parallel import configure as configure_engine_sp
+
+    configure_engine_sp(after, cfg, enabled=getattr(isoexec_config, "engine_sp", False))
     return after
 
 
@@ -531,27 +441,7 @@ def _register_sglang(
     verify: bool = True,
     placement: Placement | None = None,
 ) -> dict[str, Any]:
-    """Point SGLang's registry at this package, install our attention backend, and return the
-    ``sglang.Engine(**kwargs)`` keys.
-
-    The registry pointer (``SGLANG_EXTERNAL_MODEL_PACKAGE``) must be set BEFORE
-    ``sglang.srt.models.registry`` is first imported -- the module-level ``ModelRegistry.register``
-    reads the variable once -- and the install VERIFIES that it took: ``import_model_classes``
-    swallows every import error under ``strict=False`` and ``_normalize_archs`` then silently appends
-    ``TransformersForCausalLM``, so an unverified registration can serve the checkpoint on a
-    different model with different numerics and never say so.
-
-    The returned dict includes ``attention_backend="isoexec"`` (M7-S1: the deployment and the kernel
-    are the same object), ``max_running_requests`` and ``disable_cuda_graph_padding`` -- the three
-    keys the SGLang report calls out as load-bearing and not derivable by the caller.
-
-    ``engine_kwargs=None`` means INSTALL ONLY, and returns ``{}``. This host is the one that needs
-    it: the registry pointer has to be set before anything imports ``sglang``, and a caller whose
-    engine kwargs are not knowable until after that import (``gate_sglang_engine`` reads its canonical
-    config through ``runtimes.sglang.wrapper``, which imports sglang) has no way to do both at once.
-    The install is idempotent, so such a caller calls ``register`` twice and the second call -- the
-    one that carries ``engine_kwargs`` -- is the one that answers with the dict.
-    """
+    """Register the SGLang model and attention backend before its registry is imported."""
     from .runtimes.sglang.entry import (
         _engine_kwargs_for_model,
         _register_model_to_sglang,
@@ -578,9 +468,7 @@ def _register_sglang(
     return after
 
 
-# ======================================================================================================
 # weights / load / names
-# ======================================================================================================
 
 
 def weights(
@@ -591,25 +479,7 @@ def weights(
     synced_buffers: "Iterable[str] | None" = None,
     full_provider=None,
 ) -> Iterator[tuple[str, "Any"]]:
-    """Yield ``(logical name, tensor)`` for destination rank ``dst`` -- this rank's half of a resync.
-
-    ``dst`` is a whole :class:`~.schema.Placement` (:func:`destination` builds one from a
-    ``PlacementSpec`` and a rank), not a spec plus two loose rank integers: the destination's ``side``
-    and ``etp`` decide the below-units policy and the expert split, so a spec that has drifted from
-    the ranks it is paired with reshards silently rather than refusing.
-
-    COLLECTIVE on the source TP/EP group whenever any tensor has to be gathered, and the schedule is
-    decided analytically on every rank from the plan, so every rank of the source group must call
-    this and must iterate it to exhaustion. ``full_provider`` replaces the gather for a
-    single-process host that already holds the full tensor.
-
-    FSDP hosts lend one storage group at a time: consume each yielded tensor
-    before advancing this iterator. Closing the iterator releases the active group.
-
-    ``dialect=None`` yields the LOGICAL names -- the names both sides' declarations use, which is what
-    makes the sync a byte copy. ``dialect="hf"`` is the torchtitan direction (section 2.3) and is
-    refused until a gate has run it.
-    """
+    """Yield `(logical name, tensor)` for destination rank `dst` -- this rank's half of a resync."""
     from .runtimes.parallel import placement_spec_of
     from .sync.weights import DECLARED_SYNCED_BUFFERS, extract_weights
 
@@ -651,18 +521,7 @@ def weights_metadata(model, *, dst: Placement) -> Iterator[tuple[str, str, list[
 
 
 def load(model, weights: "Iterable[tuple[str, Any]]", *, strict: bool = True, layout: str = "local") -> int:
-    """Copy ``(logical name, tensor)`` pairs into a sharded model IN PLACE and return the count.
-
-    Byte-preserving: the shapes must be this rank's local shapes and the dtypes must be the held
-    dtypes. A dtype mismatch REFUSES rather than casting -- weight sync ships bytes, not values
-    (design section 2.7), and a cast here is a rounding the sender never performed and the weight
-    digest, which hashes the bytes on both sides, cannot see. That is the whole reason the two engine
-    hosts' hand-rolled copy loops are gone: one of them cast silently.
-
-    ``strict=False`` is for a CHUNKED receiver, which sees a fraction of the stream per call and
-    cannot be asked whether every held parameter was covered; the sender's own end-of-sync check is
-    what closes that.
-    """
+    """Copy matching shard bytes in place; reject shape or dtype changes."""
     from .sync.weights import load_weights, local_weights
     from .common.host_protocol import StorageWeightHost, logical_model
 
@@ -678,10 +537,7 @@ def load(model, weights: "Iterable[tuple[str, Any]]", *, strict: bool = True, la
 
 
 def names(model) -> tuple[str, ...]:
-    """The logical parameter names this rank EMITS, sorted, with the tied aliases removed.
-
-    One computation, where there were three (``wrapper._param_names``, the sync layer's
-    plan walk, and every gate's own ``sorted(dict(model.named_parameters()))``)."""
+    """Return sorted logical parameter names, excluding tied aliases."""
     from .common.vocabulary import ties_for
     from .sync.native_weight_sync import emits_under_ties
 

@@ -1,37 +1,4 @@
-"""Eager host: materialize + load (TP=1 ``shard()``) and the trainer-kernel ``OpTable``.
-
-Every binding below names the production callable the Megatron trainer executes at TP=1 for the
-same stage (traced from ``workers/megatron/megatron_worker._isoexec_install`` and the mcore modules
-it patches; see the M2 report for the per-stage evidence). Kernels are IMPORTED, never copied; where
-the trainer's op is a patch onto a Megatron module, the underlying pure function is called (and,
-where none exists, the ~5-line module method body is transcribed here and marked TRANSCRIBED).
-
-THIS HOST IMPORTS NEITHER MEGATRON NOR VLLM. `rope.apply` and `attention.gate` used to reach into
-`megatron.core` from inside their bindings -- function-local imports, so the dependency fired on the
-FIRST FORWARD rather than at startup, and the A19 reference oracle could not arbitrate a
-disagreement without one of the runtimes it arbitrates being installed (kernel-ownership.md §3.2).
-Both functions are now vendored under `ops/rope/rope_sm90/rope_reference.py` and
-`ops/attention/attention_gate.py`, byte for byte, with provenance and a re-diff.
-
-`mm` closed the same way in v4 M1: `matmul_persistent` is read off the VENDORED
-`ops/mm/mm_batch_invariant.py` rather than off `vllm.model_executor.layers.batch_invariant`. The two
-are the same callable in a process where anything was installed -- `install_mm_cublaslt` /
-`install_mm_tiles` rebind the vendored module's attribute and `mm_runtime_seam.install_vendored_mm`
-points vLLM's at a proxy that delegates to it -- and where nothing was, the vendored chain is the
-one the contract pins. `route_mechanics_megatron`'s fp32 softmax was the LAST remaining borrow: it
-called `ops/moe/moe_sm90/moe_batch_invariant.softmax_batch_invariant`, which forwarded into vLLM, so this
-host -- the reference trainer every gate compares against -- could not be built in a process without
-vLLM installed. That symbol is now vendored beside the other eight in
-`ops/mm/mm_batch_invariant.py` (kernel-ownership.md §2a), verbatim and with the same per-symbol
-sha256 re-diff, so THIS HOST NOW IMPORTS NO RUNTIME AT ALL. `tests/test_host_no_megatron_cpu.py`
-holds the static line (no `import vllm` and no `import megatron` anywhere under `runtimes/eager/`)
-and `ops/mm/tests/test_softmax_vendor_no_vllm_cpu.py` holds the dynamic one, by building the eager
-host in a subprocess where `sys.modules["vllm"] = None` makes every vLLM import raise.
-
-The process-wide installs the trainer performs (batch-invariant aten overrides, cuBLASLt pinned mm
-provider, FA3 activation, pik) are done ONCE by ``install_trainer_kernels`` -- explicit, never at
-import (A20).
-"""
+"""Eager reference host using the trainer operators and shared weight-loading rules."""
 
 from __future__ import annotations
 
@@ -47,10 +14,7 @@ from ...common.linear import packed_view
 from ...common.moe.layer import ExpertOutputs
 from ...common.moe.routing import RoutingResult
 
-# The two op implementations that used to be Megatron imports inside the bindings below. They are
-# imported at module level, not lazily like the kernel installs, because they ARE the bindings: a
-# host-level wrapper would add a frame and put a function the manifest does not name between
-# `record_installs` and the callable it attests. Both are pure torch and import no runtime.
+# Resolve shared operator implementations without importing Megatron into bindings.
 from ...ops.attention.attention_gate import attention_gate_sigmoid, attention_gate_swish
 from ...ops.rope import rope_apply_eager
 from ...schema import Attn, ModelConfig
@@ -94,9 +58,7 @@ PIK_LEAVES = 8  # ISOEXEC_PIK_LEAVES default; the fc2 leaf count at ETP=1 (== le
 _INSTALLED: dict[str, Any] = {}
 
 
-# ======================================================================================================
-# process-wide installs (what MegatronPolicyWorkerBase._isoexec_install does, minus the Megatron module)
-# ======================================================================================================
+# Install the trainer's process-wide kernel bindings.
 
 
 def apply_trainer_env(model_path: str | None) -> dict[str, str]:
@@ -113,11 +75,7 @@ def apply_trainer_env(model_path: str | None) -> dict[str, str]:
 
 
 def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
-    """Perform the trainer's process-wide kernel installs once and return what was installed.
-
-    Order mirrors the worker: MoE deterministic mm/addmm overrides -> (vLLM) batch-invariant mode +
-    bmm scope -> cuBLASLt pinned provider (census from ``model_path``) -> FA3 activation -> pik.
-    """
+    """Perform the trainer's process-wide kernel installs once and return what was installed."""
     if _INSTALLED:
         return dict(_INSTALLED)
     if not torch.cuda.is_available():
@@ -136,9 +94,7 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     from ...ops.moe import _install_moe_matmul_invariance
 
     rec: dict[str, Any] = {"env": applied}
-    # Host-time only: memoize the device-derived half of torch _native's F.rms_norm admission
-    # predicate (gated by ISOEXEC_NATIVE_NORM_MEMO; bitwise-neutral -- the kernel choice cannot move).
-    # Every engine worker and trainer rank reaches this function, so this is its single install point.
+    # Memoize only the device-derived part of normalization admission; preserve kernel selection.
     from ...ops.norms import install_native_rmsnorm_memo
 
     rec["native_norm_memo"] = bool(install_native_rmsnorm_memo())
@@ -153,10 +109,7 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     rec["fa3"] = activate_trainer_flash_attention_impl()
     ensure_pik()
     rec["pik"] = True
-    # The arch-selected families whose seam is a module-attribute rebind rather than an OpTable entry.
-    # BOTH runtimes reach this function (the engine at runtimes/vllm/wrapper.UnifiedModelVLLMWrapper
-    # .__init__, the trainer at integrations/skyrl/megatron.init_model and api._register_trainer), so
-    # this is their single install point and the one place the two sides cannot fall out of step.
+    # Install architecture-specific families that bind through module attributes.
     from ...ops._dispatch import install_arch_impls, resolved
 
     rec["arch_impls"] = resolved()  # the whole resolution, in the launch receipt
@@ -165,21 +118,11 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     return dict(rec)
 
 
-# ======================================================================================================
-# bindings -- one callable per op id, each naming the production callable it is
-# ======================================================================================================
+# Bind each operator to its resolved production implementation.
 
 
 def _mm():
-    """The VENDORED batch-invariant GEMM module (``ops/mm/mm_batch_invariant.py``).
-
-    ``matmul_persistent`` is read off this module, not off vLLM's: the installers
-    (``install_mm_cublaslt``, ``install_mm_tiles``) rebind ``V.matmul_persistent`` and
-    ``mm_runtime_seam.install_vendored_mm`` then points vLLM's own ``bi.matmul_persistent`` at a
-    proxy that delegates here, so the two are the same callable once anything is installed -- and
-    when nothing is, this is the chain the contract pins rather than upstream's copy of it. Reading
-    it here is what lets the reference oracle import no vLLM at all.
-    """
+    """Return the vendored batch-invariant matrix multiplication implementation."""
     from ...ops.mm import mm_batch_invariant as V
 
     return V
@@ -191,10 +134,7 @@ def _identity(x):
 
 
 class _MmFn(torch.autograd.Function):
-    """Forward: the trainer's ``aten::mm`` forward owner (``bi.matmul_persistent`` after
-    ``install_mm_cublaslt`` rebinds it: pinned cuBLASLt for admitted (K,N) bf16 shapes, else vLLM's
-    stock Triton ``matmul_kernel_persistent``). Backward: plain cuBLAS, as ``mm_fwd_scope`` routes
-    real backward GEMMs (the backward tier is uncontracted)."""
+    """Use the installed trainer GEMM for forward and matching deterministic gradient operations."""
 
     @staticmethod
     def forward(ctx, x, w):
@@ -264,15 +204,7 @@ def row_parallel_trainer(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def tree_all_reduce_trainer(partial: torch.Tensor, group=None) -> torch.Tensor:
-    """``collectives.tree_all_reduce`` at TP=1: ``pik.allreduce.tree_all_reduce``, the fixed balanced
-    binary tree ``row_parallel_trainer`` folds its leaf partials with (and the reduction every other
-    leaf-tree GEMM in this table shares).
-
-    At ``world == 1`` the root IS the partial -- pik short-circuits the transport, not the tree: the
-    combine order is the same G-leaf tree at every TP dividing G, which is exactly the claim the
-    profile's TP-invariance domain rests on. Binding it here (rather than leaving the region
-    implicit inside ``row_parallel_trainer``) is what lets a host ATTEST the reduction the contract
-    names as its own region."""
+    """Reduce leaf partials with the same fixed tree used by row-parallel projections."""
     from ...ops.collectives.pik_bootstrap import ensure_pik
 
     ensure_pik()
@@ -295,10 +227,7 @@ def rms_plain(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 def gated_out_norm_zero_centered(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    """TRANSCRIBED from ``gdn_fla_shim._eager_apply_gated_norm``, the trainer's rebind of mcore
-    ``GatedDeltaNet._apply_gated_norm`` (deleted with the shim in v4 M1; this transcription is now
-    the definition), with ``out_norm`` the zero-centred RMSNorm over ``value_head_dim``:
-    ``rms_norm * (1+w)`` (bf16), ``* silu(gate.float())`` (fp32), one bf16 round; -> [T, hv*dv]."""
+    """Apply zero-centered RMS normalization and the FP32 SiLU gate before one BF16 output round."""
     T, hv, dv = x.shape
     x_dtype = x.dtype
     x2 = x.reshape(-1, dv)
@@ -341,11 +270,7 @@ def attention_core_varlen(q, k, v, cu_seqlens, max_seqlen: int, scale: float) ->
 
 
 def _out_gate_kind(cfg) -> str:
-    """The output-gate function this model declares, from the layer table (never a flag).
-
-    Every softmax layer of a Qwen3.5/3.6 checkpoint declares the same gate; a table that mixed them
-    would need a per-layer binding, so mixing REFUSES rather than binding the first one silently.
-    """
+    """The output-gate function this model declares, from the layer table (never a flag)."""
     kinds = {m.out_gate for m, _ in cfg.layers if isinstance(m, Attn)}
     kinds.discard(None)
     if len(kinds) > 1:
@@ -375,22 +300,12 @@ def silu_mul_megatron(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
 
 
 def route_score_fp32(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
-    """mcore ``TopKRouter.gating``: ``torch.mm(x.float(), w.float().t())`` -> the trainer's ``aten::mm``
-    owner -> ``mm_fwd_scope`` -> ``bi.mm_batch_invariant`` -> ``matmul_persistent`` (fp32 Triton config;
-    cuBLASLt is bf16-only). Called through ``torch.mm`` so AUTOGRAD is kept (the aten-level override sits
-    under autograd; the backward GEMMs fall through to cuBLAS like every other ``mm``): calling the Triton
-    kernel as a plain function left the router weights OUT of the graph -- they never received a gradient
-    (found by the M6 host's A42 participation monitor). Forward bits are identical (M2 diagnostic: explicit
-    ``bi.matmul_persistent`` == the ``torch.mm`` override, bitwise)."""
+    """Compute router scores with the trainer's deterministic FP32 GEMM, preserving autograd."""
     return torch.mm(x.to(torch.float32).contiguous(), router_w.to(torch.float32).t())
 
 
 def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_full: bool = True) -> RoutingResult:
-    """mcore ``topk_routing_with_score_function`` (softmax, pre_softmax=False) under IsoExec's
-    ``_make_sorted_topk_routing``: ``torch.topk(logits, k, dim=1, sorted=True)`` then
-    ``torch.softmax(scores, -1, dtype=fp32)`` -> ``softmax_batch_invariant`` (the aten override the
-    trainer has installed; reached through ``ops/moe/moe_sm90/moe_batch_invariant``, which owns the borrow).
-    ``scores_full`` (aux) by the same decomposition."""
+    """Select sorted top-k experts and normalize their scores using the trainer's softmax."""
     from ...ops.mm.mm_batch_invariant import softmax_batch_invariant
 
     vals, idx = torch.topk(logits, k=spec.top_k, dim=1, sorted=True)
@@ -400,11 +315,7 @@ def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_fu
 
 
 def shared_glu_epilogue(inter: torch.Tensor) -> torch.Tensor:
-    """mcore ``MLP.forward``'s glu closure at ``glu_linear_offset`` 0.0 over the fc1 output ``[T, 2F]``:
-    ``silu(x_glu) * (x_linear + 0.0)`` -- three ATen roundings (silu, the offset add, the product).
-    The ``+ 0.0`` is kept: it maps -0.0 to +0.0. This is the ``epilogue`` seam's eager value; the
-    engine hands ``shared_expert_glu`` the one-launch twin (``moe_preamble_o12.engine_shared_glu_epilogue``),
-    admitted per width by a bit compare against THIS function."""
+    """Apply the shared GLU epilogue, preserving the SiLU, zero-offset, and product rounding steps."""
     x_glu, x_linear = torch.chunk(inter, 2, dim=-1)
     return F.silu(x_glu) * (x_linear + 0.0)
 
@@ -412,10 +323,7 @@ def shared_glu_epilogue(inter: torch.Tensor) -> torch.Tensor:
 def shared_expert_glu(
     x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, *, epilogue=shared_glu_epilogue
 ) -> torch.Tensor:
-    """The shared expert's fc1 + glu epilogue: fused fc1 GEMM over the bind-time ``[gate|up]`` view
-    (``mm``), then ``epilogue`` (``shared_glu_epilogue`` by default). ONE transcription, shared by
-    ``shared_expert_megatron`` and the engine's owner-combine twin (``engine_shared_expert_owner``),
-    so the two cannot drift in the half of the region that is not the K-reduction."""
+    """Compute the shared expert's fused gate/up projection and GLU activation."""
     inter = mm_trainer(x, packed_view(gate, up))
     return epilogue(inter)
 
@@ -438,17 +346,7 @@ def shared_expert_megatron(
     glu_epilogue=shared_glu_epilogue,
     tp_copy=_identity,
 ) -> torch.Tensor:
-    """Stock mcore ``SharedExpertMLP.forward`` at TP=1: fused fc1 GEMM over the bind-time
-    ``[gate|up]`` view (``mm``), the glu epilogue, fc2 through pik row-parallel, then
-    ``output * torch.sigmoid(F.linear(x, gate_weight))`` in bf16. ``row_parallel`` is the seam
-    ``shard()`` fills at TP>1 with the group-bound ``collectives.row_parallel`` callable;
-    ``glu_epilogue`` the seam the engine table fills with the admitted one-launch glu.
-
-    ``tp_copy`` is the third seam, and it is on the fc1 input ONLY. fc1 is column-parallel, so this
-    rank's ``dx`` through it is a partial and needs the TP SUM. The GATE GEMM is not: its weight is
-    replicated (``[1, H]``, no ShardAxis), so ``dx`` through it is already complete, and wrapping the
-    raw ``x`` a second time would double-count that term. ``shard()`` fills this seam on a TRAINER
-    placement only."""
+    """Compute the shared expert and its optional BF16 sigmoid gate with trainer operators."""
     h = shared_expert_glu(tp_copy(x), gate, up, epilogue=glu_epilogue)
     y = row_parallel(h, down)
     if expert_gate is not None:
@@ -488,33 +386,12 @@ def embed_lookup(ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def head_bf16(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """``logprobs.head``: the lm head GEMM (``ColumnParallelLinear`` -> ``aten::mm`` chain) in bf16.
-
-    A36 FREEZES ``boundary_out_dtype="fp32"`` on this region, and that is satisfied: the region's
-    boundary is where the logits reach ``logprobs.log_softmax``, and every host widens there --
-    ``common/stack.compute_logits`` returns ``head_output(h).to(fp32)``; the vLLM and SGLang wrappers
-    return ``gather_vocab(local, group).to(fp32)``; the Megatron host widens.
-
-    A36 does NOT ask for an fp32 head GEMM, and nothing in the reference stack has ever run one:
-    * mcore's ``fp32_output`` is a ``Float16Module.forward`` keyword that applies
-      ``float16_to_fp32`` to an ALREADY-bf16 output -- an exact widening, which moves WHERE the
-      widening happens, not whether it happens;
-    * vLLM's ``head_dtype: float32`` is refused for generative runners in the pinned wheel
-      ("currently only supports pooling models"); its ``LogitsProcessor._get_logits`` runs the head
-      in model dtype and the sampler widens;
-    * the A19 reference oracle itself binds this region as ``ref.head_bf16``
-      (``common/reference.ref_head`` -> ``ref_mm``).
-    So the GEMM dtype is an INTERIOR fact of the region and rides the ``gemm_dtype`` pin; the
-    contract's frozen ``boundary_out_dtype`` describes what leaves it."""
+    """Compute vocabulary-head logits using the trainer's BF16 GEMM."""
     return mm_trainer(h, w)
 
 
 def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float, *, group=None):
-    """``ops/logprobs/logprobs_sm90/integration.sampled_logprobs`` -- the trainer's logprob chain at TP=1
-    (``model_utils._ix_try_rowinv_logprobs``, one chunk when T <= 1024). ``logits`` are the fp32 upcast
-    of the bf16 head output. Returns per-token logprobs [T] fp32 (target = next token). ``group`` is the
-    seam ``shard()`` fills at TP>1: ``logits`` are then this rank's contiguous vocab shard and the chain
-    runs its leaf tree over the group (the probe's reference gathers the full row)."""
+    """Compute sampled-token logprobs using the trainer's fixed log-softmax recipe."""
     from ...ops.logprobs import sampled_logprobs
 
     if targets is None:
@@ -554,26 +431,53 @@ def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, 
     return out.squeeze(0)
 
 
+@torch.no_grad()
+def compute_full_logprobs_for_check(
+    logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the trainer's full `[N, V]` logprob rows and exact fp32 temperature scalar."""
+    temperature_fp32 = torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
+    if temperature_fp32.ndim != 0:
+        raise ValueError(f"temperature must be a scalar, got shape={tuple(temperature_fp32.shape)}")
+    if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
+        raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
+    tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
+
+    from ...ops.logprobs import full_logprobs_for_check
+
+    return full_logprobs_for_check(tempered), temperature_fp32
+
+
+def compute_full_logprobs_for_check_shard(
+    logits_fp32: torch.Tensor,
+    temperature: float | torch.Tensor = 1.0,
+    *,
+    vocab_start_index: int,
+    vocab_end_index: int,
+    group,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This rank's `[N, V_local]` slice of the full logprob rows, plus the exact temperature scalar."""
+    temperature_fp32 = torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
+    if temperature_fp32.ndim != 0:
+        raise ValueError(f"temperature must be a scalar, got shape={tuple(temperature_fp32.shape)}")
+    if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
+        raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
+    tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
+    from ...ops.logprobs import full_logprobs_for_check_sharded
+
+    rows = full_logprobs_for_check_sharded(
+        tempered, vocab_start_index=vocab_start_index, vocab_end_index=vocab_end_index, group=group
+    )
+    return rows, temperature_fp32
+
+
 def lm_head_slice_identity(h: torch.Tensor) -> torch.Tensor:
     """``logprobs.lm_head_slice:identity``: the trainer scores every row, so the slice is the identity."""
     return h
 
 
 def mm_impl_id() -> str:
-    """The REGISTERED ``mm`` impl this process actually resolved, read off the installed object.
-
-    ``install_mm_cublaslt`` REPLACES the vendored ``matmul_persistent`` with a wrapper that runs the pinned
-    non-split-K cuBLASLt provider on the admitted (K,N) bf16 shapes and falls through to vLLM's
-    stock Triton kernel everywhere else -- which is exactly what ``ops/mm/_register.py`` declares
-    ``cublaslt_pinned`` to BE, so the fallthrough is inside that impl and not a second one. When the
-    install did not happen (flag off, extension unbuildable, every shape dropped fail-closed) the
-    process runs pure Triton and owes the OTHER registered id.
-
-    The wrapper stamps ``_isoexec_cublaslt`` on itself, so this is a LIVE PREDICATE over the
-    installed callable rather than a literal on the declaration -- the independence the
-    ``fingerprint:mm:*`` exemption asked for as its removal condition. A process whose precision
-    variant selected ``cublaslt_pinned`` but whose install failed now REFUSES instead of attesting
-    a provider it does not run."""
+    """The REGISTERED `mm` impl this process actually resolved, read off the installed object."""
     try:
         installed = getattr(_mm().matmul_persistent, "_isoexec_cublaslt", False)
         return "cublaslt_pinned" if installed else "triton_batch_invariant"
@@ -606,9 +510,7 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         else OpBinding(rms_plain, "eager_torch_rms", pins={"convention": "rms"})
     )
     e = {
-        # The impl id is READ off the installed provider (mm_impl_id), never written down here: the
-        # two registered `mm` impls are selected by whether install_mm_cublaslt succeeded, and a
-        # literal could attest cuBLASLt in a process running Triton.
+        # Read the actual GEMM provider ID so fallback execution is reported accurately.
         "mm": OpBinding(mm_trainer, mm_impl_id(), pins={"provider": "bi.matmul_persistent"}),
         "collectives.row_parallel": OpBinding(
             row_parallel_trainer, "pik_tree", pins={"leaves": PIK_LEAVES, "leaf_dtype": "bf16"}
@@ -628,12 +530,7 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         "rope.apply": OpBinding(
             rope_apply_eager, "eager", pins={"cos_sin_compute_dtype": "fp32", "mul_add_opmath": "bf16_three_rounds"}
         ),
-        # `kv_dtype` is pinned here for the same reason the engine's PagedAttentionBinding pins it:
-        # A36 puts the KV dtype on the `attention.core.*` ENTRY because the KV write lives inside
-        # the attention binding rather than being a stage of its own. The trainer has no paged
-        # cache, but it has the k/v this kernel reads, and they are bf16. Without the pin the
-        # trainer's record answered "nothing" to a constant the contract pins, which is a
-        # disagreement -- it was the sole content of the `attention.core.gqa:trainer_*` exemption.
+        # Record KV dtype on the attention binding that performs the cache write.
         "attention.core.gqa": OpBinding(
             attention_core_varlen,
             "varlen_custom",
@@ -661,11 +558,7 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         "moe.combine": OpBinding(
             combine_fixed_order, "pik_leaf_tree", pins={"order": "ascending_expert", "accum": "fp32"}
         ),
-        # The impl id is the REGISTERED one, never a description of the callable: it is compared
-        # by string equality against the manifest, and `ops/*/_register.py` declares exactly one
-        # impl for each of these three ops -- "eager". `bias_dropout_add_unfused` /
-        # `eager_shared_mlp` / `F.embedding` name no impl any op registers, so the attestation
-        # could never match the contract, on either side, for any deployment.
+        # Use registered implementation IDs so compatibility checks can identify the binding.
         "residual.add.attn": OpBinding(residual_add_megatron, "eager"),
         "residual.add.mlp": OpBinding(residual_add_megatron, "eager"),
         "embed.lookup": OpBinding(embed_lookup, "eager"),
@@ -689,18 +582,14 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         e["moe.route_mechanics"] = OpBinding(sigmoid_noaux_bias_select, "sigmoid_noaux_bias_select")
     elif routing - {"softmax_renorm"}:
         raise ValueError(f"mixed or unsupported router mechanics: {routing}")
-    # The arch selects; the engine reaches the same seam, so the two tables cannot fall out of step.
-    # `conv.short` and `gdn.core` are absent by design -- the engine subsumes the first and does not
-    # move the second, so check 3 compares the resolved selection instead (ops/_dispatch.resolved).
+    # Select the same architecture-specific recipe on both runtimes.
     from ...ops._dispatch import bind_arch_impls
 
     bind_arch_impls(e, cfg)
     return OpTable(e)
 
 
-# ======================================================================================================
-# the eager model == shard() at the trivial placement
-# ======================================================================================================
+# Build the eager host through the shared trivial-placement path.
 
 
 def _build_eager_model(
@@ -714,22 +603,7 @@ def _build_eager_model(
     scoring: str = "contracted",
     checks: bool = True,
 ) -> Stack:
-    """Meta-construct, bind the trainer OpTable, and run the ONE shard transform at the trivial
-    placement: ``shard(model, trivial_placement(side="trainer"), device, weights)``.
-
-    ``placement`` overrides the trivial one. It exists because two gates (``gate_tensor_parallel``,
-    ``gate_ep``) were already writing this function's three-line body out by hand in order to pass a
-    TP>1 / EP>1 placement to the same composition -- the same ``build_unified_model``, the same
-    ``trainer_op_table``, the same ``shard()``. A parameter is cheaper than a third transcription;
-    ``placement=None`` is byte-for-byte the call this function always made.
-
-    ``weights`` is a safetensors path/dir or an HF-keyed state dict. This host used to carry its own
-    ``materialize_and_load`` -- a second transcription of the dialect map, the packing recipes and
-    the value transforms, asserted to be bit-identical to ``shard()`` at TP=1 by a comment. It is
-    the same code now, so it cannot drift: ``shard()``'s reader reads whole tensors at the trivial
-    placement (every ``LocalSpec`` has ``dim is None`` or a full-extent range), applies the same
-    ``fp32 - 1.0`` transform and the same cast, and attaches the same packing hook.
-    ``install_trainer_kernels`` must have run."""
+    """Construct and load an eager model using the shared sharding path."""
     if not _INSTALLED:
         raise RuntimeError("call install_trainer_kernels(model_path) before _build_eager_model")
     from ..parallel import shard, trivial_placement
@@ -742,9 +616,7 @@ def _build_eager_model(
         weights=weights,
     )
     model.load_report = model.shard_report
-    # THE END OF INSTALL (see the Megatron host's twin). The eager host is the reference oracle, so
-    # its state is what a gate compares an engine's handshake AGAINST: `check(engine, handshake(oracle))`
-    # is the whole of gate_vllm_engine/gate_sglang_engine's composition half.
+    # Attach checks after all runtime bindings are final.
     from ...checks.handshake import attach, state_for
     from ...models import precision_for
     from ...models.precision import DEFAULT_VARIANT
@@ -780,4 +652,5 @@ __all__ = [
     "shared_expert_gate_score",
     "shared_expert_megatron",
     "combine_fixed_order",
+    "compute_full_logprobs_for_check",
 ]

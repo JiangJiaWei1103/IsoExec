@@ -156,7 +156,7 @@ reference.py        float64 oracle;  tests/  the gate battery (claim map in test
 ```
 
 The extension builds on first use into `$ISOEXEC_GDN_SM90_BUILD_DIR` (default
-`/mnt/local_storage/isoexec-gdn-sm90/build/<torch>-<abi>`), never inside the repository.
+under `TORCH_EXTENSIONS_DIR/isoexec/gdn-sm90`, with a user-cache fallback), never inside the repository.
 `ISOEXEC_GDN_SM90_BUILD_VERBOSE=1` prints the ptxas resource report (the kernels use 32-121 registers,
 no spills). sm_90a only; other architectures are rejected by the loader's gencode.
 

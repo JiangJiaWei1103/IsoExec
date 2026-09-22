@@ -1,9 +1,4 @@
-"""Stream logical Megatron weights into the family's declared HF packing layout.
-
-All ranks consume the existing TP/EP reshard stream; only rank zero copies weights to CPU and
-writes safetensors. At most one unfinished layer and one output shard are buffered on CPU.
-Writer errors are voted through the CPU Store after draining the collective stream.
-"""
+"""Stream logical Megatron weights into the family's declared HF packing layout."""
 
 from __future__ import annotations
 
@@ -152,14 +147,13 @@ def _vote_error(tag, error):
 
 
 def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3):
-    """Write a complete PP1 language-model export; install the HF index only after all shards."""
+    """Write a complete language-model export; install the HF index only after all shards."""
     from safetensors.torch import save_file
 
     from ... import api
     from ...schema import PlacementSpec
+    from ...sync.pp_gather import pipeline_gathered_weights
 
-    if model.placement.pp.size != 1:
-        raise ValueError("hf_export.placement.pp: only PP1 export is certified")
     writer = not dist.is_initialized() or dist.get_rank() == 0
     output = Path(output_dir)
     temp = None
@@ -214,7 +208,7 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3
                 side="engine",
             )
         )
-        for name, tensor in api.weights(model, dst=dst, synced_buffers=()):
+        for name, tensor in pipeline_gathered_weights(model, dst=dst, synced_buffers=()):
             if not writer or error:
                 continue
             try:

@@ -37,15 +37,55 @@ def isoexec_placement_spec(tp, ep=1, dp=1, *, side="trainer", etp=None):
 def validate_mesh(worker, mc, lora_config):
     if lora_config is not None:
         raise ValueError("trainer.enable_isoexec does not support trainer.policy.model.lora")
-    if mc.pipeline_model_parallel_size != 1 or mc.context_parallel_size != 1:
-        raise ValueError("trainer.enable_isoexec requires pipeline_model_parallel_size=1 and context_parallel_size=1")
+    # Qualify CP degree and model rows separately; only the supported two-rank layout is admitted.
+    cp = mc.context_parallel_size
+    if cp not in (1, 2):
+        raise ValueError(f"trainer.enable_isoexec admits context_parallel_size 1 or 2, got {cp!r}")
+    if cp == 2 and mc.expert_model_parallel_size != 1:
+        raise ValueError(
+            "trainer.enable_isoexec: context_parallel_size=2 with expert_model_parallel_size="
+            f"{mc.expert_model_parallel_size} is unqualified (expert dispatch under a CP-cut token set)"
+        )
+    # Weight synchronization and HF export gather the stages into a complete model stream.
     ep, tp = mc.expert_model_parallel_size, mc.tensor_model_parallel_size
     etp = mc.expert_tensor_parallel_size
     expected = tp if ep == 1 else 1
     if etp is not None and etp != expected:
         raise ValueError(f"expert_tensor_parallel_size={etp} must be {expected} for expert_model_parallel_size={ep}")
-    if ep > 1 and tp * mpu.get_data_parallel_world_size(with_context_parallel=False) != ep:
-        raise ValueError("expert_model_parallel_size must equal tensor_model_parallel_size * data_parallel_size")
+    if ep > 1:
+        # Validate expert-data-parallel replication against the qualified degrees.
+        from isoexec.runtimes.megatron.host import _topology_qualifying_declared
+        from isoexec.runtimes.parallel import expert_data_parallel_degree, expert_data_parallel_refusal
+
+        dp = mpu.get_data_parallel_world_size(with_context_parallel=False)
+        expert_dp = expert_data_parallel_degree(tp, dp, ep)
+        if expert_dp > 1:
+            refusal = expert_data_parallel_refusal(
+                expert_dp,
+                int(mpu.get_expert_data_parallel_world_size()),
+                torch.distributed.get_process_group_ranks(mpu.get_expert_model_parallel_group()),
+                torch.distributed.get_process_group_ranks(mpu.get_tensor_model_parallel_group()),
+                qualifying=_topology_qualifying_declared(),
+            )
+            if refusal:
+                raise ValueError(refusal)
+            print(
+                f"[ISOEXEC-TOPOLOGY] QUALIFYING expert data parallelism: tp={tp} dp={dp} ep={ep} expert_dp={expert_dp} "
+                f"ep_group={sorted(torch.distributed.get_process_group_ranks(mpu.get_expert_model_parallel_group()))} "
+                f"expert_dp_rank={int(mpu.get_expert_data_parallel_rank())}",
+                flush=True,
+            )
+
+
+def _context_parallel_axis():
+    """The live CP axis WITH its group at cp > 1 (the attention gather communicates on it); the
+    trivial axis otherwise, so a CP=1 placement is exactly what it was."""
+    from isoexec.schema import Axis
+
+    size = int(mpu.get_context_parallel_world_size())
+    if size == 1:
+        return Axis(1, 0, None)
+    return Axis(size, int(mpu.get_context_parallel_rank()), mpu.get_context_parallel_group())
 
 
 def validate_model_options(mc):
@@ -74,6 +114,12 @@ def validate_model_options(mc):
         if name == "recompute_num_layers":
             if not isinstance(value, int) or value < 1:
                 raise ValueError("megatron_config.transformer_config_kwargs.recompute_num_layers must be positive")
+        elif name == "sequence_parallel":
+            # Request IsoExec SP without enabling Megatron's separate SP gradient reductions.
+            if not isinstance(value, bool):
+                raise ValueError("megatron_config.transformer_config_kwargs.sequence_parallel must be a bool")
+            if value and mc.tensor_model_parallel_size < 2:
+                raise ValueError("sequence_parallel=true needs tensor_model_parallel_size >= 2 (SP shards over the TP group)")
         elif name not in DEFAULT_TRANSFORMER_CONFIG_KWARGS or value != DEFAULT_TRANSFORMER_CONFIG_KWARGS[name]:
             raise ValueError(
                 f"trainer.enable_isoexec does not support megatron_config.transformer_config_kwargs.{name}={value!r}"
@@ -137,8 +183,10 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         dp=dp_axis,
         pp=pp_axis,
         etp=tp_axis if ep == 1 else Axis(1, 0, None),
-        cp=Axis(int(mpu.get_context_parallel_world_size()), int(mpu.get_context_parallel_rank()), None),
+        cp=_context_parallel_axis(),
         host_groups=mpu_process_groups(),
+        # Honor the explicit IsoExec SP request rather than SkyRL's provider-model defaults.
+        sp=bool(mc.transformer_config_kwargs.get("sequence_parallel", False)),
     )
     pg_collection = placement.host_groups
     topo = HostTopology.from_placement(
@@ -174,9 +222,11 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     self._isoexec_placement = placement
     attested = {op: model.unified.ops[op].impl_id for op in model.unified.ops.op_ids()}
     self._isoexec_attested = dict(attested)
-    if self._rank == 0:
+    if self._rank == 0 or int(mpu.get_pipeline_model_parallel_world_size()) > 1:
+        # Every pipeline stage reports its own rows (the campaign checks that the stages tile the
+        # decoder); at PP=1 only rank 0 speaks, as before.
         logger.info(
-            f"[ISOEXEC-ISOEXEC] trainer host built: stage={model.stage} tp={tp} ep={ep} dp={dp} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
+            f"[ISOEXEC-ISOEXEC] trainer host built: stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
         )
         logger.info(f"[ISOEXEC-ISOEXEC] pg_collection {pg_collection_report(pg_collection)}")
         logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {len(attested)} op(s): {attested}")
@@ -245,6 +295,10 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
     worker.profiler = build_profiler_from_policy_cfg(worker.cfg)
     worker.empty_cuda_cache = model_section.megatron_config.empty_cuda_cache
     worker._set_expandable_segments(True)
+    if section == "policy" and training:
+        from .online_prescore import install_worker
+
+        install_worker(worker)
 
 
 def finish_optimizer_step(worker):

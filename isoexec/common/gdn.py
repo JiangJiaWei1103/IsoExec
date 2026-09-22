@@ -1,40 +1,4 @@
-"""``GDN``: the gated-delta-net mixer as one module with a written-out forward (design 00 section 2.2).
-
-For ``x [T, H]`` and a ``SequenceContext`` it computes::
-
-    q, k, v, z, beta, alpha = split_columns(mm(x, cat(q_w, k_w, v_w, z_w, beta_w, alpha_w)))  # ONE GEMM,
-                                                                                            # six column views
-    q, k, v = split(conv(cat(q, k, v), conv_w, cu_seqlens))    # ``conv.short`` bound (trainer / reference)
-    q, k, v = q.reshape(T, hk, dk), k.reshape(T, hk, dk), v.reshape(T, hv, dv)   # views either way
-    o       = core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size)   # [T, hv, dv]
-    y       = gated_norm(o, z.reshape(T, hv, dv), out_norm, eps)                   # [T, hv * dv]
-    out     = row_parallel(y, o_w)
-
-Ops: ``mm``, ``conv.short``, ``gdn.core`` (which owns ``gdn.l2norm`` and ``gdn.gating``: every
-shipped core normalizes and gates in-kernel, and a table that binds either separately is refused),
-``norms.gated_out`` and ``collectives.row_parallel`` (``mm`` when unbound). An engine table binds no
-``conv.short``: its ``gdn.core`` subsumes it, and the core receives q/k/v PRE-conv as the adjacent
-column views of the one in_proj GEMM, which is the layout its state machine consumes without a copy.
-``core`` is a plain attribute: an engine host replaces it with its cpr state-pool twin after
-``shard()``. Head counts and ``key_dim`` / ``value_dim`` are read at call time -- ``shard()``
-rewrites them after construction.
-
-The one-GEMM in_proj is bit-neutral by the ``mm`` region's own contract, not by argument: the
-batch-invariant kernel's K-reduction is fixed by ``BLOCK_SIZE_K`` and no split-K, so an output
-element does not depend on which columns share its launch (``ops/mm/mm_tiles.py`` certifies exactly
-this), and every cuBLASLt shape the census admits is admitted only after a bit compare against that
-kernel (``ops/mm/mm_cublaslt.py``). Six GEMMs or one, each column is the same function of ``x`` and
-its weight row. What changes is launches: one instead of six per GDN layer, two of which -- ``beta``
-and ``alpha`` at N = hv / TP -- had no census shape and ran the 128-wide-tile Triton kernel with
-124 of 128 columns masked.
-
-The operand itself is the six parameters' own storage when a build path installed
-``ops/mm/packed_proj.attach``'s hook: one ``[sum(N_i), H]`` buffer that every member's ``.data``
-points into, so the concatenation happens ONCE, at ``load()``, instead of on every forward.
-``packed_view`` above is what runs when it cannot -- no hook installed, a member re-pointed into a
-DDP bucket, a capture in progress -- and at the 9B it costs 24 ``aten::cat`` launches, 1.63 ms and
-~2.3 GiB of copies per forward. Same bytes reach ``mm`` either way; only who wrote them changes.
-"""
+"""Gated delta-network mixer with explicit projections, convolution, and recurrent operations."""
 
 from __future__ import annotations
 
@@ -65,9 +29,7 @@ class GDN(nn.Module):
         for t in gdn_vocabulary(ns, spec, cfg.hidden):
             role = t.name[len(ns) + len(".mixer.") :]
             self.register_parameter(role, nn.Parameter(torch.empty(t.shape, dtype=torch_dtype(t.dtype), device=device)))
-        #: The free-alias hook for the in_proj operand. ``None`` until a build path calls
-        #: ``ops/mm/packed_proj.attach``; it returns the ``[sum(N_i), H]`` buffer or ``None``, and
-        #: ``None`` means "``packed_view``", i.e. the literal per-forward ``cat``.
+        #: Use a verified packed projection alias, otherwise concatenate the live weights.
         self.packed_proj: Callable[[], torch.Tensor | None] | None = None
         self.bind(table)
 
@@ -97,14 +59,15 @@ class GDN(nn.Module):
         self.gated_norm = require(table, "norms.gated_out", f"{site}.out_norm")
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:
-        T = x.shape[0]
+        xc = self.tp_copy(x)
+        T = xc.shape[0]  # the seam's output: the whole stream, also under sequence parallelism
         hk, hv, dk, dv = self.hk, self.hv, self.dk, self.dv
         kd, vd = self.key_dim, self.value_dim
         weights = (self.q, self.k, self.v, self.z, self.beta, self.alpha)
         w = self.packed_proj() if self.packed_proj is not None else None
         if w is None:  # no hook installed, or the alias could not be verified this forward
             w = packed_view(*weights)
-        q, k, v, z, beta, alpha = split_columns(self.mm(self.tp_copy(x), w), weights)
+        q, k, v, z, beta, alpha = split_columns(self.mm(xc, w), weights)
         if self.conv is not None:
             qkv = self.conv(torch.cat([q, k, v], dim=-1), self.conv_w, seq.cu_seqlens)
             q = qkv[:, :kd].reshape(T, hk, dk)
@@ -121,12 +84,7 @@ class GDN(nn.Module):
     packed_proj_name = "in_proj_packed"
 
     def packed_proj_roles(self) -> tuple[str, ...]:
-        """The in_proj members, in the order ``packed_view`` concatenates them.
-
-        Read by ``ops/mm/packed_proj.attach`` (duck-typed; ``common/`` may not import ``ops/``). The
-        order IS the layout: ``split_columns`` reads the same tuple back off the GEMM output, and an
-        engine's fused core consumes ``q|k|v`` as adjacent column views of it.
-        """
+        """The in_proj members, in the order `packed_view` concatenates them."""
         return ("q", "k", "v", "z", "beta", "alpha")
 
     def describe(self) -> dict[str, str]:

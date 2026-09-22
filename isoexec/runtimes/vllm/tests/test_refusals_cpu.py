@@ -1,25 +1,11 @@
-"""L0 (CPU): the unified-model vLLM host's install-time refusals against a namespace-shaped vLLM
-config, and the RunConfig derivation.
-
-The FIELD NAMES this function reads are checked against the real wheel classes by
-``test_refusal_fields_cpu.py``; this file checks the LOGIC -- which deployments are refused,
-which are admitted, and with what message.
-
-Two properties the namespace fixture encodes on purpose:
-
-* it carries NO ``enforce_eager``. The capture regime is derived from
-  ``compilation_config.cudagraph_mode`` alone (M7 V13), which is what vLLM's runner dispatches on and
-  what ``VllmConfig.__post_init__`` folds ``enforce_eager`` into before either is read.
-* it carries every field the function reads, with no ``None`` stand-ins for objects that vLLM always
-  builds. ``install_refusals`` reads plain attributes and no ``getattr`` default, so a fixture that
-  omitted one would raise here -- which is the point.
-"""
+"""CPU tests for vLLM configuration compatibility and execution-mode resolution."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+import isoexec.runtimes.vllm.wrapper as wrapper_module
 from isoexec.runtimes.vllm.wrapper import (
     ADMITTED_LOGPROBS_MODE,
     AUX_HIDDEN_STATE_SPEC_METHODS,
@@ -93,11 +79,15 @@ def _vc(cudagraph_mode="NONE", **over):
         cache_config=cache_config,
         parallel_config=parallel_config,
         scheduler_config=scheduler_config,
-        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(name=cudagraph_mode)),
+        compilation_config=SimpleNamespace(
+            mode=0, cudagraph_mode=SimpleNamespace(name=cudagraph_mode),
+            pass_config=SimpleNamespace(enable_sp=False, sp_min_token_num=None, fuse_gemm_comms=False),
+        ),
         structured_outputs_config=SimpleNamespace(backend="auto"),
         lora_config=None,
         kv_transfer_config=None,
         speculative_config=None,
+        use_v2_model_runner=False,
     )
     for k, v in over.items():
         obj, attr = k.split(".")
@@ -128,6 +118,44 @@ def test_clean_config_admits():
     assert install_refusals(_vc(), _rc()) == []  # cfg omitted: still admits a deployment with no DP, no spec
 
 
+def test_full_distribution_output_is_explicit_and_tp_needs_every_rank_gathered(monkeypatch):
+    vc = _vc(**{"model_config.max_logprobs": -1})
+    assert any("max_logprobs=-1" in reason for reason in install_refusals(vc, _rc(), CFG_ATTENTION_ONLY))
+
+    vc.additional_config = {"isoexec": {"full_distribution_comparison": True}}
+    assert install_refusals(vc, _rc(), CFG_ATTENTION_ONLY) == []
+
+    # TP>1: the sampler hook serves the LogitsProcessor's gathered row, so every rank must hold it.
+    vc.parallel_config.tensor_parallel_size = 2
+    vc.parallel_config.world_size = 2
+    rc = _rc(placement=PlacementSpec(tp=2, ep=1, dp=1, leaves=8, side="engine", etp=2))
+    monkeypatch.setattr(wrapper_module, "logits_gather_mode", lambda: "all_gather")
+    assert install_refusals(vc, rc, CFG_ATTENTION_ONLY) == []
+    for mode in ("gather", "unavailable"):
+        monkeypatch.setattr(wrapper_module, "logits_gather_mode", lambda mode=mode: mode)
+        reasons = install_refusals(vc, rc, CFG_ATTENTION_ONLY)
+        assert any("requires the LogitsProcessor to all-gather" in reason and repr(mode) in reason for reason in reasons)
+    # Action-mode (sampled-only) deployments never needed the gathered row: TP>1 stays admitted.
+    vc.additional_config = {}
+    vc.model_config.max_logprobs = 20
+    monkeypatch.setattr(wrapper_module, "logits_gather_mode", lambda: "gather")
+    assert install_refusals(vc, rc, CFG_ATTENTION_ONLY) == []
+
+
+def test_logits_gather_mode_reports_unavailable_without_vllm(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def refuse_vllm(name, *args, **kwargs):
+        if name == "vllm.platforms" or name.startswith("vllm.platforms"):
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", refuse_vllm)
+    assert wrapper_module.logits_gather_mode() == "unavailable"
+
+
 def test_run_config_derivation():
     rc = run_config_from_vllm(_vc())
     assert rc.profile_variant == "cpr"
@@ -152,6 +180,7 @@ def test_capture_regime_maps_every_vllm_cudagraph_mode():
     "over, needle",
     [
         ({"vc.lora_config": object()}, "A31"),
+        ({"vc.use_v2_model_runner": True}, "Model Runner V2"),
         ({"vc.kv_transfer_config": object()}, "KV connector"),
         ({"model_config.logprobs_mode": "processed_logprobs"}, "AFTER the logit processors"),
         ({"model_config.logprobs_mode": "processed_logits"}, "AFTER the logit processors"),
@@ -162,7 +191,6 @@ def test_capture_regime_maps_every_vllm_cudagraph_mode():
         ({"cache_config.cache_dtype": "fp8"}, "A36"),
         ({"cache_config.cache_dtype": "nvfp4"}, "A36"),
         ({"model_config.dtype": torch.float16}, "A36"),
-        ({"parallel_config.pipeline_parallel_size": 2}, "pipeline parallel"),
         ({"parallel_config.world_size": 2}, "worker world"),
         ({"parallel_config.enable_expert_parallel": True}, "expert parallelism"),
         ({"parallel_config.enable_eplb": True}, "expert parallelism"),
@@ -177,11 +205,7 @@ def test_each_refusal(over, needle):
 
 
 def test_the_processed_modes_are_exactly_the_wheels_non_raw_ones():
-    """Named by literal because the pinned wheel has no ``PROCESSED_LOGPROBS_MODES`` to import.
-
-    If a wheel bump adds a mode, this fails rather than letting the new mode through the ``elif``
-    that only says "not a logprob".
-    """
+    """Check processed logprob modes explicitly when the installed wheel exports no shared constant."""
     model = pytest.importorskip("vllm.config.model", reason="the literal is a claim about the pinned wheel")
     import typing
 
@@ -190,12 +214,7 @@ def test_the_processed_modes_are_exactly_the_wheels_non_raw_ones():
 
 
 def test_the_blanket_logit_processor_refusal_is_gone():
-    """V11: under ``raw_logprobs`` a processor changes which token is SAMPLED, not what is REPORTED.
-
-    The sampled token is an input to the trainer, not a number it has to reproduce. Only the grammar
-    bitmask -- applied to ``logits`` in the runner, before the sampler -- corrupts the returned
-    logprob, and it is refused on its own.
-    """
+    """Raw logprobs must remain independent of sampling-only logit processors."""
     vc = _vc()
     vc.model_config.logits_processors = ["my.pkg.MyLogitsProcessor"]
     assert install_refusals(vc, _rc(), CFG_HYBRID_MOE) == []
@@ -217,11 +236,7 @@ def _non_gdn_refusals(out):
 
 
 def test_the_mamba_lattice_conditions_on_prefix_caching():
-    """V11's headline reversal, and the two conditions it comes with.
-
-    The GDN state machine's answer is filtered out here and asserted separately below: it depends on
-    which GDN kernel composition the process is configured for, and this test is about the lattice.
-    """
+    """Validate the Mamba cache layout required by prefix caching."""
     assert _non_gdn_refusals(install_refusals(_prefix_cached(), _rc(), CFG_HYBRID_MOE)) == []
     # chunked prefill on its own, no prefix caching: no lattice condition applies at all.
     chunked_only = _vc(**{"scheduler_config.enable_chunked_prefill": True})
@@ -237,19 +252,8 @@ def test_the_mamba_lattice_conditions_on_prefix_caching():
 
 
 def test_the_gdn_state_machine_still_owns_prefix_caching_over_gdn_rows(monkeypatch):
-    """``install_refusals`` no longer refuses the FEATURE; it asks the state machine, and forwards.
-
-    Before V11 this call passed ``enable_prefix_caching: False`` as a literal, so the state machine
-    was never actually asked. It is asked now, and its answer depends on the GDN composition:
-
-    * cpr (the default) redefines ``ssm_state[slot]`` as the state at the last CHUNK BOUNDARY, which
-      a reused prefix does not land on -- refused;
-    * recurrent + native kernels + native state resumes from vLLM's own state blocks at any token
-      boundary -- admitted.
-    """
-    # A third composition exists (ops/gdn/gdn_sm90, which the arch selects on sm90) and refuses both
-    # ISOEXEC_GDN_KERNEL=recurrent and ISOEXEC_GDN_NATIVE_STATE=1 by name; the module fixture holds it
-    # off. Its own refusals are pinned by ops/gdn/gdn_sm90/tests/test_gdn_sm90_state_cpu.py.
+    """Delegate GDN prefix-cache compatibility to the recurrent state implementation."""
+    # Isolate the alternative GDN composition from the SM90-only configuration in this fixture.
     monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
     monkeypatch.setenv("ISOEXEC_GDN_CHUNKED_PREFILL", "1")
     cpr = install_refusals(_prefix_cached(), _rc(), CFG_HYBRID_MOE)
@@ -262,15 +266,63 @@ def test_the_gdn_state_machine_still_owns_prefix_caching_over_gdn_rows(monkeypat
 
 
 def test_prefix_caching_over_attention_only_rows_needs_no_mamba_lattice(monkeypatch):
-    """No GDN rows: no state to resume, no lattice to pick, and the GDN state machine is not asked.
-
-    Under cpr -- the composition that refuses prefix caching for a hybrid model -- an attention-only
-    model is still admitted, which is what makes the attention-only tiny the first checkpoint the
-    prefix-cache L3 case lands on.
-    """
+    """Attention-only prefix caching must not require a GDN state layout."""
     monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
     vc = _vc(**{"cache_config.enable_prefix_caching": True})
     assert install_refusals(vc, _rc(), CFG_ATTENTION_ONLY) == []
+
+
+def _cfg_rows(n: int, *, tied: bool = False) -> ModelConfig:
+    """An ``n``-row attention-only config (pipeline stages are planned over decoder rows)."""
+    row = (Attn(num_q_heads=4, num_kv_heads=2, head_dim=8, rope_theta=10000.0), Mlp(intermediate_size=16))
+    return ModelConfig(model_id="tiny", hidden=32, vocab=128, padded_vocab=128, tied_head=tied, layers=(row,) * n)
+
+
+def _pp(pp: int, *, tp: int = 1, world: int | None = None, **over):
+    return _vc(
+        **{
+            "parallel_config.pipeline_parallel_size": pp,
+            "parallel_config.tensor_parallel_size": tp,
+            "parallel_config.world_size": tp * pp if world is None else world,
+            **over,
+        }
+    )
+
+
+def test_engine_pipeline_parallel_is_admitted_as_a_stage_partition():
+    assert install_refusals(_pp(2), _rc(), _cfg_rows(4)) == []
+    assert install_refusals(_pp(4), _rc(), _cfg_rows(4)) == []
+
+
+def test_engine_pipeline_parallel_refuses_what_a_stage_cut_cannot_express():
+    tied = install_refusals(_pp(2), _rc(), _cfg_rows(4, tied=True))
+    assert any("A40" in r and "tied" in r for r in tied), tied
+    too_many = install_refusals(_pp(3), _rc(), _cfg_rows(2))
+    assert any("exceeds the model's 2 decoder rows" in r for r in too_many), too_many
+    unknown_rows = install_refusals(_pp(2), _rc())  # cfg omitted: the stages cannot be planned
+    assert any("plans its stages from the model's rows" in r for r in unknown_rows), unknown_rows
+    draft = install_refusals(_pp(2, **{"vc.speculative_config": _spec()}), _rc(), _cfg_rows(4))
+    assert any("speculative decoding under engine pipeline parallel" in r for r in draft), draft
+
+
+def test_the_worker_world_is_tp_times_pp():
+    short = install_refusals(_pp(2, world=1), _rc(), _cfg_rows(4))
+    assert any("must be exactly TP x PP (1 x 2)" in r for r in short), short
+    long = install_refusals(_pp(2, world=4), _rc(), _cfg_rows(4))
+    assert any("must be exactly TP x PP (1 x 2)" in r for r in long), long
+
+
+def test_the_host_declares_pipeline_support_the_way_vllm_asks_for_it():
+    """``supports_pp`` on the class, a ``make_empty_intermediate_tensors`` attribute and a ``forward``
+    that accepts ``intermediate_tensors`` (vllm/model_executor/models/interfaces.py::supports_pp)."""
+    import inspect
+
+    from isoexec.runtimes.vllm.wrapper import UnifiedModelVLLMHybridWrapper, UnifiedModelVLLMWrapper
+
+    for cls in (UnifiedModelVLLMWrapper, UnifiedModelVLLMHybridWrapper):
+        assert cls.supports_pp is True
+        assert callable(getattr(cls, "make_empty_intermediate_tensors"))
+        assert "intermediate_tensors" in inspect.signature(cls.forward).parameters
 
 
 def test_speculative_decoding_is_refused_over_gdn_rows_and_admitted_without_them():
@@ -296,14 +348,23 @@ def test_engine_data_parallel_refuses_for_two_different_reasons():
     moe = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_HYBRID_MOE)
     assert any("fixed-order" in r for r in moe), moe
     dense = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_ATTENTION_ONLY)
-    assert any("no L3" in r for r in dense), dense
+    assert any("ISOEXEC_ENGINE_DENSE_DP" in r for r in dense), dense
+
+
+def test_dense_engine_data_parallel_is_admitted_only_with_the_declared_flag(monkeypatch):
+    monkeypatch.setenv("ISOEXEC_ENGINE_DENSE_DP", "1")
+    dense = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_ATTENTION_ONLY)
+    assert not any("A8" in r for r in dense), dense
+    # The flag never admits MoE under DP: the expert combine order is not fixed across replicas.
+    moe = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_HYBRID_MOE)
+    assert any("fixed-order" in r for r in moe), moe
+    monkeypatch.delenv("ISOEXEC_ENGINE_DENSE_DP")
+    refused = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), CFG_ATTENTION_ONLY)
+    assert any("A8" in r for r in refused), refused
 
 
 def test_async_scheduling_is_not_read_at_all():
-    """V12: it reorders when the scheduler builds the next step's input, not what a kernel computes.
-
-    The fixture's ``scheduler_config`` has no ``async_scheduling`` attribute, so a read would raise.
-    """
+    """Async scheduling must not alter numerical compatibility checks."""
     vc = _vc()
     assert not hasattr(vc.scheduler_config, "async_scheduling")
     assert install_refusals(vc, _rc(), CFG_HYBRID_MOE) == []
@@ -314,13 +375,13 @@ def test_run_config_refusals():
         "placement.tp" in r
         for r in install_refusals(_vc(), _rc(placement=PlacementSpec(tp=2, ep=1, dp=1, leaves=8, side="engine", etp=2)))
     )
-    assert any(
-        "EP>1" in r
-        for r in install_refusals(_vc(), _rc(placement=PlacementSpec(tp=1, ep=2, dp=1, leaves=8, side="engine", etp=1)))
-    )
+    # EP on this host is its own dispatch over the engine's DP ranks: an EP degree that is not
+    # DP x TP (here 2 over a single DP rank), on a model whose rows are unknown, refuses twice.
+    reasons = install_refusals(_vc(), _rc(placement=PlacementSpec(tp=1, ep=2, dp=1, leaves=8, side="engine", etp=1)))
+    assert any("must equal data_parallel_size x tensor_parallel_size" in r for r in reasons)
+    assert any("needs a model with MoE rows" in r for r in reasons)
     assert any("host" in r for r in install_refusals(_vc(), _rc(host="sglang")))
-    # A RunConfig pinned against a different deployment than the engine actually resolved. The
-    # comparison is regime-vs-regime now (both sides off `cudagraph_mode`), not regime-vs-enforce_eager.
+    # Reject differences between requested and resolved engine settings.
     assert any(
         "disagrees with the regime this engine resolved" in r
         for r in install_refusals(_vc(cudagraph_mode="FULL_DECODE_ONLY"), _rc(capture_regime="none"))
@@ -332,13 +393,7 @@ def test_run_config_refusals():
 
 
 def test_full_capture_is_admitted():
-    """The veto this whole change exists to lift.
-
-    A non-eager build used to collect TWO refusals unconditionally -- "phase 1 of the unified-model
-    host is enforce_eager only" and "capture_regime='cudagraph'; phase 1 admits only 'none'" -- so no
-    vLLM configuration whatsoever could host the model with graphs. FULL / FULL_DECODE_ONLY need no
-    compilation, so the captured graph replays the instruction stream the eager pass emitted.
-    """
+    """Allow supported full CUDA graph capture."""
     for mode in ("FULL", "FULL_DECODE_ONLY"):
         vc = _vc(cudagraph_mode=mode)
         rc = run_config_from_vllm(vc)
@@ -347,12 +402,7 @@ def test_full_capture_is_admitted():
 
 
 def test_piecewise_capture_is_refused_for_the_compiler_not_the_capture():
-    """PIECEWISE is the one mode refused, and for a numerics reason rather than a phase one.
-
-    vLLM: "piecewise cudagraphs require piecewise compilation (mode=VLLM_COMPILE and non-empty
-    splitting_ops), full cudagraphs are supported with and without compilation". VLLM_COMPILE puts
-    Inductor between the contracted op bindings and the GPU.
-    """
+    """Reject piecewise capture because it changes the compiler's numerical path."""
     for mode in ("PIECEWISE", "FULL_AND_PIECEWISE"):
         vc = _vc(cudagraph_mode=mode)
         rc = run_config_from_vllm(vc)
@@ -367,14 +417,7 @@ def test_eager_is_still_admitted():
 
 
 def test_no_enforce_eager_is_read_off_the_config():
-    """M7 V13: the regime comes from ``cudagraph_mode`` ONLY.
-
-    The cross-check this replaced (``enforce_eager != (regime == 'none')``) compared a value against
-    itself: ``capture_regime_from_vllm`` had already derived the regime from the mode vLLM resolved,
-    and vLLM resolves ``enforce_eager=True`` into ``cudagraph_mode=NONE`` before either read. These
-    configs have no ``enforce_eager`` attribute at all, so a surviving read raises ``AttributeError``
-    rather than quietly defaulting to the old answer.
-    """
+    """Derive capture mode from the resolved CUDA graph configuration."""
     for mode, regime in (("NONE", "none"), ("FULL_DECODE_ONLY", "full"), ("FULL", "full")):
         vc = _vc(cudagraph_mode=mode)
         assert not hasattr(vc.model_config, "enforce_eager")
@@ -423,3 +466,145 @@ def test_engine_kwargs_pass_prefix_caching_and_chunked_prefill_through():
 def test_refusals_accumulate():
     out = install_refusals(_vc(**{"vc.lora_config": object(), "model_config.logprobs_mode": "processed_logits"}), _rc())
     assert len(out) >= 2
+
+
+# --- engine expert parallelism OWNED by this host, over the engine's DP ranks ---------------------------
+
+
+def _moe_only_cfg() -> ModelConfig:
+    from isoexec.schema import Attn, Mlp
+
+    attn = Attn(num_q_heads=4, num_kv_heads=2, head_dim=8, rope_theta=10000.0)
+    return ModelConfig(
+        model_id="tiny", hidden=32, vocab=128, padded_vocab=128,
+        layers=((attn, Mlp(intermediate_size=16, num_experts=4, top_k=2)),),
+    )
+
+
+def _ep_vc(**over):
+    base = {
+        "parallel_config.data_parallel_size": 2,
+        "model_config.is_moe": True,
+        "vc.additional_config": {"isoexec": {"engine_ep": 2}},
+    }
+    base.update(over)
+    return _vc(**base)
+
+
+def _ep_rc(ep=2, dp=2, tp=1):
+    return _rc(placement=PlacementSpec(tp=tp, ep=ep, dp=dp, leaves=8, side="engine", etp=1 if ep > 1 else tp))
+
+
+def test_run_config_carries_the_owned_engine_ep_degree():
+    rc = wrapper_module.run_config_from_vllm(_ep_vc())
+    assert (rc.placement.ep, rc.placement.dp, rc.placement.tp, rc.placement.etp) == (2, 2, 1, 1)
+    plain = wrapper_module.run_config_from_vllm(_vc(**{"parallel_config.data_parallel_size": 2}))
+    assert (plain.placement.ep, plain.placement.dp) == (1, 1), "dense DP replicas stay independent placements"
+
+
+def test_data_parallel_over_moe_is_admitted_only_with_this_hosts_expert_parallelism():
+    assert install_refusals(_ep_vc(), _ep_rc(), _moe_only_cfg()) == []
+    # without the owned EP the old refusal stands, and it now says what would lift it
+    reasons = install_refusals(_vc(**{"parallel_config.data_parallel_size": 2}), _rc(), _moe_only_cfg())
+    assert any("non-fixed-order" in r and "engine_ep = DP x TP = 2" in r for r in reasons)
+    # vLLM must classify the checkpoint as MoE, or its DP cores run independently
+    reasons = install_refusals(_ep_vc(**{"model_config.is_moe": False}), _ep_rc(), _moe_only_cfg())
+    assert any("does not classify this checkpoint as MoE" in r for r in reasons)
+    # vLLM's OWN expert parallelism stays refused even next to ours
+    reasons = install_refusals(_ep_vc(**{"parallel_config.enable_expert_parallel": True}), _ep_rc(), _moe_only_cfg())
+    assert any("vLLM's own expert parallelism is refused" in r for r in reasons)
+
+
+@pytest.mark.parametrize(
+    "over, rc, needle",
+    [
+        ({"parallel_config.data_parallel_size": 1}, (2, 1, 1), "must equal data_parallel_size x tensor_parallel_size"),
+        ({"parallel_config.pipeline_parallel_size": 2, "parallel_config.world_size": 2}, (2, 2, 1), "under pipeline stages"),
+        ({"vc.speculative_config": SimpleNamespace(method="eagle", num_speculative_tokens=3)}, (2, 2, 1), "speculative decoding has no gate"),
+        ({"cache_config.enable_prefix_caching": True}, (2, 2, 1), "qualified without prefix caching"),
+    ],
+)
+def test_owned_engine_expert_parallelism_refuses_what_it_has_no_gate_for(over, rc, needle):
+    reasons = install_refusals(_ep_vc(**over), _ep_rc(*rc), _moe_only_cfg())
+    assert any(needle in r for r in reasons), (needle, reasons)
+
+
+def test_owned_engine_expert_parallelism_admits_vllms_default_chunked_prefill():
+    """I06-a01 refused itself: chunked prefill is the V1 default every qualified deployment runs with."""
+    assert install_refusals(_ep_vc(**{"scheduler_config.enable_chunked_prefill": True}), _ep_rc(), _moe_only_cfg()) == []
+
+
+def test_owned_engine_expert_parallelism_is_eager_only_and_needs_moe_rows():
+    reasons = install_refusals(_ep_vc(cudagraph_mode="FULL_DECODE_ONLY"), _ep_rc(), _moe_only_cfg())
+    assert any("qualified eager only" in r for r in reasons)
+    reasons = install_refusals(_ep_vc(), _ep_rc(), CFG_ATTENTION_ONLY)
+    assert any("needs a model with MoE rows" in r for r in reasons)
+
+
+def test_the_live_ep_group_must_be_dp_major_tp_minor():
+    check = wrapper_module.engine_ep_rank_refusal
+    assert check(2, 2, 1, dp_rank=1, tp_rank=0, ep_world=2, ep_rank=1) is None
+    assert check(4, 2, 2, dp_rank=1, tp_rank=1, ep_world=4, ep_rank=3) is None
+    assert "must equal" in check(2, 1, 1, dp_rank=0, tp_rank=0, ep_world=1, ep_rank=0)
+    assert "live EP group has world 4" in check(2, 2, 1, dp_rank=0, tp_rank=0, ep_world=4, ep_rank=0)
+    # a TP-major group would give DP rank 1 / TP rank 0 the EP rank 1 instead of 2
+    assert "DP-major, TP-minor" in check(4, 2, 2, dp_rank=1, tp_rank=0, ep_world=4, ep_rank=1)
+
+
+def _fake_vllm_groups(monkeypatch, *, tp=(1, 0), dp=(2, 1), ep=(2, 1)):
+    """``vllm.distributed`` stand-in: three group coordinators with the fields the host reads."""
+    import sys
+    import types
+
+    def group(world, rank):
+        return SimpleNamespace(world_size=world, rank_in_group=rank, device_group=object(), ranks=list(range(world)))
+
+    fake = types.ModuleType("vllm.distributed")
+    fake.get_tp_group = lambda: group(*tp)
+    fake.get_dp_group = lambda: group(*dp)
+    fake.get_ep_group = lambda: group(*ep)
+    parent = sys.modules.get("vllm") or types.ModuleType("vllm")
+    monkeypatch.setitem(sys.modules, "vllm", parent)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", fake)
+
+
+def _ep_host(cfg=None):
+    """Just enough of the wrapper to run its placement builder unbound."""
+    cls = next(
+        c for c in vars(wrapper_module).values()
+        if isinstance(c, type) and "_expert_parallel_placement" in vars(c)
+    )
+    host = SimpleNamespace(cfg=cfg or _moe_only_cfg())
+    host.cfg_experts = lambda: cls.cfg_experts(host)
+    return cls, host
+
+
+def test_the_live_expert_parallel_placement_is_vllms_ep_group(monkeypatch, capsys):
+    from isoexec.schema import Axis
+
+    _fake_vllm_groups(monkeypatch)
+    cls, host = _ep_host()
+    spec = PlacementSpec(tp=1, ep=2, dp=2, leaves=8, side="engine", etp=1)
+    placement = cls._expert_parallel_placement(host, spec, Axis(1, 0, None))
+    assert (placement.ep.size, placement.ep.rank, placement.dp.size, placement.dp.rank) == (2, 1, 2, 1)
+    assert placement.tp.size == 1 and placement.etp.size == 1 and placement.ep.group is not None
+    line = capsys.readouterr().out
+    assert "[ISOEXEC-ENGINE-EP] OWNER" in line and "ep_rank=1 ep=2 dp_rank=1 dp=2" in line and "experts=[2,4) of=4" in line
+
+
+def test_the_live_expert_parallel_placement_refuses_a_group_it_cannot_number(monkeypatch):
+    from isoexec.runtimes.vllm.bindings import BindingError
+    from isoexec.schema import Axis
+
+    cls, host = _ep_host()
+    spec = PlacementSpec(tp=1, ep=2, dp=2, leaves=8, side="engine", etp=1)
+    _fake_vllm_groups(monkeypatch, ep=(4, 1))
+    with pytest.raises(BindingError, match="live EP group has world 4"):
+        cls._expert_parallel_placement(host, spec, Axis(1, 0, None))
+    _fake_vllm_groups(monkeypatch, dp=(2, 0), ep=(2, 1))
+    with pytest.raises(BindingError, match="DP-major, TP-minor"):
+        cls._expert_parallel_placement(host, spec, Axis(1, 0, None))
+    # three owners cannot split four experts evenly
+    _fake_vllm_groups(monkeypatch, dp=(3, 1), ep=(3, 1))
+    with pytest.raises(BindingError, match="do not divide"):
+        cls._expert_parallel_placement(host, PlacementSpec(tp=1, ep=3, dp=3, leaves=8, side="engine", etp=1), Axis(1, 0, None))

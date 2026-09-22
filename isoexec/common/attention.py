@@ -1,38 +1,4 @@
-"""``Attention``: the softmax-GQA mixer as one module with a written-out forward (design 00
-section 2.2).
-
-For ``x [T, H]`` (the normed residual) and a ``SequenceContext`` it computes::
-
-    q, k, v = mm(x, q_w).view(T, hq, d), mm(x, k_w).view(T, hk, d), mm(x, v_w).view(T, hk, d)
-    gate    = mm(x, gate_w).view(T, hq, d)                     # spec.out_gate is not None
-    q, k    = qk_norm(q, q_norm, eps), qk_norm(k, k_norm, eps)
-    q, k    = rope(q, k, seq.rope_freqs, style, rotary_dim, seq)  # the forward's angle table, once
-    o       = core(q, k, v, cu_seqlens, seq.max_q, scale)      # [T, hq, d]
-    o       = attn_gate(o, gate)                               # spec.out_gate is not None
-    out     = row_parallel(o.reshape(T, -1), o_w)
-
-Ops: ``mm``, ``norms.qk``, ``rope.apply``, ``attention.core.gqa``, ``attention.gate``,
-``collectives.row_parallel`` (``mm`` when the table binds no row-parallel region) and
-``collectives.tp_copy``. ``core`` is a plain attribute: an engine host replaces it with its paged
-twin (``mixer.core = binding``) after ``shard()``. Head counts are read at call time -- ``shard()``
-rewrites them after construction.
-
-TWO per-module WIRES, both ``identity`` unless a placement installs them, so at TP=1 this forward is
-the aten graph it has always been:
-
-* ``tp_copy`` -- identity forward, SUM over the TP group in the backward. The four projections are
-  COLUMN-parallel, so each rank's ``dx = dy_local @ W_local`` is one term of a sum over the column
-  blocks, and nothing summed those terms before M4. It is applied ONCE to ``x`` rather than per
-  projection: autograd accumulates all four partials into ``xc`` before the single tree runs.
-* ``kv_gather`` -- installed by ``shard_meta`` on a TRAINER row whose declared kv-head count is below
-  the TP degree (decision 1: the k/v projections are split finer than a head and the head's
-  activation is gathered back from the ranks that share it). Engines replicate the head instead and
-  keep ``identity``.
-
-The attention scale is ``1 / sqrt(head_dim)``. It was a ``ScaleLaw`` field with four spellings; every
-shipped model uses the one, and a model that needed another would need the kernel change to go with
-it.
-"""
+"""Softmax grouped-query attention with explicit projection, cache, and output operations."""
 
 from __future__ import annotations
 
@@ -93,9 +59,11 @@ class Attention(nn.Module):
             self.attn_gate = require(table, "attention.gate", f"{site}.out_gate")
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:
-        T = x.shape[0]
         hq, hk, d = self.num_q_heads, self.num_kv_heads, self.head_dim
         xc = self.tp_copy(x)
+        # The token count the mixer works on is the seam's OUTPUT: under sequence parallelism the
+        # input is this rank's chunk and ``tp_copy`` is the sequence all-gather.
+        T = xc.shape[0]
         w = self.packed_proj() if self.packed_proj is not None else None
         if w is None:  # no hook installed, a kv_gather seam, or the alias could not be verified
             q = self.mm(xc, self.q).view(T, hq, d)
@@ -133,18 +101,7 @@ class Attention(nn.Module):
         return (self.q, self.k, self.v) if self.gate is None else (self.q, self.k, self.v, self.gate)
 
     def packed_proj_roles(self) -> tuple[str, ...]:
-        """The member attribute names, or ``()`` for "do not pack this row".
-
-        Read by ``ops/mm/packed_proj.attach`` (duck-typed; ``common/`` may not import ``ops/``).
-
-        ``()`` when ``kv_gather`` is installed. ``shard_meta`` installs it on a TRAINER row whose
-        declared kv-head count is below the TP degree (decision 1): the k and v column blocks are
-        then SUB-HEAD, and an all-gather has to run between the projection and the qk-norm that
-        consumes k. A fused GEMM would have to slice those two blocks back out and make them
-        contiguous for the collective -- two copies of the k/v activations bought with one saved
-        launch -- so those rows keep their four GEMMs. Every other row (TP <= kv heads, and every
-        engine, which replicates the kv head rather than splitting it) packs.
-        """
+        """Return projection roles eligible for packing; exclude projections requiring KV gathering."""
         if self.kv_gather is not identity:
             return ()
         return ("q", "k", "v") if self.gate is None else ("q", "k", "v", "gate")

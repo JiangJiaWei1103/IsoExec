@@ -1,17 +1,4 @@
-"""Forward of the deterministic absorbed-MLA op on SM90 (derived from DeepSeek FlashMLA, MIT).
-
-Numerical program (DESIGN.md, role-free): every query row at logical position ``p`` reduces KV segments of
-``seg_tokens`` anchored at key 0, ``[k*SEG, min((k+1)*SEG, p+1))``, merged by the canonical balanced tree; a row
-with one segment rounds its leaf directly. Nothing about the request (prompt length, chunk, batch, phase)
-selects the program, so a token's output is bitwise the same in prefill, chunked prefill, decode and the trainer.
-Execution (how a tree is cut into work items, which worker runs an item, in which order, the combine worker shape)
-is free and exposed through ``exec_override`` for the relation tests.
-
-Kernels (``csrc/fwd``): the plan kernel cuts every row block's tree into runs of segments aligned to tree nodes and
-orders them; the leaf kernel is FlashMLA's SM90 dense worker walking a run's segments and folding them in place with
-the tree's merges; the combine kernel merges the published nodes of the trees that were split.
-All three are compiled with one flag profile, which is part of the op identity.
-"""
+"""Forward of the deterministic absorbed-MLA op on SM90 (derived from DeepSeek FlashMLA, MIT)."""
 
 from __future__ import annotations
 
@@ -26,6 +13,8 @@ from threading import Lock
 from unittest.mock import patch
 
 import torch
+
+from isoexec.ops.build_cache import sm90_build_dir
 
 __all__ = ["MlaSm90Plan", "mla_sm90_fwd", "mla_sm90_plan", "mla_sm90_fwd_selfcheck", "PROFILES", "SEG_TABLE",
            "EXEC_OVERRIDE_VARIANTS", "profile_digest", "seg_table_digest", "seg_tokens_for"]
@@ -46,9 +35,7 @@ _PLAN_SMEM_INTS = 160 * 1024 // 4  # dynamic shared memory the plan kernel may u
 _SNAKE_ITEMS_PER_WORKER = 2  # csrc/fwd/plan.cu: above this the schedule deals whole trees out snake-wise and splits none
 _MAX_WORKER_WAVES = 4  # leaf workers are capped at this many waves of SMs (each carries a fold stack)
 
-# Execution overrides the relation tests sweep (every one of them must leave the output bits unchanged): how trees are
-# cut into work items, how many workers share them, in which order a worker walks its items, the schedule's cost model,
-# and the combine worker shape. See mla_sm90_plan.
+# Execution tuning may change work partitioning, never the reduction tree or output bits.
 EXEC_OVERRIDE_VARIANTS = [
     {"granularity": "single"},
     {"granularity": "whole"},
@@ -76,12 +63,7 @@ _NO_TARGET = 2**31 - 1
 MAX_TREE_LEAVES = 1024
 EMPTY_LSE = float(torch.tensor(-1e30, dtype=torch.float32) / torch.tensor(1.4426950408889634, dtype=torch.float32))
 
-# Deployment-fixed segment size, (h_q per rank, max context) -> SEG, chosen by min-max regret over the CUDA-graph
-# benchmark grid (prefill, chunked prefill and decode together; bench_mla_fa3_vs_flashmla.py cases; fast profile)
-# among 1024 / 2048 / 4096 (256 / 512 lost under the strict profile). Evidence:
-# /mnt/local_storage/isoexec-mla-sm90/bench/final/seg_regret_fast.md. The 10240 class (RL DAPO deployment) is chosen by
-# minimax slowdown over the RL regimes (bulk/tail decode, rollout prefill, packed trainer forward) against native:
-# /mnt/local_storage/isoexec-mla-sm90/bench/rl/ (workload model: scratch-fwd/rl/workload.py).
+# Choose a fixed segment size from the joint prefill/decode benchmark grid.
 SEG_TABLE = {
     (5, 8192): 2048, (5, 10240): 2560, (5, 32768): 2048, (5, 131072): 2048,
     (10, 8192): 2048, (10, 10240): 2560, (10, 32768): 2048, (10, 131072): 2048,
@@ -119,10 +101,7 @@ _COMMON_CUDA_FLAGS = (
     "--ptxas-options=-v,--register-usage-level=10,--warn-on-spills",
 )
 
-# The scalar/tensor-core profile (DESIGN.md): one profile compiles every forward kernel of the op (leaf, plan,
-# combine) and is part of the identity. "fast" is the default: FlashMLA's performance flags with FMA contraction
-# disabled (FTZ on, reciprocal-approximation division, no --use_fast_math). "strict" (IEEE division, denormals kept)
-# is a different identity, available only behind ISOEXEC_MLA_SM90_PROFILE=strict for measurements.
+# Keep the selected numerical profile consistent across every forward kernel.
 PROFILES = {
     "fast": ("--fmad=false", "--ftz=true", "--prec-div=false"),
     "strict": ("--fmad=false", "--ftz=false"),
@@ -158,7 +137,7 @@ def extension(profile: str | None = None):
     cuda_home = os.environ.get("ISOEXEC_MLA_SM90_CUDA_HOME", "/mnt/local_storage/isoexec-moe-sm90/cuda13/nvidia/cu13")
     cutlass = Path(os.environ.get("ISOEXEC_MLA_SM90_CUTLASS", "/mnt/local_storage/flashmla-build/src/csrc/cutlass"))
     tag = f"torch-{torch.__version__}-py{sys.version_info.major}{sys.version_info.minor}-{name}-{profile_digest(name)}"
-    build = Path(os.environ.get("ISOEXEC_MLA_SM90_BUILD_DIR", "/mnt/local_storage/isoexec-mla-sm90/build/fwd")) / tag
+    build = sm90_build_dir("ISOEXEC_MLA_SM90_BUILD_DIR", "mla-sm90", tag, _SRC, append_tag_to_override=True)
     build.mkdir(parents=True, exist_ok=True)
     include = [str(_SRC), str(cutlass / "include"), str(cutlass / "tools" / "util" / "include"),
                str(Path(cuda_home) / "targets" / "x86_64-linux" / "include" / "cccl"),
@@ -184,11 +163,7 @@ def _num_sms() -> int:
 
 @dataclasses.dataclass
 class MlaSm90Plan:
-    """Per-step plan: one work-item list per leaf worker, plus the combine rows of the trees that were split.
-
-    All buffers are fixed-capacity device tensors filled by the plan kernel, so a plan built inside a captured region
-    replays under CUDA graphs. Host fields are capacities, never data-dependent values unless ``exact``.
-    """
+    """Per-step plan: one work-item list per leaf worker, plus the combine rows of the trees that were split."""
 
     items: torch.Tensor  # int32 [item_cap, 8]
     heads: torch.Tensor  # int32 [workers]: first item of each worker's list
@@ -224,13 +199,7 @@ class MlaSm90Plan:
 
 
 def _exact_sizes(cu_seqlens_q, seqused_k, seg, h_q):
-    """Worst-case (one item per segment) item, slot and combine-row counts from host copies of the lengths.
-
-    The plan kernel's schedule only ever needs fewer: it splits a tree into runs while slots and combine rows are
-    available, and a whole tree needs neither. A row block whose rows have different trees (it straddles a segment
-    boundary) must be split, so its slots and combine rows are mandatory and never cut by the budget.
-    Returns (row blocks, items, slots, combine rows, mandatory slots, mandatory combine rows, max n, may_empty).
-    """
+    """Worst-case (one item per segment) item, slot and combine-row counts from host copies of the lengths."""
     import numpy as np
 
     # One device-to-host copy for both length arrays (numpy from here: the arrays are small and torch's per-op
@@ -273,18 +242,7 @@ def _slot_budget() -> int:
 
 def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capacity=None,
                   exec_override=None) -> MlaSm90Plan:
-    """Build the per-step plan.
-
-    capacity: None -> exact sizes (synchronizes once to read the lengths). Otherwise fixed capacities for a captured
-    region: an int ``max_seqlen_k`` bound, or a dict with ``max_seqlen_k`` and optionally ``num_tokens``, ``workers``,
-    ``items``, ``slots``, ``combine_rows``, ``null_lanes`` (default True: rows without keys may occur, e.g. padded
-    decode lanes; outputs are pre-filled with the sentinel).
-    exec_override (debug; execution only, never bits): ``granularity`` ("auto" | "single" | "whole" | "pairs" |
-    "mixed": how trees are cut into work items), ``num_parts`` (leaf workers), ``reverse`` (workers walk their items
-    in the reverse order), ``item_overhead`` / ``fold_overhead`` (the schedule's cost model), ``combine_config``
-    (0..3, see csrc/fwd/combine.cu), ``publish_rows`` (publish partials row by row), ``combine_single_group``
-    (evaluate each tree as one streaming group).
-    """
+    """Build deterministic MLA work and combine plans from packed sequence lengths."""
     seg = int(seg_tokens)
     if seg <= 0 or seg % 128:
         raise ValueError("seg_tokens must be a positive multiple of 128")
@@ -368,11 +326,7 @@ def mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, capaci
 
 
 def _combine_config(entries: int, max_n: int) -> int:
-    """Combine worker shape from host capacities (execution only; every shape evaluates the same tree).
-
-    Measured on H100 (logs/combine_configs.txt): a few rows with deep trees want 4 grouped workers per row
-    (config 1); many rows want one worker per 2 rows (config 2), or per 8 rows when trees are shallow (config 3).
-    """
+    """Combine worker shape from host capacities (execution only; every shape evaluates the same tree)."""
     if entries <= 16 and max_n >= 16:
         return 1
     if entries >= 1024 and max_n <= 64:
@@ -396,13 +350,7 @@ def _aligned(t: torch.Tensor) -> torch.Tensor:
 
 def mla_sm90_fwd(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale, seg_tokens, max_seqlen_q,
                  plan=None, out=None, exec_override=None):
-    """Deterministic absorbed-MLA forward.
-
-    q: bf16 [T, h_q, 576] packed varlen (rows of request b are cu_seqlens_q[b]:cu_seqlens_q[b+1]).
-    kv_cache: bf16 [num_blocks, 64, 1, 576]; block_table: int32 [B, max_blocks]; seqused_k: int32 [B] (includes the
-    queries). out: optional preallocated ``(out bf16 [T, h_q, 512], lse float32 [T, h_q])``.
-    Returns ``(out, lse)``. Rows without keys (seqused_k - q_len + i < 0) get out = 0 and a finite lse sentinel.
-    """
+    """Deterministic absorbed-MLA forward."""
     if q.dim() != 3 or q.shape[-1] != HEAD_DIM_K or q.dtype != torch.bfloat16:
         raise ValueError(f"q must be bf16 [T, h_q, {HEAD_DIM_K}], got {tuple(q.shape)} {q.dtype}")
     if kv_cache.dim() != 4 or tuple(kv_cache.shape[1:]) != (PAGE, 1, HEAD_DIM_K) or kv_cache.dtype != torch.bfloat16:
@@ -435,8 +383,7 @@ def _run(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale, seg, 
     if o.data_ptr() % 16:
         raise ValueError("out tensor must be 16-byte aligned")
     partials = torch.empty(max(plan.slot_cap, M_BLOCK), PARTIAL_WIDTH, dtype=torch.float32, device=q.device)
-    # Pending tree nodes of the in-place folds: [workers, levels, 64 rows + 2 (per-thread L and M), record]. A run of
-    # 2^d segments keeps at most d nodes pending, and any plan may run a whole tree as one item.
+    # Reserve scratch for pending tree nodes and their per-thread statistics.
     stack = torch.empty(plan.workers, max(1, (plan.max_n - 1).bit_length()), M_BLOCK + 2,
                         PARTIAL_WIDTH, dtype=torch.float32, device=q.device)
     if plan.may_empty:
@@ -455,11 +402,7 @@ def _run(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale, seg, 
 
 def mla_sm90_fwd_selfcheck(seg_tokens: int, h_q: int, lengths=None, seed: int = 0, device="cuda",
                            softmax_scale: float = 256 ** -0.5) -> dict:
-    """Role-free logprob contract self-check (bitwise). For the same KV and logical position:
-    decode row == full-prefill row == chunked-prefill row (several chunk splits, rows beyond SEG included) ==
-    MTP-verify rows, and the full prefill is invariant to execution overrides and page permutation.
-    Returns {check_name: bool}; raises AssertionError listing the failures.
-    """
+    """Role-free logprob contract self-check (bitwise)."""
     seg = int(seg_tokens)
     lengths = list(lengths or (seg - 1, seg + 1, 3 * seg + 37))
     g = torch.Generator().manual_seed(seed)

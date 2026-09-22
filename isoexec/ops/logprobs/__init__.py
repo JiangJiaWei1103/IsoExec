@@ -8,6 +8,8 @@ _EXPORTS = {
     "RECIPE_VERSION": ("ops", "RECIPE_VERSION"),
     "STRIP": ("ops", "STRIP"),
     "TEMPERATURE_FUSION_POLICY": ("integration", "TEMPERATURE_FUSION_POLICY"),
+    "full_logprobs_for_check": ("integration", "full_logprobs_for_check"),
+    "full_logprobs_for_check_sharded": ("integration", "full_logprobs_for_check_sharded"),
     "full_logprobs": ("integration", "full_logprobs"),
     "integration": ("integration", None),
     "leaf_states": ("ops", "leaf_states"),

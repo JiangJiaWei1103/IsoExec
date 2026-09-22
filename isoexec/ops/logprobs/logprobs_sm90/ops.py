@@ -1,33 +1,4 @@
-"""SM90 fp32 log-softmax: engine full rows and trainer sampled-token logprobs (TP-sharded vocab).
-
-Arithmetic version 1 (the numerical recipe; all execution plans and both runtimes evaluate exactly this
-for one logical row, so a row's bits never depend on batchmates, row count, chunking, or TP degree):
-
-* The full vocabulary ``V`` (``V % 64 == 0``) is cut into ``G = 8`` contiguous leaves of ``L = V / 8``
-  columns. A TP rank at degree ``tp | 8`` owns ``8 / tp`` whole leaves; the engine's full row owns all 8.
-* A leaf is cut into strips of 8 columns; strip ``q`` belongs to lane ``q % 256``. Each lane runs the
-  fp32 online normalizer over its strips ascending, columns ascending::
-
-      v > m           : s = s * expf(m - v) + 1;  m = v
-      v != -inf else  : s = s + expf(v - m)
-
-  (``add.rn``/``mul.rn``/``sub.rn``, CUDA libdevice ``expf``, no FMA, no FTZ; ``m = -inf, s = +0``
-  initially.) ``M_g = max_l m_l`` (exact); ``S_g`` = ascending fp32 chain over the 256 lanes of
-  ``s_l * expf(m_l - M_g)``, a lane with ``m_l = -inf, s_l = +0`` contributing ``+0``.
-* Row merge (double): ``M = max_g M_g``; ``w_g = S_g * exp(M_g - M)`` (``+0`` for an empty leaf, NaN for
-  a leaf of NaNs); balanced tree ``((w0+w1)+(w2+w3))+((w4+w5)+(w6+w7))``; ``logS = log(w)`` (NaN if
-  ``M = -inf``); ``L32 = RN32(logS)``.
-* Output: ``logprob = (v - M) - L32`` in fp32 for every column (full row) and for the sampled column
-  (trainer), so the engine's full row gathered at the target equals the trainer's sampled logprob.
-* Temperature (optional): ``v = __fdiv_rn(x, t)`` (bitwise ATen true divide by an fp32 tensor) for an fp32 scalar ``t``.
-
-TP: ranks compute their local leaf states, ``all_gather`` them (bytes only) and merge the full ``G``
-leaves; the sampled raw logit is gathered on its owner and summed with ``-0.0`` fills (exact). There is
-no max all-reduce and no cross-rank float reduction.
-
-Backward: ``dlogits = g * (onehot - exp(x - lse))`` with ``lse = M + logS`` (double) saved from the
-forward; one read and one write per column, no intermediate. It owes no bitwise contract.
-"""
+"""SM90 fp32 log-softmax: engine full rows and trainer sampled-token logprobs (TP-sharded vocab)."""
 
 from __future__ import annotations
 
@@ -111,6 +82,37 @@ def leaf_states(logits: torch.Tensor, leaves_local: int = LEAVES, *, temperature
     return m, s
 
 
+@torch.no_grad()
+def full_logprobs_sharded(logits: torch.Tensor, *, group) -> torch.Tensor:
+    """Full logprob columns owned by this TP rank, using the sampled path's global leaf merge."""
+    _check(logits)
+    world = 1 if group is None else dist.get_world_size(group=group)
+    vocab = logits.shape[-1] * world
+    if not supports(vocab, world):
+        raise ValueError(f"logprobs_sm90: vocab {vocab} / world {world} unsupported")
+    if world == 1:
+        return full_logprobs(logits)
+    x = _rows(logits)
+    if x.shape[0] == 0:
+        return torch.empty(logits.shape, device=x.device, dtype=torch.float32)
+    m, s = leaf_states(x, LEAVES // world)
+    parts_m = [torch.empty_like(m) for _ in range(world)]
+    parts_s = [torch.empty_like(s) for _ in range(world)]
+    dist.all_gather(parts_m, m, group=group)
+    dist.all_gather(parts_s, s, group=group)
+    rM = torch.empty(x.shape[0], device=x.device, dtype=torch.float32)
+    rL = torch.empty_like(rM)
+    ext = extension()
+    ext.merge_rows(
+        torch.cat(parts_m, dim=1), torch.cat(parts_s, dim=1), rM, rL,
+        None, None, None, None, None, vocab, None,
+    )
+    # Two eager fp32 subtracts reproduce the CUDA __fsub_rn chain. The full-row writer
+    # requires eight local leaves, which a TP shard need not contain.
+    out = (x.float() - rM.unsqueeze(1)) - rL.unsqueeze(1)
+    return out.reshape(logits.shape)
+
+
 class _SampledFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits, target, vocab_start, world, group):
@@ -173,10 +175,7 @@ def sampled_logprobs(
     vocab_start_index: int = 0,
     group=None,
 ) -> torch.Tensor:
-    """Trainer: logprob of ``target`` under ``logits [..., V_local]`` (this rank's contiguous vocab shard).
-
-    Differentiable (fast VJP). Invalid targets (outside ``[0, V)``) yield 0 and no gradient.
-    """
+    """Trainer: logprob of `target` under `logits [..., V_local]` (this rank's contiguous vocab shard)."""
     _check(logits)
     world = 1 if group is None else dist.get_world_size(group=group)
     V_local = logits.shape[-1]

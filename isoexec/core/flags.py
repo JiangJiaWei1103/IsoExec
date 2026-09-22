@@ -1,9 +1,4 @@
-"""The single flag / override table, and the forwarding channels that carry each flag.
-
-A flag reaching one runtime but not the other is a split-brain composition, so every env override
-is catalogued with its code default, reading sides, forwarding channels and manifest disposition.
-``default`` is the literal the CODE falls back to; use ``default_dynamic`` when it is computed.
-"""
+"""Declare environment overrides and their runtime forwarding channels."""
 
 from __future__ import annotations
 
@@ -22,43 +17,20 @@ TRAIN = "train"  # skyrl/train/utils/utils.py  (job-level runtime env; see CHANN
 ENGINE = "engine"  # skyrl/backends/skyrl_train/inference_engines/utils.py (engine path)
 VLLM_ENV = "vllm_env"  # runtimes/vllm/vllm_patches.py ISOEXEC_VLLM_ENV
 
-#: Which READING side each forwarding channel reliably delivers to. This is the model
-#: ``wrong_channel_split_brain`` checks against, and it is deliberately conservative about TRAIN.
-#:
-#: TRAIN writes the JOB-level Ray runtime env (``ray.init(runtime_env=...)``,
-#: ``skyrl/train/utils/utils.py:970``). Engine actors build their OWN runtime_env whenever
-#: ISOEXEC=1, and this repo states twice that job-level values do not reliably survive that:
-#: "the engine actors set their own runtime_env, so forward the IsoExec switch here explicitly
-#: (don't rely on job-level env_vars merging)" and "Actor-specific runtime_env values replace rather
-#: than reliably merge the job-level environment on every Ray release"
-#: (``inference_engines/utils.py:67,98``). Colocated inheritance usually delivers anyway -- which is
-#: why 66 engine-read flags currently work on the TRAIN channel alone -- but "usually, depending on
-#: the Ray release" is not reach. ISOEXEC_TRAINER_EP is the counter-example that cost a
-#: production launch (`1bc4e8a`): read before any colocated env is applied, so the informal path
-#: never ran.
+#: Declare which runtime each forwarding channel reliably reaches.
 CHANNEL_REACH: dict[str, frozenset[str]] = {
     TRAIN: frozenset({"trainer"}),
     ENGINE: frozenset({"engine"}),
     VLLM_ENV: frozenset({"engine"}),
 }
 
-#: The documented ``Flag.sides`` vocabulary, now ENFORCED at import by ``_validate_sides``.
-#:
-#: Nothing enforced it until 2026-09-05, and five declarations said ``"train"`` where they meant
-#: ``"trainer"`` -- a token no reader matched, so every check written against ``sides`` silently did
-#: nothing for those five. Same shape as a sentinel that stopped controlling anything: a record that
-#: reads correct and means nothing. All five were trainer-only and are corrected; the vocabulary is
-#: enforced so a sixth cannot appear.
+#: Validate runtime-side names at import so misspelled declarations cannot bypass checks.
 SIDE_VOCABULARY: frozenset[str] = frozenset({"trainer", "engine", "both"})
 
 
 @dataclass(frozen=True)
 class Flag:
-    """One env override.
-
-    ``sides`` is which runtimes READ the value; ``forwarded_by`` is the current forwarding reality,
-    while ``should_forward`` is whether the flag needs forwarding to be correct at all.
-    """
+    """One env override."""
 
     name: str
     default: str
@@ -77,12 +49,7 @@ class Flag:
 
     @property
     def read_sides(self) -> frozenset:
-        """The runtimes that READ this flag, expanded to {"trainer", "engine"}.
-
-        An unknown token expands to ITSELF rather than being dropped, so an unmodelled side counts
-        as unreached instead of silently exempt. ``_validate_sides`` makes that unreachable at
-        import; the behaviour is kept as the fail-closed default rather than relied on not to occur.
-        """
+        """Return the trainer and engine runtimes that read this flag."""
         out = set()
         for side in self.sides:
             out |= {"trainer", "engine"} if side == "both" else {side}
@@ -107,31 +74,12 @@ class Flag:
 
     @property
     def is_wrong_channel_split_brain(self) -> bool:
-        """Forwarded, but not to every side that reads it, AND read by BOTH sides.
-
-        The class ``is_latent_split_brain`` cannot see. A flag with no channel at all is the obvious
-        failure; a flag on the WRONG channel declares forwarding, satisfies every existing check, and
-        still arrives on one side only. Three were found by hand before this property existed:
-        ISOEXEC_TRAINER_EP (`1bc4e8a`, killed a production launch), and
-        ISOEXEC_AUTOFUSE / ISOEXEC_AUTOFUSE_LEDGER (`a777ae4`), which the weight-sync
-        handshake had just been armed to compare byte-for-byte.
-
-        TWO-SIDED ONLY. A flag read by one side that misses that side is a different bug -- see
-        ``is_unreached_single_sided`` -- and lumping them together overstated this list at 66 when
-        the number of pairs that can actually DISAGREE is 28.
-        """
+        """Check whether a shared flag fails to reach both runtimes."""
         return self._is_unreached and len(self.read_sides) > 1
 
     @property
     def is_unreached_single_sided(self) -> bool:
-        """Forwarded, read by exactly ONE side, and not delivered to that side.
-
-        Not a split brain: the other side never reads the value, so the two cannot disagree about
-        it. The failure is "the flag does nothing" -- an operator sets it and the feature silently
-        stays at its default. Worth a separate list because the remedy is the same (declare the
-        channel) but the severity is not: a missed engine-only kernel flag costs throughput, while a
-        missed two-sided one costs the bitwise claim.
-        """
+        """Check whether a single-runtime flag fails to reach its reader."""
         return self._is_unreached and len(self.read_sides) == 1
 
     @property
@@ -193,6 +141,31 @@ FLAGS: List[Flag] = [
     ),
     # VLLM_ENV channel: delivered by the ISOEXEC_VLLM_ENV dict, not by either Ray-actor allowlist.
     Flag(
+        "ISOEXEC_TOPOLOGY_QUALIFYING",
+        "0",
+        ("both",),
+        "admit the shapes listed in checks/topology.QUALIFYING for this run only (qualification harness)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Set by a qualification harness (tools/validation/run_skyrl_case.py), never by a production "
+        "deployment: the gate that would prove a new parallel shape is the run that needs it admitted. "
+        "Every use prints one [ISOEXEC-TOPOLOGY] QUALIFYING line naming the row and the qualifying run; a "
+        "row graduates to ADMITTED / ADMITTED_SP with a TOPOLOGY_PROOFS entry only after that run passes.",
+    ),
+    Flag(
+        "ISOEXEC_ENGINE_DENSE_DP",
+        "0",
+        ("engine",),
+        "admit vLLM data parallelism over a DENSE model (replicas, each producing its own rows)",
+        DEPLOYMENT,
+        (ENGINE,),
+        notes="Set by integrations/skyrl/config.py::engine_args when the deployment asks for "
+        "generator.inference_engine.data_parallel_size > 1; carried to the engine actors through "
+        "engine_runtime_env. MoE models stay refused regardless (the combine order is not fixed under "
+        "DP). Admission asserts nothing about numerics: DP padding is bit-harmless under batch "
+        "invariance, and the framework must attest per-replica served rows at every weight version.",
+    ),
+    Flag(
         "VLLM_USE_AOT_COMPILE",
         "0",
         ("engine",),
@@ -200,6 +173,19 @@ FLAGS: List[Flag] = [
         DEPLOYMENT,
         (VLLM_ENV,),
         notes="ISOEXEC_VLLM_ENV dict only; in-process pre-init",
+    ),
+    Flag(
+        "VLLM_USE_V2_MODEL_RUNNER",
+        "0",
+        ("engine",),
+        "pin vLLM's V1 GPUModelRunner, the runner every certified engagement site lives on",
+        DEPLOYMENT,
+        (VLLM_ENV,),
+        notes="ISOEXEC_VLLM_ENV dict and runtimes/environment.resolved_environment. vLLM resolves Model "
+        "Runner V2 by default for a dense attention-only architecture; V2 never reaches the "
+        "Sampler.compute_logprobs full-row hook or the sample_tokens engagement check, so the engine "
+        "would serve vLLM's own log-softmax. runtimes/vllm/wrapper.install_refusals refuses a "
+        "deployment whose VllmConfig.use_v2_model_runner is still true.",
     ),
     Flag(
         "NCCL_ALGO",
@@ -525,6 +511,16 @@ FLAGS: List[Flag] = [
         notes="Trainer-only; the backward carries no batch-invariance contract.",
     ),
     Flag(
+        "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR",
+        "",
+        ("trainer",),
+        "directory for on-disk full-distribution comparison evidence (rows, keys, refusals)",
+        DIAGNOSTIC,
+        (TRAIN,),
+        notes="Trainer-only; read by integrations/skyrl/evidence.py. Empty disables recording. It selects nothing "
+        "and cannot move a bit: the comparison outcome is identical with or without it.",
+    ),
+    Flag(
         "ISOEXEC_FLA_SOURCE",
         "",
         ("trainer",),
@@ -544,14 +540,7 @@ FLAGS: List[Flag] = [
         notes="Forwarded by a direct env_vars[] assignment in the megatron branch rather than the allowlist loop. "
         "Arch-scoped.",
     ),
-    # MoE: function-half where it moves bits or must agree across sides.
-    # ISOEXEC_MOE_DETERMINISTIC was declared here until 2026-09-05 and DELETED: it had no
-    # reader anywhere in the tree, no shipped launcher exported it, and both halves of its own
-    # notes ("the engine-side install gates on a bare equality against 1"; "every shipped launcher
-    # exports 1 explicitly") described a mechanism that no longer exists. Its `sorted=True` forcing
-    # is now unconditional in our own code -- `route_mechanics_megatron` and
-    # `moe_router_o2_kernel` both call `torch.topk(..., sorted=True)` outright -- so the flag could
-    # not have changed anything even if something had read it.
+    # MoE flags that affect numerical agreement between runtimes.
     Flag(
         "ISOEXEC_MOE_PERMUTE_SORT",
         "0",
@@ -1012,9 +1001,7 @@ FLAGS: List[Flag] = [
         "widened from and widening back on arrival reproduces the gathered fp32 buffer exactly. Both the "
         "forward and the backward recompute call sites declare the source dtype.",
     ),
-    # MLA.
-    # Backward tuning knobs: trainer-only, and the backward carries no bitwise contract.
-    # Shipping-path kill switches and off-by-default alternatives.
+    # Trainer-only MLA backward tuning and optional implementation switches.
     Flag(
         "ISOEXEC_GDN_PADDED_DECODE",
         "0",
@@ -1051,10 +1038,7 @@ FLAGS: List[Flag] = [
         "alias the layers disagree on state slot ids and decode folds the unmapped ones onto null row 0. 0 "
         'refuses a multi-group geometry loudly; "unsafe" is the diagnostic repro arm.',
     ),
-    # A flag absent from this table is in neither actor allowlist, so a launch-shell export reaches
-    # only the launcher process. Every governed env read owes an entry here.
-    #
-    # Trainer-side kill switches read inside the policy actor.
+    # Declare actor-read flags here; launcher exports alone do not reach every worker.
     Flag(
         "ISOEXEC_PIK_AR_CROSSOVER",
         "legacy",
@@ -1169,40 +1153,13 @@ FLAGS: List[Flag] = [
 
 
 def actor_forwarding_list(channel: str | None = None) -> List[str]:
-    """The flag names this table says a channel forwards, sorted and de-duplicated.
-
-    ``channel=None`` gives every flag needing forwarding minus ``ISOEXEC``, which gates the
-    whole loop rather than sitting in it.
-    """
+    """The flag names this table says a channel forwards, sorted and de-duplicated."""
     if channel is not None:
         return sorted({f.name for f in FLAGS if channel in f.forwarded_by})
     return sorted({f.name for f in FLAGS if f.should_forward and f.name != "ISOEXEC"})
 
 
-# Flags forwarded by a direct ``env_vars["X"] = ...`` assignment rather than the generic allowlist
-# ======================================================================================================
-# The numerics-switch table (check 3)
-# ======================================================================================================
-#
-# EVERY environment variable read under ``ops/`` or ``runtimes/`` -- the tree where a read can select
-# a kernel, a schedule, a leaf plan or an admitted shape -- is classified here, and
-# ``checks/toolchain.py`` builds its message from these two names. Two processes on one commit with
-# different environments produce different bits; before this table, ~30 such switches entered no
-# digest and every check passed.
-#
-# The table is DERIVED FROM THE READS, not from intent:
-# ``checks/tests/test_numerics_switches_cpu.py`` walks the AST of every module under ``ops/`` and
-# ``runtimes/`` and fails when an ``os.environ`` / ``os.getenv`` key appears in neither tuple. A new
-# knob therefore cannot be added on a numerics path without being classified, which is the property
-# the ``Flag`` table above never had (it is hand-maintained and 20 of these are not in it at all --
-# the vendored FLA's ``FLA_USE_TMA`` / ``FLA_TRIL_PRECISION`` / ``USE_DEFAULT_FLA_NORM`` among them,
-# each of which selects a different kernel).
-#
-# ``NUMERICS_SWITCHES`` are REPORTED by both sides and COMPARED for equality: a value both processes
-# can read and disagree about is a split composition. ``SIDE_LOCAL_SWITCHES`` are reported and NOT
-# compared, each with the reason it cannot be: a filesystem location, a logging level, an engine
-# posture the trainer has no counterpart for, or a switch a later commit deletes. Nothing is exempt
-# for being inconvenient -- an exemption is a sentence, and the sentence is reviewable.
+# Classify numerical environment reads and declare their required forwarding channels.
 
 # Upstream switches read by the vendored kernels use the same audited default table.
 FLAGS.extend(
@@ -1319,11 +1276,27 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "TORCH_EXTENSIONS_DIR": "a filesystem cache root; compiler inputs are classified separately",
+    "XDG_CACHE_HOME": "a user filesystem cache root; selects no numerical recipe",
     "ISOEXEC_MLA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
     "ISOEXEC_MLA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
     "PATH": "build executable discovery tail after the explicitly selected CUDA toolkit bin directory",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
+    "ISOEXEC_TOPOLOGY_QUALIFYING": (
+        "admission only: lets a qualification harness run a shape listed in checks/topology.QUALIFYING; it selects no "
+        "kernel and no reduction order, and each host judges its own side's topology"
+    ),
+    "ISOEXEC_ENGINE_DENSE_DP": (
+        "admission only, engine side: admits replicated (dense) engine data parallelism; selects no kernel"
+    ),
+    "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR": (
+        "an evidence directory: turns on the [ISOEXEC-MOE-EP] routing census printout; selects no kernel"
+    ),
+    "CUDA_VISIBLE_DEVICES": (
+        "read only to LOG which devices a process sees when it joins a communicator (runtimes/vllm/nccl_channels); "
+        "device visibility is per process by construction and selects no kernel"
+    ),
     "SGLANG_ENABLE_METADATA_GLUE_GRAPH": (
         "SGLang-only metadata capture; install refuses enabled because replay preparation must remain on the host"
     ),
@@ -1375,22 +1348,12 @@ def actor_forwarding_tuple(channel: str) -> List[str]:
 
 
 def malformed_sides() -> List[Flag]:
-    """Flags whose ``sides`` uses a token outside ``SIDE_VOCABULARY``.
-
-    The predicate ``_validate_sides`` enforces at import, kept as a function so the rule has exactly
-    one definition and the test can assert against the same one the enforcement uses.
-    """
+    """Flags whose `sides` uses a token outside `SIDE_VOCABULARY`."""
     return [f for f in FLAGS if f.has_malformed_sides]
 
 
 def _validate_sides() -> None:
-    """Refuse at import if any declaration uses a side token no reader matches.
-
-    Deliberately a hard raise rather than a warning. The five ``"train"`` tokens this replaced were
-    invisible for as long as they existed precisely because nothing failed: every ``sides`` check
-    ran, matched nothing, and reported success. A check that cannot fail is the failure mode this
-    campaign has spent a day finding, so the vocabulary is enforced where it cannot be skipped.
-    """
+    """Refuse at import if any declaration uses a side token no reader matches."""
     bad = malformed_sides()
     if bad:
         detail = ", ".join(f"{f.name}={f.sides}" for f in bad)
@@ -1411,41 +1374,17 @@ def no_channel_split_brain() -> List[Flag]:
 
 
 def wrong_channel_split_brain() -> List[Flag]:
-    """Two-sided flags forwarded on a channel that does not reach every side that READS them.
-
-    The blind spot that let three flags through by hand. ``no_channel_split_brain`` asks "is it
-    forwarded?"; this asks "is it forwarded to the side that reads it?", which is the question the
-    weight-sync handshake actually answers -- and answers by refusing, twenty minutes into a run.
-
-    Expect this list to be long. Most of these reach the engine anyway through colocated job-level
-    inheritance, which is why the engine kernel stack engages at all; that is a property of the
-    deployment and the Ray release, not a declared channel, and ISOEXEC_TRAINER_EP is the
-    proof it can fail. REPORTED rather than silenced, and frozen by
-    ``core/tests/test_flag_channel_reach.py`` so the backlog cannot grow unnoticed.
-    """
+    """Two-sided flags forwarded on a channel that does not reach every side that reads them."""
     return [f for f in FLAGS if f.is_wrong_channel_split_brain]
 
 
 def unreached_single_sided() -> List[Flag]:
-    """Flags read by exactly one side that their channels do not reach: "the flag does nothing".
-
-    Reported apart from ``wrong_channel_split_brain`` because it is a different bug with a different
-    severity. These cannot make the two sides disagree -- only one side reads them -- so they cost a
-    silently-disabled feature, not the bitwise claim.
-    """
+    """Find single-runtime flags whose forwarding channels never reach their reader."""
     return [f for f in FLAGS if f.is_unreached_single_sided]
 
 
 def latent_split_brain() -> List[Flag]:
-    """Every flag whose declared forwarding cannot deliver it to a side that reads it.
-
-    WIDENED 2026-09-05. This used to mean only "requires forwarding, declares no channel", and
-    returned ``[]`` while three flags were reaching one side of a two-sided read -- one of which
-    (ISOEXEC_TRAINER_EP) killed a production launch and two of which
-    (ISOEXEC_AUTOFUSE, ISOEXEC_AUTOFUSE_LEDGER) are compared byte-for-byte by the
-    weight-sync handshake. A flag on the wrong channel was invisible to it, as `1bc4e8a` predicted
-    in prose. It now returns both classes, no-channel first.
-    """
+    """Every flag whose declared forwarding cannot deliver it to a side that reads it."""
     return no_channel_split_brain() + wrong_channel_split_brain()
 
 

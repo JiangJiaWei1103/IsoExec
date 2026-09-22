@@ -43,6 +43,7 @@ def config():
         policy=policy,
         mtp=NS(enabled=False),
         fused_lm_head_logprob=False,
+        recompute_old_logprobs_per_minibatch=True,
     )
     engine = NS(
         backend="vllm",
@@ -52,6 +53,7 @@ def config():
         weight_sync_backend="nccl",
         engine_init_kwargs={},
         tensor_parallel_size=4,
+        data_parallel_size=1,
         enable_prefix_caching=False,
         enable_chunked_prefill=True,
         enforce_eager=False,
@@ -69,6 +71,48 @@ def test_configuration_preserves_parallel_and_capture(monkeypatch):
     assert result.logprob_bound == 0 and result.enable_chunked_prefill
     cfg.generator.inference_engine.enforce_eager = True
     assert resolve(cfg).cudagraph_mode == "NONE"
+
+
+def test_trainer_pipeline_parallelism_is_left_to_the_mesh_validator(monkeypatch):
+    """PP>1 resolves here (the mesh and the Megatron host own its admission); nonsense still refuses,
+    and the dimensions this level DOES pin keep refusing."""
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 2
+    assert resolve(cfg).engine_tp == 4
+    for bad in (0, -1, True, "2", None):
+        cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = bad
+        with pytest.raises(ValueError, match="pipeline_model_parallel_size"):
+            resolve(cfg)
+    # Context parallelism resolves at degree 2 (shard() judges the model's rows); other degrees refuse.
+    cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 2
+    cfg.trainer.policy.megatron_config.context_parallel_size = 2
+    assert resolve(cfg).engine_tp == 4
+    for bad in (0, 3, 4, True, "2", None):
+        cfg.trainer.policy.megatron_config.context_parallel_size = bad
+        with pytest.raises(ValueError, match="context_parallel_size in \\(1, 2\\)"):
+            resolve(cfg)
+
+
+def test_full_distribution_mode_is_forwarded_to_isoexec(monkeypatch):
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    cfg.trainer.rollout_logprob_comparison = "full"
+
+    assert resolve(cfg).full_distribution_comparison is True
+
+
+def test_full_distribution_requires_native_minibatch_recompute(monkeypatch):
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    cfg.trainer.rollout_logprob_comparison = "full"
+    cfg.trainer.recompute_old_logprobs_per_minibatch = False
+
+    with pytest.raises(ValueError, match="recompute_old_logprobs_per_minibatch=true"):
+        resolve(cfg)
+
+    cfg.trainer.rollout_logprob_comparison = "action"
+    assert resolve(cfg).full_distribution_comparison is False
 
 
 def test_unsupported_model_and_backend_fail_before_build(monkeypatch):
@@ -125,6 +169,34 @@ def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
     result = resolve(cfg)
     assert cfg.trainer.policy.megatron_config.tensor_model_parallel_size == 4
     assert result.engine_tp == 8 and result.cudagraph_mode == "NONE"
+
+
+def test_real_framework_full_distribution_config_resolves_both_local_projects(monkeypatch):
+    SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
+
+    monkeypatch.setattr("isoexec.models.config_for", lambda path: None)
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        [
+            "trainer.strategy=megatron",
+            "trainer.enable_isoexec=true",
+            "trainer.rollout_logprob_comparison=full",
+            "trainer.remove_microbatch_padding=true",
+            "trainer.policy.model.path=/local/model",
+            "trainer.placement.policy_num_gpus_per_node=1",
+            "generator.inference_engine.logprob_output=full",
+            "generator.inference_engine.tensor_parallel_size=1",
+            "generator.inference_engine.enable_prefix_caching=false",
+            "generator.inference_engine.enforce_eager=true",
+            "generator.batched=true",
+            "generator.sampling_params.temperature=1.0",
+            "generator.sampling_params.logprobs=1",
+        ]
+    )
+
+    options = resolve(cfg)
+    assert options.full_distribution_comparison is True
+    assert options.engine_tp == 1
+    assert options.cudagraph_mode == "NONE"
 
 
 def test_channel_config_sets_original_group_bounds_without_global_pins(monkeypatch, tmp_path):
@@ -203,3 +275,24 @@ def test_hybrid_prefix_capability_resolution_is_explicit(monkeypatch):
     assert result.enable_prefix_caching is False
     report = cfg.trainer._isoexec_feature_resolution["generator.inference_engine.enable_prefix_caching"]
     assert report == {"requested": True, "resolved": False, "reason": "IsoExec GDN prefix reuse is unsupported"}
+
+
+@pytest.mark.parametrize("colocated", [False, True])
+def test_engine_expert_parallelism_resolves_only_across_the_engines_data_parallel_ranks(monkeypatch, colocated):
+    """The blanket ``expert_parallel_size == 1`` pin refused the one shape the vLLM host can run (its own
+    dispatch over the DP ranks) before the host was asked; found by the login-node config preflight."""
+    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    cfg = config()
+    cfg.trainer.placement = NS(colocate_all=colocated)
+    engine = cfg.generator.inference_engine
+    engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = 1, 2, 2
+    assert resolve(cfg).engine_ep == 2
+    engine.tensor_parallel_size, engine.expert_parallel_size = 2, 4
+    assert resolve(cfg).engine_ep == 4
+    for tp, dp, ep in ((1, 1, 2), (1, 2, 4), (2, 2, 2)):
+        engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = tp, dp, ep
+        with pytest.raises(ValueError, match="only across the engine's data-parallel ranks"):
+            resolve(cfg)
+    engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = 1, 2, 0
+    with pytest.raises(ValueError, match="positive integer"):
+        resolve(cfg)

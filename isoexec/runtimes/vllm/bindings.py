@@ -1,25 +1,4 @@
-"""vLLM bindings for the unified model (design 04 section 2).
-
-Three things live here, all host-side and free of model math:
-
-* **StateSpec -> vLLM allocator projection.** Each stateful row's ``StateSpec``s (``common/state.py``)
-  carry concrete dims; they are divided per their ``ShardAxis`` for the engine TP degree through the
-  SAME ``local_state_shape`` the trainer's sharding uses, then expressed in the shapes vLLM's
-  ``MambaSpec``/``FullAttentionSpec`` want. Nothing is pattern-matched off the HF config: the
-  projection is a fold over the declared specs.
-* **SequenceContext translation.** vLLM hands the model ``input_ids [T]`` and ``positions`` (``[T]``,
-  or MRoPE ``[3, T]`` which is collapsed with the text-only guard); ``cu_seqlens`` comes from the
-  attention metadata's ``query_start_loc``. The result is the ONE ``SequenceContext`` of schema
-  section 8 -- the same object the trainer builds from its packing.
-* **The two bindings.** ``PagedAttentionBinding`` runs vLLM's paged attention (the CUSTOM varlen-ns1
-  backend, ``ops/attention/varlen_backend.py``) through the exact seam vLLM's own ``Attention.forward``
-  uses -- KV-cache write + ``unified_attention_with_output`` -- into a CALLER-ALLOCATED ``out`` (A12
-  narrowing). ``CprStatePoolBinding`` exposes the cpr state machine's pools (``ops/gdn/gdn_sm90/gdn_cpr_state``)
-  through the ``StatePoolBinding`` read/write protocol, keyed by layer_ref and state name.
-
-Importing this module has no side effects (A20); vLLM is imported lazily inside the functions that
-need it so the projection and translation are CPU-testable.
-"""
+"""vLLM bindings for the unified model."""
 
 from __future__ import annotations
 
@@ -27,6 +6,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 import torch
+
+from ...ops.attention.paged_kv import split_paged_kv_cache
 
 from ...common.state import gdn_state_specs
 from ...schema import GDN as GdnSpec
@@ -52,18 +33,11 @@ class BindingError(RuntimeError):
     """A binding could not be honoured (unknown layer_ref, unresolvable spec, refused shape)."""
 
 
-# ======================================================================================================
-# StateSpec -> vLLM projection
-# ======================================================================================================
+# Project declared state into vLLM layouts.
 
 
 def divide_sharded(n: int, tp: int, shard: ShardAxis) -> int:
-    """Local extent of a dimension of size ``n`` under ``shard`` at TP degree ``tp`` -- THE SAME rule
-    ``runtimes/parallel.py::shard()`` applies (``colwise_ranges``): a sharded axis splits over ``tp``;
-    with ``units`` below the TP degree the UNITS replicate per rank -- the engine branch of decision 1
-    (kv heads at TP > heads: each rank holds one whole unit, shared by ``tp // units`` ranks), never
-    the whole tensor and never half a head.
-    """
+    """Compute a local dimension using the same split or unit-replication policy as sharding."""
     if tp < 1:
         raise BindingError(f"tp must be >= 1, got {tp}")
     if shard.kind == "replicated" or tp == 1:
@@ -78,15 +52,7 @@ def divide_sharded(n: int, tp: int, shard: ShardAxis) -> int:
 
 @dataclass(frozen=True)
 class ProjectedGDNState:
-    """One GDN record's state, in the layout the cpr pool / vLLM allocator use.
-
-    ``conv_shape`` is vLLM's conv-state page shape (``(channels, taps)`` for the DS layout, transposed
-    for SD); ``ssm_shape`` is the pool's ``(num_value_heads, value_head_dim, key_head_dim)`` -- NOTE the
-    axis order: the declared ``ssm`` StateSpec is ``(num_value_heads, key_head_dim, value_head_dim)``
-    and the adapter's declared mapping onto the kernel's ``[HV, V, K]`` state is recorded in ``ssm_axes``.
-    ``taps`` is ``conv_kernel - 1``: the declared conv specs cover the full ``conv_kernel`` window while
-    the allocator stores the ``W-1`` carried taps (the current token is the kernel's input, not state).
-    """
+    """Describe GDN state using the recurrent pool and vLLM allocator layouts."""
 
     layer_ref: str
     conv_shape: tuple[int, int]
@@ -210,12 +176,7 @@ def attention_rows(cfg: ModelConfig) -> tuple[tuple[int, Attn], ...]:
 
 
 def vllm_mamba_state_shapes(cfg: ModelConfig, *, tp: int, conv_layout: str = "DS"):
-    """``(conv_state_shape, temporal_state_shape)`` for vLLM's ``get_mamba_state_shape_from_config``.
-
-    vLLM sizes ONE mamba page shape per model, so every GDN row must project to the same shapes;
-    a hybrid whose GDN rows differ refuses (the design's per-(kind, shape-key) uniformity). Returns
-    ``None`` for a model with no GDN rows (a dense hybrid-less model is never ``is_hybrid``).
-    """
+    """Return the convolution and temporal state shapes expected by vLLM."""
     rows = gdn_rows(cfg)
     if not rows:
         return None
@@ -249,16 +210,11 @@ def cpr_chunk_size(cfg: ModelConfig) -> int:
     return int(next(iter(sizes)))
 
 
-# ======================================================================================================
-# SequenceContext translation
-# ======================================================================================================
+# Translate sequence metadata.
 
 
 def collapse_mrope_positions(positions: torch.Tensor, *, check: bool = True) -> torch.Tensor:
-    """vLLM feeds MRoPE positions as ``[3, T]``; for text-only requests the three rows coincide and the
-    1-D ``Rope`` entry is exact (sharp edge 5). Refuses a request whose rows differ (image/video
-    positions) unless ``check`` is off (stream capture forbids the D2H compare; the request TYPE guard
-    still runs on every real forward)."""
+    """Collapse identical text-only MRoPE position rows to one dimension."""
     if positions.ndim == 2 and positions.shape[0] == 3:
         if check and not (torch.equal(positions[0], positions[1]) and torch.equal(positions[0], positions[2])):
             raise BindingError(
@@ -292,12 +248,7 @@ def engine_sequence_context(
     num_tokens: int,
     check_mrope: bool = True,
 ) -> SequenceContext:
-    """Build the model's ``SequenceContext`` from what vLLM hands the model.
-
-    ``max_query_len`` / ``max_seq_len`` are vLLM's own host-side numbers off the attention metadata.
-    Without metadata (vLLM's profiling / dummy run) the batch is one pseudo-request of every token,
-    whose numerics are never observed -- only its shapes.
-    """
+    """Build the model's `SequenceContext` from what vLLM hands the model."""
     from ...common import make_sequence_context
 
     pos = collapse_mrope_positions(positions, check=check_mrope)
@@ -339,42 +290,11 @@ def metadata_facts(attn_metadata) -> tuple[torch.Tensor | None, int | None, int 
     )
 
 
-# ======================================================================================================
-# The attention binding over vLLM paged attention (CUSTOM varlen-ns1 backend)
-# ======================================================================================================
+# Bind attention to vLLM's paged cache.
 
 
 class PagedAttentionBinding:
-    """``(q, k, v, *, layer_ref, seq, out) -> None`` over vLLM's paged KV.
-
-    Per layer_ref it holds vLLM's ``Attention`` module (which owns the KV cache and the backend impl;
-    the CUSTOM varlen backend supplies the metadata builder and the paged layout). The call does the
-    KV-cache write through vLLM's own seam (``unified_kv_cache_update``), then runs THE TRAINER'S KERNEL
-    -- ``torch.nn.attention.varlen.varlen_attn_out`` on the FA3 impl, ``num_splits=1`` -- over the paged
-    cache (``block_table`` / ``seqused_k`` from the metadata) into the CALLER'S ``out`` (A12 narrowing).
-
-    Why the torch kernel and not vLLM's ``vllm_flash_attn`` FA3 (the bridge engine's kernel): TWO
-    reasons, and the second is the one that holds for this model.
-
-    * 2026-09-03 (M5, 98ac272): the seam probe the vLLM attention gate retained on the ``debug`` branch
-      showed the fork's decode-shaped call (q_len 1) diverging from the trainer's varlen at KV > 128
-      keys for head_dim 64 (paged) and at any head_dim non-paged. That hazard is REAL but it is a
-      head_dim-64 fact: Qwen3.5-35B-A3B and -9B have head_dim 256, and the 2026-09-06 re-probe at the
-      production shards (hq 2/4/8/16 x hk 1/2/4 x d 256, block 16, shuffled block tables, prefill,
-      chunked-prefill continuation, decode at every KV tile edge to 10240, decode and mixed batches --
-      92 probes per geometry, negative controls red) found BOTH kernels bitwise at every d >= 128
-      geometry and the d 64 red reproducing. The fork is not unsafe here.
-    * The fork is also NOT FASTER here. Timed interleaved at the 35B's TP 8 shard (hq 2, hk 1, d 256,
-      B 512): decode ctx 1024 208.6 vs 215.1 us, ctx 4096 734.8 vs 739.9 us, R 64/ctx 1024 47.1 vs
-      47.6 us, prefill 5x2048 68.4 vs 71.4 us, 1x10240 243.2 vs 243.9 us, continuation 161.7 vs
-      161.7 us (fork vs torch) -- and at the DAPO log-uniform 128..8192 decode mix the torch kernel is
-      the faster one, 363.4 vs 427.7 us. The "3x at light decode" figure came from a geometry this
-      model does not have.
-
-    So the pin survives on the SIMPLER ground: one kernel at every site, the same wheel the trainer
-    runs, nothing to discharge, no second path to gate -- not because the alternative was shown
-    unsafe at this geometry. The kernel is a PINNED constant of this binding, not an env choice.
-    """
+    """Run attention against vLLM's paged KV cache."""
 
     impl_id = "torch_varlen_fa3_ns1_paged"
     pins = {
@@ -443,7 +363,11 @@ class PagedAttentionBinding:
         if str(getattr(attn, "kv_cache_dtype", "auto")).startswith("fp8"):
             raise BindingError("fp8 KV contradicts the bf16 kv_dtype pin (A36)")
         n = int(md.num_actual_tokens)
-        key_cache, value_cache = kv_cache.unbind(1)
+        key_cache, value_cache = split_paged_kv_cache(
+            kv_cache,
+            num_kv_heads=attn.num_kv_heads,
+            head_size=attn.head_size,
+        )
         tv.varlen_attn_out(
             output[:n],
             query[:n],
@@ -467,9 +391,7 @@ class PagedAttentionBinding:
         return {"impl_id": self.impl_id, "pins": dict(self.pins), "layers": list(self._layers)}
 
 
-# ======================================================================================================
-# StatePoolBinding over the cpr pools
-# ======================================================================================================
+# Bind recurrent state to per-request pools.
 
 
 #: State names the binding serves -> how they map onto the cpr pool tensors.
@@ -477,18 +399,7 @@ CPR_STATE_NAMES = ("conv_q", "conv_k", "conv_v", "ssm", "ssm_entry")
 
 
 class CprStatePoolBinding:
-    """``StatePoolBinding``: read/write the cpr state machine's per-request pools by (layer_ref, name).
-
-    ``layer_ref -> state layer`` (an object exposing ``pool()`` -> ``CprGDN`` or None, and
-    ``projection``). Rows are the engine slot ids of this step's requests, resolved through the
-    pool's slot map: a caller that already knows them (SGLang's ``req_pool_indices``, unit tests,
-    offline harnesses) passes ``state_slots=``; otherwise they come from this step's GDN metadata in
-    vLLM's forward context.
-
-    Names: ``conv_q``/``conv_k``/``conv_v`` are channel segments of the conv pool ``[rows, D, W-1]``
-    viewed ``[N, heads, dim, W-1]``; ``ssm`` is the running fp32 state ``[N, HV, V, K]``; ``ssm_entry`` is
-    the fp32 chunk-boundary entry state of the same shape (the cpr chain's ``reuse="align"`` anchor).
-    """
+    """Read and update per-request recurrent state through the bound GDN pool."""
 
     impl_id = "cpr_pool"
 

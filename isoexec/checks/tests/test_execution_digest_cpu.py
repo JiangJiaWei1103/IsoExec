@@ -1,10 +1,4 @@
-"""L0 (CPU) -- check 2: the execution digest.
-
-Positive: two hosts that fused their layers differently produce the SAME digest, because the
-registry says the kernels involved are twins, and because host-added report material never enters.
-Negative, one per rule: a twin-class change, a declared-pin change and a precision change each
-rotate it; an unregistered impl, a missing declared pin and an illegal pin value each refuse.
-"""
+"""CPU tests for execution digests and registered operator equivalence."""
 
 from __future__ import annotations
 
@@ -100,10 +94,7 @@ def test_check_pins_judges_the_value_the_digest_only_hashes():
 
 
 def test_the_trainer_tp_wires_are_out_of_the_digest():
-    """The mismatched-TP deployment is the PRODUCTION shape (9B: train TP=4, roll out TP=8), so the
-    two sides' tables differ by exactly the trainer's TP movement pair. Including it made the digest
-    a function of the placement and refused a green pair (gate_trainer_engine tiny TP=4,
-    2026-09-07). ``check_pins`` still judges them where they exist."""
+    """Trainer-only TP movement must not change the trainer/engine execution digest."""
     from isoexec.checks.execution import (
         PLACEMENT_SCOPED,
         check_pins,
@@ -119,7 +110,8 @@ def test_the_trainer_tp_wires_are_out_of_the_digest():
 
     from . import _fixtures as F
 
-    assert PLACEMENT_SCOPED == {"collectives.tp_copy", "collectives.all_gather"}
+    # Only trainer-side byte movement is excluded from the numerical digest.
+    assert PLACEMENT_SCOPED == {"collectives.tp_copy", "collectives.all_gather", "collectives.cp_gather"}
     reg = F.registry()
     reg.register_op(
         OpSpec("collectives.tp_copy").add_impl(

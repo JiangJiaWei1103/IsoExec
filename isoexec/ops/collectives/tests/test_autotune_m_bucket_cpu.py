@@ -1,29 +1,4 @@
-"""CPU guarantees for the pik autotune M-bucketing (the GLM ~3.85s decode-admission stall).
-
-The mechanism being pinned: Triton's Autotuner caches the winning config per EXACT key
-tuple whose element 0 is M (``_AUTOTUNE_KEY`` in gemm.py). A vLLM engine runs eager
-prefill at essentially unique token counts, so without bucketing every admission step
-is a cache miss = a full config-space benchmark. ``autotune_cache._BucketedCache``
-collapses all positive M into power-of-two buckets by default so a process pays
-at most one sweep per (site, bucket). An explicit floor preserves exact keys at
-and below that floor; zero disables bucketing.
-
-What can be pinned without a GPU is the KEY ALGEBRA -- which is the entire fix; the
-kernels and their bits are untouched by construction:
-
-  1. Small and large token counts share buckets by default, while actual launch
-     arguments remain exact, including at CUDA-graph capture shapes.
-  2. Power-of-two bucketing above the floor, on lookup, store, and containment --
-     i.e. the exact three operations Triton's Autotuner.run performs.
-  3. Floor 0 disables bucketing (the A/B arm).
-  4. ``register`` installs the cache on a real ``triton.runtime.Autotuner`` and
-     legacy exact-M disk entries seed their bucket without clobbering in-process
-     winners; ``items()`` yields canonical keys only (the disk cache converges).
-
-Run (CPU only):
-    uv run --isolated --extra dev python -m pytest \
-        isoexec/ops/collectives/tests/test_autotune_m_bucket_cpu.py -q
-"""
+"""CPU tests for deterministic autotuning buckets and cache reuse."""
 
 from __future__ import annotations
 
@@ -121,6 +96,9 @@ def test_real_autotuner_reuses_bucket_without_rounding_launch_arguments(monkeypa
         return [float(config.kwargs["BLOCK"])] * 3
 
     monkeypatch.setattr(k, "_bench", bench)
+    # Disk-cache keys query the active GPU backend; this test exercises the
+    # in-memory cache even when the launcher's environment enables disk caching.
+    monkeypatch.setattr(k, "cache_results", False)
     monkeypatch.setattr(k.fn, "run", lambda *args, **kwargs: launches.append((args[0], kwargs["BLOCK"])))
     ac.register("cpu_bucket_launch", k)
     try:
@@ -167,9 +145,7 @@ def test_register_installs_and_seeds(monkeypatch):
 
     assert isinstance(k, triton.runtime.Autotuner)
 
-    # a pre-existing in-process winner at an exact M above the floor...
-    # (a real Config: register() puts k in the module registry, and the atexit
-    # save() serializes every cached value)
+    # Seed a real cached winner above the bucket floor.
     inproc_winner = triton.Config({"BLOCK": 96}, num_warps=8, num_stages=3)
     k.cache[(1046,) + _TAIL] = inproc_winner
     # ...and a legacy exact-M disk entry landing in the SAME bucket

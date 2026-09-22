@@ -1,8 +1,8 @@
 # conv_sm90: deterministic GDN short conv (width 4) on SM90 (H100)
 
 Hand-written CUDA (PTX) kernels for `conv.short`: decode window update, packed varlen prefill with carried
-conv state, trainer forward, and a fused VJP. No Triton. Lazy build into
-`/mnt/local_storage/isoexec-conv-logprobs-sm90/build/conv-*` (override `ISOEXEC_CONV_SM90_BUILD_DIR`),
+conv state, trainer forward, and a fused VJP. No Triton. Lazy build under
+`TORCH_EXTENSIONS_DIR/isoexec/conv-sm90` (override `ISOEXEC_CONV_SM90_BUILD_DIR`),
 `sm_90a`, `--fmad=false --ftz=false`.
 
 ```python

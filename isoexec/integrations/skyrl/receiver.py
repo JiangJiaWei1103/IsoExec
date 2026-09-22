@@ -1,5 +1,7 @@
 """SkyRL's named-tensor envelope over the shared applied-byte receiver."""
 
+import os
+
 from isoexec import api
 from isoexec.checks import Refusal
 from isoexec.checks.weights import (
@@ -11,10 +13,18 @@ from isoexec.checks.weights import (
     is_newer,
     sentinel_bytes,
 )
-from isoexec.sync.receiver import WeightUpdate
+from isoexec.sync.receiver import WeightUpdate, destination_identity
 
 
 class AppliedWeightReceiver:
+    def isoexec_weight_sync_destination(self):
+        placement = self.model_runner.model.placement
+        return {
+            "gpu_uuid": self.skyrl_get_gpu_uuid(),
+            "destination": destination_identity(placement),
+            "pp": [int(placement.pp.rank), int(placement.pp.size)],
+        }
+
     def skyrl_start_weight_update(self, is_checkpoint_format=True):
         if hasattr(self, "_skyrl_weight_update_active") and self._skyrl_weight_update_active:
             raise Refusal("weight_sync: update already active")
@@ -41,7 +51,10 @@ class AppliedWeightReceiver:
                 version = message["weight_version"]
                 if not is_newer(version, api.handshake(wrapper)["weight_version"]):
                     raise Refusal("weight_version: update does not advance the current model")
-                self._ix_update = WeightUpdate(wrapper.core_model, version=version, layout=message["layout"])
+                self._ix_update = WeightUpdate(
+                    wrapper.core_model, version=version, layout=message["layout"],
+                    destination=message.get("destination"),
+                )
             elif name == SENTINEL_VERSION:
                 if self._ix_version is not None:
                     raise Refusal("weight_version: duplicate sentinel")
@@ -66,6 +79,20 @@ class AppliedWeightReceiver:
             raise Refusal("weight_version/digests.weights: absent or inconsistent completion sentinels")
         receipt = self._ix_update.finish(self._ix_digest, refresh=False)
         api.record_weights(self.model_runner.model, digest=receipt["applied_sha256"], version=receipt["weight_version"])
+        # Keep the installed local-shard digest separate from the verified incoming-stream digest.
+        placement = getattr(self.model_runner.model, "placement", None)
+        where = (
+            ""
+            if placement is None
+            else f" tp={int(placement.tp.rank)}/{int(placement.tp.size)} pp={int(placement.pp.rank)}/{int(placement.pp.size)}"
+            f" ep={int(placement.ep.rank)}/{int(placement.ep.size)}"
+        )
+        print(
+            f"[ISOEXEC-WEIGHTS] applied version={receipt['weight_version']} sha256={receipt['applied_sha256']} "
+            f"pid={os.getpid()} source_sha256={receipt['source_sha256']} layout={receipt['layout']} "
+            f"updated={receipt['updated']}{where}",
+            flush=True,
+        )
         self._skyrl_weight_update_active = False
         self._weight_update_active = False
         return receipt

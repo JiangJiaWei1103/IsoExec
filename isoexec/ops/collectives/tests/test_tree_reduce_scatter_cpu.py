@@ -1,28 +1,4 @@
-"""CPU-side guarantees for ``pik.allreduce.tree_reduce_scatter`` (trainer sequence parallelism).
-
-The GPU halves -- real payload classes, the triton tree kernel, and the full SP layer forward --
-live in the private repo's nightly ``trainer_sp_battery.py``. What CAN be pinned without a GPU is
-the TRANSPORT/SLICING ALGEBRA, which is exactly the part Megatron's convention constrains:
-
-  1. RS == AR-then-slice, bitwise, on BOTH all-reduce transports (one-shot gather and two-shot
-     all_to_all), at payloads on each side of ONESHOT_MAX_BYTES. tree_reduce_scatter uses the
-     two-shot structure UNCONDITIONALLY -- size must never change the expression tree -- so
-     this is the check that the one-shot path a small SP-off payload takes is still the same
-     expression the RS evaluates.
-  2. The slice is Megatron's sequence-parallel convention: FIRST dim, equal chunks, RANK order
-     (``_reduce_scatter_along_first_dim`` / ``_split_along_first_dim``).
-  3. Divisibility is refused, not mis-sliced: first dim not divisible by world -> AssertionError.
-  4. bf16-leaf wire semantics mirror tree_all_reduce: bf16 partial -> fp32 adds -> bf16 root.
-
-The triton ``_tree_reduce`` kernel cannot run on CPU; it is stubbed with a torch reference that
-evaluates the same balanced tree (pik.plan.combine_order over the stacked rank axis) in BOTH the
-AR and RS paths, so what this file proves is the algebra AROUND the tree, on real gloo
-collectives (gloo's all_to_all_single/all_gather move bytes exactly like NCCL's: rank order).
-
-Run (CPU only):
-    uv run --isolated --extra dev python -m pytest \
-        isoexec/ops/collectives/tests/test_tree_reduce_scatter_cpu.py -q
-"""
+"""CPU tests for sequence reduce-scatter geometry, dtypes, and transport selection."""
 
 from __future__ import annotations
 
@@ -32,6 +8,7 @@ import pathlib
 import sys
 import types
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -64,7 +41,7 @@ def _reference_tree(stacked: torch.Tensor, combine_order) -> torch.Tensor:
     c = stacked.shape[0]
     if c == 1:
         return stacked[0].clone()
-    slots = [stacked[i].clone() for i in range(c)]
+    slots = [stacked[i].float().clone() for i in range(c)]
     for dst, lhs, rhs in combine_order(c):
         slots[dst] = slots[lhs] + slots[rhs]
     return slots[0]
@@ -73,6 +50,64 @@ def _reference_tree(stacked: torch.Tensor, combine_order) -> torch.Tensor:
 def _adversarial(shape, seed) -> torch.Tensor:
     g = torch.Generator().manual_seed(seed)
     return (torch.randn(*shape, generator=g) * torch.exp(torch.randn(*shape, generator=g) * 12)).float()
+
+
+@pytest.mark.parametrize("rank", range(4))
+@pytest.mark.parametrize("wire", [torch.bfloat16, torch.float32])
+def test_p2p_scatter_reads_owned_peer_slices(monkeypatch, rank, wire):
+    """The GPU kernel is stubbed; real tensor views verify offsets and staging/barrier order."""
+    ar, _ = _load_pik_cpu()
+    peers = [(torch.arange(48) + 100 * peer).to(wire) for peer in range(4)]
+    events = []
+
+    class Handle:
+        def barrier(self):
+            events.append("barrier")
+
+        def get_buffer(self, peer, shape, dtype):
+            assert shape == (48,) and dtype == wire
+            return peers[peer]
+
+    class Pool:
+        def stage(self):
+            return peers[rank], Handle()
+
+        def flip(self):
+            events.append("flip")
+
+    class Kernel:
+        def __getitem__(self, grid):
+            assert grid == (1,)
+
+            def run(*args, **kwargs):
+                events.append("kernel")
+                inputs, out, base, count = args[:4], args[4], args[5], args[6]
+                assert base == 0 and count == 12
+                assert kwargs == {"BLOCK": 1024, "num_warps": 4}
+                for peer, tensor in enumerate(inputs):
+                    assert torch.equal(tensor, peers[peer][rank * 12 : (rank + 1) * 12])
+                a, b, c, d = [tensor.float() for tensor in inputs]
+                out.copy_((a + b) + (c + d))
+
+            return run
+
+    def kernel(world, **kwargs):
+        assert world == 4
+        assert kwargs == {"push": False, "in_bf16": wire == torch.bfloat16, "out_bf16": False, "vec": 1}
+        return Kernel()
+
+    monkeypatch.setitem(sys.modules, "triton", types.SimpleNamespace(cdiv=lambda x, y: (x + y - 1) // y))
+    monkeypatch.setattr(ar.dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(ar.dist, "get_rank", lambda group: rank)
+    monkeypatch.setattr(ar, "_sym_in_pool", lambda *args: Pool())
+    monkeypatch.setattr(ar, "p2p_allreduce_kernel", kernel)
+    partial = (peers[rank] + 3).view(12, 4)
+    got = ar._tree_reduce_scatter_p2p(partial, object())
+    a, b, c, d = [tensor.float() for tensor in peers]
+    want = ((a + b) + (c + d))[rank * 12 : (rank + 1) * 12]
+    assert got.dtype == torch.float32
+    assert torch.equal(got, want)
+    assert events == ["barrier", "kernel", "flip"]
 
 
 def _worker(rank: int, results):
@@ -138,15 +173,31 @@ def _worker(rank: int, results):
             ref = _reference_tree(torch.stack(partials), plan.combine_order)
             check(f"ar==ref rows={rows} oneshot={oneshot_mb}", torch.equal(full, ref))
 
+        # Record the actual all-to-all dtype: widening before transport doubles
+        # the payload even though each bf16 leaf can be widened exactly at load.
+        wire_dtypes = []
+        original_a2a = dist.all_to_all_single
+
+        def capture_a2a(out, inp, **kwargs):
+            wire_dtypes.append((inp.dtype, out.dtype))
+            return original_a2a(out, inp, **kwargs)
+
+        dist.all_to_all_single = capture_a2a
+
         # (4) bf16 leaf wire: fp32 adds, bf16 root, equal to AR's bf16 root sliced
         parts_bf = [_adversarial((8, _N_COLS), 77 + r).to(torch.bfloat16) for r in range(_WORLD)]
         full_bf = ar.tree_all_reduce(parts_bf[rank].clone(), group=None, backend="nccl")
+        wire_dtypes.clear()
         sliced_bf = ar.tree_reduce_scatter(parts_bf[rank].clone(), group=None)
+        check("bf16 stays bf16 on wire", wire_dtypes == [(torch.bfloat16, torch.bfloat16)])
         check("bf16 dtype", sliced_bf.dtype == torch.bfloat16)
         check("bf16 rs==ar_slice", torch.equal(sliced_bf, full_bf[2 * rank : 2 * rank + 2]))
         # decoupled root: bf16 wire + fp32 root
         full_f = ar.tree_all_reduce(parts_bf[rank].clone(), group=None, backend="nccl", root_dtype=torch.float32)
+        wire_dtypes.clear()
         sliced_f = ar.tree_reduce_scatter(parts_bf[rank].clone(), group=None, root_dtype=torch.float32)
+        check("fp32 root keeps bf16 wire", wire_dtypes == [(torch.bfloat16, torch.bfloat16)])
+        dist.all_to_all_single = original_a2a
         check("bf16->fp32 root dtype", sliced_f.dtype == torch.float32)
         check("bf16->fp32 rs==ar_slice", torch.equal(sliced_f, full_f[2 * rank : 2 * rank + 2]))
 
@@ -180,3 +231,14 @@ def test_tree_reduce_scatter_algebra_gloo():
 if __name__ == "__main__":
     test_tree_reduce_scatter_algebra_gloo()
     print("OK")
+
+
+def test_tree_kernel_widens_bf16_leaves_before_adding(monkeypatch):
+    ar, _ = _load_pik_cpu()
+    calls = []
+    monkeypatch.setattr(ar, "tree_reduce_kernel", lambda size, **kw: calls.append((size, kw)))
+    monkeypatch.setattr(ar, "fastlaunch", lambda *args, **kw: None)
+    for wire in (torch.float32, torch.bfloat16):
+        out = torch.empty(8, dtype=torch.float32)
+        assert ar._tree_reduce(torch.empty(4, 8, dtype=wire), out) is out
+        assert calls[-1] == (4, {"in_bf16": wire == torch.bfloat16})

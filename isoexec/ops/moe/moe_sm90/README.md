@@ -101,8 +101,8 @@ python -m pytest -q isoexec/ops/moe/moe_sm90/tests
 python -m isoexec.ops.moe.moe_sm90.benchmark --output /path/to/results.json
 ```
 
-The default cache is under `/mnt/local_store/isoexec-moe-sm90/build`, separated by
-PyTorch version and Python ABI. `ISOEXEC_MOE_SM90_BUILD_VERBOSE=1` prints compiler
+The default cache is under `TORCH_EXTENSIONS_DIR/isoexec/moe-sm90` (with a user-cache
+fallback), separated by PyTorch version, Python ABI and source digest. `ISOEXEC_MOE_SM90_BUILD_VERBOSE=1` prints compiler
 resource reports. No build happens on package import. Warm the kernels before
 CUDA graph capture; plans, dispatch, GEMMs and combine can then be captured and
 replayed with changing routes and in-place weight updates. There is no device to

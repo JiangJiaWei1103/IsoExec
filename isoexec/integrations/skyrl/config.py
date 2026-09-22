@@ -28,16 +28,6 @@ def resolve(cfg):
         "trainer.policy.model.fake_int4_qat.enabled": (trainer.policy.model.fake_int4_qat.enabled, False),
         "trainer.mtp.enabled": (trainer.mtp.enabled, False),
         "trainer.fused_lm_head_logprob": (trainer.fused_lm_head_logprob, False),
-        "generator.inference_engine.pipeline_parallel_size": (engine.pipeline_parallel_size, 1),
-        "generator.inference_engine.expert_parallel_size": (engine.expert_parallel_size, 1),
-        "trainer.policy.megatron_config.pipeline_model_parallel_size": (
-            trainer.policy.megatron_config.pipeline_model_parallel_size,
-            1,
-        ),
-        "trainer.policy.megatron_config.context_parallel_size": (
-            trainer.policy.megatron_config.context_parallel_size,
-            1,
-        ),
         "trainer.policy.megatron_config.moe_enable_routing_replay": (
             trainer.policy.megatron_config.moe_enable_routing_replay,
             False,
@@ -47,6 +37,42 @@ def resolve(cfg):
     for name, (actual, expected) in checks.items():
         if actual != expected:
             raise ValueError(f"trainer.enable_isoexec=true requires {name}={expected!r}, got {actual!r}")
+    full_distribution = getattr(trainer, "rollout_logprob_comparison", "action") == "full"
+    if full_distribution and not trainer.recompute_old_logprobs_per_minibatch:
+        raise ValueError(
+            "trainer.enable_isoexec=true with full comparison requires "
+            "trainer.recompute_old_logprobs_per_minibatch=true so the driver's exact call plan matches native prescore"
+        )
+    # IsoExec owns engine expert dispatch across DP and TP groups.
+    engine_ep = engine.expert_parallel_size
+    if not isinstance(engine_ep, int) or isinstance(engine_ep, bool) or engine_ep < 1:
+        raise ValueError(f"generator.inference_engine.expert_parallel_size must be a positive integer, got {engine_ep!r}")
+    if engine_ep != 1 and (
+        engine.data_parallel_size <= 1 or engine_ep != engine.data_parallel_size * engine.tensor_parallel_size
+    ):
+        raise ValueError(
+            "trainer.enable_isoexec=true hosts engine expert parallelism only across the engine's data-parallel "
+            f"ranks: generator.inference_engine.expert_parallel_size must be 1 or data_parallel_size x "
+            f"tensor_parallel_size with data_parallel_size > 1, got expert_parallel_size={engine_ep}, "
+            f"data_parallel_size={engine.data_parallel_size}, tensor_parallel_size={engine.tensor_parallel_size}"
+        )
+    # Validate pipeline parallelism against the live mesh and model capabilities.
+    engine_pp = engine.pipeline_parallel_size
+    if not isinstance(engine_pp, int) or isinstance(engine_pp, bool) or engine_pp < 1:
+        raise ValueError(
+            f"generator.inference_engine.pipeline_parallel_size must be a positive integer, got {engine_pp!r}"
+        )
+    # Validate both the CP degree and the model's supported row types.
+    cp = trainer.policy.megatron_config.context_parallel_size
+    if cp not in (1, 2) or isinstance(cp, bool):
+        raise ValueError(
+            f"trainer.enable_isoexec=true requires trainer.policy.megatron_config.context_parallel_size in (1, 2), got {cp!r}"
+        )
+    pp = trainer.policy.megatron_config.pipeline_model_parallel_size
+    if not isinstance(pp, int) or isinstance(pp, bool) or pp < 1:
+        raise ValueError(
+            f"trainer.policy.megatron_config.pipeline_model_parallel_size must be a positive integer, got {pp!r}"
+        )
     if engine.fp8_weight_sync_mode is not None:
         raise ValueError("trainer.enable_isoexec=true does not support generator.inference_engine.fp8_weight_sync_mode")
     if engine.weight_sync_backend not in ("auto", "cuda_ipc", "nccl", "broadcast"):
@@ -87,6 +113,14 @@ def resolve(cfg):
             "IsoExec requires generator.inference_engine.engine_init_kwargs.compilation_config.mode=0; CUDA graphs remain supported"
         )
     mode = compilation.get("cudagraph_mode", "NONE" if engine.enforce_eager else "FULL_DECODE_ONLY")
+    passes = compilation.get("pass_config") or {}
+    if not isinstance(passes, dict):
+        raise ValueError("generator.inference_engine.engine_init_kwargs.compilation_config.pass_config must be a mapping")
+    engine_sp = passes.get("enable_sp", False)
+    if not isinstance(engine_sp, bool):
+        raise ValueError("generator.inference_engine.engine_init_kwargs.compilation_config.pass_config.enable_sp must be a bool")
+    if engine_sp and engine.num_engines != 1:
+        raise ValueError("engine SP initially requires generator.inference_engine.num_engines=1")
     options = IsoExecConfig(
         scoring="contracted",
         score_temperature=(
@@ -96,8 +130,10 @@ def resolve(cfg):
         ),
         logprob_bound=0.0,
         logprob_gate_interval=1,
+        full_distribution_comparison=full_distribution,
         engine_tp=engine.tensor_parallel_size,
         engine_ep=engine.expert_parallel_size,
+        engine_sp=engine_sp,
         enable_prefix_caching=prefix_caching,
         enable_chunked_prefill=overrides.get("enable_chunked_prefill", engine.enable_chunked_prefill),
         cudagraph_mode=mode,
@@ -120,6 +156,10 @@ def engine_args(cfg, args):
         return
     apply_trainer_env(args.model)
     os.environ["VLLM_PLUGINS"] = "isoexec"
+    if int(getattr(args, "data_parallel_size", 1) or 1) > 1:
+        # Dense-only engine data parallelism: each replica is a full IsoExec host producing its own
+        # rows. The wrapper still refuses MoE under DP; this only declares the deployment's intent.
+        os.environ["ISOEXEC_ENGINE_DENSE_DP"] = "1"
     apply_vllm_isoexec_env()
     neutralize_vllm_nccl_channel_pin()
     changes = api.register("vllm", model=args.model, engine_kwargs=vars(args), isoexec_config=options)

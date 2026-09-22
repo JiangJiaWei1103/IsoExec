@@ -1,16 +1,4 @@
-"""Machine-checkable inventory of the vLLM symbols this adapter patches, vendors, reads or registers.
-
-These are all internal vLLM surfaces that can move between versions, usually silently.
-``check_vllm_compat`` runs from ``registration.register_plugin`` -- the adapter's
-per-process install point, and the first thing in the process that is guaranteed to be inside a
-vLLM runtime -- so the surface is checked BEFORE it is patched. It defaults to WARN and raises only
-under ``ISOEXEC_COMPAT_STRICT=1``. (It previously said "runs at import time" and had no caller
-anywhere: the inventory was maintained and never consulted.)
-
-``used_by`` names the module in THIS tree that depends on the symbol; an entry whose dependent no
-longer exists is stale and an entry with no dependent at all is removed, because a false problem
-report on a surface we do not touch is what erodes the signal this file exists to give.
-"""
+"""Machine-checkable inventory of the vLLM symbols this adapter patches, vendors, reads or registers."""
 
 from __future__ import annotations
 
@@ -35,11 +23,7 @@ REGISTER = "register"
 
 @dataclass(frozen=True)
 class VLLMSymbol:
-    """One vLLM symbol the adapter depends on, and how (``kind``: patch / vendor / read / register).
-
-    ``accepts`` and ``fields`` drive light signature and attribute checks; ``optional`` means an
-    absent symbol is tolerated because the call site is already guarded.
-    """
+    """One vLLM symbol the adapter depends on, and how (`kind`: patch / vendor / read / register)."""
 
     module: str
     attr: str = ""
@@ -71,6 +55,22 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         accepts=("grammar_output",),
         used_by="engagement.install",
         note="check engagement after live sampling, outside model profiling and CUDA graph warmups",
+    ),
+    VLLMSymbol(
+        "vllm.v1.worker.gpu_model_runner",
+        "GPUModelRunner.execute_model",
+        PATCH,
+        accepts=("scheduler_output", "intermediate_tensors"),
+        used_by="engagement.install",
+        note="a non-last pipeline stage returns IntermediateTensors here and never reaches sample_tokens; "
+        "its engagement is checked on that return",
+    ),
+    VLLMSymbol(
+        "vllm.sequence",
+        "IntermediateTensors",
+        READ,
+        used_by="engagement.install / wrapper.make_empty_intermediate_tensors",
+        note="the residual stream a pipeline stage hands to the next one",
     ),
     VLLMSymbol(
         "vllm.model_executor.layers.batch_invariant",
@@ -146,11 +146,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         used_by="wrapper.GDNStateLayer (isinstance-visible KV-cache layer)",
         note="subclassed so vLLM's get_layers_from_vllm_config isinstance filter sees the layer",
     ),
-    # REMOVED: MambaStateShapeCalculator / MambaStateDtypeCalculator. The bridge's
-    # `gdn_gptmodel.get_mamba_state_{shape,dtype}_from_config` asked vLLM to compute the GDN state
-    # geometry. `wrapper.GDNStateLayer` computes it from the model's own
-    # `ProjectedGDNState` (`conv_shape` / `ssm_shape`) and `common/vocabulary.torch_dtype`, so
-    # neither calculator is reachable from this tree any more.
+    # Derive Mamba state shapes from declarations rather than a separate calculator.
     VLLMSymbol(
         "vllm.v1.attention.backends.registry",
         "MambaAttentionBackendEnum",

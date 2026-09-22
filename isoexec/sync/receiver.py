@@ -1,8 +1,4 @@
-"""Bounded weight receiver shared by engine transports.
-
-A receiver retains digest metadata, never incoming tensor storage. The caller owns
-pausing generation, the peer handshake, and transporting the final source digest.
-"""
+"""Bounded weight receiver shared by engine transports."""
 
 from __future__ import annotations
 
@@ -16,16 +12,53 @@ from .native_weight_sync import is_synced_buffer
 from .weights import DECLARED_SYNCED_BUFFERS, local_weights
 
 
+def destination_identity(placement) -> dict:
+    """The axes that select bytes in a local stream, from the receiving host's live placement."""
+    if placement is None:
+        raise Refusal("weight_sync.destination: receiving worker has no live placement")
+    return {axis: [int(getattr(placement, axis).rank), int(getattr(placement, axis).size)] for axis in ("tp", "ep")}
+
+
+def check_destination(placement, destination, *, layout: str) -> None:
+    """Legacy full streams are unsharded; legacy local streams are safe only at TP=EP=1."""
+    if layout not in ("local", "full"):
+        raise Refusal(f"weight_sync.layout: unsupported {layout!r}")
+    expected = {"tp": [0, 1], "ep": [0, 1]} if layout == "full" else destination_identity(placement)
+    if destination is None:
+        if layout == "full" or expected == {"tp": [0, 1], "ep": [0, 1]}:
+            return
+        raise Refusal("weight_sync.destination: missing TP/EP identity for a sharded local stream")
+    if not isinstance(destination, dict) or set(destination) != {"tp", "ep"}:
+        raise Refusal("weight_sync.destination: expected tp and ep rank/size pairs")
+    for axis in ("tp", "ep"):
+        pair = destination[axis]
+        if (
+            not isinstance(pair, (list, tuple)) or len(pair) != 2
+            or any(type(v) is not int for v in pair) or not 0 <= pair[0] < pair[1]
+        ):
+            raise Refusal(f"weight_sync.destination.{axis}: invalid rank/size {pair!r}")
+        if list(pair) != expected[axis]:
+            raise Refusal(
+                f"weight_sync.destination.{axis}: stream cut for {pair}, receiving layout requires {expected[axis]}"
+            )
+
+
+# Require explicit wire identity so missing metadata cannot bypass receiver checks.
+_IN_PROCESS = object()
+
+
 class WeightUpdate:
     """Verify a complete local-shard or full-logical update across bounded buckets."""
 
-    def __init__(self, model, *, version: str, layout: str = "local"):
+    def __init__(self, model, *, version: str, layout: str = "local", destination=_IN_PROCESS):
         from ..api import names
         from ..common.vocabulary import ties_for
         from .native_weight_sync import emits_under_ties
 
         if layout not in ("local", "full"):
             raise Refusal(f"weight_sync.layout: unsupported {layout!r}")
+        if destination is not _IN_PROCESS:
+            check_destination(getattr(model, "placement", None), destination, layout=layout)
         self.model = model
         self.version = version
         self.layout = layout
@@ -47,6 +80,12 @@ class WeightUpdate:
             if layout == "full"
             else self.required
         )
+        # Hash the complete incoming stream while applying only this stage's tensors.
+        from ..runtimes.parallel import other_stage_prefixes, stage_rows_of
+
+        stage = stage_rows_of(model)
+        self._other_stage = other_stage_prefixes(model.cfg, stage) if stage is not None else ()
+        self.other_stage_names: set[str] = set()
         self.seen: set[str] = set()
         self.applied_names: set[str] = set()
         self.source_bytes = 0
@@ -63,14 +102,16 @@ class WeightUpdate:
         if self.failed or self.complete:
             raise Refusal("weight_sync.session: receiver is failed or complete")
         try:
-            payload = list(named_tensors)
-            names = [n for n, _ in payload]
+            received = list(named_tensors)
+            names = [n for n, _ in received]
             if len(names) != len(set(names)) or self.seen.intersection(names):
                 raise Refusal("digests.weights: duplicate canonical parameter across update buckets")
-            unexpected = sorted(set(names) - self.required_source)
+            elsewhere = [(n, t) for n, t in received if self._other_stage and n.startswith(self._other_stage)]
+            payload = [(n, t) for n, t in received if not (self._other_stage and n.startswith(self._other_stage))]
+            unexpected = sorted({n for n, _ in payload} - self.required_source)
             if unexpected:
                 raise Refusal(f"digests.weights: names no parameter or declared synced buffer: {unexpected[:3]}")
-            for name, tensor in payload:
+            for name, tensor in received:
                 if tensor.is_meta:
                     raise Refusal(f"{name}: weight update cannot contain meta tensors")
             local = (
@@ -94,9 +135,15 @@ class WeightUpdate:
                 for name, _ in local:
                     expected.update(name, held[name])
                 source = expected
+                if elsewhere:
+                    # The stream's digest = what this stage installed + the other stages' incoming bytes.
+                    source = WeightDigest()
+                    source.merge(expected)
+                    for name, tensor in elsewhere:
+                        source.update(name, tensor)
             else:
                 source = WeightDigest()
-                for name, tensor in payload:
+                for name, tensor in received:
                     source.update(name, tensor)
                 if expected_digest is not None and source.hexdigest() != expected_digest:
                     raise Refusal("digests.weights: checksum gate: bucket checksum differs from sender")
@@ -110,8 +157,9 @@ class WeightUpdate:
             self.source.merge(source)
             self.applied.merge(expected)
             self.seen.update(names)
+            self.other_stage_names.update(name for name, _ in elsewhere)
             self.applied_names.update(name for name, _ in local)
-            self.source_bytes += sum(t.numel() * t.element_size() for _, t in payload)
+            self.source_bytes += sum(t.numel() * t.element_size() for _, t in received)
             self.applied_bytes += sum(t.numel() * t.element_size() for _, t in local)
             self.buckets += 1
         except Exception:
@@ -192,6 +240,7 @@ class WeightUpdate:
             "applied_sha256": self.applied.hexdigest(),
             "weight_version": self.version,
             "updated": len(self.applied_names),
+            "other_stage_tensors": len(self.other_stage_names),
             "source_bytes": self.source_bytes,
             "applied_bytes": self.applied_bytes,
             "buckets": self.buckets,

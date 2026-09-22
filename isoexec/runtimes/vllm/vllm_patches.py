@@ -1,9 +1,4 @@
-"""vLLM monkey-patches for bitwise-matched rollouts.
-
-Covers the batch-invariance env pins, flash-attention ``num_splits=1``, the two logprob sites and
-the temperature-divide skip. Installation is idempotent. The NCCL boundary refuses if the pinned runtime
-API cannot apply the required transport policy.
-"""
+"""vLLM monkey-patches for bitwise-matched rollouts."""
 
 from __future__ import annotations
 
@@ -15,15 +10,19 @@ logger = logging.getLogger(__name__)
 ISOEXEC_VLLM_ENV = {
     "VLLM_BATCH_INVARIANT": "1",
     "VLLM_USE_AOT_COMPILE": "0",
+    # Use the V1 runner because its sampler and engagement hooks are the qualified path.
+    "VLLM_USE_V2_MODEL_RUNNER": "0",
 }
 
-# The pinned runtime writes these transport settings in every worker. Preserve
-# the inherited job settings so trainer and engine endpoints negotiate the same
-# protocol. Algorithm/channel pins are removed separately because each original
-# communicator receives its own channel bounds.
+# Preserve per-communicator channel settings instead of inheriting process-wide overrides.
 _VLLM_NCCL_TRANSPORT_OVERRIDES = (
-    "NCCL_LAUNCH_MODE", "NCCL_COLLNET_ENABLE", "NCCL_NVLS_ENABLE",
-    "NCCL_P2P_NET_DISABLE", "NCCL_PROTO", "NCCL_NTHREADS", "NCCL_SOCKET_NTHREADS",
+    "NCCL_LAUNCH_MODE",
+    "NCCL_COLLNET_ENABLE",
+    "NCCL_NVLS_ENABLE",
+    "NCCL_P2P_NET_DISABLE",
+    "NCCL_PROTO",
+    "NCCL_NTHREADS",
+    "NCCL_SOCKET_NTHREADS",
 )
 
 
@@ -62,12 +61,7 @@ def apply_vllm_isoexec_env(env: dict | None = None) -> dict:
 
 
 def neutralize_vllm_nccl_channel_pin() -> bool:
-    """Remove vLLM's process pins and cap its original communicators individually.
-
-    Installed before the first group. PIK owns every order-sensitive forward
-    reduction; NCCL is transport here. A process-wide algorithm pin can disagree
-    with the trainer joining a later weight-transfer group and deadlock its warmup.
-    """
+    """Remove vLLM's process pins and cap its original communicators individually."""
     from ...checks import Refusal
     from ...ops.collectives.nccl_identity import (
         engine_channel_cap,
@@ -124,12 +118,7 @@ def _isoexec_engine_arg_overrides() -> dict:
 
 
 def patch_vllm_logprobs_batch_invariant() -> bool:
-    """Rebind the **Model Runner V2** token-logprob kernel to the trainer's aten formulation.
-
-    INERT on the V1 runner, which every production composition resolves; kept only so a future flip
-    to V2 does not silently reopen the divergence. The live V1 site is
-    :func:`patch_vllm_sampler_logprobs_rowinv`; never attest an engine logprob impl off this return.
-    """
+    """Bind the V2 runner's token-logprob kernel to the trainer's numerical recipe."""
     try:
         import torch
         import vllm.v1.worker.gpu.sample.logprob as _lp
@@ -170,9 +159,7 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
         return logprobs.gather(-1, token_ids)
 
     def _batch_invariant_compute_token_logprobs(logits, token_ids):
-        # the SM90 chain first, incumbent on DECLINE (None). The engine receives an already-gathered full
-        # [N, V] row, so it passes group=None and computes all G leaves locally while the trainer
-        # hands in its TP shard; leaf boundaries depend only on G, so the bits agree.
+        # Try the SM90 implementation first; fall back only when it declines.
         if _rowinv_available:
             got = _rowinv_sampled_logprobs(
                 logits,
@@ -194,16 +181,15 @@ def patch_vllm_logprobs_batch_invariant() -> bool:
     print(
         "[ISOEXEC-ENGINE] patched vLLM V2-runner compute_token_logprobs -> aten log_softmax. "
         "NOTE: this module belongs to Model Runner V2 and is NEVER CALLED by the V1 GPUModelRunner "
-        "that production resolves (use_v2_model_runner=False for this arch); kept for a future V2 "
-        "flip only. The V1 logprob producer is Sampler.compute_logprobs -- see "
+        "that this host pins (VLLM_USE_V2_MODEL_RUNNER=0; a V2 resolution is refused at install); kept "
+        "for a future V2 flip only. The V1 logprob producer is Sampler.compute_logprobs -- see "
         "patch_vllm_sampler_logprobs_rowinv.",
         flush=True,
     )
     return True
 
 
-#: Census of the V1 ``Sampler.compute_logprobs`` hook: where calls go, not whether the chain engaged.
-#: Engagement truth stays with ``ops/logprobs/logprobs_sm90/integration.stats()``.
+#: Keep sampler routing counters separate from numerical-kernel engagement counters.
 _CL_STATE = {"calls": 0, "rowinv_owned": 0, "incumbent": 0, "reported": 0}
 
 
@@ -224,10 +210,7 @@ def _cl_report() -> None:
 
 
 def sampler_logprobs_hook_state() -> dict:
-    """Live evidence for the engine attestation, read off the ``Sampler`` class itself.
-
-    Never attest off "a patch function returned True": the V2 patch installs but never executes.
-    """
+    """Return the sampler hook's live engagement counters."""
     state = {"v1_hook_installed": False, "v1_hook_calls": 0, "rowinv_available": False, "error": ""}
     try:
         from vllm.v1.sample.sampler import Sampler
@@ -248,32 +231,81 @@ def sampler_logprobs_hook_state() -> dict:
     return state
 
 
-def patch_vllm_sampler_logprobs_rowinv() -> bool:
-    """Hook the V1 runner's actual logprob producer: ``Sampler.compute_logprobs``.
+def _make_vllm_sampler_compute_logprobs(
+    original,
+    rowinv_full_logprobs,
+    prepare_logits,
+    temperature_tensor,
+):
+    """Build the V1 sampler wrapper from injected, vLLM-free callables."""
 
-    This single site produces both sampled-token and prompt logprobs. Unlike the V2 site's
-    gather-only contract it must return the FULL fp32 row (``gather_logprobs`` needs it for top-k
-    and ranks), so it routes through ``ops.logprobs.full_logprobs``. Installed
-    unconditionally; a failed import or a DECLINE falls back to the incumbent with bits unchanged.
-    """
+    from functools import wraps
+
+    # Copy function metadata without inheriting unrelated installer markers.
+    @wraps(original, updated=())
+    def wrapped(logits):
+        _CL_STATE["calls"] += 1
+        got = rowinv_full_logprobs(
+            logits,
+            # The dtype the row arrives in, before any fp32 widening.
+            src_dtype=logits.dtype,
+            reference=lambda: original(prepare_logits(logits)),
+            temperature=temperature_tensor(),
+        )
+        if got is not None:
+            _CL_STATE["rowinv_owned"] += 1
+            _cl_report()
+            return got
+
+        _CL_STATE["incumbent"] += 1
+        _cl_report()
+        return original(prepare_logits(logits))
+
+    wrapped._isoexec_rowinv_full_row_hook = True
+    wrapped._isoexec_orig = original
+    return wrapped
+
+
+def _install_vllm_sampler_compute_logprobs(
+    sampler_cls,
+    rowinv_full_logprobs,
+    prepare_logits,
+    temperature_tensor,
+) -> bool:
+    """Install the injected wrapper while retaining staticmethod/idempotence semantics."""
+
+    descriptor = sampler_cls.__dict__.get("compute_logprobs")
+    raw = descriptor.__func__ if isinstance(descriptor, staticmethod) else descriptor
+    if raw is None:
+        return False
+    if getattr(raw, "_isoexec_rowinv_full_row_hook", False):
+        return True
+    wrapped = _make_vllm_sampler_compute_logprobs(
+        raw,
+        rowinv_full_logprobs,
+        prepare_logits,
+        temperature_tensor,
+    )
+    sampler_cls.compute_logprobs = staticmethod(wrapped)
+    return True
+
+
+def patch_vllm_sampler_logprobs_rowinv() -> bool:
+    """Install the fixed-recipe logprob producer on the V1 sampler."""
     try:
         from vllm.v1.sample.sampler import Sampler
     except Exception as e:
         logger.warning("[isoexec] cannot hook V1 Sampler.compute_logprobs: %s", e)
         return False
-    raw = Sampler.__dict__.get("compute_logprobs")
-    if isinstance(raw, staticmethod):
-        raw = raw.__func__
+    descriptor = Sampler.__dict__.get("compute_logprobs")
+    raw = descriptor.__func__ if isinstance(descriptor, staticmethod) else descriptor
     if raw is None:
         logger.warning("[isoexec] V1 Sampler has no compute_logprobs; hook not installed")
         return False
     if getattr(raw, "_isoexec_rowinv_full_row_hook", False):
         return True
     try:
-        # Resolved through the MODULE at call time, never captured by value: a by-value capture of an
-        # entry point that was rebound after this hook installed left the engine's producer on the
-        # wrong chain in production. Nothing rebinds these names now, but the hook is installed at
-        # worker import and the lookup costs one attribute access.
+        # Resolve the provider at call time so the sampler follows the live adapter.
         from isoexec.ops.logprobs import integration as _rowinv_module
     except ImportError as e:
         logger.error("[isoexec] logprobs provider import failed; V1 sampler hook not installed: %r", e)
@@ -284,32 +316,20 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
             flush=True,
         )
         return False
+    from .scoring_temperature import prepare_logits, temperature_tensor
 
-    _orig = raw
+    def _rowinv_full_logprobs(*args, **kwargs):
+        return _rowinv_module.full_logprobs(*args, **kwargs)
 
-    def _isoexec_compute_logprobs(logits):
-        from .scoring_temperature import prepare_logits, temperature_tensor
-
-        src_dtype = logits.dtype
-        _CL_STATE["calls"] += 1
-        got = _rowinv_module.full_logprobs(
-            logits,
-            # The dtype the row arrives in, before any fp32 widening.
-            src_dtype=src_dtype,
-            reference=lambda: _orig(prepare_logits(logits)),
-            temperature=temperature_tensor(),
-        )
-        if got is not None:
-            _CL_STATE["rowinv_owned"] += 1
-            _cl_report()
-            return got
-        _CL_STATE["incumbent"] += 1
-        _cl_report()
-        return _orig(prepare_logits(logits))
-
-    _isoexec_compute_logprobs._isoexec_rowinv_full_row_hook = True
-    _isoexec_compute_logprobs._isoexec_orig = _orig
-    Sampler.compute_logprobs = staticmethod(_isoexec_compute_logprobs)
+    installed = _install_vllm_sampler_compute_logprobs(
+        Sampler,
+        _rowinv_full_logprobs,
+        prepare_logits,
+        temperature_tensor,
+    )
+    if not installed:
+        logger.warning("[isoexec] V1 Sampler has no compute_logprobs; hook not installed")
+        return False
     logger.info("[isoexec] hooked V1 Sampler.compute_logprobs -> rowinv full-row leaf tree")
     print(
         "[ISOEXEC-ROWINV-LOGPROB] V1 Sampler.compute_logprobs HOOKED (full-row leaf-tree "
@@ -317,6 +337,50 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
         "is not a hook engaged: judge by served>0 in the rowinv census.",
         flush=True,
     )
+    return True
+
+
+def patch_vllm_cumem_sleep() -> bool:
+    """Release cached pool blocks before vLLM sleep unmaps their memory."""
+    try:
+        import inspect
+
+        import torch
+        from vllm.device_allocator.cumem import CuMemAllocator
+    except Exception as e:
+        logger.warning("[isoexec] cannot patch vLLM cumem sleep: %s", e)
+        return False
+    if getattr(CuMemAllocator.sleep, "_isoexec_cumem_sleep", False):
+        return True
+    params = list(inspect.signature(CuMemAllocator.sleep).parameters)
+    if params != ["self", "offload_tags"] or not hasattr(CuMemAllocator, "_python_free_callback"):
+        print(
+            f"[ISOEXEC-CUMEM-SLEEP] NOT INSTALLED: CuMemAllocator.sleep{tuple(params)} is not the (self, offload_tags) "
+            "surface this patch wraps; stock vLLM sleep is kept",
+            flush=True,
+        )
+        return False
+    _orig_sleep = CuMemAllocator.sleep
+
+    def sleep(self, offload_tags=None):
+        import gc
+
+        table = getattr(self, "pointer_to_data", None)
+        before = len(table) if table is not None else -1
+        gc.collect()
+        torch.cuda.empty_cache()
+        released = before - len(table) if table is not None else 0
+        if released > 0:
+            # The evidence line of the defect: each of these would have been a double unmap after the sleep.
+            print(
+                f"[ISOEXEC-CUMEM-SLEEP] pid={os.getpid()} released {released} cached pool allocation(s) BEFORE the "
+                f"sleep unmap ({before} -> {len(table)} tracked)",
+                flush=True,
+            )
+        return _orig_sleep(self, offload_tags)
+
+    sleep._isoexec_cumem_sleep = True
+    CuMemAllocator.sleep = sleep
     return True
 
 
@@ -329,11 +393,7 @@ def _ix_temp_note(all_one: bool, n: int) -> None:
 
 
 def patch_vllm_sampler_temperature() -> bool:
-    """Make ``Sampler.apply_temperature`` the identity when every request temperature is exactly 1.0.
-
-    The host-side mirror decides when to skip; the device tensor is re-checked periodically and a
-    disagreement raises rather than silently sampling from untempered logits.
-    """
+    """Make `Sampler.apply_temperature` the identity when every request temperature is exactly 1.0."""
     if os.environ.get("ISOEXEC_SAMPLER_TEMP_SKIP", "1").lower() in ("", "0", "false", "no"):
         print("[ISOEXEC-SAMPLER] temperature-divide skip OFF (ISOEXEC_SAMPLER_TEMP_SKIP)", flush=True)
         return False
@@ -366,7 +426,6 @@ def patch_vllm_sampler_temperature() -> bool:
         st["seen"] += 1
         skip = st["all_one"] and temp is not None and temp.numel() == st["n"]
         if skip and (st["skipped"] == 0 or st["seen"] % 1024 == 0):
-
             if not bool(torch.all(temp == 1.0)):
                 raise RuntimeError(
                     "[isoexec-sampler] temperature drift: the host mirror said every temperature is "
