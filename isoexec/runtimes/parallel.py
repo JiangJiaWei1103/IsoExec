@@ -1764,9 +1764,12 @@ def make_ep_combine(base: OpBinding, xp: ExpertParallel) -> OpBinding:
     def f(routed: ExpertOutputs, shared):
         if routed.layout not in ("combined", "combined_local"):
             return inner(routed, shared)
-        if routed.layout == "combined_local" and shared is not None:
-            if not isinstance(shared, torch.Tensor) or shared.shape != routed.rows.shape:
-                raise ShardError("combined_local needs a shared Tensor with the same local row shape")
+        if (
+            routed.layout == "combined_local"
+            and shared is not None
+            and (not isinstance(shared, torch.Tensor) or shared.shape != routed.rows.shape)
+        ):
+            raise ShardError("combined_local needs a shared Tensor with the same local row shape")
         return routed.rows if shared is None else routed.rows + shared
 
     f.__name__ = f.__qualname__ = f"combine_ep{xp.ep}_owner_fold"
