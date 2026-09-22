@@ -26,7 +26,7 @@ def test_an_ep_that_splits_a_tp_group_or_does_not_tile_the_mesh_refuses(tp, dp, 
         P.expert_data_parallel_degree(tp, dp, ep)
 
 
-def test_the_live_mesh_must_agree_and_an_unproved_degree_needs_a_qualification_run():
+def test_the_live_mesh_must_agree_even_when_an_unproved_degree_may_run():
     ok = dict(expert_dp=2, live_expert_dp=2, ep_group_ranks=[0, 1], tp_group_ranks=[0, 1])
     assert P.expert_data_parallel_refusal(**ok, qualifying=True) is None
     # two replicas per shard GRADUATED (campaign case C9 passed): no qualification flag needed
@@ -34,9 +34,10 @@ def test_the_live_mesh_must_agree_and_an_unproved_degree_needs_a_qualification_r
         2: "qualification:psc-bridges2/2026-09-17-parallelism/C9"
     }
     assert P.expert_data_parallel_refusal(**ok, qualifying=False) is None
-    # a degree no run has proved is still admitted only inside a qualification run
+    # An unproved degree may run without a qualification flag, but has no proof receipt.
     four = dict(expert_dp=4, live_expert_dp=4, ep_group_ranks=[0, 1], tp_group_ranks=[0, 1])
-    assert "under qualification" in P.expert_data_parallel_refusal(**four, qualifying=False)
+    assert 4 not in P.EXPERT_DP_PROVEN
+    assert P.expert_data_parallel_refusal(**four, qualifying=False) is None
     assert P.expert_data_parallel_refusal(**four, qualifying=True) is None
     assert "different mesh" in P.expert_data_parallel_refusal(**{**ok, "live_expert_dp": 1}, qualifying=True)
     # an EP group {0, 2} that holds one rank of each TP group: TP peers 0 and 1 would dispatch apart

@@ -62,9 +62,10 @@ def validate_mesh(worker, mc, lora_config):
         # that still tiles the mesh with whole TP groups leaves TP x DP / EP replicas per shard --
         # expert DATA parallelism: the same dispatch inside each EP group, mcore's expert-DP reduction
         # across them. The arithmetic is judged by parallel.expert_data_parallel_degree; the live
-        # grouping and the qualification switch by expert_data_parallel_refusal.
+        # grouping by expert_data_parallel_refusal; lack of a prior gate is
+        # reported but does not refuse an otherwise valid mesh.
         from isoexec.runtimes.megatron.host import _topology_qualifying_declared
-        from isoexec.runtimes.parallel import expert_data_parallel_degree, expert_data_parallel_refusal
+        from isoexec.runtimes.parallel import EXPERT_DP_PROVEN, expert_data_parallel_degree, expert_data_parallel_refusal
 
         dp = mpu.get_data_parallel_world_size(with_context_parallel=False)
         expert_dp = expert_data_parallel_degree(tp, dp, ep)
@@ -78,8 +79,9 @@ def validate_mesh(worker, mc, lora_config):
             )
             if refusal:
                 raise ValueError(refusal)
+            proof_status = "PROVED" if expert_dp in EXPERT_DP_PROVEN else "ADMITTED_UNVERIFIED"
             print(
-                f"[ISOEXEC-TOPOLOGY] QUALIFYING expert data parallelism: tp={tp} dp={dp} ep={ep} expert_dp={expert_dp} "
+                f"[ISOEXEC-TOPOLOGY] {proof_status} expert data parallelism: tp={tp} dp={dp} ep={ep} expert_dp={expert_dp} "
                 f"ep_group={sorted(torch.distributed.get_process_group_ranks(mpu.get_expert_model_parallel_group()))} "
                 f"expert_dp_rank={int(mpu.get_expert_data_parallel_rank())}",
                 flush=True,

@@ -1496,8 +1496,8 @@ def expert_data_parallel_degree(tp: int, dp: int, ep: int) -> int:
 
 
 #: Replicas per expert shard a run has PROVED, with its evidence: campaign case C9 (TP=2 + SP x dense DP=2
-#: with EP=2, 256 full-vocabulary rows bitwise equal, negative control refused). Other degrees stay
-#: under qualification -- every earlier EP gate ran EP = TP x DP, where the expert-DP reduction is trivial.
+#: with EP=2, 256 full-vocabulary rows bitwise equal, negative control refused). Other degrees may run
+#: under the open-admission policy but have no bitwise proof; arithmetic and live-mesh checks still apply.
 EXPERT_DP_PROVEN: dict[int, str] = {
     2: "qualification:psc-bridges2/2026-09-17-parallelism/C9"
 }
@@ -1506,11 +1506,12 @@ EXPERT_DP_PROVEN: dict[int, str] = {
 def expert_data_parallel_refusal(
     expert_dp: int, live_expert_dp: int, ep_group_ranks, tp_group_ranks, *, qualifying: bool
 ) -> str | None:
-    """Why a mesh with ``expert_dp > 1`` replicas per expert shard may not run, or ``None``.
+    """Reject an invalid expert-DP mesh, not a merely unproved degree.
 
     The host hands in what the LIVE mesh says (mcore's expert-DP world and the two groups' global
     ranks): the degree is arithmetic, the grouping is not, and the dispatch is only right on a mesh
-    whose EP group contains this rank's whole TP group."""
+    whose EP group contains this rank's whole TP group. ``qualifying`` remains for call compatibility;
+    it no longer controls admission of an otherwise valid mesh."""
     if int(expert_dp) <= 1:
         return None
     if int(live_expert_dp) != int(expert_dp):
@@ -1522,12 +1523,6 @@ def expert_data_parallel_refusal(
         return (
             f"expert data parallelism: the EP group {sorted(ep_group_ranks)} does not contain this rank's TP group "
             f"{sorted(tp_group_ranks)}; TP peers hold the same tokens and must dispatch inside one EP group"
-        )
-    if int(expert_dp) not in EXPERT_DP_PROVEN and not qualifying:
-        return (
-            f"expert data parallelism ({expert_dp} replicas per expert shard) is under qualification by the "
-            "SkyRL + IsoExec full-distribution campaign; set ISOEXEC_TOPOLOGY_QUALIFYING=1 only inside that run. "
-            f"Proved so far: {sorted(EXPERT_DP_PROVEN)} replicas ({', '.join(EXPERT_DP_PROVEN.values())})"
         )
     return None
 

@@ -196,13 +196,12 @@ FLAGS: List[Flag] = [
         "ISOEXEC_TOPOLOGY_QUALIFYING",
         "0",
         ("both",),
-        "admit the shapes listed in checks/topology.QUALIFYING for this run only (qualification harness)",
+        "mark a qualification harness run; no longer required for topology admission",
         DEPLOYMENT,
         (TRAIN, ENGINE),
-        notes="Set by a qualification harness (tools/validation/run_skyrl_case.py), never by a production "
-        "deployment: the gate that would prove a new parallel shape is the run that needs it admitted. "
-        "Every use prints one [ISOEXEC-TOPOLOGY] QUALIFYING line naming the row and the qualifying run; a "
-        "row graduates to ADMITTED / ADMITTED_SP with a TOPOLOGY_PROOFS entry only after that run passes.",
+        notes="Set by tools/validation/run_skyrl_case.py for qualification; topology admission is open "
+        "for Megatron/vLLM sm90 but unverified shapes do not gain a proof receipt. The flag still marks "
+        "an explicit run for the separate non-unit full-distribution temperature check and selects no kernel.",
     ),
     Flag(
         "ISOEXEC_ENGINE_DENSE_DP",
@@ -1373,8 +1372,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "PATH": "build executable discovery tail after the explicitly selected CUDA toolkit bin directory",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
     "ISOEXEC_TOPOLOGY_QUALIFYING": (
-        "admission only: lets a qualification harness run a shape listed in checks/topology.QUALIFYING; it selects no "
-        "kernel and no reduction order, and each host judges its own side's topology"
+        "qualification-run marker for non-unit full-distribution temperature; topology admission does not require "
+        "it, and it selects no kernel or reduction order"
     ),
     "ISOEXEC_ENGINE_DENSE_DP": (
         "admission only, engine side: admits replicated (dense) engine data parallelism; selects no kernel"
