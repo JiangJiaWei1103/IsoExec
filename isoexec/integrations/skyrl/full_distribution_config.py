@@ -1,5 +1,12 @@
 """Admission policy for SkyRL's full-distribution diagnostic integration."""
 
+import math
+import os
+
+
+def _positive_temperature(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
 
 def validate_full_distribution_config(cfg):
     """Validate SkyRL's bounded full-row diagnostic profile without importing a framework."""
@@ -34,6 +41,14 @@ def validate_full_distribution_config(cfg):
     sequence_parallel = megatron.transformer_config_kwargs.get(
         "sequence_parallel", False
     )
+    trainer_temperature = trainer.algorithm.temperature
+    engine_temperature = generator.sampling_params.temperature
+    same_temperature = (
+        _positive_temperature(trainer_temperature)
+        and _positive_temperature(engine_temperature)
+        and trainer_temperature == engine_temperature
+    )
+    qualifying = os.environ.get("ISOEXEC_TOPOLOGY_QUALIFYING") == "1"
 
     # Every requirement is named, so a refusal says which one failed instead of reciting the whole profile.
     requirements = [
@@ -124,11 +139,10 @@ def validate_full_distribution_config(cfg):
         ),
         (engine.speculative_config is None, "no speculative decoding"),
         (engine.fp8_weight_sync_mode is None, "no fp8 weight sync"),
+        (same_temperature, "matching finite positive temperature on both sides"),
         (
-            generator.sampling_params.temperature
-            == trainer.algorithm.temperature
-            == 1.0,
-            "temperature=1 on both sides",
+            not same_temperature or trainer_temperature == 1.0 or qualifying,
+            "non-unit full-distribution temperature requires an explicit qualification run",
         ),
         (
             generator.sampling_params.logprobs is not None,
@@ -177,7 +191,7 @@ def validate_full_distribution_config(cfg):
     if failed:
         raise ValueError(
             "full logprob comparison requires enable_isoexec=true with synchronous, packed, text-only, "
-            "single-turn batched Megatron/vLLM at temperature=1; unmet: "
+            "single-turn batched Megatron/vLLM; unmet: "
             + "; ".join(failed)
         )
     if generator.eval_sampling_params is not None:

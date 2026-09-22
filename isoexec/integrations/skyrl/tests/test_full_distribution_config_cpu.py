@@ -68,6 +68,22 @@ def test_full_mode_accepts_the_bounded_profile():
     assert cfg.generator.eval_sampling_params.logprobs is None
 
 
+def test_nonunit_temperature_is_qualification_only_and_both_sides_must_match(monkeypatch):
+    cfg = _full_mode_config()
+    cfg.trainer.algorithm.temperature = 0.7
+    cfg.generator.sampling_params.temperature = 0.7
+    with pytest.raises(ValueError, match="non-unit full-distribution temperature requires"):
+        validate_logprob_comparison(cfg)
+    monkeypatch.setenv("ISOEXEC_TOPOLOGY_QUALIFYING", "1")
+    validate_logprob_comparison(cfg)
+    cfg.generator.sampling_params.temperature = 1.0
+    with pytest.raises(ValueError, match="matching finite positive temperature"):
+        validate_logprob_comparison(cfg)
+    cfg.generator.sampling_params.temperature = float("nan")
+    with pytest.raises(ValueError, match="matching finite positive temperature"):
+        validate_logprob_comparison(cfg)
+
+
 def test_real_framework_validation_reaches_the_package_policy():
     config_module = pytest.importorskip("skyrl.train.config")
     framework = pytest.importorskip("skyrl.train.utils.utils")
