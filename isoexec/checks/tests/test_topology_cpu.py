@@ -33,11 +33,28 @@ def test_data_parallelism_is_free():
         check_topology(Topology("fsdp2", "sm90", 2, 1, 2, 1, 1, dp))
 
 
-def test_an_unproven_degree_refuses_naming_the_tuple_and_the_nearest_row():
-    with pytest.raises(Refusal, match=r"topology: \(host, arch, tp, ep, etp, pp, cp\)=\('vllm', 'sm90', 3,"):
-        check_topology(Topology("vllm", "sm90", 3, 1, 1, 1, 1, 1))
-    with pytest.raises(Refusal, match="nearest admitted"):
-        check_topology(Topology("megatron", "sm90", 8, 8, 1, 1, 1, 1))
+def test_unlisted_megatron_and_vllm_degrees_are_allowed_but_unverified(capsys):
+    for topology in (
+        Topology("vllm", "sm90", 3, 1, 1, 1, 1, 1),
+        Topology("megatron", "sm90", 8, 8, 1, 1, 1, 1),
+    ):
+        assert check_topology(topology) is topology
+        assert topology.envelope not in ADMITTED
+    assert "ADMITTED_UNVERIFIED_UNLISTED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("topology", [
+    Topology("vllm", "sm90", 1, 1, 1, 1, 1, 1, sp=True),
+    Topology("megatron", "sm90", 1, 1, 1, 1, 1, 1, sp=True),
+    Topology("vllm", "sm90", 2, 1, 1, 1, 2, 1),
+    Topology("vllm", "sm90", 2, 1, 2, 1, 1, 1),
+    Topology("megatron", "sm90", 2, 2, 1, 1, 2, 1),
+    Topology("megatron", "sm90", 2, 1, 1, 1, 4, 1),
+    Topology("vllm", "sm90", 0, 1, 1, 1, 1, 1),
+])
+def test_unverified_policy_does_not_bypass_hard_feature_refusals(topology):
+    with pytest.raises(Refusal, match="topology"):
+        check_topology(topology)
 
 
 def test_an_unknown_host_refuses():
@@ -148,7 +165,7 @@ class _SpPlacement:
 
 
 def test_sequence_parallelism_is_its_own_admission_dimension():
-    """A TP row proved with the replicated residual stream does not admit the sequence-sharded one."""
+    """A TP proof for the replicated layout does not prove SP, even when SP may run."""
     plain = resolved_topology("megatron", arch="sm90", placement=_Placement())
     assert plain.sp is False and check_topology(plain) is plain  # (2,1,1,1,1) is an admitted TP row
     class _Sp8(_SpPlacement):  # TP=8 + SP: no run has proved the sequence-sharded stream at this degree
@@ -158,8 +175,7 @@ def test_sequence_parallelism_is_its_own_admission_dimension():
     sp = resolved_topology("megatron", arch="sm90", placement=_Sp8())
     assert sp.sp is True and sp.envelope == ("megatron", "sm90", 8, 1, 8, 1, 1)
     assert sp.envelope in ADMITTED  # ... the same envelope IS admitted without SP
-    with pytest.raises(Refusal, match="WITH sequence parallelism"):
-        check_topology(sp)
+    assert check_topology(sp) is sp  # permitted but not an ADMITTED_SP proof
     # TP=2 + SP graduated with campaign case C17: the SAME dimension, now proved at that shape
     proved = resolved_topology("megatron", arch="sm90", placement=_SpPlacement())
     assert proved.envelope == ("megatron", "sm90", 2, 1, 2, 1, 1) and check_topology(proved) is proved
@@ -199,15 +215,15 @@ def test_explicit_unverified_rows_are_admitted_without_a_qualification_flag(caps
     assert check_topology(sp) is sp
     assert check_topology(sp, qualifying=True) is sp
     assert "[ISOEXEC-TOPOLOGY] ADMITTED_UNVERIFIED" in capsys.readouterr().out
-    # An unlisted shape remains refused, flag or no flag.
+    # An unlisted trainer shape is also permitted but never gains a proof.
     class _Wild(_SpPlacement):
         tp = _Axis(8)
         etp = _Axis(8)
         pp = _Axis(4)
 
     wild = resolved_topology("megatron", arch="sm90", placement=_Wild())
-    with pytest.raises(Refusal):
-        check_topology(wild, qualifying=True)
+    assert check_topology(wild) is wild
+    assert wild.envelope not in ADMITTED_SP
     # Explicit PP/expert candidates are runnable without borrowing C10 or C13's proof.
     for envelope in (
         ("megatron", "sm90", 1, 2, 1, 2, 1),
@@ -238,7 +254,7 @@ def test_explicit_unverified_rows_are_admitted_without_a_qualification_flag(caps
 
 def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
     """vLLM's RESOLVED pipeline degree reaches the envelope. TP=2 x PP=2 graduated with campaign cases
-    C5 / C7 and PP=2 alone with I05; a deeper pipeline no run has proved stays refused."""
+    C5 / C7 and PP=2 alone with I05; a deeper pipeline may run but remains unverified."""
 
     class _StagedParallel(_ParallelConfig):
         tensor_parallel_size = 2
@@ -273,8 +289,9 @@ def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
     class _Deeper(_VllmConfig):
         parallel_config = _DeeperParallel()
 
-    with pytest.raises(Refusal):
-        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=_Deeper()), qualifying=True)
+    deeper = resolved_topology("vllm", arch="sm90", vllm_config=_Deeper())
+    assert check_topology(deeper) is deeper
+    assert deeper.envelope not in TOPOLOGY_PROOFS
 
 
 def test_graduated_rows_carry_their_evidence_and_left_the_qualifying_table():
@@ -356,7 +373,7 @@ def test_engine_owned_expert_parallelism_is_attested_from_the_resolved_config():
         "qualification:psc-bridges2/2026-09-17-parallelism/C16",
     )
 
-    # a degree no run has proved (TP=4 x DP=2 x EP=8) is refused, qualification flag or not
+    # A degree no run has proved (TP=4 x DP=2 x EP=8) is permitted without a proof.
     class _WiderParallel(_DpParallel):
         tensor_parallel_size = 4
 
@@ -364,8 +381,9 @@ def test_engine_owned_expert_parallelism_is_attested_from_the_resolved_config():
         parallel_config = _WiderParallel()
         additional_config = {"isoexec": {"engine_ep": 8}}
 
-    with pytest.raises(Refusal):
-        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=_WiderOwnedEp()), qualifying=True)
+    wider = resolved_topology("vllm", arch="sm90", vllm_config=_WiderOwnedEp())
+    assert check_topology(wider) is wider
+    assert wider.envelope not in TOPOLOGY_PROOFS
 
     class _NoIsoExec(_VllmConfig):
         parallel_config = _DpParallel()

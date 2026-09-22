@@ -13,9 +13,10 @@ Two properties make this more than a range check:
   row: adding a shape to the envelope means running the gate at that shape, and the table is the
   place that stays honest about which shapes were actually run.
 
-The checker also permits the explicitly listed ``QUALIFYING`` candidates by
-current user policy. They are unverified, are not in ``ADMITTED`` or
-``TOPOLOGY_PROOFS``, and are reported as such; hard host feature refusals remain.
+The checker also permits unverified Megatron/vLLM sm90 topologies by current
+user policy, whether or not a candidate is listed in ``QUALIFYING``. They are
+not added to ``ADMITTED`` or ``TOPOLOGY_PROOFS``. Hard unsupported-feature and
+host/model refusals remain; permission to attempt is not a bitwise proof.
 
 ``dp`` is free on every row: data parallelism replicates, it does not change a reduction order.
 """
@@ -345,11 +346,11 @@ def _nearest(envelope: tuple) -> tuple | None:
 ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 
 #: Explicit but UNVERIFIED candidate shapes: ``envelope + (sp,)`` -> intended
-#: qualification run. By the 2026-09-22 admission policy these rows may run
-#: without the qualification flag, but they are never placed in the proven
-#: ``ADMITTED`` / ``ADMITTED_SP`` sets until their gate passes. The host's hard
-#: feature and model refusals still apply. Both etp spellings are listed for
-#: the Megatron host (the Placement says ``tp`` at EP=1, mpu says 1).
+#: qualification run. The 2026-09-22 policy also permits unlisted Megatron/vLLM
+#: sm90 shapes, so this map records a plan, not the complete runtime allowlist.
+#: None enters the proven ``ADMITTED`` / ``ADMITTED_SP`` sets until a gate passes.
+#: The host's hard feature and model refusals still apply. Both etp spellings
+#: are listed for Megatron (Placement reports ``tp`` at EP=1, mpu reports 1).
 _CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
 QUALIFYING: Mapping[tuple, str] = {
     # TP=2 + SP x PP=2 x DP=2 with EP=4 (C13; the EP=2 shape without DP graduated with C10)
@@ -377,11 +378,11 @@ _UNVERIFIED_NOTED: set[tuple] = set()
 
 
 def check_topology(topology: Topology, *, qualifying: bool = False) -> Topology:
-    """Admit proven or explicitly listed unverified rows; refuse unknown shapes.
+    """Admit proven or unverified Megatron/vLLM sm90 shapes; refuse unsupported features.
 
     ``qualifying`` remains the host's qualification-run signal for other checks.
-    It is not required for the explicit unverified rows in :data:`QUALIFYING`.
-    Their acceptance is not a claim that a full-prob gate has passed."""
+    It is not required by this admission policy. Acceptance is not a claim that
+    a full-prob gate has passed."""
     envelope = topology.envelope
     sp = bool(topology.sp)
     if envelope in (ADMITTED_SP if sp else ADMITTED):
@@ -393,6 +394,25 @@ def check_topology(topology: Topology, *, qualifying: bool = False) -> Topology:
             print(
                 f"[ISOEXEC-TOPOLOGY] ADMITTED_UNVERIFIED (host, arch, tp, ep, etp, pp, cp, sp)={key}: "
                 f"candidate={QUALIFYING[key]}; no full-prob proof is claimed",
+                flush=True,
+            )
+        return topology
+    if topology.host in ("megatron", "vllm") and topology.arch == "sm90":
+        degrees = (topology.tp, topology.ep, topology.etp, topology.pp, topology.cp, topology.dp)
+        if any(degree < 1 for degree in degrees):
+            raise Refusal(f"topology: parallel degrees must be positive, got {topology.as_dict()}")
+        if sp and topology.tp < 2:
+            raise Refusal("topology: sequence parallelism requires tensor parallelism greater than 1")
+        if topology.host == "vllm" and (topology.cp != 1 or topology.etp != 1):
+            raise Refusal("topology: this vLLM host does not support inference CP or expert tensor parallelism")
+        if topology.host == "megatron" and (topology.cp not in (1, 2) or (topology.cp == 2 and topology.ep != 1)):
+            raise Refusal("topology: Megatron CP supports degree 1 or 2, and CP2 requires EP1")
+        if key not in _UNVERIFIED_NOTED:
+            _UNVERIFIED_NOTED.add(key)
+            print(
+                "[ISOEXEC-TOPOLOGY] ADMITTED_UNVERIFIED_UNLISTED "
+                f"(host, arch, tp, ep, etp, pp, cp, sp)={key}: no full-prob proof is claimed; "
+                "host and model compatibility checks still apply",
                 flush=True,
             )
         return topology
