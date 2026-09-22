@@ -70,6 +70,9 @@ def test_graph_buffers_zeroer_use_only_host_metadata():
     assert result["graphs"][0]["entries"][0]["graph_object_id"] == id(graph)
     assert result["static_buffers"]["input_ids"]["gpu"]["data_ptr"] == 4096
     assert result["kv_zeroer"]["page_size_el_block_size_segments"] == [1024, 256, 2]
+    assert result["kv_zeroer"]["metadata_layout"] == "legacy"
+    assert result["kv_zeroer"]["id_capacity"] == 8192
+    assert result["kv_zeroer"]["unavailable"] == []
     assert result["worker_request_count"] == 2
     assert result["worker_request_indices"] == {"a": 0, "b": 1}
     encoded = json.dumps(result, sort_keys=True)
@@ -80,6 +83,38 @@ def test_graph_buffers_zeroer_use_only_host_metadata():
     assert result["worker_request_indices"] == {"a": 0, "b": 1}
     assert json.dumps(result, sort_keys=True) == encoded
     assert result["graphs"][0]["entries"][0]["captured_input_addresses"] == [4096]
+
+
+def test_segmented_zeroer_inventory_without_legacy_id_buffers():
+    addresses, strides, sizes = Tensor(4096), Tensor(8192), Tensor(12288)
+    zeroer = SimpleNamespace(_meta=(addresses, strides, sizes, 3, 1024, 16))
+    result = module.worker_inventory(SimpleNamespace(_kv_block_zeroer=zeroer))["kv_zeroer"]
+    assert result["metadata_layout"] == "segmented"
+    assert result["segment_address_table"]["data_ptr"] == 4096
+    assert result["segment_block_strides"]["data_ptr"] == 8192
+    assert result["segment_page_sizes"]["data_ptr"] == 12288
+    assert (result["max_chunks"], result["block_size"], result["num_segments"]) == (3, 1024, 16)
+    assert result["id_capacity"] is None
+    assert result["ids_gpu"] is None
+    assert result["ids_pinned"] is None
+    assert result["unavailable"] == ["_id_cap", "_ids_gpu", "_ids_pinned"]
+    encoded = json.dumps(result, sort_keys=True)
+    addresses.pointer = 16384
+    assert json.dumps(result, sort_keys=True) == encoded
+
+
+@pytest.mark.parametrize("zeroer, layout", [
+    (SimpleNamespace(), "missing"),
+    (SimpleNamespace(_meta=(1, 2)), "unsupported"),
+])
+def test_zeroer_missing_or_unknown_metadata_is_explicit(zeroer, layout):
+    result = module.worker_inventory(SimpleNamespace(_kv_block_zeroer=zeroer))["kv_zeroer"]
+    assert result["metadata_layout"] == layout
+    assert result["segment_address_table"] is None
+    assert result["id_capacity"] is None
+    assert "_id_cap" in result["unavailable"]
+    if layout == "unsupported":
+        assert "unrecognized _meta layout" in result["unavailable"]
 
 
 def test_missing_owner_is_explicit_and_does_not_import_provider():

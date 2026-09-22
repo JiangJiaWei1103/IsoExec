@@ -111,14 +111,34 @@ def worker_inventory(runner):
     zero = None
     if zeroer is not None:
         state = vars(zeroer)
-        meta = state["_meta"]
+        meta = state.get("_meta")
         zero = {
-            "object_id": id(zeroer), "id_capacity": state["_id_cap"],
-            "ids_gpu": _tensor(state["_ids_gpu"]), "ids_pinned": _tensor(state["_ids_pinned"]),
-            "segment_address_table": _tensor(meta[0]) if meta is not None else None,
-            "page_size_el_block_size_segments": list(meta[1:]) if meta is not None else None,
+            "object_id": id(zeroer), "id_capacity": state.get("_id_cap"),
+            "ids_gpu": _tensor(state.get("_ids_gpu")),
+            "ids_pinned": _tensor(state.get("_ids_pinned")),
+            "segment_address_table": None,
+            "page_size_el_block_size_segments": None,
+            "segment_block_strides": None,
+            "segment_page_sizes": None,
+            "max_chunks": None,
+            "block_size": None,
+            "num_segments": None,
+            "metadata_layout": "missing" if meta is None else "unsupported",
+            "unavailable": [name for name in ("_id_cap", "_ids_gpu", "_ids_pinned") if name not in state],
             "content_scope": "identities only; no segment addresses or block IDs copied from device",
         }
+        if meta is not None and len(meta) == 4:
+            zero["metadata_layout"] = "legacy"
+            zero["segment_address_table"] = _tensor(meta[0])
+            zero["page_size_el_block_size_segments"] = list(meta[1:])
+        elif meta is not None and len(meta) == 6:
+            zero["metadata_layout"] = "segmented"
+            zero["segment_address_table"] = _tensor(meta[0])
+            zero["segment_block_strides"] = _tensor(meta[1])
+            zero["segment_page_sizes"] = _tensor(meta[2])
+            zero["max_chunks"], zero["block_size"], zero["num_segments"] = meta[3:]
+        elif meta is not None:
+            zero["unavailable"].append("unrecognized _meta layout")
     result = {
         "schema": 1, "runner_object_id": id(runner),
         "static_buffers": {name: _buffer(fields.get(name)) for name in _BUFFERS},
