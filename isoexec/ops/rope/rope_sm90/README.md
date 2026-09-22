@@ -95,7 +95,7 @@ transcription of the same recipe: same bits, slower.
 
 The first kernel call compiles the extension with `torch.utils.cpp_extension.load` (about 30 s),
 `TORCH_CUDA_ARCH_LIST=9.0a`, `-gencode=arch=compute_90a,code=sm_90a`, `--fmad=false --ftz=false`.
-Cache: `ISOEXEC_ROPE_SM90_BUILD_DIR` (default `/mnt/local_storage/isoexec-rope-sm90/build/<torch>-<py>`).
+Cache: `ISOEXEC_ROPE_SM90_BUILD_DIR` (default under `TORCH_EXTENSIONS_DIR/isoexec/rope-sm90`).
 Importing the package does not build.
 
 ## Integration
