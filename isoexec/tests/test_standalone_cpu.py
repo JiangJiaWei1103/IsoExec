@@ -71,9 +71,7 @@ def _framework_import_violations(root):
     violations = []
     for path in root.rglob("*.py"):
         relative = path.relative_to(root)
-        # Standalone diagnostic executables moved here from repository tools/.
-        # Core debug and refusal modules remain subject to the library boundary.
-        if relative.parts[0] == "integrations" or relative.parts[:2] == ("debug", "tools"):
+        if relative.parts[0] == "integrations":
             continue
         for node in ast.walk(ast.parse(path.read_text())):
             targets = ([node.module] if isinstance(node, ast.ImportFrom)
@@ -88,14 +86,14 @@ def test_framework_imports_stay_inside_their_adapters():
     assert not violations, violations
 
 
-def test_framework_import_boundary_still_covers_debug_runtime(tmp_path):
+def test_framework_import_boundary_covers_shared_runtime(tmp_path):
     for relative in (
-        "debug/refusal/capture.py", "debug/install.py",
-        "debug/tools/investigation.py", "integrations/skyrl/adapter.py",
+        "core/model.py", "runtimes/eager/host.py",
+        "integrations/skyrl/adapter.py",
     ):
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("import skyrl\n")
     assert set(_framework_import_violations(tmp_path)) == {
-        "debug/refusal/capture.py:1", "debug/install.py:1",
+        "core/model.py:1", "runtimes/eager/host.py:1",
     }

@@ -10,7 +10,7 @@ objects in the two places the engine owns state:
   trainer's kernels --- with exactly the two engine seams rebound per layer.
 * **Attention** goes to the REGISTERED ``isoexec`` attention backend (``attn_backend.py``, M7-S1),
   which drives ``bindings.TorchVarlenOverSGLangKV`` --- NOT to SGLang's FA3. The M7 seam gate
-  (``examples/validation/gate_sglang_attention.py``) measured sgl-kernel's FA3 under
+  (the SGLang attention gate retained on the ``debug`` branch) measured sgl-kernel's FA3 under
   ``--enable-deterministic-inference`` against the trainer's varlen reference and found it **not
   bitwise for decode past 128 keys at head_dim 64** (red x24), while the pinned torch FA3-ns1 kernel
   over the same paged cache is bitwise everywhere. Design 04 section 4's phase-1 ``bitwise_equal_to:

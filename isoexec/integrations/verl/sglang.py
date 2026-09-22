@@ -90,19 +90,6 @@ async def update_weights(rollout, weights, global_steps, wire_format):
     receipt = await send([], "end")
     receipt = {**receipt, "source_copied_bytes": rollout._isoexec_weight_buffer.copied_bytes if borrowed else 0,
                "source_buffer_bytes": budget if borrowed else 0, "source_acknowledgments": acknowledgments}
-    import os
-    directory = os.environ.get("ISOEXEC_SCORE_FAILURE_DIR")
-    if directory:
-        import json
-        from pathlib import Path
-        import torch.distributed as dist
-        root = Path(directory).resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        audit = {"global_rank": dist.get_rank(), "training_step": global_steps,
-                 "version": header.version, "source_digest": header.digest,
-                 "source_handshake": header.handshake, "receiver_result": receipt}
-        (root / f"weight-update-step{global_steps}-rank{dist.get_rank()}.json").write_text(
-            json.dumps(audit, indent=2, default=str) + "\n")
     if leader:
         await rollout._engine.flush_cache()
         if global_steps is not None:

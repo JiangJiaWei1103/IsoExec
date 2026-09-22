@@ -177,20 +177,3 @@ def test_vllm_dataclass_compilation_settings_are_shallow_init_fields_only():
     assert "unset" not in result and "derived" not in result
     result = _engine_kwargs_for_model({"compilation_config": MappingProxyType({"cudagraph_capture_sizes": [3]})}, cfg)
     assert result["compilation_config"]["cudagraph_capture_sizes"] == [3]
-
-
-def test_preupdate_failure_preserves_bounded_token_diagnostics(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from isoexec.integrations.verl.training import check_scores
-    monkeypatch.setenv("ISOEXEC_SCORE_FAILURE_DIR", str(tmp_path))
-    rollout = torch.zeros((40, 2), dtype=torch.float32)
-    trainer = torch.ones_like(rollout)
-    mask = torch.ones_like(rollout, dtype=torch.bool)
-    batch = SimpleNamespace(batch={"rollout_log_probs": rollout, "old_log_probs": trainer,
-                                   "response_mask": mask, "input_ids": torch.arange(120).reshape(40, 3)})
-    with pytest.raises(IntegrationError, match="mismatch"):
-        check_scores(batch)
-    saved = torch.load(tmp_path / "score-failure.pt", weights_only=True)
-    assert saved["input_ids"].shape == (32, 3)
-    assert torch.equal(saved["input_ids"], batch.batch["input_ids"][:32])
-    assert saved["batch_row_indices"].tolist() == list(range(32))

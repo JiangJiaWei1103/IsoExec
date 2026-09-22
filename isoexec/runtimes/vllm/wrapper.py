@@ -1338,24 +1338,6 @@ class UnifiedModelVLLMWrapper(nn.Module):
 
         install_engagement_check()
 
-        # The unified block exposes stage callbacks; the legacy module-patching
-        # debug installer does not observe these directly bound operators.
-        from ...debug.trace import get_tracer, wrap_region
-
-        tracer = get_tracer()
-        if tracer is not None:
-            for index, layer in enumerate(self.core_model.lm.layers):
-                def capture_stage(name, value, index=index):
-                    if torch.cuda.is_current_stream_capturing():
-                        return
-                    region = f"block.{name}"
-                    call = tracer.bump(region)
-                    if tracer.sampled(call):
-                        tracer.record(region, "engine", value, layer=index, layer_src="module", call=call)
-
-                layer.trace = capture_stage
-            self.compute_logits = wrap_region("logprobs.head", self.compute_logits)
-
     # -- vLLM model protocol ------------------------------------------------------------------------------
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.core_model.embed_input_ids(input_ids)

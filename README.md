@@ -138,5 +138,7 @@ the implementation and checks its declared hardware support. Additional
 architectures require their own implementation and validation; unsupported
 devices are refused.
 
-The GPU gates are in `examples/validation`. Logs, traces, checkpoints, build caches,
+Debug instrumentation, refusal replay tools and GPU validation launchers are
+preserved on the `debug` branch. This branch retains production launchers and
+ordinary numerical and regression tests. Logs, traces, checkpoints, build caches,
 and environments belong outside the source tree.

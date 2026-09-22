@@ -16,7 +16,7 @@ the seams are the same: the StateSpec projections (``project_gdn_state`` / ``pro
   ``page_size``-sized pages (``page_table`` from ``req_to_token``) into the CALLER'S ``out`` (A12).
   ``SGLangFA3Binding`` (impl ``sgl_fa3_kvcache_ns1``) rides SGLang's FA3 backend as design 04 section 4
   item 3 allows, but only where the seam gate certified it bitwise (``SGL_FA3_BITWISE_HEAD_DIMS``): the
-  M7 probe (``examples/validation/gate_sglang_attention.py``) found sgl-kernel's FA3 decode-shaped
+  M7 probe (the SGLang attention gate retained on the ``debug`` branch) found sgl-kernel's FA3 decode-shaped
   call (q_len 1) diverges from the trainer kernel at head_dim 64 beyond 128 keys -- the same class of red
   M5 found in vLLM's fork -- while head_dim 128 was bitwise at every probed length.
 * **GDN state.** ``SGLangGDNStateLayer`` owns one record's cpr pool (``ops/gdn/gdn_sm90/gdn_cpr_state``, REUSED:

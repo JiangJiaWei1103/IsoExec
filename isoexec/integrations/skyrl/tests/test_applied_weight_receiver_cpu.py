@@ -17,7 +17,7 @@ from isoexec.checks.handshake import (
 )
 from isoexec.checks.toolchain import toolchain_fingerprint
 from isoexec.checks.topology import Topology
-from isoexec.checks.weights import SENTINEL_CHUNK_HASHES, SENTINEL_HANDSHAKE, digest_of, encode_json, sentinels
+from isoexec.checks.weights import SENTINEL_HANDSHAKE, digest_of, encode_json, sentinels
 from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver as WorkerWrap
 
 
@@ -52,8 +52,7 @@ class Wrapper(nn.Module):
 
 
 @pytest.fixture
-def receiver(monkeypatch, tmp_path):
-    monkeypatch.setenv("ISOEXEC_REFUSAL_ROOT", str(tmp_path))
+def receiver(monkeypatch):
     monkeypatch.setenv("ISOEXEC", "1")
     config = ModuleType("vllm.config")
     config.set_current_vllm_config = lambda _: nullcontext()
@@ -87,9 +86,6 @@ def send(worker, items):
 
 def finish(worker, items):
     send(worker, sentinels("receiver:1", digest_of(items), device=torch.device("cpu")))
-    from isoexec.debug.refusal.weights import hash_tensors
-
-    send(worker, [(SENTINEL_CHUNK_HASHES, encode_json(hash_tensors(items), device="cpu"))])
     worker.skyrl_finish_weight_update()
 
 
@@ -183,14 +179,13 @@ def test_worker_refreshes_decode_caches_once_after_final_wake(receiver, monkeypa
     assert calls == ["refresh"]
 
 
-def test_chunk_manifest_proves_pre_transport_trainer_bytes(receiver):
-    from isoexec.debug.refusal.weights import hash_tensors
-
+def test_sender_digest_proves_pre_transport_trainer_bytes(receiver):
     items = payload()
-    source_hashes = hash_tensors(items)
+    original_digest = digest_of(items)
     items[0][1].view(torch.uint8).flatten()[0] ^= 1
     send(receiver, items)
-    send(receiver, sentinels("receiver:1", digest_of(items), device="cpu"))
-    send(receiver, [(SENTINEL_CHUNK_HASHES, encode_json(source_hashes, device="cpu"))])
-    with pytest.raises(Refusal, match="trainer per-chunk hashes differ"):
+    send(receiver, sentinels("receiver:1", original_digest, device="cpu"))
+    with pytest.raises(Refusal, match="completed stream differs"):
         receiver.skyrl_finish_weight_update()
+    assert state_of(receiver.model_runner.model).weight_version == "0"
+    assert receiver._skyrl_weight_update_active

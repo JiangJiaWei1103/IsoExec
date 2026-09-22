@@ -143,10 +143,6 @@ class Flag:
 # Ordered by concern rather than alphabetically, so the split-brain pairs sit together.
 
 FLAGS: List[Flag] = [
-    Flag("ISOEXEC_REFUSAL_UPDATES", "0", ("trainer",),
-         "replicated trainer state checks around optimizer updates", DIAGNOSTIC, (TRAIN,)),
-    Flag("ISOEXEC_REFUSAL_ROOT", "/mnt/local_storage/isoexec-refusals", ("both",),
-         "refusal evidence output directory", DIAGNOSTIC, (TRAIN, ENGINE)),
     Flag(
         "ISOEXEC_MOE_SM90_BUILD_DIR", "", ("both",),
         "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
@@ -1117,85 +1113,6 @@ FLAGS: List[Flag] = [
         "side only: no device op changes.",
     ),
     Flag(
-        "ISOEXEC_DEBUG_TRACE",
-        "",
-        ("both",),
-        "debug mode master switch: trace directory for per-region output digests",
-        DIAGNOSTIC,
-        (TRAIN, ENGINE),
-        notes="Set -> debug/install.py hooks the region doors on both sides and debug/trace.py records per-region "
-        "output digests. IT DEMOTES NOTHING. M6.5 deleted the second half of this flag: setting it used to turn "
-        "EVERY enforcement refusal into logged-and-continue (core/enforce.demoted), so a traced run reached its "
-        "trace by disabling the thing that would have stopped it. There is no demotion mechanism left -- the eight "
-        "checks have no severity ladder -- and tracing observes only. Run the engine eager: replayed CUDA graphs "
-        "execute no Python and record nothing.",
-    ),
-    Flag(
-        "ISOEXEC_DEBUG_SIDE",
-        "",
-        ("both",),
-        "trace record label; stamped per-process by debug/install.py, not by hand",
-        DIAGNOSTIC,
-        (),
-        should_forward=False,
-        notes="The one debug env that must NOT be forwarded: each process stamps its own side where it installs "
-        "the doors, so carrying a launch-shell value to both actors would label the engine's records 'trainer'. Forwarding it would BE the bug, hence should_forward=False rather than a "
-        "latent split-brain entry.",
-    ),
-    Flag(
-        "ISOEXEC_DEBUG_SAMPLE",
-        "",
-        ("both",),
-        "record every Nth forward (step-keyed via debug.set_step)",
-        DIAGNOSTIC,
-        (TRAIN, ENGINE),
-    ),
-    Flag(
-        "ISOEXEC_DEBUG_LADDER",
-        "",
-        ("both",),
-        "also record the mantissa-truncation k-ladder per region",
-        DIAGNOSTIC,
-        (TRAIN, ENGINE),
-    ),
-    Flag(
-        "ISOEXEC_DEBUG_RING",
-        "",
-        ("both",),
-        "in-memory record buffer size before a flush",
-        DIAGNOSTIC,
-        (TRAIN, ENGINE),
-    ),
-    Flag(
-        "ISOEXEC_DEBUG_REGIONS",
-        "",
-        ("both",),
-        "comma allow list of regions to trace (default: every hooked region except mm)",
-        DIAGNOSTIC,
-        (TRAIN, ENGINE),
-    ),
-    Flag(
-        "ISOEXEC_DEBUG_DIGEST",
-        "",
-        ("both",),
-        "digest backend override: 'eager' forces the non-triton path",
-        DIAGNOSTIC,
-        (TRAIN, ENGINE),
-        notes="Both sides must run the same backend only for perf parity -- the digests are bit-identical "
-        "across backends by test; forwarded so a pinned choice reaches both actors.",
-    ),
-    Flag(
-        "ISOEXEC_DEBUG_SEGMENTS",
-        "",
-        ("both",),
-        "row-segment digests: one digest per N rows of dim 0",
-        DIAGNOSTIC,
-        (TRAIN, ENGINE),
-        notes="Lets the comparator separate a fault localized to some rows from a whole-tensor round-off/reduction "
-        "-order difference, which the k-ladder cannot. Unregistered it reached no actor, so it worked only for "
-        "single-process runs.",
-    ),
-    Flag(
         "ISOEXEC_LIFECYCLE_ASSERTS",
         "1",
         ("both",),
@@ -1406,8 +1323,6 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_MLA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
     "PATH": "build executable discovery tail after the explicitly selected CUDA toolkit bin directory",
-    "ISOEXEC_REFUSAL_UPDATES": "trainer optimizer diagnostics; selects no numerical kernel",
-    "ISOEXEC_REFUSAL_ROOT": "diagnostic output directory; selects no numerical kernel",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
     "SGLANG_ENABLE_METADATA_GLUE_GRAPH": (
         "SGLang-only metadata capture; install refuses enabled because replay preparation must remain on the host"
@@ -1436,7 +1351,6 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_AUTOFUSE_DECOMP": "the deleted kill switch (M6.5)",
     "ISOEXEC_AUTOFUSE_FAST_CFG": "the deleted kill switch (M6.5)",
     "ISOEXEC_COMPAT_STRICT": "whether a vLLM surface mismatch warns or raises; selects no kernel",
-    "ISOEXEC_DEBUG_TRACE": "tracing observes only (checks/__init__: debug never changes an outcome)",
     "ISOEXEC_FLA_SOURCE": "a filesystem checkout location",
     "SKYRL_TE_CUDA_RUNTIME_LIB": "a filesystem library location",
     "VLLM_ENABLE_V1_MULTIPROCESSING": "vLLM's process model; selects no kernel",

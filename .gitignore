@@ -10,5 +10,5 @@ dist/
 third_party/
 wandb/
 
-# Machine-local experiment reports; validation tools remain versioned.
+# Machine-local experiment reports; validation tools are on the debug branch.
 /docs/validation/

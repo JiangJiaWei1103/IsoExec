@@ -63,19 +63,21 @@ INVARIANCE = frozenset({"by_construction", "variant"})
 # refuses a twin_class with no entry here. A class of one needs no entry -- it is spelled
 # f"{op}:{impl_id}" and claims nothing.
 #
-# Paths are relative to the repository root.
+# Unit batteries are repository-relative; external gates are pinned to the debug branch snapshot.
+DEBUG_PROOF_REVISION = "d2c49d5cfcbed55c0d4a3b4e6875ddab0e4f35e6"
+DEBUG_PROOF_ROOT = f"https://github.com/zanderjiang/IsoExec/blob/{DEBUG_PROOF_REVISION}/"
 TWIN_PROOFS: Dict[str, tuple] = {
     # The paged twins write into a caller-allocated `out` and read their schedule from page metadata;
     # both seams are proved bitwise against the trainer's varlen kernel at every probed geometry.
     "attention.varlen_ns1": (
-        "examples/validation/gate_vllm_attention.py",
-        "examples/validation/gate_sglang_attention.py",
+        DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_attention.py",
+        DEBUG_PROOF_ROOT + "examples/validation/gate_sglang_attention.py",
         "isoexec/ops/attention/tests/varlen_vllm_flash_ns1_gpu.py",
     ),
     # The fused GDN core absorbs the conv, the q/k l2norm and the gating; the trainer runs the conv
     # standalone. Bitwise at every length, including the fp32 state round-trip through the pool.
     "gdn.cpr": (
-        "examples/validation/gate_vllm_gdn.py",
+        DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_gdn.py",
         "isoexec/ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
     ),
     # The SM90 chain: one conv impl at every site, and a token recurrence the trainer and the engine's
@@ -94,17 +96,17 @@ TWIN_PROOFS: Dict[str, tuple] = {
     "moe.expert_mlp.sm90_wgmma_v1": (
         "isoexec/ops/moe/moe_sm90/tests/test_sm90.py",
         "isoexec/ops/moe/moe_sm90/tests/test_integration.py",
-        "examples/validation/gate_ep.py",
+        DEBUG_PROOF_ROOT + "examples/validation/gate_ep.py",
     ),
     # k-order fp32 combine over global expert ids, with or without the EP owner fold.
     "moe.combine.korder_fp32": (
-        "examples/validation/gate_ep.py",
+        DEBUG_PROOF_ROOT + "examples/validation/gate_ep.py",
         "isoexec/ops/moe/moe_sm90/tests/test_combine_fold_cpu.py",
         "isoexec/ops/moe/moe_sm90/tests/test_owner_combine_unified_cpu.py",
     ),
     # The engine slices the head input to the sampled rows; the trainer keeps every row. The rows
     # both sides return are produced by the same chain, which is what the engine gate compares.
-    "logprobs.row_select": ("examples/validation/gate_vllm_engine.py",),
+    "logprobs.row_select": (DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_engine.py",),
 }
 
 

@@ -181,7 +181,7 @@ def _reset_layer(layer, zero_arena: bool) -> None:
         pending.clear()
     # Read off a row-indexed tensor, not re-derived from ``capacity``: the pool holds capacity + 1 rows
     # (row 0 is null). The state pool is the one every layer has; ``pos`` is the fallback for a caller
-    # that hands this function a stand-in without one (examples/validation/gate_cpr_tagged_sleep).
+    # that hands this function a stand-in without one (debug branch: examples/validation/gate_cpr_tagged_sleep).
     rowed = getattr(layer, "ssm_state", None)
     if rowed is None:
         rowed = layer.pos

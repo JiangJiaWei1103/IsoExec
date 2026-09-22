@@ -308,9 +308,6 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
         return _orig(prepare_logits(logits))
 
     _isoexec_compute_logprobs._isoexec_rowinv_full_row_hook = True
-    from ...debug.trace import wrap_region
-
-    _isoexec_compute_logprobs = wrap_region("logprobs.log_softmax", _isoexec_compute_logprobs)
     _isoexec_compute_logprobs._isoexec_orig = _orig
     Sampler.compute_logprobs = staticmethod(_isoexec_compute_logprobs)
     logger.info("[isoexec] hooked V1 Sampler.compute_logprobs -> rowinv full-row leaf tree")

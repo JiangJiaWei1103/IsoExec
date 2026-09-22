@@ -17,8 +17,8 @@ import subprocess
 import sys
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "validation"))
-from run_verl_qwen35_compare import (  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from launcher_common import (  # noqa: E402
     INHERITED, digest, extract_resolved_config, literal, prewarm_cuda_utils,
     source_receipt, write_json,
 )
@@ -110,7 +110,6 @@ def main() -> int:
         "WANDB_DIR": out / "wandb", "WANDB_CACHE_DIR": out / "wandb-cache",
         "WANDB_CONFIG_DIR": out / "wandb-config", "WANDB_DATA_DIR": out / "wandb-data",
         "TMPDIR": mounted / "vp-tmp" / identity["run_id"],
-        "ISOEXEC_SCORE_FAILURE_DIR": out / "score-failure",
     }
     if not isoexec_enabled:
         directories = {key: path for key, path in directories.items()

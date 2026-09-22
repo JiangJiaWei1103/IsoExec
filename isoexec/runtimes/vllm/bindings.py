@@ -356,7 +356,7 @@ class PagedAttentionBinding:
     Why the torch kernel and not vLLM's ``vllm_flash_attn`` FA3 (the bridge engine's kernel): TWO
     reasons, and the second is the one that holds for this model.
 
-    * 2026-09-03 (M5, 98ac272): the seam probe ``examples/validation/gate_vllm_attention.py``
+    * 2026-09-03 (M5, 98ac272): the seam probe the vLLM attention gate retained on the ``debug`` branch
       showed the fork's decode-shaped call (q_len 1) diverging from the trainer's varlen at KV > 128
       keys for head_dim 64 (paged) and at any head_dim non-paged. That hazard is REAL but it is a
       head_dim-64 fact: Qwen3.5-35B-A3B and -9B have head_dim 256, and the 2026-09-06 re-probe at the

@@ -56,8 +56,8 @@ from ...ops.rope import rope_apply_eager
 from ...schema import Attn, ModelConfig
 from ...schema import Mlp as MlpSpec
 
-# The production trainer flag set at TP=1/EP=1 (== examples/validation/record_oracle_trace.py
-# ORACLE_ENV, frozen in the oracle's env.json). Applied with setdefault by install_trainer_kernels.
+# The production trainer flag set at TP=1/EP=1, recorded with the original oracle.
+# Applied with setdefault by install_trainer_kernels.
 TRAINER_ENV: dict[str, str] = {
     # ATen caches these on first native GEMM, including the installer's self-check.
     # Fresh framework actors must inherit them before importing numerical runtimes.

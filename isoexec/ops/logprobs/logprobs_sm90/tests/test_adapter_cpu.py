@@ -94,7 +94,6 @@ def test_decline_does_not_evaluate_reference_or_count_a_serve(monkeypatch):
 
 
 def test_v1_hook_resolves_adapter_at_call_time(monkeypatch):
-    from isoexec.debug import trace
     from isoexec.runtimes.vllm import scoring_temperature, vllm_patches
 
     class Sampler:
@@ -103,7 +102,6 @@ def test_v1_hook_resolves_adapter_at_call_time(monkeypatch):
     sampler_module = ModuleType("vllm.v1.sample.sampler")
     sampler_module.Sampler = Sampler
     monkeypatch.setitem(sys.modules, "vllm.v1.sample.sampler", sampler_module)
-    monkeypatch.setattr(trace, "wrap_region", lambda region, fn: fn)
     monkeypatch.setattr(vllm_patches, "_CL_STATE", {
         "calls": 0, "rowinv_owned": 0, "incumbent": 0, "reported": 0,
     })

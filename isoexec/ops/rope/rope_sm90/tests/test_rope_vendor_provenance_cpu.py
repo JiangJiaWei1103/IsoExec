@@ -155,7 +155,7 @@ def test_upstream_has_not_moved_under_the_vendored_copy():
         f"  {p['url']}\n"
         "Nothing is broken -- our bits are frozen and gated. This is the decision point vendoring "
         "exists to create: take the change (re-extract, bump _VENDORED_FROM, re-run "
-        "ops/rope/rope_sm90/tests/rope_vendor_biteq_gpu.py AND examples/validation/gate_eager_oracle.py, "
+        "ops/rope/rope_sm90/tests/rope_vendor_biteq_gpu.py AND debug branch: examples/validation/gate_eager_oracle.py, "
         "because the M0 oracle trace was recorded through mcore's own model), or record in "
         "kernel-ownership.md why we are staying put. Editing the digests alone is never the fix."
     )

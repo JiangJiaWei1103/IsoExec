@@ -47,8 +47,7 @@ SENTINEL_DIGEST = SENTINEL_PREFIX + "weights_digest"
 #: the only channel from the trainer to the process that resolved the engine's table.
 SENTINEL_HANDSHAKE = SENTINEL_PREFIX + "handshake"
 #: Every ``__isoexec__/`` name a receiver may see. One elsewhere is a sender this build does not know.
-SENTINEL_CHUNK_HASHES = SENTINEL_PREFIX + "chunk_hashes"
-KNOWN_SENTINELS = (SENTINEL_VERSION, SENTINEL_DIGEST, SENTINEL_HANDSHAKE, SENTINEL_CHUNK_HASHES)
+KNOWN_SENTINELS = (SENTINEL_VERSION, SENTINEL_DIGEST, SENTINEL_HANDSHAKE)
 
 #: Two odd 64-bit multipliers (MMIX and PCG's, both odd, so multiplication is a bijection on the
 #: 64-bit ring and no lane collapses). Two independent lanes give a 128-bit leaf.

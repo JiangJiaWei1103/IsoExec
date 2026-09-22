@@ -37,7 +37,8 @@ The final wheel verified 535 packaged source files and isolated public imports.
 The final HTTP-client suite passed 77 tests. A subsequent native tiny PPO run
 checked the final source: exact scores, nonzero gradient, 47 changed weight
 tensors, export and clean HTTP teardown.
-See the [rebuild instructions](tools/validation/README.md).
+Historical rebuild instructions and validation tools are preserved on the `debug` branch.
+The production environment bootstrap remains in `tools/bootstrap_env.py`.
 
 The classic FSDP/SGLang OOM regression now passes two native Qwen9B updates.
 Fixes release FSDP gathered layer weights before backward, move sleeping SGLang
@@ -102,4 +103,5 @@ Cleanup receipts are under `/mnt/local_store/isoexec-bringup/naming-cleanup`.
 
 Receipts and logs are under `/mnt/local_store/isoexec-bringup`; they are local
 validation artifacts. Experiment reports are kept locally in the ignored
-`docs/validation/` directory. Reproducible scripts remain in `tools/` and `examples/`.
+`docs/validation/` directory. Debug instrumentation and reproducible validation
+scripts are preserved on the `debug` branch.
