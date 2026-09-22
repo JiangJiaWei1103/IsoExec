@@ -356,6 +356,15 @@ QUALIFYING: Mapping[tuple, str] = {
     # and PP=2 x CP=2 graduated with T06 / C6 / C7)
     ("megatron", "sm90", 2, 1, 2, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
     ("megatron", "sm90", 2, 1, 1, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
+    # Divisible PP=2 x expert-owner layouts. Each is a candidate only; C10 proved
+    # TP2+SP/EP2/PP2, not these different activation or expert-owner layouts.
+    ("megatron", "sm90", 1, 2, 1, 2, 1, False): f"{_CAMPAIGN} trainer EP2 x PP2 at TP1 (not run)",
+    ("megatron", "sm90", 1, 4, 1, 2, 1, False): f"{_CAMPAIGN} trainer EP4 x PP2 at TP1 (not run)",
+    ("megatron", "sm90", 2, 2, 1, 2, 1, False): f"{_CAMPAIGN} trainer TP2 x EP2 x PP2 without SP (not run)",
+    ("megatron", "sm90", 2, 4, 1, 2, 1, False): f"{_CAMPAIGN} trainer TP2 x EP4 x PP2 without SP (not run)",
+    # vLLM TP1/2 x PP2 graduated with I05/C5/C7. TP4 x PP2 is a distinct
+    # eight-worker shape and remains qualification-only until its own GPU proof.
+    ("vllm", "sm90", 4, 1, 1, 2, 1, False): f"{_CAMPAIGN} engine TP4 x PP2 (not run)",
 }
 #: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
 #: hands to :func:`check_topology` as ``qualifying=True``.

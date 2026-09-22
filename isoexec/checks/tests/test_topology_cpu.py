@@ -209,6 +209,19 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
     wild = resolved_topology("megatron", arch="sm90", placement=_Wild())
     with pytest.raises(Refusal):
         check_topology(wild, qualifying=True)
+    # Additional PP/expert combinations are runnable by an explicit qualification
+    # attempt, but none acquires a production proof by borrowing C10 or C13.
+    for envelope in (
+        ("megatron", "sm90", 1, 2, 1, 2, 1),
+        ("megatron", "sm90", 1, 4, 1, 2, 1),
+        ("megatron", "sm90", 2, 2, 1, 2, 1),
+        ("megatron", "sm90", 2, 4, 1, 2, 1),
+        ("vllm", "sm90", 4, 1, 1, 2, 1),
+    ):
+        candidate = Topology(*envelope, dp=1, sp=False)
+        with pytest.raises(Refusal, match="under qualification"):
+            check_topology(candidate)
+        assert check_topology(candidate, qualifying=True) is candidate
     # the pipeline-only trainer shape GRADUATED with campaign case C12: no flag, and the proof is named
     class _Pp2:
         tp = _Axis(1)
