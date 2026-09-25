@@ -1866,7 +1866,7 @@ def _engine_reject(key, reason: str) -> None:
 def _engine_reference(routed, shared, eager_fn):
     """The current composition, from the deferred pieces: the expert region's own tree on the rows,
     the shared expert's own tree + gate, then the eager combine. fp32 ``[T,H]``."""
-    from ....common.moe.layer import ExpertOutputs
+    from ..carriers import ExpertOutputs
 
     red = ExpertOutputs(
         rows=routed.reduce(routed.rows),
@@ -1935,7 +1935,7 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
     the int16 bit patterns of ``bf16(reference)`` and the candidate, on PRIVATE CLONES of both partials
     so that neither path's staging can alias the other's symmetric buffer mid-compare. The verdict is
     ``_agree``d: one dissenting rank puts the whole group on the reference path for that geometry."""
-    from ....common.moe.layer import ExpertOutputs, SharedExpertPartial
+    from ..carriers import ExpertOutputs, SharedExpertPartial
 
     _ENGINE_COUNTS["calls"] += 1
     T, k = routed.routing.indices.shape
@@ -2062,7 +2062,7 @@ def engine_combine_owner(eager_fn):
     At TP=1, or in any table the placement did not wire, the pieces arrive already reduced and this is
     ``eager_fn`` exactly. Half a seam -- a group without deferred pieces, or deferred pieces without a
     group -- is refused, never guessed at: it would mean reducing twice or not at all."""
-    from ....common.moe.layer import SharedExpertPartial
+    from ..carriers import SharedExpertPartial
 
     def combine(routed, shared, *, owner_group=None):
         deferred = routed.layout == "permuted_partial"

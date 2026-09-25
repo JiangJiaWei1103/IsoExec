@@ -13,17 +13,43 @@ import pytest
 from isoexec.core.arch import NON_ACCELERATOR_ARCH
 from isoexec.ops import _dispatch
 
+#: seam -> the package serving it on sm90. A row is a SEAM, not a registry family: two of them do
+#: not sit in a directory of their own name, because `rope.apply`/`norms.qk` are consumed only by
+#: attention and `conv.short` only by gdn, so each kernel package lives with the family whose
+#: configuration facts it reads. A `Family` names ONE package per arch, which is why a family that
+#: ships two kernel packages keeps two rows.
+SM90_PACKAGES = {
+    "conv": "gdn.conv_sm90",
+    "gdn": "gdn.gdn_sm90",
+    "logprobs": "logprobs.logprobs_sm90",
+    "moe": "moe.moe_sm90",
+    "norms": "norms.norms_sm90",
+    "rope": "attention.rope_sm90",
+}
 
-def test_every_family_has_a_cpu_row_and_an_sm90_package():
+
+def test_every_seam_has_a_cpu_row_and_an_sm90_package():
+    assert set(_dispatch.FAMILIES) == set(SM90_PACKAGES)
     for name, fam in _dispatch.FAMILIES.items():
         assert fam.archs[NON_ACCELERATOR_ARCH] is None, name
-        assert fam.archs["sm90"] == f"{name}.{name}_sm90", name
+        assert fam.archs["sm90"] == SM90_PACKAGES[name], name
+        assert fam.reference_package == SM90_PACKAGES[name], name
         assert set(fam.verbs) <= {"bind", "install"}, name
+
+
+def test_a_seam_row_is_not_a_registry_family():
+    """The two sets used to coincide and no longer do. `rope` and `conv` have no
+    `ops/<name>/spec.py`: their ops are declared by attention and gdn, whose specs union the arch
+    packages each family ships."""
+    from isoexec.core.registry_build import _FAMILIES
+
+    assert {"rope", "conv"} & set(_FAMILIES) == set()
+    assert {"gdn", "norms", "logprobs", "moe"} <= set(_FAMILIES)
 
 
 def test_sm90_selects_every_package(monkeypatch):
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
-    assert _dispatch.resolved() == {name: f"{name}.{name}_sm90" for name in _dispatch.FAMILIES}
+    assert _dispatch.resolved() == SM90_PACKAGES
 
 
 def test_no_accelerator_selects_the_reference_impls(monkeypatch):
@@ -38,6 +64,31 @@ def test_an_arch_with_no_row_refuses_and_names_itself(monkeypatch, arch):
         with pytest.raises(_dispatch.ArchSelectionError) as e:
             _dispatch.selected(name)
         assert arch in str(e.value) and "refuses" in str(e.value)
+
+
+def test_a_package_that_declares_nothing_cannot_pass_the_arch_proof(monkeypatch):
+    """`_assert_proven` scans a package's own declarations for the live arch, so a package with an
+    empty `IMPLS` would pass vacuously and run anywhere. That is what the arch-bearing
+    `conv_sm90.short` was really for; the guard replaces it, and `conv_sm90` now declares the op its
+    kernel actually serves."""
+    import types
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, "sm90", "norms.empty_test")
+    original = _dispatch.importlib.import_module
+
+    def load(name, package=None):
+        if name == "isoexec.ops.norms.empty_test.spec":
+            return types.SimpleNamespace(IMPLS=())
+        return original(name, package)
+
+    monkeypatch.setattr(_dispatch.importlib, "import_module", load)
+    _dispatch._assert_proven.cache_clear()
+    try:
+        with pytest.raises(_dispatch.ArchSelectionError, match="declares no impl"):
+            _dispatch.selected("norms")
+    finally:
+        _dispatch._assert_proven.cache_clear()
 
 
 def test_a_row_without_the_declarations_to_back_it_still_refuses(monkeypatch):

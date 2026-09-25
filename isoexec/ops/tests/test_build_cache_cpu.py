@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from isoexec.ops.build_cache import sm90_build_dir
+from isoexec.ops.build_cache import NUMERICS_FLAGS, sm90_build_dir
 
 
 def test_default_cache_is_writable_and_source_isolated(tmp_path, monkeypatch):
@@ -70,12 +70,12 @@ def test_cache_uses_xdg_fallback_when_torch_directory_is_absent(tmp_path, monkey
     "module_name,override,family",
     [
         ("gdn.gdn_sm90._extension", "ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90"),
-        ("rope.rope_sm90._extension", "ISOEXEC_ROPE_SM90_BUILD_DIR", "rope-sm90"),
-        ("conv.conv_sm90._extension", "ISOEXEC_CONV_SM90_BUILD_DIR", "conv-sm90"),
+        ("attention.rope_sm90._extension", "ISOEXEC_ROPE_SM90_BUILD_DIR", "rope-sm90"),
+        ("gdn.conv_sm90._extension", "ISOEXEC_CONV_SM90_BUILD_DIR", "conv-sm90"),
         ("logprobs.logprobs_sm90._extension", "ISOEXEC_LOGPROBS_SM90_BUILD_DIR", "logprobs-sm90"),
         ("norms.norms_sm90._extension", "ISOEXEC_NORMS_SM90_BUILD_DIR", "norms-sm90"),
         ("moe.moe_sm90._extension", "ISOEXEC_MOE_SM90_BUILD_DIR", "moe-sm90"),
-        ("mla.mla_sm90.fwd", "ISOEXEC_MLA_SM90_BUILD_DIR", "mla-sm90"),
+        ("attention.mla_sm90.fwd", "ISOEXEC_MLA_SM90_BUILD_DIR", "mla-sm90"),
     ],
 )
 def test_extensions_load_from_resolved_cache(tmp_path, monkeypatch, module_name, override, family):
@@ -99,3 +99,16 @@ def test_extensions_load_from_resolved_cache(tmp_path, monkeypatch, module_name,
     build = Path(seen["build_directory"])
     assert build.is_dir()
     assert build.is_relative_to(tmp_path / "torch-extensions" / "isoexec" / family)
+    # The numerical contract, per package, on the command line nvcc actually receives: denormals
+    # kept and no multiply-add contraction. A package that lost either would compile the same
+    # sources to different bits, so this is asserted where the flags are passed, not where they
+    # are declared.
+    flags = seen["extra_cuda_cflags"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in flags, (module_name, flags)
+    # The numerical contract, per package, on the command line nvcc actually receives: denormals
+    # kept and no multiply-add contraction. A package that lost either would compile the same
+    # sources to different bits, so this is asserted where the flags are passed, not only where
+    # they are declared. `mla_sm90` is excluded because its flag profile is a DECLARED variable
+    # (`fwd.PROFILES`, folded into `profile_digest`), not the one profile the other six share.
+    if not module_name.startswith("attention.mla_sm90"):
+        assert set(NUMERICS_FLAGS) <= set(flags), (module_name, flags)

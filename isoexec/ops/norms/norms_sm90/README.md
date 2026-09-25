@@ -115,4 +115,4 @@ chain. Graph numbers are device time.
 `csrc/plan.h` (the recipe table and the execution plans), `csrc/launch_{fwd,bwd}.cu`,
 `csrc/host.cpp` (validation, allocation, C++ autograd, pybind), `_extension.py` (lazy build,
 `sm_90a`, build dir outside the repo), `ops.py`, `reference.py`, `integration.py` (table bindings),
-`_register.py`, `tests/`.
+`spec.py`, `tests/`.

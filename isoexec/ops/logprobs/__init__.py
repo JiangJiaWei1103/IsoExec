@@ -1,12 +1,12 @@
 """Architecture-neutral logprobs API; importing the facade does not load kernel providers."""
 
-from .._dispatch import exported as _exported
+from .._dispatch import facade as _facade
 
 _EXPORTS = {
-    "LANES": ("ops", "LANES"),
-    "LEAVES": ("ops", "LEAVES"),
+    "LANES": ("spec", "LANES"),
+    "LEAVES": ("spec", "LEAVES"),
     "RECIPE_VERSION": ("ops", "RECIPE_VERSION"),
-    "STRIP": ("ops", "STRIP"),
+    "STRIP": ("spec", "STRIP"),
     "TEMPERATURE_FUSION_POLICY": ("integration", "TEMPERATURE_FUSION_POLICY"),
     "full_logprobs_for_check": ("integration", "full_logprobs_for_check"),
     "full_logprobs_for_check_sharded": ("integration", "full_logprobs_for_check_sharded"),
@@ -21,10 +21,4 @@ _EXPORTS = {
 
 __all__ = list(_EXPORTS)
 
-
-def __getattr__(name):
-    return _exported("logprobs", name, _EXPORTS)
-
-
-def __dir__():
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = _facade("logprobs", _EXPORTS, globals())

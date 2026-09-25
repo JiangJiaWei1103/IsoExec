@@ -76,7 +76,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False):
     roots because it widens before the cross-rank tree. Training retains FP32
     output and the existing VJP even when that storage option is requested.
     """
-    from ....common.moe.layer import ExpertOutputs
+    from ..carriers import ExpertOutputs
     from .moe_fused_permute import compact_route_positions_topk, route_to_permuted_rows
 
     if not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
@@ -115,16 +115,31 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False):
 expert_mlp.supports_compact_root = True
 
 
-#: The registered impl id (``ops/moe/moe_sm90/_register.py``) and the pins it declares.
+#: The registered impl id (``ops/moe/moe_sm90/spec.py``) and the pins it declares.
 IMPL = "cuda_wgmma_v1"
+
+#: The value of the ``act`` input this package's expert region states. ``moe.expert_mlp`` declares
+#: ``act`` as a caller-supplied input, but its VALUE names the activation the fused fc1 epilogue
+#: runs -- ``csrc/chunk_fc1.cuh`` and its siblings spell ``x / (1 + expf(-x))`` inline -- which no
+#: caller can know without naming this kernel. So the kernel names it, once, here: :func:`bind`
+#: pins it on the table entry and ``ops/moe/resolve.py`` states it on the resolution, and the two
+#: paths cannot report different activations for one selected package.
+ACT = "cuda_silu_mul_v1"
 
 
 def bind(entries: dict, cfg) -> None:
     """Bind ``moe.expert_mlp`` on a host table IN PLACE (call through ``ops/_dispatch``).
 
     A dense model has no expert region to bind.
+
+    THE TREE PATH IS ``ops/moe/resolve.py``, which states ``ACT`` on the resolution the same way this pins it. This retagger and that resolver make ONE statement about the same
+    selected package, which is why both read the impl id from the module constant above rather than
+    spelling it twice: they cannot name different kernels for one op without that constant changing
+    under both. ``bind`` stays for as long as a host assembles an ``OpTable`` (``runtimes/*/``) and
+    goes with the host tables in migration step 8 (``docs/nn-component-api.md`` section 9); a placed
+    ``isoexec.nn`` tree never reaches it.
     """
-    from ....common.bindings import OpBinding
+    from ....core.bindings import OpBinding
 
     incumbent = entries.get("moe.expert_mlp")
     if incumbent is None or not any(m.is_moe for _, m in cfg.layers):
@@ -132,5 +147,5 @@ def bind(entries: dict, cfg) -> None:
     # `leaves` is the ETP=1 fc2 leaf count the contract pins on this entry; shard() divides it later.
     leaves = int((incumbent.pins or {}).get("leaves", 8))
     entries["moe.expert_mlp"] = OpBinding(
-        expert_mlp, IMPL, pins={"leaves": leaves, "leaf_dtype": "bf16", "act": "cuda_silu_mul_v1"}
+        expert_mlp, IMPL, pins={"leaves": leaves, "leaf_dtype": "bf16", "act": ACT}
     )

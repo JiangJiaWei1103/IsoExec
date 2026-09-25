@@ -1,8 +1,9 @@
 """The dense-GEMM shape census, and the install-time coverage report built on it.
 
 ``mm_cublaslt`` and ``mm_tiles`` are shape tables, so they can install, pass their own self-checks,
-and still cover nothing the live model runs -- the self-checks probe the table, not the model. Each
-``models/<name>.py`` declares a ``gemm_census(tp, etp)``, ``census_for()`` instantiates it at the
+and still cover nothing the live model runs -- the self-checks probe the table, not the model. A
+model folder publishes ``gemm_census(config, tp, etp)`` from its ``profile.py``, ``census_for()``
+asks the model tier for the one that checkpoint's OWN folder publishes and instantiates it at the
 run's actual parallelism, and ``report_install_coverage`` prints the intersection before the first
 forward. A census records shapes only; tile constants and provider choices live in the tables.
 """
@@ -154,31 +155,39 @@ def live_context() -> Optional[dict]:
 
 
 def census_for(model_path: str, tp: int, etp: int) -> tuple:
-    """The dense forward GEMM census for a model at a concrete parallelism.
+    """The dense forward GEMM census for a checkpoint at a concrete parallelism.
 
-    Returns ``()`` when the model resolves but declares no census; callers report that case
-    distinctly from a covered model.
+    Two resolutions, both the model tier's and neither this module's: `models.config_for` runs the
+    checkpoint's own folder's one-way HF importer, and `models.gemm_census_for` returns the census
+    the resolved config's folder publishes. This module owns the VOCABULARY a census is written in
+    (`GemmSite`, `dtype_of`) and nothing about any model -- it imported ONE model folder's profile
+    here until M6.4, which censused every checkpoint against that folder's site list.
+
+    RAISES rather than returning ``()`` for a model whose folder publishes no census: see
+    `models.gemm_census_for`. Both callers already treat a refusal as a reportable outcome --
+    `live_census` hands it to the coverage banner's "no census for model X" case, and
+    `mm_cublaslt._admit_shapes` records it as a "census unavailable" dropped reason -- and neither
+    confuses it with a model that genuinely runs no dense GEMMs.
     """
-    # The census comes from the checkpoint's own canonical config (the unified path), not from a
-    # hand-maintained architecture table: `models.config_for` runs the model folder's one-way HF
-    # importer and the folder publishes `gemm_census(config, tp, etp)`.
-    from ...models import config_for
+    from ...models import config_for, gemm_census_for
 
-    config = config_for(model_path)
-    from ...models.qwen3_5_35b_a3b.profile import gemm_census
-
-    return tuple(gemm_census(config, tp=int(tp), etp=int(etp)))
+    return gemm_census_for(config_for(model_path), tp=int(tp), etp=int(etp))
 
 
 def live_census() -> tuple:
-    """``(sites, context)`` for this process; ``((), None)`` when nothing can be resolved."""
+    """``(sites, context, why_empty)`` for this process; ``((), None, None)`` when unresolvable.
+
+    ``why_empty`` carries the reason an empty census is empty -- the model folder publishes none,
+    or the census itself refused -- because the banner that prints it is the only place a run says
+    so, and "no shapes" and "nobody published shapes" are different diagnoses.
+    """
     ctx = live_context()
     if ctx is None:
-        return (), None
+        return (), None, None
     try:
-        return census_for(ctx["model_path"], ctx["tp"], ctx["etp"]), ctx
-    except Exception:
-        return (), ctx
+        return census_for(ctx["model_path"], ctx["tp"], ctx["etp"]), ctx, None
+    except Exception as e:  # noqa: BLE001 -- diagnostics must never take down a run
+        return (), ctx, f"{type(e).__name__}: {e}"
 
 
 def census_union(model_path: str, tps, etps) -> dict:
@@ -214,7 +223,7 @@ def report_install_coverage(table_name: str, covered: Callable[[tuple], bool], *
     ``covered(key)`` answers membership for a ``(K, N, dtype)`` key.  Never raises.
     """
     try:
-        sites, ctx = live_census()
+        sites, ctx, why_empty = live_census()
         if ctx is None:
             print(
                 f"[ISOEXEC-MM-COVERAGE] {table_name}: could not resolve the live model/parallelism "
@@ -226,10 +235,12 @@ def report_install_coverage(table_name: str, covered: Callable[[tuple], bool], *
             return
         if not sites:
             print(
-                f"[ISOEXEC-MM-COVERAGE] {table_name}: model {ctx['model_path']!r} declares NO "
-                f"gemm_census, so install-time coverage is UNKNOWN -- a green self-check on this "
-                f"table proves only that the table is internally sound, NOT that it covers this "
-                f"model. Add gemm_census() to its models/*.py. Falling back to OBSERVED traffic.",
+                f"[ISOEXEC-MM-COVERAGE] {table_name}: no census for model {ctx['model_path']!r} "
+                f"({why_empty or 'the model folder returned an empty census'}), so install-time "
+                f"coverage is UNKNOWN -- a green self-check on this table proves only that the "
+                f"table is internally sound, NOT that it covers this model. Publish "
+                f"gemm_census(config, tp, etp) from that model's models/<folder>/profile.py. "
+                f"Falling back to OBSERVED traffic.",
                 flush=True,
             )
             return

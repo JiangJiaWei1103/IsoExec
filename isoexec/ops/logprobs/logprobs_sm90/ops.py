@@ -5,12 +5,12 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+# The recipe version is DECLARED in spec.py and imported here, never restated. The import runs in
+# this direction because spec.py must stay import-light -- reading op metadata may not load a
+# kernel -- so it cannot import this module, while this module already depends on the package.
 from ._extension import extension
+from .spec import LEAVES, RECIPE_VERSION, STRIP  # noqa: F401  (RECIPE_VERSION is re-exported here)
 
-RECIPE_VERSION = 1
-LEAVES = 8
-STRIP = 8
-LANES = 256
 _FLOATS = (torch.float32, torch.bfloat16)
 
 

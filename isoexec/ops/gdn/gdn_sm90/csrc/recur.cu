@@ -61,11 +61,20 @@ __global__ __launch_bounds__(128) void recur_kernel(const __grid_constant__ Recu
   int nwin = (end - start + W - 1) / W;
   int si = p.slot_in[seq], so = p.slot_out[seq];
 
-  __shared__ __align__(16) float skq[ST][(W + 1) * 256];
-  __shared__ __align__(16) float sgb[ST][(W + 1) * 4];
-  __shared__ __align__(16) uint16_t sv[ST][(W + 1) * VP];
-  __shared__ __align__(16) uint16_t sout[ST][W * VP];
-  __shared__ uint64_t bars[ST];
+  // The window buffers are DYNAMIC shared memory. Declared static they are a compile error from
+  // W = 32 up: ptxas caps a kernel's static __shared__ at 48 KB on every architecture, and the two
+  // stages of a 32-token window are ~70 KB. The launcher below already opts the kernel in to SM90's
+  // larger limit and passes exactly the byte count laid out here, so this is the allocation those
+  // bytes were always meant for. Extents, types and order are those of the static declaration, so
+  // every access below touches the same bytes it did before; each stage stays 16-byte aligned, which
+  // the bulk copies require.
+  constexpr int KQN = (W + 1) * 256, GBN = (W + 1) * 4, VN = (W + 1) * VP, ON = W * VP;
+  extern __shared__ __align__(16) char dynamic_smem[];
+  auto skq = reinterpret_cast<float(*)[KQN]>(dynamic_smem);
+  auto sgb = reinterpret_cast<float(*)[GBN]>(dynamic_smem + ST * KQN * 4);
+  auto sv = reinterpret_cast<uint16_t(*)[VN]>(dynamic_smem + ST * (KQN * 4 + GBN * 4));
+  auto sout = reinterpret_cast<uint16_t(*)[ON]>(dynamic_smem + ST * (KQN * 4 + GBN * 4 + VN * 2));
+  auto bars = reinterpret_cast<uint64_t *>(dynamic_smem + ST * (KQN * 4 + GBN * 4 + VN * 2 + ON * 2));
   if (tid == 0) {
     for (int j = 0; j < ST; ++j) {
       barrier_init(bars + j);

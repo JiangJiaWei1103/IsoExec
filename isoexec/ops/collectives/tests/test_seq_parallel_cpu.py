@@ -72,13 +72,13 @@ def _install_fake_pik_linear(PA):
 def _body(rank: int, world: int, out: dict) -> None:
     import torch.distributed as dist
 
+    from isoexec.ops.collectives import tp_tree
     from isoexec.ops.collectives.tp_bytes import (
         TpBytesError,
         make_seq_all_gather,
         make_seq_all_gather_replicated,
         make_seq_scatter,
     )
-    from isoexec.runtimes import parallel as P
 
     dist.init_process_group("gloo", rank=rank, world_size=world)
     PA = _install_cpu_shims()
@@ -136,7 +136,7 @@ def _body(rank: int, world: int, out: dict) -> None:
 
     # (6) row-parallel: reduce-scatter form == all-reduce form under reconstruction; same grads
     _install_fake_pik_linear(PA)
-    P._reduction_plan = lambda placement: object()  # the twins ignore the plan
+    tp_tree._reduction_plan = lambda placement: object()  # the twins ignore the plan
     torch.manual_seed(7)  # identical on every rank: the replicated input stream and upstream grads
     xin = torch.randint(-3, 4, (T, K_LOCAL * world)).float()
     wfull = torch.randint(-2, 3, (N_OUT, K_LOCAL * world)).float()
@@ -147,7 +147,7 @@ def _body(rank: int, world: int, out: dict) -> None:
     import dataclasses
 
     pl_off = dataclasses.replace(pl, sp=False)
-    rp, rs = P.make_row_parallel(pl_off), P.make_row_parallel_rs(pl)
+    rp, rs = tp_tree.make_row_parallel(pl_off), tp_tree.make_row_parallel_rs(pl)
     xa, wa = xk.clone().requires_grad_(True), wk.clone().requires_grad_(True)
     ya = rp(xa, wa)
     ya.backward(dy_full)

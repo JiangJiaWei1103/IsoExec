@@ -1,26 +1,39 @@
-"""Register operators, implementations, and numerical compatibility requirements."""
+"""Register operators, implementations, and numerical compatibility requirements.
+
+A declaration is a FLAT list of :class:`ImplSpec`, each naming the op it serves. ``Registry.add``
+groups them; :class:`OpSpec` is the grouping's value type, not something an author writes. That
+direction matters because several packages routinely contribute impls to one op id -- ``rope_sm90``
+adds its fused recipe to ``norms.qk``, which ``norms_sm90`` also declares -- and a flat list makes
+that the ordinary case instead of a get-or-create dance each package repeats.
+
+A declaration states WHAT an impl is, never how to reach it. ``provider`` -- a lazily resolved
+``"module:symbol"`` reference meant to lead from a declaration to its callable -- was removed
+because the arch seam makes it unfillable: ``integration.bind`` retags an impl id onto an entry
+whose callable already dispatches elsewhere, so any reference would name code belonging to a
+sibling impl.
+
+A declaration states the impl's INPUTS -- the keys a caller supplies, each with a domain -- and
+nothing else. A constant the kernel fixes is implied by ``(op, impl_id, version)`` and is written
+once beside the kernel; restating it here would be a second copy of a value, which is the drift
+commit ``4198611`` records. That is why a bare literal is not a legal declaration: a literal was
+always either a restated constant (which belongs beside the kernel) or a one-value input domain
+(which is ``OneOf(x)``), and the syntax hid which of the two an author meant.
+
+A fused kernel is declared as an ordinary :class:`ImplSpec` of EVERY op it computes, under its own
+impl id. Ownership -- which of those ops this callable computes at a given site -- is the binding's
+statement (``OpBinding.owns``), not the declaration's, because it varies by host: the trainer binds
+the conv standalone and the engine folds it into the core, from the same declarations.
+"""
 
 from __future__ import annotations
 
-import dataclasses
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Iterable, List
 
-# Declare the supported execution sites for each operator family.
-TRAINER_SITES = ("trainer_fwd", "trainer_recompute", "trainer_score")
-ENGINE_SITES = ("engine_prefill", "engine_decode", "engine_verify", "engine_draft")
-SIDE_NEUTRAL_SITES = ("media_preprocess", "encoder_fwd")
-# The LM sites the shipped (bridge-built) composition binds today: every contracted text case.
-LM_SITES = ("trainer_fwd", "trainer_recompute", "trainer_score", "engine_prefill", "engine_decode")
-
-# The common site vocabulary; absence of a site means the op has no such site, never a default.
-# Open set: ``register_site`` extends it.
-_BASE_SITES = frozenset(TRAINER_SITES + ENGINE_SITES + SIDE_NEUTRAL_SITES)
-
-# Distinguish inherently deterministic implementations from variants requiring a pinned alternative.
-INVARIANCE = frozenset({"by_construction", "variant"})
-
-# Declare equivalence classes established by numerical checks.
+# Declare equivalence classes established by numerical checks. A class holds impls of ONE op that
+# are proven bitwise-equal to each other -- ``lint`` enforces the single op id, which is the only
+# meaning the field has. It never spans ops: "this callable also computes that op" is a binding's
+# ``owns``, settled per site, and folding it in here was what let one class name four ops.
 DEBUG_PROOF_REVISION = "d2c49d5cfcbed55c0d4a3b4e6875ddab0e4f35e6"
 DEBUG_PROOF_ROOT = f"https://github.com/zanderjiang/IsoExec/blob/{DEBUG_PROOF_REVISION}/"
 TWIN_PROOFS: Dict[str, tuple] = {
@@ -34,12 +47,6 @@ TWIN_PROOFS: Dict[str, tuple] = {
     "gdn.cpr": (
         DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_gdn.py",
         "isoexec/ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
-    ),
-    # Use the same SM90 convolution and recurrence arithmetic across runtime placements.
-    "gdn.sm90": (
-        "isoexec/ops/gdn/gdn_sm90/tests/test_engine_binding_gpu.py",
-        "isoexec/ops/gdn/gdn_sm90/tests/test_sm90_gpu.py",
-        "isoexec/ops/conv/conv_sm90/tests/test_conv_sm90_gpu.py",
     ),
     # Sorted top-k with the (score desc, index asc) tie rule: the fused O2 router produces the same
     # selection and the same probs as the dense reference.
@@ -71,20 +78,25 @@ class RegistryError(ValueError):
     """Raised on any registry-vocabulary violation."""
 
 
-class _PerModel:
-    """A declared `machine_assertable` key whose value is a model fact supplied by the pin."""
+class _Any:
+    """An input whose domain is unconstrained: the caller supplies it and the impl admits any value.
+
+    ``PER_MODEL`` until the pin/input split. The rename is the point: ``tp`` and ``leaves`` are
+    placement facts, not model ones, and the old name asserted a provenance the registry never
+    checked. What is actually said here is that the VALUE is the caller's and the domain is open.
+    """
 
     __slots__ = ()
 
     def __repr__(self) -> str:  # appears verbatim in the refusal message
-        return "PER_MODEL"
+        return "ANY"
 
 
-PER_MODEL = _PerModel()
+ANY = _Any()
 
 
 class OneOf:
-    """A ``machine_assertable`` value constrained to an enumerated set."""
+    """An input whose domain is an enumerated set."""
 
     __slots__ = ("values",)
 
@@ -92,20 +104,20 @@ class OneOf:
         self.values = tuple(values)
 
     def __contains__(self, value) -> bool:
-        return any(pin_values_equal(v, value) for v in self.values)
+        return any(input_values_equal(v, value) for v in self.values)
 
     def __repr__(self) -> str:
         return f"OneOf{self.values!r}"
 
 
-def pin_values_equal(a, b) -> bool:
-    """Equality for a declared schedule value vs a manifest pin."""
+def input_values_equal(a, b) -> bool:
+    """Equality for a declared domain member vs the value a binding supplied."""
     if isinstance(a, bool) != isinstance(b, bool):
         return False
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(pin_values_equal(x, y) for x, y in zip(a, b))
+        return len(a) == len(b) and all(input_values_equal(x, y) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
-        return set(a) == set(b) and all(pin_values_equal(a[k], b[k]) for k in a)
+        return set(a) == set(b) and all(input_values_equal(a[k], b[k]) for k in a)
     return a == b
 
 
@@ -114,120 +126,106 @@ class ImplSpec:
     """One implementation of an op, at a pinned version."""
 
     impl_id: str
+    #: The arithmetic's identity. Numerical settings live INSIDE each op rather than being declared
+    #: here, which leaves this as the only declared signal that a kernel's rounding schedule
+    #: changed; a bump is how a reader learns the bits are not the previous version's.
     version: int
     supported_archs: frozenset
-    pins: Dict[str, object] = field(default_factory=dict)
-    subsumes: Sequence[str] = ()
-    #: The op this impl serves. Filled in by ``OpSpec.add_impl``; an explicit value must agree.
-    op: str = field(default="", kw_only=True)
-    invariance: str = field(default="by_construction", kw_only=True)
-    pinned_alternative: Optional[str] = field(default=None, kw_only=True)
-    #: The impls proven bitwise-equal to this one; empty is a class of one (design 00 section 2.8).
+    #: The keys a CALLER supplies, each with the domain this impl admits. A kernel-fixed constant is
+    #: not declared at all -- it is implied by ``(op, impl_id, version)`` and written once beside the
+    #: kernel -- so every value here is ``ANY`` or ``OneOf(...)`` and nothing else.
+    inputs: Dict[str, object] = field(default_factory=dict)
+    #: The op this impl serves -- the author writes it, and ``Registry.add`` groups on it. Required
+    #: and keyword-only: a flat list carries no other statement of what an entry implements, so a
+    #: default would let an impl reach ``Registry.add`` with nothing to group it by. Emptiness is
+    #: still judged there rather than here, because that refusal is about the list, not the value.
+    op: str = field(kw_only=True)
+    #: The impls OF THIS OP proven bitwise-equal to this one; empty is a class of one (design 00
+    #: section 2.8). ``Registry.lint`` enforces the single op id.
     twin_class: str = field(default="", kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.supported_archs:
             raise RegistryError(f"impl {self.impl_id!r} must declare at least one supported arch")
-        if self.invariance not in INVARIANCE:
-            raise RegistryError(
-                f"impl {self.impl_id!r} declares invariance={self.invariance!r}; the vocabulary is "
-                f"{sorted(INVARIANCE)}"
-            )
-        if self.invariance == "variant" and not self.pinned_alternative:
-            raise RegistryError(
-                f"impl {self.impl_id!r} declares invariance='variant' without a pinned_alternative; a "
-                f"variant site must name the deterministic twin the host binds instead (06 section 4.4)"
-            )
-        if self.invariance == "by_construction" and self.pinned_alternative is not None:
-            raise RegistryError(
-                f"impl {self.impl_id!r} is invariant by construction yet names pinned_alternative="
-                f"{self.pinned_alternative!r}; an invariant site has nothing to pin"
-            )
-        if self.pinned_alternative == self.impl_id:
-            raise RegistryError(f"impl {self.impl_id!r} names ITSELF as its pinned alternative")
         if self.twin_class and self.twin_class not in TWIN_PROOFS:
             raise RegistryError(
                 f"impl {self.impl_id!r} declares twin_class {self.twin_class!r}, which TWIN_PROOFS does "
                 f"not name a battery for; a twin claim is a test that passes, not a string "
                 f"(declared classes: {sorted(TWIN_PROOFS)})"
             )
-        bad = sorted(k for k, v in self.pins.items() if not _is_legal_declaration(v))
+        bad = sorted(k for k, v in self.inputs.items() if not _is_legal_declaration(v))
         if bad:
             raise RegistryError(
-                f"impl {self.impl_id!r} declares pin(s) {bad} with a value that is neither a literal, "
-                f"PER_MODEL, nor OneOf(...); a pin the host cannot be judged against constrains nothing"
+                f"impl {self.impl_id!r} declares input(s) {bad} with a value that is neither ANY nor "
+                f"OneOf(...); an input is a key a caller supplies AND the domain it may supply it in. "
+                f"A bare literal states neither: if the value is the kernel's, it is not an input and "
+                f"belongs beside the kernel, and if a caller does supply it, write OneOf(value)"
             )
-
-    def check_pin(self, key: str, value) -> Optional[str]:
-        """Judge one binding pin against this impl; `None` means consistent, else the reason."""
-        if key not in self.pins:
-            return (
-                f"the impl declares no such pin (declared: {sorted(str(k) for k in self.pins)}). A pin the "
-                f"impl never declared constrains nothing -- declare it (a literal, PER_MODEL, or "
-                f"OneOf(...)) or drop the pin."
-            )
-        declared = self.pins[key]
-        if declared is PER_MODEL:
-            return None
-        if isinstance(declared, OneOf):
-            return None if value in declared else f"the impl declares {key}={declared!r}"
-        if not pin_values_equal(declared, value):
-            return f"the impl declares {key}={declared!r}"
-        return None
 
 
 def _is_legal_declaration(value) -> bool:
-    """A pin declaration is a literal, ``PER_MODEL`` or ``OneOf(...)`` -- never a live object."""
-    if value is PER_MODEL or isinstance(value, OneOf):
-        return True
-    if isinstance(value, (bool, int, float, str)) or value is None:
-        return True
-    if isinstance(value, (list, tuple)):
-        return all(_is_legal_declaration(v) for v in value)
-    if isinstance(value, dict):
-        return all(_is_legal_declaration(v) for v in value.values())
-    return False
+    """An input declaration is ``ANY`` or ``OneOf(...)``: a key plus the domain it admits.
+
+    A bare literal used to be legal and was two different statements wearing one syntax -- a
+    constant the host had to restate (and could drift from) or a one-value domain -- so it is no
+    longer a declaration at all.
+    """
+    return value is ANY or isinstance(value, OneOf)
 
 
 @dataclass
 class OpSpec:
-    """A mathematical function with a pinned rounding schedule, packaged as one op."""
+    """A mathematical function with a pinned rounding schedule, packaged as one op.
+
+    A GROUPING of the declared impls that share an op id, and the value type ``Registry.get_op``
+    hands back -- not an authoring form. Authors write :class:`ImplSpec` and let ``Registry.add``
+    build these.
+    """
 
     name: str
     impls: Dict[str, ImplSpec] = field(default_factory=dict)
 
-    def add_impl(self, impl: ImplSpec) -> "OpSpec":
-        """Register ``impl`` on this op, stamping its ``op`` field so a spec knows what it serves."""
-        if impl.impl_id in self.impls:
-            raise RegistryError(f"op {self.name!r} already has impl {impl.impl_id!r}")
-        if impl.op and impl.op != self.name:
-            raise RegistryError(f"impl {impl.impl_id!r} declares op {impl.op!r} but is registered on {self.name!r}")
-        self.impls[impl.impl_id] = dataclasses.replace(impl, op=self.name)
-        return self
-
 
 class Registry:
-    """The site vocabulary and the op/impl table the manifest selects from."""
+    """The op/impl table: which ops exist and which impls each one declares.
+
+    A SITE vocabulary stood here too -- ``TRAINER_SITES``/``ENGINE_SITES``/``register_site`` and a
+    per-registry set of admitted site names. It went with the contract build that was the only
+    thing that ever read it. A site is now a module path a placed component stamps on itself
+    (``nn/_slots.py``, folded by ``checks/execution.py``), which is an open vocabulary no registry
+    could have enumerated in advance.
+    """
 
     def __init__(self) -> None:
-        self._sites = set(_BASE_SITES)
         self._ops: Dict[str, OpSpec] = {}
 
-    @property
-    def sites(self) -> frozenset:
-        return frozenset(self._sites)
+    def add(self, *impls: ImplSpec) -> "Registry":
+        """Add flat declarations, grouping them by the op each one names.
 
-    def register_site(self, name: str) -> None:
-        """Extend the site vocabulary. Idempotent; names must be non-empty identifiers."""
-        if not name or not name.replace("_", "").isalnum():
-            raise RegistryError(f"invalid site name {name!r}: must be a non-empty identifier")
-        self._sites.add(name)
+        The ONLY authoring entry. An op id already present is EXTENDED, not rejected: several packages
+        contributing impls to one op is the normal case (``rope_sm90``'s fused recipe joins the
+        ``norms.qk`` impls ``norms_sm90`` declares), and grouping on the declared name is what makes
+        the per-package get-or-create helpers unnecessary. Only a repeated ``(op, impl_id)`` refuses,
+        because two declarations of one impl id are two different claims about the same name.
+        """
+        for impl in impls:
+            if not impl.op:
+                raise RegistryError(
+                    f"impl {impl.impl_id!r} declares no op; a flat declaration names the op it serves, "
+                    f"since nothing else in the list says what this impl implements"
+                )
+            op = self._ops.get(impl.op)
+            if op is None:
+                op = self._ops[impl.op] = OpSpec(name=impl.op)
+            if impl.impl_id in op.impls:
+                raise RegistryError(f"op {op.name!r} already has impl {impl.impl_id!r}")
+            op.impls[impl.impl_id] = impl
+        return self
 
-    def register_op(self, op: OpSpec) -> OpSpec:
-        if op.name in self._ops:
-            raise RegistryError(f"op {op.name!r} already registered")
-        self._ops[op.name] = op
-        return op
+    @classmethod
+    def from_impls(cls, impls: Iterable[ImplSpec]) -> "Registry":
+        """A registry holding exactly ``impls`` -- the whole build, for one package or for a test."""
+        return cls().add(*impls)
 
     def get_op(self, name: str) -> OpSpec:
         if name not in self._ops:
@@ -241,39 +239,41 @@ class Registry:
     def ops(self) -> Dict[str, OpSpec]:
         return dict(self._ops)
 
-    def assert_subsumption_closed(self) -> None:
-        """Every op named in an impl's ``subsumes`` must itself be registered, and be a region."""
+    def assert_twin_classes_single_op(self) -> None:
+        """Every member of a twin class serves ONE op id.
+
+        A twin class is "these impls of this op are proven bitwise-equal", so members spanning two
+        ops is not a stronger claim but a different one: it was how ``gdn.cpr`` came to hold impls
+        of four ops, so that ``execution_view`` could fold an absorbed op into its owner's class and
+        hash equal to the trainer's standalone binding. That fold is now the binding's ``owns``, and
+        the class means only what its name says -- which this refuses to let drift again.
+        """
+        members: dict[str, dict[str, list[str]]] = {}
         for op in self._ops.values():
             for impl in op.impls.values():
-                for sub in impl.subsumes:
-                    if sub not in self._ops:
-                        raise RegistryError(
-                            f"impl {op.name}:{impl.impl_id} subsumes unregistered op {sub!r}; "
-                            f"the adapter cannot derive its passthrough"
-                        )
+                if impl.twin_class:
+                    members.setdefault(impl.twin_class, {}).setdefault(op.name, []).append(impl.impl_id)
+        for cls, by_op in sorted(members.items()):
+            if len(by_op) > 1:
+                spread = "; ".join(f"{name}: {sorted(ids)}" for name, ids in sorted(by_op.items()))
+                raise RegistryError(
+                    f"twin class {cls!r} spans {len(by_op)} op ids ({spread}); a twin class is the set of "
+                    f"impls OF ONE OP proven bitwise-equal, and TWIN_PROOFS[{cls!r}] is a battery for that "
+                    f"claim. An impl that also computes a neighbouring op says so per site, in the "
+                    f"binding's `owns`, not by joining that op into this class"
+                )
 
     def lint(self) -> List[str]:
-        """The declaration lint: every ``variant`` impl names an existing ``by_construction`` sibling,
-        and subsumption is closed. Returns human-readable problems; empty means clean. Everything else
-        ImplSpec enforces at construction."""
+        """The declaration lint: every twin class holds one op id. Returns human-readable problems;
+        empty means clean. Everything else ImplSpec enforces at construction.
+
+        A whole-registry pass rather than an assertion, because the problems it reports are about
+        how declarations from different packages fit together -- no single ``ImplSpec`` can see
+        them -- and a caller wants all of them at once, not the first.
+        """
         problems: List[str] = []
         try:
-            self.assert_subsumption_closed()
+            self.assert_twin_classes_single_op()
         except RegistryError as exc:
             problems.append(str(exc))
-        for op in self._ops.values():
-            for impl in op.impls.values():
-                if impl.invariance != "variant":
-                    continue
-                alt = op.impls.get(impl.pinned_alternative or "")
-                if alt is None:
-                    problems.append(
-                        f"{op.name}:{impl.impl_id} names pinned_alternative {impl.pinned_alternative!r}, "
-                        f"which is not a registered impl of the op (registered: {sorted(op.impls)})"
-                    )
-                elif alt.invariance != "by_construction":
-                    problems.append(
-                        f"{op.name}:{impl.impl_id} names pinned_alternative {impl.pinned_alternative!r}, "
-                        f"which is itself a variant; the pinned twin must be invariant by construction"
-                    )
         return problems

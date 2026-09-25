@@ -40,7 +40,7 @@ def score_outputs(unified, logits, targets, offsets, temperature, batch, *, log_
     entropy = tu.get_non_tensor_data(batch, key="calculate_entropy", default=False)
     sum_squared = tu.get_non_tensor_data(batch, key="calculate_sum_pi_squared", default=False)
     if entropy or sum_squared:
-        from isoexec.common.stack import temperature_divide
+        from isoexec.ops.logprobs.temperature import temperature_divide
         if unified.cfg.padded_vocab != unified.cfg.vocab:
             raise IntegrationError("model.padded_vocab: policy statistics require an unpadded vocabulary")
         from .policy_stats import policy_statistics

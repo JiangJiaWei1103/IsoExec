@@ -16,6 +16,9 @@ from isoexec.checks.topology import (
 
 
 def test_every_admitted_row_names_the_gate_that_proved_it():
+    # ADMITTED is COMPUTED (`_rows(...) + _etp_rows(...)`), so "shrinks to empty" is a live path,
+    # and two empty tables compare equal while `all()` over nothing is True.
+    assert ADMITTED, "no admitted topology row; this proof has no subject"
     assert set(ADMITTED) == set(TOPOLOGY_PROOFS)
     assert all(TOPOLOGY_PROOFS[row] for row in ADMITTED)
 
@@ -118,6 +121,8 @@ def test_no_inference_cp_row_can_be_enabled_by_the_qualification_switch(tp):
     from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
 
     rows = [*ADMITTED, *ADMITTED_SP, *(row[:-1] for row in QUALIFYING)]
+    # "no vllm row carries cp != 1" is free if there are no vllm rows at all.
+    assert [row for row in rows if row[0] == "vllm"], "no vllm row in any table; nothing to refuse"
     assert not [row for row in rows if row[0] == "vllm" and row[6] != 1]
     with pytest.raises(Refusal):
         check_topology(Topology("vllm", "sm90", tp, 1, 1, 1, 2, 1), qualifying=True)
@@ -267,6 +272,9 @@ def test_graduated_rows_carry_their_evidence_and_left_the_qualifying_table():
     row is no longer a qualifying one (one table answers for a shape, never two)."""
     from isoexec.checks.topology import ADMITTED_SP, QUALIFYING, TOPOLOGY_PROOFS_SP
 
+    # `ADMITTED_SP = frozenset(TOPOLOGY_PROOFS_SP)`, so the equality is near-tautological and the
+    # `all()` is True on an empty mapping; the content is what has to be there.
+    assert TOPOLOGY_PROOFS_SP, "no SP topology proof; this proof has no subject"
     assert set(ADMITTED_SP) == set(TOPOLOGY_PROOFS_SP) and all(TOPOLOGY_PROOFS_SP.values())
     campaign = [
         proof
@@ -275,6 +283,7 @@ def test_graduated_rows_carry_their_evidence_and_left_the_qualifying_table():
         if proof.startswith("qualification:psc-bridges2/")
     ]
     assert campaign and all(proof.rsplit("/", 1)[-1] for proof in campaign)
+    assert QUALIFYING, "no qualifying row; 'a graduated row is no longer qualifying' has no subject"
     for key in QUALIFYING:
         assert key[:-1] not in (ADMITTED_SP if key[-1] else ADMITTED), key
 

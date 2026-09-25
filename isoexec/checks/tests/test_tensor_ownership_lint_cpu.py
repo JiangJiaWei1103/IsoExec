@@ -7,6 +7,19 @@ from isoexec.checks.lint import (
 
 
 def test_tensor_ownership_tree_is_clean():
+    """Clean, AND the walk that decided so actually visited files.
+
+    ``tensor_ownership_violations`` walks ``TENSOR_ROOTS`` through ``_walk_py``, which skips a root
+    that is not a directory without raising, and then drops every path with ``tests`` in it. Both
+    are silent, so ``== []`` is equally the answer for "nothing is wrong" and "nothing was read".
+    """
+    import isoexec.checks.lint as lint
+
+    scanned = [
+        rel for _, rel in lint._walk_py(lint.ISOEXEC_DIR, lint.TENSOR_ROOTS, ())
+        if "tests" not in rel.split("/") and not rel.split("/")[-1].startswith("test_")
+    ]
+    assert len(scanned) >= 100, f"the tensor-ownership walk visited {len(scanned)} production files"
     assert tensor_ownership_violations() == []
 
 

@@ -7,6 +7,8 @@ import megatron.core.parallel_state as mpu
 from loguru import logger
 from skyrl.train.config import get_config_as_dict
 
+from . import tier
+
 
 def channel_config(mc):
     """Configure the framework's original groups before MCore creates them."""
@@ -154,7 +156,12 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
             "trainer.enable_isoexec=true builds a bf16 carrier (params_dtype/pipeline_dtype pinned bf16 by the host's config-field contract); trainer.bf16=false is not wired."
         )
     model_path = section.model.path
+    # The ONE per-process kernel install, and it must precede everything below it: the component
+    # tier's `_build_megatron_host_model` REFUSES a build whose install record is empty
+    # (`require_trainer_kernel_installs`), and constructing a model folder's tree imports the fla
+    # shim and the GDN kernels, which read the production flag set this install writes.
     installs = install_trainer_kernels(model_path)
+    component_model = tier.trainer_model(_iso.component_model, model_path)
     cfg_model = config_for(model_path)
     tp = mpu.get_tensor_model_parallel_world_size()
     dp = mpu.get_data_parallel_world_size(with_context_parallel=False)
@@ -217,16 +224,20 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         precision_variant=_iso.precision,
         scoring=_iso.resolved_scoring(True),
         score_temperature=_iso.score_temperature,
+        # The model TIER, and nothing else: None (the default) builds the incumbent Stack from
+        # `cfg_model` and an OpTable, exactly as before.
+        component_model=component_model,
     )
     self._isoexec_cfg = cfg_model
     self._isoexec_placement = placement
-    attested = {op: model.unified.ops[op].impl_id for op in model.unified.ops.op_ids()}
+    attested = tier.attested_ops(model.unified, component=component_model is not None)
     self._isoexec_attested = dict(attested)
     if self._rank == 0 or int(mpu.get_pipeline_model_parallel_world_size()) > 1:
         # Every pipeline stage reports its own rows (the campaign checks that the stages tile the
         # decoder); at PP=1 only rank 0 speaks, as before.
         logger.info(
-            f"[ISOEXEC-ISOEXEC] trainer host built: stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
+            f"[ISOEXEC-ISOEXEC] trainer host built: tier={tier.name(_iso.component_model)}"
+            f"{'' if component_model is None else f'({_iso.component_model})'} stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
         )
         logger.info(f"[ISOEXEC-ISOEXEC] pg_collection {pg_collection_report(pg_collection)}")
         logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {len(attested)} op(s): {attested}")
@@ -314,7 +325,9 @@ def save_hf_model(worker, export_dir, tokenizer):
     stage = _find_isoexec_stage(worker.actor_module)
     if stage is None:
         raise RuntimeError("trainer.enable_isoexec=true has no exportable stage")
-    save_hf_weights(stage.unified, export_dir, worker._logical_model_path)
+    # `stage.surface.cfg` and not `stage.unified.cfg`: the carrier ModelConfig is a stage-surface
+    # fact, and a component-tier `unified.cfg` is the model folder's family config instead.
+    save_hf_weights(stage.unified, export_dir, worker._logical_model_path, cfg=stage.surface.cfg)
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
         worker.strategy.hf_config.save_pretrained(export_dir)
         tokenizer.save_pretrained(export_dir)

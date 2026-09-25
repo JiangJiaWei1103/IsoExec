@@ -374,9 +374,7 @@ def sharded_trainer_op_table(cfg: ModelConfig) -> OpTable:
     base = eager_host.trainer_op_table(cfg)
     entries = dict(base._entries)  # derive, never mutate the eager table
     entries["moe.route_score"] = OpBinding(
-        route_score_fp32_autograd,
-        "deterministic_fp32_gemm",
-        pins={"router_dtype": "fp32", "boundary_out_dtype": "fp32", "autograd": "aten::mm override"},
+        route_score_fp32_autograd, "deterministic_fp32_gemm", pins={"autograd": "aten::mm override"}
     )
     return OpTable(entries)
 

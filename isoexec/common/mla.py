@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 from ..schema import MLA, ModelConfig, SequenceContext
-from .bindings import TP_COPY, identity, require
+from ..core.bindings import TP_COPY, identity, require
 from .linear import row_parallel_fn
 from .rope import RotaryTables, ensure_rope_freqs, rotary_freqs
 from .vocabulary import mla_vocabulary, torch_dtype

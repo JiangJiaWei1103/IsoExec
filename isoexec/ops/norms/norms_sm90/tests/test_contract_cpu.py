@@ -8,12 +8,11 @@ import torch
 from isoexec.core.registry import Registry
 from isoexec.ops.norms.norms_sm90 import integration as I
 from isoexec.ops.norms.norms_sm90 import ops as O
-from isoexec.ops.norms.norms_sm90._register import GATED_IMPL, RMS_IMPL, VERSION, register
+from isoexec.ops.norms.norms_sm90.spec import GATED_IMPL, IMPLS, RECIPE_VERSION, RMS_IMPL
 
 
 def test_declarations():
-    reg = Registry()
-    register(reg)
+    reg = Registry.from_impls(IMPLS)
     assert set(reg.ops) == {
         "norms.rms.pre_attn",
         "norms.rms.pre_mlp",
@@ -21,16 +20,29 @@ def test_declarations():
         "norms.mla",
         "norms.qk",
         "norms.gated_out",
-        "norms_sm90.add_rms",
     }
-    SM90 = {RMS_IMPL, GATED_IMPL, "cuda_v1"}
+    SM90 = {RMS_IMPL, GATED_IMPL}
     for op in reg.ops.values():
         for impl in op.impls.values():
             assert impl.supported_archs == frozenset({"sm90"})
             if impl.impl_id in SM90:
-                assert impl.version == VERSION
+                assert impl.version == RECIPE_VERSION
                 # a class of one: recipe v1 reproduces no other impl's bits, so it claims no twin
                 assert not impl.twin_class
+
+
+def test_the_recipe_version_has_one_definition():
+    """``spec.py`` declares it and ``ops.py`` imports it. Two copies of the version is the one
+    drift a reader cannot see: the number is the only declared signal that the rounding schedule
+    changed, so a stale second copy reads as agreement."""
+    assert O.RECIPE_VERSION is RECIPE_VERSION
+
+
+def test_the_mla_norm_is_declared_here():
+    """``norms.mla`` is ``norms.rms`` at latent width -- eps and gamma convention, a norm's facts --
+    so both impls are declared with the norms, not with the attention rows that bind them."""
+    reg = Registry.from_impls(IMPLS)
+    assert list(reg.ops["norms.mla"].impls) == ["eager_torch_rms", RMS_IMPL]
 
 
 def test_recipe_widths():
@@ -62,7 +74,7 @@ def _cfg(name):
     [("qwen3_6_27b", True, False, True), ("GLM-4.7-Flash", False, True, False), ("MiMo-7B-RL", False, False, False)],
 )
 def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
-    from isoexec.common.bindings import OpBinding
+    from isoexec.core.bindings import OpBinding
 
     cfg = _cfg(model)
     entries = {op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}
@@ -85,7 +97,7 @@ def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
 
 
 def test_bind_refuses_an_unsupported_width():
-    from isoexec.common.bindings import OpBinding
+    from isoexec.core.bindings import OpBinding
 
     cfg = _cfg("MiMo-7B-RL")
     bad = type(cfg)(**{**{f: getattr(cfg, f) for f in cfg.__dataclass_fields__}, "hidden": 4095})

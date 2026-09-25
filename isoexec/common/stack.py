@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import torch
 import torch.nn as nn
 
@@ -18,7 +16,7 @@ from ..schema import (
     n_decoder,
     validate_config,
 )
-from .bindings import TP_COPY, OpTable, identity, require
+from ..core.bindings import TP_COPY, OpTable, identity, require
 from .block import Block, _NormParam
 from .context import register_pytrees
 from .norms import check_convention
@@ -26,17 +24,6 @@ from .rope import ensure_rope_freqs, stack_rope_tables
 from .vocabulary import sub_tensor_table, torch_dtype
 
 STACK_OPS = ("embed.lookup", "norms.rms.final", "logprobs.head", "logprobs.log_softmax", "logprobs.lm_head_slice")
-
-
-@dataclass(eq=False)
-class ForwardOutput:
-    """What ``Stack.forward`` returns. ``aux`` is the trainer's side-output dict (router scores),
-    written only when the caller threaded one in; ``telemetry`` is no-grad and uncontracted."""
-
-    hidden: "torch.Tensor"
-    aux: "dict[str, torch.Tensor]"
-    telemetry: "dict[str, torch.Tensor]"
-    mtp_hidden: "torch.Tensor | None" = None
 
 
 class _Embed(nn.Module):
@@ -141,15 +128,25 @@ class Stack(nn.Module):
 
     def forward(
         self, inputs_embeds: torch.Tensor, seq: SequenceContext, aux: dict[str, torch.Tensor] | None = None
-    ) -> ForwardOutput:
+    ) -> torch.Tensor:
+        """The decoder: every row in order, then the final norm. Returns the hidden stream.
+
+        ``aux`` is the trainer's side-output dict, threaded through and written IN PLACE by the rows
+        that produce one (the mixture's full router scores), so the caller reads its own dict back.
+        ``None`` means the caller wants none, which is an output-collection choice and never a
+        numerics fork: a row computes the same tensors either way.
+
+        One tensor, not a record: every host reads the hidden stream and nothing else, and a
+        dataclass carrying two permanently empty fields is not a plan for a future model that
+        executes MTP. That model returns a second tensor when it exists.
+        """
         h = inputs_embeds
         # Compute rotary frequencies once per forward and carry them in the sequence context.
         if self.rope_tables is not None:
             ensure_rope_freqs(seq, self.rope_tables)
         for layer in self.lm.layers:
             h = layer(h, seq, aux)
-        h = self.final_norm_fn(h, self.lm.final_norm.weight, self.eps)
-        return ForwardOutput(hidden=h, aux=aux if aux is not None else {}, telemetry={}, mtp_hidden=None)
+        return self.final_norm_fn(h, self.lm.final_norm.weight, self.eps)
 
     def compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         """Compute FP32 logits for the requested rows and remove vocabulary padding."""
@@ -185,13 +182,6 @@ class Stack(nn.Module):
             "stack": {op: self.ops[op].impl_id for op in STACK_OPS},
             "layers": {layer.ns: layer.describe() for layer in self.lm.layers},
         }
-
-
-def temperature_divide(logits_fp32: torch.Tensor, temperature: float) -> torch.Tensor:
-    """Divide by an FP32 tensor temperature; scalar reciprocal multiplication changes bits."""
-    if temperature == 1.0:
-        return logits_fp32
-    return logits_fp32 / torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
 
 
 def _positions_for_lengths(lengths, device) -> torch.Tensor:
@@ -244,11 +234,9 @@ def build_unified_model(cfg: ModelConfig, table: OpTable) -> Stack:
 
 
 __all__ = [
-    "ForwardOutput",
     "Stack",
     "build_unified_model",
     "positions_from_cu_seqlens",
     "positions_for_packed",
     "positions_fn",
-    "temperature_divide",
 ]

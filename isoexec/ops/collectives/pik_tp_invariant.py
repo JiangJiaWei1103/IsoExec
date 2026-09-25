@@ -193,11 +193,11 @@ def get_plan():
     return _PLAN
 
 
-# THE PLAN AND THE PINS. This is where `_assert_plan_matches_manifest` stood: it read the delivered
+# THE PLAN AND ITS INPUTS. This is where `_assert_plan_matches_manifest` stood: it read the delivered
 # contract's `collectives.tree_all_reduce` entry and refused when `ISOEXEC_PIK_LEAVES` /
 # `_PIK_LEAF_DTYPE` had built a different tree than the manifest named. Check 2 makes that comparison
-# without a manifest to compare against: `leaves` and `leaf_dtype` are DECLARED PINS of the
-# `pik_tree` ImplSpec, so `checks.execution.check_pins` refuses an illegal value at install and the
+# without a manifest to compare against: `leaves` and `leaf_dtype` are DECLARED INPUTS of the
+# `pik_tree` ImplSpec, so `checks.execution.check_inputs` refuses an illegal value at install and the
 # execution digest refuses a pair whose two plans differ -- against the OTHER SIDE's resolved table,
 # which is the thing that actually has to match, rather than against an authored expectation both
 # sides derive from the same file.

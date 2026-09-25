@@ -35,6 +35,45 @@ _CLASS_BY_CAPS = {
 }
 
 
+#: ``additional_config["isoexec"][...]``: the model folder this engine builds its component model
+#: from (e.g. ``"isoexec.models.qwen3_5_35b_experimental"``). Absent means the incumbent ``Stack``.
+#:
+#: It lives here, with vLLM's other engine kwargs, because it IS one: SGLang states the same choice
+#: under its own name on its own carrier (``runtimes/sglang/entry.COMPONENT_MODEL_KEY``), so there
+#: is no fleet-wide spelling to share -- only the model folder the two keys both name, which
+#: :func:`isoexec.models.build_component_model` turns into a model for either host.
+COMPONENT_MODEL_KEY = "component_model"
+
+
+def component_model_folder(vllm_config) -> str | None:
+    """The model folder named by ``additional_config["isoexec"]["component_model"]``, or ``None``.
+
+    ``None`` is the incumbent and is not a fallback: nothing here resolves a folder from the
+    checkpoint, so a deployment either names one or gets the ``Stack``.
+
+    It names the FOLDER and not merely a boolean on purpose. ``models/__init__.py`` routes a
+    checkpoint to the folder whose ``config.py`` imports it, and that routing has not been extended
+    to the component tier -- flipping it is a fleet decision that needs SGLang in the same change.
+    Until then a deployment that wants the component tier says which folder it means, the same way
+    the trainer's caller does by constructing the model; nothing here guesses a folder name off
+    another one, and no default moves.
+    """
+    # Function-local: this module is imported by the vLLM PLUGIN, whose one rule is that importing
+    # it must not initialize CUDA, and the engine surface pulls the binding layer in behind it.
+    from ..engine_surface import SurfaceError
+
+    settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec") or {}
+    folder = settings.get(COMPONENT_MODEL_KEY)
+    if folder is None:
+        return None
+    if not isinstance(folder, str) or not folder:
+        raise SurfaceError(
+            f"additional_config.isoexec.{COMPONENT_MODEL_KEY} names the model folder the component "
+            f"tier builds from (an importable module path), got {folder!r}"
+        )
+    return folder
+
+
 def capabilities_for_config(cfg: ModelConfig) -> ModelCapabilities:
     """Derived from the canonical config's records -- the only place architecture becomes protocol."""
     hybrid = any(isinstance(m, GDN) for m, _ in decoder_rows(cfg))
@@ -184,12 +223,14 @@ def register_plugin() -> None:
 
 
 __all__ = [
+    "COMPONENT_MODEL_KEY",
     "LOAD_FORMAT",
     "DEFAULT_CUDAGRAPH_MODE",
     "MAMBA_SSM_CACHE_DTYPE",
     "MAMBA_CACHE_MODE_WITH_PREFIX_CACHING",
     "ModelCapabilities",
     "capabilities_for_config",
+    "component_model_folder",
     "arch_name_for",
     "wrapper_class_for",
     "register_plugin",

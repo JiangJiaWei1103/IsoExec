@@ -34,7 +34,7 @@ _OPS = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))  # .../isoexec/o
 
 TREES = {
     "ops/gdn/gdn_sm90/vendored_fla": os.path.join(_OPS, "gdn", "gdn_sm90", "vendored_fla"),
-    "ops/conv/conv_sm90/vendored": os.path.join(_OPS, "conv", "conv_sm90", "vendored"),
+    "ops/gdn/conv_sm90/vendored": os.path.join(_OPS, "gdn", "conv_sm90", "vendored"),
 }
 
 

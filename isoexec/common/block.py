@@ -24,7 +24,7 @@ from ..schema import GDN as GdnSpec
 from ..schema import Attn, MLA, ModelConfig, Row, SequenceContext
 from ..schema import Mlp as MlpSpec
 from .attention import Attention
-from .bindings import OpTable, require
+from ..core.bindings import OpTable, require
 from .gdn import GDN
 from .mlp import Mlp
 from .moe.layer import MoE

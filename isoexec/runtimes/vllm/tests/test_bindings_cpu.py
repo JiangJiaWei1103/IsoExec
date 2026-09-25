@@ -10,7 +10,7 @@ from isoexec.common import (
     build_unified_model,
 )
 from isoexec.common import state as state_declarations
-from isoexec.common.reference import reference_table
+from isoexec.ops.reference import reference_table
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.runtimes.vllm.bindings import (
     BindingError,
@@ -211,19 +211,25 @@ def test_engine_sequence_context_from_vllm_facts():
 # ---- engine OpTable / meta construction -----------------------------------------------------------------------
 
 
-def test_engine_op_table_rebinds_seams_and_subsumes_conv():
+def test_engine_op_table_rebinds_seams_and_owns_conv():
     cfg = _moe()
     base = reference_table()
     table = engine_op_table(cfg, base)
     assert "conv.short" not in table and "gdn.l2norm" not in table and "gdn.gating" not in table
     core = table["gdn.core"]
-    assert set(core.subsumes) == {"conv.short", "gdn.l2norm", "gdn.gating"}
+    # Each owned op names the impl whose bits this one callable computes for it: the conv the base
+    # table bound standalone, and the core's own id for the l2norm and the gate.
+    assert dict(core.owns) == {
+        "conv.short": base["conv.short"].impl_id,
+        "gdn.l2norm": core.impl_id,
+        "gdn.gating": core.impl_id,
+    }
     assert core.pins["chunk_size"] == 64 and core.pins["state"] == "cpr_pool"
     assert table["attention.core.gqa"].impl_id == "torch_varlen_fa3_ns1_paged"
-    assert (
-        table["attention.core.gqa"].pins["num_splits"] == 1 and table["attention.core.gqa"].pins["kv_dtype"] == "bf16"
-    )
+    # The paged binding's pins are report material only: the impl declares no inputs, so num_splits
+    # and the cache dtype are the kernel's and are written once in ops/attention/spec.py.
     assert table["attention.core.gqa"].pins["kernel"] == "torch.nn.attention.varlen.varlen_attn_out"
+    assert not {"num_splits", "kv_dtype", "flash_impl"} & set(table["attention.core.gqa"].pins)
     assert table["logprobs.lm_head_slice"].impl_id == "sampled_rows"
     assert table["logprobs.log_softmax"].impl_id == "aten_reference"
     # The norm, rope and expert sites keep the trainer's binding: no engine-only twin exists for them,
@@ -290,7 +296,7 @@ def test_engine_op_table_rebinds_seams_and_subsumes_conv():
 def test_conv_subsumption_is_pure_data_movement_on_cpu():
     """With conv.short subsumed there is no conv stage: the PRE-conv q/k/v the engine core receives are
     the in_proj's own column views, bitwise (the state machine owns the conv)."""
-    from isoexec.common.bindings import OpBinding
+    from isoexec.core.bindings import OpBinding
 
     cfg = _moe()
     seen = {}
@@ -300,7 +306,7 @@ def test_conv_subsumption_is_pure_data_movement_on_cpu():
         return torch.zeros(q.shape[0], v.shape[1], v.shape[2], dtype=v.dtype)
 
     table = engine_op_table(cfg, reference_table()).with_entries(
-        {"gdn.core": OpBinding(spy_core, "spy", subsumes=("conv.short", "gdn.l2norm", "gdn.gating"))}
+        {"gdn.core": OpBinding(spy_core, "spy", owns=dict.fromkeys(("conv.short", "gdn.l2norm", "gdn.gating"), "spy"))}
     )
     m = build_unified_model(cfg, table)
     m.to_empty(device="cpu")

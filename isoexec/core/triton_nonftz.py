@@ -19,7 +19,12 @@ except ImportError:  # pragma: no cover
     HAVE_TRITON = False
 
 
-# Smallest positive NORMAL fp32. Below this, values are subnormal and FTZ applies.
+# Smallest positive NORMAL fp32. Below this, values are subnormal and FTZ applies -- so this is the
+# bound an ``rsqrt`` argument has to clear. ``libdevice.rsqrt`` matches ATen on normal inputs but
+# flushes subnormal ones to ``inf``, and there is no known exact replacement: ``div_rn(1, sqrt(x))``
+# double-rounds and differs from ATen's single-rounded ``rsqrtf``. The answer is to bound the
+# argument rather than replace the op, which for an L2/RMS norm costs nothing -- a row's sum of
+# squares is subnormal only if the whole row is below ~1e-19.
 SMALLEST_NORMAL_F32 = 1.17549435e-38
 # 2**-24: below this, log1p(x) == x after fp32 rounding (the x^2/2 term cannot reach the mantissa).
 _LOG1P_LINEAR_BELOW = 5.9604645e-8
@@ -68,13 +73,3 @@ if HAVE_TRITON:
         """
         return div_rn(1.0, 1.0 + libdevice.exp(-x))
 
-
-def rsqrt_is_safe(min_possible_argument: float) -> bool:
-    """Is ``libdevice.rsqrt`` bitwise-safe for arguments no smaller than this?
-
-    ``libdevice.rsqrt`` matches ATen on normal inputs but flushes subnormal inputs and returns
-    ``inf``, and there is no known exact replacement: ``div_rn(1, sqrt(x))`` double-rounds and
-    differs from ATen's single-rounded ``rsqrtf``. So bound the argument instead of replacing the
-    op -- for an L2/RMS norm the sum of squares is subnormal only if the whole row is below ~1e-19.
-    """
-    return min_possible_argument >= SMALLEST_NORMAL_F32

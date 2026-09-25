@@ -432,7 +432,7 @@ def install_mm_cublaslt() -> bool:
     # reverse order silently shadows cuBLASLt. That pair used to be expressed in the bridge's
     # vllm_plugin (`d6de313^:runtimes/vllm/vllm_plugin.py:113-119`) and was lost with the bridge, so
     # since then `install_mm_tiles` has had NO non-test caller while ISOEXEC_MM_TILES=1 sat in
-    # TRAINER_ENV and in all three production launchers, and while `_register.py` declared
+    # TRAINER_ENV and in all three production launchers, and while `spec.py` declared
     # `output_tiles_shape_keyed: True` for this op -- a contract clause the code did not honour.
     # Expressing the constraint HERE makes it structural rather than a comment somebody has to obey:
     # this is the one function both runtimes call for the mm provider stack, and the two modules it

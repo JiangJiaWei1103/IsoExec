@@ -7,6 +7,11 @@ and no per-model composition policy: the census is a fold over the layer table, 
 binds is compared against what the OTHER host bound (`checks/execution.py`) rather than against a
 per-model authored expectation.
 
+A folder that also ships the COMPONENT tier ships two more names beside those -- `Model` and
+`import_hf` -- and :func:`build_component_model` at the bottom of this file is the one call that
+turns a folder NAME into a model. Every host makes it: the vLLM engine, the SGLang engine and the
+trainer launcher alike, each from the folder its own deployment door named.
+
 """
 
 from __future__ import annotations
@@ -106,25 +111,128 @@ def precision_for(config, variant: str) -> dict:
     return expand_precision(variants[variant], config)
 
 
+def _folder_for_config(config) -> str:
+    """Which model folder PUBLISHES for an already-resolved `ModelConfig`.
+
+    The family half of ``model_id`` and nothing else -- the same fact `_folder_for` reads off a raw
+    `config.json`, asked of the config instead of the file. The two answers can differ, on purpose:
+    `_folder_for` routes a checkpoint to the folder whose `config.py` IMPORTS it (Qwen3.5-9B has its
+    own), while a folder PUBLISHES for the whole family it shares an importer and a stack with (the
+    9B's importer is the 35B-A3B's), so both land on `qwen3_5_35b_a3b` here.
+
+    One table, because there was nearly a second one: a family that publishes weights but not a
+    census would otherwise be a matter of which of two lists someone remembered to add a row to.
+    """
+    family = config.model_id.split("/", 1)[0]
+    if family == "mimo":
+        return "mimo_7b"
+    if family == "glm4_7_flash":
+        return "glm4_7_flash"
+    if family == "qwen3_5" or family.startswith("qwen3_5_"):
+        return "qwen3_5_35b_a3b"
+    raise ResolutionError(
+        f"no model folder publishes for model_id {config.model_id!r} (families with a publishing "
+        f"folder: mimo, glm4_7_flash, qwen3_5*); add the folder rather than widening a predicate"
+    )
+
+
+def weight_dialect_for(config):
+    """The model family's checkpoint I/O vocabulary, shared by every host."""
+    import importlib
+
+    return importlib.import_module(f"{__name__}.{_folder_for_config(config)}.weights")
+
+
+def gemm_census_for(config, *, tp: int, etp: int) -> tuple:
+    """The dense forward GEMM census the config's OWN folder publishes, at a concrete parallelism.
+
+    The generic entry point for the install-coverage half, beside `precision_for` and for the same
+    reason: a census is a claim a model folder SHIPS about the model it describes, never one a
+    generic caller derives for a checkpoint nobody profiled. `ops/mm/mm_shapes.py` used to name
+    `qwen3_5_35b_a3b.profile` directly, so every checkpoint -- MiMo and GLM-4.7-Flash included --
+    was censused against the Qwen3.5 folder's site list and the coverage banner reported shapes for
+    sites those models do not have.
+
+    REFUSES when the folder publishes no `profile.gemm_census`. The alternative -- an empty census --
+    reads to every caller as "this model runs no dense GEMMs", which is the same wrong answer with
+    the evidence removed: `census_union` would admit nothing and `_admit_shapes` would record no
+    reason why. A refusal names the model and the folder that owes the census.
+    """
+    import importlib
+
+    folder = _folder_for_config(config)
+    module = f"{__name__}.{folder}.profile"
+    try:
+        profile = importlib.import_module(module)
+    except ModuleNotFoundError as e:
+        if e.name != module:  # a real import failure INSIDE the profile, not a missing profile
+            raise
+        raise ResolutionError(
+            f"models/{folder}/ publishes no profile.py, so there is no GEMM census for model_id "
+            f"{config.model_id!r}; add gemm_census(config, tp, etp) there rather than borrowing "
+            f"another folder's site list"
+        ) from e
+    census = getattr(profile, "gemm_census", None)
+    if census is None:
+        raise ResolutionError(
+            f"models/{folder}/profile.py publishes no gemm_census(), so there is no GEMM census for "
+            f"model_id {config.model_id!r}"
+        )
+    return tuple(census(config, tp=int(tp), etp=int(etp)))
+
+
+#: What a model folder owes the COMPONENT tier: the model class and its own HF importer. The
+#: incumbent tier's folder surface is `config.py`/`weights.py`/`profile.py`, above; a folder that
+#: ships an ``isoexec.nn`` model ships these two beside them.
+FOLDER_SURFACE = ("Model", "import_hf")
+
+
+def build_component_model(folder: str, hf_config):
+    """The folder's ``Model``, on meta, over its own importer's config.
+
+    Two calls into one module and no third source of truth: the family config comes from the SAME
+    folder as the model, so a checkpoint field the folder reads differently from the incumbent
+    importer is a difference the two tiers' own configs carry rather than one this file bridges.
+
+    It lives here, with the rest of the model-folder contract, because it is host-neutral: a vLLM
+    engine, an SGLang engine and the SkyRL trainer launcher all build their component model with
+    this one call, from the folder name their own deployment door gave them
+    (``runtimes/vllm/registration.COMPONENT_MODEL_KEY``, ``runtimes/sglang/entry.COMPONENT_MODEL_KEY``,
+    ``integrations/skyrl/tier.CONFIG_FIELD``). It stood in ``runtimes/vllm/surface.py``, which made
+    a trainer name the vLLM runtime to build its own model.
+
+    The folder is NAMED by the deployment and never resolved from the checkpoint: `_folder_for`
+    above routes a checkpoint to the folder whose `config.py` imports it, and that routing has not
+    been extended to the component tier.
+    """
+    import importlib
+
+    try:
+        module = importlib.import_module(folder)
+    except ImportError as exc:
+        raise ResolutionError(
+            f"{folder!r} is not importable: the component tier builds from a model folder that "
+            f"ships {list(FOLDER_SURFACE)}"
+        ) from exc
+    missing = [name for name in FOLDER_SURFACE if not hasattr(module, name)]
+    if missing:
+        raise ResolutionError(f"{folder} does not export {missing}; that is the component tier's folder surface")
+    return module.Model(module.import_hf(dict(hf_config)))
+
+
 # `build_for` stood here: it dispatched a checkpoint to the generic contract builder, and it went
 # with the builder (M6.3). What a caller wanted from it -- "give me the composition this checkpoint
 # resolves to" -- is `config_for(path)` plus the host's own `api.build`, and what it is compared
 # against is the OTHER SIDE's resolved table, not a second derivation from the same file.
 
 
-__all__ = ["ResolutionError", "SUPPORTED", "config_for", "precision_for"]
-
-
-def weight_dialect_for(config):
-    """The model family's checkpoint I/O vocabulary, shared by every host."""
-    import importlib
-    family = config.model_id.split("/", 1)[0]
-    if family == "mimo":
-        folder = "mimo_7b"
-    elif family == "glm4_7_flash":
-        folder = "glm4_7_flash"
-    elif family == "qwen3_5" or family.startswith("qwen3_5_"):
-        folder = "qwen3_5_35b_a3b"
-    else:
-        raise ResolutionError(f"no checkpoint weight dialect for model_id {config.model_id!r}")
-    return importlib.import_module(f"{__name__}.{folder}.weights")
+__all__ = [
+    "FOLDER_SURFACE",
+    "ResolutionError",
+    "SUPPORTED",
+    "build_component_model",
+    "config_for",
+    "gemm_census_for",
+    "precision_for",
+    "weight_dialect_for",
+]

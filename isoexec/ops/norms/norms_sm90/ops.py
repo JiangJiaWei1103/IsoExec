@@ -16,9 +16,11 @@ free; misaligned or strided rows are copied); weights are bfloat16 or float32. S
 
 from __future__ import annotations
 
+# The recipe version is DECLARED in spec.py and imported here, never restated. The import runs in
+# this direction because spec.py must stay import-light -- reading op metadata may not load a
+# kernel -- so it cannot import this module, while this module already depends on the package.
 from ._extension import extension
-
-RECIPE_VERSION = 1
+from .spec import RECIPE_VERSION
 
 
 def supported_width(n: int) -> bool:

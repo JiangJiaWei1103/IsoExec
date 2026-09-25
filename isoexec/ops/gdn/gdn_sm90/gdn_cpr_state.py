@@ -699,7 +699,7 @@ class CprGDN(RecurrentGDN):
 
         Same slot bookkeeping, segment grid and bf16-snapshot/fp32-chain handoff as the eager ``prefill``.
         """
-        from ...conv.conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
+        from ..conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
         from .gdn_cpr import native_matched_prep
         from .gdn_ops import gdn_native_core_kernel
 
@@ -946,7 +946,7 @@ class CprGDN(RecurrentGDN):
         # Conv: the native pair is one varlen launch that resumes and writes back the windows in-kernel;
         # otherwise the eager per-sequence loop does. Each composition is bitwise within itself.
         if self._native_conv:
-            from ...conv.conv_sm90.vendored.causal_conv1d import (
+            from ..conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_fn,
             )
 
@@ -1148,7 +1148,7 @@ class CprGDN(RecurrentGDN):
         if self._native_core:
             # Native conv update plus the fused_sigmoid core against our own pool, buffering raw k/a/b
             # for the matched-prep boundary pass. Same in-place-``x`` contract as the branch below.
-            from ...conv.conv_sm90.vendored.causal_conv1d import (
+            from ..conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_update,
             )
             from .gdn_ops import gdn_native_core_kernel
@@ -1179,7 +1179,7 @@ class CprGDN(RecurrentGDN):
         elif self._native_conv:
             # Slides the conv window in place at the block rows; host-free and shape-static so it
             # captures. It also writes its output into ``x``, so callers must not reuse ``x`` after.
-            from ...conv.conv_sm90.vendored.causal_conv1d import (
+            from ..conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_update,
             )
 

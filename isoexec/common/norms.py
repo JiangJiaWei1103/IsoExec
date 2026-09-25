@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from .bindings import OpTable
+from ..core.bindings import OpTable
 
 
 def check_convention(table: OpTable, op_id: str, kind: str) -> None:

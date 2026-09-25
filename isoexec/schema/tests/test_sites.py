@@ -13,7 +13,6 @@ import pytest
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.schema import (
     GDN,
-    REGION_IDS,
     Attn,
     KindError,
     Mlp,
@@ -48,7 +47,6 @@ def test_sites_is_the_row_fold_plus_the_stack():
         fqns = [f for f, _ in folded]
         assert len(set(fqns)) == len(fqns), name
         assert fqns[-1] == "lm.lm_head_slice"
-        assert all(op in REGION_IDS for _, op in folded)
 
 
 def test_census_groups_sites_per_family_in_sorted_order():

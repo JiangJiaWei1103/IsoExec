@@ -205,7 +205,7 @@ def test_member_reads_flat_stacked_and_gqa_grouped():
 
 
 def test_placement_validation_and_expert_parallel_derivation():
-    from isoexec.common.bindings import OpBinding, OpTable
+    from isoexec.core.bindings import OpBinding, OpTable
     from isoexec.schema import Axis, Placement
 
     def pl(tp, ep=1, dp=1, leaves=8, dt="bf16", side="engine"):

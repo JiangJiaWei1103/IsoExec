@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.common.bindings import CP_GATHER
+from isoexec.core.bindings import CP_GATHER
 from isoexec.runtimes import parallel as P
 from isoexec.schema import GDN, Attn, Axis, Mlp, ModelConfig, Placement
 
@@ -44,7 +44,8 @@ def test_the_table_keeps_the_attention_binding_and_gains_the_registered_gather()
     assert after.fn is not before.fn and after.fn.cp_layout == "gather_full_keep_owned"
     gather = sharded[CP_GATHER]
     assert gather.impl_id == "all_gather_unzigzag_fwd_sum_rs_bwd"
-    assert dict(gather.pins) == {"cp": 2, "layout": "gather_full_keep_owned", "backward_reduction": "sum_two_contributors"}
+    # Only the degree is the caller's; the layout and its two-contributor backward ARE the impl.
+    assert dict(gather.pins) == {"cp": 2}
     assert CP_GATHER not in table and P.sharded_op_table(table, _placement(cp=1), facts) is table
 
 

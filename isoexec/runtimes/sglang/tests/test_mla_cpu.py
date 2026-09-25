@@ -6,7 +6,7 @@ from isoexec.runtimes.sglang.bindings import step_facts
 
 
 def test_native_latent_pool_is_zeroed_once_and_preserves_previous_tokens(monkeypatch):
-    from isoexec.ops.mla import absorbed
+    from isoexec.ops.attention import mla_absorbed as absorbed
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
     monkeypatch.setattr(absorbed, 'absorb_query', lambda q, w: q)
     monkeypatch.setattr(absorbed, 'unabsorb_output', lambda o, w: o)

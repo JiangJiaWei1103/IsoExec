@@ -1,6 +1,6 @@
 """Architecture-neutral gdn API; importing the facade does not load kernel providers."""
 
-from .._dispatch import exported as _exported
+from .._dispatch import facade as _facade
 
 _EXPORTS = {
     "CPR_LAYERS": ("gdn_cpr_state", "CPR_LAYERS"),
@@ -12,7 +12,6 @@ _EXPORTS = {
     "causal_conv1d_metadata": ("packed_meta_cache", "causal_conv1d_metadata"),
     "choose_plan": ("ops", "choose_plan"),
     "chunked_prefill_enabled": ("gdn_recurrent_state", "chunked_prefill_enabled"),
-    "conv_metadata": ("conv_metadata", None),
     "cpr_mode": ("gdn_ops", "cpr_mode"),
     "decode": ("ops", "decode"),
     "defer_ab": ("gdn_fused_split", "defer_ab"),
@@ -20,22 +19,11 @@ _EXPORTS = {
     "flush_slot_maps": ("gdn_recurrent_state", "flush_slot_maps"),
     "fused_rows_census": ("gdn_cpr_rows", "fused_rows_census"),
     "fused_split_census": ("gdn_fused_split", "fused_split_census"),
-    "gdn_batch_invariant": ("gdn_batch_invariant", None),
-    "gdn_conv_vjp_triton": ("gdn_conv_vjp_triton", None),
-    "gdn_cpr": ("gdn_cpr", None),
     "gdn_cpr_min_pages": ("gdn_ops", "gdn_cpr_min_pages"),
-    "gdn_cpr_rows": ("gdn_cpr_rows", None),
-    "gdn_cpr_scatter": ("gdn_cpr_scatter", None),
-    "gdn_cpr_sleep": ("gdn_cpr_sleep", None),
     "gdn_cpr_state": ("gdn_cpr_state", None),
-    "gdn_fla_backward": ("gdn_fla_backward", None),
-    "gdn_fused_split": ("gdn_fused_split", None),
-    "gdn_matched_prep_gate": ("gdn_matched_prep_gate", None),
     "gdn_native_conv": ("gdn_ops", "gdn_native_conv"),
-    "gdn_native_core_bv64": ("gdn_native_core_bv64", None),
     "gdn_native_cpr": ("gdn_ops", "gdn_native_cpr"),
     "gdn_native_kernels_enabled": ("gdn_ops", "gdn_native_kernels_enabled"),
-    "gdn_ops": ("gdn_ops", None),
     "gdn_recurrent_state": ("gdn_recurrent_state", None),
     "integration": ("integration", None),
     "layer_batched_resync": ("gdn_cpr_state", "layer_batched_resync"),
@@ -43,12 +31,10 @@ _EXPORTS = {
     "native_cpr_entry_census": ("gdn_ops", "native_cpr_entry_census"),
     "native_state_enabled": ("gdn_recurrent_state", "native_state_enabled"),
     "ops": ("ops", None),
-    "packed_meta_cache": ("packed_meta_cache", None),
     "pin_fla_autotune_configs": ("gdn_batch_invariant", "pin_fla_autotune_configs"),
     "pin_gdn_rmsnorm_rows_per_block": ("gdn_batch_invariant", "pin_gdn_rmsnorm_rows_per_block"),
     "prefill": ("ops", "prefill"),
     "recurrent_mode": ("gdn_ops", "recurrent_mode"),
-    "reference": ("reference", None),
 }
 
 __all__ = list(_EXPORTS)
@@ -100,10 +86,4 @@ def refuse_incompatible_flags():
     if selected("gdn") is not None:
         backend_module("gdn", "").refuse_incompatible_flags()
 
-
-def __getattr__(name):
-    return _exported("gdn", name, _EXPORTS)
-
-
-def __dir__():
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = _facade("gdn", _EXPORTS, globals())

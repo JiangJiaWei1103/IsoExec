@@ -1,6 +1,6 @@
 """Verify a vendored kernel tree against the upstream it was copied from.
 
-Generic over both vendored trees in this repo (``ops/gdn/vendored_fla`` and ``ops/conv/vendored``);
+Generic over both vendored trees in this repo (``ops/gdn/gdn_sm90/vendored_fla`` and ``ops/gdn/conv_sm90/vendored``);
 it lives here because there is exactly one implementation of the check and duplicating it would
 duplicate its bugs. It imports no runtime: the caller supplies the upstream directory, so the
 only place that has to touch ``vllm`` is the test, where a deliberate upstream binding is the

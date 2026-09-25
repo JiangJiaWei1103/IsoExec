@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from isoexec.common.moe.routing import RoutingResult
+from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.ops.moe.moe_sm90 import moe_fused_permute as P
 
 

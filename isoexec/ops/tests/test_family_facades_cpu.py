@@ -15,12 +15,25 @@ from isoexec.ops import _dispatch
 
 _ROOT = Path(__file__).resolve().parents[2]
 
+#: seam -> its arch-neutral facade module. Two seams are not top-level families: the rope facade
+#: lives under attention and the conv facade under gdn, because the ops their kernels consume are
+#: those families' configuration facts. The facade contract is unchanged either way -- importing it
+#: selects nothing.
+FACADES = {
+    "conv": "isoexec.ops.gdn.conv",
+    "gdn": "isoexec.ops.gdn",
+    "logprobs": "isoexec.ops.logprobs",
+    "moe": "isoexec.ops.moe",
+    "norms": "isoexec.ops.norms",
+    "rope": "isoexec.ops.attention.rope",
+}
+
 
 def test_importing_facades_does_not_import_backend_kernels(tmp_path):
-    code = """
+    code = f"""
 import importlib, sys
-for name in ("conv", "gdn", "logprobs", "moe", "norms", "rope"):
-    importlib.import_module("isoexec.ops." + name)
+for name in {sorted(FACADES.values())!r}:
+    importlib.import_module(name)
 assert not any("_sm90" in name for name in sys.modules if name.startswith("isoexec.ops."))
 import torch
 assert not torch.cuda.is_initialized()
@@ -35,7 +48,8 @@ assert not torch.cuda.is_initialized()
 
 @pytest.mark.parametrize("family", _dispatch.FAMILIES)
 def test_facade_exports_resolve_only_the_requested_module(monkeypatch, family):
-    facade = importlib.import_module(f"isoexec.ops.{family}")
+    assert set(FACADES) == set(_dispatch.FAMILIES)
+    facade = importlib.import_module(FACADES[family])
     calls = []
     sentinel = object()
 
@@ -73,17 +87,12 @@ def test_unsupported_accelerator_cannot_use_facade_reference_escape(monkeypatch)
 
 def test_synthetic_future_provider_supplies_exports_and_declarations(monkeypatch):
     """A test-only provider proves dispatch follows the row, without shipping unproved kernels."""
-    from isoexec.core.registry import ImplSpec, OpSpec
+    from isoexec.core.registry import ImplSpec
     from isoexec.ops import gdn
 
-    def register(reg):
-        reg.register_op(
-            OpSpec(name="gdn.core").add_impl(
-                ImplSpec(impl_id="test_future_core", version=1, supported_archs=frozenset({"sm100"}))
-            )
-        )
-
-    metadata = SimpleNamespace(register=register)
+    metadata = SimpleNamespace(
+        IMPLS=(ImplSpec(op="gdn.core", impl_id="test_future_core", version=1, supported_archs=frozenset({"sm100"})),)
+    )
     sentinel = object()
     calls = []
     provider = SimpleNamespace(build_state_pool=lambda **kwargs: (calls.append(kwargs), sentinel)[1])
@@ -92,7 +101,7 @@ def test_synthetic_future_provider_supplies_exports_and_declarations(monkeypatch
 
     def load(name, package=None):
         imported.append(name)
-        if name == "isoexec.ops.gdn.test_future._register":
+        if name == "isoexec.ops.gdn.test_future.spec":
             return metadata
         if name == "isoexec.ops.gdn.test_future":
             return provider

@@ -2,6 +2,8 @@
 
 from isoexec.config import IsoExecConfig
 
+from . import tier
+
 
 def preserve_weights_on_sleep(cfg):
     """MLA needs level-1 sleep to retain its absorbed projection state."""
@@ -16,6 +18,9 @@ def preserve_weights_on_sleep(cfg):
 
 def resolve(cfg):
     trainer, engine = cfg.trainer, cfg.generator.inference_engine
+    # The MODEL TIER, before the early return: a folder named beside enable_isoexec=false asks for a
+    # tier of a model this integration never builds, and that is a refusal rather than a no-op.
+    component_model = tier.declared(trainer)
     if not trainer.enable_isoexec:
         return None
     checks = {
@@ -139,6 +144,7 @@ def resolve(cfg):
         cudagraph_mode=mode,
         max_model_len=overrides.get("max_model_len", 0),
         max_num_batched_tokens=engine.max_num_batched_tokens or 0,
+        component_model=component_model,
     )
     trainer._isoexec_config = options
     return options
@@ -167,6 +173,9 @@ def engine_args(cfg, args):
         setattr(args, name, value)
     args.worker_extension_cls = "isoexec.integrations.skyrl.vllm.WorkerExtension"
     args.additional_config["isoexec"]["capability_resolution"] = cfg.trainer._isoexec_feature_resolution
+    # The engine's half of the ONE tier choice the trainer's `build_module` makes from the same
+    # resolved config. Left unset by default, which is the incumbent Stack on both sides.
+    tier.declare_to_engine(args.additional_config, options.component_model)
 
 
 def engine_runtime_env(args):

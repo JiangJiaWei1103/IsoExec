@@ -21,6 +21,7 @@ from vllm.v1.attention.backends.flash_attn import (
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from .paged_kv import split_paged_kv_cache
+from .spec import FA_VERSION, FLASH_IMPL, NUM_SPLITS
 
 try:
     from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -32,7 +33,8 @@ except Exception:  # pragma: no cover - enforce_eager path doesn't need it
 
 logger = logging.getLogger(__name__)
 
-# Force num_splits=1 so the varlen kernel is query-length-invariant (bitwise decode==prefill).
+# Force the pinned single split so the varlen kernel is query-length-invariant (bitwise
+# decode==prefill); the flag only exists to let a diagnostic run observe the unpinned kernel.
 _FORCE_NUM_SPLITS_1 = os.environ.get("VARLEN_FORCE_NUM_SPLITS_1", "1") == "1"
 
 # Single-split FA3 matches the trainer's varlen attention bits at higher throughput.
@@ -81,8 +83,8 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
         self.out_transform = None  # no epilogue
         self.enable_gqa = self.num_heads > self.num_kv_heads
         if _has_sm90():
-            if current_flash_attention_impl() != "FA3":
-                activate_flash_attention_impl("FA3")
+            if current_flash_attention_impl() != FLASH_IMPL:
+                activate_flash_attention_impl(FLASH_IMPL)
         else:
             logger.warning("FA3 not available (requires SM 9.0+), falling back to FA2.")
 
@@ -109,7 +111,7 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
             _vfa_live = (
                 _USE_VLLM_FLASH_NS1
                 and _vllm_flash_attn_varlen_func is not None
-                and current_flash_attention_impl() == "FA3"
+                and current_flash_attention_impl() == FLASH_IMPL
                 and _FORCE_NUM_SPLITS_1
             )
             _kernel_name = (
@@ -120,7 +122,7 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
             _msg = (
                 "[isoexec-varlen] PyTorchVarlenAttentionImpl.forward IS EXECUTING "
                 f"({_kernel_name}, num_splits="
-                f"{1 if _FORCE_NUM_SPLITS_1 else 'auto'})"
+                f"{NUM_SPLITS if _FORCE_NUM_SPLITS_1 else 'auto'})"
             )
             print(_msg, flush=True)
 
@@ -165,7 +167,7 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
 
         assert self.alibi_slopes is None, "Alibi slopes not supported yet."
 
-        if current_flash_attention_impl() == "FA3":
+        if current_flash_attention_impl() == FLASH_IMPL:
             cu_seqlens_k = None
         else:
             num_seqs = seqused_k.shape[0]
@@ -177,10 +179,10 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
         # Also forced for FA2/None regardless of the flag: a NaN workaround.
         force_ns1 = fa_impl in (None, "FA2") or _FORCE_NUM_SPLITS_1
         if force_ns1:
-            extra_kwargs["num_splits"] = 1
+            extra_kwargs["num_splits"] = NUM_SPLITS
 
         # Fast path, taken only under FA3 + forced ns1 -- the configuration the bitwise proof covers.
-        if _USE_VLLM_FLASH_NS1 and _vllm_flash_attn_varlen_func is not None and fa_impl == "FA3" and force_ns1:
+        if _USE_VLLM_FLASH_NS1 and _vllm_flash_attn_varlen_func is not None and fa_impl == FLASH_IMPL and force_ns1:
             return _vllm_flash_attn_varlen_func(
                 query[:num_actual_tokens],
                 key_cache,
@@ -195,8 +197,8 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
                 window_size=list(sliding_window_size),
                 block_table=block_table,
                 out=output[:num_actual_tokens],
-                num_splits=1,
-                fa_version=3,
+                num_splits=NUM_SPLITS,
+                fa_version=FA_VERSION,
             )
 
         if self.enable_gqa:

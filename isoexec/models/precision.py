@@ -7,7 +7,8 @@ pins of the contract's composition entries. The v3 config carried it as
 configs with two different semantic digests; here it is a separate mapping the contract build
 carries in its own context, and only the ``numerical_policy`` identity folds it in.
 
-A policy is keyed by region id (``schema/kinds.py::REGION_IDS``) and a key may be a wildcard, which
+A policy is keyed by region id (whatever ``schema/kinds.py``'s fold emits) and a key may be a
+wildcard, which
 ``expand_precision`` materializes over the census -- so a variant can say ``"norms.*"`` once instead
 of naming five regions that must then be kept in step with the fold.
 

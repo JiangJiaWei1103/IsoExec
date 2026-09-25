@@ -190,7 +190,9 @@ def test_pinned_binding_is_the_trainer_kernel():
     pins = TorchVarlenOverSGLangKV.pins
     assert TorchVarlenOverSGLangKV.impl_id == "torch_varlen_fa3_ns1_paged"
     assert pins["kernel"] == "torch.nn.attention.varlen.varlen_attn_out"
-    assert pins["num_splits"] == 1 and pins["flash_impl"] == "FA3"
+    # num_splits and the FA3 generation are the kernel's, written once in ops/attention/spec.py; the
+    # binding records only what the digest does not read.
+    assert not {"num_splits", "flash_impl", "kv_dtype"} & set(pins)
     assert pins["bitwise_equal_to"] == "varlen_custom"
 
 

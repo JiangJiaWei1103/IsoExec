@@ -152,7 +152,7 @@ class EngineSequenceParallel:
                 previous.append((block, old))
                 block.trace = trace
         try:
-            local = model.forward(self.scatter(hidden), seq).hidden
+            local = model.forward(self.scatter(hidden), seq)
         finally:
             for block, old in previous:
                 block.trace = old

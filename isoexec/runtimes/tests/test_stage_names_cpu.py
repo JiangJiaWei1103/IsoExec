@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch.nn as nn
 
 from isoexec.runtimes.parallel import (
+    PlanFacts,
     ShardError,
     StageRows,
+    decoder_row_namespaces,
     other_stage_prefixes,
     slice_stage,
     stage_names,
@@ -24,27 +28,51 @@ def _cfg(n: int = 4) -> ModelConfig:
 STAGES = (StageRows(range(0, 2), True, False), StageRows(range(2, 4), False, True))
 
 
+def _prefixes(cfg: ModelConfig, stage: StageRows) -> tuple[str, ...]:
+    """The rule as a weight receiver reaches it: through the sharded model, not through a config."""
+    return other_stage_prefixes(decoder_row_namespaces(SimpleNamespace(cfg=cfg)), stage)
+
+
 def test_every_logical_name_is_held_by_exactly_one_stage_and_foreign_to_the_other():
     cfg = _cfg()
     held = [stage_names(cfg, stage) for stage in STAGES]
     assert held[0] and held[1] and not (held[0] & held[1])
     for mine, stage, theirs in ((held[0], STAGES[0], held[1]), (held[1], STAGES[1], held[0])):
-        prefixes = other_stage_prefixes(cfg, stage)
+        prefixes = _prefixes(cfg, stage)
         assert all(not name.startswith(prefixes) for name in mine), "a stage's own tensor looked foreign"
         assert all(name.startswith(prefixes) for name in theirs), "another stage's tensor looked local"
 
 
 def test_the_prefix_rule_covers_synced_buffers_and_never_a_name_no_stage_has():
     cfg = _cfg()
-    first = other_stage_prefixes(cfg, STAGES[0])
+    first = _prefixes(cfg, STAGES[0])
     assert "lm.layers.3.mlp.router.expert_bias".startswith(first)  # a buffer, not in the logical table
     assert "lm.final_norm.weight".startswith(first) and "lm.head.weight".startswith(first) and "mtp.0.x".startswith(first)
     assert not "lm.layers.1.mlp.router.expert_bias".startswith(first)
     assert not "lm.embed.weight".startswith(first)
     assert not "bogus.weight".startswith(first) and not "lm.layers.10.x".startswith(first)
-    last = other_stage_prefixes(cfg, STAGES[1])
+    last = _prefixes(cfg, STAGES[1])
     assert "lm.embed.weight".startswith(last) and "lm.layers.0.mixer.q".startswith(last)
     assert not "lm.head.weight".startswith(last) and not "lm.layers.2.mixer.q".startswith(last)
+
+
+def test_decoder_row_namespaces_answers_the_same_through_either_tier_door():
+    cfg = _cfg()
+    through_config = decoder_row_namespaces(SimpleNamespace(cfg=cfg))
+    assert through_config == ("lm.layers.0", "lm.layers.1", "lm.layers.2", "lm.layers.3")
+    # The component door: a family config under `cfg` answers nothing, and the `plan_facts` record
+    # `shard_component` took of the WHOLE tree does. Row kinds arrive unordered; row ORDER is what
+    # `other_stage_prefixes` indexes, so it is restored here and asserted.
+    facts = PlanFacts(
+        table={},
+        row_kinds={"mtp.0.layers": "attn", "lm.layers.2": "gdn", "lm.layers.0": "attn",
+                   "lm.layers.3": "attn", "lm.layers.1": "gdn"},
+        expert_counts={},
+    )
+    family = SimpleNamespace(cfg=SimpleNamespace(hidden_size=32), plan_facts=facts)
+    assert decoder_row_namespaces(family) == through_config
+    with pytest.raises(ShardError, match="shard_component"):
+        decoder_row_namespaces(SimpleNamespace(cfg=SimpleNamespace(hidden_size=32)))
 
 
 def test_stage_rows_of_reads_the_shard_report():

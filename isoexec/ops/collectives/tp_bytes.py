@@ -1,4 +1,14 @@
-"""Tensor- and sequence-parallel byte movement with fixed-tree gradient reductions."""
+"""Tensor- and sequence-parallel byte movement, and the gradient reductions its adjoints owe.
+
+Nothing here adds floating-point numbers in the FORWARD direction: every movement is a copy, a
+concatenation or a slice, so no transport or channel choice can move a bit of it. What each one
+does owe is an adjoint, and that is where they differ -- and where the reasoning lives. A gather
+whose consumer computes a PARTIAL input gradient per rank must sum those partials with the fixed
+tree; a gather whose consumer already computes the COMPLETE gradient on every rank must not sum
+anything, or it would count the gradient ``tp`` times; and a selection that discards the rows
+another rank owns must mask rather than reduce. All three are in this module, and each says which
+it is.
+"""
 
 from __future__ import annotations
 
@@ -266,6 +276,47 @@ def make_seq_scatter(placement: Placement) -> Callable[[torch.Tensor], torch.Ten
     return seq_scatter
 
 
+# Vocabulary parallelism. The forward gathers bytes and selects; the adjoint masks and sums
+# nothing, because a token's embedding row has exactly one owning shard. That is why it sits
+# beside the movements above rather than beside the fixed reduction tree.
+
+
+class _OwnerSelect(torch.autograd.Function):
+    """Select each token's owning vocabulary shard by copying bytes; mask local gradients in backward."""
+
+    @staticmethod
+    def forward(ctx, local: torch.Tensor, owner: torch.Tensor, rank: int, tp: int, group):  # type: ignore[override]
+        import torch.distributed as dist
+
+        T, H = int(local.shape[0]), int(local.shape[1])
+        ctx.save_for_backward(owner)
+        ctx.rank = rank
+        # Use a flat receive buffer for Gloo compatibility without changing the gathered bytes.
+        flat = local.new_empty(tp * T, H)
+        dist.all_gather_into_tensor(flat, local.contiguous(), group=group)
+        return flat.view(tp, T, H)[owner, torch.arange(T, device=local.device)]
+
+    @staticmethod
+    def backward(ctx, g: torch.Tensor):  # type: ignore[override]
+        (owner,) = ctx.saved_tensors
+        return g * (owner == ctx.rank).unsqueeze(1).to(g.dtype), None, None, None, None
+
+
+def make_vocab_parallel_embed(base_fn, placement: Placement):
+    """Gather local embedding lookups and select the owning shard without altering signed zeros."""
+    tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
+
+    def f(ids: torch.Tensor, w_local: torch.Tensor) -> torch.Tensor:
+        rows = int(w_local.shape[0])
+        start = rank * rows
+        owner = torch.div(ids, rows, rounding_mode="floor")
+        local = base_fn((ids - start).clamp(0, rows - 1), w_local)
+        return _OwnerSelect.apply(local, owner, rank, tp, group)
+
+    f.__name__ = f.__qualname__ = f"vocab_parallel_embed_tp{tp}"
+    return f
+
+
 __all__ = [
     "TpBytesError",
     "make_all_gather",
@@ -274,4 +325,5 @@ __all__ = [
     "make_seq_all_gather_replicated",
     "make_seq_scatter",
     "make_tp_copy",
+    "make_vocab_parallel_embed",
 ]

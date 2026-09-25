@@ -6,16 +6,14 @@ import dataclasses
 import inspect
 import os
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, NamedTuple
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 import torch
 import torch.nn as nn
 
 from ..common import GDN, Attention, MoE, OpBinding, OpTable, Stack
-from ..common.bindings import ALL_GATHER, CP_GATHER, TP_COPY
+from ..core.bindings import ALL_GATHER, CP_GATHER, TP_COPY
 from ..common.linear import ROW_PARALLEL, TREE_ALL_REDUCE
-from ..common.moe.layer import ExpertOutputs
-from ..common.moe.routing import RoutingResult
 from ..common.vocabulary import LogicalTensor, sub_tensor_table
 from ..models.qwen3_5_35b_a3b.weights import (
     HF_DIALECT_NAME,
@@ -23,6 +21,28 @@ from ..models.qwen3_5_35b_a3b.weights import (
     hf_dialect_map,
     hf_key_to_logical,
     hf_value_transforms,
+)
+from ..ops.collectives.tp_bytes import make_vocab_parallel_embed
+from ..ops.collectives.tp_tree import (
+    make_row_parallel,
+    make_row_parallel_partial,
+    make_row_parallel_rs,
+    make_tree_all_reduce,
+)
+from ..ops.moe import expert_parallel as _expert_parallel
+
+# The EP / ETP movement itself lives beside the family it wraps, because the component tier builds
+# the same wires and ``nn -> runtimes`` is forbidden. What stays here is the OpBinding shape: the
+# impl ids and pins a host attests, which are a table concern and not the movement's.
+from ..ops.moe.expert_parallel import (
+    EP_WIRE_DTYPE,
+    SEAM_N_LEAVES,
+    ep_combine,
+    ep_routing_census,
+    ep_routing_census_state,
+    expert_dispatch,
+    expert_reduce,
+    token_shard,
 )
 from ..schema import GDN as GdnSpec
 from ..schema import (
@@ -34,6 +54,7 @@ from ..schema import (
     Placement,
     PlacementSpec,
     ShardAxis,
+    ShardError,
     StateSpec,
     col,
     layer_ns,
@@ -42,14 +63,16 @@ from ..schema import (
 )
 from ..schema.run import LEAF_DTYPES
 
-# Cross-rank expert partials travel fp32 (03 section 2.3 / V5): a bf16 wire needs a discharge.
-# The bf16 wire is legal only under the losslessness discharge, which is not issued.
-EP_WIRE_DTYPE = "fp32"
-
 # Keyword-only seams a host binding exposes so shard() can hand it a collective. A binding that
 # lacks the seam at TP>1 is REFUSED by name (never silently run at TP=1 numerics).
 SEAM_ROW_PARALLEL = "row_parallel"  # moe.shared_expert: the fc2 K-reduction callable
-SEAM_N_LEAVES = "n_leaves"  # moe.expert_mlp: leaves this rank folds (G // ETP)
+# SEAM_N_LEAVES (moe.expert_mlp: the leaves this rank folds, G // ETP) is imported above: the
+# wrapper that binds it lives beside the family now, and one name cannot drift from itself.
+
+#: The EP routing tally the campaign evidence sink reads. It is the ops module's dict, bound here
+#: rather than copied, so a reset through either name resets the one counter that exists.
+_EP_CENSUS = _expert_parallel._EP_CENSUS
+_EP_CENSUS_ENV = _expert_parallel._EP_CENSUS_ENV
 SEAM_GROUP = "group"  # logprobs.log_softmax: the vocab-parallel process group
 # moe.shared_expert: the fc1 INPUT wire (identity forward, TP SUM backward). Only the fc1 -- the
 # replicated gate GEMM's dx is already complete.
@@ -57,11 +80,20 @@ SEAM_TP_COPY = "tp_copy"
 # Pass the expert group to the owner combine for both routed and shared reductions.
 SEAM_OWNER_GROUP = "owner_group"
 
+#: The op id whose impl the expert-parallel invariance check judges.
+COMBINE = "moe.combine"
+
+#: The twin class that IS the expert-parallel invariance fact about ``moe.combine``: the impls of
+#: that op proven bitwise-equal under an ascending-GLOBAL-expert-id fold in an fp32 accumulator with
+#: one narrowing at the end. ``validate_placement`` checks MEMBERSHIP rather than restating the
+#: order and the accumulator as literals, because the class is where the claim is proved
+#: (``core/registry.TWIN_PROOFS`` names its battery) and a restated literal is a second copy of a
+#: fact that can only ever drift from the first. It drifted once already: the eager host stopped
+#: writing ``order`` / ``accum`` pins and ``ops/moe/moe_sm90/spec.py`` declares neither an input, so
+#: the two pin comparisons that stood here read their own defaults and could not fail.
+COMBINE_TWIN_CLASS = "moe.combine.korder_fp32"
+
 Ranges = tuple[tuple[int, int], ...]
-
-
-class ShardError(ValueError):
-    """A Placement / ShardAxis / checkpoint combination shard() refuses."""
 
 
 # Pure shard-range calculations.
@@ -317,29 +349,115 @@ def _rows_by_ns(cfg: ModelConfig) -> dict[str, tuple[Attn | GdnSpec, object]]:
     return {layer_ns(cfg, i): layer for i, layer in enumerate(cfg.layers)}
 
 
-def _row_kind(rows: Mapping[str, tuple], name: str) -> str:
+def row_kinds_of(cfg: ModelConfig) -> dict[str, str]:
+    """``{layer namespace: "gdn" | "attn"}`` -- the below-units policy's half of a row's identity."""
+    return {ns: ("gdn" if isinstance(mixer, GdnSpec) else "attn") for ns, (mixer, _) in _rows_by_ns(cfg).items()}
+
+
+def expert_counts_of(cfg: ModelConfig) -> dict[str, int]:
+    """``{layer namespace: global routed-expert count}`` for every MIXTURE row and no other."""
+    return {ns: int(mlp.num_experts) for ns, (_, mlp) in _rows_by_ns(cfg).items() if mlp.is_moe}
+
+
+def _row_kind(row_kinds: Mapping[str, str], name: str) -> str:
     """Identify the attention, GDN, or other row owning a logical tensor."""
     head, sep, _ = name.partition(".mixer.")
     if not sep:
         return "other"
-    row = rows.get(head)
-    return "gdn" if (row is not None and isinstance(row[0], GdnSpec)) else "attn"
+    return row_kinds.get(head, "attn")
+
+
+@dataclass(frozen=True)
+class PlanFacts:
+    """The three facts :func:`plan_tensors` folds, for ONE model, stated once per model tier.
+
+    ``common.Stack`` and an ``isoexec.nn`` model are the same model expressed in two tiers, and
+    :func:`plan_tensors` asks them for exactly these three things. They answer through different
+    doors -- a ``ModelConfig`` fold on one side, the modules that registered the parameters on the
+    other -- and that difference is the whole of what a caller who plans a model has to know about
+    its tier. :meth:`of_config` and :meth:`of_component` are the two adapters, one line each, and
+    :meth:`plan` is the arithmetic neither of them repeats.
+
+    The record exists because the plan is asked for TWICE with the same facts and two placements:
+    once for this rank (``shard``/``shard_component``) and once for a weight sync's destination
+    (``sync/weights.destination_plan``). Folding the facts at each call site made the second one
+    reach for ``model.cfg`` as a ``ModelConfig``, which is the one thing a component model's ``cfg``
+    is not.
+    """
+
+    #: ``{logical FQN: LogicalTensor}`` at GLOBAL shape. Whether that is the whole model or one
+    #: pipeline stage is the CALLER's statement, and a weight sync needs the whole model: the
+    #: destination plan says where any stage's tensor sits at the destination placement.
+    table: Mapping[str, LogicalTensor]
+    #: ``{layer namespace: "gdn" | "attn"}`` -- the below-units policy's half of a row's identity.
+    row_kinds: Mapping[str, str]
+    #: ``{layer namespace: GLOBAL routed-expert count}`` for the MIXTURE rows and no other.
+    expert_counts: Mapping[str, int]
+
+    @classmethod
+    def of_config(cls, cfg: ModelConfig, table: Mapping[str, LogicalTensor] | None = None) -> "PlanFacts":
+        """The facts of a ``ModelConfig`` fold -- the incumbent tier's adapter."""
+        return cls(sub_tensor_table(cfg) if table is None else table, row_kinds_of(cfg), expert_counts_of(cfg))
+
+    @classmethod
+    def of_component(cls, model: nn.Module, table: Mapping[str, LogicalTensor] | None = None) -> "PlanFacts":
+        """The facts of an ``isoexec.nn`` tree -- read off the modules that registered the tensors.
+
+        Taken of an UNPLACED, UNCUT tree when the answer must describe the model rather than this
+        rank's share of it: ``inventory`` reports ``param.shape``, which localization divides, and
+        the pipeline cut drops the other stages' rows. ``component_expert_counts`` is the exception
+        and says so -- ``MoE.num_experts`` stays the global count through ``apply_placement``.
+        """
+        from ..nn import inventory
+
+        return cls(
+            dict(inventory(model).tensors) if table is None else table,
+            component_row_kinds(model),
+            component_expert_counts(model),
+        )
+
+    def plan(self, placement: Placement) -> dict[str, LocalSpec]:
+        """``logical FQN -> LocalSpec`` at ``placement``. Pure: no tensors, no groups."""
+        return plan_tensors(self.table, placement, row_kinds=self.row_kinds, expert_counts=self.expert_counts)
 
 
 def shard_plan(
     cfg: ModelConfig, placement: Placement, table: Mapping[str, LogicalTensor] | None = None
 ) -> dict[str, LocalSpec]:
     """``logical FQN -> LocalSpec`` for this rank. Pure: no tensors, no groups."""
+    return PlanFacts.of_config(cfg, table).plan(placement)
+
+
+def plan_tensors(
+    table: Mapping[str, LogicalTensor],
+    placement: Placement,
+    *,
+    row_kinds: Mapping[str, str],
+    expert_counts: Mapping[str, int],
+) -> dict[str, LocalSpec]:
+    """The plan arithmetic itself, over a logical table and the two row facts it consults.
+
+    Split out of :func:`shard_plan` so the component tier can reach it with the SAME arithmetic.
+    A ``ModelConfig`` fold and an ``isoexec.nn`` tree state the two facts differently -- one reads
+    ``cfg.layers``, the other asks each row what its mixer and its MLP ARE -- and everything after
+    that is one function, because a second copy of this loop is a second rounding of every shard
+    boundary in the fleet and nothing would compare the two.
+
+    Args:
+        table: ``{logical FQN: LogicalTensor}`` at GLOBAL shape.
+        row_kinds: ``{layer namespace: "gdn" | "attn"}``; a namespace with no entry reads ``"attn"``,
+            which is what a mixer-owned tensor outside the decoder rows has always read.
+        expert_counts: ``{layer namespace: global routed-expert count}`` for the MIXTURE rows. A
+            namespace absent from it holds no experts, and an expert tensor under one refuses.
+    """
     tp, rank = placement.tp.size, placement.tp.rank
     xp = expert_parallel(placement)
-    table = sub_tensor_table(cfg) if table is None else table
-    rows = _rows_by_ns(cfg)
     out: dict[str, LocalSpec] = {}
     for name, t in table.items():
         ax = t.shard
         # Split attention KV units only when the matching gather exists; reject unsupported GDN splits.
         pol = (
-            below_units_policy(placement.side, _row_kind(rows, name))
+            below_units_policy(placement.side, _row_kind(row_kinds, name))
             if (ax.units is not None and ax.units < tp)
             else None
         )
@@ -356,7 +474,7 @@ def shard_plan(
                     raise ShardError(f"{name}: declared segments {ax.segments} do not sum to dim {ax.dim} of {t.shape}")
                 # Shard GDN convolution segments by their own head counts; no partial-head gather is available.
                 below = any(u is not None and u < tp for _, u in ax.segments)
-                seg_pol = below_units_policy(placement.side, _row_kind(rows, name)) if below else None
+                seg_pol = below_units_policy(placement.side, _row_kind(row_kinds, name)) if below else None
                 out[name] = LocalSpec(
                     dim=ax.dim,
                     ranges=segmented_ranges(ax.segments, tp, rank, below_units=seg_pol or "refuse"),
@@ -386,10 +504,10 @@ def shard_plan(
                 raise ShardError(f"{name}: ShardAxis('expert') on a tensor without an .experts.{{e}}. segment")
             e, role = eid
             ns = name.split(".mlp.experts.")[0]
-            spec = rows[ns][1]
-            if not spec.is_moe:
+            num_experts = expert_counts.get(ns)
+            if num_experts is None:
                 raise ShardError(f"{name}: expert tensor outside a mixture row")
-            lo, hi = expert_range(spec.num_experts, xp.ep, xp.ep_rank)
+            lo, hi = expert_range(num_experts, xp.ep, xp.ep_rank)
             tp_axis = _EXPERT_ROLE_AXIS.get(role)
             if tp_axis is None:
                 raise ShardError(f"{name}: unknown expert role {role!r} (fc1 col / fc2 row are the ETP axes)")
@@ -414,15 +532,42 @@ def shard_plan(
 # Validate placement against the resolved operator requirements.
 
 
+def combine_twin_members() -> frozenset[str]:
+    """The declared members of :data:`COMBINE_TWIN_CLASS`, read off the built registry.
+
+    Read rather than listed: an impl joins the class by declaring it in its family's ``spec.py``,
+    and a list here would have to be edited a second time for every impl that does. An EMPTY class
+    refuses outright -- the name is then either a typo or a class that stopped existing, and
+    admitting every impl because nothing declares the class would turn this gate into a no-op,
+    which is exactly the failure it replaced.
+    """
+    from ..core.registry_build import build_registry
+
+    registry = build_registry()
+    op = registry.get_op(COMBINE)
+    members = frozenset(impl.impl_id for impl in op.impls.values() if impl.twin_class == COMBINE_TWIN_CLASS)
+    if not members:
+        raise ShardError(
+            f"no impl of {COMBINE!r} declares twin class {COMBINE_TWIN_CLASS!r} (declared: "
+            f"{sorted(op.impls)}); expert parallelism cannot be admitted against a class no "
+            f"declaration names"
+        )
+    return members
+
+
 def _binding_pins(table: OpTable, op_id: str) -> Mapping[str, Any]:
     b = table.get(op_id)
     return dict(b.pins) if b is not None and b.pins else {}
 
 
-def validate_placement(placement: Placement, table: OpTable) -> dict[str, Any]:
-    """Refuse a Placement whose leaf plan disagrees with the composition entry's pins (the host's
-    ``collectives.row_parallel`` / ``moe.expert_mlp`` bindings carry ``leaves`` / ``leaf_dtype``),
-    or whose TP is not expressible under the plan. Returns the resolved plan facts."""
+def _validate_leaf_plan(placement: Placement, *, fc2_leaves: int | None = None) -> tuple[dict[str, Any], list[str]]:
+    """The half of :func:`validate_placement` that is about the PLACEMENT and no composition.
+
+    Returns ``(facts, problems)``. The refusals raised here are malformed placements -- a leaf count
+    that is not a power of two, a leaf dtype outside the vocabulary, a TP that does not divide the
+    fixed tree -- and they are raised rather than collected because no composition can make them
+    admissible. What is collected is the one thing a composition's own pins can still contradict.
+    """
     tp, g = placement.tp.size, int(placement.leaves)
     if g < 1 or (g & (g - 1)) != 0:
         raise ShardError(f"leaves must be a power of two, got {g}")
@@ -430,6 +575,31 @@ def validate_placement(placement: Placement, table: OpTable) -> dict[str, Any]:
         raise ShardError(f"leaf_dtype must be one of {LEAF_DTYPES}, got {placement.leaf_dtype!r}")
     if tp > g or g % tp != 0:
         raise ShardError(f"tp={tp} must divide leaves={g} (every rank owns whole leaves of the fixed tree)")
+    xp = expert_parallel(placement)
+    fc2 = g if fc2_leaves is None else int(fc2_leaves)
+    problems: list[str] = []
+    if xp.etp > fc2 or fc2 % xp.etp != 0:
+        problems.append(f"expert fc2 leaves {fc2} not divisible by etp={xp.etp}")
+    facts = {
+        "leaves": g,
+        "leaf_dtype": placement.leaf_dtype,
+        "tp": tp,
+        "etp": xp.etp,
+        "ep": xp.ep,
+        "ep_rank": xp.ep_rank,
+        "fc2_leaves": fc2,
+        "combine_wire_dtype": EP_WIRE_DTYPE,
+    }
+    return facts, problems
+
+
+def validate_placement(placement: Placement, table: OpTable) -> dict[str, Any]:
+    """Refuse a Placement whose leaf plan disagrees with the composition entry's pins (the host's
+    ``collectives.row_parallel`` / ``moe.expert_mlp`` bindings carry ``leaves`` / ``leaf_dtype``),
+    or whose TP is not expressible under the plan. Returns the resolved plan facts."""
+    g = int(placement.leaves)
+    epins = _binding_pins(table, "moe.expert_mlp")
+    facts, leaf_problems = _validate_leaf_plan(placement, fc2_leaves=int(epins.get("leaves", g)))
     pins = _binding_pins(table, ROW_PARALLEL)
     problems = []
     if "leaves" in pins and int(pins["leaves"]) != g:
@@ -439,36 +609,34 @@ def validate_placement(placement: Placement, table: OpTable) -> dict[str, Any]:
             f"leaf_dtype: composition pins {pins['leaf_dtype']!r}, Placement carries {placement.leaf_dtype!r}"
         )
     xp = expert_parallel(placement)
-    epins = _binding_pins(table, "moe.expert_mlp")
-    fc2_leaves = int(epins.get("leaves", g))
-    if xp.etp > fc2_leaves or fc2_leaves % xp.etp != 0:
-        problems.append(f"expert fc2 leaves {fc2_leaves} not divisible by etp={xp.etp}")
+    problems += leaf_problems
     if xp.ep > 1:
         # The 2-D expert grid refusal (ep>1 together with etp>1) now lives in
         # ``Placement.__post_init__``: a Placement that exists cannot express it.
         if placement.ep.group is None:
             problems.append("ep>1 needs Placement.ep.group (shard() never creates groups: host-owned handles)")
-        if "moe.combine" in table:
-            cpins = _binding_pins(table, "moe.combine")
-            if str(cpins.get("order", "ascending_expert")) != "ascending_expert":
-                problems.append(f"moe.combine order {cpins.get('order')!r} is not the EP-invariant global-id order")
-            if str(cpins.get("accum", "fp32")) != "fp32":
-                problems.append(f"moe.combine accum {cpins.get('accum')!r} is not fp32 (EP invariance needs it)")
+        if COMBINE in table:
+            # The CLASS, not a restated literal. A k-order fp32 combine is what makes an expert
+            # result independent of how experts were placed, and membership of
+            # ``COMBINE_TWIN_CLASS`` is precisely that claim, proved by the battery
+            # ``core/registry.TWIN_PROOFS`` names for it. The pin comparison that stood here read
+            # values no host writes and no impl declares, so both of its refusals were dead.
+            impl = table[COMBINE].impl_id
+            members = combine_twin_members()
+            if impl not in members:
+                problems.append(
+                    f"moe.combine is bound to {impl!r}, which is not a member of twin class "
+                    f"{COMBINE_TWIN_CLASS!r} (members: {sorted(members)}); EP invariance IS that "
+                    f"class's claim -- a token's k contributions folded over ascending GLOBAL "
+                    f"expert ids in an fp32 accumulator, one narrowing at the end -- and an impl "
+                    f"outside it may fold a different order at a different EP layout"
+                )
     if problems:
         raise ShardError(
             "shard() refuses a Placement whose reduction plan disagrees with the composition entry (a host "
             "cannot change reduction order without rotating numerical_policy): " + "; ".join(problems)
         )
-    return {
-        "leaves": g,
-        "leaf_dtype": placement.leaf_dtype,
-        "tp": tp,
-        "etp": xp.etp,
-        "ep": xp.ep,
-        "ep_rank": xp.ep_rank,
-        "fc2_leaves": fc2_leaves,
-        "combine_wire_dtype": EP_WIRE_DTYPE,
-    }
+    return facts
 
 
 # Apply local parameter shapes and module dimensions.
@@ -689,7 +857,12 @@ def _read_plain(spec: LocalSpec, reader, src_shape: tuple[int, ...]) -> torch.Te
 
 
 def _read_recipe(
-    cfg: ModelConfig, recipe: PackingRecipe, reader, src_shape: tuple[int, ...], table, plan: Mapping[str, LocalSpec]
+    recipe: PackingRecipe,
+    reader,
+    src_shape: tuple[int, ...],
+    table,
+    plan: Mapping[str, LocalSpec],
+    gqa_groups: Mapping[str, int],
 ) -> dict[str, torch.Tensor]:
     shapes = [tuple(table[m].shape) for m in recipe.members]
     out: dict[str, torch.Tensor] = {}
@@ -707,11 +880,9 @@ def _read_recipe(
             off += shp[0]
         return out
     if recipe.interleave == "gqa_grouped":
-        ns = recipe.physical.rsplit(".mixer.", 1)[0]
-        mixer = _rows_by_ns(cfg)[ns][0]
-        if not isinstance(mixer, Attn):
+        groups = gqa_groups.get(recipe.physical)
+        if groups is None:
             raise ShardError(f"{recipe.physical}: gqa_grouped recipe on a non-GQA row")
-        groups = mixer.num_q_heads
         per = [s[0] // groups for s in shapes]
         if any(s[0] % groups for s in shapes) or sum(per) * groups != src_shape[0]:
             raise ShardError(f"{recipe.physical}: {src_shape} is not {groups} groups of {per} rows")
@@ -719,6 +890,68 @@ def _read_recipe(
             out[m] = _read_member_gqa_grouped(reader, plan[m], per, j, groups)
         return out
     raise ShardError(f"unknown interleave {recipe.interleave!r}")
+
+
+@dataclass(frozen=True)
+class LoadVocabulary:
+    """Everything a load needs in order to say what a checkpoint key MEANS.
+
+    The loader below reads bytes, slices them to this rank's plan and copies them in; what it never
+    does is decide what a name is. That decision is a model folder's, and the two tiers reach it by
+    different doors -- a ``ModelConfig`` fold (:func:`config_load_vocabulary`) and a constructed
+    ``isoexec.nn`` tree (:func:`component_load_vocabulary`) -- so it is gathered into one object
+    here and the reading half stays one function. A second copy of that half is a second answer to
+    "which rows of this HF tensor are mine", which is the question a silent weight corruption is.
+    """
+
+    #: The rename table and packing recipes of the checkpoint dialect.
+    dialect: DialectMap
+    #: ``(hf_key, dialect) -> logical targets``; ``None`` for a known-and-ignored key.
+    key_to_logical: Callable[[str, DialectMap], tuple[str, ...] | None]
+    #: ``{logical FQN: transform id}`` where the stored value is not the held value.
+    transforms: Mapping[str, str]
+    #: ``{logical FQN: LogicalTensor}`` at GLOBAL shape -- the member shapes a recipe splits into.
+    table: Mapping[str, LogicalTensor]
+    #: ``{recipe physical name: q-head group count}`` for the ``gqa_grouped`` recipes and no others.
+    gqa_groups: Mapping[str, int]
+
+
+def _gqa_groups_of(dialect: DialectMap, heads_at: Callable[[str], int | None]) -> dict[str, int]:
+    """``{physical: groups}`` for every ``gqa_grouped`` recipe whose row ``heads_at`` recognises."""
+    out: dict[str, int] = {}
+    for recipe in dialect.recipes:
+        if recipe.interleave != "gqa_grouped":
+            continue
+        heads = heads_at(recipe.physical.rsplit(".mixer.", 1)[0])
+        if heads is not None:
+            out[recipe.physical] = int(heads)
+    return out
+
+
+def config_load_vocabulary(
+    cfg: ModelConfig,
+    *,
+    dialect: DialectMap | None = None,
+    value_transforms: Mapping[str, str] | None = None,
+) -> LoadVocabulary:
+    """The checkpoint vocabulary a ``ModelConfig`` resolves to, through its own folder's importer."""
+    from ..models import weight_dialect_for
+
+    model_dialect = weight_dialect_for(cfg)
+    dmap = model_dialect.hf_dialect_map(cfg) if dialect is None else dialect
+    rows = _rows_by_ns(cfg)
+
+    def heads_at(ns: str) -> int | None:
+        mixer = rows.get(ns, (None, None))[0]
+        return mixer.num_q_heads if isinstance(mixer, Attn) else None
+
+    return LoadVocabulary(
+        dialect=dmap,
+        key_to_logical=model_dialect.hf_key_to_logical,
+        transforms=model_dialect.hf_value_transforms(cfg) if value_transforms is None else dict(value_transforms),
+        table=sub_tensor_table(cfg),
+        gqa_groups=_gqa_groups_of(dmap, heads_at),
+    )
 
 
 def load_sharded_weights(
@@ -731,12 +964,27 @@ def load_sharded_weights(
     value_transforms: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Load this rank's shards from HF-keyed weights."""
-    from ..models import weight_dialect_for
-    model_dialect = weight_dialect_for(cfg)
-    key_to_logical = model_dialect.hf_key_to_logical
-    dialect = model_dialect.hf_dialect_map(cfg) if dialect is None else dialect
-    transforms = model_dialect.hf_value_transforms(cfg) if value_transforms is None else dict(value_transforms)
-    table = sub_tensor_table(cfg)
+    return load_weights(
+        model,
+        plan,
+        weights,
+        vocabulary=config_load_vocabulary(cfg, dialect=dialect, value_transforms=value_transforms),
+    )
+
+
+def load_weights(
+    model: nn.Module,
+    plan: Mapping[str, LocalSpec],
+    weights: str | Mapping[str, torch.Tensor],
+    *,
+    vocabulary: LoadVocabulary,
+) -> dict[str, Any]:
+    """Load this rank's shards from HF-keyed weights, under a stated :class:`LoadVocabulary`."""
+    dialect = vocabulary.dialect
+    key_to_logical = vocabulary.key_to_logical
+    transforms = vocabulary.transforms
+    table = vocabulary.table
+    gqa_groups = vocabulary.gqa_groups
     recipes = {r.physical: r for r in dialect.recipes}
     by_hf = {hf: name for name, hf in dialect.renames}
     params = dict(model.named_parameters())
@@ -769,7 +1017,7 @@ def load_sharded_weights(
                 src_shape = store.shape(hf_key)
                 reader = store.reader(hf_key)
                 if name in recipes:
-                    pieces = _read_recipe(cfg, recipes[name], reader, src_shape, table, plan)
+                    pieces = _read_recipe(recipes[name], reader, src_shape, table, plan, gqa_groups)
                     for m in recipes[name].members:
                         if not plan[m].ep_local:
                             skipped_ep.append(m)
@@ -819,219 +1067,8 @@ def load_sharded_weights(
     }
 
 
-# Placement-specific collectives.
-
-
-def _reduction_plan(placement: Placement):
-    from ..ops.collectives.pik_bootstrap import ensure_pik
-
-    ensure_pik()
-    from pik import ReductionPlan  # type: ignore
-
-    return ReductionPlan(
-        num_leaves=int(placement.leaves),
-        leaf_dtype=torch.bfloat16 if placement.leaf_dtype == "bf16" else torch.float32,
-    )
-
-
-def make_row_parallel(placement: Placement) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """Compute local projection partials and combine them with the fixed TP tree."""
-    tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
-    if tp > 1 and group is None:
-        raise ShardError("Placement.tp.group is None at tp>1: shard() never creates groups (host-owned handles)")
-    plan_box: list = []
-
-    def _plan():
-        if not plan_box:
-            plan_box.append(_reduction_plan(placement))
-        return plan_box[0]
-
-    def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        from pik.linear import row_parallel_linear  # type: ignore
-
-        k_full = int(w.shape[1]) * tp
-        with torch.no_grad():
-            return row_parallel_linear(
-                x, w, None, plan=_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
-            )
-
-    class _Fn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, w):
-            ctx.save_for_backward(x, w)
-            return _forward(x, w)
-
-        @staticmethod
-        def backward(ctx, dy):
-            x, w = ctx.saved_tensors
-            dx = torch.ops.aten.mm.out(
-                dy, w, out=torch.empty(dy.shape[0], w.shape[1], dtype=dy.dtype, device=dy.device)
-            )
-            dw = torch.ops.aten.mm.out(
-                dy.t(), x, out=torch.empty(dy.shape[1], x.shape[1], dtype=dy.dtype, device=dy.device)
-            )
-            return dx, dw
-
-    def row_parallel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        x = x.contiguous()
-        if x.requires_grad or w.requires_grad:
-            return _Fn.apply(x, w)
-        return _forward(x, w)
-
-    row_parallel.__name__ = row_parallel.__qualname__ = f"pik_row_parallel_tp{tp}"
-    return row_parallel
-
-
-def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """Reduce projection partials with the fixed tree and retain this SP rank's token slice."""
-    tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
-    if tp < 2 or group is None:
-        raise ShardError("make_row_parallel_rs needs tp >= 2 and a live TP group (host-owned handle)")
-    plan_box: list = []
-
-    def _plan():
-        if not plan_box:
-            plan_box.append(_reduction_plan(placement))
-        return plan_box[0]
-
-    def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        from pik.linear import row_parallel_linear_rs  # type: ignore
-
-        k_full = int(w.shape[1]) * tp
-        with torch.no_grad():
-            return row_parallel_linear_rs(
-                x, w, plan=_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
-            )
-
-    class _Fn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, w):
-            ctx.save_for_backward(x, w)
-            return _forward(x, w)
-
-        @staticmethod
-        def backward(ctx, dy):
-            from ..ops.collectives.tp_bytes import _gather_dim0
-
-            x, w = ctx.saved_tensors
-            dy = dy.contiguous()
-            full = _gather_dim0(dy, tp, group)  # bytes: rank-ordered chunks of dY
-            dx = torch.ops.aten.mm.out(
-                full, w, out=torch.empty(full.shape[0], w.shape[1], dtype=full.dtype, device=full.device)
-            )
-            dw = torch.ops.aten.mm.out(
-                full.t(), x, out=torch.empty(full.shape[1], x.shape[1], dtype=full.dtype, device=full.device)
-            )
-            return dx, dw
-
-    def row_parallel_rs(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        x = x.contiguous()
-        if x.requires_grad or w.requires_grad:
-            return _Fn.apply(x, w)
-        return _forward(x, w)
-
-    row_parallel_rs.__name__ = row_parallel_rs.__qualname__ = f"pik_row_parallel_rs_tp{tp}"
-    return row_parallel_rs
-
-
-def make_row_parallel_partial(placement: Placement) -> Callable[..., torch.Tensor]:
-    """Compute the local projection partial while deferring the cross-rank tree reduction."""
-    tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
-    if tp > 1 and group is None:
-        raise ShardError("Placement.tp.group is None at tp>1: shard() never creates groups (host-owned handles)")
-    plan_box: list = []
-
-    def _plan():
-        if not plan_box:
-            plan_box.append(_reduction_plan(placement))
-        return plan_box[0]
-
-    def wire_dtype() -> torch.dtype:
-        plan = _plan()
-        # row_parallel_linear / ti_gemm: bf16 on the wire only when this rank's partial IS a leaf.
-        return torch.bfloat16 if (plan.bf16_leaves and plan.leaves_per_rank(tp) == 1) else torch.float32
-
-    def finish(part: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-        from pik.allreduce import tree_all_reduce  # type: ignore
-
-        plan = _plan()
-        full = tree_all_reduce(part, group=group)
-        if plan.bf16_leaves:
-            full = full.to(torch.bfloat16)
-        return full.to(out_dtype)
-
-    def partial(x: torch.Tensor, w: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
-        from pik.gemm import ti_gemm  # type: ignore
-
-        x = x.contiguous()
-        lead, k_local = x.shape[:-1], x.shape[-1]
-        k_full = int(w.shape[1]) * tp
-        with torch.no_grad():
-            part = ti_gemm(x.reshape(-1, k_local), w, plan=_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, out=out)
-        return part.reshape(*lead, -1)
-
-    partial.__name__ = partial.__qualname__ = f"pik_row_parallel_partial_tp{tp}"
-    partial.partial_only = True  # type: ignore[attr-defined]  -- what a shared-expert binding checks for
-    partial.wire_dtype = wire_dtype  # type: ignore[attr-defined]
-    partial.finish = finish  # type: ignore[attr-defined]
-    partial.group = group  # type: ignore[attr-defined]
-    return partial
-
-
-def make_tree_all_reduce(placement: Placement) -> Callable[..., torch.Tensor]:
-    """Build a fixed-tree all-reduce over the placement's TP group."""
-    group = placement.tp.group
-    plan_box: list = []
-
-    def _plan():
-        if not plan_box:
-            plan_box.append(_reduction_plan(placement))
-        return plan_box[0]
-
-    def tree_all_reduce(partial: torch.Tensor, out=None, root_dtype=None) -> torch.Tensor:
-        from pik.allreduce import tree_all_reduce as _ar  # type: ignore
-
-        _plan()  # the same ReductionPlan row_parallel builds; kept resolved alongside the binding
-        return _ar(partial, group=group, out=out, root_dtype=root_dtype)
-
-    tree_all_reduce.__name__ = tree_all_reduce.__qualname__ = f"pik_tree_all_reduce_tp{placement.tp.size}"
-    return tree_all_reduce
-
-
-class _OwnerSelect(torch.autograd.Function):
-    """Select each token's owning vocabulary shard by copying bytes; mask local gradients in backward."""
-
-    @staticmethod
-    def forward(ctx, local: torch.Tensor, owner: torch.Tensor, rank: int, tp: int, group):  # type: ignore[override]
-        import torch.distributed as dist
-
-        T, H = int(local.shape[0]), int(local.shape[1])
-        ctx.save_for_backward(owner)
-        ctx.rank = rank
-        # Use a flat receive buffer for Gloo compatibility without changing the gathered bytes.
-        flat = local.new_empty(tp * T, H)
-        dist.all_gather_into_tensor(flat, local.contiguous(), group=group)
-        return flat.view(tp, T, H)[owner, torch.arange(T, device=local.device)]
-
-    @staticmethod
-    def backward(ctx, g: torch.Tensor):  # type: ignore[override]
-        (owner,) = ctx.saved_tensors
-        return g * (owner == ctx.rank).unsqueeze(1).to(g.dtype), None, None, None, None
-
-
-def make_vocab_parallel_embed(base_fn, placement: Placement):
-    """Gather local embedding lookups and select the owning shard without altering signed zeros."""
-    tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
-
-    def f(ids: torch.Tensor, w_local: torch.Tensor) -> torch.Tensor:
-        rows = int(w_local.shape[0])
-        start = rank * rows
-        owner = torch.div(ids, rows, rounding_mode="floor")
-        local = base_fn((ids - start).clamp(0, rows - 1), w_local)
-        return _OwnerSelect.apply(local, owner, rank, tp, group)
-
-    f.__name__ = f.__qualname__ = f"vocab_parallel_embed_tp{tp}"
-    return f
+# The placement-derived collectives are built in ``ops/collectives`` and imported at the top of
+# this module; ``sharded_op_table`` below is what installs them.
 
 
 def _accepts_kw(fn, name: str) -> bool:
@@ -1058,7 +1095,7 @@ def _with_seam(binding: OpBinding, op_id: str, **kw) -> OpBinding:
         return fn(*a, **kw, **k)
 
     bound.__name__ = bound.__qualname__ = getattr(fn, "__name__", "bound") + "|sharded"
-    return OpBinding(bound, binding.impl_id, subsumes=binding.subsumes, pins={**binding.pins, "seams": tuple(kw)})
+    return OpBinding(bound, binding.impl_id, owns=dict(binding.owns), pins={**binding.pins, "seams": tuple(kw)})
 
 
 def make_expert_reduce(
@@ -1075,130 +1112,17 @@ def make_expert_reduce(
     # A single rounded leaf is lossless in BF16. The deferred owner widens it
     # before the rank tree; multi-leaf roots must remain FP32.
     compact_root = deferred and n_leaves == 1 and getattr(base.fn, "supports_compact_root", False)
-    group = xp.group
-
-    def reduce(rows: torch.Tensor) -> torch.Tensor:
-        from ..ops.moe import _PikTreeAllReduce
-
-        rows = rows if rows.dtype == torch.float32 else rows.to(torch.float32)
-        return _PikTreeAllReduce.apply(rows, group)
-
-    def f(x, routing, gate_up, down, **kw) -> ExpertOutputs:
-        if tp_copy is not None:
-            # Sum the expert FC1's partial input gradients across its ETP group.
-            x = tp_copy(x)
-            routing = RoutingResult(routing.indices, tp_copy(routing.probs), routing.scores_full)
-        if compact_root:
-            kw["compact_root"] = True
-        out: ExpertOutputs = inner(x, routing, gate_up, down, **kw)
-        if deferred:
-            return ExpertOutputs(
-                rows=out.rows,
-                layout="permuted_partial",
-                routing=out.routing,
-                extra=out.extra,
-                combine_rows=out.combine_rows,
-                reduce=reduce,
-            )
-        # Clone borrowed symmetric reduction output before another collective can overwrite it.
-        return ExpertOutputs(
-            rows=reduce(out.rows).clone(),
-            layout=out.layout,
-            routing=out.routing,
-            extra=out.extra,
-            combine_rows=out.combine_rows,
-        )
-
-    f.__name__ = f.__qualname__ = f"expert_mlp_etp{xp.etp}" + ("|deferred" if deferred else "")
+    f = expert_reduce(
+        inner, etp=xp.etp, group=xp.group, deferred=deferred, tp_copy=tp_copy, compact_root=compact_root
+    )
     pins = {**base.pins, "etp": xp.etp, "fc2_leaves_local": n_leaves}
     if tp_copy is not None:
         pins["input_tp_copy"] = "x,probs"
     if deferred:
         pins["cross_rank_tree"] = "owner_combine"
     # Keep the registered implementation ID; describe placement differences through pins.
-    return OpBinding(f, base.impl_id, subsumes=base.subsumes, pins=pins)
+    return OpBinding(f, base.impl_id, owns=dict(base.owns), pins=pins)
 
-
-class _EPRowExchange(torch.autograd.Function):
-    """Exchange FP32 expert rows by placement, without addition; backward selects owned rows."""
-
-    @staticmethod
-    def forward(ctx, rows, dest, counts, nmax, n_slots, group):  # type: ignore[override]
-        import torch.distributed as dist
-
-        ep, n, H = len(counts), int(rows.shape[0]), int(rows.shape[1])
-        # Every retained row is overwritten exactly once, so zero-filling these buffers is unnecessary.
-        pad_rows = rows.new_empty(nmax, H)
-        pad_dest = dest.new_empty(nmax)
-        if n:
-            pad_rows[:n].copy_(rows)
-            pad_dest[:n].copy_(dest)
-        all_rows = rows.new_empty(ep * nmax, H)
-        all_dest = dest.new_empty(ep * nmax)
-        dist.all_gather_into_tensor(all_rows, pad_rows, group=group)
-        dist.all_gather_into_tensor(all_dest, pad_dest, group=group)
-        out = rows.new_empty(n_slots, H)
-        for r, c in enumerate(counts):
-            if c:
-                out.index_copy_(0, all_dest[r * nmax : r * nmax + c], all_rows[r * nmax : r * nmax + c])
-        ctx.save_for_backward(dest)
-        return out
-
-    @staticmethod
-    def backward(ctx, g):  # type: ignore[override]
-        (dest,) = ctx.saved_tensors
-        # Index selection already returns contiguous storage; avoid copying the full gradient first.
-        return g.index_select(0, dest), None, None, None, None, None
-
-
-class _EPAllToAll(torch.autograd.Function):
-    """Dispatch and return expert rows using variable-split all-to-all."""
-
-    @staticmethod
-    def forward(ctx, x, out_splits, in_splits, group):  # type: ignore[override]
-        import torch.distributed as dist
-
-        out = x.new_empty((int(sum(out_splits)),) + tuple(x.shape[1:]))
-        dist.all_to_all_single(out, x.contiguous(), list(out_splits), list(in_splits), group=group)
-        ctx.splits, ctx.group = (list(in_splits), list(out_splits)), group
-        return out
-
-    @staticmethod
-    def backward(ctx, g):  # type: ignore[override]
-        import torch.distributed as dist
-
-        in_splits, out_splits = ctx.splits
-        back = g.new_empty((int(sum(in_splits)),) + tuple(g.shape[1:]))
-        dist.all_to_all_single(back, g.contiguous(), in_splits, out_splits, group=ctx.group)
-        return back, None, None, None
-
-
-def _a2a(x, out_splits, in_splits, group):
-    """Non-differentiable sibling of :class:`_EPAllToAll` for the integer/index payloads."""
-    import torch.distributed as dist
-
-    out = x.new_empty((int(sum(out_splits)),) + tuple(x.shape[1:]))
-    dist.all_to_all_single(out, x.contiguous(), list(out_splits), list(in_splits), group=group)
-    return out
-
-
-class _TPShardTokens(torch.autograd.Function):
-    """Select this TP rank's tokens and restore replicated gradients in backward."""
-
-    @staticmethod
-    def forward(ctx, x, t0, t1, n_full, group):  # type: ignore[override]
-        ctx.slice, ctx.group, ctx.n_full = (t0, t1), group, n_full
-        return x.narrow(0, t0, t1 - t0).contiguous()
-
-    @staticmethod
-    def backward(ctx, g):  # type: ignore[override]
-        import torch.distributed as dist
-
-        t0, t1 = ctx.slice
-        full = g.new_zeros((ctx.n_full,) + tuple(g.shape[1:]))
-        full.narrow(0, t0, t1 - t0).copy_(g)
-        dist.all_reduce(full, op=dist.ReduceOp.SUM, group=ctx.group)
-        return full, None, None, None, None
 
 
 def expert_data_parallel_degree(tp: int, dp: int, ep: int) -> int:
@@ -1245,190 +1169,55 @@ def expert_data_parallel_refusal(
     return None
 
 
-def token_shard(n_tokens: int, ds: int, ds_rank: int) -> tuple[int, int]:
-    """This dispatch-shard rank's half-open token range. Contiguous and remainder-tolerant, so the
-    slices concatenate back in token order and every rank can compute every other rank's extent
-    analytically (no collective to size the restore all-gather)."""
-    return n_tokens * ds_rank // ds, n_tokens * (ds_rank + 1) // ds
-
-
-_EP_CENSUS: dict[str, Any] = {"calls": 0, "routes_sent": None, "routes_received": None}
-_EP_CENSUS_ENV = "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"
-
-
-def ep_routing_census_state() -> dict[str, Any]:
-    """Copy of this process's cumulative expert-parallel routing tally (see ``ep_routing_census``)."""
-    return {
-        "calls": _EP_CENSUS["calls"],
-        "routes_sent": list(_EP_CENSUS["routes_sent"] or []),
-        "routes_received": list(_EP_CENSUS["routes_received"] or []),
-    }
-
-
-def ep_routing_census(
-    send_counts, recv_counts, *, ep_rank: int, ep: int, emit: bool | None = None, group: str | None = None
-) -> str | None:
-    """Record expert dispatch send/receive counts when evidence collection is enabled."""
-    send = [int(v) for v in send_counts]
-    recv = [int(v) for v in recv_counts]
-    if len(send) != ep or len(recv) != ep:
-        raise ShardError(f"EP census: split vectors of length {len(send)}/{len(recv)} for ep={ep}")
-    if _EP_CENSUS["routes_sent"] is None or len(_EP_CENSUS["routes_sent"]) != ep:
-        _EP_CENSUS["routes_sent"] = [0] * ep
-        _EP_CENSUS["routes_received"] = [0] * ep
-        _EP_CENSUS["calls"] = 0
-    _EP_CENSUS["calls"] += 1
-    _EP_CENSUS["routes_sent"] = [a + b for a, b in zip(_EP_CENSUS["routes_sent"], send)]
-    _EP_CENSUS["routes_received"] = [a + b for a, b in zip(_EP_CENSUS["routes_received"], recv)]
-    line = (
-        f"[ISOEXEC-MOE-EP] CENSUS pid={os.getpid()} ep_rank={ep_rank} ep={ep} calls={_EP_CENSUS['calls']} "
-        f"routes_sent={_EP_CENSUS['routes_sent']} routes_received={_EP_CENSUS['routes_received']}"
-        + (f" group={group}" if group is not None else "")
-    )
-    if emit is None:
-        emit = bool(os.environ.get(_EP_CENSUS_ENV))
-    if emit:
-        print(line, flush=True)
-    return line
-
 
 def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement: Placement) -> OpBinding:
     """Dispatch token slices to expert owners and fold returned terms in fixed expert order.
     Under SP, keep folded rows local instead of gathering and slicing them again."""
-    inner = base.fn
-    ep, ep_rank, ep_group = xp.ep, xp.ep_rank, xp.ep_group
-    ds, ds_rank, ds_group = placement.tp.size, placement.tp.rank, placement.tp.group
-
-    def f(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor) -> ExpertOutputs:
-        import torch.distributed as dist
-
-        # Require process-group rank order to match expert and token ownership.
-        if dist.get_rank(ep_group) != ep_rank or (ds > 1 and dist.get_rank(ds_group) != ds_rank):
-            raise ShardError(
-                f"EP: Placement ranks (ep {ep_rank}, tp {ds_rank}) disagree with the group handles "
-                f"(ep {dist.get_rank(ep_group)}, tp {dist.get_rank(ds_group) if ds > 1 else ds_rank}); "
-                "the expert ranges and the dispatch destinations are numbered by group rank"
-            )
-        dev = x.device
-        T, k = int(routing.indices.shape[0]), int(routing.indices.shape[1])
-        if placement.sp and T % ds:
-            raise ShardError(f"SP expert output needs equal TP token slices; got {T} tokens over TP={ds}")
-        e_local, H = int(gate_up.shape[0]), int(x.shape[-1])
-        t0, t1 = token_shard(T, ds, ds_rank)
-        tl = t1 - t0
-        # (1) this rank's token slice; the backward puts the TP replication back (SP gradient rule)
-        xs = x if ds == 1 else _TPShardTokens.apply(x, t0, t1, T, ds_group)
-        ps = routing.probs if ds == 1 else _TPShardTokens.apply(routing.probs, t0, t1, T, ds_group)
-        idx = routing.indices[t0:t1].long()  # [tl, k] GLOBAL expert ids
-        # the k-slot of each route in ascending GLOBAL expert id order (top-k picks distinct experts,
-        # so rank-of-element is a bijection onto 0..k-1 -- argsort of argsort, no ties to break)
-        slot = idx.argsort(dim=1).argsort(dim=1).reshape(-1)
-        flat = idx.reshape(-1)
-        owner = torch.div(flat, e_local, rounding_mode="floor")
-        order = torch.argsort(owner, stable=True)  # routes grouped by destination rank
-        send = torch.bincount(owner, minlength=ep)
-        recv = torch.empty(ep, dtype=torch.int64, device=dev)
-        dist.all_to_all_single(recv, send, group=ep_group)
-        both = torch.stack([send, recv]).tolist()  # ONE device->host sync for both split vectors
-        send_c, recv_c = both[0], both[1]
-        n_recv = int(sum(recv_c))
-        # Evidence only (printed when the campaign evidence sink is on): which owners this rank's
-        # routes went to and whose routes it serves. Both vectors are already on the host.
-        ep_routing_census(send_c, recv_c, ep_rank=ep_rank, ep=ep, group=f"g{min(dist.get_process_group_ranks(ep_group))}")
-        # (arange(tl*k) // k)[order] == order // k, an exact integer identity: arange(N)[i] == i.
-        # Three tl*k int64 buffers and three launches collapse to one.
-        tok = torch.div(order, k, rounding_mode="floor")
-        # (2) dispatch: rows, local expert ids and probs to the expert owners
-        r_rows = _EPAllToAll.apply(xs.index_select(0, tok), recv_c, send_c, ep_group)
-        r_exp = _a2a(torch.remainder(flat, e_local).index_select(0, order), recv_c, send_c, ep_group)
-        r_prb = _EPAllToAll.apply(ps.reshape(-1, 1).index_select(0, order), recv_c, send_c, ep_group)
-        # (3) compute -- the unchanged single-rank binding, as a k == 1 pseudo-batch
-        if n_recv:
-            got: ExpertOutputs = inner(
-                r_rows,
-                RoutingResult(r_exp.to(torch.int32).view(n_recv, 1), r_prb.view(n_recv, 1), None),
-                gate_up,
-                down,
-            )
-            if got.layout != "permuted" or not isinstance(got.extra, torch.Tensor):
-                raise ShardError(
-                    "moe.expert_mlp at EP>1 needs the permuted-rows layout with the row permutation in "
-                    f"``extra``; got layout {got.layout!r} extra {type(got.extra).__name__}"
-                )
-            rows = got.rows if got.rows.dtype == torch.float32 else got.rows.to(torch.float32)
-            # Restore receive order into a fully covered buffer without zero-fill or cloning.
-            local = rows.new_empty(n_recv, H).index_copy_(0, got.extra.long(), rows)
-        else:
-            # Empty owners must still enter the return and both dispatch backward collectives.
-            local = r_rows.to(torch.float32) + r_prb.to(torch.float32)
-        # (4) return, (5) place-don't-add into this rank's own [tl*k, H] term buffer
-        back = _EPAllToAll.apply(local, send_c, recv_c, ep_group)
-        # Place returned terms by a bijective destination mapping; every output slot is written once.
-        buf = back.new_empty(tl * k, H).index_copy_(0, (tok * k + slot.index_select(0, order)), back)
-        # (6) the CONTRACTED fold, over this rank's own tokens, by the unchanged combine kernel
-        if tl:
-            si = torch.arange(tl, device=dev, dtype=torch.int64).repeat_interleave(k)
-            combine_rows = torch.arange(tl * k, dtype=torch.int32, device=dev).view(tl, k)
-            folded = combine(
-                ExpertOutputs(
-                    rows=buf,
-                    layout="permuted",
-                    routing=RoutingResult(idx.to(torch.int32), ps, None),
-                    extra=si,
-                    combine_rows=combine_rows,
-                ),
-                None,
-            )
-        else:
-            # An empty token shard must keep the return exchange reachable through TP restoration.
-            folded = buf
-        # SP owns exactly these token_shard slices. Restoring the full routed stream only to
-        # scatter it after the pointwise shared join adds communication without changing bytes.
-        if placement.sp:
-            return ExpertOutputs(rows=folded, layout="combined_local", routing=routing, extra=None)
-        # (7) restore the TP replication the non-SP residual stream expects
-        if ds == 1:
-            full = folded
-        else:
-            ext = [token_shard(T, ds, r) for r in range(ds)]
-            counts = [b - a for a, b in ext]
-            full = _EPRowExchange.apply(folded, torch.arange(t0, t1, device=dev), counts, max(counts), T, ds_group)
-        return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
-
-    f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_a2a"
+    f = expert_dispatch(
+        base.fn, ep=xp.ep, ep_rank=xp.ep_rank, ep_group=xp.ep_group, combine=combine, placement=placement
+    )
     # The selected family declares its expert-provider EP counterpart under this suffix.
     return OpBinding(
         f,
         f"{base.impl_id}_ep_owner_a2a",
-        subsumes=base.subsumes,
+        owns=dict(base.owns),
         pins={
             **base.pins,
-            "ep": ep,
+            "ep": xp.ep,
             "combine_wire_dtype": EP_WIRE_DTYPE,
             "ep_exchange": "token_owner_alltoall",
-            "dispatch_shard": ds,
+            "dispatch_shard": placement.tp.size,
         },
     )
 
 
 def make_ep_combine(base: OpBinding, xp: ExpertParallel) -> OpBinding:
-    """Add shared output to already-folded expert rows; local layouts require matching shared slices."""
-    inner = base.fn
+    """Add shared output to already-folded expert rows; local layouts require matching shared slices.
 
-    def f(routed: ExpertOutputs, shared):
-        if routed.layout not in ("combined", "combined_local"):
-            return inner(routed, shared)
-        if (
-            routed.layout == "combined_local"
-            and shared is not None
-            and (not isinstance(shared, torch.Tensor) or shared.shape != routed.rows.shape)
-        ):
-            raise ShardError("combined_local needs a shared Tensor with the same local row shape")
-        return routed.rows if shared is None else routed.rows + shared
+    KEEPS ``base.impl_id`` and records the EP movement as a pin, which is the same doctrine
+    ``nn/moe.py::_install_expert_parallel`` applies and for the same reason. This used to stamp the
+    literal ``"pik_leaf_tree_ep_owner_fold"`` whatever it wrapped: a host whose ``moe.combine`` was
+    the plain-torch reference then digested under the SM90 kernel's registered id, so a CPU peer at
+    EP=2 could read byte-equal to an accelerator peer -- a handshake that passes while the two sides
+    run different arithmetic. An impl id is READ OFF what was selected; it is never a name this tier
+    invents, and "the wrapper moved bytes" is a fact about the placement, which is what a pin is for.
 
-    f.__name__ = f.__qualname__ = f"combine_ep{xp.ep}_owner_fold"
-    # Use the registered EP owner-fold ID for execution attestation.
-    return OpBinding(f, "pik_leaf_tree_ep_owner_fold", subsumes=base.subsumes, pins={**base.pins, "ep": xp.ep})
+    What the pin does NOT do, and this is stated rather than assumed: it does not reach the
+    execution digest. ``checks/execution._digested_inputs`` keeps only the keys the impl's
+    ``ImplSpec`` DECLARES, and neither ``moe.combine`` impl in ``ops/moe/moe_sm90/spec.py`` declares
+    any -- so the digest sees ``inputs={}`` at every EP degree, exactly as it did before. Closing
+    that (so a peer at EP=1 and a peer at EP=4 cannot read equal on this op) is a declaration change
+    in that ``spec.py`` plus a value supplied at EP=1, because a declared key that is absent raises
+    ``MissingInput``. Both halves are outside this file.
+    """
+    from ..nn.moe import EP_FOLD  # ONE spelling of the movement, shared by the two tiers
+
+    return OpBinding(
+        ep_combine(base.fn, ep=xp.ep),
+        base.impl_id,
+        owns=dict(base.owns),
+        pins={**base.pins, "ep": xp.ep, "ep_movement": EP_FOLD},
+    )
 
 
 def combine_owns_reductions(table: OpTable, xp: ExpertParallel) -> bool:
@@ -1458,12 +1247,12 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
             raise ShardError("cp>1 needs an attention.core.gqa entry: context parallelism wraps that core")
         core = table["attention.core.gqa"]
         extra["attention.core.gqa"] = OpBinding(
-            make_cp_attention_core(core.fn, placement), core.impl_id, subsumes=core.subsumes, pins=dict(core.pins)
+            make_cp_attention_core(core.fn, placement), core.impl_id, owns=dict(core.owns), pins=dict(core.pins)
         )
         extra[CP_GATHER] = OpBinding(
             make_cp_gather(placement),
             "all_gather_unzigzag_fwd_sum_rs_bwd",
-            pins={"cp": cp, "layout": "gather_full_keep_owned", "backward_reduction": "sum_two_contributors"},
+            pins={"cp": cp},
         )
     owner = combine_owns_reductions(table, xp)
     if owner and "moe.shared_expert" in table:
@@ -1486,34 +1275,19 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
             extra[TP_COPY] = OpBinding(
                 make_seq_all_gather(placement),
                 "seq_all_gather_fwd_tree_rs_bwd",
-                pins={
-                    "tp": tp,
-                    "backward_reduction": "collectives.tree_reduce_scatter",
-                    "leaves": facts["leaves"],
-                    "leaf_dtype": facts["leaf_dtype"],
-                },
+                pins={"tp": tp, "leaves": facts["leaves"], "leaf_dtype": facts["leaf_dtype"]},
             )
         else:
             extra[TP_COPY] = OpBinding(
                 tp_copy_fn,
                 "identity_fwd_tree_sum_bwd",
-                pins={
-                    "tp": tp,
-                    "backward_reduction": TREE_ALL_REDUCE,
-                    "leaves": facts["leaves"],
-                    "leaf_dtype": facts["leaf_dtype"],
-                },
+                pins={"tp": tp, "leaves": facts["leaves"], "leaf_dtype": facts["leaf_dtype"]},
             )
         if trainer:
             extra[ALL_GATHER] = OpBinding(
                 make_all_gather(placement),
                 "nccl_bytes_tree_rs_bwd",
-                pins={
-                    "tp": tp,
-                    "nccl_role": "byte_movement_only",
-                    "backward": "collectives.tree_reduce_scatter",
-                    "concat": "rank_order_last_dim",
-                },
+                pins={"tp": tp},
             )
     if tp > 1:
         rp = make_row_parallel(placement)
@@ -1548,12 +1322,12 @@ def sharded_op_table(table: OpTable, placement: Placement, facts: Mapping[str, A
                 seams[SEAM_TP_COPY] = tp_copy_fn
             se = _with_seam(table["moe.shared_expert"], "moe.shared_expert", **seams)
             if owner:
-                se = OpBinding(se.fn, se.impl_id, subsumes=se.subsumes, pins={**se.pins, "fc2_tree": "owner_combine"})
+                se = OpBinding(se.fn, se.impl_id, owns=dict(se.owns), pins={**se.pins, "fc2_tree": "owner_combine"})
             extra["moe.shared_expert"] = se
     if owner:
         c = _with_seam(table["moe.combine"], "moe.combine", **{SEAM_OWNER_GROUP: xp.group})
         extra["moe.combine"] = OpBinding(
-            c.fn, c.impl_id, subsumes=c.subsumes, pins={**c.pins, "etp": xp.etp, "tree_site": "owner_combine"}
+            c.fn, c.impl_id, owns=dict(c.owns), pins={**c.pins, "etp": xp.etp, "tree_site": "owner_combine"}
         )
     if (xp.etp > 1 or xp.ep > 1) and "moe.expert_mlp" in table:
         b = table["moe.expert_mlp"]
@@ -1678,10 +1452,47 @@ def stage_rows_of(model: Stack) -> StageRows | None:
     return StageRows(range(int(start), int(stop)), bool(stage["pre"]), bool(stage["post"]))
 
 
-def other_stage_prefixes(cfg: ModelConfig, stage_rows: StageRows) -> tuple[str, ...]:
-    """Return prefixes belonging to other pipeline stages."""
-    n_rows = n_decoder(cfg)  # decoder rows only: ``cfg.layers`` also carries the MTP rows
-    prefixes = [f"{layer_ns(cfg, i)}." for i in range(n_rows) if i not in stage_rows.rows]
+#: Where a decoder row's parameters live, on both model tiers: ``schema.layer_ns`` folds this out of
+#: a ``ModelConfig`` and ``nn.place`` stamps the same string as a component row's site.
+_DECODER_NS = "lm.layers."
+
+
+def decoder_row_namespaces(model) -> tuple[str, ...]:
+    """The WHOLE model's decoder-row namespaces, in row order, from EITHER model tier.
+
+    What :func:`other_stage_prefixes` consumes, and the only thing it ever folded out of a
+    ``ModelConfig``. A ``Stack`` carries that config as ``cfg``; an ``isoexec.nn`` model's ``cfg`` is
+    its model folder's FAMILY config and answers nothing here, so the namespaces are read off the
+    :class:`PlanFacts` :func:`shard_component` recorded of the whole tree before the pipeline cut --
+    the same record, taken at the same moment and for the same reason, as
+    ``sync/weights.plan_facts_of``. The MTP rows are excluded on both tiers: they are named
+    ``mtp.{d}.layers`` and are covered by the ``"mtp."`` prefix below.
+
+    This and :func:`stage_rows_of` are the two questions a weight RECEIVER asks a sharded model.
+    """
+    cfg = getattr(model, "cfg", None)
+    if isinstance(cfg, ModelConfig):
+        return tuple(layer_ns(cfg, i) for i in range(n_decoder(cfg)))
+    facts = getattr(model, "plan_facts", None)
+    if facts is None:
+        raise ShardError(
+            f"{type(model).__name__}: naming the other pipeline stages needs the WHOLE model's decoder "
+            "rows, and this model has neither a ModelConfig `cfg` (the incumbent tier) nor the "
+            "`plan_facts` shard_component records (the component tier) -- it did not go through "
+            "shard() or shard_component()"
+        )
+    rows = [ns for ns in facts.row_kinds if ns.startswith(_DECODER_NS)]
+    return tuple(sorted(rows, key=lambda ns: int(ns[len(_DECODER_NS) :])))
+
+
+def other_stage_prefixes(rows: Sequence[str], stage_rows: StageRows) -> tuple[str, ...]:
+    """Return prefixes belonging to other pipeline stages.
+
+    ``rows`` is the WHOLE model's decoder-row namespaces in row order
+    (:func:`decoder_row_namespaces`) -- stated rather than folded here, so that this stays the
+    arithmetic both model tiers share instead of a second reader of one tier's config.
+    """
+    prefixes = [f"{ns}." for i, ns in enumerate(rows) if i not in stage_rows.rows]
     if not stage_rows.pre:
         prefixes.append("lm.embed.")
     if not stage_rows.post:
@@ -1941,6 +1752,326 @@ def shard(
     return model
 
 
+# =====================================================================================================
+# The same transform over an ``isoexec.nn`` component tree
+# =====================================================================================================
+#
+# ``shard()`` above does six things to a ``Stack``: it plans local shapes, derives activation
+# geometry, installs the placement's seams, drops what another rank owns, allocates, and loads. In
+# the component tier the middle three belong to the components -- ``nn.place`` is the one walk that
+# reaches every ``apply_placement`` -- so what is left here is the three that are nobody's component:
+# the PLAN (one ``LocalSpec`` per logical tensor of this stage), the ALLOCATION, and the LOAD.
+#
+# Everything shared between the two is shared as code, not as a second statement of the same rule:
+# the plan arithmetic is :func:`plan_tensors`, the reading half of the load is :func:`load_weights`,
+# and the leaf-plan validation is :func:`_validate_leaf_plan`. What differs is only where the two
+# row facts and the checkpoint vocabulary are READ -- a ``ModelConfig`` fold on one side, the
+# constructed tree on the other -- and that difference is one function per fact, below.
+
+
+def component_rows(model: nn.Module) -> dict[str, nn.Module]:
+    """``{layer namespace: DecoderBlock}`` for every row of a component tree, decoder and MTP alike.
+
+    Found by TYPE rather than by walking a model folder's own attribute names, because the namespace
+    a row occupies is the path ``named_modules()`` gives it and that is the same string the logical
+    tensor names are built from. A folder that nests its rows differently therefore needs no entry
+    here, and one that renamed ``lm.layers`` would move its tensors with it.
+    """
+    from ..nn import DecoderBlock
+
+    return {path: mod for path, mod in model.named_modules() if isinstance(mod, DecoderBlock)}
+
+
+def component_row_kinds(model: nn.Module) -> dict[str, str]:
+    """``{layer namespace: "gdn" | "attn"}`` read off each row's mixer (cf. :func:`row_kinds_of`)."""
+    from ..nn import GDN as NnGDN
+
+    return {ns: ("gdn" if isinstance(block.mixer, NnGDN) else "attn") for ns, block in component_rows(model).items()}
+
+
+def component_expert_counts(model: nn.Module) -> dict[str, int]:
+    """``{layer namespace: GLOBAL routed-expert count}`` for the mixture rows (cf. :func:`expert_counts_of`).
+
+    ``MoE.num_experts`` stays the global count after placement -- ``MoE.narrow_held`` narrows
+    ``ep_range`` and unregisters the modules, never this -- so the plan a placed tree would produce
+    is the plan an unplaced one produces. It is still built before ``place`` by
+    :func:`shard_component`, because the plan has to carry a ``LocalSpec`` for the experts this rank
+    does NOT hold: that row is what tells the loader to charge the checkpoint key to another rank
+    rather than report it missing.
+
+    Every mixture row of the tree is charged, ``mtp.`` alike -- :func:`component_rows` is by TYPE --
+    and that is the plan side of a symmetry the tree side owes back: ``nn.place`` narrows the MTP
+    row's mixture to the same range without placing it (``nn/inspect.py``), so the two halves name
+    one set of expert tensors per rank. They are derived independently and compared in
+    :func:`shard_component` rather than one being made from the other, which is what leaves that
+    comparison able to catch a disagreement at all.
+    """
+    from ..nn import MoE as NnMoE
+
+    return {
+        ns: int(block.mlp.num_experts) for ns, block in component_rows(model).items() if isinstance(block.mlp, NnMoE)
+    }
+
+
+def component_shard_plan(
+    model: nn.Module, placement: Placement, table: Mapping[str, LogicalTensor] | None = None
+) -> dict[str, LocalSpec]:
+    """``logical FQN -> LocalSpec`` for this rank, over the tensors the tree registers."""
+    return PlanFacts.of_component(model, table).plan(placement)
+
+
+def component_weights_module(model: nn.Module):
+    """The ``weights.py`` beside the module this model's class is defined in.
+
+    A model folder is ``config.py`` / ``model.py`` / ``weights.py``, and the checkpoint vocabulary
+    of the model in hand is the one in ITS folder. Resolved from ``type(model).__module__`` rather
+    than from a registry keyed on a model id, because the object is already the answer: two
+    checkpoints of one family build the same class out of the same folder and read the same
+    ``weights.py``, and a folder whose model this is not cannot be reached this way at all.
+    """
+    import importlib
+
+    package = type(model).__module__.rpartition(".")[0]
+    try:
+        module = importlib.import_module(f"{package}.weights")
+    except ImportError as exc:
+        raise ShardError(
+            f"{type(model).__name__} is defined in {type(model).__module__!r} and there is no "
+            f"{package}.weights beside it: a component model's checkpoint vocabulary is its own "
+            f"folder's, and this load has no way to say what an HF key means"
+        ) from exc
+    missing = [n for n in ("hf_dialect_map", "hf_value_transforms", "hf_key_to_logical") if not hasattr(module, n)]
+    if missing:
+        raise ShardError(f"{package}.weights does not define {missing}; that is the checkpoint-vocabulary surface")
+    return module
+
+
+def component_load_vocabulary(model: nn.Module, *, weights_module=None) -> LoadVocabulary:
+    """The checkpoint vocabulary of an UNPLACED, UNSLICED component tree.
+
+    Derived before ``place`` and before the pipeline cut, and this is not an ordering preference.
+    ``hf_dialect_map`` walks the rows it is given and numbers them as it goes, so a sliced tree
+    would name stage 1's first row ``lm.layers.0``; and a placed mixture has already dropped the
+    experts another EP rank owns, which the folder's own map refuses to describe. Either would
+    produce a rename table that covers a model nobody is loading, so the map is taken from the whole
+    meta tree and the per-rank narrowing is left where it belongs -- the plan.
+    """
+    from ..nn import Attention as NnAttention
+    from ..nn import inventory
+
+    module = component_weights_module(model) if weights_module is None else weights_module
+    dmap = module.hf_dialect_map(model)
+    rows = component_rows(model)
+
+    def heads_at(ns: str) -> int | None:
+        mixer = getattr(rows.get(ns), "mixer", None)
+        return mixer.heads if isinstance(mixer, NnAttention) else None
+
+    return LoadVocabulary(
+        dialect=dmap,
+        key_to_logical=module.hf_key_to_logical,
+        transforms=module.hf_value_transforms(model),
+        table=dict(inventory(model).tensors),
+        gqa_groups=_gqa_groups_of(dmap, heads_at),
+    )
+
+
+def slice_component_stage(model: nn.Module, stage_rows: StageRows) -> None:
+    """Keep only one pipeline stage's modules of a component tree (cf. :func:`slice_stage`).
+
+    The surviving rows keep their ORIGINAL indices as ``ModuleList`` keys, exactly as the incumbent
+    cut does, so a stage's logical names are the names the whole model gave those rows and a
+    checkpoint key still finds its tensor on the stage that holds it.
+    """
+    layers = list(model.lm.layers)
+    rows = stage_rows.rows
+    if rows.step != 1 or rows.start < 0 or rows.stop > len(layers) or rows.start > rows.stop:
+        raise ShardError(f"stage rows [{rows.start}, {rows.stop}) exceed the tree ({len(layers)} rows)")
+    local = nn.ModuleList()
+    for index in rows:
+        local._modules[str(index)] = layers[index]
+    model.lm.layers = local
+    if not stage_rows.pre:
+        model.lm.embed = None
+    if not stage_rows.post:
+        model.lm.final_norm = None
+        model.lm.head = None
+        model.mtp = nn.ModuleList()
+
+
+def _refuse_component_context_parallel(model: nn.Module, placement: Placement) -> None:
+    """The CP admission rule of :func:`_refuse_context_parallel_rows`, asked of the tree."""
+    if placement.cp.size == 1:
+        return
+    from ..nn import GDN as NnGDN
+    from ..nn import MoE as NnMoE
+    from ..nn import Attention as NnAttention
+
+    problems = []
+    for ns, block in component_rows(model).items():
+        if isinstance(block.mixer, NnGDN):
+            problems.append(f"{ns} is GDN (recurrent state and conv halo cross the CP cut)")
+        elif not isinstance(block.mixer, NnAttention):
+            problems.append(f"{ns} is {type(block.mixer).__name__} (only attention.core.gqa is wrapped)")
+        if isinstance(block.mlp, NnMoE):
+            problems.append(f"{ns} is MoE (expert dispatch under a CP-cut token set is unqualified)")
+    if problems:
+        raise ShardError(
+            f"context parallelism (cp={placement.cp.size}) is admitted for dense softmax-attention models only: "
+            + "; ".join(problems[:4])
+            + (f"; and {len(problems) - 4} more" if len(problems) > 4 else "")
+        )
+
+
+def validate_component_placement(model: nn.Module, placement: Placement) -> dict[str, Any]:
+    """:func:`validate_placement` for a PLACED component tree: the same facts, read off the slots.
+
+    The leaf half is identical and shared. The expert half cannot be: there is no ``OpTable`` whose
+    ``moe.combine`` entry to compare, so the impl is read off each mixture's own resolved slot --
+    which is the impl that will actually run -- and judged against the same twin class, whose
+    membership IS the claim that a token's k contributions fold the same way at every EP layout.
+
+    The ``row_parallel`` leaf pins have no counterpart here BY CONSTRUCTION rather than by omission:
+    ``nn/_seams.py`` builds that binding FROM this placement, so the pin and the ``Placement`` are
+    one value and cannot disagree. The incumbent compares them because its table was assembled by a
+    host before the placement existed.
+    """
+    facts, problems = _validate_leaf_plan(placement)
+    xp = expert_parallel(placement)
+    if xp.ep > 1:
+        if placement.ep.group is None:
+            problems.append("ep>1 needs Placement.ep.group (shard() never creates groups: host-owned handles)")
+        from ..nn import resolved_ops
+
+        members = combine_twin_members()
+        for site, slots in resolved_ops(model).items():
+            combine = slots.get("combine")
+            if combine is None or combine.impl in members:
+                continue
+            problems.append(
+                f"{site}.combine is bound to {combine.impl!r}, which is not a member of twin class "
+                f"{COMBINE_TWIN_CLASS!r} (members: {sorted(members)}); EP invariance IS that class's claim -- "
+                f"a token's k contributions folded over ascending GLOBAL expert ids in an fp32 accumulator, "
+                f"one narrowing at the end -- and an impl outside it may fold a different order at a "
+                f"different EP layout"
+            )
+    if problems:
+        raise ShardError(
+            "shard() refuses a Placement whose reduction plan disagrees with the composition entry (a host "
+            "cannot change reduction order without rotating numerical_policy): " + "; ".join(problems)
+        )
+    return facts
+
+
+def shard_component(
+    model: nn.Module,
+    placement: Placement,
+    *,
+    device,
+    weights: str | Mapping[str, torch.Tensor] | None = None,
+    stage_rows: StageRows | None = None,
+    weights_module=None,
+) -> nn.Module:
+    """Plan, place, materialize and load an ``isoexec.nn`` model at ``placement`` -- the component
+    tier's :func:`shard`.
+
+    The order is the whole content of this function and every step of it is load-bearing:
+
+    1. the checkpoint vocabulary, off the WHOLE meta tree (see :func:`component_load_vocabulary`);
+    2. the pipeline cut, which renames nothing;
+    3. the PLAN, over this stage's logical tensors and still including the experts another EP rank
+       owns -- those rows are how the loader charges a checkpoint key to its owner;
+    4. ``nn.place``: the one resolution walk. It derives activation geometry, installs the seams and
+       narrows every mixture to the experts this rank HOLDS -- the rows it places and, through
+       ``narrow_held``, the ones it deliberately does not (Qwen3.5's MTP row: loaded, sharded and
+       synced, executed by neither host) -- so everything after it sees this rank's tree;
+    5. localization to local shapes, for the tensors the plan says this rank holds;
+    6. allocation, then the load, then the two host-installed fusions.
+
+    Steps 4 and 5 are in that order because the prune is a placement act and the localization is a
+    plan act: a parameter localized first would be re-registered on a module ``place`` then deletes,
+    and a tree placed after localization would derive its head counts from shapes that had already
+    been divided once.
+    """
+    from ..nn import inventory, place
+
+    if getattr(model, "placement", None) is not None:
+        raise ShardError("the model is already sharded (the shard transform is applied once, to the meta model)")
+    _refuse_component_context_parallel(model, placement)
+    vocabulary = component_load_vocabulary(model, weights_module=weights_module)
+    # The WHOLE model's plan facts, read here for the same reason the vocabulary above is: this is
+    # the last moment the tree describes the model rather than this rank's share of it. A weight
+    # sync plans a DESTINATION over them (`sync/weights.destination_plan`), and that plan has to
+    # cover every stage's tensors -- a pipeline gather slices names this stage never held. The
+    # incumbent tier reads the same three facts off its `ModelConfig`, which the cut never touched.
+    plan_facts = PlanFacts.of_component(model)
+    if stage_rows is not None:
+        slice_component_stage(model, stage_rows)
+    logical = dict(inventory(model).tensors)
+    plan = component_shard_plan(model, placement, logical)
+
+    sites = place(model, placement)
+    facts = validate_component_placement(model, placement)
+
+    held = {name: spec for name, spec in plan.items() if spec.ep_local}
+    have = {name for name, _ in model.named_parameters()}
+    if have != set(held):
+        missing, extra = sorted(set(held) - have), sorted(have - set(held))
+        raise ShardError(
+            "the placed tree's parameters and the shard plan are not the same set (one LocalSpec per "
+            f"logical tensor this rank holds). In the plan but not on the tree: {missing[:4]}; on the "
+            f"tree but not in the plan: {extra[:4]}" + ("" if stage_rows is None else f" (stage_rows={stage_rows})")
+        )
+    _localize_parameters(model, held)
+    if placement.side == "trainer":
+        replicated = sorted(n for n, s in plan.items() if s.policy == "replicate")
+        if replicated:
+            raise ShardError(
+                f"{len(replicated)} parameter(s) planned as below-units REPLICATE on a trainer, e.g. "
+                f"{replicated[:3]}: tp // units ranks would hold the same bytes and each compute a "
+                "different partial gradient for them, with no reduction over that subgroup anywhere. "
+                "Decision 1 splits instead; this is unreachable by construction and is asserted so."
+            )
+    model.to_empty(device=device)
+
+    report: dict[str, Any] = {
+        "placement": {
+            "tp": placement.tp.size,
+            "ep": placement.ep.size,
+            "dp": placement.dp.size,
+            "pp": placement.pp.size,
+            "cp": placement.cp.size,
+            "side": placement.side,
+            "sp": bool(getattr(placement, "sp", False)),
+            **facts,
+        },
+        "placed_sites": len(sites),
+        "rebound": False,  # the tier has no table to rebind: `place` resolved the placement's seams
+    }
+    if stage_rows is not None:
+        report["stage_rows"] = {
+            "rows": [stage_rows.rows.start, stage_rows.rows.stop],
+            "pre": stage_rows.pre,
+            "post": stage_rows.post,
+        }
+    model.placement = placement
+    model.shard_plan = plan
+    # This tier's answer to `PlanFacts`, beside the two other facts a sharded model carries about
+    # itself. A `Stack` needs no such attribute: its `cfg` IS a `ModelConfig`.
+    model.plan_facts = plan_facts
+    model.shard_report = report
+    if weights is not None:
+        report.update(load_weights(model, plan, weights, vocabulary=vocabulary))
+    else:
+        report["loaded"] = 0
+    # The two host-installed fusions. `load()` attaches them on the incumbent path; without them the
+    # component tree reads `packed_proj is None` / no packed experts and takes the unfused route --
+    # the same bits, more launches -- which nothing downstream would report.
+    report["packed_expert_layers"] = _attach_packed_experts(model)
+    report["packed_proj_sites"] = _attach_packed_proj(model)
+    return model
+
+
 def sum_over_tp_grads(model: Stack, *, grad_of: Callable[[Any], Any] | None = None) -> int:
     """Sum gradients over TP for parameters whose declarations require it."""
     import torch.distributed as dist
@@ -2025,7 +2156,11 @@ __all__ = [
     "units_replicate",
     "slice_ranges",
     "assemble_full",
+    "PlanFacts",
     "shard_plan",
+    "plan_tensors",
+    "row_kinds_of",
+    "expert_counts_of",
     "StageRows",
     "stage_names",
     "expert_parallel",
@@ -2053,10 +2188,24 @@ __all__ = [
     "shard_meta",
     "materialize",
     "load",
+    "LoadVocabulary",
+    "load_weights",
+    "config_load_vocabulary",
+    "component_load_vocabulary",
+    "component_rows",
+    "component_row_kinds",
+    "component_expert_counts",
+    "component_shard_plan",
+    "component_weights_module",
+    "slice_component_stage",
+    "validate_component_placement",
+    "shard_component",
     "sum_over_tp_grads",
     "local_state_shape",
     "sharded_state_shapes",
     "HF_DIALECT_NAME",
+    "COMBINE",
+    "COMBINE_TWIN_CLASS",
     "SEAM_ROW_PARALLEL",
     "SEAM_N_LEAVES",
     "SEAM_GROUP",

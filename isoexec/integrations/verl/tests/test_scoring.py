@@ -6,7 +6,7 @@ import torch
 
 pytest.importorskip("verl.utils")
 
-from isoexec.common.stack import temperature_divide
+from isoexec.ops.logprobs.temperature import temperature_divide
 from isoexec.integrations.verl.policy_stats import policy_statistics
 from isoexec.integrations.verl.scoring import score_outputs
 

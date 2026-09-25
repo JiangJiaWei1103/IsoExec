@@ -33,7 +33,7 @@ import statistics
 
 import torch
 
-from isoexec.ops.conv.conv_sm90.vendored import causal_conv1d as V_CONV
+from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as V_CONV
 from isoexec.ops.gdn.gdn_sm90.tests.gdn_vendor_biteq_gpu import (
     GEOMETRIES,
     _cu,

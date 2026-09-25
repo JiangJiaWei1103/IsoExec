@@ -126,7 +126,9 @@ def test_writer_shards_and_drains_on_error(tmp_path, monkeypatch, fail):
     source = tmp_path / "source"
     source.mkdir()
     save_file(_hf_state(cfg, logical), str(source / "model.safetensors"))
-    model = SimpleNamespace(cfg=cfg, placement=_trivial())
+    # No `cfg` on the model: the export takes the CARRIER config from its caller, which is what
+    # lets a component-tier model -- whose own `cfg` is its family config -- be exported at all.
+    model = SimpleNamespace(placement=_trivial())
     consumed = []
 
     def stream(*args, **kwargs):
@@ -140,10 +142,10 @@ def test_writer_shards_and_drains_on_error(tmp_path, monkeypatch, fail):
     output = tmp_path / "export"
     if fail:
         with pytest.raises(RuntimeError, match="unknown or repeated"):
-            save_hf_weights(model, output, source, shard_bytes=1024)
+            save_hf_weights(model, output, source, cfg=cfg, shard_bytes=1024)
         assert not (output / "model.safetensors.index.json").exists()
     else:
-        save_hf_weights(model, output, source, shard_bytes=1024)
+        save_hf_weights(model, output, source, cfg=cfg, shard_bytes=1024)
         index = json.loads((output / "model.safetensors.index.json").read_text())
         actual = {}
         for filename in set(index["weight_map"].values()):

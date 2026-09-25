@@ -36,11 +36,11 @@ from typing import Any
 import torch
 from torch import nn
 
-from ...common import GDN
+from ...ops.attention.spec import KV_DTYPE, NUM_SPLITS
 from ...schema import SequenceContext
+from ..engine_surface import GdnLive
 from ..vllm.bindings import (
     ENGINE_CASES,
-    KV_DTYPE,
     BindingError,
     CprStatePoolBinding,
     ProjectedAttentionKV,
@@ -396,11 +396,9 @@ class TorchVarlenOverSGLangKV:
     """
 
     impl_id = "torch_varlen_fa3_ns1_paged"
+    #: Report material only: the impl declares no inputs, so none of this enters the digest.
     pins = {
         "kernel": "torch.nn.attention.varlen.varlen_attn_out",
-        "num_splits": 1,
-        "flash_impl": "FA3",
-        "kv_dtype": KV_DTYPE,
         "kv_layout": "sglang_token_pool",
         "window": "(-1, 0)",
         "bitwise_equal_to": "varlen_custom",
@@ -533,7 +531,7 @@ class TorchVarlenOverSGLangKV:
             enable_gqa=hq > hk,
             seqused_k=seqused_k,
             block_table=bt,
-            num_splits=1,
+            num_splits=NUM_SPLITS,
         )
         self.calls += 1
 
@@ -564,11 +562,9 @@ class SGLangFA3Binding:
     admitted only inside the seam gate's evidence domain."""
 
     impl_id = "sgl_fa3_kvcache_ns1"
+    #: Report material only: the impl declares no inputs, so none of this enters the digest.
     pins = {
         "kernel": "sgl_kernel.flash_attn.flash_attn_with_kvcache",
-        "num_splits": 1,
-        "flash_impl": "FA3",
-        "kv_dtype": KV_DTYPE,
         "deterministic_inference": True,
         "bitwise_equal_to": "varlen_custom",
         "evidence_domain": {"head_dim": list(SGL_FA3_BITWISE_HEAD_DIMS)},
@@ -636,7 +632,7 @@ DEFAULT_ATTENTION_IMPL = TorchVarlenOverSGLangKV.impl_id
 
 
 class SGLangGDNStateLayer(nn.Module):
-    """One GDN record's engine state: the cpr pool (fp32 entry chain + open-chunk buffers + conv window),
+    """One GDN row's engine state: the cpr pool (fp32 entry chain + open-chunk buffers + conv window),
     with SGLang's ``req_pool_indices`` as the slot-id source and ``prefill`` / ``decode`` driven straight
     off the step facts. SGLang's own mamba pool (built from the HF config, the config-shaping rung of the
     A9 impersonation ladder) is left allocated and unused -- it is what licenses the hybrid scheduler.
@@ -663,22 +659,30 @@ class SGLangGDNStateLayer(nn.Module):
 
     The capacity is the PINNED ``ServerArgs.max_running_requests`` (M7-S6), read by the wrapper; there
     is no widen-on-first-step any more, because there is no "before the first build" any more.
+
+    ``live`` is the tier-neutral view of the row's GDN tensors and LOCAL head geometry
+    (:class:`~isoexec.runtimes.engine_surface.GdnLive`). The pool is sized off the live parameters, so
+    it is built from the row that was sharded rather than from the config, on either model tier; the
+    chunk length comes with the view because the component tier deliberately holds no model-side copy
+    of it (it is a property of the core's ``(impl, version)``, and ``surface._fla_chunk_size`` reads
+    it off the kernel that pins it).
     """
 
     def __init__(
         self,
         *,
         prefix: str,
-        mixer: GDN,
+        live: GdnLive,
         projection: ProjectedGDNState,
         capacity: int,
         lazy_resync: bool = False,
     ):
         super().__init__()
         self.prefix = prefix
-        self._mixer = [mixer]  # a list, not a submodule: the mixer's params must not be double-registered
+        # a list, not a submodule: the mixer's params must not be double-registered
+        self._live = [live]
         self.projection = projection
-        self.chunk_size = int(mixer.chunk_size)
+        self.chunk_size = int(live.chunk_size)
         self.capacity = int(capacity)
         self.lazy_resync = bool(lazy_resync)
         self.calls = {"prefill": 0, "decode": 0}
@@ -706,16 +710,15 @@ class SGLangGDNStateLayer(nn.Module):
             raise BindingError(
                 f"{self.prefix}: GDN.chunk_size {self.chunk_size} != the cpr kernel's pinned chunk {FLA_CHUNK_SIZE}"
             )
-        m = self._mixer[0]
-        conv_weight = m.conv_w.squeeze(1)  # [D, W]
+        live = self._live[0]
+        conv_weight = live.conv_weight()  # [D, W]
         if conv_weight.is_meta:
             raise BindingError(
                 f"{self.prefix}: the pool is allocated in __init__ and sized off the LIVE parameters, "
                 "so the state layer must be constructed after shard() (bind(), not build)"
             )
-        dk, dv = m.dk, m.dv
-        hk_local = int(m.k.shape[0]) // dk  # the LIVE (sharded) head counts, off the parameters
-        hv_local = int(m.v.shape[0]) // dv
+        dk, dv = live.key_head_dim, live.value_head_dim
+        hk_local, hv_local = live.key_heads, live.value_heads
         cc = build_pool(
             max_num_seqs=self.capacity,
             slot_map_hint=self.capacity,
@@ -723,8 +726,8 @@ class SGLangGDNStateLayer(nn.Module):
             on_alloc=self._register_pool_tensor,
             conv_weight=conv_weight,
             conv_bias=None,
-            A_log=m.A_log,
-            dt_bias=m.dt_bias,
+            A_log=live.a_log(),
+            dt_bias=live.dt_bias(),
             num_k_heads=hk_local,
             head_k_dim=dk,
             num_v_heads=hv_local,
@@ -818,9 +821,9 @@ class SGLangGDNStateLayer(nn.Module):
         weight_version). Allocates nothing.
         """
         self.assert_pool_buffers_current()
-        m = self._mixer[0]
-        self._cc.conv_weight, self._cc.conv_bias = m.conv_w.squeeze(1), None
-        self._cc.A_log, self._cc.dt_bias = m.A_log, m.dt_bias
+        live = self._live[0]
+        self._cc.conv_weight, self._cc.conv_bias = live.conv_weight(), None
+        self._cc.A_log, self._cc.dt_bias = live.a_log(), live.dt_bias()
         return self._cc
 
     @torch.no_grad()

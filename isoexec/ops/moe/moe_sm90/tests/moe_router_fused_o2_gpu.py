@@ -471,7 +471,7 @@ def test_topk():
 def test_binding():
     """`engine_route_mechanics_o2` -- the production caller, with its declines and its census."""
     print("[BIND] the engine table binding for moe.route_mechanics")
-    from isoexec.common.moe.routing import RoutingResult
+    from isoexec.ops.moe.carriers import RoutingResult
     from isoexec.ops.moe.moe_sm90 import moe_router_o2_kernel as m2
     from isoexec.schema import Mlp
 

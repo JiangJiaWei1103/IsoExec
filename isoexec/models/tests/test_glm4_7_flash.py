@@ -8,7 +8,7 @@ from isoexec.models.glm4_7_flash import config_from_hf, hf_dialect_map, hf_key_t
 from isoexec.models.dialect import DialectError
 from isoexec.schema import config_json, config_from_json, census, SequenceContext
 from isoexec.common.vocabulary import sub_tensor_table
-from isoexec.common.moe.routing import sigmoid_noaux_bias_select
+from isoexec.ops.moe.routing import sigmoid_noaux_bias_select
 from isoexec.common.state import state_specs
 
 
@@ -86,8 +86,9 @@ def test_sigmoid_bias_only_selects_and_batches_are_invariant():
 
 def test_tiny_glm_reference_forward_backward():
     from isoexec.common import build_unified_model
-    from isoexec.common.reference import reference_table, ref_rms
-    from isoexec.common.bindings import OpBinding, OpTable
+    from isoexec.ops.norms.reference import ref_rms
+    from isoexec.ops.reference import reference_table
+    from isoexec.core.bindings import OpBinding, OpTable
     cfg = config_from_hf(HF)
     ref = reference_table()
     entries = {name: ref[name] for name in ref.op_ids()}
@@ -103,7 +104,7 @@ def test_tiny_glm_reference_forward_backward():
                 parameter.normal_(0, .1)
     tokens = torch.tensor([1, 2, 3, 4])
     seq = SequenceContext(torch.tensor([0, 1, 0, 1]), torch.tensor([0, 2, 4], dtype=torch.int32), 2)
-    out = model(model.embed_input_ids(tokens), seq).hidden
+    out = model(model.embed_input_ids(tokens), seq)
     assert out.shape == (4, 16) and torch.isfinite(out).all()
     out.float().square().mean().backward()
     for name, p in model.named_parameters():
@@ -115,8 +116,9 @@ def test_tiny_glm_logits_match_native_hf_architecture():
     transformers = pytest.importorskip('transformers')
     from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
     from isoexec.common import build_unified_model
-    from isoexec.common.reference import reference_table, ref_rms
-    from isoexec.common.bindings import OpBinding
+    from isoexec.ops.norms.reference import ref_rms
+    from isoexec.ops.reference import reference_table
+    from isoexec.core.bindings import OpBinding
     cfg = config_from_hf(HF)
     table = reference_table().with_entries({name: OpBinding(ref_rms, 'ref.rms', pins={'convention': 'rms'})
         for name in ('norms.rms.pre_attn', 'norms.rms.pre_mlp', 'norms.rms.final')})
@@ -145,7 +147,7 @@ def test_tiny_glm_logits_match_native_hf_architecture():
         ids = torch.tensor([[1, 2, 3, 4, 5]])
         native_out = native(ids).logits.float()
         seq = SequenceContext(torch.arange(5), torch.tensor([0, 5], dtype=torch.int32), 5)
-        actual = ours.compute_logits(ours(ours.embed_input_ids(ids[0]), seq).hidden).unsqueeze(0)
+        actual = ours.compute_logits(ours(ours.embed_input_ids(ids[0]), seq)).unsqueeze(0)
     relative = (actual - native_out).norm() / native_out.norm()
     assert relative < .02, relative.item()
     assert torch.equal(actual.argmax(-1), native_out.argmax(-1))
@@ -154,8 +156,8 @@ def test_tiny_glm_logits_match_native_hf_architecture():
 @pytest.mark.parametrize('interleave', [None, True, False])
 def test_glm_rotary_checkpoint_lane_order(interleave):
     """Check the actual projected lanes, not weak random end-logit agreement."""
-    from isoexec.common.reference import reference_table
-    from isoexec.common.bindings import OpBinding
+    from isoexec.ops.reference import reference_table
+    from isoexec.core.bindings import OpBinding
     raw = dict(HF)
     if interleave is not None:
         raw['rope_interleave'] = interleave

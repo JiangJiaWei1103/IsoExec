@@ -12,7 +12,7 @@ import torch.nn as nn
 
 from ..schema import Mlp as MlpSpec
 from ..schema import ModelConfig, SequenceContext
-from .bindings import TP_COPY, OpTable, identity, require
+from ..core.bindings import TP_COPY, OpTable, identity, require
 from .linear import row_parallel_fn
 from .vocabulary import dense_vocabulary, torch_dtype
 

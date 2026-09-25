@@ -117,14 +117,14 @@ def test_native_conv_vjp_is_repeatable_and_does_not_cross_sequence_boundaries(mo
 
 def test_native_conv_custom_function_backward_moves_served_census(monkeypatch):
     # Two substitutions, and the second one is why this test was red before the kernels were
-    # vendored. (1) The conv kernel is vendored (ops/conv/conv_sm90/vendored), so the stub goes in front of
+    # vendored. (1) The conv kernel is vendored (ops/gdn/conv_sm90/vendored), so the stub goes in front of
     # OUR module, not vLLM's -- a CPU box cannot launch the real Triton kernel, and this test is
     # about the autograd wrapper's census and VJP wiring, not its arithmetic. (2) the packed-meta
     # cache is ON by default and builds its metadata through `vllm.v1.attention.backends.utils`,
     # which no stub of `vllm` can satisfy (an empty module is not a package). Turning it off takes
     # the documented cache-off fallback, which constructs the same launch arguments in pure torch.
     monkeypatch.setenv("ISOEXEC_PACKED_META_CACHE", "0")
-    leaf_name = f"{_ISOEXEC}.ops.conv.conv_sm90.vendored.causal_conv1d"
+    leaf_name = f"{_ISOEXEC}.ops.gdn.conv_sm90.vendored.causal_conv1d"
     modules = {}
     leaf = ModuleType(leaf_name)
 

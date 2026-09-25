@@ -5,28 +5,26 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 
-from ...common import (
-    GDN,
-    Attention,
-    OpBinding,
-    OpTable,
-    build_unified_model,
-    temperature_divide,
-)
+from ...common import build_unified_model
+from ...core.bindings import OpBinding, OpTable
+from ...ops.logprobs.temperature import temperature_divide
 from ...ops.collectives.pik_tp_invariant import (
     pik_transport_status as _pik_transport_status,
 )
 from ...schema import GDN as GDNRecord
+from ...schema import MLA as MLARecord
 from ...schema import Axis, ModelConfig, PlacementSpec, RunConfig, decoder_rows, n_decoder
 from ..parallel import (
     StageRows,
     placement_from_spec,
     shard,
+    shard_component,
     slice_stage,
     stage_reached_ops,
     trivial_placement,
@@ -48,7 +46,19 @@ from .bindings import (
     vllm_mamba_state_dtypes,
     vllm_mamba_state_shapes,
 )
+from ...models import build_component_model
+from ..engine_surface import (
+    ATTN,
+    COMPONENT_TIER,
+    GDN_KIND,
+    MLA_KIND,
+    STACK_TIER,
+    GdnLive,
+    component_surface,
+    stack_surface,
+)
 from .loader import LOAD_FORMAT
+from .registration import COMPONENT_MODEL_KEY, component_model_folder
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -204,7 +214,34 @@ def logits_gather_mode() -> str:
     return "all_gather" if bool(current_platform.use_all_gather()) else "gather"
 
 
-def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None = None) -> list[str]:
+def component_tier_refusals(cfg: ModelConfig | None, *, folder: str, engine_sp: bool) -> list[str]:
+    """What the component tier does not serve YET, refused at install and named by what is missing.
+
+    Both are absences in ``isoexec.nn`` rather than decisions of this host, so both name the
+    component that does not exist rather than a flag that is off. A deployment that hits either runs
+    the incumbent ``Stack`` tier by leaving ``additional_config.isoexec.component_model`` out, which
+    is what every deployment does today.
+    """
+    out: list[str] = []
+    if cfg is not None and any(isinstance(mixer, MLARecord) for mixer, _ in decoder_rows(cfg)):
+        out.append(
+            f"additional_config.isoexec.{COMPONENT_MODEL_KEY}={folder!r} over a checkpoint with "
+            "latent-attention (MLA) rows: isoexec.nn ships Attention and GDN and no MLA component, so "
+            "this model has no component tier to run on. Leave the key out to run the Stack tier"
+        )
+    if engine_sp:
+        out.append(
+            f"engine sequence parallelism with additional_config.isoexec.{COMPONENT_MODEL_KEY}="
+            f"{folder!r}: the SP layout observes each row's pre-norm token count through the Stack "
+            "block's ``trace`` seam, and isoexec.nn.DecoderBlock has no such seam. Engine SP is "
+            "admitted on the Stack tier only"
+        )
+    return out
+
+
+def install_refusals(
+    vllm_config, run_config: RunConfig, cfg: ModelConfig | None = None, *, component_model: str | None = None
+) -> list[str]:
     """Return unsupported deployment settings, reading resolved fields without silent defaults."""
     out: list[str] = []
     model_config = vllm_config.model_config
@@ -467,8 +504,11 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
         except Exception as e:  # noqa: BLE001 -- the refusal text is the evidence
             out.append(f"engine args: {e}")
     from .sequence_parallel import install_refusals as sequence_parallel_refusals
+    from .sequence_parallel import requested as engine_sp_requested
 
     out.extend(sequence_parallel_refusals(vllm_config, cfg))
+    if component_model is not None:
+        out.extend(component_tier_refusals(cfg, folder=component_model, engine_sp=engine_sp_requested(vllm_config)))
     return out
 
 
@@ -532,7 +572,7 @@ def engine_shared_expert_owner(eager_fn):
     """Compute shared-expert partials with the reduction seam supplied by the placement."""
     import inspect
 
-    from ...common.moe.layer import SharedExpertPartial
+    from ...ops.moe.carriers import SharedExpertPartial
     from ...ops.moe import engine_shared_glu_epilogue
     from ..eager.host import (
         row_parallel_trainer,
@@ -575,14 +615,14 @@ def engine_owner_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
 
     c = base["moe.combine"]
     entries["moe.combine"] = OpBinding(
-        engine_combine_owner(c.fn), c.impl_id, subsumes=c.subsumes, pins=dict(c.pins or {})
+        engine_combine_owner(c.fn), c.impl_id, owns=dict(c.owns), pins=dict(c.pins or {})
     )
     if "moe.shared_expert" in base:
         se = base["moe.shared_expert"]
         entries["moe.shared_expert"] = OpBinding(
             engine_shared_expert_owner(se.fn),
             se.impl_id,
-            subsumes=se.subsumes,
+            owns=dict(se.owns),
             # An extra key the comparator does not read, like `seams`: it says which launch computes
             # the region's glu, not what the region computes.
             pins={**dict(se.pins or {}), "glu_epilogue": "fused_o12_admitted"},
@@ -598,10 +638,19 @@ def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None =
     entries["attention.core.gqa"] = OpBinding(
         _unbound_attention, PagedAttentionBinding.impl_id, pins=dict(PagedAttentionBinding.pins)
     )
+    # The engine's fused core computes the conv the trainer binds standalone, plus the l2norm and
+    # the gate. Each owned op names the impl whose bits this callable produces for it. The l2norm
+    # and the gate are the core's own id; the conv is whichever form the base table bound, read off
+    # that binding rather than written again here, so the two hosts cannot name different convs.
+    # (`conv_sm90.integration.bind` then retags the standalone entry and this one together.)
+    owned = {"gdn.l2norm": "native_fused_sigmoid", "gdn.gating": "native_fused_sigmoid"}
+    conv = base.get("conv.short")
+    if conv is not None:
+        owned["conv.short"] = conv.impl_id
     entries["gdn.core"] = OpBinding(
         _unbound_gdn_core,
         "native_fused_sigmoid",
-        subsumes=("conv.short", "gdn.l2norm", "gdn.gating"),
+        owns=owned,
         pins={"kernel": "cpr", "state": "cpr_pool", "chunk_size": C, "ssm_state_dtype": "fp32"},
     )
     entries["logprobs.lm_head_slice"] = OpBinding(lm_head_slice_sampled_rows, "sampled_rows")
@@ -611,6 +660,128 @@ def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None =
 
     bind_arch_impls(entries, cfg)
     return OpTable(entries)
+
+
+# What this host BINDS, stated as resolutions rather than as table entries.
+#
+# An ``OpTable`` carries the same three facts -- the op id, the impl id, the pins -- and a host that
+# assembles one states them there (``engine_op_table`` above). A component tier has no table: a
+# stage arrives at the component WITH its provenance, through ``attach_core`` and through the two
+# head slots ``nn/head.py`` leaves unbound, and it is recorded on the module that runs it. So the
+# same three facts are stated once here, in the one shape both tiers can take: ``engine_op_table``
+# reads the impl id and the pins off these constants, and the component adapter hands the whole
+# resolution over.
+
+
+#: The provider every binding in this module answers under. Nothing hashes it -- a trainer and an
+#: engine legitimately differ in provider -- but ``provider="test"`` is what a slot filled with a
+#: bare callable records, and the execution fold REFUSES that. A production core arriving with a
+#: real provider is what keeps that refusal meaningful.
+#:
+#: It is this module's DEFAULT and not a constant the two builders below close over, because the
+#: SGLang host binds the same three facts through the same two builders and its cores are its own:
+#: ``nn/attention.py::attach_core`` says a core "shows up in the identity report as the vLLM or
+#: SGLang binding it is", and a record stamped ``runtimes.vllm`` on an SGLang host would make that
+#: line false. See ``runtimes/sglang/wrapper.py::ENGINE_PROVIDER``.
+ENGINE_PROVIDER = "runtimes.vllm"
+
+#: ``logprobs.lm_head_slice`` on this host: the rows the sampler selected. The other member of the
+#: ``logprobs.row_select`` twin class is the trainer's ``identity``, and which rows arrived is
+#: exactly what the two sides compare.
+SLICE_IMPL = "sampled_rows"
+
+
+def _declared_version(op: str, impl: str) -> int | None:
+    """The version ``ops/*/spec.py`` declares for ``(op, impl)``, read off the built registry.
+
+    Read rather than written down for the reason ``nn/_seams._declared_version`` gives: a version is
+    the only declared signal that a schedule changed, and a host that wrote its own copy would be
+    stating a fact it does not own. ``None`` where the registry declares nothing, which is what an
+    ``OpTable``'s records answer for every entry.
+    """
+    from ...core.registry_build import build_registry
+
+    registry = build_registry()
+    if not registry.has_op(op):
+        return None
+    spec = registry.get_op(op).impls.get(impl)
+    return None if spec is None else spec.version
+
+
+def engine_resolution(
+    op: str,
+    impl: str,
+    fn,
+    *,
+    inputs: Mapping[str, object] | None = None,
+    owns=None,
+    provider: str = ENGINE_PROVIDER,
+):
+    """One engine binding as a :class:`~isoexec.nn._slots.ResolvedOp`.
+
+    ``owns`` belongs on the CALLABLE and nowhere else: ``ResolvedOp.owns`` is a property over
+    ``fn.owns`` and ``checks/execution.py::_owned_impl`` reads the same attribute, so a copy beside
+    it would be a second home for one sentence.
+
+    It goes on a SHIM rather than on the function handed in, for the reason ``nn/_resolve._owning``
+    gives: a resolution is a per-SITE answer and must not leave state on a callable the process
+    shares. ``lm_head_slice_sampled_rows`` is a module-level function bound at every head, and two
+    rows binding one stage object would otherwise have the second row's ownership statement read
+    back at the first. ``functools.wraps`` carries the wrapped callable's own attributes and its
+    ``__wrapped__`` link forward, so ``inspect.signature`` -- which is how ``bind_seam`` decides
+    whether a binding exposes a seam -- still reaches the real one.
+    """
+    import functools
+
+    from ...nn import ResolvedOp
+
+    if owns:
+        inner = fn
+
+        @functools.wraps(inner)
+        def stage(*args, **kwargs):
+            return inner(*args, **kwargs)
+
+        stage.owns = dict(owns)
+        fn = stage
+    return ResolvedOp(op, impl, _declared_version(op, impl), provider, dict(inputs or {}), fn)
+
+
+def gdn_core_resolution(site: str, fn, *, provider: str = ENGINE_PROVIDER):
+    """The engine's state-bearing ``gdn.core``, NAMED by the kernel package the arch selected.
+
+    The identity is not written here, and that is the whole content of this function. On an arch
+    that ships a GDN package, the engine's cpr core and the trainer's recurrence are that package:
+    ``gdn_sm90/integration.bind`` says so on a host table by retagging ``gdn.core`` -- and every
+    ``owns`` entry naming its two in-kernel ops -- to the package's own ``IMPL``, over whatever
+    placeholder the host wrote. ``engine_op_table`` writes such a placeholder (``native_fused_sigmoid``)
+    and ``bind_arch_impls`` replaces it one line later; a host with no table has no line to be
+    replaced, so it asks the family facade directly and gets the same answer from the same constant.
+
+    Spelling an id here instead was measured, not argued: it made the engine's ``gdn.core``,
+    ``gdn.l2norm`` and ``gdn.gating`` three per-op differences against a component trainer that had
+    asked the facade -- three ops out of twenty-one, at sites running the identical kernel.
+
+    ``conv.short`` is asked of the same facade for the same reason: this core reads the paged conv
+    window and computes the convolution in kernel, and what it must not do is name a different
+    convolution from the one the peer ran standalone.
+
+    NO INPUTS, which is the same statement ``isoexec.nn.GDN`` makes when it resolves a trainer
+    core: every operand of the delta rule is a tensor the forward hands it, and the scalars an
+    ``OpTable`` pins here -- the kernel name, the state form, the chunk length, the ssm dtype --
+    are all implied by ``(impl, version)``. The fold drops them either way (this impl declares no
+    input), so carrying them would buy nothing and cost a second copy of four kernel-fixed values
+    on the side of the comparison that has no table to keep them in. They are still REPORTED: the
+    pool's chunk length and state dtype are ``state_binding.describe()``'s, and the pool asserts
+    that chunk length against vLLM's own constant when it is built.
+    """
+    from ...nn import resolve
+
+    core = resolve("gdn.core", site=f"{site}.core")
+    owns = dict(core.owns) or {core.op: core.impl}
+    owns[core.op] = core.impl
+    owns["conv.short"] = resolve("conv.short", site=f"{site}.conv").impl
+    return engine_resolution(core.op, core.impl, fn, owns=owns, provider=provider)
 
 
 # GDN state ownership and engine cache metadata.
@@ -636,15 +807,23 @@ def state_layer_cls():
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
     class GDNStateLayer(nn.Module, MambaBase):
-        """Store one GDN layer's recurrent pool and vLLM cache-slot mapping."""
+        """Store one GDN layer's recurrent pool and vLLM cache-slot mapping.
 
-        def __init__(self, *, vllm_config, prefix: str, mixer: GDN, projection: ProjectedGDNState, min_pages: bool):
+        ``live`` is the tier-neutral view of the row's GDN tensors and LOCAL head geometry
+        (:class:`~isoexec.runtimes.engine_surface.GdnLive`). The pool is sized off the live
+        parameters, so it is built from the row that was sharded rather than from the config, on
+        either tier; the chunk length comes with the view because the component tier deliberately
+        holds no model-side copy of it.
+        """
+
+        def __init__(self, *, vllm_config, prefix: str, live: GdnLive, projection: ProjectedGDNState, min_pages: bool):
             super().__init__()
             self.prefix = prefix
-            self._mixer = [mixer]  # a list, not a submodule: the mixer's params must not be double-registered
+            # a list, not a submodule: the mixer's params must not be double-registered
+            self._live = [live]
             self.projection = projection
             self.min_pages = bool(min_pages)
-            self.chunk_size = int(mixer.chunk_size)
+            self.chunk_size = int(live.chunk_size)
             self.max_num_seqs = int(vllm_config.scheduler_config.max_num_seqs)
             self.kv_cache = (torch.tensor([]), torch.tensor([]))
             ctx = vllm_config.compilation_config.static_forward_context
@@ -687,24 +866,23 @@ def state_layer_cls():
                 raise BindingError(
                     f"{self.prefix}: GDN.chunk_size {self.chunk_size} != the cpr kernel's pinned chunk {FLA_CHUNK_SIZE}"
                 )
-            m = self._mixer[0]
-            conv_weight = m.conv_w.squeeze(1)  # [D, W]
+            live = self._live[0]
+            conv_weight = live.conv_weight()  # [D, W]
             if conv_weight.is_meta:
                 raise BindingError(
                     f"{self.prefix}: the pool is allocated in __init__ and sized off the LIVE parameters, "
                     "so the state layer must be constructed after shard() (bind(), not build)"
                 )
-            dk, dv = m.dk, m.dv
-            hk_local = int(m.k.shape[0]) // dk  # the LIVE (sharded) head counts, off the parameters
-            hv_local = int(m.v.shape[0]) // dv
+            dk, dv = live.key_head_dim, live.value_head_dim
+            hk_local, hv_local = live.key_heads, live.value_heads
             cc = build_pool(
                 max_num_seqs=self.max_num_seqs,
                 chunk_size=self.chunk_size,
                 on_alloc=self._register_pool_tensor,
                 conv_weight=conv_weight,
                 conv_bias=None,
-                A_log=m.A_log,
-                dt_bias=m.dt_bias,
+                A_log=live.a_log(),
+                dt_bias=live.dt_bias(),
                 num_k_heads=hk_local,
                 head_k_dim=dk,
                 num_v_heads=hv_local,
@@ -757,9 +935,9 @@ def state_layer_cls():
         def _state(self):
             """Return recurrent state with current weights rebound after synchronization."""
             self.assert_pool_buffers_current()
-            m = self._mixer[0]
-            self._cc.conv_weight, self._cc.conv_bias = m.conv_w.squeeze(1), None
-            self._cc.A_log, self._cc.dt_bias = m.A_log, m.dt_bias
+            live = self._live[0]
+            self._cc.conv_weight, self._cc.conv_bias = live.conv_weight(), None
+            self._cc.A_log, self._cc.dt_bias = live.a_log(), live.dt_bias()
             return self._cc
 
         @torch.no_grad()
@@ -823,17 +1001,17 @@ def adjacent_columns(*parts: torch.Tensor) -> torch.Tensor | None:
     return torch.as_strided(base, (T, width), (rs, 1), off)
 
 
-def _install_core(mixer, placeholder, twin) -> None:
-    """Bind the engine core once per layer after sharding."""
-    if mixer.core is not placeholder:
-        raise BindingError(f"{mixer.ns}: core is already bound ({mixer.core!r}); bind() runs once, after shard()")
-    mixer.core = twin
-
-
 def _gdn_core_stage_fn(state_layer):
-    """Run the GDN core using adjacent pre-convolution projections and the bound recurrent state."""
+    """Run the GDN core using adjacent pre-convolution projections and the bound recurrent state.
 
-    def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size):
+    ``chunk_size`` is the ninth positional argument the ``Stack`` mixer passes and the component
+    tier does not have: the chunk length is the cpr kernel's pin, implied by ``(impl, version)``,
+    and ``isoexec.nn.GDN`` holds no second copy of it to hand over. It defaults so that ONE callable
+    serves both call conventions -- and it is deleted unread either way, because the state layer
+    reads the pinned value off the pool it built.
+    """
+
+    def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size=None):
         del A_log, dt_bias, cu_seqlens, chunk_size  # read live off the mixer by the state layer
         T = q.shape[0]
         hv, dv = v.shape[1], v.shape[2]
@@ -960,7 +1138,14 @@ class UnifiedModelVLLMWrapper(nn.Module):
         from .sequence_parallel import requested as engine_sp_requested
 
         self.engine_sp = engine_sp_requested(vllm_config)
-        refusals = install_refusals(vllm_config, self.run_config, self.cfg)
+        # The MODEL TIER, and nothing else: absent (the default) is the incumbent ``common.Stack``
+        # built from ``cfg`` and an ``OpTable``; a folder names the ``isoexec.nn`` model this engine
+        # shards and places instead. Everything downstream reads ``self.surface``.
+        self.component_model = component_model_folder(vllm_config)
+        self.model_tier = STACK_TIER if self.component_model is None else COMPONENT_TIER
+        refusals = install_refusals(
+            vllm_config, self.run_config, self.cfg, component_model=self.component_model
+        )
         if refusals:
             raise RuntimeError("[isoexec-vllm] REFUSED at install:\n  - " + "\n  - ".join(refusals))
         self.tp_size = int(self.run_config.placement.tp)
@@ -1004,12 +1189,29 @@ class UnifiedModelVLLMWrapper(nn.Module):
             "logits_gather": logits_gather_mode(),
         }
 
-        # Bindings + model (meta): the reference table with the two engine seams.
+        # Bindings + model (meta): the reference table with the two engine seams, or -- on the
+        # component tier -- the model folder's own module, which carries no table at all.
         self.attention_binding = PagedAttentionBinding()
         self.state_binding = CprStatePoolBinding()
-        self.base_table = trainer_op_table(self.cfg)
-        self.table = engine_op_table(self.cfg, self.base_table)
-        self.core_model = build_unified_model(self.cfg, self.table)
+        if self.model_tier == COMPONENT_TIER:
+            # No ``trainer_op_table`` here, and that is a refusal rather than an omission: the
+            # component tier resolves every op through ``nn.place``, so a table built beside it
+            # would be a composition nothing consults. ``install_trainer_kernels`` above is what
+            # this host needed from that module, and it has already run.
+            from ...checks.config import config_snapshot
+
+            self.base_table = self.table = None
+            self.core_model = build_component_model(self.component_model, read_hf_config_dict(self.model_path))
+            # The config half of the tree form, taken of the WHOLE meta tree before it is placed.
+            # ``state_for`` takes it by TYPE and says why: a snapshot is the statement that it was
+            # read before ``nn.place`` could prune the mixture's experts or the pipeline cut could
+            # drop the other stages' rows, and a bare digest cannot say that it was.
+            self._config_snapshot = config_snapshot(self.core_model)
+        else:
+            self.base_table = trainer_op_table(self.cfg)
+            self.table = engine_op_table(self.cfg, self.base_table)
+            self.core_model = build_unified_model(self.cfg, self.table)
+            self._config_snapshot = None
         self.attn_layers = nn.ModuleList()
         self.state_layers = nn.ModuleList()
 
@@ -1116,14 +1318,31 @@ class UnifiedModelVLLMWrapper(nn.Module):
             from ...ops.collectives.pik_tp_invariant import select_engine_transport
 
             self.pik_transport_intent = select_engine_transport("ENGINE")
-        from ...schema import MLA
-
         stage_rows = self._stage_rows(placement.pp)
-        if stage_rows is not None:
-            slice_stage(self.core_model, stage_rows)
-        shard(self.core_model, placement, device=device, weights=self.model_path,
-              pack_experts_at_allocation=any(isinstance(mixer, MLA) for mixer, _ in self.cfg.layers),
-              stage_rows=stage_rows)
+        if self.model_tier == COMPONENT_TIER:
+            # The inventory is read of the WHOLE meta tree, before ``shard_component`` cuts and
+            # places it: that is the only moment it describes the model rather than this rank's
+            # share of it, and the weight sync needs the global picture. ``shard_component`` makes
+            # the pipeline cut itself (it has to, to plan before it places), so there is no separate
+            # ``slice_*`` call on this arm.
+            from ...nn import inventory as _inventory
+
+            whole = _inventory(self.core_model)
+            shard_component(
+                self.core_model, placement, device=device, weights=self.model_path, stage_rows=stage_rows
+            )
+            surface = component_surface(self.core_model, inventory=whole, snapshot=self._config_snapshot)
+        else:
+            from ...schema import MLA
+
+            if stage_rows is not None:
+                slice_stage(self.core_model, stage_rows)
+            shard(self.core_model, placement, device=device, weights=self.model_path,
+                  pack_experts_at_allocation=any(isinstance(mixer, MLA) for mixer, _ in self.cfg.layers),
+                  stage_rows=stage_rows)
+            self.table = self.core_model.ops  # the sharded table (collectives installed)
+            surface = stack_surface(self.core_model, cfg=self.cfg, table=self.table)
+        self.surface = surface
         self.placement = placement
         if placement.sp:
             from .sequence_parallel import EngineSequenceParallel
@@ -1133,7 +1352,6 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self.is_first_stage = stage_rows is None or stage_rows.pre
         self.is_last_stage = stage_rows is None or stage_rows.post
         self._pp_forwards_noted = 0
-        self.table = self.core_model.ops  # the sharded table (collectives installed)
         self.load_report = dict(getattr(self.core_model, "shard_report", {}))
         # shard() replaces every meta parameter with a real one, so the name map built before it
         # would hand `load_weights` the meta tensors. This is the ONLY point that invalidates it.
@@ -1155,7 +1373,14 @@ class UnifiedModelVLLMWrapper(nn.Module):
 
     # -- bind: the host-specific step of design 04 section 1.1 ----------------------------------------------
     def _bind(self) -> None:
-        from ...common.mla import LatentAttention
+        """Give every held row its cache-bearing core, and the head the two stages the engine owes.
+
+        The loop reads :attr:`EngineSurface.rows` and no line of it asks which model tier it is on.
+        What each tier does with the resolution it is handed is that tier's own adapter: the
+        ``Stack`` assigns ``mixer.core``, and an ``isoexec.nn`` mixer takes the whole resolution
+        through ``attach_core``, which records the provenance on the module that runs it and settles
+        what the core's own ``owns`` leaves for the standalone convolution.
+        """
         vc: VllmConfig = self.vllm_config
         cache_config = vc.cache_config
         gdn = gdn_rows(self.cfg)
@@ -1180,31 +1405,39 @@ class UnifiedModelVLLMWrapper(nn.Module):
         min_pages = _min_pages() if gdn else False
         layout = _conv_layout()
         n_attn = n_gdn = n_mla = 0
-        for layer in self.core_model.lm.layers:
-            mixer, ns, index = layer.mixer, layer.ns, layer.index
-            if isinstance(mixer, LatentAttention):
+        # The mixer RECORDS, by decoder-row index: what the cache projections read. They come from
+        # the carrier config on both tiers, because vLLM sized its pages from that same config
+        # before any model existed; ``_check_state_declarations`` is where a tier that declares the
+        # cache itself has its declaration compared against this one.
+        records = decoder_rows(self.cfg)
+        for row in self.surface.rows:
+            ns, index, mixer = row.ns, row.index, row.mixer
+            if row.kind == MLA_KIND:
                 from .mla import make_attention, stage, install_kv_wake_reset
                 if vc.model_config.enable_sleep_mode:
                     install_kv_wake_reset()
                 spec = mixer.spec
                 attn = make_attention(num_heads=mixer.num_q_heads, kv_lora_rank=spec.kv_lora_rank,
-                    qk_rope_head_dim=spec.qk_rope_head_dim, scale=mixer.scale, cache_config=cache_config,
+                    qk_rope_head_dim=spec.qk_rope_head_dim, scale=row.scale, cache_config=cache_config,
                     prefix=f'{ns}.mixer.core')
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                _install_core(mixer, self.table['attention.core.mla'].fn, stage(attn))
+                row.attach_core(
+                    engine_resolution("attention.core.mla", self.table["attention.core.mla"].impl_id, stage(attn))
+                )
                 n_mla += 1
-            elif isinstance(mixer, Attention):
-                pk = project_attention_kv(self.cfg, index, mixer.spec, tp=self.tp_size)
-                if (mixer.num_q_heads, mixer.num_kv_heads) != (pk.num_q_heads_local, pk.num_kv_heads_local):
+            elif row.kind == ATTN:
+                pk = project_attention_kv(self.cfg, index, records[index][0], tp=self.tp_size)
+                self._check_state_declarations(row, pk.layer_ref, index)
+                if row.local_units != (pk.num_q_heads_local, pk.num_kv_heads_local):
                     raise BindingError(
-                        f"{ns}: shard() left ({mixer.num_q_heads}, {mixer.num_kv_heads}) local heads but the projection says "
+                        f"{ns}: shard() left {row.local_units} local heads but the projection says "
                         f"({pk.num_q_heads_local}, {pk.num_kv_heads_local})"
                     )
                 attn = PagedAttention(
                     num_heads=pk.num_q_heads_local,
                     head_size=pk.head_dim,
-                    scale=mixer.scale,
+                    scale=row.scale,
                     num_kv_heads=pk.num_kv_heads_local,
                     cache_config=cache_config,
                     quant_config=None,
@@ -1213,21 +1446,30 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 )
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                _install_core(
-                    mixer, self.table["attention.core.gqa"].fn, _attention_stage_fn(self.attention_binding, ns)
+                # No inputs, for the reason ``gdn_core_resolution`` gives at length: the kernel, the
+                # backend and the causal window are implied by ``(impl, version)`` and are reported
+                # by ``attention_binding.describe()``, which the receipt already carries.
+                row.attach_core(
+                    engine_resolution(
+                        "attention.core.gqa",
+                        PagedAttentionBinding.impl_id,
+                        _attention_stage_fn(self.attention_binding, ns),
+                    )
                 )
                 n_attn += 1
-            elif isinstance(mixer, GDN):
-                proj = project_gdn_state(self.cfg, index, mixer.spec, tp=self.tp_size, conv_layout=layout)
-                if (mixer.hk, mixer.hv) != (proj.local["num_key_heads"], proj.local["num_value_heads"]):
-                    raise BindingError(f"{ns}: shard() local heads ({mixer.hk}, {mixer.hv}) != projection {proj.local}")
+            elif row.kind == GDN_KIND:
+                proj = project_gdn_state(self.cfg, index, records[index][0], tp=self.tp_size, conv_layout=layout)
+                self._check_state_declarations(row, proj.layer_ref, index)
+                if row.local_units != (proj.local["num_key_heads"], proj.local["num_value_heads"]):
+                    raise BindingError(f"{ns}: shard() local heads {row.local_units} != projection {proj.local}")
                 st = StateLayer(
-                    vllm_config=vc, prefix=f"{ns}.mixer.state", mixer=mixer, projection=proj, min_pages=min_pages
+                    vllm_config=vc, prefix=f"{ns}.mixer.state", live=row.gdn, projection=proj, min_pages=min_pages
                 )
                 self.state_layers.append(st)
                 self.state_binding.bind(ns, st)
-                _install_core(mixer, self.table["gdn.core"].fn, _gdn_core_stage_fn(st))
+                row.attach_core(gdn_core_resolution(f"{ns}.mixer", _gdn_core_stage_fn(st)))
                 n_gdn += 1
+        self._bind_head_stages()
         held = self.stage_rows.rows if self.stage_rows is not None else range(n_decoder(self.cfg))
         want_attn = sum(1 for index in _row_indices(attention_rows(self.cfg)) if index in held)
         want_gdn = sum(1 for index in _row_indices(gdn) if index in held)
@@ -1244,6 +1486,66 @@ class UnifiedModelVLLMWrapper(nn.Module):
             flush=True,
         )
 
+    def _check_state_declarations(self, row, layer_ref: str, index: int) -> None:
+        """A tier that declares its own engine-side cache has it compared against the config's.
+
+        vLLM sizes its KV and Mamba pages from the CLASSMETHODS above, before any instance exists,
+        and those read the ``ModelConfig``. An ``isoexec.nn`` component declares the same cache
+        itself, through ``state_specs()``. Two declarations of one cache is exactly the drift this
+        refactor removes everywhere else, and here the second one cannot be removed -- the engine
+        genuinely has to answer before it has a model -- so it is compared instead, at the one
+        moment both are in hand. A row whose tier makes no second declaration (the ``Stack``, whose
+        specs ARE ``common/state.py``'s) compares nothing, which is the true statement for it.
+        """
+        if not row.state_specs:
+            return
+        from ...common.state import row_state_specs
+
+        declared = tuple(row_state_specs(decoder_rows(self.cfg)[index]))
+        if tuple(row.state_specs) != declared:
+            raise BindingError(
+                f"{layer_ref}: the component declares engine state {list(row.state_specs)} and the config "
+                f"fold declares {list(declared)}; vLLM sized its pages from the second before this model "
+                f"existed, so a difference here is a cache the forward does not fit"
+            )
+
+    def _bind_head_stages(self) -> None:
+        """The two scoring stages an ENGINE owes, and which side owes them.
+
+        ``logprobs.lm_head_slice`` is ``sampled_rows`` here because vLLM selected the sampler's rows
+        before ``compute_logits`` was called; the trainer's ``identity`` is the other member of the
+        same ``logprobs.row_select`` twin class, and which rows arrived is what the two compare.
+        ``logprobs.log_softmax`` is the family's own recipe carrying this rank's vocab-parallel
+        group -- the id read off the family facade, exactly as ``engine_op_table`` reads it off the
+        trainer table it adapts, and the callable the engine's own, because the engine normalizes a
+        FULL row (the full-distribution comparison asks for one) over columns it must gather first.
+
+        The two are passed as THUNKS, not as built resolutions. The tier whose table already states
+        both has nothing to fill and calls neither, and a resolution built for an adapter that
+        discards it would be a composition nothing consults -- small here, and the same mistake this
+        port refuses at every other size.
+        """
+
+        def slice_stage():
+            return engine_resolution("logprobs.lm_head_slice", SLICE_IMPL, lm_head_slice_sampled_rows)
+
+        def log_softmax_stage():
+            from ...nn import resolve as resolve_op
+            from ...nn._seams import bind_seam
+
+            site = "lm.head.log_softmax"
+            family = resolve_op("logprobs.log_softmax", site=site)
+            stage = engine_resolution(family.op, family.impl, log_softmax_rowinv_full)
+            if self.placement.tp.size == 1:
+                return stage
+            # At TP>1 the vocabulary is column-split, so the normalizer sums over columns this rank
+            # does not hold. The group is a host handle a component never creates, which is why the
+            # head left this slot unbound; it is handed over as the same keyword seam, under the
+            # same name, that a trainer's head is handed (``nn/head.py::SEAM_GROUP``).
+            return bind_seam(stage, site=site, group=self.placement.tp.group)
+
+        self.surface.attach_head_stages(slice_stage, log_softmax_stage)
+
     def _attach_checks(self) -> None:
         """Attach compatibility checks after sharding and all engine bindings are complete."""
         from ...checks.handshake import attach, state_for
@@ -1251,12 +1553,15 @@ class UnifiedModelVLLMWrapper(nn.Module):
         from .nccl_channels import channel_limits
 
         variant = self.run_config.precision_variant
+        # The two forms of `state_for`, one per model tier: a composition READ off an assembled
+        # OpTable, or one read off the placed tree beside the snapshot taken before it was placed.
+        # They fold to the same records and therefore to the same execution digest; what differs is
+        # where the composition was read, and a call that named both would describe two models.
         attach(
             self,
             state_for(
                 host="vllm",
-                cfg=self.cfg,
-                table=self.table,
+                **self.surface.composition(),
                 precision=precision_for(self.cfg, variant),
                 scoring="contracted",
                 score_temperature=self.run_config.score_temperature,
@@ -1267,8 +1572,12 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 # and the check receives it as an argument (checks/ never reads the environment).
                 qualifying_topology=os.environ.get("ISOEXEC_TOPOLOGY_QUALIFYING", "0") == "1",
                 # A pipeline stage owes engagement evidence only for the op ids whose sites it holds.
+                # The tree form needs no such fold: the records name the ops THIS stage resolved,
+                # which is what the config fold was approximating, so it derives `reached` itself.
                 reached=(
-                    None if self.stage_rows is None else stage_reached_ops(self.cfg, self.stage_rows)
+                    None
+                    if self.stage_rows is None or self.model_tier == COMPONENT_TIER
+                    else stage_reached_ops(self.cfg, self.stage_rows)
                 ),
             ),
         )
@@ -1284,7 +1593,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
 
     # -- vLLM model protocol ------------------------------------------------------------------------------
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.core_model.embed_input_ids(input_ids)
+        return self.surface.embed_input_ids(input_ids)
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_input_ids(input_ids)
@@ -1369,7 +1678,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
             check_mrope=not torch.cuda.is_current_stream_capturing(),
         )
         if not staged:
-            h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
+            h = inputs_embeds if inputs_embeds is not None else self.surface.embed_input_ids(input_ids)
             if getattr(self, "engine_sp", False):
                 from ...checks.handshake import state_of
 
@@ -1377,10 +1686,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
                     self.core_model, h, seq, actual_tokens=_n_actual, max_query_len=max_q,
                     weight_version=state_of(self).weight_version,
                 )
-            return self.core_model.forward(h, seq).hidden
+            # ``run_rows`` then ``final_norm`` is what each tier's own ``forward`` composes, spelled
+            # out here so the staged branch below is the SAME two calls with the norm made
+            # conditional -- one decoder path, not two that have to be kept equal.
+            return self.surface.final_norm(self.surface.run_rows(h, seq))
         # Embed on the first stage, run local decoder rows, and normalize only on the final stage.
         if self.is_first_stage:
-            h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
+            h = inputs_embeds if inputs_embeds is not None else self.surface.embed_input_ids(input_ids)
             source = "embed"
         else:
             h = intermediate_tensors["hidden_states"]
@@ -1391,12 +1703,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
                     f"{self._stream_dtype()}"
                 )
         self._note_pp_forward(T, h, source)
-        if self.core_model.rope_tables is not None:
-            from ...common.rope import ensure_rope_freqs
-
-            ensure_rope_freqs(seq, self.core_model.rope_tables)
-        for layer in self.core_model.lm.layers:
-            h = layer(h, seq, None)
+        h = self.surface.run_rows(h, seq)
         if not self.is_last_stage:
             from vllm.sequence import IntermediateTensors
 
@@ -1406,17 +1713,17 @@ class UnifiedModelVLLMWrapper(nn.Module):
                     f"{self._stream_dtype()}; the copy would re-round it (A36)"
                 )
             return IntermediateTensors({"hidden_states": h})
-        return self.core_model.final_norm(h)
+        return self.surface.final_norm(h)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Compute the model's FP32 logits, gather vocabulary shards in rank order, and remove padding."""
         if not getattr(self, "is_last_stage", True):
             raise BindingError("compute_logits on a pipeline stage that does not own the head (A8)")
-        h = self.core_model.lm_head_slice_fn(hidden_states)
-        local = (self.core_model.head_output(h, replicated_tokens=True)
-                 if getattr(self, "engine_sp", False) else self.core_model.head_output(h))
+        h = self.surface.lm_head_slice(hidden_states)
+        local = (self.surface.head_output(h, replicated_tokens=True)
+                 if getattr(self, "engine_sp", False) else self.surface.head_output(h))
         group = self.placement.tp.group if getattr(self, "placement", None) is not None else None
-        return self.core_model.trim_to_vocab(gather_vocab(local, group).to(torch.float32))
+        return self.surface.trim_to_vocab(gather_vocab(local, group).to(torch.float32))
 
     # -- weights ----------------------------------------------------------------------------------------------
     def _name_map(self) -> tuple[dict, set[str]]:
@@ -1442,9 +1749,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self._name_map()  # fills `_sync_names`
         known = self._sync_names
         # Skip tensors belonging to other stages by declared name rules; reject unknown names.
-        from ..parallel import other_stage_prefixes
+        from ..parallel import decoder_row_namespaces, other_stage_prefixes
 
-        other = other_stage_prefixes(self.cfg, self.stage_rows) if self.stage_rows is not None else ()
+        other = (
+            other_stage_prefixes(decoder_row_namespaces(self.core_model), self.stage_rows)
+            if self.stage_rows is not None
+            else ()
+        )
 
         def _logical(name: str) -> str | None:
             for pre in ("core_model.", "unimodel.", "module.", ""):
@@ -1467,10 +1778,32 @@ class UnifiedModelVLLMWrapper(nn.Module):
         print(f"[ISOEXEC-ISOEXEC] load_weights: {n} logical tensors copied (weight sync)", flush=True)
         return self._param_names()
 
+    # -- scoring ----------------------------------------------------------------------------------------------
+    def compute_logprobs(self, logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0):
+        """``logprobs.log_softmax`` over ``logits / T``, through whichever tier holds the stage."""
+        return self.surface.log_probs(logits_fp32, targets, temperature)
+
+    @property
+    def engagement_source(self):
+        """The ``(op, impl)`` source check 6's census is keyed on -- the table, or the tree's records.
+
+        ``checks/engagement.py`` takes either, and which one this process has is the model tier's
+        answer, so it is asked of the surface rather than read off an attribute one tier does not
+        set. The records are re-walked here rather than kept from install: the census reads LIVE
+        counters keyed on the pairs, and a pair list held since install could only ever be the same
+        list or a stale one.
+        """
+        return self.surface.engagement_source()
+
     # -- report material -----------------------------------------------------------------------------------
     def describe(self) -> dict:
         return {
             "arch": self.ARCH,
+            # Which MODEL TIER ran, and -- on the component tier -- which model folder it was built
+            # from. The tier alone is half an answer to "what is this composition": the folder is
+            # what a deployment declared and what a reader opens.
+            "model_tier": self.surface.tier,
+            "component_model": self.component_model,
             "run_config": {
                 "profile_variant": self.run_config.profile_variant,
                 "precision_variant": self.run_config.precision_variant,
@@ -1486,10 +1819,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
             },
             "bound": getattr(self, "bound", None),
             "vocab": {"vocab_size": self.cfg.vocab, "padded_vocab_size": self.cfg.padded_vocab},
+            # The logical tensor count of the WHOLE model, as this tier reads it: a ``ModelConfig``
+            # fold on one side, the modules that registered the parameters on the other.
+            "inventory": len(self.surface.table),
             # What this host will hand a peer, in place of the contract identities that used to be
             # reported here: the digests it resolved, which are what the peer compares.
             "checks": _checks_receipt(self),
-            "table": self.table.describe(),
+            "table": self.surface.ops_report(),
             "attention": self.attention_binding.describe(),
             "state": self.state_binding.describe(),
             "sampler_pins": self.sampler_pins,
@@ -1562,6 +1898,11 @@ __all__ = [
     "read_hf_config_dict",
     "model_config_for",
     "install_refusals",
+    "component_tier_refusals",
+    "ENGINE_PROVIDER",
+    "gdn_core_resolution",
+    "SLICE_IMPL",
+    "engine_resolution",
     "PROCESSED_LOGPROBS_MODES",
     "ADMITTED_LOGPROBS_MODE",
     "AUX_HIDDEN_STATE_SPEC_METHODS",

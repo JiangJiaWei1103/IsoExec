@@ -18,8 +18,8 @@ from contextlib import nullcontext
 import torch
 import torch.distributed as dist
 
-from isoexec.common.bindings import OpBinding
-from isoexec.common.moe.routing import RoutingResult
+from isoexec.core.bindings import OpBinding
+from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.ops.moe.moe_sm90 import ops
 from isoexec.ops.moe.moe_sm90.integration import expert_mlp
 from isoexec.ops.moe.moe_sm90.moe_combine_backward import fused_combine

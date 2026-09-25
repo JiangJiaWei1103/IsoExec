@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from isoexec.common.moe.routing import RoutingResult
+from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.ops.moe.moe_sm90 import ops
 from isoexec.ops.moe.moe_sm90.integration import _Experts, expert_mlp
 

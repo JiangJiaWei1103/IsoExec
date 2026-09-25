@@ -18,7 +18,7 @@ from typing import Callable
 
 import torch
 
-from .bindings import OpTable
+from ..core.bindings import OpTable
 
 MM = "mm"
 ROW_PARALLEL = "collectives.row_parallel"
@@ -27,10 +27,19 @@ TREE_ALL_REDUCE = "collectives.tree_all_reduce"
 
 
 def row_parallel_fn(table: OpTable) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """The callable a ROW-parallel projection site (o_proj, fc2) runs: ``collectives.row_parallel``
-    when the host bound it -- the contracted K-reduction ``shard()`` installs at TP>1 and the eager
-    host binds at TP=1 -- else plain ``mm``."""
-    return table[ROW_PARALLEL].fn if ROW_PARALLEL in table else table[MM].fn
+    """The callable a ROW-parallel projection site (o_proj, fc2) runs: ``collectives.row_parallel``,
+    and nothing else.
+
+    This used to fall through to ``mm`` when the table bound no ``collectives.row_parallel``. The two
+    are DIFFERENT FUNCTIONS -- ``mm`` is one fp32 accumulation over the whole K, the row-parallel
+    reduction is the placement's fixed leaf tree with a rounding at every leaf boundary; measured on
+    an H100 at the 9B o_proj they disagree in 41.4% of bf16 elements (see
+    ``ops/collectives/reference.py::ref_row_parallel``). The fallback therefore substituted one
+    function for another with no record anywhere that it had happened, which is exactly the silent arithmetic
+    swap this project refuses everywhere else. An unbound op id is a composition that has not been
+    stated; it raises ``UnboundOpError`` here rather than being guessed.
+    """
+    return table[ROW_PARALLEL].fn
 
 
 def packed_view(*weights: torch.Tensor) -> torch.Tensor:

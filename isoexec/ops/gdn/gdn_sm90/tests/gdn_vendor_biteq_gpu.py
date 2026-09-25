@@ -1,11 +1,11 @@
 """The bitwise gate that licenses the vendored GDN kernels: our copies == vLLM's, on REAL shapes.
 
 kernel-ownership.md 5.4: *"Vendor the FLA GDN kernels and `causal_conv1d` into `ops/gdn/gdn_sm90/`,
-`ops/conv/conv_sm90/`, same discipline."* The discipline of 2a is *"copy with provenance and gate bitwise
+`ops/gdn/conv_sm90/`, same discipline."* The discipline of 2a is *"copy with provenance and gate bitwise
 against upstream, never invent new numerics"*. This is that gate, and while it is green, replacing
 vLLM's kernel objects with ours cannot move a single bit of any recorded evidence.
 
-ONE FILE FOR TWO VENDORED TREES. `ops/gdn/gdn_sm90/vendored_fla` and `ops/conv/conv_sm90/vendored` are one work item
+ONE FILE FOR TWO VENDORED TREES. `ops/gdn/gdn_sm90/vendored_fla` and `ops/gdn/conv_sm90/vendored` are one work item
 in the design and one composition at run time -- `conv.short` feeds `gdn.core` in the same forward,
 on head counts derived from the same config -- so they share the geometry table and are gated
 together. Splitting them would duplicate that table, which is the thing most likely to drift.
@@ -50,7 +50,7 @@ import torch
 # Both trees, side by side. The upstream half is the whole point of this file, and is the `gate`
 # category of the runtime-import ledger: a test that binds upstream deliberately, to prove our
 # numerics equal upstream's bitwise. It is more necessary after vendoring, not less.
-from isoexec.ops.conv.conv_sm90.vendored import causal_conv1d as V_CONV
+from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as V_CONV
 from isoexec.ops.gdn.gdn_sm90 import vendored_fla as _VF  # noqa: F401  (package marker)
 from isoexec.ops.gdn.gdn_sm90.gdn_batch_invariant import pin_fla_autotune_configs
 from isoexec.ops.gdn.gdn_sm90.vendored_fla import chunk as V_chunk

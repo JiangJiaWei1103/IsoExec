@@ -110,7 +110,7 @@ def test_the_two_bindings_resolve_into_our_tree():
     """
     table = trainer_op_table(tiny_configs()["tiny_moe"])
     rope, gate = table["rope.apply"], table["attention.gate"]
-    assert rope.fn.__module__.endswith("ops.rope.rope_sm90.rope_reference")
+    assert rope.fn.__module__.endswith("ops.attention.rope_sm90.rope_reference")
     assert gate.fn.__module__.endswith("ops.attention.attention_gate")
     assert rope.impl_id == "eager"
     assert gate.impl_id == "compiled_sigmoid_gate_fp32", "the vendored gate's impl id must not name mcore"

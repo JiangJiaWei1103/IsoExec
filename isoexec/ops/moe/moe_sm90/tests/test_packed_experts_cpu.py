@@ -41,9 +41,7 @@ from isoexec.common import (  # noqa: E402
     build_unified_model,
     make_sequence_context,
 )
-from isoexec.common.reference import (  # noqa: E402
-    reference_table,
-)
+from isoexec.ops.reference import reference_table  # noqa: E402
 from isoexec.models.qwen3_5_35b_a3b import (  # noqa: E402
     tiny_configs,
 )

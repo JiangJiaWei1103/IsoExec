@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from isoexec.common import build_unified_model
-from isoexec.common.reference import reference_table
+from isoexec.ops.reference import reference_table
 from isoexec.common.vocabulary import LogicalTensor, ties_for
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.runtimes.megatron import (
@@ -293,8 +293,7 @@ def test_stage_rows_pp2_tp2_meta_plan(tiny):
     import torch.nn as nn
 
     from isoexec.common import build_unified_model
-    from isoexec.common.bindings import OpBinding
-    from isoexec.common.linear import MM, ROW_PARALLEL
+    from isoexec.core.bindings import OpBinding
     from isoexec.common.vocabulary import sub_tensor_table
     from isoexec.runtimes.parallel import (
         StageRows,
@@ -313,7 +312,8 @@ def test_stage_rows_pp2_tp2_meta_plan(tiny):
             ),
             "moe.expert_mlp": OpBinding(lambda x, r, gu, d, *, n_leaves=8: _em(x, r, gu, d), "ref_experts|seam"),
             "logprobs.log_softmax": OpBinding(lambda lg, tg, T, *, group=None: _ls(lg, tg, T), "ref_lsm|seam"),
-            ROW_PARALLEL: OpBinding(_t[MM].fn, "ref_row_parallel", pins={"leaves": 8, "leaf_dtype": "bf16"}),
+            # `collectives.row_parallel` comes from the reference table's own leaf-tree binding,
+            # with its leaves/leaf_dtype pins; it no longer needs an ref_mm stand-in here.
         }
     )
     _GROUP = object()

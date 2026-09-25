@@ -7,6 +7,7 @@ from typing import Any, Mapping
 
 import torch
 
+from ...ops.attention.spec import KV_DTYPE
 from ...ops.attention.paged_kv import split_paged_kv_cache
 
 from ...common.state import gdn_state_specs
@@ -24,9 +25,6 @@ from ...schema import (
 
 # The engine cases this host serves (design 04 section 2 item 5).
 ENGINE_CASES: tuple[str, str] = ("engine_prefill", "engine_decode")
-
-# A36: the kv_dtype pin on attention.core.* -- bf16 near-term; the binding refuses anything else.
-KV_DTYPE = "bf16"
 
 
 class BindingError(RuntimeError):
@@ -297,11 +295,9 @@ class PagedAttentionBinding:
     """Run attention against vLLM's paged KV cache."""
 
     impl_id = "torch_varlen_fa3_ns1_paged"
+    #: Report material only: the impl declares no inputs, so none of this enters the digest.
     pins = {
         "kernel": "torch.nn.attention.varlen.varlen_attn_out",
-        "num_splits": 1,
-        "flash_impl": "FA3",
-        "kv_dtype": KV_DTYPE,
         "backend": "CUSTOM",
         "window": "(-1, 0)",
     }

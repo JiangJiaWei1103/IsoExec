@@ -6,7 +6,8 @@ from .bindings import BindingError, TorchVarlenOverSGLangKV
 class LatentSGLangBinding(TorchVarlenOverSGLangKV):
     """Reuse host metadata translation while retaining one latent cache row/token."""
     impl_id = "fa3_absorbed_ns1"
-    pins = {"num_splits": 1, "flash_impl": "FA3", "kv_dtype": "bf16", "kv_layout": "sglang_latent_pool"}
+    #: Report material only: the impl declares no inputs, so none of this enters the digest.
+    pins = {"kv_layout": "sglang_latent_pool"}
 
     def __init__(self):
         super().__init__()
@@ -24,8 +25,8 @@ class LatentSGLangBinding(TorchVarlenOverSGLangKV):
               f'{len(self._initialized_latent)} layers, {cleared_bytes} bytes', flush=True)
 
     def run_mla(self, q_nope, q_pe, c, k_pe, uk, uv, seq, scale, *, layer_ref):
-        from ...ops.mla.absorbed import absorb_query, absorbed_kernel, unabsorb_output
-        from ...ops.mla.fa3 import flash_attn_paged
+        from ...ops.attention.mla_absorbed import absorb_query, absorbed_kernel, unabsorb_output
+        from ...ops.attention.mla_fa3 import flash_attn_paged
         st, table, cu_q, lengths, maximum = self._geometry(q_nope.device)
         if self._page_size % 16:
             raise BindingError('SGLang absorbed MLA requires a page size divisible by 16')

@@ -11,9 +11,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from isoexec.common.bindings import OpBinding
-from isoexec.common.moe.layer import ExpertOutputs
-from isoexec.common.moe.routing import RoutingResult
+from isoexec.core.bindings import OpBinding
+from isoexec.ops.moe.carriers import ExpertOutputs
+from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
 

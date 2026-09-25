@@ -14,9 +14,9 @@ import inspect
 import pytest
 import torch
 
-from isoexec.common.bindings import OpBinding
-from isoexec.common.moe.layer import ExpertOutputs
-from isoexec.common.moe.routing import RoutingResult
+from isoexec.core.bindings import OpBinding
+from isoexec.ops.moe.carriers import ExpertOutputs
+from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.runtimes import parallel as P
 from isoexec.runtimes.eager.host import trainer_op_table
@@ -50,7 +50,9 @@ def test_engine_table_at_tp2_defers_both_trees_to_the_combine():
     c = sharded["moe.combine"]
     assert c.impl_id == "pik_leaf_tree" and c.pins["tree_site"] == "owner_combine" and c.pins["etp"] == 2
     assert c.pins["seams"] == (P.SEAM_OWNER_GROUP,)
-    assert c.pins["order"] == "ascending_expert" and c.pins["accum"] == "fp32"  # the contract's pins survive
+    # The combine's order and accumulator are the kernel's, implied by the impl id, so the seam
+    # adds its keys to a binding that restates neither.
+    assert "order" not in c.pins and "accum" not in c.pins
     e = sharded["moe.expert_mlp"]
     assert e.impl_id == eng["moe.expert_mlp"].impl_id and e.pins["cross_rank_tree"] == "owner_combine"
     assert e.pins["fc2_leaves_local"] == 4 and e.pins["etp"] == 2  # G=8 leaves, 4 per rank at TP=2

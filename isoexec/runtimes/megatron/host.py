@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import torch
@@ -22,11 +23,11 @@ from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 from ...checks.handshake import attach, state_for
 from ...common import OpTable, Stack, build_unified_model
 from ...common.stack import positions_from_cu_seqlens
-from ...common.vocabulary import sub_tensor_table, ties_for
+from ...common.vocabulary import LogicalTensor, sub_tensor_table, ties_for
 from ...models import precision_for
 from ...models.precision import DEFAULT_VARIANT
 from ...schema import GDN as GdnSpec
-from ...schema import Attn, MLA, ModelConfig, SequenceContext, decoder_rows
+from ...schema import Attn, MLA, ModelConfig, SequenceContext, TieDecl, decoder_rows
 from .checkpoint import (
     HostTopology,
     build_sharded_state_dict,
@@ -273,6 +274,92 @@ def _note_sequence_parallel(stage, *, T: int, T_stream: int, tp: int, rank: int)
     )
 
 
+@dataclass(frozen=True)
+class StageSurface:
+    """What this stage module needs of the logical model, stated once per model tier.
+
+    ``common.Stack`` and an ``isoexec.nn`` model are the same model expressed in two tiers, and the
+    stage module below touches them at exactly seven places: four calls on the forward path and
+    three facts about the tensors. The two tiers agree on the four calls' MEANING and disagree about
+    three of their names, and they answer the three facts through different doors -- a
+    ``ModelConfig`` fold on one side, the modules that registered the parameters on the other. This
+    states both, per tier, in one object, so the stage module reads one surface and no line of it
+    asks which tier it is on.
+
+    Written as a record of bound callables rather than as an ABC the two tiers implement, because
+    ``Stack`` is not ours to change and an ``isoexec.nn`` model is a model folder's own ``nn.Module``
+    -- neither can be made to inherit anything, and a base class nobody inherits is an adapter with
+    ceremony. :func:`stack_surface` and :func:`component_surface` are the two adapters, and they are
+    four lines each.
+    """
+
+    #: The carrier ``ModelConfig``: mcore geometry, the state-dict fold, the precision variant.
+    #: Both tiers take it from the caller's ``models.config_for(path)``; an ``isoexec.nn`` model's
+    #: own ``cfg`` is its family config and is NOT this.
+    cfg: ModelConfig
+    #: ``{logical FQN: LogicalTensor}`` at GLOBAL shape, over the WHOLE model (not this stage).
+    table: Mapping[str, LogicalTensor]
+    #: The checkpoint ties -- one Parameter under two names -- as the checkpoint writer needs them.
+    ties: tuple[TieDecl, ...]
+    #: ``[T] int64 token ids -> [T, H]``, vocabulary-parallel at TP>1.
+    embed_input_ids: Callable[[torch.Tensor], torch.Tensor]
+    #: The final-norm STAGE alone, applied on the head stage only.
+    final_norm: Callable[[torch.Tensor], torch.Tensor]
+    #: The RAW head GEMM in the binding's declared out dtype -- never the trimmed fp32 logits.
+    head_output: Callable[[torch.Tensor], torch.Tensor]
+    #: ``logprobs.log_softmax`` over ``logits / T``, before any restriction a sampler applies.
+    log_probs: Callable[..., torch.Tensor]
+
+
+def stack_surface(unified: Stack) -> StageSurface:
+    """The stage surface of a ``common.Stack`` -- the incumbent, whose names this surface took."""
+    return StageSurface(
+        cfg=unified.cfg,
+        table=sub_tensor_table(unified.cfg),
+        ties=tuple(ties_for(unified.cfg)),
+        embed_input_ids=unified.embed_input_ids,
+        final_norm=unified.final_norm,
+        head_output=unified.head_output,
+        log_probs=unified.compute_logprobs,
+    )
+
+
+def component_surface(model: nn.Module, *, cfg: ModelConfig, inventory) -> StageSurface:
+    """The stage surface of an ``isoexec.nn`` model.
+
+    ``inventory`` is the one this model's tensors were read off BEFORE ``nn.place`` and before the
+    pipeline cut, which is the only moment it describes the whole model: placement prunes the
+    experts other EP ranks own and the cut drops other stages' rows, and the checkpoint writer needs
+    the global picture to say where a local shard sits inside it.
+
+    The head is reached as ``lm.head.head_output`` and not as the model's ``compute_logits``. They
+    are not the same call: ``compute_logits`` additionally runs ``lm_head_slice``, casts to fp32 and
+    trims the padding columns, which is what a scoring caller wants and what this stage does
+    itself, one line further on, under the host's ``fp32_output`` policy.
+    """
+    return StageSurface(
+        cfg=cfg,
+        table=dict(inventory.tensors),
+        ties=tuple(inventory.ties),
+        embed_input_ids=model.embed_input_ids,
+        final_norm=model.final_norm,
+        head_output=model.lm.head.head_output if model.lm.head is not None else _no_head(model),
+        log_probs=model.log_probs,
+    )
+
+
+def _no_head(model: nn.Module) -> Callable[[torch.Tensor], torch.Tensor]:
+    """The head call of a stage that holds no head: a refusal naming the stage, never ``None``."""
+
+    def refuse(_hidden: torch.Tensor) -> torch.Tensor:
+        raise HostInstallError(
+            f"{type(model).__name__}: this pipeline stage holds no output head (post_process is False), "
+            f"so head_output is not a call it can serve"
+        )
+
+    return refuse
+
+
 class IsoExecModel(MegatronModule):
     """One pipeline stage of the unified model, speaking the mcore stage-module ABI."""
 
@@ -292,6 +379,7 @@ class IsoExecModel(MegatronModule):
         recompute_span: int = 1,
         vp_stage: int | None = None,
         pg_collection: Any = None,
+        surface: StageSurface | None = None,
     ) -> None:
         super().__init__(config=config)
         if vp_stage is not None:
@@ -310,7 +398,8 @@ class IsoExecModel(MegatronModule):
         self.vp_stage = None
         self.pg_collection = pg_collection
         self.topo = topo
-        self.model_cfg: ModelConfig = unified.cfg
+        self.surface = stack_surface(unified) if surface is None else surface
+        self.model_cfg: ModelConfig = self.surface.cfg
         self.input_tensor: torch.Tensor | None = None
         self.last_aux: dict = {}
         self.recompute = bool(recompute)
@@ -321,10 +410,10 @@ class IsoExecModel(MegatronModule):
         self.mtp_embed_replica = getattr(unified, "mtp_embed_replica", None)
         self.lm = unified.lm
         self.mtp = unified.mtp
-        self.hidden_size = int(unified.cfg.hidden)
-        self.table = sub_tensor_table(unified.cfg)
+        self.hidden_size = int(self.surface.cfg.hidden)
+        self.table = self.surface.table
         # A40 -- tied embedding / head from the TieDecls
-        roles = tie_roles(ties_for(unified.cfg))
+        roles = tie_roles(self.surface.ties)
         self.share_embeddings_and_output_weights = "lm.embed.weight" in roles and "lm.head.weight" in roles
         if self.share_embeddings_and_output_weights and (self.pre_process != self.post_process):
             raise HostInstallError(
@@ -353,7 +442,7 @@ class IsoExecModel(MegatronModule):
         """Expose the unified model's logprob computation through the stage module."""
         if not self.post_process:
             raise RuntimeError("compute_logprobs is a last-stage operation (no head on this stage)")
-        return self.unified.compute_logprobs(logits_fp32, targets, temperature)
+        return self.surface.log_probs(logits_fp32, targets, temperature)
 
     def compute_full_logprobs_for_check(
         self, logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
@@ -404,7 +493,7 @@ class IsoExecModel(MegatronModule):
             dict(self.named_parameters()),
             self.table,
             self.topo,
-            ties=ties_for(self.model_cfg),
+            ties=self.surface.ties,
             # the MTP embedding replica is a replica by POSITION, not by declaration: replica_id
             # (1, 0, dp), which `is_main_replica` rejects, so it is read on load and never written.
             extra_replicas=() if self.mtp_embed_replica is None else (MTP_EMBED_REPLICA,),
@@ -572,7 +661,7 @@ class IsoExecModel(MegatronModule):
             if decoder_input is not None:
                 h = decoder_input.reshape(T, H)  # FULL length by definition, also under SP
             else:
-                h = self.unified.embed_input_ids(seq.input_ids)
+                h = self.surface.embed_input_ids(seq.input_ids)
             if sp:
                 # Scatter the first-stage residual stream exactly once, regardless of its input source.
                 h = self._sp_scatter_fn(placement)(h)
@@ -593,8 +682,8 @@ class IsoExecModel(MegatronModule):
         if not self.post_process:
             out = h.view(T_stream, 1, H)
             return make_viewless_tensor(out, requires_grad=True, keep_graph=True)
-        h = self.unified.final_norm(h)
-        raw = self.unified.head_output(h)  # [T, V] in the head binding's declared out dtype
+        h = self.surface.final_norm(h)
+        raw = self.surface.head_output(h)  # [T, V] in the head binding's declared out dtype
         logits = raw if fp32_output is False else raw.to(torch.float32)
         return make_viewless_tensor(logits.unsqueeze(0), requires_grad=True, keep_graph=True)
 
@@ -609,6 +698,47 @@ def megatron_trainer_op_table(cfg: ModelConfig) -> OpTable:
     if not eager_host._INSTALLED:
         raise HostInstallError("call runtimes.eager.host.install_trainer_kernels(model_path) first, or pass an OpTable")
     return eager_host.trainer_op_table(cfg)
+
+
+def require_trainer_kernel_installs() -> None:
+    """Refuse a COMPONENT-tier build whose forward would reach kernels this process never installed.
+
+    The incumbent tier gets this refusal for free, from the line above: it cannot be built without
+    an ``OpTable``, and the only table this host builds is the one that refuses when
+    ``install_trainer_kernels`` has not run. The component tier consults no table -- ``nn.place`` is
+    its one resolution walk -- so that refusal simply stopped happening, and what took its place was
+    ``conv.short`` refusing MID-FORWARD, after the checkpoint is resident and the optimizer is
+    built. Same requirement, same process-wide install, stated where the incumbent states it.
+
+    IT REFUSES AND DOES NOT INSTALL, deliberately, for two reasons:
+
+    * ``install_trainer_kernels`` is the ONE per-process install point (``ops/_dispatch``,
+      ``runtimes/eager/__init__``), and half of what it does is ``setdefault`` the production flag
+      set that import-time readers -- the fla shim, the GDN kernels -- have ALREADY read by the time
+      a caller has constructed the ``isoexec.nn`` model it hands to this host. Installing here would
+      apply that env too late to some of its readers and silently compose a different model than the
+      launcher asked for, which is the one class of defect this system exists to make impossible.
+    * A build function that acquires process-wide side effects makes the install point two.
+
+    Scoped to a real accelerator by :func:`~isoexec.core.arch.is_accelerator_arch`, read off the
+    attribute ``nn.place`` itself resolves against (``ops/_dispatch.ARCH``, see ``nn/_resolve``).
+    On the non-accelerator arch nothing is selected, nothing is rebound, and
+    ``install_trainer_kernels`` itself refuses -- so a reference-composition build pinned to that
+    arch owes nothing, exactly as the incumbent tier's ``table=reference_table()`` owes nothing.
+    """
+    from ...core.arch import is_accelerator_arch
+    from ...ops import _dispatch
+    from ..eager import host as eager_host
+
+    if eager_host._INSTALLED or not is_accelerator_arch(_dispatch.ARCH):
+        return
+    raise HostInstallError(
+        f"component_model= on arch {_dispatch.ARCH!r}: this process has not run "
+        "runtimes.eager.host.install_trainer_kernels(model_path), so the kernels the placed tree "
+        "resolves are bound under impl ids nothing installed and the forward would refuse mid-run "
+        "(conv.short first). Call it -- or api.register('megatron', model=<checkpoint dir>) -- "
+        "before building. The incumbent tier is refused the same way, by megatron_trainer_op_table."
+    )
 
 
 def _nccl_channel_caps(placement) -> dict[str, int]:
@@ -660,6 +790,37 @@ def install_mtp_embedding_replica(unified: Stack, placement, device, *, trainabl
     return embed.weight
 
 
+def install_component_mtp_embedding_replica(
+    model: nn.Module, placement, device, *, trainable: bool, table: Mapping[str, LogicalTensor]
+) -> torch.Tensor:
+    """:func:`install_mtp_embedding_replica` for an ``isoexec.nn`` model.
+
+    The replica is a real :class:`~isoexec.nn.Embedding` and it is PLACED, not merely allocated: it
+    lives at ``lm.embed`` on the head stage, mcore's embedding-group all-reduce writes the owner's
+    bytes into it, and the MTP row that reads it reads it through the same vocabulary-parallel seam
+    the first stage's embedding uses. An unplaced module there would resolve no ``embed.lookup`` and
+    refuse mid-forward at a site the peer comparison reports as installed.
+    """
+    from ...nn import Embedding, place
+    from ..parallel import plan_tensors
+
+    if model.lm.embed is not None:
+        raise HostInstallError("the MTP embedding replica is already installed on this stage")
+    row = table[MTP_EMBED_REPLICA]
+    spec = plan_tensors({MTP_EMBED_REPLICA: row}, placement, row_kinds={}, expert_counts={})[MTP_EMBED_REPLICA]
+    embed = Embedding(vocab=row.shape[0], hidden=row.shape[1], device="meta")
+    place(embed, placement, prefix="lm.embed")
+    # Allocated ZEROED and directly on the device, exactly as `install_mtp_embedding_replica` does:
+    # the replica's whole initial value is zero (the embedding-group SUM below is what writes the
+    # owner's bytes into it), so there is no meta stage to materialize and this is not a build path
+    # that could lose an expert-packing hook it has no experts for.
+    embed._parameters["weight"] = nn.Parameter(
+        torch.zeros(spec.local_shape, dtype=embed.weight.dtype, device=device), requires_grad=bool(trainable)
+    )
+    model.lm.embed = embed
+    return embed.weight
+
+
 def sync_mtp_embedding_replica(weight: torch.Tensor, embd_group) -> bool:
     """mcore's own init step (``language_module.py:294-297``): SUM over the embedding group, whose
     members are the pipeline-first stage (holding the real bytes) and the head/MTP stage (holding
@@ -693,8 +854,37 @@ def _build_megatron_host_model(
     precision_variant: str = DEFAULT_VARIANT,
     scoring: str = "contracted",
     checks: bool = True,
+    component_model: nn.Module | None = None,
 ) -> IsoExecModel:
-    """Build, shard, load, and annotate this rank's Megatron pipeline stage."""
+    """Build, shard, load, and annotate this rank's Megatron pipeline stage.
+
+    ``component_model`` selects the MODEL TIER and nothing else. Left ``None``, this builds the
+    incumbent ``common.Stack`` from ``cfg`` and an ``OpTable``. Given an UNPLACED, meta-constructed
+    ``isoexec.nn`` model -- a model folder's own ``nn.Module``, e.g.
+    ``models.qwen3_5_35b_experimental.Model(family_cfg)`` -- this shards and places THAT instead,
+    and the stage module, the mcore carrier config, the checkpoint writer, the DDP wrap and the
+    optimizer see the same surface either way (:class:`StageSurface`).
+
+    ``cfg`` is still required on the component path and is not redundant with the model. It is the
+    CARRIER config: ``make_transformer_config`` derives the ``TransformerConfig`` mcore's schedule
+    and DDP read from it, ``stage_rows`` cuts the pipeline by it, and ``precision_for`` resolves the
+    published variant against it. What it no longer does on that path is say what the model IS --
+    the tensors, their axes and the resolved ops are read off the tree.
+
+    ``table`` is unused on the component path and refused rather than ignored: the component tier
+    resolves through ``nn.place``, and an ``OpTable`` handed in beside it would be a composition
+    nothing consults, silently.
+    """
+    if component_model is not None and table is not None:
+        raise HostInstallError(
+            "component_model= and table= name two compositions: the component tier resolves every op "
+            "through nn.place (the one resolution walk) and consults no OpTable, so a table passed "
+            "beside it would be ignored rather than honoured"
+        )
+    if component_model is not None:
+        # First, before the carrier config and long before the checkpoint: the incumbent tier's
+        # `megatron_trainer_op_table` refusal, stated for a tier that builds no table.
+        require_trainer_kernel_installs()
     if micro_batch_size != 1:
         raise HostInstallError(
             f"micro_batch_size={micro_batch_size}: the [s, b, h] <-> [T, h] flatten is a free view only at b=1"
@@ -748,20 +938,33 @@ def _build_megatron_host_model(
     tcfg = make_transformer_config(cfg, topo, carrier_dtype=carrier_dtype)
     offset, count = stage_rows(tcfg, topo)
 
-    if table is None:
-        table = megatron_trainer_op_table(cfg)
-    from ..parallel import StageRows, shard, trivial_placement
+    from ..parallel import ShardError, StageRows, shard, shard_component, trivial_placement
 
-    unified = build_unified_model(cfg, table)  # meta, full logical shapes, zero bytes
-    _slice_stage(unified, offset, count, pre, post)
-    # Use the same build and sharding path at every placement.
-    unified = shard(
-        unified,
-        placement if placement is not None else trivial_placement(side="trainer"),
-        device=device,
-        weights=weights,
-        stage_rows=StageRows(range(offset, offset + count), pre, post),
-    )
+    live = placement if placement is not None else trivial_placement(side="trainer")
+    rows = StageRows(range(offset, offset + count), pre, post)
+    if component_model is None:
+        if table is None:
+            table = megatron_trainer_op_table(cfg)
+        unified = build_unified_model(cfg, table)  # meta, full logical shapes, zero bytes
+        _slice_stage(unified, offset, count, pre, post)
+        # Use the same build and sharding path at every placement.
+        unified = shard(unified, live, device=device, weights=weights, stage_rows=rows)
+        surface = stack_surface(unified)
+        config_snapshot = None
+    else:
+        from ...checks.config import config_snapshot as _snapshot
+        from ...nn import inventory as _inventory
+
+        # Both are taken of the WHOLE meta tree, before `shard_component` places and cuts it:
+        # placement prunes the experts other EP ranks own and the cut drops the other stages' rows,
+        # so either read afterwards would describe this rank's model rather than the model.
+        config_snapshot = _snapshot(component_model)
+        whole = _inventory(component_model)
+        try:
+            unified = shard_component(component_model, live, device=device, weights=weights, stage_rows=rows)
+        except ShardError as exc:
+            raise HostInstallError(str(exc)) from exc
+        surface = component_surface(unified, cfg=cfg, inventory=whole)
     unified.load_report = {k: v for k, v in unified.shard_report.items() if k != "ignored_hf_keys"}
     if freeze_mtp:
         # Freeze unused MTP rows so DDP does not wait for gradients they cannot produce.
@@ -773,12 +976,12 @@ def _build_megatron_host_model(
     if bool(cfg.mtp) and topo.pp_size > 1:
         holds_replica = needs_mtp_embedding_replica(cfg, pp_size=topo.pp_size, pre_process=pre)
         if holds_replica:
-            w = install_mtp_embedding_replica(
-                unified,
-                placement if placement is not None else trivial_placement(side="trainer"),
-                device,
-                trainable=not freeze_mtp,
-            )
+            if component_model is None:
+                w = install_mtp_embedding_replica(unified, live, device, trainable=not freeze_mtp)
+            else:
+                w = install_component_mtp_embedding_replica(
+                    unified, live, device, trainable=not freeze_mtp, table=surface.table
+                )
             replicas = (MTP_EMBED_REPLICA,)
         else:
             w = unified.lm.embed.weight  # the OWNER, on the pipeline-first stage
@@ -808,20 +1011,29 @@ def _build_megatron_host_model(
         recompute=recompute,
         recompute_span=recompute_span,
         pg_collection=pg_collection,
+        surface=surface,
     )
     model.param_attributes = stamp_param_attributes(
-        dict(model.named_parameters()), model.table, topo, ties=ties_for(cfg), extra_replicas=replicas
+        dict(model.named_parameters()), model.table, topo, ties=surface.ties, extra_replicas=replicas
     )
     model.load_report = unified.load_report
     model.stage = {"offset": offset, "count": count, "pre_process": pre, "post_process": post}
     # Attach checks after sharding and rebinding have resolved the final operator table.
     if checks:
+        # The two forms of `state_for`, one per tier: a composition READ off an assembled OpTable,
+        # or one read off the placed tree beside the snapshot taken before it was placed. They fold
+        # to the same records and therefore to the same execution digest; what differs is where the
+        # composition was read, and a call that named both would describe two models.
+        composition = (
+            dict(cfg=cfg, table=model.unified.ops)
+            if component_model is None
+            else dict(model=model.unified, config=config_snapshot)
+        )
         attach(
             model,
             state_for(
                 host="megatron",
-                cfg=cfg,
-                table=model.unified.ops,
+                **composition,
                 precision=precision_for(cfg, precision_variant),
                 scoring=scoring,
                 placement=placement,
@@ -1114,8 +1326,12 @@ __all__ = [
     "lint_parameter_names",
     "stage_rows",
     "MTP_EMBED_REPLICA",
+    "StageSurface",
+    "stack_surface",
+    "component_surface",
     "needs_mtp_embedding_replica",
     "install_mtp_embedding_replica",
+    "install_component_mtp_embedding_replica",
     "sync_mtp_embedding_replica",
     "PG_COLLECTION_FIELDS",
     "mpu_process_groups",
@@ -1128,6 +1344,7 @@ __all__ = [
     "leaf_fp32_optimizer_shards",
     "wrap_ddp_and_optimizer",
     "megatron_trainer_op_table",
+    "require_trainer_kernel_installs",
     "ParticipationMonitor",
     "rng_tracker_initialized",
 ]

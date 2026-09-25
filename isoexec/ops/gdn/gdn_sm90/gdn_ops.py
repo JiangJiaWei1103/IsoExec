@@ -1000,7 +1000,7 @@ class _GdnNativeConvAutograd(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, cu_seqlens, activation):
         # x [T, D] packed; one varlen kernel launch for the whole batch.
-        from ...conv.conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
+        from ..conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
         from .packed_meta_cache import causal_conv1d_metadata
 
         with torch.no_grad():

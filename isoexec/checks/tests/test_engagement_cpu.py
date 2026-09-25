@@ -11,7 +11,7 @@ import pytest
 
 from isoexec.checks import Refusal
 from isoexec.checks import engagement as eng
-from isoexec.common.bindings import OpBinding, OpTable
+from isoexec.core.bindings import OpBinding, OpTable
 from isoexec.core.registry_build import build_registry
 
 
@@ -21,6 +21,7 @@ def _fn(x, *a, **k):
 
 def test_every_census_entry_names_a_registered_op_and_impl():
     registry = build_registry()
+    assert eng.CENSUS, "the census is empty; this proof has no subject"
     for op_id, impl_id in eng.CENSUS:
         assert registry.has_op(op_id), op_id
         assert impl_id in registry.get_op(op_id).impls, (op_id, impl_id)
@@ -43,7 +44,10 @@ def test_the_decliners_are_all_covered_or_explained():
         ("gdn.core", "cuda_recurrence_v1"),
         ("mm", "cublaslt_pinned"),
     }
-    assert set(eng.NOT_CENSUSED) == {("moe.combine", "pik_leaf_tree")}
+    assert set(eng.NOT_CENSUSED) == {
+        ("moe.combine", "pik_leaf_tree"),
+        ("collectives.row_parallel", "pik_tree"),
+    }
     assert not (set(eng.CENSUS) & set(eng.NOT_CENSUSED))
     for key, reason in eng.NOT_CENSUSED.items():
         assert len(reason) > 40, key
@@ -70,11 +74,23 @@ def test_an_op_this_config_never_reaches_owes_nothing():
 
 
 def test_a_topology_conditional_entry_owes_nothing_at_degree_one():
-    """A collective bound at TP=1 has no reduction to make; refusing it refused every single-GPU
-    gate (measured 2026-09-07, gate_vllm_engine tiny and endurance)."""
+    """An ACROSS-rank reduction bound at TP=1 has nothing to reduce across; refusing it refused
+    every single-GPU gate (measured 2026-09-07, gate_vllm_engine tiny and endurance)."""
     assert not eng.owes_engagement("collectives.tree_all_reduce", "pik_tree", {"tp": 1})
     assert eng.owes_engagement("collectives.tree_all_reduce", "pik_tree", {"tp": 4})
     assert eng.owes_engagement("logprobs.log_softmax", "sm90_online_leaf8_v1", {"tp": 1})
+
+
+def test_the_row_parallel_leaf_tree_is_not_topology_conditional():
+    """It runs at TP=1 -- the leaf tree is the whole reduction there, not a cross-rank fold.
+
+    The exemption that used to sit here waived the one kernel a single-GPU gate MOST needs to have
+    witnessed: `mm` and the leaf tree differ in 41% of bf16 elements at the 9B o_proj, so a
+    row_parallel that never served is a silently different composition, not an idle collective.
+    """
+    assert ("collectives.row_parallel", "pik_tree") not in eng.TOPOLOGY_CONDITIONAL
+    assert eng.owes_engagement("collectives.row_parallel", "pik_tree", {"tp": 1})
+    assert eng.owes_engagement("collectives.row_parallel", "pik_tree", {"tp": 8})
 
 
 def test_an_unbound_impl_owes_nothing():

@@ -115,6 +115,11 @@ def _numerics_env_reads() -> dict[str, list[str]]:
 def test_every_numerics_env_read_is_classified():
     table = set(flags.NUMERICS_SWITCHES) | set(flags.SIDE_LOCAL_SWITCHES)
     reads = _numerics_env_reads()
+    # `os.walk` over a root that does not exist yields nothing and raises nothing, so a package
+    # move or a renamed root would empty this scan silently -- and this test is the only thing
+    # forcing a new numerics knob to be classified at all.
+    assert reads, "the numerics env scan found no reads; the scan is broken, not the tree clean"
+    assert table, "neither switch table names a key; there is nothing to classify against"
     unclassified = {key: sites for key, sites in sorted(reads.items()) if key not in table}
     assert not unclassified, (
         "these environment keys are read on a numerics path and appear in neither "
@@ -176,6 +181,7 @@ def test_a_side_local_switch_does_not_refuse():
 
 
 def test_every_compared_switch_has_a_declared_default():
+    assert flags.NUMERICS_SWITCHES, "no compared switch; this loop asserts nothing"
     for name in flags.NUMERICS_SWITCHES:
         flag = flags.get(name)
         assert not flag.default_dynamic, name
@@ -188,5 +194,9 @@ def test_unset_and_explicit_default_compare_equal(monkeypatch):
     name = "PIK_AUTOTUNE_M_BUCKET_FLOOR"
     monkeypatch.delenv(name, raising=False)
     unset = engine_switches(host="eager")
+    # Without this the equality below is `{} == {}` the moment the fingerprint stops reporting the
+    # key, and "unset and explicit default compare equal" would be proved about a switch nobody
+    # reported.
+    assert name in unset, f"{name} is not in the switch fingerprint at all; nothing is compared"
     monkeypatch.setenv(name, "1")
     assert unset == engine_switches(host="eager")

@@ -9,7 +9,7 @@ import torch.nn as nn
 
 from ..schema import GDN as GdnSpec
 from ..schema import ModelConfig, SequenceContext
-from .bindings import TP_COPY, OpTable, UnboundOpError, identity, require
+from ..core.bindings import TP_COPY, OpTable, UnboundOpError, identity, require
 from .linear import packed_view, row_parallel_fn, split_columns
 from .norms import check_convention
 from .vocabulary import gdn_vocabulary, torch_dtype
@@ -43,7 +43,7 @@ class GDN(nn.Module):
         # fixed-tree SUM over the TP group in the backward. ``identity`` at TP=1 and on engines.
         self.tp_copy = table[TP_COPY].fn if TP_COPY in table else identity
         self.core = require(table, "gdn.core", f"{site}.core")
-        owned = table["gdn.core"].subsumes
+        owned = table["gdn.core"].owns
         self.conv = table["conv.short"].fn if "conv.short" in table else None
         if self.conv is None and "conv.short" not in owned:
             raise UnboundOpError(f"{site}.conv: op id 'conv.short' has no binding (bound: {table.op_ids()})")

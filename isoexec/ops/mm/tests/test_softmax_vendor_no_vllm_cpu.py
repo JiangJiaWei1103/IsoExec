@@ -31,7 +31,13 @@ import pathlib
 import subprocess
 import sys
 
-_REPO = pathlib.Path(__file__).resolve().parents[3]
+#: The repo ROOT -- the directory that CONTAINS the ``isoexec`` package, five levels up from
+#: ``isoexec/ops/mm/tests/``. It is the child's cwd and therefore the only thing that puts
+#: ``isoexec`` on its ``sys.path`` (``python -c`` prepends the cwd). ``parents[3]`` is the package
+#: directory, one short: the child then failed to import ``isoexec`` at all and the test read that
+#: as the router having broken, which it passed only where the parent happened to export a
+#: PYTHONPATH the child inherited.
+_REPO = pathlib.Path(__file__).resolve().parents[4]
 
 _CHILD = r'''
 import sys, types

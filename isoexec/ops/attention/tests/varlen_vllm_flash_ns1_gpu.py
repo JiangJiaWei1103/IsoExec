@@ -76,7 +76,7 @@ def _check(name, seq_lens, h_q, h_kv, d, seed, non_contig=False):
 
 
 def main():
-    activate_flash_attention_impl("FA3")  # load-bearing: the registered pin (see _register.py)
+    activate_flash_attention_impl("FA3")  # load-bearing: the registered pin (see spec.py)
     # Qwen-3.5-shaped GQA at TP8 (h_q=2, h_kv=1, d=256) plus full-rotary and decode-like rows.
     _check("prefill mix, GQA d=256", [2239, 17, 384], 2, 1, 256, 0)
     _check("decode-like rows (len 1)", [1, 1, 1, 977], 2, 1, 256, 1)

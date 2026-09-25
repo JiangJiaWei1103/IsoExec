@@ -11,6 +11,16 @@ SIDES = ("trainer", "engine")
 LEAF_DTYPES = ("bf16", "fp32")
 
 
+class ShardError(ValueError):
+    """A Placement / ShardAxis / checkpoint combination shard() refuses.
+
+    It lives beside the types its refusals are about rather than in the host that raises most of
+    them, because the placement-derived collectives in ``ops/collectives/`` refuse the same way and
+    ``ops -> runtimes`` is not an edge this tree has. One refusal type means a caller that wraps
+    ``shard()`` still catches a factory that will not wire the tree it was handed.
+    """
+
+
 @dataclass(frozen=True)
 class Axis:
     """One parallel axis on this rank: its size, this rank's position in it, and the host's
@@ -137,4 +147,4 @@ class RunConfig:
             raise ValueError("score_temperature must be finite and positive")
 
 
-__all__ = ["Axis", "LEAF_DTYPES", "Placement", "PlacementSpec", "RunConfig", "SIDES"]
+__all__ = ["Axis", "LEAF_DTYPES", "Placement", "PlacementSpec", "RunConfig", "SIDES", "ShardError"]

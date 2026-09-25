@@ -26,9 +26,7 @@ from isoexec.common import (  # noqa: E402
     MoE,
     build_unified_model,
 )
-from isoexec.common.reference import (  # noqa: E402
-    reference_table,
-)
+from isoexec.ops.reference import reference_table  # noqa: E402
 from isoexec.common.vocabulary import (  # noqa: E402
     sub_tensor_table,
     torch_dtype,
@@ -43,7 +41,14 @@ ISOEXEC = pathlib.Path(__file__).resolve().parents[4]
 #: The functions that materialize a model's storage (``Stack.to_empty``). Each MUST attach, because
 #: after ``to_empty`` the parameters exist and are final -- which is the only moment the packer can
 #: take them. Adding a row here is adding a build path; adding one WITHOUT a row fails the census.
-MATERIALIZERS: tuple[tuple[str, str], ...] = (("runtimes/parallel.py", "materialize"),)
+MATERIALIZERS: tuple[tuple[str, str], ...] = (
+    ("runtimes/parallel.py", "materialize"),
+    # The component tier's own transform (``isoexec.nn`` models). It is a MATERIALIZER and an
+    # ATTACHER at once because it composes what ``shard`` composes -- plan, place, allocate, load --
+    # without an intermediate ``materialize`` to route through: ``nn.place`` prunes the experts this
+    # rank does not hold, so the allocation has to happen after the walk rather than before it.
+    ("runtimes/parallel.py", "shard_component"),
+)
 
 #: The functions that hand a materialized model back to a caller, and therefore MUST have attached
 #: the packing hook by the time they return. ``materialize`` itself does not attach: it allocates
@@ -52,6 +57,7 @@ MATERIALIZERS: tuple[tuple[str, str], ...] = (("runtimes/parallel.py", "material
 ATTACHERS: tuple[tuple[str, str], ...] = (
     ("runtimes/parallel.py", "shard"),
     ("runtimes/parallel.py", "load"),
+    ("runtimes/parallel.py", "shard_component"),
 )
 
 #: Build entry points that do not materialize storage themselves: each must route through one of the
@@ -60,7 +66,9 @@ ATTACHERS: tuple[tuple[str, str], ...] = (
 #: TP=1/EP=1 branch that called it.
 ROUTERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("runtimes/eager/host.py", "_build_eager_model", ("shard",)),
-    ("runtimes/megatron/host.py", "_build_megatron_host_model", ("shard",)),
+    # The Megatron host builds either tier: ``shard`` for a ``common.Stack``, ``shard_component``
+    # for an ``isoexec.nn`` model. Both are listed, and both attach.
+    ("runtimes/megatron/host.py", "_build_megatron_host_model", ("shard", "shard_component")),
 )
 
 

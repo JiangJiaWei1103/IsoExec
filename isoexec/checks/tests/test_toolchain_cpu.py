@@ -26,6 +26,9 @@ def _two_sided_function_flags() -> set:
 
 
 def test_every_two_sided_function_flag_is_a_process_switch():
+    # `A - B == set()` holds when A is empty, so the subject is asserted to exist first: a FLAGS
+    # re-spelling that stops matching FUNCTION/both would otherwise leave this green forever.
+    assert _two_sided_function_flags(), "no flag classifies as FUNCTION/both; this proof has no subject"
     missing = sorted(_two_sided_function_flags() - set(PROCESS_SWITCHES))
     assert not missing, f"flags.py classifies these FUNCTION/both and toolchain.py never reports them: {missing}"
 
@@ -33,6 +36,7 @@ def test_every_two_sided_function_flag_is_a_process_switch():
 def test_every_two_sided_function_flag_is_either_compared_or_exempt_with_a_reason():
     """The other direction: `FLAGS` may not classify a name FUNCTION/both and have it silently
     excluded from the message. Exemption is allowed, but only with a written reason."""
+    assert _two_sided_function_flags(), "no flag classifies as FUNCTION/both; this proof has no subject"
     for name in sorted(_two_sided_function_flags()):
         assert name in PROCESS_SWITCHES or name in SIDE_LOCAL_SWITCHES, name
 

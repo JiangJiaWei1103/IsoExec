@@ -45,6 +45,21 @@ SGLANG_EXTERNAL_MODEL_PACKAGE = "isoexec.runtimes.sglang"
 MODEL_PATH_KEY = "isoexec_model_path"
 RUN_CONFIG_KEY = "isoexec_run_config"
 
+#: The MODEL TIER a deployment asks for: the model folder whose ``Model`` and ``import_hf`` this
+#: engine builds an ``isoexec.nn`` component model from, or absent for the incumbent ``common.Stack``.
+#:
+#: The same declaration vLLM takes as ``additional_config["isoexec"]["component_model"]``
+#: (``runtimes/vllm/registration.COMPONENT_MODEL_KEY``), through THIS host's own door. SGLang hands a model class only
+#: ``config`` and ``quant_config``, so every deployment fact this host reads travels on the config as
+#: a json-model-override key -- which is how ``isoexec_model_path`` and ``isoexec_run_config`` already
+#: arrive, and this is the third of them, not a new mechanism.
+#:
+#: It names a FOLDER and not a boolean for the reason the vLLM key does: ``models/__init__.py`` routes
+#: a checkpoint to the folder whose ``config.py`` imports it and that routing has NOT been extended to
+#: the component tier, because extending it flips the fleet default. Absent is the incumbent and is
+#: not a fallback -- nothing here resolves a folder from the checkpoint.
+COMPONENT_MODEL_KEY = "isoexec_component_model"
+
 #: The pinned request-slot bound (M7-S6). ``ServerArgs.max_running_requests=None`` is an ``auto``: the
 #: KV-cache configurator derives the bound from free memory and carves a mamba pool this host never
 #: uses. It is also the number the wrapper sizes the cpr GDN state pools from
@@ -87,7 +102,13 @@ def arch_for(cfg: ModelConfig) -> str:
 # ======================================================================================================
 
 
-def json_model_override_args(cfg: ModelConfig, model_path: str, run_config: RunConfig | None = None) -> dict:
+def json_model_override_args(
+    cfg: ModelConfig,
+    model_path: str,
+    run_config: RunConfig | None = None,
+    *,
+    component_model: str | None = None,
+) -> dict:
     """The ``--json-model-override-args`` payload: our architecture, the checkpoint path the wrapper
     builds from, ``language_model_only`` (the tiny/production checkpoints carry a ``vision_config``, and a
     text-only host must not have SGLang wire an image processor or mrope rows onto the batch -- the flag
@@ -108,11 +129,18 @@ def json_model_override_args(cfg: ModelConfig, model_path: str, run_config: RunC
         out["architectures"] += [name for name in original if name not in out["architectures"]]
     if run_config is not None:
         out[RUN_CONFIG_KEY] = sgl_install.run_config_to_dict(run_config)
+    if component_model is not None:
+        out[COMPONENT_MODEL_KEY] = component_model
     return out
 
 
 def _engine_kwargs_for_model(
-    kwargs: dict, cfg: ModelConfig, model_path: str, run_config: RunConfig | None = None
+    kwargs: dict,
+    cfg: ModelConfig,
+    model_path: str,
+    run_config: RunConfig | None = None,
+    *,
+    component_model: str | None = None,
 ) -> dict:
     """Mutate/return ``sglang.Engine`` kwargs for the unified-model host.
 
@@ -126,7 +154,9 @@ def _engine_kwargs_for_model(
     kwargs.setdefault("max_running_requests", MAX_RUNNING_REQUESTS_DEFAULT)
     kwargs.setdefault("model_path", model_path)
     kwargs.setdefault("tokenizer_path", model_path)
-    kwargs["json_model_override_args"] = json.dumps(json_model_override_args(cfg, model_path, run_config))
+    kwargs["json_model_override_args"] = json.dumps(
+        json_model_override_args(cfg, model_path, run_config, component_model=component_model)
+    )
     kwargs["enable_deterministic_inference"] = True
     # rl_on_policy_target is deliberately NOT set (M7-S3). Any value makes SGLang's sampler compute the
     # returned logprobs as log_softmax(logits.bfloat16().div(T).bfloat16()) (sampler.py:186-193); unset +
@@ -290,6 +320,7 @@ def _register_model_to_sglang(environ: dict | None = None, *, verify: bool = Tru
 
 __all__ = [
     "SGLANG_EXTERNAL_MODEL_PACKAGE",
+    "COMPONENT_MODEL_KEY",
     "MODEL_PATH_KEY",
     "RUN_CONFIG_KEY",
     "MAX_RUNNING_REQUESTS_DEFAULT",

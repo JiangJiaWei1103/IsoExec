@@ -1,27 +1,72 @@
-"""HardwareTarget: architecture as a first-class dimension of a composition.
+"""Which accelerator this process is running on, detected once and named as a string.
 
 Kernel bit patterns are arch-specific, so an implementation's identity is ``impl@version x arch``:
-``arch`` is folded into the manifest hash, every recorded signature is arch-scoped, and the
-weight-sync handshake refuses trainer-arch != engine-arch. Detection is CPU-safe and falls back to
-the ``NON_ACCELERATOR_ARCH`` sentinel, which ``Manifest.hash`` rejects rather than mis-key on.
+``ImplSpec.supported_archs`` scopes every declaration to the archs its bits were proved on, and the
+resolver refuses an op whose selected package does not name the live arch.
+
+ARCH HOMOGENEITY IS ENFORCED IN ``checks/toolchain.py`` AND NOWHERE HERE. ``toolchain_fingerprint``
+puts :func:`detect_arch`'s answer in the handshake message under ``"arch"``, ``COMPARED`` names that
+field, and ``check_toolchain`` refuses any field on which the two sides disagree. This module used
+to carry its own ``HardwareTarget.assert_homogeneous``, which read well and had no callers: the
+refusal a reader was looking for was always the peer comparison, never a local assert. Stating it
+once, where the two sides actually meet, is the whole reason that code is gone.
+
+Detection is CPU-safe and falls back to the :data:`NON_ACCELERATOR_ARCH` sentinel. A caller that
+needs a real accelerator rejects the sentinel through :func:`is_accelerator_arch` rather than
+keying anything on it.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 # Reserved arch tag for hosts where no accelerator was detected. It never collides with a real
-# accelerator key, and the manifest-hash boundary rejects it instead of accepting it as a key.
+# accelerator key, so a caller that must have a real one rejects it rather than keying on it.
 NON_ACCELERATOR_ARCH: str = "cpu"
 
 
 def is_accelerator_arch(arch: str) -> bool:
     """True iff ``arch`` names a real accelerator, i.e. non-empty and not the sentinel.
 
-    Manifest hashing requires this: keying a bitwise gate table on the non-accelerator sentinel is
-    a silent mis-key away from the real table.
+    Arch-scoped lookup requires this: keying a bitwise gate table on the non-accelerator sentinel
+    is a silent mis-key away from the real table.
     """
     return bool(arch) and arch != NON_ACCELERATOR_ARCH
+
+
+def _capability_over_nvml_ctypes(index: int) -> tuple[int, int] | None:
+    """``(major, minor)`` read straight out of ``libnvidia-ml.so.1``, or ``None`` if it cannot say.
+
+    The same three NVML calls :func:`_capability_without_cuda_init` makes through ``pynvml``, made
+    through ``ctypes`` instead, because ``pynvml`` is a SEPARATE wheel and the driver library is
+    not: a host can have every NVIDIA driver component and still not have the Python binding
+    installed. That is not a hypothetical -- it is this fleet's runtime venv, where the missing
+    binding silently dropped ``detect_arch`` onto the ``get_device_capability()`` fallback below and
+    put a CUDA context in every process that imports this package, which is exactly the hazard the
+    NVML read exists to avoid and which no test could see with the GPUs hidden.
+
+    torch reaches for the driver the same way for the same reason (``torch.cuda._raw_device_count_nvml``
+    loads ``libnvidia-ml.so.1`` by ctypes), so this adds no dependency the environment did not
+    already have. Every call is return-code checked and the whole thing is wrapped: an NVML that
+    answers differently than it did on the vendored binding must fall through to the torch path
+    rather than guess, because this value scopes every impl declaration and rides the handshake.
+    """
+    import ctypes
+
+    try:
+        lib = ctypes.CDLL("libnvidia-ml.so.1")
+        if lib.nvmlInit_v2() != 0:
+            return None
+        try:
+            handle = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(index), ctypes.byref(handle)) != 0:
+                return None
+            major, minor = ctypes.c_int(), ctypes.c_int()
+            if lib.nvmlDeviceGetCudaComputeCapability(handle, ctypes.byref(major), ctypes.byref(minor)) != 0:
+                return None
+            return int(major.value), int(minor.value)
+        finally:
+            lib.nvmlShutdown()
+    except Exception:
+        return None
 
 
 def _capability_without_cuda_init(torch) -> tuple[int, int] | None:
@@ -40,19 +85,32 @@ def _capability_without_cuda_init(torch) -> tuple[int, int] | None:
     the torch device ordinal, and ``nvmlDeviceGetCudaComputeCapability`` returns the same pair
     ``get_device_capability()`` would. Verified on this node: ``(9, 0)`` from both, and
     ``torch.cuda.is_initialized()`` still False after the NVML read.
+
+    The ``pynvml`` binding is optional and :func:`_capability_over_nvml_ctypes` is the same three
+    calls without it. The DEVICE INDEX is not optional and is taken from torch either way: NVML
+    indexes physical devices and ``CUDA_VISIBLE_DEVICES`` may reorder or restrict them, so reading
+    NVML index 0 directly would name a different GPU than ordinal 0 on a host that sets it --
+    which, on a mixed-arch node, is a wrong arch in the handshake message rather than a failure.
     """
     try:
-        import pynvml
         from torch.cuda import _get_nvml_device_index
     except Exception:
         return None
     try:
+        index = _get_nvml_device_index(0)
+    except Exception:
+        return None
+    try:
+        import pynvml
+    except Exception:
+        return _capability_over_nvml_ctypes(index)
+    try:
         pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(_get_nvml_device_index(0))
+        handle = pynvml.nvmlDeviceGetHandleByIndex(index)
         major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
         return int(major), int(minor)
     except Exception:
-        return None
+        return _capability_over_nvml_ctypes(index)
 
 
 def _arch_tag(major: int, minor: int) -> str:
@@ -68,8 +126,8 @@ def detect_arch() -> str:
 
     (9, 0) -> "sm90"; (10, x) -> "sm100"; (M, N) -> "sm{M}{N}"; no torch or no visible CUDA
     device -> NON_ACCELERATOR_ARCH. Once CUDA reports itself available a failure to read the device
-    capability propagates instead of collapsing to the sentinel, which would otherwise be baked
-    into a manifest hash.
+    capability propagates instead of collapsing to the sentinel, which would otherwise be reported
+    as this host's arch.
 
     The capability is read over NVML first (see ``_capability_without_cuda_init``) so that importing
     this package does not create a CUDA context. ``torch.cuda.is_available()`` and ``device_count()``
@@ -93,38 +151,8 @@ def detect_arch() -> str:
     return _arch_tag(*torch.cuda.get_device_capability())
 
 
-# Resolved once at import; the manifest folds this constant into its hash.
+#: Resolved once at import. ``ops/_dispatch.py`` selects an arch package against it, and
+#: ``checks/toolchain.py`` puts :func:`detect_arch`'s answer in the handshake message under
+#: ``"arch"``, where ``COMPARED`` makes a mismatch between the two sides a refusal.
 ARCH: str = detect_arch()
 
-
-class ArchMismatchError(RuntimeError):
-    """Raised when trainer-arch != engine-arch: a heterogeneous deployment refuses to run."""
-
-
-@dataclass(frozen=True)
-class HardwareTarget:
-    """The arch dimension of a composition; two targets are equal iff their arch tags are equal."""
-
-    arch: str
-
-    @classmethod
-    def current(cls) -> "HardwareTarget":
-        return cls(arch=ARCH)
-
-    def supports(self, supported_archs) -> bool:
-        return self.arch in set(supported_archs)
-
-    def assert_homogeneous(self, other_arch: str) -> None:
-        """Assert the other runtime runs the same arch. A mismatch is refuse-to-run, never a warning."""
-        if self.arch != other_arch:
-            raise ArchMismatchError(
-                f"arch handshake failed: this side is {self.arch!r}, other side is "
-                f"{other_arch!r}. IsoExec requires trainer-arch == engine-arch; no cross-arch "
-                f"bitwise claim is ever made."
-            )
-
-
-def assert_homogeneous(arch_a: str, arch_b: str) -> None:
-    """Free-function form of the handshake assert, for call sites holding two bare tags."""
-    if arch_a != arch_b:
-        raise ArchMismatchError(f"arch handshake failed: {arch_a!r} != {arch_b!r}.")

@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from .spec import FLASH_IMPL, NUM_SPLITS
+
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -140,7 +142,7 @@ class TorchVarlenCoreAttn(nn.Module):
                     sq,
                     sq,
                     scale=self.scale,
-                    num_splits=1,
+                    num_splits=NUM_SPLITS,
                     enable_gqa=self.enable_gqa,
                     window_size=(-1, 0),
                 )
@@ -155,7 +157,7 @@ class TorchVarlenCoreAttn(nn.Module):
                     sq,
                     sq,
                     scale=self.scale,
-                    num_splits=1,
+                    num_splits=NUM_SPLITS,
                     enable_gqa=self.enable_gqa,
                     window_size=(-1, 0),
                 )
@@ -211,7 +213,7 @@ class TorchVarlenCoreAttn(nn.Module):
             # instead. The engine's backend does exactly the same.
             from torch.nn.attention import current_flash_attention_impl
 
-            cu_k = None if current_flash_attention_impl() == "FA3" else cu
+            cu_k = None if current_flash_attention_impl() == FLASH_IMPL else cu
             out = self._varlen_attn_out(
                 _o,
                 q,
@@ -222,7 +224,7 @@ class TorchVarlenCoreAttn(nn.Module):
                 sq,
                 sq,
                 scale=self.scale,
-                num_splits=1,
+                num_splits=NUM_SPLITS,
                 enable_gqa=self.enable_gqa,
                 window_size=(-1, 0),
                 block_table=bt,
@@ -241,7 +243,7 @@ class TorchVarlenCoreAttn(nn.Module):
                 max_q,
                 max_k,
                 scale=self.scale,
-                num_splits=1,
+                num_splits=NUM_SPLITS,
                 enable_gqa=self.enable_gqa,
                 window_size=(-1, 0),
             )
@@ -255,7 +257,7 @@ class TorchVarlenCoreAttn(nn.Module):
                 max_q,
                 max_k,
                 scale=self.scale,
-                num_splits=1,  # single KV-reduction split -> bitwise == engine prefill/decode
+                num_splits=NUM_SPLITS,  # single KV-reduction split -> bitwise == engine prefill/decode
                 enable_gqa=self.enable_gqa,
                 window_size=(-1, 0),  # unlimited left, zero right == causal (the engine's recipe)
             )
@@ -294,8 +296,8 @@ def activate_trainer_flash_attention_impl():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
         logger.warning("[isoexec] FA3 requires SM 9.0+; trainer attention will NOT be bitwise == engine")
         return current_flash_attention_impl()
-    if current_flash_attention_impl() != "FA3":
-        activate_flash_attention_impl("FA3")
+    if current_flash_attention_impl() != FLASH_IMPL:
+        activate_flash_attention_impl(FLASH_IMPL)
     impl = current_flash_attention_impl()
     print(
         f"[ISOEXEC-TRAINER] activated flash-attn impl = {impl} (== engine varlen_backend FA3) "

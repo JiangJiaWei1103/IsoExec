@@ -28,13 +28,7 @@ try:
 finally:
     torch.cuda.get_device_capability = _real_capability
 
-from isoexec.common.moe.layer import (  # noqa: E402
-    ExpertOutputs,
-    SharedExpertPartial,
-)
-from isoexec.common.moe.routing import (  # noqa: E402
-    RoutingResult,
-)
+from isoexec.ops.moe.carriers import ExpertOutputs, RoutingResult, SharedExpertPartial  # noqa: E402
 
 
 def _compile(world, k, routed_bf16, shared, shared_bf16, gated):

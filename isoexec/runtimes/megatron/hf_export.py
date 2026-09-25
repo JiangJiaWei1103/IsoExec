@@ -15,7 +15,7 @@ from ...models.qwen3_5_35b_a3b.weights import (
     ONES_TO_ZERO_CENTERED,
 )
 from ...runtimes.parallel import _Store
-from ...schema import layer_ns
+from ...schema import ModelConfig, layer_ns
 
 
 class HFRepacker:
@@ -146,8 +146,18 @@ def _vote_error(tag, error):
         raise RuntimeError(f"hf_export: {failures[0]}")
 
 
-def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3):
-    """Write a complete language-model export; install the HF index only after all shards."""
+def save_hf_weights(model, output_dir, source_checkpoint, *, cfg: ModelConfig, shard_bytes=1024**3):
+    """Write a complete language-model export; install the HF index only after all shards.
+
+    ``cfg`` is the CARRIER ``ModelConfig`` the host was installed with -- the one that declares this
+    family's HF packing layout -- and it is a parameter rather than ``model.cfg`` because that
+    attribute is the one thing the two model tiers do NOT agree about. A ``common.Stack`` holds the
+    carrier there; an ``isoexec.nn`` model holds its FAMILY config, which has no layer table and no
+    dialect map, so reading it here raised ``AttributeError`` on a component-tier export. The host
+    that built the model holds the carrier on both tiers -- it is
+    ``runtimes/megatron/host.StageSurface.cfg``, stated per tier by the two stage-surface adapters
+    -- so the caller passes it and nothing here asks which tier it was handed.
+    """
     from safetensors.torch import save_file
 
     from ... import api
@@ -169,7 +179,7 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3
             try:
                 keys = set(store.keys())
                 from ...models import weight_dialect_for
-                source_dialect = weight_dialect_for(model.cfg).hf_dialect_map(model.cfg)
+                source_dialect = weight_dialect_for(cfg).hf_dialect_map(cfg)
                 shapes = {
                     hf: store.shape(hf)
                     for _, hf in source_dialect.renames
@@ -177,7 +187,7 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3
                 }
             finally:
                 store.close()
-            repacker = HFRepacker(model.cfg, shapes)
+            repacker = HFRepacker(cfg, shapes)
             temp = tempfile.TemporaryDirectory(prefix=".hf-export-", dir=output)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"

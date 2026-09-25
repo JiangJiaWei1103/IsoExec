@@ -1,4 +1,4 @@
-"""Static alignment gate between ops/*/_register.py claims and the colocated ops/*/tests/.
+"""Static alignment gate between ops/*/spec.py claims and the colocated ops/*/tests/.
 
 (a) every ``bitwise_equal_to`` referent names an impl on the same op (hard-fails, minus the
 allowlist); (b) every claim -- a ``bitwise_equal_to`` shim or a ``twin_class`` membership -- has a
@@ -20,6 +20,7 @@ from isoexec.core.registry_build import (
     _FAMILIES,
     _ISOEXEC_ROOT,
     build_registry,
+    declare_into,
 )
 
 _OPS_DIR = pathlib.Path(__file__).resolve().parents[2] / "ops"
@@ -32,12 +33,10 @@ def _family_registries():
     out = {}
     for fam in _FAMILIES:
         try:
-            mod = importlib.import_module(f"{_ISOEXEC_ROOT}.ops.{fam}._register")
+            mod = importlib.import_module(f"{_ISOEXEC_ROOT}.ops.{fam}.spec")
         except ModuleNotFoundError:
             continue
-        reg = Registry()
-        mod.register(reg)
-        out[fam] = reg
+        out[fam] = declare_into(Registry(), mod)
     return out
 
 

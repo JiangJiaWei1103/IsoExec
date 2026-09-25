@@ -155,7 +155,7 @@ def packed_logprobs(
 
 def scale_logits(logits, temperature):
     """Use the engine's fp32 tensor divide, including non-unit temperatures."""
-    from isoexec.common import temperature_divide
+    from isoexec.ops.logprobs.temperature import temperature_divide
 
     return temperature_divide(logits.float(), temperature)
 

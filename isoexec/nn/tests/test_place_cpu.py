@@ -1,0 +1,112 @@
+"""``nn.place``: the one resolution walk, and the three decisions inside it.
+
+The walk itself is four lines. What is worth pinning is what those four lines decide -- where they
+descend, what they do while a component rewrites its own subtree, and what they deliberately do not
+check at the end -- because each of those is a property some caller's private copy of the walk would
+have got differently.
+"""
+
+from __future__ import annotations
+
+import pytest
+from torch import nn
+
+from isoexec.nn import Component, PlacementError, RMSNorm, place, resolved_ops, verify_placed
+
+from . import _fixtures as F
+
+
+class _Nothing(Component):
+    """A component with no slots and nothing to resolve: the walk is what is under test."""
+
+    def facts(self):
+        return {"kind": "nothing"}
+
+    def _place(self, placement) -> None:
+        del placement
+
+
+class _Pruner(Component):
+    """A component that drops one of its own children while it is being placed.
+
+    The mixture does exactly this at EP > 1, for the experts another rank owns; this is the same
+    shape of act in eight lines, so the walk's laziness is tested without an expert-parallel
+    placement standing in the way.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kept = _Nothing()
+        self.dropped = _Nothing()
+
+    def facts(self):
+        return {"kind": "pruner"}
+
+    def _place(self, placement) -> None:
+        del placement
+        del self._modules["dropped"]
+
+
+def test_every_component_is_placed_under_its_own_module_path():
+    model = nn.Module()
+    model.norm = RMSNorm(hidden=F.HIDDEN, role="final")
+    model.rows = nn.ModuleList([_Nothing(), _Nothing()])
+    sites = place(model, F.placement())
+    assert sites == ("norm", "rows.0", "rows.1")
+    assert [m.site for m in model.modules() if isinstance(m, Component)] == list(sites)
+
+
+def test_the_walk_descends_through_containers_that_are_not_components():
+    """``nn.ModuleList`` and a plain author module are PyTorch's business, not the tier's.
+
+    A walk that stopped at a non-component would leave ``rows.0.mixer`` unplaced in every model in
+    the fleet -- and it would report it as an ``Unbound`` refusal in the middle of the forward.
+    """
+    row = nn.Module()
+    row.mixer = _Nothing()
+    model = nn.Module()
+    model.rows = nn.ModuleList([row])
+    assert place(model, F.placement()) == ("rows.0.mixer",)
+
+
+def test_a_component_pruned_while_the_walk_runs_is_never_placed():
+    """The walk consumes ``named_modules()`` lazily, so "placed" and "held" stay the same set."""
+    model = nn.Module()
+    model.row = _Pruner()
+    assert place(model, F.placement()) == ("row", "row.kept")
+    assert "dropped" not in dict(model.named_modules())
+
+
+def test_a_bare_component_root_is_refused_rather_than_placed_at_the_empty_site():
+    with pytest.raises(PlacementError, match=r"prefix="):
+        place(RMSNorm(hidden=F.HIDDEN), F.placement())
+
+
+def test_a_prefix_places_a_subtree_under_the_fqn_it_will_occupy():
+    norm = RMSNorm(hidden=F.HIDDEN, role="pre_attn")
+    assert place(norm, F.placement(), prefix=f"{F.NS}.pre_attn_norm") == (f"{F.NS}.pre_attn_norm",)
+    assert list(resolved_ops(norm)) == [f"{F.NS}.pre_attn_norm"]
+
+
+def test_the_walk_refuses_a_second_pass_over_the_same_tree():
+    """The base class's re-entry refusal, reached through the walk: a second placement would
+    resolve over already-derived activation geometry and silently halve it again."""
+    model = nn.Module()
+    model.norm = RMSNorm(hidden=F.HIDDEN, role="final")
+    place(model, F.placement())
+    with pytest.raises(PlacementError, match="already ran"):
+        place(model, F.placement())
+
+
+def test_placing_an_engine_model_leaves_its_cores_waiting_and_does_not_refuse():
+    """Why ``place`` does not call ``verify_placed`` itself.
+
+    After placement an engine's core is legitimately unfilled -- it waits for the adapter's
+    ``attach_core`` -- so a readiness check inside the walk could refuse nothing without refusing
+    every engine model. Readiness is a question at a later moment, and it belongs to whoever knows
+    that moment.
+    """
+    model = nn.Module()
+    model.mixer = F.component(F.spec(), device="meta")
+    assert place(model, F.placement(side="engine")) == ("mixer",)
+    assert list(verify_placed(model)["mixer"]) == ["core"]

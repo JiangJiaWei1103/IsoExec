@@ -25,29 +25,70 @@ sys.modules[_spec.name] = ri  # dataclasses resolves annotations through sys.mod
 _spec.loader.exec_module(ri)
 
 
+#: The fewest .py files the real-tree scans may visit and still be believed. ``_walk_py`` SKIPS a
+#: root that is not a directory -- silently, with no exception -- so a package move, a renamed root
+#: or ``ISOEXEC_DIR`` computed one level off turns every "the tree is clean" assertion in this file
+#: green over zero files. The number is a floor, not a count: it exists to fail on a scan that saw
+#: nothing, not to be updated whenever a file is added.
+MIN_SCANNED = 200
+
+#: Printed when the floor trips: the result below is "nothing was read", never "nothing is wrong".
+_DEAD_SCAN = (
+    "the real-tree scan visited almost no files, so every clean result in this test is a scan that "
+    "saw nothing -- see test_the_real_tree_scan_actually_visits_files"
+)
+
+
+def _scanned() -> list:
+    """Every file the production scans actually visit, so a dead scan is visible rather than clean."""
+    return [rel for _, rel in ri._walk_py(ri.ISOEXEC_DIR, ri.SCANNED_ROOTS, ri.SCANNED_FILES)]
+
+
+def test_the_real_tree_scan_actually_visits_files():
+    """The guard every other real-tree assertion in this file leans on.
+
+    ``assert violations == []`` is the shape that passes when nothing was examined, and the three
+    scans below all bottom out in one walk. This is the one test that fails when that walk goes
+    quiet, so the rest are allowed to state their claims as emptiness.
+    """
+    seen = _scanned()
+    assert len(seen) >= MIN_SCANNED, (
+        f"the layering/runtime scan visited {len(seen)} files under {ri.SCANNED_ROOTS}; a scan that "
+        f"sees nothing reports a clean tree. Check ISOEXEC_DIR and SCANNED_ROOTS before trusting "
+        f"any other result in this file."
+    )
+    for root in ri.SCANNED_ROOTS:
+        assert any(rel.startswith(root + "/") for rel in seen), f"root {root!r} contributed no files"
+
+
 def test_tree_is_clean():
     """Every runtime import under ops/ and common/ is classified, and nothing is stale."""
+    assert len(_scanned()) >= MIN_SCANNED, _DEAD_SCAN
     failures = ri.check()
     assert not failures, "\n\n".join(failures)
 
 
 def test_common_has_no_runtime_imports_at_all():
     """common/ is held at zero. No exemption may ever soften this."""
+    assert [rel for _, rel in ri._walk_py(ri.ISOEXEC_DIR, ("common",), ())], "common/ scanned no files"
     violations = ri.scan(roots=("common",), files=())
     assert violations == [], "isoexec/common/ must not import a runtime:\n" + "\n".join(str(v) for v in violations)
 
 
 def test_common_carries_no_exemptions():
+    assert ri.load_exemptions(), "the exemption ledger is empty; this loop asserts nothing"
     for ex in ri.load_exemptions():
         assert not ex.path.startswith("common/"), f"common/ must stay exemption-free, found: {ex}"
 
 
 def test_every_exemption_names_an_existing_file():
+    assert ri.load_exemptions(), "the exemption ledger is empty; this loop asserts nothing"
     for ex in ri.load_exemptions():
         assert os.path.isfile(os.path.join(ri.ISOEXEC_DIR, ex.path)), f"exemption names a missing file: {ex.path}"
 
 
 def test_every_exemption_is_classified_and_justified():
+    assert ri.load_exemptions(), "the exemption ledger is empty; this loop asserts nothing"
     for ex in ri.load_exemptions():
         assert ex.category in ri.CATEGORIES
         assert len(ex.reason) > 40, f"reason too thin to be a justification: {ex}"
@@ -208,6 +249,7 @@ def test_module_runs_as_a_script():
 def test_common_does_not_import_ops():
     """The live property. ``common/`` is the model-composition tier; ``ops/`` is the
     op-implementation and registry tier, and the dependency runs one way only."""
+    assert len(_scanned()) >= MIN_SCANNED, _DEAD_SCAN
     violations = ri.scan_layering()
     assert violations == [], "isoexec/common/ must not import from isoexec/ops/:\n" + "\n".join(
         str(v) for v in violations
@@ -216,6 +258,7 @@ def test_common_does_not_import_ops():
 
 def test_the_whole_tree_check_covers_layering():
     """``check()`` is what the pre-commit hook and the CLI run, so the rule has to be in it."""
+    assert len(_scanned()) >= MIN_SCANNED, _DEAD_SCAN
     assert ri.check() == []
 
 

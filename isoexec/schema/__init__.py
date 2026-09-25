@@ -25,7 +25,6 @@ from .digest import (
     config_json,
 )
 from .kinds import (
-    REGION_IDS,
     STACK_SITES,
     KindError,
     RegionDecl,
@@ -66,7 +65,7 @@ from .params import (
     replicated,
     row,
 )
-from .run import SIDES, Axis, Placement, PlacementSpec, RunConfig
+from .run import SIDES, Axis, Placement, PlacementSpec, RunConfig, ShardError
 from .sequence import SequenceContext, register_pytrees
 from .validate import SchemaValidationError, validate_config
 
@@ -110,8 +109,8 @@ __all__ = [
     "PlacementSpec",
     "RunConfig",
     "SIDES",
+    "ShardError",
     # kinds / census
-    "REGION_IDS",
     "STACK_SITES",
     "RegionDecl",
     "KindError",

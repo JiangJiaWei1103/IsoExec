@@ -1,44 +1,23 @@
-"""Top-k mixture of experts with routed and shared expert outputs."""
+"""Top-k mixture of experts with routed and shared expert outputs.
+
+The three carriers this forward passes between its ops -- ``RoutingResult``, ``ExpertOutputs``,
+``SharedExpertPartial`` -- are ``ops/moe/carriers.py``'s, and this module names NONE of them.
+``common/ -> ops/`` is a forbidden import edge, so what a bound callable returns is read
+duck-typed (``routing.scores_full``, ``routed.layout``) -- the same inversion
+``ops/mm/packed_proj.py`` uses in the other direction.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Callable
 
 import torch
 import torch.nn as nn
 
+from ...core.bindings import OpTable, identity, require
 from ...schema import Mlp as MlpSpec
 from ...schema import ModelConfig, SequenceContext
-from ..bindings import OpTable, identity, require
 from ..vocabulary import moe_vocabulary, torch_dtype
-from .routing import RoutingResult
-
-
-@dataclass(eq=False)
-class ExpertOutputs:
-    """FP32 expert rows with an explicit routing, folded, or deferred-partial layout.
-    The combined_local layout contains this SP rank's token rows only."""
-
-    rows: torch.Tensor
-    layout: str
-    routing: RoutingResult
-    extra: Any = None  # kernel-private (e.g. a permutation) -- opaque to the model
-    reduce: Callable[[torch.Tensor], torch.Tensor] | None = None  # the deferred tree, iff layout == "permuted_partial"
-    combine_rows: torch.Tensor | None = None  # explicit inverse permutation, [T,k] int32
-
-
-@dataclass(eq=False)
-class SharedExpertPartial:
-    """Shared-expert partial whose fixed-tree reduction is deferred to the combine operation."""
-
-    partial: torch.Tensor  # [T, H]
-    gate: torch.Tensor | None  # [T, 1] bf16 = torch.sigmoid(F.linear(x, expert_gate)), already rounded; None if ungated
-    finish: Callable[[torch.Tensor], torch.Tensor]
-
-    def eager(self) -> torch.Tensor:
-        y = self.finish(self.partial)
-        return y * self.gate if self.gate is not None else y
 
 
 class _Expert(nn.Module):
@@ -163,4 +142,4 @@ class MoE(nn.Module):
         return {op: self.ops[op].impl_id for op in ops}
 
 
-__all__ = ["ExpertOutputs", "SharedExpertPartial", "MoE"]
+__all__ = ["MoE"]

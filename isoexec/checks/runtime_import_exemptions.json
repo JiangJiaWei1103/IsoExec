@@ -32,7 +32,7 @@
   ],
   "exemptions": [
     {
-      "path": "ops/mla/tests/test_absorbed.py",
+      "path": "ops/attention/tests/test_mla_absorbed_cpu.py",
       "prefix": "vllm.vllm_flash_attn",
       "category": "gate",
       "reason": "Qualification gate compares the released standalone FA3 absorbed MLA binding with the runtime's FA3 entry point; production eager execution imports only the standalone flash_attn_interface package."
@@ -131,7 +131,7 @@
       "path": "ops/gdn/gdn_sm90/tests/gdn_vendor_biteq_gpu.py",
       "prefix": "vllm.model_executor.layers.mamba.ops.causal_conv1d",
       "category": "gate",
-      "reason": "Same gate, for ops/conv/conv_sm90/vendored: causal_conv1d_fn (varlen prefill) and causal_conv1d_update (in-place decode window slide) against vLLM's copies, output and conv_state both."
+      "reason": "Same gate, for ops/gdn/conv_sm90/vendored: causal_conv1d_fn (varlen prefill) and causal_conv1d_update (in-place decode window slide) against vLLM's copies, output and conv_state both."
     },
     {
       "path": "ops/mm/mm_fwd_scope.py",
@@ -212,10 +212,10 @@
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Router O2 kernel gated under batch-invariant mode."
     },
     {
-      "path": "ops/rope/rope_sm90/tests/test_rope_vendor_provenance_cpu.py",
+      "path": "ops/attention/rope_sm90/tests/test_rope_vendor_provenance_cpu.py",
       "prefix": "megatron.core.models.common.embeddings.rope_utils",
       "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. The scheduled RE-DIFF for ops/rope/rope_sm90/rope_reference.py (kernel-ownership.md \u00a74): re-slices _rotate_half and _apply_rotary_pos_emb_bshd out of the installed megatron-core and fails when they no longer match the recorded digests."
+      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. The scheduled RE-DIFF for ops/attention/rope_sm90/rope_reference.py (kernel-ownership.md \u00a74): re-slices _rotate_half and _apply_rotary_pos_emb_bshd out of the installed megatron-core and fails when they no longer match the recorded digests."
     },
     {
       "path": "ops/attention/tests/test_attention_gate_provenance_cpu.py",
@@ -230,10 +230,10 @@
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Pins the ONE substitution the gate vendoring makes: megatron resolves `jit_fuser` here, and the vendored copy asserts both the upstream statement's text and that mcore's resolved object IS torch.compile. The decorator is part of the rounding schedule -- an undecorated copy differs from it by one ulp of sigmoid."
     },
     {
-      "path": "ops/rope/rope_sm90/tests/rope_vendor_biteq_gpu.py",
+      "path": "ops/attention/rope_sm90/tests/rope_vendor_biteq_gpu.py",
       "prefix": "megatron.core.models.common.embeddings.rope_utils",
       "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Rebuilds the PRE-SWAP binding (host.rope_megatron) around mcore's _apply_rotary_pos_emb_bshd and compares it with ops/rope/rope_sm90/rope_reference.rope_apply_eager on both models' real per-rank geometry, by torch.equal AND raw bit pattern."
+      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Rebuilds the PRE-SWAP binding (host.rope_megatron) around mcore's _apply_rotary_pos_emb_bshd and compares it with ops/attention/rope_sm90/rope_reference.rope_apply_eager on both models' real per-rank geometry, by torch.equal AND raw bit pattern."
     },
     {
       "path": "ops/attention/tests/attention_gate_biteq_gpu.py",
@@ -248,13 +248,13 @@
       "reason": "Gate test, of the class check 8 exists for: it imports the pinned wheel's own `FlashAttentionBackend` / `FlashAttentionMetadataBuilder` / `AttentionCGSupport` / `AttentionBackendEnum` in order to assert that the three class facts the CUSTOM backend owes vLLM are still what the WHEEL says -- `forward_includes_kv_cache_update=False` and `supports_batch_invariance()->True` are INHERITED, and re-declaring them on our side to avoid this import is exactly the failure mode the test exists to prevent (our copy would then agree with itself forever). Assertions only: nothing here builds a backend, allocates, or runs a kernel. Mirrors ops/attention/tests/varlen_vllm_flash_ns1_gpu.py."
     },
     {
-      "path": "ops/mla/mla_sm90/tests/_harness.py",
+      "path": "ops/attention/mla_sm90/tests/_harness.py",
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.flash_mla_with_kvcache",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
     },
     {
-      "path": "ops/mla/mla_sm90/tests/_harness.py",
+      "path": "ops/attention/mla_sm90/tests/_harness.py",
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.get_mla_metadata",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."

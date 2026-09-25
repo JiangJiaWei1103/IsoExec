@@ -1,8 +1,32 @@
-"""Latent cache reset must preserve unrelated buffers and native wake work."""
-from types import SimpleNamespace
-import torch
+"""Latent cache reset must preserve unrelated buffers and native wake work.
 
-from isoexec.runtimes.vllm import mla
+``isoexec.runtimes.vllm.mla`` subclasses the pinned wheel's FlashAttention backend at module scope,
+so importing this file needs vLLM. Without the guard below that is a COLLECTION error, and pytest
+abandons the whole run before executing anything -- a bare ``pytest isoexec`` returned in six
+seconds having proved nothing at all. The skip is the same shape the sibling files use
+(``ops/attention/tests/test_varlen_backend_contract_cpu.py``,
+``runtimes/vllm/tests/test_registration_cpu.py``) and its reason names the claim that goes unmade,
+so ``pytest -rs`` shows a run without the wheel to be a different run.
+
+What is asserted here is correct against the PINNED wheel (``6f573f486``) and is not to be softened
+for a newer one: ``post_kv_cache_wake_up`` exists at that commit and was deleted upstream
+afterwards, so an ``AttributeError`` from a newer vLLM is a wheel that moved, not a claim that
+changed.
+"""
+import pytest
+
+pytest.importorskip(
+    "vllm",
+    reason="NOT PROVEN ON THIS HOST: that resetting the MLA latent cache on wake preserves "
+           "unrelated buffers and still runs the native wake work. That is a statement about the "
+           "pinned vLLM wheel's GPUModelRunner, which is not installed in this environment.",
+)
+
+from types import SimpleNamespace  # noqa: E402
+
+import torch  # noqa: E402
+
+from isoexec.runtimes.vllm import mla  # noqa: E402
 
 
 def _model():
@@ -67,7 +91,7 @@ def test_mla_refuses_unqualified_sleep_level_without_touching_dense_worker(monke
 
 def test_direct_expert_materialization_preserves_full_logical_weight_updates():
     from isoexec.common import build_unified_model, MoE
-    from isoexec.common.reference import reference_table
+    from isoexec.ops.reference import reference_table
     from isoexec.models.qwen3_5_35b_a3b import tiny_configs
     from isoexec.runtimes.parallel import shard, trivial_placement
     from isoexec.ops.moe import packed_experts

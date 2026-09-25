@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 
 from isoexec.checks.execution import (
-    check_pins,
+    check_inputs,
     execution_digest,
     execution_view,
 )
@@ -51,9 +51,15 @@ def test_the_two_hosts_digest_equal(model):
     registry = build_registry()
     trainer = trainer_op_table(cfg)
     engine = engine_op_table(cfg, trainer)
-    check_pins(trainer, registry)
-    check_pins(engine, registry)
-    assert execution_view(trainer, registry) == execution_view(engine, registry)
+    check_inputs(trainer, registry)
+    check_inputs(engine, registry)
+    # The engine table is built FROM the trainer table, so both sides shrink together: an empty
+    # trainer table makes both views `{}` and both digests the hash of nothing, and this file's
+    # "whole claim in one assertion" would be an assertion about zero ops.
+    assert trainer.op_ids(), "the trainer table binds no ops; there is nothing to digest"
+    view = execution_view(trainer, registry)
+    assert view, "the trainer table folded to no ops; there is nothing to compare"
+    assert view == execution_view(engine, registry)
     precision = precision_for(cfg, "bf16_triton")
     assert execution_digest(trainer, precision, registry) == execution_digest(engine, precision, registry)
 
@@ -65,9 +71,12 @@ def test_the_engine_fuses_stages_the_trainer_binds_standalone():
     trainer = trainer_op_table(cfg)
     engine = engine_op_table(cfg, trainer)
     assert "conv.short" in trainer and "conv.short" not in engine
-    assert set(engine["gdn.core"].subsumes) == {"conv.short", "gdn.l2norm", "gdn.gating"}
-    from isoexec.core.arch import ARCH
-
+    # The engine's fused core names, per owned op, the impl whose bits it computes for that op.
+    assert dict(engine["gdn.core"].owns) == {
+        "conv.short": trainer["conv.short"].impl_id,
+        "gdn.l2norm": engine["gdn.core"].impl_id,
+        "gdn.gating": engine["gdn.core"].impl_id,
+    }
     expert_ids = ("cuda_wgmma_v1", "cuda_wgmma_v1")
     assert (trainer["moe.expert_mlp"].impl_id, engine["moe.expert_mlp"].impl_id) == expert_ids
     assert (trainer["logprobs.lm_head_slice"].impl_id, engine["logprobs.lm_head_slice"].impl_id) == (
@@ -76,5 +85,7 @@ def test_the_engine_fuses_stages_the_trainer_binds_standalone():
     )
     registry = build_registry()
     view = execution_view(engine, registry)
-    assert view["conv.short"] == {"twin_class": "gdn.sm90" if ARCH == "sm90" else "gdn.cpr", "pins": {}}
+    conv_impl = trainer["conv.short"].impl_id
+    expected = f"conv.short:{conv_impl}" if conv_impl == "sm90_cuda_v1" else "gdn.cpr"
+    assert view["conv.short"] == {"twin_class": expected, "inputs": {}}
     assert view["moe.expert_mlp"]["twin_class"] == "moe.expert_mlp.sm90_wgmma_v1"

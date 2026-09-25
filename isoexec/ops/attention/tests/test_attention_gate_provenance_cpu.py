@@ -3,8 +3,8 @@
 kernel-ownership.md §4: *"the copy must carry provenance (upstream commit) and a scheduled re-diff,
 or it rots the way every fork does."*
 
-OWNER: the IsoExec numerics owner (whoever owns `ops/attention/_register.py`'s `attention.gate`
-OpSpec). TRIGGER: every CI run of the isoexec suite, and therefore every `pinned-wheels/` bump.
+OWNER: the IsoExec numerics owner (whoever owns `ops/attention/spec.py`'s `attention.gate`
+declarations). TRIGGER: every CI run of the isoexec suite, and therefore every `pinned-wheels/` bump.
 
 Four comparisons, and all four have to agree:
 

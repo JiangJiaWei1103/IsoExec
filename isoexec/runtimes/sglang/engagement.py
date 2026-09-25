@@ -15,7 +15,10 @@ def after_sampling(sample, model):
         result = sample(logits_output, forward_batch)
         scores_requested = bool(forward_batch.return_logprob)
         if not model._engagement_checked or (scores_requested and not scores_checked):
-            check_engagement(model, model.table, side="engine", scores_requested=scores_requested)
+            # ``engagement_source``, not ``model.table``: the table is the STACK tier's composition
+            # and is ``None`` on the component tier, where the census is keyed on the records walked
+            # off the placed tree. The wrapper asks its surface; this site asks the wrapper.
+            check_engagement(model, model.engagement_source, side="engine", scores_requested=scores_requested)
             model._engagement_checked = True
             scores_checked |= scores_requested
         return result

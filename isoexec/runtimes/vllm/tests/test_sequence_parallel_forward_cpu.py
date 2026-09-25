@@ -16,10 +16,12 @@ import torch
 def _worker(rank, port, directory):
     import torch.distributed as dist
 
+    from isoexec.ops.collectives import tp_tree
     from isoexec.ops.collectives.tests.test_seq_parallel_cpu import _install_cpu_shims, _install_fake_pik_linear
     from isoexec.runtimes import parallel as parallel
     from isoexec.runtimes.tests.test_shard_names_cpu import _meta
     from isoexec.runtimes.vllm.sequence_parallel import EngineSequenceParallel
+    from isoexec.runtimes.engine_surface import stack_surface
     from isoexec.runtimes.vllm.tests.test_refusals_cpu import CFG_ATTENTION_ONLY
     from isoexec.runtimes.vllm.wrapper import UnifiedModelVLLMWrapper
     from isoexec.schema import Axis, Placement
@@ -27,7 +29,7 @@ def _worker(rank, port, directory):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=2)
     _install_fake_pik_linear(_install_cpu_shims())
-    parallel._reduction_plan = lambda _: object()
+    tp_tree._reduction_plan = lambda _: object()
     torch.cuda.is_current_stream_capturing = lambda: False
     one, tp = Axis(1, 0), Axis(2, rank, dist.group.WORLD)
     placement = Placement(tp=tp, ep=one, dp=one, pp=one, etp=tp, cp=one, side="engine", leaves=8)
@@ -50,6 +52,9 @@ def _worker(rank, port, directory):
                 host = UnifiedModelVLLMWrapper.__new__(UnifiedModelVLLMWrapper)
                 torch.nn.Module.__init__(host)
                 host.core_model = model
+                # The engine reaches its logical model through the tier surface; engine SP is
+                # admitted on the Stack tier only, so this is the one it can be built on.
+                host.surface = stack_surface(model, cfg=cfg, table=model.ops)
                 host.placement = live
                 host.engine_sp = enabled
                 host.stage_rows = None

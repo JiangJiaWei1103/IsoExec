@@ -643,7 +643,7 @@ def engine_route_mechanics_o2(eager_fn):
     ``eager_fn`` is ``base["moe.route_mechanics"].fn`` -- the reference function itself, so a
     declined shape runs the thing the contract calls this impl bitwise-equal to.
     """
-    from ....common.moe.routing import RoutingResult
+    from ..carriers import RoutingResult
 
     def route_mechanics(logits, spec, want_scores_full: bool = True):
         why = None

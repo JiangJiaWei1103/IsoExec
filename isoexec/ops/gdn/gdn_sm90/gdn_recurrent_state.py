@@ -754,7 +754,7 @@ class RecurrentGDN:
         if self._native_kernels:
             # Native prefill: one varlen conv launch, then one varlen core launch. Fresh rows must be
             # zeroed first -- the core always loads column 0's row, and a recycled block holds old state.
-            from ...conv.conv_sm90.vendored.causal_conv1d import (
+            from ..conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_fn,
             )
 
@@ -882,7 +882,7 @@ class RecurrentGDN:
         if self._native_kernels:
             # Native decode, matching vLLM's non-spec decode: an in-place conv window slide plus the
             # fused core. Host-free and shape-static; padded lanes fold to row 0, which both ignore.
-            from ...conv.conv_sm90.vendored.causal_conv1d import (
+            from ..conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_update,
             )
 

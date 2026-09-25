@@ -1,4 +1,4 @@
-"""Fail when ``ops/`` or ``common/`` imports a runtime, or when ``common/`` imports from ``ops/``.
+"""Fail when a scanned root imports a runtime, or when an import crosses a forbidden tier edge.
 
 Kernel ownership rule:
 
@@ -26,6 +26,29 @@ The second rule is MODULE LAYERING, and it has no ledger at all.
 
     ``common/`` is the model-composition tier; ``ops/`` is the op-implementation and registry tier.
     The dependency runs one way only: ``ops -> common`` is permitted, ``common -> ops`` is not.
+
+``nn/`` is the third tier, above ``ops/`` (design note ``docs/nn-component-api.md`` section 7). It
+adds two edges and changes none of the existing ones:
+
+    ``nn -> ops`` and ``nn -> common`` are permitted. ``ops -> nn`` is forbidden, which is why the
+    packed-projection and packed-expert hooks are duck-typed. ``nn -> runtimes`` is forbidden, so a
+    component cannot reach a host; what it needs from a host arrives as a ``Placement`` or through a
+    slot assignment. ``nn/`` also joins :data:`ZERO_EXEMPTION_ROOTS`, which is what keeps
+    "importing ``isoexec.nn`` imports no runtime" a free theorem rather than a per-file audit.
+
+``schema/`` is the fourth tier and the BOTTOM one: the vocabulary a config is written in, which
+every tier above reads and which reads none of them. It is scanned for the same reason the others
+are -- ``isoexec/nn/__init__.py`` states the chain ``nn -> ops -> common -> schema`` and says the
+edges are linted, and that sentence was only half true while ``common -> nn`` and the three
+``schema -> *`` edges were not rules. All SIX backward edges of that chain are now in
+:data:`FORBIDDEN_LAYER_EDGES`, so the claim and the checker say the same thing.
+
+Note which edge is NOT here: ``checks -> runtimes``. ``checks/`` sits ABOVE the hosts it compares --
+fourteen production modules under ``runtimes/`` import ``checks.handshake`` to produce and compare
+their evidence -- and the one import going the other way is deliberate. ``toolchain.py`` asks the
+live SGLang library what it is doing (``sglang_batch_invariant_library_live``) instead of trusting
+``server_args``, because the declared answer was wrong for exactly that host. Forbidding the edge
+would force that probe back to the declaration it was written to replace.
 
 It is checked here rather than in a separate tool because it is the same walk over the same files
 and would otherwise be the same tool twice. Unlike the runtime rule it starts clean and stays clean:
@@ -55,7 +78,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 # Roots scanned, relative to the isoexec package directory.
-SCANNED_ROOTS = ("ops", "common")
+SCANNED_ROOTS = ("ops", "common", "nn", "schema")
 
 # Individual files scanned as if they were a root of their own, relative to the package directory.
 # ``api.py`` is here because the public import boundary requires ``import isoexec.api`` to pull in no
@@ -67,12 +90,62 @@ SCANNED_ROOTS = ("ops", "common")
 SCANNED_FILES = ("api.py",)
 
 # Roots that must stay at zero violations and zero exemptions, forever.
-ZERO_EXEMPTION_ROOTS = ("common",)
+ZERO_EXEMPTION_ROOTS = ("common", "nn")
 
 # (importer root, forbidden imported root). One way only, and no exemption mechanism: see the
 # module docstring. The importer root is matched on the file's path; the imported root is matched on
 # the import target after relative imports are resolved against the importing file's package.
-FORBIDDEN_LAYER_EDGES: tuple[tuple[str, str], ...] = (("common", "ops"),)
+# The four tiers are ``nn -> ops -> common -> schema``, each importing only to its right
+# (``isoexec/nn/__init__.py``), so there are SIX backward edges among them and every one is listed.
+# Three used to be, which made "the edges are linted" true of half the claim: ``common -> nn`` and
+# the three ``schema -> *`` edges were not rules, so the lowest tier in the stack was the one tier
+# nothing held to the rule. ``nn -> runtimes`` is the fifth-tier edge and is listed beside them.
+FORBIDDEN_LAYER_EDGES: tuple[tuple[str, str], ...] = (
+    ("common", "ops"), ("common", "nn"),
+    ("ops", "nn"),
+    ("schema", "common"), ("schema", "ops"), ("schema", "nn"),
+    ("nn", "runtimes"),
+)
+
+#: The three ``schema -> *`` edges say one thing, so they are written once.
+_SCHEMA_REASON = (
+    "schema/ is the BOTTOM tier: it is the vocabulary a config is written in, and every tier above\n"
+    "    reads it. A schema/ module that imports {tier} inverts that and makes the type a model is\n"
+    "    described with depend on the machinery that executes it. This fires on tests too, on\n"
+    "    purpose: a proof that needs a composition is a proof about the tier that composes, and it\n"
+    "    belongs in that tier's test folder -- see runtimes/eager/tests/test_config_choice_bindings_cpu.py,\n"
+    "    which moved out of schema/tests/ for exactly this reason."
+)
+
+#: Why each forbidden edge exists, printed with the violation. A rule whose message does not say
+#: what to do instead is a rule someone routes around with a function-local import.
+LAYER_EDGE_REASONS: dict[tuple[str, str], str] = {
+    ("common", "ops"): (
+        "common/ is the model-composition tier and ops/ is the op-implementation and registry tier;\n"
+        "    the dependency runs ops -> common only. There is no exemption for this and there will not\n"
+        "    be one. If common/ needs it, it is not op-specific: move THAT into common/ and import it\n"
+        "    from ops/ instead."
+    ),
+    ("ops", "nn"): (
+        "nn/ is the component tier and sits ABOVE ops/: a component reaches for a kernel, never the\n"
+        "    reverse. An op package that needs something from a component takes it duck-typed, the way\n"
+        "    ops/mm/packed_proj.py and ops/moe/moe_sm90/packed_experts.py name a hook and nothing else."
+    ),
+    ("nn", "runtimes"): (
+        "nn/ is the component tier and runtimes/ is the host tier: a component cannot reach a host, or\n"
+        "    it could only be built by the host that owns the right table. What a component needs from a\n"
+        "    host arrives as a Placement it is handed, or in a slot the host assigns."
+    ),
+    ("common", "nn"): (
+        "nn/ is the component tier and sits ABOVE common/, for the same reason it sits above ops/.\n"
+        "    common/ is what nn/ composes FROM; a common/ module that reaches up into a component is\n"
+        "    the cycle the third tier was added to avoid. Take what you need duck-typed, or move it\n"
+        "    down into common/ where nn/ can import it."
+    ),
+    ("schema", "common"): _SCHEMA_REASON.format(tier="common/"),
+    ("schema", "ops"): _SCHEMA_REASON.format(tier="ops/"),
+    ("schema", "nn"): _SCHEMA_REASON.format(tier="nn/"),
+}
 
 # The dotted name of the isoexec package, for recognising an ABSOLUTE import of one of its roots.
 PACKAGE_NAME = "isoexec"
@@ -88,8 +161,9 @@ CATEGORIES = {
     "c": "process/memory/registration plumbing, not numerics -- LEAVE (kernel-ownership.md §2c)",
     "gate": "test that binds upstream on purpose, to prove our numerics equal upstream's bitwise",
 }
+#: The categories that are DEBT. Every other category in CATEGORIES is permanent; the summary
+#: reads the complement rather than a second tuple that could disagree with this one.
 DEBT_CATEGORIES = ("a", "b")
-PERMANENT_CATEGORIES = ("c", "gate")
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ISOEXEC_DIR = os.path.dirname(_HERE)
@@ -407,13 +481,11 @@ def check(isoexec_dir: str | None = None, exemptions_path: str | None = None) ->
             )
 
     for v in scan_layering(isoexec_dir):
-        failures.append(
-            f"FORBIDDEN LAYERING IMPORT: {v}\n"
-            f"    {v.importer_root}/ is the model-composition tier and {v.imported_root}/ is the op-implementation\n"
-            f"    and registry tier; the dependency runs {v.imported_root} -> {v.importer_root} only. There is no\n"
-            f"    exemption for this and there will not be one. If {v.importer_root}/ needs it, it is not\n"
-            f"    op-specific: move THAT into {v.importer_root}/ and import it from {v.imported_root}/ instead."
+        reason = LAYER_EDGE_REASONS.get(
+            (v.importer_root, v.imported_root),
+            f"{v.importer_root}/ may not import {v.imported_root}/, and the edge carries no exemption mechanism.",
         )
+        failures.append(f"FORBIDDEN LAYERING IMPORT: {v}\n    {reason}")
 
     for ex, hits in matched.items():
         if hits == 0:
@@ -425,16 +497,6 @@ def check(isoexec_dir: str | None = None, exemptions_path: str | None = None) ->
 
     failures.extend(tensor_ownership_violations(isoexec_dir))
     return failures
-
-
-def runtime_import_violations(isoexec_dir: str | None = None, exemptions_path: str | None = None) -> list[str]:
-    """Check 8, rule 1 and 2: the runtime-import ledger and the ``common/ -> ops/`` layering.
-
-    The name :func:`check` keeps working -- it is what the CLI and the pre-commit hook call -- and
-    this is the name ``checks/`` uses, so every check in the package reads ``<something>_violations``
-    or ``check_<something>``.
-    """
-    return check(isoexec_dir, exemptions_path)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -677,7 +739,7 @@ def _unknown_field_problems(reads: list[FieldRead]) -> list[str]:
     return out
 
 
-TENSOR_ROOTS = ("common", "ops", "runtimes")
+TENSOR_ROOTS = ("common", "nn", "ops", "runtimes")
 _TENSOR_FACTORIES = frozenset(
     {
         "empty",

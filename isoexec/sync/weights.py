@@ -7,20 +7,20 @@ from typing import Callable, Iterable, Iterator
 import torch
 
 from ..common.vocabulary import TORCH_DTYPES as TORCH_DTYPE_NAMES
-from ..common.vocabulary import sub_tensor_table, ties_for, torch_dtype
+from ..common.vocabulary import ties_for, torch_dtype
 from ..runtimes.parallel import (
     LocalSpec,
+    PlanFacts,
     ShardError,
     assemble_full,
     expert_parallel,
     expert_range,
     placement_from_spec,
     ranges_extent,
-    shard_plan,
     slice_ranges,
     units_replicate,
 )
-from ..schema import Axis, PlacementSpec
+from ..schema import Axis, ModelConfig, PlacementSpec
 from .native_weight_sync import (
     _gather_tp_to_full,
     emits_under_ties,
@@ -209,10 +209,40 @@ class CrossEPGather:
         return out.view(self.ep * per, *sub)
 
 
-def destination_plan(model, dst: PlacementSpec, *, dst_rank: int, dst_ep_rank: int = 0) -> dict[str, LocalSpec]:
+def plan_facts_of(model) -> PlanFacts:
+    """The WHOLE model's :class:`~isoexec.runtimes.parallel.PlanFacts`, from either model tier.
+
+    This is the sender's ONE tier question, and it is asked in the shape the two host ports settled
+    on: a frozen record of the facts a consumer needs, one adapter per tier, and nothing else
+    anywhere asking which tier it is on. ``runtimes/megatron/host.StageSurface`` and
+    ``runtimes/engine_surface.EngineSurface`` are records of the CALLS their hosts make on the model;
+    a weight sender makes none -- it reads tensors and plans shapes -- so what it needs is the plan
+    facts alone, and those already have a record beside the arithmetic that folds them.
+
+    The RECEIVER does not come through here. It reads ``shard_plan`` and ``ties_for(model.cfg)``,
+    and both tiers answer those already -- the plan is an attribute of any sharded model, and
+    ``tied_head`` is a field of a ``ModelConfig`` and of a model folder's family config alike. Its
+    one tier question is which pipeline stage the OTHER stages are, and it asks that of
+    ``runtimes/parallel.decoder_row_namespaces``, which reads this same ``plan_facts`` record.
+    """
+    facts = getattr(model, "plan_facts", None)
+    if facts is not None:
+        return facts  # the component tier: recorded by shard_component, off the whole meta tree
+    cfg = getattr(model, "cfg", None)
+    if isinstance(cfg, ModelConfig):
+        return PlanFacts.of_config(cfg)
+    raise ShardError(
+        f"{type(model).__name__}: a weight sender needs the model's plan facts, and this model has "
+        "neither a ModelConfig `cfg` (the incumbent tier) nor the `plan_facts` shard_component "
+        "records (the component tier) -- it did not go through shard() or shard_component()"
+    )
+
+
+def destination_plan(
+    model, dst: PlacementSpec, *, dst_rank: int, dst_ep_rank: int = 0, facts: PlanFacts | None = None
+) -> dict[str, LocalSpec]:
     """Build a destination shard plan without process-group handles."""
-    return shard_plan(
-        model.cfg,
+    return (plan_facts_of(model) if facts is None else facts).plan(
         placement_from_spec(
             dst,
             tp=Axis(dst.tp, dst_rank, None),
@@ -221,7 +251,7 @@ def destination_plan(model, dst: PlacementSpec, *, dst_rank: int, dst_ep_rank: i
             pp=Axis(1, 0, None),
             etp=Axis(dst.etp, dst_rank if dst.etp > 1 else 0, None),
             cp=Axis(1, 0, None),
-        ),
+        )
     )
 
 
@@ -263,7 +293,7 @@ def extract_weights(
     placement = getattr(model, "placement", None)
     if plan is None or placement is None:
         raise ShardError("extract_weights needs a model that went through shard()")
-    cfg = model.cfg
+    ties = ties_for(model.cfg)
     dst_plan = destination_plan(model, dst_placement_spec, dst_rank=dst_rank, dst_ep_rank=dst_ep_rank)
     same_tp_rank = dst_rank == placement.tp.rank
     if dst_placement_spec.ep > 1 and placement.tp.size == dst_placement_spec.tp > 1:
@@ -301,7 +331,7 @@ def extract_weights(
     for names in _sync_groups(plan, dst_placement_spec.ep):
         pending = []
         for name in names:
-            if not emits_under_ties(name, ties_for(cfg)):
+            if not emits_under_ties(name, ties):
                 continue
             s, d = plan[name], dst_plan[name]
             p = parameter_provider(name) if parameter_provider is not None else params.get(name)
@@ -358,15 +388,19 @@ def resharded_metadata(
     model, *, dst_placement_spec: PlacementSpec, dst_rank: int = 0, dst_ep_rank: int = 0
 ) -> Iterator[tuple[str, str, list[int]]]:
     """``(name, dtype name, LOCAL shape)`` of what ``extract_weights`` sends -- analytic, no collective."""
-    dst_plan = destination_plan(model, dst_placement_spec, dst_rank=dst_rank, dst_ep_rank=dst_ep_rank)
+    facts = plan_facts_of(model)
+    dst_plan = destination_plan(
+        model, dst_placement_spec, dst_rank=dst_rank, dst_ep_rank=dst_ep_rank, facts=facts
+    )
     plan = getattr(model, "shard_plan", None)
     if plan is None:
         raise ShardError("resharded_metadata needs a model that went through shard()")
     # Describe the logical weight stream, including remotely gathered experts, from declarations.
-    table = sub_tensor_table(model.cfg)
+    table = facts.table
+    ties = ties_for(model.cfg)
     for names in _sync_groups(plan, dst_placement_spec.ep):
         for name in names:
-            if not emits_under_ties(name, ties_for(model.cfg)) or not dst_plan[name].ep_local:
+            if not emits_under_ties(name, ties) or not dst_plan[name].ep_local:
                 continue
             yield name, TORCH_DTYPE_NAMES[table[name].dtype], list(dst_plan[name].local_shape)
     for name, b in model.named_buffers():
@@ -444,8 +478,10 @@ __all__ = [
     "DECLARED_SYNCED_BUFFERS",
     "CrossEPGather",
     "gather_full",
+    "plan_facts_of",
     "destination_plan",
     "extract_weights",
     "resharded_metadata",
+    "local_weights",
     "load_weights",
 ]

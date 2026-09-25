@@ -40,6 +40,11 @@ BUILD_OPTS: dict[str, tuple[str, ...]] = {
         "pg_collection",
         "vp_stage",
         "freeze_mtp",
+        # An UNPLACED, meta-constructed ``isoexec.nn`` model to build the stage out of, instead of
+        # the ``common.Stack`` this host builds from ``cfg`` and an ``OpTable``. It selects the model
+        # TIER and nothing else: the same stage module, carrier config, checkpoint writer, DDP wrap
+        # and optimizer either way. Absent (the default) is the incumbent path, unchanged.
+        "component_model",
         # Carry the declared precision variant and scoring owner into the final compatibility record.
         "precision_variant",
         "scoring",
@@ -216,18 +221,22 @@ def _build_eager(
     checks: bool = True,
 ):
     """Build the eager reference model with the trainer operators and shared sharding rules."""
-    from .runtimes.eager.host import PIK_LEAVES, _build_eager_model
+    from .runtimes.eager.host import _build_eager_model, pik_leaves
 
     if placement.pp.size != 1:
         raise ApiError(
             f"api.build(host='eager') at pp={placement.pp.size}: the eager composition has no pipeline "
             "stage split (no StageRows, no set_input_tensor); that is the megatron host."
         )
-    if placement.leaves != PIK_LEAVES:
+    # The live plan, not host.PIK_LEAVES: the table pins what get_plan() folds with, and
+    # ISOEXEC_PIK_LEAVES moves it. Comparing against the default would pass a placement the
+    # sharder then refuses, and refuse one the trainer would have run.
+    leaves = pik_leaves()
+    if placement.leaves != leaves:
         raise ApiError(
             f"api.build(host='eager') with leaves={placement.leaves}: the trainer OpTable pins "
-            f"leaves={PIK_LEAVES} on collectives.row_parallel and collectives.tree_all_reduce "
-            "(host.PIK_LEAVES), and the manifest compares that pin by value."
+            f"leaves={leaves} on collectives.row_parallel and collectives.tree_all_reduce "
+            "(the ReductionPlan ISOEXEC_PIK_LEAVES builds), and the manifest compares that pin by value."
         )
     return _build_eager_model(
         cfg,
@@ -261,6 +270,7 @@ def _build_megatron(
     precision_variant: str = DEFAULT_VARIANT,
     scoring: str = "contracted",
     checks: bool = True,
+    component_model=None,
 ):
     """The mcore stage module. ``topo`` defaults to ``HostTopology.from_placement(placement)`` and
     ``pg_collection`` to ``placement.host_groups`` -- the two inputs the sixteen-parameter
@@ -288,6 +298,7 @@ def _build_megatron(
         precision_variant=precision_variant,
         scoring=scoring,
         checks=checks,
+        component_model=component_model,
     )
 
 
@@ -440,8 +451,17 @@ def _register_sglang(
     run_config=None,
     verify: bool = True,
     placement: Placement | None = None,
+    component_model: str | None = None,
 ) -> dict[str, Any]:
-    """Register the SGLang model and attention backend before its registry is imported."""
+    """Register the SGLang model and attention backend before its registry is imported.
+
+    ``component_model`` names the model folder the engine builds an ``isoexec.nn`` component model
+    from, and is SGLang's half of the same deployment declaration vLLM takes as
+    ``engine_kwargs["additional_config"]["isoexec"]["component_model"]``. It is a named parameter
+    here because SGLang's own door is a json-model-override key this function assembles
+    (``entry.COMPONENT_MODEL_KEY``), so a caller has nowhere else to put it. ``None`` is the
+    incumbent ``Stack`` and is what every deployment passes today.
+    """
     from .runtimes.sglang.entry import (
         _engine_kwargs_for_model,
         _register_model_to_sglang,
@@ -464,7 +484,7 @@ def _register_sglang(
     if cfg is None:
         cfg = _config_of(model if model is not None else path)
     after = dict(engine_kwargs)
-    _engine_kwargs_for_model(after, cfg, path, run_config)
+    _engine_kwargs_for_model(after, cfg, path, run_config, component_model=component_model)
     return after
 
 

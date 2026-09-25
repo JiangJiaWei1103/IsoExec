@@ -5,7 +5,7 @@ or it rots the way every fork does. Assign that re-diff an owner and a trigger -
 vendored copy against its recorded upstream commit on a schedule and opens an issue when upstream
 moved -- otherwise 'scheduled' means 'never'."*
 
-OWNER: the IsoExec numerics owner (whoever owns `ops/mm/_register.py`'s `mm` OpSpec).
+OWNER: the IsoExec numerics owner (whoever owns `ops/mm/spec.py`'s `mm` declarations).
 TRIGGER: every CI run of the isoexec suite, and therefore every `pinned-wheels/` bump, since a new
 wheel is the only thing that can move the upstream side. That is deliberately more often than "on a
 schedule": a scheduled job nobody watches is the failure mode the design note names.

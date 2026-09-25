@@ -80,17 +80,26 @@ def full_logprobs_for_check_sharded(
     return ops.full_logprobs_sharded(logits_fp32, group=group)
 
 
-#: The registered impl id on BOTH ``logprobs_sm90.log_softmax`` and the table seam
-#: ``logprobs.log_softmax`` (``_register.py``), and the pins that impl declares.
+#: The registered impl id on the table seam both hosts bind, ``logprobs.log_softmax``
+#: (``spec.py``). The impl declares no inputs: the row recipe's leaves,
+#: strip, lanes and accumulator are the kernel's and are read from ``spec.py`` by the kernel, not
+#: restated on the binding.
 IMPL = "sm90_online_leaf8_v1"
-PINS = {"leaves": ops.LEAVES, "strip": ops.STRIP, "lanes": ops.LANES, "accum": "fp32"}
 
 
 def bind(entries: dict, cfg=None) -> None:
-    """Bind the architecture-selected log-softmax implementation to a host table."""
-    from ....common.bindings import OpBinding
+    """Bind the architecture-selected log-softmax implementation to a host table.
+
+    THE TREE PATH IS ``ops/logprobs/resolve.py``. This retagger and that resolver make ONE statement about the same
+    selected package, which is why both read the impl id from the module constant above rather than
+    spelling it twice: they cannot name different kernels for one op without that constant changing
+    under both. ``bind`` stays for as long as a host assembles an ``OpTable`` (``runtimes/*/``) and
+    goes with the host tables in migration step 8 (``docs/nn-component-api.md`` section 9); a placed
+    ``isoexec.nn`` tree never reaches it.
+    """
+    from ....core.bindings import OpBinding
 
     b = entries.get("logprobs.log_softmax")
     if b is None:
         return
-    entries["logprobs.log_softmax"] = OpBinding(b.fn, IMPL, subsumes=b.subsumes, pins=dict(PINS))
+    entries["logprobs.log_softmax"] = OpBinding(b.fn, IMPL, owns=dict(b.owns), pins=dict(b.pins or {}))

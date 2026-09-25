@@ -39,14 +39,36 @@ from isoexec.runtimes.sglang.bindings import (
     BindingError,
     SGLangGDNStateLayer,
 )
+from isoexec.runtimes.engine_surface import GdnLive
 
 CHUNK = 64
 
 
-class _StubMixer:
-    """The three attributes ``SGLangGDNStateLayer.__init__`` reads before the pool is built."""
+class _StubMixer(nn.Module):
+    """The GDN parameters :class:`~isoexec.runtimes.engine_surface.GdnLive` reads off a row.
 
-    chunk_size = CHUNK
+    A real module rather than a namespace because ``GdnLive`` reaches the tensors THROUGH it on every
+    call -- a weight sync rebinds ``.data`` and the pool must see the object the module holds now --
+    and because that is the one property of the view this stub has to preserve.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv_w = nn.Parameter(torch.zeros(24, 1, 4), requires_grad=False)
+        self.A_log = nn.Parameter(torch.zeros(2), requires_grad=False)
+        self.dt_bias = nn.Parameter(torch.zeros(2), requires_grad=False)
+
+
+def _live() -> GdnLive:
+    """The tier-neutral view of one GDN row: the SAME record on the Stack and component tiers."""
+    return GdnLive(
+        mixer=_StubMixer(),
+        key_heads=2,
+        value_heads=2,
+        key_head_dim=4,
+        value_head_dim=4,
+        chunk_size=CHUNK,
+    )
 
 
 class _StubPool:
@@ -79,7 +101,7 @@ class _Layer(SGLangGDNStateLayer):
 
 
 def _layer(capacity: int = 4) -> _Layer:
-    return _Layer(prefix="lm.layers.0.mixer.state", mixer=_StubMixer(), projection=None, capacity=capacity)
+    return _Layer(prefix="lm.layers.0.mixer.state", live=_live(), projection=None, capacity=capacity)
 
 
 # ------------------------------------------------------------------------------------------------------
@@ -127,6 +149,23 @@ def test_republication_reregisters_instead_of_leaving_a_stale_buffer():
     st._register_pool_tensor("conv_state", fresh)  # what RecurrentGDN._publish does
     assert dict(st.named_buffers())["cpr_conv_state"] is fresh
     st.assert_pool_buffers_current()
+
+
+def test_the_row_is_held_through_the_view_and_never_registered_as_a_submodule():
+    """``live`` carries the row, and the row's parameters stay the ROW's.
+
+    Two facts at once, and both are why the mixer travels in a list rather than as an attribute:
+    registering it would put the model's own weights under this layer's names (and into
+    ``_export_static_state``'s clone on every sleep), and the pool must read the tensors the module
+    holds NOW, because a weight sync rebinds ``.data`` between two decode steps.
+    """
+    live = _live()
+    st = _Layer(prefix="lm.layers.0.mixer.state", live=live, projection=None, capacity=4)
+    assert list(st.named_parameters()) == [], "the row's parameters were re-registered on the state layer"
+    assert st._live[0] is live
+    fresh = torch.ones(24, 1, 4)
+    live.mixer.conv_w.data = fresh
+    assert live.conv_weight().data_ptr() == fresh.data_ptr()
 
 
 def test_a_bypassing_assignment_is_caught_not_silently_tolerated():
@@ -237,17 +276,15 @@ def test_pool_factory_uses_family_provider(monkeypatch):
         "vllm.model_executor.layers.fla.ops.utils",
         SimpleNamespace(FLA_CHUNK_SIZE=CHUNK),
     )
-    mixer = SimpleNamespace(
-        chunk_size=CHUNK,
-        conv_w=torch.zeros(512, 1, 4, dtype=torch.bfloat16),
-        k=torch.empty(256, 8),
-        v=torch.empty(256, 8),
-        dk=128,
-        dv=128,
-        A_log=torch.zeros(2),
-        dt_bias=torch.zeros(2),
+    # The LOCAL head geometry comes off the view and not off the parameter shapes: the two tiers
+    # spell that geometry under different attribute names, and reading it once in the adapter is
+    # what lets this constructor be the same constructor on both.
+    mixer = _StubMixer()
+    mixer.conv_w = nn.Parameter(torch.zeros(512, 1, 4, dtype=torch.bfloat16), requires_grad=False)
+    live = GdnLive(
+        mixer=mixer, key_heads=2, value_heads=2, key_head_dim=128, value_head_dim=128, chunk_size=CHUNK
     )
-    layer = SGLangGDNStateLayer(prefix="test.state", mixer=mixer, projection=None, capacity=4)
+    layer = SGLangGDNStateLayer(prefix="test.state", live=live, projection=None, capacity=4)
     assert len(calls) == 1
     kw = calls[0]
     assert kw["slot_map_hint"] == kw["max_num_seqs"] == 4

@@ -80,11 +80,15 @@ class WeightUpdate:
             if layout == "full"
             else self.required
         )
-        # Hash the complete incoming stream while applying only this stage's tensors.
-        from ..runtimes.parallel import other_stage_prefixes, stage_rows_of
+        # Hash the complete incoming stream while applying only this stage's tensors. Both calls
+        # are asked of the MODEL, on purpose: `model.cfg` is a ModelConfig on the incumbent tier and
+        # a model folder's family config on the component tier, and naming the other pipeline stages
+        # needs the former. `decoder_row_namespaces` is that one tier question, stated once, beside
+        # `stage_rows_of` -- the receiver's other one.
+        from ..runtimes.parallel import decoder_row_namespaces, other_stage_prefixes, stage_rows_of
 
         stage = stage_rows_of(model)
-        self._other_stage = other_stage_prefixes(model.cfg, stage) if stage is not None else ()
+        self._other_stage = other_stage_prefixes(decoder_row_namespaces(model), stage) if stage is not None else ()
         self.other_stage_names: set[str] = set()
         self.seen: set[str] = set()
         self.applied_names: set[str] = set()

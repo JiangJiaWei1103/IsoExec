@@ -19,14 +19,14 @@ the fp32 running state -- and NOTHING ELSE. Compared with :class:`CprGDN` it dro
   (:func:`refuse_incompatible_flags`) rather than silently served.
 
 What it keeps, and must keep: vLLM's mamba pages as the slot-id source behind the device slot map
-(row 0 is the null row), the conv (``gdn.core`` SUBSUMES ``conv.short``, so the state machine owns it)
+(row 0 is the null row), the conv (``gdn.core`` OWNS ``conv.short``, so the state machine owns it)
 as the same native ``causal_conv1d_fn`` / ``causal_conv1d_update`` pair the cpr path runs today, the
 ``-1`` padding contract for CUDA-graph replay lanes, and the discard-at-sleep arena
 (``ISOEXEC_GDN_CPR_SLEEP``) -- now holding only the running state and the conv window.
 
-**Selection and identity.** Both host tables record ``gdn.core:cuda_recurrence_v1``
-in the ``gdn.sm90`` class. The engine core subsumes conv, l2norm and gating; the trainer's
-standalone SM90 conv carries the same class so their execution views agree. The arch seam
+**Selection and identity.** Both host tables record ``gdn.core:cuda_recurrence_v1``.
+The engine core owns conv, l2norm and gating and names ``sm90_cuda_v1`` for the conv,
+which is the impl the trainer binds standalone, so their execution views agree. The arch seam
 selects the implementation and check 3 compares that selection across hosts.
 
 Rounding schedules recorded on this module's ops:
@@ -247,7 +247,7 @@ class Sm90GDN(RecurrentGDN):
         is the state after the last token of the previous chunk and this family's arithmetic has no
         chunk phase for it to be out of step with.
         """
-        from ...conv.conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
+        from ..conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
         from .ops import prefill as sm90_prefill
 
         N = len(slots_cpu)
@@ -312,7 +312,7 @@ class Sm90GDN(RecurrentGDN):
         graph: there is no boundary to service between replays. ``causal_conv1d_update`` writes its
         output into ``x``, so callers must not reuse ``x`` after this returns.
         """
-        from ...conv.conv_sm90.vendored.causal_conv1d import causal_conv1d_update
+        from ..conv_sm90.vendored.causal_conv1d import causal_conv1d_update
         from .ops import decode as sm90_decode
 
         rows, rows32 = self._rows_pair(slots)

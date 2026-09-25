@@ -14,13 +14,13 @@ import pytest
 import torch
 
 from isoexec.common import build_unified_model
-from isoexec.common.bindings import (
+from isoexec.core.bindings import (
     OpBinding,
     OpTable,
     identity,
 )
 from isoexec.common.linear import MM, ROW_PARALLEL
-from isoexec.common.reference import reference_table
+from isoexec.ops.reference import reference_table
 from isoexec.models.qwen3_5_35b_a3b import (
     sub_tensor_table,
     tiny_configs,
@@ -45,21 +45,39 @@ GROUP = object()  # a handle sentinel: shard() never creates groups and the CPU 
 
 
 def _table() -> OpTable:
-    """The reference table with the three seams shard() fills at TP>1 (the reference math ignores them)."""
+    """The reference table with the three seams shard() fills at TP>1 (the reference math ignores
+    them), and the SHIPPED ``moe.combine``, which EP>1 requires by name."""
+    from isoexec.runtimes.eager.host import combine_fixed_order
+
     t = reference_table()
     se, em, ls = t["moe.shared_expert"].fn, t["moe.expert_mlp"].fn, t["logprobs.log_softmax"].fn
     return t.with_entries(
         {
-            # BOTH seams shard() fills at TP>1: the fc2 K-reduction and (on a trainer) the fc1
-            # input wire. A binding that lacks either is refused BY NAME rather than run at TP=1
-            # numerics, which is what `test_refusals` checks with the undecorated reference table.
+            # NOT the reference `ref.k_order_combine`. `validate_placement` admits ep>1 only for an
+            # impl declared a member of twin class `moe.combine.korder_fp32` -- EP invariance IS
+            # that class's claim -- and the reference combine is a class of one that nothing has
+            # proved equal to the kernel whose name it echoes (`test_ep_combine_class_cpu.py`).
+            # `make_ep_combine` used to stamp the sharded entry `pik_leaf_tree_ep_owner_fold`
+            # whatever it wrapped, which would have put a bitwise claim nobody made into every ep>1
+            # model this file builds. It no longer does -- it KEEPS the base impl id and records the
+            # EP movement as a pin -- so a reference base would now survive the stamp and be refused
+            # by the twin-class rule above instead, which is the refusal that should catch it. The
+            # binding below is `runtimes/eager/host.py`'s own, verbatim; no test in this file or the
+            # three sync files that import `_meta` executes it.
+            "moe.combine": OpBinding(combine_fixed_order, "pik_leaf_tree"),
+            # The seams shard() fills at TP>1: the shared-expert fc2 K-reduction and (on a trainer)
+            # the fc1 input wire. A binding that lacks either is refused BY NAME rather than run at
+            # TP=1 numerics, which is what `test_refusals` checks with the undecorated table.
             "moe.shared_expert": OpBinding(
                 lambda x, g, u, d, eg, *, row_parallel=None, tp_copy=None: se(x, g, u, d, eg),
                 "ref_shared|seam",
             ),
             "moe.expert_mlp": OpBinding(lambda x, r, gu, d, *, n_leaves=8: em(x, r, gu, d), "ref_experts|seam"),
             "logprobs.log_softmax": OpBinding(lambda lg, tg, T, *, group=None: ls(lg, tg, T), "ref_lsm|seam"),
-            ROW_PARALLEL: OpBinding(t[MM].fn, "ref_row_parallel", pins={"leaves": 8, "leaf_dtype": "bf16"}),
+            # `collectives.row_parallel` is NOT overridden here. It used to be, onto `ref_mm` under
+            # the id `ref_row_parallel`, purely to carry the leaves/leaf_dtype pins `validate_placement`
+            # compares -- which is the ref.mm-under-the-row-parallel-id substitution the reference
+            # table now makes unnecessary: it binds the leaf tree itself, with those pins.
         }
     )
 

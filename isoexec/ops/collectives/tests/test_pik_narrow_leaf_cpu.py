@@ -65,6 +65,22 @@ def _mod(name: str):
     return importlib.import_module(f"pik.{name}")
 
 
+def _inject_cublas(monkeypatch, module):
+    """Point pik's cuBLAS binding at a stand-in, whatever has already been imported.
+
+    ``gemm.py`` reaches its binding with ``from . import cublas``, which reads the ``pik`` package's
+    ATTRIBUTE and only falls back to ``sys.modules`` when that attribute is missing. Replacing the
+    ``sys.modules`` entry alone is therefore a no-op as soon as anything in the session has really
+    imported ``pik.cublas`` -- another test module earlier in the same pytest run is enough -- and the
+    test then measures the host's real cuBLAS availability instead of the one it asked for. Bind both,
+    so the stand-in decides regardless of import order.
+    """
+    monkeypatch.setitem(sys.modules, "pik.cublas", module)
+    pik = sys.modules.get("pik")
+    if pik is not None:
+        monkeypatch.setattr(pik, "cublas", module, raising=False)
+
+
 @pytest.fixture(scope="module")
 def gemm():
     return _mod("gemm")
@@ -123,7 +139,7 @@ def test_sched_candidates_offers_no_triton_schedule_at_a_leaf_with_no_legal_bloc
         def available():
             return True
 
-    monkeypatch.setitem(sys.modules, "pik.cublas", _FakeCublas)
+    _inject_cublas(monkeypatch, _FakeCublas)
     narrow = gemm._sched_candidates(8, 8)
     assert narrow == ["cublas"], narrow
     wide = gemm._sched_candidates(8, 64)
@@ -134,7 +150,7 @@ def test_sched_candidates_offers_no_triton_schedule_at_a_leaf_with_no_legal_bloc
         def available():
             return False
 
-    monkeypatch.setitem(sys.modules, "pik.cublas", _NoCublas)
+    _inject_cublas(monkeypatch, _NoCublas)
     with pytest.raises(ValueError, match="no Triton schedule"):
         gemm._sched_candidates(8, 8)
 
@@ -207,7 +223,7 @@ def _operands(m=4, n=3, leaf_k=16, m_leaves=2):
 
 def test_a_schedule_that_computes_nothing_is_rejected_before_it_can_win_the_bench(gemm, monkeypatch):
     """The whole point: exact zeros lose, even though they would win every wall-clock bench."""
-    monkeypatch.setitem(sys.modules, "pik.cublas", _cublas(True))
+    _inject_cublas(monkeypatch, _cublas(True))
     x, w, out = _operands()
     truth = torch.randn_like(out)
     monkeypatch.setattr(
@@ -224,7 +240,7 @@ def test_when_every_candidate_agrees_the_candidate_list_is_returned_unchanged(ge
     """Bit-neutrality, stated as a test: on a shape where the schedules already agree -- which is every
     shape that works today -- the bench receives exactly the list it received before this check existed,
     in the same order, so it makes exactly the same pick and the op returns exactly the same bits."""
-    monkeypatch.setitem(sys.modules, "pik.cublas", _cublas(True))
+    _inject_cublas(monkeypatch, _cublas(True))
     x, w, out = _operands()
     truth = torch.randn_like(out)
     cands = ["cublas", "fused", "split1", "split2", "split4"]
@@ -233,7 +249,7 @@ def test_when_every_candidate_agrees_the_candidate_list_is_returned_unchanged(ge
 
 
 def test_one_bit_of_difference_is_a_rejection_when_cublas_is_the_reference(gemm, monkeypatch):
-    monkeypatch.setitem(sys.modules, "pik.cublas", _cublas(True))
+    _inject_cublas(monkeypatch, _cublas(True))
     x, w, out = _operands()
     truth = torch.randn_like(out)
     off = truth.clone()
@@ -243,7 +259,7 @@ def test_one_bit_of_difference_is_a_rejection_when_cublas_is_the_reference(gemm,
 
 
 def test_a_schedule_that_raises_is_a_rejection_not_a_silent_skip(gemm, monkeypatch):
-    monkeypatch.setitem(sys.modules, "pik.cublas", _cublas(True))
+    _inject_cublas(monkeypatch, _cublas(True))
     x, w, out = _operands()
     truth = torch.randn_like(out)
     monkeypatch.setattr(gemm, "_dispatch", _fake_dispatch({"cublas": truth, "fused": RuntimeError("no such kernel")}))
@@ -251,7 +267,7 @@ def test_a_schedule_that_raises_is_a_rejection_not_a_silent_skip(gemm, monkeypat
 
 
 def test_no_candidate_agreeing_raises_rather_than_picking_one_by_wall_clock(gemm, monkeypatch):
-    monkeypatch.setitem(sys.modules, "pik.cublas", _cublas(False))
+    _inject_cublas(monkeypatch, _cublas(False))
     x, w, out = _operands()
     monkeypatch.setattr(
         gemm, "_dispatch", _fake_dispatch({"fused": torch.zeros_like(out), "split1": torch.zeros_like(out)})
@@ -263,7 +279,7 @@ def test_no_candidate_agreeing_raises_rather_than_picking_one_by_wall_clock(gemm
 def test_without_cublas_the_eager_leaf_tree_is_the_reference_and_still_rejects_zeros(gemm, monkeypatch):
     """No cuBLASLt means no bitwise reference exists, so the fallback is numeric -- loose enough to
     forgive backend rounding, decisive against a kernel that computes nothing (relative error 1.0)."""
-    monkeypatch.setitem(sys.modules, "pik.cublas", _cublas(False))
+    _inject_cublas(monkeypatch, _cublas(False))
     x, w, out = _operands(leaf_k=16, m_leaves=2)
     eager = gemm._eager_leaf_reference(x, w, 16, 2, torch.float32)
     monkeypatch.setattr(
@@ -291,7 +307,7 @@ def test_the_eager_reference_is_the_leaf_tree_with_the_plan_s_rounding_point(gem
 
 def test_pick_schedule_admits_before_it_benches(gemm, monkeypatch):
     """Order matters: admission must gate the bench, not filter its winner afterwards."""
-    monkeypatch.setitem(sys.modules, "pik.cublas", _cublas(True))
+    _inject_cublas(monkeypatch, _cublas(True))
     x, w, out = _operands()
     calls = []
     monkeypatch.setattr(gemm, "_SCHED_CACHE", {})

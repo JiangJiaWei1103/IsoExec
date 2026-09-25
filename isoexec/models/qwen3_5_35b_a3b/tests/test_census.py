@@ -9,7 +9,7 @@ from isoexec.models.qwen3_5_35b_a3b import (
     import_hf,
     tiny_configs,
 )
-from isoexec.schema import REGION_IDS, census, sites
+from isoexec.schema import census, sites
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 
@@ -53,7 +53,6 @@ def test_35b_census_snapshot(cfg35):
     regs = census(cfg35)
     got = {r.op_family: len(r.sites) for r in regs}
     assert got == EXPECTED_35B
-    assert set(got) <= REGION_IDS
     # what the hybrid does NOT reach
     assert not {
         "mlp.act",
