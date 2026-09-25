@@ -31,7 +31,7 @@ from __future__ import annotations
 import pytest
 
 from isoexec.core.arch import NON_ACCELERATOR_ARCH, is_accelerator_arch
-from isoexec.nn import _resolve, _seams
+from isoexec.nn import SeamError, Seams, _resolve, _seams
 from isoexec.nn._resolve import OpResolutionError
 from isoexec.nn.tests import _fixtures as F
 
@@ -124,7 +124,9 @@ def test_a_whole_component_resolves_at_apply_placement(on_accelerator):
     attn = F.component(F.spec())
     attn.apply_placement(F.placement(), site=F.SITE)
     resolved = attn.slots.resolved()
-    assert {slot for slot in resolved} == {"mm", "qk_rope", "core", "gate", "row_parallel", "tp_copy", "kv_gather"}
+    assert {slot for slot in resolved} == {
+        "mm", "qk_rope", "core", "gate", "row_parallel", "tp_copy", "kv_gather", "cp_gather"
+    }
     assert all(r.provider != _resolve.REFERENCE_PROVIDER for r in resolved.values())
     # The fused q/k-norm-plus-rope kernel owns BOTH op ids, so the q/k norm has no slot of its own
     # and the stage says so -- the same shape `rope_sm90/integration.bind` gives a host table.
@@ -191,7 +193,7 @@ def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(o
     from isoexec.ops import _dispatch
 
     placement = F.placement()
-    live = _seams.row_parallel(placement, site=F.SITE)
+    live = Seams(placement, F.SITE).row_parallel()
     assert (live.impl, live.provider) == ("pik_tree", _seams.PROVIDER)
     assert live.version == 1
 
@@ -199,7 +201,7 @@ def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(o
     assert monkey == ACCELERATOR
     _dispatch.ARCH = NON_ACCELERATOR_ARCH
     try:
-        pinned = _seams.row_parallel(placement, site=F.SITE)
+        pinned = Seams(placement, F.SITE).row_parallel()
     finally:
         _dispatch.ARCH = monkey
     assert (pinned.impl, pinned.provider, pinned.version) == ("ref.leaf_tree", _resolve.REFERENCE_PROVIDER, None)
@@ -220,14 +222,14 @@ def test_the_sequence_parallel_form_of_the_tree_is_the_kernel_here_and_a_refusal
     from . import _moe_fixtures as MF
 
     placement = MF.placement(tp=2, sp=True)  # the SP degree lives on the mixture fixture's placement
-    live = _seams.row_parallel(placement, site=F.SITE)
+    live = Seams(placement, F.SITE).row_parallel()
     assert (live.impl, live.provider, live.version) == ("pik_tree_rs", _seams.PROVIDER, 1)
 
     monkey = _dispatch.ARCH
     _dispatch.ARCH = NON_ACCELERATOR_ARCH
     try:
-        with pytest.raises(_seams.SeamError, match="no plain-torch statement"):
-            _seams.row_parallel(placement, site=F.SITE)
+        with pytest.raises(SeamError, match="no plain-torch statement"):
+            Seams(placement, F.SITE).row_parallel()
     finally:
         _dispatch.ARCH = monkey
 

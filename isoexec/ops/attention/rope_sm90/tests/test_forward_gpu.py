@@ -113,7 +113,7 @@ def test_qk_norm_rope_matches_recipe(dtype, wdtype, d, rot, zc):
 
 def test_recipe_is_not_the_old_recipe():
     """Version bump witness: rope_sm90 v1 bits differ from rope.apply eager (bf16 three rounds)."""
-    from isoexec.common.rope import rotary_freqs
+    from isoexec.core.rope import rotary_freqs
     from isoexec.ops.attention.rope_sm90.rope_reference import rope_apply_eager
 
     tab = table(1e7, 64, 70000)
@@ -336,7 +336,7 @@ def test_large_positions_and_mrope_text_rows():
     assert bitwise_equal(zq, R.rope_recipe(q, p3, tab.table, tab.m1, tab.m2))
     assert not bitwise_equal(zq, rope(q, k, pos, tab)[0])
     # the column map equals common/rope.py's MRoPE selection
-    from isoexec.common.rope import resolve_rope
+    from isoexec.core.rope import resolve_rope
     from isoexec.schema import Attn
 
     spec = Attn(num_q_heads=16, num_kv_heads=2, head_dim=256, rope_theta=1e7, partial_rotary=0.25,

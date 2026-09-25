@@ -12,8 +12,8 @@ spelling of "are these bits equal" across every proof in the tier.
 
 from __future__ import annotations
 
-from isoexec.common.gdn import GDN as CommonGDN
-from isoexec.common.mlp import Mlp as CommonMlp
+from isoexec.tests.incumbent.gdn import GDN as CommonGDN
+from isoexec.tests.incumbent.mlp import Mlp as CommonMlp
 from isoexec.ops.reference import reference_table
 from isoexec.nn.gdn import GDN
 from isoexec.nn.mlp import MLP
@@ -60,7 +60,7 @@ def mlp_spec(*, intermediate: int = INTERMEDIATE) -> Mlp:
 
 
 def config(row: GdnSpec, mlp: Mlp | None = None) -> ModelConfig:
-    """A one-row model around ``row`` -- what ``common/`` needs to construct the incumbent mixer."""
+    """A one-row model around ``row`` -- what ``isoexec/tests/incumbent/`` needs to construct the incumbent mixer."""
     return ModelConfig(
         model_id="tiny_gdn",
         hidden=HIDDEN,

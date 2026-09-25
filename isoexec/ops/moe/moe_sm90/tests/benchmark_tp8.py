@@ -24,8 +24,8 @@ from isoexec.ops.moe.moe_sm90 import ops
 from isoexec.ops.moe.moe_sm90.integration import expert_mlp
 from isoexec.ops.moe.moe_sm90.moe_combine_backward import fused_combine
 from isoexec.ops.moe.moe_sm90.moe_pik_combine_owner import _engine_owner_dispatch, engine_owner_counts
-from isoexec.runtimes.parallel import ExpertParallel, make_expert_reduce
-
+from isoexec.runtimes.parallel import ExpertParallel
+from isoexec.tests.incumbent.table import make_expert_reduce
 p = argparse.ArgumentParser()
 p.add_argument("--output", required=True)
 p.add_argument("--baseline-so")

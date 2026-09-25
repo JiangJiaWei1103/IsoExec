@@ -29,7 +29,7 @@ import pytest
 import torch
 from torch import nn
 
-from isoexec.common.vocabulary import moe_vocabulary, stack_vocabulary, ties_for, torch_dtype
+from isoexec.schema import moe_vocabulary, stack_vocabulary, ties_for, torch_dtype
 from isoexec.nn import RMSNorm, inventory, verify_placed
 from isoexec.nn.component import PlacementError
 from isoexec.nn.embed import Embedding

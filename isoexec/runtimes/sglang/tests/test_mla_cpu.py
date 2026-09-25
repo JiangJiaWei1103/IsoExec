@@ -51,7 +51,7 @@ def test_native_latent_pool_is_zeroed_once_and_preserves_previous_tokens(monkeyp
     assert binding.calls == 2
     pool.buffer = pool.buffer.clone()
     import pytest
-    from isoexec.runtimes.sglang.bindings import BindingError
+    from isoexec.runtimes.engine_ops import BindingError
     with pytest.raises(BindingError, match='initialized before capture'):
         binding.run_mla(q, rope[:,None], c, rope, None, None, None, 1., layer_ref='lm.layers.0')
 

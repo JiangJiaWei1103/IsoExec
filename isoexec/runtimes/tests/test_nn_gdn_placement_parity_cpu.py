@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.common import build_unified_model
+from isoexec.tests.incumbent import build_unified_model
 from isoexec.ops.reference import reference_table
 from isoexec.nn.component import PlacementError
 from isoexec.nn.tests import _gdn_fixtures as F
 from isoexec.runtimes import parallel as P
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 #: ``(key_heads, value_heads, tp)``. Rows with ``tp > key_heads`` are the no-gather-seam case;
 #: rows with ``value_heads != key_heads`` are every shipped Qwen3.5 linear row.
@@ -52,7 +53,7 @@ def _spec(hk, hv):
 def _incumbent(spec, placement):
     """The sharder's answer: ``_set_local_dims`` on the meta Stack."""
     model = build_unified_model(F.config(spec), reference_table())
-    P._set_local_dims(model, placement)
+    incumbent_shard._set_local_dims(model, placement)
     return model.blocks()[0].mixer
 
 
@@ -130,24 +131,42 @@ def test_both_tiers_refuse_the_same_impossible_degrees(hk, hv, tp):
         _component(spec, placement)
 
 
-def test_context_parallelism_is_refused_on_both_tiers_with_the_same_shape_of_refusal():
+def test_context_parallelism_is_refused_on_both_tiers_and_the_two_tiers_refuse_DIFFERENTLY():
     """``cp=2`` cuts one request's tokens across ranks; the recurrence and the conv halo cross it.
 
-    The incumbent refuses by folding over the layer table before the sharder runs; the component
-    refuses in ``apply_placement`` and names its site instead of the row index. The sentence, the
-    degree and the reason are the same, which is what makes the move a move and not a rewrite.
+    Both tiers refuse a GDN row for the same reason, and both now hold the same ADMISSION behind it:
+    the component tier emits ``collectives.cp_gather`` in front of a softmax core the way the Stack
+    does (``nn/_seams.py::cp_attention``), so "CP is for dense softmax attention" is a promise each
+    of them keeps. What is still different is WHERE the refusal is decided, and that difference is a
+    finding rather than a drift.
+
+    The incumbent folds over the LAYER TABLE, before anything is built, and names a ROW INDEX -- the
+    only handle a config has. This tier asks the KIND, on ``Component``, at the moment the walk
+    reaches it, and names the SITE, which is the same information under the name the walk already
+    has; a kind with a reason of its own adds it (``Component.NO_CONTEXT_PARALLEL``). The
+    consequence of that placement is what makes it worth keeping: the rule lives on the contract, so
+    a kind written after attention grew its seam still fails closed instead of inheriting a silence.
+
+    What this case used to record, and no longer can, is that the tier refused EVERY kind including
+    the one CP is qualified for -- a dense cp=2 placement once succeeded and resolved byte-identically
+    to cp=1. ``nn/tests/test_context_parallel_refusal_cpu.py`` now holds the other side of that: the
+    dense row is placed, and its resolution names the gather.
     """
     spec = _spec(4, 8)
     cfg, placement = F.config(spec), F.placement(1, 0, side="trainer", cp=2)
     with pytest.raises(P.ShardError) as incumbent:
-        P._refuse_context_parallel_rows(cfg, placement)
+        incumbent_shard._refuse_context_parallel_rows(cfg, placement)
     with pytest.raises(PlacementError) as component:
         _component(spec, placement)
     for message in (str(incumbent.value), str(component.value)):
         assert "context parallelism (cp=2)" in message
-        assert "dense softmax-attention models only" in message
-        assert "recurrent state and conv halo cross the CP cut" in message
+        assert "conv halo cross" in message  # the kind's own reason, on both tiers
+    # The incumbent judges a CONFIG and can only point at a row; the tier judges the KIND it reached.
+    assert "dense softmax-attention models only" in str(incumbent.value)
+    assert "row 0 is GDN" in str(incumbent.value)
+    assert "states no context-parallel form" in str(component.value)
     assert F.SITE in str(component.value)  # the site the walk already has, in place of a row index
+    assert "row 0" not in str(component.value)
 
 
 def test_context_parallelism_is_refused_before_any_geometry_is_derived():

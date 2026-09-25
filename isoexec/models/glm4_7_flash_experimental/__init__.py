@@ -6,16 +6,15 @@ census, no cache inventory, no shard manifest and no host adapter: the shared co
 their own tensors, state and effective configuration, and the one inspection walk a host performs
 anyway reads them off the constructed model.
 
-THE FOURTH FILE, AND WHY IT IS HERE
-===================================
+THREE FILES, AND THE MIXER IS NOT ONE OF THEM
+=============================================
 
-``mla.py`` is the one thing this port needed that the three-file shape does not have: an absorbed
-multi-head latent attention MIXER, which ``isoexec.nn`` does not ship. It is written to that tier's
-component contract -- ``tensor_axes``, ``state_specs``, ``facts``, ``apply_placement``, a closed
-slot set -- and it belongs at ``isoexec/nn/mla.py`` beside ``attention.py`` and ``gdn.py``, not in a
-model folder. Its module docstring says so, and names the single import that proves it. It is here
-because the port was written under a boundary that stopped at ``isoexec/models/``; relocating it
-changes one import in ``model.py`` and one in ``weights.py`` and nothing else.
+This port needed one thing the three-file shape does not have: an absorbed multi-head latent
+attention MIXER. It was written here, under a boundary that stopped at ``isoexec/models/``, with a
+header saying it belonged in the component tier and naming the private import that proved it. It
+now lives at :mod:`isoexec.nn.mla` beside ``attention.py`` and ``gdn.py``, and this folder composes
+it exactly as it composes ``MoE`` and ``RMSNorm`` -- which is the whole point: an MLA row is one
+architecture's row and several checkpoints', not GLM's.
 
 What GLM is that the other ported families are not: MLA rather than grouped-query or gated
 delta-net; a decoder with TWO MLP kinds, the first ``first_k_dense_replace`` rows dense and the rest
@@ -39,7 +38,6 @@ from .config import (
     import_hf,
     import_hf_report,
 )
-from .mla import LatentAttention
 from .model import Model
 from .weights import (
     HF_DIALECT_NAME,
@@ -59,7 +57,6 @@ __all__ = [
     "ROUTING",
     "SHARED_EXPERT_GATE",
     "GLMConfig",
-    "LatentAttention",
     "Model",
     "check_dialect_covers",
     "config_from_hf",

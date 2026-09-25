@@ -38,7 +38,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from isoexec.common.stack import Stack
+from isoexec.tests.incumbent.stack import Stack
 from isoexec.models.qwen3_6_27b_experimental import Model
 
 from . import _fixtures as F

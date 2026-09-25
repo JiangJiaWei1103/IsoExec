@@ -13,11 +13,11 @@ from isoexec.runtimes.parallel import (
     StageRows,
     decoder_row_namespaces,
     other_stage_prefixes,
-    slice_stage,
     stage_names,
     stage_rows_of,
 )
 from isoexec.schema import Attn, Mlp, ModelConfig
+from isoexec.tests.incumbent.shard import slice_stage
 
 
 def _cfg(n: int = 4) -> ModelConfig:

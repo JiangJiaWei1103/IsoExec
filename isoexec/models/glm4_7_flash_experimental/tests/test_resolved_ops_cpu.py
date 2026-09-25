@@ -28,7 +28,7 @@ import pytest
 
 from isoexec.models.glm4_7_flash_experimental import Model
 from isoexec.models.glm4_7_flash_experimental.model import build_mixer
-from isoexec.models.glm4_7_flash_experimental.mla import LatentAttention
+from isoexec.nn import LatentAttention
 from isoexec.nn import inventory, place, resolved_ops, verify_placed
 from isoexec.schema.kinds import census
 
@@ -192,7 +192,7 @@ def test_an_engine_leaves_exactly_the_cache_bearing_cores_for_attach_core():
 
 def test_the_latent_cache_this_row_declares_is_the_one_the_incumbent_declares():
     """The engine-side state, read off the component instead of folded out of a layer table."""
-    from isoexec.common.state import state_specs
+    from isoexec.schema import state_specs
 
     cfg, incumbent_cfg = F.configs(F.real_hf())
     model = Model(cfg)

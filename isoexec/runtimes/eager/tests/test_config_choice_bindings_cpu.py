@@ -4,7 +4,7 @@ These two stood in ``schema/tests/test_closed_choices.py``, whose subject is the
 foreign config value refuses, at construction and at the JSON boundary. A config value that is
 ADMITTED and then selects a particular impl is a statement about the host table, not about the
 schema's closed choices, and asserting it from under ``schema/`` also made that package import
-``common/`` and ``runtimes/`` -- the ``schema -> common`` tier edge with a test's name on it, which
+``isoexec/tests/incumbent/`` and ``runtimes/`` -- the ``schema -> common`` tier edge with a test's name on it, which
 ``checks/lint.py`` now forbids outright.
 """
 
@@ -44,9 +44,8 @@ def test_shipped_swish_attention_constructs_and_binds_its_registered_function():
     import torch
     import torch.nn.functional as F
 
-    from isoexec.common.attention import Attention
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.attention import Attention
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     cfg = tiny_configs()["tiny_dense"]
     attn = next(m for m, _ in cfg.layers if isinstance(m, Attn))
     attn = dataclasses.replace(attn, out_gate="swish")
@@ -63,8 +62,7 @@ def test_plain_norm_binds_plain_gamma_without_zero_centering():
     import torch
     import torch.nn.functional as F
 
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     cfg = dataclasses.replace(tiny_configs()["tiny_dense"], norm="rms")
     table = trainer_op_table(cfg)
     x = torch.arange(32, dtype=torch.float32, device="cpu").reshape(2, 16)

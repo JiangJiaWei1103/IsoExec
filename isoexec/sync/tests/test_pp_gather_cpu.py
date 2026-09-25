@@ -17,6 +17,7 @@ from isoexec.runtimes.tests.test_shard_names_cpu import _meta
 from isoexec.schema import GDN, Attn, Axis, Mlp, ModelConfig, Placement, PlacementSpec
 from isoexec.sync import weights as S
 from isoexec.sync.pp_gather import agreed_destination, destination_identity, pipeline_gathered_weights, stage_schedule
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 def test_schedule_walks_stages_in_order_and_keeps_each_stream_order():
@@ -73,7 +74,7 @@ def _full_model():
             (Attn(num_q_heads=4, num_kv_heads=2, head_dim=2, rope_theta=10000), mlp),
         ),
     )
-    model = P.materialize(P.shard_meta(_meta(cfg), P.trivial_placement()), "cpu")
+    model = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), P.trivial_placement()), "cpu")
     with torch.no_grad():
         for index, tensor in enumerate(model.parameters()):
             logical_index = torch.arange(tensor.numel()).reshape(tensor.shape) + (index + 1) * 256
@@ -97,8 +98,8 @@ def _stage_model(full, rank, groups, *, ep=1):
     )
     rows = P.StageRows(range(rank // 2, rank // 2 + 1), pre=rank < 2, post=rank >= 2)
     model = _meta(full.cfg)
-    P.slice_stage(model, rows)
-    model = P.materialize(P.shard_meta(model, placement, stage_rows=rows), "cpu")
+    incumbent_shard.slice_stage(model, rows)
+    model = incumbent_shard.materialize(incumbent_shard.shard_meta(model, placement, stage_rows=rows), "cpu")
     with torch.no_grad():
         for name, tensor in model.named_parameters():
             tensor.copy_(model.shard_plan[name].slice(full.get_parameter(name)))

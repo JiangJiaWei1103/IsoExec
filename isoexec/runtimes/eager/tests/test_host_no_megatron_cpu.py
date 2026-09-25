@@ -36,8 +36,7 @@ import pytest
 import torch
 
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
-from isoexec.runtimes.eager.host import trainer_op_table
-
+from isoexec.tests.incumbent.trainer_table import trainer_op_table
 ROT = 16
 HEAD_DIM = 64
 

@@ -34,14 +34,46 @@ from typing import Dict, Iterable, List
 # are proven bitwise-equal to each other -- ``lint`` enforces the single op id, which is the only
 # meaning the field has. It never spans ops: "this callable also computes that op" is a binding's
 # ``owns``, settled per site, and folding it in here was what let one class name four ops.
+#
+# TWO KINDS OF ENTRY, and the difference is load-bearing. A repo-relative path is a battery a reader
+# can RUN against this tree. A ``DEBUG_PROOF_ROOT`` URL is an immutable permalink into the archived
+# debug snapshot -- commit ``34fb53a`` moved ``examples/validation/`` to the ``debug`` branch, so
+# those scripts are real and still resolve at the pinned revision (``checks/tests/
+# test_twin_classes_cpu.py`` checks exactly that), but they cannot be executed from a checkout of
+# this branch. A class whose ONLY entries are permalinks therefore has no evidence any CI run can
+# reproduce, which is a different and weaker thing than a class with a local battery. Read them
+# apart with ``runnable_batteries``; ``test_twin_classes_cpu.test_every_class_has_a_runnable_battery``
+# is where a class that slides from the first kind to the second gets caught.
 DEBUG_PROOF_REVISION = "d2c49d5cfcbed55c0d4a3b4e6875ddab0e4f35e6"
 DEBUG_PROOF_ROOT = f"https://github.com/zanderjiang/IsoExec/blob/{DEBUG_PROOF_REVISION}/"
 TWIN_PROOFS: Dict[str, tuple] = {
-    # Paged attention reuses caller-owned output storage and must match the trainer's varlen results.
+    # THE SEAM. This class is the trainer/engine contract itself: the trainer binds ``varlen_custom``
+    # and both engines bind ``torch_varlen_fa3_ns1_paged`` over their own paged KV cache, so every
+    # bitwise claim the system makes about a rollout rests on these two agreeing. Until
+    # ``varlen_paged_seam_biteq_gpu.py`` was written NOTHING in the tree measured that pair: the
+    # sibling battery gates ``vllm_flash_ns1``, which is a real member of the class but one that
+    # ``checks/tests/test_fleet_resolution_cpu.py`` records as DEAD (no binder resolves it). Proof of
+    # a member nothing binds is not proof of the members that are bound, which is why the seam
+    # battery leads this tuple. Measured: 56/56 bitwise -- both models, both TP shards, prefill and
+    # decode across the page boundary, and every page size from 16 to 512 -- with num_splits=2 and a
+    # 1-ulp scale as negative controls, each of which does differ.
+    #
+    # ``sgl_fa3_kvcache_ns1`` is qualified rather than unconditional: it is admitted only inside
+    # ``runtimes/sglang/bindings.sgl_fa3_admissible``'s head-dim domain, and nothing in production
+    # binds it at all, because ``runtimes/sglang/wrapper`` pins ``torch_varlen_fa3_ns1_paged``
+    # instead. That domain came from the archived SGLang gate, so the rule outlived the only thing
+    # that explained it; ``sgl_fa3_kvcache_seam_biteq_gpu.py`` now reproduces it here. It confirms
+    # head_dim 128 bitwise at every length, and REQUIRES the recorded head_dim-64 divergence past
+    # 128 keys to still be there -- that required divergence is what certifies the reproduction is
+    # the call the gate made rather than a lookalike. It also finds head_dim 256, the 35B's shard,
+    # bitwise everywhere, which the domain does not yet admit; that is kernel-level evidence and
+    # does not by itself license widening the domain, since SGLang's backend is not in the loop.
     "attention.varlen_ns1": (
+        "isoexec/ops/attention/tests/varlen_paged_seam_biteq_gpu.py",
+        "isoexec/ops/attention/tests/varlen_vllm_flash_ns1_gpu.py",
+        "isoexec/ops/attention/tests/sgl_fa3_kvcache_seam_biteq_gpu.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_attention.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_sglang_attention.py",
-        "isoexec/ops/attention/tests/varlen_vllm_flash_ns1_gpu.py",
     ),
     # The fused GDN core includes convolution, Q/K normalization, and gating.
     "gdn.cpr": (
@@ -69,9 +101,34 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/moe/moe_sm90/tests/test_combine_fold_cpu.py",
         "isoexec/ops/moe/moe_sm90/tests/test_owner_combine_unified_cpu.py",
     ),
-    # The engine selects sampled hidden rows; the trainer retains every row.
-    "logprobs.row_select": (DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_engine.py",),
+    # The engine selects sampled hidden rows; the trainer retains every row. Stated as the two
+    # members' equality this was empty -- BOTH are ``return h``, and the selection is the host's,
+    # applied to the [T, hidden] tensor before either stage is called. The claim with content is the
+    # commuting square ``sampled_rows(H[idx]) == identity(H)[idx]``: the engine's row selection is a
+    # PURE GATHER of the trainer's rows, so neither stage nor the selection rounds, casts or
+    # normalizes a bit pattern, and a shared row reaches the head GEMM as the identical bytes on
+    # both sides. The CPU battery proves that square (62 cases: fp32 and bf16, out-of-order,
+    # repeated and empty selections, five non-contiguous layouts, signed zeros, infinities and three
+    # NaN payloads); the GPU battery carries it through the head GEMM as row-invariance, 1744
+    # shared-row comparisons with 0 differing elements, with ``torch.matmul`` as the negative
+    # control that does move under split-K.
+    "logprobs.row_select": (
+        "isoexec/ops/logprobs/tests/test_row_select_biteq_cpu.py",
+        "isoexec/ops/logprobs/tests/logprobs_head_biteq_gpu.py",
+        DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_engine.py",
+    ),
 }
+
+
+def runnable_batteries(twin_class: str) -> tuple:
+    """The batteries for ``twin_class`` that EXIST IN THIS TREE and can therefore be run.
+
+    Separated from the archived permalinks because "a script existed at a pinned revision on another
+    branch" and "a battery this checkout can execute" are two different strengths of evidence, and a
+    flat tuple spelled them the same way. A class this returns empty for is a claim no run here can
+    reproduce -- still a citation, no longer a check.
+    """
+    return tuple(p for p in TWIN_PROOFS[twin_class] if not p.startswith(DEBUG_PROOF_ROOT))
 
 
 class RegistryError(ValueError):

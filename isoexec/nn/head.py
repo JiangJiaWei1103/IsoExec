@@ -68,8 +68,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..common.vocabulary import torch_dtype
-from ..schema import Placement, ShardAxis, col
+from ..schema import Placement, ShardAxis, col, torch_dtype
 from . import _resolve, _seams
 from .component import Component, PlacementError
 
@@ -105,6 +104,13 @@ class LMHead(Component):
         }
     )
     SLOTS = tuple(SLOT_OPS)
+
+    #: PER TOKEN: the projection, the row slice and the log-softmax each read one token's row, so a
+    #: context-parallel cut gives this rank a subset of the rows and scores each one exactly as a
+    #: cp=1 peer would. The host reassembles the per-token logprobs over the CP group above this
+    #: kind (``integrations/skyrl/scoring.py`` reads the same layout), which is a gather of RESULTS
+    #: and not a stage of this component. See ``nn/mlp.py`` for the shape of this statement.
+    CONTEXT_PARALLEL = "per token: every stage scores one row, and the cross-rank reassembly is the host's"
 
     def __init__(
         self,
@@ -169,7 +175,7 @@ class LMHead(Component):
         # rank contracts the full hidden width against its own columns, so each computes a partial
         # dx and no one else sums them. Under SP the same seam's forward is the token all-gather,
         # because the head reads the full stream.
-        self.slots.tp_copy = _seams.tp_copy(placement, site=self.site)
+        self.slots.tp_copy = self.seams.tp_copy()
         self.slots.head = _resolve.resolve(
             "logprobs.head", site=f"{self.site}.head", inputs={"tp": tp, "boundary_out_dtype": "fp32"}
         )

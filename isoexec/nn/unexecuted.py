@@ -54,8 +54,7 @@ from typing import Any, NoReturn
 import torch
 from torch import nn
 
-from ..common.vocabulary import torch_dtype
-from ..schema import ShardAxis
+from ..schema import ShardAxis, torch_dtype
 
 #: Family policy across the fleet, as everywhere else in this tier: a held tensor is bf16.
 HELD_DTYPE = "bf16"

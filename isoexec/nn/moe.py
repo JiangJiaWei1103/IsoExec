@@ -69,8 +69,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..common.vocabulary import torch_dtype
-from ..schema import Mlp, Placement, SequenceContext, ShardAxis, col, expert, replicated, row
+from ..schema import Mlp, Placement, SequenceContext, ShardAxis, col, expert, replicated, row, torch_dtype
 from . import _resolve, _seams
 from ._slots import ResolvedOp
 from .component import Component, PlacementError
@@ -236,6 +235,13 @@ class MoE(Component):
     )
     SLOTS = tuple(SLOT_OPS)
 
+    #: No context-parallel form, and the reason is this kind's own. A CP cut gives each rank a
+    #: subset of the tokens; routing is a decision PER TOKEN, the dispatch moves tokens between
+    #: experts over a group that knows nothing of the cut, and no battery has run the combine's fold
+    #: under one. Dense softmax attention is what the incumbent qualifies CP for
+    #: (``ops/collectives/spec.py::CP_LAYOUT``), and a mixture has no such statement.
+    NO_CONTEXT_PARALLEL = "expert dispatch under a CP-cut token set is unqualified and routing is per token"
+
     def __init__(
         self,
         *,
@@ -321,7 +327,6 @@ class MoE(Component):
 
     def _place(self, placement: Placement) -> None:
         site = self.site
-        self._refuse_context_parallel(placement)
         ep, ep_rank = placement.ep.size, placement.ep.rank
         etp = placement.etp.size
         # Parameters first: what this rank HOLDS is settled before any op is resolved, so a slot
@@ -375,35 +380,17 @@ class MoE(Component):
             self.slots.declare_unbound("shared_expert", "nothing does: this row has no shared expert")
 
         # Placement movement, from the Placement this component receives once.
-        self.slots.sp_gather = _seams.sp_gather(placement, site=site)
-        self.slots.sp_scatter = _seams.sp_scatter(placement, site=site)
+        seams = self.seams
+        self.slots.sp_gather = seams.sp_gather()
+        self.slots.sp_scatter = seams.sp_scatter()
         # ONE fc1 input-gradient wire, read by two consumers: the shared expert's fc1 and, at ETP>1,
         # the routed experts' fc1. Both read a column shard of the same gathered stream, so both owe
         # the same tree sum; an engine holds no gradients and a TP=1 rank's partial is already whole.
-        wire = _seams.tp_grad_sum(placement, site=f"{site}.fc1")
+        wire = seams.at("fc1").tp_grad_sum()
         self.slots.fc1_tp_copy = wire
         tp_copy = wire.fn if wire.impl != _seams.NO_MOVEMENT else None
         self._install_shared_seams(placement, tp_copy=tp_copy)
         self._install_expert_parallel(placement, ep=ep, ep_rank=ep_rank, etp=etp, tp_copy=tp_copy)
-
-    def _refuse_context_parallel(self, placement: Placement) -> None:
-        """Refuse ``cp > 1``. This is ``runtimes/parallel.py::_refuse_context_parallel_rows``, moved
-        onto the kind whose property the reason is.
-
-        A context-parallel cut gives each rank a subset of the tokens. Attention is qualified there
-        because its core gathers the full sequence back and keeps only the owned rows, so CP>1 and
-        CP=1 evaluate the identical attention row (``ops/collectives/spec.py::CP_LAYOUT``). A
-        mixture has no such statement: routing is a decision per token, the dispatch moves tokens
-        between experts over a group that knows nothing of the CP cut, and no battery has ever run
-        the combine's fold under one. So it is a refusal, in the incumbent's words, and the site
-        replaces the row index -- the same information under the name the walk already has.
-        """
-        cp = placement.cp.size
-        if cp > 1:
-            raise PlacementError(
-                f"{self.site}: context parallelism (cp={cp}) is admitted for dense softmax-attention "
-                f"models only: this row is MoE (expert dispatch under a CP-cut token set is unqualified)"
-            )
 
     def narrow_held(self, placement: Placement, *, site: str) -> int:
         """Narrow this mixture to the experts ``placement`` gives this rank; return how many went.
@@ -466,13 +453,13 @@ class MoE(Component):
         # Its fc2 tree must therefore return the FULL stream, not a reduce-scattered slice -- the
         # same line ``tp_grad_sum`` draws for its fc1 wire, and the one the incumbent draws by
         # handing this site the plain ``make_row_parallel`` even at ``sp=True``.
-        rp = _seams.row_parallel(placement, site=f"{self.site}.shared", inside_sp_gather=True)
+        rp = self.seams.at("shared").row_parallel(inside_sp_gather=True)
         self.slots.shared_row_parallel = rp
-        seams: dict[str, Any] = {SEAM_ROW_PARALLEL: rp.fn}
+        wires: dict[str, Any] = {SEAM_ROW_PARALLEL: rp.fn}
         if tp_copy is not None:
-            seams[SEAM_TP_COPY] = tp_copy
+            wires[SEAM_TP_COPY] = tp_copy
         self.slots.shared_expert = _seams.bind_seam(
-            self.slots.resolved()["shared_expert"], site=f"{self.site}.shared", **seams
+            self.slots.resolved()["shared_expert"], site=f"{self.site}.shared", **wires
         )
 
     def _install_expert_parallel(self, placement: Placement, *, ep: int, ep_rank: int, etp: int, tp_copy) -> None:

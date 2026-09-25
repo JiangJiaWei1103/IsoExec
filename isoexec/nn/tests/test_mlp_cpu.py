@@ -19,8 +19,8 @@ import itertools
 import pytest
 import torch
 
-from isoexec.common.context import make_sequence_context
-from isoexec.common.vocabulary import dense_vocabulary
+from isoexec.schema import make_sequence_context
+from isoexec.schema import dense_vocabulary
 from isoexec.nn import inventory
 from isoexec.nn.mlp import MLP
 from isoexec.schema import col, row

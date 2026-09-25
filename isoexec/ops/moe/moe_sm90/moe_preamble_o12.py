@@ -205,9 +205,10 @@ def fused_gate_scale(
 # The bridge ran ``_glu_kernel`` on every shared-expert forward (MOE_PREAMBLE_O12=1 in the recipe);
 # the unified host's ``moe.shared_expert`` binding ran the three-launch eager chain, because the
 # installer that reached the kernel rebound ``SharedExpertMLP.forward`` on mcore instances and died
-# with the bridge. The table is the seam now: ``runtimes/eager/host.shared_expert_glu`` takes its glu
-# epilogue as a keyword, and the engine table (``wrapper.engine_shared_expert_owner``) hands
-# it this one. Same ``moe.shared_expert`` impl id (``eager``): the rounding schedule is the eager
+# with the bridge. The KEYWORD is the seam now: ``runtimes/eager/host.shared_expert_glu`` takes its
+# glu epilogue as one. NO PRODUCTION CALLER HANDS IT THIS KERNEL TODAY -- the one that did was the
+# engine operator table's shared-expert owner, which went with that table; an isoexec.nn mixture
+# resolves ``moe.shared_expert`` through the family facade and passes no epilogue. Same ``moe.shared_expert`` impl id (``eager``): the rounding schedule is the eager
 # chain's -- silu rounded, offset add rounded, product rounded -- and every width is ADMITTED by an
 # int16 bit compare against the eager function on the live operand before the kernel serves it. A
 # refused width runs the eager chain forever, loudly once. Elementwise, so the verdict is per

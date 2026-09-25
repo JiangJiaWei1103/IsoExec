@@ -44,11 +44,14 @@ dispatchers marked ``_isoexec_engine_nogather``, and ``moe_preamble_o12`` rebind
 ``SharedExpertMLP.forward`` to stash a (partial, gate) payload on that dispatcher -- and both seams
 died with the bridge, so none of it ran on the unified host: ``owner_wire_sink`` refused
 ``group_not_recorded`` at every layer because only an owner exchange records the group. The unified
-binding is the LAST section of this file: ``engine_combine_owner`` is what
-``runtimes/vllm/wrapper.engine_op_table`` binds at ``moe.combine`` (impl id unchanged:
-``pik_leaf_tree``, the same fixed tree executed by a different rank), ``runtimes/parallel.py::
-sharded_op_table`` hands it the ETP group through the ``owner_group`` seam and defers both fc2
-cross-rank trees to it (``permuted_partial`` rows, ``SharedExpertPartial``), and the kernel is a
+binding is the LAST section of this file: ``engine_combine_owner``, which the engine's operator
+table bound at ``moe.combine`` (impl id unchanged: ``pik_leaf_tree``, the same fixed tree executed
+by a different rank) while ``runtimes/parallel.py::sharded_op_table`` handed it the ETP group
+through the ``owner_group`` seam and deferred both fc2 cross-rank trees to it (``permuted_partial``
+rows, ``SharedExpertPartial``). THAT TABLE IS GONE and this binding has no production caller: an
+isoexec.nn mixture resolves ``moe.combine`` through the family facade and installs its own EP
+wrappers (``nn/moe.py::_install_expert_parallel``), which do not defer the shared expert's tree.
+The kernel is a
 SEPARATE core from the bridge's ``_shared_owner_core`` because the two hosts' compositions differ by
 one rounding: mcore's postprocess added a bf16-rounded routed sum to the bf16 shared output
 (``bf16(bf16(ksum) + shared)``), while schema 3's ``moe.combine`` returns the fp32 k-sum and the

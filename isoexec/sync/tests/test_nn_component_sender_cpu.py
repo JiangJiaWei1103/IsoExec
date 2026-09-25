@@ -31,8 +31,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from isoexec.common import build_unified_model
-from isoexec.common.vocabulary import sub_tensor_table, torch_dtype
+from isoexec.tests.incumbent import build_unified_model
+from isoexec.schema import sub_tensor_table, torch_dtype
 from isoexec.models.qwen3_5_35b_a3b import weights as incumbent_weights
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
@@ -41,6 +41,7 @@ from isoexec.ops.reference import reference_table
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement, PlacementSpec
 from isoexec.sync import weights as S
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 #: A handle sentinel. These cases never run a collective; a placement only has to CARRY a group.
 GROUP = object()
@@ -112,7 +113,7 @@ def _hf_weights(cfg, *, seed: int) -> dict:
 def senders(cfg, weights):
     """The same checkpoint, loaded once per tier, both at the trivial trainer placement."""
     place = _source_placement()
-    stack = P.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=weights)
+    stack = incumbent_shard.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=weights)
     component = P.shard_component(Model(import_hf(TINY_MOE_HF)), place, device="cpu", weights=weights)
     return stack, component
 
@@ -207,8 +208,8 @@ def test_the_destination_plan_covers_the_whole_model_after_a_pipeline_cut(cfg, w
     spec = PlacementSpec(2, 1, 1, 8, side="engine", etp=2)
 
     stack = build_unified_model(cfg, reference_table())
-    P.slice_stage(stack, rows)  # the incumbent cut is the caller's; shard_component does its own
-    stack = P.shard(stack, place, device="cpu", weights=weights, stage_rows=rows)
+    incumbent_shard.slice_stage(stack, rows)  # the incumbent cut is the caller's; shard_component does its own
+    stack = incumbent_shard.shard(stack, place, device="cpu", weights=weights, stage_rows=rows)
     component = P.shard_component(
         Model(import_hf(TINY_MOE_HF)), place, device="cpu", weights=weights, stage_rows=rows
     )

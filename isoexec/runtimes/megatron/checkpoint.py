@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterable, Mapping
 
-from ...common.vocabulary import LogicalTensor
+from ...schema import LogicalTensor
 from ...schema import ShardAxis, TieDecl
 
 if TYPE_CHECKING:  # ``runtimes.parallel`` imports torch at module scope; this module does not (A20)

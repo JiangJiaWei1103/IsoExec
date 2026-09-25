@@ -19,29 +19,29 @@ Two failure modes, both fatal:
 * a STALE exemption -- an entry that matches nothing any more. Someone cleaned a binding up and
   the ledger did not notice. A ledger that silently over-permits is no ledger.
 
-``common/`` is held at zero: no exemption may name a path under it, so the property is enforced
-rather than merely observed.
+``core/``, ``nn/`` and ``schema/`` are held at zero: no exemption may name a path under them, so the
+property is enforced rather than merely observed.
 
 The second rule is MODULE LAYERING, and it has no ledger at all.
 
-    ``common/`` is the model-composition tier; ``ops/`` is the op-implementation and registry tier.
-    The dependency runs one way only: ``ops -> common`` is permitted, ``common -> ops`` is not.
+    ``nn/`` is the component tier; ``ops/`` is the op-implementation and registry tier; ``core/``
+    holds what both build on (the binding record, the arch dispatch, the fused-projection pair, the
+    rotary tables); ``schema/`` is the vocabulary a config is written in.
 
-``nn/`` is the third tier, above ``ops/`` (design note ``docs/nn-component-api.md`` section 7). It
-adds two edges and changes none of the existing ones:
+The chain is ``nn -> ops -> core -> schema``, each tier importing only to its right, and every
+backward edge among them is in :data:`FORBIDDEN_LAYER_EDGES`. ``ops -> nn`` is forbidden, which is
+why the packed-projection and packed-expert hooks are duck-typed. ``nn -> runtimes`` is forbidden,
+so a component cannot reach a host; what it needs from a host arrives as a ``Placement`` or through
+a slot assignment.
 
-    ``nn -> ops`` and ``nn -> common`` are permitted. ``ops -> nn`` is forbidden, which is why the
-    packed-projection and packed-expert hooks are duck-typed. ``nn -> runtimes`` is forbidden, so a
-    component cannot reach a host; what it needs from a host arrives as a ``Placement`` or through a
-    slot assignment. ``nn/`` also joins :data:`ZERO_EXEMPTION_ROOTS`, which is what keeps
-    "importing ``isoexec.nn`` imports no runtime" a free theorem rather than a per-file audit.
-
-``schema/`` is the fourth tier and the BOTTOM one: the vocabulary a config is written in, which
-every tier above reads and which reads none of them. It is scanned for the same reason the others
-are -- ``isoexec/nn/__init__.py`` states the chain ``nn -> ops -> common -> schema`` and says the
-edges are linted, and that sentence was only half true while ``common -> nn`` and the three
-``schema -> *`` edges were not rules. All SIX backward edges of that chain are now in
-:data:`FORBIDDEN_LAYER_EDGES`, so the claim and the checker say the same thing.
+``common/`` was the third tier and is gone. It held the ``Stack`` -- the interpreter the component
+tier replaced -- and when the last host came off it the package was dissolved rather than renamed:
+the config folds went DOWN into ``schema/`` (``vocabulary.py``, ``state.py``,
+``make_sequence_context``), the torch helpers into ``core/`` (``linear.py``, ``rope.py``), and the
+interpreter itself into ``tests/incumbent/``, where it is a parity ORACLE and not a tier. So the
+edge that used to be ``nn -> common`` is now the broader
+:data:`PRODUCTION_ONLY_LAYER_EDGES` rule: NO production module, in any scanned root, may import
+``isoexec.tests``; a proof may, because a proof that the two tiers agree has to build both.
 
 Note which edge is NOT here: ``checks -> runtimes``. ``checks/`` sits ABOVE the hosts it compares --
 fourteen production modules under ``runtimes/`` import ``checks.handshake`` to produce and compare
@@ -52,9 +52,9 @@ would force that probe back to the declaration it was written to replace.
 
 It is checked here rather than in a separate tool because it is the same walk over the same files
 and would otherwise be the same tool twice. Unlike the runtime rule it starts clean and stays clean:
-there is no exemption mechanism to add an entry to, on purpose. A ``common/`` module that finds it
+there is no exemption mechanism to add an entry to, on purpose. A ``core/`` module that finds it
 needs something from ``ops/`` is telling you the thing it needs is not op-specific -- move THAT into
-``common/`` and let ``ops/`` import it, which is the permitted direction and keeps one copy of
+``core/`` and let ``ops/`` import it, which is the permitted direction and keeps one copy of
 whatever state was being shared.
 
 Usage::
@@ -78,7 +78,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 # Roots scanned, relative to the isoexec package directory.
-SCANNED_ROOTS = ("ops", "common", "nn", "schema")
+SCANNED_ROOTS = ("ops", "core", "nn", "schema")
 
 # Individual files scanned as if they were a root of their own, relative to the package directory.
 # ``api.py`` is here because the public import boundary requires ``import isoexec.api`` to pull in no
@@ -90,22 +90,48 @@ SCANNED_ROOTS = ("ops", "common", "nn", "schema")
 SCANNED_FILES = ("api.py",)
 
 # Roots that must stay at zero violations and zero exemptions, forever.
-ZERO_EXEMPTION_ROOTS = ("common", "nn")
+ZERO_EXEMPTION_ROOTS = ("core", "nn", "schema")
 
 # (importer root, forbidden imported root). One way only, and no exemption mechanism: see the
 # module docstring. The importer root is matched on the file's path; the imported root is matched on
 # the import target after relative imports are resolved against the importing file's package.
-# The four tiers are ``nn -> ops -> common -> schema``, each importing only to its right
-# (``isoexec/nn/__init__.py``), so there are SIX backward edges among them and every one is listed.
-# Three used to be, which made "the edges are linted" true of half the claim: ``common -> nn`` and
-# the three ``schema -> *`` edges were not rules, so the lowest tier in the stack was the one tier
-# nothing held to the rule. ``nn -> runtimes`` is the fifth-tier edge and is listed beside them.
+# The tiers are ``nn -> ops -> core -> schema``, each importing only to its right, so every backward
+# edge among them is listed and there is no exemption mechanism for any of them. ``nn -> runtimes``
+# is the edge to the tier ABOVE and is listed beside them.
+#
+# ``common`` was the third tier and is not one any more: it was the ``Stack``, the tier the component
+# tier replaced, and what outlived it went DOWN -- the config folds to ``schema/`` (``vocabulary.py``,
+# ``state.py``, ``make_sequence_context``), the torch helpers to ``core/`` (``linear.py``, ``rope.py``)
+# -- which is why ``core`` now stands where it stood. The retired interpreter itself is under
+# ``tests/`` and is held by :data:`PRODUCTION_TEST_IMPORT_ROOT` rather than by a tier edge, because it
+# is no longer a tier: nothing may build on it except a proof.
 FORBIDDEN_LAYER_EDGES: tuple[tuple[str, str], ...] = (
-    ("common", "ops"), ("common", "nn"),
+    ("core", "ops"), ("core", "nn"),
     ("ops", "nn"),
-    ("schema", "common"), ("schema", "ops"), ("schema", "nn"),
+    ("schema", "core"), ("schema", "ops"), ("schema", "nn"),
     ("nn", "runtimes"),
 )
+
+#: The one import that is forbidden to PRODUCTION SOURCE anywhere in the package and permitted to a
+#: proof: ``isoexec.tests.*``, which is where the retired incumbent interpreter lives
+#: (``tests/incumbent/``: the ``Stack``, its five kind modules, its placement transform and its
+#: ``OpTable``).
+#:
+#: The distinction is the whole point rather than an exemption. Every parity proof that says the
+#: component tier reproduces the tier it replaced has to import BOTH -- ``nn/tests/`` for the five
+#: kinds, ``models/*_experimental/tests/`` for the whole forward, ``runtimes/tests/`` for the
+#: placement arithmetic -- so forbidding that would delete the evidence rather than the dependency.
+#: A production module has no such reason, and there is no mechanism for it to claim one: an
+#: ``isoexec.tests`` import from shipping code means the incumbent is load-bearing again, which is
+#: exactly the state this refactor ended.
+PRODUCTION_TEST_IMPORT_ROOT = "tests"
+
+#: Kept as the general form: ``(importer root, imported root)`` pairs that fire on production source
+#: only. Every scanned root is forbidden to reach the retired tier.
+PRODUCTION_ONLY_LAYER_EDGES: tuple[tuple[str, str], ...] = tuple(
+    (root, PRODUCTION_TEST_IMPORT_ROOT) for root in SCANNED_ROOTS
+)
+
 
 #: The three ``schema -> *`` edges say one thing, so they are written once.
 _SCHEMA_REASON = (
@@ -120,10 +146,21 @@ _SCHEMA_REASON = (
 #: Why each forbidden edge exists, printed with the violation. A rule whose message does not say
 #: what to do instead is a rule someone routes around with a function-local import.
 LAYER_EDGE_REASONS: dict[tuple[str, str], str] = {
-    ("common", "ops"): (
-        "common/ is the model-composition tier and ops/ is the op-implementation and registry tier;\n"
-        "    the dependency runs ops -> common only. There is no exemption for this and there will not\n"
-        "    be one. If common/ needs it, it is not op-specific: move THAT into common/ and import it\n"
+    **{
+        (root, PRODUCTION_TEST_IMPORT_ROOT): (
+            "isoexec/tests/ holds the RETIRED incumbent (tests/incumbent/: the Stack, its kind modules,\n"
+            "    its placement transform and its OpTable). It is a parity ORACLE, not a tier: production\n"
+            "    source importing it means the interpreter this tier replaced is load-bearing again. What\n"
+            "    both sides need lives UNDER both -- schema/ for the config folds and the declarations,\n"
+            "    core/ for the torch helpers. A PARITY TEST may import it, and that is why this rule does\n"
+            "    not fire on test files."
+        )
+        for root in SCANNED_ROOTS
+    },
+    ("core", "ops"): (
+        "core/ is the shared-machinery tier and ops/ is the op-implementation and registry tier;\n"
+        "    the dependency runs ops -> core only. There is no exemption for this and there will not\n"
+        "    be one. If core/ needs it, it is not op-specific: move THAT into core/ and import it\n"
         "    from ops/ instead."
     ),
     ("ops", "nn"): (
@@ -136,13 +173,13 @@ LAYER_EDGE_REASONS: dict[tuple[str, str], str] = {
         "    it could only be built by the host that owns the right table. What a component needs from a\n"
         "    host arrives as a Placement it is handed, or in a slot the host assigns."
     ),
-    ("common", "nn"): (
-        "nn/ is the component tier and sits ABOVE common/, for the same reason it sits above ops/.\n"
-        "    common/ is what nn/ composes FROM; a common/ module that reaches up into a component is\n"
-        "    the cycle the third tier was added to avoid. Take what you need duck-typed, or move it\n"
-        "    down into common/ where nn/ can import it."
+    ("core", "nn"): (
+        "nn/ is the component tier and sits ABOVE core/, for the same reason it sits above ops/.\n"
+        "    core/ is what nn/ builds FROM; a core/ module that reaches up into a component is the\n"
+        "    cycle the tier split exists to avoid. Take what you need duck-typed, or move it down\n"
+        "    into core/ where nn/ can import it."
     ),
-    ("schema", "common"): _SCHEMA_REASON.format(tier="common/"),
+    ("schema", "core"): _SCHEMA_REASON.format(tier="core/"),
     ("schema", "ops"): _SCHEMA_REASON.format(tier="ops/"),
     ("schema", "nn"): _SCHEMA_REASON.format(tier="nn/"),
 }
@@ -344,7 +381,10 @@ def scan_file_layering(abspath: str, relpath: str) -> list[LayerViolation]:
     rule an inner function or a string can walk around is not a rule.
     """
     importer_root = relpath.split("/", 1)[0]
-    forbidden = {imported for importer, imported in FORBIDDEN_LAYER_EDGES if importer == importer_root}
+    parts = relpath.split("/")
+    is_test = "tests" in parts or parts[-1].startswith("test_")
+    edges = FORBIDDEN_LAYER_EDGES if is_test else FORBIDDEN_LAYER_EDGES + PRODUCTION_ONLY_LAYER_EDGES
+    forbidden = {imported for importer, imported in edges if importer == importer_root}
     if not forbidden:
         return []
 
@@ -475,7 +515,7 @@ def check(isoexec_dir: str | None = None, exemptions_path: str | None = None) ->
         if not covering:
             failures.append(
                 f"NEW RUNTIME IMPORT: {v}\n"
-                f"    ops/ and common/ must not bind a runtime. If this import is numerics, it has to be\n"
+                f"    a scanned tier must not bind a runtime. If this import is numerics, it has to be\n"
                 f"    vendored into our tree (kernel-ownership.md §1). If it is genuinely plumbing, add an\n"
                 f"    entry to {LEDGER_LABEL} with category 'c' and a reason."
             )

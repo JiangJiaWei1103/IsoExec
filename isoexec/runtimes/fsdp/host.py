@@ -8,9 +8,8 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from ...common import build_unified_model
-from ...schema import RunConfig
-from ..parallel import placement_spec_of, shard
+from ...schema import ModelConfig, RunConfig
+from ..parallel import ShardError, placement_spec_of, shard_component
 from ..sharded import (
     ShardedHostError,
     ShardedOutput,
@@ -18,7 +17,6 @@ from ..sharded import (
     broadcast_buffers,
     dominant_dtype,
     placement_from_mesh,
-    sharded_trainer_op_table,
 )
 
 HOST_NAME = "fsdp"
@@ -44,17 +42,26 @@ def _check_storage_options(reshard_after_forward, cpu_offload):
 
 
 class _TiedStages(nn.Module):
-    def __init__(self, unified):
+    """The embedding and the head as ONE storage group, when the checkpoint ties them.
+
+    A tie is one ``nn.Parameter`` under two names, so two groups would each all-gather the same
+    bytes and each reduce a partial gradient for them. Holding both components here registers the
+    tensor once (``parameters()`` is identity-deduplicated) and puts both calls behind one group's
+    unshard.
+
+    Both calls go through the components' own methods -- ``Embedding.forward`` and
+    ``LMHead.head_output`` -- rather than through callables lifted off the model, because the seams
+    those methods apply (the head's ``tp_copy``, whose backward sums the partial ``dx`` over the TP
+    group) live in the slots ``nn.place`` filled and nowhere a host can reach them separately.
+    """
+
+    def __init__(self, embed: nn.Module, head: nn.Module):
         super().__init__()
-        self.embed = unified.lm.embed
-        self._embed_fn = unified.embed_fn
-        self._head_fn = unified.head_fn
-        self._tp_copy = unified.tp_copy
+        self.embed = embed
+        self.head = head  # the SAME Parameter, registered under this module's second name
 
     def forward(self, value, *, head: bool):
-        if head:
-            return self._head_fn(self._tp_copy(value), self.embed.weight)
-        return self._embed_fn(value, self.embed.weight)
+        return self.head.head_output(value) if head else self.embed(value)
 
 
 class _StageCall(nn.Module):
@@ -214,13 +221,13 @@ def apply_fsdp(model, mesh, *, reshard_after_forward=True, mp_policy=None, cpu_o
         return group
 
     for i, layer in enumerate(model.layers):
-        model.layers[i] = wrap(layer.ns, layer)
+        model.layers[i] = wrap(layer.site, layer)
     for i, row in enumerate(model.mtp):
         model.mtp[i] = wrap(f"mtp.{i}", row)
     if model.tied_head:
         del model.embed_stage
         del model.head_stage
-        model.tied_stage = wrap("lm.embed+lm.head(tied)", _TiedStages(model.unified))
+        model.tied_stage = wrap("lm.embed+lm.head(tied)", _TiedStages(model.unified.lm.embed, model.unified.lm.head))
         model.embed_stage = _StageCall(model.tied_stage, head=False)
         model.head_stage = _StageCall(model.tied_stage, head=True)
     else:
@@ -254,7 +261,7 @@ def apply_fsdp(model, mesh, *, reshard_after_forward=True, mp_policy=None, cpu_o
 
 
 def _build_fsdp_model(
-    cfg,
+    cfg: ModelConfig,
     run_config,
     device_mesh,
     *,
@@ -262,14 +269,22 @@ def _build_fsdp_model(
     weights,
     device,
     leaf_dtype="bf16",
-    table=None,
     recompute=False,
     recompute_span=1,
     reshard_after_forward=True,
     mp_policy=None,
     freeze_mtp=True,
     cpu_offload=False,
+    component_model: nn.Module,
 ):
+    """mesh -> ``Placement`` -> ``shard_component(placement)`` -> per-layer FSDP -> the host module.
+
+    ``component_model`` is the model: an UNPLACED, meta-constructed ``isoexec.nn`` tree a model
+    folder ships, which the caller builds from the checkpoint's own config
+    (``models.build_component_model``). ``cfg`` beside it is the CARRIER ``ModelConfig`` -- the
+    published precision variant resolves against it and a scoring caller reads its vocabulary off
+    it -- and is not a second statement of what the model is.
+    """
     FSDPUnifiedModel.validate_recompute_span(recompute_span)
     _check_storage_options(reshard_after_forward, cpu_offload)
     placement = placement_from_mesh(device_mesh, leaves=leaves, leaf_dtype=leaf_dtype)
@@ -287,14 +302,20 @@ def _build_fsdp_model(
         raise FsdpInstallError("RunConfig.capture_regime/backward_tier: classic FSDP requires none/eager")
     if run_config.placement != placement_spec_of(placement):
         raise FsdpInstallError("RunConfig.placement: differs from device_mesh")
-    unified = shard(
-        build_unified_model(cfg, table or sharded_trainer_op_table(cfg)), placement, device=device, weights=weights
-    )
+    # Taken of the WHOLE meta tree, before `shard_component` places it: placement prunes the experts
+    # other EP ranks own, so a snapshot read afterwards would describe this rank's model.
+    from ...checks.config import config_snapshot as _snapshot
+
+    config_snapshot = _snapshot(component_model)
+    try:
+        unified = shard_component(component_model, placement, device=device, weights=weights)
+    except ShardError as e:
+        raise FsdpInstallError(f"shard_component() refused: {e}") from e
     if freeze_mtp:
         for name, parameter in unified.named_parameters():
             if name.startswith("mtp."):
                 parameter.requires_grad_(False)
-    model = FSDPUnifiedModel(unified, recompute=recompute, recompute_span=recompute_span)
+    model = FSDPUnifiedModel(unified, cfg=cfg, recompute=recompute, recompute_span=recompute_span)
     model.run_config = run_config
     apply_fsdp(
         model, device_mesh, reshard_after_forward=reshard_after_forward, mp_policy=mp_policy, cpu_offload=cpu_offload
@@ -307,8 +328,8 @@ def _build_fsdp_model(
         model,
         state_for(
             host="fsdp",
-            cfg=cfg,
-            table=unified.ops,
+            model=unified,
+            config=config_snapshot,
             precision=precision_for(cfg, run_config.precision_variant),
             scoring="contracted",
             placement=placement,

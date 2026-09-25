@@ -35,10 +35,9 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..common.linear import split_columns
-from ..common.rope import ensure_rope_freqs, resolve_rope
-from ..common.vocabulary import torch_dtype
-from ..schema import Attn, Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row
+from ..core.linear import split_columns
+from ..core.rope import ensure_rope_freqs, resolve_rope
+from ..schema import Attn, Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from . import _resolve, _seams
 from ._slots import ResolvedOp
 from .component import Component, PlacementError
@@ -99,9 +98,32 @@ class Attention(Component):
             "row_parallel": "collectives.row_parallel",
             "tp_copy": "collectives.tp_copy",
             "kv_gather": "collectives.all_gather",
+            "cp_gather": "collectives.cp_gather",
         }
     )
     SLOTS = tuple(SLOT_OPS)
+
+    #: THE KIND CP IS ADMITTED FOR, AND THE SEAM THAT EARNS THE ADMISSION. A dense row's attention is
+    #: the one stage whose result is not a function of one token's row alone, so it is the one stage a
+    #: context-parallel cut has to put a collective in front of. ``Seams.cp_attention`` installs it --
+    #: ``collectives.cp_gather``/``all_gather_unzigzag_fwd_sum_rs_bwd``, declared in
+    #: ``ops/collectives/spec.py`` -- and it gathers every CP rank's tokens into the global packed
+    #: stream, runs the unmodified core over the whole sequence, and keeps this rank's rows, so that
+    #: cp>1 and cp=1 evaluate the identical attention row (``CP_LAYOUT``). The record is what makes
+    #: the statement checkable: at cp=2 this site resolves a ``collectives.cp_gather`` the cp=1 peer
+    #: does not, where before the refusal landed a cp=2 row resolved byte-identically to a cp=1 one.
+    #:
+    #: Nothing else in the row needs a form of its own. The projections, the norms, the rotation and
+    #: the out projection are each a function of one token's row, and the token count the per-head
+    #: views are built from is this rank's LOCAL count on both sides of the seam -- the wrapper
+    #: gathers inside itself and hands back the owned rows. What the seam does need from the host is
+    #: a ``SequenceContext`` whose ``cu_seqlens`` are the GLOBAL packed boundaries and whose
+    #: ``positions`` are each local token's position inside its own sequence
+    #: (``runtimes/megatron/host.py::_context_parallel_sequence_context``).
+    CONTEXT_PARALLEL = (
+        "collectives.cp_gather in front of the core: it gathers every CP rank's tokens into the global "
+        "packed stream, keeps this rank's output rows, and the adjoint sums the two contributors"
+    )
 
     #: The name the packed ``q|k|v|gate`` operand is REGISTERED under (non-persistent buffer).
     packed_proj_name = "qkv_packed"
@@ -258,14 +280,15 @@ class Attention(Component):
         self._set_local_dims(placement)
 
         # Placement movement, from the Placement this component receives once.
-        self.slots.tp_copy = _seams.tp_copy(placement, site=site)
-        self.slots.kv_gather = _seams.kv_gather(placement, site=site, kv_heads=self.kv_heads)
+        seams = self.seams
+        self.slots.tp_copy = seams.tp_copy()
+        self.slots.kv_gather = seams.kv_gather(kv_heads=self.kv_heads)
 
         # Stateless arithmetic, through the family facades. Arch selection happens HERE.
         mm = _resolve.resolve("mm", site=f"{site}.qkv_proj")
         self.slots.mm = mm
         # Not a function of tp: the o_proj K-reduction is the placement's leaf plan at every degree.
-        self.slots.row_parallel = _seams.row_parallel(placement, site=site)
+        self.slots.row_parallel = seams.row_parallel()
         if self.out_gate is not None:
             # ``gate`` is both: the two gate impls are different functions, so the kind SELECTS,
             # and it is a decision the peer must have made the same way, so it is recorded too.
@@ -281,12 +304,19 @@ class Attention(Component):
 
         # Engine state. The paged core reads the host's KV cache, an object this component must
         # never see, so the slot stays unbound and the adapter's attach_core fills it.
+        core = None
         if placement.side == "engine":
             self.slots.declare_unbound("core", "the engine adapter calls attach_core with its cache-aware core")
         else:
-            self.slots.core = _resolve.resolve(
+            core = _resolve.resolve(
                 "attention.core.gqa", site=f"{site}.core", inputs={"scale": self.scale, "head_dim": self.head_dim}
             )
+        # The context-parallel seam LAST, because it is a function of the core this side resolved:
+        # the gather and the core that performs it are one statement, so one call states both. At
+        # cp=1 the gather is the recorded identity and the core comes back untouched.
+        self.slots.cp_gather, core = seams.cp_attention(core)
+        if core is not None:
+            self.slots.core = core
 
     def _set_local_dims(self, placement: Placement) -> None:
         """Derive this rank's ACTIVATION head counts. See the module docstring for why it is here."""

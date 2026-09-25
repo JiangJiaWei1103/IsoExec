@@ -7,9 +7,9 @@ import torch
 from isoexec.models.glm4_7_flash import config_from_hf, hf_dialect_map, hf_key_to_logical
 from isoexec.models.dialect import DialectError
 from isoexec.schema import config_json, config_from_json, census, SequenceContext
-from isoexec.common.vocabulary import sub_tensor_table
+from isoexec.schema import sub_tensor_table
 from isoexec.ops.moe.routing import sigmoid_noaux_bias_select
-from isoexec.common.state import state_specs
+from isoexec.schema import state_specs
 
 
 HF = dict(model_type='glm4_moe_lite', architectures=['Glm4MoeLiteForCausalLM'],
@@ -85,7 +85,7 @@ def test_sigmoid_bias_only_selects_and_batches_are_invariant():
 
 
 def test_tiny_glm_reference_forward_backward():
-    from isoexec.common import build_unified_model
+    from isoexec.tests.incumbent import build_unified_model
     from isoexec.ops.norms.reference import ref_rms
     from isoexec.ops.reference import reference_table
     from isoexec.core.bindings import OpBinding, OpTable
@@ -115,7 +115,7 @@ def test_tiny_glm_reference_forward_backward():
 def test_tiny_glm_logits_match_native_hf_architecture():
     transformers = pytest.importorskip('transformers')
     from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
-    from isoexec.common import build_unified_model
+    from isoexec.tests.incumbent import build_unified_model
     from isoexec.ops.norms.reference import ref_rms
     from isoexec.ops.reference import reference_table
     from isoexec.core.bindings import OpBinding
@@ -169,7 +169,7 @@ def test_glm_rotary_checkpoint_lane_order(interleave):
         captured.update(q=q.clone(), k=k.clone(), style=style)
         return q, k
     table = reference_table().with_entries({'rope.apply': OpBinding(capture_rope, 'test.capture')})
-    from isoexec.common.mla import LatentAttention
+    from isoexec.tests.incumbent.mla import LatentAttention
     mixer = LatentAttention(cfg, cfg.layers[0][0], 'lm.layers.0', table, torch.device('cpu'))
     torch.manual_seed(471)
     with torch.no_grad():

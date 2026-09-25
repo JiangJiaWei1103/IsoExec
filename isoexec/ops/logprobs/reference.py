@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 from ..mm.reference import ref_mm
 from .temperature import temperature_divide
 
@@ -66,13 +66,13 @@ def ref_lm_head_slice(h):
     return h
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``."""
     del plan
     return {
-        "logprobs.lm_head_slice": OpBinding(ref_lm_head_slice, "ref.identity"),
-        "logprobs.head": OpBinding(ref_head, "ref.head_bf16"),
-        "logprobs.log_softmax": OpBinding(ref_log_softmax, "ref.log_softmax"),
+        "logprobs.lm_head_slice": ReferenceBinding(ref_lm_head_slice, "ref.identity"),
+        "logprobs.head": ReferenceBinding(ref_head, "ref.head_bf16"),
+        "logprobs.log_softmax": ReferenceBinding(ref_log_softmax, "ref.log_softmax"),
     }
 
 

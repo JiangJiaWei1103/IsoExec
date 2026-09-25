@@ -2,7 +2,7 @@
 
 from isoexec.config import IsoExecConfig
 
-from . import tier
+from . import model_folder
 
 
 def preserve_weights_on_sleep(cfg):
@@ -18,9 +18,9 @@ def preserve_weights_on_sleep(cfg):
 
 def resolve(cfg):
     trainer, engine = cfg.trainer, cfg.generator.inference_engine
-    # The MODEL TIER, before the early return: a folder named beside enable_isoexec=false asks for a
-    # tier of a model this integration never builds, and that is a refusal rather than a no-op.
-    component_model = tier.declared(trainer)
+    # Before the early return: a retired tier field set beside enable_isoexec=false is still a
+    # deployment that believes it selected something, and that is a refusal rather than a no-op.
+    model_folder.refuse_retired_field(trainer)
     if not trainer.enable_isoexec:
         return None
     checks = {
@@ -144,7 +144,6 @@ def resolve(cfg):
         cudagraph_mode=mode,
         max_model_len=overrides.get("max_model_len", 0),
         max_num_batched_tokens=engine.max_num_batched_tokens or 0,
-        component_model=component_model,
     )
     trainer._isoexec_config = options
     return options
@@ -153,7 +152,7 @@ def resolve(cfg):
 def engine_args(cfg, args):
     """Register the model after normal SkyRL option resolution, preserving transport."""
     from isoexec import api
-    from isoexec.runtimes.eager.host import apply_trainer_env
+    from isoexec.runtimes.trainer_installs import apply_trainer_env
     from isoexec.runtimes.vllm.vllm_patches import apply_vllm_isoexec_env, neutralize_vllm_nccl_channel_pin
     import os
 
@@ -173,9 +172,10 @@ def engine_args(cfg, args):
         setattr(args, name, value)
     args.worker_extension_cls = "isoexec.integrations.skyrl.vllm.WorkerExtension"
     args.additional_config["isoexec"]["capability_resolution"] = cfg.trainer._isoexec_feature_resolution
-    # The engine's half of the ONE tier choice the trainer's `build_module` makes from the same
-    # resolved config. Left unset by default, which is the incumbent Stack on both sides.
-    tier.declare_to_engine(args.additional_config, options.component_model)
+    # Nothing is declared to the engine about WHICH MODEL: it is pointed at the same checkpoint and
+    # routes it through the same `models.component_folder_for` the trainer does
+    # (`megatron.build_module` -> `model_folder.build`). A launcher that had to restate the folder
+    # would be a second place for it to be wrong.
 
 
 def engine_runtime_env(args):

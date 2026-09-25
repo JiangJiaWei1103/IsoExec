@@ -5,7 +5,7 @@ import torch
 from torch import nn
 
 from isoexec import api
-from isoexec.common.host_protocol import logical_model
+from isoexec.runtimes.host_protocol import logical_model
 from isoexec.schema import Axis, ModelConfig, Placement
 from isoexec.runtimes.parallel import shard_plan
 

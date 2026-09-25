@@ -46,17 +46,6 @@ class IsoExecConfig:
     precision: str = "bf16_cublaslt"
     """Published precision variant; compared across hosts in the execution digest."""
 
-    component_model: str | None = None
-    """The model folder an ``isoexec.nn`` COMPONENT model is built from, on BOTH hosts, e.g.
-    ``"isoexec.models.qwen3_5_35b_experimental"``. ``None`` -- the default -- is the incumbent
-    ``common.Stack`` tier and is what every shipped deployment runs; it is not a fallback, because
-    nothing resolves a folder from a checkpoint.
-
-    One field rather than one per host, deliberately: the two tiers compose the same numerics but
-    state their composition through different doors, so a trainer on one and an engine on the other
-    fail the handshake by digest instead of by name. The adapter that resolves this config is what
-    tells each side (``integrations/skyrl/tier.py``)."""
-
     def resolved_scoring(self, enable_isoexec: bool) -> str:
         """``scoring`` with ``auto`` resolved against which model was actually built."""
         if self.scoring == "auto":

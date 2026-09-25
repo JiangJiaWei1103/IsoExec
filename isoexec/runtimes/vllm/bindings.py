@@ -10,7 +10,7 @@ import torch
 from ...ops.attention.spec import KV_DTYPE
 from ...ops.attention.paged_kv import split_paged_kv_cache
 
-from ...common.state import gdn_state_specs
+from ...schema.state import gdn_state_specs
 from ...schema import GDN as GdnSpec
 from ...schema import (
     Attn,
@@ -23,12 +23,13 @@ from ...schema import (
     layer_ns,
 )
 
+# The one engine refusal, declared beside the engine-neutral machinery rather than in either
+# host's package: ``sglang/bindings.py`` used to take it out of THIS module, which made one host
+# the home of the other host's refusal class.
+from ..engine_ops import BindingError
+
 # The engine cases this host serves (design 04 section 2 item 5).
 ENGINE_CASES: tuple[str, str] = ("engine_prefill", "engine_decode")
-
-
-class BindingError(RuntimeError):
-    """A binding could not be honoured (unknown layer_ref, unresolvable spec, refused shape)."""
 
 
 # Project declared state into vLLM layouts.
@@ -139,7 +140,7 @@ class ProjectedAttentionKV:
 
 def project_attention_kv(cfg: ModelConfig, index: int, spec: Attn, *, tp: int) -> ProjectedAttentionKV:
     """Project a softmax row's paged KV onto vLLM's ``FullAttentionSpec`` geometry."""
-    from ...common.state import attention_state_specs
+    from ...schema.state import attention_state_specs
     from ..parallel import local_state_shape
 
     if not isinstance(spec, Attn):
@@ -188,7 +189,7 @@ def vllm_mamba_state_shapes(cfg: ModelConfig, *, tp: int, conv_layout: str = "DS
 
 def vllm_mamba_state_dtypes(cfg: ModelConfig):
     """``(conv dtype, ssm dtype)`` as torch dtypes, from the declared ``StateSpec`` dtypes."""
-    from ...common.vocabulary import torch_dtype
+    from ...schema import torch_dtype
 
     rows = gdn_rows(cfg)
     if not rows:
@@ -247,7 +248,7 @@ def engine_sequence_context(
     check_mrope: bool = True,
 ) -> SequenceContext:
     """Build the model's `SequenceContext` from what vLLM hands the model."""
-    from ...common import make_sequence_context
+    from ...schema import make_sequence_context
 
     pos = collapse_mrope_positions(positions, check=check_mrope)
     if pos.shape[0] != num_tokens:

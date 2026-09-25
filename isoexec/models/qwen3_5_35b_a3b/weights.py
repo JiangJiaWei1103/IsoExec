@@ -106,9 +106,9 @@ PACKING_NOTES: dict[str, str] = {
 
 
 # The per-kind sub-tensor vocabularies (with ShardAxis and held dtype) are OWNED BY THE KIND in
-# ``common/vocabulary.py`` (01 section 4.2 registration gate); this module re-exports them so the HF
+# ``schema/vocabulary.py`` (01 section 4.2 registration gate); this module re-exports them so the HF
 # dialect map below is derived against the very rows the meta-constructed model registers.
-from ...common.vocabulary import (  # noqa: E402
+from ...schema import (  # noqa: E402
     LogicalTensor,
     attention_vocabulary,
     dense_vocabulary,

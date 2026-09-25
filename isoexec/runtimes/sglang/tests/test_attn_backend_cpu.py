@@ -136,7 +136,7 @@ def test_get_cuda_graph_seq_len_fill_value_is_one_not_zero():
 
 def test_find_host_refuses_a_model_that_is_not_ours():
     pytest.importorskip("sglang")
-    from isoexec.runtimes.sglang.bindings import BindingError
+    from isoexec.runtimes.engine_ops import BindingError
 
     with pytest.raises(BindingError, match="serves the unified model only"):
         AB.find_host(object())

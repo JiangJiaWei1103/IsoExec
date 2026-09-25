@@ -33,8 +33,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from isoexec.common import build_unified_model
-from isoexec.common.vocabulary import sub_tensor_table, torch_dtype
+from isoexec.tests.incumbent import build_unified_model
+from isoexec.schema import sub_tensor_table, torch_dtype
 from isoexec.models.qwen3_5_35b_a3b import weights as incumbent_weights
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
@@ -44,6 +44,7 @@ from isoexec.nn import place as nn_place
 from isoexec.ops.reference import reference_table
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 #: A handle sentinel. These cases never run a collective; a placement only has to CARRY a group.
 GROUP = object()
@@ -179,7 +180,7 @@ def test_the_pipeline_cut_keeps_the_same_names(cfg, family_cfg, stages):
     for s in range(stages):
         span = P.StageRows(range(s * per, (s + 1) * per), s == 0, s == stages - 1)
         incumbent = build_unified_model(cfg, reference_table())
-        P.slice_stage(incumbent, span)
+        incumbent_shard.slice_stage(incumbent, span)
         component = Model(family_cfg)
         P.slice_component_stage(component, span)
         left = {n for n, _ in incumbent.named_parameters()}
@@ -199,7 +200,7 @@ def test_the_two_transforms_load_the_same_bytes(cfg, family_cfg):
     weights = _hf_weights(cfg, seed=4)
     place = placement()
 
-    incumbent = P.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=weights)
+    incumbent = incumbent_shard.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=weights)
     component = P.shard_component(Model(family_cfg), place, device="cpu", weights=weights)
 
     left, right = dict(incumbent.named_parameters()), dict(component.named_parameters())
@@ -216,7 +217,7 @@ def test_the_two_transforms_load_the_same_bytes(cfg, family_cfg):
 def test_both_transforms_attach_the_expert_packing_hook(cfg, family_cfg):
     """``moe.attach`` must take on BOTH paths: the fallback is bit-exact, so a miss is silent."""
     place = placement()
-    incumbent = P.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=None)
+    incumbent = incumbent_shard.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=None)
     component = P.shard_component(Model(family_cfg), place, device="cpu", weights=None)
     layers = incumbent.shard_report["packed_expert_layers"]
     assert layers > 0, "the tiny MoE must have mixture layers for this to test anything"
@@ -303,7 +304,7 @@ def test_the_two_transforms_hold_the_same_experts(cfg, family_cfg, label, kw):
     the comparison that says the port kept what it replaced."""
     place_ = placement(**kw)
     incumbent = build_unified_model(cfg, reference_table())
-    P._prune_unheld_experts(incumbent, P.shard_plan(cfg, place_))
+    incumbent_shard._prune_unheld_experts(incumbent, P.shard_plan(cfg, place_))
     component, _ = _placed_at(family_cfg, place_)
     left = {n for n, _ in incumbent.named_parameters()}
     right = {n for n, _ in component.named_parameters()}

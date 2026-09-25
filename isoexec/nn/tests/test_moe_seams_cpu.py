@@ -21,8 +21,7 @@ import pytest
 import torch
 
 from isoexec.checks.execution import Record, per_op_digests, records_from_tree
-from isoexec.nn import _resolve, _seams
-from isoexec.nn._seams import SeamError
+from isoexec.nn import SeamError, Seams, _resolve
 from isoexec.nn._slots import ResolvedOp
 from isoexec.nn.component import PlacementError
 from isoexec.ops.collectives.spec import SP_SEAM_VERSION
@@ -251,8 +250,8 @@ def test_a_sequence_parallel_reduce_scatter_has_no_plain_torch_statement():
     """
     placement = F.placement(tp=2, sp=True)
     with pytest.raises(SeamError, match="no plain-torch statement"):
-        _seams.row_parallel(placement, site=F.SITE)
+        Seams(placement, F.SITE).row_parallel()
     # Inside a region something already gathered, the same placement is the plain fixed tree, and
     # THAT has a reference. The mixture's shared expert is the shipped case.
-    inside = _seams.row_parallel(placement, site=F.SITE, inside_sp_gather=True)
+    inside = Seams(placement, F.SITE).row_parallel(inside_sp_gather=True)
     assert (inside.impl, inside.provider) == ("ref.leaf_tree", _resolve.REFERENCE_PROVIDER)

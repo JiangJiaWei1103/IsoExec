@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 
 from ...schema import GDN, ModelConfig, decoder_rows
+from ..engine_ops import BindingError
 from .loader import LOAD_FORMAT
 
 logger = logging.getLogger(__name__)
@@ -35,8 +36,10 @@ _CLASS_BY_CAPS = {
 }
 
 
-#: ``additional_config["isoexec"][...]``: the model folder this engine builds its component model
-#: from (e.g. ``"isoexec.models.qwen3_5_35b_experimental"``). Absent means the incumbent ``Stack``.
+#: ``additional_config["isoexec"][...]``: the model folder this engine builds its model from (e.g.
+#: ``"isoexec.models.qwen3_5_35b_experimental"``). Absent is REFUSED at install
+#: it is ROUTED from the checkpoint (``models.component_folder_for``) and this key only has to
+#: agree: there is no second model tier behind it.
 #:
 #: It lives here, with vLLM's other engine kwargs, because it IS one: SGLang states the same choice
 #: under its own name on its own carrier (``runtimes/sglang/entry.COMPONENT_MODEL_KEY``), so there
@@ -45,33 +48,41 @@ _CLASS_BY_CAPS = {
 COMPONENT_MODEL_KEY = "component_model"
 
 
-def component_model_folder(vllm_config) -> str | None:
-    """The model folder named by ``additional_config["isoexec"]["component_model"]``, or ``None``.
+def component_model_folder(vllm_config, model_path: str) -> str:
+    """The model folder this engine builds from, ROUTED from the checkpoint's own architecture.
 
-    ``None`` is the incumbent and is not a fallback: nothing here resolves a folder from the
-    checkpoint, so a deployment either names one or gets the ``Stack``.
+    Which model a checkpoint IS is not a deployment choice -- it is the same fact
+    ``models.config_for`` has always read off ``config.json`` -- so this derives the answer through
+    :func:`~isoexec.models.component_folder_for` rather than requiring a deployment to restate it.
+    A folder that could be stated independently of the checkpoint is a folder that could be stated
+    WRONGLY, and the symptom of that is an execution-digest mismatch hours into a run.
 
-    It names the FOLDER and not merely a boolean on purpose. ``models/__init__.py`` routes a
-    checkpoint to the folder whose ``config.py`` imports it, and that routing has not been extended
-    to the component tier -- flipping it is a fleet decision that needs SGLang in the same change.
-    Until then a deployment that wants the component tier says which folder it means, the same way
-    the trainer's caller does by constructing the model; nothing here guesses a folder name off
-    another one, and no default moves.
+    ``additional_config["isoexec"][COMPONENT_MODEL_KEY]`` is still read, for the deployments that
+    set it: a value that AGREES is accepted and one that disagrees is refused here, by name. It is
+    no longer how the folder is chosen, and the trainer's half of the same decision
+    (``integrations/skyrl/model_folder.resolve``) routes the same checkpoint through the same
+    function, so the two sides cannot name two models.
     """
-    # Function-local: this module is imported by the vLLM PLUGIN, whose one rule is that importing
-    # it must not initialize CUDA, and the engine surface pulls the binding layer in behind it.
-    from ..engine_surface import SurfaceError
+    from ...models import component_folder_for
+    from .wrapper import read_hf_config_dict
 
+    routed = component_folder_for(read_hf_config_dict(model_path))
     settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec") or {}
-    folder = settings.get(COMPONENT_MODEL_KEY)
-    if folder is None:
-        return None
-    if not isinstance(folder, str) or not folder:
-        raise SurfaceError(
+    named = settings.get(COMPONENT_MODEL_KEY)
+    if named is None:
+        return routed
+    if not isinstance(named, str) or not named:
+        raise BindingError(
             f"additional_config.isoexec.{COMPONENT_MODEL_KEY} names the model folder the component "
-            f"tier builds from (an importable module path), got {folder!r}"
+            f"tier builds from (an importable module path), got {named!r}"
         )
-    return folder
+    if named != routed:
+        raise BindingError(
+            f"additional_config.isoexec.{COMPONENT_MODEL_KEY}={named!r} builds this engine out of a "
+            f"different model folder than the one this checkpoint routes to ({routed!r}), which is "
+            f"two models in one run. Leave the key unset: the folder is read off the checkpoint."
+        )
+    return routed
 
 
 def capabilities_for_config(cfg: ModelConfig) -> ModelCapabilities:

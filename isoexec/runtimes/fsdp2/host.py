@@ -2,9 +2,10 @@
 
 The host applies exactly two transforms to the meta-constructed model, in this order:
 
-  1. ``runtimes/parallel.py::shard(model, placement)`` -- TP/EP via pik, materialize, load. At TP=1 this
-     is the trivial placement (== the eager host). Every contracted reduction lives here.
-  2. ``torch.distributed.fsdp.fully_shard`` PER TRANSFORMER LAYER (``Block``), with the embedding,
+  1. ``runtimes/parallel.py::shard_component(model, placement)`` -- the plan, ``nn.place``, TP/EP via
+     pik, materialize, load. At TP=1 this is the trivial placement (== the eager host). Every
+     contracted reduction lives here.
+  2. ``torch.distributed.fsdp.fully_shard`` PER TRANSFORMER LAYER (``nn.DecoderBlock``), with the embedding,
      the lm head and the final norm as three separate top-level groups (and each MTP row as its own,
      never-gathered group in v1). FSDP2/DTensor is STORAGE + DP ONLY: it chunks the TP-local logical
      tensors along dim 0 across the DP mesh and all-gathers the bytes back before each group's forward;
@@ -31,8 +32,8 @@ mechanism FSDP2 uses for its own root callback) -- a declared, visible step, nev
 
 Recompute: every span of ``recompute_span`` layers runs under
 ``torch.utils.checkpoint.checkpoint(use_reentrant=False)``; the first call of a span is the forward,
-every later call is the re-entry, which asserts that the composition fingerprint (the OpTable
-bindings) is unchanged since build and then re-runs the IDENTICAL layer calls -- same
+every later call is the re-entry, which asserts that the composition fingerprint (the ops
+``nn.place`` resolved onto the tree) is unchanged since build and then re-runs the IDENTICAL layer calls -- same
 ``SequenceContext``, same bindings, only the aux dict it writes into is dropped. The host records
 every span entry in ``recompute_log`` so a gate can prove the re-entry happened.
 ``recompute_span`` is pinned at 1 and any other value is refused (``_check_recompute_span``): a span is
@@ -69,23 +70,21 @@ import torch
 import torch.nn as nn
 
 
-from ...common import OpTable, Stack, build_unified_model
-from ...common.stack import positions_from_cu_seqlens
+from ..positions import positions_from_cu_seqlens
 from ...schema import (
     ModelConfig,
     Placement,
     PlacementSpec,
     RunConfig,
 )
-from ..parallel import ShardError, placement_spec_of, shard
+from ..parallel import ShardError, placement_spec_of, shard_component
 from ..sharded import ShardedHostError, ShardedOutput, ShardedUnifiedModel
 from ..sharded import broadcast_buffers as broadcast_buffers
+from ..sharded import composition_fingerprint as composition_fingerprint
 from ..sharded import placement_from_mesh as _placement_from_mesh
 
 from ..sharded import dominant_dtype as _dominant_dtype
 from ..sharded import sequence_context as sequence_context
-from ..sharded import sharded_trainer_op_table as _trainer_op_table
-from ..sharded import route_score_fp32_autograd as route_score_fp32_autograd
 
 HOST_NAME = "fsdp2"
 EAGER_BACKWARD_TIER = "eager"
@@ -98,13 +97,6 @@ class Fsdp2InstallError(ShardedHostError):
 def placement_from_mesh(*args, **kwargs):
     try:
         return _placement_from_mesh(*args, **kwargs)
-    except ShardedHostError as exc:
-        raise Fsdp2InstallError(str(exc)) from exc
-
-
-def fsdp2_trainer_op_table(cfg):
-    try:
-        return _trainer_op_table(cfg)
     except ShardedHostError as exc:
         raise Fsdp2InstallError(str(exc)) from exc
 
@@ -174,23 +166,19 @@ def check_run_config(run_config: RunConfig, placement: Placement) -> None:
         raise Fsdp2InstallError(f"RunConfig.placement {p} != the live Placement's spec {live}")
 
 
-def composition_fingerprint(table: OpTable) -> str:
-    """sha256 over the canonical JSON of ``table.describe()`` -- what the recompute re-entry asserts.
-
-    The OpTable is one table for every case (a case tag selects bindings, never numerics; this host
-    runs identical entries for ``trainer_fwd`` and ``trainer_recompute`` by construction)."""
-    doc = {"bindings": table.describe()}
-    return hashlib.sha256(json.dumps(doc, sort_keys=True, default=str).encode()).hexdigest()
+# ``composition_fingerprint`` stood here, as a second copy of ``sharded.py``'s, hashing this host's
+# derived ``OpTable``. There is no derived table any more -- the component tier resolves its own ops
+# -- and the shared one hashes what ``nn.place`` filled, so it is re-exported above rather than
+# restated. It remains this host's recompute RE-ENTRY latch and is still not a cross-host digest.
 
 
 # ======================================================================================================
-# the host's OpTable: the eager host's trainer bindings with the training-side router seam
+# stage modules
 # ======================================================================================================
 
-
-# ======================================================================================================
-# stage modules: a forward for the stack stages that read their weight as an attribute
-# ======================================================================================================
+# There are none. The stages a storage host wraps are the model's own components -- ``nn.Embedding``
+# is the lookup, ``nn.RMSNorm`` is the norm stage -- and ``sharded.py::_HeadStage`` is the single
+# remaining wrapper, for the one call (the raw head GEMM) that is a method rather than a forward.
 
 
 @dataclass
@@ -336,13 +324,13 @@ def apply_fsdp2(
         params = list(layer.named_parameters())
         ignored = ignored_by_module[id(layer)]
         fully_shard(layer, ignored_params=ignored or None, **kw)
-        groups[layer.ns] = sorted(logical[p] for _, p in params if p not in ignored)
-        chain.append((layer.ns, layer))
+        groups[layer.site] = sorted(logical[p] for _, p in params if p not in ignored)
+        chain.append((layer.site, layer))
     for row in model.mtp:
         params = list(row.named_parameters())
         ignored = ignored_by_module[id(row)]
         fully_shard(row, ignored_params=ignored or None, **kw)
-        groups[row.layers.ns.rsplit(".layers", 1)[0]] = sorted(logical[p] for _, p in params if p not in ignored)
+        groups[row.layers.site.rsplit(".layers", 1)[0]] = sorted(logical[p] for _, p in params if p not in ignored)
     if model.tied_head:
         # one group holding the tied tensor, entered by both stage forwards (grouped fully_shard);
         # it is BOTH the first and the last group in forward order, so it takes the last group's rule
@@ -420,13 +408,18 @@ def _build_fsdp2_model(
     device,
     recompute: bool = False,
     recompute_span: int = 1,
-    table: OpTable | None = None,
     reshard_after_forward: bool = True,
     mp_policy=None,
     freeze_mtp: bool = True,
+    component_model: nn.Module,
 ) -> FSDP2UnifiedModel:
-    """mesh -> ``Placement`` -> meta build -> ``shard(placement)`` -> per-layer ``fully_shard`` over
-    the mesh's DP dim -> the host module.
+    """mesh -> ``Placement`` -> ``shard_component(placement)`` -> per-layer ``fully_shard`` over the
+    mesh's DP dim -> the host module.
+
+    ``component_model`` is the model: an UNPLACED, meta-constructed ``isoexec.nn`` tree a model
+    folder ships, which the caller builds from the checkpoint's own config
+    (``models.build_component_model``). ``cfg`` beside it is the CARRIER ``ModelConfig`` and not a
+    second statement of what the model is.
 
     The Placement is built HERE, from the mesh (``placement_from_mesh``), rather than taken as an
     argument: the mesh is the ground truth for both axes and their groups, and the caller that used
@@ -445,20 +438,25 @@ def _build_fsdp2_model(
         )
     run_config = run_config if run_config is not None else default_run_config(placement_spec_of(placement))
     check_run_config(run_config, placement)
-    table = table if table is not None else fsdp2_trainer_op_table(cfg)
-    fingerprint = composition_fingerprint(table)
-    unified = build_unified_model(cfg, table)  # meta, full logical shapes, zero bytes
+    # Taken of the WHOLE meta tree, before `shard_component` places it: placement prunes the experts
+    # other EP ranks own, so a snapshot read afterwards would describe this rank's model.
+    from ...checks.config import config_snapshot as _snapshot
+
+    config_snapshot = _snapshot(component_model)
     try:
-        unified = shard(unified, placement, device=device, weights=weights)
+        unified = shard_component(component_model, placement, device=device, weights=weights)
     except ShardError as e:
-        raise Fsdp2InstallError(f"shard() refused: {e}") from e
+        raise Fsdp2InstallError(f"shard_component() refused: {e}") from e
+    fingerprint = composition_fingerprint(unified)
     if freeze_mtp:
         # v1: forward excludes the MTP rows; a trainable parameter that never produces a gradient
         # would break A42 -- so the rows are frozen, not silently absent.
         for n, p in unified.named_parameters():
             if n.startswith("mtp."):
                 p.requires_grad_(False)
-    model = FSDP2UnifiedModel(unified, recompute=recompute, recompute_span=recompute_span, fingerprint=fingerprint)
+    model = FSDP2UnifiedModel(
+        unified, cfg=cfg, recompute=recompute, recompute_span=recompute_span, fingerprint=fingerprint
+    )
     model.run_config = run_config
     apply_fsdp2(model, device_mesh, reshard_after_forward=reshard_after_forward, mp_policy=mp_policy)
     broadcast_buffers(model)  # FSDP2 never touches buffers; the DP replicas are ours to keep in step
@@ -474,8 +472,8 @@ def _build_fsdp2_model(
         model,
         state_for(
             host="fsdp2",
-            cfg=cfg,
-            table=unified.ops,
+            model=unified,
+            config=config_snapshot,
             precision=precision_for(cfg, variant),
             scoring="contracted",
             placement=placement,
@@ -562,7 +560,7 @@ def stream_weights(model: FSDP2UnifiedModel, *, dst, synced_buffers, full_provid
 
 
 @contextlib.contextmanager
-def unsharded_for_sync(model: FSDP2UnifiedModel) -> Iterator[Stack]:
+def unsharded_for_sync(model: FSDP2UnifiedModel) -> Iterator[nn.Module]:
     """Explicit FSDP2 ``unshard()`` on every group so ``model.unified.named_parameters()`` are the
     TP-local LOGICAL tensors (plain, dense) ``sync/weights`` reshards to the engine layout;
     ``reshard()`` on exit. Must not be entered inside a forward/backward."""
@@ -614,8 +612,6 @@ __all__ = [
     "placement_from_mesh",
     "composition_fingerprint",
     "default_run_config",
-    "fsdp2_trainer_op_table",
-    "route_score_fp32_autograd",
     "sequence_context",
     "sync_weights",
     "unsharded_for_sync",

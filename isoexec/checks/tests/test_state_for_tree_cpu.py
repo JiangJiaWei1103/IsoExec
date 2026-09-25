@@ -147,7 +147,7 @@ def test_the_table_form_still_installs_unchanged():
     from isoexec.checks.handshake import state_of
     from isoexec.models.qwen3_5_35b_a3b import tiny_configs
     from isoexec.models.qwen3_5_35b_a3b.config import precision_for
-    from isoexec.runtimes.eager.host import trainer_op_table
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     from isoexec.schema import region_ids_used
 
     cfg = tiny_configs()["tiny_moe"]

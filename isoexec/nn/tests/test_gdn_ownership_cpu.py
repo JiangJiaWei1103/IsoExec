@@ -22,7 +22,7 @@ import itertools
 import pytest
 import torch
 
-from isoexec.common.context import make_sequence_context
+from isoexec.schema import make_sequence_context
 from isoexec.nn._slots import ResolvedOp, SlotError, Unbound
 from isoexec.nn.component import PlacementError
 

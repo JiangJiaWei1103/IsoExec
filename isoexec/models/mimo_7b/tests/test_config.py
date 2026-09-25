@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import pytest
 from isoexec.models.mimo_7b import import_hf, import_hf_report, hf_dialect_map
-from isoexec.common.vocabulary import sub_tensor_table
+from isoexec.schema import sub_tensor_table
 from isoexec.schema.kinds import mixer_sites
 from isoexec.models.dialect import DialectError
 
@@ -37,7 +37,7 @@ def test_import_does_not_mutate_checkpoint():
 def test_biased_attention_forward_and_backward_without_qk_norm():
     import dataclasses
     import torch
-    from isoexec.common.attention import Attention
+    from isoexec.tests.incumbent.attention import Attention
     from isoexec.ops.mm.reference import ref_mm
     from isoexec.ops.reference import reference_table
     from isoexec.schema import SequenceContext
@@ -84,7 +84,7 @@ def _decoder_logits_vs_hf_qwen2(base_table):
     """
     import torch
     from transformers import Qwen2Config, Qwen2ForCausalLM
-    from isoexec.common import build_unified_model
+    from isoexec.tests.incumbent import build_unified_model
     from isoexec.ops.norms.reference import ref_rms
     from isoexec.core.bindings import OpBinding, OpTable
     from isoexec.schema import SequenceContext

@@ -42,9 +42,11 @@ Backends: `mla_sm90`, `flashmla_head` (`/mnt/local_storage/flashmla-build/src`),
 | `op_packing` | `mla_sm90_attention`: per-sequence `y` invariant to packing (the backward is numerical only, not bitwise) | - |
 | `op_vs_reference` | `mla_sm90_attention` `y` and all six grads within tolerance of `reference_attention` | - |
 
-`test_contract_cpu.py`: this package declares no impl (the `sm90_absorbed_segtree` entry is gone --
-no host binds it, and the built registry holds `fa3_absorbed_ns1` alone on `attention.core.mla`);
-the kernel's own `PAGE = 64` stays in `spec.py`. Then lazy exports, reference
+`test_contract_cpu.py`: this package declares no impl -- the `sm90_absorbed_segtree` entry is the
+FAMILY's, in `ops/attention/spec.py`, alongside `fa3_absorbed_ns1`, and the built registry now holds
+both on `attention.core.mla`; the kernel's own `PAGE = 64` stays in `spec.py`. Then the declaration's
+contract (version 1, the single declared input `seg_tokens`, no `num_splits` input, no twin class, and
+the two recipes digesting differently), lazy exports, reference
 self-consistency (dense softmax, invariance to page ids and poison, absorbed == unabsorbed algebra), op argument refusals.
 
 ## Hazards (`spec.HAZARDS`)

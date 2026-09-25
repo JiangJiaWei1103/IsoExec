@@ -1,6 +1,6 @@
 """PROOF 1 (L0, CPU): the composed model and the incumbent vocabulary declare the SAME tensors.
 
-``inventory(Model(cfg))`` must equal ``common/vocabulary.py::sub_tensor_table(cfg)`` as an ORDERED
+``inventory(Model(cfg))`` must equal ``schema/vocabulary.py::sub_tensor_table(cfg)`` as an ORDERED
 LIST -- names, full logical shapes, held dtypes and ``ShardAxis`` field for field. This is the
 decisive test of the port: it says the new composition declares exactly the model the old fold
 described, for the real Qwen3.5-35B-A3B geometry and not only for a shrunken stand-in.
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.common.vocabulary import sub_tensor_table, ties_for
+from isoexec.schema import sub_tensor_table, ties_for
 from isoexec.models.qwen3_5_35b_experimental import Model
 from isoexec.nn import inventory
 from isoexec.schema import col, expert, replicated, row

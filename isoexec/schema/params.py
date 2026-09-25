@@ -1,7 +1,18 @@
 """What a model's TENSORS declare about themselves: how a parameter is split across a
 tensor-parallel group (``ShardAxis``), how parameters are tied / packed / renamed by a checkpoint
-dialect (``TieDecl``, ``PackingRecipe``, ``DialectMap``), and what cache a layer kind needs
-(``StateSpec``) -- design 00 sections 2.3 and 2.5.
+dialect (``TieDecl``, ``PackingRecipe``, ``DialectMap``), what cache a layer kind needs
+(``StateSpec``), and the two statements every one of those makes about a tensor's DTYPE and its
+identity: :data:`TORCH_DTYPES` / :func:`torch_dtype`, and :class:`LogicalTensor` -- design 00
+sections 2.3 and 2.5.
+
+THE DTYPE NAMES AND THE LOGICAL TENSOR ARE HERE BECAUSE BOTH TIERS NAME THEM. ``StateSpec`` above
+already carries a held dtype as one of these strings, and so does every component's ``HELD_DTYPE``;
+the mapping from the name to the torch object is one lookup, and it used to live in
+``schema/vocabulary.py`` -- which made ``isoexec/nn`` import the package the component tier is
+replacing, in eight modules, for a three-line function. A name a schema states is a fact about the
+model, so the resolution of that name belongs beside the statement. The import-time rule survives
+it: ``torch`` is imported INSIDE :func:`torch_dtype`, so importing this package still needs only the
+standard library.
 
 ``ShardAxis`` (design 00 section 2.3)
 
@@ -32,6 +43,23 @@ from dataclasses import dataclass
 from typing import Literal
 
 SHARD_KINDS = ("replicated", "col", "row", "expert")
+
+#: The held-dtype names a declaration uses, and the ``torch`` attribute each one resolves to.
+TORCH_DTYPES = {"bf16": "bfloat16", "fp32": "float32", "fp16": "float16"}
+
+
+class HeldDtypeError(ValueError):
+    """A held-dtype name no declaration in this schema can mean."""
+
+
+def torch_dtype(name: str):
+    """'bf16' | 'fp32' | 'fp16' -> torch.dtype (imported lazily; the table itself is torch-free)."""
+    import torch
+
+    try:
+        return getattr(torch, TORCH_DTYPES[name])
+    except KeyError:
+        raise HeldDtypeError(f"unknown held dtype {name!r}") from None
 
 
 @dataclass(frozen=True)
@@ -126,8 +154,27 @@ class DialectMap:
     recipes: tuple[PackingRecipe, ...]
 
 
+@dataclass(frozen=True)
+class LogicalTensor:
+    """One logical sub-tensor: FQN, full logical shape, held dtype, shard declaration.
+
+    The unit both tensor walks speak in -- ``schema/vocabulary.py::sub_tensor_table`` folds a config
+    into these and ``nn/inspect.py::inventory`` reads them off a constructed tree -- which is why it
+    is declared here rather than in either of them: an inventory proof that compares the two is
+    comparing one type against itself.
+    """
+
+    name: str
+    shape: tuple[int, ...]
+    dtype: str
+    shard: ShardAxis
+
+
 __all__ = [
     "SHARD_KINDS",
+    "TORCH_DTYPES",
+    "HeldDtypeError",
+    "LogicalTensor",
     "ShardAxis",
     "col",
     "row",
@@ -137,4 +184,5 @@ __all__ = [
     "TieDecl",
     "PackingRecipe",
     "DialectMap",
+    "torch_dtype",
 ]

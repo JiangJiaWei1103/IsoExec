@@ -34,9 +34,9 @@ import os
 
 import torch
 
-from isoexec.common.context import make_sequence_context
+from isoexec.schema import make_sequence_context
 from isoexec.ops.reference import reference_table
-from isoexec.common.stack import Stack
+from isoexec.tests.incumbent.stack import Stack
 from isoexec.models.mimo_7b.config import import_hf as incumbent_import
 from isoexec.models.mimo_7b_experimental import Model, import_hf
 from isoexec.nn import place

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 
-from isoexec.common.attention import Attention as CommonAttention
+from isoexec.tests.incumbent.attention import Attention as CommonAttention
 from isoexec.ops.reference import reference_table
 from isoexec.nn import Attention
 from isoexec.schema import Attn, Axis, Mlp, ModelConfig, Placement
@@ -54,7 +54,7 @@ def spec(
 
 
 def config(row: Attn) -> ModelConfig:
-    """A one-row model around ``row`` -- what ``common/`` needs to construct the incumbent mixer."""
+    """A one-row model around ``row`` -- what ``isoexec/tests/incumbent/`` needs to construct the incumbent mixer."""
     return ModelConfig(
         model_id="tiny_attn",
         hidden=HIDDEN,

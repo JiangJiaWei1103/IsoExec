@@ -33,13 +33,13 @@ def close_weights(weights):
 
 
 def full_weights(model) -> LogicalWeightStream:
-    from isoexec.common.host_protocol import StorageWeightHost
+    from isoexec.runtimes.host_protocol import StorageWeightHost
     borrowed = isinstance(model, StorageWeightHost) and model.borrowed_weight_storage
     return LogicalWeightStream(model, borrowed_storage=borrowed)
 
 
 def _full_weights(model):
-    from isoexec.common.host_protocol import logical_model
+    from isoexec.runtimes.host_protocol import logical_model
     placement = logical_model(model).placement
     dst = api.destination(PlacementSpec(tp=1, ep=1, etp=1, dp=1,
                                         side="engine", leaves=placement.leaves,

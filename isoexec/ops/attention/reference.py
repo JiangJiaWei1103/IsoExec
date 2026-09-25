@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -105,14 +105,14 @@ def ref_mla_core(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
     return ref_attention_core(q, k, values, seq.cu_seqlens, seq.max_q, scale)
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``."""
     del plan  # nothing here is a function of the caller's leaf plan or gamma conventions
     return {
-        "rope.apply": OpBinding(ref_rope_apply, "ref.rope"),
-        "attention.core.gqa": OpBinding(ref_attention_core, "ref.attention"),
-        "attention.core.mla": OpBinding(ref_mla_core, "ref.mla_unabsorbed"),
-        "attention.gate": OpBinding(ref_attention_gate, "ref.sigmoid_gate"),
+        "rope.apply": ReferenceBinding(ref_rope_apply, "ref.rope"),
+        "attention.core.gqa": ReferenceBinding(ref_attention_core, "ref.attention"),
+        "attention.core.mla": ReferenceBinding(ref_mla_core, "ref.mla_unabsorbed"),
+        "attention.gate": ReferenceBinding(ref_attention_gate, "ref.sigmoid_gate"),
     }
 
 

@@ -15,13 +15,13 @@ from dataclasses import replace
 
 import torch
 
-from isoexec.common import (
+from isoexec.tests.incumbent import (
     build_unified_model,
     make_sequence_context,
 )
-from isoexec.common import rope as rope_mod
+from isoexec.core import rope as rope_mod  # where the angle table is DEFINED, so a patch here is seen
 from isoexec.ops.reference import reference_table
-from isoexec.common.stack import positions_for_packed
+from isoexec.runtimes.positions import positions_for_packed
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.schema import Attn
 

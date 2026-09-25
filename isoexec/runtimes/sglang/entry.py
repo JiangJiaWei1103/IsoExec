@@ -45,8 +45,10 @@ SGLANG_EXTERNAL_MODEL_PACKAGE = "isoexec.runtimes.sglang"
 MODEL_PATH_KEY = "isoexec_model_path"
 RUN_CONFIG_KEY = "isoexec_run_config"
 
-#: The MODEL TIER a deployment asks for: the model folder whose ``Model`` and ``import_hf`` this
-#: engine builds an ``isoexec.nn`` component model from, or absent for the incumbent ``common.Stack``.
+#: The MODEL a deployment asks for: the model folder whose ``Model`` and ``import_hf`` this engine
+#: builds its ``isoexec.nn`` model from. Absent is REFUSED at install
+#: it is ROUTED from the checkpoint (``models.component_folder_for``) and this key only has to
+#: agree: there is no second model tier behind it.
 #:
 #: The same declaration vLLM takes as ``additional_config["isoexec"]["component_model"]``
 #: (``runtimes/vllm/registration.COMPONENT_MODEL_KEY``), through THIS host's own door. SGLang hands a model class only
@@ -54,10 +56,10 @@ RUN_CONFIG_KEY = "isoexec_run_config"
 #: a json-model-override key -- which is how ``isoexec_model_path`` and ``isoexec_run_config`` already
 #: arrive, and this is the third of them, not a new mechanism.
 #:
-#: It names a FOLDER and not a boolean for the reason the vLLM key does: ``models/__init__.py`` routes
-#: a checkpoint to the folder whose ``config.py`` imports it and that routing has NOT been extended to
-#: the component tier, because extending it flips the fleet default. Absent is the incumbent and is
-#: not a fallback -- nothing here resolves a folder from the checkpoint.
+#: It names a FOLDER and not a boolean for the reason the vLLM key does: ``models/__init__.py``
+#: routes a checkpoint to the folder whose ``config.py`` imports it, and that routing names the
+#: incumbent ``ModelConfig`` folder rather than the model one. Nothing here resolves a folder from
+#: the checkpoint, so a deployment either names one or is refused.
 COMPONENT_MODEL_KEY = "isoexec_component_model"
 
 #: The pinned request-slot bound (M7-S6). ``ServerArgs.max_running_requests=None`` is an ``auto``: the
@@ -106,8 +108,6 @@ def json_model_override_args(
     cfg: ModelConfig,
     model_path: str,
     run_config: RunConfig | None = None,
-    *,
-    component_model: str | None = None,
 ) -> dict:
     """The ``--json-model-override-args`` payload: our architecture, the checkpoint path the wrapper
     builds from, ``language_model_only`` (the tiny/production checkpoints carry a ``vision_config``, and a
@@ -129,8 +129,6 @@ def json_model_override_args(
         out["architectures"] += [name for name in original if name not in out["architectures"]]
     if run_config is not None:
         out[RUN_CONFIG_KEY] = sgl_install.run_config_to_dict(run_config)
-    if component_model is not None:
-        out[COMPONENT_MODEL_KEY] = component_model
     return out
 
 
@@ -139,8 +137,6 @@ def _engine_kwargs_for_model(
     cfg: ModelConfig,
     model_path: str,
     run_config: RunConfig | None = None,
-    *,
-    component_model: str | None = None,
 ) -> dict:
     """Mutate/return ``sglang.Engine`` kwargs for the unified-model host.
 
@@ -155,7 +151,7 @@ def _engine_kwargs_for_model(
     kwargs.setdefault("model_path", model_path)
     kwargs.setdefault("tokenizer_path", model_path)
     kwargs["json_model_override_args"] = json.dumps(
-        json_model_override_args(cfg, model_path, run_config, component_model=component_model)
+        json_model_override_args(cfg, model_path, run_config)
     )
     kwargs["enable_deterministic_inference"] = True
     # rl_on_policy_target is deliberately NOT set (M7-S3). Any value makes SGLang's sampler compute the

@@ -25,7 +25,7 @@ a different point; they are ordinary methods on an ordinary module, not an inher
 THE ONE COMPONENT THIS TIER DOES NOT SHIP
 =========================================
 
-The mixer is :class:`.mla.LatentAttention`, and it is the only thing in this port that is not a
+The mixer is :class:`~isoexec.nn.LatentAttention`, and it is the only thing in this port that is not a
 straight composition of ``isoexec.nn``: the tier ships ``Attention`` and ``GDN`` and no MLA. That
 module's docstring says where it belongs (``isoexec/nn/mla.py``) and what the one line is that
 proves it. Everything on this page treats it as what it is -- a mixer module handed to a
@@ -56,10 +56,9 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ...nn import MLP, DecoderBlock, Embedding, LMHead, MoE, RMSNorm
+from ...nn import MLP, DecoderBlock, Embedding, LMHead, LatentAttention, MoE, RMSNorm
 from ...schema import SequenceContext
 from .config import ACTIVATION, NORM, ROUTING, SHARED_EXPERT_GATE, GLMConfig
-from .mla import LatentAttention
 
 
 def build_mixer(cfg: GLMConfig, *, device: torch.device | str) -> nn.Module:

@@ -36,7 +36,7 @@ import pytest
 torch = pytest.importorskip("torch")
 import torch.nn as nn  # noqa: E402
 
-from isoexec.common import (  # noqa: E402
+from isoexec.tests.incumbent import (  # noqa: E402
     MoE,  # noqa: E402
     build_unified_model,
     make_sequence_context,

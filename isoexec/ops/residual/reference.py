@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -39,10 +39,10 @@ def ref_residual_add(h: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return h + y.to(h.dtype)
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``: ONE function, two sites."""
     del plan
-    add = OpBinding(ref_residual_add, "ref.add")
+    add = ReferenceBinding(ref_residual_add, "ref.add")
     return {"residual.add.attn": add, "residual.add.mlp": add}
 
 

@@ -7,7 +7,8 @@ from verl.utils.device import get_device_id
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 
 from isoexec import api
-from isoexec.runtimes.eager.host import PIK_LEAVES
+
+from isoexec.runtimes.trainer_installs import PIK_LEAVES
 from isoexec.runtimes.sharded import placement_from_mesh, sequence_context
 
 from .config import IntegrationError
@@ -53,9 +54,15 @@ class IsoExecFSDPEngine(FSDPEngineWithLMHead):
             from torch.distributed.fsdp import MixedPrecision
             policy = MixedPrecision(param_dtype=None, reduce_dtype=reduce_dtype, buffer_dtype=None,
                                     cast_forward_inputs=False, cast_root_forward_inputs=False)
+        from isoexec.models import component_model_for
+
         self.module = api.build(
             self.model_config.local_path,
             host=self.host,
+            # The model is the folder's own ``isoexec.nn`` tree, routed off the checkpoint's own
+            # architecture -- the same call the Megatron engine beside this one makes, so a
+            # deployment cannot put the two storage hosts on two different models.
+            component_model=component_model_for(self.model_config.local_path),
             device_mesh=self.device_mesh,
             placement=placement,
             checkpoint=self.model_config.local_path,

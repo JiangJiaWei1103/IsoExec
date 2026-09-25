@@ -46,6 +46,7 @@ _EXPORTS = {
     "latent_split_brain": "flags",
     "malformed_sides": "flags",
     "no_channel_split_brain": "flags",
+    "runnable_batteries": "registry",
     "split_brain_report": "flags",
     "wrong_channel_split_brain": "flags",
 }
@@ -63,6 +64,7 @@ __all__ = [
     "OneOf",
     "RegistryError",
     "TWIN_PROOFS",
+    "runnable_batteries",
     # flags
     "FLAGS",
     "Flag",

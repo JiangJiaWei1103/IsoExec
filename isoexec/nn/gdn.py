@@ -16,7 +16,7 @@ The conv channel axis is SEGMENTED, not uniform
 ``value_heads != key_heads``, so the segment boundaries do not fall where a uniform column split
 would put them. Splitting ``conv_w`` as one column axis therefore hands a rank the filters of some
 other rank's heads, which is arithmetic that still runs. The axis says ``segments=`` for exactly
-that reason (``common/vocabulary.py::gdn_vocabulary``, ``weights.py`` sharp edge 7).
+that reason (``schema/vocabulary.py::gdn_vocabulary``, ``weights.py`` sharp edge 7).
 
 The cpr state machine, and why ``chunk_size`` is not an argument here
 =====================================================================
@@ -49,10 +49,9 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..common.linear import packed_view, split_columns
-from ..common.vocabulary import torch_dtype
-from ..schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row
-from . import _resolve, _seams
+from ..core.linear import packed_view, split_columns
+from ..schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
+from . import _resolve
 from ._slots import ResolvedOp, Unbound
 from .component import Component, PlacementError
 
@@ -61,7 +60,7 @@ from .component import Component, PlacementError
 #: ``A_log`` is fp32 upstream (the production trainer holds it bf16 and syncs THAT value to the
 #: engine, so bf16 is the production semantics and the kernel upcasts in fp32), ``dt_bias`` is bf16
 #: on both sides, and ``out_norm`` is a ones-centred fp32 gamma upstream held here ZERO-CENTRED as
-#: ``gamma - 1``. Reproduced from ``common/vocabulary.py``, never re-derived.
+#: ``gamma - 1``. Reproduced from ``schema/vocabulary.py``, never re-derived.
 HELD_DTYPE = "bf16"
 
 #: The gated-output-norm conventions this kind admits. ``gated_rms_zero_centered`` holds
@@ -118,6 +117,13 @@ class GDN(Component):
         }
     )
     SLOTS = tuple(SLOT_OPS)
+
+    #: No context-parallel form, and the reason is this kind's own rather than the tier's: a CP cut
+    #: severs the token-to-token recurrence and the conv halo, and nothing on either side of the cut
+    #: communicates them. ``Component.CONTEXT_PARALLEL`` is what refuses; this is what it says.
+    #: ``runtimes/parallel.py::_refuse_context_parallel_rows`` states the same sentence over the
+    #: layer table, which is where the incumbent has to state it.
+    NO_CONTEXT_PARALLEL = "the recurrent state and the conv halo cross the CP cut and nothing communicates them"
 
     #: The name the packed ``q|k|v|z|beta|alpha`` operand is REGISTERED under (non-persistent buffer).
     packed_proj_name = "in_proj_packed"
@@ -262,13 +268,13 @@ class GDN(Component):
 
     def _place(self, placement: Placement) -> None:
         site = self.site
-        self._refuse_context_parallel(placement)
         self._set_local_dims(placement)
 
         # Placement movement, from the Placement this component receives once. There is no gather
         # seam: see _set_local_dims for what that costs a trainer.
-        self.slots.tp_copy = _seams.tp_copy(placement, site=site)
-        self.slots.row_parallel = _seams.row_parallel(placement, site=site)
+        seams = self.seams
+        self.slots.tp_copy = seams.tp_copy()
+        self.slots.row_parallel = seams.row_parallel()
 
         # Stateless arithmetic, through the family facades. Arch selection happens HERE.
         self.slots.mm = _resolve.resolve("mm", site=f"{site}.in_proj")
@@ -296,21 +302,6 @@ class GDN(Component):
             )
         else:
             self._resolve_core(site)
-
-    def _refuse_context_parallel(self, placement: Placement) -> None:
-        """Refuse ``cp > 1``. See the module docstring; this is ``_refuse_context_parallel_rows``.
-
-        It lives on the component rather than in a fold over the layer table because the reason is a
-        property of this kind: a CP cut severs the token-to-token recurrence and the conv halo, and
-        nothing on either side of the cut communicates them. The refusal names the site instead of
-        the row index, which is the same information under the name the walk already has.
-        """
-        cp = placement.cp.size
-        if cp > 1:
-            raise PlacementError(
-                f"{self.site}: context parallelism (cp={cp}) is admitted for dense softmax-attention "
-                f"models only: this row is GDN (recurrent state and conv halo cross the CP cut)"
-            )
 
     def _set_local_dims(self, placement: Placement) -> None:
         """Derive this rank's ACTIVATION head counts and channel widths.

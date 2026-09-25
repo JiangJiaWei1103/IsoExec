@@ -1,6 +1,12 @@
 # attention/tests
 
 Claim -> test:
+- `attention.core.mla` has TWO declared impls that are NOT twins (`fa3_absorbed_ns1`,
+  `sm90_absorbed_segtree`), so WHICH one a host runs is a decision about bits -> `mla_segtree_seam_biteq_gpu.py`
+  (1 GPU; five claims: the selection is a pure function of `seg_tokens`, the resolved callable is the kernel at
+  the span it recorded, and three negative controls -- the two recipes must differ, two spans must differ, and
+  the execution digest must rotate on either. The kernel-level trainer-vs-engine seam for the SEG-tree recipe is
+  NOT here: it is the `logprob_contract` relation of `../mla_sm90/tests/`)
 - `attention.varlen:vllm_flash_ns1` `bitwise_equal_to: varlen_custom` -> `varlen_vllm_flash_ns1_gpu.py` (1 GPU; covers the `non_contiguous` hazard)
 - `attention.gate:compiled_sigmoid_gate_fp32` is a VENDORED copy of megatron's `Attention._apply_output_gate` -> `attention_gate_biteq_gpu.py` (1 GPU; bitwise vs upstream on both models' real per-rank widths, covers the `subnormals` hazard) and `test_attention_gate_provenance_cpu.py` (the scheduled re-diff, CPU, pytest)
 

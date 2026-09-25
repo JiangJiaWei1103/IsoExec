@@ -47,8 +47,8 @@ import os
 
 import torch
 
-from isoexec.common.context import make_sequence_context
-from isoexec.common.stack import Stack
+from isoexec.schema import make_sequence_context
+from isoexec.tests.incumbent.stack import Stack
 from isoexec.models.glm4_7_flash.config import config_from_hf as incumbent_import
 from isoexec.models.glm4_7_flash_experimental import Model, import_hf
 from isoexec.models.tests.test_glm4_7_flash import HF as TINY_GLM_HF

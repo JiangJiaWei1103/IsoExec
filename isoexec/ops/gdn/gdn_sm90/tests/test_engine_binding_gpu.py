@@ -62,7 +62,7 @@ def _sm90_env(monkeypatch):
 def _inputs(lens, seed=0, param_dtype=torch.bfloat16):
     """Post-conv trainer-rank tensors: q/k ``[T, 4, 128]``, v ``[T, 8, 128]``, a/b ``[T, 8]``, params ``[8]``.
 
-    ``param_dtype`` is bf16 by default because that is what ``common/vocabulary`` declares ``A_log`` and
+    ``param_dtype`` is bf16 by default because that is what ``schema/vocabulary`` declares ``A_log`` and
     ``dt_bias`` to be, and the kernels read both dtypes natively (a cast would allocate under capture).
     """
     g = torch.Generator(device=DEV).manual_seed(seed)
@@ -129,8 +129,7 @@ def _engine_pool(capacity, dim):
 
 def _trainer_forward(d):
     """The trainer's bound ``gdn.core`` callable, unmodified: one packed varlen call, no initial state."""
-    from isoexec.runtimes.eager.host import gdn_core_native_cpr
-
+    from isoexec.ops.gdn.trainer import gdn_core_native_cpr
     from isoexec.ops import _dispatch
 
     q, k, v, a, b, A_log, dt_bias, cu = d

@@ -39,9 +39,9 @@ from torch import nn
 from ...ops.attention.spec import KV_DTYPE, NUM_SPLITS
 from ...schema import SequenceContext
 from ..engine_surface import GdnLive
+from ..engine_ops import BindingError
 from ..vllm.bindings import (
     ENGINE_CASES,
-    BindingError,
     CprStatePoolBinding,
     ProjectedAttentionKV,
     ProjectedGDNState,
@@ -220,7 +220,7 @@ def sequence_context(
     it is ``arange(bs + 1)`` -- exactly what this function would have built for a decode step, which is
     why the override cannot move a value. Refused when it disagrees with ``facts``.
     """
-    from ...common import make_sequence_context
+    from ...schema import make_sequence_context
 
     pos = facts.positions
     if pos.ndim != 1:

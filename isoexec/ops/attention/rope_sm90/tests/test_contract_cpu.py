@@ -58,8 +58,14 @@ def test_flags_are_classified():
 
 
 @pytest.mark.parametrize("model", ["tiny_dense", "tiny_moe"])
-def test_trainer_and_engine_tables_digest_equal_when_the_arch_selects_it(model, monkeypatch):
-    pytest.importorskip("vllm")
+def test_the_trainer_table_absorbs_the_rotation_into_the_qk_norm(model, monkeypatch):
+    """The fused entry says which impl computes the rotation it absorbed: its own.
+
+    The ENGINE half of this comparison is gone with the engine's operator table: an engine builds
+    an ``isoexec.nn`` model and resolves ``norms.qk`` through the same family facade this table
+    reads, so the two sides naming one impl is what ``runtimes/*/tests/test_nn_engine_tier_cpu.py``
+    asserts per op, and there is no second table here to subtract.
+    """
     from isoexec.ops import _dispatch
 
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
@@ -68,20 +74,14 @@ def test_trainer_and_engine_tables_digest_equal_when_the_arch_selects_it(model, 
     from isoexec.checks.execution import check_inputs, execution_view
     from isoexec.core.registry_build import build_registry
     from isoexec.models.qwen3_5_35b_a3b.config import tiny_configs
-    from isoexec.runtimes.eager.host import trainer_op_table
-    from isoexec.runtimes.vllm.wrapper import engine_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     cfg = tiny_configs()[model]
     reg = build_registry()
     trainer = trainer_op_table(cfg)
-    engine = engine_op_table(cfg, trainer)
-    for t in (trainer, engine):
-        check_inputs(t, reg)
-        assert "rope.apply" not in t and t["norms.qk"].impl_id == spec.QK_IMPL
-        # The fused entry says which impl computes the rotation it absorbed: its own.
-        assert dict(t["norms.qk"].owns) == {"rope.apply": spec.QK_IMPL}
+    check_inputs(trainer, reg)
+    assert "rope.apply" not in trainer and trainer["norms.qk"].impl_id == spec.QK_IMPL
+    assert dict(trainer["norms.qk"].owns) == {"rope.apply": spec.QK_IMPL}
     view = execution_view(trainer, reg)
-    assert view == execution_view(engine, reg)
     assert view["rope.apply"] == {"twin_class": f"rope.apply:{spec.QK_IMPL}", "inputs": {}}
 
 

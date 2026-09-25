@@ -61,6 +61,13 @@ class DecoderBlock(Component):
     )
     SLOTS = tuple(SLOT_OPS)
 
+    #: PER TOKEN for the part this kind owns: a decoder row composes its children and adds two
+    #: residuals, and an add is a function of one row. Whether the ROW as a whole may be placed at
+    #: cp>1 is its children's statement, asked of each of them by ``Component.apply_placement`` --
+    #: a GDN mixer or a mixture refuses there, which is the same admission
+    #: ``runtimes/parallel.py::_refuse_component_context_parallel`` states over the whole tree.
+    CONTEXT_PARALLEL = "per token: the residual joins are pointwise; each child states its own form"
+
     def __init__(
         self,
         *,

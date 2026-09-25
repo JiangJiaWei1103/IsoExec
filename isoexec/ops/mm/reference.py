@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -34,10 +34,10 @@ def ref_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return (x.to(torch.float32) @ w.to(torch.float32).t()).to(x.dtype)
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``."""
     del plan  # ``mm`` has one reference and no leaf plan: one fp32 accumulation over the whole K
-    return {"mm": OpBinding(ref_mm, "ref.mm")}
+    return {"mm": ReferenceBinding(ref_mm, "ref.mm")}
 
 
 __all__ = [

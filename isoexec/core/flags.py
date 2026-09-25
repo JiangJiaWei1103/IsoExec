@@ -913,11 +913,11 @@ FLAGS: List[Flag] = [
         DEPLOYMENT,
         (TRAIN,),
         notes="Bit-identical to the all-reduce combine -- only the executing rank changes: same peer partials, same "
-        "pik tree order, same ascending-expert fp32 k-sum, same single bf16 round. Reaches the unified host through "
-        "the engine table (runtimes/vllm/wrapper.engine_owner_moe binds moe.combine; "
-        "runtimes/parallel.sharded_op_table defers both fc2 trees to it at ETP>1/EP=1); this flag is the OFF switch "
-        "for that binding (the engine's TRAINER_ENV setdefaults it to 1), settled group-wide before any rank changes "
-        "its launch structure.",
+        "pik tree order, same ascending-expert fp32 k-sum, same single bf16 round. NO PRODUCTION CALLER TODAY: it "
+        "reached the unified host through the engine's operator table, which the engines no longer assemble (they "
+        "build an isoexec.nn model whose mixture resolves moe.combine through the family facade and installs its own "
+        "EP wrappers). The kernel and this switch stay until a component-tier caller binds it; setting the flag "
+        "changes nothing on either engine.",
     ),
     Flag(
         "ISOEXEC_MOE_SHARED_OWNER_FUSION",

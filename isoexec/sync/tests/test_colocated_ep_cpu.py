@@ -18,11 +18,12 @@ from isoexec.schema import Axis, PlacementSpec
 from isoexec.sync.pp_gather import pipeline_gathered_weights
 from isoexec.sync.receiver import WeightUpdate
 from isoexec.sync.weights import local_weights
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 def test_remote_ep_extraction_without_live_collectives_refuses_by_name():
-    source = P.materialize(
-        P.shard_meta(_meta(tiny_configs()["tiny_moe"]), _placement(1, 0, ep=2, dp=2, side="trainer")), "cpu"
+    source = incumbent_shard.materialize(
+        incumbent_shard.shard_meta(_meta(tiny_configs()["tiny_moe"]), _placement(1, 0, ep=2, dp=2, side="trainer")), "cpu"
     )
     dst = api.destination(PlacementSpec(tp=1, ep=2, dp=2, leaves=8, side="engine", etp=1), ep_rank=1)
     with pytest.raises(P.ShardError, match="cross-EP weight sync needs a live EP process group"):
@@ -51,7 +52,7 @@ def _worker(rank, store, src_tp, src_ep, dst_tp, dst_ep, mapping, interleave):
         )
         tp_axis = Axis(src_tp, rank % src_tp, tp_groups[rank // src_tp])
         source_at = replace(source_at, tp=tp_axis, etp=tp_axis if src_ep == 1 else Axis(1, 0))
-        source = P.materialize(P.shard_meta(_meta(cfg), source_at), "cpu")
+        source = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), source_at), "cpu")
         # Every element is position-sensitive; scalar-filled shards would hide wrong TP destinations.
         with torch.no_grad():
             for i, (name, spec) in enumerate(source.shard_plan.items()):
@@ -98,8 +99,8 @@ def _worker(rank, store, src_tp, src_ep, dst_tp, dst_ep, mapping, interleave):
         # Pipeline metadata describes the raw stream; dtype bucketing may reorder its wire chunks.
         assert emitted_metadata == advertised
         target_at = _placement(dst_tp, target_rank % dst_tp, ep=dst_ep, ep_rank=target_rank, dp=dst_ep // dst_tp)
-        broadcast_target = P.materialize(P.shard_meta(_meta(cfg), target_at), "cpu")
-        local_target = P.materialize(P.shard_meta(_meta(cfg), target_at), "cpu")
+        broadcast_target = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), target_at), "cpu")
+        local_target = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), target_at), "cpu")
         expected = list(local_weights(broadcast_target, full))
         assert len(local) == len(expected) and dict(local).keys() == dict(expected).keys()
         for name, got in local:

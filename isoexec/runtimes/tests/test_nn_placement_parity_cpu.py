@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.common import build_unified_model
+from isoexec.tests.incumbent import build_unified_model
 from isoexec.core.bindings import identity
 from isoexec.ops.reference import reference_table
 from isoexec.nn.component import PlacementError
 from isoexec.nn.tests import _fixtures as F
 from isoexec.runtimes import parallel as P
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 #: (query heads, kv heads, tp). The rows with ``tp > kv_heads`` are the split-below-units case.
 GEOMETRIES = [
@@ -39,8 +40,8 @@ GEOMETRIES = [
 def _incumbent(row, placement):
     """The sharder's answer: ``_set_local_dims`` + ``_install_kv_gather`` on the meta Stack."""
     model = build_unified_model(F.config(row), reference_table())
-    P._set_local_dims(model, placement)
-    gathered = P._install_kv_gather(model, placement)
+    incumbent_shard._set_local_dims(model, placement)
+    gathered = incumbent_shard._install_kv_gather(model, placement)
     mixer = model.blocks()[0].mixer
     return mixer, set(gathered)
 

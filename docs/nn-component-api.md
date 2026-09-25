@@ -26,12 +26,32 @@ side by side. The entries separate by *what the callable is a function of*:
 | Class | Examples | Function of | Fill path |
 | --- | --- | --- | --- |
 | Stateless arithmetic | `mm`, `norms.*`, `rope.apply`, `attention.gate`, `residual.add`, `embed.lookup`, `logprobs.head`, trainer `attention.core.gqa`, `gdn.core`, `moe.route_*` | arch only | **imported** from the family facade |
-| Placement movement | `row_parallel`, `tree_all_reduce`, `tp_copy`, `all_gather`, `kv_gather`, `cp_gather`, SP seams, EP/ETP-wrapped `expert_mlp`/`combine`, vocab-parallel `embed` | a `Placement` | **constructed** by the component from a `Placement` it receives once |
+| Placement movement | `row_parallel`, `tree_all_reduce`, `tp_copy`, `all_gather`, `kv_gather`, SP seams, the CP attention seam (`cp_gather`), EP/ETP-wrapped `expert_mlp`/`combine`, vocab-parallel `embed` | a `Placement` | **constructed** by the component from a `Placement` it receives once, through `nn.Seams` (reached as `self.seams`) |
 | Engine state | paged `attention.core.gqa`, cpr `gdn.core`, `attention.core.mla`, `lm_head_slice`, group-bearing `log_softmax` | engine objects the component must never see | **attached** by the adapter into a slot that refuses until filled |
 
 Stating the slogan without this split is what produces `mixer.core = closure` patches. The design is: no
 table; one slot type; three fill paths; one resolution point (`apply_placement`); one injection point
 (`attach_core`); one test seam (slot assignment).
+
+**All three fill paths are PUBLIC**, and that is what makes a component this tier does not ship a real
+option rather than an argument. `nn.resolve` answers for stateless arithmetic, `attach_core` is the
+adapter's own, and `nn.Seams` answers for placement movement — reached on a placed component as
+`self.seams`, narrowed per part with `seams.at("fc1")`, with `bind_seam` for handing an already
+resolved binding its collective. Until it was published, the one out-of-tier component in the tree
+(the MLA mixer, then in `models/glm4_7_flash_experimental/`) filled its `mm` honestly and reached
+into `nn/_seams` for its `tp_copy` and its `row_parallel`, and said so in its own header. The mixer
+is `isoexec/nn/mla.py` now — a fleet component, one architecture's row and several checkpoints' —
+and `isoexec/tests/test_nn_public_surface_cpu.py` — outside the tier, on purpose — builds a novel component against the public names alone
+and refuses, by reading its own AST, any `_`-prefixed import.
+
+**Context parallelism is refused, not implemented** (`Component.CONTEXT_PARALLEL`). A CP cut gives a
+rank a subset of the tokens and the qualification for it is a seam — the incumbent's
+`collectives.cp_gather` in front of the core — which this tier does not build. Because no op id,
+impl id or recorded input is a function of which tokens a rank holds, a cp=2 placement used to
+resolve *byte-identically* to cp=1 and fold to the same execution digest: a handshake that passes
+while the bits differ. The default is `None` and `apply_placement` refuses, so a kind fails closed
+rather than silently. `checks/topology.py` still admits `("megatron", "sm90", 1, 1, 1, 1, 2)`; that
+row is the Stack's qualification, and the two need reconciling.
 
 **INTENDED:** `bind()` does not survive — its three jobs separate. It is still here: the
 `integration.bind` retaggers serve the host-table path and, per §9 step 2, go with the host tables at
@@ -103,6 +123,7 @@ class Attention(Component):          # isoexec/nn/attention.py
         "row_parallel": "collectives.row_parallel",
         "tp_copy": "collectives.tp_copy",
         "kv_gather": "collectives.all_gather",
+        "cp_gather": "collectives.cp_gather",
     }
 
     def __init__(self, *, hidden, heads, kv_heads, head_dim, rope_theta,
@@ -322,6 +343,48 @@ functions into op packages that are not their owner, to avoid a cycle that the t
 7. Engine adapters: `named_modules()` walk and `attach_core`.
 8. Port the rest; delete `Stack`, `Block`, `vocabulary.py`, `state.py`, `bindings.py`, the host tables, and
    `common/` itself.
+
+   *Status: in progress.* The **Megatron trainer** is done: `_build_megatron_host_model` takes a
+   `component_model` and nothing else, there is no `table=`, `StageSurface` has one adapter, and the
+   SkyRL launcher routes the model folder off the checkpoint (`models.component_folder_for`) instead
+   of reading a tier field. What that half did NOT reach, and what the rest of step 8 is:
+
+   * **`runtimes/eager/`, `runtimes/fsdp/`, `runtimes/fsdp2/` and `runtimes/sharded.py` are still on
+     the `Stack`**, and they hold the last trainer-side references to `common/` and to the host
+     tables. They are the qualified verl FSDP/FSDP2 lanes, so this is a PORT with its own proof
+     obligations, not a sweep: until it is done, `common/` cannot go.
+   * **`bindings.py` is no longer the component tier's carrier.** It was: `reference_table()`
+     returned an `OpTable`, `nn/_resolve.py` took it as the reference (non-accelerator) arm, and the
+     resolver wrapped a single binding in `OpTable({op: binding})` to satisfy `check_convention`'s
+     signature — the tier constructing the host table's type to talk to itself. The reference arm
+     states `ops/binding.py::ReferenceBinding` now (`fn`, `impl_id`, `owns`, `declares`), which is
+     the four fields it ever read; `reference_table()` remains as the labelled adapter for the tiers
+     still on the Stack and is the one line of the arm that names `OpTable`. `core/bindings.py` has
+     no consumer in `nn/` or in the reference arm, and goes with the host tables.
+   * **`vocabulary.py` is not on the list any more.** `sub_tensor_table` is the INDEPENDENT oracle
+     every `test_inventory_equality_cpu.py` compares `nn.inventory` against, and it is a live
+     dependency of the Megatron checkpoint writer and HF export. Deleting it would leave the
+     inventory proof comparing the tree against itself.
+   * **`common/` is not the Stack's private package**, which is what step 8 assumed when it listed
+     the package for deletion — and `isoexec/nn/` used to prove it by importing from it in nine
+     modules. It no longer does. Each of those five things went to the tier that owns it rather than
+     the one it was nearest to:
+
+     | was | is | why there |
+     | --- | --- | --- |
+     | `vocabulary.torch_dtype` / `TORCH_DTYPES` | `schema/params.py` | `StateSpec` beside it already states a held dtype as one of these names; torch stays inside the function, so the package is still stdlib-only to import |
+     | `vocabulary.LogicalTensor` | `schema/params.py` | the unit `sub_tensor_table` folds and `nn.inventory` reads off a tree — one type, or the inventory proof compares two |
+     | `linear.split_columns` / `packed_view` | `core/linear.py` | `common/attention.py`, `nn/gdn.py` and `ops/moe/eager.py` all pack a projection, and `common -> ops` / `common -> nn` are both forbidden: what three tiers name belongs under all three, which is what `core/bindings.py` says about itself |
+     | `rope.resolve_rope` / `ensure_rope_freqs` / `RotaryTables` / `rotary_freqs` | `core/rope.py` | same reason; `qk_rope_stage` stayed in `common/rope.py` because it reads an `OpTable`, which is composition against a host table |
+     | `norms.check_convention` | nowhere — `nn/_resolve.py` states its own | two sentences were hiding in one function: `common/`'s is a construction-time guard over a flat table where an unbound op legitimately passes, and the resolver's is the post-condition of a selection that already refused an unknown convention by name |
+
+     `nn -> common` is a linted rule now, for production source and not for a parity PROOF, which
+     has to build the incumbent beside the component to compare them
+     (`checks/lint.py::PRODUCTION_ONLY_LAYER_EDGES`). What still ties `common/` to the rest is
+     `sub_tensor_table` (the inventory oracle, next bullet) and
+     `common/stack.py::positions_from_cu_seqlens`, imported by `megatron/host.py` and
+     `fsdp2/host.py`. What goes is `Stack`, `Block`, and the per-op module bodies the Stack
+     composed.
 
 Steps 1–2 are useful whatever is decided about the rest.
 

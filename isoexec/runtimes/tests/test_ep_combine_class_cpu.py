@@ -31,6 +31,8 @@ GROUP = object()
 
 #: The ONE spelling of the EP fold movement, which ``make_ep_combine`` records as a pin.
 from isoexec.nn.moe import EP_FOLD as _EP_FOLD  # noqa: E402
+from isoexec.tests.incumbent import shard as incumbent_shard
+from isoexec.tests.incumbent import table as incumbent_table
 
 #: The arch of the node these proofs run on, and the only one ``ops/_dispatch.FAMILIES`` has rows for.
 ACCELERATOR = "sm90"
@@ -75,8 +77,7 @@ def _placement(ep: int = 4) -> Placement:
 
 def _table() -> OpTable:
     """The shipped trainer composition for the tiny MoE config."""
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     return trainer_op_table(tiny_configs()["tiny_moe"])
 
 
@@ -104,7 +105,7 @@ def test_the_class_is_read_off_the_registry_and_is_not_empty():
 
 
 def test_the_shipped_trainer_combine_is_a_member_so_expert_parallelism_is_admitted():
-    facts = P.validate_placement(_placement(), _table())
+    facts = incumbent_shard.validate_placement(_placement(), _table())
     assert facts["ep"] == 4 and facts["etp"] == 1
 
 
@@ -116,7 +117,7 @@ def test_a_non_member_impl_refuses_and_the_message_names_the_class():
     impl = reference_table()[P.COMBINE].impl_id
     assert impl == "ref.k_order_combine" and impl not in P.combine_twin_members()
     with pytest.raises(P.ShardError) as exc:
-        P.validate_placement(_placement(), _with_combine(_table(), impl))
+        incumbent_shard.validate_placement(_placement(), _with_combine(_table(), impl))
     message = str(exc.value)
     assert f"moe.combine is bound to {impl!r}" in message
     assert P.COMBINE_TWIN_CLASS in message
@@ -131,10 +132,10 @@ def test_an_invented_impl_refuses_too_and_ep1_admits_every_one_of_them():
     """
     broken = _with_combine(_table(), "float_sum_in_arrival_order")
     with pytest.raises(P.ShardError, match="is not a member of twin class"):
-        P.validate_placement(_placement(), broken)
+        incumbent_shard.validate_placement(_placement(), broken)
     one = Axis(1, 0, None)
     ep1 = Placement(tp=one, ep=one, dp=one, pp=one, etp=one, cp=one, side="trainer", leaves=8)
-    assert P.validate_placement(ep1, broken)["ep"] == 1
+    assert incumbent_shard.validate_placement(ep1, broken)["ep"] == 1
 
 
 def test_the_gate_is_reachable_which_its_predecessor_was_not():
@@ -146,9 +147,9 @@ def test_the_gate_is_reachable_which_its_predecessor_was_not():
     """
     table = _table()
     assert set(table[P.COMBINE].pins) & {"order", "accum"} == set(), "the pins the dead check read"
-    P.validate_placement(_placement(), table)  # the shipped table passes
+    incumbent_shard.validate_placement(_placement(), table)  # the shipped table passes
     with pytest.raises(P.ShardError, match="is not a member of twin class"):
-        P.validate_placement(_placement(), _with_combine(table, "pik_leaf_tree_but_renamed"))
+        incumbent_shard.validate_placement(_placement(), _with_combine(table, "pik_leaf_tree_but_renamed"))
 
 
 def test_the_only_arch_dependence_is_the_norm_recipe_and_it_is_not_the_combine(monkeypatch):
@@ -167,8 +168,7 @@ def test_the_only_arch_dependence_is_the_norm_recipe_and_it_is_not_the_combine(m
     pinned_combine = _table()[P.COMBINE]
 
     monkeypatch.setattr(_dispatch, "ARCH", ACCELERATOR)
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     with pytest.raises(ValueError, match=r"norms_sm90 .* no forward for widths \[32\]"):
         trainer_op_table(tiny_configs()["tiny_moe"])
 
@@ -207,7 +207,7 @@ def test_the_ep_wrapper_keeps_the_impl_id_it_wrapped():
     """
     xp = P.expert_parallel(_placement(ep=2))
     base = OpBinding(lambda *a, **k: None, "ref.k_order_combine", pins={"accum": "fp32"})
-    wrapped = P.make_ep_combine(base, xp)
+    wrapped = incumbent_table.make_ep_combine(base, xp)
     assert wrapped.impl_id == "ref.k_order_combine"
     assert wrapped.impl_id != "pik_leaf_tree_ep_owner_fold"
     assert wrapped.pins["accum"] == "fp32", "the base's own pins must survive the wrap"
@@ -225,5 +225,5 @@ def test_the_ep_movement_is_spelled_once_for_both_tiers():
 
     assert _EP_FOLD is EP_FOLD
     xp = P.expert_parallel(_placement(ep=2))
-    wrapped = P.make_ep_combine(OpBinding(lambda *a, **k: None, "pik_leaf_tree"), xp)
+    wrapped = incumbent_table.make_ep_combine(OpBinding(lambda *a, **k: None, "pik_leaf_tree"), xp)
     assert wrapped.pins["ep_movement"] == EP_FOLD

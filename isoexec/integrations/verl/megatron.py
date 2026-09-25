@@ -8,7 +8,8 @@ from verl.utils.device import get_device_id
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
 from isoexec import api
-from isoexec.runtimes.eager.host import PIK_LEAVES
+
+from isoexec.runtimes.trainer_installs import PIK_LEAVES
 from isoexec.runtimes.megatron.host import default_ddp_config, mpu_process_groups, wrap_ddp_and_optimizer
 from isoexec.schema import Axis, Placement
 
@@ -67,8 +68,13 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
                 raise IntegrationError(f"actor.megatron.{field}={requested}: initialized MCore group has size {actual}")
         from .config import recompute_options
         recompute, span = recompute_options(self.engine_config)
+        # The model, routed from this checkpoint and constructed AFTER `api.register` above: half of
+        # what that install does is set the production flag set the fla shim and the GDN kernels read
+        # at IMPORT time, and constructing a model folder's tree imports them.
+        from isoexec.models import component_model_for
         model = api.build(self.model_config.local_path, host="megatron", placement=placement,
                           checkpoint=self.model_config.local_path,
+                          component_model=component_model_for(self.model_config.local_path),
                           score_temperature=self.model_config.isoexec_score_temperature,
                           device=torch.device("cuda", torch.cuda.current_device()),
                           recompute=recompute, recompute_span=span)

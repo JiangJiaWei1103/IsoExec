@@ -233,7 +233,7 @@ def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl
     from isoexec.integrations.skyrl.config import engine_runtime_env
     # Import the defaults before measuring resolution; Torch imports initialize
     # their own cache environment independently of this pure mapping operation.
-    from isoexec.runtimes.eager import host
+    from isoexec.runtimes import trainer_installs as host
 
     assert host.TRAINER_ENV
 

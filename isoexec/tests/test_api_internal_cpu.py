@@ -6,7 +6,7 @@ new call site that reaches past ``api.py`` for a host's constructor cannot appea
 deliberately editing the exemption list below.
 
 Why these particular names. Each one is a function whose SIGNATURE is the host's private business --
-``_build_megatron_host_model`` takes sixteen parameters, ``_build_fsdp2_model`` thirteen, and both
+``_build_megatron_host_model`` takes eighteen parameters, ``_build_fsdp2_model`` thirteen, and both
 change whenever the host's internals do. A framework that binds to them binds to the internals; a
 framework that binds to ``api.build`` binds to five named parameters and a closed option table.
 """

@@ -136,7 +136,7 @@ def test_an_unknown_host_option_refuses_by_name():
     with pytest.raises(api.ApiError) as e:
         api.build("/nonexistent", host="eager", placement=None, reompute=True)  # typo on purpose
     assert "reompute" in str(e.value)
-    assert "table" in str(e.value), "the refusal must list what the host does take"
+    assert "component_model" in str(e.value), "the refusal must list what the host does take"
 
 
 def test_an_unknown_host_refuses():

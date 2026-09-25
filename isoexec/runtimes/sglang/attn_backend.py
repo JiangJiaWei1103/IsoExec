@@ -41,7 +41,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from .bindings import BindingError, DecodeCaptureBuffers, step_facts
+from ..engine_ops import BindingError
+from .bindings import DecodeCaptureBuffers, step_facts
 
 logger = logging.getLogger(__name__)
 

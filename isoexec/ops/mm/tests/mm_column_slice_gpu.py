@@ -43,9 +43,7 @@ def installed():
     ckpt = os.environ.get("ISOEXEC_ORACLE_ROOT", "/mnt/local_store/isoexec-fixtures") + "/tiny_qwen35_moe"
     if not os.path.isdir(ckpt):
         pytest.skip(f"needs the tiny oracle checkpoint at {ckpt}")
-    from isoexec.runtimes.eager.host import (
-        install_trainer_kernels,
-    )
+    from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
     return install_trainer_kernels(ckpt)
 
@@ -53,8 +51,7 @@ def installed():
 @pytest.mark.parametrize("K,N,tp", CASES)
 def test_column_slice_is_exact(installed, K, N, tp):
     """Every rank's block of ``mm(x, W_full)`` equals its own ``mm(x, W_block)``, bit for bit."""
-    from isoexec.runtimes.eager.host import mm_trainer
-
+    from isoexec.ops.mm.trainer import mm_trainer
     del installed
     g = torch.Generator(device="cuda").manual_seed(20260907 + K + N + tp)
     for T in (1, 37, 230, 1024):

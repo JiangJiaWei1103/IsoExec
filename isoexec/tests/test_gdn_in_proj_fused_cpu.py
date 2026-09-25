@@ -17,7 +17,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from isoexec.core.bindings import OpBinding, OpTable
-from isoexec.common.gdn import GDN
+from isoexec.tests.incumbent.gdn import GDN
 from isoexec.ops.mm.reference import ref_mm
 from isoexec.ops.reference import reference_table
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs

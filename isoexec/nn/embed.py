@@ -27,8 +27,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..common.vocabulary import torch_dtype
-from ..schema import Placement, ShardAxis, col
+from ..schema import Placement, ShardAxis, col, torch_dtype
 from . import _resolve
 from ._slots import ResolvedOp
 from .component import Component, PlacementError
@@ -53,6 +52,11 @@ class Embedding(Component):
 
     SLOT_OPS = MappingProxyType({"lookup": "embed.lookup"})
     SLOTS = tuple(SLOT_OPS)
+
+    #: PER TOKEN: a lookup reads one id and the vocab-parallel fold reduces over the VOCAB shards of
+    #: that one row, never across rows, so a context-parallel cut gives this rank a subset of the ids
+    #: and every embedding it returns is the cp=1 embedding of that id. See ``nn/mlp.py``.
+    CONTEXT_PARALLEL = "per token: a lookup of one id, folded over vocab shards and never across tokens"
 
     def __init__(self, *, vocab: int, hidden: int, device: torch.device | str = "meta") -> None:
         if min(vocab, hidden) < 1:

@@ -1,9 +1,12 @@
 """The SM90 deterministic absorbed-MLA kernel's constants and hazard list.
 
-This module declares no ``ImplSpec``. No host binds an absorbed-segtree impl id -- the built
-registry holds ``fa3_absorbed_ns1`` and nothing else on ``attention.core.mla`` -- and an entry with
-no execution behind it is a claim about nothing. What stays here is the kernel's own numbers, beside
-the kernel:
+This module declares no ``ImplSpec``, and that is now a statement about WHERE the declaration
+lives rather than whether there is one. ``attention.core.mla:sm90_absorbed_segtree`` is declared in
+``ops/attention/spec.py`` with the rest of the family, because a declaration sitting beside the
+kernel and reached by no family is what the pre-refactor ``ops/mla/mla_sm90/_register.py`` was: an
+impl id written down for a registry that never listed it. ``ops/attention/resolve.core_mla_impl``
+is what selects it, and ``mla_trainer.mla_core_segtree`` is the execution behind it. What stays
+here is the kernel's own numbers, beside the kernel:
 
 * :data:`PAGE`, the KV tile, anchored at key 0. The page is not a capacity knob: a segment is
   anchored at key 0 and merged by the balanced tree in page-sized tiles, so the page IS the KV tile

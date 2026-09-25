@@ -8,7 +8,7 @@ property rather than a coincidence.
 
 The inspection half: what a meta-built tree DECLARES about its tensors and its resolved ops.
 
-``inventory`` replaces ``common/vocabulary.py::sub_tensor_table``. The rows are identical -- FQN,
+``inventory`` replaces ``schema/vocabulary.py::sub_tensor_table``. The rows are identical -- FQN,
 full logical shape, held dtype, ``ShardAxis`` -- but they are read off the model instead of folded
 out of a config, which removes the second copy: a fold has to be extended for every new kind and can
 disagree with the module that registers the parameters, and a walk cannot.
@@ -41,8 +41,7 @@ from dataclasses import dataclass, field
 import torch
 from torch import nn
 
-from ..common.vocabulary import TORCH_DTYPES, LogicalTensor
-from ..schema import Placement, ShardAxis, TieDecl
+from ..schema import TORCH_DTYPES, LogicalTensor, Placement, ShardAxis, TieDecl
 from ._slots import ResolvedOp
 from .component import Component, PlacementError
 from .unexecuted import is_unexecuted_subtree

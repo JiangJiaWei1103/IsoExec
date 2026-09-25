@@ -3,11 +3,13 @@
 The vLLM host's structure, seam for seam (``runtimes/vllm/wrapper.py``), with SGLang's
 objects in the two places the engine owns state:
 
-* **Construction** on ``torch.device("meta")`` from the checkpoint's own ``config.json`` through the
-  generic ``models.config_for`` (never SGLang's ``hf_config``: ``--json-model-override-args`` has
-  already replaced ``architectures`` and transformers has filled in its defaults, both of which the
-  strict importer would rightly refuse). The OpTable is the reference host's --- the production
-  trainer's kernels --- with exactly the two engine seams rebound per layer.
+* **Construction** on ``torch.device("meta")`` from the model FOLDER the deployment named
+  (``entry.COMPONENT_MODEL_KEY``), with the canonical ``ModelConfig`` read beside it from the
+  checkpoint's own ``config.json`` through the generic ``models.config_for`` (never SGLang's
+  ``hf_config``: ``--json-model-override-args`` has already replaced ``architectures`` and
+  transformers has filled in its defaults, both of which the strict importer would rightly refuse).
+  Every op the model runs is resolved by ``nn.place`` and recorded on the module that runs it; this
+  host assembles no operator table and binds exactly the cache-bearing cores per row.
 * **Attention** goes to the REGISTERED ``isoexec`` attention backend (``attn_backend.py``, M7-S1),
   which drives ``bindings.TorchVarlenOverSGLangKV`` --- NOT to SGLang's FA3. The M7 seam gate
   (the SGLang attention gate retained on the ``debug`` branch) measured sgl-kernel's FA3 under
@@ -30,16 +32,17 @@ objects in the two places the engine owns state:
   pre-truncation logprobs, A30 logit processors / grammar, A31 unmerged LoRA, prefix caching, chunked
   prefill, DP != 1, EP > 1, PP != 1, prefill capture, non-bf16 KV --- raised as one refusal list.
 
-**The MODEL TIER** is a deployment declaration, read from the one door this host has:
-``entry.COMPONENT_MODEL_KEY`` on the json-model-override args. Absent -- what every deployment says
-today -- is the incumbent ``common.Stack`` built from a ``ModelConfig`` and an ``OpTable``; a folder
-names the ``isoexec.nn`` model this engine shards, places and binds instead. Everything downstream
-reads ``self.surface`` (``runtimes/engine_surface.py::EngineSurface``), which is the ENGINE half of the
-record ``runtimes/megatron/host.py::StageSurface`` is the trainer half of: a frozen set of bound
-callables plus the one tensor fact names cannot give, with one adapter per tier. ``_bind`` walks
-``surface.rows`` and no line of it asks which tier it is on.
+**THE MODEL FOLDER** is ROUTED from the checkpoint's own architecture
+(:func:`component_model_folder` -> ``models.component_folder_for``), which is the same fact
+``models.config_for`` reads off ``config.json``; ``entry.COMPONENT_MODEL_KEY`` is still honoured
+where a deployment sets it, and refused where it disagrees. Everything downstream reads
+``self.surface``
+(``runtimes/engine_surface.py::EngineSurface``), which is the ENGINE half of the record
+``runtimes/megatron/host.py::StageSurface`` is the trainer half of: a frozen set of bound callables
+plus the tensor facts the call names cannot give. ``_bind`` walks ``surface.rows`` and branches on
+the ROW KIND alone.
 
-That record is read from here unchanged rather than copied: a second record would be a second
+That record is read from there unchanged rather than copied: a second record would be a second
 design, and the two engines differ in the CACHE their cores read, not in what a row is. It was
 first written as ``runtimes/vllm/surface.py`` and moved up to ``runtimes/engine_surface.py`` when
 this host became its second reader.
@@ -58,31 +61,22 @@ from typing import Any
 import torch
 from torch import nn
 
-from ...common import OpBinding, OpTable, build_unified_model
 from ...models import build_component_model
 from ...schema import Axis, ModelConfig, RunConfig, decoder_rows
+from ..engine_ops import (
+    gather_vocab,
+    gdn_core_resolution as _gdn_core_resolution,
+    mla_core_resolution as _mla_core_resolution,
+)
+from ..engine_ops import engine_resolution as _engine_resolution
 from ..engine_surface import (
     ATTN,
-    COMPONENT_TIER,
     GDN_KIND,
     MLA_KIND,
-    STACK_TIER,
-    component_surface,
-    stack_surface,
+    engine_surface,
 )
-from ..parallel import placement_from_spec, shard, shard_component, trivial_placement
-from ..vllm.wrapper import (
-    SLICE_IMPL,
-    engine_resolution as vllm_engine_resolution,
-    gather_vocab,
-    gdn_core_resolution as vllm_gdn_core_resolution,
-    lm_head_slice_sampled_rows,
-    log_softmax_rowinv_full,
-    read_hf_config_dict,
-)
-from ..vllm.wrapper import (
-    engine_op_table as vllm_engine_op_table,
-)
+from ..parallel import placement_from_spec, shard_component, trivial_placement
+from ..vllm.wrapper import read_hf_config_dict
 from . import install as sgl_install
 from .bindings import (
     ENGINE_CASES,
@@ -119,32 +113,34 @@ def configure(run_config: RunConfig | None = None, model_path: str | None = None
 # what this host BINDS, stated as resolutions
 # ======================================================================================================
 
-#: The provider every core this host attaches answers under. Nothing hashes it -- a trainer and an
-#: engine legitimately differ in provider -- but ``nn/attention.py::attach_core`` promises a core
-#: "shows up in the identity report as the vLLM or SGLang binding it is", and that sentence is only
-#: true if this host stamps its own name. The two builders below are the vLLM host's, because the
-#: three facts a resolution carries (the op id, the impl id, the declared version) and the
-#: ``functools.wraps`` shim that keeps ``owns`` off a shared callable are one statement with two
-#: callers; the provider is the one fact that is not shared.
+#: The provider every core this host attaches answers under. ``nn/attention.py::attach_core``
+#: promises a core "shows up in the identity report as the vLLM or SGLang binding it is", and this
+#: is where this host says which it is; ``runtimes/engine_ops.py`` takes it as a parameter and
+#: defaults nothing, so neither host can forget to.
 ENGINE_PROVIDER = "runtimes.sglang"
 
 
 def engine_resolution(op: str, impl: str, fn, *, inputs=None, owns=None):
     """One binding of THIS host as a :class:`~isoexec.nn._slots.ResolvedOp`."""
-    return vllm_engine_resolution(op, impl, fn, inputs=inputs, owns=owns, provider=ENGINE_PROVIDER)
+    return _engine_resolution(op, impl, fn, inputs=inputs, owns=owns, provider=ENGINE_PROVIDER)
 
 
 def gdn_core_resolution(site: str, fn):
     """This host's state-bearing ``gdn.core``, NAMED by the kernel package the arch selected.
 
-    The identity is asked of the family facade and never spelled here; see the vLLM twin's docstring
-    for the measurement that settled it (an id written by hand made ``gdn.core``, ``gdn.l2norm`` and
-    ``gdn.gating`` three per-op differences against a component trainer running the identical kernel).
-    ``conv.short`` comes from the same facade for the same reason: this core reads the paged conv
-    window in kernel, and what it must not do is name a different convolution from the one the peer
-    ran standalone.
+    The identity is asked of the family facade and never spelled here; see ``engine_ops`` for the
+    measurement that settled it (an id written by hand made ``gdn.core``, ``gdn.l2norm`` and
+    ``gdn.gating`` three per-op differences against a component trainer running the identical
+    kernel). ``conv.short`` comes from the same facade for the same reason: this core reads the
+    paged conv window in kernel, and what it must not do is name a different convolution from the
+    one the peer ran standalone.
     """
-    return vllm_gdn_core_resolution(site, fn, provider=ENGINE_PROVIDER)
+    return _gdn_core_resolution(site, fn, provider=ENGINE_PROVIDER)
+
+
+def mla_core_resolution(site: str, fn):
+    """This host's cache-bearing ``attention.core.mla``, NAMED by the family facade."""
+    return _mla_core_resolution(site, fn, provider=ENGINE_PROVIDER)
 
 
 # ======================================================================================================
@@ -188,53 +184,40 @@ def model_config_for(model_path: str) -> ModelConfig:
     return cfg
 
 
-def component_model_folder(hf_config) -> str | None:
-    """The model folder named by ``entry.COMPONENT_MODEL_KEY`` on the config, or ``None``.
+def component_model_folder(hf_config, model_path: str) -> str:
+    """The model folder this engine builds from, ROUTED from the checkpoint's own architecture.
 
-    ``None`` is the incumbent ``common.Stack`` and is not a fallback: nothing here resolves a folder
-    from the checkpoint, so a deployment either names one or gets the Stack. The key arrives the same
-    way ``isoexec_model_path`` and ``isoexec_run_config`` do -- SGLang ``setattr``s every
-    json-model-override key onto the ``hf_config`` verbatim -- because a model class is handed only
-    ``config`` and ``quant_config`` and that is the one door this host has.
+    Which model a checkpoint IS is not a deployment choice -- it is the same fact
+    ``models.config_for`` has always read off ``config.json`` -- so this derives the answer through
+    :func:`~isoexec.models.component_folder_for` rather than requiring a deployment to restate it.
+    A folder that could be stated independently of the checkpoint is a folder that could be stated
+    WRONGLY, and the symptom of that is an execution-digest mismatch hours into a run.
+
+    ``entry.COMPONENT_MODEL_KEY`` is still read, for the deployments that set it: SGLang
+    ``setattr``s every json-model-override key onto the ``hf_config`` verbatim, the same way
+    ``isoexec_model_path`` and ``isoexec_run_config`` arrive. A value that AGREES is accepted and
+    one that disagrees is refused here, by name.
     """
+    from isoexec.models import component_folder_for
+
     from .entry import COMPONENT_MODEL_KEY
 
-    folder = getattr(hf_config, COMPONENT_MODEL_KEY, None)
-    if folder is None:
-        return None
-    if not isinstance(folder, str) or not folder:
+    routed = component_folder_for(read_hf_config_dict(model_path))
+    named = getattr(hf_config, COMPONENT_MODEL_KEY, None)
+    if named is None:
+        return routed
+    if not isinstance(named, str) or not named:
         raise BindingError(
             f"{COMPONENT_MODEL_KEY} names the model folder the component tier builds from (an "
-            f"importable module path), got {folder!r}"
+            f"importable module path), got {named!r}"
         )
-    return folder
-
-
-def component_tier_refusals(cfg: ModelConfig | None, *, folder: str) -> list[str]:
-    """What the component tier does not serve YET on this engine, named by what is MISSING.
-
-    One entry, and it is an absence in the ENGINE's row adapter rather than a decision of this host:
-    ``engine_surface._component_rows`` builds an :class:`~isoexec.runtimes.engine_surface.EngineRow` for an
-    ``isoexec.nn.Attention`` and for an ``isoexec.nn.GDN``, and a latent-attention row is neither --
-    ``isoexec.nn`` ships no MLA component, and a model folder that writes its own (as
-    ``models/glm4_7_flash_experimental`` does) writes a class this adapter has no row kind for and no
-    cache-bearing core to attach. So a checkpoint with MLA rows runs the incumbent ``Stack`` by
-    leaving the key out, which is what every deployment does today. The same absence refuses the same
-    checkpoint on the vLLM host; the refusal names THIS host's key because a refusal names the field
-    a reader has to change, and the two engines take the declaration through different doors.
-    """
-    from ...schema import MLA
-
-    if cfg is not None and any(isinstance(mixer, MLA) for mixer, _ in decoder_rows(cfg)):
-        from .entry import COMPONENT_MODEL_KEY
-
-        return [
-            f"{COMPONENT_MODEL_KEY}={folder!r} over a checkpoint with latent-attention (MLA) rows: the "
-            "engine's component row adapter serves isoexec.nn Attention and GDN, and a latent-attention "
-            "row is neither, so there is no engine row to attach a cache-bearing core to. Leave the key "
-            "out to run the Stack tier, which serves MLA on this host"
-        ]
-    return []
+    if named != routed:
+        raise BindingError(
+            f"{COMPONENT_MODEL_KEY}={named!r} builds this engine out of a different model folder "
+            f"than the one this checkpoint routes to ({routed!r}), which is two models in one run. "
+            f"Leave the key unset: the folder is read off the checkpoint."
+        )
+    return routed
 
 
 def run_config_for(hf_config, server_args) -> RunConfig:
@@ -258,30 +241,6 @@ def server_args_for() -> Any:
     if sa is None:
         raise BindingError("no global ServerArgs: the unified-model SGLang host must be built inside a SGLang worker")
     return sa
-
-
-# ======================================================================================================
-# the engine OpTable
-# ======================================================================================================
-
-
-def _unbound_attention(*args, **kwargs):
-    raise BindingError("attention.core.gqa reached before the host bound this layer's paged attention (bind() not run)")
-
-
-def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None = None) -> OpTable:
-    """The vLLM host's engine table (REUSED verbatim: the same subsumption of ``conv.short`` /
-    ``gdn.l2norm`` / ``gdn.gating`` into ``gdn.core``, the same ``sampled_rows`` head slice, the same
-    rowinv ``log_softmax``) with ``attention.core.gqa``'s impl id and pins swapped for THIS host's
-    binding --- the trainer kernel over SGLang's token pool, not vLLM's paged seam."""
-    table = vllm_engine_op_table(cfg, base, chunk_size=chunk_size)
-    return table.with_entries(
-        {
-            "attention.core.gqa": OpBinding(
-                _unbound_attention, TorchVarlenOverSGLangKV.impl_id, pins=dict(TorchVarlenOverSGLangKV.pins)
-            )
-        }
-    )
 
 
 # ======================================================================================================
@@ -319,11 +278,11 @@ def _gdn_core_stage_fn(state_layer: SGLangGDNStateLayer, facts_of):
     ``conv.short`` is subsumed (identity), so ``q/k/v`` arrive PRE-conv and are re-concatenated into the
     ``[T, q|k|v]`` channel layout the cpr state machine consumes (pure data movement).
 
-    ``chunk_size`` is the ninth positional argument the ``Stack`` mixer passes and the component tier
-    does not have: the chunk length is the cpr kernel's pin, implied by ``(impl, version)``, and
-    ``isoexec.nn.GDN`` holds no second copy of it to hand over. It defaults so that ONE callable
-    serves both call conventions -- and it is deleted unread either way, because the state layer
-    reads the pinned value off the pool it built."""
+    ``chunk_size`` is a trailing positional this call convention no longer carries: the chunk length
+    is the cpr kernel's pin, implied by ``(impl, version)``, and ``isoexec.nn.GDN`` holds no second
+    copy of it to hand over. It keeps its default so a caller that still passes one is accepted --
+    and it is deleted unread either way, because the state layer reads the pinned value off the
+    pool it built."""
 
     def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size=None):
         del A_log, dt_bias, cu_seqlens, chunk_size  # read live off the mixer by the state layer
@@ -428,14 +387,10 @@ class UnifiedModelSGLangWrapper(nn.Module):
         self.server_args = server_args_for()
         self.run_config = run_config_for(config, self.server_args)
         self.cfg = model_config_for(self.model_path)
-        # The MODEL TIER, and nothing else: absent (the default) is the incumbent ``common.Stack``
-        # built from ``cfg`` and an ``OpTable``; a folder names the ``isoexec.nn`` model this engine
-        # shards and places instead. Everything downstream reads ``self.surface``.
-        self.component_model = component_model_folder(config)
-        self.model_tier = STACK_TIER if self.component_model is None else COMPONENT_TIER
+        # The MODEL FOLDER this engine builds from, and nothing else: a deployment that named none
+        # is refused below. Everything downstream reads ``self.surface``.
+        self.component_model = component_model_folder(config, self.model_path)
         refusals = sgl_install.install_refusals(self.server_args, self.run_config, self.cfg)
-        if self.component_model is not None:
-            refusals += component_tier_refusals(self.cfg, folder=self.component_model)
         if refusals:
             raise RuntimeError("[isoexec-sglang] REFUSED at install:\n  - " + "\n  - ".join(refusals))
         self.tp_size = int(self.run_config.placement.tp)
@@ -449,7 +404,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
         # The reference host's process-wide installs (explicit, once; the SAME kernels the trainer runs),
         # then SGLang's deterministic-mode mapping: its batch-invariant aten library refused in favour of
         # the pinned trainer kernels, the sampler / input-logprob log_softmax sites routed through rowinv.
-        from ..eager.host import install_trainer_kernels, trainer_op_table
+        from ..trainer_installs import install_trainer_kernels
 
         self.installs = install_trainer_kernels(self.model_path)
         self.pins = sgl_install.pin_deterministic_mode()
@@ -473,25 +428,18 @@ class UnifiedModelSGLangWrapper(nn.Module):
         self.attention_binding = (LatentSGLangBinding() if any(isinstance(m, MLA) for m, _ in self.cfg.layers)
                                   else TorchVarlenOverSGLangKV())
         self.state_binding = CprStatePoolBinding()
-        if self.model_tier == COMPONENT_TIER:
-            # No ``trainer_op_table`` here, and that is a refusal rather than an omission: the
-            # component tier resolves every op through ``nn.place``, so a table built beside it
-            # would be a composition nothing consults. ``install_trainer_kernels`` above is what
-            # this host needed from that module, and it has already run.
-            from ...checks.config import config_snapshot
+        # No operator table is built beside the model, and that is a refusal rather than an
+        # omission: every op is resolved by ``nn.place`` and recorded on the module that runs it,
+        # so a table here would be a composition nothing consults. ``install_trainer_kernels``
+        # above is what this host needed from that module, and it has already run.
+        from ...checks.config import config_snapshot
 
-            self.base_table = self.table = None
-            self.core_model = build_component_model(self.component_model, read_hf_config_dict(self.model_path))
-            # The config half of the tree form, taken of the WHOLE meta tree before it is placed.
-            # ``state_for`` takes it by TYPE and says why: a snapshot is the statement that it was
-            # read before ``nn.place`` could prune the mixture's experts, and a bare digest cannot
-            # say that it was.
-            self._config_snapshot = config_snapshot(self.core_model)
-        else:
-            self.base_table = trainer_op_table(self.cfg)
-            self.table = engine_op_table(self.cfg, self.base_table)
-            self.core_model = build_unified_model(self.cfg, self.table)
-            self._config_snapshot = None
+        self.core_model = build_component_model(self.component_model, read_hf_config_dict(self.model_path))
+        # The config half of the tree form, taken of the WHOLE meta tree before it is placed.
+        # ``state_for`` takes it by TYPE and says why: a snapshot is the statement that it was read
+        # before ``nn.place`` could prune the mixture's experts, and a bare digest cannot say that
+        # it was.
+        self._config_snapshot = config_snapshot(self.core_model)
         self.attn_layers = nn.ModuleList()
         self.state_layers = nn.ModuleList()
         self.logits_processor = logits_processor_cls()(self._text_config(), self._head_fn)
@@ -536,22 +484,15 @@ class UnifiedModelSGLangWrapper(nn.Module):
             from ...ops.collectives.pik_tp_invariant import select_engine_transport
 
             self.pik_transport_intent = select_engine_transport("ENGINE")
-        if self.model_tier == COMPONENT_TIER:
-            # The inventory is read of the WHOLE meta tree, before ``shard_component`` places it:
-            # that is the only moment it describes the model rather than this rank's share of it
-            # (placement prunes the experts other EP ranks own), and the weight sync needs the
-            # global picture to say where a local shard sits inside it.
-            from ...nn import inventory as _inventory
+        # The inventory is read of the WHOLE meta tree, before ``shard_component`` places it: that
+        # is the only moment it describes the model rather than this rank's share of it (placement
+        # prunes the experts other EP ranks own), and the weight sync needs the global picture to
+        # say where a local shard sits inside it.
+        from ...nn import inventory as _inventory
 
-            whole = _inventory(self.core_model)
-            shard_component(self.core_model, placement, device=device, weights=self.model_path)
-            self.surface = component_surface(self.core_model, inventory=whole, snapshot=self._config_snapshot)
-        else:
-            from ...schema import MLA
-            shard(self.core_model, placement, device=device, weights=self.model_path,
-                  pack_experts_at_allocation=any(isinstance(m, MLA) for m, _ in self.cfg.layers))
-            self.table = self.core_model.ops  # the sharded table (collectives installed)
-            self.surface = stack_surface(self.core_model, cfg=self.cfg, table=self.table)
+        whole = _inventory(self.core_model)
+        shard_component(self.core_model, placement, device=device, weights=self.model_path)
+        self.surface = engine_surface(self.core_model, inventory=whole, snapshot=self._config_snapshot)
         self.placement = placement
         self.load_report = dict(getattr(self.core_model, "shard_report", {}))
         self._materialized = True
@@ -563,12 +504,10 @@ class UnifiedModelSGLangWrapper(nn.Module):
     def _bind(self) -> None:
         """Give every held row its cache-bearing core, and the head the two stages the engine owes.
 
-        The loop reads :attr:`EngineSurface.rows` and no line of it asks which model tier it is on.
-        What each tier does with the resolution it is handed is that tier's own adapter: the
-        ``Stack`` assigns ``mixer.core`` against the placeholder its table bound, and an
-        ``isoexec.nn`` mixer takes the whole resolution through ``attach_core``, which records the
-        provenance on the module that runs it and settles what the core's own ``owns`` leaves for
-        the standalone convolution.
+        The loop reads :attr:`EngineSurface.rows` and one branch per ROW KIND -- paged latent,
+        paged KV, cpr state -- and nothing else. The mixer takes the whole resolution through
+        ``attach_core``, which records the provenance on the module that runs it and settles what
+        the core's own ``owns`` leaves for the standalone convolution.
         """
         gdn = gdn_rows(self.cfg)
         if gdn:
@@ -590,26 +529,22 @@ class UnifiedModelSGLangWrapper(nn.Module):
         from .mla import core_for
         n_attn = n_gdn = 0
         # The mixer RECORDS, by decoder-row index: what the cache projections read. They come from
-        # the carrier config on both tiers, because SGLang's KV configurator sizes its pools from
-        # that same config before any model exists; ``_check_state_declarations`` is where a tier
-        # that declares the cache itself has its declaration compared against this one.
+        # the carrier config, because SGLang's KV configurator sizes its pools from that same config
+        # before any model exists; ``_check_state_declarations`` is where the component's own
+        # declaration of the same cache is compared against this one.
         records = decoder_rows(self.cfg)
         for row in self.surface.rows:
-            ns, index, mixer = row.ns, row.index, row.mixer
+            ns, index = row.ns, row.index
             if row.kind == MLA_KIND:
-                spec = mixer.spec
+                self._check_state_declarations(row, ns, index)
+                latent = row.latent
                 attn = RadixAttention(num_heads=row.local_units[0],
-                    head_dim=spec.kv_lora_rank + spec.qk_rope_head_dim,
+                    head_dim=latent.kv_lora_rank + latent.qk_rope_head_dim,
                     scaling=row.scale, num_kv_heads=1, layer_id=index,
-                    v_head_dim=spec.kv_lora_rank, prefix=f"{ns}.mixer.core")
+                    v_head_dim=latent.kv_lora_rank, prefix=f"{ns}.mixer.core")
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                row.attach_core(
-                    engine_resolution(
-                        "attention.core.mla", self.table["attention.core.mla"].impl_id,
-                        core_for(self.attention_binding, ns),
-                    )
-                )
+                row.attach_core(mla_core_resolution(f"{ns}.mixer", core_for(self.attention_binding, ns)))
                 n_attn += 1
             elif row.kind == ATTN:
                 pk = project_attention_kv(self.cfg, index, records[index][0], tp=self.tp_size)
@@ -717,21 +652,24 @@ class UnifiedModelSGLangWrapper(nn.Module):
         return int(capacity)
 
     def _check_state_declarations(self, row, layer_ref: str, index: int) -> None:
-        """A tier that declares its own engine-side cache has it compared against the config's.
+        """The component's own declaration of this row's engine cache, against the config's.
 
         SGLang sizes its KV pool and its (unused) mamba pool from the checkpoint's HF config -- the
         hybrid config CLASS is what selects the hybrid scheduler and the KV configurator, and the
-        configurator runs after ``load_model``, from the config and not from this model. An
-        ``isoexec.nn`` component declares the same cache itself, through ``state_specs()``. Two
-        declarations of one cache is exactly the drift this refactor removes everywhere else, and
-        here the second one cannot be removed -- the engine genuinely has to answer before it has a
-        model -- so it is compared instead, at the one moment both are in hand. A row whose tier
-        makes no second declaration (the ``Stack``, whose specs ARE ``common/state.py``'s) compares
+        configurator runs after ``load_model``, from the config and not from this model. The
+        component declares the same cache itself, through ``state_specs()``. Two declarations of one
+        cache is exactly the drift this refactor removes everywhere else, and here the second one
+        cannot be removed -- the engine genuinely has to answer before it has a model -- so it is
+        compared instead, at the one moment both are in hand. A row that declares no state compares
         nothing, which is the true statement for it.
         """
         if not row.state_specs:
-            return
-        from ...common.state import row_state_specs
+            raise BindingError(
+                f"{layer_ref}: this row declares no engine state. Every kind an engine binds a core for "
+                f"holds one -- paged KV, a paged latent, a cpr pool -- so a row that declares none is a "
+                f"component whose cache this host cannot compare against the config fold it sized from"
+            )
+        from ...schema import row_state_specs
 
         declared = tuple(row_state_specs(decoder_rows(self.cfg)[index]))
         if tuple(row.state_specs) != declared:
@@ -742,39 +680,18 @@ class UnifiedModelSGLangWrapper(nn.Module):
             )
 
     def _bind_head_stages(self) -> None:
-        """The two scoring stages an ENGINE owes, and which side owes them.
+        """Hand the surface this host's provider and this rank's vocabulary-parallel group.
 
-        ``logprobs.lm_head_slice`` is ``sampled_rows`` here because SGLang's ``LogitsProcessor``
-        prunes the rows that need logprobs before ``_compute_lm_head`` is ever called; the trainer's
-        ``identity`` is the other member of the same ``logprobs.row_select`` twin class, and which
-        rows arrived is what the two compare. ``logprobs.log_softmax`` is the family's own recipe
-        carrying this rank's vocab-parallel group -- the id read off the family facade, exactly as
-        ``engine_op_table`` reads it off the trainer table it adapts.
-
-        The two are passed as THUNKS, not as built resolutions. The tier whose table already states
-        both has nothing to fill and calls neither, and a resolution built for an adapter that
-        discards it would be a composition nothing consults.
+        The two stages themselves are ``engine_surface.attach_head_stages``'s: both engines owed
+        the same two -- ``sampled_rows`` because SGLang's ``LogitsProcessor`` prunes the rows that
+        need logprobs before ``_compute_lm_head`` is ever called, exactly as vLLM selects them
+        before ``compute_logits``, and the family's own rowinv ``log_softmax`` -- and built them
+        identically, so they are stated once where the head is reached.
         """
-
-        def slice_stage():
-            return engine_resolution("logprobs.lm_head_slice", SLICE_IMPL, lm_head_slice_sampled_rows)
-
-        def log_softmax_stage():
-            from ...nn import resolve as resolve_op
-            from ...nn._seams import bind_seam
-
-            site = "lm.head.log_softmax"
-            family = resolve_op("logprobs.log_softmax", site=site)
-            stage = engine_resolution(family.op, family.impl, log_softmax_rowinv_full)
-            if self.placement.tp.size == 1:
-                return stage
-            # At TP>1 the vocabulary is column-split, so the normalizer sums over columns this rank
-            # does not hold. The group is a host handle a component never creates, which is why the
-            # head left this slot unbound; it is handed over as the same keyword seam, under the
-            # same name, that a trainer's head is handed (``nn/head.py::SEAM_GROUP``).
-            return bind_seam(stage, site=site, group=self.placement.tp.group)
-
-        self.surface.attach_head_stages(slice_stage, log_softmax_stage)
+        tp = self.placement.tp
+        self.surface.attach_head_stages(
+            provider=ENGINE_PROVIDER, group=None if tp.size == 1 else tp.group
+        )
 
     def _attach_checks(self) -> None:
         """THE END OF INSTALL on this host (see the vLLM wrapper's twin).
@@ -972,10 +889,9 @@ class UnifiedModelSGLangWrapper(nn.Module):
         seq = sequence_context(facts, input_ids, self.attn_backend.decode_cu_seqlens(facts))
         try:
             h = input_embeds if input_embeds is not None else self.surface.embed_input_ids(input_ids)
-            # ``run_rows`` then ``final_norm`` is what each tier's own ``forward`` composes: the
-            # ``Stack`` prepares the per-forward rope angle table before the loop, an ``isoexec.nn``
-            # model lets the first attention row prepare the same table through the same
-            # ``ensure_rope_freqs``, and the surface's adapter is the one line that differs.
+            # ``run_rows`` then ``final_norm`` is what the model's own ``forward`` composes. No
+            # rope table is prepared here: the first attention row builds the per-forward table
+            # through ``ensure_rope_freqs`` and the rest read it off the same sequence context.
             hidden = self.surface.final_norm(self.surface.run_rows(h, seq))
         finally:
             self._end_step()
@@ -1084,10 +1000,9 @@ class UnifiedModelSGLangWrapper(nn.Module):
         return {
             "arch": self.ARCH,
             "host": HOST,
-            # Which MODEL TIER ran, and -- on the component tier -- which model folder it was built
-            # from. The tier alone is half an answer to "what is this composition": the folder is
-            # what a deployment declared and what a reader opens.
-            "model_tier": self.surface.tier,
+            # The model folder this engine built from: what a deployment declared and what a
+            # reader opens. It replaced a ``model_tier`` field, which could only ever say
+            # "component" and so said nothing a reader could act on.
             "component_model": self.component_model,
             "run_config": {
                 "profile_variant": self.run_config.profile_variant,
@@ -1160,7 +1075,10 @@ __all__ = [
     "model_config_for",
     "run_config_for",
     "server_args_for",
-    "engine_op_table",
+    "component_model_folder",
+    "engine_resolution",
+    "gdn_core_resolution",
+    "mla_core_resolution",
     "logits_processor_cls",
     "UnifiedModelSGLangWrapper",
     "find_inprocess_model",

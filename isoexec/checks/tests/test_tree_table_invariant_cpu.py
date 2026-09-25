@@ -252,6 +252,10 @@ def test_the_seam_a_placement_does_not_need_is_recorded_and_stays_out_of_the_dig
         "collectives.all_gather",
         "collectives.sp_gather",
         "collectives.sp_scatter",
+        # The context-parallel seam is recorded at cp=1 for exactly the reason this case is about:
+        # this tree is placed WITHOUT context parallelism, and "no gather here" is a statement a
+        # peer can read where an absent entry is not (``nn/_seams.py::cp_attention``).
+        "collectives.cp_gather",
     }
     assert identities <= PLACEMENT_SCOPED
     # Every one of them is OUT of the view, so the trainer this rank is and the engine it will be

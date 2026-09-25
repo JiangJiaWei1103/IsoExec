@@ -1,6 +1,7 @@
 """Real host forward / sampling boundary over two CPU Gloo ranks."""
 
 import contextlib
+import copy
 from dataclasses import replace
 import io
 import json
@@ -12,18 +13,36 @@ from types import SimpleNamespace as NS
 
 import torch
 
+#: A dense, attention-only, two-row model: the shape ``sequence_parallel._model_refusal`` admits.
+#: Built from the shipped tiny config with the hybrid interval collapsed to every-row-full and the
+#: MTP row dropped, so it is the FLEET's own importer and the fleet's own components -- not a model
+#: assembled in a test file to have the properties the test wants.
+def _hf(kv_heads: int) -> dict:
+    from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF
+
+    hf = copy.deepcopy(TINY_DENSE_HF)
+    hf["text_config"].update(
+        full_attention_interval=1,
+        num_hidden_layers=2,
+        mtp_num_hidden_layers=0,
+        num_key_value_heads=kv_heads,
+    )
+    return hf
+
 
 def _worker(rank, port, directory):
     import torch.distributed as dist
 
+    from isoexec.core.arch import NON_ACCELERATOR_ARCH
+    from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+    from isoexec.nn import _resolve, inventory, resolve as resolve_op
+    from isoexec.ops import _dispatch
     from isoexec.ops.collectives import tp_tree
     from isoexec.ops.collectives.tests.test_seq_parallel_cpu import _install_cpu_shims, _install_fake_pik_linear
     from isoexec.runtimes import parallel as parallel
-    from isoexec.runtimes.tests.test_shard_names_cpu import _meta
+    from isoexec.runtimes.engine_surface import engine_surface
     from isoexec.runtimes.vllm.sequence_parallel import EngineSequenceParallel
-    from isoexec.runtimes.engine_surface import stack_surface
-    from isoexec.runtimes.vllm.tests.test_refusals_cpu import CFG_ATTENTION_ONLY
-    from isoexec.runtimes.vllm.wrapper import UnifiedModelVLLMWrapper
+    from isoexec.runtimes.vllm.wrapper import ENGINE_PROVIDER, UnifiedModelVLLMWrapper
     from isoexec.schema import Axis, Placement
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
@@ -31,18 +50,32 @@ def _worker(rank, port, directory):
     _install_fake_pik_linear(_install_cpu_shims())
     tp_tree._reduction_plan = lambda _: object()
     torch.cuda.is_current_stream_capturing = lambda: False
+    # The tiny geometry has no sm90 kernel and this file runs the forward on a CPU, so the
+    # arithmetic underneath the layout is the reference composition. The ONE exception is the
+    # row-parallel reduction: ``_seams.row_parallel`` REFUSES a sequence-parallel reduce-scatter on
+    # a host that serves collectives from the reference table, because there is no plain-torch
+    # reduce-scatter to fall back to and recording pik's id from one would be a false-equal. This
+    # worker supplies the missing kernels instead -- ``_install_fake_pik_linear`` above is a
+    # plain-matmul twin of pik's two folds over the REAL fixed trees -- and says so by answering
+    # the arch-selection call for that op alone. Same stand-in the Stack arm of this file used
+    # before the port, at the one seam that needs it.
+    _dispatch.ARCH = NON_ACCELERATOR_ARCH
+    _live = _resolve.accelerator_provider
+    _resolve.accelerator_provider = lambda op: (
+        "ops.collectives" if op == "collectives.row_parallel" else _live(op)
+    )
     one, tp = Axis(1, 0), Axis(2, rank, dist.group.WORLD)
     placement = Placement(tp=tp, ep=one, dp=one, pp=one, etp=tp, cp=one, side="engine", leaves=8)
     records = []
     try:
         # KV1 exercises engine-side head replication below the TP degree; KV2 is ordinary TP.
         for kv_heads in (1, 2):
-            mixer, mlp = CFG_ATTENTION_ONLY.layers[0]
-            cfg = replace(CFG_ATTENTION_ONLY, layers=((replace(mixer, num_kv_heads=kv_heads), mlp),) * 2)
+            cfg = import_hf(_hf(kv_heads))
             models = []
             for enabled in (False, True):
                 live = replace(placement, sp=enabled)
-                model = parallel.materialize(parallel.shard_meta(_meta(cfg), live), "cpu")
+                model = Model(cfg)
+                parallel.shard_component(model, live, device="cpu", weights=None)
                 # Replicated parameters (notably norms and a below-TP KV head) must agree.
                 # Equal local shards are a valid repeated-block global model.
                 torch.manual_seed(173)
@@ -52,9 +85,19 @@ def _worker(rank, port, directory):
                 host = UnifiedModelVLLMWrapper.__new__(UnifiedModelVLLMWrapper)
                 torch.nn.Module.__init__(host)
                 host.core_model = model
-                # The engine reaches its logical model through the tier surface; engine SP is
-                # admitted on the Stack tier only, so this is the one it can be built on.
-                host.surface = stack_surface(model, cfg=cfg, table=model.ops)
+                # The engine reaches its logical model through the tier surface, and fills the
+                # three slots ``isoexec.nn`` leaves it: each row's cache-bearing core and the
+                # head's two scoring stages. The core here is the family's own varlen one rather
+                # than a paged kernel -- this file runs a forward on a CPU and compares its bits
+                # against itself, so what the core reads its keys from is not the subject.
+                surface = engine_surface(model, inventory=inventory(model), snapshot=None)
+                for row in surface.rows:
+                    row.attach_core(resolve_op("attention.core.gqa", site=f"{row.ns}.mixer.core"))
+                # At TP>1 the vocabulary is column-split, but this rank's head holds its own shard
+                # and the wrapper's ``compute_logits`` gathers before it trims, exactly as in
+                # production; the normalizer's group is the same one the wrapper hands over.
+                surface.attach_head_stages(provider=ENGINE_PROVIDER, group=placement.tp.group)
+                host.surface = surface
                 host.placement = live
                 host.engine_sp = enabled
                 host.stage_rows = None
@@ -106,7 +149,11 @@ def _worker(rank, port, directory):
                 assert results[1][1].shape == (len(selected), cfg.vocab), "head must not gather token rows twice"
                 assert torch.isfinite(results[1][1]).all()
                 assert torch.equal(results[0][1].view(torch.uint8), results[1][1].view(torch.uint8))
-                assert all(block.trace is None for block in models[1].core_model.lm.layers)
+                # The observation is a HOOK the layout installs and removes; a hook left behind
+                # would fire on every later forward and grow the note list without bound.
+                for block in models[1].core_model.lm.layers:
+                    assert not block.pre_attn_norm._forward_hooks
+                    assert not block.pre_mlp_norm._forward_hooks
             notes = [
                 json.loads(line.split("] ", 1)[1])
                 for line in trace.getvalue().splitlines()
@@ -135,7 +182,7 @@ def test_engine_sp_reconstructs_full_hidden_before_sample_selection(tmp_path):
         process.start()
     try:
         for process in processes:
-            process.join(timeout=60)
+            process.join(timeout=120)
         assert [process.exitcode for process in processes] == [0, 0]
         for rank in range(2):
             reports = json.loads((tmp_path / f"rank{rank}.json").read_text())

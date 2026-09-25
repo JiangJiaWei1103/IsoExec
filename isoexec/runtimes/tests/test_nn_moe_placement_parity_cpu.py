@@ -23,13 +23,15 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.common import build_unified_model
+from isoexec.tests.incumbent import build_unified_model
 from isoexec.ops.reference import reference_table
-from isoexec.common.vocabulary import moe_vocabulary
+from isoexec.schema import moe_vocabulary
 from isoexec.nn import inventory
 from isoexec.nn.component import PlacementError
 from isoexec.nn.tests import _moe_fixtures as F
 from isoexec.runtimes import parallel as P
+from isoexec.tests.incumbent import shard as incumbent_shard
+from isoexec.tests.incumbent import table as incumbent_table
 
 #: ``(ep, tp)`` over the expert grid. ``Placement`` fixes ``etp`` from the pair: it is ``tp`` at
 #: EP=1 and 1 at EP>1, so these rows are the whole two-dimensional space the schema admits.
@@ -45,9 +47,9 @@ def _incumbent(mlp, placement):
     model = build_unified_model(cfg, reference_table())
     plan = P.shard_plan(cfg, placement)
     held = {n: s for n, s in plan.items() if s.ep_local}
-    P._prune_unheld_experts(model, plan)
+    incumbent_shard._prune_unheld_experts(model, plan)
     P._localize_parameters(model, held)
-    P._set_expert_ranges(model, placement)
+    incumbent_shard._set_expert_ranges(model, placement)
     return model.blocks()[0].mlp
 
 
@@ -138,7 +140,7 @@ def test_both_tiers_refuse_a_reference_binding_that_exposes_no_expert_seam(ep, t
     placement = F.placement(tp, 0, ep=ep)
     table = reference_table()
     with pytest.raises(P.ShardError, match="no keyword-only seam 'n_leaves'"):
-        P.make_expert_reduce(table["moe.expert_mlp"], P.expert_parallel(placement), int(placement.leaves))
+        incumbent_table.make_expert_reduce(table["moe.expert_mlp"], P.expert_parallel(placement), int(placement.leaves))
     with pytest.raises(PlacementError, match="no keyword-only seam 'n_leaves'"):
         _component(mlp, placement)
 
@@ -151,7 +153,7 @@ def test_both_tiers_refuse_a_shared_expert_that_cannot_take_its_fc2_tree(ep, tp)
     table = reference_table()
     seam = {P.SEAM_ROW_PARALLEL: P.make_row_parallel(placement)}
     with pytest.raises(P.ShardError, match="no keyword-only seam 'row_parallel'"):
-        P._with_seam(table["moe.shared_expert"], "moe.shared_expert", **seam)
+        incumbent_table._with_seam(table["moe.shared_expert"], "moe.shared_expert", **seam)
     with pytest.raises(PlacementError, match="no keyword-only seam 'row_parallel'"):
         _component(mlp, placement)
 

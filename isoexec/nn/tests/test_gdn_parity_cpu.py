@@ -24,7 +24,7 @@ import itertools
 import pytest
 import torch
 
-from isoexec.common.context import make_sequence_context
+from isoexec.schema import make_sequence_context
 
 from . import _gdn_fixtures as F
 

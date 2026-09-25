@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -77,7 +77,7 @@ def ref_gated_out(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float)
 #: convention and no second copy of the arithmetic: ``ref_rms`` is the function the MLA latent norm
 #: has always been bound to and the function the three decoder norm ids run when the model's gammas
 #: are held as gamma, and ``ref.rms`` is its impl id at all four sites.
-_RMS = OpBinding(ref_rms, "ref.rms", pins={"convention": "rms"})
+_RMS = ReferenceBinding(ref_rms, "ref.rms", declares={"convention": "rms"})
 
 
 #: Every norm op id this module states, as ``op id -> convention -> binding``.
@@ -92,22 +92,22 @@ _RMS = OpBinding(ref_rms, "ref.rms", pins={"convention": "rms"})
 #: takes a flat ``OpTable`` instead (``common/Stack``, the runtime hosts) names the same choice in
 #: ``reference_table``'s ``conventions`` argument. A convention one tier can run is therefore one
 #: the other can run too, and an op id that states only one convention refuses the others from both.
-NORM_CONVENTIONS: Mapping[str, Mapping[str, OpBinding]] = {
+NORM_CONVENTIONS: Mapping[str, Mapping[str, ReferenceBinding]] = {
     "norms.rms.pre_attn": {
-        "rms_zero_centered": OpBinding(
-            ref_rms_zero_centered, "ref.rms_zero_centered", pins={"convention": "rms_zero_centered"}
+        "rms_zero_centered": ReferenceBinding(
+            ref_rms_zero_centered, "ref.rms_zero_centered", declares={"convention": "rms_zero_centered"}
         ),
         "rms": _RMS,
     },
     "norms.rms.pre_mlp": {
-        "rms_zero_centered": OpBinding(
-            ref_rms_zero_centered, "ref.rms_zero_centered", pins={"convention": "rms_zero_centered"}
+        "rms_zero_centered": ReferenceBinding(
+            ref_rms_zero_centered, "ref.rms_zero_centered", declares={"convention": "rms_zero_centered"}
         ),
         "rms": _RMS,
     },
     "norms.rms.final": {
-        "rms_zero_centered": OpBinding(
-            ref_rms_zero_centered, "ref.rms_zero_centered", pins={"convention": "rms_zero_centered"}
+        "rms_zero_centered": ReferenceBinding(
+            ref_rms_zero_centered, "ref.rms_zero_centered", declares={"convention": "rms_zero_centered"}
         ),
         "rms": _RMS,
     },
@@ -117,16 +117,16 @@ NORM_CONVENTIONS: Mapping[str, Mapping[str, OpBinding]] = {
     # state. Asking for ``rms`` here refuses by name, which is what it should do until a kind holds
     # one -- and when one does, it is an entry beside this one and nothing else changes.
     "norms.qk": {
-        "rms_zero_centered": OpBinding(
-            ref_qk_norm_zero_centered, "ref.qk_zero_centered", pins={"convention": "rms_zero_centered"}
+        "rms_zero_centered": ReferenceBinding(
+            ref_qk_norm_zero_centered, "ref.qk_zero_centered", declares={"convention": "rms_zero_centered"}
         )
     },
     "norms.mla": {"rms": _RMS},
     "norms.gated_out": {
-        "gated_rms_zero_centered": OpBinding(
-            ref_gated_out_zero_centered, "ref.gated_rms_zero_centered", pins={"convention": "gated_rms_zero_centered"}
+        "gated_rms_zero_centered": ReferenceBinding(
+            ref_gated_out_zero_centered, "ref.gated_rms_zero_centered", declares={"convention": "gated_rms_zero_centered"}
         ),
-        "gated_rms": OpBinding(ref_gated_out, "ref.gated_rms", pins={"convention": "gated_rms"}),
+        "gated_rms": ReferenceBinding(ref_gated_out, "ref.gated_rms", declares={"convention": "gated_rms"}),
     },
 }
 
@@ -145,7 +145,7 @@ DEFAULT_NORM_CONVENTIONS: Mapping[str, str] = {
 }
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``, one op id per entry.
 
     ``plan.conventions`` names the convention each ``norms.*`` op id is bound in, overriding

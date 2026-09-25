@@ -1,12 +1,18 @@
-"""L0 (CPU) -- the deliverable of check 2: the trainer's table and the engine's table digest EQUAL.
+"""L0 (CPU) -- the trainer table's own execution view, and that ``check_inputs`` admits it.
 
-This is the whole claim in one assertion. The two tables are built by different hosts, bind
-different callables, fuse different stages and (under EP) bind different members of the expert and
-combine ops. They produce one digest because the registry says the members involved are twins and
-because host-added report material never enters. If this test fails, either a kernel changed or a
-twin claim is wrong, and both are exactly what check 2 exists to say out loud.
+WHAT USED TO BE HERE, AND WHERE THE CLAIM LIVES NOW
 
-Runs on CPU: both tables are built without touching a GPU (the callables are bound, never called).
+Check 2's deliverable is that a trainer and an engine digest EQUAL. This file used to state it by
+building the trainer's ``OpTable`` and the engine's and subtracting the two. There is no engine
+table any more: an engine builds an ``isoexec.nn`` model and every op it runs is resolved by
+``nn.place`` through the same family facade the table below reads, so the comparison is between a
+table and a placed TREE and it is taken where both exist --
+``runtimes/vllm/tests/test_nn_engine_tier_cpu.py`` and its SGLang twin, which subtract the two
+compositions op for op and name the closed set that is allowed to differ.
+
+What is left here is the half that was always about this table alone: that it folds to a view the
+registry can answer for, at the tiny geometry, with no GPU touched (the callables are bound, never
+called).
 """
 
 from __future__ import annotations
@@ -23,9 +29,7 @@ from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.models.qwen3_5_35b_a3b.config import (
     precision_for,
 )
-from isoexec.runtimes.eager.host import trainer_op_table
-
-
+from isoexec.tests.incumbent.trainer_table import trainer_op_table
 @pytest.fixture(autouse=True)
 def _no_sm90_norm(monkeypatch):
     """The oracle track's synthetic fixtures have a 32-wide GDN value head, which norms_sm90 has no
@@ -35,56 +39,35 @@ def _no_sm90_norm(monkeypatch):
     monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, _dispatch.ARCH, None)
 
 
-def _engine_op_table():
-    pytest.importorskip("vllm", reason="the engine table is built by the vLLM wrapper")
-    from isoexec.runtimes.vllm.wrapper import (
-        engine_op_table,
-    )
-
-    return engine_op_table
-
-
 @pytest.mark.parametrize("model", ["tiny_moe", "tiny_dense"])
-def test_the_two_hosts_digest_equal(model):
-    engine_op_table = _engine_op_table()
+def test_the_trainer_table_folds_to_a_view_the_registry_answers_for(model):
     cfg = tiny_configs()[model]
     registry = build_registry()
     trainer = trainer_op_table(cfg)
-    engine = engine_op_table(cfg, trainer)
     check_inputs(trainer, registry)
-    check_inputs(engine, registry)
-    # The engine table is built FROM the trainer table, so both sides shrink together: an empty
-    # trainer table makes both views `{}` and both digests the hash of nothing, and this file's
-    # "whole claim in one assertion" would be an assertion about zero ops.
     assert trainer.op_ids(), "the trainer table binds no ops; there is nothing to digest"
     view = execution_view(trainer, registry)
-    assert view, "the trainer table folded to no ops; there is nothing to compare"
-    assert view == execution_view(engine, registry)
+    assert view, "the trainer table folded to no ops; there is nothing to state"
     precision = precision_for(cfg, "bf16_triton")
-    assert execution_digest(trainer, precision, registry) == execution_digest(engine, precision, registry)
+    assert execution_digest(trainer, precision, registry)
 
 
-def test_the_engine_fuses_stages_the_trainer_binds_standalone():
-    """The asymmetry the twin classes see through, spelled out so a change to it is visible."""
-    engine_op_table = _engine_op_table()
+def test_the_trainer_binds_the_convolution_as_a_stage_of_its_own():
+    """The asymmetry the twin classes see through, from the side that still has a table.
+
+    An engine's GDN core reads the paged conv window and computes the convolution in kernel, so it
+    OWNS ``conv.short`` and the row runs no standalone stage; a trainer's does not. That the two
+    still name one convolution is asserted where both compositions exist
+    (``runtimes/vllm/tests/test_nn_engine_tier_cpu.py::test_the_gdn_core_settles_the_convolution_it_computes``);
+    what this states is the trainer's half, so a change to it is visible here.
+    """
     cfg = tiny_configs()["tiny_moe"]
     trainer = trainer_op_table(cfg)
-    engine = engine_op_table(cfg, trainer)
-    assert "conv.short" in trainer and "conv.short" not in engine
-    # The engine's fused core names, per owned op, the impl whose bits it computes for that op.
-    assert dict(engine["gdn.core"].owns) == {
-        "conv.short": trainer["conv.short"].impl_id,
-        "gdn.l2norm": engine["gdn.core"].impl_id,
-        "gdn.gating": engine["gdn.core"].impl_id,
-    }
-    expert_ids = ("cuda_wgmma_v1", "cuda_wgmma_v1")
-    assert (trainer["moe.expert_mlp"].impl_id, engine["moe.expert_mlp"].impl_id) == expert_ids
-    assert (trainer["logprobs.lm_head_slice"].impl_id, engine["logprobs.lm_head_slice"].impl_id) == (
-        "identity",
-        "sampled_rows",
-    )
+    assert "conv.short" in trainer
+    assert trainer["moe.expert_mlp"].impl_id == "cuda_wgmma_v1"
+    assert trainer["logprobs.lm_head_slice"].impl_id == "identity"
     registry = build_registry()
-    view = execution_view(engine, registry)
+    view = execution_view(trainer, registry)
     conv_impl = trainer["conv.short"].impl_id
     expected = f"conv.short:{conv_impl}" if conv_impl == "sm90_cuda_v1" else "gdn.cpr"
     assert view["conv.short"] == {"twin_class": expected, "inputs": {}}

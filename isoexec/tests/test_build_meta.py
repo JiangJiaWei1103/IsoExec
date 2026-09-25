@@ -5,16 +5,16 @@ composition; ``aux`` dict vs ``None`` same bits)."""
 
 import torch
 
-from isoexec.common import (
+from isoexec.tests.incumbent import (
     UnboundOpError,
     build_unified_model,
     make_sequence_context,
 )
 from isoexec.core.bindings import OpBinding, OpTable
 from isoexec.ops.reference import reference_table
-from isoexec.common.stack import positions_for_packed
-from isoexec.common.state import state_specs
-from isoexec.common.vocabulary import torch_dtype
+from isoexec.runtimes.positions import positions_for_packed
+from isoexec.schema import state_specs
+from isoexec.schema import torch_dtype
 from isoexec.models.qwen3_5_35b_a3b import (
     sub_tensor_table,
     tiny_configs,

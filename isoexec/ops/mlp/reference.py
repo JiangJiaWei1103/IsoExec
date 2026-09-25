@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -39,10 +39,10 @@ def ref_silu_mul(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
     return (F.silu(g.to(torch.float32)) * u.to(torch.float32)).to(g.dtype)
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``."""
     del plan
-    return {"mlp.act": OpBinding(ref_silu_mul, "ref.silu_mul")}
+    return {"mlp.act": ReferenceBinding(ref_silu_mul, "ref.silu_mul")}
 
 
 __all__ = [

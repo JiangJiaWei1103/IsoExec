@@ -25,6 +25,23 @@ isoexec = ["**/*.cu", "**/*.cuh", "**/*.cpp", "**/*.h", "**/*.json", "**/*.yaml"
 [tool.pytest.ini_options]
 testpaths = ["isoexec"]
 addopts = "--import-mode=importlib"
+# Deliberately pytest's DEFAULT, written out so it reads as a decision rather than an omission --
+# it was an omission, and it cost the tree roughly two dozen uncollected GPU batteries, several of
+# them the sole evidence for a twin class.
+#
+# The tempting fix is to add "*_gpu.py" here. Do not: collection IMPORTS a module, and those files
+# are scripts, not pytest modules. `ops/collectives/tests/seq_p2p_gather_gpu.py` asserts an 8-rank
+# world in its module body; `mm_cublaslt_battery_gpu.py` and friends `raise SystemExit(0)` at
+# module scope without CUDA, which pytest reports as a collection ERROR; `checks/tests/
+# resolver_biteq_gpu.py` installs PROCESS-WIDE trainer kernels and says in its own docstring why a
+# test session must not do that to every other test sharing the process. Widening this glob turns
+# a bare `pytest` on a CPU box from green into broken.
+#
+# They are reached instead by `checks/tests/test_gpu_battery_manifest_cpu.py` (the always-on CPU
+# half: every `*_gpu.py` in the tree is named or explained, so a new battery cannot go unwired)
+# and `test_gpu_battery_runs_gpu.py` (runs each one as its own process, which is the isolation
+# those scripts were written for). The repo-root `conftest.py` prints what did not run.
+python_files = ["test_*.py", "*_test.py"]
 
 [tool.ruff]
 line-length = 120

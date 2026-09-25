@@ -27,10 +27,10 @@ PRECISIONS = {"bf16": "bfloat16", "fp32": "float32"}
 
 #: Accept only the declared host options so stale arguments and typos fail early.
 BUILD_OPTS: dict[str, tuple[str, ...]] = {
-    # Allow instrumented operator tables in numerical checks.
-    "eager": ("table", "precision_variant", "scoring", "checks"),
+    # REQUIRED on every trainer host: the UNPLACED, meta-constructed ``isoexec.nn`` model. See the
+    # note under "megatron" for why the caller constructs it rather than this surface.
+    "eager": ("component_model", "precision_variant", "scoring", "checks"),
     "megatron": (
-        "table",
         "topo",  # a HostTopology the caller already built (the worker carries expt_dp_rank on it)
         "pre_process",
         "post_process",
@@ -40,10 +40,10 @@ BUILD_OPTS: dict[str, tuple[str, ...]] = {
         "pg_collection",
         "vp_stage",
         "freeze_mtp",
-        # An UNPLACED, meta-constructed ``isoexec.nn`` model to build the stage out of, instead of
-        # the ``common.Stack`` this host builds from ``cfg`` and an ``OpTable``. It selects the model
-        # TIER and nothing else: the same stage module, carrier config, checkpoint writer, DDP wrap
-        # and optimizer either way. Absent (the default) is the incumbent path, unchanged.
+        # REQUIRED: the UNPLACED, meta-constructed ``isoexec.nn`` model this stage is built out of.
+        # The caller constructs it -- ``models.build_component_model(folder, raw_hf_config)`` -- for
+        # the same reason an engine does: the model folder reads the checkpoint's own config, and
+        # this surface is handed a ``ModelConfig`` that has already been through another importer.
         "component_model",
         # Carry the declared precision variant and scoring owner into the final compatibility record.
         "precision_variant",
@@ -51,7 +51,7 @@ BUILD_OPTS: dict[str, tuple[str, ...]] = {
         "checks",
     ),
     "fsdp2": (
-        "table",
+        "component_model",
         "run_config",
         "device_mesh",  # defaults to ``placement.host_groups``, which IS the mesh (placement_from_mesh)
         "recompute",
@@ -61,7 +61,7 @@ BUILD_OPTS: dict[str, tuple[str, ...]] = {
         "freeze_mtp",
     ),
     "fsdp": (
-        "table", "run_config", "device_mesh", "recompute", "recompute_span",
+        "component_model", "run_config", "device_mesh", "recompute", "recompute_span",
         "reshard_after_forward", "mp_policy", "freeze_mtp", "cpu_offload",
     ),
     "vllm": (),
@@ -152,6 +152,25 @@ def destination(spec: PlacementSpec, *, rank: int = 0, ep_rank: int = 0) -> Plac
     )
 
 
+def _require_component_model(host: str, component_model) -> None:
+    """Every trainer host takes the model as an argument; refuse the call that omits it.
+
+    One sentence for four hosts, because the reason is the same on all of them and a caller who hit
+    it on one would otherwise read a different explanation on the next. ``cfg`` is NOT a second way
+    to say it: a ``ModelConfig`` has already been through the incumbent importer, and the model
+    folder reads the checkpoint's own ``config.json`` with its own.
+    """
+    if component_model is None:
+        raise ApiError(
+            f"api.build(host={host!r}) needs component_model=: the model is an ``isoexec.nn`` tree a "
+            "model folder ships, and the caller constructs it from the checkpoint's own config -- "
+            "``models.build_component_model(folder, raw_hf_config)``, or ``models.component_model_for"
+            "(path)`` when a directory is in hand. ``cfg`` beside it is the CARRIER config (the "
+            "published precision variant, the vocabulary a scoring caller reads), not a second "
+            "statement of what the model is."
+        )
+
+
 # build
 
 
@@ -197,6 +216,7 @@ def build(
         mesh = opts.pop("device_mesh", placement.host_groups)
         if mesh is None:
             raise ApiError("api.build(host='fsdp'): device_mesh is required")
+        _require_component_model("fsdp", opts.get("component_model"))
         result = _build_fsdp_model(
             cfg, opts.pop("run_config", None), mesh,
             leaves=placement.leaves, leaf_dtype=placement.leaf_dtype,
@@ -215,13 +235,16 @@ def _build_eager(
     placement: Placement,
     weights,
     device,
-    table=None,
     precision_variant: str = DEFAULT_VARIANT,
     scoring: str = "contracted",
     checks: bool = True,
+    component_model=None,
 ):
     """Build the eager reference model with the trainer operators and shared sharding rules."""
-    from .runtimes.eager.host import _build_eager_model, pik_leaves
+    from .runtimes.eager.host import _build_eager_model
+    from .runtimes.trainer_installs import pik_leaves
+
+    _require_component_model("eager", component_model)
 
     if placement.pp.size != 1:
         raise ApiError(
@@ -242,7 +265,7 @@ def _build_eager(
         cfg,
         weights,
         device,
-        table=table,
+        component_model=component_model,
         placement=placement,
         precision_variant=precision_variant,
         scoring=scoring,
@@ -257,7 +280,6 @@ def _build_megatron(
     weights,
     device,
     carrier,
-    table=None,
     topo=None,
     pre_process=None,
     post_process=None,
@@ -277,6 +299,7 @@ def _build_megatron(
     constructor made the caller derive twice, once for the Placement and once for the host."""
     from .runtimes.megatron.host import _build_megatron_host_model
 
+    _require_component_model("megatron", component_model)
     if pg_collection is None:
         pg_collection = placement.host_groups
     return _build_megatron_host_model(
@@ -289,7 +312,6 @@ def _build_megatron(
         post_process=post_process,
         recompute=recompute,
         recompute_span=recompute_span,
-        table=table,
         micro_batch_size=micro_batch_size,
         pg_collection=pg_collection,
         vp_stage=vp_stage,
@@ -308,7 +330,6 @@ def _build_fsdp2(
     placement: Placement,
     weights,
     device,
-    table=None,
     run_config=None,
     device_mesh=None,
     recompute: bool = False,
@@ -316,9 +337,12 @@ def _build_fsdp2(
     reshard_after_forward: bool = True,
     mp_policy=None,
     freeze_mtp: bool = True,
+    component_model=None,
 ):
     """Build the FSDP2 host using the placement derived from its device mesh."""
     from .runtimes.fsdp2.host import _build_fsdp2_model
+
+    _require_component_model("fsdp2", component_model)
 
     mesh = device_mesh if device_mesh is not None else placement.host_groups
     if mesh is None:
@@ -337,10 +361,10 @@ def _build_fsdp2(
         device=device,
         recompute=recompute,
         recompute_span=recompute_span,
-        table=table,
         reshard_after_forward=reshard_after_forward,
         mp_policy=mp_policy,
         freeze_mtp=freeze_mtp,
+        component_model=component_model,
     )
 
 
@@ -367,7 +391,7 @@ def _register_trainer(host: str, *, model: "str | ModelConfig | None" = None, **
     without. Returns ``{}``; there is no engine to configure."""
     if ignored:
         raise ApiError(f"api.register({host!r}) takes only ``model``; got {sorted(ignored)}")
-    from .runtimes.eager.host import install_trainer_kernels
+    from .runtimes.trainer_installs import install_trainer_kernels
 
     install_trainer_kernels(_model_path(model) if model is not None else None)
     return {}
@@ -451,16 +475,13 @@ def _register_sglang(
     run_config=None,
     verify: bool = True,
     placement: Placement | None = None,
-    component_model: str | None = None,
 ) -> dict[str, Any]:
     """Register the SGLang model and attention backend before its registry is imported.
 
-    ``component_model`` names the model folder the engine builds an ``isoexec.nn`` component model
-    from, and is SGLang's half of the same deployment declaration vLLM takes as
-    ``engine_kwargs["additional_config"]["isoexec"]["component_model"]``. It is a named parameter
-    here because SGLang's own door is a json-model-override key this function assembles
-    (``entry.COMPONENT_MODEL_KEY``), so a caller has nowhere else to put it. ``None`` is the
-    incumbent ``Stack`` and is what every deployment passes today.
+    Takes no model folder: the engine routes it from the checkpoint it is pointed at
+    (``runtimes/sglang/wrapper.component_model_folder`` -> ``models.component_folder_for``), the
+    same fact and the same function the trainer's launcher uses. A parameter here could only
+    restate that answer, or contradict it.
     """
     from .runtimes.sglang.entry import (
         _engine_kwargs_for_model,
@@ -484,7 +505,7 @@ def _register_sglang(
     if cfg is None:
         cfg = _config_of(model if model is not None else path)
     after = dict(engine_kwargs)
-    _engine_kwargs_for_model(after, cfg, path, run_config, component_model=component_model)
+    _engine_kwargs_for_model(after, cfg, path, run_config)
     return after
 
 
@@ -509,14 +530,14 @@ def weights(
             "the torchtitan direction (design section 2.3) and no gate has run it; a dialect argument "
             "that silently fell back to logical names would make the caller believe otherwise."
         )
-    from .common.host_protocol import StorageWeightHost
+    from .runtimes.host_protocol import StorageWeightHost
     if isinstance(model, StorageWeightHost):
         return model.stream_weights(
             dst=dst,
             synced_buffers=DECLARED_SYNCED_BUFFERS if synced_buffers is None else synced_buffers,
             full_provider=full_provider,
         )
-    from .common.host_protocol import logical_model
+    from .runtimes.host_protocol import logical_model
     return extract_weights(
         logical_model(model),
         dst_placement_spec=placement_spec_of(dst),
@@ -534,7 +555,7 @@ def weights_metadata(model, *, dst: Placement) -> Iterator[tuple[str, str, list[
     from .runtimes.parallel import placement_spec_of
     from .sync.weights import resharded_metadata
 
-    from .common.host_protocol import logical_model
+    from .runtimes.host_protocol import logical_model
     return resharded_metadata(
         logical_model(model), dst_placement_spec=placement_spec_of(dst), dst_rank=dst.tp.rank, dst_ep_rank=dst.ep.rank
     )
@@ -543,7 +564,7 @@ def weights_metadata(model, *, dst: Placement) -> Iterator[tuple[str, str, list[
 def load(model, weights: "Iterable[tuple[str, Any]]", *, strict: bool = True, layout: str = "local") -> int:
     """Copy matching shard bytes in place; reject shape or dtype changes."""
     from .sync.weights import load_weights, local_weights
-    from .common.host_protocol import StorageWeightHost, logical_model
+    from .runtimes.host_protocol import StorageWeightHost, logical_model
 
     if isinstance(model, StorageWeightHost):
         raise ApiError("api.load(model): FSDP storage hosts require checkpoint restore into persistent shards; "
@@ -558,10 +579,10 @@ def load(model, weights: "Iterable[tuple[str, Any]]", *, strict: bool = True, la
 
 def names(model) -> tuple[str, ...]:
     """Return sorted logical parameter names, excluding tied aliases."""
-    from .common.vocabulary import ties_for
+    from .schema import ties_for
     from .sync.native_weight_sync import emits_under_ties
 
-    from .common.host_protocol import logical_model
+    from .runtimes.host_protocol import logical_model
     model = logical_model(model)
     ties = ties_for(model.cfg)
     out = {n for n, _ in model.named_parameters() if emits_under_ties(n, ties)}

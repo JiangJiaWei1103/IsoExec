@@ -1,7 +1,7 @@
 """The tiny mixture row, embedding and head the ``nn`` MoE/embed/head proofs are written against.
 
 Both sides of every parity case are built from ONE description, so a case cannot drift into
-comparing two different rows: :func:`spec` is the schema row ``common/`` takes and
+comparing two different rows: :func:`spec` is the schema row ``isoexec/tests/incumbent/`` takes and
 :func:`component` is the constructor the ``nn`` tier exposes, and they read the same keywords.
 
 Kept separate from ``_fixtures.py`` (the attention row) rather than folded into it: the two files
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import torch
 
-from isoexec.common.moe.layer import MoE as CommonMoE
+from isoexec.tests.incumbent.moe.layer import MoE as CommonMoE
 from isoexec.ops.reference import reference_table
 from isoexec.nn.embed import Embedding
 from isoexec.nn.head import LMHead
@@ -61,7 +61,7 @@ def spec(
 
 
 def config(mlp: Mlp, *, tied_head: bool = False) -> ModelConfig:
-    """A one-row model around ``mlp`` -- what ``common/`` needs to construct the incumbent layer."""
+    """A one-row model around ``mlp`` -- what ``isoexec/tests/incumbent/`` needs to construct the incumbent layer."""
     return ModelConfig(
         model_id="tiny_moe",
         hidden=HIDDEN,

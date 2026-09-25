@@ -152,7 +152,8 @@ def test_the_ops_the_walk_adds_are_the_placement_seams():
     hf = F.tiny_hf()
     _, incumbent_cfg = F.configs(hf)
     extra = sorted(set(_owned(F.component(hf))) - {decl.op_family for decl in census(incumbent_cfg)})
-    assert extra == ["collectives.all_gather", "collectives.row_parallel", "collectives.tp_copy"]
+    assert extra == ["collectives.all_gather", "collectives.cp_gather", "collectives.row_parallel",
+                     "collectives.tp_copy"]
 
 
 def test_the_plain_gamma_convention_is_recorded_on_every_norm_the_model_resolved():

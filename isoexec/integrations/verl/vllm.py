@@ -9,7 +9,7 @@ class VerifiedWeightWorker(vLLMColocateWorkerExtension):
         # Canonical verified loading replaces the native HF/MoE loader patch.
         # Illegal-token restrictions retain native sampling behavior, while A25
         # returns raw policy scores before those restrictions, as for top-k.
-        from isoexec.common.host_protocol import logical_model
+        from isoexec.runtimes.host_protocol import logical_model
         from isoexec.runtimes.vllm.sampling_mask import install_native_token_mask
         model = self.model_runner.model
         install_native_token_mask(model, self.model_runner.sampler,

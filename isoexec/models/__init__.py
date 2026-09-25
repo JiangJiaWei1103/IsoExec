@@ -53,8 +53,13 @@ def _folder_for(raw) -> str:
     )
 
 
-def config_for(model_path: str):
-    """The canonical `ModelConfig` for a checkpoint directory, through its own folder's importer."""
+def raw_config_for(model_path: str) -> dict:
+    """The checkpoint's RAW ``config.json``, as a dict.
+
+    The one read of that file, because it is the one file every routing answer below is a function
+    of. Deliberately NOT a transformers ``AutoConfig``: ``to_dict()`` on one adds the defaults the
+    strict importers refuse by name, so a folder handed that would import a checkpoint nobody wrote.
+    """
     import json
 
     cfg_path = os.path.join(model_path or "", "config.json")
@@ -65,11 +70,15 @@ def config_for(model_path: str):
             f"config.json is the entry condition"
         )
     with open(cfg_path, "r", encoding="utf-8") as fh:
-        raw = json.load(fh)
+        return json.load(fh)
+
+
+def config_for(model_path: str):
+    """The canonical `ModelConfig` for a checkpoint directory, through its own folder's importer."""
     import importlib
 
-    folder = _folder_for(raw)
-    mod = importlib.import_module(f"{__name__}.{folder}")
+    raw = raw_config_for(model_path)
+    mod = importlib.import_module(f"{__name__}.{_folder_for(raw)}")
     return mod.config_from_hf(raw)
 
 
@@ -186,6 +195,48 @@ def gemm_census_for(config, *, tp: int, etp: int) -> tuple:
 #: ships an ``isoexec.nn`` model ships these two beside them.
 FOLDER_SURFACE = ("Model", "import_hf")
 
+#: Which folder ships the COMPONENT model for each folder `_folder_for` routes a checkpoint to.
+#: Two rows per family and not one, for as long as the two tiers live in two folders: the incumbent
+#: folder owns `config.py`/`weights.py`/`profile.py` and the component folder owns `Model`. When the
+#: component folders take the incumbent names this table collapses into `_folder_for` and the
+#: distinction disappears -- which is the point, and why it is a table and not a suffix rule.
+COMPONENT_FOLDERS = {
+    "glm4_7_flash": "glm4_7_flash_experimental",
+    "mimo_7b": "mimo_7b_experimental",
+    "qwen3_5_35b_a3b": "qwen3_5_35b_experimental",
+    "qwen3_5_9b": "qwen3_5_9b_experimental",
+    "qwen3_6_27b": "qwen3_6_27b_experimental",
+}
+
+
+def component_folder_for(raw) -> str:
+    """The importable module path of the folder whose ``Model`` this raw `config.json` builds.
+
+    The component half of :func:`_folder_for`, and routed off the SAME fact -- the checkpoint's own
+    architecture -- so a deployment cannot put the trainer and an engine on two different models by
+    naming two folders. It is a routing answer rather than a deployment declaration for exactly the
+    reason `config_for` is one: which model a checkpoint IS is not a thing an operator chooses.
+    """
+    folder = _folder_for(raw)
+    component = COMPONENT_FOLDERS.get(folder)
+    if component is None:
+        raise ResolutionError(
+            f"models/{folder}/ ships no component model, so this checkpoint has no tree to build; "
+            f"add its folder and a COMPONENT_FOLDERS row rather than naming another family's"
+        )
+    return f"{__name__}.{component}"
+
+
+def component_model_for(model_path: str):
+    """The UNPLACED, meta-constructed ``isoexec.nn`` model for a checkpoint DIRECTORY.
+
+    :func:`config_for`'s counterpart, and the one call a host makes when it holds a path: it routes
+    and it builds, off one read of one file, so the carrier `ModelConfig` and the model tree are two
+    answers about the same checkpoint rather than two things a caller pairs up by hand.
+    """
+    raw = raw_config_for(model_path)
+    return build_component_model(component_folder_for(raw), raw)
+
 
 def build_component_model(folder: str, hf_config):
     """The folder's ``Model``, on meta, over its own importer's config.
@@ -197,13 +248,14 @@ def build_component_model(folder: str, hf_config):
     It lives here, with the rest of the model-folder contract, because it is host-neutral: a vLLM
     engine, an SGLang engine and the SkyRL trainer launcher all build their component model with
     this one call, from the folder name their own deployment door gave them
-    (``runtimes/vllm/registration.COMPONENT_MODEL_KEY``, ``runtimes/sglang/entry.COMPONENT_MODEL_KEY``,
-    ``integrations/skyrl/tier.CONFIG_FIELD``). It stood in ``runtimes/vllm/surface.py``, which made
-    a trainer name the vLLM runtime to build its own model.
+    (``runtimes/vllm/registration.COMPONENT_MODEL_KEY``, ``runtimes/sglang/entry.COMPONENT_MODEL_KEY``).
+    It stood in ``runtimes/vllm/surface.py``, which made a trainer name the vLLM runtime to build
+    its own model.
 
-    The folder is NAMED by the deployment and never resolved from the checkpoint: `_folder_for`
-    above routes a checkpoint to the folder whose `config.py` imports it, and that routing has not
-    been extended to the component tier.
+    The folder is usually ROUTED and not named: :func:`component_folder_for` answers it from the
+    checkpoint's own architecture, and :func:`component_model_for` is this call beside that routing
+    for a caller that holds a path. This one takes the folder by name because vLLM and SGLang hold a
+    config their framework already read rather than a directory.
     """
     import importlib
 
@@ -227,12 +279,16 @@ def build_component_model(folder: str, hf_config):
 
 
 __all__ = [
+    "COMPONENT_FOLDERS",
     "FOLDER_SURFACE",
     "ResolutionError",
     "SUPPORTED",
     "build_component_model",
+    "component_folder_for",
+    "component_model_for",
     "config_for",
     "gemm_census_for",
     "precision_for",
+    "raw_config_for",
     "weight_dialect_for",
 ]

@@ -476,7 +476,7 @@ def test_binding():
     from isoexec.schema import Mlp
 
     def eager(logits, spec, want_scores_full=True):
-        """`runtimes.eager.host.route_mechanics_megatron`, transcribed to avoid importing a host."""
+        """`ops/moe/eager.py::route_mechanics_megatron`, transcribed to avoid importing a host."""
         p, i = ref_router_topk(logits, spec.top_k, scaling_factor=None)
         full = torch.softmax(logits, -1, dtype=torch.float32) if want_scores_full else None
         return RoutingResult(indices=i, probs=p, scores_full=full)

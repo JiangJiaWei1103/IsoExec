@@ -24,7 +24,8 @@ import pytest
 
 from isoexec.checks.execution import per_op_digests
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
-from isoexec.runtimes.eager.host import PIK_LEAVES, pik_leaves, trainer_op_table
+from isoexec.tests.incumbent.trainer_table import trainer_op_table
+from isoexec.runtimes.trainer_installs import PIK_LEAVES, pik_leaves
 
 #: Every binding whose ``leaves`` pin is a statement about the same ReductionPlan.
 LEAF_PLAN_OPS = ("collectives.row_parallel", "collectives.tree_all_reduce", "moe.expert_mlp")

@@ -59,12 +59,57 @@ class SequenceContext:
     rope_cos_sin: "tuple[Tensor, Tensor] | None" = None  # the fused kernel's form of rope_freqs
 
 
+def make_sequence_context(
+    positions: "Tensor",
+    cu_seqlens: "Tensor",
+    *,
+    max_q: int,
+    max_kv: "int | None" = None,
+    input_ids: "Tensor | None" = None,
+) -> SequenceContext:
+    """A checked :class:`SequenceContext` for a packed (thd) batch: ``positions`` is ``[T]`` int64
+    (or ``[3, T]`` under MRoPE) and ``cu_seqlens`` is ``[R+1]`` int32 -- the trainer's packing IS the
+    engine's prefill.
+
+    The constructor a host calls, beside the record it builds, because every one of the refusals
+    below is about the record's own invariants rather than about any host's batching. ``max_q`` is a
+    REQUIRED argument and not a fallback: every host already knows the longest query on the host side
+    (vLLM's ``max_query_len``, SGLang's ``StepFacts``, a trainer's own packing), and deriving it here
+    would be a device sync the model then pays once per attention layer.
+
+    Nothing here touches torch: the checks read ``.dim()`` and ``.numel()`` off whatever the caller
+    hands in, so this module keeps ``schema/``'s stdlib-only import rule.
+    """
+    if positions.dim() not in (1, 2):
+        raise ValueError(f"positions must be [T] or [3, T], got {tuple(positions.shape)}")
+    if positions.dim() == 2 and positions.shape[0] != 3:
+        raise ValueError(f"2-D positions are the three MRoPE rows [3, T], got {tuple(positions.shape)}")
+    if cu_seqlens.dim() != 1 or cu_seqlens.numel() < 2:
+        raise ValueError(f"cu_seqlens must be [R+1] with R >= 1, got {tuple(cu_seqlens.shape)}")
+    if int(max_q) < 1:
+        raise ValueError(f"max_q must be a positive host int, got {max_q!r}")
+    if max_kv is not None and int(max_kv) < int(max_q):
+        raise ValueError(f"max_kv {max_kv} is below max_q {max_q}")
+    return SequenceContext(
+        positions=positions,
+        cu_seqlens=cu_seqlens,
+        max_q=int(max_q),
+        max_kv=None if max_kv is None else int(max_kv),
+        input_ids=input_ids,
+    )
+
+
+def num_tokens(seq: SequenceContext) -> int:
+    """``T``: the packed token count, read off the positions row."""
+    return int(seq.positions.shape[-1])
+
+
 _PYTREES_REGISTERED = False
 
 
 def register_pytrees() -> None:
     """Register ``SequenceContext`` as a torch pytree (flatten = field values, spec = field names).
-    Called by ``common/`` at model construction; importing this module never touches torch."""
+    Called explicitly by a host that needs it; importing this module never touches torch."""
     global _PYTREES_REGISTERED
     if _PYTREES_REGISTERED:
         return
@@ -85,4 +130,4 @@ def register_pytrees() -> None:
     _PYTREES_REGISTERED = True
 
 
-__all__ = ["SequenceContext", "register_pytrees"]
+__all__ = ["SequenceContext", "make_sequence_context", "num_tokens", "register_pytrees"]

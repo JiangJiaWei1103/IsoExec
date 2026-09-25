@@ -13,9 +13,9 @@ from isoexec.runtimes.vllm.wrapper import (
     PROCESSED_LOGPROBS_MODES,
     PROFILE_VARIANT,
     capture_regime_from_vllm,
-    install_refusals,
     run_config_from_vllm,
 )
+from isoexec.runtimes.vllm.wrapper import install_refusals as _install_refusals
 from isoexec.schema import (
     GDN,
     Attn,
@@ -110,6 +110,27 @@ def _rc(**over):
     )
     base.update(over)
     return RunConfig(**base)
+
+
+#: The model folder every case below is stated with. This file's subject is the DEPLOYMENT posture
+#: -- what vLLM was configured to do -- and "which model folder was named" is one rule, tested once
+#: (:func:`test_a_deployment_that_names_no_model_folder_is_refused`). Defaulting it here keeps that
+#: one rule from being restated in forty cases that are about something else.
+FOLDER = "isoexec.models.qwen3_5_35b_experimental"
+
+
+def install_refusals(vllm_config, run_config, cfg=None):
+    return _install_refusals(vllm_config, run_config, cfg)
+
+
+def test_naming_no_model_folder_is_not_a_refusal_any_more():
+    """It used to be: the engine required ``additional_config.isoexec.component_model``. The folder
+    is now ROUTED from the checkpoint (``models.component_folder_for``), the same fact the carrier
+    config is read from, so there is nothing for a deployment to omit. What is still refused -- in
+    ``registration.component_model_folder``, where the routing happens rather than in this list --
+    is a key that names a DIFFERENT folder than the checkpoint routes to."""
+    assert _install_refusals(_vc(), _rc(), CFG_HYBRID_MOE) == []
+    assert not hasattr(__import__("isoexec.runtimes.vllm.wrapper", fromlist=["x"]), "model_folder_refusal")
 
 
 def test_clean_config_admits():
@@ -593,7 +614,7 @@ def test_the_live_expert_parallel_placement_is_vllms_ep_group(monkeypatch, capsy
 
 
 def test_the_live_expert_parallel_placement_refuses_a_group_it_cannot_number(monkeypatch):
-    from isoexec.runtimes.vllm.bindings import BindingError
+    from isoexec.runtimes.engine_ops import BindingError
     from isoexec.schema import Axis
 
     cls, host = _ep_host()

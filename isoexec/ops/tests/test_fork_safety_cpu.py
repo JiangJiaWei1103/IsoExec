@@ -33,7 +33,7 @@ import torch
 #: plugin surface, whose registration call is the last thing to run in the parent.
 _SURFACE = """
 import torch
-import isoexec.ops, isoexec.common, isoexec.nn
+import isoexec.ops, isoexec.tests.incumbent, isoexec.nn
 try:
     from isoexec.runtimes.vllm import registration, wrapper  # noqa: F401
     registration.register_plugin()

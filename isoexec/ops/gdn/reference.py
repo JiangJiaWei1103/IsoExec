@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -85,7 +85,7 @@ def ref_gdn_gating(o):
     return o
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``.
 
     ``gdn.core`` OWNS ``gdn.l2norm`` and ``gdn.gating`` because :func:`ref_gdn_core` computes both
@@ -94,8 +94,8 @@ def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
     """
     del plan
     return {
-        "conv.short": OpBinding(ref_conv_short, "ref.conv_silu"),
-        "gdn.core": OpBinding(
+        "conv.short": ReferenceBinding(ref_conv_short, "ref.conv_silu"),
+        "gdn.core": ReferenceBinding(
             ref_gdn_core,
             "ref.gdn_recurrent",
             owns={"gdn.l2norm": "ref.gdn_recurrent", "gdn.gating": "ref.gdn_recurrent"},

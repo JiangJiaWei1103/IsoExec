@@ -60,8 +60,8 @@ from isoexec.checks.execution import (
     records_from_tree,
 )
 from isoexec.core.bindings import OpTable
-from isoexec.common.context import make_sequence_context
-from isoexec.common.rope import resolve_rope
+from isoexec.schema import make_sequence_context
+from isoexec.core.rope import resolve_rope
 from isoexec.core.registry_build import build_registry
 from isoexec.nn import place, resolved_ops
 from isoexec.schema import Attn, Axis, Placement
@@ -126,8 +126,7 @@ def ported():
     """
     from isoexec.models.mimo_7b.config import import_hf as mimo_cfg
     from isoexec.models.qwen3_5_35b_a3b.config import import_hf as qwen_cfg
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     T = _trees()
     out = []
     for name, factory, cfg in (
@@ -297,7 +296,7 @@ def run() -> tuple[int, int, list[str]]:
     # are the same question either way. What an install would change is WHICH mm provider the
     # readback names -- and it names the same one on both sides, which is the point of a readback.
     from isoexec.ops._dispatch import install_arch_impls, resolved
-    from isoexec.runtimes.eager.host import apply_trainer_env, install_trainer_kernels
+    from isoexec.runtimes.trainer_installs import apply_trainer_env, install_trainer_kernels
 
     apply_trainer_env(None)
     try:

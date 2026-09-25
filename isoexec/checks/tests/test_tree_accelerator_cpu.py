@@ -115,8 +115,7 @@ def _placed(factory):
 
 
 def _incumbent_table(module: str, hf: dict) -> OpTable:
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     importer = __import__(module, fromlist=["*"])
     return trainer_op_table(importer.import_hf(hf))
 
@@ -273,8 +272,7 @@ def test_a_model_whose_widths_the_recipe_refuses_is_refused_at_placement_too(on_
     a composition that one path admits and the other rejects is a composition nobody can compare.
     """
     from isoexec.models.qwen3_5_35b_a3b.config import import_hf
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     with pytest.raises(ValueError, match="no forward for widths"):
         trainer_op_table(import_hf(T.qwen_hf()))
     with pytest.raises(OpResolutionError, match="no forward for width"):

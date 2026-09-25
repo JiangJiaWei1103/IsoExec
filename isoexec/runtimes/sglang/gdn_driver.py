@@ -58,7 +58,7 @@ from __future__ import annotations
 
 import logging
 
-from ..vllm.bindings import BindingError
+from ..engine_ops import BindingError
 from .bindings import StepFacts
 
 logger = logging.getLogger(__name__)

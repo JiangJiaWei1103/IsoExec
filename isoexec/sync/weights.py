@@ -6,8 +6,8 @@ from typing import Callable, Iterable, Iterator
 
 import torch
 
-from ..common.vocabulary import TORCH_DTYPES as TORCH_DTYPE_NAMES
-from ..common.vocabulary import ties_for, torch_dtype
+from ..schema import TORCH_DTYPES as TORCH_DTYPE_NAMES
+from ..schema import ties_for, torch_dtype
 from ..runtimes.parallel import (
     LocalSpec,
     PlanFacts,

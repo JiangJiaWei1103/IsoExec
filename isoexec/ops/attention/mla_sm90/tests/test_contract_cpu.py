@@ -9,14 +9,46 @@ from isoexec.ops.attention.mla_sm90 import spec
 from isoexec.ops.attention.mla_sm90.reference import mla_reference_fwd, reference_attention
 
 
-def test_this_package_declares_no_impl():
-    """The ``sm90_absorbed_segtree`` declaration is gone: no host binds it, and the built registry
-    holds ``fa3_absorbed_ns1`` alone on that op. What stays here is the kernel's own constants."""
+def test_this_package_declares_no_impl_and_the_family_declares_it():
+    """The declaration is the FAMILY's, and this package keeps only the kernel's own constants.
+
+    The premise this test used to pin -- that no ``sm90_absorbed_segtree`` entry exists anywhere --
+    is what changed: the registry now holds both recipes on ``attention.core.mla``. What has NOT
+    changed, and is what this package's ``spec.py`` is for, is that the entry is not written here.
+    """
     from isoexec.core.registry_build import build_registry
 
     assert not hasattr(spec, "IMPLS")
     assert spec.PAGE == 64
-    assert set(build_registry().get_op("attention.core.mla").impls) == {"fa3_absorbed_ns1"}
+    assert set(build_registry().get_op("attention.core.mla").impls) == {
+        "fa3_absorbed_ns1", "sm90_absorbed_segtree",
+    }
+
+
+def test_the_segtree_declaration_carries_the_contract_this_kernel_was_built_to():
+    """Version, the one declared input, and the DELIBERATE absence of a twin class.
+
+    Each assertion is a sentence the pre-refactor ``_register.py`` wrote out and the kernel still
+    obeys. ``seg_tokens`` is declared because it changes the bits; ``page_size`` and ``kv_dtype``
+    are not, because they are constants no caller chooses; and there is no twin class because the
+    SEG-tree program is a different rounding schedule from FA3 ``num_splits=1``, not a second
+    spelling of it.
+    """
+    from isoexec.core.registry import ANY
+    from isoexec.core.registry_build import build_registry
+
+    impl = build_registry().get_op("attention.core.mla").impls["sm90_absorbed_segtree"]
+    assert impl.version == 1
+    assert impl.supported_archs == frozenset({"sm90"})
+    assert impl.inputs == {"seg_tokens": ANY}
+    assert impl.twin_class == ""
+    assert "num_splits" not in impl.inputs
+    # The two recipes must therefore digest differently, which is the whole reason the selection
+    # has to be one decision both hosts read rather than two that happen to agree.
+    from isoexec.checks.execution import twin_class_of
+
+    fa3 = build_registry().get_op("attention.core.mla").impls["fa3_absorbed_ns1"]
+    assert twin_class_of("attention.core.mla", impl) != twin_class_of("attention.core.mla", fa3)
 
 
 def test_every_declared_hazard_names_a_relation_that_exercises_it():

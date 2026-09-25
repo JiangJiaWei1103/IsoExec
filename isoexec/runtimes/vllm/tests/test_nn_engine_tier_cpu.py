@@ -6,16 +6,6 @@ the SAME execution digest, and state it for the right reason: the same op ids, t
 impls the registry declares proven-equal), and the same declared inputs. So this file compares the
 two compositions entry for entry and prints the three-way diff the trainer port prints.
 
-WHY THE COMPARISON IS AGAINST THE COMPONENT TRAINER AND NOT AGAINST THE STACK ENGINE
-
-Because the two tiers are known NOT to agree, and the reason is the whole motivation for this port.
-An ``OpTable`` is a WHOLE-HOST table: it carries an entry for every op the host can serve, whether
-or not this model resolves one. Qwen3.5-35B-A3B has no dense MLP row and runs at TP=1 in this
-comparison, so ``mlp.act`` and ``collectives.tree_all_reduce`` are in the table and at no site of
-the model. A tree records what it RESOLVED, so those two entries are simply absent from it. The
-last test below states that difference as a number, so that "the two tiers disagree" stays a
-measured fact with a named cause rather than a thing everybody remembers.
-
 WHAT THE ENGINE FILLS, AND THAT IT FILLS EVERYTHING
 
 ``isoexec.nn`` leaves exactly three slots to an engine adapter: the two mixers' cache-bearing
@@ -39,19 +29,17 @@ from __future__ import annotations
 import pytest
 
 from isoexec.checks.execution import PLACEMENT_SCOPED, records_from_tree
-from isoexec.common.vocabulary import sub_tensor_table
+from isoexec.schema import sub_tensor_table
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
 from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
 from isoexec.nn import inventory, resolved_ops, verify_placed
 from isoexec.runtimes import parallel as P
-from isoexec.runtimes.engine_surface import ATTN, GDN_KIND, component_surface
+from isoexec.runtimes.engine_surface import ATTN, GDN_KIND, engine_surface
 from isoexec.runtimes.vllm.wrapper import (
-    SLICE_IMPL,
+    ENGINE_PROVIDER,
     engine_resolution,
     gdn_core_resolution,
-    lm_head_slice_sampled_rows,
-    log_softmax_rowinv_full,
 )
 
 #: The impl id the engine records for a paged ``attention.core.gqa``, read off the binding that
@@ -100,7 +88,7 @@ def _install_engine_seams(model) -> dict:
     composition is a fact about the composition the wrapper installs and not about a second one
     assembled to look like it.
     """
-    surface = component_surface(model, inventory=inventory(model), snapshot=None)
+    surface = engine_surface(model, inventory=inventory(model), snapshot=None)
     kinds: dict[str, int] = {}
     for row in surface.rows:
         kinds[row.kind] = kinds.get(row.kind, 0) + 1
@@ -112,13 +100,9 @@ def _install_engine_seams(model) -> dict:
             row.attach_core(gdn_core_resolution(f"{row.ns}.mixer", _refuse))
         else:  # pragma: no cover -- the component tier serves no other kind, and says so by name
             raise AssertionError(row.kind)
-    from isoexec.nn import resolve as resolve_op
-
-    family = resolve_op("logprobs.log_softmax", site="lm.head.log_softmax")
-    surface.attach_head_stages(
-        lambda: engine_resolution("logprobs.lm_head_slice", SLICE_IMPL, lm_head_slice_sampled_rows),
-        lambda: engine_resolution(family.op, family.impl, log_softmax_rowinv_full),
-    )
+    # The head's two stages, through the surface -- the same call ``_bind_head_stages`` makes, at
+    # the TP=1 group this fixture places at.
+    surface.attach_head_stages(provider=ENGINE_PROVIDER, group=None)
     return kinds
 
 
@@ -194,28 +178,56 @@ DIFFERING_OPS = frozenset({"attention.core.gqa", "logprobs.lm_head_slice"})
 # ---- how a deployment asks for the tier -----------------------------------------------------------
 
 
-def test_the_tier_is_a_deployment_declaration_and_defaults_to_the_stack():
-    """No folder named, no component tier. Nothing here resolves one from the checkpoint.
+def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
+    """Which model a checkpoint IS is not a deployment choice.
 
-    That absence is the point: ``models/__init__.py`` routes a checkpoint to the folder whose
-    ``config.py`` imports it, and that routing has NOT been extended to the component tier, because
-    extending it flips the fleet default and needs SGLang in the same change. Until then a
-    deployment says which folder it means -- the same way the trainer's caller says it by
-    constructing the model -- and a deployment that says nothing gets the incumbent.
+    It is the same architecture fact ``models.config_for`` has always read off ``config.json``, so
+    this engine routes it (``models.component_folder_for``) instead of requiring a deployment to
+    restate it -- and the trainer's half routes the same checkpoint through the same function, so
+    the two sides cannot name two models. A folder that could be stated independently of the
+    checkpoint is a folder that could be stated WRONGLY, and the symptom is an execution-digest
+    mismatch hours into a run.
+
+    An explicitly named key is still read, for deployments that set one: it has to AGREE.
     """
+    import json
     from types import SimpleNamespace
 
-    from isoexec.runtimes.engine_surface import SurfaceError
+    from isoexec.models import component_folder_for
+    from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
+    from isoexec.runtimes.engine_ops import BindingError
     from isoexec.runtimes.vllm.registration import COMPONENT_MODEL_KEY, component_model_folder
 
-    assert component_model_folder(SimpleNamespace(additional_config=None)) is None
-    assert component_model_folder(SimpleNamespace(additional_config={})) is None
-    assert component_model_folder(SimpleNamespace(additional_config={"isoexec": {}})) is None
-    folder = "isoexec.models.qwen3_5_35b_experimental"
-    named = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: folder}})
-    assert component_model_folder(named) == folder
-    with pytest.raises(SurfaceError, match=COMPONENT_MODEL_KEY):
-        component_model_folder(SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: True}}))
+    (tmp_path / "config.json").write_text(json.dumps(TINY_MOE_HF))
+    path = str(tmp_path)
+    routed = component_folder_for(TINY_MOE_HF)
+
+    # No key at all, in any of the three shapes an absent one takes: routed, not refused.
+    for cfg in (None, {}, {"isoexec": {}}):
+        assert component_model_folder(SimpleNamespace(additional_config=cfg), path) == routed
+
+    # A key that agrees is accepted; one that disagrees is two models in one run.
+    agreeing = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: routed}})
+    assert component_model_folder(agreeing, path) == routed
+    other = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: "isoexec.models.mimo_7b_experimental"}})
+    with pytest.raises(BindingError, match="two models in one run"):
+        component_model_folder(other, path)
+    with pytest.raises(BindingError, match=COMPONENT_MODEL_KEY):
+        component_model_folder(SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: True}}), path)
+
+
+def test_the_trainer_and_this_engine_route_a_checkpoint_to_one_folder(tmp_path):
+    """The invariant the routing exists for, asserted across the tier boundary."""
+    import json
+    from types import SimpleNamespace
+
+    from isoexec.integrations.skyrl import model_folder as trainer_door
+    from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
+    from isoexec.runtimes.vllm.registration import component_model_folder
+
+    (tmp_path / "config.json").write_text(json.dumps(TINY_MOE_HF))
+    path = str(tmp_path)
+    assert component_model_folder(SimpleNamespace(additional_config=None), path) == trainer_door.resolve(path)
 
 
 # ---- what the engine owes, and that it supplied all of it -----------------------------------------
@@ -332,37 +344,3 @@ def test_the_engine_inventory_is_the_vocabulary_row_for_row(arms, cfg, capsys):
         print(f"  engine inventory rows {len(got)} == sub_tensor_table rows {len(reference)}, "
               f"{len(differing)} differing")
     assert not differing, differing[:5]
-
-
-# ---- why the tiers do not agree, as a number -----------------------------------------------------
-
-
-def test_the_stack_engine_table_carries_ops_this_model_never_resolves(arms, cfg, capsys):
-    """The measured cause of the tier gap: a WHOLE-HOST table states ops no site of this model has.
-
-    Not a defect of either tier, and not something this port fixes by removing an entry: a table
-    describes what the HOST can serve and a tree describes what the MODEL resolved. It is why a
-    component trainer and a Stack engine cannot hand-shake, which is why flipping one side without
-    the other would fail loudly, and it is the number that says the gap is exactly this and nothing
-    else hiding behind it.
-    """
-    from isoexec.ops.reference import reference_table
-    from isoexec.runtimes.vllm.wrapper import engine_op_table
-
-    _trainer, engine = arms
-    table = engine_op_table(cfg, reference_table())
-    left = {
-        op
-        for op_id in table.op_ids()
-        for op in (op_id, *table[op_id].owns)
-        if op not in PLACEMENT_SCOPED
-    }
-    right = set(_composition(engine))
-    only_stack, only_component = sorted(left - right), sorted(right - left)
-    with capsys.disabled():
-        print(
-            f"  Stack engine table {len(left)} ops vs component engine {len(right)} ops: "
-            f"only_stack={only_stack} only_component={only_component}"
-        )
-    assert only_stack, "the table carried no op this model leaves unresolved; the tier gap is elsewhere"
-    assert not only_component, only_component

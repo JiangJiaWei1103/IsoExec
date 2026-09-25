@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -95,7 +95,7 @@ def ref_row_parallel(*, leaves: int, leaf_dtype: str = REF_LEAF_DTYPE, tp: int =
     return ref_row_parallel_leaf_tree
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``.
 
     ``leaves`` / ``leaf_dtype`` come off the PLAN because the leaf plan is the caller's -- a
@@ -113,10 +113,10 @@ def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
     leaves = REF_LEAVES if plan.leaves is None else plan.leaves
     leaf_dtype = REF_LEAF_DTYPE if plan.leaf_dtype is None else plan.leaf_dtype
     return {
-        "collectives.row_parallel": OpBinding(
+        "collectives.row_parallel": ReferenceBinding(
             ref_row_parallel(leaves=leaves, leaf_dtype=leaf_dtype),
             "ref.leaf_tree",
-            pins={"leaves": leaves, "leaf_dtype": leaf_dtype},
+            declares={"leaves": leaves, "leaf_dtype": leaf_dtype},
         )
     }
 

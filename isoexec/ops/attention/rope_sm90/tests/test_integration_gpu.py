@@ -1,7 +1,7 @@
 """rope_sm90 wiring: the model modules call the bound kernels with the right operands.
 
-Module-level (no attention core, no GEMM provider): ``common/attention.Attention`` and
-``common/mla.LatentAttention`` are built from the host tables the arch selected, their projection and
+Module-level (no attention core, no GEMM provider): ``isoexec/tests/incumbent/attention.Attention`` and
+``isoexec/tests/incumbent/mla.LatentAttention`` are built from the host tables the arch selected, their projection and
 core callables are replaced by plain stubs, and the q/k handed to the core are captured.
 """
 
@@ -61,11 +61,10 @@ def _init(module, seed):
 
 
 def test_qwen_attention_uses_fused_qk_norm_rope():
-    from isoexec.common.attention import Attention
+    from isoexec.tests.incumbent.attention import Attention
     from isoexec.models.qwen3_5_35b_a3b.config import tiny_configs
     from isoexec.ops.attention.rope_sm90 import qk_norm_rope
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     cfg = tiny_configs()["tiny_dense"]
     table = trainer_op_table(cfg)
     assert "rope.apply" not in table and table["norms.qk"].impl_id == "sm90_qk_norm_rope_v1"
@@ -108,8 +107,7 @@ def test_qwen_attention_uses_fused_qk_norm_rope():
 def test_a_seam_that_does_not_select_the_family_keeps_the_existing_bindings(monkeypatch):
     from isoexec.models.qwen3_5_35b_a3b.config import tiny_configs
     from isoexec.ops import _dispatch
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     monkeypatch.setitem(_dispatch.FAMILIES["rope"].archs, "sm90", None)
 
     table = trainer_op_table(tiny_configs()["tiny_dense"])
@@ -117,12 +115,11 @@ def test_a_seam_that_does_not_select_the_family_keeps_the_existing_bindings(monk
 
 
 def test_mla_rope_reads_raw_interleaved_lanes():
-    from isoexec.common.mla import LatentAttention
+    from isoexec.tests.incumbent.mla import LatentAttention
     from isoexec.models.glm4_7_flash import config_from_hf
     from isoexec.models.tests.test_glm4_7_flash import HF
     from isoexec.ops.attention.rope_sm90 import build_table, rope
-    from isoexec.runtimes.eager.host import trainer_op_table
-
+    from isoexec.tests.incumbent.trainer_table import trainer_op_table
     cfg = config_from_hf(copy.deepcopy(HF))
     table = trainer_op_table(cfg)
     assert table["rope.apply"].impl_id == "sm90_table_v1"

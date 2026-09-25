@@ -35,7 +35,7 @@ import importlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from ..core.bindings import OpBinding, OpTable
+from .binding import ReferenceBinding
 
 #: The families that state a reference, in the order their op ids read in a forward. Each names a
 #: package under this one whose ``reference.py`` exposes ``bindings(plan)``.
@@ -89,7 +89,7 @@ class ReferencePlan:
     leaf_dtype: str | None = None
 
 
-def family_bindings(family: str, plan: ReferencePlan) -> Mapping[str, OpBinding]:
+def family_bindings(family: str, plan: ReferencePlan) -> Mapping[str, ReferenceBinding]:
     """The op ids ``ops/<family>/reference.py`` states, bound for ``plan``.
 
     Imported through ``__package__`` rather than spelled ``isoexec.ops.``, for the reason
@@ -100,13 +100,13 @@ def family_bindings(family: str, plan: ReferencePlan) -> Mapping[str, OpBinding]
     return module.bindings(plan)
 
 
-def reference_bindings(plan: ReferencePlan) -> dict[str, OpBinding]:
+def reference_bindings(plan: ReferencePlan) -> dict[str, ReferenceBinding]:
     """Every family's contribution, merged, refusing an op id two families both claim.
 
     A duplicate is not a merge conflict to resolve by import order -- it is two references for one
     op id, and which of them a table ends up holding would depend on the order of a tuple above.
     """
-    out: dict[str, OpBinding] = {}
+    out: dict[str, ReferenceBinding] = {}
     owner: dict[str, str] = {}
     for family in REFERENCE_FAMILIES:
         for op, binding in family_bindings(family, plan).items():
@@ -125,8 +125,17 @@ def reference_table(
     conventions: Mapping[str, str] | None = None,
     leaves: int | None = None,
     leaf_dtype: str | None = None,
-) -> OpTable:
-    """Every v1 op id bound to its torch reference, as a flat ``OpTable``.
+):
+    """Every v1 op id bound to its torch reference, as a flat ``OpTable`` -- the STACK's adapter.
+
+    THIS IS THE BOUNDARY, AND IT IS THE ONLY LINE OF THE REFERENCE ARM THAT NAMES ``OpTable``. What
+    the arm states is :func:`reference_bindings`: a mapping of op id to :class:`ReferenceBinding`,
+    the carrier ``ops/binding.py`` owns, which is what ``isoexec.nn`` resolves out of. An ``OpTable``
+    is the HOST TABLE's type -- the flat mapping a ``common/Stack`` module looks its ops up in by
+    name -- and the tiers still on the Stack (``common/``, ``runtimes/eager``, ``runtimes/fsdp*``,
+    and the L0/L1 fixtures that build an incumbent to compare against) need one. So they get one
+    HERE, by conversion, at the moment they ask for it; the component tier never sees it, and this
+    function goes with the Stack.
 
     The arguments are :class:`ReferencePlan`'s, kept as keywords because this is the call every
     L0/L1 test, the R8 seam gate and the CPU smoke forward already make. ``gdn.core`` OWNS
@@ -137,7 +146,12 @@ def reference_table(
     norm convention no family states refuses in ``ops/norms/reference.py``, naming the op, the
     convention asked for and the ones on offer. Neither falls back to a neighbouring binding.
     """
-    return OpTable(reference_bindings(ReferencePlan(dict(conventions or {}), leaves, leaf_dtype)))
+    from ..core.bindings import OpBinding, OpTable
+
+    bound = reference_bindings(ReferencePlan(dict(conventions or {}), leaves, leaf_dtype))
+    return OpTable(
+        {op: OpBinding(b.fn, b.impl_id, owns=dict(b.owns), pins=dict(b.declares)) for op, b in bound.items()}
+    )
 
 
 __all__ = [

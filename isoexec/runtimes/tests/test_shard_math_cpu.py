@@ -10,6 +10,7 @@ from isoexec.schema import col, row
 from isoexec.sync.native_weight_sync import (
     _split_full_to_shard,
 )
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 def _spec(name, full_shape, axis, tp, rank, **kw):
@@ -225,15 +226,15 @@ def test_placement_validation_and_expert_parallel_derivation():
     table = OpTable(
         {"collectives.row_parallel": OpBinding(lambda x, w: x, "pik_tree", pins={"leaves": 8, "leaf_dtype": "bf16"})}
     )
-    assert P.validate_placement(pl(4), table)["etp"] == 4
+    assert incumbent_shard.validate_placement(pl(4), table)["etp"] == 4
     with pytest.raises(P.ShardError, match="disagrees"):
-        P.validate_placement(pl(4, leaves=4), table)
+        incumbent_shard.validate_placement(pl(4, leaves=4), table)
     with pytest.raises(P.ShardError, match="disagrees"):
-        P.validate_placement(pl(4, dt="fp32"), table)
+        incumbent_shard.validate_placement(pl(4, dt="fp32"), table)
     with pytest.raises(P.ShardError, match="power of two"):
-        P.validate_placement(pl(3, leaves=6), OpTable({}))
+        incumbent_shard.validate_placement(pl(3, leaves=6), OpTable({}))
     with pytest.raises(P.ShardError, match="must divide"):
-        P.validate_placement(pl(16, leaves=8), OpTable({}))
+        incumbent_shard.validate_placement(pl(16, leaves=8), OpTable({}))
     # production trainer: tp=4, dp=2, ep=8 -> etp=1; engine: tp=8, ep=1 -> etp=8.
     # ``expert_parallel`` is a READ now, not a derivation from tp*dp/ep: the Placement states the
     # degree and its ``__post_init__`` refuses the one grid that has no handle.

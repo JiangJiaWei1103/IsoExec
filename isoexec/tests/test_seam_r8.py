@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from isoexec.common.block import Block
+from isoexec.tests.incumbent.block import Block
 from isoexec.ops.norms.reference import ref_rms_zero_centered
 from isoexec.ops.reference import reference_table
 from isoexec.ops.residual.reference import ref_residual_add

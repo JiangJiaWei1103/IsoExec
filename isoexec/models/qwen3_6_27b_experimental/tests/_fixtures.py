@@ -29,9 +29,9 @@ import itertools
 
 import torch
 
-from isoexec.common.context import make_sequence_context
+from isoexec.schema import make_sequence_context
 from isoexec.ops.reference import reference_table
-from isoexec.common.stack import Stack
+from isoexec.tests.incumbent.stack import Stack
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
 from isoexec.models.qwen3_6_27b_experimental import Model, import_hf

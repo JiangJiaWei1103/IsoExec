@@ -79,7 +79,7 @@ assert p.dtype is torch.float32, p.dtype
 assert torch.allclose(p.sum(-1), torch.ones(2)), p.sum(-1)
 
 # 2. The eager host's router path, which is what actually used to import vLLM.
-from isoexec.runtimes.eager.host import route_mechanics_megatron
+from isoexec.ops.moe.eager import route_mechanics_megatron
 from isoexec.schema import Mlp
 
 spec = Mlp(intermediate_size=128, num_experts=4, top_k=2, routing="softmax_renorm", activation="silu_mul")

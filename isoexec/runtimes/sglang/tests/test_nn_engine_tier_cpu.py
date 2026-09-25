@@ -1,9 +1,8 @@
 """PROOF (L0, CPU): the SGLang engine on the COMPONENT tier folds to the trainer's composition.
 
 This is the SGLang half of the model-tier move, and its acceptance test is the same one the vLLM
-half was held to (``runtimes/vllm/tests/test_nn_engine_tier_cpu.py``, whose prose explains at length
-why the comparison is against the component TRAINER and not against the Stack engine): a trainer on
-``isoexec.nn`` and an SGLang engine on ``isoexec.nn`` must state the same composition, and state it
+half was held to (``runtimes/vllm/tests/test_nn_engine_tier_cpu.py``): a trainer on ``isoexec.nn``
+and an SGLang engine on ``isoexec.nn`` must state the same composition, and state it
 for the right reason -- the same op ids, the same impl ids, the same declared inputs -- with the
 three-way diff printed rather than asserted away.
 
@@ -37,7 +36,7 @@ from __future__ import annotations
 import pytest
 
 from isoexec.checks.execution import PLACEMENT_SCOPED, records_from_tree
-from isoexec.common.vocabulary import sub_tensor_table
+from isoexec.schema import sub_tensor_table
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
 from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
@@ -49,12 +48,7 @@ from isoexec.runtimes.sglang.wrapper import (
     engine_resolution,
     gdn_core_resolution,
 )
-from isoexec.runtimes.engine_surface import ATTN, GDN_KIND, component_surface
-from isoexec.runtimes.vllm.wrapper import (
-    SLICE_IMPL,
-    lm_head_slice_sampled_rows,
-    log_softmax_rowinv_full,
-)
+from isoexec.runtimes.engine_surface import ATTN, GDN_KIND, engine_surface
 
 #: The folder the component tier builds from, spelled once.
 FOLDER = "isoexec.models.qwen3_5_35b_experimental"
@@ -101,7 +95,7 @@ def _install_sglang_seams(model) -> dict:
     assembled to look like it. The loop is the wrapper's loop: it reads ``surface.rows`` and asks no
     row which tier it came from.
     """
-    surface = component_surface(model, inventory=inventory(model), snapshot=None)
+    surface = engine_surface(model, inventory=inventory(model), snapshot=None)
     kinds: dict[str, int] = {}
     for row in surface.rows:
         kinds[row.kind] = kinds.get(row.kind, 0) + 1
@@ -113,13 +107,8 @@ def _install_sglang_seams(model) -> dict:
             row.attach_core(gdn_core_resolution(f"{row.ns}.mixer", _refuse))
         else:  # pragma: no cover -- the component tier serves no other kind, and says so by name
             raise AssertionError(row.kind)
-    from isoexec.nn import resolve as resolve_op
-
-    family = resolve_op("logprobs.log_softmax", site="lm.head.log_softmax")
-    surface.attach_head_stages(
-        lambda: engine_resolution("logprobs.lm_head_slice", SLICE_IMPL, lm_head_slice_sampled_rows),
-        lambda: engine_resolution(family.op, family.impl, log_softmax_rowinv_full),
-    )
+    # The head's two stages, through the surface -- the same call ``_bind_head_stages`` makes.
+    surface.attach_head_stages(provider=ENGINE_PROVIDER, group=None)
     return kinds
 
 
@@ -169,78 +158,56 @@ DIFFERING_OPS = frozenset({"attention.core.gqa", "logprobs.lm_head_slice"})
 # ---- how a deployment asks for the tier -----------------------------------------------------------
 
 
-def test_the_tier_is_a_deployment_declaration_and_defaults_to_the_stack():
-    """No key on the config, no component tier. Nothing here resolves one from the checkpoint.
+def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
+    """Which model a checkpoint IS is not a deployment choice; see the vLLM twin of this case.
 
-    SGLang hands a model class only ``config`` and ``quant_config``, so the declaration travels as a
-    json-model-override key exactly as ``isoexec_model_path`` and ``isoexec_run_config`` already do.
-    Absent is the incumbent, which is what every deployment says today.
+    SGLang's key still arrives the way ``isoexec_model_path`` and ``isoexec_run_config`` do -- the
+    loader ``setattr``s every json-model-override key onto the ``hf_config`` verbatim -- and it is
+    still read. It just no longer CHOOSES: it has to agree with what the checkpoint routes to.
     """
+    import json
     from types import SimpleNamespace
 
-    from isoexec.runtimes.sglang.bindings import BindingError
+    from isoexec.models import component_folder_for
+    from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
+    from isoexec.runtimes.engine_ops import BindingError
     from isoexec.runtimes.sglang.entry import COMPONENT_MODEL_KEY
     from isoexec.runtimes.sglang.wrapper import component_model_folder
 
-    assert component_model_folder(SimpleNamespace()) is None
-    assert component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: None})) is None
-    assert component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: FOLDER})) == FOLDER
+    (tmp_path / "config.json").write_text(json.dumps(TINY_MOE_HF))
+    path = str(tmp_path)
+    routed = component_folder_for(TINY_MOE_HF)
+
+    assert component_model_folder(SimpleNamespace(), path) == routed
+    assert component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: None}), path) == routed
+    assert component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: routed}), path) == routed
+    with pytest.raises(BindingError, match="two models in one run"):
+        component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: "isoexec.models.mimo_7b_experimental"}), path)
     with pytest.raises(BindingError, match=COMPONENT_MODEL_KEY):
-        component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: True}))
+        component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: True}), path)
 
 
-def test_the_deployment_posture_carries_the_folder_only_when_one_is_named(tmp_path):
-    """``entry.json_model_override_args`` is the door, and it stays shut unless a caller opens it."""
+def test_the_deployment_posture_names_no_model_folder(tmp_path):
+    """``entry.json_model_override_args`` never writes the folder key, and takes no argument for it.
+
+    It used to: the folder was a deployment declaration and this was SGLang's door for it. The
+    wrapper now routes the folder from the checkpoint it is pointed at, so a posture that restated
+    it would be a second place for one answer to be wrong. The key is still READ where a deployment
+    set it by hand (``wrapper.component_model_folder``), and refused when it disagrees.
+    """
     import json
+    from inspect import signature
 
     from isoexec.runtimes.sglang import entry
 
     (tmp_path / "config.json").write_text(json.dumps({"architectures": ["X"]}))
     cfg = incumbent_import(TINY_MOE_HF)
-    default = entry.json_model_override_args(cfg, str(tmp_path))
-    assert entry.COMPONENT_MODEL_KEY not in default
-    named = entry.json_model_override_args(cfg, str(tmp_path), component_model=FOLDER)
-    assert named[entry.COMPONENT_MODEL_KEY] == FOLDER
-    kwargs = entry._engine_kwargs_for_model({}, cfg, str(tmp_path), component_model=FOLDER)
-    assert json.loads(kwargs["json_model_override_args"])[entry.COMPONENT_MODEL_KEY] == FOLDER
-
-
-def test_a_latent_attention_checkpoint_is_refused_by_name_on_the_component_tier():
-    """``isoexec.nn`` ships no MLA component, so a checkpoint with MLA rows has no component tier.
-
-    Refused at install, naming THIS host's key -- a reader has to change the json-model-override
-    argument, not vLLM's ``additional_config`` -- and naming the missing ROW KIND rather than a flag
-    that is off. The Stack tier serves MLA on this host and keeps serving it.
-    """
-    from isoexec.runtimes.sglang.entry import COMPONENT_MODEL_KEY
-    from isoexec.runtimes.sglang.wrapper import component_tier_refusals
-
-    hybrid = incumbent_import(TINY_MOE_HF)
-    assert component_tier_refusals(hybrid, folder=FOLDER) == []
-    mla = _tiny_mla_config()
-    refusals = component_tier_refusals(mla, folder=FOLDER)
-    assert len(refusals) == 1
-    assert COMPONENT_MODEL_KEY in refusals[0] and "latent-attention" in refusals[0]
-
-
-def _tiny_mla_config():
-    """The tiny hybrid config with its first mixer replaced by a latent-attention record."""
-    import dataclasses
-
-    from isoexec.schema import MLA
-
-    cfg = incumbent_import(TINY_MOE_HF)
-    _mixer, mlp = cfg.layers[0]
-    latent = MLA(
-        num_q_heads=4,
-        q_lora_rank=16,
-        kv_lora_rank=16,
-        qk_nope_head_dim=8,
-        qk_rope_head_dim=8,
-        v_head_dim=8,
-        rope_theta=10000.0,
-    )
-    return dataclasses.replace(cfg, layers=((latent, mlp), *cfg.layers[1:]))
+    posture = entry.json_model_override_args(cfg, str(tmp_path))
+    assert entry.COMPONENT_MODEL_KEY not in posture
+    kwargs = entry._engine_kwargs_for_model({}, cfg, str(tmp_path))
+    assert entry.COMPONENT_MODEL_KEY not in json.loads(kwargs["json_model_override_args"])
+    for fn in (entry.json_model_override_args, entry._engine_kwargs_for_model):
+        assert "component_model" not in signature(fn).parameters
 
 
 # ---- what the engine owes, and that it supplied all of it -----------------------------------------
@@ -305,6 +272,7 @@ def test_ownership_does_not_leak_between_rows(arms):
     statement read back at the first, and the head's ``lm_head_slice`` -- one module-level function
     bound at every head -- is where that would have shown first.
     """
+    from isoexec.runtimes.engine_ops import SLICE_IMPL, lm_head_slice_sampled_rows
     from isoexec.runtimes.sglang.wrapper import engine_resolution as resolve_engine
 
     plain = lm_head_slice_sampled_rows
@@ -430,6 +398,7 @@ def test_the_two_engines_state_one_composition(capsys):
     should arrive as this test failing rather than as a widened expectation.
     """
     from isoexec.runtimes.vllm.bindings import PagedAttentionBinding
+    from isoexec.runtimes.vllm.wrapper import ENGINE_PROVIDER as VLLM_PROVIDER
     from isoexec.runtimes.vllm.wrapper import engine_resolution as vllm_engine_resolution
     from isoexec.runtimes.vllm.wrapper import gdn_core_resolution as vllm_gdn_core_resolution
 
@@ -437,7 +406,7 @@ def test_the_two_engines_state_one_composition(capsys):
     _install_sglang_seams(sgl)
 
     vllm = _place("engine")
-    surface = component_surface(vllm, inventory=inventory(vllm), snapshot=None)
+    surface = engine_surface(vllm, inventory=inventory(vllm), snapshot=None)
     for row in surface.rows:
         if row.kind == ATTN:
             row.attach_core(
@@ -445,13 +414,7 @@ def test_the_two_engines_state_one_composition(capsys):
             )
         else:
             row.attach_core(vllm_gdn_core_resolution(f"{row.ns}.mixer", _refuse))
-    from isoexec.nn import resolve as resolve_op
-
-    family = resolve_op("logprobs.log_softmax", site="lm.head.log_softmax")
-    surface.attach_head_stages(
-        lambda: vllm_engine_resolution("logprobs.lm_head_slice", SLICE_IMPL, lm_head_slice_sampled_rows),
-        lambda: vllm_engine_resolution(family.op, family.impl, log_softmax_rowinv_full),
-    )
+    surface.attach_head_stages(provider=VLLM_PROVIDER, group=None)
 
     left, right = _composition(vllm), _composition(sgl)
     only_vllm, only_sglang = sorted(set(left) - set(right)), sorted(set(right) - set(left))
@@ -462,35 +425,3 @@ def test_the_two_engines_state_one_composition(capsys):
             f"only_vllm={only_vllm} only_sglang={only_sglang} differing={differing}"
         )
     assert not only_vllm and not only_sglang and not differing, (only_vllm, only_sglang, differing)
-
-
-# ---- why the tiers do not agree, as a number -----------------------------------------------------
-
-
-def test_the_stack_engine_table_carries_ops_this_model_never_resolves(arms, cfg, capsys):
-    """The measured cause of the tier gap on THIS host: a whole-host table states ops no site has.
-
-    Not a defect of either tier: a table describes what the HOST can serve and a tree describes what
-    the MODEL resolved. It is why a component trainer and a Stack SGLang engine cannot hand-shake,
-    and therefore why flipping one side of the fleet without the other would fail loudly.
-    """
-    from isoexec.ops.reference import reference_table
-    from isoexec.runtimes.sglang.wrapper import engine_op_table
-
-    _trainer, engine = arms
-    table = engine_op_table(cfg, reference_table())
-    left = {
-        op
-        for op_id in table.op_ids()
-        for op in (op_id, *table[op_id].owns)
-        if op not in PLACEMENT_SCOPED
-    }
-    right = set(_composition(engine))
-    only_stack, only_component = sorted(left - right), sorted(right - left)
-    with capsys.disabled():
-        print(
-            f"  Stack SGLang table {len(left)} ops vs component SGLang engine {len(right)} ops: "
-            f"only_stack={only_stack} only_component={only_component}"
-        )
-    assert only_stack, "the table carried no op this model leaves unresolved; the tier gap is elsewhere"
-    assert not only_component, only_component

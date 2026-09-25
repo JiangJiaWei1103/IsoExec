@@ -133,7 +133,7 @@ def test_register_plugin_initializes_no_cuda():
     """
     probe = (
         "import os, torch\n"
-        "from isoexec.runtimes.eager.host import TRAINER_ENV\n"
+        "from isoexec.runtimes.trainer_installs import TRAINER_ENV\n"
         "for k, v in TRAINER_ENV.items(): os.environ.setdefault(k, v)\n"
         "os.environ['ISOEXEC'] = '1'\n"
         "assert os.environ.get('ISOEXEC_GDN') == '1', os.environ.get('ISOEXEC_GDN')\n"

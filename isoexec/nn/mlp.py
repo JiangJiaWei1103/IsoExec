@@ -23,9 +23,8 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..common.vocabulary import torch_dtype
-from ..schema import Placement, SequenceContext, ShardAxis, col, row
-from . import _resolve, _seams
+from ..schema import Placement, SequenceContext, ShardAxis, col, row, torch_dtype
+from . import _resolve
 from .component import Component
 
 #: Family policy, not an argument: both fc1 projections and the fc2 are held bf16.
@@ -62,6 +61,16 @@ class MLP(Component):
         }
     )
     SLOTS = tuple(SLOT_OPS)
+
+    #: PER TOKEN, so a context-parallel cut changes nothing this kind computes. Every stage here --
+    #: the gate/up projections, the activation, and the fixed-tree K reduction of the down projection
+    #: -- is a function of ONE token's row, so the rows this rank holds after the cut are exactly the
+    #: rows it would have computed for them at cp=1, and there is no seam to build. That is a real
+    #: statement and not a waiver of :attr:`~isoexec.nn.Component.CONTEXT_PARALLEL`: the stage whose
+    #: result is NOT a function of one row is attention, and that is where the gather lives
+    #: (``nn/attention.py``). A kind whose arithmetic does cross tokens inherits ``None`` and refuses
+    #: -- ``GDN``'s recurrence and ``MoE``'s dispatch each say so in their own words.
+    CONTEXT_PARALLEL = "per token: every stage is a function of one row, so a CP cut moves no arithmetic"
 
     def __init__(
         self,
@@ -107,8 +116,9 @@ class MLP(Component):
         site = self.site
         # gate and up are COLUMN-parallel: ONE tp_copy for both, so autograd accumulates the two
         # partial input gradients before the single backward tree rather than folding two trees.
-        self.slots.tp_copy = _seams.tp_copy(placement, site=site)
-        self.slots.row_parallel = _seams.row_parallel(placement, site=site)
+        seams = self.seams
+        self.slots.tp_copy = seams.tp_copy()
+        self.slots.row_parallel = seams.row_parallel()
         self.slots.mm = _resolve.resolve("mm", site=f"{site}.fc1")
         # No inputs on `act`: the activation is not a value handed to the callable, it is which
         # callable this is, which `(impl, version)` already says. The constructor validated it

@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import OpBinding
+from ..binding import ReferenceBinding
 from ...schema import Mlp
 from ..mlp.reference import ref_silu_mul
 from ..mm.reference import ref_mm
@@ -110,15 +110,15 @@ def ref_combine(routed: ExpertOutputs, shared: torch.Tensor | None) -> torch.Ten
     return acc
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, OpBinding]:
+def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """This family's contribution to ``ops/reference.py::reference_table``."""
     del plan
     return {
-        "moe.route_score": OpBinding(ref_route_score, "ref.router_gemm_fp32"),
-        "moe.route_mechanics": OpBinding(ref_route_mechanics, "ref.stable_topk_softmax"),
-        "moe.expert_mlp": OpBinding(ref_expert_mlp, "ref.experts"),
-        "moe.shared_expert": OpBinding(ref_shared_expert, "ref.shared"),
-        "moe.combine": OpBinding(ref_combine, "ref.k_order_combine"),
+        "moe.route_score": ReferenceBinding(ref_route_score, "ref.router_gemm_fp32"),
+        "moe.route_mechanics": ReferenceBinding(ref_route_mechanics, "ref.stable_topk_softmax"),
+        "moe.expert_mlp": ReferenceBinding(ref_expert_mlp, "ref.experts"),
+        "moe.shared_expert": ReferenceBinding(ref_shared_expert, "ref.shared"),
+        "moe.combine": ReferenceBinding(ref_combine, "ref.k_order_combine"),
     }
 
 

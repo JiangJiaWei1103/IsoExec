@@ -30,11 +30,17 @@ import sys
 
 import pytest
 
-from isoexec.core.bindings import OpBinding
+from isoexec.ops.binding import ReferenceBinding
 from isoexec.core.registry_build import build_registry
 from isoexec.ops import reference as ops_reference
 from isoexec.ops.collectives.reference import REF_LEAF_DTYPE, REF_LEAVES
-from isoexec.ops.reference import REFERENCE_FAMILIES, ReferencePlan, family_bindings, reference_table
+from isoexec.ops.reference import (
+    REFERENCE_FAMILIES,
+    ReferencePlan,
+    family_bindings,
+    reference_bindings,
+    reference_table,
+)
 
 #: Every op id the reference arm states, written out rather than read off the table it is checking.
 #: A table that silently lost an op id would otherwise agree with itself: ``common/linear.py``'s
@@ -89,7 +95,7 @@ def test_every_family_answers_the_one_call_shape():
         entries = family_bindings(family, plan)
         assert entries, f"ops/{family}/reference.py states no op id"
         for op, binding in entries.items():
-            assert isinstance(binding, OpBinding), f"{family} bound {op!r} to {type(binding).__name__}"
+            assert isinstance(binding, ReferenceBinding), f"{family} bound {op!r} to {type(binding).__name__}"
             assert op not in seen, f"{op!r} claimed by both {seen[op]} and {family}"
             seen[op] = family
     assert frozenset(seen) == V1_OP_IDS
@@ -127,14 +133,50 @@ def test_gdn_core_owns_the_steps_it_computes_in_kernel():
         assert owned not in table, f"{owned!r} is owned by gdn.core and must not also be bound"
 
 
-def test_the_leaf_plan_is_the_callers_and_is_pinned_on_the_binding():
-    """A reference table built for one leaf plan must not answer for another, so the plan it was
-    built with is recorded on the binding rather than implied by the callable."""
-    default = reference_table()["collectives.row_parallel"]
-    assert dict(default.pins) == {"leaves": REF_LEAVES, "leaf_dtype": REF_LEAF_DTYPE}
-    other = reference_table(leaves=4, leaf_dtype="fp32")["collectives.row_parallel"]
-    assert dict(other.pins) == {"leaves": 4, "leaf_dtype": "fp32"}
+def test_the_leaf_plan_is_the_callers_and_is_declared_on_the_binding():
+    """A reference built for one leaf plan must not answer for another, so the plan it was built
+    with is recorded on the binding rather than implied by the callable.
+
+    Asked of :func:`reference_bindings`, which is what the ARM states -- a mapping of op id to the
+    carrier ``ops/binding.py`` owns. ``reference_table`` converts those to the host table's
+    ``OpBinding`` for the tiers still on the Stack, and :func:`test_the_stack_adapter_carries_every_field`
+    is where that conversion is checked.
+    """
+    default = reference_bindings(ReferencePlan())["collectives.row_parallel"]
+    assert dict(default.declares) == {"leaves": REF_LEAVES, "leaf_dtype": REF_LEAF_DTYPE}
+    other = reference_bindings(ReferencePlan(leaves=4, leaf_dtype="fp32"))["collectives.row_parallel"]
+    assert dict(other.declares) == {"leaves": 4, "leaf_dtype": "fp32"}
     assert other.fn is not default.fn
+
+
+def test_the_stack_adapter_carries_every_field():
+    """``reference_table`` is the ONE boundary that names ``OpTable``, and it must lose nothing.
+
+    The reference arm states :class:`ReferenceBinding`; the tiers still on the Stack -- ``common/``,
+    ``runtimes/eager``, ``runtimes/fsdp*`` and the L0/L1 fixtures that build an incumbent to compare
+    against -- look their ops up in a flat ``OpTable``. So the arm converts at the moment they ask,
+    and this is the assertion that the conversion is a change of carrier and not of content: the same
+    callable, the same impl id, the same owned set, and ``declares`` arriving under the host table's
+    name for it, ``pins``.
+
+    The callable is compared by qualified name and not by identity, because one family legitimately
+    builds a fresh closure per call: ``ops/collectives/reference.py::ref_row_parallel`` closes over
+    the leaf plan it was asked for, so two builds of one plan are two equal functions and not one
+    object. Every other entry is a module-level function, and the test below pins identity on one.
+    """
+    bound = reference_bindings(ReferencePlan())
+    table = reference_table()
+    assert frozenset(table.op_ids()) == frozenset(bound)
+    for op, b in bound.items():
+        entry = table[op]
+        assert entry.fn.__qualname__ == b.fn.__qualname__ and entry.impl_id == b.impl_id
+        assert dict(entry.owns) == dict(b.owns)
+        assert dict(entry.pins) == dict(b.declares)
+
+
+def test_the_adapter_rebinds_the_same_object():
+    """It re-CARRIES the family's callable; it does not wrap it. One entry is enough to say so."""
+    assert reference_table()["mm"].fn is reference_bindings(ReferencePlan())["mm"].fn
 
 
 @pytest.mark.parametrize(
@@ -150,8 +192,8 @@ def test_the_leaf_plan_is_the_callers_and_is_pinned_on_the_binding():
 def test_a_stated_norm_convention_selects_its_own_implementation(op, convention, impl):
     """A convention SELECTS. ``rms`` and ``rms_zero_centered`` read the same gamma bytes two ways,
     so which one a site runs is a lookup and never a flag on one function."""
-    binding = reference_table(conventions={op: convention})[op]
-    assert binding.impl_id == impl and binding.pins["convention"] == convention
+    binding = reference_bindings(ReferencePlan(conventions={op: convention}))[op]
+    assert binding.impl_id == impl and binding.declares["convention"] == convention
 
 
 @pytest.mark.parametrize(
@@ -183,7 +225,7 @@ def test_two_families_claiming_one_op_id_refuse(monkeypatch):
 
     def collide(family, plan):
         if family == "mlp":
-            return {"mm": OpBinding(lambda x, w: x, "ref.not_mm")}
+            return {"mm": ReferenceBinding(lambda x, w: x, "ref.not_mm")}
         return family_bindings(family, plan)
 
     monkeypatch.setattr(ops_reference, "family_bindings", collide)
@@ -196,7 +238,7 @@ _IMPORT_PROBE = """
 import sys
 import isoexec.ops.reference
 leaked = sorted(m for m in sys.modules if m.split(".")[:2] in (["isoexec", "ops"], ["isoexec", "core"])
-                and m not in ("isoexec.ops", "isoexec.ops.reference", "isoexec.core", "isoexec.core.bindings"))
+                and m not in ("isoexec.ops", "isoexec.ops.reference", "isoexec.ops.binding"))
 print("PULLED:" + ",".join(leaked))
 """
 

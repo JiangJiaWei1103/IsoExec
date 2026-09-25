@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ...core.registry import ImplSpec
+from ...core.registry import ANY, ImplSpec
 from .._dispatch import family_impls
 
 if TYPE_CHECKING:  # never executed: it names what the lazy ``__getattr__`` below otherwise hides.
@@ -64,6 +64,38 @@ _TWIN = "attention.varlen_ns1"
 #: The family's own declarations, written here. The rope seam's are appended by ``__getattr__``.
 _CORE: tuple[ImplSpec, ...] = (
     ImplSpec(op="attention.core.mla", impl_id="fa3_absorbed_ns1", version=1, supported_archs=_SM90),
+    # The SM90 deterministic absorbed kernel under `mla_sm90/`. Declared HERE, with the family, and
+    # not in `mla_sm90/spec.py`: a declaration that sits beside the kernel and is reached by nothing
+    # is the dead-code shape the pre-refactor `ops/mla/mla_sm90/_register.py` had, where the impl id
+    # was written down for a registry no family listed. `mla_sm90/spec.py` keeps the kernel's own
+    # numbers (`PAGE`, `HAZARDS`); the registry entry is the family's.
+    #
+    # NO `twin_class`, deliberately. The SEG-tree program is a DIFFERENT rounding schedule from
+    # `fa3_absorbed_ns1`: FA3 gets determinism by serialising the KV reduction (`num_splits=1`),
+    # this kernel gets it from a fixed balanced merge tree over page-sized tiles anchored at key 0,
+    # so a row is a function of (logical position, KV bits, deployment constants) and not of the
+    # split count. The two agree to tolerance, never to bits, and a twin class asserted here would
+    # be a claim `TWIN_PROOFS` names no battery for. It is a class of one.
+    #
+    # `seg_tokens` is the ONE declared input, and it is declared because it CHANGES THE BITS: it is
+    # the segment size the merge tree is built over, so the trainer and the engine must supply the
+    # same value or their rows differ. Declaring it is what puts it in the execution digest
+    # (`checks/execution._digested_inputs` keeps exactly the keys an impl declares), which turns a
+    # trainer/engine disagreement into a handshake refusal instead of a silent divergence at step N.
+    #
+    # Deliberately NOT declared, each for the reason this module already gives for `NUM_SPLITS`:
+    # `num_splits` (split/grid/SM-part choices are execution, and the battery's `exec_override`
+    # relation proves them free of the bits), `kv_dtype` (the module constant `KV_DTYPE` above, read
+    # by the kernel) and `page_size` (`mla_sm90.spec.PAGE`, beside the kernel). The pre-refactor
+    # declaration pinned the last two as bare literals; `ImplSpec` now refuses a bare literal
+    # outright, for exactly the reason those two are constants and not a caller's to choose.
+    ImplSpec(
+        op="attention.core.mla",
+        impl_id="sm90_absorbed_segtree",
+        version=1,
+        supported_archs=_SM90,
+        inputs={"seg_tokens": ANY},
+    ),
     ImplSpec(
         op="attention.core.gqa",
         impl_id="varlen_custom",

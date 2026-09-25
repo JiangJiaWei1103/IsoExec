@@ -52,7 +52,7 @@ class WeightUpdate:
 
     def __init__(self, model, *, version: str, layout: str = "local", destination=_IN_PROCESS):
         from ..api import names
-        from ..common.vocabulary import ties_for
+        from ..schema import ties_for
         from .native_weight_sync import emits_under_ties
 
         if layout not in ("local", "full"):

@@ -26,8 +26,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..common.vocabulary import torch_dtype
-from ..schema import Placement, ShardAxis, replicated
+from ..schema import Placement, ShardAxis, replicated, torch_dtype
 from . import _resolve
 from .component import Component
 
@@ -58,6 +57,12 @@ class RMSNorm(Component):
     """
 
     SLOTS = ("norm",)
+
+    #: PER TOKEN: the normalization reduces over the HIDDEN width of one row and over nothing else,
+    #: so a context-parallel cut hands this rank a subset of the rows and each one normalizes to the
+    #: bits it would have at cp=1. See ``nn/mlp.py`` for why a statement of this shape is a form and
+    #: not a waiver.
+    CONTEXT_PARALLEL = "per token: the reduction is over one row's hidden width, never across tokens"
 
     def __init__(
         self,

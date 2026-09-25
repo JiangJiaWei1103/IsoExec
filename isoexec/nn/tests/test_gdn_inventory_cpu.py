@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.common.state import gdn_state_specs
-from isoexec.common.vocabulary import gdn_vocabulary
+from isoexec.schema import gdn_state_specs
+from isoexec.schema import gdn_vocabulary
 from isoexec.nn import inventory
 from isoexec.nn.gdn import GDN
 from isoexec.schema import col, replicated, row

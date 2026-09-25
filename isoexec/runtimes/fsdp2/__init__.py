@@ -7,7 +7,7 @@ reduction. thd packing is native (``positions_fn``); recompute re-enters with ``
 under ``torch.utils.checkpoint`` with the composition fingerprint asserted on re-entry; backward is the
 eager-VJP tier; the weight-sync boundary is an explicit FSDP2 unshard feeding ``sync/weights.py``.
 
-Importing this package has no side effects (A20): ``runtimes.eager.host.install_trainer_kernels`` is the
+Importing this package has no side effects (A20): ``runtimes.trainer_installs.install_trainer_kernels`` is the
 explicit process-wide install, ``fully_shard`` is applied by the host's build / ``apply_fsdp2``.
 The torchtitan packaging (``titan.py``) is import-guarded: torchtitan is an optional extra.
 """
@@ -20,7 +20,6 @@ from .host import (
     broadcast_buffers,
     composition_fingerprint,
     default_run_config,
-    fsdp2_trainer_op_table,
     placement_from_mesh,
     sequence_context,
     sync_weights,
@@ -35,7 +34,6 @@ __all__ = [
     "broadcast_buffers",
     "composition_fingerprint",
     "default_run_config",
-    "fsdp2_trainer_op_table",
     "placement_from_mesh",
     "sequence_context",
     "sync_weights",

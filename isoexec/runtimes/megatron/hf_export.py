@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from ...common.vocabulary import sub_tensor_table, torch_dtype
+from ...schema import sub_tensor_table, torch_dtype
 from ...models.qwen3_5_35b_a3b.weights import (
     ONES_TO_ZERO_CENTERED,
 )
@@ -151,12 +151,10 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, cfg: ModelConfig, s
 
     ``cfg`` is the CARRIER ``ModelConfig`` the host was installed with -- the one that declares this
     family's HF packing layout -- and it is a parameter rather than ``model.cfg`` because that
-    attribute is the one thing the two model tiers do NOT agree about. A ``common.Stack`` holds the
-    carrier there; an ``isoexec.nn`` model holds its FAMILY config, which has no layer table and no
-    dialect map, so reading it here raised ``AttributeError`` on a component-tier export. The host
-    that built the model holds the carrier on both tiers -- it is
-    ``runtimes/megatron/host.StageSurface.cfg``, stated per tier by the two stage-surface adapters
-    -- so the caller passes it and nothing here asks which tier it was handed.
+    attribute is not it: an ``isoexec.nn`` model holds its FAMILY config there, which has no layer
+    table and no dialect map, so reading it here raises ``AttributeError``. The host that built the
+    model holds the carrier, as ``runtimes/megatron/host.StageSurface.cfg``, so the caller passes it
+    from there.
     """
     from safetensors.torch import save_file
 

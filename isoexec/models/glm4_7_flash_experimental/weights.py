@@ -26,7 +26,7 @@ SHARP EDGES (the numbers below protect bits; read before touching any of them)
    the other shifts every normalized activation by a factor the weights do not carry and diverges
    slowly. The convention is the parameter's identity and travels with its owner --
    ``isoexec.nn.RMSNorm(convention="rms")`` for the row norms and
-   ``mla.LatentAttention(norm_convention="rms")`` for the two latent norms -- and is checked against
+   ``nn.LatentAttention(norm_convention="rms")`` for the two latent norms -- and is checked against
    the resolved kernel's own declaration at placement. A value transform here would be the SECOND
    place the fact lives.
 2. THE ROUTER'S CORRECTION BIAS IS A SYNCED BUFFER, NOT A PARAMETER, AND IT IS fp32.
@@ -68,10 +68,9 @@ from functools import lru_cache
 
 from torch import nn
 
-from ...nn import MLP, MoE
+from ...nn import MLP, LatentAttention, MoE
 from ...schema import DialectMap
 from ..dialect import DialectError
-from .mla import LatentAttention
 from .model import Model
 
 HF_DIALECT_NAME = "hf_glm4_7_flash"

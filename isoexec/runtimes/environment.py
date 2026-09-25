@@ -4,7 +4,7 @@ import os
 
 def resolved_environment(model_path: str) -> dict[str, str]:
     from isoexec.core.flags import FLAGS
-    from isoexec.runtimes.eager.host import TRAINER_ENV
+    from isoexec.runtimes.trainer_installs import TRAINER_ENV
 
     env = dict(TRAINER_ENV)
     env.update({flag.name: os.environ[flag.name] for flag in FLAGS if flag.name in os.environ})

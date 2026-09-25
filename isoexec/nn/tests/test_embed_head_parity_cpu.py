@@ -21,7 +21,7 @@ from torch import nn
 
 from isoexec.ops.logprobs.reference import ref_lm_head_slice, ref_log_softmax
 from isoexec.ops.reference import reference_table
-from isoexec.common.stack import Stack
+from isoexec.tests.incumbent.stack import Stack
 from isoexec.nn._slots import UnfilledSlotError
 
 from . import _moe_fixtures as F

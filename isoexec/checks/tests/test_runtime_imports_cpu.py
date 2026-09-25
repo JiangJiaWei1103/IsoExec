@@ -62,23 +62,30 @@ def test_the_real_tree_scan_actually_visits_files():
 
 
 def test_tree_is_clean():
-    """Every runtime import under ops/ and common/ is classified, and nothing is stale."""
+    """Every runtime import under a scanned tier is classified, and nothing is stale."""
     assert len(_scanned()) >= MIN_SCANNED, _DEAD_SCAN
     failures = ri.check()
     assert not failures, "\n\n".join(failures)
 
 
-def test_common_has_no_runtime_imports_at_all():
-    """common/ is held at zero. No exemption may ever soften this."""
-    assert [rel for _, rel in ri._walk_py(ri.ISOEXEC_DIR, ("common",), ())], "common/ scanned no files"
-    violations = ri.scan(roots=("common",), files=())
-    assert violations == [], "isoexec/common/ must not import a runtime:\n" + "\n".join(str(v) for v in violations)
+def test_the_zero_exemption_roots_have_no_runtime_imports_at_all():
+    """``core/``, ``nn/`` and ``schema/`` are held at zero. No exemption may ever soften this.
+
+    It was ``common/`` alone while that package was the model-composition tier. The package is gone
+    and the property went to the tiers that took its place, which is a strictly wider claim: it is
+    what makes "importing ``isoexec.nn`` imports no runtime" a free theorem rather than an audit.
+    """
+    for root in ri.ZERO_EXEMPTION_ROOTS:
+        assert [rel for _, rel in ri._walk_py(ri.ISOEXEC_DIR, (root,), ())], f"{root}/ scanned no files"
+        violations = ri.scan(roots=(root,), files=())
+        assert violations == [], f"{root}/ must not import a runtime:\n" + "\n".join(str(v) for v in violations)
 
 
-def test_common_carries_no_exemptions():
+def test_the_zero_exemption_roots_carry_no_exemptions():
     assert ri.load_exemptions(), "the exemption ledger is empty; this loop asserts nothing"
     for ex in ri.load_exemptions():
-        assert not ex.path.startswith("common/"), f"common/ must stay exemption-free, found: {ex}"
+        for root in ri.ZERO_EXEMPTION_ROOTS:
+            assert not ex.path.startswith(f"{root}/"), f"{root}/ must stay exemption-free, found: {ex}"
 
 
 def test_every_exemption_names_an_existing_file():
@@ -155,9 +162,9 @@ def _run_lint_against(tmp_root: str, exemptions_path: str) -> list[str]:
 
 @pytest.fixture()
 def sandbox(tmp_path):
-    """A miniature isoexec tree: ops/ + common/ + a copy of the real ledger."""
+    """A miniature isoexec tree: ops/ + core/ + a copy of the real ledger."""
     (tmp_path / "ops").mkdir()
-    (tmp_path / "common").mkdir()
+    (tmp_path / "core").mkdir()
     (tmp_path / "ops" / "real.py").write_text("from vllm.device_allocator.cumem import CuMemAllocator\n")
     ledger = tmp_path / "ledger.json"
     ledger.write_text(
@@ -190,11 +197,11 @@ def test_a_new_runtime_import_fails(sandbox):
     assert any("NEW RUNTIME IMPORT" in f and "ops/fresh.py" in f for f in failures), failures
 
 
-def test_a_new_runtime_import_in_common_fails(sandbox):
+def test_a_new_runtime_import_in_a_zero_exemption_root_fails(sandbox):
     root, ledger = sandbox
-    (root / "common" / "fresh.py").write_text("import megatron.core\n")
+    (root / "core" / "fresh.py").write_text("import megatron.core\n")
     failures = _run_lint_against(str(root), ledger)
-    assert any("NEW RUNTIME IMPORT" in f and "common/fresh.py" in f for f in failures), failures
+    assert any("NEW RUNTIME IMPORT" in f and "core/fresh.py" in f for f in failures), failures
 
 
 def test_removing_a_violation_without_updating_the_ledger_fails(sandbox):
@@ -205,18 +212,18 @@ def test_removing_a_violation_without_updating_the_ledger_fails(sandbox):
     assert any("STALE EXEMPTION" in f and "ops/real.py" in f for f in failures), failures
 
 
-def test_an_exemption_under_common_is_refused(sandbox):
+def test_an_exemption_under_a_zero_exemption_root_is_refused(sandbox):
     root, ledger = sandbox
     data = json.loads(open(ledger).read())
     data["exemptions"].append(
         {
-            "path": "common/sneaky.py",
+            "path": "core/sneaky.py",
             "prefix": "vllm",
             "category": "c",
             "reason": "trying to smuggle a runtime import into the clean root, which must not be possible",
         }
     )
-    (root / "common" / "sneaky.py").write_text("import vllm\n")
+    (root / "core" / "sneaky.py").write_text("import vllm\n")
     open(ledger, "w").write(json.dumps(data))
     failures = _run_lint_against(str(root), ledger)
     assert any("FORBIDDEN EXEMPTION" in f for f in failures), failures
@@ -242,16 +249,16 @@ def test_module_runs_as_a_script():
 
 
 # ---------------------------------------------------------------------------------------------
-# module layering: common/ must not import from ops/
+# module layering: core/ must not import from ops/
 # ---------------------------------------------------------------------------------------------
 
 
-def test_common_does_not_import_ops():
-    """The live property. ``common/`` is the model-composition tier; ``ops/`` is the
+def test_core_does_not_import_ops():
+    """The live property. ``isoexec/tests/incumbent/`` is the model-composition tier; ``ops/`` is the
     op-implementation and registry tier, and the dependency runs one way only."""
     assert len(_scanned()) >= MIN_SCANNED, _DEAD_SCAN
     violations = ri.scan_layering()
-    assert violations == [], "isoexec/common/ must not import from isoexec/ops/:\n" + "\n".join(
+    assert violations == [], "isoexec/tests/incumbent/ must not import from isoexec/ops/:\n" + "\n".join(
         str(v) for v in violations
     )
 
@@ -265,27 +272,27 @@ def test_the_whole_tree_check_covers_layering():
 @pytest.mark.parametrize(
     "path, source, where",
     [
-        # the shape that actually occurred: common/moe/layer.py reaching for the packer. It is why
+        # the shape that actually occurred: a composition module reaching for the packer. It is why
         # `MoE.expert_views` is a hook the packer INSTALLS rather than a module the layer imports.
-        ("common/moe/layer.py", "from ...ops.moe.moe_sm90 import packed_experts as _pack\n", "relative"),
+        ("core/moe/layer.py", "from ...ops.moe.moe_sm90 import packed_experts as _pack\n", "relative"),
         # ... and every way round it
-        ("common/moe/layer.py", "import isoexec.ops.moe.moe_sm90.packed_experts\n", "absolute"),
+        ("core/moe/layer.py", "import isoexec.ops.moe.moe_sm90.packed_experts\n", "absolute"),
         (
-            "common/moe/layer.py",
+            "core/moe/layer.py",
             "from isoexec.ops.moe.moe_sm90 import packed_experts\n",
             "absolute from",
         ),
-        ("common/x.py", "def f():\n    from ..ops.moe.moe_sm90 import packed_experts\n", "function-local"),
+        ("core/x.py", "def f():\n    from ..ops.moe.moe_sm90 import packed_experts\n", "function-local"),
         (
-            "common/x.py",
+            "core/x.py",
             "import importlib\n\n\ndef f():\n    return importlib.import_module("
             '"isoexec.ops.moe.moe_sm90.packed_experts")\n',
             "importlib",
         ),
     ],
 )
-def test_a_common_to_ops_import_fails(sandbox, path, source, where):
-    """ACCEPTANCE: adding a ``common/ -> ops/`` import must fail the lint, however it is written.
+def test_a_core_to_ops_import_fails(sandbox, path, source, where):
+    """ACCEPTANCE: adding a ``isoexec/tests/incumbent/ -> ops/`` import must fail the lint, however it is written.
 
     A layering rule an inner function or a string literal can walk around is not a rule.
     """
@@ -298,22 +305,22 @@ def test_a_common_to_ops_import_fails(sandbox, path, source, where):
 
 
 def test_the_permitted_direction_is_permitted(sandbox):
-    """``ops -> common`` is the whole point of the rule: it must stay legal, both spellings."""
+    """``ops -> core`` is the whole point of the rule: it must stay legal, both spellings."""
     root, ledger = sandbox
     (root / "ops" / "moe").mkdir(parents=True)
     (root / "ops" / "moe" / "w.py").write_text(
-        "from ...common.vocabulary import LogicalTensor\n"
-        "from isoexec.common.moe.layer import MoE\n"
+        "from ...core.linear import packed_view\n"
+        "from isoexec.core.bindings import OpBinding\n"
     )
     assert _run_lint_against(str(root), ledger) == []
 
 
-def test_within_common_relative_imports_are_not_violations(sandbox):
+def test_within_core_relative_imports_are_not_violations(sandbox):
     """The check resolves relative imports against the importing file's package; a sibling or a
-    parent inside ``common/`` must not be mistaken for a cross-root one."""
+    parent inside ``isoexec/tests/incumbent/`` must not be mistaken for a cross-root one."""
     root, ledger = sandbox
-    (root / "common" / "moe").mkdir(parents=True)
-    (root / "common" / "moe" / "layer.py").write_text(
+    (root / "core" / "moe").mkdir(parents=True)
+    (root / "core" / "moe" / "layer.py").write_text(
         "from . import routing\n"
         "from ..bindings import OpTable\n"
         "from ...schema import ModelConfig\n"  # up to the isoexec package: a different root, allowed
@@ -325,11 +332,11 @@ def test_layering_has_no_exemption_mechanism(sandbox):
     """The runtime rule has a ledger; this one does not, on purpose. An entry naming the import
     must not silence it -- it is refused as a forbidden exemption AND the import still fails."""
     root, ledger = sandbox
-    (root / "common" / "sneaky.py").write_text("from ..ops.moe.moe_sm90 import packed_experts\n")
+    (root / "core" / "sneaky.py").write_text("from ..ops.moe.moe_sm90 import packed_experts\n")
     data = json.loads(open(ledger).read())
     data["exemptions"].append(
         {
-            "path": "common/sneaky.py",
+            "path": "core/sneaky.py",
             "prefix": "isoexec.ops",
             "category": "c",
             "reason": "an attempt to buy an exemption for the layering rule, which has no such thing",
@@ -342,7 +349,7 @@ def test_layering_has_no_exemption_mechanism(sandbox):
 
 def test_cli_exits_nonzero_on_a_layering_violation(sandbox, monkeypatch):
     root, ledger = sandbox
-    (root / "common" / "fresh.py").write_text("from ..ops.moe.moe_sm90 import packed_experts\n")
+    (root / "core" / "fresh.py").write_text("from ..ops.moe.moe_sm90 import packed_experts\n")
     monkeypatch.setattr(ri, "ISOEXEC_DIR", str(root))
     monkeypatch.setattr(ri, "EXEMPTIONS_PATH", ledger)
     assert ri.main([]) == 1

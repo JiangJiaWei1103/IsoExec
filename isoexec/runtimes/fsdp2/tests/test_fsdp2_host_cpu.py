@@ -47,7 +47,11 @@ def test_build_refuses_recompute_span_gt_1_before_any_work() -> None:
     ``Fsdp2InstallError``.
     """
     with pytest.raises(Fsdp2InstallError) as e:
-        _build_fsdp2_model(None, None, None, leaves=8, weights=None, device=None, recompute_span=2)
+        # component_model=None is deliberate and is part of the claim: the refusal must precede
+        # anything that reads the model.
+        _build_fsdp2_model(
+            None, None, None, leaves=8, weights=None, device=None, recompute_span=2, component_model=None
+        )
     assert "recompute_span=2" in str(e.value)
     assert "PRE_BACKWARD" in str(e.value)
 

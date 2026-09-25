@@ -114,14 +114,23 @@ def accelerator_provider(op: str) -> str | None:
 
 @lru_cache(maxsize=1)
 def _reference():
-    """The plain-torch bindings, built once. ``ops/reference.py`` is pure and stateless."""
-    from ..ops.reference import reference_table
+    """The plain-torch bindings, built once. ``ops/reference.py`` is pure and stateless.
 
-    return reference_table()
+    ``reference_bindings`` and not ``reference_table``: what this tier needs is a mapping of op id
+    to the family's own :class:`~isoexec.ops.binding.ReferenceBinding`, and an ``OpTable`` is the
+    HOST TABLE's type -- the flat mapping a ``common/Stack`` module looks its ops up in, with a
+    single-ownership invariant and a ``require`` lookup a component has no use for. Taking the table
+    made this tier a consumer of ``core/bindings.py``, the carrier the refactor exists to delete,
+    for a ``dict`` with a nicer ``__getitem__``. ``ops/reference.py::reference_table`` still builds
+    one, by conversion, for the tiers still on the Stack.
+    """
+    from ..ops.reference import ReferencePlan, reference_bindings
+
+    return reference_bindings(ReferencePlan())
 
 
 def reference_binding(op: str, *, site: str, convention: str | None = None):
-    """The ``OpBinding`` the reference arm declares for ``op``, in ``convention`` when one is asked for.
+    """The :class:`~isoexec.ops.binding.ReferenceBinding` the arm declares for ``op``, in ``convention``.
 
     A convention SELECTS. ``ops/norms/reference.py`` states one implementation per convention under
     a norm op id -- ``ref_rms`` and ``ref_rms_zero_centered`` are two functions of the same gamma
@@ -148,22 +157,47 @@ def reference_binding(op: str, *, site: str, convention: str | None = None):
                 f"states is a different function, not a fallback to the one that is bound."
             )
         return variants[convention]
-    table = _reference()
-    if op not in table:
-        raise OpResolutionError(f"{site}: no reference binding for op id {op!r} (bound: {table.op_ids()})")
-    return table[op]
+    bound = _reference()
+    if op not in bound:
+        raise OpResolutionError(f"{site}: no reference binding for op id {op!r} (bound: {tuple(sorted(bound))})")
+    return bound[op]
+
+
+def _binding_declares_convention(binding, op: str, convention: str, *, site: str) -> None:
+    """The reference arm's post-condition: the SELECTED binding declares ``convention`` itself.
+
+    Asked of the BINDING, which is the whole point. It used to be asked of
+    ``common/norms.py::check_convention``, whose signature takes an ``OpTable`` and reads one entry
+    out of it -- so this tier wrapped the single binding it was already holding in a throwaway
+    ``OpTable({op: binding})`` to satisfy a shape, importing the package it replaces and the carrier
+    the refactor exists to delete in order to compare one string against another. Two sentences were
+    hiding in one function. ``common/``'s is a CONSTRUCTION-TIME guard over a flat table nobody
+    selected from, where "this op is unbound" is a legitimate pass; this one is the post-condition of
+    a selection that already refused an unknown convention by name, so an absent declaration here is
+    a binding that states nothing, not a table with a hole in it. They are stated separately now,
+    each where its mechanism is, and ``common/norms.py`` is untouched for its own four callers.
+
+    The refusal is the same one, in the same words, for the same reason: ``rms`` weights read by an
+    ``rms_zero_centered`` kernel is the +-1 checkpoint-mapping bug class, which produces plausible
+    numbers and so has to refuse at construction rather than diverge at step 300.
+    """
+    declared = binding.declares.get("convention") if binding.declares else None
+    if declared is not None and declared != convention:
+        raise OpResolutionError(
+            f"{site}: {op}: binding convention {declared!r} != model convention {convention!r}"
+        )
 
 
 def _declaration_admits_convention(op: str, impl: str, convention: str, *, site: str) -> None:
     """The accelerator arm's post-condition: the SELECTED impl's own declaration states ``convention``.
 
-    ``check_convention`` is what the reference arm runs, and it compares the constructor's value
-    against the binding's pin. There is no pin on the accelerator arm -- a resolution carries a
-    callable and an id, not a table entry -- so the thing to compare against is the DECLARATION,
-    which is where an impl states the conventions it serves (``ops/*/spec.py``, ``inputs``). It is
-    not vacuous even though the family selected on the same value: the family's domain is written
-    out in its ``resolve.py`` and the declaration is written out in its ``spec.py``, and this is the
-    line that refuses if the two ever part.
+    :func:`_binding_declares_convention` is what the reference arm runs, and it compares the
+    constructor's value against what the binding declares. There is nothing declared on the
+    accelerator arm -- a resolution carries a callable and an id, not a table entry -- so the thing
+    to compare against is the DECLARATION, which is where an impl states the conventions it serves
+    (``ops/*/spec.py``, ``inputs``). It is not vacuous even though the family selected on the same
+    value: the family's domain is written out in its ``resolve.py`` and the declaration is written
+    out in its ``spec.py``, and this is the line that refuses if the two ever part.
     """
     from ..core.registry import OneOf
     from ..ops._resolve import registry
@@ -269,8 +303,9 @@ def resolve(
     than diverge at step 300.
 
     The post-condition survives the selection, and it is a different sentence on each arm.
-    ``check_convention`` compares the constructor's value against the reference binding's PIN;
-    :func:`_declaration_admits_convention` compares it against the selected kernel's DECLARATION.
+    :func:`_binding_declares_convention` compares the constructor's value against what the reference
+    binding DECLARES; :func:`_declaration_admits_convention` compares it against the selected
+    kernel's own declaration.
     Both are satisfied by construction when the resolver and the declaration agree, and both exist
     because that agreement is a thing two files state and can lose.
 
@@ -288,14 +323,11 @@ def resolve(
         return _accelerator(op, site=site, recorded=recorded, convention=convention, facts=facts)
     binding = reference_binding(op, site=site, convention=convention)
     if convention is not None:
-        from ..core.bindings import OpTable
-        from ..common.norms import check_convention
-
         # The POST-condition of the selection above, not a second selection. See the docstring.
-        check_convention(OpTable({op: binding}), op, convention)
+        _binding_declares_convention(binding, op, convention, site=site)
         recorded["convention"] = convention
-    # ``OpBinding.owns`` lists the OTHER ops the callable computes; a resolution states the whole
-    # set, its own included, so that both arms answer the same shape. See ``ResolvedOp.owns``.
+    # ``ReferenceBinding.owns`` lists the OTHER ops the callable computes; a resolution states the
+    # whole set, its own included, so both arms answer the same shape. See ``ResolvedOp.owns``.
     owns = {op: binding.impl_id, **dict(binding.owns)} if binding.owns else {}
     return ResolvedOp(op, binding.impl_id, None, REFERENCE_PROVIDER, recorded, _owning(binding.fn, owns))
 

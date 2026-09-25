@@ -21,12 +21,13 @@ from isoexec.runtimes.tests.test_shard_names_cpu import (
     _random_logical,
     _trivial,
 )
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 def test_glm_export_preserves_all_latent_and_expert_weights_and_fp32_router_bias():
     from isoexec.models.tests.test_glm4_7_flash import HF
     from isoexec.models.glm4_7_flash import config_from_hf, hf_key_to_logical
-    from isoexec.common.vocabulary import torch_dtype
+    from isoexec.schema import torch_dtype
     cfg = config_from_hf(HF)
     repacker = HFRepacker(cfg, {})
     values = {name: torch.full(spec.shape, 0.031251, dtype=torch_dtype(spec.dtype))
@@ -77,7 +78,7 @@ def test_repacking_roundtrip_independent_loader(kind):
         for n, t in exported.items()
     }
     model = _direct_load(
-        cfg, direct_hf, P.materialize(P.shard_meta(_meta(cfg), _trivial()), "cpu")
+        cfg, direct_hf, incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), _trivial()), "cpu")
     )
     assert set(exported) == {hf for _, hf in repacker.dialect.renames}
     for name, tensor in model.named_parameters():

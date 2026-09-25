@@ -14,11 +14,11 @@ import pytest
 import torch
 
 from isoexec.core.bindings import OpBinding, OpTable, UnboundOpError
-from isoexec.common.context import make_sequence_context
+from isoexec.schema import make_sequence_context
 from isoexec.ops.attention.reference import ref_rope_apply
 from isoexec.ops.norms.reference import ref_qk_norm_zero_centered
 from isoexec.ops.reference import reference_table
-from isoexec.common.rope import qk_rope_stage, resolve_rope
+from isoexec.tests.incumbent.rope import qk_rope_stage, resolve_rope
 from isoexec.schema import Attn
 
 SPEC = Attn(num_q_heads=4, num_kv_heads=2, head_dim=8, rope_theta=10000.0)

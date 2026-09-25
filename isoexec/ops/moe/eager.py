@@ -19,7 +19,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from ...common.linear import packed_view
+from ...core.linear import packed_view
 from .carriers import ExpertOutputs, RoutingResult
 from ...schema import Mlp as MlpSpec
 from ..collectives.trainer import _identity, row_parallel_trainer

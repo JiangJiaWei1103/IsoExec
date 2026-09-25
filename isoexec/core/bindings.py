@@ -37,6 +37,13 @@ TP_COPY = "collectives.tp_copy"
 ALL_GATHER = "collectives.all_gather"
 #: Gather context-parallel tokens; backward restores local order and sums CP contributions.
 CP_GATHER = "collectives.cp_gather"
+#: The dense GEMM every projection site runs.
+MM = "mm"
+#: A ROW-parallel projection (o_proj, fc2): the GEMM and the K-reduction over the TP group as ONE
+#: callable, because the reduction's leaf tree is part of its arithmetic and not a step after it.
+ROW_PARALLEL = "collectives.row_parallel"
+#: The K-reduction :data:`ROW_PARALLEL` folds its leaf partials with; a contracted region of its own.
+TREE_ALL_REDUCE = "collectives.tree_all_reduce"
 
 
 def identity(x: Any) -> Any:
@@ -127,4 +134,16 @@ def require(table: OpTable, op_id: str, site: str) -> Callable[..., Any]:
     return table[op_id].fn
 
 
-__all__ = ["ALL_GATHER", "TP_COPY", "OpBinding", "OpTable", "UnboundOpError", "identity", "require"]
+__all__ = [
+    "ALL_GATHER",
+    "CP_GATHER",
+    "MM",
+    "ROW_PARALLEL",
+    "TP_COPY",
+    "TREE_ALL_REDUCE",
+    "OpBinding",
+    "OpTable",
+    "UnboundOpError",
+    "identity",
+    "require",
+]

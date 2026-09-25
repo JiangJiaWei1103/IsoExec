@@ -1,7 +1,7 @@
 """L0 (CPU): EVERY build path attaches the expert-weight packing hook.
 
 ``MoE.expert_views`` is installed from the outside (``packed_experts.attach``) rather than imported
-by the layer, because ``common/`` may not import ``ops/``. The cost of that inversion is that a build
+by the layer, because ``isoexec/tests/incumbent/`` may not import ``ops/``. The cost of that inversion is that a build
 path which forgets to attach is SILENT: the layer falls back to the exact ``torch.stack``, so every
 bitwise gate stays green and only the launch count moves. This file is what makes it loud.
 
@@ -22,12 +22,12 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from isoexec.common import (  # noqa: E402
+from isoexec.tests.incumbent import (  # noqa: E402
     MoE,
     build_unified_model,
 )
 from isoexec.ops.reference import reference_table  # noqa: E402
-from isoexec.common.vocabulary import (  # noqa: E402
+from isoexec.schema import (  # noqa: E402
     sub_tensor_table,
     torch_dtype,
 )
@@ -42,12 +42,16 @@ ISOEXEC = pathlib.Path(__file__).resolve().parents[4]
 #: after ``to_empty`` the parameters exist and are final -- which is the only moment the packer can
 #: take them. Adding a row here is adding a build path; adding one WITHOUT a row fails the census.
 MATERIALIZERS: tuple[tuple[str, str], ...] = (
-    ("runtimes/parallel.py", "materialize"),
-    # The component tier's own transform (``isoexec.nn`` models). It is a MATERIALIZER and an
-    # ATTACHER at once because it composes what ``shard`` composes -- plan, place, allocate, load --
+    # The live transform (``isoexec.nn`` models). It is a MATERIALIZER and an ATTACHER at once
+    # because it composes what the incumbent's ``shard`` composed -- plan, place, allocate, load --
     # without an intermediate ``materialize`` to route through: ``nn.place`` prunes the experts this
     # rank does not hold, so the allocation has to happen after the walk rather than before it.
     ("runtimes/parallel.py", "shard_component"),
+    # The retired incumbent transform, which no host calls. It is censused anyway, and that is the
+    # point of a census: four parity proofs still run it against the live one, and a rank whose
+    # incumbent arm silently stopped packing would make them compare a packed tree to an unpacked
+    # one and report the difference as the component tier's.
+    ("tests/incumbent/shard.py", "materialize"),
 )
 
 #: The functions that hand a materialized model back to a caller, and therefore MUST have attached
@@ -55,9 +59,9 @@ MATERIALIZERS: tuple[tuple[str, str], ...] = (
 #: storage and nothing has been loaded into it yet, so it is not a usable model -- ``shard`` (which
 #: composes the three phases) and ``load`` (which fills the storage) are the exits, and both attach.
 ATTACHERS: tuple[tuple[str, str], ...] = (
-    ("runtimes/parallel.py", "shard"),
-    ("runtimes/parallel.py", "load"),
     ("runtimes/parallel.py", "shard_component"),
+    ("tests/incumbent/shard.py", "shard"),
+    ("tests/incumbent/shard.py", "load"),
 )
 
 #: Build entry points that do not materialize storage themselves: each must route through one of the
@@ -65,10 +69,11 @@ ATTACHERS: tuple[tuple[str, str], ...] = (
 #: deleted the eager host's second transcription (``materialize_and_load``) and the Megatron host's
 #: TP=1/EP=1 branch that called it.
 ROUTERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("runtimes/eager/host.py", "_build_eager_model", ("shard",)),
-    # The Megatron host builds either tier: ``shard`` for a ``common.Stack``, ``shard_component``
-    # for an ``isoexec.nn`` model. Both are listed, and both attach.
-    ("runtimes/megatron/host.py", "_build_megatron_host_model", ("shard", "shard_component")),
+    # Every trainer host builds an ``isoexec.nn`` model and nothing else, so each has ONE exit.
+    ("runtimes/eager/host.py", "_build_eager_model", ("shard_component",)),
+    ("runtimes/megatron/host.py", "_build_megatron_host_model", ("shard_component",)),
+    ("runtimes/fsdp/host.py", "_build_fsdp_model", ("shard_component",)),
+    ("runtimes/fsdp2/host.py", "_build_fsdp2_model", ("shard_component",)),
 )
 
 
@@ -138,10 +143,8 @@ def _assert_all_attached(model, where: str) -> int:
 
 
 def test_shard_attaches_every_mixture_layer():
-    from isoexec.runtimes.parallel import (
-        shard,
-        trivial_placement,
-    )
+    from isoexec.runtimes.parallel import trivial_placement
+    from isoexec.tests.incumbent.shard import shard
 
     cfg = tiny_configs()["tiny_moe"]
     model = build_unified_model(cfg, reference_table())
@@ -151,13 +154,11 @@ def test_shard_attaches_every_mixture_layer():
 
 
 def test_shard_with_weights_attaches_every_mixture_layer():
-    """The WEIGHTS branch of ``shard()`` (``parallel.load``), which is the one every host build now
+    """The WEIGHTS branch of ``shard()`` (``shard.load``), which is the one every host build now
     takes at every placement -- the TP=1/EP=1 special case that used to call the eager host's
     ``materialize_and_load`` is gone. The weights-less branch is covered above."""
-    from isoexec.runtimes.parallel import (
-        shard,
-        trivial_placement,
-    )
+    from isoexec.runtimes.parallel import trivial_placement
+    from isoexec.tests.incumbent.shard import shard
 
     cfg = tiny_configs()["tiny_moe"]
     model = build_unified_model(cfg, reference_table())
@@ -202,15 +203,25 @@ def test_every_materializer_attaches():
         )
 
 
-def test_the_materializer_census_is_complete():
-    """No function under ``runtimes/`` materializes storage except the listed ones.
+#: Where a materializer may live. ``runtimes/`` is where every live one is; the second root is the
+#: retired incumbent transform, which is under ``tests/`` and is therefore skipped by the ordinary
+#: "not a test file" rule the walk applies inside each root -- so it is named explicitly rather than
+#: dropped, because four parity proofs still run it.
+MATERIALIZER_ROOTS = ("runtimes", "tests/incumbent")
 
-    A new build path has to call ``Stack.to_empty`` to produce a usable model, so this catches it at
-    the moment it is written rather than in a benchmark six weeks later.
+
+def test_the_materializer_census_is_complete():
+    """No function under the materializer roots allocates storage except the listed ones.
+
+    A new build path has to call ``to_empty`` to produce a usable model, so this catches it at the
+    moment it is written rather than in a benchmark six weeks later.
     """
     found: set[tuple[str, str]] = set()
-    for path in (ISOEXEC / "runtimes").rglob("*.py"):
-        if "tests" in path.parts or path.name.startswith("test_"):
+    paths = [p for root in MATERIALIZER_ROOTS for p in (ISOEXEC / root).rglob("*.py")]
+    for path in paths:
+        rel_parts = path.relative_to(ISOEXEC).parts
+        # "tests" names the incumbent's own root, so only a nested tests/ dir under it is skipped.
+        if path.name.startswith("test_") or "tests" in rel_parts[1:]:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
