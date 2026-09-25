@@ -341,18 +341,39 @@ functions into op packages that are not their owner, to avoid a cycle that the t
 5. Generic sharder accepting either tree; snapshot the inventory; sync reads it; delete `validate_placement`.
 6. Port one model folder as the usability test.
 7. Engine adapters: `named_modules()` walk and `attach_core`.
-8. Port the rest; delete `Stack`, `Block`, `vocabulary.py`, `state.py`, `bindings.py`, the host tables, and
-   `common/` itself.
+8. Port the rest; retire `Stack`, `Block` and the host tables from production. **DONE**, though not
+   as written: what the step called deletion turned out to be RELOCATION, for a reason worth keeping.
 
-   *Status: in progress.* The **Megatron trainer** is done: `_build_megatron_host_model` takes a
-   `component_model` and nothing else, there is no `table=`, `StageSurface` has one adapter, and the
-   SkyRL launcher routes the model folder off the checkpoint (`models.component_folder_for`) instead
-   of reading a tier field. What that half did NOT reach, and what the rest of step 8 is:
+   *Status: done, with one correction to the step's own premise.* The **Megatron trainer**,
+   **vLLM** and **SGLang** all build an `isoexec.nn` model: `_build_megatron_host_model` takes a
+   `component_model` and nothing else, there is no `table=`, `StageSurface` and `EngineSurface` have
+   one adapter each, and the SkyRL launcher routes the model folder off the checkpoint
+   (`models.component_folder_for`). `trainer.isoexec_component_model` is not merely unread but
+   REFUSED (`integrations/skyrl/model_folder.py::refuse_retired_field`), because an operator who
+   writes a folder name and sees a run start would reasonably believe the run built that folder.
 
-   * **`runtimes/eager/`, `runtimes/fsdp/`, `runtimes/fsdp2/` and `runtimes/sharded.py` are still on
-     the `Stack`**, and they hold the last trainer-side references to `common/` and to the host
-     tables. They are the qualified verl FSDP/FSDP2 lanes, so this is a PORT with its own proof
-     obligations, not a sweep: until it is done, `common/` cannot go.
+   **`common/` is gone as a package and has zero importers — but the Stack was not deleted.** It
+   moved to `isoexec/tests/incumbent/` (`stack.py`, `block.py`, `attention.py`, `gdn.py`, `mla.py`,
+   `mlp.py`, `moe/`, `norms.py`, `rope.py`, `linear.py`, `shard.py`, `table.py`, `trainer_table.py`).
+   Deleting it was the wrong goal. `trainer_op_table` is the SECOND DERIVATION in the comparison that
+   proves the first one right: `checks/tests/resolver_biteq_gpu.py` asks whether `isoexec.nn.resolve`
+   selects the same implementation the incumbent bound, and for most ops the answer is the very same
+   function object — identity, not a bit comparison standing in for it. Delete the incumbent and that
+   proof cannot run; the tier would be compared only against itself. So it lives under `tests/`,
+   where production cannot import it and the lint edge enforces that, and it stays.
+
+   The same argument already applied to `vocabulary.py`, which this step also listed and which also
+   stayed: `sub_tensor_table` is the independent oracle every `test_inventory_equality_cpu.py`
+   compares `nn.inventory` against.
+
+   **`core/bindings.py` stays in `core/` too**, and that is not residue. `OpBinding`/`OpTable` have
+   production callers — `runtimes/parallel.py` and `checks/execution.py::records_from_table`, which
+   admits an `OpTable` as one of the two source forms the digest reads. A type two tiers must name
+   belongs under both, which is what the module says about itself.
+
+   What genuinely went: the `Stack` and `Block` classes from production, the per-op module bodies the
+   Stack composed, and `nn -> common` as an import edge (nine modules, now zero, linted).
+
    * **`bindings.py` is no longer the component tier's carrier.** It was: `reference_table()`
      returned an `OpTable`, `nn/_resolve.py` took it as the reference (non-accelerator) arm, and the
      resolver wrapped a single binding in `OpTable({op: binding})` to satisfy `check_convention`'s
