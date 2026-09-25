@@ -43,8 +43,34 @@ class IsoExecConfig:
     max_num_batched_tokens: int = 0
     """Engine token budget; zero preserves the inference engine's configured budget."""
 
+    model_revision: str | None = None
+    """Checkpoint revision the TOKENIZER is loaded at (``skyrl/train/entrypoints/main_base.py``
+    passes it as ``revision``); ``None`` takes the checkpoint as it sits on disk.
+
+    A DEPLOYMENT fact, like ``max_model_len`` above and unlike ``precision`` below: it selects which
+    files a host reads, not what arithmetic it performs, so it states nothing the execution digest
+    compares. What it must not become is a second way to say which checkpoint this is -- the model
+    folder and the carrier config are both ROUTED from the checkpoint
+    (``models.component_folder_for``) precisely so a deployment cannot state that wrongly."""
+
     precision: str = "bf16_cublaslt"
     """Published precision variant; compared across hosts in the execution digest."""
+
+    model_revision: str | None = None
+    """The checkpoint revision a host should load a TOKENIZER at, or ``None`` to take the path's.
+
+    ``None`` is the answer, not a placeholder. A deployment names its checkpoint by path, and that
+    path already identifies the revision -- ``.../snapshots/0f08130...`` IS one. A revision stated
+    beside it is a SECOND statement of the same fact, and two statements of one fact can disagree:
+    a tokenizer loaded at a revision the weights did not come from tokenizes differently, which
+    moves the rows the trainer and the engine are supposed to agree on, with nothing in the
+    handshake to catch it (the digests cover ops and precision, not text). So IsoExec declines to
+    state it, and a host that asks gets ``None`` and uses the path it was already given.
+
+    The field exists because the integration asks for it -- ``skyrl/train/entrypoints/main_base.py``
+    reads it to build ``tokenizer_options`` -- and answering ``None`` explicitly is what makes the
+    decline visible instead of an AttributeError.
+    """
 
     def resolved_scoring(self, enable_isoexec: bool) -> str:
         """``scoring`` with ``auto`` resolved against which model was actually built."""
