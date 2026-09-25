@@ -117,7 +117,18 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
         raise RuntimeError("the eager host binds CUDA kernels; no CUDA device is available")
     from ..checks.toolchain import require_native_rmsnorm_toolchain
 
-    require_native_rmsnorm_toolchain()
+    # Pass the model so the CUTLASS requirement applies to deployments that actually run
+    # ``F.rms_norm``. A model whose norm sites all bind a fused sm90 recipe never reaches that
+    # reduction. Anything unreadable here stays None, and None KEEPS the requirement.
+    cfg = None
+    if model_path is not None:
+        try:
+            from ..models import config_for
+
+            cfg = config_for(model_path)
+        except BaseException:  # noqa: BLE001 -- an unroutable checkpoint keeps the requirement
+            cfg = None
+    require_native_rmsnorm_toolchain(cfg)
     applied = apply_trainer_env(model_path)
     from ..ops.attention.megatron_varlen_attn import (
         activate_trainer_flash_attention_impl,

@@ -77,10 +77,48 @@ def test_init_uses_config_on_the_original_communicator_and_records_acceptance():
     json.dumps(channels.channel_receipts())
 
 
-def test_wrong_abi_refuses_before_entering_nccl():
-    library = SimpleNamespace(ncclGetRawVersion=lambda: 22700)
-    with pytest.raises(Refusal, match="nccl.version"):
+@pytest.mark.parametrize("version", [21699, 22601, 23008, 24000])
+def test_abi_outside_the_verified_range_refuses_before_entering_nccl(version):
+    """Outside the range someone READ a header for, the field order is unknown, so it refuses.
+
+    The refusal names the capability (``nccl.cta_bounds``) rather than a version number, because a
+    verl or slime deployment cannot act on "requires 23007": it does not choose that pin. It can act
+    on "confirm these seven fields, then widen the range".
+    """
+    library = SimpleNamespace(ncclGetRawVersion=lambda: version)
+    with pytest.raises(Refusal, match="nccl.cta_bounds"):
         channels._initialize_rank(library, 2, UniqueId(), 0, 16)
+
+
+@pytest.mark.parametrize("version", [22602, 22809, 22907, 23007])
+def test_every_verified_abi_passes_the_version_gate(version):
+    """The measured versions get PAST the gate -- 22907 is the one a hard pin on 23007 refused.
+
+    The stub library has no ``ncclCommInitRankConfig``, so reaching that refusal is the evidence the
+    version gate let it through; a version gate that rejected would raise ``nccl.cta_bounds`` first.
+    """
+    library = SimpleNamespace(ncclGetRawVersion=lambda: version, lib=SimpleNamespace())
+    with pytest.raises(Refusal, match="ncclCommInitRankConfig"):
+        channels._initialize_rank(library, 2, UniqueId(), 0, 16)
+
+
+def test_the_mirror_is_the_prefix_it_writes_and_nothing_more():
+    """The struct stops at ``maxCTAs``, and ``size`` says so.
+
+    This is what makes one build span NCCL releases: the library reads at most ``size`` bytes, and
+    ``ncclConfig_t`` grows by APPENDING. Declaring fields past the ones written would inflate
+    ``size`` past an older library's own struct -- which is how a 2.30.7-shaped mirror came to be
+    refused by 2.29.7 whose first seven fields are byte-identical.
+    """
+    names = [name for name, _ in channels._NcclConfig._fields_]
+    assert names == ["size", "magic", "version", "blocking", "cgaClusterSize", "minCTAs", "maxCTAs"]
+    # Offsets read off the C headers at 2.26.2 / 2.28.9 / 2.29.7 / 2.30.7, which agree.
+    assert [channels._NcclConfig.__dict__[n].offset for n in names] == [0, 8, 12, 16, 20, 24, 28]
+    assert ctypes.sizeof(channels._NcclConfig) == 32
+    built = channels._NcclConfig(16, 22907)
+    assert built.size == 32 and built.magic == 0xCAFE_BEEF
+    assert (built.minCTAs, built.maxCTAs) == (1, 16)
+    assert built.version == 22907, "the struct targets the RUNNING library, not one release"
 
 
 @pytest.mark.parametrize("configured, expected", [(None, 16), ("8", 8), ("16", 16)])

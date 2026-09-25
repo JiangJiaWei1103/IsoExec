@@ -1,5 +1,6 @@
 """Resolve the one-flag SkyRL integration from SkyRL's existing configuration."""
 
+from isoexec.checks import dependencies
 from isoexec.config import IsoExecConfig
 
 from . import model_folder
@@ -23,6 +24,19 @@ def resolve(cfg):
     model_folder.refuse_retired_field(trainer)
     if not trainer.enable_isoexec:
         return None
+    # The dependency envelope is checked HERE, at config validation, and not where the library is
+    # first called. A version IsoExec cannot run on is knowable in milliseconds from an import; the
+    # NCCL refusal that motivated this module surfaced four minutes in, inside a vLLM worker
+    # subprocess, as "Engine core initialization failed. Failed core proc(s): {}".
+    rows = dependencies.check(host="skyrl")
+    gap = dependencies.unverified(rows)
+    if gap:
+        print(
+            f"[ISOEXEC-DEPENDENCIES] accepted but NOT gate-verified here: {', '.join(gap)}. "
+            f"These are inside the declared range and IsoExec will run, but the test gate has not "
+            f"been run against them; a bitwise claim is only as strong as where it was measured.",
+            flush=True,
+        )
     checks = {
         "trainer.strategy": (trainer.strategy, "megatron"),
         "generator.inference_engine.backend": (engine.backend, "vllm"),
