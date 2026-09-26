@@ -18,6 +18,28 @@ runs part company while both still look right, the failure mode commit 4198611 h
 impl ids. Everything the hosts record beyond that -- the kernel path string, the backend name, the
 window tuple, SGLang's ``kv_layout`` -- is report material and stays out of the digest the same way.
 
+``num_splits=1`` IS A COST, AND IT HAS TO GO. It buys determinism the cheap way -- by refusing to
+split the KV reduction at all, so there is only one order to reduce in and launch geometry cannot
+reach the bits. What it gives up is split-KV parallelism: one CTA per (query row, head) walks the
+whole cache, so decode at long context leaves most of the GPU idle, and the cost grows with context
+rather than staying flat. A serving path cannot stay here.
+
+The replacement is not "allow more splits" -- that reintroduces exactly the dependence on batch
+occupancy this constant exists to refuse. It is a custom kernel that SPLITS AND STILL DETERMINES:
+partial reductions merged by a FIXED tree, so a row is a function of (logical position, KV bits,
+deployment constants) and of nothing about how the work was scheduled. Two precedents in this
+repository already do it -- ``collectives/pik``'s fixed-leaf reduction tree, and ``mla_sm90``'s
+balanced segtree over page-sized tiles anchored at key 0 (``mla_sm90/DESIGN.md``, "One program for
+every row"). ``mla_sm90`` is the closer model: same problem, same shape of answer, already written
+and passing its own conformance suite.
+
+What that costs is honest: a split-KV GQA kernel is a NEW twin class, not a new impl of this one.
+The four impls above are bitwise-equal because they are all the same upstream FA3 kernel at
+``num_splits=1``; a segtree kernel is a different rounding schedule and would be a class of one
+until a trainer-side twin exists for it. So it is a kernel plus a seam proof plus an attestation,
+not a flag -- which is why it is recorded here as required future work rather than attempted as
+part of a refactor.
+
 MLA is attention, not a family: ``attention.core.mla`` and the absorbed kernels under
 ``mla_absorbed.py`` / ``mla_fa3.py`` read the constants above rather than restating them, and the
 SM90 absorbed kernel under ``mla_sm90/`` is a second recipe for the same op. Rope is attention too:
