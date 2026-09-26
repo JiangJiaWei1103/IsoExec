@@ -335,16 +335,29 @@ def _unhashed(model, registry) -> dict[str, list[str]]:
         ("ep2", {"ep": 2, "shared": False}),
         ("etp4", {"tp": 4}),
         ("sp", {"tp": 2, "sp": True}),
+        # The engine, where the combine owns both fc2 trees. The layout is held to the SAME bar as
+        # every other placement and is given no category of its own: it records the ``owner_group``
+        # seam NAME (already a coordinate, like every other "which wire ran where") and nothing
+        # else. A ``tree_site`` beside it would be a reduction layout the fold drops, which is the
+        # case this test exists to refuse -- so what says the two layouts compute the same bits is
+        # the owner kernel's per-geometry compare, not a key in the record.
+        ("engine_owner_etp4", {"tp": 4, "side": "engine"}),
     ],
 )
 def test_no_placed_mixture_records_a_decision_the_digest_cannot_see(on_accelerator, label, placement):
     """The completeness half of the record: everything a site supplies is hashed, or is named here.
 
     ``checks/execution._fold`` hashes the DECLARED inputs of the selected impl and drops the rest,
-    so an undeclared key on a declared impl is invisible to a peer -- and until the owner-combine
-    machinery was removed, three such keys (``deferred``, ``deferred_root`` and the combine's
-    ``owner_group`` seam) described a different association of fp32 additions that no battery had
-    compared. Two trainers with different reduction layouts digested identically.
+    so an undeclared key on a declared impl is invisible to a peer -- and the owner-combine
+    machinery once carried three such keys (``deferred``, ``deferred_root`` and a ``tree_site``)
+    that named a reduction layout no battery had compared. Two peers with different layouts
+    digested identically and nothing said they were the same bits.
+
+    The layout is back (``nn/moe.py``, "THE OWNER COMBINE IS THE OTHER PLACE THAT TREE CAN RUN") and
+    the keys are not, which is why ``engine_owner_etp4`` is one of the cases below: the mixture
+    records the seam NAME and no more, and what says the two layouts agree is the owner kernel's
+    int16 compare against the composition it replaces, taken on the live operand at every geometry
+    and agreed across the group.
 
     This is the test that keeps that from coming back by accident. It is not a restatement of the
     fold: the fold decides what to hash, and this decides what a component is allowed to record
@@ -365,8 +378,70 @@ def test_no_placed_mixture_records_a_decision_the_digest_cannot_see(on_accelerat
         f"the execution digest drops them and two peers differing in them compare EQUAL: {unexplained}"
     )
     # Not vacuous: the walk has to have SEEN the keys the placement is about.
-    expected = {"ep2": {"ep", "ep_movement"}, "etp4": {"etp", "fc2_leaves_local", "seams"}}.get(label, set())
+    expected = {
+        "ep2": {"ep", "ep_movement"},
+        "etp4": {"etp", "fc2_leaves_local", "seams"},
+        "engine_owner_etp4": {"etp", "fc2_leaves_local", "seams"},
+    }.get(label, set())
     assert expected <= set(unhashed), f"{label}: the walk never reached {expected - set(unhashed)}"
+
+
+#: The ops a mixture row states. The engine and the trainer must hash EQUAL on every one of them --
+#: ``collectives.tp_copy`` is left out because it is the one place they legitimately differ (an
+#: engine holds no gradients, so it wires no input-gradient sum and records ``none``).
+MIXTURE_OPS = (
+    "collectives.row_parallel",
+    "moe.combine",
+    "moe.expert_mlp",
+    "moe.route_mechanics",
+    "moe.route_score",
+    "moe.shared_expert",
+)
+
+
+def test_the_engine_mixture_owns_its_fc2_trees_at_the_combine_and_still_digests_as_the_trainer(on_accelerator):
+    """The engine's three recipes, the wiring they imply, and the digest that must NOT move with them.
+
+    ``ops/moe/resolve.py`` selects the fused O2 router, the owner combine and the owner-aware shared
+    expert at ``side="engine"``. Two of the three keep the impl id the trainer resolved, because the
+    function is unchanged; the router's MOVES, to ``fused_o2``. This asserts both halves and then the
+    thing that makes the asymmetry legal at all: at the same degrees the two sides produce the SAME
+    per-op digest at every mixture op, because ``fused_o2`` and ``deterministic_sorted_topk`` are one
+    twin class and the deferral is recorded as a seam name rather than as arithmetic.
+
+    The wiring is asked of the CALLABLES, not of a flag: the shared expert's row-parallel seam is the
+    partial-only one, the expert region's wrapper says ``|deferred``, and the combine carries the
+    ``owner_group`` seam. A case that asserted only the digest would pass just as happily if the
+    engine had quietly kept the in-place trees, which is the regression this whole file is about.
+    """
+    from isoexec.checks.execution import per_op_digests, records_from_tree
+
+    from . import _moe_fixtures as MF
+
+    def placed(side):
+        moe = MF.component(MF.spec())
+        moe.apply_placement(MF.placement(tp=4, side=side), site=MF.SITE)
+        return moe
+
+    trainer, engine = placed("trainer"), placed("engine")
+    t_slots, e_slots = trainer.slots.resolved(), engine.slots.resolved()
+
+    assert t_slots["route_select"].impl == "deterministic_sorted_topk"
+    assert e_slots["route_select"].impl == "fused_o2"
+    for slot in ("combine", "shared_expert"):
+        assert e_slots[slot].impl == t_slots[slot].impl, slot
+
+    # The trainer keeps the in-place trees; the engine hands both to the combine.
+    assert not getattr(t_slots["shared_row_parallel"].fn, "partial_only", False)
+    assert getattr(e_slots["shared_row_parallel"].fn, "partial_only", False)
+    assert "owner_group" not in (t_slots["combine"].inputs.get("seams") or ())
+    assert e_slots["combine"].inputs["seams"] == ("owner_group",)
+    assert not t_slots["expert_mlp"].fn.__name__.endswith("|deferred")
+    assert e_slots["expert_mlp"].fn.__name__.endswith("|deferred")
+
+    t_digest, e_digest = per_op_digests(records_from_tree(trainer)), per_op_digests(records_from_tree(engine))
+    assert set(MIXTURE_OPS) <= set(t_digest) & set(e_digest), "the walk never reached the mixture's ops"
+    assert {op: t_digest[op] for op in MIXTURE_OPS} == {op: e_digest[op] for op in MIXTURE_OPS}
 
 
 if __name__ == "__main__":  # pragma: no cover

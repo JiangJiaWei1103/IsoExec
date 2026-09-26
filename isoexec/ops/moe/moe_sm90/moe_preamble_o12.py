@@ -205,10 +205,11 @@ def fused_gate_scale(
 # The bridge ran ``_glu_kernel`` on every shared-expert forward (MOE_PREAMBLE_O12=1 in the recipe);
 # the unified host's ``moe.shared_expert`` binding ran the three-launch eager chain, because the
 # installer that reached the kernel rebound ``SharedExpertMLP.forward`` on mcore instances and died
-# with the bridge. The KEYWORD is the seam now: ``runtimes/eager/host.shared_expert_glu`` takes its
-# glu epilogue as one. NO PRODUCTION CALLER HANDS IT THIS KERNEL TODAY -- the one that did was the
-# engine operator table's shared-expert owner, which went with that table; an isoexec.nn mixture
-# resolves ``moe.shared_expert`` through the family facade and passes no epilogue. Same ``moe.shared_expert`` impl id (``eager``): the rounding schedule is the eager
+# with the bridge. The KEYWORD is the seam now: ``ops/moe/eager.shared_expert_glu`` takes its glu
+# epilogue as one, and :func:`engine_shared_expert_owner` below is what hands it in -- the engine
+# recipe ``ops/moe/resolve.py`` selects for ``moe.shared_expert`` at ``side="engine"``, which is the
+# production caller the paragraph that stood here said did not exist. Same ``moe.shared_expert``
+# impl id (``eager``): the rounding schedule is the eager
 # chain's -- silu rounded, offset add rounded, product rounded -- and every width is ADMITTED by an
 # int16 bit compare against the eager function on the live operand before the kernel serves it. A
 # refused width runs the eager chain forever, loudly once. Elementwise, so the verdict is per
@@ -285,3 +286,71 @@ def engine_shared_glu_epilogue(eager_epilogue):
 
     epilogue.__name__ = epilogue.__qualname__ = "engine_shared_glu_epilogue"
     return epilogue
+
+
+# =================================================================================================
+# The engine's ``moe.shared_expert``: the eager region, able to hand its fc2 tree to the combine.
+# =================================================================================================
+
+
+def engine_shared_expert_owner(eager_fn):
+    """``moe.shared_expert`` for the engine: the family's own ``shared_expert_megatron`` (impl id
+    ``eager``, unchanged -- every GEMM of the region is still the eager one) that can hand its fc2
+    K-reduction to the owner combine instead of running a tree all-reduce of its own.
+
+    ``row_parallel`` is the seam the mixture fills (``nn/moe.py::_install_shared_seams``). Given the
+    ordinary tree (``make_row_parallel``, or the TP=1 default) this IS ``eager_fn``. Given
+    ``make_row_parallel_partial`` -- marked ``partial_only``, what the component hands out when the
+    combine owns the reductions -- it runs the same fc1 + glu, the same fc2 leaf GEMM over this
+    rank's K-shard with the store aimed at the owner combine's symmetric buffer, and the same bf16
+    sigmoid gate, and returns a :class:`~isoexec.ops.moe.carriers.SharedExpertPartial` carrying the
+    seam's own ``finish`` -- so ``.eager()`` is the eager answer bit for bit, and the combine either
+    executes that tree per owned token or calls ``finish``. The ``accepts_partial_row_parallel``
+    mark is what the component checks before it defers the tree; a combine that owns the reductions
+    without it would run the shared expert's fc2 tree twice.
+
+    Both paths fill ``shared_expert_glu``'s ``epilogue`` seam with the one-launch glu
+    (:func:`engine_shared_glu_epilogue`: ``fused_shared_glu`` admitted per width by an int16 compare
+    against the eager chain, eager on refusal and under capture-before-admission), so the fusion is
+    live at TP=1 and at the owner placement alike.
+
+    ``tp_copy`` is forwarded rather than dropped, under the same name and with the same default the
+    eager stage uses, so the two are one function at every placement and not two that agree where
+    they have been run. An engine holds no gradients and never supplies it; a caller that does gets
+    the eager stage's arithmetic, fc1 input wrapped and the replicated gate GEMM reading the raw
+    stream.
+    """
+    import inspect
+
+    from ...collectives.trainer import _identity, row_parallel_trainer
+    from ..carriers import SharedExpertPartial
+    from ..eager import shared_expert_gate_score, shared_expert_glu, shared_glu_epilogue
+
+    glu = engine_shared_glu_epilogue(shared_glu_epilogue)
+    try:
+        eager_takes_glu = "glu_epilogue" in inspect.signature(eager_fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover - a callable with no introspectable signature
+        eager_takes_glu = False
+
+    def shared(x, gate, up, down, expert_gate, *, row_parallel=row_parallel_trainer, tp_copy=_identity):
+        if not getattr(row_parallel, "partial_only", False):
+            kw = {"row_parallel": row_parallel, "tp_copy": tp_copy}
+            if eager_takes_glu:
+                kw["glu_epilogue"] = glu
+            return eager_fn(x, gate, up, down, expert_gate, **kw)
+        from .moe_pik_combine_owner import stage_shared_partial
+
+        h = shared_expert_glu(tp_copy(x), gate, up, epilogue=glu)
+        T, H = int(h.shape[0]), int(down.shape[0])
+        # ``out=`` is the combine's own symmetric staging when it grants one, and ``None`` -- the
+        # allocating path -- whenever it cannot prove the bytes are the ones it would have copied.
+        dst = stage_shared_partial(T, H, row_parallel.wire_dtype(), row_parallel.group, x.device)
+        part = row_parallel(h, down, out=dst)
+        # The gate GEMM contracts the FULL hidden width on every rank and reads the raw stream, the
+        # same line ``shared_expert_megatron`` draws: its input gradient is already complete.
+        g = shared_expert_gate_score(x, expert_gate) if expert_gate is not None else None
+        return SharedExpertPartial(partial=part, gate=g, finish=row_parallel.finish)
+
+    shared.__name__ = shared.__qualname__ = "engine_shared_expert_owner"
+    shared.accepts_partial_row_parallel = True  # type: ignore[attr-defined]
+    return shared

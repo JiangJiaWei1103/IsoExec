@@ -370,10 +370,6 @@ ORPHANS: dict[str, str] = {
         "DEAD: both tiers now keep the base id at ep>1 (nn/moe.py::EP_FOLD is an input; "
         "runtimes/parallel.py::make_ep_combine keeps base.impl_id), so nothing mints it"
     ),
-    "moe.route_mechanics:fused_o2": (
-        "DEAD: ops/moe/resolve.py::MECHANICS maps both routings onto the eager selection functions; "
-        "the fused O2 router's binder is called only by a GPU script pytest does not collect"
-    ),
     "moe.route_score:sigmoid_fp32_gemm": (
         "DEAD: ops/moe/resolve.py returns SCORE_IMPL unconditionally, so even the sigmoid routing "
         "scores through deterministic_fp32_gemm"

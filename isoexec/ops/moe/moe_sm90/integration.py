@@ -127,17 +127,60 @@ IMPL = "cuda_wgmma_v1"
 ACT = "cuda_silu_mul_v1"
 
 
+# =================================================================================================
+# The engine's three recipes for stages this package fuses.
+# =================================================================================================
+#
+# An engine holds no gradients and its mixture runs the whole batch at ETP=TP, which is what these
+# three are functions of; each is the family's own eager stage with a forward-only kernel in front
+# of it and that same stage as the fallback, so a declined shape runs the thing the twin claim is
+# about. ``ops/moe/resolve.py`` selects them at ``side="engine"`` and reads the one impl id that
+# moves off :data:`ENGINE_MECHANICS_IMPL` below, for the reason the resolver tier is built on: an id
+# written down beside a callable can drift from it, and one read off the selected package cannot.
+#
+# They are stated HERE, beside ``IMPL`` and ``ACT``, because this module is already what a resolver
+# asks a selected package about itself. The kernels stay in their own modules; these three lines are
+# the package saying which of them serve which op id.
+
+#: ``moe.route_mechanics`` on the engine. The ONE id that changes: ``ops/moe/moe_sm90/spec.py``
+#: declares it in twin class ``moe.route.sorted_topk`` with ``deterministic_sorted_topk``, and
+#: ``core/registry.TWIN_PROOFS`` names the battery that proves the pair.
+ENGINE_MECHANICS_IMPL = "fused_o2"
+
+
+def engine_route_mechanics(eager_fn):
+    """The fused O2 router (top-k + softmax + dense scatter), declining to ``eager_fn``."""
+    from .moe_router_o2_kernel import engine_route_mechanics_o2
+
+    return engine_route_mechanics_o2(eager_fn)
+
+
+def engine_combine(eager_fn):
+    """The owner combine: the same fixed tree and the same k-order fp32 fold, run for each token by
+    the rank that owns it. Exposes ``owner_group``, which is what tells the mixture to defer both
+    fc2 cross-rank trees to it. Impl id unchanged (``pik_leaf_tree``)."""
+    from .moe_pik_combine_owner import engine_combine_owner
+
+    return engine_combine_owner(eager_fn)
+
+
+def engine_shared_expert(eager_fn):
+    """The shared expert that can hand its fc2 tree to :func:`engine_combine`, with the one-launch
+    glu admitted per width. Impl id unchanged (``eager``)."""
+    from .moe_preamble_o12 import engine_shared_expert_owner
+
+    return engine_shared_expert_owner(eager_fn)
+
+
 def bind(entries: dict, cfg) -> None:
     """Bind ``moe.expert_mlp`` on a host table IN PLACE (call through ``ops/_dispatch``).
 
     A dense model has no expert region to bind.
 
-    THE TREE PATH IS ``ops/moe/resolve.py``, which states ``ACT`` on the resolution the same way this pins it. This retagger and that resolver make ONE statement about the same
-    selected package, which is why both read the impl id from the module constant above rather than
-    spelling it twice: they cannot name different kernels for one op without that constant changing
-    under both. ``bind`` stays for as long as a host assembles an ``OpTable`` (``runtimes/*/``) and
-    goes with the host tables in migration step 8 (``docs/nn-component-api.md`` section 9); a placed
-    ``isoexec.nn`` tree never reaches it.
+    THE TREE PATH IS ``ops/moe/resolve.py``, which states ``ACT`` on the resolution the same way this pins it. This retagger and that resolver make ONE statement about
+    the same selected package, which is why both read the impl id from the module constant above:
+    they cannot name different kernels for one op without that constant changing under both.
+    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
     """
     from ....core.bindings import OpBinding
 

@@ -32,20 +32,35 @@ tree's result is a function of ``leaves`` and ``leaf_dtype`` (both declared, bot
 how many ranks own them, which is the same property that lets a TP=1 trainer compare bitwise equal
 to a TP=8 engine.
 
-THE OWNER COMBINE IS NOT BUILT HERE. The other place to run that tree is at the combine: the
-partials travel on the ``ExpertOutputs`` and the combine kernel runs the cross-rank root ONCE, after
-the ordered fold, together with the shared expert's own deferred fc2 partial. One collective instead
-of two -- and a DIFFERENT association of fp32 additions, for which no battery in this repo compares
-the two layouts bit for bit. The machinery for it used to live in this file, and it had no way into
-production: ``ops/moe/resolve.py`` returns ``combine_fixed_order``, which takes no ``owner_group``
-seam, and this component has no injection point for a combine, so the only thing that ever reached
-it was a monkeypatched test double. Meanwhile the decision was invisible to a peer: ``deferred``,
-``deferred_root`` and the combine's ``seams`` tuple are undeclared inputs on declared impls, so
-``checks/execution.py`` dropped all three and two trainers with different reduction layouts digested
-identically. An unreachable layout that the record cannot distinguish from the reachable one is the
-exact defect this tier exists to exclude, so it is gone rather than silently equal. The incumbent
-form survives in ``runtimes/parallel.py::sharded_op_table`` and comes back here with migration step
-7 -- with the bit-equality battery, and with the layout DECLARED as an input so the fold hashes it.
+THE OWNER COMBINE IS THE OTHER PLACE THAT TREE CAN RUN, and at ``ep=1, etp>1`` -- the engine -- it
+is where it does. The partials travel on the ``ExpertOutputs`` as ``reduce``, the shared expert hands
+on a :class:`~isoexec.ops.moe.carriers.SharedExpertPartial`, and the combine kernel evaluates the
+SAME per-token expression for the tokens this rank owns::
+
+    out[t] = round( SUM_{j<k} treeroot[rows[t, j]] )   treeroot[r] = fixed tree over the rank partials
+
+-- tree first, then the ascending-global-expert fp32 fold, one narrowing. Not a different
+association: the same leaves, the same tree order, the same adds, evaluated once by one rank over a
+symmetric-memory push instead of by every rank over a ``[T*k, H]`` all-reduce plus a second one for
+the shared expert. Which is why nothing about the RECORD moves -- ``moe.combine`` keeps
+``pik_leaf_tree`` and ``moe.shared_expert`` keeps ``eager``, because the function is what an impl id
+names and the function is unchanged.
+
+What holds that claim up is a measurement and not the record, and this is stated rather than
+assumed. An engine that defers its roots and a trainer that does not digest IDENTICALLY, deliberately,
+because that is the comparison the leaf-tree contract exists to make pass: the tree's result is a
+function of ``leaves`` and ``leaf_dtype`` and not of which rank owns them. So this file records
+nothing new for the layout -- no ``tree_site``, no ``cross_rank_tree``; a key the fold would drop is
+exactly the decision ``nn/tests/test_accelerator_resolution_cpu.py`` refuses to let a mixture make
+invisibly. The evidence is taken on the live operand at every geometry instead:
+``moe_pik_combine_owner._engine_owner_dispatch`` compares the int16 bit patterns of its own result
+against the very composition it replaces, agrees the verdict across the group, and puts the whole
+group back on the in-place trees on any dissent. A layout that stopped computing the same bits would
+stop being SERVED rather than start digesting differently.
+
+The two halves are wired together or not at all. A combine that owns the reductions without a shared
+expert that can hand it a partial would run the shared fc2 tree twice, so
+:meth:`MoE._install_shared_seams` refuses that pairing by name.
 
 The router weight is held fp32 while the checkpoint is bf16
 ===========================================================
@@ -106,6 +121,7 @@ BIAS_ROUTING = "sigmoid_noaux_bias_select"
 SEAM_ROW_PARALLEL = "row_parallel"  # moe.shared_expert: the fc2 K-reduction callable
 SEAM_TP_COPY = "tp_copy"  # moe.shared_expert: the fc1 INPUT wire (identity fwd, TP sum bwd)
 SEAM_N_LEAVES = "n_leaves"  # moe.expert_mlp: the leaves this rank folds (G // ETP)
+SEAM_OWNER_GROUP = "owner_group"  # moe.combine: the expert-tensor group whose two fc2 trees it owns
 
 #: What the EP wrappers do to the two routed stages, named on the resolution so a peer comparison
 #: can see it -- the same shape ``embed.py`` records ``vocab_parallel`` in, and for the same reason.
@@ -343,11 +359,17 @@ class MoE(Component):
             "moe.route_score", site=f"{site}.score", inputs={"routing": self.routing},
             facts={"routing": self.routing},
         )
+        # ``side`` is the mixture's second selecting fact, on this stage and on the two below. An
+        # engine holds no gradients and runs every expert's K-shard on every rank, which is the
+        # domain the family's forward-only recipes are written for; ``ops/moe/resolve.py`` states
+        # what each one is and which of the three impl ids moves. It is a fact and not an input: the
+        # peer is the OTHER side by construction, so recording it would make every handshake a
+        # difference, and what the peer must agree on is the twin class the fold already reads.
         self.slots.route_select = _resolve.resolve(
             "moe.route_mechanics",
             site=f"{site}.mechanics",
             inputs={"routing": self.routing, "top_k": self.top_k, "routed_scale": self.routed_scale},
-            facts={"routing": self.routing},
+            facts={"routing": self.routing, "side": placement.side},
         )
         # ``act``, ``leaves`` and ``leaf_dtype`` under EXACTLY those names: they are what every
         # ``moe.expert_mlp`` impl declares (``ops/moe/moe_sm90/spec.py::_EXPERT_INPUTS``), and an
@@ -371,10 +393,14 @@ class MoE(Component):
                 "leaf_dtype": placement.leaf_dtype,
             },
         )
-        self.slots.combine = _resolve.resolve("moe.combine", site=f"{site}.combine", inputs={"top_k": self.top_k})
+        self.slots.combine = _resolve.resolve(
+            "moe.combine", site=f"{site}.combine", inputs={"top_k": self.top_k},
+            facts={"side": placement.side},
+        )
         if self.shared is not None:
             self.slots.shared_expert = _resolve.resolve(
-                "moe.shared_expert", site=f"{site}.shared", inputs={"gated": self.shared_expert_gate}
+                "moe.shared_expert", site=f"{site}.shared", inputs={"gated": self.shared_expert_gate},
+                facts={"side": placement.side},
             )
         else:
             self.slots.declare_unbound("shared_expert", "nothing does: this row has no shared expert")
@@ -389,8 +415,31 @@ class MoE(Component):
         wire = seams.at("fc1").tp_grad_sum()
         self.slots.fc1_tp_copy = wire
         tp_copy = wire.fn if wire.impl != _seams.NO_MOVEMENT else None
-        self._install_shared_seams(placement, tp_copy=tp_copy)
-        self._install_expert_parallel(placement, ep=ep, ep_rank=ep_rank, etp=etp, tp_copy=tp_copy)
+        # Settled ONCE, before either installer, because it is one decision about three slots: the
+        # expert region defers its root, the shared expert hands on a partial, and the combine runs
+        # both trees. Two of the three reading it separately is how half a seam gets wired.
+        owner = self._combine_owns_reductions(ep=ep, etp=etp)
+        self._install_shared_seams(placement, tp_copy=tp_copy, owner=owner)
+        self._install_expert_parallel(placement, ep=ep, ep_rank=ep_rank, etp=etp, tp_copy=tp_copy, owner=owner)
+
+    def _combine_owns_reductions(self, *, ep: int, etp: int) -> bool:
+        """Does this row's ``moe.combine`` execute the two fc2 cross-rank trees itself?
+
+        True iff the resolved combine EXPOSES the ``owner_group`` seam and the placement is ETP>1 at
+        EP=1 -- every rank holding every expert's K-shard and the whole batch, which is the engine.
+        Asked of the callable the family returned rather than of a flag or of the side, for the
+        reason :func:`~isoexec.nn._seams.accepts_kw` states: whether a kernel can take the group is a
+        property of that kernel, and anything else here would be a second copy of it that can part.
+        The eager ``combine_fixed_order`` exposes no such seam and keeps the in-place trees, so a
+        trainer, a reference host and an engine whose family shipped no owner kernel all answer
+        False without naming any of those cases.
+
+        The same question ``runtimes/parallel.combine_owns_reductions`` asks of a host table, in the
+        same words, so the two tiers cannot install different layouts for one placement.
+        """
+        if ep != 1 or etp <= 1:
+            return False
+        return _seams.accepts_kw(self.slots.resolved()["combine"].fn, SEAM_OWNER_GROUP)
 
     def narrow_held(self, placement: Placement, *, site: str) -> int:
         """Narrow this mixture to the experts ``placement`` gives this rank; return how many went.
@@ -428,7 +477,7 @@ class MoE(Component):
                 removed += 1
         return removed
 
-    def _install_shared_seams(self, placement: Placement, *, tp_copy) -> None:
+    def _install_shared_seams(self, placement: Placement, *, tp_copy, owner: bool) -> None:
         """The two wires the shared-expert binding takes at TP>1, and why neither exists at TP=1.
 
         At TP=1 the shared expert's own kernel owns its whole fc2 contraction and its fc1 input
@@ -438,35 +487,60 @@ class MoE(Component):
         fixed leaf tree, and the fc1 reads a column shard, so its per-rank partial input gradient
         needs the tree sum. The gate GEMM contracts the full hidden width on every rank, which is
         why only the fc1 is wired.
+
+        ``owner`` is the same fixed tree with the ROOT deferred to the combine (see the module
+        docstring). The binding must be able to take that: one that cannot would run its fc2 tree
+        here AND have it run again inside the combine, which is not a slower answer but a different
+        one. So the pairing is refused by name rather than half-wired, on the mark the owner-aware
+        binding sets on itself -- asked of the callable, like every other seam question this tier
+        asks, and the same check ``runtimes/parallel.sharded_op_table`` makes of a host table.
         """
         if self.shared is None:
             self.slots.declare_unbound("shared_row_parallel", "nothing does: this row has no shared expert")
             return
         if placement.tp.size == 1:
+            # ``owner`` cannot be true here: it needs etp>1 at ep=1, and ``Placement`` refuses that
+            # unless etp IS the TP axis. So there is no half-wired case to refuse at tp=1 -- the one
+            # that does exist, a combine that owns the trees over a shared expert that cannot defer
+            # its own, is refused below.
             self.slots.declare_unbound(
                 "shared_row_parallel",
                 "nothing does: at tp=1 the shared expert's own kernel owns its whole fc2 contraction",
             )
             return
+        resolved = self.slots.resolved()["shared_expert"]
+        if owner and not getattr(resolved.fn, "accepts_partial_row_parallel", False):
+            raise PlacementError(
+                f"{self.site}: moe.combine exposes the {SEAM_OWNER_GROUP!r} seam but moe.shared_expert "
+                f"({resolved.impl!r}) cannot hand it a SharedExpertPartial; a placement that gives the combine "
+                f"both fc2 trees must resolve the owner-aware shared expert with it, or the shared expert's "
+                f"fc2 tree would run twice"
+            )
         # ``inside_sp_gather``: the shared expert reads the stream ``sp_gather`` already restored,
         # and ``sp_scatter`` returns the joined result to this rank's chunk once, after the combine.
         # Its fc2 tree must therefore return the FULL stream, not a reduce-scattered slice -- the
         # same line ``tp_grad_sum`` draws for its fc1 wire, and the one the incumbent draws by
         # handing this site the plain ``make_row_parallel`` even at ``sp=True``.
-        rp = self.seams.at("shared").row_parallel(inside_sp_gather=True)
+        rp = self.seams.at("shared").row_parallel(inside_sp_gather=True, deferred_root=owner)
         self.slots.shared_row_parallel = rp
         wires: dict[str, Any] = {SEAM_ROW_PARALLEL: rp.fn}
         if tp_copy is not None:
             wires[SEAM_TP_COPY] = tp_copy
-        self.slots.shared_expert = _seams.bind_seam(
-            self.slots.resolved()["shared_expert"], site=f"{self.site}.shared", **wires
-        )
+        self.slots.shared_expert = _seams.bind_seam(resolved, site=f"{self.site}.shared", **wires)
 
-    def _install_expert_parallel(self, placement: Placement, *, ep: int, ep_rank: int, etp: int, tp_copy) -> None:
+    def _install_expert_parallel(
+        self, placement: Placement, *, ep: int, ep_rank: int, etp: int, tp_copy, owner: bool
+    ) -> None:
         """Wrap ``expert_mlp`` and ``combine`` with the EP / ETP movement this placement asks for.
 
         ``Placement`` refuses ``ep > 1`` together with ``etp > 1``, so these two branches are
         mutually exclusive by construction and the order below is a reading order, not a precedence.
+
+        ``owner`` is the ETP branch's second form: the tree is not run here, it travels on the
+        ``ExpertOutputs`` and the combine executes it, which is also where the combine's group is
+        handed over -- one decision, wired in one place, so the deferral and the group cannot part.
+        It changes neither impl id for the same reason the wrappers do not: the tree is the same
+        tree. See the module docstring for the measurement that holds that up.
 
         NEITHER WRAPPER INVENTS AN IMPL ID. Both preserve the one the resolution read off what was
         selected and record the movement as an input, which is the doctrine :class:`~isoexec.nn.embed.Embedding`
@@ -510,7 +584,17 @@ class MoE(Component):
                 )
             n_leaves = fc2_leaves // etp
             inner = _seams.bind_seam(base, site=f"{self.site}.experts", **{SEAM_N_LEAVES: n_leaves})
-            fn = expert_reduce(inner.fn, etp=etp, group=placement.etp.group, tp_copy=tp_copy)
+            # A single rounded leaf is already a BF16 value, so a rank whose partial IS one leaf may
+            # hand the combine the compact root losslessly; the deferred owner widens it before the
+            # rank tree. A multi-leaf root is an fp32 sum and must stay fp32, and a kernel that has
+            # not said it can store the compact form is never asked to -- read off the callable, not
+            # inferred from a dtype, the same statement ``runtimes/parallel.make_expert_reduce``
+            # makes.
+            compact_root = owner and n_leaves == 1 and getattr(base.fn, "supports_compact_root", False)
+            fn = expert_reduce(
+                inner.fn, etp=etp, group=placement.etp.group, deferred=owner, tp_copy=tp_copy,
+                compact_root=compact_root,
+            )
             self.slots.expert_mlp = ResolvedOp(
                 base.op,
                 base.impl,
@@ -519,6 +603,20 @@ class MoE(Component):
                 {**inner.inputs, "etp": etp, "fc2_leaves_local": n_leaves},
                 fn,
             )
+            if owner:
+                # The group the combine now owes both trees over. NOTHING NEW IS RECORDED for the
+                # layout beyond the seam NAME ``bind_seam`` already writes: a key saying where the
+                # tree runs would be a decision the digest drops, which is the one thing
+                # ``nn/tests/test_accelerator_resolution_cpu.py`` does not let a mixture record. The
+                # layout is legible without it -- the seam tuple, the wrapper's own
+                # ``expert_mlp_etp{N}|deferred`` name, and the kernel's admission census.
+                combine = self.slots.resolved()["combine"]
+                bound = _seams.bind_seam(
+                    combine, site=f"{self.site}.combine", **{SEAM_OWNER_GROUP: placement.etp.group}
+                )
+                self.slots.combine = ResolvedOp(
+                    bound.op, bound.impl, bound.version, bound.provider, {**bound.inputs, "etp": etp}, bound.fn,
+                )
         if ep > 1:
             from ..ops.moe.expert_parallel import ep_combine, expert_dispatch
 

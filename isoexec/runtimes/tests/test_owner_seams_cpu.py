@@ -6,11 +6,14 @@ Its subject was the OWNER-CAPABLE combine: a ``moe.combine`` binding exposing th
 seam, so that at ETP>1 / EP=1 the transform hands it the group, returns the expert rows UNREDUCED
 with the deferred tree attached, and gives the shared expert the partial-only ``row_parallel``. The
 one binding that ever exposed that seam was the ENGINE's operator table, and an engine no longer
-assembles one -- it builds an ``isoexec.nn`` model whose mixture installs its own EP wrappers
-(``nn/moe.py::_install_expert_parallel``), which do not defer the shared expert's fc2 tree. So the
-four cases that built an engine table are gone, and what remains is the transform's own arithmetic
-(``make_expert_reduce``, ``make_row_parallel_partial``) plus the trainer table keeping its in-place
-trees, which is the half a table can still state.
+assembles one, so the four cases that built an engine table are gone from HERE. What remains is the
+transform's own arithmetic (``make_expert_reduce``, ``make_row_parallel_partial``) plus the trainer
+table keeping its in-place trees, which is the half a table can still state.
+
+The layout itself did not go with them. It is the component tier's now: ``ops/moe/resolve.py``
+selects the owner combine at ``side="engine"``, ``nn/moe.py::_combine_owns_reductions`` asks the
+resolved callable the same ``owner_group`` question ``combine_owns_reductions`` asks a table, and
+``nn/tests/test_moe_seams_cpu.py`` is where the component half is stated.
 """
 
 from __future__ import annotations

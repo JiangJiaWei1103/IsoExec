@@ -5,11 +5,11 @@
 is the admitted twin that fills it: on a non-CUDA / non-bf16 / non-contiguous operand it IS the
 eager chain (fallback, counted).
 
-The caller that used to hand it in -- ``wrapper.engine_shared_expert_owner``, which the engine's
-operator table bound at ``moe.shared_expert`` -- went with that table. Nothing in production fills
-this seam with the twin today; ``isoexec.nn``'s mixture resolves ``moe.shared_expert`` through the
-family facade and passes no epilogue. What is still true, and is what this file states, is that the
-seam exists on both host functions and that the twin is bitwise the eager chain where it cannot run.
+The caller that hands it in is ``moe_preamble_o12.engine_shared_expert_owner``, which
+``ops/moe/resolve.py`` selects for ``moe.shared_expert`` at ``side="engine"`` -- on both of its
+branches, so the fusion is live at TP=1 and at the owner placement alike. What this file states is
+the seam itself: that it exists on both family functions, and that the twin is bitwise the eager
+chain wherever the kernel cannot run.
 """
 
 from __future__ import annotations

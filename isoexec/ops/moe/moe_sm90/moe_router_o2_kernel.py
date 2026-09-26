@@ -31,10 +31,12 @@ Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec
 M6.4 deleted; the registry keeps only the pins a host must set):
 
 ``moe.route_mechanics:fused_o2``
-    ENGINE-ONLY, and with NO PRODUCTION CALLER TODAY: it was bound by the engine's operator table, which the
-    engines no longer assemble -- an isoexec.nn mixture resolves ``moe.route_mechanics`` through the family
-    facade and gets ``deterministic_sorted_topk``, the trainer's own. (``mark_engine_router_o2`` walks megatron
-    submodules the unified model does not have and has no caller either.)
+    ENGINE-ONLY, and selected as such: ``ops/moe/resolve.py`` returns this binding for
+    ``moe.route_mechanics`` at ``side="engine"`` and ``softmax_renorm``, and the trainer's own
+    ``deterministic_sorted_topk`` at every other side. It is the one mixture stage whose impl id
+    MOVES with the side, which the shared twin class below is what licenses. (``mark_engine_router_o2``
+    walks megatron submodules the unified model does not have and has no caller; it is the dead
+    bridge-era installer, not this path, and ``ISOEXEC_MOE_ROUTER_O2`` is its flag, not this one's.)
     Bitwise-equal-by-MEMBERSHIP-AND-PAIRING to `deterministic_sorted_topk`: amax/denominator over a tied group
     are order-free -- permuting members of a tied group permutes EQUAL fp32 bit patterns through a fixed
     summation tree -- so the dense router output is byte-identical to the eager sequence ties included
