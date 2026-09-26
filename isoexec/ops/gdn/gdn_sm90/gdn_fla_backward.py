@@ -1,8 +1,14 @@
 """Load FLA's fused Triton GDN backward without disturbing the IsoExec forward shim.
 
 The loader temporarily removes the synthetic ``fla`` modules used by the trainer forward, imports the real
-FLA package from ``ISOEXEC_FLA_SOURCE``, keeps the resolved callable, then restores the shim. Only
-backward is replaced; the reference VJP is used when ``ISOEXEC_GDN_FLA_BACKWARD`` is unset.
+FLA package from ``ISOEXEC_FLA_SOURCE``, keeps the resolved callable, then restores the shim.
+
+WHO THE FLAG GOVERNS, AND WHO IT DOES NOT. ``ISOEXEC_GDN_FLA_BACKWARD`` is read by ``gdn_ops.py``'s
+five autograd Functions and by nothing else: with it off they differentiate the fp32 torch
+reference instead. The sm90 trainer core does NOT consult it -- ``integration.py::_Core.backward``
+calls ``_fla_grads`` unconditionally and has no reference arm -- so on that path this checkout is a
+requirement and not a lever. Both statements matter to a reader of the refusal below, which is
+raised for both callers and used to name only the first one.
 """
 
 from __future__ import annotations
@@ -15,11 +21,17 @@ logger = logging.getLogger(__name__)
 
 
 def _default_fla_source() -> str:
-    """Repo-local checkout placed by ``build_isoexec_env.sh``.
+    """A repo-local ``third_party/flash-linear-attention`` checkout, if one is there.
 
     FLA is loaded from source rather than installed: transformers gates
     ``from fla.modules import FusedRMSNormGated`` on the distribution being present, and if it is,
     that import resolves to this package's ``fla`` shim and fails.
+
+    Nothing in this tree PLACES that checkout any more, and no directory here is named
+    ``third_party``. ``tools/bootstrap_env.py`` clones FLA beside the repo and writes
+    ``ISOEXEC_FLA_SOURCE`` into the environment file it generates, so the environment variable is
+    the ordinary path and this is a legacy layout kept only because a deployment using it still
+    resolves. A worker with neither gets ``""``, which is the case the refusal below is written for.
     """
     from pathlib import Path
 
@@ -64,13 +76,26 @@ def get_fla_chunk_backward():
         try:
             real = importlib.import_module("fla.ops.gated_delta_rule")
         except ModuleNotFoundError as exc:
-            # Reached only with the lever ON, and only on the first backward -- far from the cause.
-            # Name the remedy here rather than surfacing a bare ModuleNotFoundError from a Ray actor.
+            # Reached on the first backward, which is far from the cause, so the message has to
+            # carry the whole diagnosis rather than surface a bare ModuleNotFoundError from a Ray
+            # actor. It states what is missing FIRST, because the flag is not always why: the sm90
+            # core needs this checkout whatever the flag says, and a message that opened with
+            # "ISOEXEC_GDN_FLA_BACKWARD=1 needs ..." sent a reader to turn off a lever that was
+            # already off and would not have helped. The certified revision is NAMED and not
+            # quoted: README.md holds that hash, and a copy here is a second home for a pinned
+            # value that was observed disagreeing with the first everywhere else in this tree.
+            env = os.environ.get("ISOEXEC_FLA_SOURCE", "").strip()
             raise ModuleNotFoundError(
-                "ISOEXEC_GDN_FLA_BACKWARD=1 needs a flash-linear-attention checkout. Run "
-                "examples/isoexec/build_isoexec_env.sh to place one at the validated commit, or "
-                "point ISOEXEC_FLA_SOURCE at an existing one. Set "
-                "ISOEXEC_GDN_FLA_BACKWARD=0 to fall back to the reference VJP."
+                f"'import fla' found nothing: ISOEXEC_FLA_SOURCE={env or '<unset>'!r}, "
+                f"the checkout this loader searched was {_FLA_SOURCE or '<none>'!r}, and the "
+                f"running interpreter has no installed fla either. Point ISOEXEC_FLA_SOURCE at a "
+                f"flash-linear-attention checkout at the revision README.md ('Framework use') "
+                f"names; tools/bootstrap_env.py writes exactly that export into the environment "
+                f"file it generates, so sourcing that file is the ordinary fix. "
+                f"ISOEXEC_GDN_FLA_BACKWARD=0 is NOT a remedy for every caller: it selects the "
+                f"reference VJP for gdn_ops.py's autograd Functions only, and the sm90 trainer "
+                f"core (integration.py::_Core.backward) has no reference arm and needs this "
+                f"checkout whatever the flag says."
             ) from exc
         chunk = real.chunk_gated_delta_rule
         _warmup(chunk)  # force deferred imports while the real fla is still in sys.modules
