@@ -141,6 +141,34 @@ MAMBA_SSM_CACHE_DTYPE = "float32"
 MAMBA_CACHE_MODE_WITH_PREFIX_CACHING = "align"
 
 
+def _drop_unset(config):
+    """A vLLM config dataclass as a dict, without the fields whose value is just their ``None`` default.
+
+    RECURSIVE, because the caller does not consume this dict -- vLLM does, after a ROUND TRIP. SkyRL
+    serializes these kwargs to a CLI argument and vLLM re-parses them (``arg_utils.from_cli_args``),
+    and an unset field survives that trip as an explicit ``null`` rather than an absent key. Several
+    of vLLM's nested ``pass_config`` fields are declared ``bool`` while defaulting to ``None``, so a
+    re-parsed ``null`` fails validation on a config the caller never asked for:
+
+        pass_config.enable_qk_norm_rope_fusion
+          Input should be a valid boolean [input_value=None]
+
+    Filtering only the top level left those nested defaults in, which is why this surfaced as a vLLM
+    validation error 90 seconds into engine startup rather than here.
+    """
+    out = {}
+    for field in fields(config):
+        if not field.init:
+            continue
+        value = getattr(config, field.name)
+        if field.default is None and value is None:
+            continue
+        if is_dataclass(value) and not isinstance(value, type):
+            value = _drop_unset(value)
+        out[field.name] = value
+    return out
+
+
 def _engine_kwargs_for_model(
     kwargs: dict,
     cfg: ModelConfig,
@@ -169,11 +197,7 @@ def _engine_kwargs_for_model(
     if compilation is None:
         compilation = {}
     if is_dataclass(compilation) and not isinstance(compilation, type):
-        compilation = {
-            field.name: getattr(compilation, field.name)
-            for field in fields(compilation)
-            if field.init and not (field.default is None and getattr(compilation, field.name) is None)
-        }
+        compilation = _drop_unset(compilation)
     if not isinstance(compilation, Mapping):
         raise ValueError("compilation_config: expected a mapping, dataclass, or JSON object")
     compilation = dict(compilation)
