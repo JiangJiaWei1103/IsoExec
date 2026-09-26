@@ -11,24 +11,18 @@ form and the single-token decode form, which do not agree bitwise natively and w
 exactness is what the class battery proves. A class holds impls of ONE op; folding an absorbed op
 into its owner is a binding's ``owns``, not a class membership.
 
-Neither core takes an input. The native core's scan choice is ``cpr`` at every site both hosts bind,
-so nobody chooses it; model configuration owns chunk size and state dtype. The SM90 recurrence uses
-the same arithmetic at decode, prefill, chunked prefill and trainer sites. Its rounding schedule
-lives in ``csrc/recipe.cuh`` and the README and is identified by the implementation version.
-Execution plans are not inputs; ``tests/test_sm90_gpu.py`` checks their bitwise identity, while the
-registry's GDN proofs cover conv and host composition.
+Neither core takes an input. The native core's scan choice is ``cpr`` at every site both hosts
+bind, and model configuration owns chunk size and state dtype. The SM90 recurrence uses the same
+arithmetic at decode, prefill, chunked prefill and trainer sites; its rounding schedule lives in
+``csrc/recipe.cuh`` and is identified by the implementation version. Execution plans are not inputs.
 
 This package declares the conv forms it calls -- the two vendored ones and the analytic tap sum --
 and NOT the SM90 conv recipe, which ``ops/gdn/conv_sm90/spec.py`` declares beside its own kernel.
-``ops/gdn/spec.py`` unions the two, so ``conv.short`` reads the same either way, and no declaration
-here names a kernel this package does not own.
+No op id here names an architecture: ``_dispatch._assert_proven`` reads the arch this package was
+proved on off the family ops below, so a ``gdn_sm90.*`` id would restate ``gdn.core`` under a second
+name no host binds and no digest ever sees.
 
-No op id here names an architecture. ``_dispatch._assert_proven`` reads the arch this package was
-proved on off the family ops below, so a ``gdn_sm90.*`` id would restate ``gdn.core`` under a
-second name that no host binds and no digest ever sees.
-
-Declarations are flat: each impl names its op, and ``Registry.add`` groups them. Nothing here
-imports a kernel.
+Nothing here imports a kernel.
 """
 
 

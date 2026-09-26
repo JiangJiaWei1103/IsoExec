@@ -1,12 +1,9 @@
 """Which model FOLDER a SkyRL run builds, resolved once for both of its processes.
 
-(This module was ``tier.py``, when a run had two model tiers to choose between. It has one, so the
-choice is gone and the name went with it: what is left is the routing and the two doors.)
-
 A SkyRL run is two processes with one model: a Megatron trainer this package constructs, and a vLLM
 rollout engine vLLM constructs from its own config. Both build an ``isoexec.nn`` component model a
-model folder ships, and both MUST build it out of the SAME folder -- two folders are two models, and
-that disagreement surfaces as an execution-digest mismatch three hours in rather than as a name.
+model folder ships, and both MUST build it out of the SAME folder -- two folders are two models,
+and that disagreement surfaces as an execution-digest mismatch three hours in rather than as a name.
 
 So the folder is resolved ONCE, here, from the checkpoint's own architecture
 (:func:`~isoexec.models.component_folder_for`), and each side is told in the vocabulary its own host
@@ -20,14 +17,11 @@ already reads:
   the engine's door would be a second place for one answer to be wrong; both engines still honour
   an explicitly-set key, and refuse one that disagrees with the routing.
 
-There is no configuration field, deliberately. One used to stand here --
-:data:`RETIRED_FIELD` -- and it named the folder because the run had two model TIERS to choose
-between and the routing below had not been extended to the second one. With one tier there is
-nothing to choose: which model a checkpoint IS is a fact about the checkpoint, exactly as
-``models.config_for`` treats it, and an operator who could name a different folder could only name a
-wrong one. The field is still read, once, by :func:`refuse_retired_field` -- to REFUSE it. SkyRL
-still ships it, and a setting this package silently stopped honouring is the one thing a retired
-knob must not be.
+There is no configuration field, deliberately: which model a checkpoint IS is a fact about the
+checkpoint, exactly as ``models.config_for`` treats it, and an operator who could name a different
+folder could only name a wrong one. The retired field :data:`RETIRED_FIELD` is still read once, by
+:func:`refuse_retired_field`, to REFUSE it -- SkyRL still ships it, and a setting this package
+silently stopped honouring is the one thing a retired knob must not be.
 
 Nothing here imports an IsoExec RUNTIME at module scope, deliberately. Half of what
 ``install_trainer_kernels`` does is ``setdefault`` the production flag set that import-time readers
@@ -53,9 +47,8 @@ def refuse_retired_field(trainer) -> None:
     """Refuse a deployment that still SETS the retired tier field.
 
     Ignoring it would be the defect the field was created to prevent: an operator who wrote a folder
-    name and saw the run start would reasonably believe the run built that folder. It no longer
-    selects anything -- not even when it happens to name the folder the checkpoint routes to, since
-    agreeing today is not the same as being read.
+    name and saw the run start would reasonably believe the run built that folder. Agreeing with the
+    routing today is not the same as being read.
     """
     held = getattr(trainer, RETIRED_FIELD, None)
     if held is None:

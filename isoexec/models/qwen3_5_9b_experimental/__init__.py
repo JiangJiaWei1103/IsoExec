@@ -4,34 +4,19 @@ ONE file and nothing else, and that is the finding. ``config.py`` is this checkp
 ``config.json`` and the entry point a loader resolves through; the ``Model``, the forward and the
 checkpoint mapping are ``models/qwen3_5_35b_experimental``'s, imported and re-exported here.
 
-TIER 0, AGAINST THE COMPONENT TIER
-==================================
-
-The incumbent folder declares itself Tier 0 -- "no forward code, no novel op" -- and shares the
-35B-A3B family importer so that the two cannot drift in how a checkpoint key is read. That decision
-was re-taken against the nn tier rather than assumed, and it survives, for a stronger reason than
-before.
-
 What the 9B is that the 35B-A3B is not: a DENSE SwiGLU MLP where the base member has a 256-expert
-top-8 mixture with a shared expert. That is the entire delta. The hybrid row pattern (three gated
-delta-net rows to one softmax row), the gated GQA with its per-head sigmoid gate, the zero-centred
-norms, the interleaved MRoPE at partial rotary 0.25, the GDN row's eight tensors and segmented
-convolution, the one MTP row held and not executed, and the HF dialect are all the base member's,
-unchanged. In the incumbent tier "shared" meant one importer; here it means one importer, one
-``Model``, one ``weights.py`` and one set of component declarations -- so the surface on which the
-two checkpoints could disagree about a tensor's name, shape, dtype or shard axis is empty by
-construction rather than by comparison.
+top-8 mixture with a shared expert. That is the entire delta -- the hybrid row pattern, the gated
+GQA, the zero-centred norms, the interleaved MRoPE, the GDN row, the held MTP row and the HF
+dialect are all the base member's, unchanged. Sharing here means one importer, one ``Model``, one
+``weights.py`` and one set of component declarations, so the surface on which the two checkpoints
+could disagree about a tensor's name, shape, dtype or shard axis is empty by construction rather
+than by comparison. It costs one branch in ``model.py::build_mlp`` and one arm in the importer;
+a second folder would have cost a second copy of a 40-row hybrid forward, a 1478-row rename table
+and the MTP policy, none of which differs -- and a copy that does not differ is a copy that will.
 
-What that costs is one branch in ``model.py::build_mlp`` (``MoE`` or ``MLP``) and one arm in the
-importer (``moe_intermediate_size`` or ``intermediate_size``). What a second model folder would have
-cost is a second copy of a 40-row hybrid forward, of a 1478-row rename table and of the MTP policy,
-none of which differs -- and a copy that does not differ is a copy that will.
-
-So this folder authors NO ``model.py`` and NO ``weights.py``. It publishes the checkpoint and the
-entry points, and its ``tests/`` prove the composition against the incumbent oracle for THIS
-geometry, which is the part no other folder can prove on its behalf.
-
-Importing this package constructs nothing and touches no device.
+So this folder authors NO ``model.py`` and NO ``weights.py``. Its ``tests/`` prove the composition
+against the incumbent oracle for THIS geometry, which is the part no other folder can prove on its
+behalf. Importing this package constructs nothing and touches no device.
 """
 
 from ..qwen3_5_35b_experimental import (

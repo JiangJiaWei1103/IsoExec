@@ -61,12 +61,10 @@ def _widths(cfg):
 def bind(entries: dict, cfg) -> None:
     """Rebind the norm entries of a host table IN PLACE (call through ``ops/_dispatch``).
 
-    THE TREE PATH IS ``ops/norms/resolve.py``. This retagger and that resolver make ONE statement about the same
-    selected package, which is why both read the impl id from the module constant above rather than
-    spelling it twice: they cannot name different kernels for one op without that constant changing
-    under both. ``bind`` stays for as long as a host assembles an ``OpTable`` (``runtimes/*/``) and
-    goes with the host tables in migration step 8 (``docs/nn-component-api.md`` section 9); a placed
-    ``isoexec.nn`` tree never reaches it.
+    THE TREE PATH IS ``ops/norms/resolve.py``. This retagger and that resolver make ONE statement about
+    the same selected package, which is why both read the impl id from the module constant above:
+    they cannot name different kernels for one op without that constant changing under both.
+    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
     """
     from ....core.bindings import OpBinding
     from .ops import supported_width

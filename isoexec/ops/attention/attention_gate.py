@@ -45,16 +45,15 @@ or a no-op). We reproduce the rule over the same predicate and REFUSE below the 
 than silently taking a different branch -- the fallbacks are different rounding schedules, and a
 reference that quietly matches the wrong one is worse than one that will not import.
 
-WHAT VENDORING COSTS (§4). Nothing measurable: the work is one fused elementwise kernel that
-inductor generates from three lines, and it is generated here by the same inductor from the same
-three lines. There is no upstream tuning to fall behind.
+WHAT VENDORING COSTS (§4). Nothing measurable: the work is one fused elementwise kernel inductor
+generates from three lines, generated here by the same inductor from the same three lines.
 
 THE RE-DIFF (§4). ``tests/test_attention_gate_provenance_cpu.py``, same three-way shape as
-``ops/mm``'s. Owner: the IsoExec numerics owner (whoever owns ``ops/attention/spec.py``).
-Trigger: every CI run, and therefore every ``pinned-wheels/`` bump.
+``ops/mm``'s. Owner: the IsoExec numerics owner. Trigger: every CI run, and therefore every
+``pinned-wheels/`` bump.
 
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
+Rounding schedules recorded on this module's ops (the registry keeps only the pins a host must
+set):
 
 ``attention.gate:compiled_sigmoid_gate_fp32``
     ops/attention/attention_gate.py::attention_gate_sigmoid -- the vendored, byte-for-byte copy of

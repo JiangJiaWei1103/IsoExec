@@ -90,12 +90,10 @@ IMPL = "sm90_online_leaf8_v1"
 def bind(entries: dict, cfg=None) -> None:
     """Bind the architecture-selected log-softmax implementation to a host table.
 
-    THE TREE PATH IS ``ops/logprobs/resolve.py``. This retagger and that resolver make ONE statement about the same
-    selected package, which is why both read the impl id from the module constant above rather than
-    spelling it twice: they cannot name different kernels for one op without that constant changing
-    under both. ``bind`` stays for as long as a host assembles an ``OpTable`` (``runtimes/*/``) and
-    goes with the host tables in migration step 8 (``docs/nn-component-api.md`` section 9); a placed
-    ``isoexec.nn`` tree never reaches it.
+    THE TREE PATH IS ``ops/logprobs/resolve.py``. This retagger and that resolver make ONE statement about
+    the same selected package, which is why both read the impl id from the module constant above:
+    they cannot name different kernels for one op without that constant changing under both.
+    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
     """
     from ....core.bindings import OpBinding
 

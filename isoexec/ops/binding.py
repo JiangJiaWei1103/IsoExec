@@ -1,31 +1,20 @@
 """What a family's ``reference.py`` states about one op id: the carrier the reference arm owns.
 
 ``ops/reference.py`` assembles the plain-torch statement of every v1 op id out of these, and
-``nn/_resolve.py`` takes one and turns it into a :class:`~isoexec.nn._slots.ResolvedOp`. Four fields,
-and nothing else, because four is what the arm actually reads.
+``nn/_resolve.py`` takes one and turns it into a :class:`~isoexec.nn._slots.ResolvedOp`. Four
+fields, and nothing else, because four is what the arm actually reads.
 
-WHY IT IS NOT ``core/bindings.py::OpBinding``
-=============================================
-It was, and that was the shortcut. ``OpBinding``/``OpTable`` are the HOST TABLE's types: a flat
-``{op id: binding}`` mapping handed to a ``common/Stack`` module that looks its ops up by name, with
-the single-ownership invariant, the ``describe()`` fold against the registry, and the ``require``
-lookup that the table-driven modules need. The component tier replaces all of that -- a component
-holds slots, not a table, and resolves each one at placement -- so the reference arm written DURING
-that refactor was built on the type the refactor exists to delete. The clearest tell was in
-``nn/_resolve.py``, which wrapped a single binding in ``OpTable({op: binding})`` for no reason but
-to satisfy a signature: the tier was constructing the old carrier to talk to itself.
+NOT ``core/bindings.py::OpBinding``, which is the HOST TABLE's type: a flat ``{op id: binding}``
+mapping handed to a ``common/Stack`` module, with the single-ownership invariant, the ``describe()``
+fold and the ``require`` lookup that table-driven modules need. The component tier replaces all of
+that -- a component holds slots, not a table -- so building the reference arm on it would be
+building on the type the refactor exists to delete. None of the table's machinery was ever used
+here. The one place that still needs a table, ``reference_table()``, converts at that boundary.
 
-None of the table's machinery was ever used here. The arm reads ``fn``, ``impl_id``, ``owns`` (one
-family states it) and ``declares`` (two do), and ``nn`` reads the same four. So the reference arm
-states them itself, and the one place that still needs a table -- ``reference_table()``, for the
-``Stack`` and the hosts still on it -- converts at that boundary and says so.
-
-``declares`` is ``pins`` under the name that is true of it. ``OpBinding.pins`` carries "the
-caller-supplied inputs the impl declares, PLUS whatever report material the host wants", and its own
-comment says the name stays ``pins`` only while the host tables carry both. Nothing in this arm ever
-put report material in it: ``ops/norms/reference.py`` states the gamma convention its function
-reads, and ``ops/collectives/reference.py`` states the leaf plan its tree folds. Both are the
-implementation declaring what it is, which is what the resolver's post-condition compares against.
+``declares`` is ``pins`` under the name that is true of it: ``OpBinding.pins`` carries declared
+inputs PLUS whatever report material the host wants, and nothing in this arm ever put report
+material in it. What is here is the implementation declaring what it is, which is what the
+resolver's post-condition compares against.
 """
 
 from __future__ import annotations

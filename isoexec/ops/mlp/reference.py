@@ -1,15 +1,9 @@
 """The plain-torch REFERENCE of ``mlp.act``: the SwiGLU between the two MLP GEMMs.
 
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd (``[T, ...]``),
-no kernel and no runtime import. It is NOT bitwise with the kernel beside it
-(``ops/mlp/eager.py``) and must never be able to pass for one: it is what the L0/L1 CPU
-tests compare against, what the R8 seam gate runs, and what ``isoexec.nn.resolve``
-answers with on a non-accelerator host.
-
-The bodies moved here verbatim from ``common/reference.py`` when the reference arm came to sit
-beside its families (``docs/nn-component-api.md`` section 9, migration step 2) -- character for
-character, because a reference whose arithmetic silently moved is the failure mode this tree exists
-to prevent.
+A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
+and no runtime import. It is NOT bitwise with the kernel beside it (``ops/mlp/eager.py``) and must never be able
+to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
+gate compare against, and what ``isoexec.nn.resolve`` answers with off an accelerator.
 
 ``h = silu(gate) * (up + 0.0)``, gate/up bf16 out of the fc1 GEMMs and h bf16 into the fc2 GEMM.
 ``aten::silu`` on bf16 computes ``x * sigmoid(x)`` in fp32 opmath and rounds once; ``aten::mul``

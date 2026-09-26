@@ -6,10 +6,8 @@ resolver refuses an op whose selected package does not name the live arch.
 
 ARCH HOMOGENEITY IS ENFORCED IN ``checks/toolchain.py`` AND NOWHERE HERE. ``toolchain_fingerprint``
 puts :func:`detect_arch`'s answer in the handshake message under ``"arch"``, ``COMPARED`` names that
-field, and ``check_toolchain`` refuses any field on which the two sides disagree. This module used
-to carry its own ``HardwareTarget.assert_homogeneous``, which read well and had no callers: the
-refusal a reader was looking for was always the peer comparison, never a local assert. Stating it
-once, where the two sides actually meet, is the whole reason that code is gone.
+field, and ``check_toolchain`` refuses any field on which the two sides disagree. A local assert
+here would state it a second time, where no reader is looking and no peer is present.
 
 Detection is CPU-safe and falls back to the :data:`NON_ACCELERATOR_ARCH` sentinel. A caller that
 needs a real accelerator rejects the sentinel through :func:`is_accelerator_arch` rather than

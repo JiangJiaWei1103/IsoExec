@@ -122,12 +122,10 @@ def bind(entries: dict, cfg=None) -> None:
     as a value inside the engine's ``gdn.core.owns``, where the fused core computes the conv rather
     than calling it. They are the same op id naming the same kernel, so the seam rewrites both.
 
-    THE TREE PATH IS ``ops/gdn/resolve.py``. This retagger and that resolver make ONE statement about the same
-    selected package, which is why both read the impl id from the module constant above rather than
-    spelling it twice: they cannot name different kernels for one op without that constant changing
-    under both. ``bind`` stays for as long as a host assembles an ``OpTable`` (``runtimes/*/``) and
-    goes with the host tables in migration step 8 (``docs/nn-component-api.md`` section 9); a placed
-    ``isoexec.nn`` tree never reaches it.
+    THE TREE PATH IS ``ops/gdn/resolve.py``. This retagger and that resolver make ONE statement about
+    the same selected package, which is why both read the impl id from the module constant above:
+    they cannot name different kernels for one op without that constant changing under both.
+    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
     """
     from ....core.bindings import OpBinding
 

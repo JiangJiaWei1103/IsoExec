@@ -3,29 +3,23 @@
 Declarations are flat: each impl names its op, and ``Registry.add`` groups them. The inputs below
 are the fixed-reduction-tree contract -- ``runtimes/parallel.validate_placement`` judges a live
 ``Placement`` against them by value -- and they are inputs precisely because the CALLER supplies
-them: ``leaves`` comes off the placement (or ``ISOEXEC_PIK_LEAVES``), ``leaf_dtype`` is the wire
-dtype, ``tp`` and ``cp`` are the group degrees. What the movement itself fixes -- NCCL's byte-only
-role, the concatenation order, the CP layout and its two-contributor backward -- are the module
-constants below, and are declared nowhere: each is a property of the movement rather than a value
-anyone chooses. An all-gather that carries bytes and performs no arithmetic cannot round, its
-concatenation order is the rank order it writes in, and the context-parallel core gathers the full
-sequence and keeps only the rank's own rows so that CP>1 and CP=1 evaluate the identical attention
-row.
+them: ``leaves`` comes off the placement, ``leaf_dtype`` is the wire dtype, ``tp`` and ``cp`` are
+the group degrees. What the movement itself fixes -- NCCL's byte-only role, the concatenation
+order, the CP layout and its two-contributor backward -- are the module constants below, declared
+nowhere, because each is a property of the movement rather than a value anyone chooses.
 
-Of those constants only ``CP_LAYOUT`` has a reader -- ``cp_gather`` stamps it on the core it returns
--- and only ``SP_SEAM_VERSION`` is read, by this module's own ``ImplSpec``s. The rest are words:
+Of those constants only ``CP_LAYOUT`` has a reader (``cp_gather`` stamps it on the core it returns)
+and only ``SP_SEAM_VERSION`` is read, by this module's own ``ImplSpec``s. The rest are words:
 nothing imports them, so changing one changes no behaviour and refuses nothing. They are written
 down because a property of a movement is still something the trainer and the engine have to agree
 about, and a sentence is the only place a transport can be held against it.
 
-The two sequence-parallel seams of the residual stream are the same statement carried further. They
-are one split -- equal rank-ordered token chunks along dim 0 -- read in opposite directions, and
-they are the only entries here that move bytes in BOTH directions: the gather concatenates and its
-adjoint selects this rank's chunk, the scatter copies a slice and its adjoint concatenates. Nothing
-in either seam performs a floating-point addition, so nothing in either can round, which is exactly
-why neither declares a leaf plan. The fixed reduction tree -- the one thing in this family that does
-round -- is absent from both directions of both, unlike ``tp_copy:seq_all_gather_fwd_tree_rs_bwd``
-above, whose forward is the same gather and whose backward IS that tree.
+The two sequence-parallel seams of the residual stream are one split -- equal rank-ordered token
+chunks along dim 0 -- read in opposite directions, and they are the only entries here that move
+bytes in BOTH directions. Nothing in either seam performs a floating-point addition, so nothing in
+either can round, which is exactly why neither declares a leaf plan. The fixed reduction tree is
+absent from both directions of both, unlike ``tp_copy:seq_all_gather_fwd_tree_rs_bwd`` above, whose
+forward is the same gather and whose backward IS that tree.
 
 Import-light on purpose: this module is what reading op metadata imports, so it names no kernel.
 """

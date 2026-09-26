@@ -4,23 +4,16 @@ A stage arrives at the component WITH its provenance: through ``attach_core`` an
 head slots ``nn/head.py`` leaves unbound, recorded on the module that runs it. The three facts a
 binding carries (the op id, the impl id, the declared version) are stated here, once, in the shape
 a component takes -- an :class:`~isoexec.nn._slots.ResolvedOp` -- and both engine hosts build them
-through these functions.
-
-WHY THIS IS A MODULE OF ITS OWN
-
-It was ``runtimes/vllm/wrapper.py``'s, and the SGLang host imported eight names out of it: the
-resolution builder, the two core namers, the head slice and its impl id, the full-row log-softmax
-and the vocabulary gather. None of those is vLLM's -- the only per-host fact in any of them is the
-PROVIDER, which is a parameter -- so the SGLang host was reaching into the vLLM host's module for
-machinery neither owns. With one model tier the two hosts bind the same three facts through the
-same record (``runtimes/engine_surface.py``), and that made the shared half visible enough to name.
+through these functions. Nothing in any of them is vLLM's or SGLang's: the only per-host fact is
+the PROVIDER, which is a parameter, so a module of its own is what stops one host reaching into
+the other's for machinery neither owns.
 
 The provider stays a parameter and is never defaulted here. ``nn/attention.py::attach_core``
-promises a core "shows up in the identity report as the vLLM or SGLang binding it is", and a module
-with a default would let a host forget to say which it is. Nothing HASHES the provider -- a trainer
-and an engine legitimately differ in it -- but ``provider="test"`` is what a slot filled with a
-bare callable records and the execution fold REFUSES that, so a production core arriving with a
-real provider is what keeps that refusal meaningful.
+promises a core "shows up in the identity report as the vLLM or SGLang binding it is", and a
+default would let a host forget to say which it is. Nothing HASHES the provider -- a trainer and an
+engine legitimately differ in it -- but ``provider="test"`` is what a slot filled with a bare
+callable records and the execution fold REFUSES that, so a production core arriving with a real
+provider is what keeps that refusal meaningful.
 """
 
 from __future__ import annotations
@@ -33,12 +26,10 @@ import torch
 class BindingError(RuntimeError):
     """What an engine host REFUSES: a deployment field, a cache geometry, a row kind, a step fact.
 
-    ONE class for both engine packages and for every layer of each. There were two -- this, raised
-    by the binding layers, and ``engine_surface.SurfaceError``, raised by the row adapter -- and
-    nothing anywhere caught either one, let alone told them apart: every catch site in the fleet
-    catches nothing narrower than ``Exception``, and the only code that named a type was a handful
-    of ``pytest.raises``. Two names for one refusal is a distinction a reader has to learn and a
-    test can accidentally depend on, so there is one.
+    ONE class for both engine packages and for every layer of each. There were two, and nothing
+    anywhere caught either one: every catch site in the fleet catches nothing narrower than
+    ``Exception``. Two names for one refusal is a distinction a reader has to learn and a test can
+    accidentally depend on.
     """
 
 

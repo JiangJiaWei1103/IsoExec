@@ -10,53 +10,34 @@ Three stages, and what each one is a function of is the whole design of this fil
 
 ``logprobs.lm_head_slice``
     WHICH hidden rows reach the head. On a trainer that is every row, so the stage is the identity.
-    On an engine it is the rows the sampler asked for -- vLLM's ``logits_indices``, SGLang's
-    ``LogitsProcessor`` -- selected by the engine before ``compute_logits`` is ever called. The
-    stage exists on both sides and the sides differ in which rows arrived, which is exactly what an
-    op id is for.
+    On an engine it is the rows the sampler asked for, selected before ``compute_logits`` is ever
+    called. The stage exists on both sides and the sides differ in which rows arrived, which is
+    exactly what an op id is for.
 
 ``logprobs.log_softmax``
     At TP>1 the vocabulary is split, so the normalizer is a sum over columns this rank does not
     hold and the callable has to carry the vocab-parallel process group.
 
-Which side owes the last two
-============================
-
-Both used to be left :class:`~isoexec.nn._slots.Unbound` on every placement, "for the adapter".
-That is the right statement for an ENGINE and the wrong one for a TRAINER, and the asymmetry is not
-a convention -- it is what each stage is a function of.
-
-On an engine the selected rows are the sampler's and the group is the engine's own; neither is
-derivable from anything this component holds, so both stay unbound and the adapter fills them. On a
-TRAINER the row selection is every row -- a fact about the side, not about the host -- and the only
-thing the normalizer needs beyond the arch is ``Placement.tp.group``, which this component is handed
-once. Two ordinary resolvable ops, in other words, resolved here through the same public
-:func:`~isoexec.nn.resolve` every other stateless stage of this tier goes through, with the
-vocab-parallel group handed to the callable as a keyword seam exactly as the mixture hands its
-shared expert one.
-
-Leaving them unbound on a trainer had a cost that showed up in the identity report rather than in
-the numbers. A production trainer has nothing to install there but bare callables, and ``OpSlots``
-records a bare callable as ``provider="test"`` -- correctly, because it cannot tell a production
-stage from a substituted one. So every trainer in the fleet reported two ``test`` providers at its
-own head, in the record a peer reads, which drains the meaning out of the marker that exists to
-make a substituted op visible.
+WHICH SIDE OWES THE LAST TWO is not a convention; it is what each stage is a function of. On an
+engine the selected rows are the sampler's and the group is the engine's own, so both stay
+:class:`~isoexec.nn._slots.Unbound` for the adapter. On a TRAINER the row selection is every row --
+a fact about the side, not the host -- and the normalizer needs only ``Placement.tp.group``, so
+both are ordinary resolvable ops, resolved here through the same public
+:func:`~isoexec.nn.resolve` every other stateless stage goes through. Leaving them unbound on a
+trainer instead cost nothing in the numbers and everything in the record: a production trainer has
+only bare callables to install there, ``OpSlots`` records those as ``provider="test"``, and every
+trainer in the fleet then reported two ``test`` providers at its own head.
 
 The pair still compares equal across the two sides: ``identity`` and ``sampled_rows`` share the
-``logprobs.row_select`` twin class (``ops/logprobs/logprobs_sm90/spec.py``), which is the declaration
-that says the two are the same op with different rows arriving. What must NOT happen is a trainer
-silently running the engine's stage under the trainer's name, and nothing here defaults: each side
-states its own, and a slot no side filled still refuses by name.
+``logprobs.row_select`` twin class. What must NOT happen is a trainer silently running the engine's
+stage under the trainer's name, so nothing here defaults: each side states its own, and a slot no
+side filled still refuses by name.
 
-The tie
-=======
-
-A tied head is ONE ``nn.Parameter`` under two logical names. It is expressed here by handing the
-embedding's parameter to ``tied_to``, not by a flag, because the tie is then a fact PyTorch already
-knows: ``named_parameters(remove_duplicate=False)`` yields the alias in place, the inspection walk
-reads the owner off parameter identity, and nothing has to declare it twice. The vocabulary's
-``ties_for(cfg)`` says the same thing from the config side, and the two agree by construction rather
-than by review.
+A tied head is ONE ``nn.Parameter`` under two logical names, expressed by handing the embedding's
+parameter to ``tied_to`` rather than by a flag, because the tie is then a fact PyTorch already
+knows: ``named_parameters(remove_duplicate=False)`` yields the alias in place and the inspection
+walk reads the owner off parameter identity. The vocabulary's ``ties_for(cfg)`` says the same thing
+from the config side, and the two agree by construction rather than by review.
 """
 
 from __future__ import annotations

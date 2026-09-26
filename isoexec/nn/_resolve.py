@@ -1,59 +1,35 @@
 """Where a component's STATELESS arithmetic comes from, and when that question is asked.
 
-:func:`resolve` and :class:`OpResolutionError` are re-exported from ``isoexec.nn`` and are public:
-an author writing a component this tier does not ship needs one honest way to fill a slot, and the
-package docstring says what the alternatives to giving them one turned out to be. The rest of this
-module -- the arch question, the two providers, their caching -- is the implementation of that one
-call and stays private.
+:func:`resolve` and :class:`OpResolutionError` are re-exported from ``isoexec.nn`` and are public;
+the rest of this module -- the arch question, the two providers, their caching -- is the
+implementation of that one call and stays private.
 
-Arch selection happens HERE -- at ``apply_placement`` -- and nowhere earlier. Construction registers
+Arch selection happens HERE, at ``apply_placement``, and nowhere earlier. Construction registers
 parameters on meta and resolves nothing, so a plugin that only needs a model's shapes, and vLLM's
 pre-instance cache planning, can build a component without importing a kernel package or touching a
-device. Every entry point in this module is reached through a function call, and the imports it
-needs are function-local for the same reason: importing ``isoexec.nn`` must not import ``isoexec.ops``.
+device. Every import in this module is function-local for the same reason: importing
+``isoexec.nn`` must not import ``isoexec.ops``.
 
-TWO ARMS, ONE CALL
-==================
+TWO ARMS, ONE CALL. What serves an op is a property of the live arch, never of the host.
+``ops/_dispatch.py`` already states that per family, including the refusal for an arch a family has
+no proof on, and this module asks it rather than keeping a second table. Off an accelerator the
+provider is ``ops/reference.py``, the plain-torch statement of each op id and the only thing that
+can run there; on one, the question goes to ``ops/<family>/resolve.py`` through
+``ops/_resolve.resolve``, whose docstring states the four properties the answer has. This module's
+job is the seam: which arm answers, what SELECTS, and what is RECORDED.
 
-What serves an op is a property of the live arch, never of the host. ``ops/_dispatch.py`` already
-states that per family, including the refusal for an arch a family has no proof on, and this module
-asks it rather than keeping a second table.
-
-On a NON-ACCELERATOR host no kernel package is selected and the provider is ``ops/reference.py``
--- the plain-torch statement of each op id, assembled from the same nine families the accelerator
-arm asks (each states its own in ``ops/<family>/reference.py``). It is what the L0/L1 CPU tests
-compare against and the only thing that can run there.
-
-On an ACCELERATOR the question goes to the family that owns the op id: ``ops/<family>/resolve.py``,
-through ``ops/_resolve.resolve``. That module's docstring states the four properties the answer has
-(arch selection at the call, the impl id read off what was selected, the version read off the
-declaration, a refusal by name for facts nothing serves). This module's job is the seam: it decides
-WHICH arm answers, hands the family the facts that SELECT, and keeps the record of what the caller
-SUPPLIED on its own side.
-
-This is migration step 2 of ``docs/nn-component-api.md`` section 9. Before it landed the accelerator
-arm was a refusal by name, because silently handing a CPU reference to a machine that has a proven
-kernel is exactly the "silent production fallback" the slot mechanism exists to make impossible.
-The refusal is still there -- it is now the family's, for a set of facts nothing implements, and it
-still names the op, what was asked and what is on offer.
-
-FACTS SELECT; INPUTS ARE RECORDED
-=================================
-
-``facts`` are what a family needs to choose an implementation -- a norm's width, a rope's constants,
-a router's mechanics. ``inputs`` are the CALLER-SUPPLIED values the chosen callable was built with.
-Of those, what a peer comparison actually reads is the subset the SELECTED IMPL DECLARES (the rest
-rides along for diagnosis, and ``nn/_slots.py`` says which is which and why the difference is
-sound); an undeclared pair is read whole, which is what keeps a reference a class of one. They are
-separate arguments from ``facts`` because they are separate questions, and a value that is both
+FACTS SELECT; INPUTS ARE RECORDED. ``facts`` are what a family needs to choose an implementation --
+a norm's width, a rope's constants, a router's mechanics. ``inputs`` are the CALLER-SUPPLIED values
+the chosen callable was built with, of which a peer comparison reads the subset the SELECTED IMPL
+DECLARES (``nn/_slots.py`` says why the rest riding along for diagnosis is sound); an undeclared
+pair is read whole, which is what keeps a reference a class of one. A value that is both
 (``convention``) is passed as both, on purpose.
 
-The one place the resolution writes into the record is :attr:`OpResolution.inputs`: the declared
-inputs whose VALUE is a property of the selected kernel rather than of the model. ``moe.expert_mlp``
-declares ``act`` and its value names the activation the fused fc1 epilogue runs, which no caller can
-know without naming the kernel -- so the kernel says it, for the same reason the impl id is read off
-the selected package rather than written down beside it. Those keys win over a caller's copy of the
-same key, and there is nothing else in this module that overrides a caller.
+The one place the resolution writes into the record is :attr:`OpResolution.inputs`: a declared
+input whose VALUE is a property of the selected kernel rather than of the model. ``moe.expert_mlp``
+declares ``act`` and its value names the activation the fused fc1 epilogue runs, which no caller
+can know without naming the kernel. Those keys win over a caller's copy of the same key, and
+nothing else in this module overrides a caller.
 """
 
 from __future__ import annotations
@@ -76,12 +52,10 @@ class OpResolutionError(RuntimeError):
 def live_arch() -> str:
     """The arch this tier resolves against: ``ops/_dispatch.ARCH``, read off that module.
 
-    ONE seam, deliberately. ``ops/_dispatch`` binds ``core.arch.ARCH`` into its own namespace and
-    every arch-dispatched family already asks it, so a caller that needs to state which arch a
-    composition is being resolved for -- a CPU-reference test on a GPU host, most of all -- has one
-    attribute to pin instead of two that can part. Reading ``core.arch.ARCH`` here as well would
-    make ``selected()`` and this function answer differently under exactly that pin, which is the
-    silent half-pinned composition the seam exists to prevent.
+    ONE seam, deliberately. Every arch-dispatched family already asks ``_dispatch``, so a caller that
+    needs to state which arch a composition is being resolved for -- a CPU-reference test on a GPU host,
+    most of all -- has one attribute to pin instead of two that can part. Reading ``core.arch.ARCH``
+    here as well would make ``selected()`` and this function answer differently under exactly that pin.
     """
     from ..ops import _dispatch
 
@@ -93,14 +67,13 @@ def accelerator_provider(op: str) -> str | None:
 
     This is the arch-selection call, and the answer is which ARM of :func:`resolve` runs. For an
     arch-dispatched family it is ``ops/_dispatch.selected``, which also refuses a package whose own
-    declarations do not list the live arch -- a proof does not travel between archs, and neither
-    does this answer. For a family with no arch table (``mm``, ``attention.*``, ``residual.*``,
-    ``embed.*``, ``mlp.*``) there is one implementation and the question is only whether this host
-    can run it.
+    declarations do not list the live arch -- a proof does not travel between archs, and neither does
+    this answer. For a family with no arch table there is one implementation and the question is only
+    whether this host can run it.
 
     The string it returns is DIAGNOSIS, not the record: the provider a resolution carries is the
-    package the family actually selected, which the family states and this function cannot know for
-    a seam that ships several (gdn's scan and conv answer to different rows).
+    package the family actually selected, which this function cannot know for a seam that ships several
+    (gdn's scan and conv answer to different rows).
     """
     from ..core.arch import is_accelerator_arch
     from ..ops import _dispatch
@@ -116,13 +89,10 @@ def accelerator_provider(op: str) -> str | None:
 def _reference():
     """The plain-torch bindings, built once. ``ops/reference.py`` is pure and stateless.
 
-    ``reference_bindings`` and not ``reference_table``: what this tier needs is a mapping of op id
-    to the family's own :class:`~isoexec.ops.binding.ReferenceBinding`, and an ``OpTable`` is the
-    HOST TABLE's type -- the flat mapping a ``common/Stack`` module looks its ops up in, with a
-    single-ownership invariant and a ``require`` lookup a component has no use for. Taking the table
-    made this tier a consumer of ``core/bindings.py``, the carrier the refactor exists to delete,
-    for a ``dict`` with a nicer ``__getitem__``. ``ops/reference.py::reference_table`` still builds
-    one, by conversion, for the tiers still on the Stack.
+    ``reference_bindings`` and not ``reference_table``: what this tier needs is a mapping of op id to
+    the family's own :class:`~isoexec.ops.binding.ReferenceBinding`. An ``OpTable`` is the HOST TABLE's
+    type, and taking it made this tier a consumer of ``core/bindings.py`` -- the carrier the refactor
+    exists to delete -- for a ``dict`` with a nicer ``__getitem__``.
     """
     from ..ops.reference import ReferencePlan, reference_bindings
 
@@ -132,18 +102,13 @@ def _reference():
 def reference_binding(op: str, *, site: str, convention: str | None = None):
     """The :class:`~isoexec.ops.binding.ReferenceBinding` the arm declares for ``op``, in ``convention``.
 
-    A convention SELECTS. ``ops/norms/reference.py`` states one implementation per convention under
-    a norm op id -- ``ref_rms`` and ``ref_rms_zero_centered`` are two functions of the same gamma
-    bytes, not one function with a flag -- so the binding that serves a component is the one whose
-    own declaration matches what the component holds, and picking it is a lookup rather than a test
-    of the single entry that happened to be in the flat table.
+    A convention SELECTS. ``ops/norms/reference.py`` states one implementation per convention under a
+    norm op id -- ``ref_rms`` and ``ref_rms_zero_centered`` are two functions of the same gamma bytes,
+    not one function with a flag -- so the binding that serves a component is the one whose own
+    declaration matches what the component holds.
 
-    Selection is not a fallback. An op id that states conventions and states none of them as the one
-    asked for refuses HERE, naming the op, the convention asked for and the ones on offer, because
-    the alternative is running a different function over weights that do not mean what it reads them
-    to mean -- the +-1 checkpoint-mapping bug class, which produces plausible numbers. An op id that
-    states no conventions at all is looked up in the flat table as before, and ``resolve``'s
-    post-condition still compares whatever comes back against what was asked for.
+    Selection is not a fallback: a convention nothing states refuses HERE, naming the op, the
+    convention asked for and the ones on offer. :func:`resolve` says why that must refuse.
     """
     from ..ops.norms.reference import NORM_CONVENTIONS
 
@@ -166,20 +131,11 @@ def reference_binding(op: str, *, site: str, convention: str | None = None):
 def _binding_declares_convention(binding, op: str, convention: str, *, site: str) -> None:
     """The reference arm's post-condition: the SELECTED binding declares ``convention`` itself.
 
-    Asked of the BINDING, which is the whole point. It used to be asked of
-    ``common/norms.py::check_convention``, whose signature takes an ``OpTable`` and reads one entry
-    out of it -- so this tier wrapped the single binding it was already holding in a throwaway
-    ``OpTable({op: binding})`` to satisfy a shape, importing the package it replaces and the carrier
-    the refactor exists to delete in order to compare one string against another. Two sentences were
-    hiding in one function. ``common/``'s is a CONSTRUCTION-TIME guard over a flat table nobody
-    selected from, where "this op is unbound" is a legitimate pass; this one is the post-condition of
-    a selection that already refused an unknown convention by name, so an absent declaration here is
-    a binding that states nothing, not a table with a hole in it. They are stated separately now,
-    each where its mechanism is, and ``common/norms.py`` is untouched for its own four callers.
-
-    The refusal is the same one, in the same words, for the same reason: ``rms`` weights read by an
-    ``rms_zero_centered`` kernel is the +-1 checkpoint-mapping bug class, which produces plausible
-    numbers and so has to refuse at construction rather than diverge at step 300.
+    Asked of the BINDING, which is the whole point. ``common/norms.py::check_convention`` asks a
+    different question of a different thing -- a CONSTRUCTION-TIME guard over a flat table nobody
+    selected from, where "this op is unbound" is a legitimate pass. This one is the post-condition of a
+    selection that already refused an unknown convention by name, so an absent declaration here is a
+    binding that states nothing, not a table with a hole in it.
     """
     declared = binding.declares.get("convention") if binding.declares else None
     if declared is not None and declared != convention:
@@ -191,13 +147,11 @@ def _binding_declares_convention(binding, op: str, convention: str, *, site: str
 def _declaration_admits_convention(op: str, impl: str, convention: str, *, site: str) -> None:
     """The accelerator arm's post-condition: the SELECTED impl's own declaration states ``convention``.
 
-    :func:`_binding_declares_convention` is what the reference arm runs, and it compares the
-    constructor's value against what the binding declares. There is nothing declared on the
-    accelerator arm -- a resolution carries a callable and an id, not a table entry -- so the thing
-    to compare against is the DECLARATION, which is where an impl states the conventions it serves
-    (``ops/*/spec.py``, ``inputs``). It is not vacuous even though the family selected on the same
-    value: the family's domain is written out in its ``resolve.py`` and the declaration is written
-    out in its ``spec.py``, and this is the line that refuses if the two ever part.
+    There is nothing declared on this arm -- a resolution carries a callable and an id, not a table
+    entry -- so the thing to compare against is the DECLARATION, which is where an impl states the
+    conventions it serves (``ops/*/spec.py``, ``inputs``). Not vacuous even though the family selected
+    on the same value: the family's domain is written out in its ``resolve.py`` and the declaration in
+    its ``spec.py``, and this is the line that refuses if the two ever part.
     """
     from ..core.registry import OneOf
     from ..ops._resolve import registry
@@ -220,14 +174,11 @@ def _owning(fn: Any, owns: Mapping[str, str]) -> Any:
     """``fn``, carrying the resolver's ``{op id: impl id}`` statement about what it computes.
 
     :attr:`ResolvedOp.owns` is a property over ``fn.owns`` because the callable is the ONE home for
-    that sentence -- it is where the digest reads it (``checks/execution.py::_owned_impl``) -- so
-    the two resolvers that have something to say (the GDN scan's in-kernel norm and gate, the fused
-    q/k-norm-plus-rope kernel's rotation) must say it there rather than on a second field beside it.
+    that sentence -- it is where the digest reads it (``checks/execution.py::_owned_impl``).
 
-    A SHIM and not an attribute written onto the family's own module-level function: a resolution is
-    a per-site answer and must not leave state on a callable the whole process shares. The shim is
-    built only where a family states ownership at all, so the ordinary op -- which is every op whose
-    tree binding and host binding are literally the same object -- is handed back untouched.
+    A SHIM and not an attribute written onto the family's own module-level function: a resolution is a
+    per-site answer and must not leave state on a callable the whole process shares. Built only where a
+    family states ownership at all, so the ordinary op is handed back untouched.
     """
     if not owns or getattr(fn, "owns", None) == owns:
         return fn
@@ -277,46 +228,32 @@ def resolve(
 ) -> ResolvedOp:
     """The stateless op ``op``, resolved for the live arch, recorded with the values it was built with.
 
-    ``inputs`` are the CALLER-SUPPLIED values -- the component's own constructor arguments that
-    reached this callable. A kernel-fixed property belongs in the family's ``spec.py`` and is implied
-    by ``(impl, version)``; restating one here is how a declaration and the thing it describes part.
+    ``inputs`` are the CALLER-SUPPLIED values -- the component's own constructor arguments that reached
+    this callable. A kernel-fixed property belongs in the family's ``spec.py`` and is implied by
+    ``(impl, version)``; restating one here is how a declaration and the thing it describes part.
 
-    ``facts`` are what the family needs to CHOOSE, and they are named per family in that family's
-    ``resolve.py`` -- a norm's ``width``, a rope's ``style`` / ``rotary_dim`` / ``theta``, a
-    router's ``routing``. They are a separate argument from ``inputs`` because they answer a
-    different question, and because a fact that is not also a caller-supplied value must not reach
-    the digest: a component's ``hidden`` selects the norm recipe and is not a decision the peer has
-    to have made the same way, it is a shape both sides already agree on through the config.
+    ``facts`` are what the family needs to CHOOSE, named per family in that family's ``resolve.py``.
+    They are a separate argument because a fact that is not also a caller-supplied value must not reach
+    the digest: a component's ``hidden`` selects the norm recipe and is not a decision the peer has to
+    have made the same way, it is a shape both sides already agree on through the config.
 
-    ``convention`` is the model's norm convention, and it is both. It SELECTS the implementation --
-    the one whose own declaration states that convention, on either arm -- and is then recorded with
-    the rest of the inputs. Selecting rather than checking one fixed entry is the shape this tier
-    owes the contract: the convention is already an ``inputs`` key the peer comparison reads
-    (``ResolvedOp.inputs`` carries it, ``checks/execution.py`` digests it as a declared input), and
-    a value the contract already treats as a selector should select.
-
-    Selection cannot become a silent fallback on either arm: a convention no implementation states
-    refuses by name, naming the op, the convention asked for and the ones on offer -- in
-    :func:`reference_binding` on the reference arm, in the family's ``resolve.py`` on the
+    ``convention`` is both. It SELECTS the implementation -- the one whose own declaration states that
+    convention, on either arm -- and is then recorded with the rest of the inputs. Selection cannot
+    become a silent fallback: a convention no implementation states refuses by name, in
+    :func:`reference_binding` on the reference arm and in the family's ``resolve.py`` on the
     accelerator arm. ``rms`` weights read by an ``rms_zero_centered`` kernel (or the reverse) is the
     +-1 checkpoint-mapping bug class; it produces plausible numbers, so it has to refuse here rather
     than diverge at step 300.
 
-    The post-condition survives the selection, and it is a different sentence on each arm.
-    :func:`_binding_declares_convention` compares the constructor's value against what the reference
-    binding DECLARES; :func:`_declaration_admits_convention` compares it against the selected
-    kernel's own declaration.
-    Both are satisfied by construction when the resolver and the declaration agree, and both exist
-    because that agreement is a thing two files state and can lose.
+    The post-condition survives the selection and is a different sentence on each arm
+    (:func:`_binding_declares_convention`, :func:`_declaration_admits_convention`); both exist because
+    the agreement they check is a thing two files state and can lose.
 
-    Checking it is not the same as recording it, and both are needed. The check is LOCAL -- it
-    compares this rank's constructor value against this rank's implementation -- and every
-    ``norms.*`` impl declares ``convention`` an input precisely because the peer must have made the
-    same choice: two hosts that each hold a self-consistent gamma under DIFFERENT conventions each
-    pass their own check and disagree by a factor the weights do not carry. So the value goes into
-    ``inputs``, where the execution fold reads it; a record that omitted it would refuse as a
-    ``MissingInput`` against any impl that declares it, and that refusal is the composition saying
-    the decision was skipped.
+    Checking is not recording, and both are needed. The check is LOCAL, and every ``norms.*`` impl
+    declares ``convention`` an input precisely because the peer must have made the same choice: two
+    hosts each holding a self-consistent gamma under DIFFERENT conventions each pass their own check
+    and disagree by a factor the weights do not carry. So the value goes into ``inputs``, where the
+    execution fold reads it.
     """
     recorded = dict(inputs or {})
     if accelerator_provider(op) is not None:

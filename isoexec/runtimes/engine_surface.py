@@ -1,63 +1,42 @@
 """What an ENGINE calls on the logical model, stated once for every engine host.
 
-It sits beside ``vllm/`` and ``sglang/`` rather than inside one of them because both read it: it was
-first written as ``runtimes/vllm/surface.py`` and moved here when the SGLang host became its second
-reader. Nothing in it is vLLM's -- the model-folder key each framework takes is that framework's,
-and stays in ``vllm/registration.py`` and ``sglang/entry.py``.
+It sits beside ``vllm/`` and ``sglang/`` rather than inside one of them because both read it.
+Nothing in it is vLLM's -- the model-folder key each framework takes is that framework's, and stays
+in ``vllm/registration.py`` and ``sglang/entry.py``.
 
-``runtimes/megatron/host.py`` introduced ``StageSurface``: a record of the calls ONE host makes on
-the logical model, plus the tensor facts the call names alone cannot give. The stage module then
-reads one surface and never reaches past it into the model.
-
-This is the engine's half of that, and it is a second RECORD rather than a second design. The two
-hosts touch the model at different points -- an engine binds a cache-bearing core per row, takes the
-sampler's rows at the head, runs the decoder without the final norm on a non-last pipeline stage and
-never runs a backward; a trainer does none of those and embeds, norms and heads in one call -- so a
-record shared between them would carry a field for every call the other does not make, and a reader
-would have to know which half was live. What IS shared is the shape, and it is shared exactly:
+``runtimes/megatron/host.py``'s ``StageSurface`` is the trainer half: a record of the calls ONE
+host makes on the logical model, plus the tensor facts the call names alone cannot give, with the
+stage module reading one surface and never reaching past it into the model. This is the engine's
+half, and it is a second RECORD rather than a second design. The two hosts touch the model at
+different points -- an engine binds a cache-bearing core per row, takes the sampler's rows at the
+head, runs the decoder without the final norm on a non-last pipeline stage and never runs a
+backward; a trainer does none of those and embeds, norms and heads in one call -- so a record
+shared between them would carry a field for every call the other does not make, and a reader would
+have to know which half was live. What IS shared is the shape, exactly:
 
     a frozen record of bound callables and plain facts, ONE adapter (:func:`engine_surface`),
     and nothing anywhere else that reaches around it into the model.
 
-WHY THE RECORD OUTLIVED THE PORT IT WAS WRITTEN FOR
-===================================================
+Three of its fields are answers only the model can give and only the engine needs -- the global
+tensor vocabulary a weight sync addresses, the head reached WITHOUT the fp32 cast and the trim the
+wrapper composes one line later, and the decoder rows run without the final norm. A wrapper that
+asked for them inline would be reaching through ``model.lm.head`` and ``model.lm.layers`` from two
+host packages; the record names them once.
 
-It was written with two adapters, one per model tier, while ``common.Stack`` and ``isoexec.nn``
-both served engines. The Stack arm is gone and this file kept its shape, because the shape was
-never about having two of something. Three of its fields are answers only the model can give and
-only the engine needs -- the global tensor vocabulary a weight sync addresses, the head reached
-WITHOUT the fp32 cast and the trim the wrapper composes one line later, and the decoder rows run
-without the final norm -- and a wrapper that asked for them inline would be reaching through
-``model.lm.head`` and ``model.lm.layers`` from two host packages. The record names them once.
+WHAT AN ENGINE STATES THAT A COMPONENT CANNOT: two things, and
+:meth:`EngineSurface.attach_head_stages` is where they arrive -- WHICH rows the sampler selected,
+and the vocabulary-parallel group the normalizer sums over. ``nn/head.py`` declares both slots
+unbound with the verb "the engine adapter assigns it", and this is that adapter. Everything else a
+row needs is resolved by ``nn.place`` and recorded on the module that runs it.
 
-The adapter WAS ``component_surface``; with one tier the qualifier named a distinction that no
-longer exists, so it is :func:`engine_surface` -- the same rename ``megatron/host.py`` made to
-``stage_surface`` on the trainer half, and the two halves are meant to be read side by side. It
-shares its name with this module, which is the ordinary consequence of a module holding one record
-and the one adapter that reads it.
-
-WHAT AN ENGINE STATES THAT A COMPONENT CANNOT
-=============================================
-
-Two things, and :meth:`EngineSurface.attach_head_stages` is where they arrive: WHICH rows the
-sampler selected, and the vocabulary-parallel group the normalizer sums over. ``nn/head.py``
-declares both slots unbound with the verb "the engine adapter assigns it", and this is that
-adapter. Everything else a row needs is resolved by ``nn.place`` and recorded on the module that
-runs it.
-
-THE MODEL FOLDER IS A DEPLOYMENT DECLARATION, NOT A GUESS
-=========================================================
-
-The trainer takes the model as an argument, because its caller constructs it. An engine's caller is
-the serving framework, which constructs the model from its own config, so the folder is read from
-the one place THAT framework lets a deployment state it -- and the two frameworks spell it
-differently, so each states its own key beside its own reader: ``runtimes/vllm/registration.py``
-(``additional_config["isoexec"]["component_model"]``) and ``runtimes/sglang/entry.py``
-(``isoexec_component_model`` on the json model overrides). Both name a model FOLDER, and
-:func:`isoexec.models.build_component_model` is the one call that turns that name into a model, on
-either host and on the trainer launcher alike. Neither key CHOOSES the folder any more: all three
-doors route it from the checkpoint's own architecture (``models.component_folder_for``), and a key
-that names a different one is refused by the host that read it.
+THE MODEL FOLDER IS A DEPLOYMENT DECLARATION, NOT A GUESS. The trainer takes the model as an
+argument, because its caller constructs it. An engine's caller is the serving framework, which
+constructs the model from its own config, so the folder is read from the one place THAT framework
+lets a deployment state it, and the two frameworks spell it differently -- ``runtimes/vllm/
+registration.py`` (``additional_config["isoexec"]["component_model"]``) and
+``runtimes/sglang/entry.py`` (``isoexec_component_model``). Neither key CHOOSES the folder: all
+three doors route it from the checkpoint's own architecture (``models.component_folder_for``), and
+a key that names a different one is refused by the host that read it.
 
 This file is downstream of all of it: it is handed a model and says what one engine may call on it.
 """

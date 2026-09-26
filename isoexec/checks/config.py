@@ -3,16 +3,14 @@
 Two processes that resolved different model configurations are not running the same model, whatever
 their kernels agree about. This module states that digest for both of the sources a host can have.
 
-THE TABLE SOURCE (unchanged). ``config_digest(cfg)`` is ``schema/digest.py``'s sha256 over canonical
-``ModelConfig`` JSON. The five folders that still run ``common/Stack`` + ``OpTable`` hash the config
-object they were handed, byte for byte as they always have, and nothing here moves for them.
+THE TABLE SOURCE. ``config_digest(cfg)`` is ``schema/digest.py``'s sha256 over canonical
+``ModelConfig`` JSON, for the folders that still run ``common/Stack`` + ``OpTable``.
 
-THE TREE SOURCE (new). A folder that composes ``isoexec.nn`` has no ``ModelConfig`` at the
-handshake; it has the model. :func:`config_document` hashes what the CONSTRUCTED tree declares:
+THE TREE SOURCE. A folder that composes ``isoexec.nn`` has no ``ModelConfig`` at the handshake; it
+has the model. :func:`config_document` hashes what the CONSTRUCTED tree declares:
 
-* ``facts`` -- ``{site: component.facts()}`` for every :class:`~isoexec.nn.component.Component` in
-  the tree. ``facts()`` is the one declaration a component makes about its own effective
-  configuration -- its kind and every constructor value that changes the numbers it computes.
+* ``facts`` -- ``{site: component.facts()}`` for every :class:`~isoexec.nn.component.Component`:
+  its kind and every constructor value that changes the numbers it computes.
 * ``inventory`` -- one ordered row per logical tensor: FQN, full logical shape, held dtype and the
   ``ShardAxis`` fields. Read off the meta-built parameters, so the row IS the registration.
 * ``ties`` -- the parameter-identity ties (one ``nn.Parameter`` under two names).
@@ -20,61 +18,30 @@ handshake; it has the model. :func:`config_document` hashes what the CONSTRUCTED
 
 This is strictly more than the old config hash saw. A config hash compares the INPUT to
 construction; these rows compare what construction PRODUCED, so a head count, an epsilon, a held
-dtype, a tie or a shard rule that the constructor got wrong is a difference the two peers can see
-even when they were handed the same ``config.json``.
+dtype, a tie or a shard rule the constructor got wrong is a difference the two peers can see even
+when they were handed the same ``config.json``.
 
-Placement independence
-======================
+PLACEMENT INDEPENDENCE. The document must be the same on every rank, because the two peers of a
+handshake legitimately run different placements: a trainer at TP=4 and an engine at TP=8 are the
+qualified pair. Both ingredients are placement-independent BY CONSTRUCTION -- ``facts()`` reports
+the constructor's global values and a meta-built parameter is registered at GLOBAL shape -- and
+that is checked at TP x PP in ``tests/test_config_tree_cpu.py``. What is NOT placement-independent
+is the tree's MEMBERSHIP, and there are exactly two ways it shrinks: expert pruning
+(``MoE.apply_placement`` unregisters the experts another EP rank owns) and pipeline slicing. Both
+happen at or after placement, so the document is captured BEFORE it: :func:`config_snapshot`
+refuses a tree any component has already been placed on, by site, which makes "before" a check
+rather than a comment.
 
-The document must be the same on every rank of a deployment, because the two peers of a handshake
-legitimately run different placements: a trainer at TP=4 and an engine at TP=8 are the qualified
-pair, and a pipeline trainer's stage 0 and stage 1 are the same model. The two ingredients are
-placement-independent BY CONSTRUCTION -- ``facts()`` reports the constructor's global values and a
-meta-built parameter is registered at GLOBAL shape, because storage localization belongs to the
-sharder and not to the module -- and this is checked, at TP x PP, in
-``tests/test_config_tree_cpu.py``.
-
-What is NOT placement-independent is the tree's MEMBERSHIP, and there are exactly two ways it
-shrinks:
-
-* EXPERT PRUNING. ``MoE.apply_placement`` unregisters the experts another EP rank owns, so a placed
-  tree at EP=2 holds half the expert rows. The document then has half the inventory.
-* PIPELINE SLICING. A stage holds only its own rows, so a sliced tree has fewer sites.
-
-Both happen at or after placement, so the document is captured BEFORE it:
-:func:`config_snapshot` refuses a tree any component has already been placed on, by site, which
-makes "before" a check rather than a comment. A host takes the snapshot on the meta model it just
-constructed and hands it to :func:`~isoexec.checks.handshake.state_for` beside the placed model.
-
-The clause this module deliberately does not implement
-======================================================
-
-``docs/contract-redesign.md`` section 3 ends with "Even identical detectable construction mistakes
-on both peers must fail local validation against intent." The peer digest is not where that lives,
-and a later reader should not try to move it here, because the sentence is unsatisfiable by a
-comparison between two peers: identical mistakes agree BY DEFINITION. Two processes that both built
-``eps=1e-5`` where the checkpoint meant ``1e-6`` produce one document and one hex, and no amount of
-strengthening this hash changes that -- a comparison can only ever refuse a DIFFERENCE.
-
-Where it does live, in both halves:
-
-* SHAPE, DTYPE and TIE mistakes are refused LOCALLY, by strict load, because the checkpoint is the
-  intent. ``load(..., strict=True)`` refuses an unknown name, a duplicate, a wrong dtype and a wrong
-  shape even at ``strict=False`` (see ``checks/weights.py`` and the README's ``load`` row), so a
-  model built with the wrong head count cannot be filled from the checkpoint it claims to be. That
-  refusal fires on one peer, against the bytes, and needs no second peer to disagree with it.
-* NON-SHAPE facts -- an epsilon, a norm convention, a routing mode, a rope theta -- have no
-  checkpoint witness at all: no tensor changes when ``eps`` does. Their only statement of intent is
-  the ``config.json`` the importer read, and that document is already the input the constructor was
-  driven by. A runtime check of the built value against it would therefore be a SECOND COPY of
-  ``Model.__init__`` -- the same arithmetic written twice, in two files, by the same author, on the
-  same day -- which is not an independent witness and is exactly the duplicate derivation the
-  redesign exists to remove. A second copy drifts; it does not verify.
-
-So this module hashes what was built and compares it with the peer. It does not pretend to audit
-intent, and the honest place for "the importer built what the checkpoint asked for" is the one-way
-importer's own tests in each model folder, where the HF dict and the constructed model are both in
-hand.
+THE CLAUSE THIS MODULE DELIBERATELY DOES NOT IMPLEMENT. ``docs/contract-redesign.md`` section 3
+ends with "Even identical detectable construction mistakes on both peers must fail local validation
+against intent." A later reader should not try to move that here: it is unsatisfiable by a
+comparison between two peers, because identical mistakes agree BY DEFINITION. Where it does live:
+SHAPE, DTYPE and TIE mistakes are refused LOCALLY by strict load, because the checkpoint is the
+intent; NON-SHAPE facts -- an epsilon, a norm convention, a routing mode, a rope theta -- have no
+checkpoint witness at all, and their only statement of intent is the ``config.json`` the importer
+already read, so a runtime check against it would be a SECOND COPY of ``Model.__init__``. A second
+copy drifts; it does not verify. The honest place for "the importer built what the checkpoint asked
+for" is the one-way importer's own tests in each model folder.
 """
 
 from __future__ import annotations

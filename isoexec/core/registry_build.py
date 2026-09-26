@@ -19,17 +19,12 @@ from .registry import Registry, RegistryError
 # `ops/<family>/spec.py` declaration modules; listing a family here makes its ops INSTALLED keys
 # that every model manifest must then cover, so "quant" is deliberately absent: no current target
 # model executes block-FP8, and naming an impl no fingerprint could confirm is worse than leaving
-# the family out.
-# Facades register the selected backend's declarations, with CPU-safe metadata inspection.
-# "rope" and "conv" are absent because they are not families: `rope.apply` and `norms.qk` are
-# consumed only by attention and `conv.short` only by gdn, so each is declared by the family whose
-# configuration facts its kernels read (ops/attention/spec.py, ops/gdn/spec.py) and each family's
-# spec unions the arch packages it ships. They remain rows in `ops/_dispatch.FAMILIES`, which
-# selects kernel packages rather than declaring ops.
-# Norms precedes attention so that `norms.qk` lists the eager reference before the fused q/k recipe
-# rope_sm90 contributes. Flat declarations merge regardless of family order, so this fixes
-# presentation, not correctness -- `Registry.add` groups on the op each impl names and extends
-# whatever is there.
+# the family out. "rope" and "conv" are absent because they are not families -- `rope.apply` and
+# `norms.qk` are consumed only by attention and `conv.short` only by gdn, so each is declared by
+# the family whose configuration facts its kernels read, and each family's spec unions the arch
+# packages it ships. They remain rows in `ops/_dispatch.FAMILIES`, which selects kernel packages
+# rather than declaring ops. Norms precedes attention only so `norms.qk` lists the eager reference
+# before rope_sm90's fused recipe: flat declarations merge regardless of order.
 _FAMILIES = ("mm", "norms", "attention", "logprobs", "gdn", "moe",
              "collectives", "embed", "residual", "mlp")
 
@@ -71,9 +66,6 @@ def build_registry(*, strict: bool = False) -> Registry:
     return reg
 
 
-# `_CANONICAL_IMPLS` and `_mark_canonical_routes` stood here: a list of the 22 framework-reference
-# impls (eager torch / aten) that carried contract route "canonical" instead of the "protected"
-# default every owned provider kept. `route` decided which impls the contract builder treated as
-# reference-preserving; nothing else read it, and no check compares it. Both went with the builder
-# (M6.4).
+# No impl carries a contract "route" any more: `route` was read only by the contract builder, which
+# is gone, and no check compares it.
 

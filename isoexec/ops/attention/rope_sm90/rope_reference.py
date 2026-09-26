@@ -15,11 +15,10 @@ fp32 round. Under kernel-ownership.md §1 that makes it ours to own:
     promise for internals. Test 2 says: vendor it.
 
 WHY THIS ONE MATTERS BEYOND THE RULE. ``runtimes/eager/host.py`` is the A19 REFERENCE ORACLE, and
-before this copy existed it could not complete a first forward without megatron-core importable
-(``host.py:292``, inside the ``rope.apply`` binding -- an import that fires on the first call, not
-at startup, so a process could come up and only then discover it). kernel-ownership.md §3.2: *"the
-reference oracle depends on both things it arbitrates"*. §3.3 adds the other half: the SGLang host
-builds its table from ``trainer_op_table`` and replaced neither binding, so a serving stack was
+without this copy it cannot complete a first forward unless megatron-core is importable -- an
+import that fires on the first CALL, so a process comes up and only then discovers it
+(kernel-ownership.md §3.2, "the reference oracle depends on both things it arbitrates"). §3.3 adds
+the other half: the SGLang host builds its table from ``trainer_op_table``, so a serving stack was
 transitively pulling in a training framework for rope numerics.
 
 WHAT IS COPIED. Two functions, byte for byte, sliced out of the installed megatron-core by ``ast``:
@@ -27,23 +26,20 @@ WHAT IS COPIED. Two functions, byte for byte, sliced out of the installed megatr
 from this binding -- the thd/CP wrappers, the yarn/mscale table builders and the TE fused entry
 points are all above it -- and copying them would have been fork-by-reflex.
 
-WHAT IS NOT VERBATIM. Nothing inside the vendored region. The two module-level names those
-functions close over (``torch``, ``warnings``, ``Tensor``, ``Optional``, and ``_rotate_half``
-itself) are imported here exactly as ``rope_utils`` imports them; there is no substitution rule and
-therefore nothing hand-written that can drift. That is why this file has no analogue of ``mm``'s
-``_FP16_BLOCK_SIZE_N_UPSTREAM_STMT``.
+WHAT IS NOT VERBATIM. Nothing inside the vendored region: the module-level names those functions
+close over are imported here exactly as ``rope_utils`` imports them, so there is no substitution
+rule and nothing hand-written that can drift.
 
-WHAT VENDORING COSTS (§4, stated rather than discovered later). Nothing measurable: these are two
-plain torch expressions, not a tuned kernel, and the engine's throughput path is the arch-selected
-kernel. There is no upstream tuning to fall behind.
+WHAT VENDORING COSTS (§4). Nothing measurable: these are two plain torch expressions, not a tuned
+kernel, and the engine's throughput path is the arch-selected kernel.
 
 THE RE-DIFF (§4). ``tests/test_rope_vendor_provenance_cpu.py``: three comparisons that must all
 agree -- what mcore has now, what ``_VENDORED_FROM["symbols"]`` records, and what this file
-actually contains. Owner: the IsoExec numerics owner (whoever owns ``ops/attention/rope_sm90/spec.py``).
-Trigger: every CI run, and therefore every ``pinned-wheels/`` bump.
+actually contains. Owner: the IsoExec numerics owner. Trigger: every CI run, and therefore every
+``pinned-wheels/`` bump.
 
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
+Rounding schedules recorded on this module's ops (the registry keeps only the pins a host must
+set):
 
 ``rope.apply:eager``
     stock _apply_rotary_pos_emb_bshd. rotate-half order: lane d takes lane d+R/2 NEGATED for d<R/2 and lane

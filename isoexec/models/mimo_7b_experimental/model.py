@@ -1,57 +1,37 @@
 """MiMo-7B-RL: a 36-layer dense decoder, written as a model.
 
 Thirty-six identical rows -- biased-QKV softmax grouped-query attention, then a dense SwiGLU MLP --
-an untied head, and nothing else. That sentence is the whole architecture, and the constructor below
-is that sentence in Python: a ``range`` over ``num_layers``, one mixer kind, one MLP kind.
-
-What is NOT here is the point of the exercise. No layer table and no interpreter for one; no op
-census; no cache inventory; no shard manifest; no host adapter; no ``OpTable`` threaded through the
-constructor; no decoder row of its own, because norm-mixer-residual-norm-mlp-residual is every
-decoder in the fleet and :class:`~isoexec.nn.DecoderBlock` is where the fleet keeps it. Each shared
-component declares its own tensors (``tensor_axes``), its own engine-side state (``state_specs``)
-and its own effective configuration (``facts``), and ``isoexec.nn.place`` -- the one tree walk a host
-performs anyway -- reaches all three.
+an untied head, and nothing else. The constructor below is that sentence in Python: a ``range``
+over ``num_layers``, one mixer kind, one MLP kind. No layer table, no op census, no cache
+inventory, no shard manifest, no host adapter, no ``OpTable``, and no decoder row of its own,
+because norm-mixer-residual-norm-mlp-residual is every decoder in the fleet and
+:class:`~isoexec.nn.DecoderBlock` is where the fleet keeps it. Each shared component declares its
+own tensors, engine-side state and effective configuration, and ``isoexec.nn.place`` reaches all
+three.
 
 Construction is on ``device="meta"``: parameters are registered at GLOBAL shape, no op is resolved,
-no kernel is imported and no device is touched. Everything that is a function of the placement, the
-arch or the side happens later, in the one ``apply_placement`` walk the sharder owns.
+no kernel is imported and no device is touched.
 
 The host-facing surface is four methods -- :meth:`Model.embed_input_ids`, :meth:`Model.forward`,
 :meth:`Model.final_norm`, :meth:`Model.compute_logits` -- plus :meth:`Model.log_probs` for the
 scoring check. They exist because a pipeline stage, a trainer and an engine each enter the model at
-a different point; they are ordinary methods on an ordinary module, not an inherited protocol.
+a different point; they are ordinary methods, not an inherited protocol.
 
-What this row does NOT have
-===========================
+WHAT THIS ROW DOES NOT HAVE, each a constructor argument on a shared component rather than a branch
+anywhere: no q/k norm (``qk_norm=None``), so the positional stage is the rotation alone and the
+``norms.qk`` slot is declared unbound with a reason; no output gate (``out_gate=None``), so there
+is no ``gate`` projection and no fourth column in the packed q|k|v operand; a BIAS on q, k and v
+(``qkv_bias=True``), which no Qwen3.5 row has -- added after the projection is viewed as heads, and
+under a below-unit kv split it rides the same ``kv_gather`` seam the k/v activations do; full NeoX
+rope, no partial factor, no MRoPE; and a DENSE MLP, so no router, no experts and no ``aux`` entry
+from any row.
 
-The absences are the port's content, because every one of them is a constructor argument on a
-shared component rather than a branch anywhere:
-
-* no q/k norm (``qk_norm=None``), so the softmax row's positional stage is the rotation alone and
-  the ``norms.qk`` slot is declared unbound with the reason "this row has no q/k norm";
-* no output gate (``out_gate=None``), so there is no ``gate`` projection and no fourth column in the
-  packed q|k|v operand;
-* a BIAS on q, k and v (``qkv_bias=True``), which no Qwen3.5 row has. The bias is added after the
-  projection is viewed as heads, and under a below-unit kv split it rides the same ``kv_gather``
-  seam the k/v activations do -- a fact ``isoexec.nn.Attention`` already owned and this folder
-  inherited without writing a line of it;
-* full NeoX rope, no partial factor, no MRoPE;
-* a DENSE MLP: two fc1 GEMMs and a row-parallel fc2, no router, no experts, no shared expert, and
-  therefore no ``aux`` entry from any row of this model.
-
-MTP
-===
-
-There is no ``mtp`` attribute on this model, deliberately, and that is where MiMo's policy parts
-from Qwen3.5's. The released checkpoint ships sixteen MTP tensors; IsoExec's MiMo contract excludes
-them at IMPORT (``config.py``, ``weights.py::EXCLUDED_MTP_KEYS``) rather than holding them. Qwen3.5
-holds its MTP row -- loaded, sharded, synced, executed by nothing -- as
-:class:`~isoexec.nn.Unexecuted` plus a subtree that answers ``unexecuted_subtree()``.
-
-Both policies are expressible, and the component tier needed nothing new for either: holding an
-unexecuted tensor is a class you instantiate, and not holding one is a class you do not. The cost of
-the difference lands entirely in ``weights.py``, where an EXCLUDED tensor needs a closed allowlist of
-the keys the loader will drop, while a HELD one needs a rename row like any other.
+MTP. There is no ``mtp`` attribute, deliberately, and that is where MiMo's policy parts from
+Qwen3.5's. The released checkpoint ships sixteen MTP tensors and IsoExec's MiMo contract excludes
+them at IMPORT (``config.py``, ``weights.py::EXCLUDED_MTP_KEYS``) rather than holding them, where
+Qwen3.5 holds its MTP row as :class:`~isoexec.nn.Unexecuted` plus a subtree that answers
+``unexecuted_subtree()``. The cost of the difference lands entirely in ``weights.py``: an EXCLUDED
+tensor needs a closed allowlist of the keys the loader will drop, a HELD one needs a rename row.
 """
 
 from __future__ import annotations
