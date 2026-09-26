@@ -91,9 +91,7 @@ def _seq(T):
     return make_sequence_context(torch.arange(T), torch.tensor([0, T], dtype=torch.int32), max_q=T)
 
 
-# ---------------------------------------------------------------------------------------------------
 # the mandatory ones
-# ---------------------------------------------------------------------------------------------------
 
 
 def test_a_data_rebind_is_never_read_stale(layer):
@@ -148,9 +146,7 @@ def test_a_foreign_storage_is_refused(layer):
     assert torch.equal(gate_up, ref_gu) and torch.equal(down, ref_dn)
 
 
-# ---------------------------------------------------------------------------------------------------
 # bitwise
-# ---------------------------------------------------------------------------------------------------
 
 
 def test_views_are_bitwise_and_free(layer):
@@ -215,9 +211,7 @@ def test_disabled_by_env_is_the_untouched_path(layer, monkeypatch):
     assert torch.equal(down, ref_dn)
 
 
-# ---------------------------------------------------------------------------------------------------
 # the watchers, and what unhooking one means
-# ---------------------------------------------------------------------------------------------------
 
 
 def test_an_in_place_write_is_visible_and_keeps_the_alias(layer):
@@ -296,9 +290,7 @@ def test_the_sync_boundary_refresh_never_moves_a_buffer(layer):
     assert P.stats()["buffer_allocs"] == allocs, "the refresh reallocated a buffer a graph may point at"
 
 
-# ---------------------------------------------------------------------------------------------------
 # identity: nothing downstream may notice
-# ---------------------------------------------------------------------------------------------------
 
 
 def test_parameter_identity_names_and_count_survive(model, layer):
@@ -366,7 +358,6 @@ def test_sync_refuses_an_expert_rebound_into_foreign_storage(layer):
     param.data = bucket[: param.numel()].view(param.shape)
     with pytest.raises(RuntimeError, match="refresh failed"):
         P.refresh_all_packed()
-
 
 
 def test_public_sync_boundary_refreshes_packed_buffers(layer):

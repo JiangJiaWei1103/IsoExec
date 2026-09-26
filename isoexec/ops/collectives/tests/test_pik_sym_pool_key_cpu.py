@@ -20,7 +20,7 @@ barrier.
 
 Nothing could catch it, because both transports and both pools evaluate the identical tree: the
 result was always right. This is the same failure class as the silent NCCL fallback next door
-(``test_pik_transport_observability``) -- a perf regression hiding behind a correct answer.
+(``test_pik_transport_observability_cpu``) -- a perf regression hiding behind a correct answer.
 
 AND IT GREW BACK A SECOND TIME (2026-08-13). Normalizing ``None`` fixed the default case, but the
 key still carried ``out_dtype`` -- so the moment ``ISOEXEC_PIK_FUSED_ROOT_CAST`` was admitted,

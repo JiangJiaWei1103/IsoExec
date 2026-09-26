@@ -19,11 +19,8 @@ removes, that:
   on this arch states, a normalized width recipe v1 has no forward for, an op id no family serves,
   and a fact a family does not take.
 
-This file replaces ``test_accelerator_refusal_cpu.py``, whose subject was the placeholder refusal
-the tier raised before migration step 2 (``docs/nn-component-api.md`` section 9). That refusal is
-gone because the resolvers it pointed at now exist; what survives it is the principle -- a
-composition never silently downgrades to a torch reference on hardware that has a proven kernel --
-and the tests below are that principle stated the other way round.
+The principle underneath all of it: a composition never silently downgrades to a torch reference
+on hardware that has a proven kernel.
 """
 
 from __future__ import annotations

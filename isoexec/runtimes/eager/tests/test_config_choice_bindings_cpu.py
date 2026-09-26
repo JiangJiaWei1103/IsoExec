@@ -1,6 +1,6 @@
 """What ``trainer_op_table`` BINDS for a given config choice, and what the bound callable computes.
 
-These two stood in ``schema/tests/test_closed_choices.py``, whose subject is the opposite one: that a
+These two stood in ``schema/tests/test_closed_choices_cpu.py``, whose subject is the opposite one: that a
 foreign config value refuses, at construction and at the JSON boundary. A config value that is
 ADMITTED and then selects a particular impl is a statement about the host table, not about the
 schema's closed choices, and asserting it from under ``schema/`` also made that package import

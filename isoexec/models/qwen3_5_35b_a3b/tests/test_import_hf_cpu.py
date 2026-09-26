@@ -276,9 +276,7 @@ def test_the_report_is_provenance_and_never_reaches_the_config():
     assert ad["text_config.norm_topk_prob"] is True
 
 
-# --------------------------------------------------------------------------------------------------
 # full_attention_interval: 4 (the released 3:1 hybrid) and 1 (uniform full attention)
-# --------------------------------------------------------------------------------------------------
 
 
 def _dense_hf_at_interval(k: int, num_layers: int = 4) -> dict:

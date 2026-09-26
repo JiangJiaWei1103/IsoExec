@@ -66,9 +66,7 @@ def _buffers(max_bs=4, page_size=1):
     return DecodeCaptureBuffers(max_bs=max_bs, max_pages=MAX_PAGES, page_size=page_size, device=torch.device("cpu"))
 
 
-# ------------------------------------------------------------------------------------------------------
 # the buffers
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_allocation_names_dtype_device_and_the_static_bound():
@@ -174,9 +172,7 @@ def test_describe_is_the_capture_census_material():
     assert d["max_seqlen_k"] == MAX_PAGES and d["fills"] == 0 and d["bytes"] > 0
 
 
-# ------------------------------------------------------------------------------------------------------
 # the model's SequenceContext reads the same offsets
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_sequence_context_accepts_the_persistent_offsets_and_they_are_the_same_numbers():
@@ -197,9 +193,7 @@ def test_sequence_context_refuses_offsets_that_do_not_fit_this_step():
         sequence_context(facts, facts.positions, torch.zeros(4, dtype=torch.int64))
 
 
-# ------------------------------------------------------------------------------------------------------
 # the refusals
-# ------------------------------------------------------------------------------------------------------
 
 
 def _sa(**over):
@@ -398,9 +392,7 @@ def test_entry_pins_the_whole_posture_when_the_caller_turns_capture_on():
     assert 'kwargs["cuda_graph_backend_prefill"] = sgl_install.CAPTURE_PREFILL_BACKEND' in src
 
 
-# ------------------------------------------------------------------------------------------------------
 # the capture census: what the engine ACTUALLY captured, for checks/toolchain and the handshake
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_the_backend_publishes_a_capture_census_and_the_wrapper_carries_it():

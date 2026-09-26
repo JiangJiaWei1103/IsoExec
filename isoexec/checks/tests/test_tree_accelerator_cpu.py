@@ -12,7 +12,7 @@ proves only that the thing agrees with itself. Here the expected value is not wr
 the tier's either: it is ``runtimes/eager/host.trainer_op_table``, the INCUMBENT -- the table the
 shipped trainer assembles and every engine is compared against. Two independently written
 compositions of the same model, folded by the same rules, producing the same per-op view is the
-whole claim of migration step 2, and it is the strongest form the claim has.
+whole claim, and it is the strongest form the claim has.
 
 It holds EXACTLY here, with no tree-only input keys at all, and the reason is worth stating: on the
 reference arm the impl ids are undeclared (``ref.*``), so the fold has no declared-key filter and
@@ -102,10 +102,7 @@ def on_accelerator(monkeypatch):
     resolution builds a closure and reads a declaration, and a composition is a statement about
     which impl serves which op at which site.
     """
-    from isoexec.ops import _dispatch
-
-    monkeypatch.setattr(_dispatch, "ARCH", ACCELERATOR)
-    return ACCELERATOR
+    return T.pin_arch(monkeypatch, ACCELERATOR)
 
 
 def _placed(factory):
@@ -123,10 +120,9 @@ def _incumbent_table(module: str, hf: dict) -> OpTable:
 def _tree_ops(model) -> set[str]:
     """Every op id the placed tree executes, its stages' OWNED ids included."""
     out: set[str] = set()
-    for slots in resolved_ops(model).values():
-        for resolved in slots.values():
-            out.add(resolved.op)
-            out.update(resolved.ops)
+    for resolved in T.resolutions(model):
+        out.add(resolved.op)
+        out.update(resolved.ops)
     return out
 
 
@@ -154,7 +150,7 @@ def test_a_ported_model_places_on_an_accelerator_and_names_real_kernels(name, fa
     """
     del name, module, hf
     model = _placed(factory)
-    records = [r for slots in resolved_ops(model).values() for r in slots.values()]
+    records = T.resolutions(model)
     assert records
     kernels = [r for r in records if not r.op.startswith("collectives.")]
     assert kernels and all(r.provider.startswith("ops.") for r in kernels)
@@ -205,10 +201,9 @@ def test_every_impl_the_tree_resolves_is_the_one_the_incumbent_table_binds(name,
     for op in table.op_ids():
         stated.update(table[op].owns)
     held: dict[str, str] = {}
-    for slots in resolved_ops(model).values():
-        for resolved in slots.values():
-            held[resolved.op] = resolved.impl
-            held.update(getattr(resolved.fn, "owns", {}) or {})
+    for resolved in T.resolutions(model):
+        held[resolved.op] = resolved.impl
+        held.update(getattr(resolved.fn, "owns", {}) or {})
     shared = sorted(set(held) & set(stated))
     assert shared
     assert {op: held[op] for op in shared} == {op: stated[op] for op in shared}, name
@@ -227,7 +222,7 @@ def test_the_engine_side_places_too_and_its_adapter_slots_are_the_only_ones_wait
     from isoexec.checks.execution import SETTLED_SLOT
     from isoexec.nn import verify_placed
 
-    del name, module, hf
+    del module, hf
     trainer, engine = T.placed_pair(factory)  # the adapter's own slots are attached by the fixture
     # Every assertion in this test reads `resolved_ops(engine)`/`verify_placed(engine)`. A
     # placement that registered no sites makes all three hold over zero sites -- the same guard the
@@ -242,7 +237,7 @@ def test_the_engine_side_places_too_and_its_adapter_slots_are_the_only_ones_wait
     }
     assert not owed, f"an engine model still owes {owed}"
     assert not [
-        r for slots in resolved_ops(engine).values() for r in slots.values()
+        r for r in T.resolutions(engine)
         if r.provider == _resolve.REFERENCE_PROVIDER
     ]
 
@@ -257,7 +252,7 @@ def test_the_degree_changes_the_seams_and_never_the_kernels(name, factory, modul
     place(two, T.placement(tp=2, side="trainer"))
 
     def kernels(model):
-        return {r.op: r.impl for slots in resolved_ops(model).values() for r in slots.values()
+        return {r.op: r.impl for r in T.resolutions(model)
                 if not r.op.startswith("collectives.")}
 
     # Both sides are the same computation over two models, so they empty together.

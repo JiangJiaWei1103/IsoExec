@@ -1,6 +1,17 @@
-"""Pipeline schedules and byte-preserving per-recipient cuts (CPU, gloo)."""
+"""Pipeline schedules and byte-preserving per-recipient cuts (CPU, gloo).
+
+THE THIRTEEN CASES SHARE ONE 4-RANK WORLD. Each one used to spawn its own, so thirteen cases cost
+fifty-two cold ``torch`` imports to run one test function's worth of arithmetic. The world is built
+once in a module-scoped fixture and the workers walk the case list inside it; every case still runs
+in a real distributed group against real gloo collectives.
+
+A case that fails leaves the ranks out of step -- one has returned from a collective the others are
+still inside -- so the workers agree after every case and stop together, rather than reporting a
+cascade of timeouts that buries the first failure.
+"""
 
 import time
+import traceback
 import weakref
 from datetime import timedelta
 from unittest.mock import patch
@@ -18,6 +29,13 @@ from isoexec.schema import GDN, Attn, Axis, Mlp, ModelConfig, Placement, Placeme
 from isoexec.sync import weights as S
 from isoexec.sync.pp_gather import agreed_destination, destination_identity, pipeline_gathered_weights, stage_schedule
 from isoexec.tests.incumbent import shard as incumbent_shard
+
+WORLD = 4
+
+CASES = (
+    "recut", "permuted", "agree", "agree_ep", "matched_tp", "full", "mixed", "no_buffers",
+    "source_ep", "destination_ep", "one_column_ep", "destination_tp", "invalid_tp",
+)
 
 
 def test_schedule_walks_stages_in_order_and_keeps_each_stream_order():
@@ -110,114 +128,142 @@ def _stage_model(full, rank, groups, *, ep=1):
     return model
 
 
-def _gather_worker(rank, store, case):
+def _gather_case(rank, groups, full, case):
+    """One case, inside an already-initialised 4-rank gloo world. Raises on any disagreement."""
+    model = _stage_model(full, rank, groups, ep=2 if case in ("source_ep", "agree_ep") else 1)
+    maps = {
+        "recut": (4, [0, 1, 2, 3]),
+        "permuted": (4, [3, 0, 1, 2]),
+        "agree": (4, [0, 1, 0, 1]),
+        "agree_ep": (4, [0, 1, 0, 1]),
+        "matched_tp": (2, [0, 1, 0, 1]),
+        "full": (1, [0, 0, 0, 0]),
+        "mixed": (2, [0, 1, 0, 0]),
+        "no_buffers": (4, [0, 1, 2, 3]),
+        "source_ep": (4, [0, 1, 2, 3]),
+    }
+    if case in ("destination_ep", "one_column_ep"):
+        ep_rank = rank // 2 if case == "destination_ep" else int(rank == 2)
+        dst = api.destination(
+            PlacementSpec(tp=4, ep=2, dp=1, leaves=8, side="engine", etp=1),
+            rank=rank % 2, ep_rank=ep_rank,
+        )
+    elif case in ("destination_tp", "invalid_tp"):
+        dst = _dst(2 if rank < 2 else (3 if case == "invalid_tp" else 4), rank % 2)
+    else:
+        tp, ranks = maps[case]
+        dst = _dst(tp, ranks[rank])
+    if case in ("source_ep", "destination_ep", "one_column_ep", "destination_tp", "invalid_tp"):
+        # Refuse on every source rank before any tensor collective, including the column
+        # that agrees when its neighboring column asks for an unsupported EP difference.
+        with (
+            patch.object(api, "weights", side_effect=AssertionError("opened a refused weight stream")),
+            pytest.raises(ShardError, match="TP degrees" if case.endswith("tp") else "EP"),
+        ):
+            list(pipeline_gathered_weights(model, dst=dst, device="cpu"))
+        return
+
+    kwargs = {"synced_buffers": ()} if case == "no_buffers" else {}
+    expected = list(api.weights(full, dst=dst, **kwargs))
+    recut = case not in ("agree", "agree_ep", "matched_tp", "full")
+    gathered_full = []
+    broadcast_shapes = []
+
+    def gather(local, spec, group):
+        tensor = original_gather(local, spec, group)
+        gathered_full.append(weakref.ref(tensor))
+        return tensor
+
+    original_gather = S.gather_full
+
+    def broadcast(tensor, **kwargs):
+        broadcast_shapes.append(tuple(tensor.shape))
+        return original_broadcast(tensor, **kwargs)
+
+    original_broadcast = dist.broadcast
+    with (
+        patch.object(api, "weights", wraps=api.weights) as weights,
+        patch.object(S, "gather_full", side_effect=gather) as source_gathers,
+        patch.object(dist, "broadcast", new=broadcast),
+    ):
+        stream = pipeline_gathered_weights(model, dst=dst, device="cpu", **kwargs)
+        for (name, tensor), (want_name, want) in zip(stream, expected, strict=True):
+            assert name == want_name
+            assert tensor.shape == want.shape and tensor.dtype == want.dtype
+            assert tensor.contiguous().view(torch.uint8).numpy().tobytes() == (
+                want.contiguous().view(torch.uint8).numpy().tobytes()
+            ), (rank, name)
+            if recut and name in full.shard_plan and tensor.shape != full.get_parameter(name).shape:
+                # Bucketing the result must not retain a full tensor through a contiguous
+                # column view or through the suspended source iterator.
+                assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
+                assert all(ref() is None for ref in gathered_full), (rank, name, "retained full tensor")
+        assert weights.call_count == 1
+        stream_dst = weights.call_args.kwargs["dst"]
+        assert destination_identity(stream_dst) == destination_identity(_dst(1, 0) if recut else dst)
+        assert source_gathers.call_count == (
+            0 if case == "matched_tp" else sum(s.ep_local and s.sharded for s in model.shard_plan.values())
+        )
+        assert len(broadcast_shapes) == len(expected)
+        assert broadcast_shapes == [
+            tuple(full.get_parameter(name).shape) if recut and name in full.shard_plan else tuple(tensor.shape)
+            for name, tensor in expected
+        ]
+
+
+def _gather_worker(rank, store, out):
     torch.set_num_threads(1)
-    dist.init_process_group("gloo", init_method=store, rank=rank, world_size=4, timeout=timedelta(seconds=20))
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store}", rank=rank, world_size=WORLD, timeout=timedelta(seconds=60)
+    )
     try:
         # TP is innermost. Every process creates groups in the same global order.
         groups = [dist.new_group(ranks) for ranks in ([0, 1], [2, 3], [0, 2], [1, 3])]
         full = _full_model()
-        model = _stage_model(full, rank, groups, ep=2 if case in ("source_ep", "agree_ep") else 1)
-        maps = {
-            "recut": (4, [0, 1, 2, 3]),
-            "permuted": (4, [3, 0, 1, 2]),
-            "agree": (4, [0, 1, 0, 1]),
-            "agree_ep": (4, [0, 1, 0, 1]),
-            "matched_tp": (2, [0, 1, 0, 1]),
-            "full": (1, [0, 0, 0, 0]),
-            "mixed": (2, [0, 1, 0, 0]),
-            "no_buffers": (4, [0, 1, 2, 3]),
-            "source_ep": (4, [0, 1, 2, 3]),
-        }
-        if case in ("destination_ep", "one_column_ep"):
-            ep_rank = rank // 2 if case == "destination_ep" else int(rank == 2)
-            dst = api.destination(
-                PlacementSpec(tp=4, ep=2, dp=1, leaves=8, side="engine", etp=1),
-                rank=rank % 2, ep_rank=ep_rank,
-            )
-        elif case in ("destination_tp", "invalid_tp"):
-            dst = _dst(2 if rank < 2 else (3 if case == "invalid_tp" else 4), rank % 2)
-        else:
-            tp, ranks = maps[case]
-            dst = _dst(tp, ranks[rank])
-        if case in ("source_ep", "destination_ep", "one_column_ep", "destination_tp", "invalid_tp"):
-            # Refuse on every source rank before any tensor collective, including the column
-            # that agrees when its neighboring column asks for an unsupported EP difference.
-            with (
-                patch.object(api, "weights", side_effect=AssertionError("opened a refused weight stream")),
-                pytest.raises(ShardError, match="TP degrees" if case.endswith("tp") else "EP"),
-            ):
-                list(pipeline_gathered_weights(model, dst=dst, device="cpu"))
-            dist.barrier()
-            return
-
-        kwargs = {"synced_buffers": ()} if case == "no_buffers" else {}
-        expected = list(api.weights(full, dst=dst, **kwargs))
-        recut = case not in ("agree", "agree_ep", "matched_tp", "full")
-        gathered_full = []
-        broadcast_shapes = []
-
-        def gather(local, spec, group):
-            tensor = original_gather(local, spec, group)
-            gathered_full.append(weakref.ref(tensor))
-            return tensor
-
-        original_gather = S.gather_full
-
-        def broadcast(tensor, **kwargs):
-            broadcast_shapes.append(tuple(tensor.shape))
-            return original_broadcast(tensor, **kwargs)
-
-        original_broadcast = dist.broadcast
-        with (
-            patch.object(api, "weights", wraps=api.weights) as weights,
-            patch.object(S, "gather_full", side_effect=gather) as source_gathers,
-            patch.object(dist, "broadcast", new=broadcast),
-        ):
-            stream = pipeline_gathered_weights(model, dst=dst, device="cpu", **kwargs)
-            for (name, tensor), (want_name, want) in zip(stream, expected, strict=True):
-                assert name == want_name
-                assert tensor.shape == want.shape and tensor.dtype == want.dtype
-                assert tensor.contiguous().view(torch.uint8).numpy().tobytes() == (
-                    want.contiguous().view(torch.uint8).numpy().tobytes()
-                ), (rank, name)
-                if recut and name in full.shard_plan and tensor.shape != full.get_parameter(name).shape:
-                    # Bucketing the result must not retain a full tensor through a contiguous
-                    # column view or through the suspended source iterator.
-                    assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
-                    assert all(ref() is None for ref in gathered_full), (rank, name, "retained full tensor")
-            assert weights.call_count == 1
-            stream_dst = weights.call_args.kwargs["dst"]
-            assert destination_identity(stream_dst) == destination_identity(_dst(1, 0) if recut else dst)
-            assert source_gathers.call_count == (
-                0 if case == "matched_tp" else sum(s.ep_local and s.sharded for s in model.shard_plan.values())
-            )
-            assert len(broadcast_shapes) == len(expected)
-            assert broadcast_shapes == [
-                tuple(full.get_parameter(name).shape) if recut and name in full.shard_plan else tuple(tensor.shape)
-                for name, tensor in expected
-            ]
-        dist.barrier()
+        halted = None
+        for case in CASES:
+            if halted:
+                out[(rank, case)] = halted
+                continue
+            try:
+                _gather_case(rank, groups, full, case)
+                error = None
+            except BaseException:  # noqa: BLE001 - reported to the parent, not swallowed
+                error = traceback.format_exc()
+            out[(rank, case)] = error
+            # Agree on whether to continue. A rank that failed mid-collective has left the others
+            # inside one, so carrying on would report this failure thirteen more times as timeouts.
+            flag = torch.tensor([1 if error else 0])
+            try:
+                dist.all_reduce(flag)
+            except BaseException as exc:  # noqa: BLE001
+                out[(rank, case)] = error or f"the world desynchronised after this case: {exc!r}"
+                flag = torch.tensor([1])
+            if int(flag):
+                halted = f"not run: case {case!r} failed on some rank and the world was stopped"
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize(
-    "case", ["recut", "permuted", "agree", "agree_ep", "matched_tp", "full", "mixed", "no_buffers",
-             "source_ep", "destination_ep", "one_column_ep", "destination_tp", "invalid_tp"],
-)
-def test_pipeline_stream_matches_full_model_cut_for_each_recipient(tmp_path, case):
+@pytest.fixture(scope="module")
+def gathered(tmp_path_factory):
+    # A file rendezvous rather than a bind/close free-port probe, which races other jobs on this
+    # node before rank 0 starts.
+    store = str(tmp_path_factory.mktemp("pp-gather-rendezvous") / "store")
     ctx = mp.get_context("spawn")
-    store = (tmp_path / "store").as_uri()
-    procs = [ctx.Process(target=_gather_worker, args=(rank, store, case)) for rank in range(4)]
+    manager = ctx.Manager()
+    out = manager.dict()
+    procs = [ctx.Process(target=_gather_worker, args=(rank, store, out)) for rank in range(WORLD)]
     try:
         for p in procs:
             p.start()
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 300
         for p in procs:
             p.join(timeout=max(0, deadline - time.monotonic()))
-        assert not any(p.is_alive() for p in procs), "pipeline weight gather timed out"
-        assert [p.exitcode for p in procs] == [0] * 4
+        alive = [p.is_alive() for p in procs]
+        results = dict(out)
+        codes = [p.exitcode for p in procs]
+        yield {"results": results, "codes": codes, "alive": alive}
     finally:
         for p in procs:
             if p.is_alive():
@@ -228,3 +274,15 @@ def test_pipeline_stream_matches_full_model_cut_for_each_recipient(tmp_path, cas
                 if p.is_alive():
                     p.kill()
                     p.join(timeout=5)
+
+
+def test_the_four_rank_world_started_and_exited_cleanly(gathered):
+    assert not any(gathered["alive"]), "pipeline weight gather timed out"
+    assert gathered["codes"] == [0] * WORLD, gathered["codes"]
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_pipeline_stream_matches_full_model_cut_for_each_recipient(gathered, case):
+    for rank in range(WORLD):
+        assert (rank, case) in gathered["results"], f"rank {rank} recorded no result for {case!r}"
+        assert gathered["results"][(rank, case)] is None, gathered["results"][(rank, case)]

@@ -1,14 +1,6 @@
 """The op census this folder does NOT author, and what an MLA row resolves.
 
-``isoexec/models/glm4_7_flash/`` needs no census file either -- the incumbent's census is a fold over
-the materialized layer table (``schema/kinds.py::census``). What this proves is that the fold can go
-too: every op family that fold reaches has an OWNER in the composed model's slots, read off the
-modules that will execute them, with nothing authored anywhere in this folder.
-
-The difference between the two is the point. The fold answers "which ops would a config of this
-shape reach"; the walk answers "which ops did the modules that are about to run actually resolve,
-and to which implementation". Only the second can catch a row that resolved the wrong kernel, and
-only the second survives the layer table's deletion.
+The driver and the shared census cases are :mod:`isoexec.models.tests._ported_resolution`.
 
 WHAT AN MLA ROW OWNS THAT A GQA ROW DOES NOT
 ============================================
@@ -28,67 +20,46 @@ import pytest
 
 from isoexec.models.glm4_7_flash_experimental import Model
 from isoexec.models.glm4_7_flash_experimental.model import build_mixer
+from isoexec.models.tests._ported_resolution import (  # noqa: F401  (the cases this folder owes)
+    assert_absent,
+    assert_no_test_provider,
+    engine_waiting,
+    owned,
+    reached_by_census,
+    test_every_op_the_census_reaches_has_an_owner_in_the_composition,
+    test_the_ops_the_walk_adds_are_the_placement_seams,
+)
 from isoexec.nn import LatentAttention
 from isoexec.nn import inventory, place, resolved_ops, verify_placed
-from isoexec.schema.kinds import census
 
 from . import _fixtures as F
 
+FIXTURES = F
+MODEL = Model
 
-def _owned(model) -> dict[str, set[str]]:
-    """``{op id: {impl ids}}`` over every slot of every placed component.
+CENSUS_REACHES = ("attention.core.mla", "norms.mla", "mlp.act", "moe.route_mechanics")
+#: Named in the case below instead, which asserts them against both mechanisms at once.
+CENSUS_ABSENT = ()
 
-    ``ResolvedOp.ops`` is the whole statement: a composed or fused stage lists every op id whose
-    bits it computes, so a fused kernel's owned ids appear here under that kernel's impl exactly as
-    they appear in the census as ops of their own.
-    """
-    out: dict[str, set[str]] = {}
-    for slots in resolved_ops(model).values():
-        for resolved in slots.values():
-            for op in resolved.ops:
-                out.setdefault(op, set()).add(resolved.impl)
-    return out
-
-
-def test_every_op_the_census_reaches_has_an_owner_in_the_composition():
-    hf = F.tiny_hf()
-    _, incumbent_cfg = F.configs(hf)
-    owned = _owned(F.component(hf))
-    reached = {decl.op_family for decl in census(incumbent_cfg)}
-    missing = sorted(reached - set(owned))
-    assert missing == [], f"op ids with no owner in the composed model: {missing}"
-    # Guard the guard: a census that reached nothing would make the line above vacuous.
-    assert {"attention.core.mla", "norms.mla", "mlp.act", "moe.route_mechanics"} <= reached
+#: FOUR here: the mixture contributes the sequence-parallel pair, and there is no
+#: ``collectives.all_gather`` because no GLM row splits a key/value head -- the latent stream is
+#: replicated on every rank.
+WALK_ADDS = (
+    "collectives.row_parallel",
+    "collectives.sp_gather",
+    "collectives.sp_scatter",
+    "collectives.tp_copy",
+)
 
 
 def test_the_ops_an_mla_row_does_not_reach_are_absent_from_both_sides():
     """The absences, from both mechanisms at once, so that each is agreement and not a hole."""
     hf = F.tiny_hf()
-    _, incumbent_cfg = F.configs(hf)
-    owned = _owned(F.component(hf))
-    reached = {decl.op_family for decl in census(incumbent_cfg)}
-    absent = {"attention.core.gqa", "norms.qk", "attention.gate", "gdn.core", "collectives.all_gather"}
-    assert absent.isdisjoint(owned)
-    assert absent.isdisjoint(reached)
-
-
-def test_the_ops_the_walk_adds_are_the_placement_seams():
-    """The walk reports MORE than the census: the collectives, which the census cannot see.
-
-    A fold over a layer table has no placement to fold over, so the movement a rank actually runs is
-    exactly the part the incumbent census leaves out. FOUR here: the mixture contributes the
-    sequence-parallel pair, and there is no ``collectives.all_gather`` because no GLM row splits a
-    key/value head -- the latent stream is replicated on every rank.
-    """
-    hf = F.tiny_hf()
-    _, incumbent_cfg = F.configs(hf)
-    extra = sorted(set(_owned(F.component(hf))) - {decl.op_family for decl in census(incumbent_cfg)})
-    assert extra == [
-        "collectives.row_parallel",
-        "collectives.sp_gather",
-        "collectives.sp_scatter",
-        "collectives.tp_copy",
-    ]
+    assert_absent(
+        owned(F.component(hf)),
+        reached_by_census(F, hf),
+        {"attention.core.gqa", "norms.qk", "attention.gate", "gdn.core", "collectives.all_gather"},
+    )
 
 
 def test_the_two_latent_norms_resolve_separately_at_their_own_widths():
@@ -173,17 +144,10 @@ def test_a_trainer_at_tp1_leaves_only_the_mixture_seam_it_does_not_need():
 
 
 def test_an_engine_leaves_exactly_the_cache_bearing_cores_for_attach_core():
-    """The third fill path, seen from the model: an engine's cores wait for the adapter.
-
-    The component never sees the engine's latent cache, so the slot refuses until ``attach_core``
-    fills it. Every GLM row is an MLA row, so every row waits on exactly ONE core and on nothing
-    else -- there is no convolution state and no second cache-bearing stage anywhere in this model.
-    """
+    """Every GLM row is an MLA row, so every row waits on exactly ONE core and on nothing else --
+    there is no convolution state and no second cache-bearing stage anywhere in this model."""
     model = F.component(F.tiny_hf(), device="meta", side="engine")
-    waiting = {
-        site: sorted(slot for slot, verb in slots.items() if "attach_core" in verb)
-        for site, slots in verify_placed(model).items()
-    }
+    waiting = engine_waiting(model)
     assert waiting["lm.layers.0.mixer"] == waiting["lm.layers.1.mixer"] == ["core"]
     assert waiting["lm.layers.0"] == [] and waiting["lm.layers.0.mlp"] == []
     assert waiting["lm.head"] == []
@@ -208,21 +172,11 @@ def test_the_latent_cache_this_row_declares_is_the_one_the_incumbent_declares():
 
 
 def test_a_trainer_records_no_test_provider_anywhere_in_the_composition():
-    """``provider="test"`` is what ``OpSlots`` stamps on a slot filled with a bare callable, so that
-    a substituted op is visible in the identity report. A production trainer must have none.
-
-    It matters more here than in the other ported folders: the mixer is a component this tier does
-    not ship, so if anything in this port were going to reach for a bare callable it would be that
-    module. Every slot it holds is a ``ResolvedOp`` the tier's own resolver built.
-    """
+    """It matters more here than in the other ported folders: the mixer is a component this tier
+    does not ship, so if anything in this port were going to reach for a bare callable it would be
+    that module. Every slot it holds is a ``ResolvedOp`` the tier's own resolver built."""
     model = F.component(F.tiny_hf())
-    substituted = {
-        f"{site}.{slot}": resolved.impl
-        for site, slots in resolved_ops(model).items()
-        for slot, resolved in slots.items()
-        if resolved.provider == "test"
-    }
-    assert substituted == {}
+    assert_no_test_provider(model)
     mixer = resolved_ops(model)["lm.layers.0.mixer"]
     assert set(mixer) == {"mm", "q_latent_norm", "kv_latent_norm", "rope", "core", "row_parallel", "tp_copy"}
     assert {r.provider for r in mixer.values()} == {"ops.reference", "ops.collectives"}

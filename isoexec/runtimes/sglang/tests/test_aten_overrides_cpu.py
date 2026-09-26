@@ -32,9 +32,7 @@ from isoexec.runtimes.sglang import install as sgl_install
 MOD = sgl_install._SGLANG_BI_MODULE
 
 
-# ------------------------------------------------------------------------------------------------------
 # the ops list is upstream's, not a paraphrase
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_the_pinned_op_list_is_what_upstream_registers():
@@ -67,9 +65,7 @@ def test_upstream_also_rebinds_torch_bmm_which_the_record_reports():
     assert "torch_bmm_rebound" in sgl_install.aten_override_report()
 
 
-# ------------------------------------------------------------------------------------------------------
 # live evidence, and the None that means "no evidence"
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_live_is_none_when_sglang_is_not_loaded(monkeypatch):
@@ -102,9 +98,7 @@ def test_an_absent_library_returns_the_record_and_does_not_raise(monkeypatch):
     assert rec["ops"] == list(sgl_install.SGLANG_BATCH_INVARIANT_ATEN_OPS)
 
 
-# ------------------------------------------------------------------------------------------------------
 # the refusal itself, against SGLang's real module
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_the_refusal_replaces_the_entry_point_and_leaves_no_library():
@@ -126,9 +120,7 @@ def test_the_refusal_replaces_the_entry_point_and_leaves_no_library():
     sgl_install.assert_batch_invariant_library_absent("after the runner's call")
 
 
-# ------------------------------------------------------------------------------------------------------
 # checks/toolchain reports the evidence, not the deployment flag
-# ------------------------------------------------------------------------------------------------------
 
 
 def _deterministic_sa():

@@ -78,9 +78,7 @@ def _driver(n=3, **kw):
     return CprBoundaryDriver([_Layer() for _ in range(n)], **kw)
 
 
-# ------------------------------------------------------------------------------------------------------
 # construction
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_construction_latches_lazy_resync_and_scheduler_owned_lifetime():
@@ -101,9 +99,7 @@ def test_no_layers_and_disagreeing_chunk_sizes_are_refused():
         CprBoundaryDriver([_Layer(64), _Layer(32)])
 
 
-# ------------------------------------------------------------------------------------------------------
 # the arithmetic
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_a_decode_step_counts_the_tokens_BEFORE_it():
@@ -141,9 +137,7 @@ def test_the_slot_is_the_request_pool_index_verbatim():
     assert d.pending(facts) == [(7, 64), (0, 64)]
 
 
-# ------------------------------------------------------------------------------------------------------
 # the service call
-# ------------------------------------------------------------------------------------------------------
 
 
 def _spy(monkeypatch):

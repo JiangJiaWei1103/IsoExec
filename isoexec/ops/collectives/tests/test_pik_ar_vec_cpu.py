@@ -186,7 +186,6 @@ def test_fused_templates_still_embed_the_default_core():
     assert core in CG._dw_fused_ar_tmpl(WORLD, True, False, True)
 
 
-# ---------------------------------------------------------------------------------------------
 # bf16 WIRE forms (in_bf16=True): the leaf-dtype contract's engine-side kernels.
 #
 # Under a bf16-leaf plan at TP == G, each rank's partial IS a leaf and crosses the wire in bf16
@@ -196,7 +195,6 @@ def test_fused_templates_still_embed_the_default_core():
 # DAG at TTIR for the bf16-wire forms exactly as the fp32-wire tests above do, including that
 # the vec layout does not move it. (The live half is allreduce._vec_admit per shape, unchanged:
 # its admission key already carries the wire dtype string.)
-# ---------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("push,out_bf16", [(True, True), (True, False), (False, True), (False, False)])

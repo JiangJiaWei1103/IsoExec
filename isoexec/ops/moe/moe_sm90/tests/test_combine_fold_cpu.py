@@ -43,9 +43,7 @@ def _fixed_order_combine_reference(permuted_tokens, rows, *, permuted_probs=None
     return out if out_dtype is None else out.to(out_dtype)
 
 
-# =================================================================================================
 # the adversarial fp32 population
-# =================================================================================================
 def _bf16_tie_values(n: int) -> torch.Tensor:
     """fp32 values exactly halfway between adjacent bf16 values (low 16 bits == 0x8000).
 
@@ -118,9 +116,7 @@ SHAPES = [
 ]
 
 
-# =================================================================================================
 # 1. the fold identity
-# =================================================================================================
 @pytest.mark.parametrize("T,E,K,H", SHAPES)
 def test_fold_is_byte_identical_to_the_trailing_cast(T, E, K, H):
     routing = _routing(T, E, K, seed=11 + T)
@@ -170,9 +166,7 @@ def test_fold_preserves_nan_inf_and_signed_zero():
     assert (a[1, 3].view(torch.int16).item() & 0xFFFF) == 0x8000
 
 
-# =================================================================================================
 # 2. the accumulate axis is not the store axis
-# =================================================================================================
 def test_accumulate_and_store_are_different_axes():
     """Positive control: bf16-accumulate and fp32-accumulate-then-round are different functions,
     which is what makes ``legal_fold_dtype``'s guard load-bearing.
@@ -218,9 +212,7 @@ def test_reference_matches_the_production_eager_expression():
         out = out + permuted.index_select(0, rows[:, j].contiguous())
     assert torch.equal(out.view(torch.uint8), _fixed_order_combine_reference(permuted, rows).view(torch.uint8))
 
-# =================================================================================================
 # 4. the no-grad bypass
-# =================================================================================================
 def _stub_kernel(monkeypatch):
     """Replace the GPU-only Triton call with the pure-torch reference so the wiring is CPU-testable."""
 

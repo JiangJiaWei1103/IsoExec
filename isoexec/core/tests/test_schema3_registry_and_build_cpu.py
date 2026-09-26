@@ -236,7 +236,7 @@ def test_a_twin_class_may_not_span_two_op_ids():
 #   * the case table -> `schema/kinds.py` is the vocabulary now; nothing derives a contract from it;
 #   * `_encode_pin` -> `checks/execution._plain`, tested by `checks/tests/test_execution_digest_cpu.py`
 #     (an unhashable input refuses instead of being encoded);
-#   * the config fold -> check 1, pinned by `models/qwen3_5_35b_a3b/tests/test_digests.py`;
+#   * the config fold -> check 1, pinned by `models/qwen3_5_35b_a3b/tests/test_digests_cpu.py`;
 #   * uncontracted-case refusal -> there are no cases to select; a host binds a table and the digest
 #     compares it;
 #   * `GraphReplayChecker` -> design 04 section 2.9 decision 6: capture is HOST-owned, and the

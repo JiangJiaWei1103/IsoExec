@@ -41,20 +41,51 @@ def _read(path: str) -> dict:
         return json.load(fh)
 
 
-def placement(*, tp: int = 1, pp: int = 1, ep: int = 1, side: str = "trainer") -> Placement:
-    """A ``Placement`` at the degrees under test; every other axis is 1."""
+def placement(
+    *, tp: int = 1, pp: int = 1, ep: int = 1, cp: int = 1, side: str = "trainer", sp: bool = False
+) -> Placement:
+    """A ``Placement`` at the degrees under test; every other axis is 1.
+
+    ``etp`` is not a parameter because ``Placement`` does not leave it free: the expert-tensor axis
+    IS the tensor axis while EP=1, and collapses to 1 once the experts are spread over EP ranks.
+    """
     one = Axis(1, 0, None)
-    tp_axis = Axis(tp, 0, GROUP if tp > 1 else None)
+    tp_axis = Axis(tp, 0, GROUP) if tp > 1 else one
     return Placement(
         tp=tp_axis,
-        ep=Axis(ep, 0, GROUP if ep > 1 else None),
+        ep=Axis(ep, 0, GROUP) if ep > 1 else one,
         dp=one,
-        pp=Axis(pp, 0, GROUP if pp > 1 else None),
-        etp=tp_axis if tp > 1 else one,
-        cp=one,
+        pp=Axis(pp, 0, GROUP) if pp > 1 else one,
+        etp=tp_axis if ep == 1 else one,
+        cp=Axis(cp, 0, GROUP) if cp > 1 else one,
         side=side,
         leaves=LEAVES,
+        sp=sp,
     )
+
+
+def resolutions(model) -> list:
+    """Every resolved record in a placed tree, flattened out of ``{site: {slot: record}}``.
+
+    Four files walked that nesting by hand to ask four different questions of the same records;
+    the walk is here so the QUESTIONS stay in the files and the traversal has one definition.
+    """
+    from isoexec.nn import resolved_ops
+
+    return [record for slots in resolved_ops(model).values() for record in slots.values()]
+
+
+def pin_arch(monkeypatch, arch: str) -> str:
+    """Pin ``ops/_dispatch.ARCH`` -- the ONE attribute ``nn/_resolve.live_arch`` and
+    ``_dispatch.selected`` both read, so nothing can be half pinned.
+
+    No device is touched: a resolution imports a module and builds a closure. Pinning states which
+    arm of a test this is rather than hiding the accelerator.
+    """
+    from isoexec.ops import _dispatch
+
+    monkeypatch.setattr(_dispatch, "ARCH", arch)
+    return arch
 
 
 def qwen_hf(*, real: bool = False) -> dict:
@@ -151,8 +182,10 @@ __all__ = [
     "complete_engine",
     "mimo_hf",
     "mimo_model",
+    "pin_arch",
     "placed_pair",
     "placement",
+    "resolutions",
     "precision_of",
     "qwen_hf",
     "qwen_model",

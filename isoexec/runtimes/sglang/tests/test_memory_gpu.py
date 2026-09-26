@@ -5,6 +5,7 @@ import torch
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_snapshot_retains_no_cuda_bytes_and_restores_graph_buffer(monkeypatch):
+    pytest.importorskip("sglang")
     from sglang.srt.managers.scheduler_components import weight_updater
     from isoexec.runtimes.sglang.memory import install_static_state_offload
     from isoexec.runtimes.sglang.wrapper import UnifiedModelSGLangWrapper

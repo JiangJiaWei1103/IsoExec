@@ -1,14 +1,7 @@
 """PROOF 3 (L0, CPU): this checkpoint's mapping is the incumbent's, key for key.
 
-The FULL mapping is compared, not a sample: every rename pair in order, every packing recipe in
-order, and every value transform -- for the tiny dense synthetic and for the real Qwen3.5-9B (442
-renames, 33 recipes, 24 transforms). The order matters for the same reason the inventory's does: it
-is what the deployment digest covers.
-
-The mapping is derived from the constructed MODEL here and from a ``ModelConfig`` there, so equality
-says the module tree and the layer table name the same checkpoint -- which is the half of the port
-that a forward comparison cannot see. A wrong HF name does not produce wrong numbers; it produces
-correct numbers computed from the wrong bytes, or a silent coverage hole.
+The driver and the shared cases are :mod:`isoexec.models.tests._ported_weights`. The real
+Qwen3.5-9B compares 442 renames, 33 recipes and 24 transforms.
 
 This folder authors no ``weights.py``: the map is the family's, walked over a model built from THIS
 config. The cases below therefore spend their effort on the two places that walk can only get wrong
@@ -30,28 +23,25 @@ from isoexec.models.qwen3_5_9b_experimental import (
     hf_key_to_logical,
     hf_value_transforms,
 )
+from isoexec.models.tests._ported_weights import (  # noqa: F401  (the cases this folder owes)
+    Dialect,
+    assert_in_order,
+    test_every_rename_pair_matches_the_incumbent_in_order,
+    test_the_mapping_covers_every_tensor_of_the_model_exactly_once,
+)
 
 from . import _fixtures as F
 
-CASES = [pytest.param(F.tiny_hf, id="tiny_dense"), pytest.param(F.real_hf, id="qwen3_5_9b")]
+DIALECT = Dialect(F, Model, hf_dialect_map, hf_key_to_logical, hf_value_transforms, check_dialect_covers,
+                  incumbent_weights)
 
 
-def _both(hf: dict):
-    cfg, incumbent_cfg = F.configs(hf)
-    return hf_dialect_map(Model(cfg)), incumbent_weights.hf_dialect_map(incumbent_cfg)
+@pytest.fixture(params=[pytest.param("tiny_hf", id="tiny_dense"), pytest.param("real_hf", id="qwen3_5_9b")])
+def hf(request):
+    """This folder's two checkpoints, which every mapping case runs against."""
+    return getattr(F, request.param)()
 
 
-@pytest.mark.parametrize("hf", CASES)
-def test_every_rename_pair_matches_the_incumbent_in_order(hf):
-    got, want = _both(hf())
-    assert got.name == want.name
-    assert len(got.renames) == len(want.renames), f"{len(got.renames)} renames vs {len(want.renames)}"
-    for i, (a, b) in enumerate(zip(got.renames, want.renames)):
-        assert a == b, f"rename {i}:\n got: {a}\nwant: {b}"
-    assert got.renames == want.renames
-
-
-@pytest.mark.parametrize("hf", CASES)
 def test_every_packing_recipe_matches_the_incumbent_in_order(hf):
     """The recipes are the GDN rows' q|k|v and the attention rows' q|gate, and NOTHING of the MLP.
 
@@ -60,48 +50,30 @@ def test_every_packing_recipe_matches_the_incumbent_in_order(hf):
     attention row. Asserting that decomposition is what keeps "the lists are equal" from passing on
     two tables that are both missing the same rows.
     """
-    cfg, _ = F.configs(hf())
-    got, want = _both(hf())
-    assert len(got.recipes) == len(want.recipes)
-    for i, (a, b) in enumerate(zip(got.recipes, want.recipes)):
-        assert a == b, f"recipe {i}:\n got: {a}\nwant: {b}"
-    assert got.recipes == want.recipes
+    cfg, _ = F.configs(hf)
+    got, want = DIALECT.pair(hf)
+    assert_in_order(got.recipes, want.recipes, "recipe")
     # One per decoder row plus one for the MTP row's mirrored mixer; no MLP recipe anywhere.
     assert len(got.recipes) == cfg.num_layers + cfg.mtp_depth
     assert not [r for r in got.recipes if ".mlp." in r.physical]
 
 
-@pytest.mark.parametrize("hf", CASES)
 def test_every_value_transform_matches_the_incumbent(hf):
     """The GDN gated out-norm, and only it: one transform per linear row, none on a dense MLP."""
-    cfg, incumbent_cfg = F.configs(hf())
-    got = hf_value_transforms(Model(cfg))
-    want = incumbent_weights.hf_value_transforms(incumbent_cfg)
+    cfg, _ = F.configs(hf)
+    got, want = DIALECT.transforms(hf)
     assert got == want
     assert set(got.values()) == {ONES_TO_ZERO_CENTERED}
     linear = [i for i, t in enumerate(cfg.layer_types) if t == "linear_attention"]
     assert set(got) == {f"lm.layers.{i}.mixer.out_norm" for i in linear}
 
 
-@pytest.mark.parametrize("hf", CASES)
 def test_every_hf_key_resolves_to_the_same_logical_tensors(hf):
     """Key by key through the public lookup, both directions of the packed tensors included."""
-    cfg, incumbent_cfg = F.configs(hf())
-    got, want = hf_dialect_map(Model(cfg)), incumbent_weights.hf_dialect_map(incumbent_cfg)
-    keys = [key for _, key in want.renames]
-    assert len(set(keys)) == len(keys), "the incumbent emits an HF key twice"
-    for key in keys:
-        assert hf_key_to_logical(key, got) == incumbent_weights.hf_key_to_logical(key, want), key
+    got, _ = DIALECT.every_key_resolves(hf)
     assert hf_key_to_logical("model.visual.blocks.0.attn.qkv.weight", got) is None
     with pytest.raises(DialectError, match="unknown HF weight key"):
         hf_key_to_logical("model.language_model.layers.0.mlp.experts.0.gate_proj.weight", got)
-
-
-@pytest.mark.parametrize("hf", CASES)
-def test_the_mapping_covers_every_tensor_of_the_model_exactly_once(hf):
-    cfg, _ = F.configs(hf())
-    model = Model(cfg)
-    check_dialect_covers(model, hf_dialect_map(model))
 
 
 # -- the names this checkpoint has and the base member does not ------------------------------------

@@ -27,7 +27,7 @@ from isoexec.models import COMPONENT_FOLDERS, _folder_for, build_component_model
 from isoexec.models.mimo_7b_experimental.tests._fixtures import TINY_MIMO_HF
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF, TINY_MOE_HF
 from isoexec.models.qwen3_6_27b_experimental.tests._fixtures import TINY_27B_HF
-from isoexec.models.tests.test_glm4_7_flash import HF as TINY_GLM_HF
+from isoexec.models.tests.test_glm4_7_flash_cpu import HF as TINY_GLM_HF
 
 from ._weights import hf_weights
 
@@ -47,16 +47,8 @@ CHECKPOINTS = {
 }
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _reference_composition():
-    """The non-accelerator arch: this file is about the host admitting each family, not about which
-    kernel an arch selects for it."""
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
-        yield
+# This file is about the host admitting each family, not about which kernel an arch selects for it.
+from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
 
 def _carrier(raw):

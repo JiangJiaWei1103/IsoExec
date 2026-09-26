@@ -157,12 +157,10 @@ def test_the_malformed_sides_list_does_not_grow():
     )
 
 
-#: Of the five corrected on 2026-09-05, the three that still have a reader, with the file that
-#: establishes each one's side. The BWD_COMPILE flags are trainer-only by the scope proof in
+#: Flags corrected to trainer-only, with the file that establishes each one's side. The
+#: BWD_COMPILE flags are trainer-only by the scope proof in
 #: ``ops/compile/tests/test_bwd_compile_cpu.py``: every `call_region` site is reachable only from an
-#: `autograd.Function.backward`, and the engine runs no backward. The other two were established by
-#: ``runtimes/megatron/gdn_fla_shim.py``, deleted in v4 M1; having then lost every reader, they are
-#: deleted too.
+#: `autograd.Function.backward`, and the engine runs no backward.
 CORRECTED_TO_TRAINER = {
     "ISOEXEC_BWD_COMPILE": "ops/compile/bwd_compile.py",
     "ISOEXEC_BWD_COMPILE_LEDGER": "ops/compile/bwd_compile.py",

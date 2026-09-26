@@ -1,13 +1,7 @@
 """PROOF 1 (L0, CPU): the composed model and the incumbent vocabulary declare the SAME tensors.
 
-``inventory(Model(cfg))`` must equal ``schema/vocabulary.py::sub_tensor_table(cfg)`` as an ORDERED
-LIST -- names, full logical shapes, held dtypes and ``ShardAxis`` field for field. This is the
-decisive test of the port: it says the new composition declares exactly the model the old fold
-described, for the real GLM-4.7-Flash geometry and not only for a shrunken stand-in.
-
-A dict comparison would pass on a table whose rows are in a different order, and the order is
-load-bearing: it is the order the sharder plans in, the order the checkpoint importer walks and the
-order a destination plan is compared in.
+:mod:`isoexec.models.tests._ported_inventory` says what that comparison is and why the ORDER is
+load-bearing. GLM writes its own version of both shared cases, for the reason below.
 
 ONE ROW MOVES BETWEEN THE TWO HALVES OF THE INVENTORY, AND THE SPLIT IS CHECKED
 ==============================================================================
@@ -20,9 +14,6 @@ that membership and checks BOTH halves in order, and then asserts that the two h
 every vocabulary row, so nothing is quietly dropped by the split. ``isoexec/nn/tests/
 test_moe_inventory_cpu.py`` makes the same split for the same reason; GLM is the first MODEL whose
 proofs have to.
-
-Both sides are built from ONE HF dict (``_fixtures``), so the two importers would have to drift the
-same way for a case to go quietly wrong. It runs on meta -- no bytes, no device.
 """
 
 from __future__ import annotations

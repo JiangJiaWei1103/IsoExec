@@ -53,9 +53,7 @@ def hazards(x):
     }
 
 
-# ----------------------------------------------------------------------------------------------------
 # 1. the recipe: the kernels reproduce the executable statement of recipe v1, bit for bit
-# ----------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("n", WIDTHS)
 @pytest.mark.parametrize("zero_centered", [False, True])
 def test_matches_the_declared_recipe(n, zero_centered):
@@ -84,9 +82,7 @@ def test_matches_the_declared_recipe_add():
     assert bitwise_equal(y, O.rms_norm(h, w, EPS, True))
 
 
-# ----------------------------------------------------------------------------------------------------
 # 2. batch invariance: a row's bits never depend on its batchmates, its position, or the batch size
-# ----------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("n", WIDTHS)
 @pytest.mark.parametrize("zero_centered", [False, True])
 def test_batch_invariance(n, zero_centered):
@@ -123,9 +119,7 @@ def test_zero_row_is_defined_and_invariant():
     assert bitwise_equal(alone, y[7:9])
 
 
-# ----------------------------------------------------------------------------------------------------
 # 3. phase parity: decode == prefill == trainer forward, and every execution plan agrees
-# ----------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("n", (2048, 5120, 128))
 def test_decode_prefill_trainer_parity(n):
     x, w = rows(20480, n), weight(n, zero_centered=True)
@@ -162,9 +156,7 @@ def test_shape_of_the_input_view_does_not_matter():
     assert bitwise_equal(three_d.reshape(512, n), flat)
 
 
-# ----------------------------------------------------------------------------------------------------
 # 4. degenerate and awkward inputs
-# ----------------------------------------------------------------------------------------------------
 def test_split_view_rows_match_contiguous():
     """GLM's kv_a norm reads a [T, kv+rope] slice: a non-contiguous row stride, unit column stride."""
     t, n = 777, 512
@@ -232,9 +224,7 @@ def test_unsupported_width_refuses():
         O.rms_norm(rows(4, 100), weight(100, zero_centered=True), EPS, True)
 
 
-# ----------------------------------------------------------------------------------------------------
 # 5. CUDA graphs: capture and replay produce the eager bits, with no host sync
-# ----------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("n", (2048, 128))
 def test_graph_replay_is_bitwise(n):
     m = 512
@@ -284,9 +274,7 @@ def test_graph_replay_gated_and_backward():
         assert bitwise_equal(a, b)
 
 
-# ----------------------------------------------------------------------------------------------------
 # 6. backward: correct against float64 autograd, for every differentiable input
-# ----------------------------------------------------------------------------------------------------
 def _rel(a, b):
     return ((a.double() - b).norm() / b.norm().clamp_min(1e-30)).item()
 

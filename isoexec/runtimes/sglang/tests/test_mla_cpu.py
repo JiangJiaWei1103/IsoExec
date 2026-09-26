@@ -60,7 +60,7 @@ def test_native_model_config_allocates_latent_pool_for_wrapper(tmp_path):
     import json
     import pytest
     native = pytest.importorskip('sglang.srt.configs.model_config')
-    from isoexec.models.tests.test_glm4_7_flash import HF
+    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
     from isoexec.models.glm4_7_flash import config_from_hf
     from isoexec.runtimes.sglang.entry import json_model_override_args, _engine_kwargs_for_model
     (tmp_path / 'config.json').write_text(json.dumps(HF))

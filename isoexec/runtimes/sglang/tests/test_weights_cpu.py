@@ -28,8 +28,8 @@ from isoexec.runtimes.sglang.weights import (
 class _Model(nn.Module):
     """The wrapper's parameter shape: everything under ``core_model.``.
 
-    Since M5 the loader copies through ``api.load`` (``sync/weights.load_weights``), which
-    addresses a model by its SHARD PLAN -- so the stub carries one, plus the two config fields the
+    The loader copies through ``api.load`` (``sync/weights.load_weights``), which addresses a
+    model by its SHARD PLAN -- so the stub carries one, plus the two config fields the
     tie rule reads. That is not test scaffolding for its own sake: it is the contract the loader now
     depends on, and a stub that did not satisfy it would be testing a loader the engine never has.
     Every held tensor here is `ep_local` (this is the TP=1/EP=1 shape the CPU test can build).

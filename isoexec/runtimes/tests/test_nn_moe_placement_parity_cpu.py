@@ -178,8 +178,8 @@ def test_both_tiers_refuse_an_expert_count_that_does_not_divide_ep(ep):
 
 
 def test_the_expert_range_function_agrees_with_the_incumbent_at_every_rank():
-    """The nn tier restates the range arithmetic because ``nn -> runtimes`` is forbidden and the pure
-    shard math has not moved into ``schema/`` yet (migration step 1). Pin the two copies together."""
+    """The nn tier restates the range arithmetic because ``nn -> runtimes`` is forbidden and the
+    pure shard math does not live in ``schema/``. Pin the two copies together."""
     from isoexec.nn.moe import expert_range
 
     for ep in (1, 2, 4, 8):

@@ -104,9 +104,7 @@ def _layer(capacity: int = 4) -> _Layer:
     return _Layer(prefix="lm.layers.0.mixer.state", live=_live(), projection=None, capacity=capacity)
 
 
-# ------------------------------------------------------------------------------------------------------
 # allocation happens in __init__, and every allocated tensor is a buffer at that moment
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_pool_exists_after_construction_with_no_forward():
@@ -175,9 +173,7 @@ def test_a_bypassing_assignment_is_caught_not_silently_tolerated():
         st.assert_pool_buffers_current()
 
 
-# ------------------------------------------------------------------------------------------------------
 # SGLang's own release/resume state functions carry the pool
-# ------------------------------------------------------------------------------------------------------
 
 
 def _model_with(st) -> nn.Module:
@@ -221,9 +217,7 @@ def test_a_plain_attribute_pool_would_NOT_survive_the_round_trip():
     assert torch.equal(model.not_a_buffer, torch.zeros(4))
 
 
-# ------------------------------------------------------------------------------------------------------
 # the one claim a stub pool cannot make: _build_pool hands on_alloc to the real constructor
-# ------------------------------------------------------------------------------------------------------
 
 
 def _fn_ast(fn):

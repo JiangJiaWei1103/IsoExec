@@ -1,14 +1,8 @@
 """PROOF 3 (L0, CPU): this folder's checkpoint mapping is the incumbent's, key for key.
 
-The FULL mapping is compared, not a sample: every rename pair in order, every packing recipe in
-order, and every value transform -- for the tiny synthetic checkpoint and for the real
-GLM-4.7-Flash (9491 renames, 0 recipes, 0 transforms), plus the 212 auxiliary keys both sides drop.
-The order matters for the same reason the inventory's does: it is what the deployment digest covers.
-
-The mapping is derived from the constructed MODEL here and from a ``ModelConfig`` there, so equality
-says the module tree and the layer table name the same checkpoint -- which is the half of the port
-that a forward comparison cannot see. A wrong HF name does not produce wrong numbers; it produces
-correct numbers computed from the wrong bytes, or a silent coverage hole.
+The driver and the shared cases are :mod:`isoexec.models.tests._ported_weights`. The real
+GLM-4.7-Flash compares 9491 renames, 0 recipes and 0 transforms, plus the 212 auxiliary keys both
+sides drop.
 
 Two of the three lists are EMPTY here, and the emptiness is the finding: GLM packs nothing and
 transforms nothing, so this folder's ``weights.py`` is a rename table plus an exclusion set, and the
@@ -37,28 +31,24 @@ from isoexec.models.glm4_7_flash_experimental.weights import (
     PACKING_NOTES,
     VALUE_TRANSFORMS,
 )
+from isoexec.models.tests._ported_weights import (  # noqa: F401  (the cases this folder owes)
+    Dialect,
+    test_every_rename_pair_matches_the_incumbent_in_order,
+    test_the_mapping_covers_every_tensor_of_the_model_exactly_once,
+)
 
 from . import _fixtures as F
 
-CASES = [pytest.param(F.tiny_hf, id="tiny_glm"), pytest.param(F.real_hf, id="glm4_7_flash")]
+DIALECT = Dialect(F, Model, hf_dialect_map, hf_key_to_logical, hf_value_transforms, check_dialect_covers,
+                  incumbent_weights)
 
 
-def _both(hf: dict):
-    cfg, incumbent_cfg = F.configs(hf)
-    return hf_dialect_map(Model(cfg)), incumbent_weights.hf_dialect_map(incumbent_cfg)
+@pytest.fixture(params=[pytest.param("tiny_hf", id="tiny_glm"), pytest.param("real_hf", id="glm4_7_flash")])
+def hf(request):
+    """This folder's two checkpoints, which every mapping case runs against."""
+    return getattr(F, request.param)()
 
 
-@pytest.mark.parametrize("hf", CASES)
-def test_every_rename_pair_matches_the_incumbent_in_order(hf):
-    got, want = _both(hf())
-    assert got.name == want.name
-    assert len(got.renames) == len(want.renames), f"{len(got.renames)} renames vs {len(want.renames)}"
-    for i, (a, b) in enumerate(zip(got.renames, want.renames)):
-        assert a == b, f"rename {i}:\n got: {a}\nwant: {b}"
-    assert got.renames == want.renames
-
-
-@pytest.mark.parametrize("hf", CASES)
 def test_every_packing_recipe_matches_the_incumbent_in_order(hf):
     """Both are empty, and that is the statement: GLM has no packed checkpoint tensor.
 
@@ -66,42 +56,26 @@ def test_every_packing_recipe_matches_the_incumbent_in_order(hf):
     routed experts into a 3-D cube and hides the attention output gate inside ``q_proj`` -- and the
     absence here is a property of this checkpoint, not of the tier.
     """
-    got, want = _both(hf())
+    got, want = DIALECT.pair(hf)
     assert got.recipes == want.recipes == ()
     assert PACKING_NOTES == {}
 
 
-@pytest.mark.parametrize("hf", CASES)
 def test_every_value_transform_matches_the_incumbent(hf):
     """Both are empty. The plain-gamma norms are NOT a transform -- see weights.py sharp edge 1."""
-    cfg, incumbent_cfg = F.configs(hf())
-    got = hf_value_transforms(Model(cfg))
-    want = incumbent_weights.hf_value_transforms(incumbent_cfg)
+    got, want = DIALECT.transforms(hf)
     assert got == want == {}
     assert VALUE_TRANSFORMS == {}
 
 
-@pytest.mark.parametrize("hf", CASES)
 def test_every_hf_key_resolves_to_the_same_logical_tensors(hf):
     """Key by key through the public lookup, including every key both sides DROP."""
-    cfg, incumbent_cfg = F.configs(hf())
-    got, want = hf_dialect_map(Model(cfg)), incumbent_weights.hf_dialect_map(incumbent_cfg)
-    keys = [key for _, key in want.renames]
-    assert len(set(keys)) == len(keys), "the incumbent emits an HF key twice"
-    for key in keys:
-        assert hf_key_to_logical(key, got) == incumbent_weights.hf_key_to_logical(key, want), key
+    got, want = DIALECT.every_key_resolves(hf)
     dropped = excluded_mtp_keys(got)
     assert dropped, "the drop set is empty, so the loop below proves nothing"
     for key in sorted(dropped):
         assert hf_key_to_logical(key, got) is None, key
         assert incumbent_weights.hf_key_to_logical(key, want) is None, key
-
-
-@pytest.mark.parametrize("hf", CASES)
-def test_the_mapping_covers_every_tensor_of_the_model_exactly_once(hf):
-    cfg, _ = F.configs(hf())
-    model = Model(cfg)
-    check_dialect_covers(model, hf_dialect_map(model))
 
 
 # -- the sharp edges, named individually -----------------------------------------------------------

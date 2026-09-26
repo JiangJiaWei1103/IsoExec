@@ -47,19 +47,9 @@ from isoexec.tests.incumbent import shard as incumbent_shard
 GROUP = object()
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _reference_composition():
-    """Pin the non-accelerator arch: this file's subject is the REFERENCE composition.
-
-    MODULE scoped, because the two sharded models are built once for the whole file and
-    ``nn.place`` reads the arch while they are built.
-    """
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
-        yield
+# This file's subject is the REFERENCE composition, and the two sharded models are built once for
+# the whole file, so the pin has to outlive a function scope.
+from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
 
 def _source_placement() -> Placement:

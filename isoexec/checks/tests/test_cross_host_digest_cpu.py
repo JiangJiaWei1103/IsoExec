@@ -1,18 +1,14 @@
 """L0 (CPU) -- the trainer table's own execution view, and that ``check_inputs`` admits it.
 
-WHAT USED TO BE HERE, AND WHERE THE CLAIM LIVES NOW
+Check 2's deliverable -- that a trainer and an engine digest EQUAL -- is not taken here. An engine
+has no ``OpTable``: it builds an ``isoexec.nn`` model whose every op is resolved by ``nn.place``
+through the same family facade the table below reads, so the comparison is between a table and a
+placed TREE, and it is taken where both exist (``runtimes/vllm/tests/test_nn_engine_tier_cpu.py``
+and its SGLang twin, which subtract the two compositions op for op and name the closed set that is
+allowed to differ).
 
-Check 2's deliverable is that a trainer and an engine digest EQUAL. This file used to state it by
-building the trainer's ``OpTable`` and the engine's and subtracting the two. There is no engine
-table any more: an engine builds an ``isoexec.nn`` model and every op it runs is resolved by
-``nn.place`` through the same family facade the table below reads, so the comparison is between a
-table and a placed TREE and it is taken where both exist --
-``runtimes/vllm/tests/test_nn_engine_tier_cpu.py`` and its SGLang twin, which subtract the two
-compositions op for op and name the closed set that is allowed to differ.
-
-What is left here is the half that was always about this table alone: that it folds to a view the
-registry can answer for, at the tiny geometry, with no GPU touched (the callables are bound, never
-called).
+This file is the half that is about this table alone: that it folds to a view the registry can
+answer for, at the tiny geometry, with no GPU touched (the callables are bound, never called).
 """
 
 from __future__ import annotations

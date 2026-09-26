@@ -1,6 +1,6 @@
 """L0 (CPU): the nn residual seam at n_streams == 1 is the SAME aten graph as ``h + f(norm(h))`` (R8).
 
-The twin of ``isoexec/tests/test_seam_r8.py``, which asserts R8 of the INCUMBENT ``common.Block``.
+The twin of ``isoexec/tests/test_seam_r8_cpu.py``, which asserts R8 of the INCUMBENT ``common.Block``.
 This one asserts it of ``nn.DecoderBlock``, which is the row every shipped folder composes and the
 one a host actually runs.
 

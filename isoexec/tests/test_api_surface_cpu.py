@@ -47,9 +47,7 @@ def test_hosts_partition_into_trainer_and_engine():
     assert set(api.BUILD_OPTS) == set(api.HOSTS), "every host needs a row in the closed option table"
 
 
-# ======================================================================================================
 # claim 2: no runtime at import
-# ======================================================================================================
 
 
 def _module_level_imports(path: str) -> list[str]:
@@ -117,9 +115,7 @@ def test_importing_api_initializes_no_cuda():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
-# ======================================================================================================
 # claim 3: the option table is closed, and every key in it is real
-# ======================================================================================================
 
 
 @pytest.mark.parametrize("host", ["eager", "megatron", "fsdp2"])

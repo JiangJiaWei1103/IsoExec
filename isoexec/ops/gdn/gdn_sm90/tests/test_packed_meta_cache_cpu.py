@@ -1,14 +1,10 @@
 """CPU tests for the packed-sequence host-read memo (``ops/gdn/gdn_sm90/packed_meta_cache``).
 
 The memo must be a host-work change only: every memoized read returns exactly what the expression
-it replaces returns, and the key (``id(cu) + cu._version``, pinned by a strong reference)
-invalidates on any in-place write.
-
-The sections that proved the PATCHED MEGATRON BODIES equal to their upstream originals
-(``_unpack_sequence``, ``_resolve_cu_seqlens``, ``_apply_rotary_pos_emb_thd``, the divided-cu hoist
-and its ledger) went with ``runtimes/megatron/gdn_fla_shim.py`` in v4 M1: those bodies patched
-mcore's GatedDeltaNet, which is the bridge model's, and this branch builds ``IsoExecModel``. The
-memo itself stays live -- ``ops/gdn/gdn_sm90/gdn_ops.py`` and ``runtimes/vllm/gdn_engine_patch.py`` call it.
+it replaces returns. What each read computes, and how few reads a thirty-layer forward pays, is
+here; the KEY protocol it shares with ``gdn_cpr``'s ``sequence_metadata`` -- ``(id(cu),
+cu._version)``, the strong reference, the invalidations, the declines, the flag -- is asked of both
+memos in ``test_meta_memo_protocol_cpu.py``.
 """
 
 import sys
@@ -51,9 +47,7 @@ def _clean(monkeypatch):
     _reset_packed_meta_census()
 
 
-# ---------------------------------------------------------------------------------------------
 # 1. exactness -- the memo returns what the expression it replaces returns
-# ---------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("lens", BATCHES)
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_cu_list_equals_tolist(lens, dtype):
@@ -91,9 +85,7 @@ def test_fla_stable_clone_is_a_real_equal_clone(lens):
     assert clone.dtype == cu.dtype and clone.device == cu.device
 
 
-# ---------------------------------------------------------------------------------------------
 # 2. the point of the thing: one read per forward, not one per layer
-# ---------------------------------------------------------------------------------------------
 def test_thirty_layers_pay_one_read_each_and_get_identical_objects():
     """A 30-layer forward: 1 build + 29 hits per derived key, the same object every time."""
     cu = _cu([96, 64, 137, 201])
@@ -178,28 +170,7 @@ def test_the_stable_clone_is_what_makes_an_identity_keyed_cache_hit():
     assert len({id(t) for t in fresh}) == 8, "sanity: fresh clones really are distinct objects"
 
 
-# ---------------------------------------------------------------------------------------------
 # 3. key soundness -- an in-place write through ANY alias invalidates
-# ---------------------------------------------------------------------------------------------
-def test_in_place_write_invalidates():
-    cu = _cu([64, 64])
-    before = pmc.cu_list(cu)
-    cu[1] = 32  # bumps _version
-    after = pmc.cu_list(cu)
-    assert after != before
-    assert after == cu.tolist()
-
-
-def test_in_place_write_through_a_VIEW_invalidates():
-    """torch's version counter is shared across views and bases, so a view write invalidates."""
-    cu = _cu([64, 64, 64])
-    view = cu[:]
-    before = pmc.cu_list(cu)
-    view[2] = 99
-    assert pmc.cu_list(cu) != before
-    assert pmc.cu_list(cu) == cu.tolist()
-
-
 def test_a_different_tensor_with_equal_values_is_not_served_the_first_entry():
     a = _cu([64, 64])
     b = _cu([64, 64])
@@ -207,14 +178,6 @@ def test_a_different_tensor_with_equal_values_is_not_served_the_first_entry():
     ca, cb = pmc.fla_stable_clone(a), pmc.fla_stable_clone(b)
     assert ca is not cb, "the key must be identity, never value"
     assert torch.equal(ca, cb)
-
-
-def test_the_entry_holds_a_STRONG_reference_so_the_id_cannot_be_recycled():
-    cu = _cu([64, 64])
-    pmc.cu_list(cu)
-    key = (id(cu), cu._version, str(cu.device), str(cu.dtype))
-    assert key in pmc._CACHE
-    assert pmc._CACHE[key][0] is cu, "the entry must pin the tensor it is keyed on"
 
 
 def test_inference_tensor_declines_versioned_memo_without_raising(monkeypatch):
@@ -241,16 +204,7 @@ def test_inference_tensor_declines_versioned_memo_without_raising(monkeypatch):
     assert got is not None and seen == [[0, 3, 8, 15]]
 
 
-# ---------------------------------------------------------------------------------------------
 # 4. declines -- and a decline is still a CORRECT answer
-# ---------------------------------------------------------------------------------------------
-def test_a_large_tensor_is_declined_but_still_answered_correctly():
-    cu = torch.arange(0, pmc._MAX_NUMEL + 2, dtype=torch.int32)
-    assert pmc.cu_list(cu) == cu.tolist()
-    assert pmc.packed_meta_census()["declined"] > 0
-    assert pmc.packed_meta_census()["built"] == 0
-
-
 def test_the_flag_off_restores_the_per_call_read_and_the_values_are_unchanged(monkeypatch):
     monkeypatch.setenv("ISOEXEC_PACKED_META_CACHE", "0")
     cu = _cu([96, 64, 137])
@@ -264,25 +218,7 @@ def test_the_flag_off_restores_the_per_call_read_and_the_values_are_unchanged(mo
     assert c["served"] == 0 and c["built"] == 0 and c["declined"] > 0
 
 
-@pytest.mark.parametrize("val", ["0", "false", "no", "FALSE", ""])
-def test_the_off_spellings(monkeypatch, val):
-    monkeypatch.setenv("ISOEXEC_PACKED_META_CACHE", val)
-    assert not pmc.packed_meta_cache_enabled()
-
-
-def test_default_is_ON():
-    assert pmc.packed_meta_cache_enabled()
-
-
-def test_the_cache_is_bounded():
-    for i in range(pmc._CACHE_MAX * 3):
-        pmc.cu_list(_cu([64, 64 + i]))
-    assert len(pmc._CACHE) <= pmc._CACHE_MAX
-
-
-# ---------------------------------------------------------------------------------------------
 # 5. peeks and split sizes
-# ---------------------------------------------------------------------------------------------
 def test_is_memoized_never_creates_an_entry():
     cu = _cu([64, 64])
     assert not pmc.is_memoized(cu)

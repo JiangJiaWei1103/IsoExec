@@ -41,14 +41,9 @@ ROT = 16
 HEAD_DIM = 64
 
 
-@pytest.fixture(autouse=True)
-def _reference_composition(monkeypatch):
-    """The oracle is the REFERENCE composition, which is what a host with no accelerator resolves to;
-    state the arch so this file asserts the same bindings on a GPU node as in the dev venv."""
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    monkeypatch.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
+# The oracle is the REFERENCE composition -- what a host with no accelerator resolves to -- so
+# this file asserts the same bindings on a GPU node as in the dev venv.
+from isoexec.ops.tests._arch_pin import _reference_composition  # noqa: F401  (autouse here)
 
 
 class _RefuseMegatron:

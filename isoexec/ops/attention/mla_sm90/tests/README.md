@@ -113,7 +113,7 @@ Role-free forward, `fwd_profile_digest` 4896a3e85b530ef2 in every run below. Log
 
 `logprob_contract`: 46 bitwise checks per run, rows up to 9 segments, no skips. `role_split_detected`: every row
 with border > SEG changed under the emulated role split (SEG 512: positions 512, 513, 1024, 1576) and no row with
-border <= SEG did. pytest (`tests/` plus `core/tests/test_op_gate_alignment.py`, h_q 5/10/20, one identity
+border <= SEG did. pytest (`tests/` plus `core/tests/test_op_gate_alignment_cpu.py`, h_q 5/10/20, one identity
 enforced across the session): 102 passed.
 
 Incumbents, `logprob_contract` at h_q 5, 10 and 20: flashmla_head FAIL, flashmla_vllm FAIL, fa3_ns0 FAIL,

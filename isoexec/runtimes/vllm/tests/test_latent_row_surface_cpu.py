@@ -36,22 +36,15 @@ import torch
 from isoexec.schema import row_state_specs
 from isoexec.models.glm4_7_flash.config import config_from_hf as incumbent_import
 from isoexec.models.glm4_7_flash_experimental import Model, import_hf
-from isoexec.models.tests.test_glm4_7_flash import HF as TINY_GLM_HF
+from isoexec.models.tests.test_glm4_7_flash_cpu import HF as TINY_GLM_HF
 from isoexec.nn import inventory, place
 from isoexec.runtimes.engine_ops import BindingError
 from isoexec.runtimes.engine_surface import MLA_KIND, engine_surface
 from isoexec.schema import Axis, Placement
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _reference_composition():
-    """The tiny GLM geometry has no sm90 kernel at these widths; the subject is the ROW record."""
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
-        yield
+# The tiny GLM geometry has no sm90 kernel at these widths; the subject is the ROW record.
+from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
 
 def _placed(tp: int = 1):

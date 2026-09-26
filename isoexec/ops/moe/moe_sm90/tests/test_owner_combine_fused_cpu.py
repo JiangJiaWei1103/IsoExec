@@ -87,9 +87,7 @@ def _variants():
                 yield c, k, bf
 
 
-# ---------------------------------------------------------------------------------------
 # 1. the arithmetic is the SAME STRING in both templates
-# ---------------------------------------------------------------------------------------
 def test_core_is_byte_identical_in_both_templates():
     """The only float-touching lines are generated once and pasted into both kernels."""
     for c, k, bf in _variants():
@@ -160,9 +158,7 @@ def test_the_barrier_is_piks_own_emitter_not_a_second_copy():
         assert CG._fused_barrier(1, c, "wbase1", "NB + pid") in src, (c, "trailing")
 
 
-# ---------------------------------------------------------------------------------------
 # 2. the barrier's SHAPE, in source
-# ---------------------------------------------------------------------------------------
 def test_publishes_to_every_peer_exactly_once_per_region():
     """A barrier that skips a peer is a barrier that does not synchronise with it."""
     for c, k, bf in _variants():
@@ -204,9 +200,7 @@ def test_flag_slot_is_the_FLAT_2d_block_id():
             assert expr in src, (c, expr)
 
 
-# ---------------------------------------------------------------------------------------
 # 3. AOT: real sm_90 PTX, on a box with no GPU
-# ---------------------------------------------------------------------------------------
 def _compile(c, k, in_bf16, fused):
     import triton
     from triton.backends.compiler import GPUTarget
@@ -288,9 +282,7 @@ def test_ptx_float_instruction_multiset_is_identical(c, k, in_bf16):
     assert not any(o.startswith("fma") for o in ref), "an add was contracted into an fma -- a different expression"
 
 
-# ---------------------------------------------------------------------------------------
 # 3b. the TTIR data-flow DAG -- the order-sensitive proof, taken before the scheduler
-# ---------------------------------------------------------------------------------------
 _SSA = re.compile(r"%[A-Za-z0-9_]+")
 
 
@@ -460,9 +452,7 @@ def test_ptx_epoch_store_follows_a_barrier():
     assert any("bar.sync" in ln for ln in ptx[ld:st]), "epoch bump is unsynchronised"
 
 
-# ---------------------------------------------------------------------------------------
 # 4. the flag, the default, and the registry
-# ---------------------------------------------------------------------------------------
 def test_flag_name_and_default_are_off():
     assert OC._FUSED_ENV == "ISOEXEC_PIK_FUSED_OWNER_COMBINE"
     for off in ("", "0", "false", "no", "off", "OFF"):

@@ -144,9 +144,7 @@ def _engine_rows(h: torch.Tensor, sel) -> torch.Tensor:
     return lm_head_slice_sampled_rows(h[sel])
 
 
-# ---------------------------------------------------------------------------------------------
 # the mechanism: neither member touches its argument at all
-# ---------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=("fp32", "bf16"))
@@ -192,9 +190,7 @@ def test_the_two_members_are_declared_a_twin_class_and_are_the_only_two():
     assert {s.version for s in members.values()} == {1}
 
 
-# ---------------------------------------------------------------------------------------------
 # the claim: selection commutes with the stage, bit for bit
-# ---------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=("fp32", "bf16"))
@@ -275,9 +271,7 @@ def test_an_empty_selection_keeps_the_shape_and_the_dtype_on_both_sides(dtype):
         assert bitwise_equal(trainer, engine)
 
 
-# ---------------------------------------------------------------------------------------------
 # the index convention: which axis, and what "row i" means on the far side of the head
-# ---------------------------------------------------------------------------------------------
 
 
 def test_the_row_axis_is_dim_zero_and_dim_one_is_a_different_answer():
@@ -325,9 +319,7 @@ def test_the_head_chain_maps_row_i_of_hidden_to_row_i_of_logits():
         assert bitwise_equal(trainer, engine), label
 
 
-# ---------------------------------------------------------------------------------------------
 # non-vacuity: what this file would catch
-# ---------------------------------------------------------------------------------------------
 
 
 def test_the_comparator_would_see_a_sign_of_zero_flip():

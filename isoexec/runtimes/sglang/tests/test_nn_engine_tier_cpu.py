@@ -35,12 +35,18 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.checks.execution import PLACEMENT_SCOPED, records_from_tree
-from isoexec.schema import sub_tensor_table
+from isoexec.runtimes.tests._engine_tier import (
+    assert_inventory_is_the_vocabulary,
+    assert_no_slot_is_waiting,
+    assert_only_the_adapter_ops_differ,
+    assert_the_arms_run_the_same_ops,
+    assert_the_core_settles_the_convolution,
+    composition as _composition,
+)
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
 from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
-from isoexec.nn import inventory, resolved_ops, verify_placed
+from isoexec.nn import inventory, resolved_ops
 from isoexec.runtimes import parallel as P
 from isoexec.runtimes.sglang.bindings import TorchVarlenOverSGLangKV
 from isoexec.runtimes.sglang.wrapper import (
@@ -54,19 +60,9 @@ from isoexec.runtimes.engine_surface import ATTN, GDN_KIND, engine_surface
 FOLDER = "isoexec.models.qwen3_5_35b_experimental"
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _reference_composition():
-    """Pin the non-accelerator arch: this file's subject is the REFERENCE composition.
-
-    MODULE scoped, because the two trees are placed once for the whole file and ``nn.place`` reads
-    the arch while they are placed.
-    """
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
-        yield
+# This file's subject is the REFERENCE composition, and the two trees are placed once for the
+# whole file, so the pin has to outlive a function scope.
+from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
 
 @pytest.fixture(scope="module")
@@ -120,39 +116,6 @@ def arms(cfg):
     kinds = _install_sglang_seams(engine)
     assert kinds.get(ATTN, 0) > 0 and kinds.get(GDN_KIND, 0) > 0, f"the fixture is not hybrid: {kinds}"
     return trainer, engine
-
-
-def _composition(model) -> dict[str, tuple[str, tuple]]:
-    """``{op id: (impl id, the inputs the fold would digest)}`` for a placed component tree.
-
-    The digest's own fold is not taken here for the reason the vLLM twin gives in full: a REFERENCE
-    composition names impl ids no ``spec.py`` declares, deliberately, so a reference can never
-    compare equal to the kernel it is a reference for. What is compared instead is everything the
-    fold reads BEFORE the registry.
-    """
-    out: dict[str, tuple[str, tuple]] = {}
-    for record in records_from_tree(model):
-        # The placement's own byte movement is out of the shared digest on BOTH sides
-        # (``checks/execution.PLACEMENT_SCOPED``), which is what lets a TP=1 trainer compare equal
-        # to a TP=8 engine.
-        if record.op in PLACEMENT_SCOPED:
-            continue
-        inputs = () if record.inputs is None else tuple(sorted(record.inputs.items(), key=lambda kv: kv[0]))
-        if record.op in out and out[record.op] != (record.impl, inputs):
-            raise AssertionError(f"{record.op} folds two ways in one model: {out[record.op]} vs {record.impl}")
-        out[record.op] = (record.impl, inputs)
-    return out
-
-
-#: The ops an ENGINE binds and a trainer resolves for itself -- the closed set of this tier's
-#: injection points, and the ops their callables own. Identical to the vLLM host's list, because it
-#: is a property of ``isoexec.nn`` and not of either engine.
-ENGINE_BOUND_OPS = frozenset(
-    {"attention.core.gqa", "gdn.core", "gdn.l2norm", "gdn.gating", "conv.short", "logprobs.lm_head_slice"}
-)
-
-#: The engine-bound ops whose impl id a trainer would not have named, and the whole of that list.
-DIFFERING_OPS = frozenset({"attention.core.gqa", "logprobs.lm_head_slice"})
 
 
 # ---- how a deployment asks for the tier -----------------------------------------------------------
@@ -214,14 +177,7 @@ def test_the_deployment_posture_names_no_model_folder(tmp_path):
 
 
 def test_the_engine_leaves_no_slot_waiting_on_a_verb(arms):
-    """``attach_core`` and the two head stages are the whole of the engine's side of the contract."""
-    _trainer, engine = arms
-    owed = {
-        site: {slot: verb for slot, verb in slots.items() if not verb.startswith("nothing does:")}
-        for site, slots in verify_placed(engine).items()
-    }
-    still_owed = {site: slots for site, slots in owed.items() if slots}
-    assert not still_owed, still_owed
+    assert_no_slot_is_waiting(arms[1])
 
 
 def test_every_core_this_host_attaches_names_this_host(arms):
@@ -245,23 +201,9 @@ def test_every_core_this_host_attaches_names_this_host(arms):
 
 
 def test_the_gdn_core_settles_the_convolution_it_computes(arms):
-    """The attached core says it reads the paged conv window, so the row runs no standalone conv.
-
-    And it must name the convolution the TRAINER resolved -- which is why ``gdn_core_resolution``
-    asks the family facade instead of spelling an id. The vLLM port measured what spelling one costs:
-    three per-op differences out of twenty-one, at sites running the identical kernel.
-    """
-    trainer, engine = arms
-    trainer_conv = {slots["conv"].impl for slots in resolved_ops(trainer).values() if "conv" in slots}
-    assert trainer_conv, "the trainer fixture resolved no standalone convolution"
-    engine_conv = set()
-    for site, slots in resolved_ops(engine).items():
-        core = slots.get("core")
-        if core is None or "conv.short" not in core.owns:
-            continue
-        engine_conv.add(core.owns["conv.short"])
-        assert "conv" not in slots, f"{site}: the core owns conv.short and a standalone conv is also bound"
-    assert engine_conv == trainer_conv, f"engine {sorted(engine_conv)} vs trainer {sorted(trainer_conv)}"
+    # ``gdn_core_resolution`` asks the family facade rather than spelling an id, which is what makes
+    # the engine's owned conv the one the trainer resolved.
+    assert_the_core_settles_the_convolution(*arms)
 
 
 def test_ownership_does_not_leak_between_rows(arms):
@@ -295,55 +237,15 @@ def test_ownership_does_not_leak_between_rows(arms):
 
 
 def test_the_two_component_arms_run_the_same_set_of_ops(arms, capsys):
-    """The op-id sets, subtracted both ways. This is the half of the acceptance test a CPU can take."""
-    trainer, engine = arms
-    left, right = _composition(trainer), _composition(engine)
-    only_trainer, only_engine = sorted(set(left) - set(right)), sorted(set(right) - set(left))
-    with capsys.disabled():
-        print(
-            f"\n  component trainer {len(left)} ops vs component SGLANG engine {len(right)} ops: "
-            f"only_trainer={only_trainer} only_engine={only_engine}"
-        )
-    assert not only_trainer and not only_engine, (only_trainer, only_engine)
+    assert_the_arms_run_the_same_ops(*arms, capsys, host="SGLang")
 
 
 def test_only_the_engine_owned_ops_are_bound_differently(arms, capsys):
-    """Every op the two arms name a different impl for is one this tier hands to an engine adapter.
-
-    The complement is what this really asserts: for every OTHER op the two arms resolved the same
-    impl with the same inputs, because they asked the same family facade the same question.
-    """
-    trainer, engine = arms
-    left, right = _composition(trainer), _composition(engine)
-    differing = sorted(op for op in set(left) & set(right) if left[op] != right[op])
-    identical = sorted(op for op in set(left) & set(right) if left[op] == right[op])
-    with capsys.disabled():
-        print(f"  differing per op ({len(differing)}): {differing}")
-        print(f"  identical per op ({len(identical)}): {identical}")
-    assert differing == sorted(DIFFERING_OPS), (
-        {op: (left[op], right[op]) for op in differing},
-        "the set of ops an engine binds differently is closed: every member is a slot isoexec.nn "
-        "leaves to an adapter, or an op such a slot's callable owns",
-    )
-    assert identical, "the two arms agreed on nothing, so this comparison proves nothing"
-    assert ENGINE_BOUND_OPS - DIFFERING_OPS <= set(identical), sorted(
-        (ENGINE_BOUND_OPS - DIFFERING_OPS) - set(identical)
-    )
+    assert_only_the_adapter_ops_differ(*arms, capsys)
 
 
 def test_the_engine_inventory_is_the_vocabulary_row_for_row(arms, cfg, capsys):
-    """``nn.inventory`` replaces ``sub_tensor_table``, and the weight sync reads it."""
-    _trainer, engine = arms
-    got, reference = dict(inventory(engine).tensors), sub_tensor_table(cfg)
-    assert set(got) == set(reference), (
-        f"only inventory {sorted(set(got) - set(reference))[:4]}, "
-        f"only vocabulary {sorted(set(reference) - set(got))[:4]}"
-    )
-    differing = [n for n in reference if got[n] != reference[n]]
-    with capsys.disabled():
-        print(f"  engine inventory rows {len(got)} == sub_tensor_table rows {len(reference)}, "
-              f"{len(differing)} differing")
-    assert not differing, differing[:5]
+    assert_inventory_is_the_vocabulary(arms[1], cfg, capsys)
 
 
 def test_the_weight_sync_receive_path_takes_a_component_tree(arms):

@@ -43,9 +43,7 @@ def pos_of(T, hi, gen=None):
     return torch.randint(0, hi, (T,), device=DEV, generator=gen)
 
 
-# ----------------------------------------------------------------------------------------------------
 # table
-# ----------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("theta,rot,max_pos", [(1e7, 64, 262144), (640000.0, 128, 32768), (1e6, 64, 202752)])
 def test_table_rows_match_host_libm(theta, rot, max_pos):
     tab = table(theta, rot, max_pos)
@@ -64,9 +62,7 @@ def test_table_build_is_repeatable_and_prefix_stable():
     assert bitwise_equal(a, b)
 
 
-# ----------------------------------------------------------------------------------------------------
 # recipe identity
-# ----------------------------------------------------------------------------------------------------
 LAYOUTS = [("neox", "neox"), ("interleaved", "interleaved"), ("interleaved", "neox"), ("neox", "interleaved")]
 
 
@@ -125,9 +121,7 @@ def test_recipe_is_not_the_old_recipe():
     assert not bitwise_equal(old[0], new[0])
 
 
-# ----------------------------------------------------------------------------------------------------
 # invariance
-# ----------------------------------------------------------------------------------------------------
 def _pack(rows, extra_T, D_shape, gen, poison):
     """Place `rows` (list of (x_row [H,D], pos)) at random offsets of a pack with random/poisoned mates."""
     T = len(rows) + extra_T

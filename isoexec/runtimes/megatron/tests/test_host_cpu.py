@@ -46,17 +46,9 @@ H = pytest.importorskip("isoexec.runtimes.megatron.host")  # needs megatron-core
 TINY_HF = {"tiny_moe": TINY_MOE_HF, "tiny_dense": TINY_DENSE_HF}
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _reference_composition():
-    """Pin the non-accelerator arch: ``nn.place`` resolves while these stages are built, and the
-    tiny geometry has no sm90 kernel at width 32. The same pin, through the same seam, as
-    ``isoexec/nn/tests/conftest.py`` and ``runtimes/tests/conftest.py``."""
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
-        yield
+# ``nn.place`` resolves while these stages are built, and the tiny geometry has no sm90 kernel at
+# width 32. The stages are module-scoped, so the pin has to outlive a function scope.
+from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
 
 @pytest.fixture(scope="module")

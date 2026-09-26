@@ -1,7 +1,9 @@
 """CPU tests for the per-forward GDN sequence-metadata memo (``sequence_metadata``).
 
-The memo must be a host-work change only: a hit returns exactly what a rebuild would have, and the
-key (``id(cu) + cu._version``, pinned by a strong reference) invalidates on any in-place write.
+The memo must be a host-work change only: a hit returns exactly what a rebuild would have. What
+this memo computes is here; the KEY protocol it shares with ``packed_meta_cache`` -- ``(id(cu),
+cu._version)``, the strong reference, the invalidations, the declines, the flag -- is asked of both
+memos in ``test_meta_memo_protocol_cpu.py``.
 """
 
 import pytest
@@ -93,42 +95,6 @@ def test_thirty_layers_build_once():
     assert census["declined"] == 0
 
 
-# 2. key soundness
-def test_in_place_write_invalidates():
-    cu = _cu([128, 128])
-    first = gcs.sequence_metadata(cu, CHUNK, cu.device)
-    assert first[0] == [128, 128]
-    cu[1] = 64  # an in-place write bumps the version counter
-    second = gcs.sequence_metadata(cu, CHUNK, cu.device)
-    assert second is not first
-    _assert_same(second, _rebuild(cu))
-    assert second[0] == [64, 192]
-
-
-def test_write_through_an_alias_invalidates():
-    """Version counters are shared across views, so a write through the BASE must invalidate."""
-    base = torch.zeros(3, dtype=torch.int32)
-    base[1] = 100
-    base[2] = 300
-    view = base.view(-1)
-    first = gcs.sequence_metadata(view, CHUNK, view.device)
-    assert first[0] == [100, 200]
-    base[2] = 200
-    second = gcs.sequence_metadata(view, CHUNK, view.device)
-    assert second is not first
-    assert second[0] == [100, 100]
-
-
-def test_distinct_tensor_same_values_is_never_served_a_stale_entry():
-    """Two distinct tensors with equal values get independent entries, not each other's."""
-    a = _cu([256, 256])
-    b = _cu([256, 256])
-    ga = gcs.sequence_metadata(a, CHUNK, a.device)
-    gb = gcs.sequence_metadata(b, CHUNK, b.device)
-    _assert_same(gb, _rebuild(b))
-    assert ga[0] == gb[0]
-
-
 def test_different_chunk_size_is_a_different_entry():
     cu = _cu([256])
     g64 = gcs.sequence_metadata(cu, 64, cu.device)
@@ -137,55 +103,3 @@ def test_different_chunk_size_is_a_different_entry():
     _assert_same(g32, _rebuild(cu, 32))
 
 
-def test_oversized_cu_is_declined_but_still_correct():
-    cu = torch.arange(0, 9000, dtype=torch.int32)  # numel > 8192 -> not cacheable
-    got = gcs.sequence_metadata(cu, CHUNK, cu.device)
-    _assert_same(got, _rebuild(cu))
-    assert gcs.seq_meta_census()["declined"] == 1
-    assert gcs.seq_meta_census()["served"] == 0
-
-
-def test_cache_is_bounded():
-    keep = [_cu([64 * (i + 1)]) for i in range(gcs._SEQ_CACHE_MAX + 4)]
-    for cu in keep:
-        gcs.sequence_metadata(cu, CHUNK, cu.device)
-    assert len(gcs._SEQ_CACHE) <= gcs._SEQ_CACHE_MAX
-
-
-def test_entry_pins_its_key_tensor():
-    """The entry holds a strong reference, so the id() half of the key cannot be reused."""
-    cu = _cu([512])
-    gcs.sequence_metadata(cu, CHUNK, cu.device)
-    (key, (pinned, _entry)) = next(iter(gcs._SEQ_CACHE.items()))
-    assert pinned is cu
-    assert key[0] == id(cu)
-
-
-# 3. the OFF path
-def test_flag_off_rebuilds_every_call(monkeypatch):
-    monkeypatch.setenv("ISOEXEC_GDN_SEQ_META_CACHE", "0")
-    assert not gcs.seq_meta_cache_enabled()
-    cu = _cu([1024, 1024])
-    a = gcs.sequence_metadata(cu, CHUNK, cu.device)
-    b = gcs.sequence_metadata(cu, CHUNK, cu.device)
-    assert a is not b
-    _assert_same(a, _rebuild(cu))
-    _assert_same(b, _rebuild(cu))
-    census = gcs.seq_meta_census()
-    assert census["served"] == 0 and census["built"] == 0 and census["declined"] == 2
-
-
-@pytest.mark.parametrize("val,expect", [("0", False), ("false", False), ("no", False), ("", False), ("1", True)])
-def test_flag_parsing(monkeypatch, val, expect):
-    monkeypatch.setenv("ISOEXEC_GDN_SEQ_META_CACHE", val)
-    assert gcs.seq_meta_cache_enabled() is expect
-
-
-def test_on_and_off_agree_exactly(monkeypatch):
-    """The flag is neutral: same tensors with the memo on or off."""
-    cu = _cu([3000, 1500, 700])
-    monkeypatch.setenv("ISOEXEC_GDN_SEQ_META_CACHE", "0")
-    off = gcs.sequence_metadata(cu, CHUNK, cu.device)
-    monkeypatch.setenv("ISOEXEC_GDN_SEQ_META_CACHE", "1")
-    on = gcs.sequence_metadata(cu, CHUNK, cu.device)
-    _assert_same(on, off)

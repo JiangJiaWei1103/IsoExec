@@ -43,23 +43,9 @@ PSP = pytest.importorskip("megatron.core.packed_seq_params")
 LENGTHS = (4, 5)
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _reference_composition():
-    """Pin the non-accelerator arch: this file's subject is the REFERENCE composition.
-
-    The same pin, for the same reason and through the same seam, as ``isoexec/nn/tests/conftest.py``
-    and ``runtimes/tests/conftest.py``. It states which arm this is; it does not hide the accelerator.
-
-    MODULE scoped, because the stage is built once for the whole file and ``nn.place`` reads the
-    arch while it is built. A function-scoped pin would be undone before the module-scoped fixture
-    that needs it ever ran, which is not a pin.
-    """
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
-        yield
+# This file's subject is the REFERENCE composition, and the stage is built once for the whole
+# file, so the pin has to outlive a function scope.
+from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:

@@ -6,6 +6,7 @@ from isoexec.runtimes.sglang.wrapper import UnifiedModelSGLangWrapper
 
 
 def test_scoped_sleep_snapshot_restores_buffers_in_place(monkeypatch):
+    pytest.importorskip("sglang")
     from sglang.srt.managers.scheduler_components import weight_updater
     from isoexec.runtimes.sglang.memory import install_static_state_offload
     native = weight_updater._export_static_state
@@ -29,6 +30,7 @@ def test_scoped_sleep_snapshot_restores_buffers_in_place(monkeypatch):
 
 
 def test_native_model_export_is_untouched(monkeypatch):
+    pytest.importorskip("sglang")
     from sglang.srt.managers.scheduler_components import weight_updater
     from isoexec.runtimes.sglang.memory import install_static_state_offload
     calls = []
@@ -44,6 +46,7 @@ def test_native_model_export_is_untouched(monkeypatch):
 
 @pytest.mark.parametrize('tags', [None, [], ['kv_cache'], ['weights']])
 def test_latent_wake_resets_padding_after_native_resume(monkeypatch, tags):
+    pytest.importorskip("sglang")
     from sglang.srt.managers.scheduler_components import weight_updater
     from isoexec.runtimes.sglang.memory import install_latent_cache_wake_reset
     from isoexec.runtimes.sglang.mla import LatentSGLangBinding

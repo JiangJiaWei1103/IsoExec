@@ -117,7 +117,7 @@ def test_a_seam_that_does_not_select_the_family_keeps_the_existing_bindings(monk
 def test_mla_rope_reads_raw_interleaved_lanes():
     from isoexec.tests.incumbent.mla import LatentAttention
     from isoexec.models.glm4_7_flash import config_from_hf
-    from isoexec.models.tests.test_glm4_7_flash import HF
+    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
     from isoexec.ops.attention.rope_sm90 import build_table, rope
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
     cfg = config_from_hf(copy.deepcopy(HF))

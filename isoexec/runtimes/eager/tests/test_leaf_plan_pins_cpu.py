@@ -31,13 +31,8 @@ from isoexec.runtimes.trainer_installs import PIK_LEAVES, pik_leaves
 LEAF_PLAN_OPS = ("collectives.row_parallel", "collectives.tree_all_reduce", "moe.expert_mlp")
 
 
-@pytest.fixture(autouse=True)
-def _reference_composition(monkeypatch):
-    """Resolve the reference composition so this file asserts the same table on a GPU node."""
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    monkeypatch.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
+# So this file asserts the same table on a GPU node as in the dev venv.
+from isoexec.ops.tests._arch_pin import _reference_composition  # noqa: F401  (autouse here)
 
 
 def _table(monkeypatch, leaves_env: str | None):

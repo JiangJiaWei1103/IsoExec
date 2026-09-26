@@ -175,7 +175,6 @@ def test_autotune_cache_drops_entries_an_older_pruner_wrote():
     assert ac._cfg_legal((1, 2), {"kwargs": {}, "num_warps": 4, "num_stages": 3})
 
 
-# --------------------------------------------------------------------------------------------------
 # The schedule picker's correctness cross-check (`_admit_schedules`).
 #
 # The zero-trip k-loop above is only half the story. The other half is WHY it survived: `_bench_schedules`
@@ -187,7 +186,6 @@ def test_autotune_cache_drops_entries_an_older_pruner_wrote():
 # They run on CPU by monkeypatching `_dispatch`, which is the only thing in the admission that needs a
 # GPU. What is under test is the admission ALGEBRA -- who is compared against whom, who is dropped, what
 # happens when nobody agrees -- not any kernel.
-# --------------------------------------------------------------------------------------------------
 
 torch = pytest.importorskip("torch")
 
@@ -380,14 +378,12 @@ def test_schedule_reuse_isolated_by_device_and_leaf_plan(gemm, monkeypatch):
     assert timed == expected
 
 
-# --------------------------------------------------------------------------------------------------
 # The autotune cache's read filter.
 #
 # A tuning cache is replayed WITHOUT re-running `early_config_prune`, so a config written by an older,
 # buggier pruner is served forever. `_cfg_legal` is the predicate that refuses one; these cases pin that
 # it is applied where the file ENTERS the process (so no reader can miss it), that it is the pruner's
 # whole admission rather than only its divisibility half, and that a repaired file is written back.
-# --------------------------------------------------------------------------------------------------
 
 
 def _fresh_cache(tmp_path, monkeypatch, payload):

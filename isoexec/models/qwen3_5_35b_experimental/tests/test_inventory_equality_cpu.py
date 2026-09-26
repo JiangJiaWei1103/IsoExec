@@ -1,59 +1,33 @@
 """PROOF 1 (L0, CPU): the composed model and the incumbent vocabulary declare the SAME tensors.
 
-``inventory(Model(cfg))`` must equal ``schema/vocabulary.py::sub_tensor_table(cfg)`` as an ORDERED
-LIST -- names, full logical shapes, held dtypes and ``ShardAxis`` field for field. This is the
-decisive test of the port: it says the new composition declares exactly the model the old fold
-described, for the real Qwen3.5-35B-A3B geometry and not only for a shrunken stand-in.
-
-A dict comparison would pass on a table whose rows are in a different order, and the order is
-load-bearing: it is the order the sharder plans in, the order the checkpoint importer walks and the
-order a destination plan is compared in.
-
-Both sides are built from ONE HF dict (``_fixtures``), so the two importers would have to drift the
-same way for a case to go quietly wrong. It runs on meta -- no bytes, no device -- and the real
-config costs under a second.
+The driver and the two shared cases are :mod:`isoexec.models.tests._ported_inventory`. The real
+config runs on meta and costs under a second.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from isoexec.schema import sub_tensor_table, ties_for
 from isoexec.models.qwen3_5_35b_experimental import Model
+from isoexec.models.tests._ported_inventory import (  # noqa: F401  (the cases this folder owes)
+    test_inventory_equals_the_incumbent_vocabulary,
+    test_ties_and_synced_buffers_agree_with_the_incumbent,
+)
 from isoexec.nn import inventory
 from isoexec.schema import col, expert, replicated, row
 
 from . import _fixtures as F
 
-CASES = [pytest.param(F.tiny_hf, id="tiny_moe"), pytest.param(F.real_hf, id="qwen3_5_35b_a3b")]
+FIXTURES = F
+MODEL = Model
 
 
-@pytest.mark.parametrize("hf", CASES)
-def test_inventory_equals_the_incumbent_vocabulary(hf):
-    cfg, incumbent_cfg = F.configs(hf())
-    got = list(inventory(Model(cfg)).values())
-    want = list(sub_tensor_table(incumbent_cfg).values())
-    assert len(got) == len(want), f"{len(got)} tensors vs {len(want)}"
-    for i, (a, b) in enumerate(zip(got, want)):
-        assert a == b, f"row {i}:\n got: {a}\nwant: {b}"
-    assert got == want
-
-
-@pytest.mark.parametrize("hf", CASES)
-def test_ties_and_synced_buffers_agree_with_the_incumbent(hf):
-    """The tie is read off parameter IDENTITY; the config side says the same thing from the config.
-
-    Qwen3.5-35B-A3B unties, so both sides say "no ties" -- and that is the assertion, because a
-    port that accidentally handed the embedding's parameter to the head would produce a model with
-    one fewer tensor and the ordered comparison above would report it as a length difference rather
-    than as the tie it is.
-    """
-    cfg, incumbent_cfg = F.configs(hf())
-    inv = inventory(Model(cfg))
-    assert inv.ties == ties_for(incumbent_cfg) == ()
-    assert inv.aliases == ()
-    # softmax_renorm routing ships no correction bias, so nothing travels as a synced buffer.
-    assert dict(inv.buffers) == {}
+@pytest.fixture(
+    params=[pytest.param("tiny_hf", id="tiny_moe"), pytest.param("real_hf", id="qwen3_5_35b_a3b")]
+)
+def hf(request):
+    """This folder's two checkpoints, which both shared cases run against."""
+    return getattr(F, request.param)()
 
 
 def test_the_real_geometry_is_the_one_the_checkpoint_declares():

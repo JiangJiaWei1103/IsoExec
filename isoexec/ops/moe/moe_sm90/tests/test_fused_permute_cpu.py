@@ -37,16 +37,13 @@ def _reset_fused_permute_stats() -> None:
 
 P.fused_permute_stats = _fused_permute_stats
 P.reset_fused_permute_stats = _reset_fused_permute_stats
-# -------------------------------------------------------------------------------------------------
 
 from isoexec.ops.moe.moe_sm90 import (  # noqa: E402
     moe_batch_invariant as MBI,
 )
 
 
-# =================================================================================================
 # the adversarial population
-# =================================================================================================
 def _topk_map(num_tokens: int, num_experts: int, topk: int, seed: int) -> torch.Tensor:
     """Exact top-k routing: every token picks ``topk`` distinct experts."""
     g = torch.Generator().manual_seed(seed)
@@ -211,9 +208,7 @@ def test_malformed_published_rows_fail_closed(monkeypatch):
         P.validate_combine_rows(rows, sorted_indices, 3)
 
 
-# =================================================================================================
 # fail-closed envelope
-# =================================================================================================
 def _install_fake_megatron(monkeypatch, original):
     megatron = ModuleType("megatron")
     core = ModuleType("megatron.core")
@@ -310,9 +305,7 @@ def test_live_validation_raises_on_a_corrupted_permutation(monkeypatch):
         P._fused_permute(torch.randn(6, 4), routing_map, None, 18)
 
 
-# =================================================================================================
 # autograd wiring
-# =================================================================================================
 def test_custom_autograd_matches_an_exact_fp64_index_add_oracle():
     """The permute VJP equals an exact fp64 index_add oracle (integer values, so no reduction tree)."""
     num_tokens, num_experts, topk, hidden = 17, 24, 8, 11
@@ -380,9 +373,7 @@ def test_no_grad_forward_creates_no_autograd_context_and_moves_the_same_bits(mon
     assert out.grad_fn is None and not out.requires_grad
     assert torch.equal(out.view(torch.uint8), x.detach().index_select(0, sorted_indices).view(torch.uint8))
 
-# =================================================================================================
 # kernel shape, without a CUDA context
-# =================================================================================================
 def test_no_atomics_and_one_store_owner_in_source():
     import inspect
 

@@ -53,7 +53,8 @@ from isoexec.core.registry_build import build_registry
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
 from isoexec.nn import place, resolved_ops
-from isoexec.schema import Axis, Placement
+
+from ._trees import placement
 
 #: The leaf plan ``ops/reference.py`` states, so the fixed reduction tree the row-parallel seams
 #: build is the one the plain-torch composition was written for.
@@ -65,14 +66,6 @@ def _uncalled(*args, **kwargs):
     which op; this file folds that statement and runs no arithmetic, so a binding that was called
     would mean the test had started doing something else."""
     raise AssertionError("the invariant folds a composition; it never calls one")
-
-
-def placement(*, tp: int = 1, side: str = "trainer") -> Placement:
-    one = Axis(1, 0, None)
-    axis = Axis(tp, 0, object() if tp > 1 else None)
-    return Placement(
-        tp=axis, ep=one, dp=one, pp=one, etp=axis if tp > 1 else one, cp=one, side=side, leaves=LEAVES
-    )
 
 
 def placed_model(*, tp: int = 1, side: str = "trainer") -> Model:

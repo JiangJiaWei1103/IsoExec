@@ -25,7 +25,7 @@ from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 def test_glm_export_preserves_all_latent_and_expert_weights_and_fp32_router_bias():
-    from isoexec.models.tests.test_glm4_7_flash import HF
+    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
     from isoexec.models.glm4_7_flash import config_from_hf, hf_key_to_logical
     from isoexec.schema import torch_dtype
     cfg = config_from_hf(HF)

@@ -212,7 +212,7 @@ def test_config_from_hf_is_the_resolution_entry_point_and_the_folder_is_unregist
 
 def test_the_tiny_fixture_is_the_incumbent_suite_s_own_dict():
     """Guard the fixture: the parity oracle and this port must be reading ONE tiny checkpoint."""
-    from isoexec.models.tests.test_glm4_7_flash import HF
+    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
 
     assert F.tiny_hf() == dict(HF)
     cfg = import_hf(F.tiny_hf())

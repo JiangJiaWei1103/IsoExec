@@ -26,7 +26,6 @@ has no sm90 kernel at width 32.
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
@@ -38,14 +37,7 @@ from isoexec.runtimes.engine_surface import GDN_KIND, engine_surface
 from isoexec.runtimes.vllm.bindings import engine_sequence_context
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _reference_composition():
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.ops import _dispatch
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
-        yield
+from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
 
 def _engine_model():

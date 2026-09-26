@@ -3,10 +3,9 @@ ShardAxis (incl. kv-head replication at TP=4 and the segmented conv_w), module d
 collectives are installed, TP=1 == a plain whole-tensor load bitwise, TP=2/4 shards assemble to the
 TP=1 tensors bitwise, the sync round trip is byte-preserving, TieDecl owner rule.
 
-The TP=1 oracle is ``_direct_load`` HERE, not another module: the eager host used to carry a second
-transcription of the loader (``materialize_and_load``) and this file compared the two, but the eager
-host is ``shard()`` at the trivial placement since M4, so comparing it against itself would prove
-nothing. The independent transcription now lives in the test, which is where an oracle belongs."""
+The TP=1 oracle is ``_direct_load`` HERE, not another module: the eager host IS ``shard()`` at the
+trivial placement, so an oracle taken from it would be comparing the loader against itself. An
+independent transcription belongs in the test."""
 
 import dataclasses
 

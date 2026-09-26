@@ -12,9 +12,8 @@ from isoexec.ops.attention.mla_sm90.reference import mla_reference_fwd, referenc
 def test_this_package_declares_no_impl_and_the_family_declares_it():
     """The declaration is the FAMILY's, and this package keeps only the kernel's own constants.
 
-    The premise this test used to pin -- that no ``sm90_absorbed_segtree`` entry exists anywhere --
-    is what changed: the registry now holds both recipes on ``attention.core.mla``. What has NOT
-    changed, and is what this package's ``spec.py`` is for, is that the entry is not written here.
+    The registry holds both recipes on ``attention.core.mla``; what this package's ``spec.py`` is
+    for is that neither entry is written HERE.
     """
     from isoexec.core.registry_build import build_registry
 

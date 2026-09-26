@@ -248,9 +248,7 @@ def test_module_runs_as_a_script():
     assert "outstanding debt" in proc.stdout
 
 
-# ---------------------------------------------------------------------------------------------
 # module layering: core/ must not import from ops/
-# ---------------------------------------------------------------------------------------------
 
 
 def test_core_does_not_import_ops():

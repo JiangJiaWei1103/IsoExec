@@ -1,9 +1,6 @@
 """The op census this folder does NOT author -- and the gate SELECTION that is this port's finding.
 
-``isoexec/models/qwen3_6_27b/`` needs no census file either: the incumbent's census is a fold over
-the materialized layer table (``schema/kinds.py::census``). What this proves is that the fold can go
-too: every op family that fold reaches has an OWNER in the composed model's slots, read off the
-modules that will execute them, with nothing authored anywhere in this folder.
+The driver and the shared census cases are :mod:`isoexec.models.tests._ported_resolution`.
 
 THE SWISH GATE, AND THE GAP UNDER IT
 ====================================
@@ -37,20 +34,36 @@ say what changed.
 from __future__ import annotations
 
 from isoexec.models.qwen3_6_27b_experimental import Model
-from isoexec.nn import inventory, place, resolved_ops, verify_placed
-from isoexec.schema.kinds import census
+from isoexec.models.tests._ported_resolution import (  # noqa: F401  (the cases this folder owes)
+    assert_no_test_provider,
+    engine_waiting,
+    test_a_trainer_at_tp1_leaves_no_slot_waiting_on_anything,
+    test_every_op_the_census_reaches_has_an_owner_in_the_composition,
+    test_neither_the_census_nor_the_composition_reaches_a_mixture_op,
+    test_nothing_under_the_mtp_row_is_placed_reported_or_waiting_on_anything,
+    test_the_mtp_tensors_are_still_loaded_sharded_and_synced,
+    test_the_ops_the_walk_adds_are_the_placement_seams,
+)
+from isoexec.nn import resolved_ops
 
 from . import _fixtures as F
 
+FIXTURES = F
+MODEL = Model
 
-def _owned(model) -> dict[str, set[str]]:
-    """``{op id: {impl ids}}`` over every slot of every placed component."""
-    out: dict[str, set[str]] = {}
-    for slots in resolved_ops(model).values():
-        for resolved in slots.values():
-            for op in resolved.ops:
-                out.setdefault(op, set()).add(resolved.impl)
-    return out
+CENSUS_REACHES = ("mlp.act", "attention.core.gqa", "attention.gate", "gdn.core")
+CENSUS_ABSENT = ()
+
+#: FOUR here where the 35B-A3B adds six: no mixture means no sequence-parallel pair.
+WALK_ADDS = (
+    "collectives.all_gather",
+    "collectives.cp_gather",
+    "collectives.row_parallel",
+    "collectives.tp_copy",
+)
+
+#: The fused-eh glue, and the mirrored row -- an attention row, gate included -- with its dense MLP.
+MTP_HELD = ("mtp.0.proj.weight", "mtp.0.layers.mixer.gate", "mtp.0.layers.mlp.gate")
 
 
 # -- the gate: what is carried, what is selected, and what is not ----------------------------------
@@ -137,91 +150,19 @@ def test_the_incumbent_oracle_reaches_the_same_reference_gate():
 # -- the census ------------------------------------------------------------------------------------
 
 
-def test_every_op_the_census_reaches_has_an_owner_in_the_composition():
-    hf = F.tiny_hf()
-    _, incumbent_cfg = F.configs(hf)
-    owned = _owned(F.component(hf))
-    reached = {decl.op_family for decl in census(incumbent_cfg)}
-    # Guard the guard: a census that reached nothing would make the line below vacuous, and so would
-    # a composition that owned nothing -- ``missing`` is a DIFFERENCE, and an empty left operand is
-    # empty for the wrong reason.
-    assert {"mlp.act", "attention.core.gqa", "attention.gate", "gdn.core"} <= reached
-    assert owned, "the composed model owns no ops; nothing resolved"
-    missing = sorted(reached - set(owned))
-    assert missing == [], f"op ids with no owner in the composed model: {missing}"
-
-
-def test_neither_the_census_nor_the_composition_reaches_a_mixture_op():
-    """The dense delta from the 35B-A3B, from both sides at once."""
-    hf = F.tiny_hf()
-    _, incumbent_cfg = F.configs(hf)
-    owned = _owned(F.component(hf))
-    reached = {decl.op_family for decl in census(incumbent_cfg)}
-    assert not [op for op in owned if op.startswith("moe.")]
-    assert not [op for op in reached if op.startswith("moe.")]
-    assert "mlp.act" in owned
-
-
-def test_the_ops_the_walk_adds_are_the_placement_seams():
-    """THREE here where the 35B-A3B adds five: no mixture means no sequence-parallel pair."""
-    hf = F.tiny_hf()
-    _, incumbent_cfg = F.configs(hf)
-    extra = sorted(set(_owned(F.component(hf))) - {decl.op_family for decl in census(incumbent_cfg)})
-    assert extra == ["collectives.all_gather", "collectives.cp_gather", "collectives.row_parallel",
-                     "collectives.tp_copy"]
-
-
-def test_a_trainer_at_tp1_leaves_no_slot_waiting_on_anything():
-    """Every gate this composition has is bound before the forward."""
-    assert {site: slots for site, slots in verify_placed(F.component(F.tiny_hf())).items() if slots} == {}
-
-
 def test_an_engine_leaves_exactly_the_cache_bearing_cores_for_attach_core():
-    """The component never sees the engine's KV cache or state pool, so the core slot refuses until
-    ``attach_core`` fills it -- and a GDN row's convolution waits on the same verb."""
-    model = F.component(F.tiny_hf(), device="meta", side="engine")
-    waiting = {
-        site: sorted(slot for slot, verb in slots.items() if "attach_core" in verb)
-        for site, slots in verify_placed(model).items()
-    }
+    """The third fill path, seen from the model: an engine's cores wait for the adapter."""
+    waiting = engine_waiting(F.component(F.tiny_hf(), device="meta", side="engine"))
     assert waiting["lm.layers.0.mixer"] == ["conv", "core"]  # a GDN row
     assert waiting["lm.layers.3.mixer"] == ["core"]  # a softmax row; its GATE is resolved, not waiting
     assert waiting["lm.layers.0"] == []
     assert waiting["lm.layers.0.mlp"] == []
 
 
-def test_nothing_under_the_mtp_row_is_placed_reported_or_waiting_on_anything():
-    """The MTP row is held, not executed -- so the three EXECUTION walks skip it whole."""
-    hf = F.tiny_hf()
-    for side in ("trainer", "engine"):
-        model = Model(F.configs(hf)[0], device="meta")
-        placed = place(model, F.placement(side=side))
-        assert [site for site in placed if site.startswith("mtp")] == [], side
-        assert [site for site in resolved_ops(model) if site.startswith("mtp")] == [], side
-        assert [site for site in verify_placed(model) if site.startswith("mtp")] == [], side
-
-
-def test_the_mtp_tensors_are_still_loaded_sharded_and_synced():
-    model = F.component(F.tiny_hf(), device="meta")
-    held = [name for name in inventory(model) if name.startswith("mtp.")]
-    assert held, "the MTP row holds tensors"
-    assert "mtp.0.proj.weight" in held
-    assert "mtp.0.layers.mixer.gate" in held  # the mirrored row is an attention row, gate included
-    assert "mtp.0.layers.mlp.gate" in held
-
-
 def test_a_trainer_records_no_test_provider_anywhere_in_the_composition():
-    """``provider="test"`` is what ``OpSlots`` stamps on a slot filled with a bare callable. A
-    production trainer must have none -- and in particular, this folder does not reach for one to
-    paper over the gate gap above."""
+    """In particular, this folder does not reach for a bare callable to paper over the gate gap."""
     model = F.component(F.tiny_hf())
-    substituted = {
-        f"{site}.{slot}": resolved.impl
-        for site, slots in resolved_ops(model).items()
-        for slot, resolved in slots.items()
-        if resolved.provider == "test"
-    }
-    assert substituted == {}
+    assert_no_test_provider(model)
     assert resolved_ops(model)["lm.layers.3.mixer"]["gate"].provider == "ops.reference"
     head = resolved_ops(model)["lm.head"]
     assert set(head) == {"head", "lm_head_slice", "log_softmax", "tp_copy"}

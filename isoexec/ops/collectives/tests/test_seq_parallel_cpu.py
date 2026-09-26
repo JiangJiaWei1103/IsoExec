@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import multiprocessing as mp
-import os
 import sys
 import types
 
 import pytest
 import torch
+
+from isoexec.ops.collectives.tests._gloo_harness import assert_claim, run_world
 
 WORLD = 4
 TL, N = 3, 2  # tokens per rank, feature width
@@ -69,7 +69,7 @@ def _install_fake_pik_linear(PA):
     sys.modules["pik"], sys.modules["pik.linear"] = pkg, lin
 
 
-def _body(rank: int, world: int, out: dict) -> None:
+def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     import torch.distributed as dist
 
     from isoexec.ops.collectives import tp_tree
@@ -80,7 +80,7 @@ def _body(rank: int, world: int, out: dict) -> None:
         make_seq_scatter,
     )
 
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
     PA = _install_cpu_shims()
     group = dist.group.WORLD
     pl = _placement(world, rank, group)
@@ -169,30 +169,9 @@ def _body(rank: int, world: int, out: dict) -> None:
     dist.destroy_process_group()
 
 
-def _run(rank, world, out, addr, port):
-    os.environ.update({"MASTER_ADDR": addr, "MASTER_PORT": str(port), "RANK": str(rank), "WORLD_SIZE": str(world)})
-    _body(rank, world, out)
-
-
 @pytest.fixture(scope="module")
-def results():
-    import socket
-
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    ctx = mp.get_context("spawn")
-    mgr = ctx.Manager()
-    out = mgr.dict()
-    procs = [ctx.Process(target=_run, args=(r, WORLD, out, "127.0.0.1", port)) for r in range(WORLD)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=240)
-    codes = [p.exitcode for p in procs]
-    assert codes == [0] * WORLD, f"worker exit codes {codes}"
-    return dict(out)
+def results(tmp_path_factory):
+    return run_world(_body, world=WORLD, rendezvous=tmp_path_factory.mktemp("seq-parallel") / "store")
 
 
 CLAIMS = (
@@ -217,9 +196,7 @@ CLAIMS = (
 
 @pytest.mark.parametrize("claim", CLAIMS)
 def test_sequence_parallel_wire(results, claim):
-    assert sorted(results) == list(range(WORLD))
-    for rank, res in results.items():
-        assert res[claim], (claim, rank)
+    assert_claim(results, claim, WORLD)
 
 
 def test_placement_requires_a_tp_axis_for_sequence_parallelism():

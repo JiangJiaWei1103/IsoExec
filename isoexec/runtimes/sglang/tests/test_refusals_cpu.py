@@ -64,7 +64,7 @@ def _sa(**over):
 
 
 def test_mla_sleep_is_admitted_but_prefix_cache_remains_refused():
-    from isoexec.models.tests.test_glm4_7_flash import HF
+    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
     from isoexec.models.glm4_7_flash import config_from_hf
     cfg = config_from_hf(HF)
     for sleeping in (True, False):
@@ -216,9 +216,7 @@ def test_run_config_derivation_and_round_trip():
     assert run_config_from_server_args(piecewise).capture_regime == "piecewise"
 
 
-# ------------------------------------------------------------------------------------------------------
 # the closed loop: the kwargs the host publishes are the kwargs the host admits
-# ------------------------------------------------------------------------------------------------------
 
 
 def _cfg_stub(hybrid=True):

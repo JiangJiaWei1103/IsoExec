@@ -38,14 +38,12 @@ from __future__ import annotations
 import pytest
 
 from isoexec.core.registry_build import build_registry
-from isoexec.nn import place, resolved_ops
-from isoexec.schema import Axis, Placement
+from isoexec.nn import place
+
+from ._trees import pin_arch, placement, resolutions
 
 #: The arch every map below is a census of. See the module docstring.
 ACCELERATOR = "sm90"
-
-#: A placement only has to CARRY a group here; nothing in this file communicates.
-GROUP = object()
 
 #: ``{folder key: the module that ships Model/import_hf}``. The five folders `models/__init__.py`
 #: routes a checkpoint to (``COMPONENT_FOLDERS``), read through that table rather than spelled out,
@@ -74,17 +72,7 @@ def _model(model: str):
     return folder.Model(folder.import_hf(dict(_hf(model))))
 
 
-def _placement(*, side: str = "trainer", tp: int = 1, ep: int = 1, sp: bool = False, cp: int = 1) -> Placement:
-    """A ``Placement`` at ``(side, tp, ep, sp, cp)``; ``etp`` is what ``Placement`` itself requires."""
-    one = Axis(1, 0, None)
-    tp_axis = Axis(tp, 0, GROUP) if tp > 1 else one
-    ep_axis = Axis(ep, 0, GROUP) if ep > 1 else one
-    etp = tp_axis if ep == 1 else one
-    cp_axis = Axis(cp, 0, GROUP) if cp > 1 else one
-    return Placement(tp=tp_axis, ep=ep_axis, dp=one, pp=one, etp=etp, cp=cp_axis, side=side, leaves=8, sp=sp)
-
-
-def _census(model: str, **placement) -> dict[str, tuple[str, ...]]:
+def _census(model: str, **placement_kwargs) -> dict[str, tuple[str, ...]]:
     """``{op id: every impl id the placed tree resolves for it}``, OWNED ids included.
 
     A TUPLE and not one id, because one op id legitimately takes two implementations in one tree:
@@ -94,13 +82,12 @@ def _census(model: str, **placement) -> dict[str, tuple[str, ...]]:
     holding a one-element tuple -- which is the thing that fails if a row ever starts resolving two.
     """
     tree = _model(model)
-    place(tree, _placement(**placement))
+    place(tree, placement(**placement_kwargs))
     out: dict[str, set[str]] = {}
-    for slots in resolved_ops(tree).values():
-        for resolved in slots.values():
-            out.setdefault(resolved.op, set()).add(resolved.impl)
-            for owned_op, owned_impl in (getattr(resolved, "owns", {}) or {}).items():
-                out.setdefault(owned_op, set()).add(owned_impl)
+    for resolved in resolutions(tree):
+        out.setdefault(resolved.op, set()).add(resolved.impl)
+        for owned_op, owned_impl in (getattr(resolved, "owns", {}) or {}).items():
+            out.setdefault(owned_op, set()).add(owned_impl)
     return {op: tuple(sorted(impls)) for op, impls in out.items()}
 
 
@@ -420,10 +407,7 @@ def on_accelerator(monkeypatch):
     here can be half pinned. No device is touched: a resolution imports a module and builds a
     closure.
     """
-    from isoexec.ops import _dispatch
-
-    monkeypatch.setattr(_dispatch, "ARCH", ACCELERATOR)
-    return ACCELERATOR
+    return pin_arch(monkeypatch, ACCELERATOR)
 
 
 @pytest.mark.parametrize("model", FLEET)

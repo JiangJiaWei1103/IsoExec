@@ -8,7 +8,7 @@ For ``h [T, H]`` it computes::
 
 Ops: ``norms.rms.pre_attn``, ``residual.add.attn``, ``norms.rms.pre_mlp``, ``residual.add.mlp``. Each
 seam is the SAME aten graph as ``h + f(norm(h))`` cast back to the residual dtype -- one bf16 round at
-the add, the MoE's fp32 combine rounded by ``residual.add.mlp`` (``tests/test_seam_r8.py``).
+the add, the MoE's fp32 combine rounded by ``residual.add.mlp`` (``tests/test_seam_r8_cpu.py``).
 
 ``trace`` is a debug hook a harness may set (``trace(name, tensor)`` for ``attn.pre_norm``,
 ``attn.sublayer``, ``mlp.pre_norm``, ``mlp.sublayer``, ``out``); ``None`` in production, and the forward

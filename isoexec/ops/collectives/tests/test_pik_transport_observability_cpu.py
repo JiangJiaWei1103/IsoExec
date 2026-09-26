@@ -138,9 +138,7 @@ def _stub_p2p_broken(partial, group, out, rd):
     raise RuntimeError("symm_mem rendezvous: allocations from overlapping devices")
 
 
-# ==================================================================================================
 # 1-2: the fallback is counted, warned about ONCE, and names the exception
-# ==================================================================================================
 def test_p2p_success_counts_and_stays_quiet(ar, capsys):
     ar._tree_all_reduce_p2p = _stub_p2p
     out = ar.tree_all_reduce(_x())
@@ -192,9 +190,7 @@ def test_world_1_records_no_transport(ar, monkeypatch):
     assert ar.transport_counts()["state"] == "none"
 
 
-# ==================================================================================================
 # 3-4: the hook, which is what carries the transport into the install fingerprint
-# ==================================================================================================
 def test_hook_fires_on_first_resolution_and_on_degradation(ar):
     seen = []
     ar.register_transport_hook(lambda state, fn: seen.append((state, getattr(fn, "__name__", fn))))
@@ -228,9 +224,7 @@ def test_a_broken_hook_cannot_break_the_reduce(ar):
     assert ar.transport_counts()["p2p_calls"] == 1
 
 
-# ==================================================================================================
 # 5: pik_tp_invariant wires the hook to the F1 fingerprint
-# ==================================================================================================
 def test_install_transport_hook_announces_the_resolved_transport(ar, capsys):
     """The hook used to also RECORD the resolved transport into the install fingerprint
     (`_record_transport_fingerprint`, deleted with the ledger in M6.3). What survives is the fact a
@@ -254,9 +248,7 @@ def test_transport_status_reports_the_counts(ar):
     assert st["state"] == "p2p" and st["p2p_calls"] == 1, st
 
 
-# ==================================================================================================
 # 6: the unified-model engine host makes ONE transport decision from ONE flag, and logs what ran
-# ==================================================================================================
 def _fresh_select(monkeypatch):
     # the hook-once latch is per process; each test wants its own registration
     monkeypatch.setattr(PTI.select_engine_transport, "_hooked", False, raising=False)
