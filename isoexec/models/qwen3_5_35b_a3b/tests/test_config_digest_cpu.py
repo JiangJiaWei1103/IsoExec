@@ -1,15 +1,4 @@
-"""L0: the v4 config digest of every shipped config is pinned in ``fixtures/config_digests.json``.
-
-``config_digest`` is ``sha256(json.dumps(asdict(cfg), sort_keys=True))`` over the ``schema/model.py``
-dataclasses, so a pin here is a pin on the model's whole definition: geometry, rope, norms, routing,
-the layer table and the MTP head. Re-pin only with an explicit ``# digest-bump:`` commit trailer
-carrying the old -> new pair per config.
-
-These digests were pinned in M3.1 through a bridge that projected the shipped v3 config onto the v4
-dataclasses, before ``import_hf`` itself built one. The bridge is gone; the fixture is not, and the
-rewritten importer reproduces every value it recorded -- which is what says the config swap moved no
-model definition.
-"""
+"""Pinned configuration digests in ``fixtures/config_digests.json``. Re-pin only with a ``# digest-bump:`` commit trailer listing each old -> new config digest."""
 
 import json
 import os

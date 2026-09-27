@@ -1,9 +1,5 @@
-"""A component's closed set of operation slots.
-
-Slots retain immutable core.bindings.BoundOp objects and return their callables to
-forward. Inspection reads those same bindings, including explicit fusion ownership.
-Bare callable assignment is recorded as a test substitution, never as production
-selection. Unfilled slots fail with their component site and required setup step.
+"""Closed operation slots retaining immutable ``BoundOp`` records. Forward reads the same bindings
+that inspection reports; unfilled slots name their required setup step.
 """
 
 from __future__ import annotations
@@ -12,7 +8,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 #: The provider recorded for a slot filled by assigning a bare callable.
 TEST_PROVIDER = "test"
@@ -28,12 +24,8 @@ class UnfilledSlotError(RuntimeError):
 
 @dataclass(frozen=True)
 class Unbound:
-    """The value of every slot until something fills it: a callable that refuses, by name.
-
-    ``fill_verb`` is the verb a reader has to perform, not a description of the failure --
-    ``apply_placement`` for a stateless op or a placement seam, ``attach_core`` for the engine-side
-    state slots an adapter injects, or a sentence naming why this configuration leaves the slot
-    empty for good (a row with no output gate has nothing to fill ``gate`` with).
+    """Callable sentinel for an unfilled slot. ``fill_verb`` names its setup step or explains why
+    this configuration requires no binding.
     """
 
     site: str
@@ -50,13 +42,9 @@ _RESERVED = frozenset({"site", "_ops", "_values", "_verbs", "_frozen"})
 
 
 class OpSlots:
-    """The closed, attribute-addressed slot set of ONE component instance.
-
-    Reading a slot yields the callable (``slots.core(q, k, v, ...)``). Assigning a
-    :class:`BoundOp` records a resolution with its provenance; assigning a bare callable records
-    a test substitution; assigning anything else, or any name outside the declared set, refuses.
-    Writing ``slots.site`` re-stamps the site on every slot still :class:`Unbound`, which is how a
-    component constructed long before it is placed still refuses under its real FQN.
+    """Attribute-addressed slots for one component. Reading returns a callable; assigning a
+    ``BoundOp`` records provenance, while assigning a bare callable records a test substitution.
+    Updating ``site`` renames unfilled sentinels.
     """
 
     def __init__(self, slot_ops: Mapping[str, str], *, site: str, fill_verb: str = "apply_placement fills it") -> None:
@@ -75,7 +63,6 @@ class OpSlots:
         """Prevent a validated binding from changing without rebuilding the model."""
         object.__setattr__(self, "_frozen", True)
 
-    # -- reading ----------------------------------------------------------------------------------
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
         if name.startswith("_"):  # reached only before __init__ ran; never recurse into _values
@@ -84,7 +71,7 @@ class OpSlots:
             value = self._values[name]
         except KeyError:
             raise SlotError(f"{self.site}: {name!r} is not one of the declared slots {tuple(self._ops)}") from None
-        # An unfilled slot yields the refusing sentinel ITSELF, so the caller always has something
+        # An unfilled slot yields the refusing sentinel itself, so the caller always has something
         # callable in hand and the refusal reads as an installation mistake rather than a TypeError.
         return value.fn if isinstance(value, BoundOp) else value
 
@@ -109,7 +96,6 @@ class OpSlots:
         """``{slot: Unbound}`` for the slots nothing has filled, in declaration order."""
         return {s: v for s, v in self._values.items() if isinstance(v, Unbound)}
 
-    # -- filling ----------------------------------------------------------------------------------
 
     def __setattr__(self, name: str, value: Any) -> None:
         if self._frozen:
@@ -140,7 +126,7 @@ class OpSlots:
             return value
         if not callable(value):
             raise TypeError(f"{self.site}.{slot}: a slot holds a callable or a BoundOp, got {type(value).__name__}")
-        # A bare callable is a SUBSTITUTION. It is recorded as one so that it shows up in the
+        # A bare callable is a substitution. It is recorded as one so that it shows up in the
         # identity report as `test`, where a peer comparison sees it, rather than passing for
         # whatever the resolver would have put here.
         name = getattr(value, "__qualname__", None) or getattr(value, "__name__", type(value).__name__)
@@ -148,20 +134,9 @@ class OpSlots:
         return BoundOp(self._ops[slot], f"{module}.{name}", None, TEST_PROVIDER, {}, value)
 
     def _refuse_other_op(self, slot: str, value: BoundOp) -> None:
-        """What this slot set will accept into ``slot``, in the two sentences it takes to say it.
-
-        ``SLOT_OPS`` is a contract or it is decoration: without this, an adapter could fill ``core`` with a
-        resolution for another op id and the digest would report that op at this site, compared against the
-        wrong peer entry.
-
-        1. The slot's declared op is one the callable COMPUTES (``value.ops``), not necessarily the one the
-           record is named after. A fused stage is honest here and an equality would call it a violation:
-           on sm90 the ``qk_rope`` slot holds one callable whose own op id is ``norms.qk`` and which also
-           computes ``rope.apply``.
-        2. The record's OWN op is one THIS COMPONENT declares a slot for. That is what a fused stage always
-           is: two of the component's own stages run by one kernel. A resolution answering under an op id
-           this component has no slot for is not a fusion, it is a core from another kind, and (1) alone
-           would admit it whenever its stage happened to list the right op among its own.
+        """Require the binding to compute the slot's declared op and to be recorded under an op
+        this component declares. This allows local fusion while rejecting a core from another
+        component kind.
         """
         declared = self._ops[slot]
         if declared not in value.ops:

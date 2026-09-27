@@ -4,7 +4,7 @@ import math
 import torch
 from verl.utils import tensordict_utils as tu
 
-from .config import IntegrationError
+from isoexec.integrations.verl.config import IntegrationError
 
 # Match the SkyRL boundary: retain raw head precision and promote bounded row
 # blocks for scoring, including its backward. Vocabulary arithmetic stays FP32.
@@ -43,7 +43,7 @@ def score_outputs(unified, logits, targets, offsets, temperature, batch, *, log_
         from isoexec.ops.logprobs.temperature import temperature_divide
         if unified.cfg.padded_vocab != unified.cfg.vocab:
             raise IntegrationError("model.padded_vocab: policy statistics require an unpadded vocabulary")
-        from .policy_stats import policy_statistics
+        from isoexec.integrations.verl.policy_stats import policy_statistics
         group = unified.placement.tp.group if unified.placement.tp.size > 1 else None
     parts = {}
     if log_probs is None:
@@ -53,9 +53,8 @@ def score_outputs(unified, logits, targets, offsets, temperature, batch, *, log_
     if sum_squared:
         parts["sum_pi_squared"] = []
     if parts:
-        # Optional statistics retain their original shared FP32 graph: ATen's
-        # reductions need not be bitwise invariant to a different row count.
-        # The usual logprob-only training path bounds each scoring allocation.
+        # Optional statistics share the original FP32 graph because reduction bits may depend on
+        # row count.
         chunk_size = max(1, logits.shape[0]) if entropy or sum_squared else _SCORE_CHUNK_SIZE
         for raw, target in zip(logits.split(chunk_size), targets.split(chunk_size)):
             chunk = raw.float().contiguous()

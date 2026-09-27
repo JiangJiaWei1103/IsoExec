@@ -1,19 +1,5 @@
-"""PROOF 1 (L0, CPU): the composed model and the incumbent vocabulary declare the SAME tensors.
-
-:mod:`isoexec.models.tests._ported_inventory` says what that comparison is and why the ORDER is
-load-bearing. GLM writes its own version of both shared cases, for the reason below.
-
-ONE ROW MOVES BETWEEN THE TWO HALVES OF THE INVENTORY, AND THE SPLIT IS CHECKED
-==============================================================================
-
-``mlp.router.expert_bias`` is a zero-grad PARAMETER on the incumbent and a SYNCED BUFFER on the
-component (``weights.py`` sharp edge 2): it steers the top-k selection and never receives a
-gradient. Its logical row -- name, shape, fp32, replicated -- is byte for byte the same; what
-changes is which half of ``Inventory`` carries it. The comparison below splits the vocabulary by
-that membership and checks BOTH halves in order, and then asserts that the two halves account for
-every vocabulary row, so nothing is quietly dropped by the split. ``isoexec/nn/tests/
-test_moe_inventory_cpu.py`` makes the same split for the same reason; GLM is the first MODEL whose
-proofs have to.
+"""Ordered tensor-inventory parity for GLM-4.7-Flash, including global shapes, held dtypes and
+shard axes. Tiny and released checkpoint geometry are checked on meta.
 """
 
 from __future__ import annotations
@@ -25,7 +11,7 @@ from isoexec.models.glm4_7_flash import Model
 from isoexec.nn import inventory
 from isoexec.schema import col, expert, replicated, row
 
-from . import _fixtures as F
+from isoexec.models.glm4_7_flash.tests.components import _fixtures as F
 
 CASES = [pytest.param(F.tiny_hf, id="tiny_glm"), pytest.param(F.real_hf, id="glm4_7_flash")]
 
@@ -50,18 +36,14 @@ def test_inventory_equals_the_incumbent_vocabulary(hf):
 
 @pytest.mark.parametrize("hf", CASES)
 def test_ties_and_synced_buffers_agree_with_the_incumbent(hf):
-    """The tie is read off parameter IDENTITY; the config side says the same thing from the config.
-
-    GLM-4.7-Flash unties -- the importer pins ``tie_word_embeddings`` to False -- so both sides say
-    "no ties", and that is the assertion: a port that accidentally handed the embedding's parameter
-    to the head would produce a model with one fewer tensor and the ordered comparison above would
-    report it as a length difference rather than as the tie it is.
+    """Compare parameter-identity ties and the selection-only correction bias in the synced-buffer
+    inventory.
     """
     cfg, incumbent_cfg = F.configs(hf())
     inv = inventory(Model(cfg))
     assert inv.ties == ties_for(incumbent_cfg) == ()
     assert inv.aliases == ()
-    # Exactly one synced buffer per MIXTURE row: the router's correction bias. The dense rows have
+    # Exactly one synced buffer per mixture row: the router's correction bias. The dense rows have
     # no router, so they have none.
     assert set(inv.buffers) == {
         f"lm.layers.{i}.mlp.router.expert_bias" for i in range(cfg.num_layers) if cfg.is_moe_row(i)
@@ -83,14 +65,12 @@ def test_the_real_geometry_is_the_one_the_checkpoint_declares():
     assert (cfg.num_experts, cfg.top_k, cfg.expert_intermediate) == (64, 4, 1536)
     assert (cfg.num_shared_experts, cfg.shared_intermediate) == (1, 1536)
     assert (cfg.routed_scale, cfg.rms_eps, cfg.tied_head) == (1.8, 1e-5, False)
-    # The lane order the released config does NOT state, supplied by the importer's pinned default.
+    # The lane order the released config does not state, supplied by the importer's pinned default.
     assert cfg.rope_style == "interleaved" and "rope_interleave" not in F.real_hf()
     assert cfg.rope_theta == 1000000.0
-    # The checkpoint declares an MTP head and this model holds none of it. See model.py, "MTP".
+    # The checkpoint declares an MTP head and this model holds none of it.
     assert cfg.declared_mtp_depth == 1
-    # embed + final_norm + head, one dense row (2 norms + 7 mla + 3 mlp), and 46 mixture rows
-    # (2 norms + 7 mla + the router weight + 64 x 3 experts + 3 shared). The 46 correction biases
-    # are the other half of the inventory, which is what makes 9445 and 9491 two different numbers.
+    # 9445 parameters plus 46 synced correction biases give 9491 logical tensors.
     inv = inventory(Model(cfg))
     assert len(inv) == 3 + (2 + 7 + 3) + 46 * (2 + 7 + 1 + 64 * 3 + 3) == 9445
     assert len(inv.buffers) == 46
@@ -98,13 +78,7 @@ def test_the_real_geometry_is_the_one_the_checkpoint_declares():
 
 
 def test_the_model_holds_no_mtp_tensor_at_all():
-    """GLM's MTP policy, stated as a property of the tree rather than as a comment.
-
-    Qwen3.5 HOLDS its MTP row (``isoexec.nn.Unexecuted`` plus an unexecuted subtree): the tensors
-    are in the inventory, sharded and synced, and only the EXECUTION walks skip them. GLM excludes
-    the head at import, so there is nothing to skip and nothing to hold -- the difference is visible
-    here as the absence of both a ``mtp`` attribute and any row past the last decoder row.
-    """
+    """Require the excluded MTP head to be absent from the model and logical tensor inventory."""
     cfg, incumbent_cfg = F.configs(F.real_hf())
     model = Model(cfg)
     assert not hasattr(model, "mtp")
@@ -125,7 +99,7 @@ def test_the_decoder_has_two_mlp_kinds_and_the_boundary_is_the_checkpoint_s_inte
     inv = inventory(model)
     assert "lm.layers.0.mlp.gate" in inv and "lm.layers.0.mlp.router.weight" not in inv
     assert "lm.layers.1.mlp.router.weight" in inv and "lm.layers.1.mlp.gate" not in inv
-    # Every row's MIXER is the same, dense row included: GLM has one kind of attention.
+    # Every row's mixer is the same, dense row included: GLM has one kind of attention.
     assert {type(b.mixer).__name__ for b in model.lm.layers} == {"LatentAttention"}
 
 
@@ -138,20 +112,20 @@ def test_the_axes_that_are_easy_to_get_silently_wrong():
     cfg, _ = F.configs(F.real_hf())
     inv = inventory(Model(cfg))
     ns = "lm.layers.1.mixer"
-    # The two DOWN projections and their gammas are replicated: every rank computes the same latent
+    # The two down projections and their gammas are replicated: every rank computes the same latent
     # from the same bytes, so neither gamma is sum_over_tp -- unlike a per-head q/k norm, which is.
     assert inv[f"{ns}.q_down"].shard == replicated() and inv[f"{ns}.q_down"].shape == (768, 2048)
     assert inv[f"{ns}.q_norm"].shard == replicated() and inv[f"{ns}.q_norm"].shape == (768,)
     assert inv[f"{ns}.kv_norm"].shard == replicated() and inv[f"{ns}.kv_norm"].shape == (512,)
-    # kv_down writes [c_kv | k_pe] concatenated -- ONE tensor, not a k and a v projection.
+    # kv_down writes [c_kv | k_pe] concatenated -- one tensor, not a k and a v projection.
     assert inv[f"{ns}.kv_down"].shape == (512 + 64, 2048) and inv[f"{ns}.kv_down"].shard == replicated()
-    # The two UP projections split by whole query heads; the unit count is what refuses tp=4 on a
+    # The two up projections split by whole query heads; the unit count is what refuses tp=4 on a
     # 2-head model and tp>20 here.
     assert inv[f"{ns}.q_up"].shard == col(units=20) and inv[f"{ns}.q_up"].shape == (20 * 256, 768)
     assert inv[f"{ns}.kv_up"].shard == col(units=20) and inv[f"{ns}.kv_up"].shape == (20 * (192 + 256), 512)
-    # The out projection contracts the VALUE head axis, which is 256 wide and not 192.
+    # The out projection contracts the value head axis, which is 256 wide and not 192.
     assert inv[f"{ns}.o"].shard == row() and inv[f"{ns}.o"].shape == (2048, 20 * 256)
-    # The router is bf16 upstream and HELD fp32, because the top-k boundary is a decision; the
+    # The router is bf16 upstream and held fp32, because the top-k boundary is a decision; the
     # correction bias is fp32 for the same reason, and is the one row that is a buffer.
     assert inv["lm.layers.1.mlp.router.weight"].dtype == "fp32"
     assert inv["lm.layers.1.mlp.router.weight"].shard == replicated()
@@ -159,7 +133,7 @@ def test_the_axes_that_are_easy_to_get_silently_wrong():
     assert inv.buffers["lm.layers.1.mlp.router.expert_bias"].shape == (64,)
     # An expert's first partition is by expert id; the split inside it only exists at ETP > 1.
     assert inv["lm.layers.1.mlp.experts.63.down"].shard == expert()
-    # The shared expert is ordinary column/row parallel -- and carries NO gate on this family.
+    # The shared expert is ordinary column/row parallel -- and carries no gate on this family.
     assert inv["lm.layers.1.mlp.shared.gate"].shard == col()
     assert inv["lm.layers.1.mlp.shared.down"].shard == row()
     assert "lm.layers.1.mlp.shared.expert_gate" not in inv

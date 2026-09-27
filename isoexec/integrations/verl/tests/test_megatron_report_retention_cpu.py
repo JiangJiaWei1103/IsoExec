@@ -92,11 +92,8 @@ def test_reporting_releases_checkpoint_aux_without_changing_native_loss_or_gradi
         assert not any(ref() is not None for ref in refs)
         return retained, values, gradients, losses, metrics
 
-    # Current verl also detaches its reports. Keep that real path covered, then
-    # reconstruct the old graph-retaining boundary explicitly for the negative
-    # control; relying on an upstream memory leak makes this regression version-
-    # dependent. Native loss construction/scaling and real MCore checkpointing
-    # are unchanged in both paths.
+    # Keep the real detached-report path and construct graph retention explicitly as the
+    # negative control.
     native = run(MegatronEngineWithLMHead.postprocess_micro_batch_func, keep_aux=True)
     assert native[0] == [layers] * microbatches
     with monkeypatch.context() as legacy_reporting:

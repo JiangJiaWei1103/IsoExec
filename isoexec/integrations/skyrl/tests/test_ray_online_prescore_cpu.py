@@ -1,23 +1,5 @@
-"""L0 (CPU) -- ``PrescoreCollector`` over the REAL Ray actor transport, not a stand-in.
-
-``test_online_prescore_cpu.py`` drives the same state machine through a hand-written ``LocalActor``
-that forwards ``.remote(...)`` to a direct call in this process. That is the right shape for the
-gate's logic, and it is blind to exactly one class of defect: anything that only appears when the
-collector's arguments and return values cross a process boundary. ``PrescorePlan``,
-``PrescoreReport``, ``RowIdentity`` and ``ComparedShard`` are frozen dataclasses that Ray must
-pickle both ways, the collector runs as a real serial actor rather than as reentrant local calls,
-and the participants race for ``preflight``/``preflight_status`` from separate workers. This module
-is the only place any of that is witnessed.
-
-It used to be ``ray_online_prescore_cpu.py``: a ``main()`` script that ``python_files`` never
-matched, so it was collected by nothing and run by no one.
-
-THIS TEST NEVER JOINS AN AMBIENT CLUSTER. On a node that is already running Ray -- which is the
-normal case for a training box, and is the case this file was recovered on -- ``ray.init()`` reads
-``/tmp/ray/ray_current_cluster`` and ATTACHES to that cluster, so a test would submit its actor
-into somebody's live training job. ``address="local"`` is what forbids that: it always starts a
-fresh, private instance. The private ``_temp_dir`` keeps this instance's sockets and logs out of
-the shared ``/tmp/ray`` tree, and ``num_gpus=0`` keeps it off the accelerators.
+"""Exercise PrescoreCollector serialization and barriers through real Ray actors. Use a private
+CPU-only local cluster and temporary directory to avoid joining an ambient training cluster.
 """
 
 from __future__ import annotations
@@ -36,7 +18,7 @@ ray = pytest.importorskip("ray", reason="UNWITNESSED: the multi-process Ray tran
 
 TP = 2
 VOCAB = 8
-#: Each participant compares a contiguous quarter-open slice of the row; together they tile ``VOCAB``.
+# Each participant compares a contiguous quarter-open slice of the row; together they tile ``VOCAB``.
 SHARD = VOCAB // TP
 
 
@@ -114,7 +96,6 @@ def test_the_collector_tiles_one_row_across_two_ray_worker_processes(private_ray
     assert ray.get(collector.begin.remote(plan), timeout=60) == plan.id
 
     statuses = ray.get([participant.remote(collector, plan, rank) for rank in range(TP)], timeout=60)
-    # Every rank observed the barrier open, which only happens once ALL of them had preflighted.
     assert all(status["ready"] for status in statuses)
 
     receipt = ray.get(collector.finalize.remote(plan.id), timeout=60)
@@ -124,11 +105,7 @@ def test_the_collector_tiles_one_row_across_two_ray_worker_processes(private_ray
 
 
 def test_finalize_refuses_a_plan_whose_participants_never_reported(private_ray):
-    """The barrier is load-bearing: a plan nobody completed must not finalize as if it had.
-
-    Without this, the test above would still pass against a collector that finalized unconditionally,
-    and the whole transport witness would be vacuous.
-    """
+    """An incomplete participant barrier must prevent finalization."""
     collector = ray.remote(num_cpus=0, max_restarts=0, max_task_retries=0)(PrescoreCollector).remote()
     row = RowIdentity(1, 0, 0, (5,))
     plan = PrescorePlan("ray-transport-empty", 1, 1, VOCAB, ((row,),))

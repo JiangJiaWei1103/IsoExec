@@ -1,11 +1,7 @@
-"""Architecture-neutral rope API; importing the facade does not load kernel providers.
+"""Architecture-neutral RoPE API with lazy kernel providers.
+Attention owns the operations; the rope dispatch entry selects their architecture-specific package."""
 
-Rope lives under ``ops/attention/`` because ``rope.apply`` and ``norms.qk`` are consumed by
-the GQA and MLA rows and by nothing else. ``_dispatch`` still keeps a ``rope`` SEAM row, since
-a seam names one kernel package per arch and attention ships more than one.
-"""
-
-from .._dispatch import facade as _facade
+from isoexec.ops._dispatch import facade as _facade
 
 _EXPORTS = {
     "RECIPE_VERSION": ("ops", "RECIPE_VERSION"),

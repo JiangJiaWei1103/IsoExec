@@ -1,13 +1,6 @@
-"""The importer: what it reads, what it refuses, and what it records about the MTP head it drops.
-
-The config is the model's INPUT, so the cases here are about the boundary between a checkpoint this
-folder has READ and one it is guessing at. An unknown architecture-relevant key refuses, a value
-outside the pinned set refuses, and the HF dict is never mutated.
-
-The one key that gets a section of its own is ``rope_interleave``, because the released config does
-not state it and its absence is not a licence to pick: the native default is ``true``, the importer
-records that it filled it in, and reading it the other way produces a model whose every shape and
-name is right and whose generation is incoherent.
+"""Strict GLM-4.7-Flash checkpoint import tests covering geometry, rejected architecture fields and
+provenance. Plain-gamma latent norms, interleaved rotary lanes and selection-only router bias
+are preserved.
 """
 
 from __future__ import annotations
@@ -21,7 +14,7 @@ from isoexec.models.glm4_7_flash.component_config import GLMConfig
 from isoexec.models.glm4_7_flash.component_config import import_hf
 from isoexec.models.glm4_7_flash.component_config import import_hf_report
 
-from . import _fixtures as F
+from isoexec.models.glm4_7_flash.tests.components import _fixtures as F
 
 
 def test_the_real_checkpoint_imports_to_the_geometry_the_incumbent_reads():
@@ -59,14 +52,7 @@ def test_the_real_checkpoint_imports_to_the_geometry_the_incumbent_reads():
 
 
 def test_the_rotary_lane_order_is_supplied_and_recorded_rather_than_guessed():
-    """The released config omits ``rope_interleave``; the native default is ``true``.
-
-    Three things are asserted: that the key really is absent from the shipped file, that the
-    importer fills it with the native default and SAYS SO in the provenance, and that a config that
-    states the other value is read the other way. A default that was not recorded would be
-    indistinguishable from a checkpoint that had stated it, which is the difference between "we read
-    this" and "we assumed this" -- and for this key that difference is the whole model.
-    """
+    """Record the native interleaved default when the checkpoint omits rope_interleave."""
     raw = F.real_hf()
     assert "rope_interleave" not in raw
     cfg, report = import_hf_report(raw)
@@ -82,10 +68,8 @@ def test_the_rotary_lane_order_is_supplied_and_recorded_rather_than_guessed():
 
 
 def test_the_report_records_the_mtp_head_it_drops():
-    """The exclusion is a DECISION, so it is in the provenance record rather than being a silence.
-
-    Recorded at depth 0 too: "this checkpoint ships no MTP head" and "this checkpoint's MTP head was
-    dropped" are different facts about a deployment and must be told apart.
+    """Record exclusion policy even at depth zero, distinguishing an absent MTP head from a dropped
+    one.
     """
     cfg, report = import_hf_report(F.real_hf())
     assert cfg.declared_mtp_depth == 1
@@ -103,13 +87,7 @@ def test_the_report_records_the_mtp_head_it_drops():
 
 
 def test_no_vocabulary_padding_is_applied_and_the_record_says_why():
-    """``padded_vocab == vocab``, read off the incumbent rather than invented.
-
-    A padded row enters the softmax normalizer of every logprob, so the granule is a numerics
-    decision about the family. The released vocabulary is already a multiple of the fleet's 128, so
-    for this checkpoint the two agree; the assertion is that this importer states what the incumbent
-    states and does not quietly start rounding.
-    """
+    """GLM retains the checkpoint vocabulary exactly, including sizes not divisible by 128."""
     cfg, incumbent_cfg = F.configs(F.real_hf())
     assert cfg.vocab == cfg.padded_vocab == incumbent_cfg.padded_vocab == 154880
     assert 154880 % 128 == 0
@@ -211,7 +189,7 @@ def test_checkpoint_routes_to_the_canonical_component_folder():
 
 
 def test_the_tiny_fixture_is_the_incumbent_suite_s_own_dict():
-    """Guard the fixture: the parity oracle and this port must be reading ONE tiny checkpoint."""
+    """Guard the fixture: the parity oracle and this port must be reading one tiny checkpoint."""
     from isoexec.models.tests.test_glm4_7_flash_cpu import HF
 
     assert F.tiny_hf() == dict(HF)

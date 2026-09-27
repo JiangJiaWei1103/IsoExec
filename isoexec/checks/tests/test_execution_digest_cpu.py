@@ -16,7 +16,7 @@ from isoexec.tests.incumbent.checks import (
 )
 from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 
-from . import _fixtures as fx
+from isoexec.checks.tests import _fixtures as fx
 
 
 def test_the_two_hosts_expand_to_the_same_view():
@@ -145,11 +145,9 @@ def test_the_trainer_tp_wires_are_out_of_the_digest():
         OneOf,
     )
 
-    from . import _fixtures as F
+    from isoexec.checks.tests import _fixtures as F
 
-    # Only trainer-side byte movement is excluded from the numerical digest. The two
-    # sequence-parallel seams are the fourth and fifth: SP is a trainer LAYOUT of the residual
-    # stream, so a trainer that enables it must stay comparable to the engine that runs neither.
+    # Sequence-parallel gathers and scatters change layout, not the shared numerical identity.
     assert PLACEMENT_SCOPED == {
         "collectives.tp_copy",
         "collectives.all_gather",
@@ -175,13 +173,10 @@ def test_the_trainer_tp_wires_are_out_of_the_digest():
     trainer_tp4 = OpTable(entries)
 
     view_tp4 = execution_view(trainer_tp4, reg)
-    # A view that folded to nothing satisfies all three of these: the negative membership, the
-    # equality and the digest equality. So it is asserted to exist first.
     assert view_tp4, "the TP=4 table folded to no ops; the scope claim would be about nothing"
     assert "collectives.tp_copy" not in view_tp4
     assert view_tp4 == execution_view(engine, reg)
     assert execution_digest(trainer_tp4, F.precision(), reg) == execution_digest(engine, F.precision(), reg)
-    # ...and it is still judged where it exists: an illegal declared value refuses at install.
     entries["collectives.tp_copy"] = OpBinding(
         F._fn,
         "identity_fwd_tree_sum_bwd",
@@ -195,12 +190,12 @@ def test_isinstance_impl_spec():
     """`_fixtures.impl` produces a real ImplSpec (guards the test above's registry surgery)."""
     from isoexec.core.registry import ImplSpec as _I
 
-    from . import _fixtures as F
+    from isoexec.checks.tests import _fixtures as F
 
     assert isinstance(F.impl("x", op="mm"), _I)
 
 
-# -- the record list, and the adapter from the table that still produces it ------------------------
+# the record list, and the adapter from the table that still produces it
 
 
 def _records(table):
@@ -251,7 +246,6 @@ def test_version_mismatch_refuses_but_provider_names_do_not_change_identity():
         execution_digest(changed, {}, reg)
 
 
-
 def test_an_owned_record_is_not_judged_against_the_declared_inputs_of_its_impl():
     """The caller supplies inputs to the OWNER. An owned op that also declares one is not a host
     that skipped a decision, so it must not refuse -- but a BINDING that supplied nothing is."""
@@ -274,7 +268,7 @@ def test_an_owned_record_is_not_judged_against_the_declared_inputs_of_its_impl()
         execution_view(bound, reg)
 
 
-# -- the reference provider: a plain-torch statement the registry deliberately does not declare ----
+# the reference provider: a plain-torch statement the registry deliberately does not declare
 
 
 def _reference_record(op, impl, inputs, *, provider):
@@ -293,7 +287,6 @@ def test_a_reference_impl_the_registry_does_not_declare_is_admitted_as_a_class_o
         [_reference_record("conv.short", "ref.conv", {"pad": "causal"}, provider=REFERENCE_PROVIDER)], reg
     )
     assert view == {"conv.short": {"twin_class": "conv.short:ref.conv", "inputs": {"pad": "causal"}}}
-    # The real twin class of the same op is a different string, so the two can never hash equal.
     assert view["conv.short"]["twin_class"] != "gdn.cpr"
 
 
@@ -315,7 +308,7 @@ def test_a_reference_record_for_a_pair_the_registry_DOES_declare_is_judged_norma
     assert view == {"conv.short": {"twin_class": "gdn.cpr", "inputs": {}}}
 
 
-# -- per_site: the half of the diagnosis a table cannot give -------------------------------------
+# per_site: the half of the diagnosis a table cannot give
 
 
 def test_per_site_is_one_entry_for_a_table_and_one_per_site_for_records():

@@ -1,13 +1,5 @@
-"""The tiny Qwen-shaped GDN and dense-MLP rows the nn tier's CPU proofs are written against.
-
-Both sides of every parity test are built from ONE description, so a case cannot drift into
-comparing two different rows: :func:`spec` / :func:`mlp_spec` are the schema rows the incumbent
-compositions take, and :func:`component` / :func:`mlp_component` are the constructors the nn tier
-exposes, and each pair reads the same keywords.
-
-It is a separate module from ``_fixtures`` (the softmax-attention row) rather than an extension of
-it, and it borrows that module's comparator and weight mirror instead of restating them: one
-spelling of "are these bits equal" across every proof in the tier.
+"""Shared tiny GDN and dense-MLP geometry for independent CPU comparisons. Weight mirroring and bit
+comparison reuse the attention helpers.
 """
 
 from __future__ import annotations
@@ -20,10 +12,10 @@ from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.tests.incumbent.gdn import GDN as CommonGDN
 from isoexec.tests.incumbent.mlp import Mlp as CommonMlp
 
-from ._fixtures import GROUP, bits, mirror_weights  # noqa: F401  (re-exported for the proof files)
+from isoexec.nn.tests._fixtures import GROUP, bits, mirror_weights  # noqa: F401  (re-exported for the proof files)
 
 #: The tiny Qwen3.5 linear shape (``models/qwen3_5_35b_a3b/config.py::_TINY_TEXT_COMMON``): 4 key
-#: heads over 8 VALUE heads at head_dim 32, conv kernel 4. ``value_heads != key_heads`` is the
+#: heads over 8 value heads at head_dim 32, conv kernel 4. ``value_heads != key_heads`` is the
 #: shipped geometry, not an edge case, and it is what makes the segmented conv axis load-bearing.
 HIDDEN = 256
 KEY_HEADS = 4
@@ -77,10 +69,8 @@ def incumbent(row: GdnSpec, *, device: str = "meta") -> CommonGDN:
 
 
 def component(row: GdnSpec, *, device: str = "meta") -> GDN:
-    """``nn.GDN`` with the same configuration, spelled as the constructor spells it.
-
-    ``row.chunk_size`` is deliberately NOT forwarded: it is the cpr kernel's pin, the constructor
-    does not take it, and that is the asymmetry this fixture exists to make visible.
+    """Build GDN with the same fields as the incumbent row. Chunk length remains owned by the
+    resolved core.
     """
     return GDN(
         hidden=HIDDEN,

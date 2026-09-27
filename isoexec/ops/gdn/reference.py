@@ -1,19 +1,5 @@
-"""The plain-torch REFERENCE of the GDN family: the short convolution and the gated delta rule.
-
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
-and no runtime import. It is NOT bitwise with the kernel beside it (``ops/gdn/trainer.py``) and must never be able
-to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what an explicit reference OpTable binds.
-
-:func:`ref_gdn_core` computes the l2 norm and the gating IN-KERNEL, exactly as the fused impl does,
-which is why ``ops/reference.py::reference_bindings`` binds it as the OWNER of ``gdn.l2norm`` and
-``gdn.gating``. A reference table that bound those two separately would state a composition the
-production fused kernel never runs, and the digest would then compare a different set of stages.
-
-``conv.short`` is answered by this family rather than by one of its own -- ``ops/_resolve.py``'s
-``FAMILY_PACKAGES`` maps ``conv`` here -- because the short convolution is consumed by GDN rows and
-by nothing else.
-"""
+"""Plain-torch semantic references for short convolution and the gated delta rule.
+The core includes L2 normalization and gating, matching fused ownership; these references do not reproduce kernel rounding."""
 
 from __future__ import annotations
 
@@ -22,10 +8,10 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ...core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
-    from ..reference import ReferencePlan
+    from isoexec.ops.reference import ReferencePlan
 
 
 def ref_conv_short(x: torch.Tensor, w: torch.Tensor, cu_seqlens) -> torch.Tensor:

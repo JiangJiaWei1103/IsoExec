@@ -1,26 +1,6 @@
-"""The machinery the three vendored-copy re-diffs share.
-
-kernel-ownership.md §4: *"the copy must carry provenance (upstream commit) and a scheduled re-diff,
-or it rots the way every fork does. Assign that re-diff an owner and a trigger [...] otherwise
-'scheduled' means 'never'."*
-
-``ops/mm`` (vLLM's batch-invariant kernels), ``ops/attention/rope_sm90`` (mcore's stock RoPE) and
-``ops/attention`` (mcore's output gate) each vendor upstream source, and each re-diff asks the same
-three questions in the same way: is the copy still a copy, has upstream moved, is every recorded
-substitution still faithful. Three transcriptions of one AST slicer, one pytest shim and one script
-runner is three places for the slicer to drift -- and a re-diff whose two sides are sliced
-differently compares nothing.
-
-WHY THE PYTEST SHIM. The environment that HAS the wheel to diff against (the GPU runtime venv) is
-not the one that has pytest. Each re-diff is therefore runnable as a plain script -- ``python -m
-isoexec.ops.mm.tests.test_mm_vendor_provenance_cpu`` -- and ``run_as_script`` below is that runner.
-One copy of each check, two ways to run it.
-
-WHAT A FAILURE MEANS. Never that anything is broken: our bits are frozen and gated by the
-``*_biteq_gpu.py`` batteries. It means upstream changed something we froze, and somebody must
-decide whether to take the change or record why we are staying put. Editing the recorded digests
-alone is never the fix.
-"""
+"""Shared source slicing, pytest compatibility and script execution for vendored MM, RoPE and gate re-diffs.
+Checks compare local copies, upstream symbols and substitutions; failures require review of the source change,
+not a digest-only update."""
 
 from __future__ import annotations
 

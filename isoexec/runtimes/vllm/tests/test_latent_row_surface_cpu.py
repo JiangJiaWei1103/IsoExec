@@ -1,31 +1,6 @@
-"""L0 (CPU): a latent-attention component becomes an MLA row the engines can bind.
-
-WHY THIS FILE EXISTS
-
-The engine row adapter used to refuse a latent-attention mixer by falling through an ``isinstance``
-test against ``isoexec.nn``, and said so in as many words: "a latent-attention (MLA) row has no
-component yet, so a checkpoint with one runs on the Stack tier until it does". Both halves of that
-sentence are now false. The component exists -- ``isoexec/nn/mla.py``, a fleet component beside
-``attention.py`` and ``gdn.py`` -- and there is no Stack tier to fall back to, so a refusal would
-have taken GLM off both engines rather than routing it somewhere else.
-
-What made the row servable is one line of the adapter: the kind comes from the mixer's own
-``facts()["kind"]`` rather than from which package its class is in. ``Component.facts`` is abstract
-precisely so every component states its effective configuration, and the kind is the first thing it
-states; a type test would have made "which package is this class in" part of the engine's binding
-decision, which it is not.
-
-WHAT IS PROVED HERE, AND WHAT IS NOT
-
-Proved: the row is built, it is the ``mla`` kind, it carries this rank's query-head count with a
-replicated second unit, and the two latent widths the engines address the paged cache by. And --
-the load-bearing one -- that the component's OWN ``state_specs()`` is byte-for-byte the
-``schema/state.py`` fold of the same row, which is what ``_bind``'s ``_check_state_declarations``
-compares at install and what both engines size their pages from before any model exists.
-
-Not proved here: the absorbed kernel, the paged latent pool, or a live forward. Those need a GPU
-and a real engine, and the row's arithmetic is the component's own -- ``glm4_7_flash``
-compares it bitwise against ``common/mla.py``.
+"""Check MLA row adaptation from declared kind, local query heads and replicated latent cache
+geometry. Component state declarations must match the config fold; live kernel and cache
+behavior is tested separately.
 """
 
 from __future__ import annotations
@@ -45,12 +20,12 @@ from isoexec.runtimes.engine_surface import MLA_KIND, engine_surface
 from isoexec.schema import Axis, Placement
 
 
-# The tiny GLM geometry has no sm90 kernel at these widths; the subject is the ROW record.
+# The tiny GLM geometry has no sm90 kernel at these widths; the subject is the row record.
 from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
 
 def _placed(tp: int = 1):
-    """The tiny GLM model, placed for an ENGINE at ``tp``: every core left for ``attach_core``."""
+    """The tiny GLM model, placed for an engine at ``tp``: every core left for ``attach_core``."""
     one = Axis(1, 0, None)
     axis = Axis(tp, 0, object() if tp > 1 else None)
     placement = Placement(
@@ -69,12 +44,12 @@ def test_a_latent_component_is_an_mla_row_carrying_the_two_cache_widths():
     for row in surface.rows:
         assert row.kind == MLA_KIND, row.kind
         assert row.gdn is None and row.latent is not None
-        # The latent stream is REPLICATED, so there is no kv head count to shard.
+        # The latent stream is replicated, so there is no kv head count to shard.
         assert row.local_units == (mixer.heads_local, 0)
         assert row.latent.kv_lora_rank == mixer.kv_lora_rank
         assert row.latent.qk_rope_head_dim == mixer.qk_rope_head_dim
         assert row.scale == pytest.approx(mixer.scale)
-        # The engines size ``head_dim`` from the SUM and ``v_head_dim`` from the rank alone, so a
+        # The engines size ``head_dim`` from the sum and ``v_head_dim`` from the rank alone, so a
         # record carrying only the sum the cache spec already states could not serve either.
         assert row.latent.kv_lora_rank + row.latent.qk_rope_head_dim > row.latent.kv_lora_rank
 
@@ -97,12 +72,8 @@ def test_the_rows_query_heads_are_the_carrier_configs_heads():
 
 
 def test_the_components_cache_declaration_is_the_config_fold_of_the_same_row():
-    """What ``_check_state_declarations`` compares at install, compared here without an engine.
-
-    The engine answers ``get_mamba_state_shape_from_config`` / sizes its KV pages from the carrier
-    ``ModelConfig`` before any model exists, and the component declares the same cache itself. Two
-    declarations of one cache is the drift this refactor removes everywhere else; here the second
-    cannot be removed, so it is compared -- and this is that comparison, at the tiny geometry.
+    """Compare component cache declarations with the independent config fold used before engine
+    model construction.
     """
     model = _placed()
     surface = engine_surface(model, inventory=inventory(model), snapshot=None)
@@ -120,7 +91,7 @@ def test_a_mixer_that_declares_no_kind_is_refused_by_name():
 
 
 def test_an_mla_row_serves_no_gdn_state_and_holds_no_live_tensors():
-    """:class:`LatentLive` carries VALUES only: nothing on it is rebound by a weight sync."""
+    """:class:`LatentLive` carries values only: nothing on it is rebound by a weight sync."""
     model = _placed()
     surface = engine_surface(model, inventory=inventory(model), snapshot=None)
     latent = surface.rows[0].latent

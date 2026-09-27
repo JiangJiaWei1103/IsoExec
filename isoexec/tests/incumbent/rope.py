@@ -1,12 +1,4 @@
-"""The q/k norm + rotation STAGE of a softmax row: one callable, read off the host table once.
-
-The q/k norm and the rotation are ONE stage of a softmax row, and some rope packages ship ONE kernel
-for it. The mixer therefore resolves one callable rather than deciding, per construction, whether
-the table in front of it happens to be the fused shape.
-
-The positional system itself -- the angle tables and their per-forward carry -- is
-``core/rope.py``, and is re-exported below so this module's own readers keep one import.
-"""
+"""Incumbent Q/K norm and RoPE composition, resolved once per binding."""
 
 from __future__ import annotations
 
@@ -23,19 +15,8 @@ QkRopeStage = Callable[..., "tuple[torch.Tensor, torch.Tensor]"]
 
 
 def qk_rope_stage(table: OpTable, spec: Attn, rotary: RotaryTables, site: str) -> QkRopeStage:
-    """The ONE callable a softmax row runs for its q/k norm + rotation:
-    ``fn(q, k, wq, wk, eps, seq) -> (q, k)``.
-
-    WHICH kernels that is, is the TABLE's statement and is read here ONCE, at bind time. A rope
-    package whose kernel spans both halves (``ops/attention/rope_sm90``, selected by arch) takes
-    ``rope.apply`` off the table when it binds the fused entry, and ``OpTable`` already guarantees
-    that an op a binding owns is bound nowhere else -- so "is ``rope.apply`` bound" is the
-    ownership question itself, answered from the authority, rather than a re-derivation of it out
-    of the digest metadata (``owns``) that the mixer used to perform on every construction.
-
-    ``rotary`` and ``spec`` are the row's construction-time facts and are closed over, so the caller
-    hands over tensors only and the same stage object serves every forward until ``bind()`` runs
-    again.
+    """Build fn(q, k, wq, wk, eps, seq) -> (q, k) from table ownership. Capture rotary
+    configuration once and select either the fused stage or separate norm/rotation calls.
     """
     if "rope.apply" in table:
         rope = require(table, "rope.apply", f"{site}.positional")

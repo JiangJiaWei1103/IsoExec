@@ -1,9 +1,4 @@
-"""The block residual add the trainer runs: ``residual.add.attn`` / ``residual.add.mlp:eager``.
-
-One bf16 add, with the sublayer output cast to the residual dtype at its boundary first -- the same
-aten graph Megatron's bias-dropout-add produces at p=0. Moved here verbatim from
-``runtimes/eager/host.py``; see ``ops/norms/eager.py`` for why.
-"""
+"""Trainer residual addition: cast the sublayer output to the residual dtype, then add with one bf16 round."""
 
 from __future__ import annotations
 

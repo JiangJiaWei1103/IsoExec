@@ -1,31 +1,6 @@
-"""PROOF (L0, CPU): ``shard_component`` plans, cuts and loads exactly what ``shard`` does.
-
-``runtimes/parallel.py`` now carries the placement transform twice over -- once for a
-``common.Stack`` and once for an ``isoexec.nn`` model -- and that is the shape a silent divergence
-takes: the two paths agree on every geometry anyone tries by hand and disagree on the one a
-production launcher picks. This file pins them against each other at the three places the transform
-can differ and nowhere else, because everything they share they share as CODE
-(:func:`~isoexec.runtimes.parallel.plan_tensors`, :func:`~isoexec.runtimes.parallel.load_weights`)
-rather than as a second statement of the same rule.
-
-WHAT IS COMPARED
-
-1. THE PLAN, row for row, over a TP / EP / side matrix. ``LocalSpec`` is a frozen dataclass that
-   carries the local shape, the source ranges, the units, the below-units policy and the expert
-   ownership flag, so comparing the objects compares every decision the sharder made about a
-   tensor. This is the decisive one: a plan is what says which bytes of a checkpoint are this
-   rank's, and one wrong range produces a model that trains.
-2. THE PIPELINE CUT. The logical names a stage holds, from either cut, at every stage of a 2- and
-   a 3-stage split. A row that kept its position but not its INDEX would rename every tensor under
-   it, and the loader would then charge those keys to a stage that does not hold them.
-3. THE LOADED BYTES, end to end at tp=1, compared as integers. Both sides read the same HF-keyed
-   tensors through their own folder's dialect -- the incumbent's from the ``ModelConfig``, the
-   component's from the constructed tree -- so this is where a rename, a packing recipe or a value
-   transform that drifted between the two vocabularies would show up.
-
-The arch is pinned to the reference by this folder's ``conftest.py`` (the filename matches its
-``NN_REFERENCE_PARITY`` glob): the tiny geometry has no sm90 kernel at width 32, and the subject
-here is the SHARDER, which resolves nothing through either arm's kernels.
+"""Compare component and incumbent shard plans, pipeline names and loaded bytes with independent
+family mappings. Reference-pinned CPU cases also check held expert ownership, including
+unexecuted MTP rows.
 """
 
 from __future__ import annotations
@@ -48,12 +23,12 @@ from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
 from isoexec.tests.incumbent import shard as incumbent_shard
 
-#: A handle sentinel. These cases never run a collective; a placement only has to CARRY a group.
+#: A handle sentinel. These cases never run a collective; a placement only has to carry a group.
 GROUP = object()
 
 
 def placement(*, tp: int = 1, rank: int = 0, ep: int = 1, ep_rank: int = 0, side: str = "trainer") -> Placement:
-    """``Placement.__post_init__`` owns the grid rule: at EP=1 the expert-TENSOR axis IS the TP
+    """``Placement.__post_init__`` owns the grid rule: at EP=1 the expert-tensor axis is the TP
     axis, at EP>1 it is 1 (the 2-D grid a Placement carries no handle for). Stated by construction
     here so a case can name the two degrees it cares about and nothing else."""
     one = Axis(1, 0, None)
@@ -78,7 +53,7 @@ def cfg():
 
 @pytest.fixture(scope="module")
 def family_cfg():
-    """The SAME checkpoint through the component tier's own importer."""
+    """The same checkpoint through the component tier's own importer."""
     return import_hf(TINY_MOE_HF)
 
 
@@ -117,7 +92,6 @@ def bits(t: torch.Tensor) -> torch.Tensor:
     return t.detach().contiguous().view(view)
 
 
-# ---- 1. the plan --------------------------------------------------------------------------------
 
 
 PLACEMENTS = [
@@ -171,7 +145,6 @@ def test_the_comparison_is_not_vacuous(cfg, family_cfg):
     assert not_held, "ep=4 left every expert on this rank"
 
 
-# ---- 2. the pipeline cut ------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("stages", [2, 4])
@@ -194,7 +167,6 @@ def test_the_pipeline_cut_keeps_the_same_names(cfg, family_cfg, stages):
         assert left == P.stage_names(cfg, span), f"stage {s}/{stages}: the cut and stage_names disagree"
 
 
-# ---- 3. the loaded bytes ------------------------------------------------------------------------
 
 
 def test_the_two_transforms_load_the_same_bytes(cfg, family_cfg):
@@ -217,7 +189,7 @@ def test_the_two_transforms_load_the_same_bytes(cfg, family_cfg):
 
 
 def test_both_transforms_attach_the_expert_packing_hook(cfg, family_cfg):
-    """``moe.attach`` must take on BOTH paths: the fallback is bit-exact, so a miss is silent."""
+    """``moe.attach`` must take on both paths: the fallback is bit-exact, so a miss is silent."""
     place = placement()
     incumbent = incumbent_shard.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=None)
     component = P.shard_component(Model(family_cfg), place, device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
@@ -233,31 +205,12 @@ def test_the_component_transform_runs_once(family_cfg):
         P.shard_component(model, placement(), device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
 
 
-# ---- 4. the placed tree -------------------------------------------------------------------------
-#
-# The plan says which tensors are this rank's. The PLACED TREE is which tensors this rank has. At
-# EP>1 those are two independent derivations of one fact -- ``plan_tensors`` divides the global
-# expert count by the plan's own ``expert_range``, ``nn.MoE.narrow_held`` divides it by the
-# component tier's -- and ``shard_component`` refuses the build when they disagree.
-#
-# Section 1 compares PLANS and section 3 compares BYTES at EP=1, so nothing above this line has ever
-# compared the two at a degree where they can differ. They did differ: ``nn.place`` resolves no ops
-# inside a subtree whose root declares itself UNEXECUTED (Qwen3.5's ``mtp.{d}`` row), and the prune
-# used to ride along on that walk, so the MTP row kept all E experts while the plan charged this
-# rank ``[lo, hi)`` of them, and no component-tier model with an MTP row could be built at any EP>1.
-#
-# These cases stop one line SHORT of ``shard_component`` on purpose. It refuses EP>1 on CPU before
-# the set check, at ``validate_component_placement``: the reference ``moe.combine`` resolves to
-# ``ref.k_order_combine``, which is outside twin class ``moe.combine.korder_fp32``, so an end-to-end
-# CPU case can never reach the comparison these make. The two objects are exactly the two it
-# compares, taken the way it takes them.
+# Compare planned expert ownership with independently pruned held tensors,
+# including unexecuted MTP. Stop before full CPU validation, which rejects the
+# reference combine outside the qualified EP twin class.
 
 
-#: EP alone, and not the TPxEP corner section 1 plans: placement is what these cases RUN, and the
-#: reference ``moe.shared_expert`` exposes no ``row_parallel`` seam, so ``apply_placement`` refuses
-#: TP>1 on this arm before any expert is narrowed (the sibling ``test_nn_moe_placement_parity_cpu``
-#: says the same of its own ETP rows). The narrowing divides by EP and by nothing else, so the TP
-#: degree is not a degree of freedom this invariant has.
+# Run EP-only narrowing; the reference shared expert lacks a TP row_parallel seam.
 EP_PLACEMENTS = [
     ("ep2r0", dict(ep=2, ep_rank=0)),
     ("ep2r1", dict(ep=2, ep_rank=1)),
@@ -317,12 +270,9 @@ def test_the_two_transforms_hold_the_same_experts(cfg, family_cfg, label, kw):
 
 @pytest.mark.parametrize("label,kw", EP_PLACEMENTS, ids=[p[0] for p in EP_PLACEMENTS])
 def test_an_unexecuted_mixture_is_narrowed_and_still_unplaced(family_cfg, label, kw):
-    """The mechanism, stated so that a fix which merely PLACED the MTP row would fail here.
-
-    Narrowing is a hold act: it gives the row this rank's ``ep_range`` and this rank's experts. It
-    is not a placement: the component keeps no site, resolves no op and appears in no report, which
-    is what keeps an engine and a trainer from reporting a per-site difference at a row neither of
-    them runs (``nn/unexecuted.py``)."""
+    """Narrow held MTP experts without assigning sites, resolving slots or adding operation
+    records.
+    """
     place_ = placement(**kw)
     model, _ = _placed_at(family_cfg, place_)
     roots = _unexecuted_roots(model)

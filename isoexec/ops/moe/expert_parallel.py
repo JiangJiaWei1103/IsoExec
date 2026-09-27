@@ -1,42 +1,6 @@
-"""Expert-parallel and expert-tensor-parallel movement for ``moe.expert_mlp`` / ``moe.combine``.
-
-These three wrappers are what an EP or ETP placement does to a single-rank expert binding, and they
-are the placement-movement class of ``docs/nn-component-api.md`` section 1: a function of a
-``Placement``, built once, never imported at module scope by the thing that runs them. They lived in
-``runtimes/parallel.py`` because the host's ``sharded_op_table`` was the only caller; the component
-tier is the second, and ``nn -> runtimes`` is forbidden, so they belong beside the family whose
-kernels they wrap. ``runtimes/parallel.py`` keeps its ``OpBinding``-shaped entry points and
-delegates here, so the ids and pins a host attests are unchanged.
-
-What the two reductions are, and why the fold order is not negotiable
-=====================================================================
-
-A token's routed output is the sum of its ``k`` expert terms. ``ops/moe/spec.py`` pins that sum:
-ascending GLOBAL expert id, fp32 accumulator, one narrowing at the end. Every wrapper here is built
-so that the sum a token sees is the same expression at every placement:
-
-* **ETP** (``expert_reduce``) cuts each expert's fc2 K-dimension across the expert-tensor group.
-  Each rank computes an fp32 PARTIAL of the same term, and the partials are folded by the fixed
-  tree -- not by NCCL's own reduction, whose order is a function of the transport. The tree's leaf
-  count is the placement's leaf plan divided by the degree, because a rank owns whole leaves.
-* **EP** (``expert_dispatch``) moves the token to the rank that owns its expert, folds the k terms
-  AT THE OWNER in ascending global id, and moves the folded row back. The fold happens once, on one
-  rank, by the unchanged combine kernel -- which is why an EP split cannot reorder a token's sum.
-
-The two are mutually exclusive by construction: ``Placement.__post_init__`` refuses ``ep > 1``
-together with ``etp > 1``, because the expert-MODEL and expert-TENSOR grids together are a 2-D grid
-a ``Placement`` carries no handle for.
-
-The deferred half
------------------
-
-``deferred=True`` is the owner-combine layout: the ETP tree is NOT run inside ``expert_mlp``, it
-travels on the ``ExpertOutputs`` as ``reduce`` and the combine kernel runs it once, after the
-ordered fold, together with the shared expert's own fc2 tree. That is a placement decision with a
-consequence a caller cannot see from here: a host that installs the owner combine MUST also install
-the owner-aware shared expert, or the shared fc2 tree runs twice. The refusal for that mismatch
-lives with the installer (``runtimes/parallel.sharded_op_table``, ``nn/moe.py``), by name.
-"""
+"""Expert-parallel movement and expert-tensor-parallel fixed-tree reduction for MoE bindings.
+EP places terms by ascending global expert ID; ETP folds fixed K leaves, and placements forbid combining EP>1 with ETP>1.
+Deferred owner combination must also receive an owner-aware shared expert to avoid reducing its fc2 result twice."""
 
 from __future__ import annotations
 
@@ -46,9 +10,9 @@ from typing import Any
 
 import torch
 
-from .carriers import ExpertOutputs
-from .carriers import RoutingResult
-from ...schema import Placement, ShardError
+from isoexec.ops.moe.carriers import ExpertOutputs
+from isoexec.ops.moe.carriers import RoutingResult
+from isoexec.schema import Placement, ShardError
 
 # Cross-rank expert partials travel fp32 (03 section 2.3 / V5): a bf16 wire needs a discharge.
 # The bf16 wire is legal only under the losslessness discharge, which is not issued.
@@ -206,7 +170,7 @@ def expert_reduce(
     def reduce(rows: torch.Tensor) -> torch.Tensor:
         # Through the module seam, not a re-exported private name: `_PikTreeAllReduce` is
         # `moe_batch_invariant`'s own, and the arch-neutral facade has no business advertising it.
-        from . import moe_batch_invariant
+        from isoexec.ops.moe import moe_batch_invariant
 
         rows = rows if rows.dtype == torch.float32 else rows.to(torch.float32)
         return moe_batch_invariant._PikTreeAllReduce.apply(rows, group)

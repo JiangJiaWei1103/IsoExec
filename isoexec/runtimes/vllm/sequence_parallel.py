@@ -14,7 +14,7 @@ def requested(vllm_config) -> bool:
 
 
 def _model_refusal(cfg) -> str | None:
-    from ...schema import Attn
+    from isoexec.schema import Attn
 
     if cfg is None or any(not isinstance(mixer, Attn) or mlp.is_moe for mixer, mlp in cfg.layers):
         return "engine SP requires a dense attention-only model; GDN, MLA and MoE are not qualified"
@@ -113,11 +113,7 @@ def install_refusals(vllm_config, cfg) -> list[str]:
     return reasons
 
 
-#: The two per-row pre-norms whose OUTPUT token count is the evidence that this rank ran the
-#: decoder on its own chunk and not on the whole stream. They are named as module attributes of the
-#: decoder row because that is what a component row IS -- ``pre_attn_norm`` and ``pre_mlp_norm`` are
-#: ``nn.DecoderBlock``'s own two children, and a forward hook on each is how a HOST observes a
-#: component without the component growing a debug seam for it.
+# Observe both pre-norm output token counts to verify each row runs its local SP chunk.
 NORM_SITES = (("attn.pre_norm", "pre_attn_norm"), ("mlp.pre_norm", "pre_mlp_norm"))
 
 
@@ -125,7 +121,7 @@ class EngineSequenceParallel:
     """Scatter once before local norms; reconstruct global hidden rows before sampling."""
 
     def __init__(self, placement):
-        from ...ops.collectives.tp_bytes import make_seq_all_gather_replicated, make_seq_scatter
+        from isoexec.ops.collectives.tp_bytes import make_seq_all_gather_replicated, make_seq_scatter
 
         self.tp, self.rank = placement.tp.size, placement.tp.rank
         self.scatter = make_seq_scatter(placement)
@@ -134,13 +130,7 @@ class EngineSequenceParallel:
         self._phases = set()
 
     def forward(self, surface, hidden, seq, *, actual_tokens, max_query_len, weight_version):
-        """The scattered decoder, through the host's own :class:`~isoexec.runtimes.engine_surface.EngineSurface`.
-
-        ``run_rows`` then ``final_norm`` is the same composition the model's own ``forward`` makes,
-        and it is spelled through the surface for the reason the surface exists: this is a host
-        module, and a host module that reached into ``model.lm`` would be a second place that knows
-        what a model's insides are called.
-        """
+        """Run scattered decoder rows and the final norm through the shared engine surface."""
         total = int(hidden.shape[0])
         if hidden.ndim != 2 or total % self.tp:
             raise ValueError(

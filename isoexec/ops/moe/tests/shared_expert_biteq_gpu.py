@@ -1,98 +1,7 @@
 #!/usr/bin/env python
-"""The numeric gate for ``moe.shared_expert:eager``: row/batch invariance is BITWISE, and the
-plain-torch reference is NOT a bitwise oracle for it -- measured, at the 35B-A3B geometry.
-
-``moe.shared_expert:eager`` (``ops/moe/moe_sm90/spec.py``) is what the production DAPO run on
-Qwen3.5-35B-A3B resolves, and until this file it carried registry/resolution coverage only: nothing
-in the tree had ever compared its bits to anything. This is that comparison, and it reports two
-different things because they are two different claims.
-
-WHAT IS COMPARED.
-
-  1. ROW / BATCH INVARIANCE -- the claim the system actually rests on, and the one that CAN be
-     proven here. The trainer scores long packed batches; the engine decodes rows of length 1. If
-     token row ``r``'s shared-expert output moves when the batch around it moves, the two sides
-     cannot agree, whatever else is true. So: ``shared_expert_megatron`` on row ``r`` ALONE, inside
-     a batch of 8, inside prefixes of 129 / 512 / 1024 / 4096, inside the full 8192, and inside a
-     ROLLED 8192 batch where ``r`` sits at a different position -- all five against the same row of
-     the same full-batch forward, bit for bit. The prefix points straddle 1024 on purpose: the
-     pinned cuBLASLt provider pins a DIFFERENT algorithm per M-bucket (probe@512 for M<1024,
-     probe@8192 above), so T=512 vs T=1024 vs T=8192 is a cross-bucket comparison, not a formality.
-
-  2. THE INDEPENDENT REFERENCE, ``ops/moe/reference.py::ref_shared_expert`` -- MEASURED, NOT
-     ASSERTED EQUAL. It is a separate impl id with its own rounding schedule and it is NOT bitwise
-     with the shipped callable; this file says by how much and at which step, because a gap stated
-     with numbers is evidence and a gap papered over is not. The four steps are ablated one at a
-     time (shipped fc1 / shipped epilogue / shipped fc2 / shipped gate against an otherwise-
-     reference chain) so the divergence is attributed rather than totalled. The two sides do not
-     even agree on the OUTPUT DTYPE -- shipped returns bf16, the reference returns fp32 -- which is
-     a structural fact this file asserts rather than casts away.
-
-  3. THE TWO ``mm`` PROVIDERS. ``install_trainer_kernels()`` flips ``mm`` from
-     ``triton_batch_invariant`` to ``cublaslt_pinned``, and production runs the second. The whole
-     invariance battery runs on BOTH, and the two arms' full-batch outputs are compared to each
-     other bit for bit. ``mm_cublaslt._STATS['served']`` must be non-zero or that comparison is
-     vacuous: a provider that declined every call trivially "agrees".
-
-REAL GEOMETRY. Qwen3.5-35B-A3B: ``hidden_size`` 2048, ``shared_expert_intermediate_size`` 512
-(``text_config`` of the Base checkpoint). The shared expert is column-parallel over the two fc1
-halves and row-parallel over fc2, so the per-rank width is ``512 // tp``:
-
-    tp=1 (oracle / trainer)   I=512  -> fc1 is [2048, 1024], fc2 reduces K=512
-    tp=4 (trainer)            I=128  -> fc1 is [2048,  256], fc2 reduces K=128
-    tp=8 (engine)             I=64   -> fc1 is [2048,  128], fc2 reduces K=64
-
-All three fc1 shapes are cuBLASLt-census shapes on this node (``shexp.fc1@tp{1,2,4,8}``), and
-``(2048, 128)`` / ``(64, 2048)`` are two of the five grandfathered legacy keys, so arm 3 exercises
-the pinned provider rather than watching it decline.
-
-INPUT POPULATIONS. Four, on the token stream, because the fc1 GEMM, the bf16 SiLU and the bf16
-sigmoid fail differently: normals; a subnormal-driving population (x * 2^-120, which puts bf16
-subnormals into the fc1 output -- counted, and a zero count is a VACUOUS run); a large-magnitude
-population (x * 1e4, where the shared-expert gate saturates to exactly 1.0 / 0.0 -- also counted);
-and signed zeros. The ungated variant (``expert_gate=None``) is run too, since ``gated`` is a
-resolved input of this op id.
-
-HOW IT IS COMPARED. ``ops/_testing.bitwise_equal`` -- integer bit views, so ``-0.0`` and ``+0.0``
-are DIFFERENT. Never ``allclose``, never ``torch.equal`` alone. Zero differing bits is the pass
-condition for claims 1 and 3; claim 2 is reported, and only its structural half is asserted.
-
-NEGATIVE CONTROLS (always run; a control that does not fire makes the pass vacuous, exit 2):
-
-  * ONE-ULP INPUT PERTURBATION. Move a single bf16 element of row ``r`` by one ulp and the solo
-    forward must stop matching the full-batch row. A check that survives this is measuring nothing.
-  * SIGN-OF-ZERO. Two outputs differing only in the sign bit of a zero: ``torch.equal`` says equal,
-    ``bitwise_equal`` must say different. This is why the comparator is a bit view.
-  * ADJACENT ROW. ``y[r]`` vs ``y[r+1]`` must differ -- otherwise the invariance check is comparing
-    a constant to itself.
-  * AN M-DEPENDENT SPLIT-K TRANSCRIPTION. The canonical batch-variance failure mode: a shared expert
-    whose fc1 K-reduction is split into 4 fp32 partials when M is large and 1 when M is small. It
-    must FAIL the row-invariance harness, which is what proves the harness can see batch dependence
-    at all.
-  * A STOCK-CUBLAS FP32 TRANSCRIPTION. Not synthetic: plain ``torch`` fp32 GEMMs on these exact
-    shapes are strongly M-VARIANT on this device (about 90% of the fc1 row's elements move between
-    T=1 and T=8192), which is the measured reason the trainer installs a batch-invariant ``mm`` at
-    all. It must fail the harness. (The bf16 stock path is M-invariant here and is reported as such
-    rather than dressed up as a control.)
-
-EXIT CODES.
-    0  PASS      -- every invariance comparison bit-identical on BOTH mm providers, the two
-                    providers bit-identical to each other with served > 0, and every negative
-                    control fired.
-    1  FAIL      -- an invariance or provider comparison differed, or a structural assertion about
-                    the reference broke.
-    2  VACUOUS   -- a negative control did NOT fire, a declared hazard never occurred, or the pinned
-                    provider served zero calls. Not a pass.
-    3  ENVIRONMENT -- no CUDA, no pik, or the trainer kernel install refused. NOT a pass: the
-                    production arm was never measured.
-
-Run: one GPU, as a file.
-
-    export CUDA_VISIBLE_DEVICES=0
-    export PYTHONPATH=/home/ray/default/IsoExec
-    export TRITON_CACHE_DIR=/mnt/local_storage/cache/triton
-    $PY isoexec/ops/moe/tests/shared_expert_biteq_gpu.py
-"""
+"""Check shared-expert row invariance on both GEMM providers and require non-vacuous provider service.
+Reference differences are reported separately; controls must detect one-ULP, signed-zero, adjacent-row and batch-dependent changes.
+Exit codes distinguish pass (0), mismatch (1), vacuous evidence (2) and unavailable environment (3)."""
 
 from __future__ import annotations
 
@@ -100,11 +9,8 @@ import argparse
 import os
 import sys
 
-# ATen caches the cuBLAS/cuBLASLt workspace sizes on the FIRST native GEMM, and the pinned-provider
-# install refuses any process whose handle was built with the stock ones. This file runs stock-cuBLAS
-# negative controls BEFORE that install, so the trainer's two values (``TRAINER_ENV`` in
-# ``runtimes/eager/host.py``) are set here, before torch is imported, rather than by the install that
-# comes too late to matter. ``setdefault``, so a launcher that already set them still wins.
+# Set workspace defaults before torch import: negative-control GEMMs precede provider installation,
+# and ATen caches these sizes on the first native GEMM.
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":16:8")
 os.environ.setdefault("CUBLASLT_WORKSPACE_SIZE", "1")
 
@@ -190,9 +96,7 @@ def _weights(inter: int, dev, seed: int):
     return w(inter, HIDDEN), w(inter, HIDDEN), w(HIDDEN, inter), w(1, HIDDEN)
 
 
-# ---------------------------------------------------------------------------------------------
 # claim 1 + 3: row / batch invariance
-# ---------------------------------------------------------------------------------------------
 
 
 def _invariance(shared_fn, label: str, inter: int, pop: str, x_full, weights, gated: bool, failures: list):
@@ -253,9 +157,7 @@ def _hazards(x_full, weights, dev) -> dict:
     return {"subnormal": subnormal, "saturated_gate": sat}
 
 
-# ---------------------------------------------------------------------------------------------
 # claim 2: what the shipped impl and the reference actually claim about each other
-# ---------------------------------------------------------------------------------------------
 
 
 def _chain(x, weights, *, fc1: str, epi: str, fc2: str, gsc: str) -> torch.Tensor:
@@ -347,9 +249,7 @@ def _reference_divergence(x, weights, dev, failures: list) -> dict:
     return out
 
 
-# ---------------------------------------------------------------------------------------------
 # negative controls
-# ---------------------------------------------------------------------------------------------
 
 
 def _split_k_shared(x, gate, up, down, eg, *, splits_when_large: int = 4, threshold: int = 64):
@@ -473,7 +373,6 @@ def _negative_controls(x_full, weights, dev, verbose: bool) -> tuple[list[str], 
     return lines, dead
 
 
-# ---------------------------------------------------------------------------------------------
 
 
 def _battery(arm: str, verbose: bool) -> tuple[dict, list[str], dict]:

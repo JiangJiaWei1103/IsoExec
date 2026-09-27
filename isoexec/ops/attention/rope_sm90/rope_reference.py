@@ -1,52 +1,7 @@
-"""VENDORED: the stock Megatron rotate-half RoPE that ``rope.apply`` binds as its reference twin.
-
-``rope.apply`` runs on every softmax-attention layer of every case, and ``ops/attention/rope_sm90/spec.py``
-pins its rounding schedule: cos/sin of the fp32 angles rounded to the input dtype, then a
-THREE-ROUND bf16 multiply-add (``bf16(t*cos_) + bf16(rot*sin_)``, rounded again) rather than one
-fp32 round. Under kernel-ownership.md §1 that makes it ours to own:
-
- 1. **Does it determine a pinned rounding schedule?** Yes -- it IS the schedule those two pins
-    describe, and the `fused` engine kernel is declared ``bitwise_equal_to`` it, so this function
-    is the reference the engine's kernel is measured against.
- 2. **Is upstream a released, versioned artifact with an API-stability contract whose schedule we
-    fix by the parameters we pass?** No. ``megatron.core.models.common.embeddings.rope_utils`` is
-    an internal module of megatron-core -- both symbols are private (leading underscore), neither
-    appears in that module's ``__all__``, and mcore ships from a monorepo with no API-stability
-    promise for internals. Test 2 says: vendor it.
-
-WHY THIS ONE MATTERS BEYOND THE RULE. ``runtimes/eager/host.py`` is the A19 REFERENCE ORACLE, and
-without this copy it cannot complete a first forward unless megatron-core is importable -- an
-import that fires on the first CALL, so a process comes up and only then discovers it
-(kernel-ownership.md §3.2, "the reference oracle depends on both things it arbitrates"). §3.3 adds
-the other half: the SGLang host builds its table from ``trainer_op_table``, so a serving stack was
-transitively pulling in a training framework for rope numerics.
-
-WHAT IS COPIED. Two functions, byte for byte, sliced out of the installed megatron-core by ``ast``:
-``_rotate_half`` and ``_apply_rotary_pos_emb_bshd``. Nothing else from ``rope_utils`` is reachable
-from this binding -- the thd/CP wrappers, the yarn/mscale table builders and the TE fused entry
-points are all above it -- and copying them would have been fork-by-reflex.
-
-WHAT IS NOT VERBATIM. Nothing inside the vendored region: the module-level names those functions
-close over are imported here exactly as ``rope_utils`` imports them, so there is no substitution
-rule and nothing hand-written that can drift.
-
-WHAT VENDORING COSTS (§4). Nothing measurable: these are two plain torch expressions, not a tuned
-kernel, and the engine's throughput path is the arch-selected kernel.
-
-THE RE-DIFF (§4). ``tests/test_rope_vendor_provenance_cpu.py``: three comparisons that must all
-agree -- what mcore has now, what ``_VENDORED_FROM["symbols"]`` records, and what this file
-actually contains. Owner: the IsoExec numerics owner. Trigger: every CI run, and therefore every
-``pinned-wheels/`` bump.
-
-Rounding schedules recorded on this module's ops (the registry keeps only the pins a host must
-set):
-
-``rope.apply:eager``
-    stock _apply_rotary_pos_emb_bshd. rotate-half order: lane d takes lane d+R/2 NEGATED for d<R/2 and lane
-    d-R/2 as-is above (cat((-x2, x1)) over the first R lanes; upper D-R lanes copied). Three-round bf16
-    multiply-add: bf16(t*cos_) + bf16(rot*sin_), rounded again. NOTE the fp32 RoPE patch (megatron_patches) is a
-    DIFFERENT rounding chain (one fp32 round) used only off the local-spec path -- not this impl.
-"""
+"""Megatron rotate-half RoPE vendored as the eager rope.apply reference.
+The recipe rounds fp32 cos/sin to the operand dtype and uses three bf16 multiply/add rounds;
+the fp32 single-round recipe is numerically distinct.
+Symbol provenance below is re-diffed by test_rope_vendor_provenance_cpu.py on each CI run and wheel bump."""
 
 from __future__ import annotations
 
@@ -57,9 +12,7 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-#: Machine-readable provenance, in the shape ``ops/mm/mm_batch_invariant.py`` established: a sha256
-#: of each symbol's decorated source text exactly as ``ast`` slices it, computable from BOTH sides
-#: so the copy is checkable as a copy without trusting either end.
+#: Digests cover each vendored symbol's decorated source text on both sides.
 _VENDORED_FROM = {
     "project": "megatron-core",
     "module": "megatron.core.models.common.embeddings.rope_utils",
@@ -74,8 +27,7 @@ _VENDORED_FROM = {
         "_rotate_half": "de7b8b4e63615eb85f5334de600caf51c665f0ac17d98288bbfbb33c451015e8",
         "_apply_rotary_pos_emb_bshd": "4a54b66e47ae8722278401fdd948138540678e67e2331067685ef94cdc801282",
     },
-    #: Empty on purpose: the vendored region needs no substitution. Kept as a key so the provenance
-    #: test asserts emptiness rather than inferring it from an absent field.
+    # No substitutions are needed; provenance tests assert the empty table.
     "substitutions": [],
 }
 
@@ -108,17 +60,9 @@ def source_digests() -> dict:
     return out
 
 
-# ======================================================================================================
 # VENDORED REGION -- BYTE FOR BYTE. DO NOT EDIT, DO NOT REFORMAT.
 #
-# `# fmt: off` rather than a [tool.black]/[tool.ruff] exclude: this is a PARTIAL-file vendoring (two
-# upstream functions inside a module of our own), so a path exclude would also stop formatting the
-# hand-written wrapper below it. The convention this repo now follows, stated once here and once in
-# ops/attention/attention_gate.py: a whole vendored FILE gets a formatter exclude (ops/gdn/gdn_sm90/
-# vendored_fla, ops/gdn/conv_sm90/vendored); vendored SYMBOLS inside one of our modules get `# fmt: off`.
-# Either way the rule is the same -- upstream's layout is part of the digest, and reflowing it to
-# this repo's 120 columns would make every recorded sha256 stop matching the source it came from.
-# ======================================================================================================
+# Preserve upstream formatting within the byte-checked symbol region.
 # fmt: off
 def _rotate_half(x: Tensor, rotary_interleaved: bool) -> Tensor:
     """Change sign so the last dimension becomes [-odd, +even]
@@ -186,31 +130,13 @@ def _apply_rotary_pos_emb_bshd(
     t = (t * cos_) + (_rotate_half(t, rotary_interleaved) * sin_)
     return torch.cat((t, t_pass), dim=-1)
 # fmt: on
-# ======================================================================================================
 # END VENDORED REGION
-# ======================================================================================================
 
 
 def rope_apply_eager(q, k, freqs, *, style: str, rotary_dim: int, seq=None):
-    """``rope.apply`` impl ``eager``: stock rotate-half RoPE on q and k, in the layout the thd path
-    calls it with.
-
-    Verbatim transcription of what ``runtimes/eager/host.py::rope_megatron`` did around mcore's
-    function, moved here with the function it wraps so the op's numerics and the op's call
-    convention live in one place: ``q``/``k`` arrive ``[T, heads, head_dim]``; mcore's thd path is
-    ``t.unsqueeze(1)`` into bshd with ``B = 1``, and ``freqs`` is widened to ``RotaryEmbedding.
-    get_emb``'s ``[T, 1, 1, rot]`` layout by the same ``cat((freqs, freqs), -1)`` mcore uses.
-
-    ``seq`` is the forward's ``SequenceContext``, part of the ``rope.apply`` call convention so the
-    fused twin can park its cos/sin on it. THIS impl ignores it: cos/sin are computed inside the
-    vendored mcore function, on the doubled ``emb``, and hoisting them out would move the vendored
-    call -- so the eager path pays its own two rounds per tensor, as stock does, and carries nothing.
-
-    ``style`` is DATA from the model config (``common/rope.py``), never inferred, and maps onto
-    upstream's ``rotary_interleaved``. Partial rotary falls out of ``freqs`` being half of
-    ``rotary_dim`` wide: upstream splits ``t`` at ``freqs.shape[-1]`` and concatenates the
-    untouched tail back on.
-    """
+    """Apply vendored RoPE to q/k [T, heads, head_dim] through a B=1 bshd view.
+    Doubled freqs form [T,1,1,rot]; style selects the upstream pair layout and partial rotary
+    leaves the tail untouched. The call-convention argument seq is unused."""
     if freqs.shape[-1] * 2 != rotary_dim:
         raise ValueError(f"freqs [T,{freqs.shape[-1]}] do not match rotary_dim {rotary_dim}")
     emb = torch.cat((freqs, freqs), dim=-1)[:, None, None, :]  # RotaryEmbedding.get_emb layout [T,1,1,rot]

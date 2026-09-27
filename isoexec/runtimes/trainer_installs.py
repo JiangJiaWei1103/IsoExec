@@ -1,35 +1,6 @@
-"""The trainer's PROCESS-WIDE installs: the flag set, the kernel installs, and the plan they build.
-
-Every one of these is a fact about the PROCESS, not about a host: an aten override is global, an
-env var is read at import by the shim that acts on it, and the pik reduction plan is built once and
-folded by every collective afterwards. Five callers need them and only one of the five is a trainer
-host: both engine wrappers install the same kernels so that an engine forward runs the arithmetic
-the trainer's backward was recorded against (``runtimes/vllm/wrapper.py``,
-``runtimes/sglang/wrapper.py``), the SkyRL launcher stamps the env onto its actors before they
-import torch (``integrations/skyrl/config.py``), the verl adapters read ``PIK_LEAVES`` to build a
-Placement (``integrations/verl/{megatron,fsdp}.py``), and ``api.register`` installs before it
-answers an engine's questions.
-
-WHY IT IS ITS OWN MODULE
-========================
-
-Because it was ``runtimes/eager/host.py``, and every one of those callers reached for the trainer's
-installs through a module named after one host -- the smallest of the four, and the one none of them
-were using. That is a name describing history rather than content, and the cost of it is not
-aesthetic: an engine wrapper importing ``runtimes.eager.host`` reads as an engine depending on a
-trainer host, which is exactly the edge a reader would then go looking for and not find.
-
-What stayed behind in ``eager/host.py`` is the eager host: ``_build_eager_model``, and
-``trainer_op_table``, which is that host's own composition.
-
-THE ENV IS ``setdefault``, AND THAT IS THE CONTRACT
-===================================================
-
-:func:`apply_trainer_env` never overwrites. A deployment that pins ``ISOEXEC_PIK_LEAVES`` or
-``ISOEXEC_GDN_KERNEL`` keeps its value and the composition digest records what was actually read, so
-a run that differs from the recorded oracle says so in its receipt rather than being silently
-forced back into agreement. :func:`pik_leaves` reads the LIVE plan for the same reason -- a
-placement is compared against what the process built, not against the default this module ships.
+"""Explicit process-wide kernel installation, environment defaults and live reduction-plan access.
+Environment defaults never overwrite deployment values, and recorded leaf counts come from the
+plan kernels actually use.
 """
 
 from __future__ import annotations
@@ -39,7 +10,7 @@ from typing import Any
 
 import torch
 
-from ..ops.logprobs.temperature import temperature_divide
+from isoexec.ops.logprobs.temperature import temperature_divide
 
 TRAINER_ENV: dict[str, str] = {
     # ATen caches these on first native GEMM, including the installer's self-check.
@@ -74,20 +45,10 @@ PIK_LEAVES = 8  # ISOEXEC_PIK_LEAVES default; the fc2 leaf count at ETP=1 (== le
 
 
 def pik_leaves() -> int:
-    """G, read off the plan the forward actually folds with (``pik_tp_invariant.get_plan()``).
-
-    The bindings below used to declare the CONSTANT :data:`PIK_LEAVES` while
-    ``row_parallel_trainer`` ran ``get_plan()``, which is built from ``ISOEXEC_PIK_LEAVES``. Set
-    that variable to 16 and both peers' ``collectives.row_parallel`` / ``collectives.tree_all_reduce``
-    inputs still said ``leaves=8`` while the arithmetic was G=16 -- a handshake that matched on a
-    number neither side was using, which is the one failure mode the declared-input mechanism exists
-    to make impossible. ``leaves`` is an input because the CALLER chooses it, so the caller has to
-    read it back from the object it chose with, not from the default it usually leaves alone.
-
-    Digest-neutral in the default environment: with ``ISOEXEC_PIK_LEAVES`` unset ``get_plan()``
-    builds ``num_leaves == PIK_LEAVES == 8`` and every pin keeps the value it had.
+    """Read the leaf count from the live reduction plan, including ISOEXEC_PIK_LEAVES overrides.
+    Binding inputs and placements must describe that plan rather than the module default.
     """
-    from ..ops.collectives.pik_tp_invariant import get_plan
+    from isoexec.ops.collectives.pik_tp_invariant import get_plan
 
     return int(get_plan().num_leaves)
 _INSTALLED: dict[str, Any] = {}
@@ -115,19 +76,19 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     if not torch.cuda.is_available():
         raise RuntimeError("the eager host binds CUDA kernels; no CUDA device is available")
     applied = apply_trainer_env(model_path)
-    from ..ops.attention.megatron_varlen_attn import (
+    from isoexec.ops.attention.megatron_varlen_attn import (
         activate_trainer_flash_attention_impl,
         enable_trainer_batch_invariant,
     )
-    from ..ops.collectives.pik_bootstrap import ensure_pik
-    from ..ops.mm import mm_shapes
-    from ..ops.mm.mm_cublaslt import install_mm_cublaslt
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+    from isoexec.ops.mm import mm_shapes
+    from isoexec.ops.mm.mm_cublaslt import install_mm_cublaslt
     rec: dict[str, Any] = {"env": applied}
     # Memoize only the device-derived part of normalization admission; preserve kernel selection.
-    from ..ops.norms import install_native_rmsnorm_memo
+    from isoexec.ops.norms import install_native_rmsnorm_memo
 
     rec["native_norm_memo"] = bool(install_native_rmsnorm_memo())
-    from ..ops.moe import moe_batch_invariant as _mbi
+    from isoexec.ops.moe import moe_batch_invariant as _mbi
 
     _mbi._install_moe_matmul_invariance()  # aten::mm / aten::addmm -> mm_fwd_scope (returns None)
     rec["moe_matmul_invariance"] = getattr(_mbi, "_matmul_invariance_lib", None) is not None
@@ -139,7 +100,7 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     ensure_pik()
     rec["pik"] = True
     # Install architecture-specific families that bind through module attributes.
-    from ..ops._dispatch import install_arch_impls, resolved
+    from isoexec.ops._dispatch import install_arch_impls, resolved
 
     rec["arch_impls"] = resolved()  # the whole resolution, in the launch receipt
     rec.update(install_arch_impls())
@@ -157,7 +118,7 @@ def compute_full_logprobs_for_check(
         raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
     tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
 
-    from ..ops.logprobs import full_logprobs_for_check
+    from isoexec.ops.logprobs import full_logprobs_for_check
 
     return full_logprobs_for_check(tempered), temperature_fp32
 
@@ -177,7 +138,7 @@ def compute_full_logprobs_for_check_shard(
     if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
         raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
     tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
-    from ..ops.logprobs import full_logprobs_for_check_sharded
+    from isoexec.ops.logprobs import full_logprobs_for_check_sharded
 
     rows = full_logprobs_for_check_sharded(
         tempered, vocab_start_index=vocab_start_index, vocab_end_index=vocab_end_index, group=group

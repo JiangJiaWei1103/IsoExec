@@ -1,15 +1,5 @@
-"""The accelerator resolver contract: what every family's ``resolve.py`` owes its one caller.
-
-``isoexec/nn/tests/test_accelerator_resolution_cpu.py`` states the same subject from the component
-tier's side, over the ops a shipped component actually fills. This file states it from the ops side,
-over the whole surface: every op id the routing table claims, the four properties the resolvers are
-built on, and the refusals.
-
-The arch is PINNED to ``sm90`` here rather than read off the node. These are declarations and
-closures, not kernels -- a resolution imports a module and builds a callable, and nothing in it
-touches a device -- so the file runs identically on the 8xH100 node and on a laptop, and a file that
-answered differently on the two would be testing the machine.
-"""
+"""Check all family resolver bindings and refusals with architecture pinned to sm90.
+Resolution builds declarations and callables without launching kernels."""
 
 from __future__ import annotations
 
@@ -27,10 +17,7 @@ from isoexec.ops._resolve import FAMILY_PACKAGES, BoundOp, ResolutionError
 
 _ROOT = Path(__file__).resolve().parents[3]
 
-#: Every ``(op id, selecting facts)`` the routing table claims to serve, and nothing else. The list
-#: is written out rather than derived, because "which ops does this tier resolve" is the statement
-#: the component tier depends on: an op that quietly stopped being served would show up as a
-#: refusal at ``apply_placement`` on a production host and nowhere here.
+# Explicit operation/fact cases detect any resolver entry silently removed from the supported surface.
 SERVED: tuple[tuple[str, dict], ...] = (
     ("mm", {}),
     ("norms.rms.pre_attn", {"convention": "rms_zero_centered", "width": 256}),
@@ -86,13 +73,7 @@ def test_every_op_the_routing_table_claims_resolves_to_a_declared_kernel(op, fac
 
 
 def test_the_routing_table_covers_every_family_that_declares_an_op():
-    """A family in the registry with no resolver is an op id the component tier cannot fill.
-
-    The two exceptions are named rather than filtered: ``collectives.*`` is resolved by
-    ``nn/_seams.py`` from the ``Placement`` (an arch table has no degree to build one with), and the
-    ``moe_sm90.*`` standalone primitives are the package's own GEMMs, which no op id of the
-    composition names and no host binds.
-    """
+    """Require resolver coverage for every family, with explicitly named placement-owned collective exceptions."""
     families = {op.split(".", 1)[0] for op in build_registry().ops}
     uncovered = sorted(families - set(FAMILY_PACKAGES) - {"collectives", "moe_sm90"})
     assert not uncovered, f"declared families with no resolver: {uncovered}"
@@ -180,18 +161,7 @@ def test_the_mm_impl_id_is_read_back_off_the_installed_object():
 
 
 def test_a_gemm_whose_provider_changed_under_the_record_refuses_by_name():
-    """A readback is only as honest as the moment it is taken.
-
-    ``mm_trainer`` dispatches through the vendored ``matmul_persistent`` when it is CALLED, so a
-    resolution taken before ``install_mm_cublaslt`` records ``triton_batch_invariant`` for a
-    callable that will reach cuBLASLt. The two impls are deliberately NOT twins, so that record
-    digests EQUAL to a Triton peer while the bits differ.
-
-    The resolution cannot refuse -- it has no way to know whether an install is still coming, and a
-    plan-only walk on a host that installs nothing is legitimate -- so it PINS the provider it read
-    the id off, and the first GEMM that reaches another one refuses. The tag below is exactly what
-    ``install_mm_cublaslt`` puts on its wrapper, which is what ``mm_impl_id`` reads.
-    """
+    """Allow plan-only resolution, then refuse the first GEMM if its pinned provider changed."""
     import torch
 
     from isoexec.ops.mm import mm_batch_invariant as vendored
@@ -218,17 +188,7 @@ def test_a_gemm_whose_provider_changed_under_the_record_refuses_by_name():
 
 
 def test_the_conv_wrapper_refuses_the_call_when_the_kernel_behind_it_is_not_the_one_recorded():
-    """``conv.short`` resolves to a DISPATCHING WRAPPER, and both paths that bind it record the
-    selected package's ``IMPL``. The kernel behind the wrapper is a module attribute
-    ``conv_sm90.integration.install()`` rebinds process-wide, so before that verb has run the same
-    object reaches vLLM's ``causal_conv1d_fn`` -- a different recipe and a different twin class
-    under the sm90 kernel's impl id.
-
-    That both binders hand back the identical object proves only that they agree with each other,
-    which is why the identity checked here is of the KERNEL. Nothing is installed in this process,
-    so the call refuses; the resolution still succeeds, because a tree placed on a host that never
-    installs is a PLAN and the refusal belongs where the wrong kernel would otherwise run.
-    """
+    """Resolve the conv wrapper before install, but refuse execution when its live kernel differs from the recorded impl."""
     import torch
 
     from isoexec.ops.gdn.trainer import conv_short_native
@@ -247,13 +207,7 @@ def test_a_version_for_a_pair_nothing_declares_refuses_rather_than_being_invente
 
 
 def test_importing_every_resolver_loads_no_kernel_and_initializes_no_cuda(tmp_path):
-    """The resolvers are reached from ``apply_placement`` and from nowhere earlier, so importing
-    them must cost what importing a family's ``spec.py`` costs: nothing.
-
-    Asserted in a SUBPROCESS because ``sys.modules`` in this session is already full of everything
-    the probe is looking for, and with the GPU hidden so that a CUDA context created by an import
-    would be an error rather than a silent success.
-    """
+    """Check imports in a clean subprocess with GPUs hidden so CUDA initialization cannot pass unnoticed."""
     modules = sorted({f"isoexec.ops.{package}.resolve" for package in FAMILY_PACKAGES.values()})
     code = f"""
 import importlib, sys

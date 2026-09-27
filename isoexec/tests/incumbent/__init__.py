@@ -6,13 +6,13 @@ construction and validation must not import this package.
 """
 
 from isoexec.tests.incumbent.bindings import OpBinding, OpTable, UnboundOpError
-from .attention import Attention
-from .block import Block
+from isoexec.tests.incumbent.attention import Attention
+from isoexec.tests.incumbent.block import Block
 from isoexec.schema import make_sequence_context
-from .gdn import GDN
-from .mlp import Mlp
-from .moe.layer import MoE
-from .stack import Stack, build_unified_model
+from isoexec.tests.incumbent.gdn import GDN
+from isoexec.tests.incumbent.mlp import Mlp
+from isoexec.tests.incumbent.moe.layer import MoE
+from isoexec.tests.incumbent.stack import Stack, build_unified_model
 
 __all__ = [
     "OpBinding",

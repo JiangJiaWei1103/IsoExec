@@ -1,27 +1,6 @@
-"""PROOF (L0, CPU): a trainer and an engine on the COMPONENT tier fold to the same composition.
-
-The port this file guards is the engine half of the model-tier move. Its acceptance test is not
-"the engine builds" -- it is that a trainer on ``isoexec.nn`` and an engine on ``isoexec.nn`` state
-the SAME execution digest, and state it for the right reason: the same op ids, the same impl ids (or
-impls the registry declares proven-equal), and the same declared inputs. So this file compares the
-two compositions entry for entry and prints the three-way diff the trainer port prints.
-
-WHAT THE ENGINE FILLS, AND THAT IT FILLS EVERYTHING
-
-``isoexec.nn`` leaves exactly three slots to an engine adapter: the two mixers' cache-bearing
-``core`` (plus the GDN row's ``conv``, which the attached core settles by saying whether it computes
-the convolution itself) and the head's row selection and vocab-parallel normalizer. This file
-installs precisely what ``UnifiedModelVLLMWrapper._bind`` installs -- the same resolutions, from the
-same helpers -- with stand-in callables in place of the paged kernels, and then asserts that
-``verify_placed`` reports no slot still waiting on a verb anybody owes. A slot left waiting is what
-``records_from_tree`` refuses before any digest exists, so this is the same statement the digest
-makes, taken one step earlier where the refusal names the site.
-
-The arch is pinned to the reference for the reason every other nn parity file pins it: the tiny
-geometry has no sm90 kernel at width 32, so on this 8xH100 node an unpinned run would compare
-kernels against plain torch and fail for a reason that is not the subject. The SHIPPED-geometry,
-real-kernel arm of this comparison needs a 67 GiB checkpoint and a live vLLM engine and is run
-separately.
+"""Compare engine-attached component bindings with trainer composition and verify every required
+slot is filled. Reference-pinned CPU cases inspect records; production digest admission requires
+the real-kernel engine tests.
 """
 
 from __future__ import annotations
@@ -54,7 +33,7 @@ from isoexec.runtimes.vllm.wrapper import (
 from isoexec.runtimes.vllm.bindings import PagedAttentionBinding
 
 
-# This file's subject is the REFERENCE composition, and the two trees are placed once for the
+# This file's subject is the reference composition, and the two trees are placed once for the
 # whole file, so the pin has to outlive a function scope.
 from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
@@ -80,7 +59,7 @@ def _place(side: str):
 def _install_engine_seams(model) -> dict:
     """Everything ``UnifiedModelVLLMWrapper._bind`` installs, with the kernels stood in for.
 
-    The resolutions are built by the wrapper's OWN helpers, so what this file proves about the
+    The resolutions are built by the wrapper's own helpers, so what this file proves about the
     composition is a fact about the composition the wrapper installs and not about a second one
     assembled to look like it.
     """
@@ -112,21 +91,10 @@ def arms(cfg):
     return trainer, engine
 
 
-# ---- how a deployment asks for the tier -----------------------------------------------------------
 
 
 def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
-    """Which model a checkpoint IS is not a deployment choice.
-
-    It is the same architecture fact ``models.config_for`` has always read off ``config.json``, so
-    this engine routes it (``models.component_folder_for``) instead of requiring a deployment to
-    restate it -- and the trainer's half routes the same checkpoint through the same function, so
-    the two sides cannot name two models. A folder that could be stated independently of the
-    checkpoint is a folder that could be stated WRONGLY, and the symptom is an execution-digest
-    mismatch hours into a run.
-
-    An explicitly named key is still read, for deployments that set one: it has to AGREE.
-    """
+    """Route from raw checkpoint architecture and reject a conflicting explicit model folder."""
     import json
     from types import SimpleNamespace
 
@@ -167,7 +135,6 @@ def test_the_trainer_and_this_engine_route_a_checkpoint_to_one_folder(tmp_path):
     assert component_model_folder(SimpleNamespace(additional_config=None), path) == trainer_door.resolve(path)
 
 
-# ---- what the engine owes, and that it supplied all of it -----------------------------------------
 
 
 def test_the_engine_leaves_no_slot_waiting_on_a_verb(arms):
@@ -178,7 +145,6 @@ def test_the_gdn_core_settles_the_convolution_it_computes(arms):
     assert_the_core_settles_the_convolution(*arms)
 
 
-# ---- the acceptance test -------------------------------------------------------------------------
 
 
 def test_the_two_component_arms_run_the_same_set_of_ops(arms, capsys):

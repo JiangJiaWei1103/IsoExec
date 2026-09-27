@@ -5,11 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterable, Mapping
 
-from ...schema import LogicalTensor
-from ...schema import ShardAxis, TieDecl
+from isoexec.schema import LogicalTensor
+from isoexec.schema import ShardAxis, TieDecl
 
 if TYPE_CHECKING:  # ``runtimes.parallel`` imports torch at module scope; this module does not (A20)
-    from ..parallel import LocalSpec
+    from isoexec.runtimes.parallel import LocalSpec
 
 TP_KINDS = ("col", "row")
 # Clip trained MTP parameters in their separate gradient-norm group.
@@ -45,7 +45,7 @@ class HostTopology:
 
     @property
     def replica_rank(self) -> int:
-        """The index of this rank among the ranks that hold the SAME parameter bytes through data
+        """The index of this rank among the ranks that hold the same parameter bytes through data
         movement alone: dense DP x CP, DP-major (``dp_rank`` itself at cp == 1)."""
         return self.dp_rank * self.cp_size + self.cp_rank
 
@@ -78,7 +78,6 @@ class HostTopology:
         )
 
 
-# ---- ties (A29 / A40) --------------------------------------------------------------------------------
 
 
 def tie_roles(ties: Iterable[TieDecl]) -> dict[str, str]:
@@ -108,7 +107,6 @@ def replica_roles(ties: Iterable[TieDecl], extra_replicas: Iterable[str] = ()) -
     return roles
 
 
-# ---- attribute protocol (A4 + the optimizer long tail) ---------------------------------------------
 
 
 _SEQUENCE_STREAM_NORM_SUFFIXES = (".pre_attn_norm.weight", ".pre_mlp_norm.weight")
@@ -184,7 +182,6 @@ def stamp_param_attributes(
     return out
 
 
-# ---- checkpoint metadata --------------------------------------------------------------------------------
 
 
 def expert_checkpoint_key(name: str) -> tuple[str, int] | None:
@@ -299,8 +296,8 @@ def segment_sharded_factory(
         raise ValueError(f"{key}: segment_sharded_factory on an axis with no segments")
     prepend = len(sharded_offsets)
     tp, tp_rank = topo.tp_size, topo.tp_rank
-    # Per-segment LOCAL extents, from ``shard()``'s own range arithmetic -- never recomputed here.
-    from ..parallel import colwise_ranges, ranges_extent
+    # Per-segment local extents, from ``shard()``'s own range arithmetic -- never recomputed here.
+    from isoexec.runtimes.parallel import colwise_ranges, ranges_extent
 
     below = policy or "refuse"
     locals_ = [
@@ -442,7 +439,7 @@ def build_sharded_state_dict(
 def check_keep_vars_identity(
     sharded: Mapping[str, object], named_params: Mapping[str, object], prefix: str = ""
 ) -> int:
-    """Conformance row: every sharded entry's ``.data`` IS the parameter object it names. Returns the
+    """Conformance row: every sharded entry's ``.data`` is the parameter object it names. Returns the
     number of entries checked; raises on the first violation."""
     n = 0
     for name, p in named_params.items():

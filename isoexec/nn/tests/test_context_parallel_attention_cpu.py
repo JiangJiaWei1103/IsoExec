@@ -1,40 +1,6 @@
-"""L0 (CPU, two gloo ranks): a PLACED ``nn.Attention`` at cp=2 computes the cp=1 rows, bitwise.
-
-WHY THIS FILE EXISTS BESIDE ``ops/collectives/tests/test_cp_gather_cpu.py``
-
-That file proves the WIRE: hand ``make_cp_attention_core`` an inner core and the gather restores the
-global stream, the kept rows are the cp=1 rows, and the adjoint is the sum of the two contributors.
-It proves nothing about whether anything in the fleet actually installs it.
-
-This file proves the INSTALLATION, which is the half the component tier owns. Both sides are a real
-``nn.Attention``, built from ONE description (``_fixtures.spec``) so the case cannot drift into
-comparing two different rows, carrying the SAME weights, and placed through the ordinary
-``nn.place`` walk -- one at cp=1 over the whole packed batch, one at cp=2 over this rank's zigzag
-half. The claim is the one context parallelism means: not "close", not "converges", but that the
-rows this rank keeps are BIT FOR BIT the rows the cp=1 module computed for the same tokens.
-
-WHAT THE HOST OWES, AND WHY IT IS SPELLED OUT HERE
-
-The seam gathers inside itself, so the component's own token count is this rank's LOCAL count on
-both sides of it. What the component cannot supply for itself is the ``SequenceContext``, and the
-two halves of it are exactly the two things ``runtimes/megatron/host.py::
-_context_parallel_sequence_context`` builds: ``cu_seqlens`` stays the GLOBAL packed boundaries (the
-gather permutes into that stream, so anything else would cut the wrong sequences), while
-``positions`` are each LOCAL token's position inside its own sequence (the rope angle table is read
-at the token's true position, not at its index in this rank's slice). Getting either wrong is
-silent -- attention keeps running and returns numbers -- so both are stated here by construction
-and the bit comparison is what judges them.
-
-THE COMPARISON IS ON BIT PATTERNS, not ``allclose``. ``_fixtures.bits`` reads the integer view, so
-``-0.0`` against ``+0.0`` and one NaN payload against another are differences this can see, which
-is what a rounding-schedule change produces and what a float equality would pass.
-
-WHAT THIS DOES NOT CLAIM. The gradients. The adjoint is proved one tier down, in float64 over the
-same layout (``test_cp_gather_cpu.py::gradients_match_cp1``, ``gather_adjoint_is_the_group_sum_of_
-own_rows``), and restating it here in bf16 would be a weaker claim wearing a stronger file's name.
-Nothing here ran on a GPU: gloo carries the two ranks, and the arch is pinned to the
-non-accelerator arm so both sides resolve ``ops/reference.py`` -- the same pin this folder's
-``conftest.py`` applies, restated in the child because a spawned process runs no fixture.
+"""Two-rank gloo checks that placed CP=2 attention returns the CP=1 token rows bitwise. Context
+uses global packed boundaries and local per-sequence positions; gradient checks live in the
+collective tests.
 """
 
 from __future__ import annotations
@@ -86,7 +52,7 @@ def _body(rank: int, world: int, out: dict) -> None:
     from isoexec.ops.collectives.cp_layout import local_positions, local_to_global
     from isoexec.schema import make_sequence_context
 
-    from . import _fixtures as F
+    from isoexec.nn.tests import _fixtures as F
 
     dist.init_process_group("gloo", rank=rank, world_size=world)
     group = dist.group.WORLD
@@ -122,7 +88,7 @@ def _body(rank: int, world: int, out: dict) -> None:
 
     with torch.no_grad():
         whole = reference(x, make_sequence_context(_global_positions(), cu, max_q=max_q))
-        # The host's two halves: GLOBAL boundaries, LOCAL positions.
+        # The host's two halves: global boundaries, local positions.
         local_seq = make_sequence_context(
             torch.tensor(local_positions(CU, world, rank), dtype=torch.int64), cu, max_q=max_q
         )
@@ -131,7 +97,7 @@ def _body(rank: int, world: int, out: dict) -> None:
     res["local_row_count"] = int(part.shape[0])
     res["expected_row_count"] = len(mine)
     res["cp2_rows_are_the_cp1_rows_bitwise"] = bool(torch.equal(F.bits(part), F.bits(whole[mine])))
-    # Not vacuous: this rank must NOT hold every row, or "the rows it keeps" is the whole batch.
+    # Not vacuous: this rank must not hold every row, or "the rows it keeps" is the whole batch.
     res["the_cut_is_real"] = 0 < len(mine) < total
     # Nor may the comparison pass by both sides being zero or constant.
     res["the_output_varies"] = bool(part.to(torch.float32).std() > 0)
@@ -160,10 +126,7 @@ def results():
     ctx = mp.get_context("spawn")
     out = ctx.Manager().dict()
     procs = [ctx.Process(target=_run, args=(r, WORLD, out, "127.0.0.1", port)) for r in range(WORLD)]
-    # One deadline for the world, and stragglers are killed rather than joined one at a time. The
-    # per-process `join(timeout=600)` this replaces made a worker that dies inside the collective
-    # cost the gate ten minutes PER RANK before the exitcode assertion, and left the survivors
-    # running after it -- the shape `runtimes/tests/test_ep_empty_owner_cpu.py` already avoids.
+    # Use one world deadline and terminate stragglers after a worker failure.
     try:
         for p in procs:
             p.start()
@@ -205,9 +168,7 @@ def test_a_placed_attention_row_under_context_parallelism(results, claim):
 
 
 def test_the_two_ranks_between_them_hold_every_token_exactly_once(results):
-    """The other half of ``the_cut_is_real``: a claim about "this rank's rows" is only a claim about
-    the batch if the ranks tile it. ``cp_layout.gathered_to_global`` refuses a layout that does not,
-    and this is that refusal read back from the live run."""
+    """Check complete, disjoint token ownership before comparing CP output rows."""
     assert sum(res["local_row_count"] for res in results.values()) == CU[-1]
     for res in results.values():
         assert res["local_row_count"] == res["expected_row_count"] == CU[-1] // WORLD

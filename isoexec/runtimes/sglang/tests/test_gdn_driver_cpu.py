@@ -1,20 +1,5 @@
-"""L0 (CPU): the SGLang cpr boundary driver --- the arithmetic that replaces a device sync.
-
-M7-S1 part 3 step 2. ``CprGDN.decode`` decides whether to close a chunk by reading the crossing mask
-back to the host (``bool(crossed.any().item())``), and that one call is what makes a hybrid decode
-uncapturable. The driver replaces it with a host computation over facts SGLang already keeps on the
-CPU, so the whole claim reduces to: **does it pick exactly the rows the eager branch would have?**
-That is arithmetic, and it is tested here without a GPU, an engine or a pool.
-
-The three cases that matter and are easy to get wrong:
-
-* ``seq_lens`` on a decode step ALREADY counts this step's token (SGLang adds it in
-  ``prepare_for_decode``, before the forward is built), so the position to compare against the chunk
-  size is ``seq_lens - 1``. Off by one here and every boundary fires one step late -- silently, with
-  plausible logprobs.
-* position 0 is not a boundary. ``0 % C == 0`` is true and a fresh prompt must not be resynced.
-* an extend step's position is the CACHED PREFIX, which is 0 for every config that has GDN rows
-  (``step_facts`` refuses otherwise) but is read rather than assumed.
+"""Check CPR boundary decisions from CPU step facts: decode uses seq_lens - 1, zero is not a
+boundary, and extend uses cached-prefix length.
 """
 
 from __future__ import annotations

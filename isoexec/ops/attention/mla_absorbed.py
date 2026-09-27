@@ -1,17 +1,7 @@
-"""Runtime-free absorbed MLA, recovered from the ZeroKL implementation.
-
-Provenance: SkyRL-ZeroKL commit 628b322d3ab88a0f9e833e322907d4af3f3a7d67,
+"""Runtime-free absorbed MLA from SkyRL-ZeroKL commit 628b322d3ab88a0f9e833e322907d4af3f3a7d67,
 skyrl/backends/skyrl_train/zerokl/ops/mla/mla_core_absorbed.py.
-
-The original algebra and per-sequence page alignment are retained. The host
-supplies the FA3 entry point explicitly; importing this module imports no runtime.
-Query absorption and output projection use our owned batch-invariant BMM rather
-than relying on a process-global einsum override. The absorbed forward pins FA3
-and num_splits=1. Backward differentiates the equivalent unabsorbed expression,
-as in the original: forward bit equality is required, gradient bit equality is not.
-
-This is a primitive, not an admission of GLM into the standalone model registry.
-"""
+Forward uses owned batch-invariant BMM and host-supplied FA3 with num_splits=1; backward differentiates
+the unabsorbed expression and requires numerical, not bitwise, agreement."""
 
 from __future__ import annotations
 
@@ -23,7 +13,7 @@ import torch
 
 # The absorbed forward is the same FA3 single-split kernel the GQA core runs, so it reads the
 # same constants rather than restating them.
-from .spec import FA_VERSION, NUM_SPLITS
+from isoexec.ops.attention.spec import FA_VERSION, NUM_SPLITS
 
 
 def split_kv_up_weight(weight, *, num_heads: int, qk_nope_dim: int, v_head_dim: int, kv_lora_rank: int):
@@ -86,7 +76,7 @@ def pack_latent(c_kv, k_pe, seq_lens: Sequence[int], page: int = 64):
 class _PinnedBMM(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, b):
-        from ..mm.mm_batch_invariant import bmm_batch_invariant
+        from isoexec.ops.mm.mm_batch_invariant import bmm_batch_invariant
 
         ctx.save_for_backward(a, b)
         return bmm_batch_invariant(a, b)

@@ -56,14 +56,8 @@ def test_public_names_metadata_and_weights_use_logical_owners(tied):
 
 
 def test_the_public_surface_reaches_no_runtime_in_a_clean_process():
-    """The same three calls, in a process that has imported nothing else.
-
-    This was a ``set(sys.modules)`` DELTA taken inside the test above, and the delta is empty in the
-    gate: by the time this file runs, the megatron, vLLM and SGLang tests have already imported
-    every runtime it looks for, so the subtraction is over a set that already holds them. A lazy
-    ``import megatron`` added to ``api.weights`` leaves that form green in ``pytest isoexec -k cpu``
-    and red only when this one file is run alone -- mutation-checked, both directions. A fresh
-    process has no such history, so the membership test is absolute and order-independent.
+    """Check imports in a fresh process so modules loaded by earlier tests cannot hide eager
+    runtime imports.
     """
     script = (
         "import sys\n"

@@ -1,9 +1,4 @@
-"""The tiny Qwen-shaped attention row the nn tier's CPU proofs are written against.
-
-Both sides of every parity test are built from ONE description, so a case cannot drift into
-comparing two different rows: :func:`spec` is the schema row the incumbent composition takes, and
-:func:`component` is the constructor the nn tier exposes, and they read the same keywords.
-"""
+"""Shared tiny attention geometry for independent incumbent and component CPU comparisons."""
 
 from __future__ import annotations
 
@@ -14,7 +9,7 @@ from isoexec.schema import Attn, Axis, Mlp, ModelConfig, Placement
 from isoexec.tests.incumbent.attention import Attention as CommonAttention
 from isoexec.tests.incumbent.bindings import reference_table
 
-#: A handle sentinel. These tests never run a collective; a placement only has to CARRY a group.
+#: A handle sentinel. These tests never run a collective; a placement only has to carry a group.
 GROUP = object()
 
 #: The tiny Qwen3.5 text shape (``models/qwen3_5_35b_a3b/config.py::_TINY_TEXT_COMMON``), which is
@@ -106,10 +101,8 @@ def placement(tp: int = 1, rank: int = 0, *, side: str = "trainer") -> Placement
 def mirror_weights(
     left: torch.nn.Module, right: torch.nn.Module, *, seed: int, scales=None, default: float = 1.0
 ) -> None:
-    """Fill both modules with the SAME bf16 values, checking the names line up as it goes.
-
-    ``scales`` and ``default`` exist so a case can place the arithmetic in a chosen exponent range --
-    the underflow case needs the out projection's fp32 partials to land below bf16's subnormals.
+    """Fill both modules with identical values matched by parameter name. Scaling controls the
+    exponent range used by underflow tests.
     """
     gen = torch.Generator().manual_seed(seed)
     scales = scales or {}
@@ -123,11 +116,6 @@ def mirror_weights(
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
-    """The integer view of a tensor's bit pattern.
-
-    Comparison has to happen HERE and not through ``allclose``: ``+0.0 == -0.0`` is true in float
-    and false in bits, ``nan != nan`` is true in float and false in bits, and both are differences a
-    rounding-schedule change produces. An equality that cannot see them cannot police them.
-    """
+    """View tensor bit patterns as integers, preserving signed-zero and NaN payload differences."""
     view = {torch.bfloat16: torch.int16, torch.float16: torch.int16, torch.float32: torch.int32}[t.dtype]
     return t.contiguous().view(view)

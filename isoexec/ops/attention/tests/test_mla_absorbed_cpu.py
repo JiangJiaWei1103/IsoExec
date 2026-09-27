@@ -189,18 +189,8 @@ def test_real_fa3_prefill_decode_chunk_batch_and_poison(heads, provider):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize('heads', [5, 20])
 def test_fa3_decode_graph_replay_with_null_lane(heads):
-    """A graph-captured absorbed decode replays bit-identically when one lane of the batch is empty.
-
-    ``absorbed_kernel`` reaches the PINNED STANDALONE FA3 here (``mla_fa3.flash_attn_paged`` ->
-    ``flash_attn_interface``), so the claim is about that wheel's behaviour under CUDA-graph
-    capture, not about arithmetic this tree owns. Its sibling above asks the same question of the
-    vLLM-shipped FA3 and skips the same way when that wheel is absent.
-
-    The skip NAMES THE CLAIM IT DOES NOT MAKE rather than reading as a pass. ``importorskip``'s
-    reason is printed by ``pytest -rs``, so a run on a host without the wheel is visibly a run that
-    did not check graph replay -- the same rule ``checks/tests/resolver_biteq_gpu.py`` applies to
-    its own unbuildable kernels.
-    """
+    """Require bit-identical graph replay with a null lane using the pinned standalone FA3 wheel.
+    Skip explicitly when that provider is absent; the sibling gate checks vLLM's FA3."""
     pytest.importorskip(
         "flash_attn_interface",
         reason="NOT PROVEN ON THIS HOST: that a graph-captured absorbed-MLA decode with a null "

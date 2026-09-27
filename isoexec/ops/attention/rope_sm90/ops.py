@@ -1,21 +1,6 @@
-"""SM90 RoPE and fused q/k-norm + RoPE: table builder, forward API, autograd.
-
-Numerical recipe ``rope_sm90`` version 1 (full statement in README.md). The recipe is a function of a
-token's own inputs, its absolute position(s) and the model constants only; the execution plan (grid,
-rows per block, units per thread) varies with shape and never changes a bit.
-
-* ``build_table``: fp32 cos/sin rows for positions ``[0, max_positions)``, computed once per model on
-  the device from host-double ``inv_freq`` (device libm double cos/sin, one RN narrowing).
-* ``rope``: in-kernel position lookup (1-D or MRoPE ``[3, T]``), fp32 rotation, one RN narrowing.
-* ``qk_norm_rope``: fp32 balanced-tree sum of squares, ``1/sqrt``, ``(x*inv)*(1+w)``, fp32 rotation,
-  one RN narrowing.
-
-Validation, the execution plan and output allocation live in the C++ entry points (one extension call
-per op). A request the kernels do not schedule (e.g. ``rotary_dim % 4 != 0``, qk ``head_dim`` not in
-{64, 128, 256}) runs the torch transcription of the same recipe (``reference.py``) -- same bits, slower.
-
-Backward kernels are correct fp32 calculus and make no invariance claim.
-"""
+"""SM90 RoPE and fused q/k norm: device-double cos/sin tables rounded to fp32, fp32 RN rotation,
+and one output-dtype round; fused norm adds a balanced sum-of-squares tree and (x*inv)*(1+w).
+Unsupported shapes use the same torch rounding recipe; backward provides numerical gradients without invariance."""
 
 from __future__ import annotations
 
@@ -23,17 +8,14 @@ from dataclasses import dataclass
 
 import torch
 
-# The recipe version is DECLARED in spec.py and imported here, never restated. The import runs in
-# this direction because spec.py must stay import-light -- reading op metadata may not load a
-# kernel -- so it cannot import this module, while this module already depends on the package.
-from . import reference as _ref
-from ._extension import extension
-from .spec import RECIPE_VERSION
+# Read the recipe identity from import-light metadata.
+from isoexec.ops.attention.rope_sm90 import reference as _ref
+from isoexec.ops.attention.rope_sm90._extension import extension
+from isoexec.ops.attention.rope_sm90.spec import RECIPE_VERSION
 
 __all__ = ["RECIPE_VERSION", "RopeTable", "build_table", "qk_norm_rope", "rope"]
 
-# Backward only: weight-gradient partials are accumulated over 2**_GRAD_SHIFT tokens with atomic adds,
-# then summed. H100, T=20480, 4+1 heads: shift 0 -> 0.20 + 0.058 ms, shift 4 -> 0.168 + 0.018 ms.
+# Backward weight-gradient partials use atomic adds over 2**_GRAD_SHIFT tokens, then sum.
 _GRAD_SHIFT = 4
 
 
@@ -62,9 +44,7 @@ def build_table(theta: float, rotary_dim: int, max_positions: int, device, *, mr
     return RopeTable(table, rotary_dim, float(theta), m1, m2)
 
 
-# ---------------------------------------------------------------------------------------------------
 # rope
-# ---------------------------------------------------------------------------------------------------
 def _rope_raw(q, k, positions, tab: RopeTable, in_i: bool, out_i: bool, transpose: bool):
     out = extension().rope(q, k, positions, tab.table, tab.m1, tab.m2, in_i, out_i, transpose, False)
     if out:
@@ -127,9 +107,7 @@ def rope(q: torch.Tensor, k: torch.Tensor | None, positions: torch.Tensor, table
     return _rope_raw(q, k, positions, table, in_i, out_i, False)
 
 
-# ---------------------------------------------------------------------------------------------------
 # fused q/k norm + rope
-# ---------------------------------------------------------------------------------------------------
 def _qk_fwd_raw(q, k, wq, wk, positions, tab, eps, zc, want_inv):
     table = None if tab is None else tab.table
     m1, m2 = (0, 0) if tab is None else (tab.m1, tab.m2)

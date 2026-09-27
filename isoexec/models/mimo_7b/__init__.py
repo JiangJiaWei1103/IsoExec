@@ -1,12 +1,9 @@
-"""MiMo dense decoder model construction and deployment metadata.
-
-Model uses component_config through model_config_from_hf. Existing config_from_hf
-returns schema metadata for published precision, checkpoint vocabulary and build
-coverage. Both paths read the same checkpoint; component tests compare them.
+"""MiMo-7B model construction and deployment metadata. Family-native configuration builds the
+model; schema configuration supplies precision, checkpoint and coverage metadata.
 """
-from .config import import_hf, import_hf_report, config_from_hf
-from .weights import hf_dialect_map, hf_value_transforms
-from ..precision import ForwardPrecision
+from isoexec.models.mimo_7b.config import import_hf, import_hf_report, config_from_hf
+from isoexec.models.mimo_7b.weights import hf_dialect_map, hf_value_transforms
+from isoexec.models.precision import ForwardPrecision
 
 precision_variants = {
     name: {"*": ForwardPrecision(gemm_impl=impl),
@@ -16,8 +13,8 @@ precision_variants = {
 
 
 # Construction uses family-native configuration; schema metadata remains available above.
-from .model import Model
-from .component_config import import_hf as model_config_from_hf
+from isoexec.models.mimo_7b.model import Model
+from isoexec.models.mimo_7b.component_config import import_hf as model_config_from_hf
 
 
 __all__ = ['Model', 'model_config_from_hf', 'config_from_hf', 'import_hf', 'import_hf_report', 'precision_variants', 'hf_dialect_map', 'hf_value_transforms']

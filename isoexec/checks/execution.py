@@ -1,8 +1,6 @@
-"""Canonical, site-specific numerical identities of the bound component tree.
-
-Execution and validation read the same immutable binding. Provider names are
-informational; declared recipe versions and qualified equivalence membership are
-numerical identity. Placement-only byte movements are checked but not compared.
+"""Build site-specific numerical identities from the bindings executed by components. Compare
+recipe versions and qualified equivalence classes while validating placement-only movements
+separately.
 """
 
 from __future__ import annotations
@@ -13,8 +11,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from ..core.registry import ANY, ImplSpec, OneOf, Registry
-from . import Refusal
+from isoexec.core.registry import ANY, ImplSpec, OneOf, Registry
+from isoexec.checks import Refusal
 
 
 class UnregisteredImpl(Refusal):
@@ -41,42 +39,28 @@ class UnfilledSlot(Refusal):
     """A slot of the placed tree is still waiting on a verb somebody owes it."""
 
 
-#: The provider of the plain-torch statement of an op id (``ops/table.py`` names the same string;
-#: it is repeated rather than imported because ``checks/`` must not depend on the ``nn`` tier).
+# The provider of the plain-torch statement of an op id (``ops/table.py`` names the same string;
+# it is repeated rather than imported because ``checks/`` must not depend on the ``nn`` tier).
 REFERENCE_PROVIDER = "ops.reference"
 
-#: The provider of every placement seam a component builds from its ``Placement``
-#: (``nn/_seams.py::PROVIDER``; repeated for the same reason as :data:`REFERENCE_PROVIDER`).
+# The provider of every placement seam a component builds from its ``Placement``
+# (``nn/_seams.py::PROVIDER``; repeated for the same reason as :data:`REFERENCE_PROVIDER`).
 COLLECTIVES_PROVIDER = "ops.collectives"
 
-#: The provider ``nn/_slots.py`` stamps on a slot filled by assigning a bare callable. It exists so
-#: that a substituted op is VISIBLE rather than passing for whatever the resolver would have put
-#: there, and this fold is where that visibility becomes a refusal: a peer comparison whose evidence
-#: includes a stand-in is comparing something other than what will run.
+# Bare callable substitutions carry test provenance and are refused in production comparisons.
 TEST_PROVIDER = "test"
 
-#: The impl id a seam records where the placement asks for NO MOVEMENT at all
-#: (``nn/_seams.py::NO_MOVEMENT``). It is not an impl and the registry declares none for it; see
-#: :func:`_declared`.
+# Identity seams record NO_MOVEMENT without a registry implementation.
 NO_MOVEMENT = "none"
 
-#: Full hashes preserve site-specific numerical evidence in the handshake.
+# Full hashes preserve site-specific numerical evidence in the handshake.
 SITE_DIGEST_HEX = 64
 
 
 @dataclass(frozen=True)
 class Record:
-    """One ``(site, op)`` pair the composition executes, and what executes it.
-
-    ``inputs`` is ``None`` for an OWNED op -- one that some other record's callable also computes at
-    this site. An owned op is not a special case of the fold (it is looked up in the registry like
-    any other pair) but it is a special case of the inputs: the caller supplies them to the OWNER,
-    which is the record that has them, so an owned record states that it has none of its own rather
-    than stating an empty set it would then be judged against.
-
-    ``version`` is ``None`` when the source declares none, which is what ``ops/reference.py``'s
-    plain-torch statements are: recording a fabricated ``1`` for one would make a reference compare
-    equal to a peer's real v1 kernel, which is the one comparison this record exists to fail.
+    """One executed operation at a logical site. Owned operations have inputs=None because their
+    owner supplies settings; reference bindings may have no recipe version.
     """
 
     site: str
@@ -104,14 +88,10 @@ def _owned_impl(resolved: Any, op: str, *, site: str, slot: str) -> str:
 
 
 def records_from_tree(model: Any) -> list[Record]:
-    """Read every executed binding and its explicit fused ownership.
-
-    Required unbound slots refuse admission. Configuration-absent slots are marked
-    explicitly by the component and need no record. If a fused stage repeats an op
-    separately bound at the same site, its implementation must agree with that
-    binding; the standalone binding supplies the numerical inputs.
+    """Read executed bindings and fused ownership, refusing required unfilled slots. Standalone and
+    fused claims for the same site and operation must agree.
     """
-    from ..nn.inspect import resolved_ops, verify_placed
+    from isoexec.nn.inspect import resolved_ops, verify_placed
 
     for site, unfilled in verify_placed(model, required_only=True).items():
         for slot, verb in unfilled.items():
@@ -185,27 +165,8 @@ def _undeclared_pair(registry: Registry, record: Record) -> bool:
 
 
 def _declared(registry: Registry, record: Record) -> ImplSpec | None:
-    """This record's declaration, or ``None`` where the registry deliberately has none.
-
-    TWO admissions, each narrow, each for a different reason.
-
-    ``ops/reference.py`` states every op id in plain torch under impl ids like ``ref.attention``
-    that no ``ops/*/spec.py`` declares, and that absence is the point: a reference is readable eager
-    torch, not a kernel anyone proved anything about, and declaring it would put it in the same
-    vocabulary as the kernels it is a reference FOR. So a record from that provider is admitted with
-    no declaration behind it and takes the singleton twin class, which can never compare equal to a
-    peer's real kernel.
-
-    :data:`NO_MOVEMENT` is not an impl id at all. It is what a seam records where the placement asks
-    for no movement -- the identity, filled rather than left empty so that "no seam here" is a
-    statement a peer can read instead of an absence it has to guess at. There is no kernel to look
-    up and there must not be one: a registry entry for "moved nothing" would give it a twin class in
-    the same vocabulary as the collectives that do move bytes. It takes the singleton class
-    ``"{op}:none"``, so an identity can never fold equal to a movement.
-
-    Every other provider refuses, because an impl id with no declaration has no twin class and no
-    battery. Note what neither of the two admits: a pair the registry DOES declare is judged normally
-    whatever the provider, so the admissions cover the missing declaration and never the caller.
+    """Resolve a registry declaration. Undeclared reference bindings and no-movement seams retain
+    singleton identities; all other undeclared bindings refuse admission.
     """
     if record.impl == NO_MOVEMENT:
         return None
@@ -258,16 +219,8 @@ def _undeclared_inputs(record: Record) -> dict[str, Any]:
     return {key: _plain(record.inputs[key], where=f"{record.op}:{record.impl}.{key}") for key in sorted(record.inputs)}
 
 
-#: Exclude trainer-only byte movements from the numerical execution digest.
-#:
-#: The two sequence-parallel seams belong here for the same reason as the other three, and the
-#: reason is the deployment: SP is a trainer-side LAYOUT of the residual stream -- each rank holds a
-#: token chunk, the mixture gathers the full stream because its weights are replicated, and the
-#: scatter hands the chunk back -- chosen for memory and not for arithmetic. A trainer that turns it
-#: on must stay bitwise equal to the engine it is compared against, which holds the whole stream and
-#: runs neither seam; putting either op in the shared digest would rotate it the moment SP is
-#: enabled and refuse every engine in the fleet. The DEGREES themselves are still compared, by
-#: ``checks/topology.py``, which judges ``sp`` per side against the qualified envelope.
+# Exclude placement-only byte movement from the numerical digest. Topology checks still validate
+# each side’s parallel degrees.
 PLACEMENT_SCOPED: frozenset[str] = frozenset(
     {
         "collectives.tp_copy",
@@ -368,7 +321,7 @@ def _digest(doc: Any) -> str:
 
 def _registry(registry: Registry | None) -> Registry:
     if registry is None:
-        from ..core.registry_build import build_registry
+        from isoexec.core.registry_build import build_registry
 
         return build_registry()
     return registry
@@ -418,12 +371,7 @@ def diff_per_op(local: Mapping[str, str], peer: Mapping[str, str]) -> str:
 
 
 def diff_per_site(local: Mapping[str, str], peer: Mapping[str, str]) -> str:
-    """A human sentence naming the sites two :func:`per_site_digests` maps disagree about.
-
-    The other half of :func:`diff_per_op`'s answer, in the same three-way shape: that one says which
-    op, this one says where. A site only one side reports is not automatically wrong -- a pipeline
-    peer holds a different stretch of the model -- which is why it is named rather than counted.
-    """
+    """Report numerical identity differences by logical site and operation."""
     if not local or not peer:
         return "neither side reported a per-site breakdown"
     both, only_local, only_peer = _three_way(local, peer)
@@ -444,14 +392,7 @@ def execution_digest(source: Sequence[Record], precision: Mapping[str, Any], reg
 
 
 def check_inputs(source: Sequence[Record], registry: Registry) -> None:
-    """Install-time: every declared input is supplied, and supplied inside the impl's domain.
-
-    Owned ops are checked too: an owned record names an ``(op, impl)`` pair the registry must
-    declare, and an owned impl that does not exist is a claim about a kernel nothing can say
-    anything about. What this adds over the digest's own fold is the DOMAIN: the digest hashes the
-    value a caller supplied, and this judges it, here, where the host is still installing rather
-    than at the seam where the peer is waiting.
-    """
+    """Validate each bound implementation and its declared input domains."""
     for record in source:
         if record.provider == TEST_PROVIDER:
             raise SubstitutedImpl(

@@ -1,24 +1,5 @@
-"""PROOF 2 (L0, CPU): ``nn.MoE`` and the incumbent mixture are BITWISE the same forward.
-
-Both tiers resolve the same plain-torch references -- on a non-accelerator host that is the only
-thing either can run -- so what is under test is the COMPOSITION: the order of the five stages, the
-fp32 router GEMM and its exact upcast of a bf16 activation, which spec the routing mechanics are
-handed, whether the routed probabilities are applied before or after the expert fc2, and what the
-combine folds and in which order. A rounding-schedule change hides in exactly those places and in
-nothing a shape assertion would catch.
-
-The comparison is on BIT PATTERNS, not ``allclose``. The last case plants a NaN in one packed
-sequence and drives every expert's fc2 into bf16 underflow, so the fp32 output carries NaN lanes
-and both signed zeros; an equality that could not tell ``-0.0`` from ``+0.0``, or one NaN from
-another, would pass that case while agreeing about nothing. The lane counts are asserted and
-printed, so the case cannot go quietly vacuous if the scales stop underflowing.
-
-Why signed zero is reachable at all here, and therefore worth policing: the routed terms leave the
-expert fc2 as a bf16 GEMM output, and a bf16 round KEEPS THE SIGN of a value that underflows. Two
-negative terms then sum to ``-0.0`` in the combine's fp32 accumulator, while one of each sums to
-``+0.0``. The combine's fold order is exactly what decides which -- the property ``ops/moe/spec.py``
-pins and the EP proof exists to defend -- so a comparison that reads floats would be blind to the
-one difference this op's contract is about.
+"""Bitwise mixture parity against the independent reference composition. Underflow exercises the
+signed-zero effects of ordered expert accumulation.
 """
 
 from __future__ import annotations
@@ -31,9 +12,9 @@ import torch
 from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
 
-from . import _moe_fixtures as F
+from isoexec.nn.tests import _moe_fixtures as F
 
-#: Two packed sequences of 4 and 5 tokens -- the trainer's packing IS the engine's prefill.
+#: Two packed sequences of 4 and 5 tokens -- the trainer's packing is the engine's prefill.
 CU_SEQLENS = (0, 4, 9)
 
 
@@ -98,12 +79,8 @@ def test_the_bit_comparator_sees_what_allclose_cannot():
 
 
 def test_signed_zeros_and_nans_agree_bit_for_bit(capsys):
-    """Every expert fc2 underflows bf16 with a NaN planted upstream, so both zero signs appear.
-
-    ``down`` (routed and shared alike) is scaled so the fc2 GEMM's bf16 output lands below the
-    smallest subnormal. The round keeps the SIGN, the fp32 combine sums ``k`` of them, and whether
-    a lane ends ``-0.0`` or ``+0.0`` is decided by the signs the fold saw -- which is the whole
-    reason this comparison reads integers.
+    """Use integer views to compare NaN payloads and signed zeros; assert those lanes are present
+    so the case is nonvacuous.
     """
     mlp = F.spec()
     left, right, _, _ = _run(

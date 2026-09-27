@@ -3,6 +3,6 @@
 Importing this package does not build the extension; the first kernel call does.
 """
 
-from .ops import RECIPE_VERSION, RopeTable, build_table, qk_norm_rope, rope
+from isoexec.ops.attention.rope_sm90.ops import RECIPE_VERSION, RopeTable, build_table, qk_norm_rope, rope
 
 __all__ = ["RECIPE_VERSION", "RopeTable", "build_table", "qk_norm_rope", "rope"]

@@ -74,13 +74,9 @@ def test_auxiliary_weight_allowlist_is_closed():
             hf_key_to_logical(key, dmap)
 
 def _decoder_logits_vs_hf_qwen2(base_table):
-    """``(ours, hf)`` logits for the same tiny MiMo decoder, ours composed over ``base_table``.
-
-    ONE harness for both cases below, so the only difference between them is the leaf dtype: the
-    config, the seed, the weight transfer and the token ids are shared, and a divergence therefore
-    has exactly one cause. Everything except the leaf plan is fp32 -- the HF side is an fp32 model
-    and ours is ``.float()`` -- so the bf16 arm isolates the leaf rounding rather than mixing it
-    with a bf16 forward.
+    """Return composed and independent HF Qwen2 logits with identical config, seed, weights and
+    tokens. All arithmetic is fp32 except the selected leaf dtype, isolating leaf-rounding
+    effects.
     """
     import torch
     from transformers import Qwen2Config, Qwen2ForCausalLM
@@ -115,15 +111,8 @@ def _decoder_logits_vs_hf_qwen2(base_table):
 
 
 def test_decoder_matches_independent_hf_qwen2_reference():
-    """THE ARITHMETIC IS RIGHT: MiMo's released remote code inherits the ordinary Qwen2 decoder
-    unchanged, so our composition and an independent HF Qwen2 must agree to fp32 round-off.
-
-    fp32 LEAVES, deliberately. This case asks an ALGEBRAIC question of an fp32 HF model at a 2e-6
-    tolerance, and the production leaf plan rounds every row-parallel leaf partial to bf16
-    (``collectives.row_parallel``, o_proj and fc2) -- a real part of the contract, and a rounding
-    this comparison is not about. Stating the same fixed 8-leaf tree with fp32 leaves keeps the op
-    id and the tree and removes only that. The size of what it removes is not left to a comment:
-    the test below measures it on the DEFAULT table, which is the composition every other test uses.
+    """Compare the MiMo decoder with independent HF Qwen2 at 2e-6 using fp32 leaves. This checks
+    algebra while the next case measures production bf16 leaf rounding.
     """
     import torch
     from isoexec.tests.incumbent.bindings import reference_table
@@ -132,21 +121,9 @@ def test_decoder_matches_independent_hf_qwen2_reference():
 
 
 def test_production_leaf_rounding_perturbs_the_decoder_by_one_bf16_round():
-    """THE PRODUCTION COMPOSITION'S LEAF ROUNDING IS THE SIZE WE BELIEVE, measured against the same
-    independent oracle, on ``reference_table()`` exactly as every other test builds it.
-
-    Without this case the only independent check of the reference decoder would run on a
-    composition nothing ships, and the bf16 leaf rounding -- which every other reference test does
-    carry -- would be unmeasured against anything outside this repo.
-
-    The band, and why it is a band. The leaf tree sums eight fp32 partials and narrows each to bf16
-    before folding, at o_proj and fc2 of both layers. bf16 carries 8 mantissa bits, so one narrowing
-    is a relative perturbation of up to 2**-9 = 2.0e-3; the logits here reach 0.312, which puts a
-    single round at ~6e-4 absolute, and the measured worst case is 4.9e-4. An UPPER bound alone
-    would pass if the rounding silently stopped happening, so the lower bound is the half that keeps
-    this a measurement: below 1e-4 the leaves are no longer being narrowed and the leaf plan is not
-    what the composition says it is. Neither bound is a tolerance to widen -- a value outside them
-    means the leaf plan changed, and the thing to do is find out why.
+    """Measure production eight-leaf bf16 rounding against the same HF oracle. The expected error
+    band includes the observed 4.9e-4 maximum; its 1e-4 lower bound detects accidentally omitted
+    leaf rounding, while the upper bound limits its magnitude.
     """
     import torch
     from isoexec.tests.incumbent.bindings import reference_table

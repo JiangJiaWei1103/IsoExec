@@ -1,29 +1,6 @@
-"""The scheduled re-diff for the vendored output gate. THIS is the trigger kernel-ownership.md §4 asks for.
-
-OWNER: the IsoExec numerics owner (whoever owns `ops/attention/spec.py`'s `attention.gate`
-declarations). TRIGGER: every CI run of the isoexec suite, and therefore every `pinned-wheels/` bump.
-
-Four comparisons, and all four have to agree:
-
-  1. THE COPY IS STILL A COPY -- re-hash `_McoreAttention._apply_output_gate` out of
-     `attention_gate.py` and compare with `_VENDORED_FROM["symbols"]`.
-  2. UPSTREAM HAS NOT MOVED -- re-slice `Attention._apply_output_gate` out of whatever
-     megatron-core is installed and compare with the same recorded digest. The two slices are
-     compared at the SAME indentation, which is why the vendored copy is held on a shim class
-     instead of being lifted to module level.
-  3. THE ONE SUBSTITUTION IS STILL FAITHFUL -- `jit_fuser`. Upstream picks it in
-     `megatron/core/jit.py`; the exact statement it picks it with is pinned by text, and the object
-     mcore actually resolved to is compared with ours by identity when megatron is importable.
-  4. THE DECORATION IS LOAD-BEARING AND STILL APPLIED -- the vendored method must not be a plain
-     function. This is the check that would have caught the mistake this vendoring nearly made:
-     an undecorated transcription is a DIFFERENT rounding schedule (see the module docstring's
-     measurement), and nothing else in the suite would have said so except the GPU bitwise gate.
-
-CPU-only. Skips -- does not pass -- when megatron-core is absent. Checks 1 and 4 always run.
-
-The slicer, the pytest shim and the script runner are in ``ops/tests/_vendor_rediff.py``, shared
-with the ``mm`` and rope re-diffs: two sides sliced differently compare nothing.
-"""
+"""Check the vendored gate's digest, upstream source, jit_fuser substitution and compile decoration.
+The IsoExec numerics owner maintains this CI/wheel-bump re-diff; local hash and decoration checks always run,
+while upstream checks skip when Megatron is absent."""
 
 from __future__ import annotations
 
@@ -84,9 +61,7 @@ def test_the_decoration_is_still_applied():
 
 def test_upstream_has_not_moved_under_the_vendored_copy():
     try:
-        # Static, not `importlib.import_module(UPSTREAM_MODULE)`: a dynamic name built from a
-        # variable is invisible to checks/lint.py, and a runtime binding the ledger cannot
-        # see is the failure the ledger exists to prevent (§22.3).
+    # Keep the upstream import static so checks/lint.py can record it.
         from megatron.core.transformer import attention as upstream
     except Exception as e:  # noqa: BLE001
         skip_without("megatron-core", e)

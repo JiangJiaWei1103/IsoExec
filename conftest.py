@@ -1,14 +1,5 @@
-"""Session-wide collection behaviour. Small on purpose: this file is read before everything else.
-
-Its only job is to make an UNRUN GPU battery impossible to scroll past. Roughly two dozen batteries
-are separate processes rather than pytest modules (see ``isoexec/checks/tests/test_gpu_batteries.py``
-for why they must be), and on a CPU box each one skips. A skip line in pytest's dot output is
-indistinguishable from a pass, and that mistake has already been made twice in this tree -- so the
-skips are collected and reprinted at the end under a heading that says what went unwitnessed, on
-every run, without needing ``-rs``.
-
-Setting ``ISOEXEC_GPU_BATTERIES=required`` makes those skips hard failures instead; a GPU CI lane
-should set it.
+"""Report unrun GPU batteries at session end. ISOEXEC_GPU_BATTERIES=required turns skips into
+failures.
 """
 
 from __future__ import annotations

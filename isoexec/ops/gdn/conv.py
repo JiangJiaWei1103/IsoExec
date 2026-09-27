@@ -1,12 +1,7 @@
-"""Architecture-neutral conv API; importing the facade does not load kernel providers.
+"""Architecture-neutral short-convolution API with lazy kernel providers.
+The GDN family owns its configuration and the conv dispatch entry selects the kernel package."""
 
-The conv lives under ``ops/gdn/`` because ``conv.short``'s configuration facts are the GDN
-row's: the engine's ``gdn.core`` binding ``owns`` it and ``conv_sm90/integration.install``
-rebinds ``gdn_sm90``'s own call sites. ``_dispatch`` still keeps a ``conv`` SEAM row, since a
-seam names one kernel package per arch and gdn ships two.
-"""
-
-from .._dispatch import facade as _facade
+from isoexec.ops._dispatch import facade as _facade
 
 _EXPORTS = {
     "RECIPE_VERSION": ("ops", "RECIPE_VERSION"),

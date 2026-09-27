@@ -1,31 +1,5 @@
-"""The A19 reference oracle must not need the runtimes it arbitrates. Enforced, not observed.
-
-kernel-ownership.md §3.2: *"The reference oracle depends on both things it arbitrates.
-`isoexec/runtimes/eager/host.py` cannot start without megatron-core and vLLM importable. The A19
-oracle should be the one host with no runtime dependency at all."* §6's acceptance: *"The eager
-reference host imports torch and our tree only."*
-
-The megatron half of that is true as of kernel-ownership §5 step 5, and this test is what keeps it
-true. It is worth an enforced test rather than a note because of HOW the dependency used to be
-spelled: two FUNCTION-LOCAL imports inside the `rope.apply` and `attention.gate` bindings
-(`host.py:292` and `:355`). Import-time checks saw nothing -- the host imported clean, built its
-table clean, and only discovered megatron on the FIRST FORWARD, in a process that had already
-claimed to be up. So this test does not merely import the host: it builds the op table and CALLS
-both bindings, with `megatron` made un-importable for the duration.
-
-The vLLM half closed in two steps. v4 M1 vendored `mm`: `matmul_persistent` is read off
-`ops/mm/mm_batch_invariant.py`, not off vLLM. The perf2 track vendored the last one, the router's
-fp32 `softmax_batch_invariant`, into that same file -- it used to be reached through a forwarder in
-`ops/moe/moe_sm90/moe_batch_invariant.py` that imported vLLM lazily, which is exactly the shape of borrow
-this test's STATIC assertion cannot see. So the assertion below stays the positive one (no `vllm`
-import anywhere under `runtimes/eager/`), and the dynamic claim it could never make --
-"the oracle BUILDS AND RUNS in a process where vLLM is unimportable" -- is now made by
-`ops/mm/tests/test_softmax_vendor_no_vllm_cpu.py`, which runs the router path in a subprocess with
-`sys.modules["vllm"] = None`. (`install_trainer_kernels` still reaches vLLM for the process-wide
-aten overrides; that is a separate install the oracle does not need to route through.)
-
-CPU-only, no GPU, no runtime installed. It passes in the dev venv precisely BECAUSE megatron is
-absent there.
+"""Check eager reference bindings run without Megatron and import no engine runtime. Static checks
+cover eager modules; the separate softmax vendor test exercises the no-vLLM runtime path.
 """
 
 from __future__ import annotations
@@ -41,7 +15,7 @@ ROT = 16
 HEAD_DIM = 64
 
 
-# The oracle is the REFERENCE composition -- what a host with no accelerator resolves to -- so
+# The oracle is the reference composition -- what a host with no accelerator resolves to -- so
 # this file asserts the same bindings on a GPU node as in the dev venv.
 from isoexec.ops.tests._arch_pin import _reference_composition  # noqa: F401  (autouse here)
 
@@ -77,7 +51,7 @@ def _freqs(T: int, rot: int) -> torch.Tensor:
 
 
 def test_rope_and_gate_bindings_run_without_megatron():
-    """Build the table AND call both bindings with megatron refused."""
+    """Build the table and call both bindings with megatron refused."""
     cfg = tiny_configs()["tiny_moe"]
     with _RefuseMegatron():
         table = trainer_op_table(cfg)
@@ -96,12 +70,7 @@ def test_rope_and_gate_bindings_run_without_megatron():
 
 
 def test_the_two_bindings_resolve_into_our_tree():
-    """A binding that still pointed at megatron would pass the call test if megatron were installed.
-
-    So the provenance of the callable is asserted separately, and it is the impl id that travels
-    into the manifest: `OpBinding.impl_id` is the string `record_installs` attests, which is why the
-    rename from `mcore_output_gate_fp32` was a digest bump rather than a cosmetic edit.
-    """
+    """Require callable provenance and implementation IDs from this repository."""
     table = trainer_op_table(tiny_configs()["tiny_moe"])
     rope, gate = table["rope.apply"], table["attention.gate"]
     assert rope.fn.__module__.endswith("ops.attention.rope_sm90.rope_reference")
@@ -111,10 +80,8 @@ def test_the_two_bindings_resolve_into_our_tree():
 
 
 def test_host_module_source_names_no_megatron_import():
-    """Static backstop for the dynamic test: no `import megatron` survives anywhere in host.py.
-
-    The call test only exercises the paths it calls. This one reads the file, so a megatron import
-    added to a binding no test happens to call still fails.
+    """Reject Megatron imports statically, including paths the dynamic binding tests do not
+    execute.
     """
     import ast
     import pathlib
@@ -132,12 +99,7 @@ def test_host_module_source_names_no_megatron_import():
 
 
 def test_no_file_under_runtimes_eager_imports_vllm():
-    """kernel-ownership.md §6's second acceptance line, as an assertion.
-
-    Whole-directory rather than host.py alone: the previous version of this test watched one file,
-    and a new binding in a sibling module would have walked straight past it. AST rather than grep,
-    so a name inside a string or a comment cannot fail it and a real import cannot hide from it.
-    """
+    """Check AST imports across the entire eager package for vLLM dependencies."""
     import ast
     import pathlib
 

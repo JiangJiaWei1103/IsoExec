@@ -44,8 +44,6 @@ def vllm(*, tp=1, pp=1, dp=1, pcp=1, dcp=1, expert_parallel=False, isoexec=None)
 
 
 def test_every_admitted_row_names_the_gate_that_proved_it():
-    # ADMITTED is COMPUTED (`_rows(...) + _etp_rows(...)`), so "shrinks to empty" is a live path,
-    # and two empty tables compare equal while `all()` over nothing is True.
     assert ADMITTED, "no admitted topology row; this proof has no subject"
     assert set(ADMITTED) == set(TOPOLOGY_PROOFS)
     assert all(TOPOLOGY_PROOFS[row] for row in ADMITTED)
@@ -110,18 +108,12 @@ def test_vllm_topology_comes_from_the_resolved_parallel_config():
     check_topology(topology)
 
 
-# The graduated shapes. Every one is five identical steps -- build the source, resolve it, check
-# the envelope, admit it with no qualification flag, read back the campaign case that admitted it
-# -- so they are one table and one body. The case id in each key IS the citation: it is how a
-# reader finds the run whose evidence graduated the shape, and it is the only place that run is
-# named.
+# Qualified topology cases, keyed by the campaign evidence that admitted each shape.
 GRADUATED = {
     # host, source, expected envelope, sp, the campaign cases whose evidence admitted it
     "vllm-tp2xpp2-C5-C7": ("vllm", dict(vllm_config=vllm(tp=2, pp=2)), ("vllm", "sm90", 2, 1, 1, 2, 1), False, ("C5", "C7")),
     "vllm-pp2-alone-I05": ("vllm", dict(vllm_config=vllm(pp=2)), ("vllm", "sm90", 1, 1, 1, 2, 1), False, ("I05",)),
-    # The engine's EP is IsoExec's own dispatch over vLLM's EP group with vLLM's own switch OFF, so
-    # the degree travels in additional_config["isoexec"]["engine_ep"]. Reading only
-    # `enable_expert_parallel` would attest EP=1 and walk straight past these rows.
+    # IsoExec EP uses additional_config while vLLM’s native expert-parallel switch stays off.
     "vllm-tp1xdp2xep2-engine-owned-I06": (
         "vllm", dict(vllm_config=vllm(dp=2, isoexec={"engine_ep": 2})), ("vllm", "sm90", 1, 2, 1, 1, 1), False,
         ("I06", "C17"),
@@ -156,12 +148,11 @@ def test_a_graduated_shape_resolves_its_envelope_and_names_the_run_that_proved_i
     assert check_topology(topology) is topology, "a graduated row needs no qualification flag"
     proofs = TOPOLOGY_PROOFS_SP if sp else TOPOLOGY_PROOFS
     assert proofs[envelope] == tuple(CAMPAIGN + c for c in cases)
-    # One table answers for a shape, never two: a row that graduated is no longer qualifying.
     assert envelope + (sp,) not in QUALIFYING
 
 
-#: Degrees beyond every proved shape. Refused with the qualification flag ON, which is the point:
-#: the flag admits the rows somebody is qualifying, not everything past the envelope.
+# Degrees beyond every proved shape. Refused with the qualification flag ON, which is the point:
+# the flag admits the rows somebody is qualifying, not everything past the envelope.
 BEYOND_THE_ENVELOPE = {
     "vllm-tp2xpp4": ("vllm", dict(vllm_config=vllm(tp=2, pp=4))),
     "vllm-tp4xdp2xep8": ("vllm", dict(vllm_config=vllm(tp=4, dp=2, isoexec={"engine_ep": 8}))),
@@ -187,7 +178,6 @@ def test_inference_cp_is_refused_instead_of_being_reported_as_cp_one(tp, pcp, dc
 @pytest.mark.parametrize("tp", [1, 2])
 def test_no_inference_cp_row_can_be_enabled_by_the_qualification_switch(tp):
     rows = [*ADMITTED, *ADMITTED_SP, *(row[:-1] for row in QUALIFYING)]
-    # "no vllm row carries cp != 1" is free if there are no vllm rows at all.
     assert [row for row in rows if row[0] == "vllm"], "no vllm row in any table; nothing to refuse"
     assert not [row for row in rows if row[0] == "vllm" and row[6] != 1]
     with pytest.raises(Refusal):
@@ -215,12 +205,12 @@ def test_the_placement_seam_defaults_the_axes_it_does_not_carry_yet():
 def test_sequence_parallelism_is_its_own_admission_dimension():
     """A TP row proved with the replicated residual stream does not admit the sequence-sharded one."""
     plain = resolved_topology("megatron", arch="sm90", placement=_PartialPlacement())
-    assert plain.sp is False and check_topology(plain) is plain  # (2,1,1,1,1) is an admitted TP row
+    assert plain.sp is False and check_topology(plain) is plain
 
     # TP=8 + SP: no run has proved the sequence-sharded stream at this degree.
     sp = resolved_topology("megatron", arch="sm90", placement=axes(tp=8, ep=1, etp=8, dp=1, sp=True))
     assert sp.sp is True and sp.envelope == ("megatron", "sm90", 8, 1, 8, 1, 1)
-    assert sp.envelope in ADMITTED  # ... the same envelope IS admitted without SP
+    assert sp.envelope in ADMITTED
     with pytest.raises(Refusal, match="WITH sequence parallelism"):
         check_topology(sp)
     # only the framework-free placement can state it
@@ -240,8 +230,6 @@ def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualificatio
 def test_graduated_rows_carry_their_evidence_and_left_the_qualifying_table():
     """A campaign row graduates WITH the evidence ID of the attempt that passed, and a graduated
     row is no longer a qualifying one (one table answers for a shape, never two)."""
-    # `ADMITTED_SP = frozenset(TOPOLOGY_PROOFS_SP)`, so the equality is near-tautological and the
-    # `all()` is True on an empty mapping; the content is what has to be there.
     assert TOPOLOGY_PROOFS_SP, "no SP topology proof; this proof has no subject"
     assert set(ADMITTED_SP) == set(TOPOLOGY_PROOFS_SP) and all(TOPOLOGY_PROOFS_SP.values())
     campaign = [

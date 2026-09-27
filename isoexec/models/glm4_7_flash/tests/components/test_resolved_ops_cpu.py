@@ -1,17 +1,5 @@
-"""The op census this folder does NOT author, and what an MLA row resolves.
-
-The driver and the shared census cases are :mod:`isoexec.models.tests._ported_resolution`.
-
-WHAT AN MLA ROW OWNS THAT A GQA ROW DOES NOT
-============================================
-
-``attention.core.mla`` rather than ``attention.core.gqa``, and ``norms.mla`` for the two latent
-norms -- twice, under one op id, because the two normalize different widths and ``norms.mla``
-SELECTS on the width. And what it does NOT own: no ``norms.qk`` (an MLA row has no per-head q/k
-gamma), no ``attention.gate``, and no ``collectives.all_gather`` (the latent stream is replicated,
-so there is no fraction of a head to reassemble). Each of those absences is asserted, because "the
-census reaches nothing this composition is missing" would be satisfied by a composition that owned
-far too much.
+"""CPU checks of resolved operation ownership and deferred engine slots for GLM-4.7-Flash.
+Plain-gamma latent norms, interleaved rotary lanes and selection-only router bias are preserved.
 """
 
 from __future__ import annotations
@@ -34,7 +22,7 @@ from isoexec.models.tests._ported_resolution import (  # noqa: F401  (the cases 
 from isoexec.nn import LatentAttention
 from isoexec.nn import inventory, place, resolved_ops, verify_placed
 
-from . import _fixtures as F
+from isoexec.models.glm4_7_flash.tests.components import _fixtures as F
 
 FIXTURES = F
 MODEL = Model
@@ -43,7 +31,7 @@ CENSUS_REACHES = ("attention.core.mla", "norms.mla", "mlp.act", "moe.route_mecha
 #: Named in the case below instead, which asserts them against both mechanisms at once.
 CENSUS_ABSENT = ()
 
-#: FOUR here: the mixture contributes the sequence-parallel pair, and there is no
+#: four here: the mixture contributes the sequence-parallel pair, and there is no
 #: ``collectives.all_gather`` because no GLM row splits a key/value head -- the latent stream is
 #: replicated on every rank.
 WALK_ADDS = (
@@ -65,12 +53,8 @@ def test_the_ops_an_mla_row_does_not_reach_are_absent_from_both_sides():
 
 
 def test_the_two_latent_norms_resolve_separately_at_their_own_widths():
-    """The one slot-set decision this component makes that ``isoexec.nn.Attention`` does not.
-
-    ``norms.mla`` selects on the normalized WIDTH, and an MLA row normalizes two different ones --
-    the query rank and the kv rank. A single slot would be checked against one of them and, on an
-    arch that serves exactly one, would bind a kernel with no forward for the other. So there are
-    two slots under one op id, and the record shows both.
+    """Resolve query and KV latent norms at their own widths rather than sharing one width-specific
+    binding.
     """
     model = F.component(F.tiny_hf())
     mixer = model.lm.layers[0].mixer
@@ -85,12 +69,8 @@ def test_the_two_latent_norms_resolve_separately_at_their_own_widths():
 
 
 def test_the_plain_gamma_convention_is_recorded_on_every_norm_the_model_resolved():
-    """The convention is an INPUT of the resolution, not only a check that passed.
-
-    Two peers that each hold a self-consistent gamma under DIFFERENT conventions each pass their own
-    local check and disagree by a factor the weights do not carry, so the value has to reach the
-    record a peer reads. Every norm site of this model records ``rms`` -- the five decoder gammas
-    and the four latent ones alike.
+    """Every plain-gamma norm must record rms as an input so peer comparison can detect convention
+    differences.
     """
     ops = resolved_ops(F.component(F.tiny_hf()))
     rms = {site: slots["norm"] for site, slots in ops.items() if "norm" in slots}
@@ -108,14 +88,7 @@ def test_the_plain_gamma_convention_is_recorded_on_every_norm_the_model_resolved
 
 
 def test_the_rotary_lane_order_is_model_identity_and_not_a_resolution_selector():
-    """Where the lane order lives, and why it is not among the rope resolution's facts.
-
-    The gather that turns adjacent ``(real, imag)`` pairs into rotate-half coordinates runs BEFORE
-    the rotation, so what ``rope.apply`` is asked for is rotate-half whatever the checkpoint stores
-    -- which is also why the attention family's resolver accepts ``style`` and would refuse an
-    unknown selector. The lane order reaches model identity through the component's ``facts()``,
-    the record the config hash reads, exactly as the incumbent carries it on ``schema.MLA``.
-    """
+    """Record checkpoint lane order in model facts while resolving the same rotate-half kernel."""
     model = F.component(F.tiny_hf())
     mixer = model.lm.layers[0].mixer
     rope = resolved_ops(model)["lm.layers.0.mixer"]["rope"]
@@ -132,21 +105,16 @@ def test_the_rotary_lane_order_is_model_identity_and_not_a_resolution_selector()
 
 
 def test_a_trainer_at_tp1_leaves_only_the_mixture_seam_it_does_not_need():
-    """``verify_placed`` names every unfilled slot and the verb that fills it.
-
-    At TP=1 on a trainer the only entry is a statement that nothing fills it -- the shared expert's
-    fc2 tree, which its own kernel owns at this degree. An unplaced component or a forgotten host
-    stage would show up here as a verb instead, before the forward.
-    """
+    """At TP=1, only configuration-absent or unnecessary mixture slots remain unfilled."""
     waiting = {site: slots for site, slots in verify_placed(F.component(F.tiny_hf())).items() if slots}
     assert {slot for slots in waiting.values() for slot in slots} == {"shared_row_parallel"}
     assert all(verb.startswith("nothing does:") for slots in waiting.values() for verb in slots.values())
-    # The DENSE row has no mixture and therefore no such slot at all.
+    # The dense row has no mixture and therefore no such slot at all.
     assert "lm.layers.0.mlp" not in waiting
 
 
 def test_an_engine_leaves_exactly_the_cache_bearing_cores_for_attach_core():
-    """Every GLM row is an MLA row, so every row waits on exactly ONE core and on nothing else --
+    """Every GLM row is an MLA row, so every row waits on exactly one core and on nothing else --
     there is no convolution state and no second cache-bearing stage anywhere in this model."""
     model = F.component(F.tiny_hf(), device="meta", side="engine")
     waiting = engine_waiting(model)
@@ -170,13 +138,13 @@ def test_the_latent_cache_this_row_declares_is_the_one_the_incumbent_declares():
     assert got == want
     (kv,) = got["lm.layers.0"]
     assert (kv.name, kv.granularity, kv.dtype) == ("kv_latent", "per_token", "bf16")
-    assert kv.shape == (512 + 64,)  # [c_kv | k_pe] as ONE entry, not a key and a value
+    assert kv.shape == (512 + 64,)  # [c_kv | k_pe] as one entry, not a key and a value
 
 
 def test_a_trainer_records_no_test_provider_anywhere_in_the_composition():
-    """It matters more here than in the other ported folders: the mixer is a component this tier
-    does not ship, so if anything in this port were going to reach for a bare callable it would be
-    that module. Every slot it holds is a ``BoundOp`` the tier's own resolver built."""
+    """All resolved stages must carry provider provenance rather than fixture-callable
+    substitutions.
+    """
     model = F.component(F.tiny_hf())
     assert_no_test_provider(model)
     mixer = resolved_ops(model)["lm.layers.0.mixer"]
@@ -188,13 +156,7 @@ def test_a_trainer_records_no_test_provider_anywhere_in_the_composition():
 
 
 def test_the_mixer_is_a_component_and_the_walk_places_it_like_any_other():
-    """The out-of-tier component, checked against the tier's own contract rather than described.
-
-    ``place`` calls ``apply_placement`` on anything that IS a ``Component``; ``inventory`` refuses a
-    module that holds parameters and declares no ``tensor_axes``; ``resolved_ops`` refuses one that
-    was never placed. This asserts the mixer passes all three -- which is what "written to the tier's
-    component contract" means, and what makes moving the file to ``isoexec/nn/mla.py`` a move.
-    """
+    """The ordinary placement walk reaches the MLA mixer and records its own site."""
     from isoexec.nn import Component
 
     model = Model(F.configs(F.tiny_hf())[0], device="meta")
@@ -209,27 +171,14 @@ def test_the_mixer_is_a_component_and_the_walk_places_it_like_any_other():
 
 
 def test_the_mixer_narrows_its_head_count_at_tp_and_refuses_a_fractional_shard():
-    """The activation geometry this component owns, and the one placement it will not take.
-
-    ``q_up`` and ``kv_up`` split by WHOLE query heads, so at ``tp`` this rank's up projections
-    produce ``heads // tp`` of them and the per-head views must say so -- which is why the local
-    count is derived here and not in the sharder, exactly as ``isoexec/nn/attention.py`` argues for
-    its own kv granule. A ``tp`` that does not divide the head count has no absorbed core at all, so
-    it refuses by name rather than producing a view error three stages later.
-
-    Note what is NOT here: a below-granule policy. The latent key/value stream is replicated, so no
-    rank ever holds a fraction of a head and there is nothing to gather back together.
-    """
+    """MLA up projections use heads // TP; reject layouts that cannot assign whole heads."""
     from isoexec.nn.component import PlacementError
 
     cfg = F.configs(F.tiny_hf())[0]
-    # The MIXER subtree alone, at its own FQN. The whole model does not place at tp>1 on the
-    # reference arm -- ``ops/reference.py``'s shared-expert binding exposes no ``row_parallel``
-    # seam, which ``isoexec/nn/_seams.bind_seam`` refuses by name -- and that is the mixture's
-    # limitation, not this row's. Placing the subtree keeps the case about the thing it names.
+    # Place only the MLA subtree: the reference shared expert lacks a TP row_parallel seam.
     mixer = build_mixer(cfg, device="meta")
     place(mixer, F.placement(tp=2), prefix="lm.layers.0.mixer", op_table=OpTable(mode="reference"))
-    assert mixer.heads_local == 1 and mixer.heads == 2  # the GLOBAL count is untouched
+    assert mixer.heads_local == 1 and mixer.heads == 2  # the global count is untouched
     assert mixer.site == "lm.layers.0.mixer"
 
     fractional = build_mixer(cfg, device="meta")
@@ -238,9 +187,9 @@ def test_the_mixer_narrows_its_head_count_at_tp_and_refuses_a_fractional_shard()
 
 
 def test_sequence_parallelism_is_refused_by_name_rather_than_approximated():
-    """This row's column-parallel wire sits after the replicated down projections, so an SP gather
-    there would not match the token count its head views are built from. The refusal says so at
-    placement; the alternative is a shape error mid-forward, or a rearranged batch."""
+    """Reject SP because the latent TP wire would gather tokens after local head geometry was
+    chosen.
+    """
     import dataclasses
 
     from isoexec.nn.component import PlacementError

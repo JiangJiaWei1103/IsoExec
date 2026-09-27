@@ -7,18 +7,18 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-#: Column-parallel inputs use identity forward and a fixed-tree TP gradient sum.
+# Column-parallel inputs use identity forward and a fixed-tree TP gradient sum.
 TP_COPY = "collectives.tp_copy"
-#: Reassemble split activation columns in rank order.
+# Reassemble split activation columns in rank order.
 ALL_GATHER = "collectives.all_gather"
-#: Gather context-parallel tokens; backward restores local order and sums CP contributions.
+# Gather context-parallel tokens; backward restores local order and sums CP contributions.
 CP_GATHER = "collectives.cp_gather"
-#: The dense GEMM every projection site runs.
+# The dense GEMM every projection site runs.
 MM = "mm"
-#: A ROW-parallel projection (o_proj, fc2): the GEMM and the K-reduction over the TP group as ONE
-#: callable, because the reduction's leaf tree is part of its arithmetic and not a step after it.
+# A ROW-parallel projection (o_proj, fc2): the GEMM and the K-reduction over the TP group as ONE
+# callable, because the reduction's leaf tree is part of its arithmetic and not a step after it.
 ROW_PARALLEL = "collectives.row_parallel"
-#: The K-reduction :data:`ROW_PARALLEL` folds its leaf partials with; a contracted region of its own.
+# The K-reduction :data:`ROW_PARALLEL` folds its leaf partials with; a contracted region of its own.
 TREE_ALL_REDUCE = "collectives.tree_all_reduce"
 
 

@@ -1,9 +1,5 @@
-"""The dense MLP activation the trainer runs: ``mlp.act:eager``.
-
-``silu(gate) * (up + 0.0)``, with the zero offset kept because it maps ``-0.0`` to ``+0.0`` -- which
-is a bit pattern, not a no-op. Moved here verbatim from ``runtimes/eager/host.py`` so the ``mlp``
-family owns the callable its op id names; see ``ops/norms/eager.py`` for why a host could not keep it.
-"""
+"""Trainer SwiGLU: silu(gate) * (up + 0.0).
+The zero offset maps negative zero to positive zero and must be retained."""
 
 from __future__ import annotations
 

@@ -1,19 +1,5 @@
-"""The plain-torch REFERENCE of the attention family: rope, the two cores and the output gate.
-
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
-and no runtime import. It is NOT bitwise with the kernel beside it (``ops/attention/varlen_core.py``) and must
-never be able to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests
-and the R8 seam gate compare against, and what an explicit reference OpTable binds.
-
-``rope.apply`` lives here for the reason ``ops/attention/rope.py`` states: the rotation is consumed
-by the GQA and MLA rows and by nothing else, so the family that owns those rows owns it.
-:func:`ref_rope_apply`'s ``seq`` argument is part of the call convention -- the fused twin parks its
-cos/sin on it -- and the reference computes and carries nothing.
-
-``attention.core.mla`` is the UNABSORBED torch algebra: it materializes k_nope and the values from
-the latent and runs the ordinary GQA core over them, where ``ops/attention/mla_absorbed.py`` runs
-the contracted absorbed forward. One function, stated two ways; this is the readable one.
-"""
+"""Plain-torch attention references for RoPE, GQA, unabsorbed MLA and output gates.
+These semantic oracles use thd layouts and do not reproduce kernel rounding."""
 
 from __future__ import annotations
 
@@ -21,10 +7,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
-    from ..reference import ReferencePlan
+    from isoexec.ops.reference import ReferencePlan
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:

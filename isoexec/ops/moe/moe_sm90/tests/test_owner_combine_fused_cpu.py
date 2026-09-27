@@ -1,37 +1,6 @@
-"""CPU proof obligations for the FUSED owner-computes MoE combine (one launch per site).
-
-WHAT IS BEING PROVEN, AND WHY IT NEEDS NO GPU. The WAVE-10 claim is "same expression, three
-launches down to one". The owner combine's exchange is
-
-    reference : h_in.barrier() ; owner-push kernel ; h_out.barrier()      3 launches
-    fused     : owner-push kernel with both barriers folded in            1 launch
-
-and the claim decomposes into two halves, both decidable on a CPU:
-
-  1. THE SOURCE. ``_oc_core`` -- the offsets, the balanced tree over peers, the ascending-expert
-     k-sum, the single bf16 round and the stores, i.e. the only lines in either kernel that touch a
-     float -- is emitted byte-for-byte identically into the unfused template and the fused one. Not
-     "equivalent": the same string. A containment assertion over every generated variant is a
-     complete argument that the two kernels compute the same expression, and it fails the instant
-     someone edits one template without the other.
-
-  2. THE MACHINE CODE. Triton compiles ahead of time, so ``triton.compile`` against an explicit
-     ``GPUTarget("cuda", 90, 32)`` produces real sm_90 PTX on a box with no CUDA device. The tests
-     below compile every (world x k x wire) variant in both launch structures and assert the
-     ARITHMETIC INSTRUCTION SEQUENCE is identical -- and separately that the barrier lowered to the
-     memory-ordering primitives it must (``atom.global.sys.release.*`` to publish,
-     ``atom.global.sys.acquire.*`` to spin), because a publish that lowers to a relaxed store is a
-     silent wrong value, never a crash.
-
-  3. THE FLAT FLAG INDEX, which is the ONE thing not inherited from pik's 1-D fused all-reduce.
-     This kernel's grid is 2-D; two blocks sharing a flag slot would race on the local epoch and
-     publish one arrival for two blocks. The slot must be ``program_id(0)*NHB + program_id(1)``.
-
-WHAT IS NOT PROVEN HERE. That the barrier synchronises 8 real GPUs, that release/acquire is
-sufficient on live NVLink, or that any of it is faster. Those need the GPU battery
-(the private repo's nightly ``pik_fused_collective_test.py`` --phases owner) and a decode re-trace. This
-file is the part that must never be allowed to regress silently.
-"""
+"""CPU/AOT checks for owner combine with barriers fused into one launch.
+Shared source, float-operation multisets, TTIR value trees, release/acquire barriers and unique 2-D flag indices
+must match the three-launch contract; live synchronization and performance require the GPU battery."""
 
 from __future__ import annotations
 
@@ -44,10 +13,7 @@ import torch
 
 pytest.importorskip("triton")
 
-# Importing the PIK package normally asks torch for the live device capability while constructing
-# its autotune table. This file compiles an explicit SM90 target and promises not to touch a GPU, so
-# supply that same architecture fact during import instead of initializing the CUDA driver. Restore
-# torch immediately: this is collection-time isolation, not a process-wide test double.
+# Provide SM90 capability during PIK import to avoid CUDA initialization, then immediately restore torch.
 _real_get_device_capability = torch.cuda.get_device_capability
 torch.cuda.get_device_capability = lambda _device=None: (9, 0)
 try:
@@ -112,13 +78,7 @@ def test_core_is_the_only_arithmetic():
 
 
 def test_unfused_push_source_unchanged_by_the_refactor():
-    """A golden for the reference path: extracting ``_oc_core`` must not have moved a byte.
-
-    The unfused push kernel is what the WAVE-8 bitwise batteries (test_owner_combine_offline.py,
-    test_owner_combine_dist.py) proved. If the refactor that made the fused variant possible changed
-    its source at all, the generated module changes name-for-content in the owner_combine cache and
-    the claim "nothing about the default path moved" is false. Pinned here as a literal.
-    """
+    """Preserve the golden source bytes of the unfused push kernel."""
     assert OC._push_src(2, 2, False) == (
         "\n"
         "import triton\n"
@@ -247,23 +207,8 @@ def _fp_ops(ptx: str) -> list[str]:
 
 @pytest.mark.parametrize("c,k,in_bf16", list(_variants()))
 def test_ptx_float_instruction_multiset_is_identical(c, k, in_bf16):
-    """The machine code performs the SAME float operations, in the same quantities.
-
-    WHY A MULTISET AND NOT THE SEQUENCE, which is what pik's own fused-barrier test asserts. The
-    linear opcode order is a property of the SCHEDULER, not of the arithmetic. At (c=8, k=8,
-    bf16-wire) the fused kernel carries extra live registers for the barrier, and ptxas responds by
-    interleaving the (independent, and exactly-lossless) ``cvt.f32.bf16`` peer upcasts differently
-    against the ``add.f32``s -- 1032 instructions, identical multiset {512 upcasts, 512 adds, 8
-    RNE rounds}, different order. Asserting the order there would fail a kernel that is provably
-    fine, which is worse than useless: it trains people to relax the assertion.
-
-    So the ORDER-SENSITIVE obligation is discharged where order actually means something -- the
-    TTIR data-flow DAG, below, which is emitted before any scheduling and which pins the
-    association, the operands and the rounding. This test keeps the complementary machine-code
-    obligation: ptxas must not have CONTRACTED adds into fmas, dropped or added a round, changed a
-    rounding mode, or emitted a different number of conversions in one kernel and not the other.
-    All of those move the multiset.
-    """
+    """Require equal float-op multisets, including conversions and rounding modes.
+    Scheduling can reorder independent upcasts; the separate TTIR value-tree check pins association and operands."""
     pytest.importorskip("triton.backends.compiler")
     from collections import Counter
 
@@ -318,16 +263,9 @@ def _ttir(c, k, in_bf16, fused, src=None, tag=None):
 
 
 def _stored_value_dags(ttir: str) -> list[tuple[str, str]]:
-    """(address expression, stored-value expression) for every float store, fully canonicalised.
-
-    Each value is expanded RECURSIVELY through its whole definition chain down to kernel arguments,
-    with SSA numbering erased. So the returned string encodes exactly the three things bit-identity
-    of a float reduction depends on -- WHICH values are combined (the chain bottoms out at
-    ``ARG<%in3>``, a named kernel parameter, so a peer permutation shows up), in WHAT association
-    (the nesting), and with WHAT rounding (``arith.truncf``) -- plus, for free, the ADDRESS each
-    value was loaded from and stored to. SSA names differ between the two kernels; canonical text
-    does not.
-    """
+    """Return canonical (address, stored-value) expressions for float stores.
+    Expand SSA definitions to named arguments so operand identity, association, rounding and addresses
+    are compared independently of SSA numbering."""
     defs, stores = {}, []
     for raw in ttir.splitlines():
         ln = re.sub(r"\s*loc\(#loc\d*\)", "", raw).strip()
@@ -368,13 +306,8 @@ def _stored_value_dags(ttir: str) -> list[tuple[str, str]]:
 
 @pytest.mark.parametrize("c,k,in_bf16", list(_variants()))
 def test_ttir_dataflow_dag_is_identical_to_the_unfused_kernel(c, k, in_bf16):
-    """THE order-sensitive proof: same expression DAG, address for address, add for add.
-
-    This is what the PTX opcode SEQUENCE was a (fragile) proxy for. Taken at TTIR, before any
-    scheduling pass has run, so a reordering of independent instructions cannot perturb it -- while
-    a reassociated tree, a permuted peer, a moved rounding point, a changed offset or an extra add
-    all do. ``test_ttir_dag_control_*`` below establish that it is not vacuous.
-    """
+    """Compare TTIR expressions before scheduling, pinning operands, association, offsets and rounding.
+    Separate controls must detect perturbed trees."""
     pytest.importorskip("triton.backends.compiler")
     ref = _stored_value_dags(_ttir(c, k, in_bf16, fused=False))
     got = _stored_value_dags(_ttir(c, k, in_bf16, fused=True))
@@ -439,13 +372,8 @@ def test_ptx_spin_is_a_real_loop(c):
 
 
 def test_ptx_epoch_store_follows_a_barrier():
-    """The epoch-bump race, verified in the instruction stream that will run.
-
-    Triton lowers the epoch LOAD unpredicated (every thread needs ``seq`` for its spin compare) and
-    the STORE ``@tid==0``-predicated. Warps run independently, so without a ``bar.sync`` between
-    them warp 0 can bump the counter before warp 3 reads it; warp 3 then waits for an epoch no peer
-    will publish and the collective hangs, intermittently, under load.
-    """
+    """Require a barrier between the unpredicated epoch load and thread-0 store.
+    Otherwise warp 0 can advance the counter before other warps read it, causing an unpublishable-epoch wait."""
     ptx = _compile(4, 2, False, fused=True).splitlines()
     ld = next(i for i, ln in enumerate(ptx) if "ld.global.b32" in ln)
     st = next(i for i, ln in enumerate(ptx) if i > ld and "st.global.b32" in ln)
@@ -513,14 +441,7 @@ def test_rejection_is_loud_and_remembered_once(capsys):
 
 
 def test_the_grid_gate_defaults_to_the_measured_crossover(monkeypatch):
-    """Fusion is bit-neutral but NOT time-neutral, and the gate is the measured crossover.
-
-    The in-kernel handshake publishes to every peer ONCE PER BLOCK, so it costs ~2.0 us/block (flat
-    in payload, measured on 8xH100 by holding one payload fixed and sweeping BLOCK 8x) against a
-    device-wide symm-mem barrier pair's 10-35 us TOTAL. Break-even is grid ~ 5-17 blocks; the
-    default is the conservative centre. Pinned here so nobody "tidies" it into a bigger number
-    without a measurement.
-    """
+    """Pin the measured small-grid threshold: fused handshakes scale with block count, unlike device-wide barriers."""
     monkeypatch.delenv(OC._MAX_BLOCKS_ENV, raising=False)
     assert OC._MAX_BLOCKS_ENV == "ISOEXEC_PIK_FUSED_OWNER_MAX_BLOCKS"
     assert OC._max_fused_blocks() == 8
@@ -531,13 +452,7 @@ def test_the_grid_gate_defaults_to_the_measured_crossover(monkeypatch):
 
 
 def test_the_grid_gate_refuses_the_production_decode_geometry(monkeypatch):
-    """The shipped geometry is 128 blocks, so ON must be a LOUD no-op rather than a 268 us tax.
-
-    T=512 (max_num_seqs) over world=8 owns s=64 tokens, H=2048 at BLOCK=1024 is NHB=2, so the grid
-    is 128 blocks -- 16x the crossover. The point of the gate is that setting the flag on a
-    production arm cannot regress it, and that the arm's own log says the fusion did not engage
-    instead of leaving a reader to infer it from a barrier count.
-    """
+    """Refuse barrier fusion for the production 128-block grid, beyond the measured crossover."""
     monkeypatch.delenv(OC._MAX_BLOCKS_ENV, raising=False)
     s, nhb = -(-512 // 8), 2048 // 1024
     assert s * nhb == 128

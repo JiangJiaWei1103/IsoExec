@@ -1,6 +1,6 @@
 """Architecture-neutral logprobs API; importing the facade does not load kernel providers."""
 
-from .._dispatch import facade as _facade
+from isoexec.ops._dispatch import facade as _facade
 
 _EXPORTS = {
     "LANES": ("spec", "LANES"),

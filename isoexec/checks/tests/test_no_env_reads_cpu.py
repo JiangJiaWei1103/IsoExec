@@ -1,11 +1,4 @@
-"""L0 (CPU) -- the house rule: no ``os.environ`` in ``checks/`` outside ``toolchain.py``.
-
-A check that reads ambient environment is comparing something other than what it claims to. The one
-module that may is :mod:`~..toolchain`, because the process switches ARE what it compares; it reports
-them and never branches on them.
-
-AST, not grep: a string containing "os.environ" is not a read, and ``from os import environ`` is.
-"""
+"""Check that only toolchain.py reads ambient environment within checks/."""
 
 from __future__ import annotations
 
@@ -33,10 +26,7 @@ def _env_reads(path: str) -> list[str]:
 
 
 def test_only_toolchain_reads_the_environment():
-    # The detector, not the walk, is the thing that can go quiet: `_env_reads` only recognizes
-    # `os.environ`/`os.getenv` spelled as an attribute of a Name literally called `os`, so a module
-    # doing `import os as _os` would scan clean. `test_toolchain_does_read_it` below is what keeps
-    # the detector honest; this asserts the walk had files to give it.
+    # Check scan coverage separately from environment-read detection.
     scanned = [n for n in sorted(os.listdir(CHECKS_DIR)) if n.endswith(".py") and n not in ALLOWED]
     assert len(scanned) > 5, f"only {len(scanned)} checks/ modules were scanned: {scanned}"
     offenders = {}

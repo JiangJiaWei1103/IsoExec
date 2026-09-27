@@ -1,45 +1,6 @@
-"""The bitwise gate that licenses the vendored RoPE: our copy == megatron's, on the REAL geometry.
-
-kernel-ownership.md §5.5 moves `rope.apply` off the Megatron function into `ops/attention/rope_sm90`, "gated
-against the current bindings". This is that gate, and it is what makes the swap boring: while it is
-green, replacing megatron's function with ours cannot move a bit of any recorded evidence.
-
-WHAT IS COMPARED. `rope_reference.rope_apply_eager` -- the binding after the swap -- against a
-faithful reconstruction of the binding BEFORE it: `runtimes/eager/host.rope_megatron`, i.e. the same
-wrapper arithmetic (`cat((freqs,freqs),-1)[:,None,None,:]`, `unsqueeze(1)`, `mscale=1.0`) around
-`megatron.core...rope_utils._apply_rotary_pos_emb_bshd`. Reconstructed here rather than imported so
-the gate keeps working after the host stops importing megatron, which is the entire point of the
-change.
-
-REAL GEOMETRY, NOT A SWEEP. The head counts and rotary widths the two models actually run:
-
-  * 35B-A3B: head_dim 256, `partial_rotary_factor` 0.25 -> rotary_dim 64 (`freqs` 32 wide), 16 query
-    heads / 2 KV heads, on 10 softmax layers of 40 (`full_attention_interval` 4). At TP=1 (what the
-    single-GPU oracle gates run) and at the TP=4 / TP=8 per-rank head counts the trainer and engine
-    run, because a per-rank head count is what a real forward hands this function.
-  * the tiny oracle: head_dim 64, rotary_dim 16, 4 query heads / 2 KV heads.
-  * one FULL-rotary row per model, where `rotary_dim == head_dim` and upstream's `t_pass` split is
-    empty. No shipped config selects it; the binding accepts it, so it is gated rather than assumed.
-
-PREFILL AND DECODE. T in {1, 2, 4} is decode (one token per sequence, and the small batched decodes
-the engine runs), T in {7, 64, 128, 129, 4096} is prefill, including the chunk-crossing lengths.
-
-INPUT POPULATIONS. Four, because agreement on well-scaled normals says little about the edges:
-`randn` (production-like), a subnormal-driving population, a large-magnitude population, and a
-SIGNED-ZERO population -- the rotate-half concatenates `-x2`, so a `-0.0` produced by negation is
-exactly the class of divergence a re-derived kernel shows first.
-
-HOW IT IS COMPARED. `torch.equal` (the acceptance condition) AND a raw bit-pattern comparison,
-which is strictly stronger: `torch.equal` calls -0.0 == +0.0. Zero differing elements is the pass
-condition, never "close".
-
-NEGATIVE CONTROLS. Run with `--negative-controls`: a one-ulp perturbation, a sign-of-zero-only
-difference (which `torch.equal` cannot see and the bit column must catch), and the WRONG rotary
-style. All three must turn the ledger red; a gate whose failure path is untested is not a gate.
-
-Run: one GPU, as a file.
-    python -m isoexec.ops.attention.rope_sm90.tests.rope_vendor_biteq_gpu
-"""
+"""Compare vendored RoPE with Megatron on production per-rank geometry, decode/prefill and partial/full rotary.
+Raw-bit checks include subnormal, large and signed-zero inputs.
+--negative-controls requires detection of a one-ULP change, a sign-of-zero change and the wrong rotary style."""
 
 from __future__ import annotations
 

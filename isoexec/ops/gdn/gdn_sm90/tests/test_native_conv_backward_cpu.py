@@ -17,7 +17,6 @@ _ISOEXEC = "isoexec"
 
 
 def _native_conv_backward_stats():
-    # inlined: the public module keeps the counters but not this test accessor
     return dict(G._NATIVE_CONV_BWD_COUNTS)
 
 
@@ -68,7 +67,7 @@ def test_native_conv_cached_launch_args_remove_only_stateless_scratch_work():
     assert "scratch = x.new_empty" in source
     assert "idx = metadata.cache_indices" in source
     assert "has0 = metadata.has_initial_state" in source
-    # Cache-off is the unchanged fallback, including the original zero-initialised scratch.
+    # Cache-off must retain zero-initialized scratch.
     assert "scratch = x.new_zeros" in source
 
 
@@ -116,13 +115,7 @@ def test_native_conv_vjp_is_repeatable_and_does_not_cross_sequence_boundaries(mo
 
 
 def test_native_conv_custom_function_backward_moves_served_census(monkeypatch):
-    # Two substitutions, and the second one is why this test was red before the kernels were
-    # vendored. (1) The conv kernel is vendored (ops/gdn/conv_sm90/vendored), so the stub goes in front of
-    # OUR module, not vLLM's -- a CPU box cannot launch the real Triton kernel, and this test is
-    # about the autograd wrapper's census and VJP wiring, not its arithmetic. (2) the packed-meta
-    # cache is ON by default and builds its metadata through `vllm.v1.attention.backends.utils`,
-    # which no stub of `vllm` can satisfy (an empty module is not a package). Turning it off takes
-    # the documented cache-off fallback, which constructs the same launch arguments in pure torch.
+    # Stub the vendored conv and disable runtime-built metadata to test CPU autograd wiring.
     monkeypatch.setenv("ISOEXEC_PACKED_META_CACHE", "0")
     leaf_name = f"{_ISOEXEC}.ops.gdn.conv_sm90.vendored.causal_conv1d"
     modules = {}
@@ -172,8 +165,7 @@ def test_analytic_native_conv_branch_has_no_eager_graph_or_sequence_host_loop():
     source = inspect.getsource(G._GdnNativeConvAutograd.backward)
     assert "_native_conv_vjp" in source
     assert "if not _NATIVE_CONV_ANALYTIC_BWD_ENABLED:" in source
-    # The three per-chunk bodies live in helpers so they can be routed through the
-    # backward-region compile ledger.
+    # Compile each chunk body through the backward-region ledger.
     helper = inspect.getsource(G._native_conv_vjp_eager)
     chunks = "".join(
         inspect.getsource(fn) for fn in (G._conv_vjp_dz_chunk, G._conv_vjp_act_chunk, G._conv_vjp_dxdw_chunk)
@@ -186,8 +178,7 @@ def test_analytic_native_conv_branch_has_no_eager_graph_or_sequence_host_loop():
     assert ".index_add" not in whole and ".scatter" not in whole
     assert "dxf = torch.zeros((rows, channels)" in chunks
     assert "torch.zeros_like(dz)" not in whole, "dx accumulation must stay row-chunked"
-    # The row-chunk loop stays OUTSIDE every compiled region, so compiling cannot defeat the
-    # temporary bound the chunking exists to provide.
+    # Keep the outer chunk loop uncompiled to preserve the temporary-memory bound.
     assert "for start in range(0, total, chunk_rows)" in helper
     assert "range(0, total, chunk_rows)" not in chunks
 
@@ -201,9 +192,7 @@ def test_native_conv_vjp_dispatches_cuda_to_the_fused_kernels_and_keeps_eager_as
     assert "torch.sigmoid" not in source and "for tap in range" not in source
 
 
-# (kernel, signature, constexprs) for the three fused VJP kernels, at the production
-# specialization. Compiled for SM90 with the module's own `_COMPILE_OPTS`, which is what makes the
-# PTX assertions below a statement about the shipped launches rather than about a test's guess.
+# Compile production specializations for SM90 using the launches' own _COMPILE_OPTS.
 _PREACT_SIG = {
     "x_ptr": "*bf16",
     "dy_ptr": "*bf16",
@@ -269,33 +258,20 @@ def _f32_arithmetic(ptx):
 
 
 def test_fused_conv_vjp_kernels_emit_the_ptx_aten_emits():
-    """The rounding points, asserted in the EMITTED PTX rather than in the source that emits it.
-
-    This test used to grep the source for ``libdevice.div_rn(...)`` and the absence of ``tl.exp``.
-    Both greps passed while the PTX said ``div.rn.ftz.f32``: Triton's ``enable_reflect_ftz`` defaults
-    to True and selects libdevice's flush-to-zero branches, so the shipped kernel returned ``+0.0``
-    where ATen returns an fp32 subnormal, and ``dx`` silently lost a tap for preactivations in
-    (-88.7228, -87.3345). A source string cannot see that; the PTX can.
-
-    The reference is nvcc's own output for ATen's ``sigmoid_kernel_cuda`` body,
-    ``float{1} / (float{1} + ::expf(-a))`` at ``-arch=sm_90a`` and nvcc's default ``-ftz=false``:
-    ``ex2.approx.ftz.f32``, ``fma.rm.f32``, ``fma.rn.f32``, ``rcp.rn.f32``. Note which one keeps its
-    ``.ftz``: the ``ex2`` inside ``expf``'s range reduction, where the argument is bounded and no
-    denormal can arise. Every other f32 op must be IEEE.
-    """
+    """Check emitted PTX against ATen's sigmoid rounding with nvcc -ftz=false.
+    Only expf's bounded range-reduction ex2 may use FTZ; division and other f32 operations must
+    preserve subnormals, including preactivations in (-88.7228, -87.3345)."""
     ptx = _fused_kernel_ptx(FUSED._preact_act_kernel, _PREACT_SIG, {"HAS_BIAS": True, "SILU": True, **_BLOCKS})
     ops = _f32_arithmetic(ptx)
 
-    # The divide: round-to-nearest and NOT flush-to-zero. This single assertion is the defect.
+    # Division must preserve subnormal results with round-to-nearest.
     assert "div.rn.f32" in ops, f"the sigmoid divide must be an IEEE RN divide; got {sorted(ops)}"
     assert "div.rn.ftz.f32" not in ops, "a flush-to-zero divide returns +0.0 where ATen returns a subnormal"
     assert not any(
         op.startswith("div.full") or op.startswith("div.approx") for op in ops
     ), f"Triton's `/` lowers to div.full.f32, which is not round-to-nearest; got {sorted(ops)}"
 
-    # `ex2.approx.ftz.f32` is expected -- it is inside libdevice `expf`, and nvcc emits it for ATen
-    # too. A BARE `ex2.approx.f32` is not: that is `tl.exp`/`tl.sigmoid` applied straight to
-    # z*log2(e) with no range reduction, measured 64 ULP from `torch.sigmoid`.
+    # Only expf's bounded range-reduction ex2 may use FTZ; bare ex2 bypasses that reduction.
     assert "ex2.approx.f32" not in ops, "tl.exp/tl.sigmoid's un-reduced ex2 is 64 ULP from torch.sigmoid"
     assert "ex2.approx.ftz.f32" in ops, "libdevice expf's range reduction should still be here"
 
@@ -326,16 +302,13 @@ def test_fused_conv_vjp_tap_loops_carry_no_fma_and_no_reduction():
 
 
 def test_every_fused_launch_uses_the_one_compile_option_set():
-    # `_COMPILE_OPTS` is the single source of truth the PTX tests above compile against, so a launch
-    # that spelled its own options would make those tests describe a kernel that never runs.
+    # AOT tests and actual launches must use identical compile options.
     fused = inspect.getsource(FUSED)
     launches = sum(1 for line in fused.splitlines() if line.strip() == "**_COMPILE_OPTS,")
     assert launches == fused.count("@triton.jit") == 3, "every kernel launch must pass _COMPILE_OPTS"
     assert "enable_fp_fusion=False," not in fused, "the options live in _COMPILE_OPTS, nowhere else"
     assert FUSED._COMPILE_OPTS == {"enable_fp_fusion": False, "enable_reflect_ftz": False}
-    # The sigmoid comes from the tree's audited non-FTZ primitive, not from a local libdevice call.
-    # `libdevice.div_rn` here is what shipped the flush-to-zero defect; `core/triton_nonftz.py` and
-    # `ops/moe/moe_sm90/tests/_ftz_check.py` had already recorded that trap for the MoE router.
+    # Use the audited non-FTZ sigmoid; a local libdevice divide can flush subnormal quotients.
     assert "from ....core.triton_nonftz import sigmoid as _nonftz_sigmoid" in fused
     assert "_nonftz_sigmoid(acc)" in fused
     assert "libdevice" not in fused.split('"""', 3)[-1], "no local libdevice call may re-introduce an FTZ op"

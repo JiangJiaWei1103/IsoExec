@@ -1,18 +1,6 @@
-"""Recurrent GDN state and engine prefill/decode implementation.
-
-Private mode maps slot ids onto a bounded fp32 state pool with row 0 reserved for padded graph lanes;
-native-state mode binds vLLM's mamba tensors and indexes them by block id. Chunked-prefill resume
-fails closed unless scheduler metadata or the slot map proves the carried state is present.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``gdn.state:private_pool``
-    Private pool because for a HYBRID model vLLM pads the mamba page up to the attention page, so the block-id
-    space is sized by the shared KV pool, not the state tensor (measured at 35B: prefill handed slot 516 for a
-    512-row tensor -> device-side assert, worker abort). A device slot->row map translates; row 0 is the
-    NULL_BLOCK_ID row (padded replay lanes, unknown slots). LRU eviction read off a device clock.
-"""
+"""Recurrent GDN engine state: a private fp32 pool behind a slot map, or vLLM's fp32 mamba cache indexed by block id.
+Private row 0 absorbs padded lanes; chunked-prefill continuation requires scheduler metadata or slot ownership
+that proves the carried state is present."""
 
 from __future__ import annotations
 
@@ -23,7 +11,7 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
-from .gdn_ops import (
+from isoexec.ops.gdn.gdn_sm90.gdn_ops import (
     gdn_causal_conv,
     gdn_causal_conv_batched,
     gdn_gate_and_beta,
@@ -44,7 +32,7 @@ def _slot_map_size() -> int:
         return int(v)
     # CPR_MIN_PAGES shrinks the page size, multiplying vLLM's block-id space; every id the mamba
     # group hands a live request must still fit this map (out-of-range live ids raise in _assign).
-    from .gdn_ops import gdn_cpr_min_pages
+    from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_cpr_min_pages
 
     return (1 << 20) if gdn_cpr_min_pages() else 65536
 
@@ -159,13 +147,7 @@ class RecurrentGDN:
         if num_v_heads % num_k_heads:
             raise ValueError(f"num_v_heads {num_v_heads} must be a multiple of num_k_heads {num_k_heads}")
 
-        # Every OWNED device tensor is published through `_publish`, which sets the attribute and then
-        # hands (name, tensor) to `on_alloc`. That is what lets the module that owns this pool register
-        # it as buffers AT THE POINT OF ALLOCATION (design 00 section 2.2 / 2.5) instead of mirroring a
-        # hand-maintained list of attribute names afterwards -- and, because a re-publication fires the
-        # hook again, a later reassignment re-registers rather than leaving a stale view behind.
-        # `None` is the default, so the callers that own no module (the bridge path, SGLang) are
-        # unchanged.
+        # Publish every owned tensor at allocation/replacement so on_alloc registers the live buffer.
         self._on_alloc = on_alloc
         self._slot_map_finalized = False
 
@@ -243,7 +225,6 @@ class RecurrentGDN:
         self.head_v_dim = head_v_dim
         self.activation = activation
 
-    # -- helpers ------------------------------------------------------------------------
     def _publish(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         """Set ``self.<name> = tensor`` and tell the owner, if there is one.
 
@@ -314,7 +295,7 @@ class RecurrentGDN:
         kd = self.num_k_heads * self.head_k_dim
         want_ab = a is not None or b is not None
 
-        from .gdn_fused_split import fused_split_enabled, fused_split_qkvab
+        from isoexec.ops.gdn.gdn_sm90.gdn_fused_split import fused_split_enabled, fused_split_qkvab
 
         if fused_split_enabled() and y.is_cuda:
             vd = self.num_v_heads * self.head_v_dim
@@ -358,7 +339,7 @@ class RecurrentGDN:
         Falls back to the bit-identical ATen chain; ``_native`` always keeps it, its clamp differing.
         """
         if not self._native:
-            from .gdn_cpr_rows import cpr_resolve_rows, fused_rows_enabled
+            from isoexec.ops.gdn.gdn_sm90.gdn_cpr_rows import cpr_resolve_rows, fused_rows_enabled
 
             if fused_rows_enabled() and slots.is_cuda:
                 pair = cpr_resolve_rows(slots, self.slot2row)
@@ -666,7 +647,6 @@ class RecurrentGDN:
     def _on_row_released(self, row: int) -> None:
         """Hook: drop any side state a subclass keeps for ``row``. No-op in recurrent mode."""
 
-    # -- public API ---------------------------------------------------------------------
     @torch.no_grad()
     def _continuation_mask(self, slots_cpu, has_initial_state) -> list[bool]:
         """Which prefill rows resume carried state, and which start from zero.
@@ -754,7 +734,7 @@ class RecurrentGDN:
         if self._native_kernels:
             # Native prefill: one varlen conv launch, then one varlen core launch. Fresh rows must be
             # zeroed first -- the core always loads column 0's row, and a recycled block holds old state.
-            from ..conv_sm90.vendored.causal_conv1d import (
+            from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_fn,
             )
 
@@ -882,7 +862,7 @@ class RecurrentGDN:
         if self._native_kernels:
             # Native decode, matching vLLM's non-spec decode: an in-place conv window slide plus the
             # fused core. Host-free and shape-static; padded lanes fold to row 0, which both ignore.
-            from ..conv_sm90.vendored.causal_conv1d import (
+            from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_update,
             )
 

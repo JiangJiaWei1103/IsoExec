@@ -1,82 +1,11 @@
-"""Qwen3.5 weights: the logical sub-tensor table (with a ``ShardAxis`` each), the HF dialect map,
-the packing recipes for HF's fused tensors, and the mandatory sharp-edges block.
-
-Everything here is DATA over a ``ModelConfig`` (01 section 3): logical FQNs are the only names; HF
-names reach them through ``DialectMap.renames`` (logical-or-physical name, HF key) plus
-``PackingRecipe``s that split HF's fused physical tensors member-wise. Rows are MATERIALIZED per
-layer (never patterns), so the deployment digest covers exactly the key set the loader will accept.
-
-Logical FQN scheme (01 section 3.1; MTP namespace "mtp.{d}.*"):
-  lm.embed.weight                         lm.final_norm.weight            lm.head.weight
-  lm.layers.{i}.pre_attn_norm.weight      lm.layers.{i}.pre_mlp_norm.weight
-  lm.layers.{i}.mixer.{q,gate,k,v,o,q_norm,k_norm}                       (softmax_gqa)
-  lm.layers.{i}.mixer.{q,k,v,z,beta,alpha,conv_w,A_log,dt_bias,out_norm,o}   (linear_gdn)
-  lm.layers.{i}.mlp.router.weight  lm.layers.{i}.mlp.experts.{e}.{gate,up,down}
-  lm.layers.{i}.mlp.shared.{gate,up,down,expert_gate}                    (moe_topk)
-  lm.layers.{i}.mlp.{gate,up,down}                                       (dense_mlp)
-  mtp.{d}.{enorm,hnorm,final_norm}.weight  mtp.{d}.proj.weight  mtp.{d}.layers.<same vocabulary>
-
-=====================================================================================================
-SHARP EDGES (the numbers below protect bits; read before touching any of them)
-=====================================================================================================
-1. ZERO-CENTERED NORMS. Every decoder RMSNorm (input_layernorm, post_attention_layernorm, final
-   norm, q_norm, k_norm, and the MTP enorm/hnorm/norm) is HF `Qwen3_5*RMSNorm`, which computes
-   `x_hat * (1 + w)` with `w` initialized to ZERO. The checkpoint stores w = gamma - 1 (means ~0.03,
-   0.32, ...); the logical tensor holds exactly the stored w and the op executes (1 + w). Never
-   "fix" the weights by adding 1, and never load them into a plain RMSNorm.
-2. GDN OUTPUT NORM IS *NOT* ZERO-CENTERED IN THE CHECKPOINT BUT IS HELD ZERO-CENTERED. HF
-   `linear_attn.norm.weight` is `RMSNormGated` (weight initialized to ONES, `w * x_hat * silu(z)`),
-   stored fp32 with mean ~0.88. The PRODUCTION numerics (Megatron trainer via Megatron-Bridge's
-   RMSNorm2ZeroCenteredRMSNormMapping, and the engine after the first weight sync) are
-   `(1 + w') * x_hat * silu(z)` with `w' = bf16(w_fp32 - 1)`. The unified model declares
-   `out_norm="gated_rms_zero_centered"`, holds bf16 `gamma - 1`, and the loader applies the
-   `ones_centered_to_zero_centered` VALUE TRANSFORM (subtract 1 in fp32, then cast). The M2 oracle
-   gate decided this (M1 had held fp32 gamma as stored, which is a different rounding schedule).
-3. A_log IS fp32 IN THE CHECKPOINT BUT HELD bf16; dt_bias IS bf16 IN BOTH. The production trainer
-   holds A_log as a bf16 parameter (params_dtype) and syncs that value to the engine, so bf16 IS the
-   production semantics; the kernel computes `g = -exp(A_log.float()) * softplus(a.float() + dt_bias)`
-   in fp32 from the bf16 values. The loader casts fp32 -> bf16 (RNE) at load. The derived `-exp(A_log)`
-   cache is a derived-from-weights cache: declared and invalidated on weight_version change.
-4. SSM RECURRENT STATE IS fp32 (`mamba_ssm_dtype: float32`) -- a region pin of gdn.core / the "ssm"
-   StateSpec dtype, never a config knob.
-5. PARTIAL ROTARY 0.25: rope acts on the first head_dim*0.25 = 64 of 256 dims of q and k (neox
-   rotate_half layout), the remaining 192 dims pass through. The mrope_section (11,11,10) sums to
-   32 = 64/2 rotary pairs; for text-only inputs the three mrope position rows are identical, so
-   interleaved MRoPE reduces exactly to 1-D RoPE (text-only v1 binds pos="attn").
-6. q_proj CARRIES THE OUTPUT GATE PER HEAD: HF q_proj is [heads * head_dim * 2, H], viewed
-   [heads, 2*head_dim] and chunked -> per head: head_dim rows of q, then head_dim rows of gate.
-   The recipe is `gqa_grouped` with ONE HEAD PER GROUP (see PACKING_NOTES); a plain concat split
-   silently swaps q and gate for every head but the first.
-7. GDN in_proj_qkv IS q | k | v CONCAT (key_dim, key_dim, value_dim = 2048, 2048, 4096); z, a
-   (alpha, decay) and b (beta, update gate) are SEPARATE tensors in Qwen3.5 (Qwen3-Next fused them
-   as in_proj_qkvz / in_proj_ba -- a different dialect; those keys REFUSE here). conv1d.weight
-   [8192, 1, 4] runs over the same q|k|v channel concat: shard() must split conv_w SEGMENT-WISE
-   (CONV_W_SEGMENTS), never as one uniform column split.
-8. ROUTED EXPERTS ARE STACKED 3-D IN THE DECODER BUT PER-EXPERT 2-D UNDER mtp.: decoder
-   `mlp.experts.gate_up_proj` is [E, 2*I, H] (per expert: I rows of gate then I rows of up) and
-   `mlp.experts.down_proj` is [E, H, I]; `mtp.layers.0.mlp.experts.{e}.{gate,up,down}_proj.weight`
-   are ordinary 2-D. Both feed the SAME logical per-expert tensors.
-9. ROUTER: fp32 softmax -> top-k -> renormalize (unconditional in HF 5.8; there is no
-   norm_topk_prob key) -> cast. The router weight is held fp32 (exact upcast of the bf16 checkpoint
-   value) because the contracted router GEMM runs fp32 today (models/qwen3_5.py gemm_census).
-10. MTP: HF names are `mtp.pre_fc_norm_embedding` (enorm), `mtp.pre_fc_norm_hidden` (hnorm),
-    `mtp.fc` (fused_eh projection [H, 2H] over concat(enorm(embed), hnorm(hidden))), `mtp.norm`
-    (final norm), `mtp.layers.0.*`; the HF glue names carry NO depth index, so this dialect can
-    express depth 1 only. `mtp_use_dedicated_embeddings=false`: MTP reads lm.embed.weight (a
-    declared replica under the TieDecl rule; there is no mtp embed tensor).
-11. tie_word_embeddings IS FALSE: lm_head.weight is its own [248320, 2048] tensor; ties=().
-12. VOCAB PADDING IS TP-INDEPENDENT: padded_vocab_size = round_up(248320, 128) = 248320 at import
-    (NO padding for Qwen3.5); shard() handles per-TP divisibility (248320 / 8 = 31040). mcore's
-    `make_vocab_size_divisible_by * TP` rule would make the padding vary with layout -- forbidden
-    (invariant 7). The granule is 128, not 1024, because the TP=1 Megatron oracle serves the
-    unpadded head and every padded zero-weight row would enter the softmax normalizer of every
-    logprob (real-weight 9B gate: 248832 rows would change all of them).
-=====================================================================================================
+"""Qwen checkpoint renames, packing recipes and held-value transforms. Attention packs q/gate per
+head, GDN packs segmented q/k/v channels, and decoder experts use stacked tensors; MTP expert
+keys remain per expert.
 """
 
 from __future__ import annotations
 
-from ...schema import (
+from isoexec.schema import (
     GDN,
     Attn,
     DialectMap,
@@ -87,14 +16,14 @@ from ...schema import (
     layer_ns,
     n_decoder,
 )
-from ..dialect import DialectError
+from isoexec.models.dialect import DialectError
 
 HF_DIALECT_NAME = "hf_qwen3_5"
 
-# HF key prefixes that are KNOWN and IGNORED BY DESIGN (text-only v1 models no vision tower).
+# HF key prefixes that are KNOWN and IGNORED by DESIGN (text-only v1 models no vision tower).
 IGNORED_HF_PREFIXES: tuple[str, ...] = ("model.visual.",)
 
-# conv1d's channel axis is the in_proj_qkv concat; shard() splits it per segment (sharp edge 7).
+# conv1d's channel axis is the in_proj_qkv concat; shard() splits it per segment.
 CONV_W_SEGMENTS: tuple[str, ...] = ("q", "k", "v")
 
 PACKING_NOTES: dict[str, str] = {
@@ -105,10 +34,10 @@ PACKING_NOTES: dict[str, str] = {
 }
 
 
-# The per-kind sub-tensor vocabularies (with ShardAxis and held dtype) are OWNED BY THE KIND in
+# The per-kind sub-tensor vocabularies (with ShardAxis and held dtype) are owned by the kind in
 # ``schema/vocabulary.py`` (01 section 4.2 registration gate); this module re-exports them so the HF
 # dialect map below is derived against the very rows the meta-constructed model registers.
-from ...schema import (  # noqa: E402
+from isoexec.schema import (  # noqa: E402
     LogicalTensor,
     attention_vocabulary,
     dense_vocabulary,
@@ -118,9 +47,9 @@ from ...schema import (  # noqa: E402
     sub_tensor_table,
 )
 
-# Value transforms the HF dialect needs beyond renames/recipes (applied by the loader in fp32 BEFORE
+# Value transforms the HF dialect needs beyond renames/recipes (applied by the loader in fp32 before
 # the cast to the held dtype; the inverse applies on export). Keyed by transform id.
-ONES_TO_ZERO_CENTERED = "ones_centered_to_zero_centered"  # w_logical = w_hf - 1  (sharp edge 2)
+ONES_TO_ZERO_CENTERED = "ones_centered_to_zero_centered"  # w_logical = w_hf - 1
 VALUE_TRANSFORMS: dict[str, str] = {ONES_TO_ZERO_CENTERED: "logical = hf - 1.0 (fp32), then cast to the held dtype"}
 
 
@@ -134,9 +63,7 @@ def hf_value_transforms(cfg: ModelConfig) -> dict[str, str]:
     return out
 
 
-# --------------------------------------------------------------------------------------------------
 # the HF dialect map (materialized per config)
-# --------------------------------------------------------------------------------------------------
 
 
 def _hf_layer_prefix(cfg: ModelConfig, i: int) -> str:
@@ -195,7 +122,7 @@ def _row_rows(cfg: ModelConfig, i: int, layer: Row) -> tuple[list[tuple[str, str
     if mlp.is_moe:
         renames.append((f"{ns}.mlp.router.weight", f"{hf}mlp.gate.weight"))
         E = mlp.num_experts
-        if in_mtp:  # per-expert 2-D under mtp. (sharp edge 8)
+        if in_mtp:  # per-expert 2-D under mtp.
             for e in range(E):
                 renames += [
                     (
@@ -272,7 +199,7 @@ def hf_dialect_map(cfg: ModelConfig) -> DialectMap:
 
 def hf_key_to_logical(hf_key: str, dmap: DialectMap) -> tuple[str, ...] | None:
     """The logical tensor(s) an HF key feeds: a 1-tuple for a plain rename, the recipe members for a
-    fused tensor, ``None`` for a known-and-ignored key (vision tower). Unknown keys REFUSE."""
+    fused tensor, ``None`` for a known-and-ignored key (vision tower). Unknown keys refuse."""
     if any(hf_key.startswith(p) for p in IGNORED_HF_PREFIXES):
         return None
     by_hf = {hf: name for name, hf in dmap.renames}

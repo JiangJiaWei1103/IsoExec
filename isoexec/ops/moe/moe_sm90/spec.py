@@ -1,43 +1,16 @@
-"""Registry declarations for the unified MoE regions this package's kernels serve.
-
-``moe.expert_mlp.sm90_wgmma_v1`` pairs CUDA WGMMA with its EP owner-exchange form.
-The registry's ``TWIN_PROOFS`` names its evidence; version 1 SM90
-arithmetic is documented in ``ops.py`` and ``csrc/``.
-
-``moe.route.sorted_topk`` pairs dense sorted top-k and the fused O2 router under the
-(score descending, index ascending) tie rule. Sigmoid/no-aux selection is separate.
-``moe.combine.korder_fp32`` pairs the leaf-tree combine and its EP owner fold with
-ascending-expert fp32 accumulation. The shared expert retains its eager declaration.
-
-Expert-region inputs are leaf count, leaf dtype and activation: the caller supplies
-all three, so they are ``ANY``/``OneOf`` here. The combine's order and accumulator
-and the route-score dtypes are the family's arithmetic, fixed by the kernels in
-``ops/moe/spec.py``, and are declared nowhere -- nobody chooses them. The combine's
-slot-level summation order, finer than the family's because this kernel sees route
-slots, is :data:`SM90_COMBINE_ORDER` below, beside the kernel.
-
-No op id here names an architecture. An ``moe_sm90.*`` id would restate a kernel the
-family ids already declare, and nothing binds one, so it would reach no digest and
-claim nothing a host could be held to. The fc1/fc1_glu/fc2 GEMMs the expert region
-folds in are covered by ``moe.expert_mlp``, whose ``inputs`` carry the leaf plan,
-leaf dtype and activation the callers actually supply.
-
-Declarations are flat: each impl names its op, and ``Registry.add`` groups them. Nothing here
-imports a kernel: reading op metadata must not build or load the extension.
-"""
+"""Import-light declarations for SM90 experts, routing and combination.
+Twin classes cover WGMMA/EP experts, sorted-topk/O2 routing and fixed-order/EP combination;
+leaf plan, leaf dtype and activation are the expert region's inputs."""
 
 
-from ....core.registry import ANY, ImplSpec, OneOf
+from isoexec.core.registry import ANY, ImplSpec, OneOf
 
 #: The FC1 GLU epilogue's activation. The arithmetic is the CUDA sources' -- ``csrc/chunk_fc1.cuh``,
 #: ``csrc/gathered_fc1.cuh``, ``csrc/wide_fc1.cuh`` and ``csrc/small_gemm.cuh`` each spell
 #: ``x / (1 + expf(-x))`` inline -- and ``mlp.act`` owns the reference function this names.
 FC1_GLU_ACT = "silu"
 
-#: The standalone combine's summation order: ascending expert id, then route slot within it.
-#: ``csrc/compact_combine.cuh`` walks the rows in exactly that order. Finer than the family's
-#: ``COMBINE_ORDER`` because this kernel sees route slots and the contracted op does not, so it is
-#: named apart rather than shadowing it.
+# Combine walks ascending expert ID, then route slot within each expert (csrc/compact_combine.cuh).
 SM90_COMBINE_ORDER = "ascending_expert_then_slot"
 
 _SM90 = frozenset({"sm90"})

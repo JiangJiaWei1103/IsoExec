@@ -1,19 +1,10 @@
-"""Assemble the process's op Registry from the per-family ``ops/<family>/spec.py`` modules.
-
-``build_registry`` is the single entry ``checks/execution.py`` consumes -- it is what turns an impl
-id in a bound table into a twin class and a declared input set. A family's declarations reference only
-registry dataclasses and string ids, never live kernels, so building a registry stays import-light
-and works on CPU.
-
-Every family exposes a module-level ``IMPLS`` tuple that ``Registry.add`` groups; that is the only
-declaration shape there is.
-"""
+"""Assemble the implementation registry from family spec modules without importing kernels."""
 
 from __future__ import annotations
 
 import importlib
 
-from .registry import Registry, RegistryError
+from isoexec.core.registry import Registry, RegistryError
 
 # Keep the catalog import independent of the installed package name.
 _ISOEXEC_ROOT = __name__.rsplit(".core.", 1)[0]
@@ -21,14 +12,8 @@ _FAMILIES = tuple(f.package for f in importlib.import_module(f"{_ISOEXEC_ROOT}.o
 
 
 def declare_into(reg: Registry, mod) -> Registry:
-    """Add one ``spec`` module's ``IMPLS`` to ``reg``.
-
-    Reading ``IMPLS`` is what triggers a family forwarder's arch selection, so this is also the
-    point at which a family resolves -- deliberately here, at build time, and not at import.
-
-    The read is a plain attribute access, never ``getattr(mod, "IMPLS", ...)``: a forwarder
-    SYNTHESISES the name through ``__getattr__``, so a default would swallow whatever the
-    arch-package chain behind it raised and report the forwarder as the module with no attribute.
+    """Read a family's IMPLS and add them to the registry. Direct attribute access preserves errors
+    from lazy architecture dispatch.
     """
     reg.add(*mod.IMPLS)
     return reg
@@ -53,7 +38,3 @@ def build_registry(*, strict: bool = True) -> Registry:
     if problems:
         raise RegistryError("registry declaration lint failed:\n  " + "\n  ".join(problems))
     return reg
-
-
-# No impl carries a contract "route" any more: `route` was read only by the contract builder, which
-# is gone, and no check compares it.

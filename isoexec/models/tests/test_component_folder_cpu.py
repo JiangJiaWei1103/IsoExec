@@ -1,10 +1,5 @@
-"""The COMPONENT tier's model-folder surface: ``Model`` plus the folder's own ``import_hf``.
-
-A model folder is data (``config.py``, ``weights.py``, ``profile.py``), and a folder that ships an
-``isoexec.nn`` model ships two more names beside them. :func:`isoexec.models.build_component_model`
-is the one call that turns a folder NAME -- which is all a deployment states, at whichever door its
-host reads (vLLM's ``additional_config``, SGLang's json model overrides, SkyRL's trainer config) --
-into a model, so this file is where that surface is asserted rather than in any one host's tests.
+"""CPU checks for canonical model-folder discovery and construction. Checkpoint routing must select
+one family for both metadata and the meta-built model.
 """
 
 from __future__ import annotations
@@ -29,14 +24,13 @@ def test_a_module_without_the_folder_surface_is_refused_by_name():
 
 
 def test_the_folder_builds_the_model_on_meta_through_its_own_importer():
-    """Construction registers GLOBAL shapes on meta: no bytes, no device, no op resolved."""
+    """Construction registers global shapes on meta: no bytes, no device, no op resolved."""
     model = build_component_model(FOLDER, TINY_MOE_HF)
     params = dict(model.named_parameters())
     assert params and all(p.is_meta for p in params.values())
     assert set(params) <= set(sub_tensor_table(incumbent_import(TINY_MOE_HF)))
 
 
-# -- routing: which folder a CHECKPOINT builds from ------------------------------------------------
 #
 # The folder is a fact about the checkpoint, not a deployment choice -- the same standing
 # `config_for` has always had for the carrier config. These are the routing's obligations.
@@ -62,7 +56,7 @@ def test_every_component_folder_ships_the_folder_surface(folder):
 
 
 def test_a_checkpoint_routes_to_one_folder_for_both_halves_of_the_model(tmp_path):
-    """``component_folder_for`` is the component half of ``_folder_for`` and reads the SAME fact.
+    """``component_folder_for`` is the component half of ``_folder_for`` and reads the same fact.
 
     If the two could disagree, a run would carry a carrier ``ModelConfig`` describing one model and
     a tree composing another, and the mcore schedule would cut a pipeline the tensors do not have.

@@ -1,35 +1,7 @@
-"""Engine state for the canonical CPR GDN function.
-
-Decode advances one token at a time into an open-chunk buffer; at each boundary the state pass
-recomputes from the fp32 entry state, giving the running state the bf16 snapshot upcast to fp32 while
-the next entry keeps the fp32 final. That rounding order is shared with the trainer forward.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``conv.short:causal_conv1d_update``
-    vLLM causal_conv1d_update -- native decode conv (engine_decode only). Host-free + shape-static so it
-    captures into a CUDA graph. Does NOT agree bitwise with causal_conv1d_fn: see the equivalence-proof note on
-    causal_conv1d_fn.
-
-``gdn.state:cpr_pool``
-    cpr's OWN state pool: running ssm state (fp32) + conv window (bf16) as in the recurrent pool, PLUS a per-row
-    fp32 entry state, an absolute-position counter, and four open-chunk buffers (k/v/g/beta, [rows, C, ...])
-    holding the raw values the boundary pass re-reads: RAW compressed-head k and raw a/b, with
-    native_matched_prep recomputed at resync, so the boundary pass consumes exactly what the trainer's does.
-    Every large tensor is allocated in the current CUDA memory-pool context, so the whole footprint releases at
-    engine sleep and the trainer gets its recompute headroom back; the tiny position counter is a plain alloc
-    because its host mirrors must survive sleep. Sized ONCE and never reallocated -- a captured CUDA graph holds
-    the addresses. Under GDN_CPR_APC=1 prefill additionally materialises the fp32 entry + conv window at the
-    boundaries it closes and stashes them for the boundary-state store (CprBoundaryStore); that store is a
-    CACHE, a miss is never a correctness event, so it moves no bits and adds no key here.
-
-``gdn.state:native_kv_cache``
-    State IS vLLM's mamba kv_cache; block id indexes it directly (measured rows=2576, running-max id=1960 --
-    real ids in range). Padded CUDA-graph replay lanes carry sentinel ids (NULL_BLOCK_ID negative, or non-live
-    during capture) and are folded onto block 0 (recurrent kernel skips index<=0). The fp32 cache is set by the
-    engine build (mamba_ssm_cache_dtype=float32).
-"""
+"""Engine CPR state with fixed-address running/entry states, conv windows and open-chunk buffers.
+At each boundary the state pass recomputes from fp32 entry state, installs bf16(final) upcast to fp32
+as running state and preserves the unrounded fp32 final as the next entry, matching trainer rounding.
+Large tensors use the sleep arena; position mirrors survive sleep and optional boundary checkpoints are caches."""
 
 from __future__ import annotations
 
@@ -39,9 +11,9 @@ from collections import OrderedDict
 import numpy as np
 import torch
 
-from .gdn_cpr import chunk_boundary_states
-from .gdn_ops import gdn_causal_conv, gdn_recurrent_kernel
-from .gdn_recurrent_state import _HOST_BOOKKEEPING_STATS, RecurrentGDN
+from isoexec.ops.gdn.gdn_sm90.gdn_cpr import chunk_boundary_states
+from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_causal_conv, gdn_recurrent_kernel
+from isoexec.ops.gdn.gdn_sm90.gdn_recurrent_state import _HOST_BOOKKEEPING_STATS, RecurrentGDN
 
 
 def _dev_idx(vals, dtype, dev) -> torch.Tensor:
@@ -350,7 +322,7 @@ def layer_batched_resync(layers: list["CprGDN"], slot_pos: list[tuple[int, int]]
     HV, Kd, Vd = l0.num_v_heads, l0.head_k_dim, l0.head_v_dim
 
     if l0._native_core:
-        from .gdn_cpr import native_matched_prep
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr import native_matched_prep
 
         Hk = l0.num_k_heads
         k_raw = torch.cat([ly.k_buf[rows_t] for ly in layers], dim=0).reshape(1, L * M * C, Hk, Kd)
@@ -437,7 +409,7 @@ class CprGDN(RecurrentGDN):
         dev = self.ssm_state.device
         dt = self.conv_state.dtype  # bf16: the kernels' input dtype
         self.chunk_size = C
-        from .gdn_ops import gdn_native_kernels_enabled
+        from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_native_kernels_enabled
 
         self._native_core = gdn_native_kernels_enabled()
         # Open-chunk buffers hold prepared values under the eager core and raw ones under the native
@@ -455,13 +427,10 @@ class CprGDN(RecurrentGDN):
             gdt=_gdt,
             conv_shape=self.conv_state.shape,
         )
-        from .gdn_cpr_sleep import alloc_cpr_arena, register_layer
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr_sleep import alloc_cpr_arena, register_layer
 
         _arena = alloc_cpr_arena(_specs, dev)
-        # Every one of these goes through `_publish` (RecurrentGDN), so an owner that passed
-        # `on_alloc=` registers each tensor as a buffer at the moment it is allocated -- including the
-        # two the base class already published and this constructor REPLACES, which re-fire the hook
-        # and re-register rather than leaving the owner holding the discarded ones.
+        # Replacements re-fire on_alloc so the owner registers the new arena views.
         if _arena is None:
             self._publish("ssm_state", _alloc_state((rows, HV, V, K), torch.float32, dev))
             self._publish("conv_state", _alloc_state(tuple(self.conv_state.shape), dt, dev))
@@ -493,8 +462,8 @@ class CprGDN(RecurrentGDN):
         # True only once the vLLM lazy driver has supplied scheduler-owned positions; an offline caller
         # setting `lazy_resync=True` has no such oracle and must keep the device-read fallback.
         self._driver_managed = False
-        from .gdn_cpr_scatter import fused_scatter_enabled
-        from .gdn_ops import gdn_native_conv_enabled
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr_scatter import fused_scatter_enabled
+        from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_native_conv_enabled
 
         # The native core implies the native conv pair.
         self._native_conv = gdn_native_conv_enabled() or self._native_core
@@ -506,7 +475,6 @@ class CprGDN(RecurrentGDN):
         self._apc_pending: dict[int, list[tuple[int, torch.Tensor, torch.Tensor]]] = {}
         CPR_LAYERS.append(self)
 
-    # -- internals ------------------------------------------------------------------------
     def _reset_rows(self, rows) -> None:
         """Zero the CPR side state for rows starting a FRESH prompt. ``rows`` is a host list."""
         entry_zero(self, rows)
@@ -553,7 +521,6 @@ class CprGDN(RecurrentGDN):
         _HOST_BOOKKEEPING_STATS["pos_device_fallback"] += 1
         return pos0
 
-    # -- APC boundary checkpoints (host-visible, prefill-only) -----------------------------
     def _apc_prev_finals(self, k, v, g, beta, cu_l, ms, init):
         """fp32 entry states at the boundary one before each pass sequence's last one.
 
@@ -614,7 +581,6 @@ class CprGDN(RecurrentGDN):
             if cks:
                 self._apc_pending[row] = cks
 
-    # -- lazy-resync driver API (host, pre-forward, outside any CUDA graph) ----------------
     def host_resync(self, slot_pos: list[tuple[int, int]]) -> int:
         """Resync every (engine slot, absolute position) pair that sits on an unserviced boundary.
 
@@ -652,7 +618,7 @@ class CprGDN(RecurrentGDN):
         if self._native_core:
             # Buffers hold raw compressed-head k and raw a/b; recompute the prep with the same shared
             # function the trainer forward uses.
-            from .gdn_cpr import native_matched_prep
+            from isoexec.ops.gdn.gdn_sm90.gdn_cpr import native_matched_prep
 
             k_raw = self.k_buf[rows_b].reshape(1, M * C, self.num_k_heads, self.head_k_dim)
             a_raw = self.g_buf[rows_b].reshape(M * C, self.num_v_heads)
@@ -681,7 +647,6 @@ class CprGDN(RecurrentGDN):
         self.ssm_state[rows_b] = final.to(torch.bfloat16).to(torch.float32)
         entry_write(self, rows, final)
 
-    # -- public API -----------------------------------------------------------------------
     @torch.no_grad()
     def _prefill_native(
         self,
@@ -699,9 +664,9 @@ class CprGDN(RecurrentGDN):
 
         Same slot bookkeeping, segment grid and bf16-snapshot/fp32-chain handoff as the eager ``prefill``.
         """
-        from ..conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
-        from .gdn_cpr import native_matched_prep
-        from .gdn_ops import gdn_native_core_kernel
+        from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr import native_matched_prep
+        from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_native_core_kernel
 
         N = len(slots_cpu)
         dev = x.device
@@ -946,7 +911,7 @@ class CprGDN(RecurrentGDN):
         # Conv: the native pair is one varlen launch that resumes and writes back the windows in-kernel;
         # otherwise the eager per-sequence loop does. Each composition is bitwise within itself.
         if self._native_conv:
-            from ..conv_sm90.vendored.causal_conv1d import (
+            from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_fn,
             )
 
@@ -1148,10 +1113,10 @@ class CprGDN(RecurrentGDN):
         if self._native_core:
             # Native conv update plus the fused_sigmoid core against our own pool, buffering raw k/a/b
             # for the matched-prep boundary pass. Same in-place-``x`` contract as the branch below.
-            from ..conv_sm90.vendored.causal_conv1d import (
+            from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_update,
             )
-            from .gdn_ops import gdn_native_core_kernel
+            from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_native_core_kernel
 
             y = causal_conv1d_update(
                 x,
@@ -1179,7 +1144,7 @@ class CprGDN(RecurrentGDN):
         elif self._native_conv:
             # Slides the conv window in place at the block rows; host-free and shape-static so it
             # captures. It also writes its output into ``x``, so callers must not reuse ``x`` after.
-            from ..conv_sm90.vendored.causal_conv1d import (
+            from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import (
                 causal_conv1d_update,
             )
 
@@ -1193,7 +1158,7 @@ class CprGDN(RecurrentGDN):
             )
             q, k, v = self._split_qkv(y)
         else:
-            from .gdn_ops import gdn_causal_conv_batched
+            from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_causal_conv_batched
 
             cs = self.conv_state[rows]  # [N, D, W-1]
             y = gdn_causal_conv_batched(
@@ -1228,7 +1193,7 @@ class CprGDN(RecurrentGDN):
         if self._fused_scatter:
             # One capture-safe launch for the four buffer writes, the pos advance and the LRU stamp;
             # pure data movement, equal to the indexed writes below.
-            from .gdn_cpr_scatter import cpr_buffer_scatter
+            from isoexec.ops.gdn.gdn_sm90.gdn_cpr_scatter import cpr_buffer_scatter
 
             cpr_buffer_scatter(
                 buf_k.to(self.k_buf.dtype),

@@ -1,31 +1,6 @@
-"""Tensor-parallel-invariant row-parallel linear, via the vendored ``pik`` package.
-
-K is cut into ``G`` fixed leaves summed by a fixed balanced tree, so the expression tree is identical
-for every TP size dividing G. Gated by ``ISOEXEC_PIK``; idempotent and reversible.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``collectives.row_parallel:pik_tree``
-    RowParallelLinear.forward rebound onto pik's leaf-tree GEMM + fixed-tree all-reduce so row-parallel
-    K-reduction is bitwise-identical across ANY trainer/engine TP that divides G. Fixed-function fallbacks to
-    native go to explicit_expert_comm, is_expert@ETP=1 (whole non-split-K GEMM, already identical), 0-token
-    GEMMs, and any (K, TP) the plan cannot express (warned once). sequence_parallel (TRAINER,
-    ISOEXEC_TRAINER_SP=1): same leaf-tree GEMM combined by tree_reduce_scatter -- the two-shot tree minus
-    its trailing all-gather, each rank keeping its sequence slice; bitwise == AR-then-slice, so the expression
-    tree (and this impl's identity) is unchanged. With the flag off, SP falls back to native (warned once,
-    breaks invariance) -- but megatron_worker forces SP off in that case anyway. Same ReductionPlan/tree as
-    tree_all_reduce.
-
-``collectives.tree_all_reduce:pik_tree``
-    reduce-before-topk / FP32-sum-then-ONE-bf16-round is load-bearing. K is cut into G fixed contiguous leaves,
-    each leaf summed by a non-split-K GEMM, leaves combined by a FIXED balanced binary tree in fp32; a rank at
-    TP=C owns a contiguous SUBTREE, so the expression tree is identical for every C that divides G ->
-    bit-identical across a trainer/engine TP mismatch. NCCL never performs the reduction (only
-    all_gather/all_to_all byte movement), so its algo/channel choice cannot perturb the result. one-shot vs
-    two-shot (and P2P symm-mem vs NCCL transport) both realize the same tree -- pure perf knobs, verified
-    bitwise-equal.
-"""
+"""Install pik row-parallel GEMM with fixed K leaves and a balanced fp32 reduction tree across TP degrees.
+Leaf GEMMs are non-split-K, the root rounds once, and NCCL/P2P move bytes without choosing reduction order.
+Sequence parallelism uses the same tree's reduce-scatter; ISOEXEC_PIK controls the reversible installation."""
 
 from __future__ import annotations
 
@@ -34,7 +9,7 @@ import os
 
 import torch
 
-from .pik_bootstrap import ensure_pik
+from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
 logger = logging.getLogger(__name__)
 
@@ -112,13 +87,8 @@ def engine_p2p_wanted() -> bool:
 
 
 def select_engine_transport(side: str = "ENGINE") -> str:
-    """Decide the engine's pik transport and make the RESOLVED transport a logged fact. Idempotent.
-
-    Returns ``"p2p"`` (kept; the intention) or ``"nccl"`` (forced through ``_disable_pik_p2p``). Hosts
-    that bind pik through ``shard()`` rather than ``apply_pik_tp_invariant`` (the unified-model vLLM /
-    SGLang wrappers) call this instead, so both engine paths make one decision from one flag. The hook
-    installed here only prints and counts; the unified host records its installs off the OpTable.
-    """
+    """Select and log the engine transport once, returning p2p or nccl.
+    Unified and patched host paths share this flag decision; hooks report actual use separately."""
     ensure_pik()
     import pik.allreduce as _ar  # type: ignore
 
@@ -193,14 +163,7 @@ def get_plan():
     return _PLAN
 
 
-# THE PLAN AND ITS INPUTS. This is where `_assert_plan_matches_manifest` stood: it read the delivered
-# contract's `collectives.tree_all_reduce` entry and refused when `ISOEXEC_PIK_LEAVES` /
-# `_PIK_LEAF_DTYPE` had built a different tree than the manifest named. Check 2 makes that comparison
-# without a manifest to compare against: `leaves` and `leaf_dtype` are DECLARED INPUTS of the
-# `pik_tree` ImplSpec, so `checks.execution.check_inputs` refuses an illegal value at install and the
-# execution digest refuses a pair whose two plans differ -- against the OTHER SIDE's resolved table,
-# which is the thing that actually has to match, rather than against an authored expectation both
-# sides derive from the same file.
+# Declared leaves/leaf_dtype are validated at install and compared across peers in the execution digest.
 
 
 class _PikRowParallel(torch.autograd.Function):
@@ -403,7 +366,7 @@ def apply_pik_tp_invariant(side: str = "?", selfcheck: bool = False) -> bool:
     # The banners state an intention; this records what actually ran, at the first all-reduce.
     _install_transport_hook(side)
     if selfcheck or os.environ.get("ISOEXEC_PIK_SELFCHECK") == "1":
-        from .pik_bootstrap import pik_arch_selfcheck
+        from isoexec.ops.collectives.pik_bootstrap import pik_arch_selfcheck
 
         if not pik_arch_selfcheck():
             raise RuntimeError(
@@ -449,7 +412,7 @@ def pik_status() -> dict:
     }
     # Launch-structure decisions: what ran, not what was exported.
     try:
-        from .pik_bootstrap import ensure_pik
+        from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
         ensure_pik()
         import pik.allreduce as _ar  # type: ignore
@@ -462,14 +425,14 @@ def pik_status() -> dict:
         out["launch_structure"] = f"unavailable: {type(e).__name__}: {e}"
     # The MoE owner combine rendezvouses itself, so its counters live outside pik.
     try:
-        from ..moe import moe_pik_combine_owner
+        from isoexec.ops.moe import moe_pik_combine_owner
 
         out["fused_owner_combine"] = moe_pik_combine_owner.fused_owner_counts()
     except Exception as e:  # noqa: BLE001 -- status must never break a caller
         out["fused_owner_combine"] = f"unavailable: {type(e).__name__}: {e}"
     # The owner combine's producer-side staging counters.
     try:
-        from ..moe import moe_pik_combine_owner
+        from isoexec.ops.moe import moe_pik_combine_owner
 
         out["moe_wire_stage"] = moe_pik_combine_owner.wire_stage_counts()
     except Exception as e:  # noqa: BLE001 -- status must never break a caller

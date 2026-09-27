@@ -34,7 +34,4 @@ def test_json_cannot_construct_an_unsupported_activation():
         config_from_json(json.dumps(doc))
 
 
-# What ``trainer_op_table`` BINDS for an admitted config choice moved to
-# ``runtimes/eager/tests/test_config_choice_bindings_cpu.py``: it is a statement about the host
-# table rather than about this file's subject, and asserting it here made ``schema/`` import
-# ``common/``, which is a backward tier edge ``checks/lint.py`` now forbids.
+# Host binding choices are tested under runtimes/eager to preserve schema import boundaries.

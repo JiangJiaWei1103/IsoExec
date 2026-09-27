@@ -10,9 +10,9 @@ import torch.nn as nn
 
 from isoexec.schema import Attn, ModelConfig, SequenceContext
 from isoexec.tests.incumbent.bindings import TP_COPY, OpTable, identity, require
-from .linear import row_parallel_fn, split_columns
-from .norms import check_convention
-from .rope import qk_rope_stage, resolve_rope
+from isoexec.tests.incumbent.linear import row_parallel_fn, split_columns
+from isoexec.tests.incumbent.norms import check_convention
+from isoexec.tests.incumbent.rope import qk_rope_stage, resolve_rope
 from isoexec.schema import attention_vocabulary, torch_dtype
 
 
@@ -36,8 +36,8 @@ class Attention(nn.Module):
         self.rotary = resolve_rope(spec)
         self.kv_gather = identity  # geometry-bearing: ``shard_meta`` assigns it, never ``bind()``
         self.tp_copy = identity
-        #: The free-alias hook for the fused q|k|v|gate operand. ``None`` until a build path calls
-        #: ``ops/mm/packed_proj.attach``; ``None`` from the hook means "four separate GEMMs".
+        # The free-alias hook for the fused q|k|v|gate operand. ``None`` until a build path calls
+        # ``ops/mm/packed_proj.attach``; ``None`` from the hook means "four separate GEMMs".
         self.packed_proj: Callable[[], torch.Tensor | None] | None = None
         self.bind(table)
 
@@ -51,9 +51,7 @@ class Attention(nn.Module):
         self.tp_copy = table[TP_COPY].fn if TP_COPY in table else identity
         if self.spec.qk_norm is not None:
             check_convention(table, "norms.qk", self.spec.qk_norm)
-        #: q/k norm and rotation as ONE callable. Whether that is a single fused kernel or the two
-        #: separate ops composed is the rope family's business, settled in ``common/rope.py`` from
-        #: what the table binds; this module runs the stage and does not ask which it got.
+        # Bind Q/K norm and RoPE as one stage, whether fused or composed.
         self.qk_rope = qk_rope_stage(table, self.spec, self.rotary, site)
         self.core = require(table, "attention.core.gqa", f"{site}.core")
         if self.gate is not None:
@@ -66,12 +64,12 @@ class Attention(nn.Module):
         # input is this rank's chunk and ``tp_copy`` is the sequence all-gather.
         T = xc.shape[0]
         w = self.packed_proj() if self.packed_proj is not None else None
-        if w is None:  # no hook installed, a kv_gather seam, or the alias could not be verified
+        if w is None:
             q = self.mm(xc, self.q).view(T, hq, d)
             k = self.kv_gather(self.mm(xc, self.k)).view(T, hk, d)
             v = self.kv_gather(self.mm(xc, self.v)).view(T, hk, d)
             gate = self.mm(xc, self.gate).view(T, hq, d) if self.gate is not None else None
-        else:  # ONE GEMM; q/k/v/gate are adjacent COLUMN VIEWS of its output, never copies
+        else:
             members = self.packed_proj_members()
             parts = split_columns(self.mm(xc, w), members)
             q, k, v = parts[0].view(T, hq, d), parts[1].view(T, hk, d), parts[2].view(T, hk, d)
@@ -86,7 +84,7 @@ class Attention(nn.Module):
             o = self.attn_gate(o, gate)
         return self.row_parallel(o.reshape(T, -1), self.o)
 
-    #: The name the packed q|k|v|gate operand is REGISTERED under (non-persistent buffer).
+    # The name the packed q|k|v|gate operand is REGISTERED under (non-persistent buffer).
     packed_proj_name = "qkv_packed"
 
     def packed_proj_members(self) -> tuple[torch.Tensor, ...]:

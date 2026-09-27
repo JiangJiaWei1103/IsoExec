@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-from .bindings import OpBinding
+from isoexec.tests.incumbent.bindings import OpBinding
 
 
 def bind_norms_sm90(entries: dict, cfg) -> None:
-    """Rebind the norm entries of a host table IN PLACE (call through ``ops/_dispatch``).
-
-    THE TREE PATH IS ``ops/norms/resolve.py``. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
+    """Bind architecture-selected norms into the incumbent table for parity tests."""
     from isoexec.ops.norms.norms_sm90.integration import GATED_IMPL, RMS_IMPL, RMS_STAGES, gated, rms
     from isoexec.ops.norms.norms_sm90.ops import supported_width
 
@@ -36,14 +30,7 @@ def bind_norms_sm90(entries: dict, cfg) -> None:
 
 
 def bind_rope_sm90(entries: dict, cfg) -> None:
-    """Rebind the rope / q-k-norm entries of a host table IN PLACE (call through ``ops/_dispatch``).
-
-    THE TREE PATH IS ``ops/attention/resolve.py`` for ``rope.apply`` and ``ops/norms/resolve.py`` for the fused
-    ``norms.qk``, each answering for the op id its own family owns. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
+    """Bind architecture-selected RoPE and fused Q/K norms into the incumbent table."""
     from isoexec.ops.attention.rope_sm90.integration import QK_IMPL, ROPE_IMPL, qk_norm_rope, rope_apply
     from isoexec.schema import Attn
 
@@ -64,14 +51,8 @@ def bind_rope_sm90(entries: dict, cfg) -> None:
 
 
 def bind_moe_sm90(entries: dict, cfg) -> None:
-    """Bind ``moe.expert_mlp`` on a host table IN PLACE (call through ``ops/_dispatch``).
-
-    A dense model has no expert region to bind.
-
-    THE TREE PATH IS ``ops/moe/resolve.py``, which states ``ACT`` on the resolution the same way this pins it. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
+    """Bind architecture-selected expert MLPs and activation pins; dense models have no expert
+    region.
     """
     from isoexec.ops.moe.moe_sm90.integration import ACT, IMPL, expert_mlp
 
@@ -84,22 +65,8 @@ def bind_moe_sm90(entries: dict, cfg) -> None:
 
 
 def bind_gdn_sm90(entries: dict, cfg=None) -> None:
-    """Retag ``gdn.core`` on a host table IN PLACE (call through ``ops/_dispatch``).
-
-    The callables are unchanged: the trainer's already dispatches to :func:`gdn_sm90_core` and the
-    engine's builds ``Sm90GDN`` on the arch that selects this package; this names what they run.
-    Pins are kept as the host set them -- the digest reads only the inputs this impl declares, and
-    it declares none.
-
-    The retag follows the op ids WHEREVER they occur, including as values inside another binding's
-    ``owns``: the one kernel computes the l2norm and the gate too, so a binding that folds them in
-    must name THIS impl id for them, not the eager core's. That used to be smuggled in by both
-    impls sharing one twin class, which is what let one class name four ops.
-
-    THE TREE PATH IS ``ops/gdn/resolve.py``, which reads this module's ``IMPL`` and ``_OWNED``. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
+    """Retag GDN and its owned stages with the selected implementation IDs. Preserve the existing
+    callables and pins.
     """
     from isoexec.ops.gdn.gdn_sm90.integration import _OWNED, IMPL
 
@@ -112,18 +79,7 @@ def bind_gdn_sm90(entries: dict, cfg=None) -> None:
 
 
 def bind_conv_sm90(entries: dict, cfg=None) -> None:
-    """Retag ``conv.short`` IN PLACE (call through ``ops/_dispatch``); the callable is unchanged --
-    it resolves the conv :func:`install` rebound.
-
-    ``conv.short`` occurs two ways and both are retagged: standalone, as the trainer binds it, and
-    as a value inside the engine's ``gdn.core.owns``, where the fused core computes the conv rather
-    than calling it. They are the same op id naming the same kernel, so the seam rewrites both.
-
-    THE TREE PATH IS ``ops/gdn/resolve.py``. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
+    """Retag both standalone and GDN-owned convolution entries without replacing their callables."""
     from isoexec.ops.gdn.conv_sm90.integration import IMPL
 
     for op_id, b in list(entries.items()):
@@ -135,13 +91,7 @@ def bind_conv_sm90(entries: dict, cfg=None) -> None:
 
 
 def bind_logprobs_sm90(entries: dict, cfg=None) -> None:
-    """Bind the architecture-selected log-softmax implementation to a host table.
-
-    THE TREE PATH IS ``ops/logprobs/resolve.py``. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
+    """Bind the selected log-softmax implementation into the incumbent table."""
     from isoexec.ops.logprobs.logprobs_sm90.integration import IMPL
 
     b = entries.get("logprobs.log_softmax")
@@ -161,7 +111,7 @@ _ADAPTERS = {
 
 
 def bind_arch_impls(entries: dict, cfg) -> None:
-    from ...ops._dispatch import FAMILIES, selected
+    from isoexec.ops._dispatch import FAMILIES, selected
 
     for family in sorted(FAMILIES):
         package = selected(family)

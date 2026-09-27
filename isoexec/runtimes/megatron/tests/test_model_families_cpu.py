@@ -1,19 +1,6 @@
-"""CENSUS (L0, CPU): every model family this build supports builds and runs on THIS host.
-
-The Megatron host takes one model now -- an ``isoexec.nn`` tree a model folder ships -- so "which
-checkpoints can the trainer build?" stopped being a question about an ``OpTable`` and became a
-question about the folders. Nothing asked it. Every other CPU file here uses the Qwen3.5 fixtures,
-and the GPU proofs use one real checkpoint, so a host assumption that happened to hold for Qwen
-held for the whole gate while a qualified family quietly stopped building.
-
-That is not hypothetical: ``IsoExecModel`` read ``unified.mtp`` unconditionally, which every
-Qwen3.5 tree has and the GLM-4.7-Flash tree does not, and no test went red. This file is the guard.
-
-One case per row of ``models.SUPPORTED``, driven through the SAME two doors production
-uses -- ``models.component_folder_for`` for the routing and ``models.build_component_model`` for
-the tree -- so a family that is added without a working trainer build fails here rather than in a
-run. The tiny synthetic checkpoints are the families' own test fixtures; what is under test is the
-HOST, not the arithmetic, which each folder's own parity file owns.
+"""Build and run one tiny checkpoint per supported family through canonical routing and the
+Megatron host. This covers host assumptions such as optional MTP subtrees independently of model
+arithmetic tests.
 """
 
 from __future__ import annotations
@@ -30,15 +17,12 @@ from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF, TINY_MOE_HF
 from isoexec.models.qwen3_6_27b.tests.components._fixtures import TINY_27B_HF
 from isoexec.models.tests.test_glm4_7_flash_cpu import HF as TINY_GLM_HF
 
-from ._weights import hf_weights
+from isoexec.runtimes.megatron.tests._weights import hf_weights
 
 H = pytest.importorskip("isoexec.runtimes.megatron.host")  # needs megatron-core
 PSP = pytest.importorskip("megatron.core.packed_seq_params")
 
-#: ``{case name: the family's tiny checkpoint config.json}``, one per row of SUPPORTED.
-#: Every distinct MIXER, MLP and output-gate this build ships is represented: GDN+GQA hybrid with a
-#: mixture (qwen3.5 moe) and dense (qwen3.5 dense), the same dense stack with a swish output gate
-#: (qwen3.6 27b), MLA with a mixture (glm4.7-flash), and plain GQA (mimo-7b).
+# One tiny checkpoint per supported family, covering mixer, MLP and gate variants.
 CHECKPOINTS = {
     "qwen3_5_moe": TINY_MOE_HF,
     "qwen3_5_dense": TINY_DENSE_HF,
@@ -53,7 +37,7 @@ from isoexec.ops.tests._arch_pin import _reference_composition_module as _refere
 
 
 def _carrier(raw):
-    """The carrier ``ModelConfig``, through the folder that IMPORTS this checkpoint."""
+    """The carrier ``ModelConfig``, through the folder that imports this checkpoint."""
     return importlib.import_module(f"isoexec.models.{_folder_for(raw)}").config_from_hf(raw)
 
 
@@ -112,11 +96,11 @@ def _head_stage(cfg, tree):
 
 
 def test_a_config_and_a_tree_that_disagree_about_mtp_are_refused():
-    """...and the refusal is live in BOTH directions, not merely implied by the agreement above.
+    """...and the refusal is live in both directions, not merely implied by the agreement above.
 
-    An empty ``mtp`` beside a config that declares none is NOT a disagreement: every Qwen3.5 tree
+    An empty ``mtp`` beside a config that declares none is not a disagreement: every Qwen3.5 tree
     carries the attribute and a checkpoint may set ``mtp_num_hidden_layers`` to zero. What the two
-    have to agree on is whether the head stage HOLDS rows.
+    have to agree on is whether the head stage holds rows.
     """
     glm_raw, qwen_raw = TINY_GLM_HF, TINY_MOE_HF
 
@@ -124,7 +108,7 @@ def test_a_config_and_a_tree_that_disagree_about_mtp_are_refused():
     tree = build_component_model(component_folder_for(glm_raw), glm_raw)
     cfg = _carrier(glm_raw)
     assert not cfg.mtp
-    _head_stage(cfg, tree)  # an EMPTY mtp beside a config declaring none is admitted
+    _head_stage(cfg, tree)  # an empty mtp beside a config declaring none is admitted
     tree.mtp = torch.nn.ModuleList([torch.nn.Identity()])  # a row, and no undeclared tensors
     with pytest.raises(H.HostInstallError, match="two different models"):
         _head_stage(cfg, tree)

@@ -175,7 +175,7 @@ def _evidence_context(data) -> dict:
 def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
     """Compare trainable response rows using IsoExec's trainer producer and comparator."""
     from isoexec.checks import Refusal
-    from .evidence import FullDistributionEvidence
+    from isoexec.integrations.skyrl.evidence import FullDistributionEvidence
 
     evidence = FullDistributionEvidence.from_env()
     try:
@@ -294,7 +294,7 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
             first_mismatch = (selected_index, mismatch)
             break
     if evidence is not None:
-        from .evidence import build_row_keys
+        from isoexec.integrations.skyrl.evidence import build_row_keys
 
         keys = build_row_keys(
             sequences=sequences,
@@ -324,7 +324,7 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
             f"trainer=0x{mismatch.trainer_u32:08x} engine=0x{mismatch.engine_u32:08x} "
             f"mismatch_count={mismatch.mismatch_count}"
         )
-    from .online_prescore import record_compared_rows
+    from isoexec.integrations.skyrl.online_prescore import record_compared_rows
 
     record_compared_rows(
         sequences=sequences,

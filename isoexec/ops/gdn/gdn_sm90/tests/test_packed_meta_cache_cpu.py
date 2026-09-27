@@ -1,11 +1,5 @@
-"""CPU tests for the packed-sequence host-read memo (``ops/gdn/gdn_sm90/packed_meta_cache``).
-
-The memo must be a host-work change only: every memoized read returns exactly what the expression
-it replaces returns. What each read computes, and how few reads a thirty-layer forward pays, is
-here; the KEY protocol it shares with ``gdn_cpr``'s ``sequence_metadata`` -- ``(id(cu),
-cu._version)``, the strong reference, the invalidations, the declines, the flag -- is asked of both
-memos in ``test_meta_memo_protocol_cpu.py``.
-"""
+"""Check packed-sequence memo values and one-build-per-forward reuse.
+Shared identity/version, lifetime, invalidation and decline tests live in test_meta_memo_protocol_cpu.py."""
 
 import sys
 from types import ModuleType

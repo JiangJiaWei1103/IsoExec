@@ -1,28 +1,6 @@
-"""Engine MoE preamble kernels and the shared+routed owner handoff.
-
-The O12 path fuses the shared-expert SwiGLU and gate-scale elementwise chains while preserving their bf16
-rounding boundaries. Installation is instance-scoped to engine modules so a colocated trainer keeps its
-autograd-owned forwards; unsupported dtype, layout, activation, gate, or collective conditions delegate to
-the captured Megatron forward.
-
-
-WHAT IS LEFT HERE IS TWO KERNELS -- AND, SINCE 2026-09-06, THE ENGINE TABLE'S GLU SEAM
-(kernel-ownership.md §5.2, 2026-09-04; ``engine_shared_glu_epilogue`` below).
-``install_engine_moe_preamble`` rebound the unified MoE layer's forward preamble and
-``SharedExpertMLP.forward`` on the ENGINE model's instances, and ``_fused_shared_expert_forward`` /
-``_shared_owner_expert_forward`` were the replacements it installed. The unified model builds
-neither class, the installer had zero callers, and all of it is deleted along with the last megatron
-imports in this file.
-
-``fused_shared_glu`` STAYS and is live: ``engine_shared_glu_epilogue`` below binds it as
-``shared_expert_glu``'s epilogue on the vLLM host (see ``runtimes/vllm/wrapper.py:450``).
-
-``fused_gate_scale`` had exactly one binder, ``autofuse/sites.py``, which bound it by STRING target
-(``...moe_preamble_o12:fused_gate_scale``) -- which is why no import-graph walk or call-site grep
-found it. v4 M1 deleted that installer, so as of M1 the function has NO caller. It is left here
-rather than removed in the same change that removed its binder: retiring a kernel is an ops/
-decision with its own bitwise gate, not a rider on a deletion. Recorded in M1-REPORT.
-"""
+"""Engine shared-expert SwiGLU and gate-scale kernels preserving bf16 rounding boundaries.
+The shared-expert binding can defer its fc2 reduction to owner combination; width-specific admission checks
+fall back to eager before admission or under unsupported conditions."""
 
 from __future__ import annotations
 
@@ -37,15 +15,12 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_TRITON = False
 
-from ....core.triton_nonftz import div_rn as _nonftz_div_rn
-from ....core.triton_nonftz import sigmoid as _nonftz_sigmoid
+from isoexec.core.triton_nonftz import div_rn as _nonftz_div_rn
+from isoexec.core.triton_nonftz import sigmoid as _nonftz_sigmoid
 
 # Pinned tiles, never autotuned.
 _GLU_BLOCK_T = 32
-# BLOCK_F=64 because the production shared FFN is 512/TP8 = 64 wide; a wider tile masks off half of
-# every tile and costs more than eager. A model with a wider shared expert should re-tune this -- the
-# kernel is pure elementwise, so it is bitwise-safe -- but the value must stay a PINNED per-process
-# constant, never derived from a token count.
+# BLOCK_F=64 matches the production TP8 shared width; keep it fixed per process, independent of token count.
 _GLU_BLOCK_F = 64
 _GLU_WARPS = 4
 _GATE_BLOCK_T = 16
@@ -64,10 +39,8 @@ if HAVE_TRITON:
         OFFSET,  # fp32 scalar, config.glu_linear_offset
         BLOCK_T: tl.constexpr,
         BLOCK_F: tl.constexpr,
-        # GATE-ONLY TOGGLES; production always runs (0, 0). They exist so the FTZ controls run through
-        # THIS kernel rather than a synthetic stand-in. DIV_FTZ=1 selects the flushing libdevice divide;
-        # DIV_FORM=1 selects the SIGMOID-shaped numerator, which is the form that can actually go
-        # subnormal.
+        # Gate-only FTZ controls; production uses (DIV_FTZ, DIV_FORM)=(0,0).
+        # The sigmoid-shaped numerator exposes subnormal results in the actual kernel.
         DIV_FTZ: tl.constexpr = False,
         DIV_FORM: tl.constexpr = 0,
     ):
@@ -198,22 +171,9 @@ def fused_gate_scale(
     return dst.view(*lead, h)
 
 
-# =================================================================================================
-# The unified engine's glu seam: ``fused_shared_glu`` as ``shared_expert_glu``'s ``epilogue``.
-# =================================================================================================
-#
-# The bridge ran ``_glu_kernel`` on every shared-expert forward (MOE_PREAMBLE_O12=1 in the recipe);
-# the unified host's ``moe.shared_expert`` binding ran the three-launch eager chain, because the
-# installer that reached the kernel rebound ``SharedExpertMLP.forward`` on mcore instances and died
-# with the bridge. The KEYWORD is the seam now: ``ops/moe/eager.shared_expert_glu`` takes its glu
-# epilogue as one, and :func:`engine_shared_expert_owner` below is what hands it in -- the engine
-# recipe ``ops/moe/resolve.py`` selects for ``moe.shared_expert`` at ``side="engine"``, which is the
-# production caller the paragraph that stood here said did not exist. Same ``moe.shared_expert``
-# impl id (``eager``): the rounding schedule is the eager
-# chain's -- silu rounded, offset add rounded, product rounded -- and every width is ADMITTED by an
-# int16 bit compare against the eager function on the live operand before the kernel serves it. A
-# refused width runs the eager chain forever, loudly once. Elementwise, so the verdict is per
-# (width, dtype) and needs no group agreement: no collective depends on which launch computed it.
+# The engine GLU epilogue preserves separate SiLU, offset-add and product rounds.
+# Admit per (width,dtype) by comparing live int16 bits; a refusal keeps the eager path.
+# No collective depends on the choice, so admission is rank-local.
 _GLU_ADMIT: dict = {}
 _GLU_COUNTS = {"calls": 0, "served": 0, "admitted": 0, "rejected": 0, "eager": 0, "capture_skips": 0}
 _GLU_OFFSET = 0.0  # mcore glu_linear_offset on every target profile; the eager chain spells it `+ 0.0`
@@ -288,43 +248,18 @@ def engine_shared_glu_epilogue(eager_epilogue):
     return epilogue
 
 
-# =================================================================================================
 # The engine's ``moe.shared_expert``: the eager region, able to hand its fc2 tree to the combine.
-# =================================================================================================
 
 
 def engine_shared_expert_owner(eager_fn):
-    """``moe.shared_expert`` for the engine: the family's own ``shared_expert_megatron`` (impl id
-    ``eager``, unchanged -- every GEMM of the region is still the eager one) that can hand its fc2
-    K-reduction to the owner combine instead of running a tree all-reduce of its own.
-
-    ``row_parallel`` is the seam the mixture fills (``nn/moe.py::_install_shared_seams``). Given the
-    ordinary tree (``make_row_parallel``, or the TP=1 default) this IS ``eager_fn``. Given
-    ``make_row_parallel_partial`` -- marked ``partial_only``, what the component hands out when the
-    combine owns the reductions -- it runs the same fc1 + glu, the same fc2 leaf GEMM over this
-    rank's K-shard with the store aimed at the owner combine's symmetric buffer, and the same bf16
-    sigmoid gate, and returns a :class:`~isoexec.ops.moe.carriers.SharedExpertPartial` carrying the
-    seam's own ``finish`` -- so ``.eager()`` is the eager answer bit for bit, and the combine either
-    executes that tree per owned token or calls ``finish``. The ``accepts_partial_row_parallel``
-    mark is what the component checks before it defers the tree; a combine that owns the reductions
-    without it would run the shared expert's fc2 tree twice.
-
-    Both paths fill ``shared_expert_glu``'s ``epilogue`` seam with the one-launch glu
-    (:func:`engine_shared_glu_epilogue`: ``fused_shared_glu`` admitted per width by an int16 compare
-    against the eager chain, eager on refusal and under capture-before-admission), so the fusion is
-    live at TP=1 and at the owner placement alike.
-
-    ``tp_copy`` is forwarded rather than dropped, under the same name and with the same default the
-    eager stage uses, so the two are one function at every placement and not two that agree where
-    they have been run. An engine holds no gradients and never supplies it; a caller that does gets
-    the eager stage's arithmetic, fc1 input wrapped and the replicated gate GEMM reading the raw
-    stream.
-    """
+    """Run the eager shared expert with an admitted one-launch GLU epilogue.
+    A partial_only row_parallel seam stages fc2 leaves and returns SharedExpertPartial with its finish callback;
+    ordinary seams finish eagerly. Forward tp_copy unchanged so gradient-bearing callers retain its adjoint."""
     import inspect
 
-    from ...collectives.trainer import _identity, row_parallel_trainer
-    from ..carriers import SharedExpertPartial
-    from ..eager import shared_expert_gate_score, shared_expert_glu, shared_glu_epilogue
+    from isoexec.ops.collectives.trainer import _identity, row_parallel_trainer
+    from isoexec.ops.moe.carriers import SharedExpertPartial
+    from isoexec.ops.moe.eager import shared_expert_gate_score, shared_expert_glu, shared_glu_epilogue
 
     glu = engine_shared_glu_epilogue(shared_glu_epilogue)
     try:
@@ -338,7 +273,7 @@ def engine_shared_expert_owner(eager_fn):
             if eager_takes_glu:
                 kw["glu_epilogue"] = glu
             return eager_fn(x, gate, up, down, expert_gate, **kw)
-        from .moe_pik_combine_owner import stage_shared_partial
+        from isoexec.ops.moe.moe_sm90.moe_pik_combine_owner import stage_shared_partial
 
         h = shared_expert_glu(tp_copy(x), gate, up, epilogue=glu)
         T, H = int(h.shape[0]), int(down.shape[0])

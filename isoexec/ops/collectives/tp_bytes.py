@@ -1,14 +1,6 @@
-"""Tensor- and sequence-parallel byte movement, and the gradient reductions its adjoints owe.
-
-Nothing here adds floating-point numbers in the FORWARD direction: every movement is a copy, a
-concatenation or a slice, so no transport or channel choice can move a bit of it. What each one
-does owe is an adjoint, and that is where they differ -- and where the reasoning lives. A gather
-whose consumer computes a PARTIAL input gradient per rank must sum those partials with the fixed
-tree; a gather whose consumer already computes the COMPLETE gradient on every rank must not sum
-anything, or it would count the gradient ``tp`` times; and a selection that discards the rows
-another rank owns must mask rather than reduce. All three are in this module, and each says which
-it is.
-"""
+"""Tensor- and sequence-parallel byte movement with consumer-specific adjoints.
+Partial input gradients use fixed-tree reduction; replicated complete gradients select the local chunk,
+and discarded rows receive zero gradients."""
 
 from __future__ import annotations
 
@@ -18,7 +10,7 @@ from collections.abc import Callable
 
 import torch
 
-from ...schema import Placement
+from isoexec.schema import Placement
 
 
 class TpBytesError(ValueError):
@@ -53,7 +45,7 @@ class _TpCopy(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g: torch.Tensor):  # type: ignore[override]
-        from .pik.allreduce import tree_all_reduce
+        from isoexec.ops.collectives.pik.allreduce import tree_all_reduce
 
         return tree_all_reduce(g.contiguous(), group=ctx.group), None
 
@@ -91,7 +83,7 @@ class _AllGather(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g: torch.Tensor):  # type: ignore[override]
-        from .pik.allreduce import tree_reduce_scatter
+        from isoexec.ops.collectives.pik.allreduce import tree_reduce_scatter
 
         T, n = ctx.shape
         lo, hi = ctx.slots
@@ -148,7 +140,7 @@ def _seq_chunk(total: int, tp: int, what: str) -> int:
 
 def _gather_dim0_p2p(x: torch.Tensor, tp: int, group) -> torch.Tensor:
     """Rank-ordered byte concatenation from the existing double-buffered P2P input pool."""
-    from .pik import allreduce as ar
+    from isoexec.ops.collectives.pik import allreduce as ar
 
     n = x.numel()
     pool = ar._sym_in_pool(n, x.device, group, x.dtype)
@@ -172,7 +164,7 @@ def _gather_dim0(x: torch.Tensor, tp: int, group) -> torch.Tensor:
     if x.device.type == "meta" or x.numel() == 0:  # shape propagation / empty stream: no wire
         return x.new_empty(shape)
     if x.is_cuda:
-        from .pik import allreduce as ar
+        from isoexec.ops.collectives.pik import allreduce as ar
 
         if ar.p2p_available(group):
             try:
@@ -205,7 +197,7 @@ class _SeqAllGather(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g: torch.Tensor):  # type: ignore[override]
-        from .pik.allreduce import tree_reduce_scatter
+        from isoexec.ops.collectives.pik.allreduce import tree_reduce_scatter
 
         return tree_reduce_scatter(g.contiguous(), group=ctx.group, root_dtype=g.dtype), None, None
 

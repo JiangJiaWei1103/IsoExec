@@ -11,29 +11,29 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 import torch
 import torch.nn as nn
 
-from ..schema import LogicalTensor, sub_tensor_table
-from ..models.qwen3_5_35b_a3b.weights import (
+from isoexec.schema import LogicalTensor, sub_tensor_table
+from isoexec.models.qwen3_5_35b_a3b.weights import (
     HF_DIALECT_NAME,
     ONES_TO_ZERO_CENTERED,
 )
-from ..ops.collectives.tp_bytes import make_vocab_parallel_embed
-from ..ops.collectives.tp_tree import (
+from isoexec.ops.collectives.tp_bytes import make_vocab_parallel_embed
+from isoexec.ops.collectives.tp_tree import (
     make_row_parallel,
     make_row_parallel_partial,
     make_tree_all_reduce,
 )
-from ..ops.moe import expert_parallel as _expert_parallel
+from isoexec.ops.moe import expert_parallel as _expert_parallel
 
 # Expert-parallel movement is shared by components and runtime placement.
-from ..ops.moe.expert_parallel import (
+from isoexec.ops.moe.expert_parallel import (
     EP_WIRE_DTYPE,
     SEAM_N_LEAVES,
     ep_routing_census,
     ep_routing_census_state,
     token_shard,
 )
-from ..schema import GDN as GdnSpec
-from ..schema import (
+from isoexec.schema import GDN as GdnSpec
+from isoexec.schema import (
     Attn,
     Axis,
     DialectMap,
@@ -49,10 +49,10 @@ from ..schema import (
     n_decoder,
     row,
 )
-from ..schema.run import LEAF_DTYPES
+from isoexec.schema.run import LEAF_DTYPES
 
 # Keyword-only seams a host binding exposes so shard() can hand it a collective. A binding that
-# lacks the seam at TP>1 is REFUSED by name (never silently run at TP=1 numerics).
+# lacks the seam at TP>1 is refused by name (never silently run at TP=1 numerics).
 SEAM_ROW_PARALLEL = "row_parallel"  # moe.shared_expert: the fc2 K-reduction callable
 # SEAM_N_LEAVES (moe.expert_mlp: the leaves this rank folds, G // ETP) is imported above: the
 # wrapper that binds it lives beside the family now, and one name cannot drift from itself.
@@ -62,7 +62,7 @@ SEAM_ROW_PARALLEL = "row_parallel"  # moe.shared_expert: the fc2 K-reduction cal
 _EP_CENSUS = _expert_parallel._EP_CENSUS
 _EP_CENSUS_ENV = _expert_parallel._EP_CENSUS_ENV
 SEAM_GROUP = "group"  # logprobs.log_softmax: the vocab-parallel process group
-# moe.shared_expert: the fc1 INPUT wire (identity forward, TP SUM backward). Only the fc1 -- the
+# moe.shared_expert: the fc1 input wire (identity forward, TP sum backward). Only the fc1 -- the
 # replicated gate GEMM's dx is already complete.
 SEAM_TP_COPY = "tp_copy"
 # Pass the expert group to the owner combine for both routed and shared reductions.
@@ -71,14 +71,8 @@ SEAM_OWNER_GROUP = "owner_group"
 #: The op id whose impl the expert-parallel invariance check judges.
 COMBINE = "moe.combine"
 
-#: The twin class that IS the expert-parallel invariance fact about ``moe.combine``: the impls of
-#: that op proven bitwise-equal under an ascending-GLOBAL-expert-id fold in an fp32 accumulator with
-#: one narrowing at the end. ``validate_placement`` checks MEMBERSHIP rather than restating the
-#: order and the accumulator as literals, because the class is where the claim is proved
-#: (``core/registry.TWIN_PROOFS`` names its battery) and a restated literal is a second copy of a
-#: fact that can only ever drift from the first. It drifted once already: the eager host stopped
-#: writing ``order`` / ``accum`` pins and ``ops/moe/moe_sm90/spec.py`` declares neither an input, so
-#: the two pin comparisons that stood here read their own defaults and could not fail.
+# Qualified combine implementations preserve ascending global-expert fp32
+# accumulation with one final narrowing. Check registry twin-class membership.
 COMBINE_TWIN_CLASS = "moe.combine.korder_fp32"
 
 Ranges = tuple[tuple[int, int], ...]
@@ -152,7 +146,7 @@ def colwise_ranges(
 
 
 def units_replicate(tp: int, units: int | None, policy: str = "replicate") -> bool:
-    """Do ``tp // units`` ranks hold the SAME bytes of this dim? Only under the replicate policy."""
+    """Do ``tp // units`` ranks hold the same bytes of this dim? Only under the replicate policy."""
     return policy == "replicate" and units is not None and tp > 1 and units < tp
 
 
@@ -210,7 +204,7 @@ def _as_tensor(x) -> torch.Tensor:
 
 
 def assemble_full(shards: Mapping[int, torch.Tensor] | list, spec: "LocalSpec", tp: int) -> torch.Tensor:
-    """Rebuild the FULL logical tensor from per-rank local shards (rank -> tensor). Handles stride,
+    """Rebuild the full logical tensor from per-rank local shards (rank -> tensor). Handles stride,
     unit replication and segmented dims by placing each rank's ranges; duplicates (replicated units)
     are written once by their representative rank. Replicated tensors return rank 0's."""
     if isinstance(shards, list):
@@ -236,7 +230,7 @@ def assemble_full(shards: Mapping[int, torch.Tensor] | list, spec: "LocalSpec", 
 
 @dataclass(frozen=True)
 class LocalSpec:
-    """How THIS rank holds one logical tensor: the declared axis, the effective sharded dim and the
+    """How this rank holds one logical tensor: the declared axis, the effective sharded dim and the
     index ranges it owns along it (``dim is None`` -> whole tensor), the EP ownership, and the
     ingredients to recompute any other rank's ranges (``ranges_for``)."""
 
@@ -294,7 +288,7 @@ class LocalSpec:
         return dataclasses.replace(self, tp=tp, ranges=self.ranges_for(rank, tp))
 
     def slice(self, src) -> torch.Tensor:
-        """This rank's local tensor out of a FULL-shape source."""
+        """This rank's local tensor out of a full-shape source."""
         if self.dim is None:
             return _as_tensor(src[(slice(None),) * len(self.full_shape)])
         return slice_ranges(src, self.dim, self.ranges, ndim=len(self.full_shape))
@@ -343,7 +337,7 @@ def row_kinds_of(cfg: ModelConfig) -> dict[str, str]:
 
 
 def expert_counts_of(cfg: ModelConfig) -> dict[str, int]:
-    """``{layer namespace: global routed-expert count}`` for every MIXTURE row and no other."""
+    """``{layer namespace: global routed-expert count}`` for every mixture row and no other."""
     return {ns: int(mlp.num_experts) for ns, (_, mlp) in _rows_by_ns(cfg).items() if mlp.is_moe}
 
 
@@ -357,29 +351,18 @@ def _row_kind(row_kinds: Mapping[str, str], name: str) -> str:
 
 @dataclass(frozen=True)
 class PlanFacts:
-    """The three facts :func:`plan_tensors` folds, for ONE model, stated once per model tier.
-
-    ``common.Stack`` and an ``isoexec.nn`` model are the same model expressed in two tiers, and
-    :func:`plan_tensors` asks them for exactly these three things. They answer through different
-    doors -- a ``ModelConfig`` fold on one side, the modules that registered the parameters on the
-    other -- and that difference is the whole of what a caller who plans a model has to know about
-    its tier. :meth:`of_config` and :meth:`of_component` are the two adapters, one line each, and
-    :meth:`plan` is the arithmetic neither of them repeats.
-
-    The record exists because the plan is asked for TWICE with the same facts and two placements:
-    once for this rank (``shard``/``shard_component``) and once for a weight sync's destination
-    (``sync/weights.destination_plan``). Folding the facts at each call site made the second one
-    reach for ``model.cfg`` as a ``ModelConfig``, which is the one thing a component model's ``cfg``
-    is not.
+    """Logical tensor inventory, row kinds and expert counts used to plan a model at source and
+    destination placements. Adapters read these facts from schema configuration or a whole
+    component tree.
     """
 
-    #: ``{logical FQN: LogicalTensor}`` at GLOBAL shape. Whether that is the whole model or one
-    #: pipeline stage is the CALLER's statement, and a weight sync needs the whole model: the
+    #: ``{logical FQN: LogicalTensor}`` at global shape. Whether that is the whole model or one
+    #: pipeline stage is the caller's statement, and a weight sync needs the whole model: the
     #: destination plan says where any stage's tensor sits at the destination placement.
     table: Mapping[str, LogicalTensor]
     #: ``{layer namespace: "gdn" | "attn"}`` -- the below-units policy's half of a row's identity.
     row_kinds: Mapping[str, str]
-    #: ``{layer namespace: GLOBAL routed-expert count}`` for the MIXTURE rows and no other.
+    #: ``{layer namespace: GLOBAL routed-expert count}`` for the mixture rows and no other.
     expert_counts: Mapping[str, int]
 
     @classmethod
@@ -389,14 +372,10 @@ class PlanFacts:
 
     @classmethod
     def of_component(cls, model: nn.Module, table: Mapping[str, LogicalTensor] | None = None) -> "PlanFacts":
-        """The facts of an ``isoexec.nn`` tree -- read off the modules that registered the tensors.
-
-        Taken of an UNPLACED, UNCUT tree when the answer must describe the model rather than this
-        rank's share of it: ``inventory`` reports ``param.shape``, which localization divides, and
-        the pipeline cut drops the other stages' rows. ``component_expert_counts`` is the exception
-        and says so -- ``MoE.num_experts`` stays the global count through ``apply_placement``.
+        """Read plan facts from an unplaced, uncut model when global shapes are required. Expert
+        counts remain global even after placement.
         """
-        from ..nn import inventory
+        from isoexec.nn import inventory
 
         return cls(
             dict(inventory(model).tensors) if table is None else table,
@@ -423,20 +402,11 @@ def plan_tensors(
     row_kinds: Mapping[str, str],
     expert_counts: Mapping[str, int],
 ) -> dict[str, LocalSpec]:
-    """The plan arithmetic itself, over a logical table and the two row facts it consults.
+    """Plan local shards from global logical tensors and row facts.
 
-    Split out of :func:`shard_plan` so the component tier can reach it with the SAME arithmetic.
-    A ``ModelConfig`` fold and an ``isoexec.nn`` tree state the two facts differently -- one reads
-    ``cfg.layers``, the other asks each row what its mixer and its MLP ARE -- and everything after
-    that is one function, because a second copy of this loop is a second rounding of every shard
-    boundary in the fleet and nothing would compare the two.
-
-    Args:
-        table: ``{logical FQN: LogicalTensor}`` at GLOBAL shape.
-        row_kinds: ``{layer namespace: "gdn" | "attn"}``; a namespace with no entry reads ``"attn"``,
-            which is what a mixer-owned tensor outside the decoder rows has always read.
-        expert_counts: ``{layer namespace: global routed-expert count}`` for the MIXTURE rows. A
-            namespace absent from it holds no experts, and an expert tensor under one refuses.
+    ``row_kinds`` maps row namespaces to mixer kind, defaulting to attention outside declared
+    rows. ``expert_counts`` maps mixture namespaces to global routed-expert counts; an expert
+    tensor without a count is rejected.
     """
     tp, rank = placement.tp.size, placement.tp.rank
     xp = expert_parallel(placement)
@@ -521,15 +491,10 @@ def plan_tensors(
 
 
 def combine_twin_members() -> frozenset[str]:
-    """The declared members of :data:`COMBINE_TWIN_CLASS`, read off the built registry.
-
-    Read rather than listed: an impl joins the class by declaring it in its family's ``spec.py``,
-    and a list here would have to be edited a second time for every impl that does. An EMPTY class
-    refuses outright -- the name is then either a typo or a class that stopped existing, and
-    admitting every impl because nothing declares the class would turn this gate into a no-op,
-    which is exactly the failure it replaced.
+    """Read members of the qualified combine twin class from the registry. Reject an empty class
+    rather than admitting unknown implementations.
     """
-    from ..core.registry_build import build_registry
+    from isoexec.core.registry_build import build_registry
 
     registry = build_registry()
     op = registry.get_op(COMBINE)
@@ -544,12 +509,9 @@ def combine_twin_members() -> frozenset[str]:
 
 
 def _validate_leaf_plan(placement: Placement, *, fc2_leaves: int | None = None) -> tuple[dict[str, Any], list[str]]:
-    """The half of :func:`validate_placement` that is about the PLACEMENT and no composition.
-
-    Returns ``(facts, problems)``. The refusals raised here are malformed placements -- a leaf count
-    that is not a power of two, a leaf dtype outside the vocabulary, a TP that does not divide the
-    fixed tree -- and they are raised rather than collected because no composition can make them
-    admissible. What is collected is the one thing a composition's own pins can still contradict.
+    """Validate placement-only leaf constraints and return ``(facts, problems)``. Malformed leaf
+    counts, dtypes and incompatible TP degrees raise immediately; binding-dependent mismatches
+    are collected.
     """
     tp, g = placement.tp.size, int(placement.leaves)
     if g < 1 or (g & (g - 1)) != 0:
@@ -585,7 +547,7 @@ def _param_owner(model: nn.Module, name: str) -> tuple[nn.Module, str]:
 
 
 def _localize_parameters(model: nn.Module, plan: Mapping[str, LocalSpec]) -> None:
-    """Re-create every parameter on the meta device at its LOCAL shape, keeping names and order."""
+    """Re-create every parameter on the meta device at its local shape, keeping names and order."""
     params = dict(model.named_parameters())
     unknown = sorted(set(params) - set(plan))
     if unknown:
@@ -676,7 +638,7 @@ class _Offset:
 
 def _member_reader(reader, src_shape: tuple[int, ...], member_shape: tuple[int, ...], row_off: int):
     """Address member rows ``[row_off, row_off + rows)`` of a concat recipe inside the physical tensor,
-    which is either flat (same ndim) or stacked 3-D ``[E, block, ...]`` (weights.py sharp edge 8)."""
+    which is either flat (same ndim) or stacked 3-D ``[E, block, ...]`` (see the checkpoint mapping)."""
     rows = member_shape[0]
     if len(src_shape) == len(member_shape):
         return _Offset(reader, (), row_off, rows)
@@ -776,14 +738,8 @@ def _read_recipe(
 
 @dataclass(frozen=True)
 class LoadVocabulary:
-    """Everything a load needs in order to say what a checkpoint key MEANS.
-
-    The loader below reads bytes, slices them to this rank's plan and copies them in; what it never
-    does is decide what a name is. That decision is a model folder's, and the two tiers reach it by
-    different doors -- a ``ModelConfig`` fold (:func:`config_load_vocabulary`) and a constructed
-    ``isoexec.nn`` tree (:func:`component_load_vocabulary`) -- so it is gathered into one object
-    here and the reading half stays one function. A second copy of that half is a second answer to
-    "which rows of this HF tensor are mine", which is the question a silent weight corruption is.
+    """Checkpoint key meanings, packing and transforms supplied by the model family. The shared
+    loader applies this vocabulary to the local shard plan.
     """
 
     #: The rename table and packing recipes of the checkpoint dialect.
@@ -792,7 +748,7 @@ class LoadVocabulary:
     key_to_logical: Callable[[str, DialectMap], tuple[str, ...] | None]
     #: ``{logical FQN: transform id}`` where the stored value is not the held value.
     transforms: Mapping[str, str]
-    #: ``{logical FQN: LogicalTensor}`` at GLOBAL shape -- the member shapes a recipe splits into.
+    #: ``{logical FQN: LogicalTensor}`` at global shape -- the member shapes a recipe splits into.
     table: Mapping[str, LogicalTensor]
     #: ``{recipe physical name: q-head group count}`` for the ``gqa_grouped`` recipes and no others.
     gqa_groups: Mapping[str, int]
@@ -817,7 +773,7 @@ def config_load_vocabulary(
     value_transforms: Mapping[str, str] | None = None,
 ) -> LoadVocabulary:
     """The checkpoint vocabulary a ``ModelConfig`` resolves to, through its own folder's importer."""
-    from ..models import weight_dialect_for
+    from isoexec.models import weight_dialect_for
 
     model_dialect = weight_dialect_for(cfg)
     dmap = model_dialect.hf_dialect_map(cfg) if dialect is None else dialect
@@ -928,7 +884,7 @@ def load_weights(
     finally:
         store.close()
     missing = sorted(set(params) - set(loaded))
-    # A checkpoint shipping NO mtp.* tensors (the tiny oracle checkpoints) leaves the MTP row zero-filled
+    # A checkpoint shipping no mtp.* tensors (the tiny oracle checkpoints) leaves the MTP row zero-filled
     # and reported, exactly as the eager host does; any other gap refuses.
     mtp_absent = not any(k.startswith("mtp.") for k in all_keys)
     unloaded_mtp = [m for m in missing if m.startswith("mtp.")] if mtp_absent else []
@@ -1107,17 +1063,8 @@ _DECODER_NS = "lm.layers."
 
 
 def decoder_row_namespaces(model) -> tuple[str, ...]:
-    """The WHOLE model's decoder-row namespaces, in row order, from EITHER model tier.
-
-    What :func:`other_stage_prefixes` consumes, and the only thing it ever folded out of a
-    ``ModelConfig``. A ``Stack`` carries that config as ``cfg``; an ``isoexec.nn`` model's ``cfg`` is
-    its model folder's FAMILY config and answers nothing here, so the namespaces are read off the
-    :class:`PlanFacts` :func:`shard_component` recorded of the whole tree before the pipeline cut --
-    the same record, taken at the same moment and for the same reason, as
-    ``sync/weights.plan_facts_of``. The MTP rows are excluded on both tiers: they are named
-    ``mtp.{d}.layers`` and are covered by the ``"mtp."`` prefix below.
-
-    This and :func:`stage_rows_of` are the two questions a weight RECEIVER asks a sharded model.
+    """Return the whole model's ordered decoder namespaces. Component models use PlanFacts captured
+    before the pipeline cut; MTP rows are excluded and handled by their own prefix.
     """
     cfg = getattr(model, "cfg", None)
     if isinstance(cfg, ModelConfig):
@@ -1137,7 +1084,7 @@ def decoder_row_namespaces(model) -> tuple[str, ...]:
 def other_stage_prefixes(rows: Sequence[str], stage_rows: StageRows) -> tuple[str, ...]:
     """Return prefixes belonging to other pipeline stages.
 
-    ``rows`` is the WHOLE model's decoder-row namespaces in row order
+    ``rows`` is the whole model's decoder-row namespaces in row order
     (:func:`decoder_row_namespaces`) -- stated rather than folded here, so that this stays the
     arithmetic both model tiers share instead of a second reader of one tier's config.
     """
@@ -1155,7 +1102,7 @@ _HEAD_STAGE_SITES = ("lm.final_norm", "lm.head", "lm.log_softmax", "lm.lm_head_s
 
 def stage_reached_ops(cfg: ModelConfig, stage_rows: StageRows) -> frozenset[str]:
     """Return the operators reachable from this pipeline stage's rows and stack endpoints."""
-    from ..schema.kinds import sites
+    from isoexec.schema.kinds import sites
 
     row_prefixes = tuple(f"{layer_ns(cfg, i)}." for i in stage_rows.rows)
     out: set[str] = set()
@@ -1174,75 +1121,46 @@ def stage_reached_ops(cfg: ModelConfig, stage_rows: StageRows) -> frozenset[str]
 
 
 def _attach_packed_experts(model: nn.Module) -> Any:
-    from ..ops.moe import attach
+    from isoexec.ops.moe import attach
 
     return attach(model)
 
 
 def _attach_packed_proj(model: nn.Module) -> Any:
-    """The same inversion for the COLUMN-parallel projections (GDN in_proj, attention q|k|v|gate,
+    """The same inversion for the column-parallel projections (GDN in_proj, attention q|k|v|gate,
     dense fc1): ``ops/`` installs the hook, because a component may not import a kernel outside
     ``apply_placement`` and the hook has to be there before the first forward."""
-    from ..ops.mm.packed_proj import attach
+    from isoexec.ops.mm.packed_proj import attach
 
     return attach(model)
 
 
-# =====================================================================================================
-# The same transform over an ``isoexec.nn`` component tree
-# =====================================================================================================
-#
-# ``shard()`` above does six things to a ``Stack``: it plans local shapes, derives activation
-# geometry, installs the placement's seams, drops what another rank owns, allocates, and loads. In
-# the component tier the middle three belong to the components -- ``nn.place`` is the one walk that
-# reaches every ``apply_placement`` -- so what is left here is the three that are nobody's component:
-# the PLAN (one ``LocalSpec`` per logical tensor of this stage), the ALLOCATION, and the LOAD.
-#
-# Everything shared between the two is shared as code, not as a second statement of the same rule:
-# the plan arithmetic is :func:`plan_tensors`, the reading half of the load is :func:`load_weights`,
-# and the leaf-plan validation is :func:`_validate_leaf_plan`. What differs is only where the two
-# row facts and the checkpoint vocabulary are READ -- a ``ModelConfig`` fold on one side, the
-# constructed tree on the other -- and that difference is one function per fact, below.
+# Component transforms share plan and load arithmetic; components own placement
+# geometry, communication seams and expert pruning.
 
 
 def component_rows(model: nn.Module) -> dict[str, nn.Module]:
-    """``{layer namespace: DecoderBlock}`` for every row of a component tree, decoder and MTP alike.
-
-    Found by TYPE rather than by walking a model folder's own attribute names, because the namespace
-    a row occupies is the path ``named_modules()`` gives it and that is the same string the logical
-    tensor names are built from. A folder that nests its rows differently therefore needs no entry
-    here, and one that renamed ``lm.layers`` would move its tensors with it.
+    """Return every DecoderBlock by module namespace, including held MTP rows. Module traversal
+    preserves the logical tensor paths independently of model-folder layout.
     """
-    from ..nn import DecoderBlock
+    from isoexec.nn import DecoderBlock
 
     return {path: mod for path, mod in model.named_modules() if isinstance(mod, DecoderBlock)}
 
 
 def component_row_kinds(model: nn.Module) -> dict[str, str]:
     """``{layer namespace: "gdn" | "attn"}`` read off each row's mixer (cf. :func:`row_kinds_of`)."""
-    from ..nn import GDN as NnGDN
+    from isoexec.nn import GDN as NnGDN
 
     return {ns: ("gdn" if isinstance(block.mixer, NnGDN) else "attn") for ns, block in component_rows(model).items()}
 
 
 def component_expert_counts(model: nn.Module) -> dict[str, int]:
-    """``{layer namespace: GLOBAL routed-expert count}`` for the mixture rows (cf. :func:`expert_counts_of`).
-
-    ``MoE.num_experts`` stays the global count after placement -- ``MoE.narrow_held`` narrows
-    ``ep_range`` and unregisters the modules, never this -- so the plan a placed tree would produce
-    is the plan an unplaced one produces. It is still built before ``place`` by
-    :func:`shard_component`, because the plan has to carry a ``LocalSpec`` for the experts this rank
-    does NOT hold: that row is what tells the loader to charge the checkpoint key to another rank
-    rather than report it missing.
-
-    Every mixture row of the tree is charged, ``mtp.`` alike -- :func:`component_rows` is by TYPE --
-    and that is the plan side of a symmetry the tree side owes back: ``nn.place`` narrows the MTP
-    row's mixture to the same range without placing it (``nn/inspect.py``), so the two halves name
-    one set of expert tensors per rank. They are derived independently and compared in
-    :func:`shard_component` rather than one being made from the other, which is what leaves that
-    comparison able to catch a disagreement at all.
+    """Return global expert counts for every mixture row, including MTP. Counts remain global after
+    pruning; build the plan before placement so it also accounts for experts owned by other
+    ranks.
     """
-    from ..nn import MoE as NnMoE
+    from isoexec.nn import MoE as NnMoE
 
     return {
         ns: int(block.mlp.num_experts) for ns, block in component_rows(model).items() if isinstance(block.mlp, NnMoE)
@@ -1276,17 +1194,11 @@ def component_weights_module(model: nn.Module):
 
 
 def component_load_vocabulary(model: nn.Module, *, weights_module=None) -> LoadVocabulary:
-    """The checkpoint vocabulary of an UNPLACED, UNSLICED component tree.
-
-    Derived before ``place`` and before the pipeline cut, and this is not an ordering preference.
-    ``hf_dialect_map`` walks the rows it is given and numbers them as it goes, so a sliced tree
-    would name stage 1's first row ``lm.layers.0``; and a placed mixture has already dropped the
-    experts another EP rank owns, which the folder's own map refuses to describe. Either would
-    produce a rename table that covers a model nobody is loading, so the map is taken from the whole
-    meta tree and the per-rank narrowing is left where it belongs -- the plan.
+    """Build checkpoint vocabulary from the unplaced, unsliced meta tree. Slicing would renumber
+    enumerated rows, and EP pruning would omit checkpoint experts.
     """
-    from ..nn import Attention as NnAttention
-    from ..nn import inventory
+    from isoexec.nn import Attention as NnAttention
+    from isoexec.nn import inventory
 
     module = component_weights_module(model) if weights_module is None else weights_module
     dmap = module.hf_dialect_map(model)
@@ -1306,11 +1218,8 @@ def component_load_vocabulary(model: nn.Module, *, weights_module=None) -> LoadV
 
 
 def slice_component_stage(model: nn.Module, stage_rows: StageRows) -> None:
-    """Keep only one pipeline stage's modules of a component tree (cf. :func:`slice_stage`).
-
-    The surviving rows keep their ORIGINAL indices as ``ModuleList`` keys, exactly as the incumbent
-    cut does, so a stage's logical names are the names the whole model gave those rows and a
-    checkpoint key still finds its tensor on the stage that holds it.
+    """Keep one pipeline stage while preserving original ModuleList row keys and logical tensor
+    names.
     """
     layers = list(model.lm.layers)
     rows = stage_rows.rows
@@ -1332,9 +1241,9 @@ def _refuse_component_context_parallel(model: nn.Module, placement: Placement) -
     """The CP admission rule of :func:`_refuse_context_parallel_rows`, asked of the tree."""
     if placement.cp.size == 1:
         return
-    from ..nn import GDN as NnGDN
-    from ..nn import MoE as NnMoE
-    from ..nn import Attention as NnAttention
+    from isoexec.nn import GDN as NnGDN
+    from isoexec.nn import MoE as NnMoE
+    from isoexec.nn import Attention as NnAttention
 
     problems = []
     for ns, block in component_rows(model).items():
@@ -1353,23 +1262,15 @@ def _refuse_component_context_parallel(model: nn.Module, placement: Placement) -
 
 
 def validate_component_placement(model: nn.Module, placement: Placement) -> dict[str, Any]:
-    """:func:`validate_placement` for a PLACED component tree: the same facts, read off the slots.
-
-    The leaf checks are shared. Expert checks read each mixture's resolved ``moe.combine`` slot --
-    which is the impl that will actually run -- and judged against the same twin class, whose
-    membership IS the claim that a token's k contributions fold the same way at every EP layout.
-
-    The ``row_parallel`` leaf pins have no counterpart here BY CONSTRUCTION rather than by omission:
-    ``nn/_seams.py`` builds that binding FROM this placement, so the pin and the ``Placement`` are
-    one value and cannot disagree. The incumbent compares them because its table was assembled by a
-    host before the placement existed.
+    """Validate shared leaf constraints and each mixture's resolved combine against its qualified
+    twin class. Component row-parallel pins are constructed directly from placement.
     """
     facts, problems = _validate_leaf_plan(placement)
     xp = expert_parallel(placement)
     if xp.ep > 1:
         if placement.ep.group is None:
             problems.append("ep>1 needs Placement.ep.group (shard() never creates groups: host-owned handles)")
-        from ..nn import resolved_ops
+        from isoexec.nn import resolved_ops
 
         members = combine_twin_members()
         for site, slots in resolved_ops(model).items():
@@ -1401,45 +1302,28 @@ def shard_component(
     weights_module=None,
     op_table=None,
 ) -> nn.Module:
-    """Plan, place, materialize and load an ``isoexec.nn`` model at ``placement`` -- the component
-    tier's :func:`shard`.
+    """Plan, place, materialize and load a component model.
 
-    The order is the whole content of this function and every step of it is load-bearing:
-
-    1. the checkpoint vocabulary, off the WHOLE meta tree (see :func:`component_load_vocabulary`);
-    2. the pipeline cut, which renames nothing;
-    3. the PLAN, over this stage's logical tensors and still including the experts another EP rank
-       owns -- those rows are how the loader charges a checkpoint key to its owner;
-    4. ``nn.place``: the one resolution walk. It derives activation geometry, installs the seams and
-       narrows every mixture to the experts this rank HOLDS -- the rows it places and, through
-       ``narrow_held``, the ones it deliberately does not (Qwen3.5's MTP row: loaded, sharded and
-       synced, executed by neither host) -- so everything after it sees this rank's tree;
-    5. localization to local shapes, for the tensors the plan says this rank holds;
-    6. allocation, then the load, then the two host-installed fusions.
-
-    Steps 4 and 5 are in that order because the prune is a placement act and the localization is a
-    plan act: a parameter localized first would be re-registered on a module ``place`` then deletes,
-    and a tree placed after localization would derive its head counts from shapes that had already
-    been divided once.
+    Capture checkpoint vocabulary before slicing; preserve original pipeline row keys; plan all
+    stage tensors, including remote experts; then place and prune held experts before localizing
+    shapes. Allocate and load local storage, then attach packing hooks. This order prevents
+    double-localized geometry and partial checkpoint maps.
     """
-    from ..nn import inventory, place
+    from isoexec.nn import inventory, place
 
     if getattr(model, "placement", None) is not None:
         raise ShardError("the model is already sharded (the shard transform is applied once, to the meta model)")
     _refuse_component_context_parallel(model, placement)
     vocabulary = component_load_vocabulary(model, weights_module=weights_module)
-    # The WHOLE model's plan facts, read here for the same reason the vocabulary above is: this is
-    # the last moment the tree describes the model rather than this rank's share of it. A weight
-    # sync plans a DESTINATION over them (`sync/weights.destination_plan`), and that plan has to
-    # cover every stage's tensors -- a pipeline gather slices names this stage never held. The
-    # incumbent tier reads the same three facts off its `ModelConfig`, which the cut never touched.
+    # Capture global plan facts before pruning or slicing so destination weight-sync
+    # plans can cover every stage's tensors.
     plan_facts = PlanFacts.of_component(model)
     if stage_rows is not None:
         slice_component_stage(model, stage_rows)
     logical = dict(inventory(model).tensors)
     plan = component_shard_plan(model, placement, logical)
 
-    from ..ops.table import OpTable
+    from isoexec.ops.table import OpTable
 
     table = OpTable() if op_table is None else op_table
     sites = place(model, placement, op_table=table)
@@ -1489,7 +1373,7 @@ def shard_component(
     model.placement = placement
     model.shard_plan = plan
     # This tier's answer to `PlanFacts`, beside the two other facts a sharded model carries about
-    # itself. A `Stack` needs no such attribute: its `cfg` IS a `ModelConfig`.
+    # itself. A `Stack` needs no such attribute: its `cfg` is a `ModelConfig`.
     model.plan_facts = plan_facts
     model.shard_report = report
     if weights is not None:

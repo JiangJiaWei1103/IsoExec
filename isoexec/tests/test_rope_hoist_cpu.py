@@ -1,14 +1,5 @@
-"""L0 (CPU): the rope angle table is built ONCE per forward and carried on the ``SequenceContext``.
-
-This is the test whose absence let ``938372b`` delete the hoist in silence. A redundant recompute of
-a pure function is bit-neutral by construction, so no bitwise gate can see it -- the only thing that
-can is a call counter. ``rotary_freqs`` is 8 kernel launches (``arange``, ``div``, ``pow`` x2,
-``reciprocal``, ``mul``, ``_to_copy``, ``outer``), so "once per row" instead of "once per forward"
-costs +56 launches per 9B forward.
-
-Two call paths are covered because two exist: ``Stack.forward`` (the engines, the eager host) fills
-the field before the layer loop, and a host that drives the layer loop itself (the Megatron and
-FSDP2 stage modules) gets the same one table from its first ``Attention.forward``.
+"""Check that RoPE angles are built once per forward, including hosts that drive the layer loop
+themselves. Call counters detect redundant recomputation that bitwise comparisons cannot.
 """
 
 from dataclasses import replace

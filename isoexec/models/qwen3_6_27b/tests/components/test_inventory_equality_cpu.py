@@ -1,12 +1,5 @@
-"""PROOF 1 (L0, CPU): the composed model and the incumbent vocabulary declare the SAME tensors.
-
-The driver and the two shared cases are :mod:`isoexec.models.tests._ported_inventory`. The real
-27B is 979 rows.
-
-The 27B's numerics delta is INVISIBLE here, on purpose: a swish gate and a sigmoid gate read the
-same ``gate`` tensor, at the same shape, in the same dtype, on the same shard axis. That is exactly
-why the gate cannot be proved by an inventory and has to be proved where it is executed -- and it
-is why a model that ran the wrong one would pass every case in this file.
+"""Ordered tensor-inventory parity for Qwen3.6-27B, including global shapes, held dtypes and shard
+axes. Tiny and released checkpoint geometry are checked on meta.
 """
 
 from __future__ import annotations
@@ -21,7 +14,7 @@ from isoexec.models.tests._ported_inventory import (  # noqa: F401  (the cases t
 from isoexec.nn import inventory
 from isoexec.schema import col, replicated, row
 
-from . import _fixtures as F
+from isoexec.models.qwen3_6_27b.tests.components import _fixtures as F
 
 FIXTURES = F
 MODEL = Model
@@ -47,7 +40,7 @@ def test_the_real_geometry_is_the_one_the_checkpoint_declares():
     assert (cfg.partial_rotary, cfg.mrope_section, cfg.mrope_interleaved) == (0.25, (11, 11, 10), True)
     assert not cfg.is_moe
     assert (cfg.intermediate, cfg.num_experts, cfg.top_k, cfg.shared_intermediate) == (17408, 0, 0, 0)
-    # THE delta, read from the checkpoint and carried on the config it produced.
+    # the delta, read from the checkpoint and carried on the config it produced.
     assert cfg.out_gate == "swish"
     # 48 GDN mixers x 11 + 16 attention mixers x 7 + 64 rows x (2 norms + 3 dense mlp), plus the
     # MTP row (4 glue + a mirrored ATTENTION mixer's 7 + its own 5), plus embed/final_norm/head.
@@ -55,12 +48,8 @@ def test_the_real_geometry_is_the_one_the_checkpoint_declares():
 
 
 def test_the_swish_gate_is_invisible_to_the_inventory_and_that_is_the_finding():
-    """The 9B and the 27B declare the same tensors per row; only the FUNCTION differs.
-
-    Stated as an assertion rather than left implicit, because it is the reason this folder cannot
-    stop at PROOF 1: two models whose gate tensors are identical in name, shape, dtype and axis
-    compute different logprobs, so nothing an inventory can see distinguishes a correct 27B from a
-    27B running Qwen3.5's gate.
+    """Changing sigmoid to swish changes execution semantics while leaving the tensor inventory
+    unchanged.
     """
     from isoexec.models.qwen3_5_9b.tests.components import _fixtures as NineB
 
@@ -70,7 +59,7 @@ def test_the_swish_gate_is_invisible_to_the_inventory_and_that_is_the_finding():
     swish_inv, sigmoid_inv = inventory(Model(swish_cfg)), inventory(Model(sigmoid_cfg))
     assert list(swish_inv.values()) == list(sigmoid_inv.values())
     assert swish_inv["lm.layers.3.mixer.gate"] == sigmoid_inv["lm.layers.3.mixer.gate"]
-    # The two configs are otherwise the same checkpoint, so the ONLY field that differs is the gate.
+    # The two configs are otherwise the same checkpoint, so the only field that differs is the gate.
     import dataclasses
 
     delta = {
@@ -86,7 +75,7 @@ def test_the_axes_that_are_easy_to_get_silently_wrong():
     cfg, _ = F.configs(F.real_hf())
     inv = inventory(Model(cfg))
     gdn, attn = "lm.layers.0.mixer", "lm.layers.3.mixer"
-    # conv_w: the q|k|v channel concat. The 27B's 48 VALUE heads against 16 key heads is the widest
+    # conv_w: the q|k|v channel concat. The 27B's 48 value heads against 16 key heads is the widest
     # segment mismatch in the family, so a uniform column split cuts two of the three boundaries
     # in the wrong place here more visibly than anywhere else.
     assert inv[f"{gdn}.conv_w"].shard == col(segments=((2048, 16), (2048, 16), (6144, 48)))

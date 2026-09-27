@@ -1,20 +1,5 @@
-"""L0 (CPU): SGLang's aten override library is refused, and the refusal is a RECORDED fact (M7-S4).
-
-SGLang's deterministic mode registers a process-wide ``torch.library.Library("aten", "IMPL")`` over
-``mm / addmm / _log_softmax / mean.dim / rms_norm / mm.dtype / bmm`` (plus a ``torch.bmm`` python
-rebind) from ``ModelRunner.initialize``, at a point that is **after** ``load_model`` -- so after this
-host's ``__init__`` has already installed the pinned trainer kernels. Whichever library registers last
-wins the dispatch key, and the op table cannot see any of it: it would name one kernel while the
-dispatcher ran another.
-
-The host's answer is to replace SGLang's entry point with a recorded no-op before the runner reaches
-it. Two things then have to be true, and only one of them is about code:
-
-* the library must be ABSENT after the point it would have been installed --- checked at runtime from
-  the attention backend's constructor, which is the first of this host's code to run after
-  ``maybe_enable_batch_invariant_mode``;
-* the ops list this host publishes must be the ops upstream actually registers, or the record is a
-  reassuring string rather than a fact. That is checked here, against upstream's own function body.
+"""Check SGLang's process-wide aten overrides are blocked and recorded. Compare the blocked
+operation list with upstream and verify absence after its installation point.
 """
 
 from __future__ import annotations
@@ -109,7 +94,7 @@ def test_the_refusal_replaces_the_entry_point_and_leaves_no_library():
     sgl_install.refuse_sglang_batch_invariant_library()
     assert getattr(impl.enable_batch_invariant_mode, "_isoexec_refused", False)
     # `maybe_enable_batch_invariant_mode` does `from sglang.srt.batch_invariant_ops import
-    # enable_batch_invariant_mode` at CALL time, so the PACKAGE attribute is the one it reads.
+    # enable_batch_invariant_mode` at call time, so the package attribute is the one it reads.
     assert getattr(pkg.enable_batch_invariant_mode, "_isoexec_refused", False)
 
     before = sgl_install.aten_override_report()["refusal_calls"]
@@ -137,7 +122,7 @@ def test_owner_is_the_declaration_only_when_there_is_no_library_to_ask(monkeypat
 
 
 def test_a_deterministic_deployment_whose_library_is_refused_is_not_reported_as_owning_aten(monkeypatch):
-    """The bug S4 fixes: our SGLang host sets --enable-deterministic-inference AND refuses the
+    """The bug S4 fixes: our SGLang host sets --enable-deterministic-inference and refuses the
     library, so the declared answer named a library that is not there."""
     monkeypatch.setitem(sys.modules, MOD, SimpleNamespace(is_batch_invariant_mode_enabled=lambda: False))
     monkeypatch.setattr(

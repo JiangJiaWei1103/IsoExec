@@ -1,27 +1,5 @@
-"""The scheduled re-diff for the vendored ``mm`` kernels. THIS is the trigger kernel-ownership.md §4 asks for.
-
-OWNER: the IsoExec numerics owner (whoever owns `ops/mm/spec.py`'s `mm` declarations).
-TRIGGER: every CI run of the isoexec suite, and therefore every `pinned-wheels/` bump, since a new
-wheel is the only thing that can move the upstream side. That is deliberately more often than "on a
-schedule": a scheduled job nobody watches is the failure mode the design note names.
-
-Three comparisons, and all three have to agree:
-
-  1. THE COPY IS STILL A COPY. Re-hash each vendored function out of `mm_batch_invariant.py` and
-     compare to the digests recorded in `_VENDORED_FROM["symbols"]`.
-  2. UPSTREAM HAS NOT MOVED. Re-extract the same eight symbols from whatever vLLM is installed and
-     compare to the same recorded digests. This is the re-diff.
-  3. THE THREE SUBSTITUTIONS ARE STILL FAITHFUL. The copy is verbatim except for three module-level
-     departures (see `_VENDORED_FROM["substitutions"]`), and the one with real content -- the
-     `_fp16_block_size_n` rule -- is asserted to still exist verbatim in the upstream file, so the
-     one hand-written line in the vendoring cannot drift unnoticed either.
-
-CPU-only. Skips -- does not pass -- when vLLM is absent, because a green tick on a machine that
-cannot see upstream would be exactly the "scheduled means never" outcome. Check 1 always runs.
-
-The slicer, the pytest shim and the script runner are in ``ops/tests/_vendor_rediff.py``, shared
-with the rope and ``attention.gate`` re-diffs: two sides sliced differently compare nothing.
-"""
+"""Re-hash vendored MM symbols, compare installed vLLM source and verify the recorded substitutions.
+The IsoExec numerics owner maintains this CI/wheel-bump check; local hashes always run and upstream checks skip without vLLM."""
 
 from __future__ import annotations
 

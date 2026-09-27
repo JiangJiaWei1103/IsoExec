@@ -1,8 +1,5 @@
-"""The op census this folder does NOT author.
-
-The driver and the shared cases are :mod:`isoexec.models.tests._ported_resolution`. What is this
-model's is the mixture: the seam a TP=1 trainer is left with, and the five collectives a routed
-hybrid adds to what the census can see.
+"""CPU checks of resolved operation ownership and deferred engine slots for Qwen3.5-35B-A3B. The
+hybrid mixer order, routed auxiliary scores and held MTP tensors are covered.
 """
 
 from __future__ import annotations
@@ -20,7 +17,7 @@ from isoexec.models.tests._ported_resolution import (  # noqa: F401  (the cases 
 )
 from isoexec.nn import place, resolved_ops, verify_placed
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_35b_a3b.tests.components import _fixtures as F
 
 FIXTURES = F
 MODEL = Model
@@ -28,7 +25,7 @@ MODEL = Model
 CENSUS_REACHES = ("moe.expert_mlp", "attention.core.gqa", "gdn.core", "moe.combine")
 CENSUS_ABSENT = ()
 
-#: SIX, where a dense member of the same family adds four: the mixture contributes the
+#: six, where a dense member of the same family adds four: the mixture contributes the
 #: sequence-parallel pair.
 WALK_ADDS = (
     "collectives.all_gather",
@@ -44,11 +41,7 @@ MTP_HELD = ("mtp.0.proj.weight", "mtp.0.layers.mixer.q")
 
 
 def test_a_trainer_at_tp1_leaves_nothing_waiting_but_the_seams_it_does_not_need():
-    """``verify_placed`` names every unfilled slot and the verb that fills it.
-
-    At TP=1 on a trainer the only entries are statements that nothing fills them -- an unplaced
-    component or a forgotten host stage would show up here as a verb instead, before the forward.
-    """
+    """At TP=1, only configuration-absent or unnecessary communication slots remain unfilled."""
     waiting = {site: slots for site, slots in verify_placed(F.component(F.tiny_hf())).items() if slots}
     assert {slot for slots in waiting.values() for slot in slots} == {"shared_row_parallel"}
     assert all(verb.startswith("nothing does:") for slots in waiting.values() for verb in slots.values())
@@ -65,10 +58,8 @@ def test_an_engine_leaves_exactly_the_cache_bearing_cores_for_attach_core():
 
 
 def test_a_trainer_records_no_test_provider_anywhere_in_the_composition():
-    """The head is the case that used to fail it: its row selection and log-softmax were left
-    unbound for "the adapter" on both sides, and a trainer has nothing to put there but bare
-    callables. On a trainer both are a function of the side and of ``Placement.tp.group`` alone, so
-    ``LMHead._place`` resolves them and this fixture installs nothing at all.
+    """All resolved stages must carry provider provenance rather than fixture-callable
+    substitutions.
     """
     model = F.component(F.tiny_hf())
     assert_no_test_provider(model)

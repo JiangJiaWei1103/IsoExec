@@ -1,12 +1,4 @@
-"""What ``trainer_op_table`` BINDS for a given config choice, and what the bound callable computes.
-
-These two stood in ``schema/tests/test_closed_choices_cpu.py``, whose subject is the opposite one: that a
-foreign config value refuses, at construction and at the JSON boundary. A config value that is
-ADMITTED and then selects a particular impl is a statement about the host table, not about the
-schema's closed choices, and asserting it from under ``schema/`` also made that package import
-``isoexec/tests/incumbent/`` and ``runtimes/`` -- the ``schema -> common`` tier edge with a test's name on it, which
-``checks/lint.py`` now forbids outright.
-"""
+"""Check reference binding selection and arithmetic for admitted configuration choices."""
 
 import dataclasses
 
@@ -18,21 +10,8 @@ from isoexec.schema import Attn
 
 @pytest.fixture(autouse=True)
 def _reference_arm(monkeypatch):
-    """Pin the non-accelerator arch, because THAT is the arm these two tests are about.
-
-    Both assert the EAGER impl a convention selects -- ``eager_swish`` for a swish gate,
-    ``eager_torch_rms`` for a plain norm -- and check the bound callable against the plain-torch
-    statement of the same arithmetic. On an accelerator ``trainer_op_table`` ends in
-    ``bind_arch_impls`` and those sites bind the sm90 recipes instead, which are a different
-    rounding schedule and not what is asserted here. So the arm is stated rather than left to the
-    host: without this the file passes on a CPU box and is a different subject on the 8xH100 node.
-
-    It also removes an ACCIDENT. The tiny synthetic configs carry a 32-wide gated norm, and
-    ``norms_sm90`` recipe v1 has no forward for it, so on sm90 the table refuses outright -- which
-    is correct behaviour and is proved where it belongs, beside the accelerator resolvers. The swish
-    test below only escaped it by rewriting ``cfg.layers`` down to one attention row, which happens
-    to drop the offending width; that is not a subject anybody stated, and it is not what keeps
-    these assertions true.
+    """Pin reference selection to test eager gate and norm arithmetic. The tiny norm width is
+    unsupported by the SM90 recipe.
     """
     from isoexec.core.arch import NON_ACCELERATOR_ARCH
     from isoexec.ops import _dispatch

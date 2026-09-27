@@ -1,21 +1,5 @@
-"""The declared leaf count is the one that executes, not the constant next to it.
-
-``row_parallel_trainer`` and ``tree_all_reduce_trainer`` fold with ``pik_tp_invariant.get_plan()``,
-which is built from ``ISOEXEC_PIK_LEAVES``. The table used to pin the module constant ``PIK_LEAVES``
-instead, so setting that variable to 16 left BOTH peers declaring ``leaves=8`` while the arithmetic
-ran at G=16: a handshake that matched, per-op digests that agreed, and two different functions. The
-declared-input mechanism exists to make exactly that impossible, and it can only do so if the value
-is read back off the object the kernels were handed.
-
-Two claims, and they are not the same claim:
-
-* the fix is DIGEST-NEUTRAL in the default environment -- with the variable unset the plan is
-  ``PIK_LEAVES`` and every pin keeps the value it had, so no shipped manifest moves;
-* the pin TRACKS the variable -- change it and the recorded input changes with it, which is what
-  turns a silent split into a per-op difference the handshake names.
-
-CPU-only: ``trainer_op_table`` builds its bindings without a device (``install_trainer_kernels`` is
-the part that needs one), and ``get_plan`` only constructs a ``ReductionPlan`` dataclass.
+"""Check recorded leaf counts follow the live reduction plan and environment overrides. Default
+settings must retain their existing binding inputs.
 """
 
 from __future__ import annotations
@@ -36,10 +20,8 @@ from isoexec.ops.tests._arch_pin import _reference_composition  # noqa: F401  (a
 
 
 def _table(monkeypatch, leaves_env: str | None):
-    """The trainer table built under ``ISOEXEC_PIK_LEAVES=leaves_env`` (``None`` = unset).
-
-    The plan is memoized in a module global, so the memo is cleared with the environment rather than
-    around it -- reading a cached plan would make this test pass on a value nothing rebuilt.
+    """Build the trainer table under the requested leaf environment, clearing the memoized plan so
+    each case rebuilds it.
     """
     from isoexec.ops.collectives import pik_tp_invariant as pik
 
@@ -52,7 +34,7 @@ def _table(monkeypatch, leaves_env: str | None):
 
 
 def test_the_default_environment_leaves_every_leaf_pin_where_it_was(monkeypatch):
-    """Digest neutrality: unset, ``get_plan().num_leaves`` IS ``PIK_LEAVES``."""
+    """Digest neutrality: unset, ``get_plan().num_leaves`` is ``PIK_LEAVES``."""
     table = _table(monkeypatch, None)
     assert pik_leaves() == PIK_LEAVES == 8
     for op in LEAF_PLAN_OPS:

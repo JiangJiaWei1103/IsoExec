@@ -1,11 +1,5 @@
-"""A synthetic registry and op table for the check tests.
-
-Deliberately synthetic: a test that hashed the real tables would be testing the registry's authoring
-rather than the digest's rules. The op ids are real, because ``OpTable`` once refused a key outside
-``REGION_IDS``.
-
-The shape mirrors the shipped one: the fused core is declared on EVERY op it computes, under its own
-impl id, and a binding says per site which of them it folds in.
+"""Synthetic registry and bindings for testing digest rules independently of production
+declarations.
 """
 
 from __future__ import annotations

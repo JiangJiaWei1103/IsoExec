@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
-from ..core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 REFERENCE_PROVIDER = "ops.reference"
 
@@ -17,15 +17,15 @@ class OpResolutionError(RuntimeError):
 
 def live_arch() -> str:
     """Read the same architecture used by the family dispatchers."""
-    from . import _dispatch
+    from isoexec.ops import _dispatch
 
     return _dispatch.ARCH
 
 
 def accelerator_provider(op: str) -> str | None:
     """Identify a production provider without constructing its kernel."""
-    from ..core.arch import is_accelerator_arch
-    from . import _dispatch
+    from isoexec.core.arch import is_accelerator_arch
+    from isoexec.ops import _dispatch
 
     family = op.split(".", 1)[0]
     if family in _dispatch.FAMILIES:
@@ -38,8 +38,8 @@ def reference_binding(
     op: str, *, site: str, convention: str | None = None, facts: Mapping[str, Any] | None = None
 ) -> BoundOp:
     """Ask the owning family to select a reference for the component's facts."""
-    from ._families import FAMILIES
-    from .reference import ReferencePlan, family_bindings
+    from isoexec.ops._families import FAMILIES
+    from isoexec.ops.reference import ReferencePlan, family_bindings
 
     prefix = op.split(".", 1)[0]
     family = next((family for family in FAMILIES if prefix in family.prefixes), None)
@@ -62,8 +62,8 @@ def reference_binding(
 
 def _declaration_admits_convention(op: str, impl: str, convention: str, *, site: str) -> None:
     """Check that the selected kernel's declaration admits the requested convention."""
-    from ..core.registry import OneOf
-    from ._resolve import registry
+    from isoexec.core.registry import OneOf
+    from isoexec.ops._resolve import registry
 
     reg = registry()
     if not reg.has_op(op):
@@ -141,7 +141,7 @@ class OpTable:
                     raise OpResolutionError(f"{site}: conflicting norm conventions in the binding request")
             recorded["convention"] = selectors["convention"] = convention
         if self.mode == "production":
-            from . import _resolve
+            from isoexec.ops import _resolve
 
             self.require_production(op, site=site)
             try:

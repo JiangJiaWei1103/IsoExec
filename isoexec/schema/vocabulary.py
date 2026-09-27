@@ -1,48 +1,18 @@
-"""Per-kind logical sub-tensor vocabularies (design 01 section 3, registration gate item (a)).
-
-The kind OWNS its vocabulary: every logical tensor of a kind, with its full logical shape, the dtype
-the MODEL HOLDS it in, and its ``ShardAxis``. :func:`sub_tensor_table` folds a ``ModelConfig`` into
-all of them, in construction order; a model folder's ``weights.py`` derives its HF dialect map
-against the same rows (``models/qwen3_5_35b_a3b/weights.py`` delegates here), so names cannot drift.
-
-WHY IT SITS IN ``schema/`` AND NOT BESIDE A MODEL
-=================================================
-
-This fold is the INDEPENDENT inventory oracle. ``nn/inspect.py::inventory`` reads the same
-:class:`~isoexec.schema.LogicalTensor` rows off a live tree by walking it; this module derives them
-from the config alone, and the two are compared -- by the Megatron checkpoint writer, by the HF
-export, and by one test per model family (``test_inventory_equality_cpu.py``). A comparison is only
-worth running while the two sides cannot reach each other, so this module must not be able to see
-the tree it validates: ``schema/`` imports nothing above it, and the lint edge says so. It lived in
-``common/`` while ``common.Stack`` constructed its parameters from these rows; the Stack is gone and
-this stayed, because it was never the Stack's.
-
-Importing it touches no torch (:func:`~isoexec.schema.torch_dtype` imports it lazily, inside the
-call), so it holds ``schema/``'s import-time rule exactly as the rest of the package does.
-
-Held dtypes that differ from the HF checkpoint (all recorded as sharp edges in weights.py):
-  * GDN ``A_log``: HF fp32 -> held bf16 (the production trainer holds it bf16 and syncs that value to
-    the engine, so bf16 IS the production semantics; the kernel upcasts in fp32).
-  * GDN ``dt_bias``: bf16 in both.
-  * GDN ``out_norm``: HF ones-centered fp32 gamma -> held ZERO-CENTERED bf16 ``gamma - 1``
-    (``GDN.out_norm == "gated_rms_zero_centered"``); the loader subtracts 1 in fp32
-    before the cast, exactly as Megatron-Bridge does.
-  * MoE ``router.weight``: bf16 in the checkpoint -> held fp32 (exact upcast; the router GEMM is fp32).
+"""Derive logical tensor inventories from model configuration independently of live components.
+Preserve held dtypes and normalization conventions required by checkpoint conversion.
 """
 
 from __future__ import annotations
 
-from .model import GDN, MLA, Attn, Mlp, ModelConfig, Row, decoder_rows, layer_ns, mtp_depths, mtp_rows
-from .params import LogicalTensor, TieDecl, col, expert, replicated, row
+from isoexec.schema.model import GDN, MLA, Attn, Mlp, ModelConfig, Row, decoder_rows, layer_ns, mtp_depths, mtp_rows
+from isoexec.schema.params import LogicalTensor, TieDecl, col, expert, replicated, row
 
 
 class VocabularyError(ValueError):
     """A spec the vocabulary cannot express (unknown projection topology, etc.)."""
 
 
-#: The three axes with no per-kind parameters. ``SUM_OVER_TP`` is the replicated axis of a gamma
-#: applied PER SHARDED UNIT (a per-head q/k norm, the GDN gated out-norm over value heads): every TP
-#: rank computes a partial weight gradient over its own heads, so the grads carry a TP SUM.
+# Per-head norms use SUM_OVER_TP because each rank contributes gradients for its own heads.
 REPL = replicated()
 SUM_OVER_TP = replicated(reduce="sum_over_tp")
 ROW1 = row()

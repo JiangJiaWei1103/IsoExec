@@ -1,65 +1,5 @@
-"""L0 (CPU): the ``logprobs.row_select`` twin claim, bitwise.
-
-WHAT THE TWIN CLASS ACTUALLY CLAIMS
-===================================
-
-``logprobs.row_select`` (``ops/logprobs/logprobs_sm90/spec.py``) holds two members:
-
-* ``logprobs.lm_head_slice:identity`` -- the TRAINER's, ``ops/logprobs/eager.py::
-  lm_head_slice_identity``. A trainer scores every row, so the stage returns its argument.
-* ``logprobs.lm_head_slice:sampled_rows`` -- the ENGINE's, ``runtimes/engine_ops.py::
-  lm_head_slice_sampled_rows``. It ALSO returns its argument: the selection is not the stage's, it
-  is the host's, applied to the ``[T, hidden]`` hidden-state tensor BEFORE ``compute_logits`` is
-  ever called.
-
-So the two are NOT the same function of the same input -- they are the same function of DIFFERENT
-inputs, and a test asserting ``identity(x) == sampled_rows(x)`` would be asserting something true
-and empty. The claim the twin class makes, and the only one worth proving, is the commuting square
-over the rows BOTH sides produce::
-
-    sampled_rows( H[idx] )   ==bitwise==   identity( H )[idx]
-
-for every dim-0 index set ``idx``. Read aloud: the engine's row selection is a PURE GATHER of the
-trainer's rows -- selecting then staging is bit-for-bit the same as staging then selecting -- so
-neither the selection nor either stage performs any arithmetic, re-rounds anything, or normalizes a
-bit pattern. Everything downstream (the head GEMM, the log-softmax) then sees, for a shared row, the
-identical input bytes.
-
-WHERE THE SELECTION COMES FROM, AND WHY DIM 0 IS THE CONVENTION
----------------------------------------------------------------
-
-Verified against the pinned vendor sources rather than assumed (the ``--vendor`` section of
-``tests/logprobs_head_biteq_gpu.py`` re-reads these lines and prints them):
-
-* vLLM ``v1/worker/gpu_model_runner.py:4310`` and ``:4316``
-  ``sample_hidden_states = hidden_states[logits_indices]`` -- dim-0 advanced indexing by an int
-  tensor, immediately followed by ``self.model.compute_logits(sample_hidden_states)``.
-* vLLM ``v1/worker/gpu_model_runner.py:5462`` (prompt logprobs)
-  ``prompt_hidden_states = hidden_states[offset : offset + num_logits]`` -- a dim-0 SLICE, i.e. a
-  non-contiguous-by-offset view, handed straight to ``compute_logits``.
-* SGLang ``srt/layers/logits_processor.py:564`` ``pruned_states = hidden_states[last_index]``,
-  ``:545`` ``hidden_states[logits_metadata.draft_extend_select_index]``, ``:630``
-  ``hidden_states[pt + start_len : pt + extend_len]``.
-
-All five are dim-0 selections of a ``[T, hidden]`` tensor: index ``i`` names token row ``i``, the
-same row the trainer's identity leaves in place at position ``i``. Nothing indexes dim 1, and
-nothing casts. ``test_the_row_axis_is_dim_zero_and_dim_one_is_a_different_answer`` puts teeth on the
-axis; ``test_the_head_chain_maps_row_i_of_hidden_to_row_i_of_logits`` puts teeth on "row ``i`` means
-the same thing on both sides" through the family's own ``logprobs.head`` reference.
-
-WHAT THIS FILE DOES **NOT** PROVE
----------------------------------
-
-That the head GEMM downstream returns the same logits for a row scored ALONE (engine, ``S`` rows)
-as for the same row scored inside a batch (trainer, ``T`` rows). That is row-invariance of
-``logprobs.head:eager``, a property of ``ops/mm``'s batch-invariant kernel, it needs a GPU, and it
-is proved separately by ``isoexec/ops/logprobs/tests/logprobs_head_biteq_gpu.py``. The square below
-is the half of the end-to-end statement that is decidable on a CPU, and it is the half that says the
-BYTES entering the head are shared.
-
-Comparisons are ``ops/_testing.bitwise_equal`` -- integer bit views -- never ``torch.equal``, which
-calls -0.0 == +0.0. ``test_the_comparator_would_see_a_sign_of_zero_flip`` proves that matters here.
-"""
+"""Check sampled_rows(H[idx]) == identity(H)[idx] on raw bit patterns, including signed zero.
+Engine selection is along token dim 0; downstream head row invariance is checked by the GPU battery."""
 
 from __future__ import annotations
 
@@ -236,13 +176,7 @@ def test_the_square_holds_over_signed_zeros_infinities_and_nan_payloads(dtype, l
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=("fp32", "bf16"))
 def test_the_square_holds_on_non_contiguous_hidden_states(dtype):
-    """Three layouts a host really produces, none of them a plain contiguous ``[T, hidden]``.
-
-    ``hidden_states[offset : offset + n]`` is a storage-offset view (vLLM's prompt-logprob path);
-    an SP/TP host hands out a transposed or strided view. The stage must not quietly compact any of
-    them -- a ``.contiguous()`` inside the stage would be invisible here but would re-round nothing
-    and COPY everything, which is exactly the kind of silent difference the twin class forbids.
-    """
+    """Check offset, transposed and strided hidden-state views without changing their bytes."""
     base = _plant_specials(_hidden(dtype, seed=3, rows=TOKENS * 2))
     layouts = {
         "storage-offset row view": base[5 : 5 + TOKENS],
@@ -294,15 +228,8 @@ def test_the_row_axis_is_dim_zero_and_dim_one_is_a_different_answer():
 
 
 def test_the_head_chain_maps_row_i_of_hidden_to_row_i_of_logits():
-    """"Row ``i``" must mean the same thing on both sides AFTER the stage, or the shared-row
-    comparison is comparing different tokens.
-
-    Proved through the family's own ``logprobs.head`` reference (``ref_head`` = ``x @ w.T`` with
-    fp32 accumulation) under a ONE-HOT weight, which makes the GEMM exact -- every output element
-    is one input element, no rounding, so any row permutation shows up as a bit difference rather
-    than as an epsilon. This is a statement about the op's layout contract (thd, ``[T, ...]``), not
-    about the trainer kernel's rounding; the kernel's row-invariance is the GPU gate's subject.
-    """
+    """Check token-row identity through the reference head using exact one-hot weights.
+    This tests layout without conflating it with the GPU kernel's rounding schedule."""
     n_vocab = 2 * HIDDEN + 5
     w = torch.zeros(n_vocab, HIDDEN)
     w[torch.arange(n_vocab), torch.arange(n_vocab) % HIDDEN] = 1.0  # one-hot rows

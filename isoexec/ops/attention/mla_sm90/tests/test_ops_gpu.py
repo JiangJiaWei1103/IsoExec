@@ -5,7 +5,7 @@ import torch
 
 from isoexec.ops._testing import bitwise_equal
 
-from ._harness import SCALE, cuda_ok
+from isoexec.ops.attention.mla_sm90.tests._harness import SCALE, cuda_ok
 
 pytestmark = pytest.mark.skipif(not cuda_ok(), reason="requires an SM90 (H100) device")
 

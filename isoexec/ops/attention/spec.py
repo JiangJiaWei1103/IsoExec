@@ -1,51 +1,13 @@
-"""Declarative registry entries for the attention family.
-
-``attention.core.gqa`` carries four impls of ONE twin class: ``varlen_custom`` (torch FA3 varlen,
-grad-capable, the trainer's binding and the class reference), ``torch_varlen_fa3_ns1_paged`` (the
-unified engine binding on both vLLM and SGLang: the same torch kernel over the host's paged KV
-cache), ``vllm_flash_ns1`` (vLLM's own FA3 kernel) and ``sgl_fa3_kvcache_ns1`` (SGLang's, admitted
-only inside its seam gate's head-dim evidence domain). The seam gates prove all four bitwise-equal
-to ``varlen_custom``, which is what lets a trainer and a paged engine digest the same table.
-
-The core takes NO inputs. ``num_splits=1`` is THE core attention constant (one KV-reduction split
-makes each query row independent of the launch geometry, hence bitwise decode==prefill and
-trainer==engine at all lengths), FA3 activation is equally load-bearing, and the KV cache dtype
-decides what the kernel reads -- but none of the three is a caller's to choose. They are the module
-constants below, which the kernels read, and they are implied by ``(op, impl_id, version)``:
-declaring them would be a second copy of a value, which is exactly where what is recorded and what
-runs part company while both still look right. The kernel path string, the backend name, the window
-tuple and SGLang's ``kv_layout`` are report material and stay out of the digest the same way.
-
-``num_splits=1`` IS A COST, AND IT HAS TO GO. It buys determinism by refusing to split the KV
-reduction at all, so one CTA per (query row, head) walks the whole cache and decode at long context
-leaves most of the GPU idle. The replacement is not "allow more splits" -- that reintroduces
-exactly the dependence on batch occupancy this constant exists to refuse -- but a kernel that
-SPLITS AND STILL DETERMINES: partials merged by a FIXED tree, as ``collectives/pik`` and
-``mla_sm90``'s balanced segtree over page-sized tiles already do (``mla_sm90/DESIGN.md``, "One
-program for every row"). That is a NEW twin class, not a new impl of this one -- a kernel plus a
-seam proof plus an attestation -- which is why it is recorded here as required future work.
-
-MLA is attention, not a family: ``attention.core.mla`` and the absorbed kernels under
-``mla_absorbed.py`` / ``mla_fa3.py`` read the constants above rather than restating them. Rope is
-attention too: ``rope.apply`` is consumed by the GQA and MLA rows and by nothing else, so
-``rope_sm90``'s declarations are part of THIS family's ``IMPLS`` -- which is what keeps the fused
-q/k-norm-plus-rope kernel's declaration inside one family instead of spanning three packages.
-
-``norms.mla`` is NOT declared here. It is ``norms.rms`` at latent width -- a norm's facts, eps and
-gamma convention -- so it is declared with the other norms, in ``ops/norms``, and merely bound by
-the MLA rows.
-
-Import-light on purpose: this module is what reading op metadata imports, so it names no kernel.
-Reading ``IMPLS`` resolves the rope seam's architecture and is deferred to that read
-(``_dispatch.family_impls``); the constants below are real module attributes.
-"""
+"""Attention declarations: four seam-proven FA3 GQA implementations share fixed single-split and cache-dtype pins.
+MLA offers distinct FA3 and segmented-tree recipes; gate variants likewise have separate identities.
+RoPE declarations are loaded lazily from the selected package, and reading metadata imports no kernel."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ...core.registry import ANY, ImplSpec
-from .._dispatch import family_impls
+from isoexec.core.registry import ANY, ImplSpec
+from isoexec.ops._dispatch import family_impls
 
 if TYPE_CHECKING:  # never executed: it names what the lazy ``__getattr__`` below otherwise hides.
     IMPLS: tuple[ImplSpec, ...]
@@ -68,21 +30,8 @@ _TWIN = "attention.varlen_ns1"
 #: The family's own declarations, written here. The rope seam's are appended by ``__getattr__``.
 _CORE: tuple[ImplSpec, ...] = (
     ImplSpec(op="attention.core.mla", impl_id="fa3_absorbed_ns1", version=1, supported_archs=_SM90),
-    # The SM90 deterministic absorbed kernel under `mla_sm90/`. Declared HERE with the family and
-    # not in `mla_sm90/spec.py`, which a family would reach for nothing; that file keeps the
-    # kernel's own numbers (`PAGE`, `HAZARDS`).
-    #
-    # NO `twin_class`, deliberately. The SEG-tree program is a DIFFERENT rounding schedule from
-    # `fa3_absorbed_ns1` -- FA3 serialises the KV reduction, this kernel uses a fixed balanced merge
-    # tree over page-sized tiles anchored at key 0 -- so the two agree to tolerance, never to bits,
-    # and a twin class asserted here would be a claim `TWIN_PROOFS` names no battery for.
-    #
-    # `seg_tokens` is the ONE declared input, because it CHANGES THE BITS: it is the segment size
-    # the merge tree is built over, so trainer and engine must supply the same value or their rows
-    # differ, and declaring it turns that disagreement into a handshake refusal instead of a silent
-    # divergence at step N. Deliberately NOT declared, each for the reason this module gives for
-    # `NUM_SPLITS`: `num_splits` (the battery's `exec_override` relation proves split/grid choices
-    # free of the bits), `kv_dtype` (`KV_DTYPE` above) and `page_size` (`mla_sm90.spec.PAGE`).
+    # SEG changes the balanced merge tree and is digested; page/cache dtype are constants.
+    # This recipe has no bitwise twin claim with FA3's serial KV reduction.
     ImplSpec(
         op="attention.core.mla",
         impl_id="sm90_absorbed_segtree",
@@ -111,9 +60,7 @@ _CORE: tuple[ImplSpec, ...] = (
         supported_archs=_SM90,
         twin_class=_TWIN,
     ),
-    # SGLang's FA3 backend (`runtimes/sglang/bindings.SGLangFA3Binding`). Registered here so a table
-    # that binds it can be digested at all: an impl id the registry does not declare refuses in
-    # `checks/execution.py`, and an unregistered binding is a kernel nothing can say anything about.
+    # SGLang's FA3 implementation is admitted only within its seam evidence domain.
     ImplSpec(
         op="attention.core.gqa",
         impl_id="sgl_fa3_kvcache_ns1",
@@ -121,8 +68,7 @@ _CORE: tuple[ImplSpec, ...] = (
         supported_archs=_SM90,
         twin_class=_TWIN,
     ),
-    # The GDN/attention output gate. The two impls are DIFFERENT functions -- fp32 sigmoid with one
-    # round on the product vs the bf16 activation-dtype chain -- so each is a class of one.
+    # Sigmoid and SiLU gates have distinct numerical identities.
     ImplSpec(op="attention.gate", impl_id="compiled_sigmoid_gate_fp32", version=1, supported_archs=_SM90),
     ImplSpec(op="attention.gate", impl_id="eager_swish", version=1, supported_archs=_SM90),
 )
@@ -130,8 +76,5 @@ _CORE: tuple[ImplSpec, ...] = (
 __all__ = ("FA_VERSION", "FLASH_IMPL", "IMPLS", "KV_DTYPE", "NUM_SPLITS")
 
 
-# Declarations are flat: each impl names its op and ``Registry.add`` groups them, so the rope seam
-# joining ``norms.qk`` -- an op ``ops/norms`` also declares -- is an ordinary declaration rather than
-# a get-or-create against a registry someone must have reached first. ``registry_build._FAMILIES``
-# orders norms ahead of attention, fixing only the order the two impls appear in on that op.
+# Registry.add groups flat declarations by op; family ordering affects presentation only.
 __getattr__ = family_impls(__name__, "rope", own=_CORE)

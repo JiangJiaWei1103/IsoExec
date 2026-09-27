@@ -1,19 +1,5 @@
-"""Grad-capable trainer attention that is bitwise-identical to the rollout engine's kernel.
-
-The engine computes attention with ``varlen_attn(..., num_splits=1, window_size=(-1, 0))``, so
-Megatron's ``SelfAttention.core_attention`` must call the same function with the same arguments;
-SDPA and ``flash_attn`` are different kernels and leave large per-token logprob outliers.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``attention.core.gqa:varlen_custom``
-    torch.nn.attention.varlen varlen_attn / varlen_attn_out, num_splits=1, window=(-1,0), FA3. ONE kernel at
-    every site (engine CUSTOM backend + trainer TorchVarlenCoreAttn), so no equivalence proof owed. FA3
-    activation is load-bearing: the trainer builds no vLLM engine, so torch's flash impl stays unset and the
-    SAME varlen_attn call dispatches to a non-FA3 kernel (1-ULP core_attention diff => the ~0.014
-    rollout-vs-train residual) unless activate_flash_attention_impl('FA3') is called trainer-side too.
-"""
+"""Megatron trainer attention using the engine's FA3 varlen kernel.
+Both paths require FA3 activation, num_splits=1 and window_size=(-1, 0) to preserve row bits."""
 
 from __future__ import annotations
 
@@ -23,7 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from .spec import FLASH_IMPL, NUM_SPLITS
+from isoexec.ops.attention.spec import FLASH_IMPL, NUM_SPLITS
 
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -108,12 +94,9 @@ class TorchVarlenCoreAttn(nn.Module):
         packed_seq_params=None,
         **extra_kwargs,
     ):
-        # `**extra_kwargs` is for MLA, whose `_run_core_attention` forwards its caller's kwargs
-        # straight through. None of them change the causal varlen math, so accept and ignore.
-        # Two layouts reach this kernel:
-        #   sbhd  q [sq, b, np, hn] -- the unpacked micro-forward, b == 1.
-        #   thd   q [t,  np, hn]    -- sample packing; Megatron folds the batch dim away and passes
-        #                             the sequence boundaries in `packed_seq_params`.
+        # MLA forwards extra kwargs that do not affect causal varlen attention.
+        # Accept sbhd [sq, 1, heads, dim] or packed thd [tokens, heads, dim];
+        # packed_seq_params supplies the packed sequence boundaries.
         if query.dim() == 4:
             sq, b = query.shape[0], query.shape[1]
             packed = False
@@ -178,13 +161,7 @@ class TorchVarlenCoreAttn(nn.Module):
         if packed_seq_params is not None and getattr(packed_seq_params, "qkv_format", None) == "thd":
             cu = packed_seq_params.cu_seqlens_q.to(device=q.device, dtype=torch.int32)
             cu_kv = packed_seq_params.cu_seqlens_kv.to(device=q.device, dtype=torch.int32)
-            # `torch.equal` on two CUDA tensors is a device->host reduction: it SYNCS, once per
-            # attention row per forward (8 per 9B forward). Every caller in this tree hands the same
-            # object for both -- `runtimes/eager/host.py::attention_core_varlen` builds one `cu` and
-            # passes it twice, and `.to()` returns self when device and dtype already match -- so the
-            # host-side alias check below answers without touching the device. A caller that really
-            # passed two distinct tensors still pays the sync and still gets the refusal; nothing is
-            # weakened, the free case is just no longer paid for.
+        # Alias checks avoid torch.equal's CUDA sync; distinct tensors still require comparison.
             if not _same_storage(cu, cu_kv) and not torch.equal(cu, cu_kv):
                 raise NotImplementedError("[isoexec] cu_seqlens_q != cu_seqlens_kv")
             max_q = int(packed_seq_params.max_seqlen_q)
@@ -270,8 +247,8 @@ class TorchVarlenCoreAttn(nn.Module):
 
 def enable_trainer_batch_invariant():
     """Install owned batch-invariant reductions and forward-scoped GEMMs."""
-    from ..mm.batch_invariant_install import install
-    from ..mm.mm_fwd_scope import install_bmm_scope
+    from isoexec.ops.mm.batch_invariant_install import install
+    from isoexec.ops.mm.mm_fwd_scope import install_bmm_scope
 
     install()
     install_bmm_scope()

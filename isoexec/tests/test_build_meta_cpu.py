@@ -1,7 +1,6 @@
-"""L0 (CPU): meta construction (zero bytes), logical names == the model folder's weights table,
-census == schema.census, per-layer state_specs, op resolution incl. the engine's conv subsumption,
-and a CPU reference forward of both tiny configs (batch-shuffle invariance of the reference
-composition; ``aux`` dict vs ``None`` same bits)."""
+"""Check meta construction, logical weights, state specifications, op ownership, and reference
+forwards.
+"""
 
 import torch
 
@@ -147,10 +146,8 @@ def test_cpu_reference_forward_and_batch_shuffle_invariance():
         hB, _auxB, lgB, lpB, cuB = _forward(m, torch.cat([s1, s0]), [14, 9], {})
         assert hA.dtype == torch.bfloat16 and lgA.dtype == torch.float32
         assert torch.isfinite(lgA).all()
-        # The plain-torch REFERENCE is semantic, not batch-invariant (CPU BLAS blocking depends on M);
-        # bitwise batch invariance is a property of the bound kernels and is gated on the GPU
-        # (runtimes/eager/tests/test_gate_eager_oracle.py). Here: per-sequence slices agree to bf16 tolerance
-        # and the routing decisions (integer) are identical under permutation.
+        # Reference CPU BLAS is not batch-invariant. Check bf16 tolerance and exact routing
+        # here; GPU batteries enforce kernel bit identity.
         assert torch.allclose(hA[:9].float(), hB[14:].float(), atol=0.1, rtol=0.05), name
         assert torch.allclose(hA[9:].float(), hB[:14].float(), atol=0.1, rtol=0.05), name
         assert torch.allclose(lgA[:9], lgB[14:], atol=0.1, rtol=0.05) and torch.allclose(

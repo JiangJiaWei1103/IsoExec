@@ -1,36 +1,5 @@
-"""Positional system: an ``Attn`` row's rope facts -> a pure function ``positions -> angles``
-(design 02 section 3).
-
-The resolver is construction-time and torch-only: a row's ``rope_theta`` / ``partial_rotary`` /
-``rope_style`` resolve to an fp32 angle-table function of the position tensor (``rope.apply``
-bindings take cos/sin of it -- where and in which dtype cos/sin are rounded is the binding's pinned
-rounding schedule). The tables are content-addressed by those three fields, which hash into the
-config digest, and carry no state at all. ``style`` ("neox" | "interleaved") is DATA passed to the
-``rope.apply`` binding, never inferred.
-
-THE TABLE IS COMPUTED ONCE PER FORWARD, NOT ONCE PER ROW. ``rotary_freqs`` is
-``arange -> div -> pow -> reciprocal -> mul -> _to_copy -> outer``: EIGHT kernel launches. A per-row
-recompute therefore costs 8 launches per extra attention row -- +56/forward on the 9B, measured
-(`launch-audit`, §2.3). An earlier docstring here claimed "two tiny fp32 launches and no lifetime to
-reason about"; that reasoning is what deleted the hoist, and it was wrong by 4x.
-
-So the table is computed once and CARRIED, on the field ``SequenceContext.rope_freqs``, filled
-through ``ensure_rope_freqs`` below. That is an explicit dataclass field with a stated lifetime (one
-forward), not a memo keyed on a tensor's identity and not an attribute set on a tensor. Every
-attention row of a shipped model shares ``(rope_theta, rotary_dim, rope_style)``; ``stack_rope_tables``
-asserts it at build so a model that ever disagreed would REFUSE rather than silently serve row 0's
-angles to row 5.
-
-Text positions use the original one-dimensional outer product. Explicit multimodal positions
-``[3,T]`` select temporal, height and width coordinates by the checkpoint's MRoPE sections;
-selection happens in this one-per-forward table, before either rope.apply twin reads it.
-
-WHY IT IS IN ``core/``: it is the reason ``bindings.py`` beside it gives, applied to the angle
-table. Both model tiers compute one -- ``common/attention.py`` and ``common/stack.py`` on the Stack,
-``nn/attention.py`` and ``nn/mla.py`` in the component tier -- and ``common -> nn`` is forbidden with
-no exemption, so the system belongs UNDER both. What stayed in ``common/rope.py`` is
-``qk_rope_stage``, which reads an ``OpTable``: that is composition against a host table, and it goes
-with the Stack.
+"""Build shared rotary angle tables from positional configuration. Each forward carries one table
+on SequenceContext; text and MRoPE positions share the same lifetime.
 """
 
 from __future__ import annotations
@@ -40,7 +9,7 @@ from typing import Callable
 
 import torch
 
-from ..schema import Attn, ModelConfig, SequenceContext
+from isoexec.schema import Attn, ModelConfig, SequenceContext
 
 
 @dataclass(frozen=True)
@@ -106,14 +75,8 @@ def resolve_rope(spec: Attn) -> RotaryTables:
 
 
 def stack_rope_tables(cfg: ModelConfig) -> RotaryTables | None:
-    """The ONE angle table every softmax row of ``cfg`` shares, or ``None`` for a model with no
-    softmax row (``Stack`` calls this at construction).
-
-    REFUSES a config whose attention rows disagree on theta, rotary dimension/style or MRoPE sections.
-    No shipped model has such a row, and the per-forward table below is only correct because none
-    does -- so the disagreement has to be a refusal here, not a silent per-row recompute discovered
-    as a numerics bug later. A model that genuinely needs two rope schedules needs a field per row
-    on ``SequenceContext`` and a call site that knows which is which; that is a change, not a flag.
+    """Return the shared rotary schedule, or None without attention rows. Refuse disagreement in
+    theta, rotary dimensions, style, or MRoPE sections.
     """
     specs = [m for m, _ in cfg.layers if isinstance(m, Attn)]
     if not specs:
@@ -128,19 +91,8 @@ def stack_rope_tables(cfg: ModelConfig) -> RotaryTables | None:
 
 
 def ensure_rope_freqs(seq: SequenceContext, tables: RotaryTables) -> torch.Tensor:
-    """``seq.rope_freqs``, computing it from ``seq.positions`` if this is the forward's first ask.
-
-    The ONE place that fills the field, and the only mutation the unified model performs on a
-    ``SequenceContext``. ``Stack.forward`` calls it before the layer loop, which is where it belongs;
-    ``Attention.forward`` calls it too, so a host that drives the layer loop itself (the Megatron and
-    FSDP2 stage modules do) gets the same one-per-forward table without changing -- the first row
-    computes, the rest read. Both call sites hand it the same ``tables``: ``stack_rope_tables``
-    refused the config where they could differ.
-
-    The write is idempotent within a forward and a host builds a fresh context per forward, so there
-    is no invalidation boundary: a caller who overwrote ``positions`` in place and re-used the SAME
-    context object would have to re-use the object, which no host does and which the field's
-    docstring forbids.
+    """Populate seq.rope_freqs once per forward and return it. Callers must create a fresh context
+    when positions change.
     """
     freqs = seq.rope_freqs
     if freqs is None:

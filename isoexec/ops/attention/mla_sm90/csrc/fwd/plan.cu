@@ -2,23 +2,9 @@
 // Derived from DeepSeek FlashMLA (csrc/kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu),
 // Copyright (c) 2025 DeepSeek, MIT License.
 //
-// IsoExec mla_sm90 plan kernel. FlashMLA's scheduler cut KV at payload = ceil(total_blocks / num_sm_parts), so the
-// segment boundaries followed the batch's occupancy and the SM count. Here the numerical program is a function of each
-// row's logical position only (segments of SEG tokens anchored at key 0, merged by the canonical balanced tree); the
-// plan only chooses the work items -- runs of segments aligned to tree nodes -- their worker and their order. None of
-// that reaches the arithmetic: a worker folds a run in place with exactly the tree's merges, and the combine kernel
-// merges the published nodes with the same merges.
-//
-// Schedule (execution only): row blocks are taken in descending cost order. When whole trees already saturate the
-// workers, every tree is one item and the items are dealt out snake-wise (round r of workers, alternating direction),
-// which balances them without a heap. Otherwise a tree whose cost would push the least loaded worker past the mean
-// load is split into aligned runs, and every run goes to the least loaded worker (a longest-first schedule over a
-// worker heap). Either way each worker gets one linked list of items.
-//
-// The schedule is serial (one thread): a scan over row blocks. Two properties of one thread on one SM shape the code:
-// an integer division is emulated, so the row-block walk carries its quotients; and nothing hides the latency of a
-// dependent load, so the lengths are staged into shared memory by the whole block first and the records live in shared
-// memory whenever they fit. Only the items and combine rows go to global memory, where stores do not stall the scan.
+// Plan position-anchored SEG runs aligned to canonical tree nodes; scheduling cannot change arithmetic.
+// Whole trees use cost-ordered snake assignment when saturated; otherwise a min-heap balances split runs.
+// Parallel passes stage lengths and records before the serial schedule to hide dependent-load latency.
 #include <cuda_runtime_api.h>
 #include <cutlass/cutlass.h>
 
@@ -412,10 +398,7 @@ mla_sm90_plan_kernel(__grid_constant__ const PlanParams params) {
 
 void run_mla_sm90_plan_kernel(PlanParams &params) {
     const size_t smem = (size_t)params.smem_ints*sizeof(int);
-    // The 48 KB default block limit covers the kernel's static __shared__ as well as the dynamic
-    // request, so the opt-in is decided on the sum. Testing the dynamic size alone leaves a window
-    // (48 KB - static < smem <= 48 KB) where the launch is over the cap but never opted in, and the
-    // launch fails with `invalid argument`.
+    // Opt-in uses static + dynamic shared memory; testing dynamic size alone can exceed 48 KB.
     cudaFuncAttributes attr{};
     CHECK_CUDA(cudaFuncGetAttributes(&attr, mla_sm90_plan_kernel));
     if (smem + attr.sharedSizeBytes > 48*1024) {

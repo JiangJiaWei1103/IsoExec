@@ -1,14 +1,6 @@
-"""What every proof in this folder is written against: the two configs, the oracle and the placed
-model.
-
-The incumbent is the oracle, so both sides of every comparison start from the SAME HF dict: the
-tiny synthetic checkpoint the Qwen oracle track ships and the real Qwen3.5-35B-A3B ``config.json``.
-Each is read twice -- once by this folder's importer into its family config, once by the incumbent's
-into a ``ModelConfig`` -- and a case that drifted into comparing two different models would have to
-make both importers drift the same way.
-
-Everything that is not about WHICH model this is -- the placement, the packed batch, the weight
-mirror, the bit comparator -- comes from :mod:`isoexec.models.tests._ported_fixtures`.
+"""Qwen3.5-35B-A3B tiny and released checkpoint fixtures for composed/incumbent parity. Both
+importers read the same HF data; shared helpers provide placement, packed batches, weight
+mirroring and bit comparison.
 """
 
 from __future__ import annotations
@@ -64,22 +56,15 @@ def configs(hf: dict):
 
 
 def incumbent(hf: dict, *, device: str = "cpu") -> Stack:
-    """``common.Stack`` over the plain-torch reference table -- the parity oracle.
-
-    No ``conventions`` argument: this family holds every gamma zero-centred, which is the default
-    ``reference_table`` binds. MiMo's and GLM's fixtures pass one because those models do not.
+    """Build the independent incumbent stack using the reference table's zero-centered norm
+    conventions.
     """
     return Stack(incumbent_import(hf), reference_table(), device=device)
 
 
 def component(hf: dict, *, device: str = "cpu", tp: int = 1) -> Model:
-    """This folder's ``Model``, placed. Nothing is installed afterwards, and that is the point.
-
-    A trainer's row selection and log-softmax are resolved by ``LMHead._place`` itself (they are a
-    function of the side and of ``Placement.tp.group``, and of nothing a host holds), so this
-    fixture has no bare callables left to assign. A fixture that has to inject production stages,
-    which ``OpSlots`` would record as ``provider="test"``, is a fixture standing in for a missing
-    resolution -- in a proof whose subject is the record a peer reads, that would be the bug.
+    """Build and place the composed model through the public placement walk, without injecting test
+    callables.
     """
     model = Model(import_hf(hf), device=device)
     place(model, placement(tp), op_table=OpTable(mode="reference"))  # isoexec.nn.place: the tier's own walk, not a fixture's

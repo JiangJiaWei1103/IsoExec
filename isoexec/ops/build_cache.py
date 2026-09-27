@@ -43,13 +43,7 @@ def sm90_build_dir(
     return cache / "isoexec" / family / f"{tag}-{digest.hexdigest()[:16]}"
 
 
-#: The two nvcc flags that are a NUMERICAL CONTRACT rather than build tuning, and the reason this
-#: helper spells them out instead of hiding them behind a profile name. ``--ftz=false`` keeps
-#: subnormals: a flushed subnormal is a DIFFERENT VALUE, not a rounding of the same one.
-#: ``--fmad=false`` stops nvcc contracting ``a * b + c`` into an FMA, which rounds ONCE where every
-#: IsoExec recipe rounds twice. Both hold for every SM90 kernel in this tree; a package compiled
-#: without either produces different bits from identical sources, which is exactly the divergence
-#: the whole system exists to exclude.
+# Preserve subnormals and separate multiply/add rounding in every SM90 build.
 NUMERICS_FLAGS = ("--ftz=false", "--fmad=false")
 
 #: Diagnostics only -- line tables in the cubin and ptxas' register/spill report. They reach the
@@ -68,17 +62,8 @@ def build_sm90_extension(
     include_cccl: bool = False,
     extra_cuda_flags: Sequence[str] = (),
 ):
-    """Compile and load ``family``'s SM90 kernels through PyTorch's CUDA C++ loader.
-
-    Called from a package's ``_extension.extension()``, which caches it: nothing here runs at
-    import time, so reading a package's declarations never builds a kernel.
-
-    ``module_file`` is the calling ``_extension.py``'s ``__file__``; the sources named by
-    ``sources`` live in its sibling ``csrc/``. Everything else is derived from ``family``, so one
-    package differs from the next in its sources and its diagnostics and in nothing that can move a
-    bit: the arch (``sm_90a``), the C++ standard, ``TORCH_CUDA_ARCH_LIST`` and
-    :data:`NUMERICS_FLAGS` are the same for all six.
-    """
+    """Build and load sources from the caller's sibling csrc directory with the shared SM90 profile.
+    Package extension() functions cache this call; importing declarations never builds a kernel."""
     import torch
     from torch.utils.cpp_extension import CUDA_HOME, load
 

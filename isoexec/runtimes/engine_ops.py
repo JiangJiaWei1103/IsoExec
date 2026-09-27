@@ -1,19 +1,5 @@
-"""What an ENGINE BINDS, stated as resolutions -- one statement, two providers.
-
-A stage arrives at the component WITH its provenance: through ``attach_core`` and through the two
-head slots ``nn/head.py`` leaves unbound, recorded on the module that runs it. The three facts a
-binding carries (the op id, the impl id, the declared version) are stated here, once, in the shape
-a component takes -- an :class:`~isoexec.core.bindings.BoundOp` -- and both engine hosts build them
-through these functions. Nothing in any of them is vLLM's or SGLang's: the only per-host fact is
-the PROVIDER, which is a parameter, so a module of its own is what stops one host reaching into
-the other's for machinery neither owns.
-
-The provider stays a parameter and is never defaulted here. ``nn/attention.py::attach_core``
-promises a core "shows up in the identity report as the vLLM or SGLang binding it is", and a
-default would let a host forget to say which it is. Nothing HASHES the provider -- a trainer and an
-engine legitimately differ in it -- but ``provider="test"`` is what a slot filled with a bare
-callable records and the execution fold REFUSES that, so a production core arriving with a real
-provider is what keeps that refusal meaningful.
+"""Engine operation bindings shared by vLLM and SGLang. Bindings retain family-declared numerical
+identities and require an explicit host provider.
 """
 
 from __future__ import annotations
@@ -25,13 +11,7 @@ import torch
 
 
 class BindingError(RuntimeError):
-    """What an engine host REFUSES: a deployment field, a cache geometry, a row kind, a step fact.
-
-    ONE class for both engine packages and for every layer of each. There were two, and nothing
-    anywhere caught either one: every catch site in the fleet catches nothing narrower than
-    ``Exception``. Two names for one refusal is a distinction a reader has to learn and a test can
-    accidentally depend on.
-    """
+    """An invalid engine deployment, cache geometry, row kind or step fact."""
 
 
 #: ``logprobs.lm_head_slice`` on an engine: the rows the sampler selected. The other member of the
@@ -61,8 +41,8 @@ def log_softmax_rowinv_full(
     logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0, *, group=None
 ):
     """Compute full engine logprobs, or select requested tokens, using the shared numerical recipe."""
-    from ..ops.logprobs import full_logprobs
-    from ..ops.logprobs.temperature import temperature_divide
+    from isoexec.ops.logprobs import full_logprobs
+    from isoexec.ops.logprobs.temperature import temperature_divide
 
     logits_fp32 = gather_vocab(logits_fp32, group)
     # The divide is the engines' divide, by a float32 tensor -- see ops/logprobs/temperature.py.
@@ -79,7 +59,7 @@ def log_softmax_rowinv_full(
 
 def _declared_version(op: str, impl: str) -> int | None:
     """Read a recipe's declared version; undeclared recipes fail execution admission."""
-    from ..core.registry_build import build_registry
+    from isoexec.core.registry_build import build_registry
 
     registry = build_registry()
     if not registry.has_op(op):
@@ -98,7 +78,7 @@ def engine_resolution(
     provider: str,
 ):
     """Describe the engine callable and its explicit fused-operation ownership."""
-    from ..core.bindings import BoundOp
+    from isoexec.core.bindings import BoundOp
 
     return BoundOp(
         op, impl, _declared_version(op, impl), provider,
@@ -107,29 +87,9 @@ def engine_resolution(
 
 
 def gdn_core_resolution(site: str, fn, *, table, provider: str):
-    """The engine's state-bearing ``gdn.core``, NAMED by the kernel package the arch selected.
-
-    The identity is not written here, and that is the whole content of this function. On an arch
-    that ships a GDN package, the engine's cpr core and the trainer's recurrence are that package,
-    and the package's own ``IMPL`` is the name they answer under. This host asks the family facade
-    for it rather than writing it down, and gets the same constant the trainer's resolution read.
-
-    Spelling an id here instead was measured, not argued: it made the engine's ``gdn.core``,
-    ``gdn.l2norm`` and ``gdn.gating`` three per-op differences against a component trainer that had
-    asked the facade -- three ops out of twenty-one, at sites running the identical kernel.
-
-    ``conv.short`` is asked of the same facade for the same reason: this core reads the paged conv
-    window and computes the convolution in kernel, and what it must not do is name a different
-    convolution from the one the peer ran standalone.
-
-    NO INPUTS, which is the same statement ``isoexec.nn.GDN`` makes when it resolves a trainer
-    core: every operand of the delta rule is a tensor the forward hands it, and the four scalars a
-    reader might expect here -- the kernel name, the state form, the chunk length, the ssm dtype --
-    are all implied by ``(impl, version)``. The fold drops them (this impl declares no input), so
-    carrying them would buy nothing and cost a second copy of four kernel-fixed values. They are
-    still REPORTED: the pool's chunk length and state dtype are ``state_binding.describe()``'s, and
-    each host's pool asserts that chunk length against its own framework's constant when it is
-    built.
+    """Bind the state-bearing GDN core using identities from the selected family, including its
+    fused convolution, l2 normalization and gating. Chunk length and state dtype are
+    kernel-owned properties reported by the pool, not binding inputs.
     """
     core = table.bind("gdn.core", site=f"{site}.core")
     owns = dict(core.owns) or {core.op: core.impl}
@@ -142,18 +102,8 @@ def gdn_core_resolution(site: str, fn, *, table, provider: str):
 
 
 def mla_core_resolution(site: str, fn, *, table, provider: str):
-    """The engine's cache-bearing ``attention.core.mla``, NAMED by the family facade.
-
-    Same reading as :func:`gdn_core_resolution` one function up, and for the same reason: the
-    absorbed forward this host runs over its paged latent pages and the one a trainer runs over a
-    packed sequence are the SAME kernel entry (``ops/attention/spec.py`` declares exactly one impl
-    on this op), so the id is asked of the facade rather than written down on the host that happens
-    to be binding it. Writing it here would make the engine's ``attention.core.mla`` a per-site
-    difference against a trainer that had asked.
-
-    It owns nothing: the absorbed core scores the latent and unabsorbs the output, and the rotation,
-    the two latent norms and the up projections are the mixer's own slots, each resolved and
-    reported under its own op.
+    """Bind the cache-bearing MLA core using its family-declared identity. Rotation, latent norms
+    and up projections remain separate mixer stages.
     """
     core = table.bind("attention.core.mla", site=f"{site}.core")
     return replace(core, fn=fn, provider=core.provider if table.mode == "reference" else provider)

@@ -8,7 +8,7 @@ from isoexec.checks.weights import (SENTINEL_DIGEST, SENTINEL_HANDSHAKE, SENTINE
                                    SENTINEL_VERSION, WeightDigest, decode_json, encode_json, sentinel_bytes)
 from isoexec.schema import PlacementSpec
 
-from .config import IntegrationError
+from isoexec.integrations.verl.config import IntegrationError
 
 
 class LogicalWeightStream(Iterator[tuple[str, torch.Tensor]]):

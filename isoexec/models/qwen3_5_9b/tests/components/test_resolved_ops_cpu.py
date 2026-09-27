@@ -1,14 +1,5 @@
-"""The op census this folder does NOT author, and the ops a dense hybrid actually reaches.
-
-The driver and the shared cases are :mod:`isoexec.models.tests._ported_resolution`.
-
-WHAT THIS CHECKPOINT REACHES AND THE BASE MEMBER DOES NOT
-=========================================================
-
-A dense row runs ``mlp.act`` and owns no ``moe.*`` op at all, and it needs no sequence-parallel
-gather/scatter pair, because those exist around a MIXTURE. So the same family ``Model``, at this
-config, resolves a strictly smaller set than it does at the 35B-A3B's -- and the cases below assert
-the difference in both directions rather than only that nothing is missing.
+"""CPU checks of resolved operation ownership and deferred engine slots for Qwen3.5-9B. The shared
+family importer selects dense MLPs and a sigmoid output gate.
 """
 
 from __future__ import annotations
@@ -26,7 +17,7 @@ from isoexec.models.tests._ported_resolution import (  # noqa: F401  (the cases 
 )
 from isoexec.nn import resolved_ops
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_9b.tests.components import _fixtures as F
 
 FIXTURES = F
 MODEL = Model
@@ -34,7 +25,7 @@ MODEL = Model
 CENSUS_REACHES = ("mlp.act", "attention.core.gqa", "gdn.core")
 CENSUS_ABSENT = ()
 
-#: FOUR here where the 35B-A3B adds six: the two sequence-parallel wires belong to the mixture this
+#: four here where the 35B-A3B adds six: the two sequence-parallel wires belong to the mixture this
 #: checkpoint does not have.
 WALK_ADDS = (
     "collectives.all_gather",
@@ -44,7 +35,7 @@ WALK_ADDS = (
 )
 
 #: The fused-eh glue, the mirrored decoder row's own projections, and its MLP -- which on this
-#: checkpoint is a DENSE one.
+#: checkpoint is a dense one.
 MTP_HELD = ("mtp.0.proj.weight", "mtp.0.layers.mixer.q", "mtp.0.layers.mlp.gate")
 
 
@@ -58,12 +49,7 @@ def test_an_engine_leaves_exactly_the_cache_bearing_cores_for_attach_core():
 
 
 def test_the_plain_hybrid_conventions_are_recorded_on_every_norm_the_model_resolved():
-    """The convention is an INPUT of the resolution, not only a check that passed.
-
-    Every gamma of this family is held ZERO-CENTERED, and every one of the model's norm sites
-    records it -- which is what a peer reads. MiMo's same case records ``rms``; the two families
-    are one component with a different constructor argument, and the record is where that shows.
-    """
+    """Require each resolved decoder and GDN output norm to record its held convention."""
     ops = resolved_ops(F.component(F.tiny_hf()))
     norms = {site: slots["norm"] for site, slots in ops.items() if "norm" in slots}
     assert len(norms) == 2 * 4 + 1  # two per row, plus the final norm

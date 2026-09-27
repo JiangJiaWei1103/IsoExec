@@ -1,7 +1,5 @@
-"""PROOF 1 (L0, CPU): the composed model and the incumbent vocabulary declare the SAME tensors.
-
-The driver and the two shared cases are :mod:`isoexec.models.tests._ported_inventory`. The real
-config runs on meta and costs under a second.
+"""Ordered tensor-inventory parity for Qwen3.5-35B-A3B, including global shapes, held dtypes and
+shard axes. Tiny and released checkpoint geometry are checked on meta.
 """
 
 from __future__ import annotations
@@ -16,7 +14,7 @@ from isoexec.models.tests._ported_inventory import (  # noqa: F401  (the cases t
 from isoexec.nn import inventory
 from isoexec.schema import col, expert, replicated, row
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_35b_a3b.tests.components import _fixtures as F
 
 FIXTURES = F
 MODEL = Model
@@ -53,14 +51,14 @@ def test_the_axes_that_are_easy_to_get_silently_wrong():
     cfg, _ = F.configs(F.real_hf())
     inv = inventory(Model(cfg))
     gdn, attn = "lm.layers.0.mixer", "lm.layers.3.mixer"
-    # conv_w: the q|k|v channel concat, and q/k count KEY heads while v counts VALUE heads.
+    # conv_w: the q|k|v channel concat, and q/k count key heads while v counts value heads.
     assert inv[f"{gdn}.conv_w"].shard == col(segments=((2048, 16), (2048, 16), (4096, 32)))
     assert inv[f"{gdn}.conv_w"].shape == (2 * 2048 + 4096, 1, 4)
     # the gated out-norm gamma: replicated, but applied per sharded value head, so its grads sum.
     assert inv[f"{gdn}.out_norm"].shard == replicated(reduce="sum_over_tp")
-    # A_log is fp32 upstream and HELD bf16 (weights.py sharp edge 3).
+    # A_log is fp32 upstream and held bf16 (see the checkpoint mapping).
     assert (inv[f"{gdn}.A_log"].dtype, inv[f"{gdn}.dt_bias"].dtype) == ("bf16", "bf16")
-    # the router is bf16 upstream and HELD fp32, because the top-k boundary is a decision.
+    # the router is bf16 upstream and held fp32, because the top-k boundary is a decision.
     assert inv["lm.layers.0.mlp.router.weight"].dtype == "fp32"
     assert inv["lm.layers.0.mlp.router.weight"].shard == replicated()
     # an expert's first partition is by expert id; the split inside it only exists at ETP > 1.
@@ -68,7 +66,7 @@ def test_the_axes_that_are_easy_to_get_silently_wrong():
     # the attention o_proj contracts the head axis; q/k/v split by their own head counts.
     assert inv[f"{attn}.o"].shard == row()
     assert inv[f"{attn}.k"].shard == col(units=2) and inv[f"{attn}.q"].shard == col()
-    # the MTP row mirrors the LAST decoder row, which is a full-attention row.
+    # the MTP row mirrors the last decoder row, which is a full-attention row.
     assert "mtp.0.layers.mixer.q_norm" in inv and "mtp.0.layers.mixer.conv_w" not in inv
     assert inv["mtp.0.proj.weight"].shape == (2048, 4096)
 
@@ -77,7 +75,7 @@ def test_construction_is_global_shaped_on_meta_and_allocates_nothing():
     cfg, _ = F.configs(F.real_hf())
     model = Model(cfg)
     assert {p.device.type for p in model.parameters()} == {"meta"}
-    # GLOBAL shapes and the GLOBAL expert count: placement is what narrows either.
+    # global shapes and the global expert count: placement is what narrows either.
     assert tuple(model.lm.embed.weight.shape) == (248320, 2048)
     assert len(model.lm.layers[0].mlp.experts) == 256
     assert model.lm.layers[0].mlp.ep_range is None

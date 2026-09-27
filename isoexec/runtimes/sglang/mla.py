@@ -1,21 +1,14 @@
 """Shared-latent MLA over SGLang's native token pool and persistent decode metadata."""
 import torch
-from ...ops.attention.resolve import CORE_MLA_FA3_IMPL
-from ..engine_ops import BindingError
-from .bindings import TorchVarlenOverSGLangKV
+from isoexec.ops.attention.resolve import CORE_MLA_FA3_IMPL
+from isoexec.runtimes.engine_ops import BindingError
+from isoexec.runtimes.sglang.bindings import TorchVarlenOverSGLangKV
 
 
 class LatentSGLangBinding(TorchVarlenOverSGLangKV):
-    """Reuse host metadata translation while retaining one latent cache row/token.
-
-    THE ID IS NOT A LABEL ON THIS CLASS, it is the name of the arithmetic ``run_mla`` below
-    performs, and ``run_mla`` performs ONE recipe: ``absorbed_kernel`` over ``flash_attn_paged``,
-    which is ``fa3_absorbed_ns1`` and nothing else. So the id is imported from the family rather
-    than written here as a literal. A literal could be edited to say ``sm90_absorbed_segtree`` --
-    to make a digest comparison against a trainer that selected the SEG-tree kernel agree -- while
-    this method went on running FA3. That is agreement on paper and divergence in fact, which is
-    the one failure this op cannot survive. Serving the SEG-tree recipe on this host means writing
-    a binding that calls it, not renaming this one.
+    """Translate SGLang metadata for one latent cache entry per token. This binding executes the
+    family's FA3 absorbed recipe and retains that identity; another recipe requires another
+    executing binding.
     """
     impl_id = CORE_MLA_FA3_IMPL
     #: Report material only: the impl declares no inputs, so none of this enters the digest.
@@ -37,8 +30,8 @@ class LatentSGLangBinding(TorchVarlenOverSGLangKV):
               f'{len(self._initialized_latent)} layers, {cleared_bytes} bytes', flush=True)
 
     def run_mla(self, q_nope, q_pe, c, k_pe, uk, uv, seq, scale, *, layer_ref):
-        from ...ops.attention.mla_absorbed import absorb_query, absorbed_kernel, unabsorb_output
-        from ...ops.attention.mla_fa3 import flash_attn_paged
+        from isoexec.ops.attention.mla_absorbed import absorb_query, absorbed_kernel, unabsorb_output
+        from isoexec.ops.attention.mla_fa3 import flash_attn_paged
         st, table, cu_q, lengths, maximum = self._geometry(q_nope.device)
         if self._page_size % 16:
             raise BindingError('SGLang absorbed MLA requires a page size divisible by 16')

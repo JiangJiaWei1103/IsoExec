@@ -1,18 +1,5 @@
-"""The two import-purity properties the third tier is required to hold (design section 7).
-
-Both run in a SUBPROCESS, because ``sys.modules`` in the test session is already full of everything
-either probe is looking for. Both are cheap and neither needs a GPU.
-
-1. Importing ``isoexec.nn`` imports no serving framework and initializes no CUDA context. The
-   component tier is what a vLLM general plugin and a pre-instance cache planner reach for, in every
-   worker process, BEFORE vLLM has chosen the worker's device. A CUDA context created there breaks
-   the forked worker outright, which is vLLM's own reason for offering string model registration.
-
-2. Constructing a component on meta triggers no ARCH SELECTION. Resolution happens at
-   ``apply_placement``; construction registers parameters and nothing else. The probe asserts the
-   strong form -- ``isoexec.ops`` is not imported AT ALL -- because the weaker form (``_dispatch``
-   imported but ``selected`` not called) would pass on a tier that imported a kernel package's
-   module table for its side effects.
+"""Subprocess checks that component imports initialize no serving runtime or CUDA context. Meta
+construction must import no operation package or architecture probe.
 """
 
 from __future__ import annotations

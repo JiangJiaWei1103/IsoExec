@@ -1,15 +1,4 @@
-"""L0 (CPU) -- check 1 from a component tree: what the model IS, hashed, and why it does not move.
-
-The old config digest hashed the INPUT to construction. This one hashes what construction produced
--- every component's ``facts()``, every registered tensor's shape, held dtype and shard rule, the
-ties and the synced buffers -- so a head count or an epsilon the constructor got wrong is a
-difference two peers can see even when they read the same ``config.json``.
-
-The claim that makes it usable is placement independence: the two peers of a handshake legitimately
-run different placements, so a digest that moved with TP or PP would refuse every qualified pair.
-:func:`test_the_digest_is_one_hex_across_tp_and_pp` is that claim, swept; the two tests after it are
-the other half -- what DOES move the document, and therefore why the snapshot is taken before it.
-"""
+"""Check that component config digests cover the full model and remain independent of placement."""
 
 from __future__ import annotations
 
@@ -28,9 +17,9 @@ from isoexec.checks.config import (
 )
 from isoexec.nn import place
 
-from . import _trees as T
+from isoexec.checks.tests import _trees as T
 
-#: ``(tp, pp)``, the sweep the placement-independence claim is made over.
+# ``(tp, pp)``, the sweep the placement-independence claim is made over.
 DEGREES = [(tp, pp) for tp in (1, 2, 4, 8) for pp in (1, 2)]
 
 
@@ -49,14 +38,7 @@ def test_the_document_is_the_four_parts_and_nothing_else():
 
 
 def test_the_mtp_row_is_in_the_document_although_nothing_executes_it():
-    """The one place this document deliberately covers more of the tree than the execution digest.
-
-    Qwen3.5's MTP row is an unexecuted subtree: ``place`` skips it, ``resolved_ops`` reports no site
-    for it, and it contributes nothing to ``digests.execution``. Its parameters are nonetheless
-    loaded, sharded and synced, so a peer that built that row from a different hidden size is
-    holding different weights under the same logical names -- which is a config difference, and
-    belongs to the check that compares configs.
-    """
+    """MTP weights are loaded and synced even though the subtree does not execute."""
     doc = config_document(T.qwen_model())
     assert [r[0] for r in doc["inventory"] if r[0].startswith("mtp.")]
     assert any(site.startswith("mtp.") for site in doc["facts"])
@@ -74,17 +56,8 @@ def test_the_mtp_row_is_in_the_document_although_nothing_executes_it():
 
 @pytest.mark.parametrize("tp,pp", DEGREES)
 def test_the_digest_is_one_hex_across_tp_and_pp(tp, pp):
-    """THE requirement, swept: the same model hashes to one value at every placement.
-
-    Each leg hashes the tree a host at ``(tp, pp)`` builds -- which is where the handshake's value
-    comes from, because the snapshot is taken before placement -- and then hashes it AGAIN with the
-    placement actually applied, so the claim is not merely that this function ignores its argument.
-
-    The applied leg is the decoder ROWS. ``place`` over a whole model at TP>1 is refused today by
-    ``ops/reference.py``, whose plain-torch impls expose no keyword-only seam parameter for the
-    shared expert's fc2 reduction or for the head's vocab-parallel log-softmax; that is the
-    reference composition's gap and belongs to its owner. The rows are where the sharded geometry
-    actually is -- every projection, every norm, every mixture -- so they are what the sweep places.
+    """Compare pre-placement snapshots and placed decoder rows across TP/PP. Reference head and
+    shared-expert seams do not support whole-model TP placement.
     """
     one_hex = {tree_config_digest(T.mimo_model())}
     model = T.mimo_model()
@@ -95,12 +68,7 @@ def test_the_digest_is_one_hex_across_tp_and_pp(tp, pp):
 
 @pytest.mark.parametrize("tp,pp", DEGREES)
 def test_the_hybrid_mixers_hash_the_same_at_every_degree_too(tp, pp):
-    """The same sweep on the shipped Qwen3.5-35B-A3B geometry: 40 rows, GDN and softmax alike.
-
-    The REAL ``config.json`` rather than the tiny synthetic one, because the tiny model has four GDN
-    key heads and a GDN row has no gather seam -- TP=8 is refused there on geometry, and a sweep
-    that stopped at TP=4 would not be a sweep over the degree the fleet runs.
-    """
+    """Sweep shipped hybrid geometry through TP=8; the tiny fixture has too few GDN key heads."""
     base = tree_config_digest(T.qwen_model(real=True))
     model = T.qwen_model(real=True)
     for index, row in enumerate(model.lm.layers):
@@ -108,7 +76,7 @@ def test_the_hybrid_mixers_hash_the_same_at_every_degree_too(tp, pp):
     assert tree_config_digest(model) == base == "481c0b48e2d9bf399b135f951cf04cd0e23a0a53f643d9b9ec74b2733ba042a1"
 
 
-# -- what DOES move the document, which is what the snapshot is taken before ----------------------
+# what DOES move the document, which is what the snapshot is taken before
 
 
 def test_expert_pruning_moves_the_document():
@@ -150,7 +118,7 @@ def test_the_snapshot_carries_the_digest_and_its_two_counts():
     assert (snapshot.components, snapshot.tensors) == (28, 209)
 
 
-# -- what the digest must NOTICE -------------------------------------------------------------------
+# what the digest must NOTICE
 
 
 def test_a_changed_fact_rotates_the_digest():
@@ -185,9 +153,7 @@ def test_a_tie_is_in_the_document_and_rotates_the_digest():
     from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 
     plain = copy.deepcopy(T.qwen_hf())
-    # A tied head beside an MTP row is refused by the importer (the MTP row reads the embedding as a
-    # declared replica, so a tied head would make the owner of the tie ambiguous), so both sides of
-    # this comparison drop the MTP row and differ in the tie alone.
+    # Drop MTP on both sides: the importer refuses its replica alongside a tied head.
     plain["text_config"]["mtp_num_hidden_layers"] = 0
     hf = copy.deepcopy(plain)
     hf["tie_word_embeddings"] = True

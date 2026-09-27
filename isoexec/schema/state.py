@@ -1,26 +1,12 @@
-"""Layer-declared state (design 00 section 2.5): what each kind's engine-side cache IS, so a host
-can size and project it before a model exists.
-
-A ``StateSpec`` carries CONCRETE dims read off the owning row's spec -- there is no symbol namespace
-and no resolver, because a shape that a second function has to resolve is a shape two things can
-disagree about. The trainer allocates nothing; the declarations exist so an engine's paged cache is
-bit-consistent with a stateless trainer forward.
-
-``reuse`` is vLLM's ``mamba_cache_mode`` vocabulary: ``"all"`` = any prefix is a resume point (paged
-attention KV), ``"align"`` = only chunk boundaries are (the cpr recurrent state, whose chunk phase
-anchors at per-request position 0), ``"none"`` = no resume.
-
-It sits in ``schema/`` for the reason :mod:`isoexec.schema.vocabulary` does: it is a fold over the
-LAYER TABLE and not a walk of a live tree, because cache planning needs the answer at meta stage,
-before a model exists. ``nn/`` components declare the same specs per component and a host reads
-those off the placed tree; this is the config-side statement the two are compared against.
+"""Derive concrete engine-cache requirements from model configuration before allocation. Prefix
+reuse is unrestricted, chunk-aligned, or disabled according to each state declaration.
 """
 
 from __future__ import annotations
 
-from .model import GDN as GdnSpec
-from .model import MLA, Attn, ModelConfig, Row, layer_ns
-from .params import StateSpec, col, replicated
+from isoexec.schema.model import GDN as GdnSpec
+from isoexec.schema.model import MLA, Attn, ModelConfig, Row, layer_ns
+from isoexec.schema.params import StateSpec, col, replicated
 
 
 def attention_state_specs(spec: Attn) -> tuple[StateSpec, ...]:

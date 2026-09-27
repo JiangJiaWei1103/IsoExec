@@ -1,12 +1,5 @@
-"""PROOF 3 (L0, CPU): this checkpoint's mapping is the incumbent's, key for key.
-
-The driver and the shared cases are :mod:`isoexec.models.tests._ported_weights`. The real
-Qwen3.6-27B compares 866 renames, 65 recipes and 48 transforms.
-
-The gate is not a rename of its own: ``q_proj`` carries q AND the gate per head, and the recipe
-that splits them is ``gqa_grouped`` with one head per group. That is the family's sharp edge 5 and
-it is unchanged by the 27B declaring a different gate FUNCTION -- the packing is where the gate's
-rows live, and the function is what runs over them.
+"""Ordered checkpoint rename, packing and value-transform parity for Qwen3.6-27B. The shared family
+importer retains the checkpoint's swish output gate.
 """
 
 from __future__ import annotations
@@ -28,7 +21,7 @@ from isoexec.models.tests._ported_weights import (  # noqa: F401  (the cases thi
     test_the_mapping_covers_every_tensor_of_the_model_exactly_once,
 )
 
-from . import _fixtures as F
+from isoexec.models.qwen3_6_27b.tests.components import _fixtures as F
 
 DIALECT = Dialect(F, Model, hf_dialect_map, hf_key_to_logical, hf_value_transforms, check_dialect_covers,
                   incumbent_weights)
@@ -43,7 +36,7 @@ def hf(request):
 
 
 def test_every_packing_recipe_matches_the_incumbent_in_order(hf):
-    """One recipe per row and none of the MLP: the GDN rows' q|k|v and the attention rows' q|gate."""
+    """Compare packing recipes as an ordered sequence, including families with no packed tensors."""
     cfg, _ = F.configs(hf)
     got, want = DIALECT.pair(hf)
     assert_in_order(got.recipes, want.recipes, "recipe")
@@ -69,7 +62,6 @@ def test_every_hf_key_resolves_to_the_same_logical_tensors(hf):
         hf_key_to_logical("model.language_model.layers.0.mlp.experts.0.gate_proj.weight", got)
 
 
-# -- the names this checkpoint has, and the one it does NOT have for its gate ----------------------
 
 
 def test_the_dense_mlp_is_three_plain_renames_and_no_router_key_is_emitted():
@@ -82,13 +74,8 @@ def test_the_dense_mlp_is_three_plain_renames_and_no_router_key_is_emitted():
 
 
 def test_the_output_gate_has_no_rename_of_its_own_because_q_proj_carries_it():
-    """Sharp edge 5, on the member whose gate FUNCTION is the odd one.
-
-    The swish gate reads exactly the rows the sigmoid gate would: ``q_proj`` is
-    ``[heads * head_dim * 2, H]`` and the recipe splits it per head into q then gate. So this file
-    is IDENTICAL between the 9B and the 27B -- the delta is in what executes over the bytes, not in
-    which bytes are loaded -- and that is worth asserting here rather than discovering it in
-    ``test_resolved_ops_cpu.py``.
+    """The q_proj recipe splits q and gate per head; the gate function does not change packed row
+    order.
     """
     cfg, _ = F.configs(F.real_hf())
     dmap = hf_dialect_map(Model(cfg))
@@ -101,11 +88,8 @@ def test_the_output_gate_has_no_rename_of_its_own_because_q_proj_carries_it():
 
 
 def test_the_map_is_the_same_rows_as_the_sigmoid_sibling_at_the_same_geometry():
-    """The 9B's tiny and the 27B's tiny differ only in the gate function, so their maps are equal.
-
-    Which is the statement that nothing about the gate function reaches the checkpoint mapping --
-    and therefore that no loader, exporter or digest of the WEIGHTS can tell a correct 27B from one
-    running the 3.5 gate. That job belongs entirely to the execution record.
+    """At matching geometry, swish and sigmoid siblings share the weight map; execution identity
+    distinguishes their gates.
     """
     from isoexec.models.qwen3_5_9b.tests.components import _fixtures as NineB
 

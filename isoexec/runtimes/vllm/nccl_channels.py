@@ -7,18 +7,11 @@ import functools
 import inspect
 import os
 
-from ...checks import Refusal
+from isoexec.checks import Refusal
 
-#: The NCCL versions whose ``ncclConfig_t`` prefix has been READ and matched against the struct
-#: below. The bound is a RANGE, not an equality, because this file writes only the first seven
-#: fields and those have not moved: measured in the shipped headers at 2.26.2 (``ncclConfig_v21700``,
-#: 10 fields), 2.28.9 (``v22800``, 17), 2.29.7 (``v22800``, 19) and 2.30.7 (``v23000``, 21) -- the
-#: struct GROWS by appending and the prefix is byte-identical in all four.
-#:
-#: Widening this range means READING that release's ``nccl.h`` and confirming the seven fields are
-#: still in that order, not raising the ceiling because a run failed. A reorder or removal would put
-#: a value meant for ``maxCTAs`` somewhere else, and the symptom is a collective that reduces in a
-#: different channel shape while every id and digest still matches.
+# Verified NCCL versions share the seven-field prefix through maxCTAs.
+# Widen this range only after checking the target release's nccl.h field order
+# and ABI; a reordered field could silently change collective channel geometry.
 NCCL_ABI_VERIFIED = (22602, 23007)
 _UNDEFINED = -(1 << 31)
 _PROCESS_PINS = ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS")
@@ -27,17 +20,8 @@ _RECEIPTS = []
 
 
 class _NcclConfig(ctypes.Structure):
-    """The PREFIX of ``ncclConfig_t`` this file writes, not the whole struct.
-
-    Seven fields, ending at ``maxCTAs``, because those are the only ones set: ``minCTAs=1`` and
-    ``maxCTAs=cap``. Everything NCCL defines after them is left to NCCL's own defaults.
-
-    Declaring the prefix is what makes ONE build work across NCCL releases. ``size`` is the ABI
-    negotiation: the library reads at most the bytes the caller says it brought, which is why the
-    struct may grow by appending without breaking older callers. The previous mirror declared all
-    21 fields of 2.30.7 and set ``size`` to that, so a 2.29.7 library was handed a size larger than
-    its own struct -- and the version check that caught it refused every NCCL but one, including
-    versions whose prefix is identical. A prefix plus an honest ``size`` needs neither.
+    """The ncclConfig_t prefix through maxCTAs, with seven fields. Its size advertises only the
+    initialized prefix, leaving later fields at NCCL defaults across supported ABIs.
     """
 
     _fields_ = [
@@ -54,7 +38,7 @@ class _NcclConfig(ctypes.Structure):
         super().__init__()
         self.size = ctypes.sizeof(type(self))
         self.magic = 0xCAFE_BEEF
-        #: The version the CALLER targets. It is the running library's own, because this struct is
+        #: The version the caller targets. It is the running library's own, because this struct is
         #: built at runtime against whatever is loaded, not compiled against one release's header.
         self.version = runtime_version
         self.blocking = _UNDEFINED
@@ -124,7 +108,7 @@ def install_pynccl_channel_policy(cap=None):
     """Use InitRankConfig for the original PyNccl communicator, including transfer."""
     global _CAP
     if cap is None:
-        from ...ops.collectives.nccl_identity import engine_channel_cap
+        from isoexec.ops.collectives.nccl_identity import engine_channel_cap
 
         resolved = engine_channel_cap()
         if resolved not in ("8", "16"):
@@ -196,7 +180,7 @@ def install_engine_channel_policy(cap=16):
     import torch.distributed as dist
 
     install_pynccl_channel_policy(cap)
-    from ...ops.collectives.nccl_identity import declare_engine_channels
+    from isoexec.ops.collectives.nccl_identity import declare_engine_channels
 
     declare_engine_channels(cap)
     for name in ("init_process_group", "new_group"):

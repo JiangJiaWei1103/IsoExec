@@ -1,15 +1,5 @@
-"""L2 (GPU) -- run every battery in the manifest, each in its own process.
-
-The manifest and the reasons live in ``test_gpu_battery_manifest_cpu.py``; this is the half that
-needs a device. Split from it so the completeness check runs in the CPU gate (``-k cpu``) while
-these stay out of it, and so ``-k "not gpu"`` excludes the expensive half by name.
-
-A SKIP IS NOT A PASS. Without CUDA each battery skips with a reason naming the claim going
-unwitnessed, and the repo-root ``conftest.py`` reprints those reasons as a banner at the end of
-every run. ``ISOEXEC_GPU_BATTERIES=required`` turns each skip into a failure; a GPU CI lane sets it.
-
-EXIT CODES. Non-zero fails. Exit 2 -- the tri-state several batteries document as "the claim could
-not be made on this node" -- fails separately and loudly: incomplete is a gap to report, not a tick.
+"""Run each GPU battery in a separate process. Missing CUDA skips unless
+ISOEXEC_GPU_BATTERIES=required; incomplete or failed batteries fail the test.
 """
 
 from __future__ import annotations

@@ -14,7 +14,7 @@ from isoexec.checks.handshake import _complete_execution
 from isoexec.core.registry import ANY, ImplSpec, Registry
 from isoexec.nn import RMSNorm, place
 from isoexec.ops.table import OpTable
-from ._trees import placement
+from isoexec.checks.tests._trees import placement
 
 
 def _registry(version=1):
@@ -47,7 +47,7 @@ def test_recipe_version_changes_identity_and_stale_binding_refuses():
 
 
 def test_qualified_twins_share_versioned_identity():
-    from ._fixtures import registry
+    from isoexec.checks.tests._fixtures import registry
 
     reg = registry()
     a = Record("layer", "conv.short", "causal_conv1d_fn", 1, "trainer", {})

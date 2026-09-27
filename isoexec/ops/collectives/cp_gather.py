@@ -8,9 +8,9 @@ from typing import Callable
 
 import torch
 
-from ...schema import Placement
-from .cp_layout import gathered_to_global, local_positions, local_to_global
-from .spec import CP_LAYOUT
+from isoexec.schema import Placement
+from isoexec.ops.collectives.cp_layout import gathered_to_global, local_positions, local_to_global
+from isoexec.ops.collectives.spec import CP_LAYOUT
 
 
 class CpGatherError(ValueError):

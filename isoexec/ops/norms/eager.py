@@ -1,16 +1,4 @@
-"""The eager torch norms the trainer runs where no fused recipe is selected.
-
-These three are the PRODUCTION callables of ``norms.rms.*``, ``norms.qk``, ``norms.mla`` and
-``norms.gated_out`` -- the ``eager_zero_centered`` / ``eager_torch_rms`` / ``eager`` impls
-``ops/norms/norms_sm90/spec.py`` declares -- not references. ``ops/norms/reference.py`` states the same
-arithmetic in readable plain torch for the L0/L1 comparison; this states it the way the trainer
-runs it, which is ``torch.nn.functional.rms_norm`` and nothing else.
-
-They lived in ``runtimes/eager/host.py`` until the resolvers moved beside their families. A host is
-where a table is ASSEMBLED, not where arithmetic lives, and ``nn -> runtimes`` is a forbidden edge
-with no exemption, so a component tier resolving ``norms.rms.pre_attn`` could not reach them there
-at all. The bodies are unchanged, character for character.
-"""
+"""Production eager RMS, q/k and gated norms used when no fused recipe is selected."""
 
 from __future__ import annotations
 

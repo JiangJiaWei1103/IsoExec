@@ -1,4 +1,4 @@
-"""L0: the logical sub-tensor table and the HF dialect map cover the REAL checkpoint key sets
+"""L0: the logical sub-tensor table and the HF dialect map cover the real checkpoint key sets
 (35B-A3B and 9B safetensors indexes) exactly; shard axes; recipes; unknown-key refusal."""
 
 import json
@@ -122,17 +122,17 @@ def test_shapes_dtypes_and_shard_axes(cfg35):
     assert t[a + "k"].shape == (2 * 256, H) and t[a + "k"].shard == col(units=2)
     assert t[a + "v"].shard == col(units=2)
     assert t[a + "o"].shape == (H, 16 * 256) and t[a + "o"].shard == row()
-    # the per-head qk norms are replicated but their grads are per-rank partial: SUM over the TP group
+    # the per-head qk norms are replicated but their grads are per-rank partial: sum over the TP group
     assert t[a + "q_norm"].shape == (256,) and t[a + "q_norm"].shard == replicated(reduce="sum_over_tp")
     assert t[a + "k_norm"].shard.reduce == "sum_over_tp"
     g = "lm.layers.0.mixer."
     assert t[g + "q"].shape == (2048, H) and t[g + "q"].shard == col(units=16)
     assert t[g + "v"].shape == (4096, H) and t[g + "z"].shard == col(units=32)
     assert t[g + "beta"].shape == (32, H) and t[g + "alpha"].shard == col(units=32)
-    # conv_w's channel axis is q | k | v and the three segments do NOT share a unit count
+    # conv_w's channel axis is q | k | v and the three segments do not share a unit count
     assert t[g + "conv_w"].shape == (8192, 1, 4)
     assert t[g + "conv_w"].shard == col(segments=((2048, 16), (2048, 16), (4096, 32)))
-    assert (t[g + "A_log"].shape, t[g + "A_log"].dtype) == ((32,), "bf16")  # held bf16 (sharp edge 3)
+    assert (t[g + "A_log"].shape, t[g + "A_log"].dtype) == ((32,), "bf16")  # held bf16
     assert (t[g + "dt_bias"].shape, t[g + "dt_bias"].dtype) == ((32,), "bf16")
     assert (
         t[g + "out_norm"].shape,
@@ -142,7 +142,7 @@ def test_shapes_dtypes_and_shard_axes(cfg35):
         (128,),
         "bf16",
         replicated(reduce="sum_over_tp"),
-    )  # zero-centered bf16 (sharp edge 2), grads summed over TP
+    )  # zero-centered bf16, grads summed over TP
     assert t[g + "o"].shape == (H, 4096)
     m = "lm.layers.0.mlp."
     assert (

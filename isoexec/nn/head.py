@@ -1,43 +1,6 @@
-"""``LMHead``: the output projection, the row selection, and the log-softmax.
-
-Three stages, and what each one is a function of is the whole design of this file:
-
-``logprobs.head``
-    The GEMM, and the stage every host resolves the same way. Its output boundary is fp32 -- the
-    dtype that LEAVES the region -- while the GEMM interior is bf16 and widens exactly at the
-    boundary. Nothing in the reference stack runs an fp32 head GEMM, and a binding that declared
-    ``bf16 -> fp32`` under the boundary key was describing the interior under the boundary's name.
-
-``logprobs.lm_head_slice``
-    WHICH hidden rows reach the head. On a trainer that is every row, so the stage is the identity.
-    On an engine it is the rows the sampler asked for, selected before ``compute_logits`` is ever
-    called. The stage exists on both sides and the sides differ in which rows arrived, which is
-    exactly what an op id is for.
-
-``logprobs.log_softmax``
-    At TP>1 the vocabulary is split, so the normalizer is a sum over columns this rank does not
-    hold and the callable has to carry the vocab-parallel process group.
-
-WHICH SIDE OWES THE LAST TWO is not a convention; it is what each stage is a function of. On an
-engine the selected rows are the sampler's and the group is the engine's own, so both stay
-:class:`~isoexec.nn._slots.Unbound` for the adapter. On a TRAINER the row selection is every row --
-a fact about the side, not the host -- and the normalizer needs only ``Placement.tp.group``, so
-both are ordinary resolvable ops, resolved here through the same public
-:func:`~isoexec.ops.table.OpTable.bind` every other stateless stage goes through. Leaving them unbound on a
-trainer instead cost nothing in the numbers and everything in the record: a production trainer has
-only bare callables to install there, ``OpSlots`` records those as ``provider="test"``, and every
-trainer in the fleet then reported two ``test`` providers at its own head.
-
-The pair still compares equal across the two sides: ``identity`` and ``sampled_rows`` share the
-``logprobs.row_select`` twin class. What must NOT happen is a trainer silently running the engine's
-stage under the trainer's name, so nothing here defaults: each side states its own, and a slot no
-side filled still refuses by name.
-
-A tied head is ONE ``nn.Parameter`` under two logical names, expressed by handing the embedding's
-parameter to ``tied_to`` rather than by a flag, because the tie is then a fact PyTorch already
-knows: ``named_parameters(remove_duplicate=False)`` yields the alias in place and the inspection
-walk reads the owner off parameter identity. The vocabulary's ``ties_for(cfg)`` says the same thing
-from the config side, and the two agree by construction rather than by review.
+"""Vocabulary-parallel output projection, row selection and log-softmax. Trainers resolve all
+stages at placement; engines attach sampler-dependent stages, and tied heads share the embedding
+parameter.
 """
 
 from __future__ import annotations
@@ -49,9 +12,9 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..schema import Placement, ShardAxis, col, torch_dtype
-from . import _seams
-from .component import Component, PlacementError
+from isoexec.schema import Placement, ShardAxis, col, torch_dtype
+from isoexec.nn import _seams
+from isoexec.nn.component import Component, PlacementError
 
 #: Family policy, not an argument: the head is held bf16, tied or not.
 HELD_DTYPE = "bf16"
@@ -63,17 +26,12 @@ SEAM_GROUP = "group"
 
 
 class LMHead(Component):
-    """The output head: ``hidden [T, H] -> logits [T, vocab]`` in fp32, padding columns trimmed.
+    """Output head mapping ``[T, hidden]`` to fp32 logits trimmed to the real ``vocab``.
+    ``padded_vocab`` is the stored row count and must divide TP; ``tied_to`` shares the
+    embedding parameter by identity. Construction defaults to meta.
 
-    Args:
-        vocab: the REAL vocabulary -- how many columns a caller may read. ``compute_logits`` trims
-            to it, so a padding column can never win an argmax or enter a denominator.
-        hidden: the residual width the head contracts.
-        padded_vocab: the head's actual column count, ``vocab`` when not given. Padding exists so
-            the column count divides the TP degree.
-        tied_to: the embedding's ``weight`` when the checkpoint ties the two. The head then
-            registers that same object and the tie is a parameter identity rather than a flag.
-        device: ``"meta"`` by default. Construction allocates no bytes.
+    The head GEMM computes in bf16 and widens at the output boundary. Padding columns are
+    trimmed before callers select tokens or normalize probabilities.
     """
 
     SLOT_OPS = MappingProxyType(
@@ -86,11 +44,7 @@ class LMHead(Component):
     )
     SLOTS = tuple(SLOT_OPS)
 
-    #: PER TOKEN: the projection, the row slice and the log-softmax each read one token's row, so a
-    #: context-parallel cut gives this rank a subset of the rows and scores each one exactly as a
-    #: cp=1 peer would. The host reassembles the per-token logprobs over the CP group above this
-    #: kind (``integrations/skyrl/scoring.py`` reads the same layout), which is a gather of RESULTS
-    #: and not a stage of this component. See ``nn/mlp.py`` for the shape of this statement.
+    # All stages score individual tokens; the host reassembles CP results.
     CONTEXT_PARALLEL = "per token: every stage scores one row, and the cross-rank reassembly is the host's"
 
     def __init__(
@@ -118,18 +72,13 @@ class LMHead(Component):
                     f"LMHead: tied_to has shape {tuple(tied_to.shape)}, not the head's {(padded, hidden)}; a tie "
                     f"is ONE tensor under two names, so a reshape would make it two"
                 )
-            # The SAME object, deliberately. Two names for one Parameter is what a tie IS.
+            # The same object, deliberately. Two names for one Parameter is what a tie is.
             self.weight = tied_to
 
-    # -- declarations -----------------------------------------------------------------------------
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
-        """Split by vocabulary column -- the head's output rows, the embedding's table rows.
-
-        Declared even when the head is tied. The inspection walk resolves the alias out of the
-        inventory by parameter identity, so this entry is never read for a tied head; leaving it out
-        would instead make the walk refuse a registered parameter with no axis, which is the
-        refusal that exists to catch an UNDECLARED tensor rather than a shared one.
+        """Shard vocabulary rows with the same axis as the embedding so a tied parameter has one
+        shard plan.
         """
         return {"weight": col()}
 
@@ -143,7 +92,6 @@ class LMHead(Component):
             "held_dtype": HELD_DTYPE,
         }
 
-    # -- placement --------------------------------------------------------------------------------
 
     def _place(self, placement: Placement) -> None:
         tp = placement.tp.size
@@ -152,10 +100,8 @@ class LMHead(Component):
                 f"{self.site}: the padded vocabulary {self.padded_vocab} does not divide tp={tp}; the "
                 f"vocab-parallel log-softmax sums equal column shards"
             )
-        # The vocabulary-sharded head needs a fixed-tree sum of its partial input gradients: every
-        # rank contracts the full hidden width against its own columns, so each computes a partial
-        # dx and no one else sums them. Under SP the same seam's forward is the token all-gather,
-        # because the head reads the full stream.
+        # Vocabulary shards need a fixed-tree sum of partial input gradients.
+        # Under SP, the forward seam first gathers the full token stream.
         self.slots.tp_copy = self.seams.tp_copy()
         self.slots.head = self.bind_op(
             "logprobs.head", site=f"{self.site}.head", inputs={"tp": tp, "boundary_out_dtype": "fp32"}
@@ -176,22 +122,8 @@ class LMHead(Component):
             )
 
     def _resolve_trainer_stages(self, placement: Placement) -> None:
-        """Resolve the row selection and the log-softmax, which on a trainer are ordinary ops.
-
-        Every row reaches a trainer's head, so the selection is the identity -- recorded under
-        ``logprobs.lm_head_slice`` with the impl the resolver returns, not as an assumed default,
-        because an engine's ``sampled_rows`` is the same op id in the same
-        ``logprobs.row_select`` twin class and the comparison between the two sides is the reason
-        the stage has an op id at all.
-
-        The log-softmax needs one thing beyond the arch: at TP>1 the vocabulary is column-split, so
-        the normalizer sums over columns this rank does not hold and the callable must carry the
-        group. That group is ``Placement.tp.group`` -- this rank's own, already in hand -- and it is
-        handed over as a keyword seam rather than baked in, which is the same wire
-        ``runtimes/parallel.py`` hands the same op id under the same ``group`` name. Recording it as
-        a seam is what tells a reader of the identity report that this rank's normalizer is
-        vocab-parallel; a binding that exposes no such seam refuses here rather than silently
-        normalizing over a fraction of the vocabulary.
+        """Bind identity row selection and log-softmax on the trainer. At TP greater than one,
+        inject the vocabulary process group and reject a binding that cannot accept it.
         """
         site = self.site
         self.slots.lm_head_slice = self.bind_op("logprobs.lm_head_slice", site=f"{site}.lm_head_slice")
@@ -200,7 +132,6 @@ class LMHead(Component):
             log_softmax = _seams.bind_seam(log_softmax, site=f"{site}.log_softmax", **{SEAM_GROUP: placement.tp.group})
         self.slots.log_softmax = log_softmax
 
-    # -- forward ----------------------------------------------------------------------------------
 
     def head_output(self, hidden: torch.Tensor, *, replicated_tokens: bool = False) -> torch.Tensor:
         """The raw head GEMM. ``replicated_tokens`` skips the input seam when the caller already

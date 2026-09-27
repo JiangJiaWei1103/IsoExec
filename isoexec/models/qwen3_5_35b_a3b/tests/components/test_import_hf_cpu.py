@@ -1,8 +1,6 @@
-"""The importer's refusals: a one-way import never guesses.
-
-Every architecture-relevant key is read explicitly with a pinned default, and a key the importer
-does not know refuses by name rather than being ignored. The cases below are the ones where a
-silent default would produce a model that runs and is wrong.
+"""Strict Qwen3.5-35B-A3B checkpoint import tests covering geometry, rejected architecture fields
+and provenance. The hybrid mixer order, routed auxiliary scores and held MTP tensors are
+covered.
 """
 
 from __future__ import annotations
@@ -15,7 +13,7 @@ from isoexec.models.dialect import DialectError, UnknownHFKeyError
 from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf_report
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_35b_a3b.tests.components import _fixtures as F
 
 
 def test_the_real_import_records_what_it_assumed_and_what_it_ignored():
@@ -37,12 +35,8 @@ def test_an_unknown_architecture_relevant_key_refuses_by_name():
 
 
 def test_the_dense_hybrid_is_the_same_importer_and_the_mlp_kind_is_read_not_guessed():
-    """The dense members of this family are an ARM of this importer, not a second folder.
-
-    The discriminator is the checkpoint's own ``model_type``: flipping it to the dense spelling and
-    handing the dense MLP field yields a dense config off the same file, and the mixture fields go
-    to zero rather than being carried at a value nothing reads. A checkpoint whose two halves
-    disagree about which it is refuses, because one of the two is not this checkpoint's.
+    """Read the dense/mixture discriminator from model_type and reject conflicting composite
+    declarations.
     """
     hf = copy.deepcopy(F.tiny_hf())
     hf["model_type"] = hf["text_config"]["model_type"] = "qwen3_5"
@@ -70,11 +64,7 @@ def test_a_model_type_outside_the_family_refuses_by_name():
 
 
 def test_a_mixture_key_in_a_dense_checkpoint_refuses_instead_of_being_pinned_and_ignored():
-    """``decoder_sparse_step`` is a router fact. A dense config that spelled one has not been read.
-
-    The mixture pins are taken only on the mixture arm, so on the dense arm the key reaches
-    ``finish()`` as the unknown architecture-relevant key it is.
-    """
+    """Reject mixture-only keys on the dense import arm."""
     hf = copy.deepcopy(F.tiny_hf())
     hf["model_type"] = hf["text_config"]["model_type"] = "qwen3_5"
     for key in ("num_experts", "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size"):
@@ -86,7 +76,7 @@ def test_a_mixture_key_in_a_dense_checkpoint_refuses_instead_of_being_pinned_and
 
 
 def test_the_output_gate_function_is_read_and_never_inferred():
-    """Qwen3.5 gates with sigmoid and Qwen3.6 declares swish; inferring one would be wrong bits."""
+    """Read the explicit gate function and record an importer default only when the key is absent."""
     hf = copy.deepcopy(F.tiny_hf())
     hf["text_config"]["output_gate_type"] = "swish"
     assert import_hf(hf).out_gate == "swish"

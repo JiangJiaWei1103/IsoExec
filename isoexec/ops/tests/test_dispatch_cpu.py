@@ -1,10 +1,5 @@
-"""L0 (CPU) -- the arch seam: what it selects and what it refuses.
-
-The seam is the ONE place a kernel family is chosen, so these are the properties the whole tree rests
-on: an arch with no row refuses instead of downgrading, a package whose declarations do not name the
-live arch refuses even if someone added the row, and a host with no accelerator gets the reference
-impls.
-"""
+"""Check architecture selection, declaration proof coverage and refusal of unsupported accelerators.
+Hosts without accelerators use reference implementations."""
 
 from __future__ import annotations
 
@@ -13,11 +8,7 @@ import pytest
 from isoexec.core.arch import NON_ACCELERATOR_ARCH
 from isoexec.ops import _dispatch
 
-#: seam -> the package serving it on sm90. A row is a SEAM, not a registry family: two of them do
-#: not sit in a directory of their own name, because `rope.apply`/`norms.qk` are consumed only by
-#: attention and `conv.short` only by gdn, so each kernel package lives with the family whose
-#: configuration facts it reads. A `Family` names ONE package per arch, which is why a family that
-#: ships two kernel packages keeps two rows.
+# SM90 package per dispatch entry; attention owns rope and GDN owns conv.
 SM90_PACKAGES = {
     "conv": "gdn.conv_sm90",
     "gdn": "gdn.gdn_sm90",

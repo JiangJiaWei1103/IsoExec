@@ -1,20 +1,5 @@
-"""The plain-torch REFERENCE of ``mlp.act``: the SwiGLU between the two MLP GEMMs.
-
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
-and no runtime import. It is NOT bitwise with the kernel beside it (``ops/mlp/eager.py``) and must never be able
-to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what an explicit reference OpTable binds.
-
-``h = silu(gate) * (up + 0.0)``, gate/up bf16 out of the fc1 GEMMs and h bf16 into the fc2 GEMM.
-``aten::silu`` on bf16 computes ``x * sigmoid(x)`` in fp32 opmath and rounds once; ``aten::mul``
-rounds once more. NOT the single-round fp32 ``(silu(g.f32) * u.f32).bf16``, which differs in the
-last bit for a measurable fraction of elements. Elementwise, so batch/prefix invariant by
-construction, and bitwise-equal to mcore ``MLP.forward``'s local-spec glu at
-``glu_linear_offset=0.0``.
-
-The MoE entries pin ``act=silu_mul@1`` naming this function (A37), and ``ops/moe/reference.py``
-imports it rather than restating it: one statement of the activation, bound at every site it runs.
-"""
+"""Plain-torch SwiGLU reference shared by dense and MoE stages.
+SiLU and multiplication run in fp32, followed by one round to the gate dtype."""
 
 from __future__ import annotations
 
@@ -23,10 +8,10 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ...core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
-    from ..reference import ReferencePlan
+    from isoexec.ops.reference import ReferencePlan
 
 
 def ref_silu_mul(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:

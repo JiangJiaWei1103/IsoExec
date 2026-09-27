@@ -1,20 +1,5 @@
-"""PROOF 3 (L0, CPU): ``nn.GDN`` and the incumbent composition are BITWISE the same forward.
-
-The two modules resolve the same plain-torch references -- on a non-accelerator host that is the
-only thing either tier can run -- so what is under test is the COMPOSITION: the op order, the ONE
-fused in-projection GEMM and how its output is split, which channel range of the convolution becomes
-q, k and v, what the core is handed, and what the out projection reduces. A rounding-schedule change
-hides in exactly those places and in nothing a shape assertion would catch.
-
-The convolution split is the one worth naming. ``qkv[:, :kd]``, ``[kd : 2kd]``, ``[2kd : 2kd + vd]``
-are the q, k and v channel segments, and ``kd != vd`` on every shipped geometry, so a boundary
-computed from the wrong head count still reshapes, still runs, and mixes k channels into v.
-
-The comparison is on BIT PATTERNS, not ``allclose``. The last case plants a NaN and drives the out
-projection into bf16 underflow, so the output carries NaN lanes and both signed zeros; an equality
-that could not tell ``-0.0`` from ``+0.0``, or one NaN from another, would pass that case while
-agreeing about nothing. The lane counts are asserted, so the case cannot go quietly vacuous if the
-scales stop underflowing.
+"""Bitwise GDN parity against the independent reference composition, including unequal q/k and v
+convolution segments. Underflow and NaN cases exercise exact output bit patterns.
 """
 
 from __future__ import annotations
@@ -27,9 +12,9 @@ import torch
 from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
 
-from . import _gdn_fixtures as F
+from isoexec.nn.tests import _gdn_fixtures as F
 
-#: Two packed sequences of 4 and 5 tokens -- the trainer's packing IS the engine's prefill, and two
+#: Two packed sequences of 4 and 5 tokens -- the trainer's packing is the engine's prefill, and two
 #: of them is what makes the per-request recurrence reset and the conv's per-sequence padding show.
 CU_SEQLENS = (0, 4, 9)
 
@@ -91,17 +76,8 @@ def test_the_bit_comparator_sees_what_allclose_cannot():
 
 
 def test_signed_zeros_and_nans_agree_bit_for_bit(capsys):
-    """The out projection underflows bf16 (so both signed zeros appear) with a NaN planted upstream.
-
-    ``z`` and ``o`` are scaled together so that the fp32 leaf sums of the row-parallel tree land
-    below the smallest bf16 subnormal while still being NONZERO -- a leaf that underflows all the
-    way to fp32 zero contributes ``+0.0`` whatever its terms were, and the case would then only ever
-    see one of the two zeros. ``z`` is the scale that does it, because the gated out-norm RMS-
-    normalizes its other input: the output's magnitude is a function of the gate, not of ``x``.
-
-    The NaN goes in at token 90, inside the second packed sequence. The recurrence carries it to
-    every later token of that sequence and to none of the first, which is also a statement that the
-    per-request state reset is in the right place.
+    """Use integer views to compare NaN payloads and signed zeros; assert those lanes are present
+    so the case is nonvacuous.
     """
     left, right = _run(
         F.spec(), seed=3, cu=LONG_CU_SEQLENS, scales={"z": 1e-23, "o": 5e-21}, nan_at=90

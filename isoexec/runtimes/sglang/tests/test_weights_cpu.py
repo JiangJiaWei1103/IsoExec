@@ -1,9 +1,4 @@
-"""L0 (CPU): the SGLang weight-update protocol's engine half -- canonical names, the checksum gate, the
-``weight_version`` stamp, and the refusals that make a silent partial update impossible.
-
-``run_update_protocol`` (the driver half) needs a live engine and is exercised by
-``gate_sglang_engine.py --weight-sync``; everything the loader itself decides is decided here.
-"""
+"""CPU checks of SGLang weight-update accounting and sender receipt propagation."""
 
 from types import SimpleNamespace
 
@@ -26,13 +21,8 @@ from isoexec.runtimes.sglang.weights import (
 
 
 class _Model(nn.Module):
-    """The wrapper's parameter shape: everything under ``core_model.``.
-
-    The loader copies through ``api.load`` (``sync/weights.load_weights``), which addresses a
-    model by its SHARD PLAN -- so the stub carries one, plus the two config fields the
-    tie rule reads. That is not test scaffolding for its own sake: it is the contract the loader now
-    depends on, and a stub that did not satisfy it would be testing a loader the engine never has.
-    Every held tensor here is `ep_local` (this is the TP=1/EP=1 shape the CPU test can build).
+    """Wrapper-shaped loader fixture with a shard plan, canonical parameters and tie metadata. All
+    held tensors are EP-local at TP=1/EP=1.
     """
 
     def __init__(self):
@@ -112,7 +102,7 @@ def test_the_senders_check_message_rides_the_payload():
     assert [n for n, _ in stamped][-1] == SENTINEL_HANDSHAKE
     payload, version, sha, got = split_sentinels(stamped)
     assert got == msg and version == "v7"
-    # The digest is over the WEIGHTS: adding the message must not move it.
+    # The digest is over the weights: adding the message must not move it.
     assert sha == checksum(_payload())
     assert [n for n, _ in payload] == ["core_model.a", "core_model.b"]
 

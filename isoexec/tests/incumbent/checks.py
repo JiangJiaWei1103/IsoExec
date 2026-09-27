@@ -24,7 +24,7 @@ from isoexec.checks.execution import (
     records_from_tree,
     twin_class_of,
 )
-from .bindings import OpTable
+from isoexec.tests.incumbent.bindings import OpTable
 
 TABLE_PROVIDER = "test_oracle"
 WHOLE_MODEL_SITE = "*"

@@ -1,9 +1,4 @@
-"""``Mlp``: the dense gated MLP as one module with a written-out forward (design 00 section 2.2).
-
-For ``x [T, H]`` it computes ``row_parallel(act(mm(x, gate_w), mm(x, up_w)), down_w)`` -- two fc1
-GEMMs (gate, up: distinct census shapes from the shared expert's packed fc1), the activation, and
-the row-parallel fc2. Ops: ``mm``, ``mlp.act``, ``collectives.row_parallel`` (``mm`` when unbound).
-"""
+"""Incumbent dense gated MLP: gate/up projections, activation, and row-parallel down projection."""
 
 from __future__ import annotations
 
@@ -13,7 +8,7 @@ import torch.nn as nn
 from isoexec.schema import Mlp as MlpSpec
 from isoexec.schema import ModelConfig, SequenceContext
 from isoexec.tests.incumbent.bindings import TP_COPY, OpTable, identity, require
-from .linear import row_parallel_fn
+from isoexec.tests.incumbent.linear import row_parallel_fn
 from isoexec.schema import dense_vocabulary, torch_dtype
 
 

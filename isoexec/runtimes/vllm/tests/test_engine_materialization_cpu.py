@@ -1,27 +1,6 @@
-"""L0 (CPU): two engine claims that were stated through the Stack arm, re-pointed at the component.
-
-Both were real and both are still true; only the tier they were written against is gone.
-
-1. **The engine's GDN core receives PRE-CONV column views, bitwise.** Stated before as
-   ``runtimes/vllm/tests/test_bindings_cpu.py::test_conv_subsumption_is_pure_data_movement_on_cpu``,
-   over a ``Stack`` built from ``engine_op_table``. The claim is about the MIXER, not the table: a
-   core that says it computes the convolution in kernel leaves the row's q/k/v as the adjacent
-   column views of the one in-projection GEMM, and "subsumed" therefore has to mean pure data
-   movement rather than a second launch that happens to agree.
-   ``nn/tests/test_gdn_ownership_cpu.py`` proves the standalone conv is not CALLED; what it does
-   not compare is the operands, which is what a bitwise engine claim needs.
-
-2. **The engine's materialization keeps every logical shape and the packed-expert alias across a
-   weight write.** Stated before as
-   ``runtimes/vllm/tests/test_mla_wake_cpu.py::test_direct_expert_materialization_preserves_full_logical_weight_updates``,
-   over ``shard(..., pack_experts_at_allocation=True)``. ``shard_component`` attaches the same
-   ``ops/moe`` packer to the same duck-typed hook, so the claim survives the tier move unchanged:
-   a mixture whose experts are aliased onto one packed buffer must still report its per-expert
-   logical shapes and must still see a ``load_state_dict`` land in the packed storage, or a weight
-   sync would write tensors the forward does not read.
-
-The arch is pinned to the reference for the reason every nn parity file pins it: the tiny geometry
-has no sm90 kernel at width 32.
+"""Check pre-convolution GDN column views and packed-expert aliases through component
+materialization and weight updates. Tiny reference-pinned fixtures exercise storage behavior on
+CPU.
 """
 
 from __future__ import annotations
@@ -43,18 +22,15 @@ from isoexec.ops.tests._arch_pin import _reference_composition_module as _refere
 
 
 def _engine_model():
-    """The tiny hybrid MoE, sharded and placed for an ENGINE at the trivial placement."""
+    """The tiny hybrid MoE, sharded and placed for an engine at the trivial placement."""
     model = Model(import_hf(TINY_MOE_HF))
     P.shard_component(model, P.trivial_placement(side="engine"), device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
     return model
 
 
 def test_the_engine_core_receives_the_in_projections_own_column_views():
-    """With ``conv.short`` owned by the attached core, q/k/v reach it as views, not as a conv output.
-
-    The spy core stands in for the paged cpr kernel and records its operands; what is compared is
-    ``q`` against the column view this row's one GEMM produces, as INTEGERS. A conv that ran and
-    happened to be near enough would fail this, which is the point of comparing bits.
+    """Compare the convolution-owning core's inputs bitwise with adjacent views of the packed
+    projection output.
     """
     from isoexec.nn import BoundOp
 
@@ -66,7 +42,7 @@ def test_the_engine_core_receives_the_in_projections_own_column_views():
         seen.update(q=q, k=k, v=v)
         return torch.zeros(q.shape[0], v.shape[1], v.shape[2], dtype=v.dtype)
 
-    # ``owns`` is what says "this core computes the convolution", and it is the SAME statement the
+    # ``owns`` is what says "this core computes the convolution", and it is the same statement the
     # production ``gdn_core_resolution`` makes -- read off the callable, never off the host.
     owned_ops = {"gdn.core": "spy", "gdn.l2norm": "spy", "gdn.gating": "spy", "conv.short": "spy"}
     gdn_rows = [row for row in surface.rows if row.kind == GDN_KIND]
@@ -101,7 +77,7 @@ def test_materialization_keeps_logical_shapes_and_the_packed_expert_alias():
     """The packer aliases every held expert onto one buffer; the logical parameters must not move.
 
     Two generations of a full ``load_state_dict`` are written, because the failure this guards
-    against is a SECOND write landing somewhere the first did not: an alias re-created per call
+    against is a second write landing somewhere the first did not: an alias re-created per call
     would pass generation one and diverge at generation two.
     """
     model = _engine_model()
@@ -119,7 +95,7 @@ def test_materialization_keeps_logical_shapes_and_the_packed_expert_alias():
         assert all(torch.equal(p, state[name]) for name, p in model.named_parameters())
         for layer, held in zip(layers, pointers):
             pair = packed_experts.packed_expert_weights(layer)
-            # The SAME storage, still: a reallocation here is a forward reading last generation's
+            # The same storage, still: a reallocation here is a forward reading last generation's
             # bytes out of a buffer the weight write never reached.
             assert [buffer.data_ptr() for buffer in pair] == held
             assert torch.equal(pair[0], torch.stack([torch.cat((e.gate, e.up)) for e in layer.held_experts()]))

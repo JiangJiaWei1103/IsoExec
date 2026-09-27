@@ -1,12 +1,5 @@
-"""The tiny mixture row, embedding and head the ``nn`` MoE/embed/head proofs are written against.
-
-Both sides of every parity case are built from ONE description, so a case cannot drift into
-comparing two different rows: :func:`spec` is the schema row ``isoexec/tests/incumbent/`` takes and
-:func:`component` is the constructor the ``nn`` tier exposes, and they read the same keywords.
-
-Kept separate from ``_fixtures.py`` (the attention row) rather than folded into it: the two files
-describe different kinds, and a shared module that grows a keyword per kind is how a fixture starts
-deciding what the test means.
+"""Shared tiny mixture, embedding and head fixtures for independent incumbent/component
+comparisons.
 """
 
 from __future__ import annotations
@@ -20,7 +13,7 @@ from isoexec.schema import Attn, Axis, Mlp, ModelConfig, Placement
 from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.tests.incumbent.moe.layer import MoE as CommonMoE
 
-#: A handle sentinel. These tests never run a collective; a placement only has to CARRY a group.
+#: A handle sentinel. These tests never run a collective; a placement only has to carry a group.
 GROUP = object()
 
 #: A Qwen3.5-shaped mixture, shrunk: 8 experts, top 2, a shared expert a quarter of the routed width.
@@ -111,11 +104,8 @@ def placement(
     sp: bool = False,
     leaves: int = 8,
 ) -> Placement:
-    """A ``Placement`` at the expert grid under test.
-
-    ``etp`` is not a free axis: ``Placement`` fixes it to the TP degree at EP=1 (every rank
-    tensor-shards every expert) and to 1 at EP>1 (the two expert grids together are a 2-D grid no
-    ``Placement`` carries a handle for), so a case names ``tp`` and ``ep`` and the rest follows.
+    """Build the requested placement using sentinel groups for record inspection; these fixtures
+    run no collectives.
     """
     one = Axis(1, 0, None)
     tp_axis = Axis(tp, rank, GROUP if tp > 1 else None)
@@ -132,26 +122,21 @@ def placement(
     )
 
 
-#: The one name the two tiers hold differently: a zero-grad PARAMETER on the incumbent, a synced
-#: BUFFER on the component. See ``test_moe_inventory_cpu`` for why, and why the row is unchanged.
+#: The one name the two tiers hold differently: a zero-grad parameter on the incumbent, a synced
+#: buffer on the component. See ``test_moe_inventory_cpu`` for why, and why the row is unchanged.
 EXPERT_BIAS = "router.expert_bias"
 
 
 def mirror_weights(left, right, *, seed: int, scales=None, default: float = 1.0) -> None:
-    """Fill both modules with the SAME values, checking the names line up as it goes.
-
-    Matched by NAME rather than by position, because the two tiers do not register the correction
-    bias the same way, and a positional zip would then silently pair ``experts.0.gate`` on one side
-    with the bias on the other. ``scales`` and ``default`` exist so a case can place the arithmetic
-    in a chosen exponent range -- the underflow case needs the experts' fc2 output below bf16's
-    smallest subnormal.
+    """Fill both modules with identical values matched by parameter name. Scaling controls the
+    exponent range used by underflow tests.
     """
     gen = torch.Generator().manual_seed(seed)
     scales = scales or {}
     lhs = dict(left.named_parameters()) | {n: b for n, b in left.named_buffers() if b is not None}
     rhs = dict(right.named_parameters()) | {n: b for n, b in right.named_buffers() if b is not None}
     assert set(lhs) == set(rhs), f"tensor names differ: {sorted(set(lhs) ^ set(rhs))}"
-    # ONE fixed name order, taken from the incumbent's own walk and extended with whatever it holds
+    # one fixed name order, taken from the incumbent's own walk and extended with whatever it holds
     # as a buffer, so the generator draws the same sequence for both sides whatever a tier registers.
     order = [n for n, _ in left.named_parameters()]
     order += [n for n in lhs if n not in set(order)]
@@ -166,11 +151,6 @@ def mirror_weights(left, right, *, seed: int, scales=None, default: float = 1.0)
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
-    """The integer view of a tensor's bit pattern.
-
-    Comparison has to happen HERE and not through ``allclose``: ``+0.0 == -0.0`` is true in float
-    and false in bits, ``nan != nan`` is true in float and false in bits, and both are differences a
-    rounding-schedule change produces. An equality that cannot see them cannot police them.
-    """
+    """View tensor bit patterns as integers, preserving signed-zero and NaN payload differences."""
     view = {torch.bfloat16: torch.int16, torch.float16: torch.int16, torch.float32: torch.int32}[t.dtype]
     return t.contiguous().view(view)

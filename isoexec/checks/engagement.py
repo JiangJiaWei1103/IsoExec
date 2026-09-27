@@ -1,61 +1,37 @@
-"""Check 6 -- engagement: every selected impl that CAN silently decline actually served calls.
-
-An impl id in the op table is a binding, never an execution. Eight of the shipped kernels choose at
-call time whether to run: the fused MoE router and experts decline an unadmitted shape, the owner
-combine falls back to in-place trees, rowinv declines a geometry it cannot prove, the pinned
-cuBLASLt provider falls through to Triton on any layout it was not admitted for, the GDN fused paths
-decline and take a slower one. Every one of those declines is legal *on its own side* -- the
-fallback is a proven twin or a slower-but-equal path -- and every one of them is a split-brain
-composition when it happens on ONE side only, behind a handshake that still matches.
-
-So after the first real forward, each bound impl with a live census must report ``served > 0``.
-
-This module holds the census table and nothing else. The counters live with their kernels, because
-only the kernel knows what it decided; ``CENSUS`` maps ``(op_id, impl_id)`` to the accessor and is
-the list of impls whose engagement is CHECKABLE. An impl absent from the table cannot decline (or
-has no counter yet) and owes nothing -- which is a statement about the kernel, not a waiver.
-
-Imports are lazy and per entry: a trainer process must not import the engine's kernels to ask
-whether its own rowinv served, and a CPU test must be able to read the table without a GPU.
+"""Verify that selected implementations with engagement counters served calls after installation.
+Counter accessors are imported lazily so inspection remains CPU-safe.
 """
 
 from __future__ import annotations
 
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from . import Refusal
+from isoexec.checks import Refusal
 
 
 def _logprobs_sm90() -> dict:
-    """``logprobs.log_softmax:sm90_online_leaf8_v1``: the SM90 adapters count their own serves.
-
-    The counters are the adapters' (``full_calls`` for the engine's full row, ``sampled_calls`` for the
-    trainer's sampled/TP-shard path), not the kernel's, because the ADAPTER is what can decline: an
-    unsupported vocabulary or layout returns ``None`` and the caller keeps the incumbent, which is
-    exactly the silent one-sided composition change this check exists for. ``decline_reason`` rides
-    along so a red verdict names the geometry it refused.
-    """
-    from ..ops.logprobs import stats
+    """Read adapter-level serve and decline counters for full-row and sampled logprob paths."""
+    from isoexec.ops.logprobs import stats
 
     counts = stats()
     return {"served": counts["full_calls"] + counts["sampled_calls"], **counts}
 
 
 def _router_o2() -> dict:
-    from ..ops.moe import engine_router_o2_counts
+    from isoexec.ops.moe import engine_router_o2_counts
 
     return engine_router_o2_counts()
 
 
 def _sm90_experts() -> dict:
-    from ..ops.moe import stats
+    from isoexec.ops.moe import stats
 
     counts = stats()
     return {"served": counts["forward"], **counts}
 
 
 def _pik_transport() -> dict:
-    from ..ops.collectives.pik_tp_invariant import pik_transport_status
+    from isoexec.ops.collectives.pik_tp_invariant import pik_transport_status
 
     status = pik_transport_status()
     # `transport_counts` reports per-transport call counts; any of them is a serve, and which one
@@ -65,19 +41,13 @@ def _pik_transport() -> dict:
 
 
 def _gdn_core() -> dict:
-    """The GDN core's engagement, summed over the four counters that can witness it.
-
-    The TRAINER's witness is ``native_cpr_entry`` -- the entry `runtimes/eager/host.gdn_core_native_cpr`
-    calls, i.e. the binding itself. The ENGINE's is the cpr state machine, whose per-call work is the
-    fused row kernel and the fused QKVAB split. ``native_core_bv64`` is summed too but is not a
-    witness on its own: it counts a BV=64 RELAUNCH admitted only at K=V=128, so it reads 0 on the
-    tiny model while the core runs on every layer -- which is what made check 6 refuse a green
-    smoke_worker run before the entry counter existed.
+    """Combine trainer-entry and engine-state counters; the BV=64 relaunch counter alone does not
+    cover every geometry.
     """
-    from ..ops.gdn import fused_rows_census
-    from ..ops.gdn import fused_split_census
-    from ..ops.gdn import native_core_census
-    from ..ops.gdn import native_cpr_entry_census
+    from isoexec.ops.gdn import fused_rows_census
+    from isoexec.ops.gdn import fused_split_census
+    from isoexec.ops.gdn import native_core_census
+    from isoexec.ops.gdn import native_cpr_entry_census
 
     parts = {
         "native_cpr_entry": native_cpr_entry_census(),
@@ -92,12 +62,12 @@ def _gdn_core() -> dict:
 
 
 def _cublaslt() -> dict:
-    from ..ops.mm.mm_cublaslt import cublaslt_census
+    from isoexec.ops.mm.mm_cublaslt import cublaslt_census
 
     return cublaslt_census()
 
 
-#: ``(op_id, impl_id) -> () -> {"served": int, ...}``. The impls that can silently decline.
+# ``(op_id, impl_id) -> () -> {"served": int, ...}``. The impls that can silently decline.
 CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("logprobs.log_softmax", "sm90_online_leaf8_v1"): _logprobs_sm90,
     ("moe.route_mechanics", "fused_o2"): _router_o2,
@@ -105,31 +75,14 @@ CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"): _sm90_experts,
     ("collectives.tree_all_reduce", "pik_tree"): _pik_transport,
     ("gdn.core", "native_fused_sigmoid"): _gdn_core,
-    # Same witnesses the sm90 engine was checked against before its impl id was corrected.
     ("gdn.core", "cuda_recurrence_v1"): _gdn_core,
     ("mm", "cublaslt_pinned"): _cublaslt,
 }
 
 
-#: NOT censused, and why -- the list matters as much as CENSUS does.
-#:
-#: ``moe.combine:pik_leaf_tree``. The plan named ``moe_pik_combine_owner.engine_owner_counts`` for
-#: it. That accessor counts the OWNER EXCHANGE -- an optional TP>1 acceleration behind
-#: ``ISOEXEC_MOE_PIK_OWNER_COMBINE`` (default off) in which each rank folds only its own
-#: tokens and reads its peers over NVLink. The BINDING is the k-order fp32 fold, which runs on every
-#: placement including TP=1, where the owner exchange does not exist at all. Wiring the two together
-#: refused every single-GPU gate for a kernel that had run correctly (measured: gate_vllm_engine tiny and
-#: endurance, 2026-09-07), and would still have passed a run in which the fold itself changed.
-#: An instrument that answers a different question than the check asks is worse than none. Closing
-#: this needs a ``served`` counter on the fold itself; until that exists the entry is absent, and
-#: absent means "this impl owes nothing", which is a statement about the KERNEL's instrumentation and
-#: not a waiver.
-#:
-#: ``collectives.row_parallel:pik_tree``. It ran on every forward at TP=1 and had no counter, so
-#: check 6 could not have seen it decline; what it had instead was a :data:`TOPOLOGY_CONDITIONAL`
-#: entry saying it owed nothing below TP=2, which was false. The entry is gone; the absence of a
-#: census is now the honest statement of the same gap, and closing it needs a ``served`` counter on
-#: ``pik.linear.row_parallel_linear``.
+# Missing counters: moe.combine:pik_leaf_tree and collectives.row_parallel:pik_tree.
+# Owner-exchange counts do not measure the combine fold; both arithmetic kernels also run at
+# TP=1.
 NOT_CENSUSED: Mapping[tuple[str, str], str] = {
     ("moe.combine", "pik_leaf_tree"): (
         "engine_owner_counts measures the owner EXCHANGE (TP>1, flag-gated), not the k-order fold "
@@ -141,24 +94,8 @@ NOT_CENSUSED: Mapping[tuple[str, str], str] = {
     ),
 }
 
-#: Impls whose engagement is a function of the PLACEMENT rather than of the forward.
-#:
-#: ``collectives.tree_all_reduce:pik_tree`` is bound on every table, including a TP=1 one -- the
-#: table describes the composition, and the composition includes "this is the reduction we would
-#: use". At TP=1 there is no reduction to make and the kernel is never called, which is correct and
-#: which check 6 read as a bound impl that never ran. A refusal that fires on every single-GPU gate
-#: is a bug in the check, so the condition is stated: this entry owes calls only when its axis is
-#: bigger than one. The map is deliberately tiny and per-entry -- "skip anything that looks like a
-#: collective" would silently exempt a real TP>1 split-brain.
-#:
-#: ``collectives.row_parallel:pik_tree`` is NOT in the map and must not be. It was, on the reading
-#: that a row-parallel binding at TP=1 has "no reduction to make" -- but the reduction it names is
-#: the leaf tree, not the cross-rank fold, and the leaf-tree GEMM runs on every forward at TP=1
-#: (``runtimes/eager/host.py::row_parallel_trainer``, ``tp_size=1``, G bf16 leaves folded in fp32).
-#: The exemption therefore waived a real serve, and a ``row_parallel`` that never ran -- every
-#: o_proj and fc2 silently on ``mm`` instead, a 41%-of-elements difference -- would have passed
-#: check 6 on every single-GPU gate. Only the all-reduce is genuinely topology-conditional: at TP=1
-#: there is nothing to reduce ACROSS and the kernel is never called.
+# Tree all-reduce requires serves only above TP=1. Row-parallel leaf reductions run at TP=1 and
+# must not receive this exemption.
 TOPOLOGY_CONDITIONAL: Mapping[tuple[str, str], str] = {
     ("collectives.tree_all_reduce", "pik_tree"): "tp",
 }
@@ -170,21 +107,8 @@ def owes_engagement(
     degrees: Mapping[str, int] | None,
     reached: Collection[str] | None = None,
 ) -> bool:
-    """Must this bound impl have served?
-
-    Two ways the answer is no, and both are properties of the DEPLOYMENT rather than waivers:
-
-    * the op is not REACHED by this config's census. A host's op table is the whole family's op
-      set -- ``trainer_op_table(cfg)`` binds every id the family can reach -- while
-      ``schema.region_ids_used(cfg)`` is the set some stage of THIS config actually resolves. The
-      9B is dense, so its table carries ``moe.expert_mlp:fused`` and no stage ever calls it
-      (measured: gate_vllm_engine 9B, 2026-09-07). This is the ``reached`` filter the deleted install
-      fingerprint applied for exactly the same reason, and it is the one part of that machinery
-      that was answering a real question.
-    * the op is :data:`TOPOLOGY_CONDITIONAL` and its axis is 1 -- an ACROSS-rank reduction bound at
-      TP=1 has nothing to reduce across and is never called. Read narrowly: an op whose arithmetic
-      runs locally at TP=1 does not qualify however collective its name looks, which is what put
-      ``collectives.row_parallel`` in the map by mistake.
+    """Require engagement only for reached operations whose topology-conditional communication axis
+    exceeds one.
     """
     if reached is not None and op_id not in reached:
         return False
@@ -212,14 +136,8 @@ def engagement(source: Sequence[Any]) -> dict[str, dict]:
 
 
 def baseline(source: Sequence[Any]) -> dict[str, int]:
-    """``{"op:impl": served}`` at INSTALL time -- the floor a real forward must rise above.
-
-    Absolute ``served > 0`` is not the right test and the field said so. ``install_mm_cublaslt``
-    PROBES the pinned provider at install (the per-shape soundness census calls it on every admitted
-    shape), so ``mm:cublaslt_pinned`` reports a healthy count in a process whose model has not run a
-    single GEMM. Any counter a kernel increments during its own installation has the same shape.
-    Snapshotting at install and requiring the count to have RISEN makes the check say what it means:
-    this forward ran that kernel.
+    """Capture install-time counters so installation probes cannot satisfy the first-forward
+    engagement check.
     """
     return {key: int(value.get("served", 0)) for key, value in engagement(source).items()}
 
@@ -232,12 +150,8 @@ def check_engagement(
     degrees: Mapping[str, int] | None = None,
     reached: Collection[str] | None = None,
 ) -> dict[str, dict]:
-    """After the first real forward: refuse any bound, censused impl that served no NEW calls.
-
-    ``side`` is report material -- ``"trainer"`` or ``"engine"`` -- so the refusal says which process
-    never ran the kernel it declared. ``since`` is the :func:`baseline` taken at install; without it
-    the floor is zero, which is the weaker (install-probe-blind) form. Returns the census it judged,
-    for the receipt.
+    """Require new serves since the install baseline and return the measured census. Without a
+    baseline, compare against zero.
     """
     floor = dict(since or {})
     counts = engagement(source)

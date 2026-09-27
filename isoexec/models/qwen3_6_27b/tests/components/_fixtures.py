@@ -1,28 +1,6 @@
-"""What every proof in this folder is written against: the two configs, the oracle and the placed
-model.
-
-The incumbent is the oracle, so both sides of every comparison start from the SAME HF dict: the
-released ``Qwen/Qwen3.6-27B`` ``config.json`` this folder commits, and a tiny synthetic that is the
-oracle track's dense hybrid WITH THIS CHECKPOINT'S GATE. Each is read twice -- once by the family
-importer into a ``Qwen35Config``, once by the incumbent's into a ``ModelConfig`` -- and a case that
-drifted into comparing two different models would have to make both importers drift the same way.
-
-Everything that is not about WHICH model this is -- the placement, the packed batch, the weight
-mirror, the bit comparator -- comes from :mod:`isoexec.models.tests._ported_fixtures`.
-
-WHY THE TINY CASE IS THE ORACLE TRACK'S, PLUS ONE KEY
-=====================================================
-
-``qwen3_5_35b_a3b.config.TINY_DENSE_HF`` is the shrunken DENSE member of this family the incumbent
-already ships, and :data:`TINY_27B_HF` is that dict with ``output_gate_type: "swish"`` added and
-nothing else. Adding the one key rather than writing a second tiny dict is deliberate: the 27B's
-whole delta from the 9B is that key, so a tiny that differed in any OTHER way would be testing a
-checkpoint that does not exist and would quietly stop being a controlled comparison against
-``models/qwen3_5_9b/tests``, which runs the same geometry with the sigmoid gate.
-
-The head geometry is not widened to the 27B's 24q/4kv either, for the same reason the 9B's tiny is
-not widened to 16q/4kv: what the shipped head counts prove is what they DECLARE, and that is proved
-at the real geometry on meta in PROOF 1. What a tiny proves is arithmetic.
+"""Qwen3.6-27B tiny and released checkpoint fixtures for composed/incumbent parity. Both importers
+read the same HF data; shared helpers provide placement, packed batches, weight mirroring and
+bit comparison.
 """
 
 from __future__ import annotations
@@ -49,7 +27,7 @@ from isoexec.ops.table import OpTable
 from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.tests.incumbent.stack import Stack
 
-#: The oracle track's tiny dense hybrid, declaring THIS checkpoint's output gate and nothing else.
+#: The oracle track's tiny dense hybrid, declaring this checkpoint's output gate and nothing else.
 #: Built by copy so that importing this module cannot change what the shared dict means for the
 #: 9B's proofs, which read the same object.
 TINY_27B_HF: dict = copy.deepcopy(TINY_DENSE_HF)
@@ -81,7 +59,9 @@ def incumbent(hf: dict, *, device: str = "cpu") -> Stack:
 
 
 def component(hf: dict, *, device: str = "cpu", tp: int = 1, side: str = "trainer") -> Model:
-    """The family ``Model`` at this checkpoint's config, placed. Nothing is installed afterwards."""
+    """Build and place the composed model through the public placement walk, without injecting test
+    callables.
+    """
     model = Model(import_hf(hf), device=device)
     place(
         model, placement(tp, side=side), op_table=OpTable(mode="reference")

@@ -1,19 +1,11 @@
-"""The suite must DETECT the known nondeterminism, or its passes on mla_sm90 mean nothing.
-
-``logprob_contract`` is detected failing on stock FlashMLA and FA3 ns0. The retired role-split program
-(unsplit prompt rows, segmented generated rows) is emulated with the mla_sm90 kernel itself and must be
-detected breaking the multi-turn layout (``role_split_detected``).
-
-Measured on H100 (tests/README.md "Sensitivity"): stock FlashMLA (HEAD build and vLLM vendored) and FA3
-``num_splits=0`` fail batch composition and decode-vs-multirow; FA3 ``num_splits=1`` (the incumbent pin, proven
-batch-invariant elsewhere) passes both. At long context FlashMLA fails composition even with 1-3 companions,
-because its split payload is ``ceil(total_blocks / parts)`` over the whole batch.
-"""
+"""Require the suite to detect stock FlashMLA/FA3 num_splits=0 nondeterminism and the emulated role split.
+The role-split control uses unsplit prompt rows and segmented generated rows to expose multi-turn divergence;
+FA3 num_splits=1 is the batch-invariant control."""
 
 import pytest
 
-from ._harness import cuda_ok, load_backend
-from ._relations import Config, run_relation
+from isoexec.ops.attention.mla_sm90.tests._harness import cuda_ok, load_backend
+from isoexec.ops.attention.mla_sm90.tests._relations import Config, run_relation
 
 pytestmark = pytest.mark.skipif(not cuda_ok(), reason="requires an SM90 (H100) device")
 

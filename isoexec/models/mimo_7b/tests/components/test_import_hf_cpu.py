@@ -1,8 +1,5 @@
-"""The importer: what it reads, what it refuses, and what it records about the MTP head it drops.
-
-The config is the model's INPUT, so the cases here are about the boundary between a checkpoint this
-folder has READ and one it is guessing at. An unknown architecture-relevant key refuses, a value
-outside the pinned set refuses, and the HF dict is never mutated.
+"""Strict MiMo-7B checkpoint import tests covering geometry, rejected architecture fields and
+provenance. Plain-gamma norms, biased QKV projections and exact MTP exclusions are preserved.
 """
 
 from __future__ import annotations
@@ -16,7 +13,7 @@ from isoexec.models.mimo_7b.component_config import MiMoConfig
 from isoexec.models.mimo_7b.component_config import import_hf
 from isoexec.models.mimo_7b.component_config import import_hf_report
 
-from . import _fixtures as F
+from isoexec.models.mimo_7b.tests.components import _fixtures as F
 
 
 def test_the_real_checkpoint_imports_to_the_geometry_the_incumbent_reads():
@@ -31,7 +28,7 @@ def test_the_real_checkpoint_imports_to_the_geometry_the_incumbent_reads():
     assert (cfg.heads, cfg.kv_heads, cfg.head_dim) == (spec.num_q_heads, spec.num_kv_heads, spec.head_dim)
     assert (cfg.rope_theta, cfg.qkv_bias) == (spec.rope_theta, spec.qkv_bias)
     assert cfg.intermediate == mlp.intermediate_size
-    # The row facts this architecture does NOT have, asserted on the incumbent side too.
+    # The row facts this architecture does not have, asserted on the incumbent side too.
     assert (spec.qk_norm, spec.out_gate, spec.mrope_section) == (None, None, None)
     assert (spec.partial_rotary, spec.rope_style) == (1.0, "neox")
     assert not mlp.is_moe
@@ -40,10 +37,8 @@ def test_the_real_checkpoint_imports_to_the_geometry_the_incumbent_reads():
 
 
 def test_the_report_records_the_mtp_head_it_drops():
-    """The exclusion is a DECISION, so it is in the provenance record rather than being a silence.
-
-    Recorded at depth 0 too: "this checkpoint ships no MTP head" and "this checkpoint's MTP head was
-    dropped" are different facts about a deployment and must be told apart.
+    """Record exclusion policy even at depth zero, distinguishing an absent MTP head from a dropped
+    one.
     """
     cfg, report = import_hf_report(F.real_hf())
     assert cfg.declared_mtp_depth == 1

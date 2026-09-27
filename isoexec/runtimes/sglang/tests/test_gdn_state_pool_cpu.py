@@ -1,26 +1,6 @@
-"""L0 (CPU): the cpr GDN state pool is the model's own REGISTERED BUFFERS, allocated in ``__init__``.
-
-M7-S5. Two mechanisms in SGLang depend on this and on nothing else, and both are silent when it is
-wrong:
-
-* ``ModelRunner.load_model`` builds the model inside
-  ``memory_saver_adapter.region(GPU_MEMORY_TYPE_WEIGHTS)`` and measures
-  ``weight_load_mem_usage = before_avail - after_avail`` around the whole load. A pool built on the
-  first forward is outside both, so the KV-cache budget is computed as if the pool did not exist and a
-  ``release_memory_occupation(["weights"])`` never frees it.
-* ``Scheduler.release_memory_occupation`` stashes ``_export_static_state(model)``, which is
-  ``model.named_buffers()`` cloned and NOTHING else, and ``resume_memory_occupation`` writes them back
-  in place. A plain attribute holding a tensor is neither exported nor restored.
-
-So the test runs SGLang's OWN ``_export_static_state`` / ``_import_static_state`` over a module tree
-holding a state layer, rather than asserting against a paraphrase of them. The pool itself is stubbed:
-building a real ``CprGDN`` needs CUDA and the FLA kernels, while everything this file is about --- which
-tensors become buffers, when, under what names, and with which persistence --- is pure ``nn.Module``
-bookkeeping that must hold on a CPU.
-
-The one thing a stub cannot check is that ``_build_pool`` actually hands ``on_alloc`` to the pool
-constructor, so that is checked at the SOURCE, the way ``test_refusal_fields_cpu`` checks the refusal
-surface.
+"""Check load-time CPR allocation and nonpersistent buffer registration with SGLang's export/import
+state helpers. Stub pools cover CPU lifecycle behavior; source checks verify allocation
+callbacks are wired.
 """
 
 from __future__ import annotations
@@ -47,7 +27,7 @@ CHUNK = 64
 class _StubMixer(nn.Module):
     """The GDN parameters :class:`~isoexec.runtimes.engine_surface.GdnLive` reads off a row.
 
-    A real module rather than a namespace because ``GdnLive`` reaches the tensors THROUGH it on every
+    A real module rather than a namespace because ``GdnLive`` reaches the tensors through it on every
     call -- a weight sync rebinds ``.data`` and the pool must see the object the module holds now --
     and because that is the one property of the view this stub has to preserve.
     """
@@ -60,7 +40,7 @@ class _StubMixer(nn.Module):
 
 
 def _live() -> GdnLive:
-    """The tier-neutral view of one GDN row: the SAME record on the Stack and component tiers."""
+    """The tier-neutral view of one GDN row: the same record on the Stack and component tiers."""
     return GdnLive(
         mixer=_StubMixer(),
         key_heads=2,
@@ -150,13 +130,7 @@ def test_republication_reregisters_instead_of_leaving_a_stale_buffer():
 
 
 def test_the_row_is_held_through_the_view_and_never_registered_as_a_submodule():
-    """``live`` carries the row, and the row's parameters stay the ROW's.
-
-    Two facts at once, and both are why the mixer travels in a list rather than as an attribute:
-    registering it would put the model's own weights under this layer's names (and into
-    ``_export_static_state``'s clone on every sleep), and the pool must read the tensors the module
-    holds NOW, because a weight sync rebinds ``.data`` between two decode steps.
-    """
+    """The live view reads current mixer weights without registering a second parameter subtree."""
     live = _live()
     st = _Layer(prefix="lm.layers.0.mixer.state", live=live, projection=None, capacity=4)
     assert list(st.named_parameters()) == [], "the row's parameters were re-registered on the state layer"
@@ -192,7 +166,7 @@ def test_sglang_export_import_static_state_round_trips_the_pool():
     before = {n: b.clone() for n, b in model.named_buffers()}
 
     stash = weight_updater._export_static_state(model)
-    # What release() does to the WEIGHTS region: the pages go away. Simulated by clobbering them.
+    # What release() does to the weights region: the pages go away. Simulated by clobbering them.
     for _, b in model.named_buffers():
         b.zero_()
     weight_updater._import_static_state(model, stash)
@@ -270,7 +244,7 @@ def test_pool_factory_uses_family_provider(monkeypatch):
         "vllm.model_executor.layers.fla.ops.utils",
         SimpleNamespace(FLA_CHUNK_SIZE=CHUNK),
     )
-    # The LOCAL head geometry comes off the view and not off the parameter shapes: the two tiers
+    # The local head geometry comes off the view and not off the parameter shapes: the two tiers
     # spell that geometry under different attribute names, and reading it once in the adapter is
     # what lets this constructor be the same constructor on both.
     mixer = _StubMixer()

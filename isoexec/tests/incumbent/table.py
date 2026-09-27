@@ -1,25 +1,5 @@
-"""The placement's OpTable: what ``shard()`` bound into a flat table before components owned it.
-
-RETIRED. Nothing in the shipping tree calls any of this -- see ``__init__.py`` for what that means
-and which proofs keep it alive. It is here because two kinds of proof still name it:
-
-* the RESOLUTION comparisons (``checks/tests/test_tree_accelerator_cpu.py``,
-  ``checks/tests/resolver_biteq_gpu.py``, ``checks/tests/test_fleet_resolution_cpu.py``), which ask
-  whether ``isoexec.ops.table.OpTable.bind`` selects the same callable the incumbent table bound -- most often
-  the very same object -- for the same config on the same arch;
-* the SEAM comparisons (``runtimes/tests/test_owner_seams_cpu.py``,
-  ``test_ep_combine_class_cpu.py``, ``test_ep_sp_local_cpu.py``,
-  ``test_nn_moe_placement_parity_cpu.py``), which ask the same of the placement MOVEMENT that
-  ``nn/_seams.py`` now builds per component: the expert-parallel dispatch, the EP combine fold,
-  the deferred fc2 trees, the row-parallel seam.
-
-Both are comparisons ACROSS the tier boundary, so both need a second implementation to compare
-against, and this is that implementation. It answers from a ``ModelConfig`` and a ``Placement`` and
-reads nothing off a component tree, which is what makes the comparison worth running.
-
-``expert_data_parallel_degree`` and ``expert_data_parallel_refusal`` did NOT come with it: they are
-arithmetic over a parallelism grid that the SkyRL launcher still calls, and they stayed in
-``runtimes/parallel.py`` where their caller can reach them.
+"""Independent incumbent table placement for resolution and seam parity tests. Derive bindings from
+ModelConfig and Placement without reading component trees.
 """
 
 from __future__ import annotations
@@ -121,23 +101,9 @@ def make_expert_parallel(base: OpBinding, xp: ExpertParallel, combine, placement
 
 
 def make_ep_combine(base: OpBinding, xp: ExpertParallel) -> OpBinding:
-    """Add shared output to already-folded expert rows; local layouts require matching shared slices.
-
-    KEEPS ``base.impl_id`` and records the EP movement as a pin, which is the same doctrine
-    ``nn/moe.py::_install_expert_parallel`` applies and for the same reason. This used to stamp the
-    literal ``"pik_leaf_tree_ep_owner_fold"`` whatever it wrapped: a host whose ``moe.combine`` was
-    the plain-torch reference then digested under the SM90 kernel's registered id, so a CPU peer at
-    EP=2 could read byte-equal to an accelerator peer -- a handshake that passes while the two sides
-    run different arithmetic. An impl id is READ OFF what was selected; it is never a name this tier
-    invents, and "the wrapper moved bytes" is a fact about the placement, which is what a pin is for.
-
-    What the pin does NOT do, and this is stated rather than assumed: it does not reach the
-    execution digest. ``checks/execution._digested_inputs`` keeps only the keys the impl's
-    ``ImplSpec`` DECLARES, and neither ``moe.combine`` impl in ``ops/moe/moe_sm90/spec.py`` declares
-    any -- so the digest sees ``inputs={}`` at every EP degree, exactly as it did before. Closing
-    that (so a peer at EP=1 and a peer at EP=4 cannot read equal on this op) is a declaration change
-    in that ``spec.py`` plus a value supplied at EP=1, because a declared key that is absent raises
-    ``MissingInput``. Both halves are outside this file.
+    """Add shared outputs to folded expert rows, matching local slices. Preserve the base
+    implementation ID; EP movement pins are not digested unless declared as implementation
+    inputs.
     """
     from isoexec.nn.moe import EP_FOLD  # ONE spelling of the movement, shared by the two tiers
 

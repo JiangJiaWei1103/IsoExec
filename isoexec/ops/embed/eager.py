@@ -1,9 +1,5 @@
-"""The vocabulary lookup the trainer runs: ``embed.lookup:eager``.
-
-Megatron's ``VocabParallelEmbedding`` at TP=1 is ``F.embedding`` and nothing else; under TP the
-host's ``shard()`` (or ``nn/embed.py``) wraps this same callable in the vocab-parallel gather.
-Moved here verbatim from ``runtimes/eager/host.py``; see ``ops/norms/eager.py`` for why.
-"""
+"""Trainer vocabulary lookup using F.embedding.
+Tensor-parallel callers wrap it with the vocab-parallel gather."""
 
 from __future__ import annotations
 

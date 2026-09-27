@@ -1,12 +1,5 @@
-"""``nn.Unexecuted``: a tensor the model loads, shards and syncs, and that nothing computes with.
-
-The statement is about EXECUTION. The inspection walk must see the tensor exactly as it sees every
-other -- name, shape, held dtype, shard axis -- while the placement walk and the identity report
-must not see a site at all, because there is no op there to compare against a peer's.
-
-The second half of the file is the same statement one level up. A SUBTREE nothing executes -- the
-MTP row, built from the same components a decoder row is built from -- declares itself at its root,
-and the three execution walks skip it while the weight-facing walks read every tensor under it.
+"""Check that held tensors remain in inventory and sharding while execution walks skip unexecuted
+modules and subtrees.
 """
 
 from __future__ import annotations
@@ -28,7 +21,7 @@ from isoexec.nn import (
 from isoexec.ops.table import OpTable
 from isoexec.schema import col, replicated
 
-from . import _fixtures as F
+from isoexec.nn.tests import _fixtures as F
 
 
 def _tree() -> nn.Module:
@@ -72,14 +65,11 @@ def test_the_held_dtype_is_the_fleet_policy_and_can_be_stated():
     assert Unexecuted((4,), replicated(), dtype="fp32").weight.dtype is torch.float32
 
 
-# -- the same statement, one level up: a whole subtree nothing executes -------------------------
 
 
 class _HeldRow(nn.Module):
-    """A subtree built from real components that NOTHING executes -- Qwen3.5's MTP row in miniature.
-
-    Three of its children say it for themselves; the norm cannot, because a norm that runs and a
-    norm that is only held look exactly alike. The root says it for all of them.
+    """A held, unexecuted subtree built from ordinary components; its root declares that execution
+    walks skip all children.
     """
 
     def __init__(self) -> None:
@@ -99,7 +89,7 @@ def _mixed() -> nn.Module:
 
 
 def test_a_subtree_that_declares_itself_unexecuted_is_placed_and_reported_by_nothing():
-    """All three execution walks skip it, and they skip the SAME set -- which is the property that
+    """All three execution walks skip it, and they skip the same set -- which is the property that
     makes "every site the walk placed is a site the report covers" hold at all."""
     tree = _mixed()
     assert place(tree, F.placement(), op_table=OpTable(mode="reference")) == ("lm",)
@@ -109,7 +99,7 @@ def test_a_subtree_that_declares_itself_unexecuted_is_placed_and_reported_by_not
 
 
 def test_its_tensors_are_still_loaded_sharded_and_synced():
-    """The split the skip does NOT make: an unexecuted tensor is still in the checkpoint, still has
+    """The split the skip does not make: an unexecuted tensor is still in the checkpoint, still has
     a logical name and a shard rule, and still travels on every weight sync."""
     rows = inventory(_mixed())
     assert list(rows) == ["lm.weight", "mtp.proj.weight", "mtp.norm.weight"]
@@ -117,9 +107,7 @@ def test_its_tensors_are_still_loaded_sharded_and_synced():
 
 
 def test_an_unplaced_component_under_it_is_not_a_refusal():
-    """``resolved_ops`` refuses a component ``apply_placement`` never reached, by module path. The
-    one under an unexecuted root is not one of those: ``place`` did not reach it either, so the two
-    walks agree rather than one refusing what the other declined to visit."""
+    """All execution walks skip components under an unexecuted root consistently."""
     tree = _mixed()
     place(tree, F.placement(), op_table=OpTable(mode="reference"))
     assert tree.mtp.norm.site is None and tree.lm.site == "lm"

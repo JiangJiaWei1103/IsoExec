@@ -1,12 +1,5 @@
-"""L0 (CPU): the [T, K]-native route prologue equals the dense round trip, and cannot see the
-router's column order.
-
-``route_to_permuted_rows`` takes the [T, K] kernels on CUDA without grad; on CPU (and under grad)
-it runs the dense round trip, which is the definition. Here: the [T, K] REFERENCE transcription
-equals the dense references on every case; permuting the K columns of a RoutingResult changes no
-output; the CPU path of ``route_to_permuted_rows`` is still the dense one; and the two new kernels
-plus the gather's TOPK_IDX mode compile for SM90 with no atomics and no float arithmetic.
-"""
+"""Check the [T,K] route prologue against the dense round trip and paired column permutations.
+CPU/grad paths retain dense references; AOT checks require integer-only, atomics-free SM90 indexing kernels."""
 
 from __future__ import annotations
 

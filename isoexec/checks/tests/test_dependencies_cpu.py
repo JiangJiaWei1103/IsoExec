@@ -36,7 +36,7 @@ def test_survey_never_raises_even_when_a_library_is_absent(monkeypatch):
     ))
     rows = dependencies.survey()
     assert rows[0]["found"] is None and rows[0]["in_accepted"] is False
-    dependencies.check()  # not required -> absence is not a refusal
+    dependencies.check()
 
 
 def test_a_version_below_or_above_the_range_refuses_and_names_the_surface(monkeypatch):
@@ -69,7 +69,7 @@ def test_unverified_reports_accepted_but_ungated_versions(monkeypatch):
                                 accepted=((2, 13), (2, 14)), verified=((2, 14),),
                                 read=lambda: (2, 13), required=True),))
     assert dependencies.unverified() == ["torch"]
-    dependencies.check()  # accepted -> runs; the gap is reported, not refused
+    dependencies.check()
 
 
 def test_the_nccl_range_covers_both_environments_this_repo_is_run_in():
@@ -97,7 +97,7 @@ def test_a_dependency_with_an_owner_reports_instead_of_refusing(monkeypatch, cap
             accepted=((4, 5, 2), (4, 5, 2)), verified=((4, 5, 2),), read=lambda: (4, 6, 2),
             required=False, kind="numerics",
             enforced_by="checks/toolchain.py::require_native_rmsnorm_toolchain"),))
-    dependencies.check(host="test")          # reports, does not raise
+    dependencies.check(host="test")
     assert "not refused here" in capsys.readouterr().out
 
 

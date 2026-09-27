@@ -1,13 +1,5 @@
-"""L0 (CPU): what ``_register_model_to_vllm`` puts into vLLM's ``ModelRegistry`` (M7 V1).
-
-Two properties, and they pull in opposite directions, which is why both are pinned here:
-
-1. the registry entry is a ``_RegisteredModel`` holding the CLASS OBJECT -- not a
-   ``_LazyRegisteredModel`` holding a ``"module:Class"`` string, whose ``_ModelInfo`` vLLM computes
-   in a spawned subprocess and caches on disk keyed by the module's bytes;
-2. the PURE half of ``registration`` (what the driver calls to fill in ``hf_overrides``) still
-   imports neither vLLM nor ``wrapper``, so a caller that only wants the architecture name
-   does not pay the wrapper's import graph.
+"""Check class-object model registration and side-effect-free architecture lookup. Plugin
+registration must not initialize CUDA before vLLM selects a worker device.
 """
 
 import subprocess
@@ -88,7 +80,7 @@ print("LEAKED:" + ",".join(leaked))
 
 
 def test_the_driver_side_arch_name_imports_neither_vllm_nor_the_wrapper():
-    """The split V1 exists for: the driver needs the arch NAME before the engine exists, and paying
+    """The split V1 exists for: the driver needs the arch name before the engine exists, and paying
     the wrapper's import graph (and vLLM's) for a dictionary lookup would defeat the point of having
     a pure table. A subprocess, because ``sys.modules`` in this one is already full of both."""
     wrap = "isoexec.runtimes.vllm.wrapper"
@@ -106,7 +98,7 @@ def test_the_driver_side_arch_name_imports_neither_vllm_nor_the_wrapper():
 def test_importing_the_register_module_and_the_plugin_module_initializes_no_cuda():
     """vLLM's own reason for offering the string form (``registry.py:985-987``) is that importing a
     model class can initialize CUDA, which then breaks a forked worker. We register class objects, so
-    the property has to be held somewhere else: these two MODULE imports stay CUDA-free."""
+    the property has to be held somewhere else: these two module imports stay CUDA-free."""
     probe = (
         "import torch\n"
         "import isoexec.runtimes.vllm.registration\n"
@@ -119,17 +111,8 @@ def test_importing_the_register_module_and_the_plugin_module_initializes_no_cuda
 
 
 def test_register_plugin_initializes_no_cuda():
-    """Design 00 section 3.0 and the vLLM audit's build-step 2: the general plugin runs in EVERY vLLM
-    process, before vLLM has chosen the worker's device, so it may not create a CUDA context.
-
-    It used to create one twice over: ``core/arch.py`` resolved ``ARCH = detect_arch()`` at import
-    through ``torch.cuda.get_device_capability()``, and ``compat.check_vllm_compat`` resolved vLLM
-    symbols by importing modules that reach triton's ``get_current_target``. The first is now an NVML
-    read; the second moved into the wrapper's ``__init__``, which runs after the device is set.
-
-    A subprocess with the full production flag set (``TRAINER_ENV`` -- the GDN branch of the plugin is
-    gated on ``ISOEXEC_GDN=1`` and would otherwise not be exercised), and the real plugin entry
-    point rather than the inner function, so the ``vllm.general_plugins`` path is what is measured.
+    """Run the real plugin entry point in a subprocess with production flags, including GDN, and
+    require no CUDA context initialization.
     """
     probe = (
         "import os, torch\n"

@@ -2,8 +2,8 @@
 
 from functools import wraps
 
-from ...checks import Refusal
-from ...checks.handshake import check_engagement
+from isoexec.checks import Refusal
+from isoexec.checks.handshake import check_engagement
 
 
 def _check_once(runner, boundary: str) -> None:

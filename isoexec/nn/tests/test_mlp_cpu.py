@@ -1,15 +1,5 @@
-"""PROOF 1 and PROOF 3 (L0, CPU) for ``nn.MLP``: the dense vocabulary, and a bitwise forward.
-
-``inventory(nn.MLP(...))`` must equal ``dense_vocabulary(ns, spec, hidden)`` as an ORDERED LIST --
-names, shapes, held dtypes and ``ShardAxis`` field for field -- and the forward must agree with
-``common.Mlp`` on BIT PATTERNS, not within a tolerance.
-
-There is less to get wrong here than in a mixer, and the two things there are are both in the
-comparison. ``gate`` and ``up`` are two tensors and two GEMMs in a fixed order, so a composition
-that packed them, or swapped them, would produce plausible numbers and a different activation. And
-``down`` runs ``collectives.row_parallel`` -- the placement's fixed leaf tree -- not ``mm``; the two
-disagree in 41.4% of bf16 elements at the 9B fc2, which the signed-zero case below exercises from
-the other end.
+"""Ordered dense-MLP inventory and bitwise forward parity against the incumbent. Gate/up remain
+separate projections and down uses the fixed leaf tree.
 """
 
 from __future__ import annotations
@@ -24,7 +14,7 @@ from isoexec.nn.mlp import MLP
 from isoexec.ops.table import OpTable
 from isoexec.schema import col, dense_vocabulary, make_sequence_context, row
 
-from . import _gdn_fixtures as F
+from isoexec.nn.tests import _gdn_fixtures as F
 
 CU_SEQLENS = (0, 4, 9)
 
@@ -54,7 +44,6 @@ def _run(spec, *, seed, cu=CU_SEQLENS, scales=None, weight_scale=1.0, x_scale=1.
         return left(x, seq()), right(x, seq())
 
 
-# -- proof 1: the vocabulary ----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("width", WIDTHS)
@@ -100,7 +89,6 @@ def test_the_constructor_validates_its_own_domain():
         MLP(hidden=F.HIDDEN, intermediate=8, activation="gelu_mul")
 
 
-# -- proof 3: the forward -------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("width", WIDTHS)
@@ -118,13 +106,8 @@ def test_the_bit_comparator_sees_what_allclose_cannot():
 
 
 def test_signed_zeros_and_nans_agree_bit_for_bit(capsys):
-    """``down`` is scaled so the fc2 leaf sums land below the smallest bf16 subnormal while staying
-    NONZERO -- a leaf that underflows all the way to fp32 zero contributes ``+0.0`` whatever its
-    terms were, and the case would then only ever see one of the two zeros.
-
-    The NaN reaches exactly ONE row of the output, because a dense MLP is position-independent: it
-    carries nothing from token to token, which is the difference between this proof's blast radius
-    and the GDN one's.
+    """Use integer views to compare NaN payloads and signed zeros; assert those lanes are present
+    so the case is nonvacuous.
     """
     left, right = _run(
         F.mlp_spec(),
@@ -156,6 +139,6 @@ def test_the_parity_oracle_is_not_comparing_a_module_against_itself():
     assert hasattr(left, "ops") and not hasattr(right, "ops")  # a table on one side, slots on the other
     right.apply_placement(F.placement(), site=F.MLP_SITE, op_table=OpTable(mode="reference"))
     assert set(right.slots.resolved()) == {"mm", "act", "row_parallel", "tp_copy"}
-    # fc2 runs the leaf tree, NOT mm: the fallback that conflated them is the 41.4% disagreement.
+    # fc2 runs the leaf tree, not mm: the fallback that conflated them is the 41.4% disagreement.
     assert right.slots.resolved()["row_parallel"].op == "collectives.row_parallel"
     assert right.slots.row_parallel is not right.slots.mm

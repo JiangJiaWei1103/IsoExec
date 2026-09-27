@@ -1,19 +1,6 @@
-"""Precision policy: what a region's GEMM stores, quantizes and rounds to.
-
-Precision is NOT part of the model. It is a published VARIANT a model folder ships beside the
-config (``profile.precision_variants``), chosen by name in a ``RunConfig`` and materialized into the
-pins of the contract's composition entries. The v3 config carried it as
-``ModelConfig.precision``, which made the same model with two precision variants two different
-configs with two different semantic digests; here it is a separate mapping the contract build
-carries in its own context, and only the ``numerical_policy`` identity folds it in.
-
-A policy is keyed by region id (whatever ``schema/kinds.py``'s fold emits) and a key may be a
-wildcard, which
-``expand_precision`` materializes over the census -- so a variant can say ``"norms.*"`` once instead
-of naming five regions that must then be kept in step with the fold.
-
-FROZEN regions (design A36): ``logprobs.head`` has ``boundary_out_dtype`` fp32; ``attention.core.*``
-carries the kv_dtype pin; router regions are never quantized.
+"""Published per-region GEMM precision policies, separate from model configuration. Wildcards
+expand over the operation census; head outputs remain fp32, attention retains its KV dtype pin,
+and routers are not quantized.
 """
 
 from __future__ import annotations
@@ -23,12 +10,10 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Mapping
 
-from ..schema import ModelConfig, region_ids_used
+from isoexec.schema import ModelConfig, region_ids_used
 
-#: The variant every shipped recipe, gate and bench runs: bf16 weights, no activation quantization,
-#: the pinned non-split-K cuBLASLt provider on the admitted shapes. Named here rather than in five
-#: hosts so "which precision is this deployment" has one answer; ``trainer.isoexec.precision``
-#: overrides it and the execution digest refuses a pair that disagrees.
+# Default published variant: bf16 weights, no activation quantization and pinned
+# non-split-K cuBLASLt on admitted shapes. Runtime overrides enter execution identity.
 DEFAULT_VARIANT = "bf16_cublaslt"
 
 
@@ -54,7 +39,7 @@ class WeightStore:
 
 @dataclass(frozen=True)
 class ForwardPrecision:
-    """The precision policy of ONE region."""
+    """The precision policy of one region."""
 
     weights: WeightStore = WeightStore()
     act_quant: ActQuant = ActQuant.NONE

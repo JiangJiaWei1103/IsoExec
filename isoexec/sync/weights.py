@@ -6,9 +6,9 @@ from typing import Callable, Iterable, Iterator
 
 import torch
 
-from ..schema import TORCH_DTYPES as TORCH_DTYPE_NAMES
-from ..schema import ties_for, torch_dtype
-from ..runtimes.parallel import (
+from isoexec.schema import TORCH_DTYPES as TORCH_DTYPE_NAMES
+from isoexec.schema import ties_for, torch_dtype
+from isoexec.runtimes.parallel import (
     LocalSpec,
     PlanFacts,
     ShardError,
@@ -20,8 +20,8 @@ from ..runtimes.parallel import (
     slice_ranges,
     units_replicate,
 )
-from ..schema import Axis, ModelConfig, PlacementSpec
-from .native_weight_sync import (
+from isoexec.schema import Axis, ModelConfig, PlacementSpec
+from isoexec.sync.native_weight_sync import (
     _gather_tp_to_full,
     emits_under_ties,
     is_synced_buffer,
@@ -47,7 +47,7 @@ def gather_full(local: torch.Tensor, spec: LocalSpec, group) -> torch.Tensor:
         raise ShardError(f"{spec.name}: group world {world} != the shard's tp {spec.tp}")
     local = local.contiguous()
     if spec.segments is None and not units_replicate(spec.tp, spec.units, spec.policy or "replicate"):
-        return _gather_tp_to_full(local, spec.dim, spec.stride, group)  # the shipped Megatron-convention math
+        return _gather_tp_to_full(local, spec.dim, spec.stride, group)
     shards = [torch.empty_like(local) for _ in range(world)]
     dist.all_gather(shards, local, group=group)
     return assemble_full(dict(enumerate(shards)), spec, spec.tp)
@@ -77,7 +77,7 @@ class CrossEPGather:
         if xp.ep_group is None:
             raise ShardError("cross-EP weight sync needs the Placement's ep.group handle")
         self.ep, self.ep_rank, self.group = xp.ep, xp.ep_rank, xp.ep_group
-        self.params = dict(model.named_parameters())  # HELD experts only (shard_meta unregisters the rest)
+        self.params = dict(model.named_parameters())
         self.plan = model.shard_plan
         # Count global experts from the shared logical plan, including experts not held locally.
         self.group_size: dict[tuple[str, str], int] = {}
@@ -86,8 +86,8 @@ class CrossEPGather:
             if g is not None:
                 self.group_size[(g[0], g[1])] = self.group_size.get((g[0], g[1]), 0) + 1
         self._cache: dict[tuple[str, str], torch.Tensor] = {}
-        self._sliced: set[tuple[str, str]] = set()  # groups whose cached stack IS the dst shard
-        self._cached_ns: str | None = None  # `full()`'s layer-change eviction; see there
+        self._sliced: set[tuple[str, str]] = set()
+        self._cached_ns: str | None = None
         self.collectives = 0
         self.gathered_bytes = 0
         self.exchanged_bytes = 0  # what actually crossed the wire: (ep-1)/ep of the buffer
@@ -102,13 +102,13 @@ class CrossEPGather:
             dist.all_gather_object(peers, int(dst_rank), group=self.group)
             self._peer_dst_ranks = [int(r) for r in peers]
 
-    # ---- the two entry points -------------------------------------------------------------
+    # the two entry points
 
     def full(self, ns: str, role: str, expert_id: int) -> torch.Tensor:
         """Return a full logical expert for random-access checks, retaining the current layer's stacks."""
         key = (ns, role)
         if self._cached_ns != ns:
-            self._cache.clear()  # one layer's groups at a time; the previous layer is done
+            self._cache.clear()
             self._sliced.clear()
             self._cached_ns = ns
         out = self._stacked(key)[expert_id]
@@ -128,11 +128,11 @@ class CrossEPGather:
         if not dst.ep_local:
             return None  # Participate and retire in lockstep; an unowned expert has no slice ranges.
         if sliced:
-            return row  # already this destination's shard, and a contiguous row of the stack
+            return row
         # Clone unsharded rows so consumer buffers do not retain an entire expert stack.
         return dst.slice(row).contiguous() if dst.sharded else row.clone()
 
-    # ---- cache ----------------------------------------------------------------------------
+    # cache
 
     def _stacked(self, key: tuple[str, str]) -> torch.Tensor:
         stack = self._cache.get(key)
@@ -146,7 +146,7 @@ class CrossEPGather:
             self._cache.pop(key, None)
             self._sliced.discard(key)
 
-    # ---- transports -----------------------------------------------------------------------
+    # transports
 
     def _held(self, ns: str, role: str) -> tuple[list[torch.Tensor], tuple[int, ...], int, int]:
         lo, hi = expert_range(self.group_size[(ns, role)], self.ep, self.ep_rank)
@@ -172,7 +172,7 @@ class CrossEPGather:
         ranges = [d0.ranges_for(r, d0.tp) for r in self._peer_dst_ranks]
         extents = {ranges_extent(rr) for rr in ranges}
         if len(extents) != 1 or extents.pop() >= shape[d0.dim]:
-            return None  # replicated or ragged destination: the whole expert is what is wanted
+            return None
         return d0.dim, ranges
 
     def _exchange(self, ns: str, role: str) -> torch.Tensor:
@@ -210,24 +210,10 @@ class CrossEPGather:
 
 
 def plan_facts_of(model) -> PlanFacts:
-    """The WHOLE model's :class:`~isoexec.runtimes.parallel.PlanFacts`, from either model tier.
-
-    This is the sender's ONE tier question, and it is asked in the shape the two host ports settled
-    on: a frozen record of the facts a consumer needs, one adapter per tier, and nothing else
-    anywhere asking which tier it is on. ``runtimes/megatron/host.StageSurface`` and
-    ``runtimes/engine_surface.EngineSurface`` are records of the CALLS their hosts make on the model;
-    a weight sender makes none -- it reads tensors and plans shapes -- so what it needs is the plan
-    facts alone, and those already have a record beside the arithmetic that folds them.
-
-    The RECEIVER does not come through here. It reads ``shard_plan`` and ``ties_for(model.cfg)``,
-    and both tiers answer those already -- the plan is an attribute of any sharded model, and
-    ``tied_head`` is a field of a ``ModelConfig`` and of a model folder's family config alike. Its
-    one tier question is which pipeline stage the OTHER stages are, and it asks that of
-    ``runtimes/parallel.decoder_row_namespaces``, which reads this same ``plan_facts`` record.
-    """
+    """Return whole-model PlanFacts from either model representation for destination sharding."""
     facts = getattr(model, "plan_facts", None)
     if facts is not None:
-        return facts  # the component tier: recorded by shard_component, off the whole meta tree
+        return facts
     cfg = getattr(model, "cfg", None)
     if isinstance(cfg, ModelConfig):
         return PlanFacts.of_config(cfg)
@@ -366,7 +352,7 @@ def extract_weights(
                         f"{dst_rank} != {placement.tp.rank}); a cross-rank copy at matched TP would make the gather "
                         "decision rank-dependent"
                     )
-                pending.append((name, t))  # identical layout on every rank: no collective, no copy
+                pending.append((name, t))
                 continue
             # EP=1 sources tensor-shard every expert. All TP peers gather even an unowned expert.
             shard = _gather_and_slice(name, t, s, d, placement.tp.group, full_provider)
@@ -440,9 +426,9 @@ def local_weights(
 
 
 def load_weights(model, weights: Iterable[tuple[str, torch.Tensor]], *, strict: bool = True) -> set[str]:
-    """Copy ``(logical name, tensor)`` pairs into a SHARDED model in place (shapes must be this rank's
-    local shapes; dtypes must match -- byte-preserving). Returns the loaded names; ``strict`` refuses
-    a stream that leaves a held parameter unloaded or ships a tied alias."""
+    """Copy local-shape, matching-dtype tensors into a sharded model and return loaded names.
+    Strict mode rejects missing held parameters and tied aliases.
+    """
     plan = getattr(model, "shard_plan", None)
     if plan is None:
         raise ShardError("load_weights needs a model that went through shard()")

@@ -1,20 +1,5 @@
-"""PROOF 1 and PROOF 2 (L0, CPU): the GDN walk, the GDN vocabulary and the GDN state declaration.
-
-``inventory(nn.GDN(...))`` must equal ``gdn_vocabulary(ns, spec, hidden)`` as an ORDERED LIST --
-names, shapes, held dtypes and ``ShardAxis`` field for field -- and ``state_specs()`` must equal
-``gdn_state_specs(spec)`` the same way. A dict comparison would pass on a table whose rows are in a
-different order, and the order is load-bearing: it is the order the sharder plans in, the order the
-checkpoint importer walks, and the order the destination plan is compared in.
-
-Two rows of this vocabulary are the reason the comparison is field-for-field rather than
-name-and-shape. ``conv_w`` carries ``segments``, not ``units``, because its channel axis is the
-``q | k | v`` concat and the three segments count different heads; a uniform column split has the
-same SHAPE and cuts in the wrong place. ``out_norm`` carries ``reduce="sum_over_tp"``, because a
-gamma replicated across the TP group but applied per sharded value head accumulates a partial weight
-gradient on every rank; a plain ``replicated()`` also has the same shape and loses the reduction.
-
-This is the migration test of ``docs/nn-component-api.md`` section 5, per family. It costs nothing,
-it runs on CPU, and it retires itself when the old fold is deleted.
+"""Ordered GDN tensor and state-spec parity against the incumbent declarations. Cases cover
+segmented q/k/v convolution axes and TP-summed output-gamma gradients.
 """
 
 from __future__ import annotations
@@ -25,12 +10,10 @@ from isoexec.nn import inventory
 from isoexec.nn.gdn import GDN
 from isoexec.schema import col, gdn_state_specs, gdn_vocabulary, replicated, row
 
-from . import _gdn_fixtures as F
+from isoexec.nn.tests import _gdn_fixtures as F
 
-#: ``(key_heads, value_heads, key_head_dim, value_head_dim, conv_kernel)``. Every row but one has
-#: ``value_heads != key_heads`` -- the shipped Qwen3.5 geometry, and what makes the conv segments
-#: land in three different places -- and two rows also give the value head a different width, which
-#: is what separates the ssm state's ``(hv, dk, dv)`` from a square declaration.
+# Geometry tuples exercise unequal key/value head counts and widths,
+# checking segmented convolution axes and nonsquare recurrent state.
 GEOMETRIES = [
     pytest.param(4, 8, 32, 32, 4, id="qwen_tiny_hv_2x_hk"),
     pytest.param(4, 4, 32, 32, 4, id="hv_equals_hk"),
@@ -62,7 +45,7 @@ def test_the_comparison_is_ordered_and_field_for_field():
     ]
     by_role = {t.name.rsplit(".", 1)[1]: t for t in rows}
     kd, vd = F.KEY_HEADS * F.KEY_HEAD_DIM, F.VALUE_HEADS * F.VALUE_HEAD_DIM
-    # The segmented axis: q and k segments count KEY heads, the v segment counts VALUE heads.
+    # The segmented axis: q and k segments count key heads, the v segment counts value heads.
     assert by_role["conv_w"].shard == col(segments=((kd, F.KEY_HEADS), (kd, F.KEY_HEADS), (vd, F.VALUE_HEADS)))
     assert by_role["conv_w"].shape == (2 * kd + vd, 1, F.CONV_KERNEL)
     assert by_role["conv_w"].shard.units is None  # a unit count here would be the wrong split
@@ -74,18 +57,14 @@ def test_the_comparison_is_ordered_and_field_for_field():
 
 @pytest.mark.parametrize(("hk", "hv", "dk", "dv", "w"), GEOMETRIES)
 def test_state_specs_reproduce_the_incumbent_declaration(hk, hv, dk, dv, w):
-    """State semantics belong to the state refactor; the component REPRODUCES and invents nothing.
-
-    All four specs, compared as an ordered tuple: the three conv tails (one per channel segment,
-    separate because the segments shard by different head counts) and the fp32 recurrent state.
-    """
+    """Compare cache/state specifications field for field with the incumbent declaration."""
     spec = _spec(hk, hv, dk, dv, w)
     got, want = F.component(spec).state_specs(), gdn_state_specs(spec)
     assert got == want, f"\n got: {got}\nwant: {want}"
     assert [s.name for s in got] == ["conv_q", "conv_k", "conv_v", "ssm"]
     assert [s.dtype for s in got] == ["bf16", "bf16", "bf16", "fp32"]
     assert {s.reuse for s in got} == {"align"} and {s.granularity for s in got} == {"per_request"}
-    assert got[3].shape == (hv, dk, dv)  # the ssm state is NOT square when dk != dv
+    assert got[3].shape == (hv, dk, dv)  # the ssm state is not square when dk != dv
 
 
 def test_facts_record_the_effective_configuration():
@@ -145,12 +124,7 @@ def test_the_constructor_validates_its_own_domain(kwargs, match):
 
 
 def test_the_out_norm_convention_and_the_out_norm_gamma_are_different_attributes():
-    """``out_norm`` is a constructor input AND a parameter name; only one of them can have the name.
-
-    The gamma keeps it, because the forward hands that tensor to the kernel and the vocabulary calls
-    it that. The convention -- the +-1 mapping ``check_convention`` guards -- takes the suffixed
-    name, so a reader of either one can tell which they have.
-    """
+    """Keep the held gamma parameter separate from the convention used to select its kernel."""
     gdn = F.component(F.spec())
     assert gdn.out_norm_convention == "gated_rms_zero_centered"
     assert tuple(gdn.out_norm.shape) == (F.VALUE_HEAD_DIM,) and gdn.out_norm.requires_grad

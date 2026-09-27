@@ -112,10 +112,7 @@ def _rc(**over):
     return RunConfig(**base)
 
 
-#: The model folder every case below is stated with. This file's subject is the DEPLOYMENT posture
-#: -- what vLLM was configured to do -- and "which model folder was named" is one rule, tested once
-#: (:func:`test_a_deployment_that_names_no_model_folder_is_refused`). Defaulting it here keeps that
-#: one rule from being restated in forty cases that are about something else.
+# Default folder for deployment-posture cases; routing agreement is tested separately.
 FOLDER = "isoexec.models.qwen3_5_35b_a3b"
 
 
@@ -128,7 +125,7 @@ def test_naming_no_model_folder_is_not_a_refusal_any_more():
     is now ROUTED from the checkpoint (``models.component_folder_for``), the same fact the carrier
     config is read from, so there is nothing for a deployment to omit. What is still refused -- in
     ``registration.component_model_folder``, where the routing happens rather than in this list --
-    is a key that names a DIFFERENT folder than the checkpoint routes to."""
+    is a key that names a different folder than the checkpoint routes to."""
     assert _install_refusals(_vc(), _rc(), CFG_HYBRID_MOE) == []
     assert not hasattr(__import__("isoexec.runtimes.vllm.wrapper", fromlist=["x"]), "model_folder_refusal")
 
@@ -187,7 +184,7 @@ def test_run_config_derivation():
 
 def test_capture_regime_maps_every_vllm_cudagraph_mode():
     """vLLM's mode is the authority; the table is the only translation of it in the tree."""
-    from ..wrapper import VLLM_CUDAGRAPH_MODE_TO_REGIME
+    from isoexec.runtimes.vllm.wrapper import VLLM_CUDAGRAPH_MODE_TO_REGIME
 
     for name, regime in VLLM_CUDAGRAPH_MODE_TO_REGIME.items():
         vc = _vc(cudagraph_mode=name)
@@ -448,7 +445,7 @@ def test_no_enforce_eager_is_read_off_the_config():
 
 def test_engine_kwargs_keep_the_capture_mode_and_eager_request_consistent():
     """An inherited enforce_eager flag cannot silently defeat declared decode capture."""
-    from ..registration import DEFAULT_CUDAGRAPH_MODE, _engine_kwargs_for_model
+    from isoexec.runtimes.vllm.registration import DEFAULT_CUDAGRAPH_MODE, _engine_kwargs_for_model
 
     out = _engine_kwargs_for_model({"enforce_eager": True}, CFG_ATTENTION_ONLY)
     assert out["enforce_eager"] is False
@@ -466,7 +463,7 @@ def test_engine_kwargs_keep_the_capture_mode_and_eager_request_consistent():
 
 
 def test_engine_kwargs_pass_prefix_caching_and_chunked_prefill_through():
-    from ..registration import (
+    from isoexec.runtimes.vllm.registration import (
         MAMBA_CACHE_MODE_WITH_PREFIX_CACHING,
         MAMBA_SSM_CACHE_DTYPE,
         _engine_kwargs_for_model,
@@ -489,7 +486,6 @@ def test_refusals_accumulate():
     assert len(out) >= 2
 
 
-# --- engine expert parallelism OWNED by this host, over the engine's DP ranks ---------------------------
 
 
 def _moe_only_cfg() -> ModelConfig:
@@ -531,7 +527,7 @@ def test_data_parallel_over_moe_is_admitted_only_with_this_hosts_expert_parallel
     # vLLM must classify the checkpoint as MoE, or its DP cores run independently
     reasons = install_refusals(_ep_vc(**{"model_config.is_moe": False}), _ep_rc(), _moe_only_cfg())
     assert any("does not classify this checkpoint as MoE" in r for r in reasons)
-    # vLLM's OWN expert parallelism stays refused even next to ours
+    # vLLM's own expert parallelism stays refused even next to ours
     reasons = install_refusals(_ep_vc(**{"parallel_config.enable_expert_parallel": True}), _ep_rc(), _moe_only_cfg())
     assert any("vLLM's own expert parallelism is refused" in r for r in reasons)
 

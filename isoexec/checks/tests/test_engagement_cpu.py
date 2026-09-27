@@ -1,9 +1,4 @@
-"""L0 (CPU) -- check 6: the engagement census.
-
-The census probes themselves need kernels and a GPU; what is checkable here is the table (every
-entry names a real op/impl pair and a callable) and the judgement (a bound impl reporting zero
-serves refuses, naming the pair and the side).
-"""
+"""Check engagement declarations and refusal of bound implementations with no observed serves."""
 
 from __future__ import annotations
 
@@ -83,12 +78,7 @@ def test_a_topology_conditional_entry_owes_nothing_at_degree_one():
 
 
 def test_the_row_parallel_leaf_tree_is_not_topology_conditional():
-    """It runs at TP=1 -- the leaf tree is the whole reduction there, not a cross-rank fold.
-
-    The exemption that used to sit here waived the one kernel a single-GPU gate MOST needs to have
-    witnessed: `mm` and the leaf tree differ in 41% of bf16 elements at the 9B o_proj, so a
-    row_parallel that never served is a silently different composition, not an idle collective.
-    """
+    """The row-parallel leaf reduction runs at TP=1 and still requires a serve."""
     assert ("collectives.row_parallel", "pik_tree") not in eng.TOPOLOGY_CONDITIONAL
     assert eng.owes_engagement("collectives.row_parallel", "pik_tree", {"tp": 1})
     assert eng.owes_engagement("collectives.row_parallel", "pik_tree", {"tp": 8})

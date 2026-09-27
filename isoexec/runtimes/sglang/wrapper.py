@@ -1,54 +1,6 @@
-"""SGLang host for the unified model: ``UnifiedModelSGLangWrapper`` (design 04 section 4).
-
-The vLLM host's structure, seam for seam (``runtimes/vllm/wrapper.py``), with SGLang's
-objects in the two places the engine owns state:
-
-* **Construction** on ``torch.device("meta")`` from the model FOLDER the deployment named
-  (``entry.COMPONENT_MODEL_KEY``), with the canonical ``ModelConfig`` read beside it from the
-  checkpoint's own ``config.json`` through the generic ``models.config_for`` (never SGLang's
-  ``hf_config``: ``--json-model-override-args`` has already replaced ``architectures`` and
-  transformers has filled in its defaults, both of which the strict importer would rightly refuse).
-  Every op the model runs is resolved by ``nn.place`` and recorded on the module that runs it; this
-  host assembles no operator table and binds exactly the cache-bearing cores per row.
-* **Attention** goes to the REGISTERED ``isoexec`` attention backend (``attn_backend.py``, M7-S1),
-  which drives ``bindings.TorchVarlenOverSGLangKV`` --- NOT to SGLang's FA3. The M7 seam gate
-  (the SGLang attention gate retained on the ``debug`` branch) measured sgl-kernel's FA3 under
-  ``--enable-deterministic-inference`` against the trainer's varlen reference and found it **not
-  bitwise for decode past 128 keys at head_dim 64** (red x24), while the pinned torch FA3-ns1 kernel
-  over the same paged cache is bitwise everywhere. Design 04 section 4's phase-1 ``bitwise_equal_to:
-  varlen_custom`` discharge therefore cannot be issued for this geometry; the remedy is the seam M5
-  adopted in vLLM --- the engine owns the KV write (``token_to_kv_pool.set_kv_buffer``), our kernel
-  reads its paged cache.
-* **GDN state** goes to ``bindings.SGLangGDNStateLayer`` --- the same ``ops/gdn/gdn_sm90/gdn_cpr_state`` pool the
-  vLLM host drives (A28: chunk phase anchored at per-request position 0), keyed by SGLang's
-  ``req_pool_indices``. SGLang's own mamba pool is allocated (its hybrid config class, not the
-  architecture name, is what selects the hybrid scheduler and the KV configurator) and left unused.
-* **Logits.** ``compute_logits`` is the model's own fp32 head; the ``LogitsProcessorOutput`` comes from
-  SGLang's own ``LogitsProcessor`` with ``_compute_lm_head`` overridden, so the prompt-logprob pruning,
-  chunking and top-k bookkeeping are SGLang's while the numbers are ours. The ``log_softmax`` at the
-  sampler and input-logprob sites is the rowinv leaf-tree chain (``install.pin_logprob_sites``), the
-  same denominator ``trainer_score`` runs.
-* **Refusals at install** are ``install.install_refusals(server_args, run_config, cfg)`` --- A25
-  pre-truncation logprobs, A30 logit processors / grammar, A31 unmerged LoRA, prefix caching, chunked
-  prefill, DP != 1, EP > 1, PP != 1, prefill capture, non-bf16 KV --- raised as one refusal list.
-
-**THE MODEL FOLDER** is ROUTED from the checkpoint's own architecture
-(:func:`component_model_folder` -> ``models.component_folder_for``), which is the same fact
-``models.config_for`` reads off ``config.json``; ``entry.COMPONENT_MODEL_KEY`` is still honoured
-where a deployment sets it, and refused where it disagrees. Everything downstream reads
-``self.surface``
-(``runtimes/engine_surface.py::EngineSurface``), which is the ENGINE half of the record
-``runtimes/megatron/host.py::StageSurface`` is the trainer half of: a frozen set of bound callables
-plus the tensor facts the call names cannot give. ``_bind`` walks ``surface.rows`` and branches on
-the ROW KIND alone.
-
-That record is read from there unchanged rather than copied: a second record would be a second
-design, and the two engines differ in the CACHE their cores read, not in what a row is. It was
-first written as ``runtimes/vllm/surface.py`` and moved up to ``runtimes/engine_surface.py`` when
-this host became its second reader.
-
-Importing this module has no side effects (A20): SGLang's registry imports EVERY module of this
-package looking for ``EntryClass``, so sglang itself is imported lazily inside the calls that need it.
+"""SGLang wrapper around the canonical component model and shared engine surface. Backend hooks own
+step metadata and cache access; component slots retain kernel provenance and the wrapper
+supplies engine head stages.
 """
 
 from __future__ import annotations
@@ -61,24 +13,24 @@ from typing import Any
 import torch
 from torch import nn
 
-from ...models import build_component_model
-from ...schema import Axis, ModelConfig, RunConfig, decoder_rows
-from ..engine_ops import (
+from isoexec.models import build_component_model
+from isoexec.schema import Axis, ModelConfig, RunConfig, decoder_rows
+from isoexec.runtimes.engine_ops import (
     gather_vocab,
     gdn_core_resolution as _gdn_core_resolution,
     mla_core_resolution as _mla_core_resolution,
 )
-from ..engine_ops import engine_resolution as _engine_resolution
-from ..engine_surface import (
+from isoexec.runtimes.engine_ops import engine_resolution as _engine_resolution
+from isoexec.runtimes.engine_surface import (
     ATTN,
     GDN_KIND,
     MLA_KIND,
     engine_surface,
 )
-from ..parallel import placement_from_spec, shard_component, trivial_placement
-from ..vllm.wrapper import read_hf_config_dict
-from . import install as sgl_install
-from .bindings import (
+from isoexec.runtimes.parallel import placement_from_spec, shard_component, trivial_placement
+from isoexec.runtimes.vllm.wrapper import read_hf_config_dict
+from isoexec.runtimes.sglang import install as sgl_install
+from isoexec.runtimes.sglang.bindings import (
     ENGINE_CASES,
     BindingError,
     CprStatePoolBinding,
@@ -109,54 +61,37 @@ def configure(run_config: RunConfig | None = None, model_path: str | None = None
     _MODEL_PATH_OVERRIDE = model_path
 
 
-# ======================================================================================================
 # what this host BINDS, stated as resolutions
-# ======================================================================================================
 
-#: The provider every core this host attaches answers under. ``nn/attention.py::attach_core``
-#: promises a core "shows up in the identity report as the vLLM or SGLang binding it is", and this
-#: is where this host says which it is; ``runtimes/engine_ops.py`` takes it as a parameter and
-#: defaults nothing, so neither host can forget to.
+# Provider provenance for cores attached by this engine.
 ENGINE_PROVIDER = "runtimes.sglang"
 
 
 def engine_resolution(op: str, impl: str, fn, *, inputs=None, owns=None):
-    """One binding of THIS host as a :class:`~isoexec.core.bindings.BoundOp`."""
+    """One binding of this host as a :class:`~isoexec.core.bindings.BoundOp`."""
     return _engine_resolution(op, impl, fn, inputs=inputs, owns=owns, provider=ENGINE_PROVIDER)
 
 
 def gdn_core_resolution(site: str, fn, *, table):
-    """This host's state-bearing ``gdn.core``, NAMED by the kernel package the arch selected.
-
-    The identity is asked of the family facade and never spelled here; see ``engine_ops`` for the
-    measurement that settled it (an id written by hand made ``gdn.core``, ``gdn.l2norm`` and
-    ``gdn.gating`` three per-op differences against a component trainer running the identical
-    kernel). ``conv.short`` comes from the same facade for the same reason: this core reads the
-    paged conv window in kernel, and what it must not do is name a different convolution from the
-    one the peer ran standalone.
+    """Build this host's state-bearing GDN binding from family identities, including fused
+    convolution ownership.
     """
     return _gdn_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
 def mla_core_resolution(site: str, fn, *, table):
-    """This host's cache-bearing ``attention.core.mla``, NAMED by the family facade."""
+    """This host's cache-bearing ``attention.core.mla``, named by the family facade."""
     return _mla_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
-# ======================================================================================================
 # what the wrapper reads off SGLang's hf_config / ServerArgs
-# ======================================================================================================
 
 
 def resolve_model_path(hf_config) -> str:
-    """The checkpoint directory this wrapper builds from.
-
-    SGLang's ``_initialize_model`` hands the model class ONLY ``config`` and ``quant_config`` --- the
-    model path is not a construction argument --- so it travels on the config as the
-    ``isoexec_model_path`` json-model-override key (``entry.json_model_override_args``), with
-    transformers' own ``_name_or_path`` as the fallback and ``configure()`` as the harness override.
+    """Read the checkpoint path from isoexec_model_path, falling back to _name_or_path or the
+    configure harness override.
     """
-    from .entry import MODEL_PATH_KEY
+    from isoexec.runtimes.sglang.entry import MODEL_PATH_KEY
 
     for cand in (
         _MODEL_PATH_OVERRIDE,
@@ -173,11 +108,11 @@ def resolve_model_path(hf_config) -> str:
 
 
 def model_config_for(model_path: str) -> ModelConfig:
-    """The canonical ``ModelConfig``, through the checkpoint's OWN ``config.json`` and the generic
+    """The canonical ``ModelConfig``, through the checkpoint's own ``config.json`` and the generic
     ``models.config_for`` dispatch (the same object the trainer and the vLLM host build)."""
     cfg = _CFG_CACHE.get(model_path)
     if cfg is None:
-        from ... import models
+        from isoexec import models
 
         cfg = models.config_for(model_path)
         _CFG_CACHE[model_path] = cfg
@@ -185,22 +120,12 @@ def model_config_for(model_path: str) -> ModelConfig:
 
 
 def component_model_folder(hf_config, model_path: str) -> str:
-    """The model folder this engine builds from, ROUTED from the checkpoint's own architecture.
-
-    Which model a checkpoint IS is not a deployment choice -- it is the same fact
-    ``models.config_for`` has always read off ``config.json`` -- so this derives the answer through
-    :func:`~isoexec.models.component_folder_for` rather than requiring a deployment to restate it.
-    A folder that could be stated independently of the checkpoint is a folder that could be stated
-    WRONGLY, and the symptom of that is an execution-digest mismatch hours into a run.
-
-    ``entry.COMPONENT_MODEL_KEY`` is still read, for the deployments that set it: SGLang
-    ``setattr``s every json-model-override key onto the ``hf_config`` verbatim, the same way
-    ``isoexec_model_path`` and ``isoexec_run_config`` arrive. A value that AGREES is accepted and
-    one that disagrees is refused here, by name.
+    """Route the checkpoint's architecture to its canonical model folder. Accept an explicit
+    deployment folder only when it agrees.
     """
     from isoexec.models import component_folder_for
 
-    from .entry import COMPONENT_MODEL_KEY
+    from isoexec.runtimes.sglang.entry import COMPONENT_MODEL_KEY
 
     routed = component_folder_for(read_hf_config_dict(model_path))
     named = getattr(hf_config, COMPONENT_MODEL_KEY, None)
@@ -223,7 +148,7 @@ def component_model_folder(hf_config, model_path: str) -> str:
 def run_config_for(hf_config, server_args) -> RunConfig:
     """The RunConfig: the harness override, else the ``isoexec_run_config`` override key, else the one
     the deployment implies."""
-    from .entry import RUN_CONFIG_KEY
+    from isoexec.runtimes.sglang.entry import RUN_CONFIG_KEY
 
     if _RUN_CONFIG_OVERRIDE is not None:
         return _RUN_CONFIG_OVERRIDE
@@ -243,25 +168,12 @@ def server_args_for() -> Any:
     return sa
 
 
-# ======================================================================================================
 # per-layer twins (what bind() installs as each mixer's ``core``)
-# ======================================================================================================
 
 
 def _attention_stage_fn(attn, facts_of):
-    """``attention.core.gqa(q, k, v, cu_seqlens, max_seqlen, scale) -> o[T, hq, dv]``.
-
-    A THIN CALL INTO THE BACKEND (M7-S1), not the attention itself: ``RadixAttention.forward`` routes
-    to ``get_attn_backend().forward`` --- the registered ``isoexec`` backend for a full-attention row,
-    reached through ``HybridLinearAttnBackend``'s layer-id dispatch when the config has GDN rows ---
-    which writes the KV and runs the pinned kernel. Going through the descriptor rather than calling
-    the backend directly is what makes this model look like every in-tree SGLang model to the capture
-    machinery (``cuda_graph_setup`` walks ``layers[i].mixer.attn``; ``register_split_op`` keys on this
-    forward), and it costs nothing measurable: two ``view``s that are no-ops on the shapes the mixer
-    hands over, one ContextVar read, one dict-free attribute read. No extra device work at all.
-
-    The engine allocates the output inside the backend, exactly as it did here before; the reshape
-    below is a view of that same storage.
+    """Adapt component GQA calls through RadixAttention and the registered backend. The backend
+    owns KV writes and kernel execution; output reshaping is a view.
     """
 
     def core(q, k, v, cu_seqlens, max_seqlen, scale):
@@ -273,16 +185,9 @@ def _attention_stage_fn(attn, facts_of):
 
 
 def _gdn_core_stage_fn(state_layer: SGLangGDNStateLayer, facts_of):
-    """``gdn.core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size) -> o[T, hv, dv]``.
-
-    ``conv.short`` is subsumed (identity), so ``q/k/v`` arrive PRE-conv and are re-concatenated into the
-    ``[T, q|k|v]`` channel layout the cpr state machine consumes (pure data movement).
-
-    ``chunk_size`` is a trailing positional this call convention no longer carries: the chunk length
-    is the cpr kernel's pin, implied by ``(impl, version)``, and ``isoexec.nn.GDN`` holds no second
-    copy of it to hand over. It keeps its default so a caller that still passes one is accepted --
-    and it is deleted unread either way, because the state layer reads the pinned value off the
-    pool it built."""
+    """Adapt pre-convolution q/k/v projections to the recurrent pool's concatenated channel input.
+    The optional legacy chunk_size argument is ignored because the pool uses the kernel pin.
+    """
 
     def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size=None):
         del A_log, dt_bias, cu_seqlens, chunk_size  # read live off the mixer by the state layer
@@ -293,22 +198,14 @@ def _gdn_core_stage_fn(state_layer: SGLangGDNStateLayer, facts_of):
     return core
 
 
-# ======================================================================================================
 # the LogitsProcessor: SGLang's bookkeeping, our head
-# ======================================================================================================
 
 _LP_CLS = None
 
 
 def logits_processor_cls():
-    """``LogitsProcessor`` --- SGLang's ``LogitsProcessor`` with ONE method replaced.
-
-    Everything the class does around the head (pruning the rows that need logprobs, the sample-index
-    bookkeeping, chunking, the top-k / token-ids gathers, ``LogitsProcessorOutput`` assembly) is
-    SGLang's and is reused as-is; ``_compute_lm_head`` --- the only place the numbers are produced --- is
-    the unified model's own head chain. ``skip_all_gather`` is set because a vocab-parallel head is
-    gathered by ``gather_vocab`` inside the head fn (the byte copy the vLLM host runs), so SGLang must
-    not gather a second time.
+    """Use SGLang's row pruning and logprob bookkeeping with the model's head computation. Skip the
+    processor's all-gather because the head adapter already gathers vocabulary shards.
     """
     global _LP_CLS
     if _LP_CLS is not None:
@@ -331,7 +228,7 @@ def logits_processor_cls():
 
 def _checks_receipt(model) -> dict | None:
     """The composition this host states, for ``describe()``. ``None`` before ``attach``."""
-    from ...checks.handshake import STATE_ATTR
+    from isoexec.checks.handshake import STATE_ATTR
 
     state = getattr(model, STATE_ATTR, None)
     if state is None:
@@ -347,18 +244,12 @@ def _checks_receipt(model) -> dict | None:
 
 
 class _HeadStandIn(nn.Module):
-    """The ``lm_head`` argument SGLang's ``LogitsProcessor`` threads through to ``_compute_lm_head``.
-
-    The unified model owns its head parameter (``core_model.lm.head``), so this carries no weight; it
-    exists because the processor's signature (and the LoRA / chunking probes around it) expect a
-    module. Deliberately NOT exposing ``weight``: nothing may reach the head except through the
-    overridden ``_compute_lm_head``.
+    """Parameterless module satisfying the logits processor's lm_head argument. It exposes no
+    weight; computation enters through the overridden head method.
     """
 
 
-# ======================================================================================================
 # the wrapper
-# ======================================================================================================
 
 
 class UnifiedModelSGLangWrapper(nn.Module):
@@ -387,7 +278,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
         self.server_args = server_args_for()
         self.run_config = run_config_for(config, self.server_args)
         self.cfg = model_config_for(self.model_path)
-        # The MODEL FOLDER this engine builds from, and nothing else: a deployment that named none
+        # The model FOLDER this engine builds from, and nothing else: a deployment that named none
         # is refused below. Everything downstream reads ``self.surface``.
         self.component_model = component_model_folder(config, self.model_path)
         refusals = sgl_install.install_refusals(self.server_args, self.run_config, self.cfg)
@@ -401,42 +292,35 @@ class UnifiedModelSGLangWrapper(nn.Module):
         # Check 6's two latches (see ``forward``): the engine's first real batch, then the check.
         self._engagement_checked = False
 
-        # The reference host's process-wide installs (explicit, once; the SAME kernels the trainer runs),
+        # The reference host's process-wide installs (explicit, once; the same kernels the trainer runs),
         # then SGLang's deterministic-mode mapping: its batch-invariant aten library refused in favour of
         # the pinned trainer kernels, the sampler / input-logprob log_softmax sites routed through rowinv.
-        from ..trainer_installs import install_trainer_kernels
+        from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
         self.installs = install_trainer_kernels(self.model_path)
         self.pins = sgl_install.pin_deterministic_mode()
 
-        # The attention backend must be in SGLang's registry before ModelRunner.init_attention_backends
-        # runs, which is after load_model -- i.e. after this constructor. Registering here is what puts
-        # it in the SCHEDULER process's ATTENTION_BACKENDS (the env var the registry inherits carries
-        # the model package, not this dict); `entry._register_model_to_sglang` covers the launching
-        # process, where the deterministic allow-list is read while ServerArgs resolves.
-        from . import attn_backend as sgl_attn_backend
+        # Register the backend in the scheduler before backend construction after load_model.
+        from isoexec.runtimes.sglang import attn_backend as sgl_attn_backend
 
         self.attn_backend_install = sgl_attn_backend.install_attention_backend()
-        from .memory import install_static_state_offload, install_latent_cache_wake_reset
+        from isoexec.runtimes.sglang.memory import install_static_state_offload, install_latent_cache_wake_reset
         install_static_state_offload()
         install_latent_cache_wake_reset()
         self.attn_backend = None  # set by attach_attention_backend when the runner builds it
         self.capture_buffers = None  # set by on_capture_state_init when the decode graph runner is built
         self.cpr_driver = None  # set by _bind when the deployment captures and the config has GDN rows
-        from ...schema import MLA
-        from .mla import LatentSGLangBinding
+        from isoexec.schema import MLA
+        from isoexec.runtimes.sglang.mla import LatentSGLangBinding
         self.attention_binding = (LatentSGLangBinding() if any(isinstance(m, MLA) for m, _ in self.cfg.layers)
                                   else TorchVarlenOverSGLangKV())
         self.state_binding = CprStatePoolBinding()
-        # No operator table is built beside the model, and that is a refusal rather than an
-        # omission: every op is resolved by ``nn.place`` and recorded on the module that runs it,
-        # so a table here would be a composition nothing consults. ``install_trainer_kernels``
-        # above is what this host needed from that module, and it has already run.
-        from ...checks.config import config_snapshot
+        # Placement owns operation bindings; process-wide kernel installation has already run.
+        from isoexec.checks.config import config_snapshot
 
         self.core_model = build_component_model(self.component_model, read_hf_config_dict(self.model_path))
-        # The config half of the tree form, taken of the WHOLE meta tree before it is placed.
-        # ``state_for`` takes it by TYPE and says why: a snapshot is the statement that it was read
+        # The config half of the tree form, taken of the whole meta tree before it is placed.
+        # ``state_for`` takes it by type and says why: a snapshot is the statement that it was read
         # before ``nn.place`` could prune the mixture's experts, and a bare digest cannot say that
         # it was.
         self._config_snapshot = config_snapshot(self.core_model)
@@ -450,12 +334,10 @@ class UnifiedModelSGLangWrapper(nn.Module):
         # claims, bind, close a ledger phase); the resolved table is the statement now.
         self._install()
 
-    # -- config helpers -----------------------------------------------------------------------------
     def _text_config(self):
         get_text = getattr(self.hf_config, "get_text_config", None)
         return get_text() if callable(get_text) else self.hf_config
 
-    # -- install = shard() (materialize + load + collectives) then bind (the two engine seams) --------
     def _install(self) -> None:
         self._materialize()
         self._bind()
@@ -481,14 +363,11 @@ class UnifiedModelSGLangWrapper(nn.Module):
         if placement.tp.size > 1:
             # Same one-flag decision as the vLLM host: P2P symmetric memory on the engine (1 rank/GPU),
             # ISOEXEC_PIK_P2P=0 forces NCCL. See wrapper._materialize.
-            from ...ops.collectives.pik_tp_invariant import select_engine_transport
+            from isoexec.ops.collectives.pik_tp_invariant import select_engine_transport
 
             self.pik_transport_intent = select_engine_transport("ENGINE")
-        # The inventory is read of the WHOLE meta tree, before ``shard_component`` places it: that
-        # is the only moment it describes the model rather than this rank's share of it (placement
-        # prunes the experts other EP ranks own), and the weight sync needs the global picture to
-        # say where a local shard sits inside it.
-        from ...nn import inventory as _inventory
+        # Capture global inventory before placement prunes remote experts.
+        from isoexec.nn import inventory as _inventory
 
         whole = _inventory(self.core_model)
         shard_component(self.core_model, placement, device=device, weights=self.model_path)
@@ -502,16 +381,12 @@ class UnifiedModelSGLangWrapper(nn.Module):
         )
 
     def _bind(self) -> None:
-        """Give every held row its cache-bearing core, and the head the two stages the engine owes.
-
-        The loop reads :attr:`EngineSurface.rows` and one branch per ROW KIND -- paged latent,
-        paged KV, cpr state -- and nothing else. The mixer takes the whole resolution through
-        ``attach_core``, which records the provenance on the module that runs it and settles what
-        the core's own ``owns`` leaves for the standalone convolution.
+        """Attach a cache-bearing core to each held row by its declared kind, preserving provenance
+        and fused-operation ownership. Attach the engine head stages separately.
         """
         gdn = gdn_rows(self.cfg)
         if gdn:
-            from ...ops.gdn import (
+            from isoexec.ops.gdn import (
                 pin_fla_autotune_configs,
                 pin_gdn_rmsnorm_rows_per_block,
             )
@@ -526,9 +401,9 @@ class UnifiedModelSGLangWrapper(nn.Module):
         # every gate before part 3 measured, kept byte for byte. Capturing: `lazy_resync` plus the
         # pre-forward `CprBoundaryDriver`, which is what makes decode pure device work.
         lazy_resync = self.run_config.capture_regime != "none"
-        from .mla import core_for
+        from isoexec.runtimes.sglang.mla import core_for
         n_attn = n_gdn = 0
-        # The mixer RECORDS, by decoder-row index: what the cache projections read. They come from
+        # The mixer records, by decoder-row index: what the cache projections read. They come from
         # the carrier config, because SGLang's KV configurator sizes its pools from that same config
         # before any model exists; ``_check_state_declarations`` is where the component's own
         # declaration of the same cache is compared against this one.
@@ -559,18 +434,14 @@ class UnifiedModelSGLangWrapper(nn.Module):
                     head_dim=pk.head_dim,
                     scaling=row.scale,
                     num_kv_heads=pk.num_kv_heads_local,
-                    layer_id=index,  # the GLOBAL decoder index: what the hybrid KV pool maps
+                    layer_id=index,  # the global decoder index: what the hybrid KV pool maps
                     v_head_dim=pk.v_head_dim,
                     prefix=f"{ns}.mixer.core",
                 )
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                # No inputs, for the reason ``gdn_core_resolution`` gives at length: the kernel, the
-                # backend and the causal window are implied by ``(impl, version)`` and are reported
-                # by ``attention_binding.describe()``, which the receipt already carries. The impl id
-                # IS written here, unlike the GDN core's: this core reads SGLang's paged pool and is
-                # a different member of the ``attention.varlen_ns1`` twin class from the trainer's
-                # stateless varlen one, so the binding that computes it is the thing that names it.
+                # The paged binding names its own qualified recipe; kernel-fixed properties
+                # are reported by describe() rather than duplicated as inputs.
                 row.attach_core(
                     engine_resolution(
                         "attention.core.gqa",
@@ -598,14 +469,14 @@ class UnifiedModelSGLangWrapper(nn.Module):
                 )
                 n_gdn += 1
         self._bind_head_stages()
-        from ...schema import MLA
+        from isoexec.schema import MLA
         expected_attn = len(attention_rows(self.cfg)) + sum(isinstance(m, MLA) for m, _ in records)
         if n_attn != expected_attn or n_gdn != len(gdn):
             raise BindingError(
                 f"bound {n_attn} attention / {n_gdn} GDN layers; the table has {expected_attn} / {len(gdn)}"
             )
         if lazy_resync and self.state_layers:
-            from .gdn_driver import CprBoundaryDriver
+            from isoexec.runtimes.sglang.gdn_driver import CprBoundaryDriver
 
             self.cpr_driver = CprBoundaryDriver(self.state_layers)
             print(
@@ -618,7 +489,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
             "gdn_layers": n_gdn,
             "state_capacity": capacity,
             # What the cpr pools add to ModelRunner.load_model's weight_load_mem_usage now that they
-            # are allocated in __init__ inside the WEIGHTS memory-saver region (M7-S5).
+            # are allocated in __init__ inside the weights memory-saver region (M7-S5).
             "gdn_pool_bytes": pool_bytes,
         }
         self._attach_checks()
@@ -630,18 +501,9 @@ class UnifiedModelSGLangWrapper(nn.Module):
         )
 
     def _state_capacity(self) -> int:
-        """How many request slots the cpr pools must cover. SGLang's ``req_to_token_pool`` does not exist
-        yet at model-construction time (the KV configurator runs after ``load_model``), so the bound is
-        taken from the ServerArgs; the live pool's size is re-checked against it at the first step
-        (``on_step_begin``), where a larger live pool is now a REFUSAL rather than a widening -- the pools
-        are allocated in the state layer's ``__init__`` (M7-S5) and there is no pre-build window left.
-
-        The bound is the PINNED ``max_running_requests`` and nothing else (M7-S6). It used to fall back to
-        ``max_num_reqs`` (a vLLM field name that no SGLang ``ServerArgs`` has ever had, so the read could
-        only ever return the default) and then to a literal 256. A guessed capacity is a pool that
-        silently disagrees with ``req_to_token_pool.size``; ``entry._engine_kwargs_for_model`` pins the
-        value and ``install.install_refusals`` refuses a deployment that leaves it on ``auto``, so by the
-        time this runs the value is there or the build has already been refused."""
+        """Read pinned max_running_requests before request-pool construction. The first step
+        rejects a live pool larger than this preallocated bound.
+        """
         capacity = self.server_args.max_running_requests
         if not capacity:
             raise BindingError(
@@ -652,16 +514,8 @@ class UnifiedModelSGLangWrapper(nn.Module):
         return int(capacity)
 
     def _check_state_declarations(self, row, layer_ref: str, index: int) -> None:
-        """The component's own declaration of this row's engine cache, against the config's.
-
-        SGLang sizes its KV pool and its (unused) mamba pool from the checkpoint's HF config -- the
-        hybrid config CLASS is what selects the hybrid scheduler and the KV configurator, and the
-        configurator runs after ``load_model``, from the config and not from this model. The
-        component declares the same cache itself, through ``state_specs()``. Two declarations of one
-        cache is exactly the drift this refactor removes everywhere else, and here the second one
-        cannot be removed -- the engine genuinely has to answer before it has a model -- so it is
-        compared instead, at the one moment both are in hand. A row that declares no state compares
-        nothing, which is the true statement for it.
+        """Compare component cache declarations with the checkpoint-derived geometry SGLang uses
+        before model construction.
         """
         if not row.state_specs:
             raise BindingError(
@@ -669,7 +523,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
                 f"holds one -- paged KV, a paged latent, a cpr pool -- so a row that declares none is a "
                 f"component whose cache this host cannot compare against the config fold it sized from"
             )
-        from ...schema import row_state_specs
+        from isoexec.schema import row_state_specs
 
         declared = tuple(row_state_specs(decoder_rows(self.cfg)[index]))
         if tuple(row.state_specs) != declared:
@@ -680,13 +534,8 @@ class UnifiedModelSGLangWrapper(nn.Module):
             )
 
     def _bind_head_stages(self) -> None:
-        """Hand the surface this host's provider and this rank's vocabulary-parallel group.
-
-        The two stages themselves are ``engine_surface.attach_head_stages``'s: both engines owed
-        the same two -- ``sampled_rows`` because SGLang's ``LogitsProcessor`` prunes the rows that
-        need logprobs before ``_compute_lm_head`` is ever called, exactly as vLLM selects them
-        before ``compute_logits``, and the family's own rowinv ``log_softmax`` -- and built them
-        identically, so they are stated once where the head is reached.
+        """Attach shared engine head stages using this host's provider and rank-local vocabulary
+        group.
         """
         tp = self.placement.tp
         self.surface.attach_head_stages(
@@ -694,14 +543,11 @@ class UnifiedModelSGLangWrapper(nn.Module):
         )
 
     def _attach_checks(self) -> None:
-        """THE END OF INSTALL on this host (see the vLLM wrapper's twin).
-
-        The topology comes off ``ServerArgs`` AFTER ``__post_init__``, which is the one reading that
-        can be trusted here: the all-to-all MoE backends set ``ep_size = tp_size`` inside it, so a
-        launch that asked for ``--ep-size 1`` runs at EP=2 and the REQUEST would have said admitted.
+        """Validate the effective ServerArgs after initialization, since backend setup can change
+        the requested EP topology.
         """
-        from ...checks.handshake import attach, state_for
-        from ...models import precision_for
+        from isoexec.checks.handshake import attach, state_for
+        from isoexec.models import precision_for
 
         variant = self.run_config.precision_variant
         attach(
@@ -718,7 +564,6 @@ class UnifiedModelSGLangWrapper(nn.Module):
             ),
         )
 
-    # -- the step seam ---------------------------------------------------------------------------------
     def _require_facts(self) -> StepFacts:
         if self._facts is None:
             raise BindingError(
@@ -730,10 +575,9 @@ class UnifiedModelSGLangWrapper(nn.Module):
         return self._facts
 
     def _published_facts(self, forward_batch) -> StepFacts:
-        """The ``StepFacts`` the backend built for THIS batch. Never re-parses the batch: two reads
-        could disagree (the scheduler mutates the ForwardBatch between the hook and the forward under
-        overlap scheduling), and the whole point of S1 is that there is one read, on the backend's
-        side of the seam."""
+        """Read the step facts already published by the backend; do not reparse a ForwardBatch that
+        scheduling may mutate.
+        """
         facts = self._require_facts()
         if facts.forward_batch is not forward_batch:
             raise BindingError(
@@ -744,25 +588,14 @@ class UnifiedModelSGLangWrapper(nn.Module):
         return facts
 
     def allows_cached_prefix(self) -> bool:
-        """May an extend step carry a cached prefix? (M7-S8.)
-
-        A fact about the MODEL: softmax-attention rows resume from a cached prefix by construction --
-        the KV rows are in the pool, the page table names them, ``seqused_k`` carries the full length
-        and ``cu_seqlens`` only the new tokens -- while the cpr GDN chain cannot resume a prefix it
-        never scanned. So the answer is exactly "this config has no GDN rows", and it is the same
-        answer ``install.install_refusals`` uses to admit or refuse the radix cache and chunked
-        prefill. Read once, by the attention backend, at construction.
+        """Allow cached-prefix extension only when the model has no GDN rows. Attention reads
+        cached KV; CPR cannot resume an unscanned prefix.
         """
         return not gdn_rows(self.cfg)
 
     def attach_attention_backend(self, backend) -> None:
-        """The registered ``isoexec`` backend hands itself over when the runner builds it.
-
-        Ordering (SGLang audit build-step 11): ``load_model`` -> this model's ``__init__`` (which is
-        where ``_bind`` allocates the cpr pools and the ``RadixAttention`` descriptors) -> the KV
-        configurator -> ``init_attention_backends``. So the backend cannot exist while the model is
-        being built, and the model cannot be reached from the registry factory except through
-        ``model_runner.model`` -- which is this object.
+        """Attach the backend after model load and KV configuration, when the runner constructs
+        attention backends.
         """
         if self.attn_backend is backend:
             return
@@ -772,7 +605,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
                 f"{self.attn_backend!r}); the host serves one KV write seam per process"
             )
         self.attn_backend = backend
-        from ...checks.handshake import state_of
+        from isoexec.checks.handshake import state_of
 
         state_of(self).capture_facts = backend.capture_facts
         print(
@@ -782,13 +615,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
         )
 
     def on_capture_state_init(self, capture) -> None:
-        """The backend allocated its decode capture buffers (``init_cuda_graph_state``).
-
-        Recorded on the model because the model is what ``describe()`` and the handshake are built
-        from, and because ``forward`` reads one of the buffers itself: the ``SequenceContext`` offsets
-        of a decode step are the same ``arange(B + 1)`` the attention kernel gets, and a captured
-        graph cannot build them from a python list.
-        """
+        """Record persistent decode buffers for the capture receipt and model sequence context."""
         if self.capture_buffers is not None:
             raise BindingError("the decode capture buffers were published twice")
         self.capture_buffers = capture
@@ -799,52 +626,31 @@ class UnifiedModelSGLangWrapper(nn.Module):
         )
 
     def on_step_begin(self, facts: StepFacts) -> None:
-        """Published by the backend's ``init_forward_metadata`` (M7-S1): ONE ``StepFacts`` per step,
-        built off the ``ForwardBatch`` before the model forward runs, and read by every binding of the
-        step. The model no longer parses the batch itself --- that read happened after the runner had
-        already driven the backend hooks, which is the wrong side of the only point a CUDA-graph
-        replay also reaches."""
+        """Publish the backend's single immutable StepFacts record before forward."""
         req_pool = self.attn_backend.req_to_token_pool
         size = int(getattr(req_pool, "size", 0) or 0)
         for st in self.state_layers:
-            # The pool is allocated in the state layer's __init__ (M7-S5), so there is no
-            # "widen before the first build" window any more -- and there should not be one:
-            # SGLang's KV configurator can only REDUCE max_running_requests (resolve_max_num_reqs
-            # caps it by the mamba state budget), so req_to_token_pool.size <= the pinned bound
-            # this pool was sized from. A larger live pool means the bound moved after the model
-            # was built, which would fold every slot above the capacity onto null row 0.
+            # Reject a live request pool larger than preallocated capacity; excess slots
+            # would otherwise map to null row zero.
             if size > st.capacity:
                 raise BindingError(
                     f"{st.prefix}: cpr pool built for {st.capacity} slots (the pinned "
                     f"max_running_requests) but req_to_token_pool holds {size}"
                 )
         if self.cpr_driver is not None:
-            # BEFORE the forward and outside every graph: this is the whole point of the lazy-resync
-            # split. Under capture the runner reaches here through
-            # `init_forward_metadata_out_graph`, which it calls immediately before `graph.replay()`;
-            # eagerly it is the same call, one step earlier than the model. Never fails soft -- a
-            # missed boundary would move logprobs with nothing to show for it.
+            # Service boundaries before forward and outside graph replay, using backend step facts.
             self.cpr_driver.service(facts)
         self._facts = facts
 
     def _end_step(self) -> None:
-        """Close the step the backend opened. NOT while a capture is being taken.
-
-        Every eager step is one ``init_forward_metadata`` followed by one ``forward``, so closing
-        here is what makes "a mixer reached outside a step" a real error. The capture path is the one
-        exception in SGLang's runner: ``capture_one_shape`` calls
-        ``init_forward_metadata_out_graph(fb, in_capture=True)`` ONCE and then runs the model forward
-        THREE times off it (two warmups, then the capture itself,
-        ``runner_backend/full_cuda_graph_backend.capture_one``). Closing after the first of those
-        would leave the next two with no published facts. The step stays open for the whole capture
-        of one shape and is replaced by the next shape's prep.
+        """Close an eager step after forward. During shape capture, keep facts alive across both
+        warmups and the capture forward; the next shape's preparation replaces them.
         """
         if self.attn_backend is not None and self.attn_backend.in_capture:
             return
         self._facts = None
         self.attention_binding.end_step()
 
-    # -- SGLang model protocol --------------------------------------------------------------------------
     def get_input_embeddings(self) -> nn.Module:
         return self.core_model.lm.embed
 
@@ -852,10 +658,9 @@ class UnifiedModelSGLangWrapper(nn.Module):
         return self.surface.embed_input_ids(input_ids)
 
     def _head_fn(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The model's OWN head chain (fp32 out, A36) on the rows SGLang's LogitsProcessor pruned; at
-        TP>1 the vocab-parallel head shards are gathered in rank order (a byte copy) so the sampler sees
-        the full row --- the row the trainer's leaf-tree chain sees too (leaf boundaries depend only on
-        G) --- and the padding columns are dropped, exactly as the trainer's ``compute_logits`` drops them."""
+        """Compute model logits for the processor-selected rows, gather TP vocabulary shards in
+        rank order, and trim padding with fp32 output.
+        """
         h = self.surface.lm_head_slice(hidden_states)
         local = self.surface.head_output(h)
         group = self.placement.tp.group if getattr(self, "placement", None) is not None else None
@@ -895,14 +700,13 @@ class UnifiedModelSGLangWrapper(nn.Module):
         out = self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
         return out
 
-    # -- weights ------------------------------------------------------------------------------------------
     def get_weights_by_name(self, name: str, truncate_size: int = 100, tp_size: int = 1):
         """Expose the live check message through SGLang's existing metadata RPC."""
         import json
 
-        from ...checks import Refusal
-        from ...checks.handshake import handshake
-        from ...checks.weights import SENTINEL_HANDSHAKE
+        from isoexec.checks import Refusal
+        from isoexec.checks.handshake import handshake
+        from isoexec.checks.weights import SENTINEL_HANDSHAKE
 
         if name != SENTINEL_HANDSHAKE:
             raise Refusal(f"weight_metadata.name: unsupported {name!r}")
@@ -925,7 +729,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
         return {"core_model." + n for n, _ in self.core_model.named_parameters()}
 
     def on_weights_updated(self, weight_version: str, names) -> None:
-        """``weights.direct_loader``'s post-update hook. The cpr pools read their weights LIVE off the
+        """``weights.direct_loader``'s post-update hook. The cpr pools read their weights live off the
         mixer every call (design 04 section 6: derived caches follow weight_version), so nothing has to be
         rebuilt; the stamp is recorded and the boundary reported."""
         self.weight_version = weight_version
@@ -953,7 +757,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
                 raise RuntimeError(
                     "[isoexec-sglang] native-named weights arrived before the model was materialized"
                 )
-            from ... import api
+            from isoexec import api
 
             def logical_stream():
                 for name, tensor in itertools.chain((first,), it):
@@ -975,24 +779,17 @@ class UnifiedModelSGLangWrapper(nn.Module):
         )
         return self._param_names()
 
-    # -- scoring -------------------------------------------------------------------------------------------
     def compute_logprobs(self, logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0):
         """``logprobs.log_softmax`` over ``logits / T``, through whichever tier holds the stage."""
         return self.surface.log_probs(logits_fp32, targets, temperature)
 
     @property
     def engagement_source(self):
-        """The ``(op, impl)`` source check 6's census is keyed on -- the table, or the tree's records.
-
-        ``checks/engagement.py`` takes either, and which one this process has is the model tier's
-        answer, so it is asked of the surface rather than read off an attribute one tier does not
-        set. The records are re-walked on every read rather than kept from install: the census reads
-        LIVE counters keyed on the pairs, and a pair list held since install could only ever be the
-        same list or a stale one.
+        """Read live operation/implementation pairs from the engine surface for engagement
+        counters.
         """
         return self.surface.engagement_source()
 
-    # -- report material -----------------------------------------------------------------------------------
     def describe(self) -> dict:
         return {
             "arch": self.ARCH,
@@ -1014,7 +811,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
             },
             "bound": getattr(self, "bound", None),
             "vocab": {"vocab_size": self.cfg.vocab, "padded_vocab_size": self.cfg.padded_vocab},
-            # The logical tensor count of the WHOLE model, as this tier reads it: a ``ModelConfig``
+            # The logical tensor count of the whole model, as this tier reads it: a ``ModelConfig``
             # fold on one side, the modules that registered the parameters on the other.
             "inventory": len(self.surface.table),
             # What this host states to a peer, in place of the contract identities: the digests it

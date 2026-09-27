@@ -13,11 +13,8 @@ from isoexec.tests.incumbent import table as incumbent_table
 ATTN = Attn(num_q_heads=4, num_kv_heads=2, head_dim=8, rope_theta=10000.0)
 
 
-#: 256 and not 32. The two cases below that build an incumbent ``OpTable`` bind the ARCH's norm
-#: recipe, and on the fleet's sm90 node ``norms_sm90`` has a forward for a closed set of normalized
-#: widths (``ops/norms/norms_sm90/ops.py::supported_width``: a multiple of 256, or 128 or 384). A
-#: 32-wide synthetic model has no sm90 norm at all, so the table refused to assemble before this
-#: file could ask it anything about context parallelism. The width is not what either case is about.
+# Use width 256 because the accelerator norm recipe does not serve width 32.
+# These cases test CP records, not norm-width admission.
 def _cfg(*rows) -> ModelConfig:
     return ModelConfig(model_id="tiny", hidden=256, vocab=128, padded_vocab=128, layers=tuple(rows))
 
@@ -50,7 +47,7 @@ def test_the_table_keeps_the_attention_binding_and_gains_the_registered_gather()
     assert after.fn is not before.fn and after.fn.cp_layout == "gather_full_keep_owned"
     gather = sharded[CP_GATHER]
     assert gather.impl_id == "all_gather_unzigzag_fwd_sum_rs_bwd"
-    # Only the degree is the caller's; the layout and its two-contributor backward ARE the impl.
+    # Only the degree is the caller's; the layout and its two-contributor backward are the impl.
     assert dict(gather.pins) == {"cp": 2}
     assert CP_GATHER not in table and incumbent_table.sharded_op_table(table, _placement(cp=1), facts) is table
 

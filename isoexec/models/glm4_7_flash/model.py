@@ -1,54 +1,5 @@
-"""GLM-4.7-Flash: a 47-layer latent-attention decoder, written as a model.
-
-One dense row, then forty-six mixture rows, every one of them an absorbed multi-head latent
-attention mixer over a plain-gamma decoder block. That sentence is the whole architecture, and the
-constructor below is that sentence in Python: ``first_k_dense`` is the checkpoint's own integer and
-``if`` chooses the MLP.
-
-What is NOT here is the point of the exercise. No layer table and no interpreter for one; no op
-census; no cache inventory; no shard manifest; no host adapter; no ``OpTable`` threaded through the
-constructor; no decoder row of its own, because norm-mixer-residual-norm-mlp-residual is every
-decoder in the fleet and :class:`~isoexec.nn.DecoderBlock` is where the fleet keeps it. Each shared
-component declares its own tensors (``tensor_axes``), its own engine-side state (``state_specs``)
-and its own effective configuration (``facts``), and ``isoexec.nn.place`` -- the one tree walk a
-host performs anyway -- reaches all three.
-
-Construction is on ``device="meta"``: parameters are registered at GLOBAL shape, no op is resolved,
-no kernel is imported and no device is touched. Everything that is a function of the placement, the
-arch or the side happens later, in the one ``apply_placement`` walk the sharder owns.
-
-The host-facing surface is four methods -- :meth:`Model.embed_input_ids`, :meth:`Model.forward`,
-:meth:`Model.final_norm`, :meth:`Model.compute_logits` -- plus :meth:`Model.log_probs` for the
-scoring check. They exist because a pipeline stage, a trainer and an engine each enter the model at
-a different point; they are ordinary methods on an ordinary module, not an inherited protocol.
-
-THE ONE COMPONENT THIS TIER DOES NOT SHIP
-=========================================
-
-The mixer is :class:`~isoexec.nn.LatentAttention`, and it is the only thing in this port that is not a
-straight composition of ``isoexec.nn``: the tier ships ``Attention`` and ``GDN`` and no MLA. That
-module's docstring says where it belongs (``isoexec/nn/mla.py``) and what the one line is that
-proves it. Everything on this page treats it as what it is -- a mixer module handed to a
-``DecoderBlock`` -- so relocating it changes one import here and one in ``weights.py``.
-
-TWO MLP KINDS IN ONE DECODER
-============================
-
-GLM's first ``first_k_dense_replace`` rows run a dense SwiGLU and the rest run the mixture. That is
-a per-row question and it is answered by ordinary Python over the checkpoint's integer -- which is
-what the component tier buys: a block takes the modules it is handed, so a decoder with two MLP
-kinds needs no switch anywhere in the tier and no second kind of row.
-
-MTP
-===
-
-There is no ``mtp`` attribute on this model, deliberately. The released checkpoint ships 212
-auxiliary tensors under ``model.layers.47.``; IsoExec's GLM contract excludes them at IMPORT
-(``config.py``, ``weights.py::excluded_mtp_keys``) rather than holding them. That is MiMo's policy.
-Qwen3.5's is the other one -- its MTP row is held, sharded and synced as
-:class:`~isoexec.nn.Unexecuted` and executed by nothing -- and the component tier needed nothing new
-for either: holding an unexecuted tensor is a class you instantiate, and not holding one is a class
-you do not.
+"""GLM-4.7-Flash decoder composed from ``isoexec.nn`` components. Construction registers meta
+tensors and exposes the host embedding, decoder, final-norm, logits and log-probability stages.
 """
 
 from __future__ import annotations
@@ -56,19 +7,13 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ...nn import MLP, DecoderBlock, Embedding, LMHead, LatentAttention, MoE, RMSNorm
-from ...schema import SequenceContext
-from .component_config import ACTIVATION, NORM, ROUTING, SHARED_EXPERT_GATE, GLMConfig
+from isoexec.nn import MLP, DecoderBlock, Embedding, LMHead, LatentAttention, MoE, RMSNorm
+from isoexec.schema import SequenceContext
+from isoexec.models.glm4_7_flash.component_config import ACTIVATION, NORM, ROUTING, SHARED_EXPERT_GATE, GLMConfig
 
 
 def build_mixer(cfg: GLMConfig, *, device: torch.device | str) -> nn.Module:
-    """The mixer of one row. Every GLM row is the same absorbed latent attention.
-
-    ``rope_style`` is passed from the config rather than defaulted: the released checkpoint omits
-    ``rope_interleave`` and its native default is ``true``, so the importer supplies the value and
-    this constructor carries it. A row built at the component's own ``neox`` default would read the
-    same bytes in a different lane order and generate incoherently (``config.py``).
-    """
+    """Build the absorbed MLA row with explicit plain-gamma and checkpoint rotary-lane conventions."""
     return LatentAttention(
         hidden=cfg.hidden,
         heads=cfg.heads,
@@ -86,12 +31,8 @@ def build_mixer(cfg: GLMConfig, *, device: torch.device | str) -> nn.Module:
 
 
 def build_mlp(cfg: GLMConfig, index: int, *, device: torch.device | str) -> nn.Module:
-    """The MLP of row ``index``: dense below ``first_k_dense``, the mixture at and above it.
-
-    The mixture's three non-obvious arguments are all this family's and all read from the
-    checkpoint or pinned as family constants in ``config.py``: sigmoid scores with a
-    bias-steered selection, a ``routed_scale`` the selected probabilities are multiplied by after
-    they renormalize, and a shared expert with NO gate of its own.
+    """Build a dense MLP before ``first_k_dense`` and a mixture afterward. Mixture rows use
+    selection-only correction bias and an ungated shared expert.
     """
     if not cfg.is_moe_row(index):
         return MLP(hidden=cfg.hidden, intermediate=cfg.dense_intermediate, activation=ACTIVATION, device=device)
@@ -121,19 +62,14 @@ def build_block(cfg: GLMConfig, index: int, *, device: torch.device | str) -> De
 
 
 class _Decoder(nn.Module):
-    """``lm``: the embedding, the rows, the final norm and the head, in that order.
-
-    The order is the checkpoint vocabulary's order and the inventory reads it straight off
-    ``named_parameters()``, so the attribute names ARE the logical name segments and there is no
-    second table saying so.
-    """
+    """Register embedding, decoder rows, final norm and head in checkpoint order."""
 
     def __init__(self, cfg: GLMConfig, *, device: torch.device | str) -> None:
         super().__init__()
         self.embed = Embedding(vocab=cfg.padded_vocab, hidden=cfg.hidden, device=device)
         self.layers = nn.ModuleList(build_block(cfg, i, device=device) for i in range(cfg.num_layers))
         self.final_norm = RMSNorm(hidden=cfg.hidden, eps=cfg.rms_eps, convention=NORM, role="final", device=device)
-        # A tie is ONE Parameter under two names, expressed by handing the object over rather than
+        # A tie is one Parameter under two names, expressed by handing the object over rather than
         # by a flag; GLM-4.7-Flash unties, and the head is its own [padded_vocab, hidden] tensor.
         self.head = LMHead(
             vocab=cfg.vocab,
@@ -145,12 +81,8 @@ class _Decoder(nn.Module):
 
 
 class Model(nn.Module):
-    """GLM-4.7-Flash.
-
-    Args:
-        cfg: the validated family configuration (:mod:`.config`).
-        device: ``"meta"`` by default -- construction registers parameters at GLOBAL shape, reads no
-            checkpoint, resolves no op, imports no kernel and touches no device.
+    """Composed decoder with host-facing embedding, hidden-state and output-head stages.
+    Construction defaults to meta; placement and engine attachment happen separately.
     """
 
     def __init__(self, cfg: GLMConfig, *, device: torch.device | str = "meta") -> None:
@@ -158,7 +90,6 @@ class Model(nn.Module):
         self.cfg = cfg
         self.lm = _Decoder(cfg, device=device)
 
-    # -- the host-facing surface -------------------------------------------------------------------
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Token ids to the residual stream. Vocabulary-parallel at TP>1; the seam is the embedding's."""
@@ -170,17 +101,9 @@ class Model(nn.Module):
         seq: SequenceContext,
         aux: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """The decoder: every row in order, then the final norm.
-
-        ``aux`` is the trainer's side-output dict, threaded through and written IN PLACE by the rows
-        that produce one -- here the mixture rows' full router scores, and not the dense row, which
-        has no router. ``None`` means the caller wants none, which is an output-collection choice
-        and never a numerics fork: a row computes the same tensors either way.
-
-        The rope angle table is not built here. It is a pure function of the positions and the one
-        rope schedule this model has, and the rows build it on first use through the sequence
-        context, so a host that drives the layer loop itself gets the same one-per-forward table
-        without this method being involved.
+        """Run every decoder row in order, then the final norm. ``aux`` collects mixture router
+        scores in place without changing numerical behavior. Rows cache rotary angles in the
+        sequence context on first use.
         """
         h = inputs_embeds
         for block in self.lm.layers:
@@ -188,8 +111,7 @@ class Model(nn.Module):
         return self.final_norm(h)
 
     def final_norm(self, h: torch.Tensor) -> torch.Tensor:
-        """The final-norm stage alone: a pipeline host that iterates ``lm.layers`` itself applies it
-        on the last stage only, and :meth:`forward` composes exactly this."""
+        """Apply the final decoder norm as a separate pipeline-host entry point."""
         return self.lm.final_norm(h)
 
     def compute_logits(self, hidden: torch.Tensor, *, replicated_tokens: bool = False) -> torch.Tensor:

@@ -1,25 +1,5 @@
-"""Provenance and the scheduled re-diff for both vendored kernel trees.
-
-kernel-ownership.md 4: *"Vendoring duplicates a maintained upstream component; the copy must carry
-provenance (upstream commit) and a scheduled re-diff, or it rots the way every fork does. Assign
-that re-diff an owner and a trigger [...] otherwise 'scheduled' means 'never'."*
-
-Three layers, running wherever they can:
-
-* ALWAYS (no runtime, no GPU): the vendored files match the sha256 recorded in PROVENANCE.json,
-  and no vendored file imports a runtime. This is the tamper check. Vendoring makes hand-editing a
-  kernel easy, and a hand-edited kernel is a silent change to the rounding schedule we advertise --
-  the one failure mode that is cheaper to prevent than to detect.
-* ALWAYS: the recorded rewrite rules are exactly the substitutions that appear in the vendored
-  files, so PROVENANCE.json cannot describe a transformation that was not applied.
-* WHEN vLLM IS INSTALLED: the full re-diff. Re-hash the upstream module and re-render
-  `header + rewrite(upstream)`; a mismatch means upstream moved and the copy needs review. This is
-  the check the scheduled CI job exists to run (.github/workflows/isoexec_vendor_rediff.yaml);
-  running it here too means a developer with vLLM installed finds out at once instead of in a week.
-
-The upstream import is the `gate` category of the runtime-import ledger: a test that binds upstream
-deliberately. After vendoring it is the ONLY thing standing between us and a silent fork.
-"""
+"""Check hashes and rewrite rules for both vendored kernel trees, with a full re-diff when vLLM is installed.
+The scheduled isoexec_vendor_rediff workflow supplies the upstream check; local hash and import checks always run."""
 
 from __future__ import annotations
 
@@ -88,11 +68,7 @@ def test_provenance_records_the_upstream_artefact_machine_readably(name):
 
 @pytest.mark.parametrize("name", sorted(TREES))
 def test_every_recorded_rewrite_rule_is_one_that_was_actually_applied(name):
-    """A rule nobody applied is a lie about the copy, and would make the re-diff pass vacuously.
-
-    Each rule must have removed its `old` text from every vendored file (it named a runtime import)
-    and, for at least one file, put its `new` text there.
-    """
+    """Require every rewrite rule to remove its old text and insert its replacement in at least one file."""
     tree = TREES[name]
     doc = _provenance().load(tree)
     bodies = {}

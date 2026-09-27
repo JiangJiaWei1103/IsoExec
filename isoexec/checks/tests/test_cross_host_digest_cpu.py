@@ -1,15 +1,4 @@
-"""L0 (CPU) -- the trainer table's own execution view, and that ``check_inputs`` admits it.
-
-Check 2's deliverable -- that a trainer and an engine digest EQUAL -- is not taken here. An engine
-has no ``OpTable``: it builds an ``isoexec.nn`` model whose every op is resolved by ``nn.place``
-through the same family facade the table below reads, so the comparison is between a table and a
-placed TREE, and it is taken where both exist (``runtimes/vllm/tests/test_nn_engine_tier_cpu.py``
-and its SGLang twin, which subtract the two compositions op for op and name the closed set that is
-allowed to differ).
-
-This file is the half that is about this table alone: that it folds to a view the registry can
-answer for, at the tiny geometry, with no GPU touched (the callables are bound, never called).
-"""
+"""Validate the incumbent trainer table’s execution view without launching kernels."""
 
 from __future__ import annotations
 
@@ -49,14 +38,7 @@ def test_the_trainer_table_folds_to_a_view_the_registry_answers_for(model):
 
 
 def test_the_trainer_binds_the_convolution_as_a_stage_of_its_own():
-    """The asymmetry the twin classes see through, from the side that still has a table.
-
-    An engine's GDN core reads the paged conv window and computes the convolution in kernel, so it
-    OWNS ``conv.short`` and the row runs no standalone stage; a trainer's does not. That the two
-    still name one convolution is asserted where both compositions exist
-    (``runtimes/vllm/tests/test_nn_engine_tier_cpu.py::test_the_gdn_core_settles_the_convolution_it_computes``);
-    what this states is the trainer's half, so a change to it is visible here.
-    """
+    """Trainer convolution is standalone; engine GDN owns it as a fused stage."""
     cfg = tiny_configs()["tiny_moe"]
     trainer = trainer_op_table(cfg)
     assert "conv.short" in trainer

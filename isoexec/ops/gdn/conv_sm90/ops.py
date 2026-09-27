@@ -1,32 +1,15 @@
-"""SM90 width-4 causal depthwise conv (``conv.short``): decode update, varlen prefill, trainer fwd/bwd.
-
-Arithmetic version 1 (the numerical recipe; every forward kernel evaluates exactly this per token and
-channel, so decode == chunked prefill == trainer forward bit for bit):
-
-* ``h3, h2, h1`` are the previous three inputs of the same sequence, oldest first; before the sequence
-  start they are the carried conv state (``has_initial_state``) or ``+0.0``. ``x0`` is the input.
-* Every operand is widened exactly to fp32. ``acc = w0*h3; acc += w1*h2; acc += w2*h1; acc += w3*x0``
-  with round-to-nearest multiply and add and no FMA contraction; then ``acc += bias`` if present.
-* SiLU: ``acc / (1 + expf(-acc))`` with CUDA libdevice ``expf``, ``__fdividef`` and FTZ disabled.
-* One RNE cast to the output dtype. The final conv state holds the last three inputs verbatim.
-
-The execution plan (token tile, threads per block, channel packing) is free and varies with the call's
-token count; the recipe does not. Nothing on the numerical path reads a batch-, pack- or split-varying
-quantity: sequence bounds come from ``cu_seqlens`` inside the kernel, on device, with no host sync.
-
-The backward is a fused reverse walk (recomputed pre-activation, SiLU derivative, dx, dw, db). It owes
-no bitwise contract and is validated against float64 autograd.
-"""
+"""SM90 width-4 causal convolution: oldest-to-current fp32 RN tap accumulation, optional bias,
+CUDA expf/__fdividef SiLU with FTZ disabled, then one RNE output cast.
+History comes from the same sequence, carried state or +0; the final state keeps the last three inputs verbatim.
+Forward is bitwise across execution plans; backward is checked against float64 autograd without a bitwise contract."""
 
 from __future__ import annotations
 
 import torch
 
-# The recipe version is DECLARED in spec.py and imported here, never restated. The import runs in
-# this direction because spec.py must stay import-light -- reading op metadata may not load a
-# kernel -- so it cannot import this module, while this module already depends on the package.
-from ._extension import extension
-from .spec import RECIPE_VERSION, WIDTH  # noqa: F401  (RECIPE_VERSION is re-exported, not used here)
+# Read the recipe identity from import-light metadata.
+from isoexec.ops.gdn.conv_sm90._extension import extension
+from isoexec.ops.gdn.conv_sm90.spec import RECIPE_VERSION, WIDTH  # noqa: F401  (RECIPE_VERSION is re-exported, not used here)
 
 _FLOATS = (torch.bfloat16, torch.float32)
 

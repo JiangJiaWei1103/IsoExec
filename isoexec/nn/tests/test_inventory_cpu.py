@@ -1,13 +1,5 @@
-"""PROOF 1 (L0, CPU): the inspection walk and the incumbent vocabulary are the same table.
-
-``inventory(nn.Attention(...))`` must equal ``attention_vocabulary(ns, spec, hidden)`` as an ORDERED
-LIST -- names, shapes, held dtypes and ``ShardAxis`` field for field. A dict comparison would pass
-on a table whose rows are in a different order, and the order is load-bearing: it is the order the
-sharder plans in, the order the checkpoint importer walks, and the order the destination plan is
-compared in.
-
-This is the migration test of ``docs/nn-component-api.md`` section 5, per family. It costs nothing,
-it runs on CPU, and it retires itself when the old fold is deleted.
+"""Ordered attention inventory parity against the incumbent vocabulary, covering names, shapes,
+dtypes and shard axes.
 """
 
 from __future__ import annotations
@@ -19,7 +11,7 @@ from isoexec.nn import Component, RMSNorm, inventory
 from isoexec.nn.inspect import InventoryError
 from isoexec.schema import attention_state_specs, attention_vocabulary, replicated
 
-from . import _fixtures as F
+from isoexec.nn.tests import _fixtures as F
 
 CASES = [
     pytest.param({}, id="qwen_tiny"),
@@ -53,7 +45,7 @@ def test_the_comparison_is_ordered_and_field_for_field():
 
 @pytest.mark.parametrize("kwargs", CASES)
 def test_state_specs_reproduce_the_incumbent_declaration(kwargs):
-    """State semantics belong to the state refactor; the component REPRODUCES and invents nothing."""
+    """Compare cache/state specifications field for field with the incumbent declaration."""
     row = F.spec(**kwargs)
     assert F.component(row).state_specs() == attention_state_specs(row)
 
@@ -108,7 +100,7 @@ def test_an_axis_with_no_parameter_is_refused_too():
 
 
 def test_ties_come_from_parameter_identity():
-    """Two names for ONE Parameter object is what a tie IS; nothing has to declare it."""
+    """Two names for one Parameter object is what a tie is; nothing has to declare it."""
     row = F.spec()
     tree = torch.nn.Module()
     tree.add_module("a", F.component(row))
@@ -142,11 +134,8 @@ class _Silent(Component):
 
 
 def test_a_composite_inherits_an_empty_tensor_axes_and_a_forgotten_tensor_is_still_refused():
-    """Why ``tensor_axes`` may default to ``{}``: the walk cross-checks it.
-
-    A composite that holds nothing says so by inheriting the default. A component that holds a
-    tensor and inherits it anyway is refused BY NAME against the parameters it registered, rather
-    than reaching the sharder with no axis and being planned as whole-on-every-rank.
+    """An empty default axis mapping is valid only when the component registers no direct
+    parameters.
     """
     assert dict(Component().tensor_axes()) == {}
     tree = torch.nn.Module()
@@ -156,12 +145,8 @@ def test_a_composite_inherits_an_empty_tensor_axes_and_a_forgotten_tensor_is_sti
 
 
 def test_facts_has_no_default_because_nothing_anywhere_can_check_it():
-    """The other half of that asymmetry, and the reason it is not symmetric.
-
-    There is no second copy of an ``eps``, a norm convention or a routing mode to compare a facts()
-    record against -- that single copy is the point of this tier -- so a default here would let a
-    component contribute nothing but its class name to model identity, silently. Two peers built
-    from different configurations would hash EQUAL and disagree at step 300.
+    """Require an explicit effective-configuration record, including an explicit empty record for
+    composites.
     """
     with pytest.raises(NotImplementedError, match="contributes to model identity"):
         _Silent().facts()

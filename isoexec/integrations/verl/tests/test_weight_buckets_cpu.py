@@ -10,7 +10,7 @@ def test_borrowed_source_is_copied_before_next_group_and_dtype_aligned():
         def source():
             yield "control", torch.tensor([1], dtype=torch.uint8, device="cpu")
             yield "first", arena[:2]
-            arena.fill_(99)  # model the source reshard/reuse before next yield
+            arena.fill_(99)
             yield "second", arena[2:4]
         packer = BorrowedWeightBuffer(32)
         captured = []

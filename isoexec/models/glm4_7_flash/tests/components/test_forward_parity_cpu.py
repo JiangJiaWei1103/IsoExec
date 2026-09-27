@@ -1,15 +1,6 @@
-"""PROOF 2 (L0, CPU): the composed model and ``common.Stack`` are BITWISE the same forward.
-
-The driver and the shared cases are :mod:`isoexec.models.tests._ported_parity`. What is GLM's
-about this composition is the MLA row's stage order (down projections, latent norms, up
-projections, the rotary gather and rotation, the absorbed core, the row-parallel out projection),
-which rows are dense and which route, and the rotary lane order the released config omits.
-
-Both sides run the same plain-``rms`` implementation at the three decoder norm sites and at the two
-MLA latent norms, because GLM's gammas are not zero-centered. Each tier asks for it the way that
-tier asks for anything -- the component tier through the convention its ``RMSNorm`` and its MLA
-mixer were constructed with, the incumbent through ``reference_table``'s ``conventions`` argument
--- and neither reaches a callable this folder wrote.
+"""Bitwise CPU parity between the composed GLM-4.7-Flash model and the independent incumbent
+composition. Plain-gamma latent norms, interleaved rotary lanes and selection-only router bias
+are preserved.
 """
 
 from __future__ import annotations
@@ -26,10 +17,10 @@ from isoexec.models.tests._ported_parity import (  # noqa: F401  (the cases this
 )
 from isoexec.nn import LatentAttention
 
-from . import _fixtures as F
+from isoexec.models.glm4_7_flash.tests.components import _fixtures as F
 
 FIXTURES = F
-#: GLM's gamma is held PLAIN and the op runs ``x_hat * gamma``, so gamma = 0 is the exact zero gain.
+#: GLM's gamma is held plain and the op runs ``x_hat * gamma``, so gamma = 0 is the exact zero gain.
 FLAT_GAMMA = 0.0
 LABEL = "glm4_7_flash.Model"
 
@@ -57,29 +48,13 @@ def test_the_parity_oracle_is_not_comparing_a_model_against_itself():
 
 
 def test_the_mixture_row_writes_the_aux_entry_and_the_dense_row_does_not():
-    """GLM is the port where the aux entry is a PER-ROW fact rather than a per-model one.
-
-    Row 0 is dense and writes nothing, row 1 routes and writes its full router scores. A port that
-    had built one MLP kind for the whole decoder would differ here in a way no shape check would
-    see, and a port that never threaded ``aux`` would produce an empty dict on both sides and pass
-    a weaker assertion.
-    """
+    """Only mixture rows write router-score auxiliary entries, identically on both sides."""
     assert_aux_entries_are(F, {"lm.layers.1.mlp.router.scores_full"})
 
 
 def test_the_correction_bias_steers_the_selection_on_both_sides_identically(capsys):
-    """The row this family has that no other ported model does, isolated.
-
-    ``e_score_correction_bias`` is added to the sigmoid scores to CHOOSE the top-k and is then
-    discarded: the probabilities that reach the combine are the unbiased ones. It is a parameter on
-    the incumbent and a synced buffer on the component, so this is the one tensor the two tiers hold
-    in different halves of the model -- and the assertion is that the choice it makes is the same.
-
-    Proved by MOVING it: a bias that pushed one expert from unselected to selected changes the
-    output on both sides in the same way, and a component that had dropped the bias (or added it to
-    the returned probabilities rather than to the selection) would stop matching here while every
-    shape stayed right. The last assertion checks the bias actually changed the routing, so the
-    case cannot pass by making no difference at all.
+    """Correction bias changes expert selection while the selected probabilities use unbiased
+    scores.
     """
     hf = F.tiny_hf()
     left, right = F.incumbent(hf), F.component(hf)
@@ -114,16 +89,8 @@ def test_the_correction_bias_steers_the_selection_on_both_sides_identically(caps
 
 
 def test_the_rotary_lane_order_is_the_checkpoint_s_and_swapping_it_changes_the_bits(capsys):
-    """GLM's sharpest edge, isolated: the released config does not state the lane order.
-
-    The importer supplies ``interleaved`` (the native default), and the mixer gathers even and odd
-    lanes into rotate-half coordinates before rotating. The two orders read the SAME BYTES and
-    produce different numbers, so nothing but this value distinguishes a correct model from one
-    that generates incoherently -- and the assertion is that the difference is real, measured on the
-    operands this model actually produces, rather than asserted in prose.
-
-    The neox arm is built by constructing a mixer with the other lane order and running it on the
-    same inputs. It is NOT a claim that either is right; it is the size of the mistake.
+    """The checkpoint uses adjacent real/imaginary lanes; changing that order must change output
+    bits.
     """
     hf = F.tiny_hf()
     right = F.component(hf)
@@ -146,7 +113,7 @@ def test_the_rotary_lane_order_is_the_checkpoint_s_and_swapping_it_changes_the_b
         right(right.embed_input_ids(ids), F.sequence())
     q_gathered, _ = seen["operands"]
 
-    # The same tensor WITHOUT the interleave gather is what a ``neox`` checkpoint would hand in.
+    # The same tensor without the interleave gather is what a ``neox`` checkpoint would hand in.
     q_raw = q_gathered.unflatten(-1, (2, -1)).transpose(-1, -2).flatten(-2)  # the gather, inverted
     assert torch.equal(F.bits(q_raw.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)), F.bits(q_gathered))
     differing = int((F.bits(q_raw) != F.bits(q_gathered)).sum())

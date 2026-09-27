@@ -1,15 +1,6 @@
-"""The mla_sm90 relation suite: every relation is a function ``(backend, cfg) -> Outcome``.
-
-Bitwise relations compare raw bits (integer views). Each relation records the evidence that its
-hazard actually occurred (``witness``); a relation whose witness is missing FAILS as vacuous rather
-than passing. Numerical relations compare against ``reference.py`` with the tolerances in
-``TOLERANCES`` (see tests/README.md for how they were measured).
-
-The central relation is ``logprob_contract`` (DESIGN.md "One program for every row"): a row's bits
-are a function of its logical position and KV only. Relations that a backend cannot express (FlashMLA
-takes one query length per call; SEG, overrides and the trainer op exist only in mla_sm90) record
-per-check skips; a relation with no runnable check is ``n/a``.
-"""
+"""MLA relations compare raw bits and require a witness for each exercised hazard.
+Numerical checks use reference.py and measured TOLERANCES; unsupported checks are skipped,
+and a relation with no runnable checks is n/a."""
 
 from __future__ import annotations
 
@@ -21,13 +12,11 @@ from typing import Callable
 
 import torch
 
-from ._harness import (
+from isoexec.ops.attention.mla_sm90.tests._harness import (
     LATENT, PAGE, SCALE, WIDTH, Backend, Diff, Unsupported, assemble, bit_diff, decode, full, make_request, Slice,
 )
 
-# ------------------------------------------------------------------------------------------------
 # configuration and outcome
-# ------------------------------------------------------------------------------------------------
 
 
 @dataclasses.dataclass
@@ -109,9 +98,7 @@ def rows_of(batch, i, res):
     return out[s:e], (lse[s:e] if lse is not None else None)
 
 
-# ------------------------------------------------------------------------------------------------
 # request pools
-# ------------------------------------------------------------------------------------------------
 
 
 def _companions(cfg, k, n, base_seed, lengths=None):
@@ -147,9 +134,7 @@ def _mixed_slices(cfg, uniform_k=None):
             _tail(r_gen, 70), full(r_short), full(r_one)]
 
 
-# ------------------------------------------------------------------------------------------------
 # forward bitwise relations
-# ------------------------------------------------------------------------------------------------
 
 
 def rel_batch_composition(rec: Rec, cfg: Config):
@@ -409,7 +394,7 @@ def rel_degenerate_shapes(rec: Rec, cfg: Config):
     dev = "cuda"
 
     def empty_batch(B, used):
-        from ._harness import Batch
+        from isoexec.ops.attention.mla_sm90.tests._harness import Batch
 
         return Batch(q=torch.zeros(0, h, WIDTH, device=dev, dtype=torch.bfloat16),
                      kv_cache=torch.zeros(4, PAGE, 1, WIDTH, device=dev, dtype=torch.bfloat16),
@@ -451,7 +436,7 @@ def rel_degenerate_shapes(rec: Rec, cfg: Config):
     # vLLM profiling: max batch of 1-token rows over page 0 of an all-zero cache, and a big dummy prefill.
     try:
         B = 256
-        from ._harness import Batch
+        from isoexec.ops.attention.mla_sm90.tests._harness import Batch
 
         pb = Batch(q=torch.randn(B, h, WIDTH, device=dev).to(torch.bfloat16),
                    kv_cache=torch.zeros(2, PAGE, 1, WIDTH, device=dev, dtype=torch.bfloat16),
@@ -497,8 +482,8 @@ def _logprob_weights(cfg, seed):
 
 
 def _engine_request(raw, wk, tag):
-    from ...mla_absorbed import absorb_query
-    from ._harness import Request
+    from isoexec.ops.attention.mla_absorbed import absorb_query
+    from isoexec.ops.attention.mla_sm90.tests._harness import Request
 
     q = torch.cat((absorb_query(raw[0], wk), raw[1]), dim=-1).contiguous()
     return Request(torch.cat((raw[2], raw[3]), dim=-1).contiguous(), q, tag)
@@ -517,7 +502,7 @@ def rel_logprob_contract(rec: Rec, cfg: Config):
     uniform and random), multi-turn layouts (a prefix prefilled, extended by decode, re-presented inside a
     later and longer prefill), and the trainer op (unabsorbed 256-dim rows vs engine fwd + unabsorb_output).
     Rows reach 9 segments."""
-    from ...mla_absorbed import unabsorb_output
+    from isoexec.ops.attention.mla_absorbed import unabsorb_output
 
     S = cfg.seg
     L = 8 * S + 77
@@ -648,7 +633,7 @@ def rel_logprob_contract(rec: Rec, cfg: Config):
     if rec.backend.seg_tokens != cfg.seg:
         rec.skip("trainer", "backend SEG differs from cfg.seg")
         return
-    from ..ops import mla_sm90_attention
+    from isoexec.ops.attention.mla_sm90.ops import mla_sm90_attention
 
     eng_y = unabsorb_output(F_out, wv)
     dec_y = unabsorb_output(torch.cat(outs), wv)
@@ -706,7 +691,7 @@ def rel_cuda_graph(rec: Rec, cfg: Config):
         rec.o.status = "n/a"
         rec.o.notes.append("needs a plan-capable backend (mla_sm90)")
         return
-    from ..ops import kernel_fwd, kernel_plan
+    from isoexec.ops.attention.mla_sm90.ops import kernel_fwd, kernel_plan
     h, B, k = cfg.heads, 8, 2
     max_k = 4 * cfg.seg + 100
     mb = (max_k + PAGE - 1) // PAGE
@@ -764,17 +749,11 @@ def rel_cuda_graph(rec: Rec, cfg: Config):
         rec.cmp_rows(f"replay{step}:graph vs eager", (got[0][keep], got[1][keep]), (eager[0][keep], eager[1][keep]))
 
 
-# ------------------------------------------------------------------------------------------------
 # numerical relations
-# ------------------------------------------------------------------------------------------------
 
-#: Declared tolerances, chosen by measurement (tests/README.md "Tolerances" has the numbers):
-#: * out: max |out - ref| / max|V| over non-empty rows. Measured on the same inputs (unit and peaky
-#:   queries, borders to 4*SEG+65): FlashMLA HEAD 1.36e-3 (same leaf arithmetic, bf16 P), FA3 2.79e-3.
-#:   Tolerance 5e-3 (~1.8x the worst incumbent, ~3.7x FlashMLA).
-#: * lse: max |lse - ref| absolute. Measured FlashMLA 1.03e-5, FA3 2.28e-5. Tolerance 1e-4.
-#: * op: y relative 1e-2 (bf16 out 1.6e-3 plus bf16 projections); bf16 operand grads 2.5e-2, the
-#:   bound ops/attention/tests/test_mla_absorbed_cpu.py already applies to the unabsorbed-FA3 hybrid backward.
+# Measured tolerance margins are documented in tests/README.md under "Tolerances".
+# Output error is normalized by max|V|; LSE error is absolute. Operator and gradient
+# bounds include bf16 projection rounding and match the unabsorbed-FA3 backward gate.
 TOLERANCES = {
     "out_abs_over_vmax": 5.0e-3,
     "lse_abs": 1.0e-4,
@@ -784,7 +763,7 @@ TOLERANCES = {
 
 
 def _fwd_errors(batch, res, ref):
-    from ..reference import mla_reference_fwd  # noqa: F401  (import check)
+    from isoexec.ops.attention.mla_sm90.reference import mla_reference_fwd  # noqa: F401  (import check)
 
     out, lse = res
     r_out, r_lse = ref
@@ -805,7 +784,7 @@ def _fwd_errors(batch, res, ref):
 
 
 def rel_fwd_vs_reference(rec: Rec, cfg: Config):
-    from ..reference import mla_reference_fwd
+    from isoexec.ops.attention.mla_sm90.reference import mla_reference_fwd
 
     worst = {}
     for dist, qs in (("unit", 1.0), ("peaky", 3.0)):
@@ -839,9 +818,7 @@ def _judge(rec, metric, worst, tol_key):
                             "" if ok else f"measured {worst[metric]:.3e}"))
 
 
-# ------------------------------------------------------------------------------------------------
 # op-level relations (ops.attention.mla_sm90_attention)
-# ------------------------------------------------------------------------------------------------
 
 
 def _op_inputs(cfg, lens, seed, nope=192, v=256):
@@ -856,7 +833,7 @@ def _op_inputs(cfg, lens, seed, nope=192, v=256):
 
 
 def _op_run(cfg, tensors, lens, grad):
-    from ..ops import mla_sm90_attention
+    from isoexec.ops.attention.mla_sm90.ops import mla_sm90_attention
 
     leaves = [t.detach().clone().requires_grad_(True) for t in tensors]
     y = mla_sm90_attention(*leaves, seq_lens=lens, scale=SCALE, seg_tokens=cfg.seg)
@@ -900,7 +877,7 @@ def rel_op_vs_reference(rec: Rec, cfg: Config):
         rec.o.status = "n/a"
         rec.o.notes.append("needs mla_sm90 fwd and the FA3 backward")
         return
-    from ..reference import reference_attention
+    from isoexec.ops.attention.mla_sm90.reference import reference_attention
 
     S = cfg.seg
     lens = [S + 77, 64, 2 * S + 5]
@@ -922,9 +899,7 @@ def rel_op_vs_reference(rec: Rec, cfg: Config):
             rec.o.diffs.append(Diff(k, ok, (), 0 if ok else 1, "" if ok else f"{v:.3e}"))
 
 
-# ------------------------------------------------------------------------------------------------
 # registry of relations and runner
-# ------------------------------------------------------------------------------------------------
 
 RELATIONS: dict[str, Callable] = {
     "logprob_contract": rel_logprob_contract,
@@ -977,6 +952,6 @@ def run_relation(name: str, backend: Backend, cfg: Config) -> Outcome:
 
 
 def bits(t):
-    from ._harness import bits as _b
+    from isoexec.ops.attention.mla_sm90.tests._harness import bits as _b
 
     return _b(t)

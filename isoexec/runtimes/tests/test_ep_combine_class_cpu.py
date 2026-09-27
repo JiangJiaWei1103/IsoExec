@@ -1,19 +1,5 @@
-"""``shard()``'s expert-parallel invariance gate, and the fact that it is LIVE.
-
-What EP invariance rests on is that a token's ``k`` expert contributions are folded over ascending
-GLOBAL expert ids in an fp32 accumulator with one narrowing at the end. Move the order or narrow the
-accumulator and the same weights produce different bits at a different expert layout -- which is the
-whole divergence the EP proof exists to exclude.
-
-That fact has a name: twin class ``moe.combine.korder_fp32``, whose members are the impls of
-``moe.combine`` proved bitwise-equal under exactly it, and whose battery ``core/registry.TWIN_PROOFS``
-points at. ``validate_placement`` now checks MEMBERSHIP of that class.
-
-It used to compare two pins, ``order`` and ``accum``, against the family constants. Both comparisons
-were DEAD: the eager host stopped writing those pins and ``ops/moe/moe_sm90/spec.py`` declares
-neither an input, so ``cpins.get(key, DEFAULT)`` returned the default on every table any host
-assembles and neither branch could be reached. A gate nobody can trip is not a gate, so the last
-test here is the one that matters most -- it trips it.
+"""Check expert-parallel admission against the registry's qualified combine twin class. Negative
+controls ensure unsupported implementations are rejected.
 """
 
 from __future__ import annotations
@@ -26,10 +12,10 @@ from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
 
-#: A process-group handle sentinel. Nothing here runs a collective; ``ep>1`` only has to CARRY one.
+#: A process-group handle sentinel. Nothing here runs a collective; ``ep>1`` only has to carry one.
 GROUP = object()
 
-#: The ONE spelling of the EP fold movement, which ``make_ep_combine`` records as a pin.
+#: The one spelling of the EP fold movement, which ``make_ep_combine`` records as a pin.
 from isoexec.nn.moe import EP_FOLD as _EP_FOLD  # noqa: E402
 from isoexec.tests.incumbent import shard as incumbent_shard
 from isoexec.tests.incumbent import table as incumbent_table
@@ -40,25 +26,8 @@ ACCELERATOR = "sm90"
 
 @pytest.fixture(autouse=True)
 def _reference_norms(monkeypatch):
-    """Pin the non-accelerator arch while this file builds ``trainer_op_table``.
-
-    The gate under test is arch-independent: ``moe.combine`` is bound by
-    ``runtimes/eager/host.py`` and by nothing else -- ``ops/moe/moe_sm90/integration.bind`` rebinds
-    ``moe.expert_mlp`` and touches no combine -- so the impl id ``validate_placement`` judges is
-    ``pik_leaf_tree`` on either arch. What IS arch-dependent is an unrelated neighbour:
-    ``trainer_op_table`` ends with ``bind_arch_impls``, and on ``sm90`` that reaches
-    ``norms_sm90.bind``, which has no forward for the 32-wide GDN value head this synthetic fixture
-    carries and refuses the whole table before the combine is ever looked at. That refusal is a
-    fixture-versus-kernel-recipe mismatch, not a fact about EP invariance, and without this pin it
-    would decide whether this file runs at all on the 8xH100 node.
-
-    The pin is ``ops/_dispatch.ARCH``, the ONE attribute ``_dispatch.selected`` reads, and the same
-    seam ``isoexec/nn/tests/conftest.py`` and ``runtimes/eager/tests/test_leaf_plan_pins_cpu.py``
-    use. It does not SILENCE the accelerator refusal:
-    :func:`test_the_only_arch_dependence_is_the_norm_recipe_and_it_is_not_the_combine` asserts, at
-    ``sm90``, both that the refusal is the norm-width one and that the combine binding reaching the
-    gate is unchanged -- so the day ``norms_sm90`` grows a 32-wide forward, that test fails and
-    points back here to take the pin out.
+    """Pin reference norms so the tiny 32-wide fixture can build. A separate accelerator case
+    verifies that the norm-width refusal is independent of the combine admission gate.
     """
     from isoexec.core.arch import NON_ACCELERATOR_ARCH
     from isoexec.ops import _dispatch
@@ -94,7 +63,7 @@ def _with_combine(table: OpTable, impl_id: str) -> OpTable:
 
 
 def test_the_class_is_read_off_the_registry_and_is_not_empty():
-    """Membership is a DECLARATION, not a list in ``runtimes/``: an impl joins by saying so in its
+    """Membership is a declaration, not a list in ``runtimes/``: an impl joins by saying so in its
     family's ``spec.py``. An empty class refuses outright rather than admitting everything."""
     members = P.combine_twin_members()
     assert "pik_leaf_tree" in members, sorted(members)
@@ -111,7 +80,7 @@ def test_the_shipped_trainer_combine_is_a_member_so_expert_parallelism_is_admitt
 
 def test_a_non_member_impl_refuses_and_the_message_names_the_class():
     """The refusal this gate exists for. ``ref.k_order_combine`` is ``ops/reference.py``'s
-    plain-torch combine: no ``spec.py`` declares it, so it is a class of ONE and nothing has proved
+    plain-torch combine: no ``spec.py`` declares it, so it is a class of one and nothing has proved
     it equal to the kernel whose name it echoes. At ``ep=1`` it is a perfectly good reference; at
     ``ep>1`` admitting it would be a bitwise claim nobody made."""
     impl = reference_table()[P.COMBINE].impl_id
@@ -143,7 +112,7 @@ def test_the_gate_is_reachable_which_its_predecessor_was_not():
 
     The pins the old check read -- ``order`` and ``accum`` -- are written by no host and declared by
     no impl, so the comparison always compared a default against itself. Asserting their absence
-    beside a refusal that DOES fire is what makes "this gate is live" a test rather than a claim.
+    beside a refusal that does fire is what makes "this gate is live" a test rather than a claim.
     """
     table = _table()
     assert set(table[P.COMBINE].pins) & {"order", "accum"} == set(), "the pins the dead check read"
@@ -153,14 +122,8 @@ def test_the_gate_is_reachable_which_its_predecessor_was_not():
 
 
 def test_the_only_arch_dependence_is_the_norm_recipe_and_it_is_not_the_combine(monkeypatch):
-    """The other half of the folder pin: what ``sm90`` actually changes, stated rather than hidden.
-
-    Two claims, because either alone would let the pin drift into a silencer. First, at the live
-    arch of this node the shipped table refuses for the NORM recipe -- ``norms_sm90`` has no forward
-    for the synthetic fixture's 32-wide GDN value head -- which is the reason the fixture above
-    exists and has nothing to do with expert parallelism. Second, the combine binding the gate reads
-    is the eager host's own on that arch too: no ``sm90`` package rebinds ``moe.combine``, so the
-    pin removes the norm refusal and changes no input to the gate.
+    """At SM90, verify the tiny norm width is unsupported while the combine binding used by the
+    gate is unchanged.
     """
     from isoexec.ops import _dispatch
 
@@ -172,10 +135,7 @@ def test_the_only_arch_dependence_is_the_norm_recipe_and_it_is_not_the_combine(m
     with pytest.raises(ValueError, match=r"norms_sm90 .* no forward for widths \[32\]"):
         trainer_op_table(tiny_configs()["tiny_moe"])
 
-    # The combine is not part of what the arch selects. ``moe`` is the one family whose op ids
-    # include it, so its sm90 package is the one that could rebind it; it rebinds the expert region
-    # and hands the combine back untouched. The entry the gate reads is therefore the eager host's
-    # on both arches, and the pin above changes no input to the gate.
+    # Architecture selection changes the expert kernel, not the combine binding under test.
     cfg = tiny_configs()["tiny_moe"]
     entries = {P.COMBINE: pinned_combine, "moe.expert_mlp": _reference_expert_mlp()}
     from isoexec.tests.incumbent.op_adapters import bind_moe_sm90
@@ -191,21 +151,11 @@ if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
 
 
-# ---- the EP wrapper's impl id: read off what was selected, never invented ------------------------
 
 
 def test_the_ep_wrapper_keeps_the_impl_id_it_wrapped():
-    """``make_ep_combine`` must not re-label its base.
-
-    It used to stamp the literal ``"pik_leaf_tree_ep_owner_fold"`` -- the SM90 kernel's registered
-    id -- whatever it wrapped, which is the false-equal the ``nn`` tier's Finding 1 was about: a
-    host whose ``moe.combine`` is the plain-torch reference digests under the accelerator's id, and
-    a CPU peer at EP=2 then reads byte-equal to an SM90 peer running different arithmetic. An impl
-    id is READ OFF the selected package; "the wrapper moved bytes" is a fact about the placement
-    and belongs in a pin.
-
-    Written against a base that is NOT the SM90 id on purpose: under the old literal this case
-    passed vacuously, because the stamp happened to equal what the base already said.
+    """Wrap a deliberately non-SM90 base and require its original identity, with EP movement
+    recorded separately.
     """
     xp = P.expert_parallel(_placement(ep=2))
     base = OpBinding(lambda *a, **k: None, "ref.k_order_combine", pins={"accum": "fp32"})

@@ -1,17 +1,5 @@
-"""Who computes the convolution, and who says so.
-
-``docs/nn-component-api.md`` section 10: ``subsumes`` is a per-SITE property, not a per-component
-one. The engine's GDN core absorbs ``conv.short`` because it is the thing holding the paged conv
-window; the trainer's core does not. One declaration cannot be true of both hosts, so the component
-never declares it -- it reads the resolution's own ``owns`` and settles the ``conv`` slot from that.
-
-These tests pin the three consequences: the trainer's core claims the l2 norm and the gating and
-leaves the convolution a stage of its own; an attached engine core that claims the convolution takes
-the slot out of the composition and the forward stops calling it; and a core that claims NEITHER of
-the two in-kernel stages is refused rather than left with two ops nobody owns.
-
-``chunk_size`` is here too, because it is the same kind of statement: the cpr chunk length belongs
-to the callable that uses it, so the component's call convention has no place to put one.
+"""Check binding-specific GDN ownership of l2 normalization, gating and optional convolution. Core
+attachment settles convolution, and chunk length remains a kernel-owned constant.
 """
 
 from __future__ import annotations
@@ -27,7 +15,7 @@ from isoexec.nn.component import PlacementError
 from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
 
-from . import _gdn_fixtures as F
+from isoexec.nn.tests import _gdn_fixtures as F
 
 CU_SEQLENS = (0, 4, 9)
 
@@ -59,7 +47,6 @@ def _sequence():
     return make_sequence_context(pos, cu, max_q=max(b - a for a, b in itertools.pairwise(CU_SEQLENS)))
 
 
-# -- the trainer: the core owns the two in-kernel stages and nothing else -------------------------
 
 
 def test_a_trainer_core_owns_l2norm_and_gating_and_leaves_the_conv_its_own_stage():
@@ -80,7 +67,6 @@ def test_the_core_call_convention_carries_no_chunk_length():
     assert not hasattr(gdn, "chunk_size")
 
 
-# -- the engine: both slots wait, and attach_core settles them ------------------------------------
 
 
 def test_an_engine_leaves_the_core_and_the_conv_for_attach_core():
@@ -144,16 +130,10 @@ def test_attach_core_before_placement_is_refused_by_name():
         gdn.attach_core(_fake_core({op: "x" for op in TRAINER_CORE_OPS}))
 
 
-# -- and the forward follows the slot, not the side -----------------------------------------------
 
 
 def test_the_forward_skips_the_convolution_exactly_when_the_core_owns_it():
-    """The slot IS the record: an Unbound conv is what "the core computes it" looks like at runtime.
-
-    With the conv owned, q reaches the core as the raw ``[T, hk, dk]`` column view of the one GEMM;
-    with it bound, the same shape arrives having gone through the conv. The difference the test can
-    see is whether the bound conv was called at all.
-    """
+    """The bound core's ownership determines whether forward calls a separate convolution."""
     calls: list[tuple[int, ...]] = []
     for owns_conv in (True, False):
         gdn = _placed("engine")

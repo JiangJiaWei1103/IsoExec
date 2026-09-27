@@ -1,21 +1,6 @@
-"""PROOF 4 (L0, CPU): ``nn.GDN.apply_placement`` derives the geometry the sharder derives.
-
-The component now owns the arithmetic ``runtimes/parallel.py::_set_local_dims`` performs for a GDN
-row, and the refusal ``_refuse_context_parallel_rows`` performs for one. This file pins both
-against their incumbents over a matrix of degrees and ranks, including the two cases the move exists
-for: ``value_heads != key_heads``, where the two head counts narrow at different degrees, and
-``tp > key_heads``, where they cannot narrow at all.
-
-What ``tp > key_heads`` means depends on the SIDE, and that is the whole reason the arithmetic
-belongs to the kind. Softmax attention below its kv granule SPLITS the k/v weight on a trainer and
-reassembles whole heads with ``kv_gather``. A GDN row has no gather seam, so there is nothing that
-could put a head back together, and ``below_units_policy("trainer", "gdn")`` is ``refuse`` -- which
-``shard_plan`` enforces before ``_set_local_dims`` ever runs, which is why the sharder's local-dims
-pass can use the replicate form unconditionally and the component cannot. An ENGINE holds no
-gradients, replicates the head outright, and both tiers answer 1.
-
-It lives under ``runtimes/`` rather than ``nn/`` because it is a comparison ACROSS the tier edge and
-``nn -> runtimes`` is forbidden (``checks/lint.py``). The side that may import both is this one.
+"""Compare component and incumbent GDN placement geometry across degrees and ranks. Unequal head
+counts and below-granule cases must agree: trainers refuse incomplete heads, while engines
+replicate them.
 """
 
 from __future__ import annotations
@@ -73,7 +58,7 @@ def _below_granule(spec, tp):
 def test_local_head_counts_and_channel_widths_agree(hk, hv, tp, side):
     spec = _spec(hk, hv)
     if side == "trainer" and _below_granule(spec, tp):
-        # Not a geometry on this side: ``shard_plan`` refuses the WEIGHT plan before the sharder's
+        # Not a geometry on this side: ``shard_plan`` refuses the weight plan before the sharder's
         # local-dims pass runs, so there is no incumbent answer to compare. See the refusal test.
         pytest.skip("a trainer below the GDN granule is a refusal, not a geometry")
     for rank in range(tp):
@@ -100,7 +85,7 @@ def test_a_trainer_below_the_granule_is_refused_on_both_tiers(hk, hv, tp):
     """GDN has no gather seam, so the plan is refused rather than split -- on both sides of the move.
 
     ``shard_plan`` is the incumbent's refusal point (via ``below_units_policy``), and it refuses the
-    WEIGHT plan; the component refuses the same placement before it derives any geometry. Two
+    weight plan; the component refuses the same placement before it derives any geometry. Two
     refusals, one reason.
     """
     spec = _spec(hk, hv)
@@ -133,25 +118,8 @@ def test_both_tiers_refuse_the_same_impossible_degrees(hk, hv, tp):
 
 
 def test_context_parallelism_is_refused_on_both_tiers_and_the_two_tiers_refuse_DIFFERENTLY():
-    """``cp=2`` cuts one request's tokens across ranks; the recurrence and the conv halo cross it.
-
-    Both tiers refuse a GDN row for the same reason, and both now hold the same ADMISSION behind it:
-    the component tier emits ``collectives.cp_gather`` in front of a softmax core the way the Stack
-    does (``nn/_seams.py::cp_attention``), so "CP is for dense softmax attention" is a promise each
-    of them keeps. What is still different is WHERE the refusal is decided, and that difference is a
-    finding rather than a drift.
-
-    The incumbent folds over the LAYER TABLE, before anything is built, and names a ROW INDEX -- the
-    only handle a config has. This tier asks the KIND, on ``Component``, at the moment the walk
-    reaches it, and names the SITE, which is the same information under the name the walk already
-    has; a kind with a reason of its own adds it (``Component.NO_CONTEXT_PARALLEL``). The
-    consequence of that placement is what makes it worth keeping: the rule lives on the contract, so
-    a kind written after attention grew its seam still fails closed instead of inheriting a silence.
-
-    What this case used to record, and no longer can, is that the tier refused EVERY kind including
-    the one CP is qualified for -- a dense cp=2 placement once succeeded and resolved byte-identically
-    to cp=1. ``nn/tests/test_context_parallel_refusal_cpu.py`` now holds the other side of that: the
-    dense row is placed, and its resolution names the gather.
+    """Both tiers reject CP across GDN recurrence and convolution halos. The schema path names a
+    row index; component placement names its site.
     """
     spec = _spec(4, 8)
     cfg, placement = F.config(spec), F.placement(1, 0, side="trainer", cp=2)
@@ -162,7 +130,7 @@ def test_context_parallelism_is_refused_on_both_tiers_and_the_two_tiers_refuse_D
     for message in (str(incumbent.value), str(component.value)):
         assert "context parallelism (cp=2)" in message
         assert "conv halo cross" in message  # the kind's own reason, on both tiers
-    # The incumbent judges a CONFIG and can only point at a row; the tier judges the KIND it reached.
+    # The incumbent judges a CONFIG and can only point at a row; the tier judges the kind it reached.
     assert "dense softmax-attention models only" in str(incumbent.value)
     assert "row 0 is GDN" in str(incumbent.value)
     assert "states no context-parallel form" in str(component.value)
@@ -180,7 +148,7 @@ def test_context_parallelism_is_refused_before_any_geometry_is_derived():
 
 
 def test_apply_placement_refuses_re_entry():
-    """The transform is applied ONCE. A second pass would halve already-derived geometry again."""
+    """The transform is applied once. A second pass would halve already-derived geometry again."""
     gdn = _component(_spec(4, 8), F.placement(2, 0))
     with pytest.raises(PlacementError, match="already ran"):
         gdn.apply_placement(F.placement(2, 0), site=F.SITE, op_table=ImplementationTable(mode='reference'))

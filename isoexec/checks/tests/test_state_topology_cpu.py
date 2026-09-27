@@ -12,8 +12,8 @@ from isoexec.checks.handshake import state_for
 from isoexec.nn import RMSNorm, place
 from isoexec.ops.table import OpTable
 
-from ._trees import placement
-from .test_topology_cpu import vllm
+from isoexec.checks.tests._trees import placement
+from isoexec.checks.tests.test_topology_cpu import vllm
 
 
 def _mpu(*, tp=2, etp=1, ep=1):
@@ -121,7 +121,7 @@ def test_state_for_checks_other_host_placements_too(monkeypatch, host, sources):
 
 
 def test_state_for_keeps_the_live_group_for_host_owned_pipeline_census(monkeypatch):
-    from .test_site_identity_cpu import _pipeline
+    from isoexec.checks.tests.test_site_identity_cpu import _pipeline
 
     local, snapshot, live, _ = _pipeline(monkeypatch)
     monkeypatch.setattr("isoexec.checks.toolchain.toolchain_fingerprint", lambda **kwargs: {})

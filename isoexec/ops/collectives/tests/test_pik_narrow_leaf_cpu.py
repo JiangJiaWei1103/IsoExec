@@ -1,36 +1,5 @@
-"""CPU guarantees for pik's NARROW-LEAF admission -- the zero-trip k-loop class of bug.
-
-Every pik leaf-tree kernel (``_leaf_partial_kernel`` in gemm.py, and the ``fused``/``split`` kernels
-codegen.py emits from the same ``_configs``/``_prune`` pair) walks one leaf with
-
-    for _ in range(LEAF_K // BLOCK_K)
-
-which is a FLOOR. If BLOCK_K > LEAF_K the loop runs ZERO times and the kernel stores its untouched
-zero accumulator: a GEMM that returns exact zeros, silently, at full speed -- and, because
-``_bench_schedules`` picks by wall clock, a kernel that computes nothing WINS the bench and is then
-cached to disk. The invariant that stands between a narrow leaf and that outcome is ``BLOCK_K | LEAF_K``,
-which ``_prune`` enforces for the arch's autotune space but which its fail-open fallback config used to
-violate (a hard-coded BLOCK_K=32 returned whenever the space had no divisor -- i.e. for every
-LEAF_K < 32, since both arch spaces start at BLOCK_K=64).
-
-What can be pinned without a GPU is the ADMISSION ALGEBRA, which is the entire fix:
-
-  1. ``_prune`` never returns a config violating ``BLOCK_K | LEAF_K``, over both shipped arch spaces
-     and every leaf width a ReductionPlan can produce.
-  2. ``_fallback_config`` RAISES rather than returning an illegal config when no legal BLOCK_K exists.
-  3. ``_sched_candidates`` offers no Triton schedule at a leaf ``triton_leaf_ok`` refuses, and
-     ``_bench_schedules``' empty-result fallback stays inside the candidate list.
-  4. ``autotune_cache._cfg_legal`` drops a disk entry written by an older pruner (a tuning cache is
-     replayed WITHOUT re-running ``early_config_prune``, so a poisoned entry is otherwise permanent).
-
-The bits of every shape that already had a legal BLOCK_K are untouched by construction: for
-LEAF_K >= 64 the arch space itself supplies divisors and the fallback never fires, and at LEAF_K == 32
-the repaired fallback returns the SAME (64, 64, 32) config it always did.
-
-Run (CPU only):
-    uv run --isolated --extra dev python -m pytest \
-        isoexec/ops/collectives/tests/test_pik_narrow_leaf_cpu.py -q
-"""
+"""Require legal narrow-leaf schedules with BLOCK_K dividing LEAF_K, including cached and fallback configs.
+A larger BLOCK_K makes the floor-divided reduction loop execute zero times, so unsupported Triton leaves must refuse."""
 
 from __future__ import annotations
 
@@ -66,15 +35,8 @@ def _mod(name: str):
 
 
 def _inject_cublas(monkeypatch, module):
-    """Point pik's cuBLAS binding at a stand-in, whatever has already been imported.
-
-    ``gemm.py`` reaches its binding with ``from . import cublas``, which reads the ``pik`` package's
-    ATTRIBUTE and only falls back to ``sys.modules`` when that attribute is missing. Replacing the
-    ``sys.modules`` entry alone is therefore a no-op as soon as anything in the session has really
-    imported ``pik.cublas`` -- another test module earlier in the same pytest run is enough -- and the
-    test then measures the host's real cuBLAS availability instead of the one it asked for. Bind both,
-    so the stand-in decides regardless of import order.
-    """
+    """Replace both sys.modules and the pik package attribute with the cuBLAS stand-in.
+    Package-relative imports can read an existing attribute without consulting sys.modules."""
     monkeypatch.setitem(sys.modules, "pik.cublas", module)
     pik = sys.modules.get("pik")
     if pik is not None:
@@ -175,17 +137,7 @@ def test_autotune_cache_drops_entries_an_older_pruner_wrote():
     assert ac._cfg_legal((1, 2), {"kwargs": {}, "num_warps": 4, "num_stages": 3})
 
 
-# The schedule picker's correctness cross-check (`_admit_schedules`).
-#
-# The zero-trip k-loop above is only half the story. The other half is WHY it survived: `_bench_schedules`
-# ranked candidates by wall clock and nothing else, and a kernel that computes nothing is the fastest
-# kernel there is -- so the broken schedule won every bench, deterministically, and was then cached to
-# disk. `_try_smallm` has had an on-device bit-compare admission since it landed and could not have
-# shipped this bug; the picker had no equivalent. These cases pin the equivalent.
-#
-# They run on CPU by monkeypatching `_dispatch`, which is the only thing in the admission that needs a
-# GPU. What is under test is the admission ALGEBRA -- who is compared against whom, who is dropped, what
-# happens when nobody agrees -- not any kernel.
+# CPU stubs test schedule admission so a fast but incorrect zero-trip kernel cannot win tuning.
 
 torch = pytest.importorskip("torch")
 
@@ -378,12 +330,7 @@ def test_schedule_reuse_isolated_by_device_and_leaf_plan(gemm, monkeypatch):
     assert timed == expected
 
 
-# The autotune cache's read filter.
-#
-# A tuning cache is replayed WITHOUT re-running `early_config_prune`, so a config written by an older,
-# buggier pruner is served forever. `_cfg_legal` is the predicate that refuses one; these cases pin that
-# it is applied where the file ENTERS the process (so no reader can miss it), that it is the pruner's
-# whole admission rather than only its divisibility half, and that a repaired file is written back.
+# Disk configs bypass early_config_prune; validate the complete admission rule on cache load and repair stale entries.
 
 
 def _fresh_cache(tmp_path, monkeypatch, payload):

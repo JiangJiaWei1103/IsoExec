@@ -16,10 +16,7 @@ FAMILY = {"moe.route_score", "moe.route_mechanics", "moe.expert_mlp", "moe.combi
 def test_standalone_declarations():
     reg = Registry.from_impls(IMPLS)
     assert set(reg.ops) == FAMILY
-    # No arch-bearing op id. The three `moe_sm90.fc*` GEMMs this package ships are reached through
-    # `moe.expert_mlp`, whose `inputs` carry the leaf plan, leaf dtype and activation their callers
-    # supply; a second declaration under an arch-named op would restate the kernel, and nothing
-    # binds it, so it would be a claim no digest could ever hold a host to.
+    # Expert GEMMs are covered by moe.expert_mlp with its leaf-plan, dtype and activation inputs.
     assert not {op for op in reg.ops if op.startswith("moe_sm90.")}
     # The family's impls carry the twin classes check 2 sees the host asymmetry through, so they are
     # NOT required to be classes of one.

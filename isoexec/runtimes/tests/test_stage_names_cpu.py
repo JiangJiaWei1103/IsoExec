@@ -61,7 +61,7 @@ def test_decoder_row_namespaces_answers_the_same_through_either_tier_door():
     through_config = decoder_row_namespaces(SimpleNamespace(cfg=cfg))
     assert through_config == ("lm.layers.0", "lm.layers.1", "lm.layers.2", "lm.layers.3")
     # The component door: a family config under `cfg` answers nothing, and the `plan_facts` record
-    # `shard_component` took of the WHOLE tree does. Row kinds arrive unordered; row ORDER is what
+    # `shard_component` took of the whole tree does. Row kinds arrive unordered; row order is what
     # `other_stage_prefixes` indexes, so it is restored here and asserted.
     facts = PlanFacts(
         table={},

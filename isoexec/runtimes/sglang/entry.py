@@ -1,22 +1,5 @@
-"""``EntryClass`` for SGLang's external-model-package loader (design 04 section 4 item 1).
-
-SGLang resolves a checkpoint's architecture through ``srt/models/registry.py``: it imports EVERY
-module of ``SGLANG_EXTERNAL_MODEL_PACKAGE`` and collects each module's ``EntryClass``, keying it by
-the CLASS NAME. The class name is therefore the architecture string, and this module is the only one
-in the package that defines ``EntryClass`` -- everything else must import side-effect-free (A20).
-
-The architecture strings are the SAME ones the vLLM host registers
-(``runtimes/vllm/registration.py``: one name per CAPABILITY TUPLE, derived from the canonical
-``ModelConfig``'s own records), so a checkpoint maps to one arch string regardless of which engine
-hosts it. They are put on the checkpoint's config with ``--json-model-override-args``, which SGLang
-``setattr``s onto the ``hf_config``; because SGLang's hybrid-GDN detection keys on the config CLASS
-(``configs/hybrid_arch.py::hybrid_gdn_config`` -> ``isinstance(cfg, Qwen3_5MoeConfig)``) and NOT on
-the architecture name, replacing the name keeps the linear-attention memory pools, the hybrid
-scheduler and the KV-cache configurator intact while routing model construction to us.
-
-``_engine_kwargs_for_model`` is the one place the deployment posture lives: every ``auto`` this
-host refuses (``install.install_refusals``) is pinned here, so a gate that builds its kwargs through
-this function is admissible by construction and a deployment that does not is refused loudly.
+"""Explicit SGLang model registration and deployment kwargs. Entry class names route engine
+construction while retaining the checkpoint config class needed for hybrid scheduling.
 """
 
 from __future__ import annotations
@@ -25,16 +8,16 @@ import json
 import logging
 import os
 
-from ...schema import ModelConfig, RunConfig
-from ..vllm.registration import (
+from isoexec.schema import ModelConfig, RunConfig
+from isoexec.runtimes.vllm.registration import (
     ModelCapabilities,
     arch_name_for,
     capabilities_for_config,
 )
-from . import attn_backend as sgl_attn_backend
-from . import install as sgl_install
-from . import weights
-from .wrapper import UnifiedModelSGLangWrapper
+from isoexec.runtimes.sglang import attn_backend as sgl_attn_backend
+from isoexec.runtimes.sglang import install as sgl_install
+from isoexec.runtimes.sglang import weights
+from isoexec.runtimes.sglang.wrapper import UnifiedModelSGLangWrapper
 
 logger = logging.getLogger(__name__)
 
@@ -45,38 +28,17 @@ SGLANG_EXTERNAL_MODEL_PACKAGE = "isoexec.runtimes.sglang"
 MODEL_PATH_KEY = "isoexec_model_path"
 RUN_CONFIG_KEY = "isoexec_run_config"
 
-#: The MODEL a deployment asks for: the model folder whose ``Model`` and ``import_hf`` this engine
-#: builds its ``isoexec.nn`` model from. Absent is REFUSED at install
-#: it is ROUTED from the checkpoint (``models.component_folder_for``) and this key only has to
-#: agree: there is no second model tier behind it.
-#:
-#: The same declaration vLLM takes as ``additional_config["isoexec"]["component_model"]``
-#: (``runtimes/vllm/registration.COMPONENT_MODEL_KEY``), through THIS host's own door. SGLang hands a model class only
-#: ``config`` and ``quant_config``, so every deployment fact this host reads travels on the config as
-#: a json-model-override key -- which is how ``isoexec_model_path`` and ``isoexec_run_config`` already
-#: arrive, and this is the third of them, not a new mechanism.
-#:
-#: It names a FOLDER and not a boolean for the reason the vLLM key does: ``models/__init__.py``
-#: routes a checkpoint to the folder whose ``config.py`` imports it, and that routing names the
-#: incumbent ``ModelConfig`` folder rather than the model one. Nothing here resolves a folder from
-#: the checkpoint, so a deployment either names one or is refused.
+# Optional model-folder override; routing comes from the raw checkpoint and the value must agree.
 COMPONENT_MODEL_KEY = "isoexec_component_model"
 
-#: The pinned request-slot bound (M7-S6). ``ServerArgs.max_running_requests=None`` is an ``auto``: the
-#: KV-cache configurator derives the bound from free memory and carves a mamba pool this host never
-#: uses. It is also the number the wrapper sizes the cpr GDN state pools from
-#: (``wrapper._state_capacity``), and a pool sized from a guess is a pool that can disagree with the
-#: live ``req_to_token_pool``. 256 is exactly the guess ``_state_capacity`` used to make, so a caller
-#: that pins nothing keeps today's capacity -- now stated on the ServerArgs, where the engine sees it too.
+# Pin request capacity before model load so CPR pools and the engine use one bound.
 MAX_RUNNING_REQUESTS_DEFAULT = 256
 
 DENSE_ARCH = arch_name_for(ModelCapabilities(is_hybrid=False, supports_mrope=True))
 HYBRID_ARCH = arch_name_for(ModelCapabilities(is_hybrid=True, supports_mrope=True))
 
 
-# ======================================================================================================
-# the entry classes -- the class NAME is the architecture string SGLang dispatches on
-# ======================================================================================================
+# the entry classes -- the class name is the architecture string SGLang dispatches on
 
 
 def _named(name: str, base=UnifiedModelSGLangWrapper):
@@ -99,9 +61,7 @@ def arch_for(cfg: ModelConfig) -> str:
     return arch_name_for(capabilities_for_config(cfg))
 
 
-# ======================================================================================================
 # the deployment posture
-# ======================================================================================================
 
 
 def json_model_override_args(
@@ -109,17 +69,16 @@ def json_model_override_args(
     model_path: str,
     run_config: RunConfig | None = None,
 ) -> dict:
-    """The ``--json-model-override-args`` payload: our architecture, the checkpoint path the wrapper
-    builds from, ``language_model_only`` (the tiny/production checkpoints carry a ``vision_config``, and a
-    text-only host must not have SGLang wire an image processor or mrope rows onto the batch -- the flag
-    goes on the CONFIG, not on ServerArgs, whose ``--language-model-only`` is an allowlist of one
-    architecture), and the RunConfig when the caller pins one."""
+    """Build model overrides carrying the architecture, checkpoint path, text-only flag and
+    optional RunConfig. language_model_only belongs on the HF config so SGLang does not attach
+    vision preprocessing.
+    """
     out: dict = {
         "architectures": [arch_for(cfg)],
         "language_model_only": True,
         MODEL_PATH_KEY: os.path.abspath(model_path),
     }
-    from ...schema import MLA
+    from isoexec.schema import MLA
     if any(isinstance(m, MLA) for m, _ in cfg.layers):
         # SGLang derives its native MLA pool geometry from the source architecture
         # membership. Our verified class remains first and owns execution.
@@ -138,14 +97,8 @@ def _engine_kwargs_for_model(
     model_path: str,
     run_config: RunConfig | None = None,
 ) -> dict:
-    """Mutate/return ``sglang.Engine`` kwargs for the unified-model host.
-
-    Every knob ``install.install_refusals`` insists on is pinned here (and the one it insists stays UNSET
-    -- ``rl_on_policy_target`` -- is left alone): deterministic inference on, OUR registered attention
-    backend (M7-S1: ``attn_backend.BACKEND_NAME``, which writes the KV through SGLang's pool seam and
-    runs the pinned trainer kernel over it -- the deployment and the kernel are now the same object,
-    where before the host rode an ``fa3`` deployment whose kernel it never called), the pytorch sampler,
-    the MoE/GEMM ``auto``s named, radix cache and chunked prefill off, eager only, TP-only topology.
+    """Set engine kwargs required by the IsoExec deployment contract, including the registered
+    attention backend. Leave rl_on_policy_target unset.
     """
     kwargs.setdefault("max_running_requests", MAX_RUNNING_REQUESTS_DEFAULT)
     kwargs.setdefault("model_path", model_path)
@@ -154,20 +107,15 @@ def _engine_kwargs_for_model(
         json_model_override_args(cfg, model_path, run_config)
     )
     kwargs["enable_deterministic_inference"] = True
-    # rl_on_policy_target is deliberately NOT set (M7-S3). Any value makes SGLang's sampler compute the
+    # rl_on_policy_target is deliberately not set (M7-S3). Any value makes SGLang's sampler compute the
     # returned logprobs as log_softmax(logits.bfloat16().div(T).bfloat16()) (sampler.py:186-193); unset +
     # deterministic keeps the fp32 divide (:220) and the rowinv log_softmax the trainer runs (:230-234).
     kwargs["attention_backend"] = sgl_attn_backend.BACKEND_NAME
     kwargs["sampling_backend"] = "pytorch"
     kwargs["moe_runner_backend"] = "triton"
     kwargs["bf16_gemm_backend"] = "torch"
-    # M7-S8: prefix reuse is decided by the MODEL, not by the host. An attention-only config
-    # (full_attention_interval=1, no GDN rows) resumes from a cached prefix in the paged varlen kernel
-    # by construction, so the radix cache and chunked prefill are admitted for it; any GDN row and both
-    # stay off, because the cpr chain cannot resume a prefix it did not scan and SGLang's own mamba
-    # prefix reuse rides an int8 checkpoint pool whose rounding is not this host's.
-    # `setdefault` on the admitted side only: a caller may leave them off, but may not turn them ON
-    # where the model refuses them.
+    # Only attention-only models admit cached prefixes and chunked prefill.
+    # GDN cannot resume unscanned prefixes; callers may disable admitted features.
     if sgl_install._has_gdn_rows(cfg) is not False:
         # Includes "unknown" (a config-shaped stand-in rather than the canonical ModelConfig): the
         # posture a caller cannot justify is the refusing one.
@@ -177,32 +125,17 @@ def _engine_kwargs_for_model(
         kwargs.setdefault("disable_radix_cache", False)
         kwargs.setdefault("chunked_prefill_size", -1)
         if not kwargs["disable_radix_cache"]:
-            # SGLang picks the hybrid KV configurator off the config CLASS (`Qwen3_5Config`), not off
-            # the layer types, so an attention-only checkpoint still gets a mamba pool sized -- and
-            # `_handle_max_mamba_cache` has exactly two branches that survive a model with no linear
-            # rows: an explicit `max_mamba_cache_size`, or `disable_radix_cache` + a pinned
-            # `max_running_requests`. Turning the radix cache ON takes the second one away, and the
-            # auto branch asserts `stage_per_req > 0` -- zero, because there is no mamba state to
-            # size. Pin the value the radix-off branch would have derived; this host never reads that
-            # pool either way.
+            # Hybrid config classes allocate a mamba pool even without linear rows.
+            # Pin its size when radix caching removes the max_running_requests fallback.
             kwargs.setdefault("max_mamba_cache_size", kwargs["max_running_requests"])
-    # CAPTURE (design 04 section 3.2 decision 5; M7-S1 part 3). Off by DEFAULT, not by refusal: a
-    # caller who wants decode CUDA graphs passes `disable_cuda_graph=False` and gets the whole posture
-    # pinned around it. The posture is stated in full because SGLang's own defaults are not this
-    # host's: the decode phase captures whole graphs (`full`, no compilation between the contracted op
-    # bindings and the GPU) and the prefill phase captures NOTHING (upstream's CUDA default there is
-    # `breakable`, which would turn a second, unmeasured capture path on the moment the boolean
-    # flips). `install_refusals` refuses any other combination, so these are pins, not preferences.
+    # Capture defaults off. When requested, admit full decode graphs and no prefill
+    # capture; pin both phases rather than inheriting upstream defaults.
     kwargs.setdefault("disable_cuda_graph", True)
     if not kwargs["disable_cuda_graph"]:
         kwargs["cuda_graph_backend_decode"] = sgl_install.CAPTURE_DECODE_BACKEND
         kwargs["cuda_graph_backend_prefill"] = sgl_install.CAPTURE_PREFILL_BACKEND
-    # The padding posture was pinned before capture landed and is unchanged by it:
-    # SGLang does NOT zero the padded input_ids (decode_cuda_graph_runner.py, "Padded tokens aren't read,
-    # so skip zeroing") and DOES zero the padded req_pool_indices (cuda_graph_buffer_registry.py:535). A
-    # padded decode row would therefore embed stale token ids and write its cpr GDN state into request
-    # SLOT 0 -- a live request's state. This model reads input_ids (the embedding, and HASH routing
-    # declares it a side input), so padding is not harmless for it the way it is for SGLang's own models.
+    # Disable padding: SGLang leaves padded input_ids stale and maps padded requests
+    # to slot zero, which could overwrite a live CPR request.
     kwargs["disable_cuda_graph_padding"] = True
     kwargs.setdefault("max_running_requests", MAX_RUNNING_REQUESTS_DEFAULT)
     kwargs["dtype"] = "bfloat16"
@@ -212,7 +145,7 @@ def _engine_kwargs_for_model(
         # spawned workers. The released config is a Qwen2Config subclass with
         # one MTP metadata field; execution still resolves to our verified class.
         kwargs.setdefault("trust_remote_code", True)
-    from ...schema import MLA
+    from isoexec.schema import MLA
     has_mla = any(isinstance(m, MLA) for m, _ in cfg.layers)
     kwargs["page_size"] = 16 if has_mla else 1
     if has_mla:
@@ -230,19 +163,9 @@ class RegistrationError(RuntimeError):
 
 
 def assert_registered(model_registry=None) -> dict:
-    """Assert ``ModelRegistry.models[arch] is`` our entry class, for both architecture strings.
-
-    This is the whole reason the function exists (SGLang audit 2026-09-05, build-step 1). SGLang's
-    ``import_model_classes`` (``srt/models/registry.py:92-127``) imports every module of the external
-    package under ``strict=False`` and **swallows** any exception with a ``logger.warning``; the arch
-    then simply is not in ``ModelRegistry.models``, and ``_normalize_archs`` (``:61-76``) quietly
-    appends ``TransformersForCausalLM`` as a fallback. So a typo, a missing dependency or a circular
-    import inside this package does not raise -- it silently serves the checkpoint on the HF
-    Transformers backend, whose numerics are nobody's contract. An identity check is also what catches
-    the package being importable under two names (a second copy on ``sys.path``): the registry would
-    hold a DIFFERENT class object with the same name.
-
-    Returns ``{arch: "registered"}``. Raises ``RegistrationError`` naming the real import error.
+    """Verify registry entries are the expected class objects and return registration status. Raise
+    RegistrationError with import diagnostics rather than allowing SGLang's fallback model to
+    hide a failed registration.
     """
     if model_registry is None:
         # Imported here, never at module scope: the import is what runs
@@ -293,23 +216,15 @@ def _import_error() -> BaseException | None:
 
 
 def _register_model_to_sglang(environ: dict | None = None, *, verify: bool = True) -> str:
-    """Point SGLang's registry at this package. Must run BEFORE ``sglang.srt.models.registry`` is
-    imported (the module-level ``ModelRegistry.register(external_pkg)`` reads the env once), which is
-    why the verification lives here: setting the variable and checking that it took are one step.
-
-    ``verify=False`` is for callers that only want the environment stamped (a launcher that will not
-    import sglang in this process); it leaves the silent-HF-fallback hole open, so it is never the
-    default.
+    """Set the external-model package before SGLang imports its registry, then verify registration.
+    ``verify=False`` only stamps the launcher environment.
     """
     env = os.environ if environ is None else environ
     env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = SGLANG_EXTERNAL_MODEL_PACKAGE
     if verify:
         assert_registered()
-        # The attention backend, in THIS process: ServerArgs resolution reads
-        # DETERMINISTIC_ATTENTION_BACKEND_CHOICES (and raises for a name outside it) and
-        # RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND (and silently turns the radix cache off for a
-        # name outside it) before any scheduler process exists. The scheduler process installs it again
-        # from the wrapper's __init__, which is where ATTENTION_BACKENDS is actually read.
+        # Register in the launcher before ServerArgs checks backend allowlists.
+        # The wrapper repeats registration in the scheduler process.
         sgl_attn_backend.install_attention_backend()
     return SGLANG_EXTERNAL_MODEL_PACKAGE
 

@@ -1,10 +1,5 @@
-"""Real gloo TP/EP sources: local EP streams equal full-stream receiver installs byte for byte.
-
-THE FOURTEEN CASES SHARE ONE 4-RANK WORLD, built once by a module-scoped fixture rather than
-respawned per case. Each case still runs in a real distributed group; only the four cold process
-starts are shared. The workers agree after every case and stop together, because a case that fails
-mid-collective leaves the ranks out of step and every later case would then report a timeout
-instead of the first real failure.
+"""Compare local EP and full-stream receiver installs using a shared four-rank gloo group. Workers
+stop together after any failure to avoid cascading collective timeouts.
 """
 
 from dataclasses import replace
@@ -30,8 +25,8 @@ from isoexec.tests.incumbent import shard as incumbent_shard
 
 WORLD = 4
 
-#: name -> (src_tp, src_ep, dst_tp, dst_ep, rank -> destination rank). The name says what the
-#: pairing is here to state, so a failure names the claim rather than five integers.
+# name -> (src_tp, src_ep, dst_tp, dst_ep, rank -> destination rank). The name says what the
+# pairing is here to state, so a failure names the claim rather than five integers.
 PAIRINGS = {
     "some-sources-need-remote-experts": (2, 4, 1, 2, (0, 1, 0, 1)),
     "aligned": (2, 4, 2, 4, (0, 1, 2, 3)),
@@ -42,9 +37,7 @@ PAIRINGS = {
     "only-some-tp-peers-need-a-different-shard": (2, 4, 2, 4, (0, 3, 2, 1)),
 }
 
-#: ``ipc-buckets`` runs the stream through the real bounded bucketizer with a world collective
-#: between yields, which is where a production IPC sender sits; materializing the whole list first
-#: misses hangs.
+# Exercise bucketization between collectives; materializing the stream first would miss hangs.
 CASES = tuple(
     (f"{name}-{layout}", params, interleave)
     for name, params in PAIRINGS.items()

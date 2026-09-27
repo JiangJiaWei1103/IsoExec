@@ -8,9 +8,9 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from ...schema import ModelConfig, RunConfig
-from ..parallel import ShardError, placement_spec_of, shard_component
-from ..sharded import (
+from isoexec.schema import ModelConfig, RunConfig
+from isoexec.runtimes.parallel import ShardError, placement_spec_of, shard_component
+from isoexec.runtimes.sharded import (
     ShardedHostError,
     ShardedOutput,
     ShardedUnifiedModel,
@@ -42,23 +42,14 @@ def _check_storage_options(reshard_after_forward, cpu_offload):
 
 
 class _TiedStages(nn.Module):
-    """The embedding and the head as ONE storage group, when the checkpoint ties them.
-
-    A tie is one ``nn.Parameter`` under two names, so two groups would each all-gather the same
-    bytes and each reduce a partial gradient for them. Holding both components here registers the
-    tensor once (``parameters()`` is identity-deduplicated) and puts both calls behind one group's
-    unshard.
-
-    Both calls go through the components' own methods -- ``Embedding.forward`` and
-    ``LMHead.head_output`` -- rather than through callables lifted off the model, because the seams
-    those methods apply (the head's ``tp_copy``, whose backward sums the partial ``dx`` over the TP
-    group) live in the slots ``nn.place`` filled and nowhere a host can reach them separately.
+    """Hold embedding and head in one storage group so their shared parameter is gathered and
+    reduced once. Calls use component methods to retain placement seams.
     """
 
     def __init__(self, embed: nn.Module, head: nn.Module):
         super().__init__()
         self.embed = embed
-        self.head = head  # the SAME Parameter, registered under this module's second name
+        self.head = head  # the same Parameter, registered under this module's second name
 
     def forward(self, value, *, head: bool):
         return self.head.head_output(value) if head else self.embed(value)
@@ -126,7 +117,7 @@ class FSDPUnifiedModel(ShardedUnifiedModel):
 
     def stream_weights(self, *, dst, synced_buffers, full_provider=None):
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-        from ...sync.weights import extract_weights
+        from isoexec.sync.weights import extract_weights
 
         canonical = {id(p): name for name, p in self.unified.named_parameters()}
         owners = {}
@@ -173,8 +164,8 @@ class FSDPUnifiedModel(ShardedUnifiedModel):
 
 def apply_fsdp(model, mesh, *, reshard_after_forward=True, mp_policy=None, cpu_offload=False):
     from torch.distributed.fsdp import CPUOffload, FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy
-    from ...ops.mm.packed_proj import release_to_storage_owner as release_projections
-    from ...ops.moe import release_to_storage_owner as release_experts
+    from isoexec.ops.mm.packed_proj import release_to_storage_owner as release_projections
+    from isoexec.ops.moe import release_to_storage_owner as release_experts
 
     _check_storage_options(reshard_after_forward, cpu_offload)
     if model.mesh is not None:
@@ -278,13 +269,8 @@ def _build_fsdp_model(
     component_model: nn.Module,
     op_table=None,
 ):
-    """mesh -> ``Placement`` -> ``shard_component(placement)`` -> per-layer FSDP -> the host module.
-
-    ``component_model`` is the model: an UNPLACED, meta-constructed ``isoexec.nn`` tree a model
-    folder ships, which the caller builds from the checkpoint's own config
-    (``models.build_component_model``). ``cfg`` beside it is the CARRIER ``ModelConfig`` -- the
-    published precision variant resolves against it and a scoring caller reads its vocabulary off
-    it -- and is not a second statement of what the model is.
+    """Derive placement from the mesh, shard and load the meta component model, then apply classic
+    FSDP storage groups. ``cfg`` supplies schema metadata for precision and scoring.
     """
     FSDPUnifiedModel.validate_recompute_span(recompute_span)
     _check_storage_options(reshard_after_forward, cpu_offload)
@@ -303,9 +289,9 @@ def _build_fsdp_model(
         raise FsdpInstallError("RunConfig.capture_regime/backward_tier: classic FSDP requires none/eager")
     if run_config.placement != placement_spec_of(placement):
         raise FsdpInstallError("RunConfig.placement: differs from device_mesh")
-    # Taken of the WHOLE meta tree, before `shard_component` places it: placement prunes the experts
+    # Taken of the whole meta tree, before `shard_component` places it: placement prunes the experts
     # other EP ranks own, so a snapshot read afterwards would describe this rank's model.
-    from ...checks.config import config_snapshot as _snapshot
+    from isoexec.checks.config import config_snapshot as _snapshot
 
     config_snapshot = _snapshot(component_model)
     try:
@@ -322,8 +308,8 @@ def _build_fsdp_model(
         model, device_mesh, reshard_after_forward=reshard_after_forward, mp_policy=mp_policy, cpu_offload=cpu_offload
     )
     broadcast_buffers(model)
-    from ...checks.handshake import attach, state_for
-    from ...models import precision_for
+    from isoexec.checks.handshake import attach, state_for
+    from isoexec.models import precision_for
 
     attach(
         model,

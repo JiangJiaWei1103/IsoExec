@@ -113,11 +113,7 @@ def test_p2p_scatter_reads_owned_peer_slices(monkeypatch, rank, wire):
 
 
 def _worker(rank: int, results, port: int):
-    # The port is chosen by the PARENT and handed down, never a constant. A pinned 29537 made two
-    # `pytest isoexec -k cpu` runs on one host rendezvous into each other's world: the second
-    # world's ranks join the first's, nobody reaches four, and every rank sits in the gloo
-    # handshake until the join below gives up -- 180s of gate, then a bare exit code. Observed on
-    # this box; it is also how a run leaves orphaned worker processes behind for hours.
+    # The parent chooses the rendezvous port to avoid joining another concurrent test's process group.
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group("gloo", rank=rank, world_size=_WORLD)

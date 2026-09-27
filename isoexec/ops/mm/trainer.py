@@ -1,15 +1,5 @@
-"""The trainer's ``mm``: the installed batch-invariant GEMM, and the id read off what installed.
-
-:func:`mm_impl_id` is the pattern the whole resolver tier is built on. The two ``mm`` impls are not
-twins -- the pinned cuBLASLt provider is admitted per (K, N) shape on a per-machine self-check, so
-"cuBLASLt here, Triton there" is a real bit divergence -- and which of them serves is therefore not
-something a caller supplies but something the PROCESS installed. So the id is read back off the
-installed object rather than written down beside it: a literal can drift from what runs, and a
-readback cannot.
-
-Moved here verbatim from ``runtimes/eager/host.py``; see ``ops/norms/eager.py`` for why. The one
-line that changed is the function-local import of the vendored kernel, which is now a sibling.
-"""
+"""Trainer GEMM dispatch and identity readback from the installed provider.
+Recorded bindings pin that provider object so later installs cannot silently change their arithmetic."""
 
 from __future__ import annotations
 
@@ -18,7 +8,7 @@ import torch
 
 def _mm():
     """Return the vendored batch-invariant matrix multiplication implementation."""
-    from . import mm_batch_invariant as V
+    from isoexec.ops.mm import mm_batch_invariant as V
 
     return V
 
@@ -60,32 +50,13 @@ def mm_impl_id() -> str:
         return "triton_batch_invariant"
 
 
-#: ``[(the provider object :func:`pin_recorded_impl` read an id off, that id)]``, or empty.
-#:
-#: A list of at most one, holding the LAST record taken, because that is the one a forward can still
-#: belong to: a plan-only walk that resolved ``mm`` before the install is superseded by the
-#: resolution that placed the model this process actually runs.
+# The latest recorded (provider object, impl ID); later placement supersedes earlier plan-only resolution.
 _RECORDED: list[tuple[object, str]] = []
 
 
 def pin_recorded_impl() -> str:
-    """The id for a RECORD, pinned to the provider object it was read off.
-
-    A readback is only as honest as the moment it is taken, and :func:`mm_trainer` dispatches
-    through the vendored ``matmul_persistent`` when it is CALLED -- so an id read before
-    ``install_mm_cublaslt`` names ``triton_batch_invariant`` for a callable that will go on to reach
-    the pinned cuBLASLt provider. The two impls are deliberately NOT twins (the provider is admitted
-    per (K, N) shape on a per-machine self-check, so "cuBLASLt here, Triton there" is a real bit
-    divergence rather than a member swap), so such a record digests EQUAL to a Triton peer while the
-    bits differ -- which is the one thing a record may never do.
-
-    Refusing to answer until the install has run would be the wrong shape: whether one will run is
-    not something this module can know, and the honest states -- the flag off, the install already
-    done, the self-check permanently declined -- are the common ones. So the id is ANSWERED and
-    PINNED, and the divergence is caught where it becomes real, at the first GEMM whose provider is
-    not the one the record names. That is the same readback done twice with an ``is`` between it,
-    which is what the resolver tier means by an id that cannot drift from what runs.
-    """
+    """Read the installed implementation ID and pin its provider object for the record.
+    Resolution may precede installation; the first GEMM refuses if the provider has changed since that record."""
     provider = _mm().matmul_persistent
     impl = mm_impl_id()
     _RECORDED[:] = [(provider, impl)]

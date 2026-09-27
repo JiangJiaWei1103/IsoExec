@@ -1,12 +1,6 @@
-"""Backward of ``mla_sm90_attention`` (trainer only; numerical, not deterministic).
-
-The absorbed forward (``mla_sm90_fwd``) attends with ``q = [W_uk^T q_nope | q_pe]`` over ``[c | k_pe]`` and
-values ``c``, then projects ``y = W_uv out``. Mathematically this is ordinary causal MHA on the per-head
-basis ``Q = [q_nope | q_pe]``, ``K = [W_uk c | k_pe]``, ``V = W_uv c`` (256 wide), with output ``y`` and the
-same logsumexp. The backward decompresses K and V with cuBLAS bmm, runs FA3's varlen backward on them,
-fed the forward's own ``y`` and ``lse`` (no forward recompute; ``deterministic=False``), and forms the
-leaf gradients with cuBLAS bmm. Measurements and the alternatives that lost: ``DESIGN.md`` (Backward program).
-"""
+"""Numerical backward for absorbed MLA using FA3 varlen backward on decompressed per-head Q/K/V.
+It consumes the forward's y and lse without recomputation, then forms projection gradients with cuBLAS BMM;
+backward is not deterministic."""
 
 from __future__ import annotations
 

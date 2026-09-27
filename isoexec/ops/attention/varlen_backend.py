@@ -20,8 +20,8 @@ from vllm.v1.attention.backends.flash_attn import (
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
-from .paged_kv import split_paged_kv_cache
-from .spec import FA_VERSION, FLASH_IMPL, NUM_SPLITS
+from isoexec.ops.attention.paged_kv import split_paged_kv_cache
+from isoexec.ops.attention.spec import FA_VERSION, FLASH_IMPL, NUM_SPLITS
 
 try:
     from vllm.compilation.breakable_cudagraph import eager_break_during_capture

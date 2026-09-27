@@ -1,27 +1,5 @@
-"""The vec element-to-thread layout must not move a single element's value DAG.
-
-``codegen._ar_core(vec=N)`` reshapes the SAME BLOCK of elements as (BLOCK//N, N) so each thread
-owns N contiguous elements and Triton can emit 128-bit accesses (measured -2.2 us on the
-production two-shot push; see the ISOEXEC_PIK_AR_VEC flags entry). That is a claim about
-LAYOUT ONLY: which thread computes an element moves; the element set, each element's load
-sources, the tree association and the single rounding must not.
-
-WHAT IS PINNED HERE, at TTIR -- before any scheduling pass, the same altitude as the
-owner-combine DAG proof (test_owner_combine_fused_cpu.py) and for the same reason: machine-code
-order is scheduler noise, TTIR data flow is the expression. From each compiled kernel we take
-every float store's value expression, canonicalised through its whole SSA chain, and reduce it
-to its OPERATION SKELETON: the prefix sequence of {arith.addf, arith.truncf, ARG<in_i>} tokens.
-Binary ops in prefix order identify the tree uniquely, so skeleton equality pins association,
-peer operand order and rounding -- while the addresses (which legitimately differ between
-layouts: that is the whole point) are excluded. The controls below establish the skeleton is
-not vacuous: a permuted tree and an inserted add must both move it.
-
-The live half of the obligation -- int bit-pattern equality on real operands, per shape --
-is ``allreduce._vec_admit`` and the GPU battery; this file is the structural half.
-
-Run (CPU only, needs a Triton with the NVIDIA backend importable):
-    /mnt/local_store/venvs/skyrl-isoexec/bin/python -m pytest <thisfile> -q
-"""
+"""Check that vectorized all-reduce preserves each stored value's TTIR operation tree, peer order and rounding.
+Permuted-tree and inserted-add controls must change the extracted signature; live bitwise checks run in _vec_admit."""
 
 from __future__ import annotations
 
@@ -186,15 +164,8 @@ def test_fused_templates_still_embed_the_default_core():
     assert core in CG._dw_fused_ar_tmpl(WORLD, True, False, True)
 
 
-# bf16 WIRE forms (in_bf16=True): the leaf-dtype contract's engine-side kernels.
-#
-# Under a bf16-leaf plan at TP == G, each rank's partial IS a leaf and crosses the wire in bf16
-# (ReductionPlan.leaf_dtype; ../LEAF_DTYPE.md). The reduce kernel must then evaluate EXACTLY
-#     tree( extf(leaf_0) ... extf(leaf_{c-1}) )  in fp32,  truncf'd once iff the root narrows
-# -- one exact upcast per peer, adds in fp32, at most one rounding. These tests pin that value
-# DAG at TTIR for the bf16-wire forms exactly as the fp32-wire tests above do, including that
-# the vec layout does not move it. (The live half is allreduce._vec_admit per shape, unchanged:
-# its admission key already carries the wire dtype string.)
+# BF16 wire leaves widen exactly once, fold in fp32, and narrow only if the root dtype requires it.
+# TTIR checks pin this expression across vector layouts; live _vec_admit also keys on wire dtype.
 
 
 @pytest.mark.parametrize("push,out_bf16", [(True, True), (True, False), (False, True), (False, False)])
@@ -204,10 +175,7 @@ def test_bf16_wire_vec4_value_dag_skeleton_equals_vec1(push, out_bf16):
     n_stores = WORLD if push else 1
     assert len(ref) == n_stores, f"expected {n_stores} float stores in the reference, got {len(ref)}"
     assert ref == got, "the vec layout changed a stored value's expression skeleton (bf16 wire)"
-    # The skeleton the bf16-leaf contract predicts, so equal cannot mean equally wrong:
-    # every peer leaf is upcast EXACTLY ONCE (extf, the exact bf16->fp32 embedding), the c-1
-    # adds run over the 8 peers in ascending order IN FP32, and the root is rounded at most
-    # once (truncf iff out_bf16) -- adds in fp32, single rounding point, no internal-node round.
+    # Require one exact upcast per peer, the fixed fp32 add tree and at most one root narrowing.
     args = [t for t in ref[0] if t.startswith("ARG")]
     assert args == [f"ARG<%in{i}>" for i in range(WORLD)], args
     assert sum(1 for t in ref[0] if t == "arith.extf") == WORLD

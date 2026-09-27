@@ -1,16 +1,4 @@
-"""L0: CHECK 1's digest for every shipped config, pinned in ``fixtures/digests.json``.
-
-``config_digest(cfg)`` is ``sha256(json.dumps(asdict(cfg), sort_keys=True))`` -- one projection over
-the WHOLE config, so a numerics-bearing field cannot be silently outside it. A change here is a
-handshake event: a trainer and an engine on different values refuse each other by name
-(``digests.config``), so re-pin only with an explicit ``# digest-bump:`` commit trailer carrying the
-old -> new pair per entry.
-
-ONE digest per entry, not three. Precision belongs to check 2, whose digest compares the other
-side's RESOLVED op table rather than a derivation both sides make from the same file
-(``checks/tests/test_execution_digest_cpu.py`` asserts that rotation); and the checkpoint dialect
-is a constant on every row of every model, which compared against itself is not a check.
-"""
+"""Pinned configuration digests in ``fixtures/digests.json``; precision belongs to execution identity. Re-pin only with a ``# digest-bump:`` commit trailer listing each old -> new entry."""
 
 import dataclasses
 import json

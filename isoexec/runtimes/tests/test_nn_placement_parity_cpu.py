@@ -1,15 +1,5 @@
-"""PROOF 3 (L0, CPU): ``nn.Attention.apply_placement`` derives the geometry the sharder derives.
-
-The component now owns the arithmetic ``runtimes/parallel.py::_set_local_dims`` and
-``_install_kv_gather`` perform today, because it is the one thing that knows both halves of the
-fact: its own ``kv_heads``, and the side whose below-units policy decides what happens underneath
-them. This file pins the two against each other over a matrix that includes the case the move
-exists for -- ``tp > kv_heads``, where a TRAINER splits the k/v WEIGHT below the head and
-``kv_gather`` puts the head back together, so the local ACTIVATION heads are whole heads even though
-the weight shard is a fraction of one.
-
-It lives under ``runtimes/`` rather than ``nn/`` because it is a comparison ACROSS the tier edge and
-``nn -> runtimes`` is forbidden (``checks/lint.py``). The side that may import both is this one.
+"""Compare attention placement geometry across degrees and ranks, including trainer KV weight
+fractions reconstructed into whole activation heads.
 """
 
 from __future__ import annotations
@@ -80,7 +70,7 @@ def test_the_split_below_units_case_is_actually_in_the_matrix():
     assert any(tp > kv for _, kv, tp in GEOMETRIES)
     row = F.spec(heads=4, kv_heads=2)
     attn = _component(row, F.placement(4, 0, side="trainer"))
-    # The WEIGHT shard is half a head; the ACTIVATION the core sees is one WHOLE head.
+    # The weight shard is half a head; the activation the core sees is one whole head.
     plan = P.shard_plan(F.config(row), F.placement(4, 0, side="trainer"))
     assert plan[f"{F.SITE}.k"].local_shape == (F.KV_HEADS * F.HEAD_DIM // 4, F.HIDDEN)
     assert attn.kv_heads_local == 1
@@ -104,7 +94,7 @@ def test_both_tiers_refuse_the_same_impossible_placements(heads, kv_heads, tp):
 
 
 def test_apply_placement_refuses_re_entry():
-    """The transform is applied ONCE. A second pass would halve already-derived geometry again."""
+    """The transform is applied once. A second pass would halve already-derived geometry again."""
     attn = _component(F.spec(), F.placement(2, 0))
     with pytest.raises(PlacementError, match="already ran"):
         attn.apply_placement(F.placement(2, 0), site=F.SITE, op_table=ImplementationTable(mode='reference'))

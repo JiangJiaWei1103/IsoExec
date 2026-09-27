@@ -1,8 +1,6 @@
-"""PROOF 4 (L0, CPU): building this model on meta imports no kernel, initializes no CUDA, and
-triggers no arch selection.
-
-The driver, and why the proof exists at all, is
-:mod:`isoexec.models.tests._ported_purity`. This file is the probes it runs against MiMo.
+"""Subprocess checks that MiMo-7B meta construction imports no kernels, initializes no CUDA and
+performs no architecture selection. Placement is checked separately through the shared purity
+driver.
 """
 
 from __future__ import annotations
@@ -15,7 +13,7 @@ from isoexec.models.tests._ported_purity import (  # noqa: F401  (the cases this
     test_importing_the_package_constructs_nothing_and_touches_no_device,
 )
 
-from . import _fixtures as F
+from isoexec.models.mimo_7b.tests.components import _fixtures as F
 
 BUILD_PROBE = build_probe(
     f"""
@@ -44,7 +42,5 @@ print("AFTER:" + str("isoexec.core.arch" in sys.modules))
 print("PLACED:" + str(sum(1 for c in model.modules() if getattr(c, "site", None) is not None)))
 """
 
-#: 2 rows x (the block, its two norms, its mixer, its MLP), plus the embedding, the final norm and
-#: the head. MiMo declares an MTP head and holds none of it, so -- unlike Qwen3.5 -- there is no
-#: unexecuted subtree for the walk to skip and the placed count is every component in the tree.
+# 3 + 2 * 5 placed components; MiMo holds no MTP subtree.
 PLACEMENT_EXPECT = ("AFTER:True", "PLACED:13")

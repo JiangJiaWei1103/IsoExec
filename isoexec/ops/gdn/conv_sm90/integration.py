@@ -1,25 +1,11 @@
-"""Host adapters for the SM90 conv, selected by ``ops/_dispatch`` (arch ``sm90``).
-
-The recipe differs from the vendored vLLM Triton pair, so both hosts switch together. :func:`install`
-rebinds the module attributes every IsoExec call site resolves at call time
-(``ops.gdn.conv_sm90.vendored.causal_conv1d.causal_conv1d_fn/update`` for the engine's CprGDN, and
-``ops.gdn.gdn_sm90.gdn_ops.gdn_native_conv`` for the trainer binding ``host.conv_short_native``); it is
-idempotent and runs from the one per-process install point both runtimes reach,
-``runtimes/eager/host.install_trainer_kernels``.
-
-:func:`bind` is the table half. It retags ``conv.short`` to ``sm90_cuda_v1`` wherever that op id
-occurs: the trainer's standalone entry, and the value under ``conv.short`` in the engine
-``gdn.core`` binding's ``owns`` (the engine table has no standalone entry -- the state machine owns
-the conv, its window and the core). Both hosts then name the same conv impl for the same op, which
-is why the two views still hash equal; it used to be smuggled in by the two cores sharing a twin
-class that spanned four op ids.
-"""
+"""Adapters installing SM90 convolution at both trainer and engine call sites.
+The recipe differs from the vendored Triton pair, so both hosts must switch together; install() is idempotent."""
 
 from __future__ import annotations
 
 import torch
 
-from . import ops
+from isoexec.ops.gdn.conv_sm90 import ops
 
 _COUNTS = {"varlen": 0, "update": 0, "train": 0}
 _INSTALLED = {}
@@ -118,8 +104,8 @@ def install() -> bool:
     """Rebind IsoExec's conv call sites to the SM90 kernels. Idempotent; returns True once active."""
     if _INSTALLED:
         return True
-    from ..gdn_sm90 import gdn_ops
-    from .vendored import causal_conv1d as vendored
+    from isoexec.ops.gdn.gdn_sm90 import gdn_ops
+    from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as vendored
 
     _INSTALLED["fn"] = vendored.causal_conv1d_fn
     _INSTALLED["update"] = vendored.causal_conv1d_update
@@ -134,8 +120,8 @@ def install() -> bool:
 def uninstall() -> None:
     if not _INSTALLED:
         return
-    from ..gdn_sm90 import gdn_ops
-    from .vendored import causal_conv1d as vendored
+    from isoexec.ops.gdn.gdn_sm90 import gdn_ops
+    from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as vendored
 
     vendored.causal_conv1d_fn = _INSTALLED.pop("fn")
     vendored.causal_conv1d_update = _INSTALLED.pop("update")

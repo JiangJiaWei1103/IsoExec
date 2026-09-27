@@ -1,14 +1,5 @@
-"""PROOF 2 (L0, CPU): the composed model and ``common.Stack`` are BITWISE the same forward.
-
-The driver and the shared cases are :mod:`isoexec.models.tests._ported_parity`. What is this
-checkpoint's about the composition is the hybrid's choice of mixer per row and WHICH MLP each row
-runs -- the dense one, isolated in the last case below.
-
-This runs at the tiny DENSE geometry, and the reason is the one thing the 9B's real config cannot
-be: small. The shipped 32x4096 model is 9 billion parameters and no CPU comparison of it is
-possible; what the real config proves is what it CAN prove -- that the declared tensors and the
-checkpoint mapping are the incumbent's, on meta, in PROOF 1 and PROOF 3. What this file proves is
-the arithmetic of the composition, at four rows of the same architecture.
+"""Bitwise CPU parity between the composed Qwen3.5-9B model and the independent incumbent
+composition. The shared family importer selects dense MLPs and a sigmoid output gate.
 """
 
 from __future__ import annotations
@@ -24,10 +15,10 @@ from isoexec.models.tests._ported_parity import (  # noqa: F401  (the cases this
     test_the_bit_comparator_sees_what_allclose_cannot,
 )
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_9b.tests.components import _fixtures as F
 
 FIXTURES = F
-#: The gamma is held ZERO-CENTERED and the op runs ``(1 + w)``, so w = -1 is the exact zero gain.
+#: The gamma is held zero-CENTERED and the op runs ``(1 + w)``, so w = -1 is the exact zero gain.
 FLAT_GAMMA = -1.0
 LABEL = "the family Model at the 9B's config"
 
@@ -47,12 +38,8 @@ def test_the_parity_oracle_is_not_comparing_a_model_against_itself():
 
 
 def test_the_dense_mlp_is_the_stage_that_differs_and_it_is_bit_identical_on_its_own(capsys):
-    """The one sublayer this checkpoint runs and the base member does not, isolated.
-
-    The full-surface comparison above already covers it. This names it and checks the TENSOR the
-    row's second seam is handed, so a failure reads as "the dense MLP" instead of as "hidden
-    differs" -- and so the proof cannot be satisfied by a row whose MLP output happened to be
-    cancelled by a residual on both sides.
+    """Compare the dense MLP independently to isolate its projection, activation and fixed-tree
+    stages.
     """
     hf = F.tiny_hf()
     left, right = F.incumbent(hf), F.component(hf)

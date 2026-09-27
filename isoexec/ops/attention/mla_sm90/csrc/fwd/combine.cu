@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Derived from DeepSeek FlashMLA (csrc/kernels/smxx/decode/combine/combine.cu), Copyright (c) 2025 DeepSeek, MIT License.
 //
-// IsoExec mla_sm90 tree combine. FlashMLA merged normalized partials in split order with a global lse.
-// This kernel evaluates the canonical balanced tree over full-precision leaf states (O[512], L, M):
-//   level 0 merges adjacent pairs (0,1),(2,3),..., then pairs of pairs; a node without a partner is carried up
-//   verbatim, never added to an empty state. It is evaluated as a streaming binary counter (push leaf k, merge
-//   while the two top nodes have equal size; at the end fold the stack from the top), which performs exactly the
-//   merges of the canonical tree. Merge (a = lower segment index):
-//     M = max(a.M, b.M); sa = exp2f(a.M - M); sb = exp2f(b.M - M); O = a.O*sa + b.O*sb; L = a.L*sa + b.L*sb
-//   Root: L' = (L == 0 || L != L) ? 1 : L; out = (bf16)(O / L'); lse = logf(L') + M / log2(e).
-// Inputs are tree nodes published by the leaf workers: single segments, or aligned runs the workers folded in place
-// (node sizes node_size_at(k, n, size), params.h). The stream pushes nodes and merges while the two top nodes have
-// equal size, so it performs the remaining merges of the same tree.
-// The scalar tree (L, M) is evaluated first and publishes the merge scales; the O tree replays the identical
-// tree in two grouped stages (subtrees of S leaves in parallel lanes, then the upper levels).
+// Merge fp32 leaf states with the canonical adjacent-pair tree, carrying unpaired nodes unchanged.
+// A streaming binary counter merges equal-sized nodes, then folds the remaining stack from the top.
+// Scalar (L, M) merges publish scales that the grouped O tree replays.
+
+// For lower-index a: M=max(a.M,b.M), sa=exp2f(a.M-M), sb=exp2f(b.M-M);
+// O=a.O*sa+b.O*sb and L=a.L*sa+b.L*sb, without FMA contraction.
+// Root: L'=(L==0 || L!=L)?1:L; out=bf16(O/L'); lse=logf(L')+M/log2(e).
+// Inputs may be single leaves or aligned runs folded by workers (params.h node_size_at).
 #include <math_constants.h>
 #include <cuda_runtime_api.h>
 #include <cute/tensor.hpp>

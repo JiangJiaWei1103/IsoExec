@@ -1,34 +1,6 @@
-"""PROOF (L0, CPU): the SGLang engine on the COMPONENT tier folds to the trainer's composition.
-
-This is the SGLang half of the model-tier move, and its acceptance test is the same one the vLLM
-half was held to (``runtimes/vllm/tests/test_nn_engine_tier_cpu.py``): a trainer on ``isoexec.nn``
-and an SGLang engine on ``isoexec.nn`` must state the same composition, and state it
-for the right reason -- the same op ids, the same impl ids, the same declared inputs -- with the
-three-way diff printed rather than asserted away.
-
-WHY THIS FILE EXISTS BESIDE THE VLLM ONE RATHER THAN BEING PARAMETRIZED OVER BOTH
-
-Because what it proves is that THIS host's ``_bind`` installs that composition, and the two hosts
-bind through different objects: SGLang's core goes through ``RadixAttention`` into a registered
-attention backend, vLLM's through its own paged layer, and the two state layers key on different
-slot-id sources. A shared fixture would have to pick one host's helpers, and then the other host's
-port would be proven by a file that never calls it. So the helpers below are
-``runtimes/sglang/wrapper``'s own -- the same functions ``UnifiedModelSGLangWrapper._bind`` calls,
-with stand-in callables in place of the paged kernels -- and the LAST test subtracts this host's
-composition from the vLLM host's, which is the statement that the two engines agree and the one
-thing a single file could not have said.
-
-SGLANG ITSELF IS NOT IMPORTED HERE, and cannot be: ``sglang`` is absent from every venv on this
-node. That is exactly why this proof is written at the composition level. Everything it compares --
-which ops each side resolved, which impl each named, which inputs each recorded, what the head's two
-engine stages were filled with, what each core owns -- is decided by ``_bind``'s arguments and not by
-the engine behind them, so the port is provable here in full. What is NOT provable here is the live
-half: bitwise logprobs, the KV write seam, release/resume and the cpr pools. Those need a live
-SGLang worker.
-
-The arch is pinned to the reference for the reason every other nn parity file pins it: the tiny
-geometry has no sm90 kernel at width 32, so on this node an unpinned run would compare kernels
-against plain torch and fail for a reason that is not the subject.
+"""Compare SGLang engine attachment records with trainer and vLLM compositions using
+reference-pinned CPU fixtures. Host-specific helpers are exercised with stand-in cores; live
+cache, release/resume and numerical checks require engine tests.
 """
 
 from __future__ import annotations
@@ -62,7 +34,7 @@ from isoexec.runtimes.engine_surface import ATTN, GDN_KIND, engine_surface
 FOLDER = "isoexec.models.qwen3_5_35b_a3b"
 
 
-# This file's subject is the REFERENCE composition, and the two trees are placed once for the
+# This file's subject is the reference composition, and the two trees are placed once for the
 # whole file, so the pin has to outlive a function scope.
 from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
@@ -88,7 +60,7 @@ def _place(side: str):
 def _install_sglang_seams(model) -> dict:
     """Everything ``UnifiedModelSGLangWrapper._bind`` installs, with the kernels stood in for.
 
-    The resolutions are built by the wrapper's OWN helpers, so what this file proves about the
+    The resolutions are built by the wrapper's own helpers, so what this file proves about the
     composition is a fact about the composition the wrapper installs and not about a second one
     assembled to look like it. The loop is the wrapper's loop: it reads ``surface.rows`` and asks no
     row which tier it came from.
@@ -120,16 +92,10 @@ def arms(cfg):
     return trainer, engine
 
 
-# ---- how a deployment asks for the tier -----------------------------------------------------------
 
 
 def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
-    """Which model a checkpoint IS is not a deployment choice; see the vLLM twin of this case.
-
-    SGLang's key still arrives the way ``isoexec_model_path`` and ``isoexec_run_config`` do -- the
-    loader ``setattr``s every json-model-override key onto the ``hf_config`` verbatim -- and it is
-    still read. It just no longer CHOOSES: it has to agree with what the checkpoint routes to.
-    """
+    """Route from raw checkpoint architecture and reject a conflicting explicit model folder."""
     import json
     from types import SimpleNamespace
 
@@ -153,12 +119,8 @@ def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
 
 
 def test_the_deployment_posture_names_no_model_folder(tmp_path):
-    """``entry.json_model_override_args`` never writes the folder key, and takes no argument for it.
-
-    It used to: the folder was a deployment declaration and this was SGLang's door for it. The
-    wrapper now routes the folder from the checkpoint it is pointed at, so a posture that restated
-    it would be a second place for one answer to be wrong. The key is still READ where a deployment
-    set it by hand (``wrapper.component_model_folder``), and refused when it disagrees.
+    """Published kwargs omit the redundant folder choice; explicit user overrides must agree with
+    routing.
     """
     import json
     from inspect import signature
@@ -175,7 +137,6 @@ def test_the_deployment_posture_names_no_model_folder(tmp_path):
         assert "component_model" not in signature(fn).parameters
 
 
-# ---- what the engine owes, and that it supplied all of it -----------------------------------------
 
 
 def test_the_engine_leaves_no_slot_waiting_on_a_verb(arms):
@@ -207,13 +168,7 @@ def test_the_gdn_core_settles_the_convolution_it_computes(arms):
 
 
 def test_ownership_does_not_leak_between_rows(arms):
-    """One row's ``owns`` is that row's, although every head binds the same module-level callable.
-
-    ``engine_resolution`` stamps ``owns`` on a ``functools.wraps`` shim rather than on the callable
-    handed in, for exactly this reason. Stamping the callable would have the second row's ownership
-    statement read back at the first, and the head's ``lm_head_slice`` -- one module-level function
-    bound at every head -- is where that would have shown first.
-    """
+    """Per-binding ownership wrappers must not mutate shared module-level callables."""
     from isoexec.runtimes.engine_ops import SLICE_IMPL, lm_head_slice_sampled_rows
     from isoexec.runtimes.sglang.wrapper import engine_resolution as resolve_engine
 
@@ -233,7 +188,6 @@ def test_ownership_does_not_leak_between_rows(arms):
     assert all(o == {} for o in attn_owns), attn_owns
 
 
-# ---- the acceptance test -------------------------------------------------------------------------
 
 
 def test_the_two_component_arms_run_the_same_set_of_ops(arms, capsys):
@@ -249,18 +203,8 @@ def test_the_engine_inventory_is_the_vocabulary_row_for_row(arms, cfg, capsys):
 
 
 def test_the_weight_sync_receive_path_takes_a_component_tree(arms):
-    """SGLang's loader is ``sync.receiver.WeightUpdate``, and it must read this tier's model.
-
-    This is the one part of the port that is NOT ``_bind``'s and is not shared with the vLLM host:
-    vLLM's ``load_weights`` calls ``api.load`` directly, while SGLang's ``weights.direct_loader``
-    drives a bounded ``WeightUpdate`` whose accounting is built from ``api.names(model)``,
-    ``model.shard_plan`` and ``model.named_buffers()``. Each of those reads a fact an
-    ``isoexec.nn`` tree answers through a different door from a ``Stack``, so "the tier is bound"
-    would not by itself say the engine can be resynced -- and being resyncable is the whole point of
-    an RL rollout engine.
-
-    Both layouts, because they take different paths through the accounting: ``local`` requires this
-    rank's shards and ``full`` additionally folds the shard plan under the checkpoint's ties.
+    """Exercise WeightUpdate accounting for component trees in both local-shard and full-tensor
+    layouts.
     """
     from isoexec import api
     from isoexec.sync.receiver import WeightUpdate
@@ -273,7 +217,7 @@ def test_the_weight_sync_receive_path_takes_a_component_tree(arms):
         update = WeightUpdate(engine, version="v-test", layout=layout)
         assert update.required == set(rows)
         assert update.required_source
-    # The receive itself, over this model's OWN shards under the names a sync sends: what is
+    # The receive itself, over this model's own shards under the names a sync sends: what is
     # exercised is the accounting -- the logical-name map, the shape and dtype checks, the strict
     # bookkeeping -- not whether copy_ moves bytes.
     update = WeightUpdate(engine, version="v-test", layout="local")
@@ -282,23 +226,10 @@ def test_the_weight_sync_receive_path_takes_a_component_tree(arms):
     assert not update.failed
 
 
-# ---- the two engines, subtracted -------------------------------------------------------------------
 
 
 def test_the_two_engines_state_one_composition(capsys):
-    """SGLang's component engine and vLLM's component engine bind the SAME composition.
-
-    The fleet flip this port exists for is one change across two engines, and this is the line that
-    says the two halves landed on the same place. They differ in the CACHE their attention cores read
-    -- SGLang's ``RadixAttention`` over a token pool, vLLM's paged layer -- and in nothing a peer
-    comparison reads: both bindings name ``torch_varlen_fa3_ns1_paged``, because the kernel over the
-    pages is the same pinned trainer kernel on both, and every other op is resolved through the same
-    family facade on both.
-
-    Asserted as an EMPTY difference rather than as an allowed one, deliberately: if the two engines
-    ever do need to name different impls at a site, that is a change to what an engine is, and it
-    should arrive as this test failing rather than as a widened expectation.
-    """
+    """Require no composition differences between the two engines' independently attached bindings."""
     from isoexec.runtimes.vllm.bindings import PagedAttentionBinding
     from isoexec.runtimes.vllm.wrapper import ENGINE_PROVIDER as VLLM_PROVIDER
     from isoexec.runtimes.vllm.wrapper import engine_resolution as vllm_engine_resolution

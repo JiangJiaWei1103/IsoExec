@@ -1,55 +1,6 @@
-"""Qwen3.5/3.6 hybrid configuration: the HF fields this architecture reads, and nothing else.
-
-The config is the model's INPUT, not a description of its layout. There is no ``(mixer, mlp)`` row
-table here: ``layer_types`` is the checkpoint's own native field and :mod:`.model` is the only thing
-that interprets it, exactly as ``num_experts`` is a field and the mixture is a module. Materializing
-40 rows so that a generic interpreter could walk them was the layer table's job, and the layer table
-is what this folder exists to do without.
-
-Every HF key is read explicitly with a pinned default and an unknown architecture-relevant key
-refuses by name (``models/dialect.py``); the HF dict is never mutated. ``import_hf(hf)`` returns the
-config, ``import_hf_report(hf)`` returns it with the provenance -- every default the importer filled
-and every key it ignored by design -- which is import history rather than model definition and so
-does not live on the config.
-
-ONE IMPORTER FOR THE WHOLE FAMILY
-=================================
-
-This importer reads ``qwen3_5_moe`` (35B-A3B: the 256-expert mixture) AND ``qwen3_5`` (9B, and
-Qwen3.6-27B: the same hybrid over a dense SwiGLU MLP). It used to refuse the dense members with
-"a different folder, not a branch here", and that refusal was wrong in the direction that costs
-most: the two differ in the MLP FIELDS and in nothing else -- same GDN/attention hybrid, same
-zero-centred norms, same gated GQA, same MTP row, same checkpoint dialect -- so a second folder
-would have been a second copy of the importer, of ``model.py`` and of ``weights.py``, and the thing
-those copies would drift about is HOW A CHECKPOINT KEY IS READ. That is the drift the base-folder
-importer exists to make impossible, and it is exactly the arrangement the incumbent tier already
-has (``models/qwen3_5_35b_a3b/config.py`` is the family importer;
-``models/qwen3_5_9b``/``qwen3_6_27b`` are its Tier-0 clients).
-
-So the folder is named after its base member and serves the family, and ``num_experts == 0`` is
-what "this checkpoint's rows are dense" is spelled as -- the same discriminator
-``schema.Mlp.is_moe`` uses on the incumbent side. :data:`MODEL_TYPES` maps each spelled
-``model_type`` to that answer, so the MLP kind is READ off the checkpoint rather than inferred from
-which keys happen to be present.
-
-What is NOT a field, and why
-============================
-
-``norm``, the GDN out-norm convention, the routing function, the activation and the expert-bias
-policy are FAMILY CONSTANTS below. A field exists when a checkpoint can vary it; each of these has
-exactly one value on every Qwen3.5 checkpoint, and a one-legal-value field is a value two places can
-disagree about. The cpr chunk length is not here either: it is the kernel's ``FLA_CHUNK_SIZE`` and
-the only thing a second copy ever bought was a comparison against the first
-(``isoexec/nn/gdn.py``).
-
-The output GATE FUNCTION is a field, and it is the one place Qwen3.6-27B differs numerically from
-Qwen3.5: that checkpoint declares ``output_gate_type: "swish"`` where Qwen3.5 gates with sigmoid.
-It is read and never inferred, because inferring it would execute the wrong function while every
-shape, every name and every gate stayed green.
-
-Text-only: ``vision_config`` is recorded as ignored by design. The MRoPE facts ARE kept, because a
-multimodal forward reads them and because for text-only inputs all three position rows coincide, so
-interleaved MRoPE reduces exactly to the 1-D rope the text layers run.
+"""Qwen3.5/3.6 family configuration with strict HF field validation and import provenance.
+Checkpoint fields determine the hybrid row pattern, dense or mixture MLP, and output-gate
+function; MTP tensors remain held but unexecuted.
 """
 
 from __future__ import annotations
@@ -58,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..dialect import DialectError, HFConfigReader, expand_layer_types, normalize_rope, round_up
+from isoexec.models.dialect import DialectError, HFConfigReader, expand_layer_types, normalize_rope, round_up
 
 #: The checkpoint dialect this folder speaks.
 HF_DIALECT = "hf_qwen3_5"
@@ -66,9 +17,7 @@ HF_DIALECT = "hf_qwen3_5"
 #: The model id this folder publishes. ``import_hf`` extends it with the geometry it read.
 MODEL_ID = "qwen3_5_moe"
 
-#: Every ``model_type`` that IS this architecture -- composite and bare, mixture and dense -- mapped
-#: to whether its rows run a MIXTURE. The mapping is the dispatch: the MLP kind is read off the
-#: checkpoint's declared type, never guessed from which MLP keys the file happens to carry.
+# Map checkpoint model_type to its declared dense or mixture MLP kind.
 MODEL_TYPES: dict[str, bool] = {
     "qwen3_5_moe": True,
     "qwen3_5_moe_text": True,
@@ -89,16 +38,15 @@ ARCHITECTURES = frozenset(
 #: The two layer kinds of the hybrid, spelled as HF spells them.
 LINEAR, FULL = "linear_attention", "full_attention"
 
-# -- family constants: one value on every checkpoint, so not fields --------------------------------
 
 #: Every decoder RMSNorm of this family stores ``gamma - 1`` and the kernel applies ``1 + w``.
 NORM = "rms_zero_centered"
-#: The GDN gated out-norm is HELD zero-centred too -- but its checkpoint value is not. See
-#: :mod:`.weights` sharp edge 2: the loader subtracts 1 in fp32 before the bf16 cast.
+#: The GDN gated out-norm is held zero-centred too -- but its checkpoint value is not. See
+#: The loader subtracts 1 in fp32 before the bf16 cast.
 GDN_OUT_NORM = "gated_rms_zero_centered"
 #: fp32 softmax over the router logits, top-k, renormalize. HF 5.8 renormalizes unconditionally.
 ROUTING = "softmax_renorm"
-#: TP-INDEPENDENT vocabulary padding granule. mcore's ``make_vocab_size_divisible_by * TP`` would
+#: TP-independent vocabulary padding granule. mcore's ``make_vocab_size_divisible_by * TP`` would
 #: make the padding vary with the layout, and a padded row enters the softmax normalizer of every
 #: logprob. 248320 is already a multiple of 128, so the shipped checkpoint gets no padding at all.
 VOCAB_PAD_MULTIPLE = 128
@@ -106,18 +54,9 @@ VOCAB_PAD_MULTIPLE = 128
 
 @dataclass(frozen=True, kw_only=True)
 class Qwen35Config:
-    """The validated configuration of one Qwen3.5/3.6 hybrid checkpoint, mixture or dense.
-
-    ``layer_types`` is the decoder, one entry per layer, each :data:`LINEAR` or :data:`FULL`. The
-    MTP rows are not in it: ``mtp_depth`` says how many there are, and they MIRROR the last decoder
-    row (mcore's clone-of-last convention -- HF ships no MTP geometry), which is a fact about how
-    this family's MTP is built and therefore lives in the constructor that builds it.
-
-    ``intermediate`` is the SwiGLU width of one MLP: the per-expert width on a mixture checkpoint
-    and the dense fc1 width on a dense one. One field rather than two because it is one number with
-    one meaning -- ``isoexec.nn.MoE`` and ``isoexec.nn.MLP`` both call their constructor argument
-    ``intermediate``, and ``schema.Mlp.intermediate_size`` is the same single field on the incumbent
-    side. :attr:`is_moe` is the discriminator, and it reads ``num_experts``.
+    """Validated configuration for the Qwen3.5/3.6 hybrid family. ``layer_types`` defines mixer
+    order; dense and mixture fields select the MLP. Import provenance is returned separately
+    from model identity.
     """
 
     model_id: str
@@ -292,7 +231,7 @@ def import_hf_report(
     text.take_pinned(
         "attn_output_gate", (True,), True, why="HF 5.8 Qwen3.5 attention gates its output unconditionally"
     )
-    # The gate FUNCTION is architecture, not a default: Qwen3.5 applies sigmoid and Qwen3.6-27B
+    # The gate function is architecture, not a default: Qwen3.5 applies sigmoid and Qwen3.6-27B
     # declares ``output_gate_type: "swish"``. Inferring "sigmoid" from the older checkpoints would
     # execute the wrong function on 3.6 and every logprob would be wrong while every gate looked green.
     out_gate = text.take_pinned(
@@ -307,8 +246,8 @@ def import_hf_report(
     text.ignore("max_position_embeddings", "capacity fact (host/engine sizing), not model numerics")
     text.ignore("router_aux_loss_coef", "trainer-side loss coefficient, not model numerics")
 
-    # Present in BOTH the mixture and the dense configs, always empty. A non-empty list would make
-    # SOME rows dense with a geometry neither arm of the MLP read below expresses.
+    # Present in both the mixture and the dense configs, always empty. A non-empty list would make
+    # some rows dense with a geometry neither arm of the MLP read below expresses.
     mlp_only = text.take("mlp_only_layers", [])
     if list(mlp_only) != []:
         raise DialectError(f"{dialect}: mlp_only_layers={list(mlp_only)} not supported (Qwen3.5 has a uniform MLP)")
@@ -316,10 +255,7 @@ def import_hf_report(
         "mtp_use_dedicated_embeddings", (False,), False, why="MTP reads lm.embed.weight as a declared replica"
     )
 
-    # The MLP fields, read on the arm the checkpoint's own model_type selected. The mixture pins
-    # are taken only on the mixture arm: ``decoder_sparse_step`` and ``norm_topk_prob`` are router
-    # facts, and a dense config that spelled either would be refused by ``finish()`` as the unknown
-    # architecture-relevant key it is, rather than quietly pinned and ignored.
+    # Read mixture-only fields on the mixture arm; dense checkpoints carrying them refuse.
     mlp_fields: dict[str, int]
     if is_moe:
         text.take_pinned("norm_topk_prob", (True,), True, why="Qwen3.5 renormalizes top-k probs unconditionally")

@@ -5,8 +5,8 @@ from torch import nn
 
 from isoexec.schema import MLA, ModelConfig, SequenceContext
 from isoexec.tests.incumbent.bindings import TP_COPY, identity, require
-from .linear import row_parallel_fn
-from .rope import RotaryTables, ensure_rope_freqs, rotary_freqs
+from isoexec.tests.incumbent.linear import row_parallel_fn
+from isoexec.tests.incumbent.rope import RotaryTables, ensure_rope_freqs, rotary_freqs
 from isoexec.schema import mla_vocabulary, torch_dtype
 
 
@@ -51,10 +51,8 @@ class LatentAttention(nn.Module):
         else:
             angles = ensure_rope_freqs(seq, self.rotary)
             if s.rope_style == "interleaved":
-                # MLA checkpoints store rotary lanes as adjacent (real, imaginary)
-                # pairs. HF's MLA interleave operation first gathers the even and
-                # odd lanes into rotate-half coordinates, then applies NeoX RoPE.
-                # Keep that exact coordinate order in both queries and cached keys.
+                # Convert adjacent real/imaginary MLA lanes to rotate-half coordinates before
+                # NeoX RoPE.
                 q_pe = q_pe.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
                 k_pe = k_pe.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
             q_pe, k_pe = self.rope(q_pe, k_pe, angles, style="neox", rotary_dim=s.rotary_dim, seq=seq)

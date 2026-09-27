@@ -1,10 +1,5 @@
-"""``nn.DecoderBlock``: the row every decoder writes, and the two seams that are the reason it exists.
-
-The bitwise proof of this class is PROOF 2 of the model folder, which compares a five-row hybrid
-against ``common.Stack`` on integer bit patterns. What is here is what that proof cannot see: that
-the two residual adds are REAL resolutions rather than a test substitution or inline arithmetic,
-that the row's tensors are registered in the logical order the vocabulary reads, and that a
-composite places none of its children itself.
+"""Check decoder-block registration order, residual bindings and independent child placement.
+Whole-model tests cover numerical parity.
 """
 
 from __future__ import annotations
@@ -18,7 +13,7 @@ from isoexec.nn._slots import TEST_PROVIDER
 from isoexec.ops.table import OpTable
 from isoexec.schema import replicated
 
-from . import _fixtures as F
+from isoexec.nn.tests import _fixtures as F
 
 INTERMEDIATE = 512
 
@@ -69,9 +64,7 @@ def test_the_row_holds_no_tensors_of_its_own_and_the_walk_still_covers_them_all(
 
 
 def test_the_residual_adds_are_resolved_ops_and_not_test_substitutions():
-    """The whole reason the seam is a slot: ``residual.add.attn`` / ``.mlp`` have an OWNER here,
-    with a provider a peer comparison can read. Inline ``h + y`` would leave both ids unowned, and
-    a bare callable would be recorded ``test`` -- correct for a substitution, wrong for a row."""
+    """Require both residual slots to contain resolved operation bindings."""
     block = _block()
     place(block, F.placement(), prefix=F.NS, op_table=OpTable(mode="reference"))
     seams = resolved_ops(block)[F.NS]

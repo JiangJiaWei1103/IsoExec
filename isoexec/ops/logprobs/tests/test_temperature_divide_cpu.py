@@ -1,15 +1,5 @@
-"""L0 (CPU): the temperature divide is the ENGINES' divide (M7-S3).
-
-``logprobs.log_softmax(logits, targets, T)`` applies ``logits / T`` before the log-softmax (A25). How
-that division is spelled is not cosmetic: torch lowers ``tensor / <python float>`` to a multiply by the
-reciprocal and ``tensor / <tensor>`` to a true divide, and the two disagree at one ULP on a large
-fraction of real fp32 logits. Both engines divide by a ``[B, 1]`` float32 tensor (SGLang
-``sampler.py:220`` over ``sampling_batch_info.py:94``; vLLM ``Sampler.apply_temperature``), so the
-trainer must too.
-
-Every gate before ``gate_sglang_engine``'s temperature case ran at T == 1.0, where both spellings are the
-identity -- which is why this went unseen. These cases are the CPU half of that gate row.
-"""
+"""Check temperature division against the engines' fp32 tensor divisor at non-unit temperatures.
+Python-scalar reciprocal multiplication can differ by one ULP."""
 
 import pytest
 import torch
@@ -34,14 +24,7 @@ def test_the_divide_matches_a_broadcast_row_tensor_bitwise():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the two spellings diverge on the CUDA kernel only")
 def test_the_python_scalar_spelling_is_a_different_number_on_cuda():
-    """The regression this exists to prevent, and where it lives.
-
-    On the CPU kernel ``x / 0.7`` and ``x / tensor(0.7)`` happen to agree, which is why a CPU-only suite
-    could never have caught this. On CUDA, ``div.Scalar`` is lowered to a multiply by the reciprocal and
-    the results differ by one ULP on ~1 row in 10 -- and CUDA is where every rollout and every trainer
-    step runs. If torch ever makes the two agree this test fails, and the tensor spelling becomes free:
-    that is the good outcome, not a reason to delete the rule.
-    """
+    """Witness CUDA rounding differences between scalar reciprocal multiplication and fp32 tensor division."""
     torch.manual_seed(0)
     x = (torch.randn(37, 4096, device="cuda") * 8).float()
     scalar = x / 0.7

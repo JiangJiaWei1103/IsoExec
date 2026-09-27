@@ -39,13 +39,7 @@ def placement(tp: int = 1, *, side: str = "trainer", sp: bool = False, leaves: i
 
 
 class ResidualProjector(Component):
-    """A novel kind: one column-parallel expansion and one row-parallel contraction, no mixing.
-
-    Not a component this tier ships and not a component it should -- the fleet holds no checkpoint
-    of this kind -- which is exactly what makes it the right subject. Everything it needs it gets
-    from ``isoexec.nn``'s public names: :class:`Component` for the contract, ``self.seams`` for the
-    two wires, and ``resolve`` for the one piece of stateless arithmetic it runs.
-    """
+    """External component using only public nn APIs for projections and placement seams."""
 
     SLOT_OPS = {"mm": "mm", "tp_copy": "collectives.tp_copy", "row_parallel": "collectives.row_parallel"}
     SLOTS = tuple(SLOT_OPS)
@@ -63,11 +57,9 @@ class ResidualProjector(Component):
         return {"kind": "residual_projector", "hidden": self.hidden, "inner": self.inner, "held_dtype": "bf16"}
 
     def _place(self, placement: Placement) -> None:
-        # The placement-movement fill path, reached the way an in-tier component reaches it.
         seams = self.seams
         self.slots.tp_copy = seams.tp_copy()
         self.slots.row_parallel = seams.row_parallel()
-        # The stateless-arithmetic fill path, through the family facade.
         self.slots.mm = self.bind_op("mm", site=f"{self.site}.projections")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -81,17 +73,11 @@ def built(tp: int = 1, **kw) -> ResidualProjector:
     return module
 
 
-# -- the surface is reachable ----------------------------------------------------------------------
+# the surface is reachable
 
 
 def test_an_out_of_tier_component_fills_every_slot_with_a_real_resolution():
-    """No slot left to a bare callable, and nothing stamped ``provider="test"``.
-
-    That stamp is the tier's own report that a substituted op is in the composition, and it exists
-    so a test seam cannot become production. An author with no way to build a seam had two ways to
-    produce it here -- a closure over ``torch.distributed`` for the wire, or no wire at all -- and
-    the point of the public surface is that neither is necessary.
-    """
+    """Public APIs must fill every slot with production provenance."""
     slots = resolved_ops(built())[SITE]
     assert set(slots) == set(ResidualProjector.SLOTS)
     assert all(isinstance(r, BoundOp) for r in slots.values())
@@ -101,16 +87,10 @@ def test_an_out_of_tier_component_fills_every_slot_with_a_real_resolution():
 
 
 def test_a_seam_that_moves_nothing_is_recorded_rather_than_absent():
-    """At tp=1 the wire is the identity, and it still FILLS the slot with the ``none`` impl id.
-
-    A recorded "no seam here" and an absent entry read the same to a human and differently to a
-    peer comparison. ``NO_MOVEMENT`` is public for this reader: a component asking whether its own
-    seam moved anything -- ``nn.Attention`` asks it before offering its projections for packing --
-    must be able to name the answer.
-    """
+    """TP=1 seams retain an explicit NO_MOVEMENT binding."""
     slots = resolved_ops(built(tp=1))[SITE]
     assert slots["tp_copy"].impl == NO_MOVEMENT
-    assert slots["row_parallel"].impl != NO_MOVEMENT  # the leaf tree is a function of the leaf plan
+    assert slots["row_parallel"].impl != NO_MOVEMENT
 
 
 def test_the_whole_seam_surface_is_reachable_without_a_component():
@@ -125,9 +105,8 @@ def test_the_whole_seam_surface_is_reachable_without_a_component():
         assert isinstance(built_seam, BoundOp) and built_seam.impl == NO_MOVEMENT
     assert isinstance(seams.row_parallel(), BoundOp)
     assert isinstance(seams.row_parallel(inside_sp_gather=True), BoundOp)
-    # The context-parallel seam is the one builder that returns a PAIR, because the gather and the
-    # core that performs it are one statement: at cp=1 the gather is the identity and the core it
-    # was handed comes back untouched, which is what an out-of-tier attention row would see.
+    # Context-parallel construction returns gather and core together; cp=1 preserves the
+    # original core.
     gather, core = seams.cp_attention(None)
     assert isinstance(gather, BoundOp) and gather.impl == NO_MOVEMENT and core is None
 
@@ -154,18 +133,11 @@ def test_seams_are_unavailable_before_placement_and_say_why():
         _ = ResidualProjector().seams
 
 
-# -- the surface is the WHOLE surface ----------------------------------------------------------------
+# the surface is the WHOLE surface
 
 
 def test_this_module_imports_nothing_private():
-    """This file's own imports, read off its AST: no ``_``-prefixed name from ``isoexec``.
-
-    The assertion this whole module exists to make. A component written outside the tier that has
-    to reach into ``isoexec.nn._seams`` for its wire is a component whose author was handed a lint
-    waiver instead of an API, and the tier docstring spends a paragraph refusing exactly that for
-    the sibling fill path. Reading the AST rather than trusting the eye is what keeps the refusal
-    true after an edit.
-    """
+    """The external component fixture must import only public IsoExec names."""
     tree = ast.parse(pathlib.Path(__file__).read_text())
     private: list[str] = []
     for node in ast.walk(tree):

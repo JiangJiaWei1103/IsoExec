@@ -1,22 +1,12 @@
-"""The trainer's scoring chain: the head GEMM, the row selection, and the log-softmax.
-
-``logprobs.head`` is the ``mm`` region at the vocabulary projection, widened to fp32 at the boundary
-the sampled-logprob contract begins at. ``logprobs.lm_head_slice`` is the IDENTITY on a trainer --
-every row is scored -- and it is an impl id rather than an absence because the engine half of the
-same stage selects rows, and which rows arrived is exactly what the op compares.
-``logprobs.log_softmax`` hands the selected provider its own eager reference and REFUSES a decline
-rather than falling back to bits nobody compared.
-
-Moved here verbatim from ``runtimes/eager/host.py``; see ``ops/norms/eager.py`` for why. The one
-line that changed is the function-local import of this family's facade, now a sibling.
-"""
+"""Trainer scoring stages: vocabulary GEMM widened to fp32, identity row selection and log-softmax.
+The selected log-softmax provider must serve the request; a decline refuses."""
 
 from __future__ import annotations
 
 import torch
 
-from .temperature import temperature_divide
-from ..mm.trainer import mm_trainer
+from isoexec.ops.logprobs.temperature import temperature_divide
+from isoexec.ops.mm.trainer import mm_trainer
 
 
 def head_bf16(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -26,7 +16,7 @@ def head_bf16(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float, *, group=None):
     """Compute sampled-token logprobs using the trainer's fixed log-softmax recipe."""
-    from . import sampled_logprobs
+    from isoexec.ops.logprobs import sampled_logprobs
 
     if targets is None:
         raise NotImplementedError("the trainer chain is sampled-only; full-vocab logprobs are not bound")

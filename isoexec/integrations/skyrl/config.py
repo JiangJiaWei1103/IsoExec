@@ -19,10 +19,7 @@ def resolve(cfg):
     trainer, engine = cfg.trainer, cfg.generator.inference_engine
     if not trainer.enable_isoexec:
         return None
-    # The dependency envelope is checked HERE, at config validation, and not where the library is
-    # first called. A version IsoExec cannot run on is knowable in milliseconds from an import; the
-    # NCCL refusal that motivated this module surfaced four minutes in, inside a vLLM worker
-    # subprocess, as "Engine core initialization failed. Failed core proc(s): {}".
+    # Check dependency compatibility before workers start.
     rows = dependencies.check(host="skyrl")
     gap = dependencies.unverified(rows)
     if gap:
@@ -70,13 +67,11 @@ def resolve(cfg):
             f"tensor_parallel_size with data_parallel_size > 1, got expert_parallel_size={engine_ep}, "
             f"data_parallel_size={engine.data_parallel_size}, tensor_parallel_size={engine.tensor_parallel_size}"
         )
-    # Validate pipeline parallelism against the live mesh and model capabilities.
     engine_pp = engine.pipeline_parallel_size
     if not isinstance(engine_pp, int) or isinstance(engine_pp, bool) or engine_pp < 1:
         raise ValueError(
             f"generator.inference_engine.pipeline_parallel_size must be a positive integer, got {engine_pp!r}"
         )
-    # Validate both the CP degree and the model's supported row types.
     cp = trainer.policy.megatron_config.context_parallel_size
     if cp not in (1, 2) or isinstance(cp, bool):
         raise ValueError(
@@ -181,10 +176,7 @@ def engine_args(cfg, args):
         setattr(args, name, value)
     args.worker_extension_cls = "isoexec.integrations.skyrl.vllm.WorkerExtension"
     args.additional_config["isoexec"]["capability_resolution"] = cfg.trainer._isoexec_feature_resolution
-    # Nothing is declared to the engine about WHICH MODEL: it is pointed at the same checkpoint and
-    # routes it through the same `models.component_folder_for` the trainer does
-    # (`megatron.build_module` -> `model_folder.build`). A launcher that had to restate the folder
-    # would be a second place for it to be wrong.
+    # Both hosts derive the model folder from the same checkpoint.
 
 
 def engine_runtime_env(args):

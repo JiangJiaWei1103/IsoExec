@@ -1,10 +1,4 @@
-"""L0 (CPU) -- check 8, rule 3: a refusal must name a field the pinned engine config has.
-
-Scanned against a stub tree, not the shipped one: the shipped runtimes still read their engine
-configs through ``getattr(sa, name, default)`` wrappers, and this rule's job in this commit is to
-exist and be correct, not to retro-fix them (the count is in the M6 report). It goes hard in CI when
-the runtimes are rewritten.
-"""
+"""Test engine-config field diagnostics against stub runtime trees."""
 
 from __future__ import annotations
 
@@ -47,9 +41,7 @@ def test_a_defaulted_getattr_over_an_engine_config_is_a_violation(tmp_path):
 def test_a_plain_attribute_read_is_not_a_violation_by_itself(tmp_path):
     root = _write(tmp_path, STUB)
     problems = refusal_field_violations(root, roots=(os.path.join("runtimes", "vllm"),))
-    # `_walk_py` skips a root that is not a directory without raising, so a scan that read nothing
-    # reports "not a violation" for the same reason it reports everything else. The stub is written
-    # to contain one, so the scan is asserted to have SEEN something before its silence is believed.
+    # Require the stub violation to be visited before trusting an empty result.
     assert problems, "the refusal-field scan produced nothing at all; it read no file"
     assert not any("enable_deterministic_inference" in p and "DEFAULTED" in p for p in problems)
 
@@ -63,9 +55,8 @@ def test_an_unverifiable_run_is_a_failure_not_a_pass(tmp_path):
     if _engine_config_fields() is None:
         assert any("UNVERIFIABLE REFUSAL FIELDS" in p for p in problems)
     else:
-        # The other branch is not "nothing to check": the fields ARE readable, so the rule must
-        # have judged them rather than reported itself unverifiable. Without this the test is a
-        # no-op on any machine where an engine wheel happens to be installed.
+        # When engine fields are available, require validation rather than an unverifiable
+        # report.
         assert not any("UNVERIFIABLE REFUSAL FIELDS" in p for p in problems), (
             "the engine config fields are readable here, so the lint must not report itself "
             f"unverifiable: {problems}"

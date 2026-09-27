@@ -1,9 +1,4 @@
-"""The slot mechanism: what a slot yields, what it records, and what it refuses.
-
-Three properties carry the design, and each has a test here: a slot is never ``None``; a slot filled
-by assigning a bare callable is recorded as ``test`` and therefore visible; and the slot set is
-CLOSED, so a typo is an error at the assignment rather than a silently dead attribute nothing reads.
-"""
+"""Check closed operation slots, unfilled sentinels, provenance records and binding compatibility."""
 
 from __future__ import annotations
 
@@ -19,7 +14,7 @@ from isoexec.nn._slots import BoundOp, OpSlots, SlotError, Unbound, UnfilledSlot
 from isoexec.nn.component import PlacementError
 from isoexec.nn.inspect import InventoryError
 
-from . import _fixtures as F
+from isoexec.nn.tests import _fixtures as F
 
 
 def test_an_unfilled_slot_raises_naming_the_site_the_slot_and_the_verb():
@@ -76,7 +71,7 @@ def test_inputs_are_the_values_the_callable_was_built_with_and_are_immutable():
 
 
 def test_a_composed_stage_reports_every_op_it_owns():
-    """The q/k norm and the rotation are ONE stage; the ids come off the callable, not a declaration."""
+    """The q/k norm and the rotation are one stage; the ids come off the callable, not a declaration."""
     attn = F.component(F.spec())
     attn.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
     assert attn.slots.resolved()["qk_rope"].ops == ("rope.apply", "norms.qk")
@@ -104,13 +99,7 @@ def test_ownership_is_immutable_and_independent_of_callable_attributes():
 
 
 def test_a_slot_refuses_a_resolution_for_an_op_it_does_not_declare():
-    """``SLOT_OPS`` is a contract, not decoration, and the slot is where it is enforced.
-
-    Two sentences, because a fused stage is honest and an equality would call it a violation. The
-    first: the callable must COMPUTE this slot's op. The second: the record's own op -- the owner
-    record ``records_from_tree`` emits for this site -- must be one this component has a slot for,
-    which is what a fusion always is and what a core from another kind never is.
-    """
+    """Reject a binding from another op while accepting declared local fusion ownership."""
     attn = F.component(F.spec())
     attn.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
     rope = attn.slots.resolved()["qk_rope"]
@@ -134,7 +123,7 @@ def test_a_slot_refuses_a_resolution_for_an_op_it_does_not_declare():
 
 
 def test_version_is_none_where_the_provider_declares_none():
-    """A fabricated version would compare EQUAL to a peer's real v1 kernel. None cannot."""
+    """A fabricated version would compare equal to a peer's real v1 kernel. None cannot."""
     attn = F.component(F.spec())
     attn.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
     assert attn.slots.resolved()["mm"].version is None  # the torch references carry no version
@@ -149,7 +138,7 @@ def test_an_engine_leaves_the_core_unbound_for_attach_core():
     with pytest.raises(UnfilledSlotError, match="attach_core"):
         attn.slots.core()
 
-    # The SLOT refuses a resolution for another op id -- one contract, at the one place every
+    # The slot refuses a resolution for another op id -- one contract, at the one place every
     # injection point writes through, rather than a copy inside each ``attach_core``.
     with pytest.raises(SlotError, match="takes 'attention.core.gqa'"):
         attn.attach_core(BoundOp("gdn.core", "cpr", 1, "runtimes.vllm", {}, len))
@@ -176,13 +165,7 @@ def test_an_ungated_row_says_that_nothing_fills_the_gate():
 
 @pytest.mark.parametrize("tp", [1, 2])
 def test_the_row_parallel_seam_resolves_the_leaf_tree_at_every_tp(tp):
-    """The K-reduction is a function of the LEAF PLAN, not of the TP degree.
-
-    At TP=1 one rank owns the whole tree -- `leaves` GEMMs each rounded to `leaf_dtype`, folded in
-    fp32, one root round -- which is exactly what makes a TP=1 trainer bitwise equal to a TP=8
-    engine. Recording `mm` here (one fp32 accumulation over the whole K, no leaf rounding) named a
-    DIFFERENT function: 41.4% of bf16 elements differ at the 9B o_proj on an H100.
-    """
+    """Even TP=1 must resolve the rounded leaf tree rather than one full-contraction GEMM."""
     attn = F.component(F.spec())
     placement = F.placement(tp=tp)
     attn.apply_placement(placement, site=F.SITE, op_table=OpTable(mode="reference"))
@@ -192,24 +175,15 @@ def test_the_row_parallel_seam_resolves_the_leaf_tree_at_every_tp(tp):
     assert attn.slots.resolved()["mm"].impl == "ref.mm" and seam.impl != "ref.mm"  # never mm under this id
     assert seam.fn is not attn.slots.mm
     assert dict(seam.inputs) == {"tp": tp, "leaves": placement.leaves, "leaf_dtype": placement.leaf_dtype}
-    # A non-accelerator host runs the plain-torch statement of that plan and records it under the
-    # REFERENCE's own impl id, with no version. Recording `pik_tree` here was a false-equal: that id
-    # is registry-declared with a twin class, so a CPU reference folded to the same twin class and
-    # the same declared inputs as a peer's real SM90 kernel and digested equal to it.
+    # The CPU reference retains ref.leaf_tree with no version; claiming pik_tree
+    # would falsely match the declared SM90 twin class.
     assert seam.provider == "ops.reference" and seam.version is None
     assert seam.impl == reference_table()["collectives.row_parallel"].impl_id == "ref.leaf_tree"
     assert seam.impl != "pik_tree"
 
 
 def test_the_cpu_row_parallel_reference_cannot_digest_equal_to_a_peers_pik_tree():
-    """The comparison a reference must always LOSE, at the one op where it was winning it.
-
-    Folded per op, a record's twin class and its declared inputs are what the two peers compare --
-    the provider and the version ride along and are not hashed. `pik_tree` carries the declared twin
-    class `collectives.row_parallel.pik_tree`, so a CPU reference that recorded that id produced a
-    byte-identical entry to a real SM90 o_proj/fc2. `ref.leaf_tree` is declared by no `spec.py`,
-    which `checks/execution.py::_declared` admits from the reference provider as a class of ONE.
-    """
+    """Keep the undeclared reference tree distinct from the qualified SM90 twin class."""
     from isoexec.checks.execution import REFERENCE_PROVIDER, Record, per_op_digests
     from isoexec.core.registry_build import build_registry
 
@@ -242,14 +216,7 @@ def test_a_forward_before_placement_refuses_as_an_installation_mistake():
 
 
 def test_a_norms_convention_selects_the_implementation_that_states_it():
-    """Both conventions resolve, and each gets the function that reads its gammas.
-
-    ``rms`` and ``rms_zero_centered`` are two functions of one set of gamma bytes, so the convention
-    a component was constructed with SELECTS between the implementations ``ops/reference.py``
-    states -- it is not a test of a single binding that happened to be in the table. The impl id is
-    asserted because that is what a peer compares: two hosts agreeing on the op id and disagreeing
-    here is the +-1 checkpoint-mapping bug, which produces plausible numbers.
-    """
+    """Use the held gamma convention to select a matching norm binding."""
     resolved = {}
     for convention in ("rms_zero_centered", "rms"):
         norm = RMSNorm(hidden=F.HIDDEN, convention=convention, role="pre_attn", device="cpu")
@@ -262,12 +229,7 @@ def test_a_norms_convention_selects_the_implementation_that_states_it():
 
 
 def test_a_norm_refuses_a_convention_no_implementation_states():
-    """Selection is not a fallback: the refusal names the op, the ask, and what is on offer.
-
-    ``RMSNorm``'s own constructor closes the set it admits, so the convention that nothing states
-    reaches ``resolve`` through the door an author of a component this tier does not ship uses --
-    and gets the same sentence there.
-    """
+    """Reject a norm convention absent from the available implementations."""
     with pytest.raises(ValueError, match=r"convention must be one of"):
         RMSNorm(hidden=F.HIDDEN, convention="rms_ones_centered", role="pre_attn", device="cpu")
     with pytest.raises(OpResolutionError, match=r"no reference binding .* in norm convention"):

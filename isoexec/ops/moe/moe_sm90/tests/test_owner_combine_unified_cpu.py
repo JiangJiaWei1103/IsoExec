@@ -1,15 +1,6 @@
-"""CPU/AOT tests for the UNIFIED host's owner combine (``moe_pik_combine_owner`` last section).
-
-The bridge's ``_shared_owner_core`` computes ``bf16(bf16(ksum) + shared)`` (mcore's postprocess);
-schema 3's ``moe.combine`` returns the fp32 k-sum and the residual seam rounds once, so the unified
-kernel is a separate core and these tests pin the ONE composition it may compute:
-
-    routed = fp32 k-sum, ascending expert, SEEDED by its first term (no ``0.0 + x``), never rounded
-    shared = bf16( bf16(tree(shared leaves)) * gate_bf16 )
-    result = bf16( routed + fp32(shared) )                       -- the only round of the sum
-
-plus the plumbing that refuses half a seam, and that the bridge's shipped sources did not move.
-"""
+"""CPU/AOT checks for the unified owner composition: routed fp32 sum seeded by its first term,
+shared = bf16(bf16(tree(shared leaves)) * gate_bf16), then bf16(routed + fp32(shared)).
+The tests also reject incomplete deferred-reduction wiring and preserve the bridge's shipped source."""
 
 from __future__ import annotations
 

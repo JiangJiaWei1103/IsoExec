@@ -1,14 +1,13 @@
 """The standard verl IPC transport, with full-layout applied-weight verification."""
 from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension
-from .config import IntegrationError
-from .weights import AppliedReceiver
+from isoexec.integrations.verl.config import IntegrationError
+from isoexec.integrations.verl.weights import AppliedReceiver
 
 
 class VerifiedWeightWorker(vLLMColocateWorkerExtension):
     def monkey_patch_model(self, vocab_size: int, banned_token_ids: list[int] | None = None):
-        # Canonical verified loading replaces the native HF/MoE loader patch.
-        # Illegal-token restrictions retain native sampling behavior, while A25
-        # returns raw policy scores before those restrictions, as for top-k.
+        # Verified loading preserves native sampling restrictions; A25 reports raw policy
+        # scores.
         from isoexec.runtimes.host_protocol import logical_model
         from isoexec.runtimes.vllm.sampling_mask import install_native_token_mask
         model = self.model_runner.model

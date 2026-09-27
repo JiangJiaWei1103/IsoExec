@@ -1,45 +1,5 @@
-"""The zero-copy staging path must actually land in the buffer the reduce reads.
-
-WHAT WENT WRONG. ``pik.allreduce`` treats ``out_dtype=None`` as "same as ``dtype``" everywhere --
-``_SymPool.__init__`` resolves it that way, ``_tree_all_reduce_p2p`` resolves it that way -- except
-in ``_sym_pool``'s CACHE KEY, which used the raw argument. So the two halves of the staging
-fast-path asked for two different pools:
-
-    sym_partial(...)          -> _sym_pool(..., dtype=fp32, out_dtype=None)  key (.., fp32, None)
-    _tree_all_reduce_p2p(...) -> _sym_pool(..., dt_in=fp32,  dt_out=fp32)    key (.., fp32, fp32)
-
-``row_parallel_linear`` hands ``sym_partial``'s view to ``ti_gemm`` as ``out=`` precisely so the
-GEMM writes its subtree partial straight into peer-visible memory; the reduce then found
-``partial.data_ptr() != inp.data_ptr()`` and copied the whole partial into the OTHER pool. The
-copy that ``sym_partial``'s docstring exists to remove -- "measured: that copy alone was the
-difference between 2.0x and 1.0x vs NCCL" -- has therefore been running on every row-parallel site
-since ``out_dtype`` was introduced, together with a second symmetric allocation per
-(device, world, dtype) that nothing ever reads. It is visible in the live GLM-4.7-Flash decode
-trace as ``memcpy128`` x142.8 per step: one per pik site, immediately before that site's leading
-barrier.
-
-Nothing could catch it, because both transports and both pools evaluate the identical tree: the
-result was always right. This is the same failure class as the silent NCCL fallback next door
-(``test_pik_transport_observability_cpu``) -- a perf regression hiding behind a correct answer.
-
-AND IT GREW BACK A SECOND TIME (2026-08-13). Normalizing ``None`` fixed the default case, but the
-key still carried ``out_dtype`` -- so the moment ``ISOEXEC_PIK_FUSED_ROOT_CAST`` was admitted,
-the reduce looked up (fp32, bf16) while ``sym_partial`` (which CANNOT know the root dtype;
-admission decides it later, per shape) had staged into (fp32, fp32): a different pool again, and
-the 4 MiB ``memcpy128`` came back at every one of the 80 decode sites (2.7 us each, rank-0 trace
-``traces_fb_off``). The fix this time removes the failure CLASS: the STAGING pool is keyed by the
-wire dtype alone (``_SymInPool``), the OUTPUT pool by the root dtype alone (``_SymOutPool``), and
-``_sym_pool`` returns a view pairing them. Staging can no longer be un-aliased by anything the
-root does.
-
-WHAT IS GATED HERE (CPU only; the split pools are stubbed, since real ones need CUDA symmetric
-memory): ``_sym_pool`` resolves ``out_dtype=None`` to ``dtype`` BEFORE keying; the staging lookup
-and the reduce lookup return the same staging BUFFERS for a given wire dtype, whatever root dtype
-the reduce asks for; and distinct dtype pairs still get distinct output buffers.
-
-Run (CPU only):
-    uv run --isolated --extra dev python -m pytest <thisfile> -q
-"""
+"""Require staging and reduction to share wire buffers regardless of root output dtype.
+CPU pool stubs check None-dtype normalization and distinct output buffers without CUDA symmetric memory."""
 
 from __future__ import annotations
 
@@ -121,13 +81,7 @@ def test_none_out_dtype_shares_the_pool_with_its_resolved_dtype(stubbed):
 
 
 def test_root_cast_cannot_unalias_the_staging(stubbed):
-    """THE 2026-08-13 REGRESSION: a bf16-ROOT reduce must read the fp32 staging it was handed.
-
-    ``sym_partial`` stages (fp32, None) BEFORE root-cast admission has decided anything; a
-    ROOT_CAST-admitted reduce then looks up (fp32, bf16). Under the old (wire, root)-keyed pool
-    those were different buffers and every site paid a full copy-in (memcpy128 x80/step on the
-    fb_off decode trace). The staging buffers must be the same object whatever the root dtype.
-    """
+    """Require root-cast admission to retain the same wire staging buffer, regardless of output dtype."""
     staged = AR._sym_pool(1024, "cpu", None, torch.float32, None)
     reduced = AR._sym_pool(1024, "cpu", None, torch.float32, torch.bfloat16)
     assert staged.stage()[0] is reduced.stage()[0], (

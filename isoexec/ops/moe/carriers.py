@@ -1,22 +1,5 @@
-"""What travels BETWEEN the mixture ops: three runtime carriers, and nothing else.
-
-``moe.route_mechanics`` hands a :class:`RoutingResult` to ``moe.expert_mlp``, which hands an
-:class:`ExpertOutputs` to ``moe.combine``; a shared expert whose fixed-tree reduction is deferred to
-that combine travels as a :class:`SharedExpertPartial`. Every implementation of those op ids
-produces or consumes one of the three -- the eager trainer stages (``ops/moe/eager.py``), the
-references (``ops/moe/reference.py``), the sm90 kernels and the expert-parallel owners -- so the
-three live in the family that defines the op ids rather than in the module of any one implementation.
-
-They are RUNTIME VALUES, not configuration: they carry tensors, they are rebuilt every forward, and
-nothing in ``schema/`` knows they exist.
-
-They lived in ``common/moe/layer.py`` and ``common/moe/routing.py`` -- defined by the composition
-that consumed them -- until the reference arm came to sit beside its families
-(``docs/nn-component-api.md`` section 9, migration step 2). The composition tier reads them
-DUCK-TYPED now (``routed.layout``, ``routing.scores_full``), which is the same inversion ``ops/mm/packed_proj.py`` and
-``ops/moe/moe_sm90/packed_experts.py`` already use in the other direction: the tier that may not
-import reaches for a name, never for a module.
-"""
+"""Tensor carriers between MoE routing, expert execution and combination.
+RoutingResult, ExpertOutputs and SharedExpertPartial hold per-forward values, including deferred reductions."""
 
 from __future__ import annotations
 

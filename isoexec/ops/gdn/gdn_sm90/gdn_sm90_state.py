@@ -1,51 +1,7 @@
-"""Engine state for the SM90 token-recurrence GDN core (selected by ``ops/_dispatch`` on arch sm90).
-
-This is the engine half of ``ops/gdn/gdn_sm90``. It is a state-OWNERSHIP change, not a kernel swap: the
-family's ``prefill``/``decode`` already take vLLM's own pool layout (fp32 ``[P, hv, 128, 128]``, int32
-slot rows, negative = NULL), and because every site evaluates the same per-token recurrence there is
-nothing left for the engine to reconstruct at a chunk boundary. So this class is
-:class:`~isoexec.ops.gdn.gdn_sm90.gdn_recurrent_state.RecurrentGDN` -- the slot->row map, the conv window and
-the fp32 running state -- and NOTHING ELSE. Compared with :class:`CprGDN` it drops:
-
-* the **fp32 entry state** and the **boundary resync** (``_resync`` / ``host_resync`` /
-  ``layer_batched_resync``): the running state IS the exact state after the last token consumed, so a
-  continuation resumes from it bitwise and no boundary has to be recomputed. Nothing here is
-  host-driven, which is also why decode captures into a CUDA graph with no lazy-resync driver behind it.
-* the four **open-chunk buffers** (``k_buf``/``v_buf``/``g_buf``/``b_buf``, ~200 KiB per slot per layer
-  at engine TP8): the boundary pass that re-read them does not exist.
-* the **absolute position counter** and its host mirrors: chunk phase is not a thing this family has.
-* the **chunk-boundary checkpoint store** (CPR-APC): a checkpoint is legal at every token here, but a
-  prefix-cache hit still needs state this private pool never scanned, so prefix caching stays refused
-  (:func:`refuse_incompatible_flags`) rather than silently served.
-
-What it keeps, and must keep: vLLM's mamba pages as the slot-id source behind the device slot map
-(row 0 is the null row), the conv (``gdn.core`` OWNS ``conv.short``, so the state machine owns it)
-as the same native ``causal_conv1d_fn`` / ``causal_conv1d_update`` pair the cpr path runs today, the
-``-1`` padding contract for CUDA-graph replay lanes, and the discard-at-sleep arena
-(``ISOEXEC_GDN_CPR_SLEEP``) -- now holding only the running state and the conv window.
-
-**Selection and identity.** Both host tables record ``gdn.core:cuda_recurrence_v1``.
-The engine core owns conv, l2norm and gating and names ``sm90_cuda_v1`` for the conv,
-which is the impl the trainer binds standalone, so their execution views agree. The arch seam
-selects the implementation and check 3 compares that selection across hosts.
-
-Rounding schedules recorded on this module's ops:
-
-``gdn.core:cuda_recurrence_v1``
-    ``ops/gdn/gdn_sm90`` arithmetic version 1, the strict per-token recurrence of ``csrc/recipe.cuh``
-    (fp32 state, RN single operations, explicit FMA, 32-chunk balanced folds, in-kernel l2norm and
-    gating, one ``bf16_rn`` narrowing on the output). One identity for decode, prefill, chunked
-    prefill and trainer forward: a token's bits depend only on its inputs and the prior state, never
-    on batch composition, packing, chunk split point or execution plan. Nothing to autotune and no
-    boundary to resynchronise. It is NOT bitwise ``native_fused_sigmoid``; the arch seam selects it
-    on both hosts at once.
-
-``gdn.state:sm90_pool``
-    The running ssm state (fp32 ``[rows, HV, V, K]``, the layout the kernels index directly) plus the
-    conv window (bf16), both in the current CUDA memory-pool context so the footprint releases at
-    engine sleep. Sized ONCE and never reallocated -- a captured CUDA graph holds the addresses. No
-    entry state, no chunk buffers, no position counter.
-"""
+"""Engine state for SM90 token recurrence: fixed-address fp32 running state and bf16 conv windows in the sleep arena.
+The recipe uses fp32 RN operations, explicit FMA, balanced 32-chunk folds, fused normalization/gating and
+one bf16 output round; running state resumes at any token without CPR buffers or boundary resync.
+Slot-map row 0 becomes the kernel's negative null slot, and prefix-cache hits remain unsupported."""
 
 from __future__ import annotations
 
@@ -53,8 +9,8 @@ import os
 
 import torch
 
-from .gdn_cpr_state import CPR_LAYERS, _dev_idx
-from .gdn_recurrent_state import RecurrentGDN, chunked_prefill_enabled
+from isoexec.ops.gdn.gdn_sm90.gdn_cpr_state import CPR_LAYERS, _dev_idx
+from isoexec.ops.gdn.gdn_sm90.gdn_recurrent_state import RecurrentGDN, chunked_prefill_enabled
 
 _NOTED = False
 
@@ -68,16 +24,10 @@ def _say(msg: str) -> None:
 
 
 def refuse_incompatible_flags() -> None:
-    """Refuse a flag combination this state machine cannot honour.
-
-    Loud on purpose, and in ONE message: each refusal below names a switch whose whole subject
-    (a chunk boundary, an entry state, vLLM-owned state pages, an eager prep) this family removed, so
-    honouring it is not a matter of degree -- the code it configured is not there. Silently accepting
-    it would leave a launch believing it ran a composition nobody wrote.
-    """
+    """Reject flags requiring state or preparation paths this implementation does not provide."""
     global _NOTED
-    from .gdn_ops import gdn_kernel_mode, gdn_native_kernels_enabled
-    from .gdn_recurrent_state import native_state_enabled
+    from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_kernel_mode, gdn_native_kernels_enabled
+    from isoexec.ops.gdn.gdn_sm90.gdn_recurrent_state import native_state_enabled
 
     bad: list[str] = []
     mode = gdn_kernel_mode()
@@ -99,7 +49,7 @@ def refuse_incompatible_flags() -> None:
             "only, which is what ISOEXEC_GDN_CPR_MIN_PAGES then shrinks); binding vLLM's kv_cache "
             "blocks as the state is a different ownership and is not wired"
         )
-    from .gdn_cpr_state import cpr_apc_enabled
+    from isoexec.ops.gdn.gdn_sm90.gdn_cpr_state import cpr_apc_enabled
 
     if cpr_apc_enabled():
         bad.append(
@@ -165,7 +115,7 @@ class Sm90GDN(RecurrentGDN):
         # Discard-at-sleep arena, now just the running state and the conv window (ISOEXEC_GDN_CPR_SLEEP).
         # Both were already published by the base constructor; re-publishing replaces them and re-fires
         # the owner's on_alloc hook, so the module registers the arena views, not the discarded ones.
-        from .gdn_cpr_sleep import alloc_cpr_arena, register_layer
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr_sleep import alloc_cpr_arena, register_layer
 
         specs = [
             ("ssm_state", (rows, HV, V, K), torch.float32),
@@ -191,21 +141,14 @@ class Sm90GDN(RecurrentGDN):
         self._row_pos: dict[int, int] = {}
         # Build the extension HERE: it compiles on first use, and first use must not be a CUDA-graph
         # capture. Pool construction runs at bind, long before capture.
-        from ._extension import extension
+        from isoexec.ops.gdn.gdn_sm90._extension import extension
 
         extension()
         CPR_LAYERS.append(self)
 
-    # -- shared-driver surface -------------------------------------------------------------------
     def note_slot_positions(self, slot_pos) -> None:
-        """Latch scheduler lifecycle ownership; the positions themselves have no reader here.
-
-        Under cpr this mirrors each prefill row's absolute position, because the boundary pass needs
-        to know how much of the open chunk is already full. This family has no open chunk: a
-        continuation resumes from the running state whatever the position is. What the call still
-        carries is the latch -- after it, ``_assign_many`` may not LRU-evict a mapped row, because a
-        mapped row can belong to a live but temporarily unscheduled request.
-        """
+        """Latch scheduler ownership so mapped live rows cannot be LRU-evicted.
+        Positions are unused because this recurrence has no chunk phase."""
         self._driver_managed = True
         if slot_pos is None:
             self._row_pos.clear()
@@ -224,7 +167,6 @@ class Sm90GDN(RecurrentGDN):
     def _on_row_released(self, row: int) -> None:
         self._row_pos.pop(int(row), None)
 
-    # -- public API ------------------------------------------------------------------------------
     @torch.no_grad()
     def prefill(
         self,
@@ -238,17 +180,11 @@ class Sm90GDN(RecurrentGDN):
         conv_metadata=None,
         prefill_query_start_loc=None,
     ):
-        """Packed varlen prefill for N prompts; returns ``o [T, HV, DV]``.
-
-        One conv launch and one recurrence launch for the whole batch. A fresh prompt is given the
-        NULL input slot rather than a zeroed row: a negative input slot reads nothing, which IS the
-        zero initial state, so no row has to be cleared first. A continuation (chunked prefill) takes
-        its own row as the input slot and resumes from the running state -- exact, because that state
-        is the state after the last token of the previous chunk and this family's arithmetic has no
-        chunk phase for it to be out of step with.
-        """
-        from ..conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
-        from .ops import prefill as sm90_prefill
+        """Packed prefill for N prompts; returns o [T, HV, DV].
+        Fresh prompts use a negative input slot for zero initial state without reading the pool;
+        continuations resume their own fp32 row after the previous token."""
+        from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
+        from isoexec.ops.gdn.gdn_sm90.ops import prefill as sm90_prefill
 
         N = len(slots_cpu)
         dev = x.device
@@ -312,8 +248,8 @@ class Sm90GDN(RecurrentGDN):
         graph: there is no boundary to service between replays. ``causal_conv1d_update`` writes its
         output into ``x``, so callers must not reuse ``x`` after this returns.
         """
-        from ..conv_sm90.vendored.causal_conv1d import causal_conv1d_update
-        from .ops import decode as sm90_decode
+        from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import causal_conv1d_update
+        from isoexec.ops.gdn.gdn_sm90.ops import decode as sm90_decode
 
         rows, rows32 = self._rows_pair(slots)
         y = causal_conv1d_update(

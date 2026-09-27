@@ -11,10 +11,7 @@ from isoexec.ops.gdn.gdn_sm90.spec import IMPLS
 
 
 def test_declarations():
-    """This package owns the ``gdn.*`` ops and the conv forms it CALLS (a fused core OWNS
-    ``conv.short`` at the engine site). It no longer declares ``gdn_sm90.core``, which restated
-    ``gdn.core:cuda_recurrence_v1`` under an arch-bearing op id no host bound, nor the SM90 conv
-    recipe, which ``ops/gdn/conv_sm90/spec.py`` declares beside its own kernel."""
+    """Declare GDN and the conv forms this package calls; conv_sm90 declares its own recipe."""
     reg = Registry.from_impls(IMPLS)
     assert set(reg.ops) == {"gdn.core", "gdn.l2norm", "gdn.gating", "conv.short"}
     impl = reg.ops["gdn.core"].impls["cuda_recurrence_v1"]
@@ -52,8 +49,7 @@ def test_each_fused_core_is_declared_on_every_op_it_computes():
 
 
 def test_the_twin_class_holds_one_op_id():
-    """`gdn.cpr` is the two vendored conv forms and nothing else; the fold that made it span four
-    op ids is a binding's `owns` now."""
+    """The gdn.cpr twin class contains only the two vendored convolution forms."""
     reg = Registry.from_impls(IMPLS)
     members = {(op.name, i.impl_id) for op in reg.ops.values() for i in op.impls.values() if i.twin_class == "gdn.cpr"}
     assert members == {("conv.short", "causal_conv1d_fn"), ("conv.short", "causal_conv1d_update")}

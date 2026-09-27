@@ -14,10 +14,7 @@ from types import SimpleNamespace as NS
 
 import torch
 
-#: A dense, attention-only, two-row model: the shape ``sequence_parallel._model_refusal`` admits.
-#: Built from the shipped tiny config with the hybrid interval collapsed to every-row-full and the
-#: MTP row dropped, so it is the FLEET's own importer and the fleet's own components -- not a model
-#: assembled in a test file to have the properties the test wants.
+# Dense attention-only two-row model from the family importer, with no MTP.
 def _hf(kv_heads: int) -> dict:
     from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF
 
@@ -52,15 +49,9 @@ def _worker(rank, port, directory):
     _install_fake_pik_linear(_install_cpu_shims())
     tp_tree._reduction_plan = lambda _: object()
     torch.cuda.is_current_stream_capturing = lambda: False
-    # The tiny geometry has no sm90 kernel and this file runs the forward on a CPU, so the
-    # arithmetic underneath the layout is the reference composition. The ONE exception is the
-    # row-parallel reduction: ``_seams.row_parallel`` REFUSES a sequence-parallel reduce-scatter on
-    # a host that serves collectives from the reference table, because there is no plain-torch
-    # reduce-scatter to fall back to and recording pik's id from one would be a false-equal. This
-    # worker supplies the missing kernels instead -- ``_install_fake_pik_linear`` above is a
-    # plain-matmul twin of pik's two folds over the REAL fixed trees -- and says so by answering
-    # the arch-selection call for that op alone. Same stand-in the Stack arm of this file used
-    # before the port, at the one seam that needs it.
+    # Use reference arithmetic plus explicit CPU stand-ins for SP tree kernels.
+    # The ordinary reference table has no reduce-scatter form; stand-ins retain
+    # the real fixed-tree reductions needed by this layout test.
     _dispatch.ARCH = NON_ACCELERATOR_ARCH
     class CpuLayoutTable(ImplementationTable):
         """Use reference arithmetic with the explicitly installed CPU collective shims."""
@@ -94,11 +85,8 @@ def _worker(rank, port, directory):
                 host = UnifiedModelVLLMWrapper.__new__(UnifiedModelVLLMWrapper)
                 torch.nn.Module.__init__(host)
                 host.core_model = model
-                # The engine reaches its logical model through the tier surface, and fills the
-                # three slots ``isoexec.nn`` leaves it: each row's cache-bearing core and the
-                # head's two scoring stages. The core here is the family's own varlen one rather
-                # than a paged kernel -- this file runs a forward on a CPU and compares its bits
-                # against itself, so what the core reads its keys from is not the subject.
+                # Attach reference cores and engine head stages through the surface.
+                # This CPU test compares layout bits, not paged-cache behavior.
                 surface = engine_surface(model, inventory=inventory(model), snapshot=None)
                 for row in surface.rows:
                     row.attach_core(row.block.mixer._op_table.bind("attention.core.gqa", site=f"{row.ns}.mixer.core"))
@@ -126,7 +114,7 @@ def _worker(rank, port, directory):
                 torch.manual_seed(42 + actual)
                 hidden = torch.randn(padded, cfg.hidden).to(torch.bfloat16)
                 if exact_metadata:
-                    # Native metadata ends at ACTUAL tokens, even though the runner pads model inputs.
+                    # Native metadata ends at actual tokens, even though the runner pads model inputs.
                     # Poison unused rows to catch any accidental cross-row dependence.
                     hidden[actual:] = float("nan")
                 metadata_tokens = actual if exact_metadata else padded
@@ -145,7 +133,7 @@ def _worker(rank, port, directory):
                     host._isoexec_checks.weight_version = "cpu-v2" if exact_metadata else "cpu-v1"
                     with torch.inference_mode(), contextlib.redirect_stdout(trace):
                         out = host.forward(positions=positions, inputs_embeds=hidden)
-                        # vLLM selects global rows BEFORE calling the host head. Reorder as well.
+                        # vLLM selects global rows before calling the host head. Reorder as well.
                         selected = torch.tensor([actual - 1, 0] if actual > 1 else [0])
                         logits = host.compute_logits(out[selected])
                     results.append((out, logits))

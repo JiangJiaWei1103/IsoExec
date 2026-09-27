@@ -1,12 +1,5 @@
-"""The importer this folder does NOT author, exercised on the checkpoint it does.
-
-``config_from_hf`` IS the family importer -- that is this folder's Tier-0 decision, and the first
-case asserts the identity rather than describing it, because "shared" is only worth anything if it
-is the same object and not a second function that currently agrees.
-
-What is left to prove here is about THIS checkpoint: that the committed ``config.json`` imports to
-the geometry the incumbent reads from the same bytes, that the dense arm is reached because the
-checkpoint SAYS it is dense, and that the keys a 9B config can get wrong refuse by name.
+"""Strict Qwen3.5-9B checkpoint import tests covering geometry, rejected architecture fields and
+provenance. The shared family importer selects dense MLPs and a sigmoid output gate.
 """
 
 from __future__ import annotations
@@ -23,17 +16,11 @@ from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf_report
 from isoexec.models.qwen3_5_9b.component_config import HF_9B, MODEL_ID
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_9b.tests.components import _fixtures as F
 
 
 def test_this_folder_shares_the_family_importer_rather_than_agreeing_with_it():
-    """The Tier-0 decision, asserted as identity.
-
-    Two importers that agree today are two importers; one importer is the thing that cannot drift.
-    ``models/qwen3_5_9b`` re-exports the family's ``import_hf`` and its
-    ``config_from_hf`` calls it, so a change to how any shared key is read lands on both members at
-    once or on neither.
-    """
+    """Require the checkpoint entry point to reuse the family importer by identity."""
     from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf as family_import
 
     assert import_hf is family_import
@@ -51,7 +38,7 @@ def test_the_committed_checkpoint_imports_to_the_geometry_the_incumbent_reads():
     assert cfg.hidden == incumbent_cfg.hidden
     assert (cfg.vocab, cfg.padded_vocab) == (incumbent_cfg.vocab, incumbent_cfg.padded_vocab)
     assert (cfg.rms_eps, cfg.tied_head) == (incumbent_cfg.rms_eps, incumbent_cfg.tied_head)
-    # The MTP rows are appended to the incumbent's ONE layer table; this config counts them apart.
+    # The MTP rows are appended to the incumbent's one layer table; this config counts them apart.
     assert cfg.num_layers + cfg.mtp_depth == len(incumbent_cfg.layers)
     assert (cfg.heads, cfg.kv_heads, cfg.head_dim) == (
         attn_spec.num_q_heads,
@@ -77,12 +64,7 @@ def test_the_committed_checkpoint_imports_to_the_geometry_the_incumbent_reads():
 
 
 def test_the_dense_arm_is_reached_because_the_checkpoint_says_dense():
-    """The discriminator is ``model_type``, not "the mixture keys are missing".
-
-    A config whose type says mixture and whose expert keys are absent must REFUSE rather than fall
-    through to the dense arm: the two arms read different keys, and inferring which one to run from
-    what a file happens to be missing is how a truncated config becomes a smaller model.
-    """
+    """Require model_type to select the dense arm and exclude mixture-only fields."""
     cfg, report = import_hf_report(F.real_hf())
     assert cfg.model_id.startswith("qwen3_5/")
     assert report["architectures"] == ["Qwen3_5ForConditionalGeneration"]
@@ -98,12 +80,7 @@ def test_the_dense_arm_is_reached_because_the_checkpoint_says_dense():
 
 
 def test_the_output_gate_function_is_read_and_never_inferred():
-    """The 9B gates with sigmoid and the 27B declares swish; the key is read on both.
-
-    The 9B's config OMITS ``output_gate_type``, so the importer's pinned default is what reaches
-    the composition -- and that default is recorded in the provenance, which is what makes it a
-    stated assumption rather than a silence.
-    """
+    """Read the explicit gate function and record an importer default only when the key is absent."""
     assert "output_gate_type" not in HF_9B["text_config"]
     assert import_hf(HF_9B).out_gate == "sigmoid"
     swish = copy.deepcopy(HF_9B)

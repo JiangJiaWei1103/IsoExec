@@ -1,37 +1,8 @@
-"""Shared batch-invariant GDN ops -- one implementation used by both the engine and the trainer.
-
-Both runtimes must execute the same code for every op, and that code must be batch- and
-context-invariant.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``conv.short:causal_conv1d_fn``
-    vLLM causal_conv1d_fn -- native prefill conv (serves trainer_fwd, trainer_score and engine_prefill; the
-    trainer reaches it via gdn_native_conv). EQUIVALENCE PROOF OWED: this (prefill) and causal_conv1d_update
-    (decode) do NOT agree bitwise natively; the native composition's exactness rests on
-    gdn_native_kernel_parity_test (chunk split at any token boundary exact). Differs from the elementwise impl
-    in rounding only (bias preloaded into the fp32 accumulator vs added after the taps).
-
-``conv.short:elementwise_shifted_sum``
-    gdn_causal_conv / gdn_causal_conv_batched: a sum of W shifted, scaled copies + bias + SiLU, fp32-accumulated
-    and rounded ONCE. Every op is elementwise over the token axis, so y[t] is a pure function of x[t-3..t] --
-    batch/prefix invariance by construction, no equivalence proof needed. Used identically at prefill and decode
-    by the private-pool recurrent and CPR paths, which is how those paths dodge the native prefill/decode conv
-    mismatch.
-
-``gdn.gating:eager``
-    Mirrors megatron GatedDeltaNet._compute_g_and_beta exactly. All-elementwise over (token, head) => no
-    reduction order, batch/prefix invariant. Absorbed IN-KERNEL (fp32) by gdn.core:native_fused_sigmoid;
-    passthrough'd when that core is selected.
-
-``gdn.l2norm:l2norm_fwd``
-    Delegates to vLLM's l2norm_fwd -- the SAME Triton kernel imported by both runtimes, row-local so
-    batch/prefix invariant. Forward keeps the kernel (bitwise both sides); the autograd backward differentiates
-    x*rsqrt(sum(x^2)+eps) because l2norm_fwd carries no autograd history and would silently deliver ZERO grad to
-    q,k. Absorbed IN-KERNEL by gdn.core:native_fused_sigmoid (rsqrt-multiply on the fp32 upcast) -- when that
-    core is selected the adapter passthroughs this op.
-"""
+"""Shared trainer/engine GDN operations with pinned forward kernels and numerical backward paths.
+Elementwise convolution accumulates shifted taps in fp32 before one round, while the native conv preloads bias;
+its prefill/decode composition requires the split-exactness gate.
+Eager gating preserves Megatron's parameter-dtype exp, and L2 normalization uses the shared row-local kernel
+with an autograd VJP; native fused cores absorb both preparation operations."""
 
 from __future__ import annotations
 
@@ -39,7 +10,7 @@ import os
 
 import torch
 
-from ...compile.bwd_compile import call_region
+from isoexec.ops.compile.bwd_compile import call_region
 
 
 # Which delta-rule kernel the whole stack runs on; trainer, prefill and decode must all agree.
@@ -52,7 +23,7 @@ def gdn_kernel_mode() -> str:
     site hashes into the contract; parsing it a second time here would let both sides agree on a
     wrong contract.
     """
-    from ....core.gdn_kernel_env import gdn_kernel_mode as _mode
+    from isoexec.core.gdn_kernel_env import gdn_kernel_mode as _mode
 
     return _mode()
 
@@ -83,7 +54,7 @@ def gdn_cpr_min_pages() -> bool:
         return False
     if not cpr_mode():
         return False
-    from .gdn_recurrent_state import (
+    from isoexec.ops.gdn.gdn_sm90.gdn_recurrent_state import (
         native_state_enabled,  # lazy: that module imports gdn_ops
     )
 
@@ -211,7 +182,7 @@ class _GdnL2NormAutograd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        from .vendored_fla.l2norm import l2norm_fwd
+        from isoexec.ops.gdn.gdn_sm90.vendored_fla.l2norm import l2norm_fwd
 
         with torch.no_grad():
             y = l2norm_fwd(x)
@@ -235,7 +206,7 @@ def gdn_l2norm(x: torch.Tensor) -> torch.Tensor:
     """
     if x.device.type == "meta":
         return torch.empty_strided(tuple(x.shape), tuple(x.stride()), dtype=x.dtype, device="meta")
-    from .vendored_fla.l2norm import l2norm_fwd
+    from isoexec.ops.gdn.gdn_sm90.vendored_fla.l2norm import l2norm_fwd
 
     if torch.is_grad_enabled() and x.requires_grad:
         return _GdnL2NormAutograd.apply(x)
@@ -243,7 +214,7 @@ def gdn_l2norm(x: torch.Tensor) -> torch.Tensor:
 
 
 def fla_chunk_size() -> int:
-    from .vendored_fla.utils import FLA_CHUNK_SIZE
+    from isoexec.ops.gdn.gdn_sm90.vendored_fla.utils import FLA_CHUNK_SIZE
 
     return FLA_CHUNK_SIZE
 
@@ -252,20 +223,20 @@ def _gdn_chunk_fwd(
     q, k, v, g, beta, initial_state, output_final_state, cu_seqlens, chunk_indices=None, chunk_offsets=None
 ):
     """The bitwise forward: vLLM's vendored FLA chunk kernel with pinned autotune configs."""
-    from .gdn_batch_invariant import pin_fla_autotune_configs
-    from .vendored_fla.chunk import chunk_gated_delta_rule
-    from .vendored_fla.index import (
+    from isoexec.ops.gdn.gdn_sm90.gdn_batch_invariant import pin_fla_autotune_configs
+    from isoexec.ops.gdn.gdn_sm90.vendored_fla.chunk import chunk_gated_delta_rule
+    from isoexec.ops.gdn.gdn_sm90.vendored_fla.index import (
         prepare_chunk_indices,
         prepare_chunk_offsets,
     )
-    from .vendored_fla.utils import FLA_CHUNK_SIZE
+    from isoexec.ops.gdn.gdn_sm90.vendored_fla.utils import FLA_CHUNK_SIZE
 
     pin_fla_autotune_configs()  # idempotent; must be in effect before the first launch
 
     if cu_seqlens is not None and chunk_indices is None:
         # `prepare_chunk_indices` is `@tensor_cache`d on identity and vLLM recycles metadata buffers,
         # so the caller's tensor can return a stale map; `fla_stable_clone` shuts that trap.
-        from .packed_meta_cache import fla_stable_clone
+        from isoexec.ops.gdn.gdn_sm90.packed_meta_cache import fla_stable_clone
 
         cu_fresh = fla_stable_clone(cu_seqlens)
         chunk_indices = prepare_chunk_indices(cu_fresh, FLA_CHUNK_SIZE)
@@ -346,7 +317,7 @@ def _torch_chunk_gdr_one(q, k, v, g, beta, initial_state, chunk_size):
 def _torch_chunk_gdr(q, k, v, g, beta, initial_state, cu_seqlens, chunk_size):
     if cu_seqlens is None:
         return _torch_chunk_gdr_one(q, k, v, g, beta, initial_state, chunk_size)
-    from .packed_meta_cache import cu_list
+    from isoexec.ops.gdn.gdn_sm90.packed_meta_cache import cu_list
 
     bounds = cu_list(cu_seqlens)  # memoized host read; the backward pays it once, not once/layer
     outs = []
@@ -375,7 +346,7 @@ class _GdnChunkAutograd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, do):
         q, k, v, g, beta, initial_state = ctx.saved_tensors
-        from .gdn_fla_backward import fla_backward_enabled, fla_chunk_vjp
+        from isoexec.ops.gdn.gdn_sm90.gdn_fla_backward import fla_backward_enabled, fla_chunk_vjp
 
         if fla_backward_enabled():
             # FLA's fused Triton backward; only the forward needs to be bitwise.
@@ -449,7 +420,7 @@ def gdn_recurrent_kernel(
     The kernel stores state after every token but skips index <= 0, so zeroing every column except each
     sequence's last real token writes the state once per sequence. The skip cannot perturb ``o``.
     """
-    from .vendored_fla.fused_recurrent import (
+    from isoexec.ops.gdn.gdn_sm90.vendored_fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule,
     )
 
@@ -511,7 +482,7 @@ class _GdnRecurrentAutograd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, do):
         q, k, v, g, beta = ctx.saved_tensors
-        from .gdn_fla_backward import fla_backward_enabled, fla_chunk_vjp
+        from isoexec.ops.gdn.gdn_sm90.gdn_fla_backward import fla_backward_enabled, fla_chunk_vjp
 
         if fla_backward_enabled():
             # The chunk VJP is a valid gradient of the recurrent forward: same function.
@@ -548,7 +519,7 @@ def gdn_native_core_kernel(q, k, v, a, b, A_log, dt_bias, *, ssm_state, state_in
     One varlen call equals T sequential decode calls bitwise, and a chunk split at any token boundary
     is exact -- which is what makes chunked prefill and align-mode prefix caching exact here.
     """
-    from .gdn_native_core_bv64 import maybe_native_core_bv64
+    from isoexec.ops.gdn.gdn_sm90.gdn_native_core_bv64 import maybe_native_core_bv64
 
     tiled = maybe_native_core_bv64(
         q,
@@ -565,7 +536,7 @@ def gdn_native_core_kernel(q, k, v, a, b, A_log, dt_bias, *, ssm_state, state_in
     if tiled is not None:
         return tiled
 
-    from .vendored_fla.fused_sigmoid_gating import (
+    from isoexec.ops.gdn.gdn_sm90.vendored_fla.fused_sigmoid_gating import (
         fused_sigmoid_gating_delta_rule_update,
     )
 
@@ -630,7 +601,7 @@ class _GdnNativeCoreAutograd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, do):
         q, k, v, a, b, A_log, dt_bias = ctx.saved_tensors
-        from .gdn_fla_backward import fla_backward_enabled, fla_chunk_vjp
+        from isoexec.ops.gdn.gdn_sm90.gdn_fla_backward import fla_backward_enabled, fla_chunk_vjp
 
         if fla_backward_enabled():
             # FLA's fused scan backward chained through an eager rebuild of the in-kernel prep, which
@@ -684,7 +655,7 @@ class _GdnNativeCprAutograd(_GdnNativeCoreAutograd):
 
     @staticmethod
     def forward(ctx, q, k, v, a, b, A_log, dt_bias, cu_seqlens, chunk_size):
-        from .gdn_cpr import gdn_native_cpr_fwd
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr import gdn_native_cpr_fwd
 
         with torch.no_grad():
             o = gdn_native_cpr_fwd(
@@ -704,16 +675,7 @@ class _GdnNativeCprAutograd(_GdnNativeCoreAutograd):
         return o
 
 
-#: Calls into the TRAINER's ``gdn.core`` entry. Check 6 reads it (``checks/engagement.CENSUS``).
-#:
-#: It exists because the three counters that were there before answer different questions:
-#: ``gdn_native_core_bv64`` counts a BV=64 RELAUNCH admitted only at K=V=128 (a partition of
-#: independent V rows -- same float expression, so a decline is not a different kernel), and
-#: ``gdn_cpr_rows`` / ``gdn_fused_split`` count the ENGINE's cpr state machine. On the tiny model
-#: (K=V=32) a trainer forward moves none of the three, so check 6 refused a green
-#: ``smoke_worker_isoexec`` run at TP=4 (measured 2026-09-07) for a kernel that had just executed.
-#: This one counts the entry itself, which is the question the check asks. One integer add per GDN
-#: layer per forward, outside every kernel.
+#: Trainer core entry counter, including shapes that decline specialized BV=64 launches.
 _CPR_ENTRY_COUNTS = {"served": 0}
 
 
@@ -744,7 +706,7 @@ def gdn_native_cpr(q, k, v, a, b, A_log, dt_bias, *, cu_seqlens=None):
         t is not None and t.requires_grad for t in (q, k, v, a, b, A_log, dt_bias)
     )
     if not needs_grad:
-        from .gdn_cpr import gdn_native_cpr_fwd
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr import gdn_native_cpr_fwd
 
         with torch.no_grad():
             o = gdn_native_cpr_fwd(q, k, v, a, b, A_log, dt_bias, cu_seqlens=cu_seqlens, chunk_size=fla_chunk_size())
@@ -884,7 +846,7 @@ def _native_conv_vjp(dy, x, weight, bias, cu_seqlens, activation):
     if x.ndim != 2 or weight.ndim != 2 or weight.shape[0] != x.shape[1]:
         raise ValueError(f"native conv VJP expects x=[T,D], weight=[D,W], got {tuple(x.shape)}, {tuple(weight.shape)}")
     if x.is_cuda and fused_conv_backward_enabled():
-        from .gdn_conv_vjp_triton import native_conv_vjp_fused
+        from isoexec.ops.gdn.gdn_sm90.gdn_conv_vjp_triton import native_conv_vjp_fused
 
         _, starts, ends = _conv_vjp_sequence_bounds(x.shape[0], x.device, cu_seqlens)
         return native_conv_vjp_fused(
@@ -1000,8 +962,8 @@ class _GdnNativeConvAutograd(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, cu_seqlens, activation):
         # x [T, D] packed; one varlen kernel launch for the whole batch.
-        from ..conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
-        from .packed_meta_cache import causal_conv1d_metadata
+        from isoexec.ops.gdn.conv_sm90.vendored.causal_conv1d import causal_conv1d_fn
+        from isoexec.ops.gdn.gdn_sm90.packed_meta_cache import causal_conv1d_metadata
 
         with torch.no_grad():
             N = cu_seqlens.numel() - 1
@@ -1128,7 +1090,7 @@ class _GdnCprAutograd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, g, beta, cu_seqlens, chunk_size):
-        from .gdn_cpr import gdn_cpr_fwd
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr import gdn_cpr_fwd
 
         with torch.no_grad():
             o = gdn_cpr_fwd(q, k, v, g, beta, cu_seqlens=cu_seqlens, chunk_size=chunk_size)
@@ -1140,7 +1102,7 @@ class _GdnCprAutograd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, do):
         q, k, v, g, beta = ctx.saved_tensors
-        from .gdn_fla_backward import fla_backward_enabled, fla_chunk_vjp
+        from isoexec.ops.gdn.gdn_sm90.gdn_fla_backward import fla_backward_enabled, fla_chunk_vjp
 
         if fla_backward_enabled():
             grads = fla_chunk_vjp(q, k, v, g, beta, do, None, ctx.cu_seqlens, ctx.chunk_size)
@@ -1187,7 +1149,7 @@ def gdn_cpr(
 
             needs_grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (q, k, v, g, beta))
             if not needs_grad:
-                from .gdn_cpr import gdn_cpr_fwd
+                from isoexec.ops.gdn.gdn_sm90.gdn_cpr import gdn_cpr_fwd
 
                 with torch.no_grad():
                     o = gdn_cpr_fwd(q, k, v, g, beta, cu_seqlens=cu_seqlens, chunk_size=fla_chunk_size())
@@ -1198,7 +1160,7 @@ def gdn_cpr(
 
     needs_grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (q, k, v, g, beta))
     if not needs_grad:
-        from .gdn_cpr import gdn_cpr_fwd
+        from isoexec.ops.gdn.gdn_sm90.gdn_cpr import gdn_cpr_fwd
 
         with torch.no_grad():
             o = gdn_cpr_fwd(q, k, v, g, beta, cu_seqlens=cu_seqlens, chunk_size=fla_chunk_size())
@@ -1250,7 +1212,7 @@ def gdn_core(
             )
         return output, final_state
 
-    from ....core.gdn_kernel_env import gdn_trainer_kernel_override
+    from isoexec.core.gdn_kernel_env import gdn_trainer_kernel_override
 
     override = gdn_trainer_kernel_override()
     if override == "cpr" or (not override and cpr_mode()):

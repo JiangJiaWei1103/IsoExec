@@ -1,65 +1,5 @@
-"""GLM-4.7-Flash checkpoint mapping: HF names onto logical names, and every value transform.
-
-The mapping is derived from the CONSTRUCTED MODEL, not from a config: :func:`hf_dialect_map` walks
-``model.lm.layers`` and asks each row what its mixer and its MLP are. The logical names, the shapes,
-the held dtypes and the shard axes all come from the modules that registered the parameters
-(``isoexec.nn.inventory``), so this file owns exactly one thing -- what the CHECKPOINT calls each of
-them, how HF packs several of them into one tensor, and where the stored value is not the held value.
-
-For GLM the answer to the last two is NONE, and that is a result rather than an omission:
-
-* **no packing recipe.** Every HF tensor is one logical tensor. The MLA row's seven projections are
-  seven keys, the routed experts are per-expert 2-D tensors rather than a stacked cube, and the
-  shared expert is three more. So ``DialectMap.recipes`` is empty and :func:`hf_key_to_logical`
-  always returns a 1-tuple.
-* **no value transform.** Every tensor is held in the dtype and the convention the checkpoint stores
-  it in, bit for bit -- the gammas included, because GLM stores plain gamma and the model holds
-  plain gamma (sharp edge 1).
-
-=====================================================================================================
-SHARP EDGES (the numbers below protect bits; read before touching any of them)
-=====================================================================================================
-1. PLAIN GAMMA, AND THEREFORE NO TRANSFORM. GLM's ``input_layernorm`` / ``post_attention_layernorm``
-   / ``model.norm``, and the MLA row's ``q_a_layernorm`` / ``kv_a_layernorm``, all store gamma
-   itself and the kernel computes ``x_hat * gamma``. The Qwen3.5 families store ``gamma - 1`` and
-   execute ``(1 + w)``. The two differ by exactly one, both are plausible, and loading either under
-   the other shifts every normalized activation by a factor the weights do not carry and diverges
-   slowly. The convention is the parameter's identity and travels with its owner --
-   ``isoexec.nn.RMSNorm(convention="rms")`` for the row norms and
-   ``nn.LatentAttention(norm_convention="rms")`` for the two latent norms -- and is checked against
-   the resolved kernel's own declaration at placement. A value transform here would be the SECOND
-   place the fact lives.
-2. THE ROUTER'S CORRECTION BIAS IS A SYNCED BUFFER, NOT A PARAMETER, AND IT IS fp32.
-   ``mlp.gate.e_score_correction_bias`` steers SELECTION only: it is added to the sigmoid scores to
-   pick the top-k and is then DISCARDED, so the probabilities that reach the combine are the
-   unbiased ones. It therefore never receives a gradient, which is why ``isoexec.nn.MoE`` holds it
-   as a synced buffer where the incumbent holds it as a zero-grad parameter. Its logical row --
-   name, shape, fp32, replicated -- is identical either way; only which half of ``Inventory``
-   carries it changes, which is why :func:`check_dialect_covers` below reads BOTH halves.
-   fp32 like the router weight, and for the same reason: the top-k boundary is a DECISION, and two
-   scores a bf16 round apart select different experts.
-3. THE MTP TENSORS ARE EXCLUDED BY A SET DERIVED FROM THE LAST DECODER ROW. The released checkpoint
-   ships its auxiliary next-token head at ``model.layers.{num_layers}.`` -- one index past the
-   decoder -- with the SAME tensor vocabulary the last decoder row has, plus six bridge tensors
-   (``embed_tokens``, ``shared_head.head``, ``shared_head.norm``, ``eh_proj``, ``enorm``,
-   ``hnorm``). 212 keys on the released model. :func:`excluded_mtp_keys` builds that set from the
-   model's own last row rather than listing it, and the choice is deliberate in the other direction
-   from MiMo's: MiMo's sixteen MTP keys are a FIXED head that a closed allowlist can name, while
-   GLM's are a FUNCTION of the decoder row -- 64 experts wide -- so a hand-written list would be a
-   second statement of the row's vocabulary that a config change silently invalidates. What both
-   have in common is that they are exact: a key under the same prefix that the set does not contain
-   still refuses, because "the MTP head we decided not to hold" and "a tensor nobody has looked at"
-   are different statements and only one is safe to ignore.
-4. ``tie_word_embeddings`` IS FALSE on this checkpoint, and the importer pins it there:
-   ``lm_head.weight`` is its own ``[154880, 2048]`` tensor and there are no ties. A tied checkpoint
-   is one Parameter under two names, which the model expresses by identity and this file expresses
-   by emitting no head rename.
-5. THE MLA PROJECTION NAMES ARE NOT THE GQA ONES. ``q_a_proj`` / ``q_b_proj`` are the query's down
-   and up projections, ``kv_a_proj_with_mqa`` is the down projection whose output is
-   ``[c_kv | k_pe]`` concatenated, and ``kv_b_proj`` is the up projection the absorbed core splits
-   into ``(w_uk, w_uv)``. There is no ``k_proj`` and no ``v_proj`` at all. A row that is not an MLA
-   row refuses here rather than borrowing these names.
-=====================================================================================================
+"""GLM checkpoint names mapped from the constructed model. Each tensor is an ordinary rename with
+unchanged values and plain-gamma conventions; auxiliary MTP keys are excluded explicitly.
 """
 
 from __future__ import annotations
@@ -68,10 +8,10 @@ from functools import lru_cache
 
 from torch import nn
 
-from ...nn import MLP, LatentAttention, MoE
-from ...schema import DialectMap
-from ..dialect import DialectError
-from .model import Model
+from isoexec.nn import MLP, LatentAttention, MoE
+from isoexec.schema import DialectMap
+from isoexec.models.dialect import DialectError
+from isoexec.models.glm4_7_flash.model import Model
 
 HF_DIALECT_NAME = "hf_glm4_7_flash"
 
@@ -79,7 +19,7 @@ HF_DIALECT_NAME = "hf_glm4_7_flash"
 DECODER_PREFIX = "model."
 
 #: ``logical role -> HF sublayer name`` for the seven tensors of one MLA row, in the checkpoint
-#: vocabulary's order. Sharp edge 5.
+#: vocabulary's order.
 MLA_ROLES: dict[str, str] = {
     "q_down": "q_a_proj",
     "q_norm": "q_a_layernorm",
@@ -93,7 +33,7 @@ MLA_ROLES: dict[str, str] = {
 #: The three projections of a SwiGLU -- a dense row's, a routed expert's and the shared expert's.
 MLP_ROLES: tuple[str, ...] = ("gate", "up", "down")
 
-#: The six tensors the auxiliary MTP head has that a decoder row does not. Sharp edge 3.
+#: The six tensors the auxiliary MTP head has that a decoder row does not.
 MTP_BRIDGE_ROLES: tuple[str, ...] = (
     "embed_tokens.weight",
     "shared_head.head.weight",
@@ -107,17 +47,15 @@ MTP_BRIDGE_ROLES: tuple[str, ...] = (
 #: can find, rather than the absence of a section.
 PACKING_NOTES: dict[str, str] = {}
 
-#: GLM transforms nothing. Sharp edge 1 says why the plain-gamma convention is NOT one of these.
+#: GLM transforms nothing. Sharp edge 1 says why the plain-gamma convention is not one of these.
 VALUE_TRANSFORMS: dict[str, str] = {}
 
 
-# --------------------------------------------------------------------------------------------------
 # the mapping, derived from the model
-# --------------------------------------------------------------------------------------------------
 
 
 def _mla_rows(mixer: LatentAttention, ns: str, hf: str) -> list[tuple[str, str]]:
-    """An MLA row's seven renames, in the checkpoint vocabulary's order (sharp edge 5)."""
+    """Emit the seven low-rank MLA projection and norm renames."""
     del mixer
     return [(f"{ns}.mixer.{role}", f"{hf}self_attn.{name}.weight") for role, name in MLA_ROLES.items()]
 
@@ -125,7 +63,7 @@ def _mla_rows(mixer: LatentAttention, ns: str, hf: str) -> list[tuple[str, str]]
 def _moe_rows(mlp: MoE, ns: str, hf: str) -> list[tuple[str, str]]:
     """A mixture row's renames: the router and its correction bias, every expert, the shared expert."""
     if mlp.ep_range is not None:
-        # The map is a fact about the CHECKPOINT, which holds every expert. Derived from a model
+        # The map is a fact about the checkpoint, which holds every expert. Derived from a model
         # whose ``apply_placement`` has already pruned this rank's complement, it would silently
         # emit a partial rename table and the loader would report full coverage of half a model.
         raise DialectError(
@@ -156,13 +94,8 @@ def _dense_mlp_rows(mlp: MLP, ns: str, hf: str) -> list[tuple[str, str]]:
 
 
 def _block_rows(block: nn.Module, *, ns: str, hf: str) -> list[tuple[str, str]]:
-    """Every rename of ONE decoder row, asked of the row's own modules.
-
-    Both norms come FIRST, then the mixer, then the MLP. That is the order the incumbent's
-    ``hf_dialect_map`` emits and therefore the order the deployment digest covers; it is not the
-    order ``named_parameters()`` walks (which interleaves the norms with their sublayers), and the
-    two being different is exactly why PROOF 3 compares the rename list as an ORDERED sequence
-    instead of as a set.
+    """Emit both norms, then mixer and MLP renames. This order is part of the deployment digest and
+    differs from parameter-registration order.
     """
     renames: list[tuple[str, str]] = [
         (f"{ns}.pre_attn_norm.weight", f"{hf}input_layernorm.weight"),
@@ -183,11 +116,8 @@ def _block_rows(block: nn.Module, *, ns: str, hf: str) -> list[tuple[str, str]]:
 
 
 def hf_dialect_map(model: Model) -> DialectMap:
-    """The materialized HF dialect map of ``model``: one ``(logical name, HF key)`` row for every
-    tensor of the checkpoint this model holds.
-
-    Materialized per row rather than expressed as patterns, so the key set the loader will accept is
-    exactly the key set the deployment digest covers. ``recipes`` is empty: GLM packs nothing.
+    """Build the exact ordered checkpoint mapping for held model tensors. This family needs no
+    packing recipes.
     """
     lm = model.lm
     renames: list[tuple[str, str]] = [
@@ -203,21 +133,8 @@ def hf_dialect_map(model: Model) -> DialectMap:
 
 @lru_cache(maxsize=8)
 def excluded_mtp_keys(dmap: DialectMap) -> frozenset[str]:
-    """The exact HF keys the loader DROPS: the auxiliary next-token head. Sharp edge 3.
-
-    Derived from the LAST decoder row of ``dmap`` -- the auxiliary head sits one row index past the
-    decoder and has the same tensor vocabulary -- plus the six bridge tensors that are its own.
-    Derived rather than listed because the set is a function of that row (212 keys on the released
-    checkpoint, 64 experts of it), and a hand-written list would be a second statement of the row's
-    vocabulary that a config change silently invalidates.
-
-    Derived from the MAP rather than from the model because the map is the model's own materialized
-    statement of its keys (:func:`hf_dialect_map` walks the modules to build it), and because it
-    keeps :func:`hf_key_to_logical` to the two arguments every other family's takes -- which is what
-    lets a generic loader call this dialect without knowing which family it is talking to.
-
-    It is still EXACT: nothing here matches by prefix, so a key under ``model.layers.{n}.`` that
-    this set does not contain refuses in :func:`hf_key_to_logical` like any other unknown key.
+    """Derive excluded auxiliary keys from the final decoder row plus the six MTP bridge tensors.
+    Match exact keys at the declared auxiliary row; unknown keys under that prefix still refuse.
     """
     rows = f"{DECODER_PREFIX}layers."
     indices = {int(key[len(rows) :].split(".", 1)[0]) for _, key in dmap.renames if key.startswith(rows)}
@@ -230,13 +147,8 @@ def excluded_mtp_keys(dmap: DialectMap) -> frozenset[str]:
 
 
 def hf_value_transforms(model: Model) -> dict[str, str]:
-    """``logical FQN -> transform id`` for every tensor whose HF value is not the held value.
-
-    GLM has none, and sharp edge 1 is the reason the plain-gamma norms are not among them: the
-    convention is the parameter's identity and lives on its owner, so the bytes are copied
-    unchanged. The model is WALKED rather than the mapping being a module-level ``{}``, because a
-    component that declared a DIFFERENT convention must be able to say so here -- and this function
-    is where a reader looks for whether it did.
+    """Validate plain-gamma conventions and return no value transforms. Checkpoint values are held
+    unchanged.
     """
     for ns, block in _rows(model):
         for role in ("pre_attn_norm", "pre_mlp_norm"):
@@ -266,18 +178,14 @@ def hf_value_transforms(model: Model) -> dict[str, str]:
 
 
 def _rows(model: Model):
-    """``(ns, block)`` for every row of the model. GLM holds no MTP row, so this is the decoder."""
+    """Yield decoder row namespaces and blocks in order."""
     for i, block in enumerate(model.lm.layers):
         yield f"lm.layers.{i}", block
 
 
 def hf_key_to_logical(hf_key: str, dmap: DialectMap) -> tuple[str, ...] | None:
-    """The logical tensor an HF key feeds: a 1-tuple for a rename, ``None`` for a key that is KNOWN
-    and DELIBERATELY DROPPED (the auxiliary MTP head). Unknown keys REFUSE.
-
-    The drop set is exact (sharp edge 3). ``model.layers.47.unknown.weight`` refuses even though it
-    shares the prefix, because "this is the MTP head we decided not to hold" and "this is a tensor
-    nobody has looked at" are different statements and only one of them is safe to ignore.
+    """Return logical names for a checkpoint key, or ``None`` for an explicitly excluded MTP key.
+    Raise ``DialectError`` for unknown keys, including unknown keys under the MTP prefix.
     """
     if hf_key in excluded_mtp_keys(dmap):
         return None
@@ -294,16 +202,10 @@ def hf_key_to_logical(hf_key: str, dmap: DialectMap) -> tuple[str, ...] | None:
 
 
 def check_dialect_covers(model: Model, dmap: DialectMap) -> None:
-    """Every rename target is a tensor of ``model``, and every tensor is reachable from exactly one
-    HF key.
-
-    The inventory is the authority for what tensors exist -- the modules that registered them -- so
-    this is a check between the checkpoint's names and the model, with no third table in between.
-    BOTH halves of the inventory are read: the router's correction bias is a synced BUFFER on this
-    tier and a parameter on the incumbent (sharp edge 2), it is a row of the checkpoint either way,
-    and a check that looked only at parameters would report it as a rename with no target.
+    """Check that the mapping covers held parameters and synced buffers exactly once, accounting
+    for tied aliases.
     """
-    from ...nn import inventory
+    from isoexec.nn import inventory
 
     inv = inventory(model)
     tensors = {**inv.tensors, **inv.buffers}

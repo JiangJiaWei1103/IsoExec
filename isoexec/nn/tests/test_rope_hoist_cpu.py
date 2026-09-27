@@ -1,24 +1,5 @@
-"""L0 (CPU): on the nn tier too, the rope angle table is built ONCE per forward and carried.
-
-The twin of ``isoexec/tests/test_rope_hoist_cpu.py``, which asserts the same property of the
-INCUMBENT composition. That file's own docstring records why it exists: its ABSENCE let ``938372b``
-delete the hoist in silence. A redundant recompute of a pure function is bit-neutral by
-construction, so no bitwise gate can see it -- the only instrument that can is a call counter, and a
-call counter pointed at ``common/`` counts calls nothing in production makes. The component tier is
-what production runs, so it needs its own counter.
-
-WHERE THE HOIST LIVES HERE. There is no ``Stack.forward`` on this tier and no prefill anywhere: the
-one filler is ``core/rope.py::ensure_rope_freqs``, called from ``nn/attention.py::forward``'s rope
-stage. The first attention row of a forward computes the table and writes it onto the
-``SequenceContext``; every later row reads it. ``Model.forward`` in the shipped folders deliberately
-does not build it (``models/qwen3_5_35b_a3b/model.py::Model.forward``), which is what makes
-a host that drives the layer loop itself get the same one table with no host-side edit.
-
-WHY THE COUNTER IS ON ``inv_freq`` AND NOT ON ``rotary_freqs``. Only the 1-D positions branch of
-``resolve_rope`` goes through ``rotary_freqs``; the MRoPE branch ([3, T] positions -- the SHIPPED
-Qwen3.5 geometry) builds its table from ``inv_freq`` directly and never touches it. A counter on
-``rotary_freqs`` therefore reads zero on an MRoPE model and can no longer fail. ``inv_freq`` is the
-one primitive both branches build the table from, so counting it covers both and has no blind row.
+"""Count one rotary-angle table per forward across component rows. Count inv_freq to cover both 1-D
+and MRoPE paths; numerical parity alone cannot detect redundant recomputation.
 """
 
 from __future__ import annotations
@@ -36,7 +17,7 @@ from isoexec.nn import MLP, Attention, DecoderBlock, place
 from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
 
-from . import _fixtures as F
+from isoexec.nn.tests import _fixtures as F
 
 #: Two packed sequences of 9 and 14 tokens. Packed, because that is what both hosts hand a forward.
 CU_SEQLENS = (0, 9, 23)
@@ -71,11 +52,10 @@ class _Counter:
         return False
 
 
-# -- the pure component stack ----------------------------------------------------------------------
 
 
 class _Rows(nn.Module):
-    """Two decoder rows over two softmax mixers, iterated. Two, because ONE attention row can never
+    """Two decoder rows over two softmax mixers, iterated. Two, because one attention row can never
     show a per-row recompute -- it computes once either way -- which is exactly why a single-row
     fixture is blind to this."""
 
@@ -123,9 +103,7 @@ def _rows_and_input(seed: int = 0):
 
 
 def test_two_component_rows_build_the_angle_table_exactly_once():
-    """The launch-count gate. ``inv_freq`` plus the ``outer`` around it is 8 kernel launches, so
-    "once per row" instead of "once per forward" costs +56 launches per 9B forward -- and not one
-    bit of output, which is why nothing else in the tree can see it."""
+    """Both rows share one sequence-context angle table per forward."""
     rows, h = _rows_and_input()
     seq = _sequence()
     assert seq.rope_freqs is None and seq.rope_cos_sin is None, "a host builds a context with the fields empty"
@@ -162,7 +140,7 @@ def test_carrying_the_table_moves_no_bits():
 
 
 def test_the_forward_writes_rope_freqs_and_nothing_else_of_the_hosts():
-    """The one mutation this tier performs on a context the HOST owns. ``rope_cos_sin`` has no
+    """The one mutation this tier performs on a context the host owns. ``rope_cos_sin`` has no
     writer -- no bound ``rope.apply`` derives a second table -- so a forward that filled it would be
     paying for a field nothing reads."""
     rows, h = _rows_and_input(seed=3)
@@ -176,11 +154,10 @@ def test_the_forward_writes_rope_freqs_and_nothing_else_of_the_hosts():
     assert seq.rope_cos_sin is None
 
 
-# -- and the shipped composition, which is the thing with several attention rows in it --------------
 
 
 def _hybrid(*, full_attention_interval: int = 2):
-    """The shipped Qwen3.5 hybrid, shrunk, with its full-attention interval set so that TWO rows
+    """The shipped Qwen3.5 hybrid, shrunk, with its full-attention interval set so that two rows
     rope. The stock tiny checkpoint has one, and one row cannot witness a per-row recompute.
 
     MRoPE is on in this geometry ([3, T] positions), so this is also the arm that would go unguarded
@@ -224,16 +201,8 @@ def test_the_shipped_hybrid_builds_one_table_for_all_its_attention_rows(host_dri
 
 
 def test_every_attention_row_of_a_shipped_model_wants_the_same_angles():
-    """Carrying ONE table is only correct because every softmax row of a shipped model wants the
-    same one, and this is the component tier's version of that guarantee.
-
-    The incumbent states it as a build-time REFUSAL (``core/rope.py::stack_rope_tables``, which
-    reads a whole ``ModelConfig`` and rejects rows that disagree). This tier has no such refusal and
-    no place to put one: each ``Attention`` builds its own ``RotaryTables`` from its own constructor
-    arguments, and ``ensure_rope_freqs`` returns whatever is already on the context -- so a folder
-    that gave two rows different thetas would silently serve row 0's angles to row 5. What makes
-    that unreachable is the FOLDER: every shipped composition reads one ``cfg.rope_theta`` for every
-    row it builds. That is a property of the composition, so it is asserted over the composition.
+    """Check every shipped attention row uses the same rotary schedule before relying on one cached
+    table.
     """
     _cfg, model, _ids = _hybrid()
     rows = _attention_rows(model)
@@ -242,25 +211,11 @@ def test_every_attention_row_of_a_shipped_model_wants_the_same_angles():
     assert len(schedules) == 1, f"attention rows disagree on {SCHEDULE}: {sorted(schedules, key=repr)}"
 
 
-# -- the other half of the same economy: the rows that must NOT get a table -------------------------
 
 
 @pytest.mark.parametrize("positions_only", [False, True])
 def test_a_positions_only_rope_binding_is_never_handed_the_per_forward_angles(positions_only, monkeypatch):
-    """``rope_sm90``'s table recipe reads ``seq.positions`` and ignores the precomputed angles
-    (``ops/attention/rope_sm90/integration.py`` sets ``apply.positions_only``). Building the table
-    for it is the same eight launches a forward the hoist above exists to save, spent on a tensor
-    the kernel never reads.
-
-    THE TWIN OF ``isoexec/tests/test_qk_rope_stage_cpu.py``'s case of this name, which reads the
-    flag off ``isoexec/tests/incumbent/rope.py::qk_rope_stage``. ``nn/attention.py`` makes the same
-    decision in its own ``stage`` closure, and until this test existed, deleting the branch there
-    -- ``positions_only = False``, table built on every forward -- left the whole ``pytest isoexec
-    -k cpu`` lane green: the incumbent copy kept passing because the incumbent still had it.
-
-    Both arms, because the flag's absence has to keep meaning "hand me the angles": a stage that
-    stopped building the table for EVERY binding would satisfy the positions-only arm alone.
-    """
+    """A binding that consumes positions directly must not trigger unused angle-table construction."""
     from isoexec.ops import table as _resolve
 
     seen: list[object] = []
@@ -297,15 +252,7 @@ def test_a_positions_only_rope_binding_is_never_handed_the_per_forward_angles(po
 
 
 def test_a_fused_owner_is_handed_this_rows_own_mrope_layout(monkeypatch):
-    """The fused arm of the same stage: ONE kernel normalizes q and k and rotates them, and it
-    reads the MRoPE layout off the narrow ``spec`` carrier ``_fused_qk_rope`` builds.
-
-    That carrier is built from the component's own two values. If it were built from anything else
-    -- a default, another row's, the folder's -- an MRoPE model would rotate on the wrong section
-    split and still return finite numbers. Nothing in the CPU lane watched it on this tier: the
-    equivalent case in ``isoexec/tests/test_qk_rope_stage_cpu.py`` reads the INCUMBENT stage, and
-    a mutation that replaced the carrier with ``(None, False)`` left the whole lane green.
-    """
+    """Pass the component's MRoPE section and interleaving data into its fused binding."""
     from isoexec.ops import table as _resolve
 
     calls: list[dict] = []

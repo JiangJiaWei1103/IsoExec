@@ -1,15 +1,5 @@
-"""Constructing ``nn.GDN`` or ``nn.MLP`` on meta triggers no ARCH SELECTION.
-
-``nn/tests/test_purity_cpu.py`` holds this property for the tier and for the two components that
-were built first; this is the same probe for the two built here, and it matters most for GDN. The
-gdn family is arch-dispatched, its package pulls in vendored FLA and triton, and a component that
-reached for its kernels at construction would make a meta build -- vLLM's pre-instance cache
-planning, a plugin asking only for shapes -- import a kernel package before a device was chosen.
-
-It runs in a SUBPROCESS because ``sys.modules`` in the test session is already full of everything
-the probe is looking for. The assertion is the strong form -- ``isoexec.ops`` is not imported AT ALL
--- because the weaker one (``_dispatch`` imported but ``selected`` never called) would pass on a
-tier that imported a kernel package's module table for its side effects.
+"""Subprocess checks that meta GDN and MLP construction imports no operation package or
+architecture probe.
 """
 
 from __future__ import annotations

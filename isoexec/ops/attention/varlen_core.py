@@ -1,14 +1,5 @@
-"""The trainer's ``attention.core.gqa``: the custom varlen core, in its thd layout.
-
-``TorchVarlenCoreAttn`` is the core the trainer swaps into Megatron -- ``torch.nn.attention.varlen``
-on the FA3 impl at ``num_splits=1`` -- and this is the call convention the op id carries:
-``fn(q, k, v, cu_seqlens, max_seqlen, scale) -> [T, hq, dv]``. The module cache is keyed on the
-head geometry and the scale, which is what makes the module a construction-time object rather than
-a per-call one.
-
-Moved here verbatim from ``runtimes/eager/host.py``; see ``ops/norms/eager.py`` for why. The one
-line that changed is the function-local import of the varlen module, which is now a sibling.
-"""
+"""Trainer GQA binding to FA3 varlen attention with num_splits=1 in thd layout.
+The module cache is keyed by head geometry and scale."""
 
 from __future__ import annotations
 
@@ -31,7 +22,7 @@ def attention_core_varlen(q, k, v, cu_seqlens, max_seqlen: int, scale: float) ->
     called in its thd layout. -> [T, hq, dv]."""
     from types import SimpleNamespace
 
-    from .megatron_varlen_attn import TorchVarlenCoreAttn
+    from isoexec.ops.attention.megatron_varlen_attn import TorchVarlenCoreAttn
 
     T, hq, d = q.shape
     hk = k.shape[1]

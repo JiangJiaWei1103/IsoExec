@@ -1,44 +1,14 @@
-"""Which norm kernel serves a ``norms.*`` op id on the live arch.
-
-A norm has exactly two facts and both of them SELECT.
-
-``convention`` is how the gamma is HELD -- ``rms`` holds gamma, ``rms_zero_centered`` holds
-``gamma - 1`` and the kernel applies ``1 + w``. They are two functions of one checkpoint, not a flag
-on one function, and running the wrong one over the right bytes is the +-1 checkpoint-mapping bug
-class: plausible numbers, found at step 300. So a convention nothing on this arch states is a
-refusal here, by name, exactly as ``ops/norms/reference.py::NORM_CONVENTIONS`` refuses it on the
-non-accelerator side.
-
-``width`` is the normalized dimension. Recipe v1 has a forward for ``N % 256 == 0``, ``N == 128`` and
-``N == 384`` and for no other width. Selection checks the model's widths against
-the kernel package's ``supported_width``: a model with a 32-wide GDN
-out-norm has no SM90 norm, and answering with the eager torch statement instead would be a silent
-downgrade on hardware that has a proven kernel for the widths it does serve.
-
-``norms.qk`` IS A ROPE QUESTION on this arch, and this module asks it rather than answering it.
-``ops/attention/rope_sm90`` ships ONE kernel that normalizes q and k and rotates them, declares it
-on both ``norms.qk`` and ``rope.apply``. The resolver records both operations in
-:attr:`BoundOp.owns`, so a component that resolves
-``norms.qk`` and finds ``rope.apply`` among the ops it owns knows not to resolve the rotation
-separately. The callable it gets back is the fused one, with the fused signature
-(``fn(q, k, wq, wk, eps, *, seq, rotary, spec)``).
-
-Nothing here imports a kernel at module scope, and neither does reading ``spec.py``: the imports
-below are function-local so that importing this family -- to read op metadata on a CPU box, or
-inside the vLLM plugin before a device is chosen -- selects no architecture.
-"""
+"""Resolve norms by gamma convention and supported width without eager fallback on unsupported accelerator shapes.
+SM90 q/k normalization owns the fused RoPE operation, recorded on BoundOp.owns; kernels import lazily."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from ...core.bindings import BoundOp
-from .._resolve import integration, kernel_package, package_module, provider_of, refuse, resolution
+from isoexec.core.bindings import BoundOp
+from isoexec.ops._resolve import integration, kernel_package, package_module, provider_of, refuse, resolution
 
-#: The three site-typed RMS stages and the latent norm, and the conventions each admits on an
-#: accelerator. Written out rather than read off the kernel, because a domain is a statement: the
-#: SM90 recipe serves either gamma convention and the MLA latent norm runs only the plain one, which
-#: is what ``ops/norms/norms_sm90/spec.py`` declares and what this has to agree with.
+# Accelerator gamma domains: RMS stages admit both conventions; MLA latent norm admits plain gamma only.
 RMS_STAGES: tuple[str, ...] = ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final")
 RMS_CONVENTIONS: tuple[str, ...] = ("rms", "rms_zero_centered")
 MLA_CONVENTIONS: tuple[str, ...] = ("rms",)
@@ -78,7 +48,7 @@ def _supported_width(package: str, width: int, *, op: str, site: str, recipe: st
 
 def _fused_qk(site: str, *, convention: str) -> BoundOp | None:
     """The rope seam's fused q/k-norm-plus-rope kernel, or ``None`` if this arch's seam has none."""
-    from .._dispatch import selected
+    from isoexec.ops._dispatch import selected
 
     package = selected("rope")
     if package is None:
@@ -131,7 +101,7 @@ def resolve(op: str, *, site: str, convention: str | None = None, width: int | N
     if op == "norms.qk":
         if convention not in QK_CONVENTIONS:
             raise refuse(op, site=site, asked={"convention": convention}, on_offer=QK_CONVENTIONS)
-        from .eager import rms_zero_centered
+        from isoexec.ops.norms.eager import rms_zero_centered
 
         return resolution(op, QK_EAGER_IMPL, rms_zero_centered, provider=provider_of(package), site=site)
 

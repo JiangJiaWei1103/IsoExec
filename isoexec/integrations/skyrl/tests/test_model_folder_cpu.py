@@ -1,12 +1,4 @@
-"""The SkyRL launcher's model FOLDER: routed from the checkpoint, and the same one on both sides.
-
-``integrations/skyrl/model_folder.py`` is where a SkyRL run resolves the model folder its two processes
-build from. These are its four obligations: the folder is read off the CHECKPOINT and is not a
-deployment field; the trainer's ``api.build(component_model=)`` and the engine's
-``additional_config["isoexec"]["component_model"]`` are handed the SAME folder; a hand-set,
-disagreeing declaration at the engine's own door refuses by name; and the attestation the worker
-logs is read off the placed tree, which is the composition.
-"""
+"""Check checkpoint-driven model routing, trainer/engine agreement, and binding diagnostics."""
 
 import json
 from isoexec.ops.table import OpTable as ImplementationTable
@@ -68,7 +60,7 @@ def _checkpoint(tmp_path, raw=TINY_MOE_HF):
     return str(tmp_path)
 
 
-# -- the folder is a fact about the checkpoint ------------------------------------------------------
+# the folder is a fact about the checkpoint
 
 
 def test_the_folder_is_routed_from_the_checkpoint(tmp_path):
@@ -76,12 +68,7 @@ def test_the_folder_is_routed_from_the_checkpoint(tmp_path):
 
 
 def test_it_is_the_component_half_of_the_routing_the_carrier_config_already_uses(tmp_path):
-    """``models._folder_for`` and ``models.component_folder_for`` answer off ONE architecture fact.
-
-    Not a second predicate over the same file: if these two could disagree, a run would carry a
-    carrier ``ModelConfig`` describing one model and a tree composing another, and the mcore
-    schedule would cut a pipeline the tensors do not have.
-    """
+    """Config and component routing must select the same architecture."""
     from isoexec.models import _folder_for, raw_config_for
 
     raw = raw_config_for(_checkpoint(tmp_path))
@@ -89,9 +76,7 @@ def test_it_is_the_component_half_of_the_routing_the_carrier_config_already_uses
 
 
 def test_the_resolved_deployment_record_carries_no_folder(monkeypatch, tmp_path):
-    """``IsoExecConfig`` states what the DEPLOYMENT chose. The folder is not one of those things,
-    so it is not carried: each host routes the one checkpoint at its own door, through the one
-    function, and a record that also held the answer would be a second place for it to be wrong."""
+    """Model routing belongs to the checkpoint, not deployment options."""
     from types import SimpleNamespace
 
     monkeypatch.setattr("isoexec.models.config_for", lambda path: SimpleNamespace(layers=[]))
@@ -105,15 +90,10 @@ def test_there_is_no_deployment_field_for_the_folder():
     could name a different folder could only ever name a wrong one."""
     assert not hasattr(model_folder, "CONFIG_FIELD")
     assert not hasattr(model_folder, "declared")
-    # ...and the module that held the choice is not called ``tier`` any more either.
     import importlib
 
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("isoexec.integrations.skyrl.tier")
-
-
-
-
 
 
 def test_a_checkpoint_with_no_config_is_refused(tmp_path):
@@ -129,13 +109,11 @@ def test_a_checkpoint_no_folder_claims_is_refused(tmp_path):
         model_folder.resolve(path)
 
 
-# -- the engine's half of the same answer -------------------------------------------------------------
+# the engine's half of the same answer
 
 
 def test_the_engine_reaches_the_same_folder_from_the_same_checkpoint(tmp_path):
-    """Nothing is DECLARED to the engine. It is pointed at the same checkpoint and routes it through
-    the same ``models.component_folder_for``, so the two sides cannot name two models -- and a
-    launcher that restated the folder at the engine's door would be a second place to be wrong."""
+    """Engine and trainer derive the same model folder from the checkpoint."""
     from types import SimpleNamespace
 
     from isoexec.runtimes.sglang.wrapper import component_model_folder as sglang_folder
@@ -170,7 +148,7 @@ def test_a_disagreeing_key_at_the_engines_door_refuses_by_name(tmp_path):
         component_model_folder(other, path)
 
 
-# -- what the trainer is handed --------------------------------------------------------------------
+# what the trainer is handed
 
 
 def test_the_trainer_is_handed_the_folders_own_meta_model(tmp_path):
@@ -178,7 +156,6 @@ def test_the_trainer_is_handed_the_folders_own_meta_model(tmp_path):
 
     model = model_folder.build(_checkpoint(tmp_path))
     assert isinstance(model, importlib.import_module(FOLDER).Model)
-    # Unplaced and on meta: `api.build` places it, and nothing here touches a device.
     assert all(p.device.type == "meta" for p in model.parameters())
 
 
@@ -204,7 +181,7 @@ def test_the_host_refuses_a_build_with_no_model():
         api._build_megatron(None, placement=None, weights=None, device=None, carrier=None)
 
 
-# -- the attestation ---------------------------------------------------------------------------------
+# the attestation
 
 
 def test_the_attestation_reads_the_placed_tree():
@@ -223,7 +200,6 @@ def test_the_attestation_reads_the_placed_tree():
         isinstance(site, str) and all(isinstance(op, str) and isinstance(impl, str) for op, impl in ops.items())
         for site, ops in attested.items()
     )
-    # The same pairs `digests.execution` folds, read through the same adapter.
     from isoexec.checks.execution import records_from_tree
 
     reported = {(site, op, impl) for site, ops in attested.items() for op, impl in ops.items()}

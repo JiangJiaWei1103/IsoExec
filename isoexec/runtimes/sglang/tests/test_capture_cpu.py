@@ -1,22 +1,5 @@
-"""L0 (CPU): the decode CUDA-graph capture surface --- the persistent buffers and the refusals.
-
-M7-S1 part 3. A captured graph records the POINTERS its kernels were given, so the whole correctness
-of capture on this host rests on three claims that need no GPU to state and no GPU to break:
-
-1. **The geometry buffers are allocated once and refilled in place.** Two fills of
-   :class:`DecodeCaptureBuffers` must leave the storage at the same address and the values equal to
-   what the eager per-step build (``page_table_for`` / ``cu_seqlens_for`` / ``seq_lens.to(int32)``)
-   would have produced. Equal VALUES is what makes capture-on bitwise; the same ADDRESS is what makes
-   a replay read this step's geometry rather than the capture step's.
-2. **``cu_q`` is never refilled.** A decode step is one query token per request, so its offsets are
-   ``arange(B + 1)`` at every step of a given batch size. The buffer is filled at allocation; if a
-   fill ever touched it, a captured graph and an eager step could disagree about a tensor nobody
-   thought was dynamic.
-3. **The refusals name values, not defaults.** SGLang's prefill graph default on CUDA is
-   ``breakable``, so ``disable_cuda_graph=False`` alone turns on a capture posture this host has no
-   evidence for. Every admitted value is stated, and the probes below flip each one.
-
-Nothing here imports sglang.
+"""CPU checks of persistent decode geometry and capture admission. Refills must preserve buffer
+addresses and eager-equivalent values, while fixed query offsets remain unchanged.
 """
 
 from __future__ import annotations
@@ -257,7 +240,7 @@ def _capturing_sa(**over):
 
 
 def _attention_only_cfg():
-    """A canonical ``ModelConfig`` with NO GDN rows -- the one capture is admitted for."""
+    """A canonical ``ModelConfig`` with no GDN rows -- the one capture is admitted for."""
     import dataclasses
 
     from isoexec.models.qwen3_5_35b_a3b import tiny_configs
@@ -341,12 +324,8 @@ def test_two_batch_overlap_and_the_a2a_moe_dispatch_are_refused_by_name():
 
 
 def test_capture_is_admitted_for_both_shapes_and_refused_when_the_model_is_unknown():
-    """The GDN rows decide whether the boundary driver is needed; they no longer decide WHETHER.
-
-    Step 1 admitted capture for an attention-only config only, because the cpr GDN decode read its
-    boundary-crossing mask back to the host. Step 2's ``gdn_driver.CprBoundaryDriver`` moves that
-    decision pre-forward, so a hybrid captures too. ``None`` still refuses: an install that does not
-    know the model cannot know whether the driver has to exist.
+    """Both attention-only and GDN hybrids admit decode capture; an unknown model cannot establish
+    whether the boundary driver is required.
     """
     for cfg in (_attention_only_cfg(), _hybrid_cfg()):
         assert sgl_install.install_refusals(_capturing_sa(), _rc("full"), cfg) == [], cfg
@@ -396,13 +375,8 @@ def test_entry_pins_the_whole_posture_when_the_caller_turns_capture_on():
 
 
 def test_the_backend_publishes_a_capture_census_and_the_wrapper_carries_it():
-    """`describe()` must say which regime ran AND what the backend was handed.
-
-    The regime alone is a statement about the deployment. `can_run_graph` returning False for every
-    batch is not an error anywhere in SGLang, so an engine whose graphs were built and never used
-    would report `regime='full'` and be indistinguishable from one that replayed every step. The
-    census adds the buffer geometry, the static bound, the shapes captured and the replays PER BATCH
-    SIZE, which is the fact a capture claim actually rests on.
+    """Report buffer geometry, captured shapes and per-shape replays alongside the requested
+    capture regime.
     """
     import inspect
 

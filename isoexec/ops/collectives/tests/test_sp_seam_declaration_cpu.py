@@ -1,11 +1,5 @@
-"""The two sequence-parallel seams' declarations, and that they still describe the factories.
-
-``test_seq_parallel_cpu.py`` is where the seams themselves are proved -- rank-ordered concatenation,
-the gather's slice adjoint, the scatter's all-gather adjoint, the non-divisible refusal, signed
-zeros surviving both directions -- over four real gloo ranks. This file is the other half: that
-``spec.py`` says about those factories what they actually do, because the declaration is what a peer
-comparison reads and a declaration that drifts from its callable is a difference nobody can see.
-"""
+"""Check sequence-parallel declarations against their gather/scatter factories.
+The live byte movements and adjoints are tested separately with Gloo ranks."""
 
 from __future__ import annotations
 
@@ -46,14 +40,7 @@ def test_the_family_declares_the_two_sequence_parallel_seams_and_nothing_else_ne
 
 
 def test_the_seams_declare_the_degree_and_no_leaf_plan():
-    """``tp`` alone, with the open domain the other byte movements declare.
-
-    No ``leaves`` / ``leaf_dtype``: the fixed reduction tree -- the only arithmetic in this family,
-    and the only thing in it that rounds -- is in neither direction of either seam. The gather
-    concatenates and its adjoint selects; the scatter copies a slice and its adjoint concatenates.
-    ``collectives.tp_copy:seq_all_gather_fwd_tree_rs_bwd`` is the contrast: the SAME forward gather,
-    a tree reduce-scatter backward, and therefore the leaf plan declared beside it.
-    """
+    """Declare only TP degree: both directions move bytes without a fixed-tree reduction."""
     reg = Registry.from_impls(spec.IMPLS)
     for op_id, impl_id, _factory in SEAMS:
         impl = reg.ops[op_id].impls[impl_id]
@@ -63,17 +50,7 @@ def test_the_seams_declare_the_degree_and_no_leaf_plan():
 
 
 def test_the_seams_claim_one_arch_no_twin_class_and_one_version():
-    """``sm90`` is where the battery ran, and a class of one is what a single impl may claim.
-
-    A ``twin_class`` is impls OF ONE OP proven bitwise-equal to each other, and each of these ops
-    has exactly one impl; the equality that IS proved -- the symmetric-memory P2P byte gather
-    against the NCCL one, over the complete bf16 encoding space (``seq_p2p_gather_gpu.py``) -- is
-    inside that single impl, like ``NCCL_ROLE``, and naming a class for it would claim a comparison
-    between two impls that nobody ran.
-
-    The version is one definition for both, because the two seams are one movement read in opposite
-    directions: ``_gather_dim0`` is the gather's forward AND the scatter's backward.
-    """
+    """Require SM90 evidence, no cross-implementation twin claim and a shared gather/scatter recipe version."""
     reg = Registry.from_impls(spec.IMPLS)
     for op_id, impl_id, _factory in SEAMS:
         impl = reg.ops[op_id].impls[impl_id]

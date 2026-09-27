@@ -1,22 +1,7 @@
-"""``mla_sm90_attention``: the autograd trainer op of ``isoexec.ops.attention.mla_sm90`` (DESIGN.md "API contract").
-
-Composition, in order, all rounding sites named:
-
-1. ``q_latent = W_uk^T q_nope`` per head: ``bmm_batch_invariant`` (the same kernel and shapes as
-   ``ops/attention/mla_absorbed.absorb_query``, so the forward bits are that function's bits). bf16.
-2. ``q = [q_latent | q_pe]`` (data movement).
-3. ``pack_latent(c_kv, k_pe, seq_lens, page=64)``: each sequence gets its own page-aligned range,
-   zero-filled beyond its length (data movement; ``kv_cache = [c_kv | k_pe]`` bf16).
-4. ``out, lse = mla_sm90_fwd(q, kv_cache, table, cu, seq_lens, scale, seg_tokens, max_seqlen_q)``: the
-   op's one numerical program for every row (DESIGN.md "One program for every row"): SEG segments anchored
-   at key 0 merged by the canonical balanced tree, one bf16 rounding at the root. There are no row roles,
-   so a token's trainer row is bitwise the engine's prefill, chunked-prefill, verify and decode row.
-5. ``y = W_uv out`` per head: ``bmm_batch_invariant``. bf16.
-
-Backward (numerical, not deterministic; the forward bits above are unaffected): FA3's varlen backward on
-the per-head basis ``Q = [q_nope | q_pe]``, ``K = [W_uk c | k_pe]``, ``V = W_uv c`` fed the forward's own ``y``
-and ``lse`` (no recompute), plus cuBLAS projection gradients (``bwd.mla_sm90_attention_grads``).
-"""
+"""Autograd absorbed MLA: batch-invariant BMM query absorption, zero-padded per-sequence KV pages,
+segmented SM90 attention with one bf16 root round, then batch-invariant BMM output projection.
+Backward uses FA3 on decompressed per-head Q/K/V with the forward's y/lse and cuBLAS projection gradients;
+only forward is bitwise deterministic."""
 
 from __future__ import annotations
 
@@ -26,7 +11,7 @@ from collections.abc import Sequence
 
 import torch
 
-from .spec import PAGE
+from isoexec.ops.attention.mla_sm90.spec import PAGE
 
 LATENT = 512
 ROPE = 64
@@ -82,7 +67,7 @@ def _bmm(a, b):
     only the row/column/K offsets), so an operand or output above 2**31 elements addresses out of bounds.
     Every batch entry (head) is computed independently of the others, so chunking over heads is bit-identical.
     """
-    from ...mm.mm_batch_invariant import bmm_batch_invariant
+    from isoexec.ops.mm.mm_batch_invariant import bmm_batch_invariant
 
     a, b = a.contiguous(), b.contiguous()
     H, M, K = a.shape
@@ -113,7 +98,7 @@ def _absorb_fwd(q_nope, w_uk, q_pe=None):
     if max(q.numel(), q_nope.numel()) > _BMM_MAX_NUMEL:
         q[..., :latent] = _bmm(q_nope.transpose(0, 1), w_uk).transpose(0, 1)
     else:
-        from ...mm.mm_batch_invariant import bmm_batch_invariant
+        from isoexec.ops.mm.mm_batch_invariant import bmm_batch_invariant
 
         bmm_batch_invariant(q_nope.transpose(0, 1), w_uk, out=q[..., :latent].transpose(0, 1))
     if q_pe is not None:
@@ -132,7 +117,7 @@ def _unabsorb_fwd(o_latent, w_uv, out=None):
     if max(y.numel(), o_latent.numel()) > _BMM_MAX_NUMEL:
         y.copy_(_bmm(o_latent.transpose(0, 1), w_uv.transpose(1, 2)).transpose(0, 1))
     else:
-        from ...mm.mm_batch_invariant import bmm_batch_invariant
+        from isoexec.ops.mm.mm_batch_invariant import bmm_batch_invariant
 
         bmm_batch_invariant(o_latent.transpose(0, 1), w_uv.transpose(1, 2), out=y.transpose(0, 1))
     return y
@@ -154,7 +139,7 @@ def kernel_fwd(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale,
     zeros puts every row on the segmented program, which IS the role-free program. Remove once no such
     kernel exists.
     """
-    from .fwd import mla_sm90_fwd
+    from isoexec.ops.attention.mla_sm90.fwd import mla_sm90_fwd
 
     if _takes_prompt_lens(mla_sm90_fwd):
         zeros = torch.zeros_like(seqused_k, dtype=torch.int32)
@@ -166,7 +151,7 @@ def kernel_fwd(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale,
 
 def kernel_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, **kw):
     """``fwd.mla_sm90_plan`` under the role-free contract (same transitional shim as :func:`kernel_fwd`)."""
-    from .fwd import mla_sm90_plan
+    from isoexec.ops.attention.mla_sm90.fwd import mla_sm90_plan
 
     if _takes_prompt_lens(mla_sm90_plan):
         zeros = torch.zeros_like(seqused_k, dtype=torch.int32)
@@ -175,15 +160,7 @@ def kernel_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, **kw):
 
 
 class _MLASM90Op(torch.autograd.Function):
-    """The whole op as one autograd node.
-
-    Forward (bits pinned): ``q = [bmm_bi(q_nope, W_uk) | q_pe]``, ``pack_latent``, ``mla_sm90_fwd``,
-    ``y = bmm_bi(out, W_uv)``.
-
-    Backward (numerical, not deterministic): FA3's varlen backward on the decompressed per-head basis
-    ``Q = [q_nope | q_pe]``, ``K = [W_uk c | k_pe]``, ``V = W_uv c``, fed the forward's own ``y`` and
-    ``lse`` (no forward recompute), then cuBLAS projection gradients. See ``DESIGN.md`` (Backward program).
-    """
+    """Absorbed MLA autograd node with pinned forward and numerical FA3/projection backward."""
 
     @staticmethod
     def forward(ctx, q_nope, q_pe, c_kv, k_pe, w_uk, w_uv, lens, cu, lengths, scale, seg_tokens):
@@ -197,7 +174,7 @@ class _MLASM90Op(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_y):
-        from .bwd import mla_sm90_attention_grads
+        from isoexec.ops.attention.mla_sm90.bwd import mla_sm90_attention_grads
 
         q_nope, q_pe, c_kv, k_pe, w_uk, w_uv, y, lse, cu = ctx.saved_tensors
         grads = mla_sm90_attention_grads(grad_y.to(y.dtype), q_nope, q_pe, c_kv, k_pe, w_uk, w_uv, y, lse, cu,

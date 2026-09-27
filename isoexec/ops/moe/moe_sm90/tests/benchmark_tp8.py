@@ -1,12 +1,6 @@
-"""Eight-rank CUDA-graph MoE benchmark using the production owner combine.
-
-Launch with torchrun --nproc_per_node=8. The workload needs no checkpoint.
-It includes stable routing, both expert GEMMs, the rank tree and expert combine;
-router projection/top-k selection and shared experts are outside the timed region.
-Use --save-reference then --reference for byte comparisons between revisions.
-An optional --baseline-so directory selects a pre-tuning extension with the old
-materialized prologue, while leaving the owner communication code identical.
-"""
+"""Eight-rank CUDA-graph benchmark for expert GEMMs, rank-tree reduction and owner combination.
+Launch with torchrun --nproc_per_node=8; --save-reference/--reference compare bytes across revisions,
+while router projection, top-k selection and shared experts remain outside the timed region."""
 
 import argparse
 import json

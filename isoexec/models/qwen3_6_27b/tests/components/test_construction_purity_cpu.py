@@ -1,17 +1,6 @@
-"""PROOF 4 (L0, CPU): building this model on meta imports no kernel, initializes no CUDA, and
-triggers no arch selection.
-
-The driver, and why the proof exists at all, is :mod:`isoexec.models.tests._ported_purity`.
-
-A Tier-0 folder still owes this proof, and for a reason that is its own: purity is a property of
-the IMPORT GRAPH, and this folder adds an edge the base folder does not have -- a package that
-imports the family package and a ``config.json`` sized dict. The probes below therefore enter
-through THIS package's names, so an entry point that reached for a kernel on the way to
-re-exporting ``Model`` would be caught here and nowhere else.
-
-The build probe also asserts the gate, because the 27B's one delta is a value that has to survive
-the trip from a committed dict through an importer this folder does not own -- and because a probe
-that only counted parameters would pass on a 27B that had silently become a 9B-with-more-rows.
+"""Subprocess checks that Qwen3.6-27B meta construction imports no kernels, initializes no CUDA and
+performs no architecture selection. Placement is checked separately through the shared purity
+driver.
 """
 
 from __future__ import annotations
@@ -52,8 +41,5 @@ model = Model(import_hf(TINY_DENSE_HF))
 """
 )
 
-#: 4 decoder rows x (the block, its two norms, its mixer, its MLP), plus the embedding, the final
-#: norm and the head. The MTP row is the one subtree the walk skips ON PURPOSE --
-#: ``_MtpRow.unexecuted_subtree`` says nothing under it runs -- so its five components are never
-#: placed, and they ARE still in the inventory (PROOF 1).
+# 3 + 4 * 5 placed components; held MTP components are skipped by execution walks.
 PLACEMENT_EXPECT = ("BEFORE:False", "AFTER:True", "PLACED:23")

@@ -15,10 +15,7 @@ from isoexec.ops import _dispatch
 
 _ROOT = Path(__file__).resolve().parents[2]
 
-#: seam -> its arch-neutral facade module. Two seams are not top-level families: the rope facade
-#: lives under attention and the conv facade under gdn, because the ops their kernels consume are
-#: those families' configuration facts. The facade contract is unchanged either way -- importing it
-#: selects nothing.
+# Dispatch entry -> lazy facade; rope lives under attention and conv under GDN.
 FACADES = {
     "conv": "isoexec.ops.gdn.conv",
     "gdn": "isoexec.ops.gdn",

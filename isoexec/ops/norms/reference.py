@@ -1,24 +1,5 @@
-"""The plain-torch REFERENCE of the ``norms.*`` op ids, one statement per gamma CONVENTION.
-
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
-and no runtime import. It is NOT bitwise with the kernel beside it (``ops/norms/eager.py``) and must never be able
-to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what an explicit reference OpTable binds.
-
-A ``norms.*`` op id is stated once per gamma CONVENTION (:data:`NORM_CONVENTIONS`), because a
-convention is two functions of one checkpoint rather than a flag on one function: ``rms`` and
-``rms_zero_centered`` read the SAME gamma bytes as ``gamma`` and as ``gamma - 1``. Which of them a
-site runs is a property of the weights that site holds, so choosing one is a lookup and never a
-fallback -- reading ``rms`` weights with an ``rms_zero_centered`` implementation is the +-1
-checkpoint-mapping bug class, and it produces plausible numbers rather than an error.
-
-An explicit reference OpTable selects from NORM_CONVENTIONS per component.
-ReferencePlan supplies defaults for callers assembling a complete reference catalog.
-A convention absent from a norm's declarations is refused by both paths.
-
-``ops/norms/resolve.py`` states the accelerator half of this same domain, and the two are meant to
-be read together: what the SM90 recipe admits there is what this module states here.
-"""
+"""Plain-torch norm references selected by stored gamma convention.
+RMS reads gamma directly and zero-centered RMS reads gamma-1 then applies 1+w; unsupported conventions refuse."""
 
 from __future__ import annotations
 
@@ -28,10 +9,10 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ...core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
-    from ..reference import ReferencePlan
+    from isoexec.ops.reference import ReferencePlan
 
 
 def _rms(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -65,22 +46,13 @@ def ref_gated_out(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float)
     return y.to(x.dtype).reshape(x.shape[0], -1)
 
 
-#: The plain-gamma RMS binding, bound under every op id that runs it. ONE implementation per
-#: convention and no second copy of the arithmetic: ``ref_rms`` is the function the MLA latent norm
-#: has always been bound to and the function the three decoder norm ids run when the model's gammas
-#: are held as gamma, and ``ref.rms`` is its impl id at all four sites.
+# One plain-gamma RMS callable and identity shared across its operation sites.
 def _rms_binding(op: str) -> BoundOp:
     return BoundOp(op, "ref.rms", None, "ops.reference", {"convention": "rms"}, ref_rms)
 
 
-#: Every norm op id this module states, as ``op id -> convention -> binding``.
-#:
-#: A convention is not a flag on one function. ``rms`` and ``rms_zero_centered`` read the SAME gamma
-#: bytes as ``gamma`` and as ``gamma - 1``, so they are two functions of one checkpoint, and which
-#: of them a site runs is a property of the weights the site holds. Two bindings of two functions is
-#: what that is; the arithmetic is written once above and bound here as many times as it runs.
-#:
-#: OpTable selects per component; ReferencePlan supplies catalog defaults.
+# op -> gamma-storage convention -> reference binding.
+# OpTable selects per component; ReferencePlan supplies catalog defaults.
 NORM_CONVENTIONS: Mapping[str, Mapping[str, BoundOp]] = {
     "norms.rms.pre_attn": {
         "rms_zero_centered": BoundOp(
@@ -115,11 +87,7 @@ NORM_CONVENTIONS: Mapping[str, Mapping[str, BoundOp]] = {
         ),
         "rms": _rms_binding("norms.rms.final"),
     },
-    # One convention only, and that is a statement rather than a gap: no shipped kind holds a
-    # plain-gamma q/k norm (``nn/attention.py::QK_NORMS``) and ``ops/norms/norms_sm90/spec.py``
-    # declares no plain-gamma impl for this op, so there is nothing here for a second binding to
-    # state. Asking for ``rms`` here refuses by name, which is what it should do until a kind holds
-    # one -- and when one does, it is an entry beside this one and nothing else changes.
+    # Only zero-centered q/k norms are declared; plain-gamma requests refuse until a supported binding exists.
     "norms.qk": {
         "rms_zero_centered": BoundOp(
             "norms.qk",
@@ -152,10 +120,7 @@ NORM_CONVENTIONS: Mapping[str, Mapping[str, BoundOp]] = {
 }
 
 
-#: What :func:`reference_bindings` binds each norm op id under when its caller names no other: the
-#: zero-centred HF Qwen3.5 form wherever this module states one, which is the form every shipped
-#: reference forward already ran. Written out rather than read off the order of the entries above,
-#: because a default is a choice and a reordering must not silently become a different forward.
+# Explicit defaults keep declaration reordering from changing a reference forward.
 DEFAULT_NORM_CONVENTIONS: Mapping[str, str] = {
     "norms.rms.pre_attn": "rms_zero_centered",
     "norms.rms.pre_mlp": "rms_zero_centered",
@@ -167,15 +132,8 @@ DEFAULT_NORM_CONVENTIONS: Mapping[str, str] = {
 
 
 def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
-    """This family's contribution to ``ops/reference.py::reference_bindings``, one op id per entry.
-
-    ``plan.conventions`` names the convention each ``norms.*`` op id is bound in, overriding
-    :data:`DEFAULT_NORM_CONVENTIONS` per op out of :data:`NORM_CONVENTIONS`. An op id this module
-    states no convention for, or a convention it does not state for that op, refuses BY NAME rather
-    than falling back to the binding that is there: reading ``rms`` weights with an
-    ``rms_zero_centered`` implementation produces plausible numbers, which is exactly why it cannot
-    be allowed to produce any.
-    """
+    """Bind each norm op using plan.conventions or its declared default.
+    Unknown ops and unsupported gamma conventions refuse before interpreting checkpoint weights."""
     chosen = dict(DEFAULT_NORM_CONVENTIONS)
     for op, convention in (plan.conventions or {}).items():
         variants = NORM_CONVENTIONS.get(op)

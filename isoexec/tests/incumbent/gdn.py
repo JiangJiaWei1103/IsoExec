@@ -10,8 +10,8 @@ import torch.nn as nn
 from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import ModelConfig, SequenceContext
 from isoexec.tests.incumbent.bindings import TP_COPY, OpTable, UnboundOpError, identity, require
-from .linear import packed_view, row_parallel_fn, split_columns
-from .norms import check_convention
+from isoexec.tests.incumbent.linear import packed_view, row_parallel_fn, split_columns
+from isoexec.tests.incumbent.norms import check_convention
 from isoexec.schema import gdn_vocabulary, torch_dtype
 
 
@@ -29,7 +29,7 @@ class GDN(nn.Module):
         for t in gdn_vocabulary(ns, spec, cfg.hidden):
             role = t.name[len(ns) + len(".mixer.") :]
             self.register_parameter(role, nn.Parameter(torch.empty(t.shape, dtype=torch_dtype(t.dtype), device=device)))
-        #: Use a verified packed projection alias, otherwise concatenate the live weights.
+        # Use a verified packed projection alias, otherwise concatenate the live weights.
         self.packed_proj: Callable[[], torch.Tensor | None] | None = None
         self.bind(table)
 
@@ -60,12 +60,12 @@ class GDN(nn.Module):
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:
         xc = self.tp_copy(x)
-        T = xc.shape[0]  # the seam's output: the whole stream, also under sequence parallelism
+        T = xc.shape[0]
         hk, hv, dk, dv = self.hk, self.hv, self.dk, self.dv
         kd, vd = self.key_dim, self.value_dim
         weights = (self.q, self.k, self.v, self.z, self.beta, self.alpha)
         w = self.packed_proj() if self.packed_proj is not None else None
-        if w is None:  # no hook installed, or the alias could not be verified this forward
+        if w is None:
             w = packed_view(*weights)
         q, k, v, z, beta, alpha = split_columns(self.mm(xc, w), weights)
         if self.conv is not None:
@@ -79,8 +79,8 @@ class GDN(nn.Module):
         y = self.gated_norm(o, z.reshape(T, hv, dv), self.out_norm, self.eps)
         return self.row_parallel(y, self.o)
 
-    #: The name the packed in_proj operand is REGISTERED under (non-persistent buffer) when
-    #: ops/mm/packed_proj packs this site.
+    # The name the packed in_proj operand is REGISTERED under (non-persistent buffer) when
+    # ops/mm/packed_proj packs this site.
     packed_proj_name = "in_proj_packed"
 
     def packed_proj_roles(self) -> tuple[str, ...]:

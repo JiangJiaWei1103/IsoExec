@@ -1,17 +1,5 @@
-"""Latent cache reset must preserve unrelated buffers and native wake work.
-
-``isoexec.runtimes.vllm.mla`` subclasses the pinned wheel's FlashAttention backend at module scope,
-so importing this file needs vLLM. Without the guard below that is a COLLECTION error, and pytest
-abandons the whole run before executing anything -- a bare ``pytest isoexec`` returned in six
-seconds having proved nothing at all. The skip is the same shape the sibling files use
-(``ops/attention/tests/test_varlen_backend_contract_cpu.py``,
-``runtimes/vllm/tests/test_registration_cpu.py``) and its reason names the claim that goes unmade,
-so ``pytest -rs`` shows a run without the wheel to be a different run.
-
-What is asserted here is correct against the PINNED wheel (``6f573f486``) and is not to be softened
-for a newer one: ``post_kv_cache_wake_up`` exists at that commit and was deleted upstream
-afterwards, so an ``AttributeError`` from a newer vLLM is a wheel that moved, not a claim that
-changed.
+"""Check latent-cache reset preserves unrelated buffers and native wake work. These tests require
+the pinned vLLM wheel (6f573f486), whose post_kv_cache_wake_up hook differs from newer releases.
 """
 import pytest
 

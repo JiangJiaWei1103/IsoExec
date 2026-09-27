@@ -4,21 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-#: The two sides of the composition. A trainer holds gradients; an engine does not.
+# The two sides of the composition. A trainer holds gradients; an engine does not.
 SIDES = ("trainer", "engine")
 
-#: The leaf dtypes the pik fixed tree admits on the wire.
+# The leaf dtypes the pik fixed tree admits on the wire.
 LEAF_DTYPES = ("bf16", "fp32")
 
 
 class ShardError(ValueError):
-    """A Placement / ShardAxis / checkpoint combination shard() refuses.
-
-    It lives beside the types its refusals are about rather than in the host that raises most of
-    them, because the placement-derived collectives in ``ops/collectives/`` refuse the same way and
-    ``ops -> runtimes`` is not an edge this tree has. One refusal type means a caller that wraps
-    ``shard()`` still catches a factory that will not wire the tree it was handed.
-    """
+    """A placement, shard rule, or checkpoint combination cannot be represented."""
 
 
 @dataclass(frozen=True)
@@ -51,7 +45,7 @@ class Placement:
     leaves: int
     leaf_dtype: str = "bf16"
     host_groups: "object | None" = None
-    #: SP partitions the TP residual stream by tokens without changing weight-shard shapes.
+    # SP partitions the TP residual stream by tokens without changing weight-shard shapes.
     sp: bool = False
 
     def __post_init__(self) -> None:

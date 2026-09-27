@@ -1,9 +1,5 @@
-"""A captured engine certifies its first live sample, not its graph warmups.
-
-The census source is the wrapper's ``engagement_source`` and not its ``table``: the table is the
-STACK tier's composition and is ``None`` on the component tier, where the census is keyed on the
-records walked off the placed tree. The stand-in model below therefore carries that attribute, which
-is the one thing ``after_sampling`` reads off the model besides the latch.
+"""Certify engagement on the first live sample rather than capture warmups, using current component
+records.
 """
 
 from types import SimpleNamespace

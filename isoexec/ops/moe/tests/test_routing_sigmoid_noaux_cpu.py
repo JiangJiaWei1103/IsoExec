@@ -1,28 +1,5 @@
-"""L0 (CPU): ``moe.route_mechanics:sigmoid_noaux_bias_select`` against an INDEPENDENT oracle.
-
-``test_routing_cpu.py`` beside this file states the properties of ``softmax_renorm`` and stops
-there; the sigmoid/no-aux-bias selection -- the routing GLM-4.7-Flash runs, and the only routing in
-the fleet that is not the softmax one -- had no case of its own. It also has no second
-implementation to be compared against: ``ops/moe/reference.py::ref_route_mechanics`` dispatches into
-``ROUTING_FUNCTIONS``, which is the very function the accelerator arm resolves, so every
-composition-level parity proof in the tree compares this callable with ITSELF and would pass
-whatever it computed.
-
-So the oracle here is written out, in the naive form, from the rule rather than from the code:
-per row, sort by ``sigmoid(logit) + bias`` with ``(score desc, index asc)``, take ``top_k``, and
-weight by the UNBIASED sigmoid scores renormalized over the selected set, scaled by
-``routed_scale``. It uses Python's ``sorted`` and a loop rather than ``stable_topk`` and ``gather``,
-so a defect in the shared primitive shows up as a disagreement instead of cancelling.
-
-THE ONE THAT MATTERS is :func:`test_the_bias_selects_and_does_not_weight`. The correction bias moves
-which experts are chosen and must not touch what they are weighted by; weighting with the biased
-score instead is a plausible-numbers bug -- the probabilities still sum to one, the model still
-trains, and the only symptom is that the trainer and an engine that got it right disagree. A
-self-comparison cannot see it, and the naive oracle can.
-
-CPU and fp32 throughout, which is what the op declares: the routing runs on the fp32 router logits
-on both hosts, so this file measures on a CPU box what the 8xH100 node computes.
-"""
+"""Check sigmoid/no-aux routing against an independent Python-sort oracle.
+Bias selects experts, while unbiased sigmoid scores determine normalized and scaled weights."""
 
 from __future__ import annotations
 
@@ -78,13 +55,7 @@ def test_selection_and_weights_match_the_naive_oracle(case):
 
 
 def test_the_bias_selects_and_does_not_weight():
-    """The subtle half, isolated: two biases that select the SAME experts must weight identically.
-
-    Constructed so the selection is fixed under both biases (the bias is uniform across the experts
-    that get chosen either way), which leaves exactly one difference for the weights to show: whether
-    they were computed from the biased score or the unbiased one. A kernel that weighted by the
-    biased score passes every sum-to-one and shuffle-invariance check and fails only here.
-    """
+    """Two biases selecting the same experts must produce identical weights from the unbiased scores."""
     logits = torch.tensor([[3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0]], dtype=torch.float32)
     flat = torch.zeros(SPEC.num_experts, dtype=torch.float32)
     # Lifts the same three experts the flat bias already picks, by the same amount, so the ORDER and

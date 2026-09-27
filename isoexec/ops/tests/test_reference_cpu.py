@@ -1,27 +1,5 @@
-"""The reference-arm contract: what every family's ``reference.py`` owes ``ops/reference.py``.
-
-``test_resolve_cpu.py`` states the same subject for the ACCELERATOR arm -- which kernel serves an op
-id on the live arch. This file states it for the arm ``isoexec.ops.table.OpTable.bind`` takes when no kernel
-package is selected: the plain-torch statement of every v1 op id, assembled out of the nine families
-that own them.
-
-Two properties carry real weight here and the rest are hygiene.
-
-THE REFERENCE MUST NEVER BE ABLE TO DIGEST EQUAL TO A KERNEL. A reference that shares an impl id
-with a declared implementation makes a CPU reference table and an accelerator table produce the same
-execution digest while computing different functions -- which is exactly the defect that once had a
-CPU reference report a GPU peer's digest byte for byte, because the leaf tree it folded was not part
-of what it recorded. :func:`test_no_reference_impl_id_is_declared_by_any_kernel` is that property,
-stated over the whole surface rather than over the one op it was found on.
-
-ONE OP ID HAS ONE REFERENCE. The assembler merges nine dictionaries, so two families claiming one op
-id would otherwise resolve to whichever import ran last. It refuses instead, and
-:func:`test_two_families_claiming_one_op_id_refuse` proves the refusal by building the collision.
-
-Nothing here touches a device or selects an architecture, and :func:`test_importing_the_reference_arm_selects_no_arch`
-is the machine-checked statement of that: a reference is what a host runs when no kernel was
-selected, so asking for one must not ask the arch question.
-"""
+"""Check unique family reference ownership, import-light assembly and distinct reference/kernel identities.
+Reference bindings must never produce a production kernel's execution digest."""
 
 from __future__ import annotations
 
@@ -42,11 +20,7 @@ from isoexec.ops.reference import (
     reference_bindings,
 )
 
-#: Every op id the reference arm states, written out rather than read off the table it is checking.
-#: A table that silently lost an op id would otherwise agree with itself: ``common/linear.py``'s
-#: ``row_parallel_fn`` used to fall through to plain ``mm`` when ``collectives.row_parallel`` was
-#: unbound, which ran a different function at every o_proj and fc2 with nothing recording that it
-#: had happened.
+# Explicit expected operation surface detects missing reference bindings.
 V1_OP_IDS: frozenset[str] = frozenset(
     {
         "attention.core.gqa",
@@ -102,15 +76,7 @@ def test_every_family_answers_the_one_call_shape():
 
 
 def test_no_reference_impl_id_is_declared_by_any_kernel():
-    """The one comparison the reference must always lose.
-
-    Every reference impl id is in the ``ref.*`` namespace and no ``ops/*/spec.py`` declares it, so a
-    reference table's execution digest cannot equal a kernel table's. ``collectives.row_parallel``
-    is the case this is written for: it folds the same fixed leaf tree the pik kernel folds, with
-    the same leaf count and the same rounding points, and binding it under the REGISTERED
-    ``pik_tree`` id would have made the two digest identical while the leaf VALUES came from torch's
-    GEMM rather than from pik's MMA k-order.
-    """
+    """Keep every reference implementation outside production registry IDs and equivalence classes."""
     registry = build_registry()
     table = reference_table()
     for op in table.op_ids():
@@ -134,14 +100,7 @@ def test_gdn_core_owns_the_steps_it_computes_in_kernel():
 
 
 def test_the_leaf_plan_is_the_callers_and_is_declared_on_the_binding():
-    """A reference built for one leaf plan must not answer for another, so the plan it was built
-    with is recorded on the binding rather than implied by the callable.
-
-    Asked of :func:`reference_bindings`, which is what the ARM states -- a mapping of op id to the
-    carrier ``ops/binding.py`` owns. ``reference_table`` converts those to the host table's
-    ``OpBinding`` for the tiers still on the Stack, and :func:`test_the_stack_adapter_carries_every_field`
-    is where that conversion is checked.
-    """
+    """Require reference bindings to record the caller's leaf plan."""
     default = reference_bindings(ReferencePlan())["collectives.row_parallel"]
     assert dict(default.inputs) == {"leaves": REF_LEAVES, "leaf_dtype": REF_LEAF_DTYPE}
     other = reference_bindings(ReferencePlan(leaves=4, leaf_dtype="fp32"))["collectives.row_parallel"]
@@ -150,20 +109,8 @@ def test_the_leaf_plan_is_the_callers_and_is_declared_on_the_binding():
 
 
 def test_the_stack_adapter_carries_every_field():
-    """``reference_table`` is the ONE boundary that names ``OpTable``, and it must lose nothing.
-
-    The reference arm states :class:`BoundOp`; the tiers still on the Stack -- ``common/``,
-    ``runtimes/eager``, ``runtimes/fsdp*`` and the L0/L1 fixtures that build an incumbent to compare
-    against -- look their ops up in a flat ``OpTable``. So the arm converts at the moment they ask,
-    and this is the assertion that the conversion is a change of carrier and not of content: the same
-    callable, the same impl id, the same owned set, and ``declares`` arriving under the host table's
-    name for it, ``pins``.
-
-    The callable is compared by qualified name and not by identity, because one family legitimately
-    builds a fresh closure per call: ``ops/collectives/reference.py::ref_row_parallel`` closes over
-    the leaf plan it was asked for, so two builds of one plan are two equal functions and not one
-    object. Every other entry is a module-level function, and the test below pins identity on one.
-    """
+    """Require reference_table conversion to preserve callable, identity, ownership and declared inputs.
+    Compare callables by qualified name because leaf-plan bindings create fresh equivalent closures."""
     bound = reference_bindings(ReferencePlan())
     table = reference_table()
     assert frozenset(table.op_ids()) == frozenset(bound)
@@ -261,13 +208,7 @@ def _run(probe: str) -> list[str]:
 
 
 def test_importing_the_assembler_imports_no_family_and_no_arch_table():
-    """``ops/reference.py`` names no family at module scope, on purpose.
-
-    It once imported ``ops/collectives/reference.py`` for the leaf-plan defaults, and that one line
-    made ``import isoexec.ops.reference`` pull in the collectives facade and with it
-    ``ops/_dispatch`` and ``core/arch`` -- so asking where the plain-torch references live probed the
-    architecture. The defaults are read by the family that owns them instead.
-    """
+    """Keep family defaults lazy so importing the reference assembler cannot probe architecture."""
     assert "PULLED:" in _run(_IMPORT_PROBE), _run(_IMPORT_PROBE)
 
 

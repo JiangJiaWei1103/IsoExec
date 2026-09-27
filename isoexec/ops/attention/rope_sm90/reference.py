@@ -1,13 +1,5 @@
-"""Torch transcriptions of the rope_sm90 v1 numerical recipe, plus float64 calculus references.
-
-``*_recipe`` functions evaluate EXACTLY the forward rounding schedule of the CUDA kernels with torch
-elementwise fp32 operations (IEEE round-to-nearest, no contraction), so the kernels are tested
-bit-for-bit against them. They are also the fallback for shapes the kernels do not schedule
-(``ops.py``), which keeps a declined shape on the same bits.
-
-``*_float64`` functions are the mathematical definitions (no rounding recipe) used to check the
-backward kernels with autograd.
-"""
+"""Torch transcriptions of the rope_sm90 v1 rounding recipe, also used as unsupported-shape fallbacks.
+Separate float64 definitions provide autograd references for backward checks."""
 
 from __future__ import annotations
 
@@ -140,9 +132,7 @@ def qk_norm_rope_recipe(x, w, positions, table, eps, m1=0, m2=0, *, rot=None, ze
     return n.to(x.dtype), inv
 
 
-# ---------------------------------------------------------------------------------------------------
 # float64 calculus references (backward checks)
-# ---------------------------------------------------------------------------------------------------
 def rope_float64(x, cos, sin, rot, interleaved_in=False, interleaved_out=False):
     """x float64 [T,H,D]; cos/sin float64 [T, rot/2]."""
     c, s = cos[:, None, :], sin[:, None, :]

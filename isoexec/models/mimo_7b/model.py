@@ -1,37 +1,5 @@
-"""MiMo-7B-RL: a 36-layer dense decoder, written as a model.
-
-Thirty-six identical rows -- biased-QKV softmax grouped-query attention, then a dense SwiGLU MLP --
-an untied head, and nothing else. The constructor below is that sentence in Python: a ``range``
-over ``num_layers``, one mixer kind, one MLP kind. No layer table, no op census, no cache
-inventory, no shard manifest, no host adapter, no ``OpTable``, and no decoder row of its own,
-because norm-mixer-residual-norm-mlp-residual is every decoder in the fleet and
-:class:`~isoexec.nn.DecoderBlock` is where the fleet keeps it. Each shared component declares its
-own tensors, engine-side state and effective configuration, and ``isoexec.nn.place`` reaches all
-three.
-
-Construction is on ``device="meta"``: parameters are registered at GLOBAL shape, no op is resolved,
-no kernel is imported and no device is touched.
-
-The host-facing surface is four methods -- :meth:`Model.embed_input_ids`, :meth:`Model.forward`,
-:meth:`Model.final_norm`, :meth:`Model.compute_logits` -- plus :meth:`Model.log_probs` for the
-scoring check. They exist because a pipeline stage, a trainer and an engine each enter the model at
-a different point; they are ordinary methods, not an inherited protocol.
-
-WHAT THIS ROW DOES NOT HAVE, each a constructor argument on a shared component rather than a branch
-anywhere: no q/k norm (``qk_norm=None``), so the positional stage is the rotation alone and the
-``norms.qk`` slot is declared unbound with a reason; no output gate (``out_gate=None``), so there
-is no ``gate`` projection and no fourth column in the packed q|k|v operand; a BIAS on q, k and v
-(``qkv_bias=True``), which no Qwen3.5 row has -- added after the projection is viewed as heads, and
-under a below-unit kv split it rides the same ``kv_gather`` seam the k/v activations do; full NeoX
-rope, no partial factor, no MRoPE; and a DENSE MLP, so no router, no experts and no ``aux`` entry
-from any row.
-
-MTP. There is no ``mtp`` attribute, deliberately, and that is where MiMo's policy parts from
-Qwen3.5's. The released checkpoint ships sixteen MTP tensors and IsoExec's MiMo contract excludes
-them at IMPORT (``config.py``, ``weights.py::EXCLUDED_MTP_KEYS``) rather than holding them, where
-Qwen3.5 holds its MTP row as :class:`~isoexec.nn.Unexecuted` plus a subtree that answers
-``unexecuted_subtree()``. The cost of the difference lands entirely in ``weights.py``: an EXCLUDED
-tensor needs a closed allowlist of the keys the loader will drop, a HELD one needs a rename row.
+"""MiMo-7B decoder composed from ``isoexec.nn`` components. Construction registers meta tensors and
+exposes the host embedding, decoder, final-norm, logits and log-probability stages.
 """
 
 from __future__ import annotations
@@ -39,18 +7,14 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ...nn import MLP, Attention, DecoderBlock, Embedding, LMHead, RMSNorm
-from ...schema import SequenceContext
-from .component_config import ACTIVATION, NORM, ROPE_STYLE, MiMoConfig
+from isoexec.nn import MLP, Attention, DecoderBlock, Embedding, LMHead, RMSNorm
+from isoexec.schema import SequenceContext
+from isoexec.models.mimo_7b.component_config import ACTIVATION, NORM, ROPE_STYLE, MiMoConfig
 
 
 def build_mixer(cfg: MiMoConfig, *, device: torch.device | str) -> nn.Module:
-    """The mixer of one row. Every MiMo row is the same biased, ungated, un-normed softmax GQA.
-
-    ``qk_norm=None`` and ``out_gate=None`` are passed rather than left to default: the component's
-    defaults are the Qwen3.5 shape, and a row that inherited them would register two gammas and a
-    gate projection this checkpoint does not have -- which PROOF 1 would catch, but only after the
-    model had silently claimed three tensors that do not exist.
+    """Build biased-QKV grouped-query attention with full-width NeoX rotation, no q/k norm and no
+    output gate.
     """
     return Attention(
         hidden=cfg.hidden,
@@ -86,19 +50,14 @@ def build_block(cfg: MiMoConfig, *, device: torch.device | str) -> DecoderBlock:
 
 
 class _Decoder(nn.Module):
-    """``lm``: the embedding, the rows, the final norm and the head, in that order.
-
-    The order is the checkpoint vocabulary's order and the inventory reads it straight off
-    ``named_parameters()``, so the attribute names ARE the logical name segments and there is no
-    second table saying so.
-    """
+    """Register embedding, decoder rows, final norm and head in checkpoint order."""
 
     def __init__(self, cfg: MiMoConfig, *, device: torch.device | str) -> None:
         super().__init__()
         self.embed = Embedding(vocab=cfg.padded_vocab, hidden=cfg.hidden, device=device)
         self.layers = nn.ModuleList(build_block(cfg, device=device) for _ in range(cfg.num_layers))
         self.final_norm = RMSNorm(hidden=cfg.hidden, eps=cfg.rms_eps, convention=NORM, role="final", device=device)
-        # A tie is ONE Parameter under two names, expressed by handing the object over rather than
+        # A tie is one Parameter under two names, expressed by handing the object over rather than
         # by a flag; MiMo-7B-RL unties, and the head is its own [padded_vocab, hidden] tensor.
         self.head = LMHead(
             vocab=cfg.vocab,
@@ -110,12 +69,8 @@ class _Decoder(nn.Module):
 
 
 class Model(nn.Module):
-    """MiMo-7B-RL.
-
-    Args:
-        cfg: the validated family configuration (:mod:`.config`).
-        device: ``"meta"`` by default -- construction registers parameters at GLOBAL shape, reads no
-            checkpoint, resolves no op, imports no kernel and touches no device.
+    """Composed decoder with host-facing embedding, hidden-state and output-head stages.
+    Construction defaults to meta; placement and engine attachment happen separately.
     """
 
     def __init__(self, cfg: MiMoConfig, *, device: torch.device | str = "meta") -> None:
@@ -123,7 +78,6 @@ class Model(nn.Module):
         self.cfg = cfg
         self.lm = _Decoder(cfg, device=device)
 
-    # -- the host-facing surface -------------------------------------------------------------------
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Token ids to the residual stream. Vocabulary-parallel at TP>1; the seam is the embedding's."""
@@ -135,18 +89,9 @@ class Model(nn.Module):
         seq: SequenceContext,
         aux: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """The decoder: every row in order, then the final norm.
-
-        ``aux`` is the trainer's side-output dict, threaded through and written IN PLACE by the rows
-        that produce one. No MiMo row produces one -- a dense MLP has no router scores to report --
-        so this model writes nothing into it, and that absence is asserted rather than assumed
-        (``tests/test_forward_parity_cpu.py``). ``None`` means the caller wants none, which is an
-        output-collection choice and never a numerics fork.
-
-        The rope angle table is not built here. It is a pure function of the positions and the one
-        rope schedule this model has, and the attention rows build it on first use through the
-        sequence context, so a host that drives the layer loop itself gets the same one-per-forward
-        table without this method being involved.
+        """Run every decoder row in order, then the final norm. ``aux`` collects mixture router
+        scores in place without changing numerical behavior. Rows cache rotary angles in the
+        sequence context on first use.
         """
         h = inputs_embeds
         for block in self.lm.layers:
@@ -154,8 +99,7 @@ class Model(nn.Module):
         return self.final_norm(h)
 
     def final_norm(self, h: torch.Tensor) -> torch.Tensor:
-        """The final-norm stage alone: a pipeline host that iterates ``lm.layers`` itself applies it
-        on the last stage only, and :meth:`forward` composes exactly this."""
+        """Apply the final decoder norm as a separate pipeline-host entry point."""
         return self.lm.final_norm(h)
 
     def compute_logits(self, hidden: torch.Tensor, *, replicated_tokens: bool = False) -> torch.Tensor:

@@ -1,20 +1,11 @@
-"""Which activation serves ``mlp.act`` on the live arch.
-
-One op, one implementation, and the ``activation`` fact is a DOMAIN CHECK rather than a selection:
-``silu_mul`` is the only activation this family states, and ``swiglu_clamp`` / ``situ_glu`` /
-``minimax_ab`` are reserved and deliberately unregistered so that an activation with no impl refuses
-the build instead of guessing (``spec.py``).
-
-The activation is not recorded as an input anywhere. It is not a value handed to the callable, it is
-WHICH callable this is, and ``(impl, version)`` already says that -- restating it beside the
-resolution is the second copy that drifts.
-"""
+"""Resolve the supported silu_mul activation, refusing reserved activation kinds.
+The implementation identity determines the activation; it is not a separate input."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from .._resolve import refuse, resolution
+from isoexec.ops._resolve import refuse, resolution
 
 #: The activations this family implements, as ``name -> impl id``. The names are the ones
 #: ``nn/mlp.py::ACTIVATIONS`` and ``schema``'s ``Mlp.activation`` use.
@@ -31,7 +22,7 @@ def resolve(op: str, *, site: str, activation: str = "silu_mul", **unused: Any):
     if impl is None:
         raise refuse(op, site=site, asked={"activation": activation}, on_offer=tuple(ACTIVATIONS),
                      why="an activation with no registered impl refuses the build rather than guessing.")
-    from .eager import silu_mul_megatron
+    from isoexec.ops.mlp.eager import silu_mul_megatron
 
     return resolution(op, impl, silu_mul_megatron, provider="ops.mlp", site=site)
 

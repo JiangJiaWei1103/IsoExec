@@ -1,8 +1,4 @@
-"""The runtime-import lint, run as a test so the existing CPU CI job collects it.
-
-CI runs ``pytest isoexec/`` with neither vllm nor megatron installed.
-The lint is pure AST and never imports either, so it works there.
-"""
+"""Run the runtime-import lint in the CPU suite without importing optional engines."""
 
 from __future__ import annotations
 
@@ -25,14 +21,10 @@ sys.modules[_spec.name] = ri  # dataclasses resolves annotations through sys.mod
 _spec.loader.exec_module(ri)
 
 
-#: The fewest .py files the real-tree scans may visit and still be believed. ``_walk_py`` SKIPS a
-#: root that is not a directory -- silently, with no exception -- so a package move, a renamed root
-#: or ``ISOEXEC_DIR`` computed one level off turns every "the tree is clean" assertion in this file
-#: green over zero files. The number is a floor, not a count: it exists to fail on a scan that saw
-#: nothing, not to be updated whenever a file is added.
+# Minimum scan size guards against missing roots without pinning the exact file count.
 MIN_SCANNED = 200
 
-#: Printed when the floor trips: the result below is "nothing was read", never "nothing is wrong".
+# Printed when the floor trips: the result below is "nothing was read", never "nothing is wrong".
 _DEAD_SCAN = (
     "the real-tree scan visited almost no files, so every clean result in this test is a scan that "
     "saw nothing -- see test_the_real_tree_scan_actually_visits_files"
@@ -45,12 +37,7 @@ def _scanned() -> list:
 
 
 def test_the_real_tree_scan_actually_visits_files():
-    """The guard every other real-tree assertion in this file leans on.
-
-    ``assert violations == []`` is the shape that passes when nothing was examined, and the three
-    scans below all bottom out in one walk. This is the one test that fails when that walk goes
-    quiet, so the rest are allowed to state their claims as emptiness.
-    """
+    """Reject vacuous success from an empty source scan."""
     seen = _scanned()
     assert len(seen) >= MIN_SCANNED, (
         f"the layering/runtime scan visited {len(seen)} files under {ri.SCANNED_ROOTS}; a scan that "
@@ -69,12 +56,7 @@ def test_tree_is_clean():
 
 
 def test_the_zero_exemption_roots_have_no_runtime_imports_at_all():
-    """``core/``, ``nn/`` and ``schema/`` are held at zero. No exemption may ever soften this.
-
-    It was ``common/`` alone while that package was the model-composition tier. The package is gone
-    and the property went to the tiers that took its place, which is a strictly wider claim: it is
-    what makes "importing ``isoexec.nn`` imports no runtime" a free theorem rather than an audit.
-    """
+    """Core, nn, and schema must remain free of runtime imports, without exemptions."""
     for root in ri.ZERO_EXEMPTION_ROOTS:
         assert [rel for _, rel in ri._walk_py(ri.ISOEXEC_DIR, (root,), ())], f"{root}/ scanned no files"
         violations = ri.scan(roots=(root,), files=())
@@ -248,9 +230,6 @@ def test_module_runs_as_a_script():
     assert "outstanding debt" in proc.stdout
 
 
-# module layering: core/ must not import from ops/
-
-
 def test_core_does_not_import_ops():
     """The live property. ``isoexec/tests/incumbent/`` is the model-composition tier; ``ops/`` is the
     op-implementation and registry tier, and the dependency runs one way only."""
@@ -270,10 +249,7 @@ def test_the_whole_tree_check_covers_layering():
 @pytest.mark.parametrize(
     "path, source, where",
     [
-        # the shape that actually occurred: a composition module reaching for the packer. It is why
-        # `MoE.expert_views` is a hook the packer INSTALLS rather than a module the layer imports.
         ("core/moe/layer.py", "from ...ops.moe.moe_sm90 import packed_experts as _pack\n", "relative"),
-        # ... and every way round it
         ("core/moe/layer.py", "import isoexec.ops.moe.moe_sm90.packed_experts\n", "absolute"),
         (
             "core/moe/layer.py",

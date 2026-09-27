@@ -1,35 +1,6 @@
-"""CPU tests for the packed expert-weight buffers (``ops/moe/moe_sm90/packed_experts.py``).
-
-WHAT THIS GATES. ``MoE`` hands ``moe.expert_mlp`` two bind-time views, ``gate_up[e] =
-cat(gate_e, up_e)`` and ``down[e] = down_e``, derived from the LIVE parameters on every forward. The
-``torch.stack`` that derives them is a full copy of the layer's expert weights -- at the 35B shape,
-258 kernel launches and ~200 MiB written per layer per forward. This module removes the copy by
-making each parameter's storage a slice of one contiguous ``[E,2I,H]`` / ``[E,H,I]`` buffer, so the
-stack IS the buffer.
-
-AN ALIAS IS A CORRECTNESS RISK, NOT A PERFORMANCE ONE, and that is what this file weighs. A41 -- the
-reason ``layer.py`` derived the views per forward in the first place -- says a cached stack goes
-STALE the moment something re-points ``param.data`` (DDP, a distributed optimizer, ``to_empty``, a
-weight sync that replaces a Parameter). So the tests are ordered by what a bug would cost:
-
-  * THE MANDATORY ONES. :func:`test_a_data_rebind_is_never_read_stale` rebinds a parameter the way
-    DDP does and asserts the next read returns the NEW values -- through the fallback, and again
-    through the re-pack the sync boundary licenses. :func:`test_a_foreign_storage_is_refused` hands
-    the layer a DDP-style flat bucket and asserts we do NOT steal it: packing there would sever the
-    bucket owner's aliasing, and the parameters must come back untouched.
-  * BITWISE. The packed views, the layer output and every expert weight gradient must equal what
-    ``torch.stack``/``torch.cat`` produced, byte for byte; a layout change that moves a bit is a
-    failure, not a tradeoff.
-  * The watchers themselves: a wholesale ``_parameters`` replacement or a reverted Parameter
-    ``__class__`` unhooks the mutation epoch, and an unhooked watch is exactly the state in which a
-    later rebind would go unobserved. Both must invalidate on sight.
-  * IDENTITY. Parameter objects, ``named_parameters()`` names, ``state_dict()`` shapes and the
-    parameter COUNT must be unchanged -- the logical vocabulary, the shard plan and the weight-sync
-    name map are all keyed on them.
-
-Run: uv run --isolated --extra dev python -m pytest \
-       isoexec/ops/moe/moe_sm90/tests/test_packed_experts_cpu.py -q
-"""
+"""Check packed expert buffers against live parameter values, outputs and gradients.
+Parameter rebinding, replaced watchers and EP-range changes must invalidate views; foreign storage must not be stolen,
+and parameter identities, names and state_dict shapes must remain intact."""
 
 import pytest
 
@@ -317,14 +288,8 @@ def test_unpack_restores_private_storage(layer):
 
 
 def test_ep_range_scopes_the_buffers(layer):
-    """At EP>1 only the HELD experts are packed, and a later range change invalidates.
-
-    The held set is the REGISTERED set since M4 (``shard_meta`` unregisters the experts this rank
-    does not own instead of holding them at zero extent), so the EP>1 layer is built here the way
-    ``shard_meta`` builds it -- by deleting the module entries outside ``[lo, hi)`` -- rather than by
-    setting ``ep_range`` on a layer that still holds every expert. ``ep_range`` remains what the
-    packing hook WATCHES: a change to it must poison the buffers, because the range and the module
-    set are set together and a stale pack would be read against the wrong global expert ids."""
+    """Pack only registered experts in the held EP range, and invalidate on later range changes.
+    The fixture removes unowned module entries as shard_meta does."""
     n = len(layer.experts)
     half = n // 2
     for key in [k for k in list(layer.experts._modules) if int(k) >= half]:

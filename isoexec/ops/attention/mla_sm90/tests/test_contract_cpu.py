@@ -10,11 +10,7 @@ from isoexec.ops.attention.mla_sm90.reference import mla_reference_fwd, referenc
 
 
 def test_this_package_declares_no_impl_and_the_family_declares_it():
-    """The declaration is the FAMILY's, and this package keeps only the kernel's own constants.
-
-    The registry holds both recipes on ``attention.core.mla``; what this package's ``spec.py`` is
-    for is that neither entry is written HERE.
-    """
+    """The family owns registry declarations; the kernel package keeps its constants."""
     from isoexec.core.registry_build import build_registry
 
     assert not hasattr(spec, "IMPLS")
@@ -25,14 +21,8 @@ def test_this_package_declares_no_impl_and_the_family_declares_it():
 
 
 def test_the_segtree_declaration_carries_the_contract_this_kernel_was_built_to():
-    """Version, the one declared input, and the DELIBERATE absence of a twin class.
-
-    Each assertion is a sentence the pre-refactor ``_register.py`` wrote out and the kernel still
-    obeys. ``seg_tokens`` is declared because it changes the bits; ``page_size`` and ``kv_dtype``
-    are not, because they are constants no caller chooses; and there is no twin class because the
-    SEG-tree program is a different rounding schedule from FA3 ``num_splits=1``, not a second
-    spelling of it.
-    """
+    """SEG changes the rounding tree and is the only declared input.
+    Page size and KV dtype are constants; the SEG-tree recipe has no bitwise twin claim with FA3."""
     from isoexec.core.registry import ANY
     from isoexec.core.registry_build import build_registry
 

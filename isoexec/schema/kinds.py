@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .model import GDN, Attn, Mlp, ModelConfig, Row, layer_ns
+from isoexec.schema.model import GDN, Attn, Mlp, ModelConfig, Row, layer_ns
 
 Stage = tuple[str, str]
 Stages = tuple[Stage, ...]
@@ -25,7 +25,7 @@ class KindError(ValueError):
 
 def mixer_sites(mixer: Attn | GDN) -> Stages:
     """The ``(stage, op id)`` tuple of a row's mixer. Total over the mixer types."""
-    from .model import MLA
+    from isoexec.schema.model import MLA
     if isinstance(mixer, MLA):
         return (("projections", "mm"), ("latent_norm", "norms.mla"),
                 ("positional", "rope.apply"), ("core", "attention.core.mla"), ("o_proj", "mm"))

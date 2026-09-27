@@ -1,90 +1,7 @@
-"""THE SEAM GATE: the trainer's ``varlen_custom`` == the engines' ``torch_varlen_fa3_ns1_paged``.
-
-This is the load-bearing claim of the whole system. ``attention.core.gqa`` is the one op whose two
-production impls sit on OPPOSITE sides of the trainer/engine contract: the trainer binds
-``varlen_custom`` (4 of 5 models, including the 35B the DAPO run trains) and BOTH rollout engines
-bind ``torch_varlen_fa3_ns1_paged`` (``runtimes/vllm/bindings.PagedAttentionBinding``,
-``runtimes/sglang/bindings.TorchVarlenOverSGLangKV``). ``spec.py`` asserts they are bitwise-equal
-and the twin class ``attention.varlen_ns1`` names that assertion. Until this file existed nothing in
-the tree measured it: the sibling battery ``varlen_vllm_flash_ns1_gpu.py`` gates ``vllm_flash_ns1``,
-an impl that ``checks/tests/test_fleet_resolution_cpu.py`` records as DEAD -- no binder resolves it.
-So the impl with a proof was bound by nothing and the impl that is bound had no proof.
-
-WHAT IS COMPARED. Two different kernel invocations over the same numbers, not one function against
-itself:
-
-  * TRAINER -- ``ops/attention/varlen_core.attention_core_varlen``, the shipped entry point, called
-    exactly as ``runtimes/eager/host.py`` binds it. It builds ``TorchVarlenCoreAttn`` and reaches
-    ``varlen_attn(q, k, v, cu, cu, max_q, max_k, ...)`` over CONTIGUOUS packed k/v.
-  * ENGINE -- ``varlen_attn_out(out, q, key_cache, value_cache, query_start_loc, None, max_query_len,
-    max_seq_len, ..., seqused_k=, block_table=, num_splits=1)`` over a PAGED k/v cache of
-    ``[num_blocks, page, h_kv, d]`` plus a block table. Different entry point, different KV memory
-    layout, different length bookkeeping (``seqused_k`` instead of ``cu_seq_k``).
-
-The engine call is reproduced here rather than driven through a live vLLM engine, so
-``_assert_engine_call_provenance`` parses ``PagedAttentionBinding.__call__`` with ``ast`` and
-refuses unless the binding's real call site passes the same argument names, the same
-``window_size``/``num_splits`` literals and the same ``None`` for ``cu_seq_k``. A reproduction that
-drifts from the binding is not evidence, so the drift is made to fail rather than trusted.
-
-REAL GEOMETRY. Qwen3.5-35B-A3B: 16 query heads, 2 KV heads, head_dim 256, 10 softmax layers of 40.
-Megatron's kv-replication rule (``megatron_varlen_attn.isoexec_local_head_counts``) makes the
-per-rank shapes (h_q, h_kv, d) = (4, 1, 256) at the trainer's TP=4 and (2, 1, 256) at the engines'
-TP=8, so BOTH are run -- the two sides of the contract do not even see the same head count.
-Qwen3.5-9B's (8, 1, 128) is run too.
-
-PREFILL AND DECODE. The claim is not just "same batch, same bits"; it is prefix invariance, which is
-what a rollout needs. Two case shapes:
-  * PREFILL -- the trainer's packed batch against the engine's paged batch, same query rows.
-  * DECODE -- the trainer prefills L rows and this compares ROW L-1 against the engine decoding that
-    one row against an L-row paged cache: one query token, ``max_query_len=1``, ``seqused_k=[L]``.
-    L is swept across the 256-element page boundary (255/256/257) because the page geometry is
-    exactly what the two sides disagree about.
-
-INPUT POPULATIONS. Four, independently on q and on k/v, because the softmax and the bf16 PV
-accumulation fail differently: normals, a large-magnitude population (softmax saturates), a
-small-magnitude population driving subnormal PV products, and one carrying signed zeros.
-
-HOW IT IS COMPARED. ``ops/_testing.bitwise_equal`` -- integer bit views, never ``torch.equal``,
-which reports ``-0.0 == +0.0``. Zero differing elements is the only pass.
-
-NEGATIVE CONTROLS (``--negative-controls``). Each asserts a DIFFERENCE, so a vacuous gate is caught:
-
-  * ``num_splits=2`` on the engine side MUST differ. This is the control that matters: ``num_splits``
-    is THE core attention constant (``spec.NUM_SPLITS``), it is a kernel-fixed value the registry
-    does not declare, and nothing else in the tree checks that it is load-bearing. Measured: 14 of
-    18 cases flip to differing, up to 3.9e-3 -- and 4 do NOT, which is why a gate that only ran the
-    short cases would pass while the pin was broken.
-  * a 1-ulp (2**-23) perturbation of the engine's softmax scale MUST differ: 9 of 18 cases.
-  * the paged call MUST REFUSE without FA3 active. ``varlen_attn_out`` raises
-    ``cumulative_sequence_length_q and cumulative_sequence_length_k must be both set or both not
-    set`` when ``block_table`` is passed off FA3, which is the structural reason
-    ``megatron_varlen_attn`` sends ``cu_k = None`` only on FA3. The FA3 pin cannot silently lapse on
-    this path; the control records that it refuses rather than diverging.
-
-PAGE SIZE. The engine's page size is ``cache_config.block_size``, which nothing in this tree
-pins, so the seam is swept over pages 16/32/64/128/256/512 and is bit-identical at all of them.
-That also corrects a comment in ``megatron_varlen_attn.TorchVarlenCoreAttn``, which says FA3
-constrains the page size to a multiple of 256; on this torch it does not.
-
-WHAT THIS DOES NOT COVER. Backward. ``varlen_custom`` is the grad-capable arm and the engine has no
-backward, so there is no second seam to compare; the trainer's own backward is gated elsewhere.
-
-Run: one GPU, as a file.
-    PYTHONPATH=/path/to/IsoExec python -m isoexec.ops.attention.tests.varlen_paged_seam_biteq_gpu
-    ... --negative-controls      also assert the three differences above
-    ... --reps N                 repeat (default 1); occupancy is a documented hazard, see below
-
-OCCUPANCY. ``megatron_varlen_attn`` records that non-paged ``varlen_attn`` "does not reliably honor
-num_splits=1 across runtime contexts: its FA3 split-K heuristic can vary with GPU occupancy". That
-is a claim about THIS comparison, so ``--reps`` exists to run it repeatedly, and it was run with two
-saturating GEMM streams on the same device: 30/30 bitwise-equal quiet, 30/30 under contention, on
-long (16384), many-sequence (200+1) and ragged batches.
-
-EXIT CODE. 0 = every case compared and bit-equal. 1 = a case was compared and DIFFERED. 2 = the
-comparison could not be made (no CUDA, no FA3, torch without ``varlen_attn_out``) -- incomplete is
-not a pass.
-"""
+"""Compare trainer varlen_custom with the engines' paged FA3 single-split call using raw bits.
+The suite checks call-site provenance, production TP geometry, prefill/decode, page sizes and repeated launches;
+--negative-controls requires split/scale divergence and refusal without FA3.
+Exit status is 0 for bit equality, 1 for a mismatch and 2 for an unavailable comparison; backward is outside this gate."""
 
 from __future__ import annotations
 
@@ -114,7 +31,6 @@ GEOMETRIES = (
 POPULATIONS = ("normal", "large", "small", "signed_zero")
 
 
-# -- provenance: the engine call below must be the binding's call ---------------------------------
 
 
 def _assert_engine_call_provenance() -> None:
@@ -152,7 +68,6 @@ def _assert_engine_call_provenance() -> None:
             raise AssertionError(f"binding passes {name}={lit[name]}, this battery reproduces {want}")
 
 
-# -- operands -------------------------------------------------------------------------------------
 
 
 def _draw(n: int, h: int, d: int, seed: int, population: str) -> torch.Tensor:
@@ -195,7 +110,6 @@ def _page_kv(k: torch.Tensor, v: torch.Tensor, seq_lens, page: int = PAGE):
     return kc, vc, table
 
 
-# -- the two sides ---------------------------------------------------------------------------------
 
 
 def trainer_side(q, k, v, cu, max_seqlen, scale):
@@ -232,7 +146,6 @@ def engine_side(q, kc, vc, table, cu_q, max_q, seqused_k, max_kv, scale, h_q, h_
     return out
 
 
-# -- cases -------------------------------------------------------------------------------------------
 
 
 def case_prefill(seq_lens, h_q, h_kv, d, seed, pop_q, pop_kv, **engine_kw):
@@ -285,7 +198,6 @@ PREFILL_CASES = (
 DECODE_LENGTHS = (1, 255, 256, 257, 1024, 4097)
 
 
-# -- driver --------------------------------------------------------------------------------------------
 
 
 class Tally:
@@ -330,14 +242,7 @@ def run_seam(tally: Tally, reps: int) -> None:
 
 
 def run_page_invariance(tally: Tally) -> None:
-    """The seam must not depend on how the engine chose to page its cache.
-
-    The trainer side has no pages at all, so a page size the comparison were sensitive to would
-    mean the claim held only at whatever ``cache_config.block_size`` the engine happened to be
-    launched with -- and nothing in the tree pins that value. Note that
-    ``megatron_varlen_attn.TorchVarlenCoreAttn`` says "block_size must be divisible by 256 (FA3
-    constraint)"; on this torch that is not so, and this sweep is the measurement.
-    """
+    """Require identical seam bits across engine cache page sizes, including sizes below 256."""
     global PAGE
     original = PAGE
     print("\n-- page-size invariance of the engine side --")

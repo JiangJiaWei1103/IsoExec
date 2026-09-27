@@ -46,7 +46,6 @@ def _moe():
     return tiny_configs()["tiny_moe"]
 
 
-# ---- StateSpec -> vLLM projection -------------------------------------------------------------------------
 
 
 def test_gdn_projection_tp1_matches_declared_specs():
@@ -71,7 +70,7 @@ def test_gdn_projection_divides_per_shard_axis():
     assert p2.local["num_key_heads"] == 2 and p2.local["num_value_heads"] == 4
     p4 = project_gdn_state(cfg, i, spec, tp=4)
     assert p4.conv_shape == (128, 3) and p4.ssm_shape == (2, 32, 32)
-    # tp=8 > key heads (4): units replicate PER UNIT (shard()'s rule: each rank holds one key head, shared
+    # tp=8 > key heads (4): units replicate per unit (shard()'s rule: each rank holds one key head, shared
     # by tp // units ranks), value heads split
     p8 = project_gdn_state(cfg, i, spec, tp=8)
     assert p8.local["num_key_heads"] == 1 and p8.local["num_value_heads"] == 1
@@ -85,7 +84,7 @@ def test_divide_sharded_rules():
     kv = col(units=2)
     assert divide_sharded(2, 8, kv) == 1  # whole units replicate below granularity (== shard())
     assert divide_sharded(2, 2, kv) == 1
-    # the rule IS shard()'s: same extents as runtimes/parallel.colwise_ranges for every (n, tp)
+    # the rule is shard()'s: same extents as runtimes/parallel.colwise_ranges for every (n, tp)
     from isoexec.runtimes.parallel import (
         colwise_ranges,
         ranges_extent,
@@ -103,7 +102,7 @@ def test_model_wide_mamba_shapes_and_dtypes():
     assert vllm_mamba_state_dtypes(cfg) == (torch.bfloat16, torch.float32)
     assert cpr_chunk_size(cfg) == 64
     dense = tiny_configs()["tiny_dense"]
-    assert vllm_mamba_state_shapes(dense, tp=1) is not None  # the 9B-shaped dense variant is ALSO a GDN hybrid
+    assert vllm_mamba_state_shapes(dense, tp=1) is not None  # the 9B-shaped dense variant is also a GDN hybrid
 
 
 def test_attention_kv_projection():
@@ -164,7 +163,6 @@ def test_gdn_projection_rejects_per_token_state(monkeypatch, state_name):
         project_gdn_state(cfg, i, gdn_spec, tp=1)
 
 
-# ---- SequenceContext translation -----------------------------------------------------------------------------
 
 
 def test_mrope_collapse_and_guard():
@@ -201,10 +199,8 @@ def test_engine_sequence_context_from_vllm_facts():
     assert cu_seqlens_from_query_start_loc(None, 4, "cpu").tolist() == [0, 4]
 
 
-# ---- engine OpTable / meta construction -----------------------------------------------------------------------
 
 
-# ---- registration ---------------------------------------------------------------------------------------------
 
 
 def test_capability_tuple_and_arch_name():
@@ -215,13 +211,12 @@ def test_capability_tuple_and_arch_name():
     assert _hf_overrides_for(caps, {"x": 1}) == {"x": 1, "architectures": ["IsoExecUnifiedModelHybridForCausalLM"]}
 
 
-# ---- the engine's RunConfig, through the check that consumes it -------------------------------------------------
 
 
 def test_engine_run_config_carries_the_precision_variant_the_digest_reads():
-    """This used to build the generic CONTRACT from the engine's ``RunConfig`` and assert its schema
+    """This used to build the generic contract from the engine's ``RunConfig`` and assert its schema
     version, its case set and its handshake message. Nothing derives a contract now; what the
-    RunConfig is still FOR is the precision variant, which ``_attach_checks`` materializes into the
+    RunConfig is still for is the precision variant, which ``_attach_checks`` materializes into the
     execution digest, and the placement, which check 7 admits."""
     from isoexec.models import precision_for
     from isoexec.runtimes.vllm.wrapper import (

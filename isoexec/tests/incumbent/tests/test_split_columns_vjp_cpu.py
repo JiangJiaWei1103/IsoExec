@@ -1,29 +1,6 @@
-"""``isoexec/tests/incumbent/linear.py::split_columns``' fused VJP is BITWISE the incumbent's, signed zeros included.
-
-The incumbent is plain slicing: ``out[:, a:b]`` six times, whose VJP autograd builds as six
-zero-filled ``[T, N]`` tensors (``aten::slice_backward``) that the engine's input buffer then ADDS
-together -- 248 launches and 5.70 ms per 9B step to move bytes that never overlap. The replacement
-writes each block once, into one buffer.
-
-THE SPELLING IS THE WHOLE TEST. Autograd's assembly evaluates ``0.0 + g`` for every element (the
-zero fill, then the add), and IEEE round-to-nearest makes ``(+0.0) + (-0.0)`` equal ``+0.0``. So a
-NEGATIVE ZERO in a cotangent comes out POSITIVE on the incumbent path. The two obvious fused
-spellings -- ``torch.cat(grads, 1)`` and ``buf[:, a:b].copy_(g)`` -- preserve it and therefore
-DIFFER, in the one place nobody would look:
-
-    autograd slice-accumulate    0x00000000
-    torch.add(g, 0, out=block)   0x00000000     <- what split_columns uses
-    block.copy_(g) / torch.cat   0x80000000
-
-That is not a hypothetical. This test asserts all four spellings' bit patterns, so the two that are
-wrong are recorded as wrong rather than rediscovered.
-
-The rest of the test is the ordinary claim: over the real GDN in_proj / attention qkv / dense fc1
-column layouts, and over hazard cotangents (signed zeros, subnormals, NaN, inf), the gradient
-w.r.t. the packed GEMM output is bit-identical to what plain slicing produced.
-
-CPU-only: the assembly is dtype- and layout-driven, not device-driven, and a CPU test runs in the
-dev venv where the suite lives. ``gate_eager_oracle`` covers it on device.
+"""Check fused split-column gradients against autograd slicing, including signed zeros and
+exceptional values. Slice accumulation evaluates +0 + g, so copy/cat alone would incorrectly
+preserve negative zero.
 """
 
 from __future__ import annotations
@@ -32,7 +9,7 @@ import torch
 
 from isoexec.tests.incumbent.linear import split_columns
 
-#: ``(label, column widths)`` -- the real packed layouts.
+# ``(label, column widths)`` -- the real packed layouts.
 LAYOUTS = (
     ("gdn.in_proj q|k|v|z|beta|alpha (9B)", (2048, 2048, 4096, 4096, 32, 32)),
     ("gdn.in_proj (tiny MoE)", (128, 128, 256, 256, 8, 8)),

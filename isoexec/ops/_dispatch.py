@@ -1,13 +1,5 @@
-"""Arch selects which kernel package serves each seam; an arch with no row REFUSES.
-
-A proof is arch-scoped (``ImplSpec.supported_archs``), so unproven hardware gets a refusal naming
-the arch, never a downgrade to a kernel proved somewhere else. Adding an SM100 seam is one row
-in :data:`FAMILIES` plus the package -- the hosts do not change.
-
-A row is a SEAM, not a registry family: one registry family may ship several kernel packages (gdn
-ships the scan and the conv; attention ships rope), and a :class:`Family` names one package per
-arch. The op ids stay the family's; only the code that computes them is selected here.
-"""
+"""Select architecture-proven kernel packages for each operation group, refusing unsupported accelerators.
+A registry family may use several packages; metadata and facade exports resolve lazily."""
 
 from __future__ import annotations
 
@@ -15,7 +7,7 @@ import importlib
 from dataclasses import dataclass
 from functools import cache
 
-from ..core.arch import ARCH
+from isoexec.core.arch import ARCH
 
 
 class ArchSelectionError(RuntimeError):
@@ -35,12 +27,7 @@ class Family:
     reference_package: str
 
 
-# One row per SEAM -- per kernel package with a host-facing setup action -- not per registry
-# family. The two are no longer the same set: `conv` lives in `ops/gdn/` and `rope` in
-# `ops/attention/`, because the ops their kernels consume are gdn's and attention's configuration
-# facts. A `Family` names ONE package per arch, so a registry family that ships two kernel packages
-# (gdn: the scan and the conv; attention: rope) keeps one row each. The key is the seam's name and
-# the value says where that seam's kernels live.
+# One row per kernel package; a registry family may have several architecture-selected packages.
 FAMILIES: dict[str, Family] = {
     "conv": Family(("install",), {"sm90": "gdn.conv_sm90", "cpu": None}, "gdn.conv_sm90"),
     "gdn": Family((), {"sm90": "gdn.gdn_sm90", "cpu": None}, "gdn.gdn_sm90"),
@@ -54,19 +41,13 @@ FAMILIES: dict[str, Family] = {
 @cache
 def _assert_proven(pkg: str, arch: str) -> None:
     """Refuse a package whose own declarations do not list ``arch``, or declare nothing at all."""
-    from ..core.registry import Registry
-    from ..core.registry_build import declare_into
+    from isoexec.core.registry import Registry
+    from isoexec.core.registry_build import declare_into
 
-    # ONE package's declarations, so this registry is deliberately incomplete -- `conv_sm90`
-    # declares one impl of `conv.short`, an op `gdn_sm90` also serves with three more. Scanning
-    # `supported_archs` needs no whole-registry view, but `lint` would judge a twin class on the
-    # members one package happens to contribute. Lint the BUILT registry.
+    # Check only this package's architecture evidence; twin-class lint needs the complete registry.
     reg = declare_into(Registry(), importlib.import_module(f"{__package__}.{pkg}.spec"))
     impls = [(op, impl) for op, spec in reg.ops.items() for impl in spec.impls.values()]
-    # Fail closed on nothing to scan. A package that declares no impl of its own would otherwise
-    # pass this gate vacuously and run on any arch -- which is what kept the arch-bearing
-    # `conv_sm90.short` alive after `conv.short:sm90_cuda_v1` already said the same thing. A kernel
-    # package that runs owes one declaration naming the arch it was proved on.
+    # Require at least one declaration so an empty package cannot pass vacuously.
     if not impls:
         raise ArchSelectionError(
             f"ops/{pkg} is selected on arch {arch!r} but its spec.py declares no impl, so nothing "
@@ -126,18 +107,8 @@ def exported(family: str, name: str, exports: dict):
 
 
 def facade(family: str, exports: dict, namespace: dict):
-    """The ``(__getattr__, __dir__)`` pair an arch-neutral family facade installs.
-
-    Every facade is the same two functions over its own ``_EXPORTS``: a lazy attribute read that
-    resolves ONE provider module through the arch table, and a ``dir()`` that lists the declared
-    names without resolving any of them. That laziness is the whole point of a facade -- importing
-    ``ops.norms`` must select no architecture and touch no device -- and it lives in `exported`,
-    which is why this returns closures over it rather than pre-binding anything.
-
-    ``namespace`` is the facade module's own ``globals()``, so ``dir()`` also lists the functions a
-    facade defines itself (``ops.gdn.gdn_core`` and friends) as it did when each module spelled the
-    pair out.
-    """
+    """Return lazy (__getattr__, __dir__) closures for a facade's declared exports.
+    Attribute access resolves one provider; dir also includes names in the facade's namespace without selecting an arch."""
 
     def __getattr__(name):
         return exported(family, name, exports)
@@ -149,20 +120,8 @@ def facade(family: str, exports: dict, namespace: dict):
 
 
 def family_impls(module: str, *seams: str, own: tuple = ()):
-    """The lazy ``IMPLS`` reader a family's ``spec.py`` installs as its module ``__getattr__``.
-
-    Naming an arch package is not free: it consults :data:`ARCH` and imports that package's
-    declarations to check them against it. Doing that at import time would mean that merely
-    importing a family -- to read op metadata on a CPU box, or inside the vLLM plugin before a
-    device is chosen -- selected an architecture. Deferring it to the first read of ``IMPLS`` keeps
-    the cost on the caller who actually wants the declarations.
-
-    ``own`` is what the family declares in its own ``spec.py``, and ``seams`` are the kernel
-    packages whose declarations join it, in the order they should be presented. Declarations are
-    flat -- each impl names its op and ``Registry.add`` groups them -- so concatenating is the whole
-    of the merge, and a family that ships two packages (gdn: the scan and the conv) or declares
-    rows of its own beside a seam's (attention: the cores, then rope) says so here in one line.
-    """
+    """Build a lazy IMPLS reader combining family declarations with the listed kernel packages in order.
+    Deferring architecture resolution until the read keeps metadata imports device-independent."""
 
     def __getattr__(name):
         if name == "IMPLS":

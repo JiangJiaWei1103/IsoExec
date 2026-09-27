@@ -1,14 +1,5 @@
-"""PROOF 3 (L0, CPU): this folder's checkpoint mapping is the incumbent's, key for key.
-
-The driver and the shared cases are :mod:`isoexec.models.tests._ported_weights`. The real
-GLM-4.7-Flash compares 9491 renames, 0 recipes and 0 transforms, plus the 212 auxiliary keys both
-sides drop.
-
-Two of the three lists are EMPTY here, and the emptiness is the finding: GLM packs nothing and
-transforms nothing, so this folder's ``weights.py`` is a rename table plus an exclusion set, and the
-shared loader supplies the rest. The cases below therefore spend their effort on what GLM does have
-that the other ported families do not -- the MLA projection names, the correction bias, the two MLP
-kinds in one decoder, and the 212 keys the loader drops by name.
+"""Ordered checkpoint rename, packing and value-transform parity for GLM-4.7-Flash. Plain-gamma
+latent norms, interleaved rotary lanes and selection-only router bias are preserved.
 """
 
 from __future__ import annotations
@@ -37,7 +28,7 @@ from isoexec.models.tests._ported_weights import (  # noqa: F401  (the cases thi
     test_the_mapping_covers_every_tensor_of_the_model_exactly_once,
 )
 
-from . import _fixtures as F
+from isoexec.models.glm4_7_flash.tests.components import _fixtures as F
 
 DIALECT = Dialect(F, Model, hf_dialect_map, hf_key_to_logical, hf_value_transforms, check_dialect_covers,
                   incumbent_weights)
@@ -50,26 +41,21 @@ def hf(request):
 
 
 def test_every_packing_recipe_matches_the_incumbent_in_order(hf):
-    """Both are empty, and that is the statement: GLM has no packed checkpoint tensor.
-
-    Worth saying out loud because the two other MoE ports in the fleet DO pack -- Qwen3.5 stacks its
-    routed experts into a 3-D cube and hides the attention output gate inside ``q_proj`` -- and the
-    absence here is a property of this checkpoint, not of the tier.
-    """
+    """Compare packing recipes as an ordered sequence, including families with no packed tensors."""
     got, want = DIALECT.pair(hf)
     assert got.recipes == want.recipes == ()
     assert PACKING_NOTES == {}
 
 
 def test_every_value_transform_matches_the_incumbent(hf):
-    """Both are empty. The plain-gamma norms are NOT a transform -- see weights.py sharp edge 1."""
+    """Both are empty. The plain-gamma norms are not a transform -- see the checkpoint mapping."""
     got, want = DIALECT.transforms(hf)
     assert got == want == {}
     assert VALUE_TRANSFORMS == {}
 
 
 def test_every_hf_key_resolves_to_the_same_logical_tensors(hf):
-    """Key by key through the public lookup, including every key both sides DROP."""
+    """Key by key through the public lookup, including every key both sides drop."""
     got, want = DIALECT.every_key_resolves(hf)
     dropped = excluded_mtp_keys(got)
     assert dropped, "the drop set is empty, so the loop below proves nothing"
@@ -78,15 +64,11 @@ def test_every_hf_key_resolves_to_the_same_logical_tensors(hf):
         assert incumbent_weights.hf_key_to_logical(key, want) is None, key
 
 
-# -- the sharp edges, named individually -----------------------------------------------------------
 
 
 def test_the_mla_projection_names_are_the_low_rank_ones_and_there_is_no_k_or_v_proj():
-    """Sharp edge 5. ``q_a``/``q_b`` and ``kv_a_proj_with_mqa``/``kv_b`` are the four projections.
-
-    A grouped-query dialect's ``k_proj`` and ``v_proj`` do not exist in this checkpoint at all, and
-    ``kv_a_proj_with_mqa`` writes ``[c_kv | k_pe]`` as ONE tensor -- so a map that reached for the
-    GQA names would leave four projections with no source and claim two that are not there.
+    """Require low-rank MLA names and one concatenated c_kv/k_pe tensor, with no GQA k_proj or
+    v_proj.
     """
     cfg, _ = F.configs(F.real_hf())
     renames = dict(hf_dialect_map(Model(cfg)).renames)
@@ -97,14 +79,14 @@ def test_the_mla_projection_names_are_the_low_rank_ones_and_there_is_no_k_or_v_p
 
 
 def test_the_correction_bias_is_an_ordinary_rename_beside_the_router():
-    """Sharp edge 2. It is a synced buffer on this tier and a parameter on the incumbent, and the
-    CHECKPOINT does not care: one key, one logical name, on both sides."""
+    """It is a synced buffer on this tier and a parameter on the incumbent, and the
+    checkpoint does not care: one key, one logical name, on both sides."""
     cfg, _ = F.configs(F.real_hf())
     model = Model(cfg)
     renames = dict(hf_dialect_map(model).renames)
     assert renames["lm.layers.1.mlp.router.weight"] == "model.layers.1.mlp.gate.weight"
     assert renames["lm.layers.1.mlp.router.expert_bias"] == "model.layers.1.mlp.gate.e_score_correction_bias"
-    # The DENSE row has neither, because it has no router.
+    # The dense row has neither, because it has no router.
     assert "lm.layers.0.mlp.router.weight" not in renames
     # ... and the coverage check reads the buffer half of the inventory, which is where it lives.
     from isoexec.nn import inventory
@@ -113,8 +95,8 @@ def test_the_correction_bias_is_an_ordinary_rename_beside_the_router():
 
 
 def test_the_two_mlp_kinds_get_the_two_different_name_sets():
-    """The dense row's ``mlp.gate_proj`` and the mixture row's ``mlp.gate`` are ONE path segment
-    apart and are different tensors: the first is an fc1 projection, the second is the ROUTER."""
+    """The dense row's ``mlp.gate_proj`` and the mixture row's ``mlp.gate`` are one path segment
+    apart and are different tensors: the first is an fc1 projection, the second is the router."""
     cfg, _ = F.configs(F.real_hf())
     renames = dict(hf_dialect_map(Model(cfg)).renames)
     assert renames["lm.layers.0.mlp.gate"] == "model.layers.0.mlp.gate_proj.weight"
@@ -125,11 +107,8 @@ def test_the_two_mlp_kinds_get_the_two_different_name_sets():
 
 
 def test_the_mtp_exclusion_is_exact_and_derived_from_the_last_decoder_row():
-    """Sharp edge 3: 212 keys on the released checkpoint, and a 213th refuses.
-
-    Derived rather than listed, because the set is a function of the row and 64 experts wide. What
-    it shares with MiMo's hand-written sixteen is that it is EXACT: nothing matches by prefix, so a
-    key under ``model.layers.47.`` the set does not contain is refused like any other unknown key.
+    """Derive the auxiliary decoder vocabulary plus bridge keys; reject additional keys under the
+    same prefix.
     """
     cfg, _ = F.configs(F.real_hf())
     dmap = hf_dialect_map(Model(cfg))
@@ -162,12 +141,7 @@ def test_the_drop_set_follows_the_decoder_depth_rather_than_being_written_down()
 
 
 def test_a_gqa_row_refuses_rather_than_borrowing_the_mla_names():
-    """``self_attn.q_a_proj`` means a low-rank query projection and nothing else.
-
-    A grouped-query mixer put in this decoder would have a ``q``, a ``k`` and a ``v``; emitting
-    these seven names for it would map the wrong bytes onto the wrong tensors and leave the rest
-    uncovered, so the dialect refuses by name instead.
-    """
+    """Reject a GQA mixer because MLA checkpoint keys cannot cover its parameters."""
     from isoexec.nn import Attention
 
     cfg, _ = F.configs(F.tiny_hf())
@@ -196,13 +170,7 @@ def test_a_gated_shared_expert_refuses_because_no_glm_checkpoint_ships_the_tenso
 
 
 def test_a_row_that_held_a_zero_centered_gamma_refuses_rather_than_loading_plain_bytes():
-    """Sharp edge 1 in the one direction this file CAN police, at all three kinds of norm site.
-
-    The bytes are copied unchanged, so a component that held the OTHER convention would load a
-    plain-gamma checkpoint into a ``(1 + w)`` kernel and be off by exactly one, everywhere, with no
-    shape or dtype to notice. ``hf_value_transforms`` walks the model and refuses instead -- and it
-    walks the MLA mixer's latent norms too, which is a site no other ported family has.
-    """
+    """Reject zero-centered component gammas when the checkpoint stores plain gamma unchanged."""
     cfg, _ = F.configs(F.tiny_hf())
     model = Model(cfg)
     assert hf_value_transforms(model) == {}
@@ -220,7 +188,7 @@ def test_a_row_that_held_a_zero_centered_gamma_refuses_rather_than_loading_plain
 
 
 def test_the_map_refuses_to_be_derived_from_an_expert_parallel_rank():
-    """The map is the global CHECKPOINT's; a pruned rank would report full coverage of half a model."""
+    """The map is the global checkpoint's; a pruned rank would report full coverage of half a model."""
     from isoexec.schema import Axis, Placement
 
     from isoexec.nn import place
@@ -236,12 +204,7 @@ def test_the_map_refuses_to_be_derived_from_an_expert_parallel_rank():
 
 
 def test_a_non_mla_mixer_refuses_in_the_value_transform_walk_too():
-    """The other walk over the rows, so a swapped mixer cannot pass HALF this file's checks.
-
-    ``hf_dialect_map`` refuses a non-MLA mixer because it has no names for it; this one refuses
-    because it cannot say what that mixer's gammas are, and therefore cannot say whether the
-    checkpoint's bytes mean what it would read them to mean.
-    """
+    """Both name mapping and convention validation must reject a substituted non-MLA mixer."""
     from isoexec.nn import Attention
 
     cfg, _ = F.configs(F.tiny_hf())

@@ -1,18 +1,5 @@
-"""Row-parallel K-reduction over a ``Placement``'s TP group, folded by the fixed leaf tree.
-
-K is cut into ``Placement.leaves`` fixed contiguous leaves and those leaves are summed by a FIXED
-balanced binary tree in fp32. A rank at TP=C owns a contiguous SUBTREE, so the expression tree is
-identical for every C that divides the leaf count -- which is what makes a trainer at one TP and an
-engine at another produce the same bits. Everything in this module exists to keep that tree fixed:
-the plan is built once per placement and shared by all four folds, and no factory here chooses a
-reduction order, a dtype, or a tree shape that the ``Placement`` did not already fix.
-
-The split against its neighbours. ``tp_bytes`` moves bytes and performs no arithmetic, so its
-choices cannot round; this module performs the addition, so its choices are the numerics.
-``pik_tp_invariant`` installs the same tree by monkeypatching Megatron's ``RowParallelLinear`` from
-environment variables -- the bridge path, where no ``Placement`` exists. Here the plan comes from a
-``Placement`` the host already resolved, which is why these are factories and not a patch.
-"""
+"""Row-parallel K reduction using a Placement's fixed contiguous leaves and balanced fp32 tree.
+Each TP rank owns a subtree, preserving the expression across degrees dividing the leaf count."""
 
 from __future__ import annotations
 
@@ -20,21 +7,12 @@ from collections.abc import Callable
 
 import torch
 
-from ...schema import Placement, ShardError
+from isoexec.schema import Placement, ShardError
 
 
 def _tree_domain(placement: Placement, what: str) -> None:
-    """Refuse a leaf plan no fixed tree can be built from, naming the factory that was handed it.
-
-    Three statements bound the leaf plan and none of them is the others. ``Placement`` closes the
-    leaf DTYPE on construction, so nothing here re-checks it. ``validate_placement`` compares the
-    plan against the composition entry's pins -- whether the host and the placement AGREE, which
-    only a caller holding the OpTable can ask. What is left is this one: whether the plan describes
-    a tree at all. A leaf count that is not a power of two has no balanced tree to be cut from, and
-    a rank that owned a FRACTION of a leaf would not fail -- it would fold a different expression
-    tree from its peer and return plausible numbers, which is the one outcome this system exists to
-    prevent. A factory handed such a plan refuses rather than building the wrong tree.
-    """
+    """Require a power-of-two leaf count with whole leaves owned by each TP rank.
+    Placement validates dtype; table validation separately checks agreement with the recorded plan."""
     g, tp = int(placement.leaves), placement.tp.size
     if g < 1 or (g & (g - 1)) != 0:
         raise ShardError(f"{what}: leaves must be a power of two, got {g}")
@@ -43,7 +21,7 @@ def _tree_domain(placement: Placement, what: str) -> None:
 
 
 def _reduction_plan(placement: Placement):
-    from .pik_bootstrap import ensure_pik
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
     ensure_pik()
     from pik import ReductionPlan  # type: ignore
@@ -133,7 +111,7 @@ def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.
 
         @staticmethod
         def backward(ctx, dy):
-            from .tp_bytes import _gather_dim0
+            from isoexec.ops.collectives.tp_bytes import _gather_dim0
 
             x, w = ctx.saved_tensors
             dy = dy.contiguous()

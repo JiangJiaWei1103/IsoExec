@@ -2,16 +2,9 @@
 // Derived from DeepSeek FlashMLA (csrc/kernels/sm90/decode/dense/splitkv_mla.cuh, HEAD ba89a34),
 // Copyright (c) 2025 DeepSeek, MIT License.
 //
-// IsoExec mla_sm90 forward leaf worker. The per-tile arithmetic (QK GEMM, masking before the max, 4-lane
-// butterfly max, running-max rescaling, bf16 P, PV GEMM into the rescaled accumulator, lane/warpgroup L
-// reductions) is FlashMLA's, verbatim. What changed:
-//   * the item walk replaces the occupancy-derived scheduler: a worker runs position-anchored runs of segments
-//     (request, m_block, [k0, k1)), resets sM / rO / rL at every segment and folds a run's segments in place with
-//     the canonical tree's merges (pending nodes on a per-worker stack in global memory);
-//   * Q is addressed by a global row offset (packed varlen queries), the causal border comes from logical
-//     positions (seqused_k, cu_seqlens_q), and rows are published per row (no row roles);
-//   * rows beyond their first segment publish full-precision leaf state (O, L, M) instead of a normalized
-//     partial; roots round once: (bf16)(O / L'), lse = logf(L') + M / log2(e).
+// FlashMLA tile arithmetic over position-anchored segment runs, folded with canonical tree merges.
+// Packed query offsets and logical causal borders determine published rows.
+// Partial rows publish fp32 (O, L, M); roots round once with L'=1 for zero/NaN L.
 #include <cutlass/cutlass.h>
 
 #include "utils.h"
@@ -109,7 +102,6 @@ __forceinline__ __device__ void gemm(TiledMma &tiled_mma, Tensor0 const &tCrA, T
             tiled_mma.accumulate_ = GMMA::ScaleOut::One;
         }
     } else {
-        // cute::gemm(tiled_mma, tCrA, tCrB, tCrC);
         // Unroll the K mode manually to set scale D to 1
         CUTLASS_PRAGMA_UNROLL
         for (int k_block = 0; k_block < size<2>(tCrA); ++k_block) {
@@ -192,14 +184,7 @@ __forceinline__ __device__ void  qkt_gemm_one_tile_rQ(
     warpgroup_fence_operand(const_cast<Tensor<Engine0, Layout0> &>(thr_mma_rQ_tile));
 }
 
-// Pipelined TMA wait and Q K^T gemm
-// In order to overlap memory copy (G->S copy for K) and computation, we divide both Q and K into tiles of shape (BLOCK_SIZE_M, 64), and (PAGE_BLOCK_SIZE, 64) respectively, and then do the computation as follows:
-// - Wait for the 0-th tile to be ready using `barrier.wait()`
-// - Compute Q K^T for the 0-th tile
-// - Wait for the 1-st tile to be ready
-// - Compute Q K^T for the 1-st tile
-// ...
-// This gives latter tiles more time to be ready, and thus can overlap the memory copy and computation
+// Pipeline 64-column Q/K tiles: wait for each TMA tile immediately before its Q K^T GEMM.
 template<
     typename T, // Traits
     int PHASE_IDX,	// See comments in the code
@@ -693,7 +678,6 @@ __forceinline__ __device__ void wg0_subroutine(
     // Wait for warpgroup 1, rescale P0, notify warpgroup 1
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale1Ready);
     if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
-        // Put it here seems to be faster, don't know why
         launch_kv_tiles_copy_tma<0, 4>(tma_gK(_, _, nxt_block0_index), sK0, tma_params.tma_K, barriers_K0, idx_in_warpgroup);
     }
     wg0_scale_rP0<T>(sScale1, rP0, rPb, idx_in_warpgroup);
@@ -839,10 +823,7 @@ __forceinline__ __device__ void wg1_subroutine(
         warpgroup_cooperative_qkt_gemm<T, 1>(sQ, sK1, rP1, rQ8, barriers_K1, cur_phase_K1, idx_in_warpgroup);
     }
     
-    // We put the `cute::warpgroup_wait<0>()` out of the `if` statement above, otherwise
-    // nvcc cannot correctly analyse the loop, and will think that we are using accumulator
-    // registers during the WGMMA pipeline, which results in `WARPGROUP.ARRIVE` and `WARPGROUP.DEPBAR.LE` being inserted in SASS and WGMMA instructions being serialized.
-    // This is also the reason why we put QK^T here, instead of the first operation in the loop
+    // Keep warpgroup_wait outside the branch so nvcc does not serialize WGMMA with extra barriers.
     cute::warpgroup_wait<0>();
 }
 
@@ -1140,7 +1121,6 @@ mla_sm90_leaf_kernel(__grid_constant__ const FwdParams params, __grid_constant__
     const int warpgroup_idx = threadIdx.x / 128;
     const int idx_in_warpgroup = threadIdx.x % 128;
 
-    // Define shared tensors
     extern __shared__ char wksp_buf[];
     using SharedMemoryPlan = typename T::SharedMemoryPlan;
     SharedMemoryPlan &plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
@@ -1161,7 +1141,6 @@ mla_sm90_leaf_kernel(__grid_constant__ const FwdParams params, __grid_constant__
         cute::prefetch_tma_descriptor(tma_params.tma_K.get_tma_descriptor());
     }
 
-    // Define TMA stuffs
     Tensor tma_gK = tma_params.tma_K.get_tma_tensor(tma_params.shape_K)(_, _, 0, _);
     TMABarrier* barriers_K0 = plan.barriers_K0;
     TMABarrier* barriers_K1 = plan.barriers_K1;
@@ -1180,7 +1159,6 @@ mla_sm90_leaf_kernel(__grid_constant__ const FwdParams params, __grid_constant__
     __syncthreads();
     bool cur_phase_Q = 0, cur_phase_K0 = 0, cur_phase_K1 = 0;
 
-    // This worker's item list
     int item_pos = params.heads[worker_idx];
     if (item_pos < 0) {
         if (params.pdl) {

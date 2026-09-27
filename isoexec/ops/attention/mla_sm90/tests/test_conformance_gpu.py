@@ -1,17 +1,13 @@
-"""pytest entry point: every relation of the suite against ``mla_sm90`` (skips until the kernels land).
-
-Run: ``CUDA_VISIBLE_DEVICES=4 PYTHONPATH=. python -m pytest -q isoexec/ops/attention/mla_sm90/tests``.
-Env knobs: ``ISOEXEC_MLA_SM90_SEG`` (default 512), ``ISOEXEC_MLA_SM90_HEADS`` (comma list, default 5,10,20).
-A failing relation's message names the check, the shapes and the first differing index.
-"""
+"""Run every MLA conformance relation against mla_sm90.
+ISOEXEC_MLA_SM90_SEG selects the segment span and ISOEXEC_MLA_SM90_HEADS the head-count sweep."""
 
 import os
 
 import pytest
 import torch
 
-from ._harness import cuda_ok, load_backend
-from ._relations import RELATIONS, Config, run_relation
+from isoexec.ops.attention.mla_sm90.tests._harness import cuda_ok, load_backend
+from isoexec.ops.attention.mla_sm90.tests._relations import RELATIONS, Config, run_relation
 
 pytestmark = pytest.mark.skipif(not cuda_ok(), reason="requires an SM90 (H100) device")
 

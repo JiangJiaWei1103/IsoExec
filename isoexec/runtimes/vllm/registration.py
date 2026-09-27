@@ -8,9 +8,9 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 
-from ...schema import GDN, ModelConfig, decoder_rows
-from ..engine_ops import BindingError
-from .loader import LOAD_FORMAT
+from isoexec.schema import GDN, ModelConfig, decoder_rows
+from isoexec.runtimes.engine_ops import BindingError
+from isoexec.runtimes.vllm.loader import LOAD_FORMAT
 
 logger = logging.getLogger(__name__)
 
@@ -36,35 +36,16 @@ _CLASS_BY_CAPS = {
 }
 
 
-#: ``additional_config["isoexec"][...]``: the model folder this engine builds its model from (e.g.
-#: ``"isoexec.models.qwen3_5_35b_a3b"``). Absent is REFUSED at install
-#: it is ROUTED from the checkpoint (``models.component_folder_for``) and this key only has to
-#: agree: there is no second model tier behind it.
-#:
-#: It lives here, with vLLM's other engine kwargs, because it IS one: SGLang states the same choice
-#: under its own name on its own carrier (``runtimes/sglang/entry.COMPONENT_MODEL_KEY``), so there
-#: is no fleet-wide spelling to share -- only the model folder the two keys both name, which
-#: :func:`isoexec.models.build_component_model` turns into a model for either host.
+# Optional additional_config model-folder override; raw checkpoint routing is authoritative.
 COMPONENT_MODEL_KEY = "component_model"
 
 
 def component_model_folder(vllm_config, model_path: str) -> str:
-    """The model folder this engine builds from, ROUTED from the checkpoint's own architecture.
-
-    Which model a checkpoint IS is not a deployment choice -- it is the same fact
-    ``models.config_for`` has always read off ``config.json`` -- so this derives the answer through
-    :func:`~isoexec.models.component_folder_for` rather than requiring a deployment to restate it.
-    A folder that could be stated independently of the checkpoint is a folder that could be stated
-    WRONGLY, and the symptom of that is an execution-digest mismatch hours into a run.
-
-    ``additional_config["isoexec"][COMPONENT_MODEL_KEY]`` is still read, for the deployments that
-    set it: a value that AGREES is accepted and one that disagrees is refused here, by name. It is
-    no longer how the folder is chosen, and the trainer's half of the same decision
-    (``integrations/skyrl/model_folder.resolve``) routes the same checkpoint through the same
-    function, so the two sides cannot name two models.
+    """Route raw checkpoint architecture to the canonical model folder. An additional_config folder
+    override is accepted only when it agrees.
     """
-    from ...models import component_folder_for
-    from .wrapper import read_hf_config_dict
+    from isoexec.models import component_folder_for
+    from isoexec.runtimes.vllm.wrapper import read_hf_config_dict
 
     routed = component_folder_for(read_hf_config_dict(model_path))
     settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec") or {}
@@ -100,7 +81,7 @@ def arch_name_for(caps: ModelCapabilities) -> str:
 
 def wrapper_class_for(caps: ModelCapabilities) -> type:
     """Return the wrapper class for the requested model capabilities."""
-    from . import wrapper
+    from isoexec.runtimes.vllm import wrapper
 
     return getattr(wrapper, _CLASS_BY_CAPS[caps][1])
 
@@ -142,19 +123,8 @@ MAMBA_CACHE_MODE_WITH_PREFIX_CACHING = "align"
 
 
 def _drop_unset(config):
-    """A vLLM config dataclass as a dict, without the fields whose value is just their ``None`` default.
-
-    RECURSIVE, because the caller does not consume this dict -- vLLM does, after a ROUND TRIP. SkyRL
-    serializes these kwargs to a CLI argument and vLLM re-parses them (``arg_utils.from_cli_args``),
-    and an unset field survives that trip as an explicit ``null`` rather than an absent key. Several
-    of vLLM's nested ``pass_config`` fields are declared ``bool`` while defaulting to ``None``, so a
-    re-parsed ``null`` fails validation on a config the caller never asked for:
-
-        pass_config.enable_qk_norm_rope_fusion
-          Input should be a valid boolean [input_value=None]
-
-    Filtering only the top level left those nested defaults in, which is why this surfaced as a vLLM
-    validation error 90 seconds into engine startup rather than here.
+    """Recursively omit dataclass fields whose value is their None default. CLI JSON round trips
+    otherwise turn absent optional booleans into explicit null values that vLLM rejects.
     """
     out = {}
     for field in fields(config):
@@ -201,7 +171,7 @@ def _engine_kwargs_for_model(
     if not isinstance(compilation, Mapping):
         raise ValueError("compilation_config: expected a mapping, dataclass, or JSON object")
     compilation = dict(compilation)
-    compilation["mode"] = 0  # CompilationMode.NONE
+    compilation["mode"] = 0  # CompilationMode.none
     compilation["cudagraph_mode"] = cudagraph_mode
     # Admission probes must execute before capture freezes the selected kernel.
     compilation["cudagraph_num_of_warmups"] = max(1, compilation.get("cudagraph_num_of_warmups", 0))
@@ -231,13 +201,13 @@ def register_plugin() -> None:
     _register_model_to_vllm()
     # The `isoexec` load format: `get_model_loader` resolves it worker-side, so the registration has
     # to exist in the worker, not only where the kwargs were built.
-    from .loader import install_loader
+    from isoexec.runtimes.vllm.loader import install_loader
 
     install_loader()
-    from ...ops.attention import (
+    from isoexec.ops.attention import (
         varlen_backend,  # noqa: F401  -- @register_backend(CUSTOM)
     )
-    from .vllm_patches import (
+    from isoexec.runtimes.vllm.vllm_patches import (
         patch_vllm_cumem_sleep,
         patch_vllm_sampler_logprobs_rowinv,
         patch_vllm_sampler_temperature,
@@ -250,7 +220,7 @@ def register_plugin() -> None:
 
     # IsoExec supplies the deterministic GDN core required by batch-invariant execution.
     if os.environ.get("ISOEXEC_GDN") == "1":
-        from .gdn_engine_patch import lift_gdn_batch_invariance_veto
+        from isoexec.runtimes.vllm.gdn_engine_patch import lift_gdn_batch_invariance_veto
 
         lift_gdn_batch_invariance_veto()
 

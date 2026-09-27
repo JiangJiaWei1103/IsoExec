@@ -1,35 +1,6 @@
-"""PROOF 2 (L0, CPU): a composed model and ``common.Stack`` are BITWISE the same forward -- the
-driver, shared by the five ported folders.
-
-Both sides resolve the same plain-torch references -- on a non-accelerator host that is the only
-thing either tier can run -- so what is under test is the COMPOSITION: the row order, the two
-residual seams, where the final norm sits, what the head is handed and what the log-softmax
-divides. A rounding-schedule change hides in exactly those places and in nothing a shape assertion
-would catch. Each folder's docstring names the stages that are ITS composition's.
-
-The whole host-facing surface is compared, not just ``forward``: the embedding, the decoder, the
-final-norm stage on its own (the entry point a pipeline host uses), the logits and the log
-probabilities, because a model that agreed on the hidden state and disagreed on the head would
-still fail the zero-KL check it exists to pass.
-
-The comparison is on BIT PATTERNS, not ``allclose``. The signed-zero case drives the final norm to
-exact zero so the output carries both signed zeros, with a NaN planted inside the second packed
-sequence; an equality that could not tell ``-0.0`` from ``+0.0``, or one NaN from another, would
-pass that case while agreeing about nothing. The lane counts are asserted, so it cannot go quietly
-vacuous.
-
-A folder supplies two module-level names and imports the cases it owes:
-
-``FIXTURES``
-    Its ``_fixtures`` module -- the oracle, the placed model and the tiny checkpoint.
-``FLAT_GAMMA``
-    The final-norm weight that is an EXACT zero gain under this model's gamma convention. MiMo and
-    GLM hold gamma plain and the op runs ``x_hat * gamma``, so it is ``0.0``; the Qwen families
-    hold it zero-centred and the op runs ``(1 + w)``, so it is ``-1.0``. One number apart, and the
-    two would agree about nothing if they were swapped -- which is why the value is per model and
-    not a default here.
-``LABEL``
-    What the signed-zero case prints as the right-hand side of the comparison.
+"""Shared bitwise CPU checks for embedding, decoder, final norm, logits and log probabilities.
+Families supply ``FIXTURES``, ``FLAT_GAMMA`` and ``LABEL``; zero gain is gamma 0 for plain norms
+and stored weight -1 for zero-centered norms.
 """
 
 from __future__ import annotations
@@ -39,7 +10,7 @@ import torch
 
 from isoexec.tests.incumbent.stack import Stack
 
-from ._ported_fixtures import bits
+from isoexec.models.tests._ported_fixtures import bits
 
 
 def _pair(fixtures, *, seed: int, flat_gamma: float, plant_nan: bool = False, flatten_final_norm: bool = False):
@@ -49,13 +20,13 @@ def _pair(fixtures, *, seed: int, flat_gamma: float, plant_nan: bool = False, fl
     left, right = f.incumbent(hf), f.component(hf)
     f.mirror_weights(left, right, seed=seed)
     if flatten_final_norm:
-        # An exact zero gain: the output is x_hat * 0.0, which keeps the SIGN of x_hat. That is the
+        # An exact zero gain: the output is x_hat * 0.0, which keeps the sign of x_hat. That is the
         # whole reason this comparison reads integers.
         f.set_both(left, right, "lm.final_norm.weight", flat_gamma)
     ids = f.token_ids(left.cfg.vocab, seed=seed + 1)
     with torch.no_grad():
         le, re = left.embed_input_ids(ids), right.embed_input_ids(ids)
-        if plant_nan:  # inside the SECOND packed sequence, so the first sequence stays finite
+        if plant_nan:  # inside the second packed sequence, so the first sequence stays finite
             le[5, 3] = re[5, 3] = float("nan")
         lh, rh = left(le, f.sequence()), right(re, f.sequence())
         ll, rl = left.compute_logits(lh), right.compute_logits(rh)
@@ -108,11 +79,8 @@ def test_the_bit_comparator_sees_what_allclose_cannot():
 
 
 def assert_two_mechanisms(left, right, model_cls) -> None:
-    """The half of the oracle guard that is the same for every port: two classes, two mechanisms.
-
-    A table on one side and per-instance slots on the other. Each folder adds what its own rows
-    are -- the mixer types, the MLP kinds, the row count -- because a guard that only checked the
-    classes would pass on a port comparing the right tier against the wrong model.
+    """Require distinct classes and execution mechanisms: the incumbent table and composed
+    per-instance slots.
     """
     assert type(left) is Stack and type(right) is model_cls and type(left) is not type(right)
     assert hasattr(left, "ops") and not hasattr(right, "ops")
@@ -135,12 +103,8 @@ def _aux_run(fixtures):
 
 
 def assert_no_aux_entry_is_written(fixtures) -> None:
-    """BOTH dicts come back empty, and the hidden states still agree.
-
-    A port that had reached for the mixture's MLP -- the only one in the tier that writes an aux
-    entry -- would fail here rather than in a shape check three layers down, and a port that never
-    threaded ``aux`` at all would pass this and fail the day a MoE row appeared, which is why the
-    argument is passed rather than omitted.
+    """Pass auxiliary dictionaries through both models and require empty outputs plus equal
+    hidden-state bits.
     """
     lh, rh, laux, raux = _aux_run(fixtures)
     assert laux == raux == {}
@@ -148,11 +112,7 @@ def assert_no_aux_entry_is_written(fixtures) -> None:
 
 
 def assert_aux_entries_are(fixtures, expected) -> None:
-    """The rows that produce an aux entry wrote exactly ``expected``, bit-identically on both sides.
-
-    ``aux`` is threaded and written IN PLACE, so a port that dropped it would score identically on
-    the hidden state while writing nothing a trainer could read.
-    """
+    """Check the exact auxiliary keys and values written in place by both models."""
     _, _, laux, raux = _aux_run(fixtures)
     assert set(laux) == set(raux) == set(expected)
     for name, scores in laux.items():
@@ -160,9 +120,5 @@ def assert_aux_entries_are(fixtures, expected) -> None:
 
 
 def test_no_row_writes_an_aux_entry_because_no_row_of_this_checkpoint_is_a_mixture(request):
-    """The dense members of the Qwen3.5 family, where the emptiness is what "dense" means.
-
-    It is not a statement about the tier: the SAME family ``Model`` at the 35B-A3B's config writes
-    one router-scores entry per row, and that folder's parity file asserts exactly that.
-    """
+    """Dense family members produce no router-score auxiliary entries."""
     assert_no_aux_entry_is_written(request.module.FIXTURES)

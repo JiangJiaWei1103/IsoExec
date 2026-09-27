@@ -1,9 +1,5 @@
-"""``nn.place``: the one resolution walk, and the three decisions inside it.
-
-The walk itself is four lines. What is worth pinning is what those four lines decide -- where they
-descend, what they do while a component rewrites its own subtree, and what they deliberately do not
-check at the end -- because each of those is a property some caller's private copy of the walk would
-have got differently.
+"""Check live placement traversal through containers, safe descendant pruning, re-entry refusal and
+deferred engine attachment.
 """
 
 from __future__ import annotations
@@ -14,7 +10,7 @@ from torch import nn
 from isoexec.nn import Component, PlacementError, RMSNorm, place, resolved_ops, verify_placed
 from isoexec.ops.table import OpTable
 
-from . import _fixtures as F
+from isoexec.nn.tests import _fixtures as F
 
 
 class _Nothing(Component):
@@ -58,11 +54,7 @@ def test_every_component_is_placed_under_its_own_module_path():
 
 
 def test_the_walk_descends_through_containers_that_are_not_components():
-    """``nn.ModuleList`` and a plain author module are PyTorch's business, not the tier's.
-
-    A walk that stopped at a non-component would leave ``rows.0.mixer`` unplaced in every model in
-    the fleet -- and it would report it as an ``Unbound`` refusal in the middle of the forward.
-    """
+    """Traverse ordinary containers to place their component descendants."""
     row = nn.Module()
     row.mixer = _Nothing()
     model = nn.Module()
@@ -100,13 +92,7 @@ def test_the_walk_refuses_a_second_pass_over_the_same_tree():
 
 
 def test_placing_an_engine_model_leaves_its_cores_waiting_and_does_not_refuse():
-    """Why ``place`` does not call ``verify_placed`` itself.
-
-    After placement an engine's core is legitimately unfilled -- it waits for the adapter's
-    ``attach_core`` -- so a readiness check inside the walk could refuse nothing without refusing
-    every engine model. Readiness is a question at a later moment, and it belongs to whoever knows
-    that moment.
-    """
+    """Placement succeeds with resource-dependent engine cores awaiting adapter attachment."""
     model = nn.Module()
     model.mixer = F.component(F.spec(), device="meta")
     assert place(model, F.placement(side="engine"), op_table=OpTable(mode="reference")) == ("mixer",)

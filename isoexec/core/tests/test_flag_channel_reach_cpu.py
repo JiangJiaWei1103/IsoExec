@@ -1,19 +1,4 @@
-"""The forwarding-channel reach check: a flag must reach every side that READS it.
-
-``latent_split_brain`` used to ask only "is this flag forwarded at all?", and returned ``[]``
-throughout while three flags were arriving on one side of a two-sided read:
-
-* ``ISOEXEC_TRAINER_EP`` -- killed a production 35B launch at the weight-sync handshake
-  (`1bc4e8a`): declared on neither channel, engine actors built an EP=1 contract against an EP=8
-  trainer.
-* ``ISOEXEC_AUTOFUSE`` and ``ISOEXEC_AUTOFUSE_LEDGER`` -- TRAIN only (`a777ae4`), while
-  the weight-sync handshake armed the same morning compares their folded value byte-for-byte. The
-  production recipe already exports a ledger path; the first time that file exists, trainer and
-  engine fold different digests and the run refuses on flag plumbing rather than on a divergence.
-
-All three were found by reading, not by a check. This file encodes the rule so the fourth is found
-by CI: a flag whose ``read_sides`` include a side its ``forwarded_by`` channels do not reach.
-"""
+"""Check that environment forwarding reaches every side that reads each flag."""
 
 from __future__ import annotations
 
@@ -23,40 +8,11 @@ import pytest
 
 from isoexec.core import flags as F
 
-# The flags that were found by hand and fixed. They must never come back on one channel only.
-#
-# ``ISOEXEC_TRAINER_EP`` was the third, and it is DELETED (M6.5) rather than fixed, which is
-# the stronger outcome: it existed so the engine could model the trainer's expert-parallel degree
-# and derive the trainer's half of an authored contract. Check 2 compares two RESOLVED tables, so
-# the engine never needs to model the trainer at all; and the destination placement the trainer
-# reshards to is `trainer.isoexec.engine_tp` / `engine_ep`, read from the run config where the
-# deployment declares it rather than from an environment whose arrival time was the bug.
-#
-# ``ISOEXEC_AUTOFUSE`` and ``_AUTOFUSE_LEDGER`` are deleted too (M6.5). AUTOFUSE's last live
-# effect was to decide whether a captured decode shape got its one eager warmup pass -- and since it
-# defaulted ON, the branch it guarded was already taken everywhere. It is unconditional now
-# (``runtimes/vllm/registration.py``), which is the outcome the flag's own note asked for: a
-# switch that can silently freeze the reference kernel into every captured graph is not a switch.
+# Retired forwarding flags must remain absent.
 FIXED_BY_HAND: tuple = ()
 
-#: The acknowledged backlog, frozen 2026-09-05. Every one of these declares an engine-side read with
-#: only the TRAIN channel. They are NOT broken in the deployment we run: TRAIN writes the job-level
-#: Ray runtime env and colocated engine actors inherit it, which is why the engine kernel stack
-#: engages. They are recorded because that inheritance is a property of colocation and of the Ray
-#: release -- not a declared channel -- and ISOEXEC_TRAINER_EP is the proof that the informal
-#: path can fail, silently, until a handshake refuses twenty minutes in.
-#:
-#: This set is a CEILING, not a target. Shrinking it is the point; growing it fails the test.
-#: The acknowledged backlog, frozen 2026-09-05, split by failure mode (the single 66-entry list
-#: overstated the danger: only the two-sided entries can make the pair DISAGREE).
-#:
-#: WRONG_CHANNEL -- read by BOTH sides, delivered to one. This is the TRAINER_EP shape and the one
-#: that can cost the bitwise claim. NOT broken in the deployment we run: TRAIN writes the job-level
-#: Ray runtime env and colocated engine actors inherit it, which is why the engine kernel stack
-#: engages. Recorded because that inheritance is a property of colocation and of the Ray release --
-#: not a declared channel -- and ISOEXEC_TRAINER_EP proved the informal path can fail.
-#:
-#: Both sets are CEILINGS, not targets. Shrinking them is the point; growing either fails.
+# Known forwarding gaps. Colocated actors currently inherit TRAIN’s Ray environment, but that is
+# not a declared engine channel; these sets may shrink, not grow.
 KNOWN_WRONG_CHANNEL = frozenset(
     {
         "ISOEXEC_GDN",
@@ -99,14 +55,11 @@ KNOWN_UNREACHED_SINGLE_SIDED = frozenset(
     }
 )
 
-#: Empty, and enforced empty at import by ``flags._validate_sides``. Five declarations said
-#: ``"train"`` where they meant ``"trainer"`` until 2026-09-05; all five were verified trainer-only
-#: against their readers and corrected. Kept as an explicit constant so the assertion below reads as
-#: "the vocabulary holds" rather than vanishing along with the bug.
+# Unknown read-side tokens are rejected at import.
 KNOWN_MALFORMED_SIDES: frozenset = frozenset()
 
 
-# -- the rule ------------------------------------------------------------------------------------
+# the rule
 
 
 def test_no_flag_declares_a_channel_that_reaches_no_side():
@@ -157,10 +110,7 @@ def test_the_malformed_sides_list_does_not_grow():
     )
 
 
-#: Flags corrected to trainer-only, with the file that establishes each one's side. The
-#: BWD_COMPILE flags are trainer-only by the scope proof in
-#: ``ops/compile/tests/test_bwd_compile_cpu.py``: every `call_region` site is reachable only from an
-#: `autograd.Function.backward`, and the engine runs no backward.
+# Trainer-only flag declarations and the source proving each read side.
 CORRECTED_TO_TRAINER = {
     "ISOEXEC_BWD_COMPILE": "ops/compile/bwd_compile.py",
     "ISOEXEC_BWD_COMPILE_LEDGER": "ops/compile/bwd_compile.py",
@@ -170,8 +120,7 @@ CORRECTED_TO_TRAINER = {
 
 @pytest.mark.parametrize("name", sorted(CORRECTED_TO_TRAINER))
 def test_the_corrected_tokens_say_trainer_and_stay_out_of_the_backlog(name):
-    """Correcting a token can newly include a flag in checks that were skipping it. It did not here:
-    all five read trainer-only, so the reach model's answer is unchanged and none joined the 66."""
+    """Trainer-only token corrections must not change the forwarding backlog."""
     flag = F.get(name)
     assert flag.sides == ("trainer",), f"{name} sides={flag.sides}"
     assert flag.read_sides == frozenset({"trainer"})
@@ -191,10 +140,10 @@ def test_the_vocabulary_is_enforced_at_import():
             F._validate_sides()
     finally:
         F.FLAGS[:] = original
-    F._validate_sides()  # the real table still validates
+    F._validate_sides()
 
 
-# -- the rule has teeth ---------------------------------------------------------------------------
+# the rule has teeth
 
 
 def _synthetic(**kw) -> F.Flag:
@@ -253,7 +202,7 @@ def test_an_unknown_side_is_unreached_rather_than_exempt():
     assert unknown.has_malformed_sides
 
 
-# -- the widened entry point ----------------------------------------------------------------------
+# the widened entry point
 
 
 def test_latent_split_brain_now_returns_both_classes():
@@ -267,9 +216,7 @@ def test_latent_split_brain_now_returns_both_classes():
 def test_split_brain_report_shape():
     report = F.split_brain_report()
     assert set(report) == {"no_channel", "wrong_channel", "unreached_single_sided", "malformed_sides"}
-    # engine-only kernel knob -> the inert class, not the divergent one
     assert report["unreached_single_sided"]["ISOEXEC_MOE_ROUTER_O2"] == ["engine"]
-    # two-sided, and the one that can cost bits
     assert report["wrong_channel"]["ISOEXEC_GDN_CONFIG_INDEX"] == ["engine"]
     for bucket in ("wrong_channel", "unreached_single_sided"):
         assert all(isinstance(v, list) and v for v in report[bucket].values())
@@ -291,8 +238,7 @@ def test_the_single_sided_backlog_does_not_grow():
 
 
 def test_the_two_classes_are_disjoint_and_cover_every_unreached_flag():
-    """A flag is either a pair that can disagree or a knob that does nothing -- never both, never
-    neither. Without this the split could silently drop a flag from both lists."""
+    """Partition unreached flags into split-brain risks and ineffective switches."""
     sb = {f.name for f in F.wrong_channel_split_brain()}
     ss = {f.name for f in F.unreached_single_sided()}
     assert not (sb & ss)

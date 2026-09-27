@@ -1,16 +1,6 @@
-"""PROOF 2, the stack's two ends (L0, CPU): ``nn.Embedding`` / ``nn.LMHead`` against ``common.Stack``.
-
-The incumbent holds these as private inline classes (``_Embed``, ``_Head``) with the ops bound on
-the ``Stack`` itself, so what is compared here is the composition the stack performs -- the lookup,
-the head's input seam, the GEMM and its fp32 output boundary, and the padding trim -- against the
-same composition carried by two components. Bit patterns, not ``allclose``, for the reasons
-``_moe_fixtures.bits`` states.
-
-The row selection and the log-softmax are resolved by ``LMHead._place`` on a TRAINER -- they are a
-function of the side and of ``Placement.tp.group`` and of nothing a host holds -- so the cases below
-compare what the component resolved for itself against what the incumbent stack binds, rather than
-installing the stages first. On an ENGINE they stay unbound, and a call before the adapter fills
-them refuses by name.
+"""Bitwise embedding and head parity against the independent stack, including fp32 output
+boundaries and padding trim. Trainers resolve their stages; engine stages require adapter
+attachment.
 """
 
 from __future__ import annotations
@@ -25,7 +15,7 @@ from isoexec.ops.table import OpTable
 from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.tests.incumbent.stack import Stack
 
-from . import _moe_fixtures as F
+from isoexec.nn.tests import _moe_fixtures as F
 
 TOKENS = 12
 
@@ -35,7 +25,7 @@ def _stack(*, tied: bool) -> Stack:
 
 
 def _pair(*, tied: bool, seed: int, weight_scale: float = 1.0):
-    """The incumbent stack and the two components, carrying the SAME embedding/head bytes."""
+    """The incumbent stack and the two components, carrying the same embedding/head bytes."""
     stack = _stack(tied=tied)
     embed = F.embedding(device="cpu")
     head = F.head(tied_to=embed.weight if tied else None, device="cpu")
@@ -106,7 +96,7 @@ def test_compute_logits_agrees_with_the_row_selection_the_trainer_resolved(tied)
 
 
 def test_an_engine_head_whose_stages_nothing_filled_refuses_as_an_installation_mistake():
-    """The two slots an ENGINE genuinely owes: the sampler's rows and the engine's own group."""
+    """The two slots an engine genuinely owes: the sampler's rows and the engine's own group."""
     head = F.head(device="cpu")
     head.apply_placement(F.placement(side="engine"), site="lm.head", op_table=OpTable(mode="reference"))
     with pytest.raises(UnfilledSlotError, match=r"lm\.head\.lm_head_slice: .*engine adapter"):
@@ -163,7 +153,7 @@ def test_a_tied_head_and_the_incumbent_read_the_same_bytes():
 
 
 def test_the_embedding_records_the_vocab_parallel_movement_at_tp_above_one():
-    """The registered impl id is PRESERVED -- the arithmetic is identical at every degree -- and the
+    """The registered impl id is preserved -- the arithmetic is identical at every degree -- and the
     movement is recorded as an input instead."""
     embed = F.embedding()
     embed.apply_placement(F.placement(tp=4), site="lm.embed", op_table=OpTable(mode="reference"))

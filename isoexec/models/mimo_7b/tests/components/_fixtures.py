@@ -1,30 +1,6 @@
-"""What every proof in this folder is written against: the two configs, the oracle, the placed
-model, and one statement of the gamma convention MiMo holds.
-
-The incumbent is the oracle, so both sides of every comparison start from the SAME HF dict: a tiny
-synthetic MiMo checkpoint and the real MiMo-7B-RL ``config.json`` the incumbent folder's own tests
-ship. Each is read twice -- once by this folder's importer into its family config, once by the
-incumbent's into a ``ModelConfig`` -- and a case that drifted into comparing two different models
-would have to make both importers drift the same way.
-
-Everything that is not about WHICH model this is -- the placement, the packed batch, the weight
-mirror, the bit comparator -- comes from
-:mod:`isoexec.models.tests._ported_fixtures` and is re-exported below.
-
-THE PLAIN-``rms`` CONVENTION
-============================
-
-MiMo's decoder norms hold gamma itself (``config.py::NORM == "rms"``), and NOTHING in this folder
-states what that means arithmetically. ``ops/reference.py`` states one implementation per gamma
-convention under each ``norms.*`` op id (``NORM_CONVENTIONS``), and each tier reaches it through the
-door that tier already had: the component tier through the convention it constructs its
-``isoexec.nn.RMSNorm`` with, which ``isoexec.ops.table.OpTable.bind`` SELECTS on; the incumbent through
-``reference_table(conventions=...)``, because a caller handed a flat ``OpTable`` has no selector.
-:data:`MIMO_NORM_CONVENTIONS` is the one place this folder says which convention MiMo holds, and it
-is a name, not arithmetic.
-
-No binding table is built here and nothing inside ``isoexec.nn`` is redirected around the placement
-walk: every callable a component ends up holding was put there by ``isoexec.ops.table.OpTable.bind``.
+"""MiMo-7B tiny and released checkpoint fixtures for composed/incumbent parity. Both importers read
+the same HF data; shared helpers provide placement, packed batches, weight mirroring and bit
+comparison.
 """
 
 from __future__ import annotations
@@ -61,15 +37,13 @@ REAL_CONFIG_PATH = os.path.join(
 )
 
 #: The three decoder norm sites, and the convention MiMo holds their gammas in. This is what the
-#: incumbent's table is BUILT with -- ``ops/reference.py``'s own selection argument, reaching the
+#: incumbent's table is built with -- ``ops/reference.py``'s own selection argument, reaching the
 #: same entries ``isoexec.ops.table.OpTable.bind`` selects out of when the component tier places the model.
 PLAIN_RMS_OPS: tuple[str, ...] = ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final")
 MIMO_NORM_CONVENTIONS: dict[str, str] = {op: "rms" for op in PLAIN_RMS_OPS}
 
-#: A tiny synthetic MiMo checkpoint: 2 rows, 4 q heads over 2 kv heads of width 8, dense ffn 64.
-#: ``num_nextn_predict_layers`` is 1 here too, so the MTP-declared-and-excluded path is exercised on
-#: both cases rather than only on the real one. The geometry is chosen so that every row-parallel
-#: contraction (o_proj K=32, fc2 K=64) divides the reference leaf plan's 8 leaves.
+# Tiny two-row checkpoint with declared-but-excluded MTP.
+# o_proj K=32 and fc2 K=64 both divide the reference plan's eight leaves.
 TINY_MIMO_HF: dict = {
     "architectures": ["MiMoForCausalLM"],
     "model_type": "mimo",
@@ -107,16 +81,16 @@ def configs(hf: dict):
 
 
 def incumbent(hf: dict, *, device: str = "cpu") -> Stack:
-    """``common.Stack`` over the plain-torch reference table -- the parity oracle.
-
-    ``conventions=`` is what makes the oracle run MiMo's plain-gamma norm rather than the
-    zero-centred one the Qwen families hold; it is the whole content of this folder's norm proof.
+    """Build the independent incumbent stack using the reference table with explicit plain-gamma
+    norm conventions.
     """
     return Stack(incumbent_import(hf), reference_table(conventions=MIMO_NORM_CONVENTIONS), device=device)
 
 
 def component(hf: dict, *, device: str = "cpu", tp: int = 1, side: str = "trainer") -> Model:
-    """This folder's ``Model``, placed. Nothing is installed afterwards, and that is the point."""
+    """Build and place the composed model through the public placement walk, without injecting test
+    callables.
+    """
     model = Model(import_hf(hf), device=device)
     place(model, placement(tp, side=side), op_table=OpTable(mode="reference"))  # isoexec.nn.place: the tier's own walk, not a fixture's
     return model

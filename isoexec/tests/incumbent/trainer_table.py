@@ -1,46 +1,13 @@
-"""The TRAINER's ``OpTable``: every v1 op id bound to the production trainer callable.
-
-RETIRED AS A HOST BINDING, KEPT AS AN ORACLE. No host assembles a table any more -- a trainer and
-both engines build an ``isoexec.nn`` model whose components resolve their own ops through the family
-facades -- so this function has no production caller. It is here, and not deleted, because it is the
-second derivation in the comparison that proves the first one right:
-
-* ``checks/tests/test_tree_accelerator_cpu.py`` and ``checks/tests/resolver_biteq_gpu.py`` ask
-  whether ``isoexec.ops.table.OpTable.bind`` selects the same implementation this table bound, for the same
-  config on the same arch -- most often the very same function object, which is the strongest form
-  the claim has.
-* ``checks/tests/test_cross_host_digest_cpu.py`` and ``test_state_for_tree_cpu.py`` feed it to
-  ``state_for(cfg=, table=)`` so the two SOURCE FORMS of a composition record can be digested
-  against each other.
-* ``runtimes/tests/test_{owner_seams,context_parallel_table,ep_combine_class}_cpu.py`` and
-  ``ops/attention/rope_sm90/tests/`` build it to state what the incumbent bound at a site before
-  ``table.py::sharded_op_table`` specialised it for a placement.
-
-An oracle is only worth running while it cannot reach the thing it judges, so it lives here rather
-than in ``runtimes/``: it answers from a ``ModelConfig`` and the installed arch, and it never reads
-a component tree.
-
-IT STILL DEPENDS ON THE PROCESS INSTALLS
-========================================
-
-``bind_arch_impls`` at the end selects the same architecture-specific recipe the component tier's
-``ops/<family>/resolve.py`` selects, off the same ``ops/_dispatch.ARCH`` that
-``runtimes/trainer_installs.install_trainer_kernels`` set. That shared ending is why the comparison
-is worth making at all: the two sides are asked the same question through two different doors, and
-a divergence is a real difference rather than a difference of setup.
+"""Independent trainer binding oracle for component-resolution parity tests. Architecture selection
+uses the same installed kernel recipes while composition is derived without reading a component
+tree.
 """
 
 from __future__ import annotations
 
 from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 from isoexec.runtimes.trainer_installs import pik_leaves
-# Resolve shared operator implementations without importing Megatron into bindings.
-#
-# Every callable below is now DEFINED beside the family that owns its op id (migration step 2,
-# ``docs/nn-component-api.md`` section 9). A host is where a table is assembled, not where
-# arithmetic lives, and ``nn -> runtimes`` is a forbidden edge with no exemption -- so an
-# implementation stated here was one the component tier provably could not resolve. The names are
-# re-exported unchanged, so every existing importer of this module keeps working.
+# Import arithmetic from its owning families; this module only assembles the oracle table.
 from isoexec.ops.attention.attention_gate import attention_gate_sigmoid, attention_gate_swish
 from isoexec.ops.attention.mla_trainer import mla_core_absorbed
 from isoexec.ops.attention.rope import rope_apply_eager
@@ -84,10 +51,7 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
     # constant: the declared input has to be the one that executes (see ``pik_leaves``).
     leaves = pik_leaves()
     e = {
-        # ``mm_impl_id()`` is a READBACK off the installed object, so a host that fell back to the
-        # triton path says so in the impl id rather than in a literal beside it. A
-        # ``pins={"provider": ...}`` stood here and was a literal: neither ``mm`` impl declares a
-        # ``provider`` input, so the fold dropped it and no peer ever compared it.
+        # Read mm identity from the installed callable so fallback selection is visible.
         "mm": OpBinding(mm_trainer, mm_impl_id()),
         "collectives.row_parallel": OpBinding(
             row_parallel_trainer, "pik_tree", pins={"leaves": leaves, "leaf_dtype": "bf16"}
@@ -112,12 +76,8 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
             else OpBinding(attention_gate_swish, "eager_swish")
         ),
         "conv.short": OpBinding(conv_short_native, "causal_conv1d_fn"),
-        # One callable computes the scan, the q/k l2norm and the gate, so it owns all three under
-        # its own impl id; the conv stays a separate binding on this host.
-        # No ``pins={"kernel": "cpr"}``: it was a literal on both sides rather than a readback, so
-        # it could not have caught the divergence it looked like it was guarding. What does catch
-        # it is ``gdn_sm90.gdn_batch_invariant.fla_pin_fingerprint()``, which attests the autotune
-        # configs THIS process pinned and is compared at the weight-sync handshake.
+        # GDN owns normalization and gating; convolution stays separate. The handshake
+        # fingerprints the active FLA autotune pins.
         "gdn.core": OpBinding(
             gdn_core_native_cpr,
             "native_fused_sigmoid",
@@ -148,10 +108,7 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
     from isoexec.schema import MLA
     if any(isinstance(m, MLA) for m, _ in cfg.layers):
         e["norms.mla"] = OpBinding(rms_plain, "eager_torch_rms", pins={"convention": "rms"})
-        # The impl id is READ from the family's selection rather than spelled again here. This
-        # table is the incumbent oracle, and the comparison it anchors is only meaningful while it
-        # names no kernel the resolver would not pick. `cfg` states no segment span today, so this
-        # is `fa3_absorbed_ns1`, unchanged.
+        # Read the implementation ID from the selected attention family.
         from isoexec.ops.attention.resolve import core_mla_impl
 
         e["attention.core.mla"] = OpBinding(mla_core_absorbed, core_mla_impl(None))

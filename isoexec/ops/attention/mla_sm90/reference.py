@@ -1,26 +1,7 @@
-"""Float64 torch reference for absorbed causal MLA over a paged latent cache.
-
-This is the numerical oracle of ``isoexec.ops.attention.mla_sm90``: it states the FUNCTION the kernels
-approximate, not their rounding schedule. Nothing here is bitwise-comparable to the kernels.
-
-Geometry (DESIGN.md "API contract"):
-
-* ``q``: ``[T, h_q, 576]`` packed varlen queries, ``[q_latent 512 | q_pe 64]``.
-* ``kv_cache``: ``[num_blocks, page, 1, 576]``, ``[c_kv 512 | k_pe 64]``. V is ``c_kv``.
-* ``block_table``: ``[B, max_blocks]``, ``cu_seqlens_q``: ``[B+1]``, ``seqused_k``: ``[B]`` (the KV
-  length of each request, including its queries).
-
-Query row ``i`` of request ``b`` sits at logical position ``p = seqused_k[b] - q_len_b + i`` and
-attends keys ``[0, p]`` (right-aligned causal). ``score = (q . k) * scale`` over the whole 576-wide
-vector, ``out = softmax(score) . V`` and ``lse = logsumexp(score)`` (natural log, the convention of
-FlashMLA's ``lse``). A row whose border ``p + 1`` is at most 0 (a padded/null lane) has no keys: the
-reference returns ``out = 0`` and ``lse = -inf`` and callers must exclude such rows from any
-numerical comparison (the kernels publish a finite sentinel there).
-
-Everything is computed in float64 from the exact values of the (bf16) operands. The backward is the
-float64 autograd VJP of ``sum(dout * out)`` with respect to ``q`` and ``kv_cache``; ``lse`` does not
-enter the loss (it takes ``dout`` only).
-"""
+"""Float64 oracle for absorbed MLA: q [T,h,576] attends a paged [c_kv 512 | k_pe 64] cache with values c_kv.
+Queries are right-aligned at p=seqused_k-q_len+i, attend keys [0,p], and return natural-log lse;
+empty rows return out=0/lse=-inf and must be excluded from comparisons with the kernel's finite sentinel.
+Autograd differentiates sum(dout*out) in float64, excluding lse; this oracle does not reproduce kernel rounding."""
 
 from __future__ import annotations
 

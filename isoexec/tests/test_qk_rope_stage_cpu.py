@@ -1,10 +1,4 @@
-"""The q/k-norm + rope stage: one callable, resolved from what the table binds, same bits either way.
-
-The mixer used to re-derive "is this the fused kernel" from ``norms.qk``'s owned ids and branch in
-``forward``. These gates hold the replacement to the two things that made the branch correct: the
-composed path runs the table's own norm and rope in the old order, and a fused binding is called
-once with the signature the sm90 kernel declares.
-"""
+"""Check separate and fused Q/K norm plus RoPE stages against table bindings and output bits."""
 
 from __future__ import annotations
 

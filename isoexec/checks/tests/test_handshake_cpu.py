@@ -1,9 +1,4 @@
-"""L0 (CPU) -- the handshake message and its comparison (checks 1, 2, 3 at the seam).
-
-One test per field of the design section 2.8 message: tamper it on the peer's side and the refusal
-must name it. A refusal that says "the handshake failed" is a stop; a refusal that says
-``digests.execution`` is a diagnosis.
-"""
+"""Check handshake comparisons and field-specific mismatch diagnostics."""
 
 from __future__ import annotations
 
@@ -131,13 +126,7 @@ def test_topology_is_carried_but_not_compared():
 
 
 def test_a_digest_mismatch_names_the_ops_it_is_about():
-    """The house rule is that a refusal is a DIAGNOSIS. Two 64-hex strings are a stop; the per-op
-    breakdown that rides beside them turns "your composition differs" into "your moe.expert_mlp
-    differs", which is what a reader can act on.
-
-    Both peers here cover the SAME ops, so this is the whole-model rule: one equality over
-    ``digests.execution``, byte for byte as it has always been, with the breakdown beside it.
-    """
+    """A whole-model execution mismatch must identify the differing operations."""
     local, peer = _model(), _model()
     peer_msg = handshake(peer)
     peer_msg["digests"] = {**peer_msg["digests"], "execution": "f" * 64}
@@ -153,7 +142,7 @@ def test_a_digest_mismatch_names_the_ops_it_is_about():
     assert "placed on the peer only: ['engine_prefill']" in text
 
 
-# -- complete model coverage ----------------------------------------------------------
+# complete model coverage
 
 
 def _stage(ops: dict, precision: dict | None = None, **over):

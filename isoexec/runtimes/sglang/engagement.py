@@ -2,7 +2,7 @@
 
 from functools import wraps
 
-from ...checks.handshake import check_engagement
+from isoexec.checks.handshake import check_engagement
 
 
 def after_sampling(sample, model):

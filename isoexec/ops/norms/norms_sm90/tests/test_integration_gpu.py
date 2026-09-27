@@ -34,13 +34,8 @@ def test_bound_callables_have_the_op_table_signature():
 
 
 def test_the_table_builder_binds_through_the_one_arch_seam():
-    """The selection is cross-host by construction: the table builder calls the same seam.
-
-    Only ONE builder is checked now, because only one exists. An engine builds an ``isoexec.nn``
-    model and reaches this family through ``nn.resolve``'s own arch selection rather than through a
-    table it assembles, so the cross-host claim is the per-op agreement
-    ``runtimes/*/tests/test_nn_engine_tier_cpu.py`` asserts, not a second ``bind_arch_impls`` call.
-    """
+    """Check the trainer table builder uses the shared architecture selector.
+    Engine component-resolution agreement is covered by runtime tier tests."""
     from isoexec.ops._dispatch import FAMILIES
     from isoexec.tests.incumbent import trainer_table as host
 

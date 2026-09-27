@@ -1,17 +1,5 @@
-"""The two vLLM utilities the vendored ``causal_conv1d`` kernels reach for, without vLLM.
-
-* ``vllm.triton_utils`` -- with Triton installed it is ``import triton`` plus
-  ``import triton.language as tl``; the remainder is a no-Triton placeholder that cannot run
-  these kernels anyway.
-* ``vllm.v1.attention.backends.utils.{PAD_SLOT_ID, NULL_BLOCK_ID}`` -- two module-level ``int``
-  sentinels, reproduced here as literals. They are part of the KERNEL's calling convention (a
-  padded lane carries ``PAD_SLOT_ID``), so they are copied with the kernel and re-diffed with it;
-  see PROVENANCE.json.
-
-Deliberately a separate file from ``ops/gdn/vendored_fla/_compat.py``: a vendored tree stands on
-its own, and an import edge between the two would make one fork's compat layer a dependency of the
-other's kernels.
-"""
+"""Runtime-free utilities for the vendored vLLM causal_conv1d kernels.
+Triton imports and the PAD_SLOT_ID/NULL_BLOCK_ID sentinels follow the upstream revision recorded in PROVENANCE.json."""
 
 from __future__ import annotations
 

@@ -1,19 +1,4 @@
-"""Static alignment gate between ops/*/spec.py claims and the colocated ops/*/tests/.
-
-(a) every ``twin_class`` names a set with at least two members, so an equivalence claim always has
-something to be equivalent to; (b) every claim has a colocated test naming the claiming impl, and
-the claims that do not yet are written down in ``UNTESTED_CLAIMS`` rather than tolerated silently.
-
-WHAT THESE CATCH. A claim is what lets two hosts digest the same table, so a claim nothing checks is
-the most expensive kind of green. (a) catches an impl whose sibling was renamed or deleted out from
-under it -- the class survives as a one-member set that reads as proven and proves nothing. (b)
-catches a new kernel that declares membership and ships without a test naming it.
-
-Rule (a) used to resolve ``capabilities["bitwise_equal_to"]`` referents. That field is gone, and for
-a while afterwards the rule computed an always-empty list and asserted it was empty -- a test that
-could not fail, standing where this one goes. ``twin_class`` is the surviving form of the same
-claim, and membership arity is the part of it no other test states.
-"""
+"""Check equivalence-class membership and colocated evidence for each implementation claim."""
 
 from __future__ import annotations
 
@@ -31,13 +16,7 @@ from isoexec.core.registry_build import (
 
 _OPS_DIR = pathlib.Path(__file__).resolve().parents[2] / "ops"
 
-#: Twin-class claims with no colocated test naming the claiming impl, each with the reason. This is
-#: a debt ledger, not an allowlist: ``test_claims_have_colocated_tests`` asserts the scan finds
-#: EXACTLY these, so a new untested claim fails, and so does paying one off without deleting the
-#: entry that says it was owed.
-#:
-#: Every entry below is owed for the same reason: the impl id IS named by tests, but by tests that
-#: live outside the family's own ``tests/`` directory, which is the only place this rule looks.
+# Exact equivalence claims whose tests live outside the owning family’s tests directory.
 UNTESTED_CLAIMS: dict[tuple[str, str, str], str] = {
     ("collectives", "collectives.row_parallel", "pik_tree"): (
         "named by nn/tests/test_accelerator_resolution_cpu.py, nn/tests/test_slots_cpu.py, "
@@ -87,12 +66,7 @@ def _tests_sources(fam: str) -> dict:
 
 
 def _findings():
-    """``(violations, reports, claims)``: rule (a) entries, rule (b) entries, and every claim seen.
-
-    ``claims`` is returned so the callers can refuse to believe an empty finding list that came from
-    an empty scan -- a renamed ``twin_class`` attribute or a moved ops tree would make both lists
-    empty and every rule below pass.
-    """
+    """Return violations, missing-test reports, and scanned claims so empty scans are detectable."""
     violations, reports, claims = [], [], []
     fams = _family_registries()
     sources = {fam: _tests_sources(fam) for fam in fams}
@@ -115,9 +89,7 @@ def _findings():
                     continue
                 claims.append((fam, op_name, impl_id))
 
-                # (a) A twin class is a claim that two impls produce the same bits. One member is a
-                # claim with no counterparty: it reads as proven -- `TWIN_PROOFS` still names a
-                # battery for the class -- while the equivalence it asserts is unfalsifiable.
+                # An equivalence class requires at least two implementations.
                 if len(members[impl.twin_class]) < 2:
                     violations.append(
                         (fam, op_name, impl_id, f"twin class {impl.twin_class!r} has one member", "lone claim")
@@ -180,9 +152,7 @@ def test_claims_have_colocated_tests():
 
 
 def test_every_family_with_claims_has_tests_dir():
-    """The weakest form of rule (b), and the one no debt is recorded against: a family that claims
-    an equivalence at all owns a ``tests/`` directory. Held unconditionally -- every claiming
-    family has one today, so a new family arriving with claims and no tests is a failure."""
+    """Every family declaring equivalence must own a tests directory."""
     fams = _family_registries()
     assert len(fams) >= 5, f"only {len(fams)} families were read; the ops/ walk is not finding them"
     claiming, missing = [], []

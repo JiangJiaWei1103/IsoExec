@@ -1,16 +1,5 @@
-"""PROOF 2 (L0, CPU): ``nn.Attention`` and the incumbent composition are BITWISE the same forward.
-
-The two modules resolve the same plain-torch references -- on a non-accelerator host that is the
-only thing either tier can run -- so what is under test is the COMPOSITION: the op order, which
-tensor is cast where, what the q/k norm and the rotation are handed, and what the out projection
-reduces. A rounding-schedule change hides in exactly those places and in nothing a shape assertion
-would catch.
-
-The comparison is on BIT PATTERNS, not ``allclose``. The last case plants a NaN and drives the out
-projection into bf16 underflow, so the output carries NaN lanes and both signed zeros; an equality
-that could not tell ``-0.0`` from ``+0.0``, or one NaN from another, would pass that case while
-agreeing about nothing. The lane counts are asserted, so the case cannot go quietly vacuous if the
-scales stop underflowing.
+"""Bitwise attention parity against the independent reference composition. Underflow and NaN cases
+check signed-zero and payload differences that float equality misses.
 """
 
 from __future__ import annotations
@@ -23,16 +12,16 @@ import torch
 from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
 
-from . import _fixtures as F
+from isoexec.nn.tests import _fixtures as F
 
-#: Two packed sequences of 4 and 5 tokens -- the trainer's packing IS the engine's prefill.
+#: Two packed sequences of 4 and 5 tokens -- the trainer's packing is the engine's prefill.
 CU_SEQLENS = (0, 4, 9)
 
 
 def _sequence(*, mrope: bool):
     cu = torch.tensor(CU_SEQLENS, dtype=torch.int32)
     pos = torch.cat([torch.arange(b - a) for a, b in itertools.pairwise(CU_SEQLENS)]).to(torch.int64)
-    if mrope:  # the three MRoPE rows coincide for text; the SELECTION still runs
+    if mrope:  # the three MRoPE rows coincide for text; the selection still runs
         pos = pos.repeat(3, 1)
     max_q = max(b - a for a, b in itertools.pairwise(CU_SEQLENS))
     return lambda: make_sequence_context(pos, cu, max_q=max_q)
@@ -84,10 +73,8 @@ def test_the_bit_comparator_sees_what_allclose_cannot():
 
 
 def test_signed_zeros_and_nans_agree_bit_for_bit(capsys):
-    """The out projection underflows bf16 (so both signed zeros appear) with a NaN planted upstream.
-
-    ``o`` is scaled so that its fp32 partials land below the smallest bf16 subnormal: the rounding
-    keeps the SIGN, which is the whole reason this comparison reads integers.
+    """Use integer views to compare NaN payloads and signed zeros; assert those lanes are present
+    so the case is nonvacuous.
     """
     left, right = _run(F.spec(), seed=3, scales={"o": 1e-25}, weight_scale=1e-10, x_scale=1e-10, plant_nan=True)
     lo, ro = F.bits(left), F.bits(right)

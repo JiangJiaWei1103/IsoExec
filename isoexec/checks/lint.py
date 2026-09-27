@@ -1,70 +1,6 @@
-"""Fail when a scanned root imports a runtime, or when an import crosses a forbidden tier edge.
-
-Kernel ownership rule:
-
-    If an op id appears in a composition entry with a pinned rounding schedule, its
-    implementation must live in our tree, at a version we control.
-
-Binding a runtime's native kernels is a control risk. An upstream patch release can change a
-rounding schedule under us and *nothing fails loudly*, because both sides still agree with each
-other while no longer agreeing with the recorded evidence. So every runtime import that survives
-in ``ops/`` is carried here as an explicit, classified exemption, and the list can only shrink.
-
-The checker is deliberately AST-only: it never imports ``vllm`` or ``megatron``, so it runs in the
-CPU CI job where neither is installed.
-
-Two failure modes, both fatal:
-
-* a NEW violation -- a runtime import with no exemption covering it;
-* a STALE exemption -- an entry that matches nothing any more. Someone cleaned a binding up and
-  the ledger did not notice. A ledger that silently over-permits is no ledger.
-
-``core/``, ``nn/`` and ``schema/`` are held at zero: no exemption may name a path under them, so the
-property is enforced rather than merely observed.
-
-The second rule is MODULE LAYERING, and it has no ledger at all.
-
-    ``nn/`` is the component tier; ``ops/`` is the op-implementation and registry tier; ``core/``
-    holds what both build on (the binding record, the arch dispatch, the fused-projection pair, the
-    rotary tables); ``schema/`` is the vocabulary a config is written in.
-
-The chain is ``nn -> ops -> core -> schema``, each tier importing only to its right, and every
-backward edge among them is in :data:`FORBIDDEN_LAYER_EDGES`. ``ops -> nn`` is forbidden, which is
-why the packed-projection and packed-expert hooks are duck-typed. ``nn -> runtimes`` is forbidden,
-so a component cannot reach a host; what it needs from a host arrives as a ``Placement`` or through
-a slot assignment.
-
-``common/`` was the third tier and is gone. It held the ``Stack`` -- the interpreter the component
-tier replaced -- and when the last host came off it the package was dissolved rather than renamed:
-the config folds went DOWN into ``schema/`` (``vocabulary.py``, ``state.py``,
-``make_sequence_context``), the torch helpers into ``core/`` (``linear.py``, ``rope.py``), and the
-interpreter itself into ``tests/incumbent/``, where it is a parity ORACLE and not a tier. So the
-edge that used to be ``nn -> common`` is now the broader
-:data:`PRODUCTION_ONLY_LAYER_EDGES` rule: NO production module, in any scanned root, may import
-``isoexec.tests``; a proof may, because a proof that the two tiers agree has to build both.
-
-Note which edge is NOT here: ``checks -> runtimes``. ``checks/`` sits ABOVE the hosts it compares --
-fourteen production modules under ``runtimes/`` import ``checks.handshake`` to produce and compare
-their evidence -- and the one import going the other way is deliberate. ``toolchain.py`` asks the
-live SGLang library what it is doing (``sglang_batch_invariant_library_live``) instead of trusting
-``server_args``, because the declared answer was wrong for exactly that host. Forbidding the edge
-would force that probe back to the declaration it was written to replace.
-
-It is checked here rather than in a separate tool because it is the same walk over the same files
-and would otherwise be the same tool twice. Unlike the runtime rule it starts clean and stays clean:
-there is no exemption mechanism to add an entry to, on purpose. A ``core/`` module that finds it
-needs something from ``ops/`` is telling you the thing it needs is not op-specific -- move THAT into
-``core/`` and let ``ops/`` import it, which is the permitted direction and keeps one copy of
-whatever state was being shared.
-
-Usage::
-
-    python -m isoexec.checks.lint                 # check, exit 1 on fail
-    python .../checks/lint.py --summary                                      # counts per category
-    python .../checks/lint.py --list                                         # every live violation
-
-The third rule is REFUSAL FIELDS, and it is younger than the other two: see
-:func:`refusal_field_violations`.
+"""Check runtime imports, module layering, refusal fields, and tensor ownership. AST scans preserve
+import purity; runtime-import exemptions must match live violations and cannot cover core, nn,
+or schema.
 """
 
 from __future__ import annotations
@@ -80,13 +16,7 @@ from typing import Iterable
 # Roots scanned, relative to the isoexec package directory.
 SCANNED_ROOTS = ("ops", "core", "nn", "schema")
 
-# Individual files scanned as if they were a root of their own, relative to the package directory.
-# ``api.py`` is here because the public import boundary requires ``import isoexec.api`` to pull in no
-# runtime at all: ``api.register()`` runs inside a vLLM plugin, in every worker process, BEFORE vLLM
-# has chosen the worker's device. This requires
-# that plugin to initialize no CUDA. A module-level ``import vllm`` anywhere in the surface would
-# make that impossible, and the rule has to be machine-checked rather than reviewed: the file is
-# short and inviting, and the imports it needs are exactly the forbidden ones.
+# Include api.py: plugin imports must remain free of runtime and CUDA initialization.
 SCANNED_FILES = ("api.py",)
 
 # Import layering applies to every shipping module, including runtime adapters.
@@ -96,19 +26,7 @@ LAYER_FILES = ("__init__.py", "api.py", "config.py")
 # Roots that must stay at zero violations and zero exemptions, forever.
 ZERO_EXEMPTION_ROOTS = ("core", "nn", "schema")
 
-# (importer root, forbidden imported root). One way only, and no exemption mechanism: see the
-# module docstring. The importer root is matched on the file's path; the imported root is matched on
-# the import target after relative imports are resolved against the importing file's package.
-# The tiers are ``nn -> ops -> core -> schema``, each importing only to its right, so every backward
-# edge among them is listed and there is no exemption mechanism for any of them. ``nn -> runtimes``
-# is the edge to the tier ABOVE and is listed beside them.
-#
-# ``common`` was the third tier and is not one any more: it was the ``Stack``, the tier the component
-# tier replaced, and what outlived it went DOWN -- the config folds to ``schema/`` (``vocabulary.py``,
-# ``state.py``, ``make_sequence_context``), the torch helpers to ``core/`` (``linear.py``, ``rope.py``)
-# -- which is why ``core`` now stands where it stood. The retired interpreter itself is under
-# ``tests/`` and is held by :data:`PRODUCTION_TEST_IMPORT_ROOT` rather than by a tier edge, because it
-# is no longer a tier: nothing may build on it except a proof.
+# Enforce nn -> ops -> core -> schema dependencies and forbid nn -> runtimes.
 FORBIDDEN_LAYER_EDGES: tuple[tuple[str, str], ...] = (
     ("core", "ops"), ("core", "nn"),
     ("ops", "nn"),
@@ -116,28 +34,16 @@ FORBIDDEN_LAYER_EDGES: tuple[tuple[str, str], ...] = (
     ("nn", "runtimes"),
 )
 
-#: The one import that is forbidden to PRODUCTION SOURCE anywhere in the package and permitted to a
-#: proof: ``isoexec.tests.*``, which is where the retired incumbent interpreter lives
-#: (``tests/incumbent/``: the ``Stack``, its five kind modules, its placement transform and its
-#: ``OpTable``).
-#:
-#: The distinction is the whole point rather than an exemption. Every parity proof that says the
-#: component tier reproduces the tier it replaced has to import BOTH -- ``nn/tests/`` for the five
-#: kinds, ``models/*/tests/components/`` for the whole forward, ``runtimes/tests/`` for the
-#: placement arithmetic -- so forbidding that would delete the evidence rather than the dependency.
-#: A production module has no such reason, and there is no mechanism for it to claim one: an
-#: ``isoexec.tests`` import from shipping code means the incumbent is load-bearing again, which is
-#: exactly the state this refactor ended.
+# Production code may not import isoexec.tests; parity tests may use the incumbent oracle.
 PRODUCTION_TEST_IMPORT_ROOT = "tests"
 
-#: Kept as the general form: ``(importer root, imported root)`` pairs that fire on production source
-#: only. Every scanned root is forbidden to reach the retired tier.
+# Kept as the general form: ``(importer root, imported root)`` pairs that fire on production source
+# only. Every scanned root is forbidden to reach the retired tier.
 PRODUCTION_ONLY_LAYER_EDGES: tuple[tuple[str, str], ...] = tuple(
     (root, PRODUCTION_TEST_IMPORT_ROOT) for root in (*LAYER_ROOTS, *LAYER_FILES)
 )
 
 
-#: The three ``schema -> *`` edges say one thing, so they are written once.
 _SCHEMA_REASON = (
     "schema/ is the BOTTOM tier: it is the vocabulary a config is written in, and every tier above\n"
     "    reads it. A schema/ module that imports {tier} inverts that and makes the type a model is\n"
@@ -147,8 +53,6 @@ _SCHEMA_REASON = (
     "    which moved out of schema/tests/ for exactly this reason."
 )
 
-#: Why each forbidden edge exists, printed with the violation. A rule whose message does not say
-#: what to do instead is a rule someone routes around with a function-local import.
 LAYER_EDGE_REASONS: dict[tuple[str, str], str] = {
     **{
         (root, PRODUCTION_TEST_IMPORT_ROOT): (
@@ -202,8 +106,8 @@ CATEGORIES = {
     "c": "process/memory/registration plumbing, not numerics -- LEAVE (kernel-ownership.md §2c)",
     "gate": "test that binds upstream on purpose, to prove our numerics equal upstream's bitwise",
 }
-#: The categories that are DEBT. Every other category in CATEGORIES is permanent; the summary
-#: reads the complement rather than a second tuple that could disagree with this one.
+# The categories that are DEBT. Every other category in CATEGORIES is permanent; the summary
+# reads the complement rather than a second tuple that could disagree with this one.
 DEBT_CATEGORIES = ("a", "b")
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -274,28 +178,14 @@ def _runtime_nodes(tree):
 
 
 def scan_file(abspath: str, relpath: str) -> list[Violation]:
-    """Every runtime import in one file, top-level and function-local alike.
-
-    Function-local imports (``from vllm... import x`` inside a function body) are the common shape
-    in this tree -- the whole point of walking the AST rather than grepping for a line anchor.
-
-    Normalisation, so an exemption can name a stable thing:
-      ``import a.b``            -> target ``a.b``
-      ``from a.b import c, d``  -> targets ``a.b.c`` and ``a.b.d``
-      ``from a.b import *``     -> target ``a.b``
-    Relative imports can never reach a runtime, so they are skipped.
-
-    Dynamic imports count too. ``importlib.import_module("vllm.x")`` and
-    ``importlib.import_module(f"vllm.x.{name}")`` bind a runtime just as hard as an ``import``
-    statement does, and an import-statement-only scan would wave them through -- there is a live
-    one in ``ops/gdn/gdn_sm90/gdn_batch_invariant.py``. Only the literal prefix is resolvable, so that is
-    what gets recorded; a fully computed module name is unresolvable and is reported as such.
+    """Find runtime imports at any scope, including resolvable dynamic-import prefixes. Normalize
+    from-imports to their imported targets.
     """
     with open(abspath, "r", encoding="utf-8") as fh:
         src = fh.read()
     try:
         tree = ast.parse(src, filename=abspath)
-    except SyntaxError as exc:  # a file that does not parse cannot be cleared
+    except SyntaxError as exc:
         raise RuntimeError(f"{relpath}: cannot parse: {exc}") from exc
 
     out: list[Violation] = []
@@ -305,7 +195,7 @@ def scan_file(abspath: str, relpath: str) -> list[Violation]:
                 if _is_runtime(alias.name):
                     out.append(Violation(relpath, alias.name, node.lineno, f"import {alias.name}"))
         elif isinstance(node, ast.ImportFrom):
-            if node.level:  # relative
+            if node.level:
                 continue
             module = node.module or ""
             if not _is_runtime(module):
@@ -326,12 +216,7 @@ _DYNAMIC_IMPORT_FUNCS = ("import_module", "__import__")
 
 
 def _dynamic_import_target(node: ast.Call) -> str | None:
-    """The literal module prefix of a dynamic import call, or None if this is not one.
-
-    ``importlib.import_module("vllm.a.b")``            -> "vllm.a.b"
-    ``importlib.import_module(f"vllm.a.b.{x}")``       -> "vllm.a.b"   (the resolvable prefix)
-    ``importlib.import_module(some_variable)``         -> None         (nothing to resolve)
-    """
+    """Return a dynamic import's literal module prefix, or None when it cannot be resolved."""
     func = node.func
     fname = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else None)
     if fname not in _DYNAMIC_IMPORT_FUNCS or not node.args:
@@ -356,14 +241,7 @@ def _package_parts(relpath: str) -> list[str]:
 
 
 def _resolved_root(relpath: str, level: int, module: str) -> str | None:
-    """The isoexec root an import names, or ``None`` if it does not name one.
-
-    Relative (``level > 0``) resolves against the importing file's package: from
-    ``common/moe/layer.py``, ``level=1`` is ``common.moe``, ``level=2`` is ``common``, ``level=3`` is
-    the isoexec package itself -- so ``from ...ops.moe.moe_sm90 import x`` resolves to root ``ops``. Absolute
-    is only an isoexec import if it goes through the package name, e.g.
-    ``isoexec.ops.moe.moe_sm90``.
-    """
+    """Resolve an absolute or relative IsoExec import to its top-level package."""
     if level:
         base = _package_parts(relpath)
         # level 1 is the containing package; each extra level strips one more.
@@ -502,7 +380,6 @@ def check(isoexec_dir: str | None = None, exemptions_path: str | None = None) ->
     exemptions = load_exemptions(exemptions_path)
     failures: list[str] = []
 
-    # A root declared clean may not acquire exemptions, ever.
     for ex in exemptions:
         root = ex.path.split("/", 1)[0]
         if root in ZERO_EXEMPTION_ROOTS:
@@ -543,19 +420,12 @@ def check(isoexec_dir: str | None = None, exemptions_path: str | None = None) ->
     return failures
 
 
-# --------------------------------------------------------------------------------------------------
-# rule 3: refusal fields
-# --------------------------------------------------------------------------------------------------
+# Refusal fields.
 
-#: Directories whose refusals name engine-config fields, relative to the isoexec package.
-#: ``checks/`` is here beside the two runtime folders because ``checks/topology.py`` and
-#: ``checks/toolchain.py`` read the RESOLVED engine configs to compare them -- the same claim a
-#: refusal makes, and the same silent retirement if a field is renamed.
+# Scan checks and runtime adapters that read resolved engine configuration.
 REFUSAL_ROOTS = ("ops", "sync", "runtimes", "checks")
 
-#: Local names that hold an ENGINE CONFIG object. A read of ``<one of these>.<field>`` is a claim
-#: that the pinned engine still spells the field that way; a three-argument ``getattr`` over one is
-#: the bug this rule exists for.
+# Tracked engine-config aliases; defaulted getattr would conceal renamed fields.
 ENGINE_CONFIG_NAMES = frozenset(
     {
         "server_args",
@@ -673,19 +543,8 @@ def scan_field_reads(abspath: str, relpath: str) -> list[FieldRead]:
 
 
 def refusal_field_violations(isoexec_dir: str | None = None, roots: Iterable[str] = REFUSAL_ROOTS) -> list[str]:
-    """Check 8, rule 3: a refusal must name a field the pinned engine config actually has.
-
-    Two failure modes, and the second is the reason this rule exists:
-
-    * a three-argument ``getattr`` over an engine config object. The read cannot fail, so when the
-      engine renames the field the refusal silently stops refusing and the deployment silently stops
-      being checked. A refusal that defaults is a refusal that was deleted without anyone noticing.
-    * a field the pinned ``vllm.config.*`` / SGLang ``ServerArgs`` classes do not declare. Verified
-      against the live classes when they import; when they do NOT import this returns a violation
-      saying so, because an unverifiable rule that reports clean is worse than no rule.
-
-    AST-only for the scan, so it never imports the files it reads. Returns human-readable problems;
-    empty means clean.
+    """Reject defaulted engine-config reads and fields absent from the pinned configuration
+    classes. Report unavailable classes as unverifiable rather than clean.
     """
     isoexec_dir = isoexec_dir or ISOEXEC_DIR
     reads: list[FieldRead] = []
@@ -806,11 +665,8 @@ _TENSOR_FACTORIES = frozenset(
 
 
 def scan_tensor_ownership(abspath: str, relpath: str) -> list[str]:
-    """Check explicit allocation metadata and attribute writes on statically known Tensor values.
-
-    Local annotations, tensor factories, and simple aliases identify tensors. Parameters retain
-    their native framework metadata ABI; this rule targets auxiliary attributes on Tensor values.
-    It does not pretend to infer arbitrary unannotated Python return types.
+    """Check allocation metadata and attribute writes on statically identified tensors. Framework
+    parameter metadata is exempt; arbitrary return types are not inferred.
     """
     with open(abspath, "r", encoding="utf-8") as handle:
         tree = ast.parse(handle.read(), filename=abspath)

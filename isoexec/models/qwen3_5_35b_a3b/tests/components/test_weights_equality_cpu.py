@@ -1,9 +1,5 @@
-"""PROOF 3 (L0, CPU): this folder's checkpoint mapping is the incumbent's, key for key.
-
-The driver and the shared cases are :mod:`isoexec.models.tests._ported_weights`. The real
-Qwen3.5-35B-A3B compares 1478 renames, 121 recipes and 30 transforms; the tiny synthetic the same
-lists at four rows. What is this dialect's -- the stacked expert cube, the gate hidden inside
-``q_proj``, the three conv segments and the MTP glue -- is named one sharp edge at a time below.
+"""Ordered checkpoint rename, packing and value-transform parity for Qwen3.5-35B-A3B. The hybrid
+mixer order, routed auxiliary scores and held MTP tensors are covered.
 """
 
 from __future__ import annotations
@@ -31,7 +27,7 @@ from isoexec.models.tests._ported_weights import (  # noqa: F401  (the cases thi
     test_the_mapping_covers_every_tensor_of_the_model_exactly_once,
 )
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_35b_a3b.tests.components import _fixtures as F
 
 DIALECT = Dialect(F, Model, hf_dialect_map, hf_key_to_logical, hf_value_transforms, check_dialect_covers,
                   incumbent_weights)
@@ -63,14 +59,11 @@ def test_every_hf_key_resolves_to_the_same_logical_tensors(hf):
         hf_key_to_logical("model.language_model.layers.0.linear_attn.in_proj_qkvz.weight", got)
 
 
-# -- the sharp edges, named individually -----------------------------------------------------------
 
 
 def test_the_gdn_out_norm_is_the_one_value_transform():
-    """Sharp edge 2. HF stores a ONES-centred fp32 gamma; the model holds ``gamma - 1`` bf16.
-
-    Every GDN row gets the transform and nothing else does -- in particular no decoder RMSNorm,
-    whose checkpoint value is ALREADY zero-centred and must be copied as it is.
+    """Only GDN output gamma changes convention: subtract one in fp32 before casting to the held
+    dtype.
     """
     cfg, _ = F.configs(F.real_hf())
     model = Model(cfg)
@@ -83,7 +76,7 @@ def test_the_gdn_out_norm_is_the_one_value_transform():
 
 
 def test_a_row_holding_the_gamma_as_stored_gets_no_transform():
-    """The transform is keyed on the component's OWN convention, so the two cannot disagree."""
+    """The transform is keyed on the component's own convention, so the two cannot disagree."""
     cfg, _ = F.configs(F.tiny_hf())
     model = Model(cfg)
     assert hf_value_transforms(model)
@@ -94,7 +87,7 @@ def test_a_row_holding_the_gamma_as_stored_gets_no_transform():
 
 
 def test_the_q_projection_carries_the_output_gate_per_head():
-    """Sharp edge 5: ``gqa_grouped``, one head per group. A plain concat swaps q and gate."""
+    """``gqa_grouped``, one head per group. A plain concat swaps q and gate."""
     cfg, _ = F.configs(F.real_hf())
     dmap = hf_dialect_map(Model(cfg))
     by_physical = {r.physical: r for r in dmap.recipes}
@@ -106,7 +99,7 @@ def test_the_q_projection_carries_the_output_gate_per_head():
 
 
 def test_the_gdn_in_projection_is_q_k_v_and_the_conv_segments_follow_it():
-    """Sharp edge 6: q|k|v, and the three conv segments do NOT share a unit count."""
+    """q|k|v, and the three conv segments do not share a unit count."""
     cfg, _ = F.configs(F.real_hf())
     model = Model(cfg)
     dmap = hf_dialect_map(model)
@@ -116,13 +109,13 @@ def test_the_gdn_in_projection_is_q_k_v_and_the_conv_segments_follow_it():
     assert recipe.members == tuple(f"lm.layers.0.mixer.{role}" for role in CONV_W_SEGMENTS)
     assert CONV_W_SEGMENTS == ("q", "k", "v")
     segments = model.lm.layers[0].mixer.tensor_axes()["conv_w"].segments
-    assert segments == ((2048, 16), (2048, 16), (4096, 32))  # q and k count KEY heads, v VALUE heads
+    assert segments == ((2048, 16), (2048, 16), (4096, 32))  # q and k count key heads, v value heads
     assert sum(size for size, _ in segments) == model.lm.layers[0].mixer.conv_w.shape[0]
     assert len({units for _, units in segments}) == 2, "a uniform split would cut two boundaries wrong"
 
 
 def test_the_experts_are_stacked_in_the_decoder_and_per_expert_under_mtp():
-    """Sharp edge 7: both layouts feed the SAME logical per-expert tensors."""
+    """both layouts feed the same logical per-expert tensors."""
     cfg, _ = F.configs(F.tiny_hf())
     dmap = hf_dialect_map(Model(cfg))
     renames = dict(dmap.renames)
@@ -139,7 +132,7 @@ def test_the_experts_are_stacked_in_the_decoder_and_per_expert_under_mtp():
 
 
 def test_a_deeper_mtp_refuses_because_the_hf_glue_names_carry_no_depth():
-    """Sharp edge 8. The refusal is the dialect's, not a shape error three layers down."""
+    """The refusal is the dialect's, not a shape error three layers down."""
     cfg, _ = F.configs(F.tiny_hf())
     model = Model(cfg)
     model.mtp.append(model.mtp[0])
@@ -148,7 +141,7 @@ def test_a_deeper_mtp_refuses_because_the_hf_glue_names_carry_no_depth():
 
 
 def test_the_map_refuses_to_be_derived_from_an_expert_parallel_rank():
-    """The map is the global CHECKPOINT's; a pruned rank would report full coverage of half a model."""
+    """The map is the global checkpoint's; a pruned rank would report full coverage of half a model."""
     from isoexec.schema import Axis, Placement
 
     cfg, _ = F.configs(F.tiny_hf())

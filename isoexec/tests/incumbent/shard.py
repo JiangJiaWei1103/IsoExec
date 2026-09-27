@@ -1,34 +1,5 @@
-"""The placement transform over a ``Stack``: ``shard()`` and the six steps it performed.
-
-RETIRED. ``runtimes/parallel.py::shard_component`` is the live transform, and its header states the
-split this module is the other half of: of the six things ``shard()`` did to a ``Stack`` -- plan
-local shapes, derive activation geometry, install the placement's seams, drop what another rank
-owns, allocate, load -- the middle three now belong to the components, because each of them is a
-fact a component already knows about itself.
-
-WHY IT IS STILL HERE
-====================
-
-Because that sentence is a CLAIM, and four files prove it by running both sides:
-``runtimes/tests/test_nn_placement_parity_cpu.py`` (``_set_local_dims`` + ``_install_kv_gather``
-against ``nn.Attention.apply_placement``), ``test_nn_gdn_placement_parity_cpu.py``,
-``test_nn_moe_placement_parity_cpu.py`` (``_set_expert_ranges`` + ``_prune_unheld_experts``), and
-``test_nn_shard_component_placement_parity_cpu.py`` (the whole transform, both tiers, one
-checkpoint). Delete this and those four stop comparing two derivations and start comparing one to
-itself -- which is the one thing a parity proof must never become.
-
-WHAT IT SHARES WITH THE LIVE PATH, AND WHAT IT DOES NOT
-=======================================================
-
-The arithmetic both tiers agree on is imported from ``runtimes/parallel.py`` and not copied here:
-``shard_plan``/``plan_tensors`` (one ``LocalSpec`` per logical tensor), ``_localize_parameters``,
-``load_sharded_weights``, ``_validate_leaf_plan``, and the two packed-fusion attachments. A copy of
-any of those would let the two sides drift and the parity proofs go quietly green.
-
-What IS here is what only a ``Stack`` has: an ``OpTable`` to validate a placement against and to
-rebind (:func:`validate_placement`, ``table.py``), kind modules whose head counts are divided in
-place (:func:`_set_local_dims`), a ``ModuleList`` of rows to cut (:func:`slice_stage`), and a
-``cfg`` that is a ``ModelConfig`` rather than a model folder's family config.
+"""Independent incumbent Stack placement for parity tests against shard_component. It shares
+tensor-planning arithmetic while retaining its own dimension, seam, and stage transformations.
 """
 
 from __future__ import annotations
@@ -100,11 +71,7 @@ def validate_placement(placement: Placement, table: OpTable) -> dict[str, Any]:
         if placement.ep.group is None:
             problems.append("ep>1 needs Placement.ep.group (shard() never creates groups: host-owned handles)")
         if COMBINE in table:
-            # The CLASS, not a restated literal. A k-order fp32 combine is what makes an expert
-            # result independent of how experts were placed, and membership of
-            # ``COMBINE_TWIN_CLASS`` is precisely that claim, proved by the battery
-            # ``core/registry.TWIN_PROOFS`` names for it. The pin comparison that stood here read
-            # values no host writes and no impl declares, so both of its refusals were dead.
+            # Require the proven k-order combine class for placement-independent expert outputs.
             impl = table[COMBINE].impl_id
             members = combine_twin_members()
             if impl not in members:

@@ -1,11 +1,4 @@
-"""L0: ``profile.gemm_census`` is snapshotted at tp 1/2/4 in ``fixtures/gemm_census.json``.
-
-The census is the list of dense 2-D GEMM shapes the model runs through the batch-invariant matmul;
-it is what decides which sites may take the cuBLASLt pinned provider. A shape that silently leaves
-the census stops being bit-compared against the Triton kernel and starts running an unproven
-provider, which no forward gate would notice. So the site list is pinned, and any change to how the
-census is derived has to be re-recorded deliberately.
-"""
+"""Dense GEMM census snapshots at TP 1/2/4 in ``fixtures/gemm_census.json``. These shapes gate the pinned cuBLASLt provider, so census changes require deliberate re-recording."""
 
 import json
 import os

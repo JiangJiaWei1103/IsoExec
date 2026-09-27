@@ -1,69 +1,7 @@
-"""``sgl_fa3_kvcache_ns1`` vs ``varlen_custom``: the twin class's last member, measured in-tree.
-
-``attention.varlen_ns1`` holds four impls. Three now have a battery in this tree. The fourth,
-``sgl_fa3_kvcache_ns1`` (``runtimes/sglang/bindings.SGLangFA3Binding``, riding sgl-kernel's FA3),
-had only a permalink: ``examples/validation/gate_sglang_attention.py``, which commit ``34fb53a``
-moved to the ``debug`` branch. That gate is the sole source of the evidence domain
-``runtimes/sglang/bindings.SGL_FA3_BITWISE_HEAD_DIMS`` enforces, and of the refusal message that
-says sgl-kernel is "NOT bitwise with the trainer kernel at head_dim 64 beyond 128 keys". A domain
-enforced from a script nothing here can run is a rule with no visible reason.
-
-WHAT IS COMPARED. ``sgl_kernel.flash_attn.flash_attn_with_kvcache`` (``ver=3``, ``num_splits=1``,
-causal, ``window_size=(-1, 0)``, over a paged cache plus a ``page_table``) against
-``ops/attention/varlen_core.attention_core_varlen``, the shipped trainer entry point. Decode is the
-shape that matters: the trainer prefills ``L`` rows and this compares ROW ``L-1`` against sgl-kernel
-decoding that one row against an ``L``-row paged cache.
-
-WHY THE head_dim-64 ARM IS THE POINT, NOT A SIDE CASE. This battery drives the sgl-kernel entry
-point DIRECTLY; the binding reaches it through ``get_attn_backend().forward``, which is SGLang's
-argument mapping, not ours. A reproduction nobody can check is worth nothing -- so it is CALIBRATED
-against the one thing the archived gate recorded in detail: at head_dim 64, bitwise up to 128 keys
-and not bitwise past them.
-
-AND THE CALIBRATION IS STATED THE WAY THE KERNEL ACTUALLY BEHAVES, which is not the way it was
-first written here. The boundary is sharp BELOW it and probabilistic ABOVE it. Measured over 9
-draws per length (3 populations x 3 seeds):
-
-    L <= 128 :  0/9 draws differ, at every length tried -- exact, no exceptions
-    L  > 128 :  3/9 to 4/9 draws differ (129: 3, 160: 3, 256: 3, 384: 4, 512: 3, 1024: 4, 4096: 3)
-
-So "not bitwise past 128 keys" is a statement about the kernel becoming UNSAFE there, not about
-every individual draw disagreeing -- a single draw above the boundary agreeing is a rounding
-coincidence, and an earlier version of this file asserted per-draw divergence and failed on exactly
-such a coincidence at L=512. The assertion is therefore: below the boundary EVERY draw must be
-bitwise, and above it AT LEAST ONE draw at each length must differ. That is what makes a divergence
-that silently vanished -- which would mean either sgl-kernel changed or this is not the call the
-gate made -- a failure rather than good news.
-
-WHAT IS THEREFORE ASSERTED, and it is three different claims:
-
-  * head_dim 64 (``SGL_FA3_RED_HEAD_DIMS``) -- bitwise to 128 keys, NOT bitwise past them. The
-    refusal in ``sgl_fa3_admissible`` is correct and now has a live measurement behind it.
-  * head_dim 128 (``SGL_FA3_BITWISE_HEAD_DIMS``) -- bitwise at every length tried. The admitted
-    domain is correct.
-  * head_dim 256 -- the Qwen3.5-35B-A3B geometry, which ``sgl_fa3_admissible`` today refuses for
-    having "no seam evidence". It is bitwise at every length tried. That is EVIDENCE, and it is
-    reported as such; it is deliberately NOT taken as license to widen
-    ``SGL_FA3_BITWISE_HEAD_DIMS``, because this file proves the KERNEL agrees and not that SGLang's
-    backend hands it these arguments. Widening the domain needs the backend in the loop; nothing is
-    lost meanwhile, since ``runtimes/sglang/wrapper`` pins ``torch_varlen_fa3_ns1_paged`` and
-    nothing in production binds this impl at all.
-
-REAL GEOMETRY. (h_q, h_kv, d) = (8, 1, 64) and (8, 1, 128) -- the red and certified arms -- and
-(2, 1, 256), the 35B's engine shard at TP=8. Page size 64, swept in ``--pages``.
-
-INPUT POPULATIONS. Normals, a large-magnitude population and a small-magnitude one, each drawn on
-q and on k/v together, at three seeds -- nine draws per length, which is what lets the red arm's
-claim be "at least one draw differs" rather than a single coin flip.
-
-HOW IT IS COMPARED. ``ops/_testing.bitwise_equal`` -- integer bit views, never ``torch.equal``.
-
-Run: one GPU, as a file. Needs ``sgl_kernel`` importable.
-    PYTHONPATH=/path/to/IsoExec python -m isoexec.ops.attention.tests.sgl_fa3_kvcache_seam_biteq_gpu
-
-EXIT CODE. 0 = every arm behaved as asserted, INCLUDING the required divergence at head_dim 64.
-1 = an arm did not. 2 = the comparison could not be made (no CUDA, no FA3, no ``sgl_kernel``).
-"""
+"""Compare sgl_fa3_kvcache_ns1 paged decode with the trainer's last prefill row using raw bits.
+At head_dim=64 every draw must match through 128 keys and at least one draw per longer length must differ;
+head_dim=128 must match, while head_dim=256 is kernel evidence only and does not widen backend admission.
+Exit status is 0 for expected outcomes, 1 for failed assertions and 2 when comparison is unavailable."""
 
 from __future__ import annotations
 

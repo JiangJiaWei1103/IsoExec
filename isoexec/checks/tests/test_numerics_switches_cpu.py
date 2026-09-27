@@ -1,18 +1,5 @@
-"""L0 (CPU) -- the numerics-switch table is derived from the READS, not from intent.
-
-Check 3 can only compare what it enumerates. Its enumeration used to be a 20-name literal in
-``checks/toolchain.py`` pinned against ``core/flags.FLAGS``, and ``FLAGS`` is hand-maintained: the
-vendored FLA's own switches (``FLA_USE_TMA``, ``FLA_TRIL_PRECISION``, ``USE_DEFAULT_FLA_NORM``,
-``GDN_RECOMPUTE_SUPPRESS_LEVEL``) appear in neither, and each of them selects a different kernel. Two
-processes on one commit with different environments produced different bits and every check passed.
-
-So the rule is inverted here: every ``os.environ`` / ``os.getenv`` key read anywhere under ``ops/``
-or ``runtimes/`` -- the tree where a read can select a kernel, a schedule, a leaf plan or an admitted
-shape -- must be classified in ``core/flags.py``, as COMPARED (``NUMERICS_SWITCHES``) or as
-side-local-with-a-reason (``SIDE_LOCAL_SWITCHES``). A new knob on a numerics path fails this test
-until someone says which it is.
-
-AST-only: no module under ``ops/`` or ``runtimes/`` is imported (most need a GPU, vLLM or SGLang).
+"""Require every environment read under ops/ and runtimes/ to be classified as compared or
+side-local.
 """
 
 from __future__ import annotations
@@ -23,18 +10,14 @@ import os
 from isoexec.core import flags
 
 ISOEXEC_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-#: The tree a read can select numerics from. ``core/``, ``debug/`` and the gates are deliberately out:
-#: they read environment to decide what to RUN, not what a kernel does.
+# The tree a read can select numerics from. ``core/``, ``debug/`` and the gates are deliberately out:
+# they read environment to decide what to RUN, not what a kernel does.
 NUMERICS_ROOTS = ("ops", "runtimes", "common")
 
 
 def _string_constants(tree: ast.AST) -> dict[str, str]:
-    """``{name: value}`` for every ``NAME = "literal"`` in the module, at module or class level.
-
-    Half the numerics knobs are not read through a literal. ``ops/gdn/gdn_sm90/gdn_ops.py`` writes
-    ``_NATIVE_CONV_ENV = "ISOEXEC_GDN_NATIVE_CONV"`` and reads ``os.environ.get(_NATIVE_CONV_ENV)``;
-    a scanner that only saw literals would report that file as reading nothing, which is the exact
-    shape of hole this test exists to close.
+    """Collect string assignments so the scanner also recognizes environment keys read through
+    constants.
     """
     out: dict[str, str] = {}
     for node in ast.walk(tree):
@@ -115,9 +98,7 @@ def _numerics_env_reads() -> dict[str, list[str]]:
 def test_every_numerics_env_read_is_classified():
     table = set(flags.NUMERICS_SWITCHES) | set(flags.SIDE_LOCAL_SWITCHES)
     reads = _numerics_env_reads()
-    # `os.walk` over a root that does not exist yields nothing and raises nothing, so a package
-    # move or a renamed root would empty this scan silently -- and this test is the only thing
-    # forcing a new numerics knob to be classified at all.
+    # A missing scan root would otherwise pass without examining files.
     assert reads, "the numerics env scan found no reads; the scan is broken, not the tree clean"
     assert table, "neither switch table names a key; there is nothing to classify against"
     unclassified = {key: sites for key, sites in sorted(reads.items()) if key not in table}
@@ -194,9 +175,7 @@ def test_unset_and_explicit_default_compare_equal(monkeypatch):
     name = "PIK_AUTOTUNE_M_BUCKET_FLOOR"
     monkeypatch.delenv(name, raising=False)
     unset = engine_switches(host="eager")
-    # Without this the equality below is `{} == {}` the moment the fingerprint stops reporting the
-    # key, and "unset and explicit default compare equal" would be proved about a switch nobody
-    # reported.
+    # Require the switch to be reported before comparing its default values.
     assert name in unset, f"{name} is not in the switch fingerprint at all; nothing is compared"
     monkeypatch.setenv(name, "1")
     assert unset == engine_switches(host="eager")

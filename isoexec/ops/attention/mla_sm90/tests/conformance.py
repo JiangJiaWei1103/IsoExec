@@ -1,13 +1,5 @@
-"""Conformance CLI: run the mla_sm90 relation suite against one or more backends and print a table.
-
-    python -m isoexec.ops.attention.mla_sm90.tests.conformance --report out.json
-    python -m isoexec.ops.attention.mla_sm90.tests.conformance --backends flashmla_head,fa3_ns0,fa3_ns1 \
-        --relations batch_composition,decode_vs_multirow --report sens.json
-
-Backends: mla_sm90 (the op under test), flashmla_head (/mnt/local_storage/flashmla-build/src),
-flashmla_vllm (vLLM vendored), fa3_ns0, fa3_ns1. A backend that fails to import is reported as
-SKIP for every relation, never as a pass. Exit status is 1 iff any mla_sm90 relation FAILs/ERRORs.
-"""
+"""Run MLA conformance against selected backends and write a report with --report.
+Import failures are skips; any mla_sm90 failure or error sets exit status 1."""
 
 from __future__ import annotations
 
@@ -18,8 +10,8 @@ import sys
 
 import torch
 
-from ._harness import load_backend
-from ._relations import RELATIONS, SENSITIVITY_RELATIONS, Config, Outcome, run_relation
+from isoexec.ops.attention.mla_sm90.tests._harness import load_backend
+from isoexec.ops.attention.mla_sm90.tests._relations import RELATIONS, SENSITIVITY_RELATIONS, Config, Outcome, run_relation
 
 DEFAULT_BACKENDS = "mla_sm90,flashmla_head,flashmla_vllm,fa3_ns0,fa3_ns1"
 
@@ -40,7 +32,7 @@ def _run_isolated(bname: str, relation: str, args) -> Outcome:
             d = json.load(f)["results"][bname][relation]
         o = Outcome(relation, bname, status=d["status"], skipped=d["skipped"], witness=d["witness"],
                     metrics=d["metrics"], notes=d["notes"], seconds=d["seconds"])
-        from ._harness import Diff
+        from isoexec.ops.attention.mla_sm90.tests._harness import Diff
 
         o.diffs = [Diff(**x) for x in d["diffs"]]
         return o

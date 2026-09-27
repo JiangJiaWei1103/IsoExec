@@ -1,14 +1,4 @@
-"""L0 (CPU) -- the handshake over a PLACED COMPONENT TREE: install, message, comparison, refusals.
-
-``state_for`` validates the placed ``model`` against its pre-placement ``config`` snapshot.
-A real model is constructed, placed, installed, stamped, and compared against a peer;
-the legacy ``cfg``/``table`` call form is explicitly refused.
-
-Two unified model folders are exercised. Qwen3.5-35B-A3B is a
-hybrid GDN/attention mixture with an MTP row the document covers and the records do not, and
-MiMo-7B is a dense softmax decoder. A rule that only worked on one of them would be a rule about
-that one.
-"""
+"""Exercise installation and handshake validation over placed Qwen and MiMo component trees."""
 
 from __future__ import annotations
 
@@ -29,10 +19,10 @@ from isoexec.checks.handshake import (
 )
 from isoexec.nn import place
 
-from . import _trees as T
+from isoexec.checks.tests import _trees as T
 
-#: ``eager`` on ``sm90`` at every degree 1 is an admitted envelope, and ``arch`` is stated rather
-#: than detected so a CPU box does not have to have an opinion about the GPU it is not.
+# ``eager`` on ``sm90`` at every degree 1 is an admitted envelope, and ``arch`` is stated rather
+# than detected so a CPU box does not have to have an opinion about the GPU it is not.
 HOST = {"host": "eager", "arch": "sm90"}
 
 
@@ -70,7 +60,7 @@ def _mimo_peers():
     return trainer, engine
 
 
-# -- the message a ported folder produces ----------------------------------------------------------
+# the message a ported folder produces
 
 
 @pytest.mark.parametrize("peers", [_qwen_peers, _mimo_peers], ids=["qwen3_5_35b", "mimo_7b"])
@@ -102,9 +92,7 @@ def test_a_ported_folder_produces_a_complete_handshake_message(peers):
 
 @pytest.mark.parametrize("peers", [_qwen_peers, _mimo_peers], ids=["qwen3_5_35b", "mimo_7b"])
 def test_a_trainer_and_an_engine_for_the_same_model_compare_equal(peers):
-    """The deliverable. Two sides of one model -- the engine's cache-bearing cores attached by its
-    adapter rather than resolved at placement -- agree on the config, the composition and every
-    per-op and per-site digest, and the comparison runs in both directions."""
+    """Trainer and engine agree after the engine attaches its cache-bearing cores."""
     trainer, engine = peers()
     receipt = compare(trainer, engine)
     assert receipt["PASS"] and receipt["hosts"] == ["eager", "vllm"]
@@ -140,7 +128,7 @@ def test_the_engagement_floor_is_read_off_the_records():
     assert eng.baseline(records_from_tree(trainer)) == {}
 
 
-# -- installation refusals -----------------------------------------------------------------------
+# installation refusals
 
 
 def test_legacy_table_install_is_not_a_production_api():
@@ -174,7 +162,7 @@ def test_a_model_with_no_snapshot_refuses_and_says_what_the_type_is_for():
         state_for(**HOST, model=model, precision={}, scoring="contracted", placement=T.placement())
 
 
-# -- the refusals a host meets AT INSTALL, where it can still do something about them ---------------
+# the refusals a host meets AT INSTALL, where it can still do something about them
 
 
 def test_a_substituted_op_refuses_at_install():
@@ -207,9 +195,7 @@ def test_a_slot_still_owing_a_verb_refuses_at_install():
 
 
 def test_a_settled_slot_is_admitted_because_it_is_a_statement():
-    """The other side of the same rule: a verb beginning "nothing does:" says the configuration
-    leaves the slot empty for good, and the site simply runs one op fewer. At TP=1 the shared
-    expert's own kernel owns its whole fc2 contraction, so ``shared_row_parallel`` is that case."""
+    """Configuration-disabled slots are valid; TP=1 shared fc2 needs no separate seam."""
     from isoexec.nn import verify_placed
 
     trainer, _ = _qwen_peers()

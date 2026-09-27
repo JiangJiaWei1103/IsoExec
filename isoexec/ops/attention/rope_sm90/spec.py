@@ -1,39 +1,14 @@
-"""Registry declarations for rotary embedding and fused SM90 q/k norm/rope.
-
-This module owns ``rope.apply``. Its eager reference uses the vendored
-``rope_reference.py`` implementation; its fp32 cos/sin computation and bf16
-three-round multiply/add chain are that implementation's, not a caller's, so it takes
-no inputs. ``sm90_table_v1`` instead builds a device-double cos/sin table rounded once
-to fp32, performs position lookup (1-D or MRoPE) and fp32 RN rotation, then narrows
-once. These recipes have no twin claim; ``tests/test_forward_gpu.py`` includes their
-numerical distinction.
-
-The module contributes ``sm90_qk_norm_rope_v1`` to BOTH ``norms.qk`` (an op
-``norms_sm90`` also declares) and ``rope.apply``, because the one kernel computes both
-ops' bits. Which of them a given binding computes in-kernel is that binding's ``owns``.
-Its recipe uses a per-head fp32 balanced-tree sum of squares, ``1 / sqrt``,
-``(x * inv) * (1 + w)``, fp32 rotation and one RN narrowing. It has no twin class and
-takes the zero-centred gamma convention as its one input.
-
-Grid, rows per block, units per thread, in-place versus out-of-place execution and
-table capacity are execution choices covered by the battery, not inputs.
-Changing either SM90 rounding schedule requires a version bump; the README maps
-hazards to their tests and witnesses.
-
-Declarations are flat: each impl names its op and ``Registry.add`` groups them, so joining
-``norms.qk`` is an ordinary declaration rather than a get-or-create against a registry
-``norms_sm90`` must have reached first. ``registry_build._FAMILIES`` orders norms ahead of rope,
-which fixes only the order the two impls appear in on that op. Nothing here imports a kernel.
-"""
+"""Import-light declarations for eager RoPE, SM90 table RoPE and fused q/k norm/RoPE.
+Eager uses operand-dtype cos/sin with three bf16 rounds; SM90 uses device-double tables rounded to fp32,
+fp32 rotation and one narrowing, with a balanced fp32 norm reduction in the fused variant.
+These recipes have no twin claim; a rounding change requires a version bump."""
 
 
 from __future__ import annotations
 
-from ....core.registry import ImplSpec, OneOf
+from isoexec.core.registry import ImplSpec, OneOf
 
-#: The recipe's identity. ``ops.py`` imports it rather than restating it: the version is the only
-#: declared signal that a kernel's rounding schedule changed, and a second copy of that signal is
-#: the one drift a reader cannot see.
+#: Bump when the numerical recipe changes; ops.py imports this identity.
 RECIPE_VERSION = 1
 ROPE_IMPL = "sm90_table_v1"
 QK_IMPL = "sm90_qk_norm_rope_v1"

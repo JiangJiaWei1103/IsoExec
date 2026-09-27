@@ -1,21 +1,6 @@
-"""L0 (CPU): the nn GDN mixer's six input projections run as ONE ``mm`` over the packed weight view.
-
-The twin of ``isoexec/tests/test_gdn_in_proj_fused_cpu.py``, which asserts the same property of the
-INCUMBENT composition. Both files exist on purpose. The incumbent one guards the parity oracle; this
-one guards the tier a host actually runs, and a fusion can only disappear from production by
-disappearing from ``nn/gdn.py::forward``.
-
-Why a twin and not a move. A bitwise gate cannot see a fusion vanish: the fused GEMM and six
-separate ones are bit-equal by the ``mm`` region's own contract, the impl ids do not change, and the
-execution digest, the twin classes and the execution view are all identical either way. The only
-instrument that can see it is a launch counter, and a launch counter pointed at ``common/`` counts
-launches nothing in production makes. That is exactly how three engine-only MoE fusions were deleted
-with every correctness check green and decode throughput down 11%.
-
-:func:`test_the_two_tiers_make_the_same_aten_sequence` is the part neither file had. The two tiers
-are traced through the same window -- the in_proj GEMM returning to the core being called -- and the
-sequences must be IDENTICAL. A divergence there is the signal that was missing: one tier grew or
-lost a launch and the other did not.
+"""Count GDN in-projection launches and compare the incumbent/component aten sequences through core
+entry. Bitwise parity alone cannot detect replacement of one packed GEMM with six separate
+GEMMs.
 """
 
 from __future__ import annotations
@@ -32,7 +17,7 @@ from isoexec.tests.incumbent.bindings import OpBinding, reference_table
 from isoexec.tests.incumbent.bindings import OpTable as IncumbentOpTable
 from isoexec.tests.incumbent.gdn import GDN as CommonGDN
 
-from . import _gdn_fixtures as F
+from isoexec.nn.tests import _gdn_fixtures as F
 
 #: The order ``nn/gdn.py::packed_proj_roles`` concatenates the six projections in.
 ROLES = ("q", "k", "v", "z", "beta", "alpha")
@@ -41,7 +26,7 @@ ROLES = ("q", "k", "v", "z", "beta", "alpha")
 #: ``test_gdn_ownership_cpu.py`` states; a core claiming less is refused by ``_refuse_unowned_stages``.
 TRAINER_CORE_OPS = ("gdn.core", "gdn.l2norm", "gdn.gating")
 
-#: The aten ops a GEMM can show up as. Counting the SET rather than ``aten.mm`` alone is what makes
+#: The aten ops a GEMM can show up as. Counting the set rather than ``aten.mm`` alone is what makes
 #: the assertion survive a reference that reaches matmul or addmm instead.
 GEMMS = ("aten.mm", "aten.matmul", "aten.addmm")
 
@@ -66,7 +51,7 @@ class _Spy:
     """Stands in for ``mm`` and ``gdn.core``: records what the mixer hands the core, and where the
     aten log stood when the in_proj GEMM returned and when the core was called.
 
-    The ``mm`` substitution wraps the REAL resolution rather than replacing it, so the arithmetic
+    The ``mm`` substitution wraps the real resolution rather than replacing it, so the arithmetic
     under the window is the one the tier resolved and only the bracket is the test's.
     """
 
@@ -116,7 +101,7 @@ def _x(seed: int = 0) -> torch.Tensor:
 def _mixer(log: _AtenLog, *, conv_subsumed: bool):
     """A placed ``nn.GDN`` with ``mm`` and the core spied on.
 
-    ``conv_subsumed`` picks the SIDE, because on this tier that is what decides the question: a
+    ``conv_subsumed`` picks the side, because on this tier that is what decides the question: a
     trainer resolves its own core (which leaves the convolution a stage of its own) and an engine
     waits for ``attach_core``, whose ownership statement is what settles the ``conv`` slot. Neither
     arm declares the answer -- ``nn/gdn.py::_settle_conv`` reads it off the resolution.
@@ -139,24 +124,14 @@ def _mixer(log: _AtenLog, *, conv_subsumed: bool):
     return gdn, spy
 
 
-# -- the fusion itself ----------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("conv_subsumed", [True, False])
 def test_in_proj_is_one_mm_over_the_packed_weight_view(conv_subsumed):
-    """ONE GEMM for all six projections, not six -- on the tier production runs.
-
-    This is the launch-count gate. Rewriting ``nn/gdn.py::forward`` to project each role separately
-    is bit-equal and keeps every impl id, so nothing that compares BITS can see it: with the fusion
-    removed, ``models/qwen3_5_35b_a3b/tests/`` (the whole parity suite, incumbent vs
-    component on integer bit patterns), ``nn/tests/test_gdn_parity_cpu.py`` and
-    ``checks/tests/test_fleet_resolution_cpu.py`` were measured to stay green -- 72 tests, all
-    passing, while five extra GEMM launches per GDN row per forward had appeared. This assertion is
-    what sees it.
-    """
+    """Require one GEMM over the packed projection weights and adjacent column views of its output."""
     log = _AtenLog()
     gdn, spy = _mixer(log, conv_subsumed=conv_subsumed)
-    x, seq = _x(), _seq()  # built OUTSIDE the trace: the log holds the forward and nothing else
+    x, seq = _x(), _seq()  # built outside the trace: the log holds the forward and nothing else
     with log, torch.no_grad():
         gdn(x, seq)
     gemms = [o for o in spy.up_to_core if o in GEMMS]
@@ -174,11 +149,7 @@ def test_in_proj_is_one_mm_over_the_packed_weight_view(conv_subsumed):
 
 
 def test_subsumed_conv_hands_the_core_adjacent_views_of_one_buffer():
-    """With the core owning the convolution, nothing copies the six operands before it sees them.
-
-    A ``cat`` or a ``copy_`` here would be bit-neutral and would move 96.5 MiB per layer per forward
-    at the 9B. Only the storage identities and the aten window can see it.
-    """
+    """A convolution-owning core receives adjacent q/k/v views without an intervening copy."""
     log = _AtenLog()
     gdn, spy = _mixer(log, conv_subsumed=True)
     assert isinstance(gdn.slots.conv, Unbound), "the attached core claims conv.short, so the slot is out"
@@ -207,13 +178,8 @@ def test_subsumed_conv_hands_the_core_adjacent_views_of_one_buffer():
 
 
 def test_a_bound_conv_short_is_cat_then_split():
-    """The trainer arm: the convolution is a stage of its own, so the ``[T, 2kd+vd]`` operand the
-    conv kernel takes IS built -- one ``cat``, and still one in_proj GEMM before it.
-
-    The incumbent twin also asserts that a table with NEITHER a bound ``conv.short`` nor a core that
-    owns it refuses at construction. That statement has no table to make it here: on this tier a
-    core that claims neither in-kernel stage is refused by ``nn/gdn.py::_refuse_unowned_stages``,
-    which ``test_gdn_ownership_cpu.py`` already pins case by case.
+    """A separate convolution receives concatenated q/k/v channels, then returns the same segment
+    layout.
     """
     log = _AtenLog()
     gdn, spy = _mixer(log, conv_subsumed=False)
@@ -228,16 +194,10 @@ def test_a_bound_conv_short_is_cat_then_split():
     assert v.shape == (T, gdn.value_heads_local, gdn.value_head_dim)
 
 
-# -- and the two tiers agree, launch for launch ----------------------------------------------------
 
 
 def _incumbent_up_to_core(log: _AtenLog, *, conv_subsumed: bool) -> list[str]:
-    """The same window on the incumbent composition, over the same geometry and the same input.
-
-    ``_gdn_fixtures`` is written from the tiny Qwen3.5 linear shape and ``CommonGDN`` reads the same
-    numbers off a one-row ``ModelConfig`` built by the same fixture, so the two sides are one
-    description and cannot drift into being two different rows.
-    """
+    """Run the incumbent projection-to-core window for an independent aten trace."""
     base = reference_table()
     core = base["gdn.core"]
     spy = _Spy(log, ref_mm)
@@ -261,12 +221,7 @@ def _incumbent_up_to_core(log: _AtenLog, *, conv_subsumed: bool) -> list[str]:
 
 @pytest.mark.parametrize("conv_subsumed", [True, False])
 def test_the_two_tiers_make_the_same_aten_sequence(conv_subsumed):
-    """The gate that was missing: the incumbent and the component tier launch the SAME ops.
-
-    A launch-count guard on one tier alone cannot tell "the fusion was removed" from "the oracle was
-    never fused". Holding both sequences side by side can, and it fails in whichever direction the
-    drift happens -- the tier that gains a launch and the tier that loses one are the same failure.
-    """
+    """Compare the projection-to-core aten sequence for incumbent and component paths."""
     nn_log = _AtenLog()
     gdn, spy = _mixer(nn_log, conv_subsumed=conv_subsumed)
     x, seq = _x(4), _seq()

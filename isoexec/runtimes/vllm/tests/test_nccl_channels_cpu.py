@@ -85,7 +85,7 @@ def test_init_uses_config_on_the_original_communicator_and_records_acceptance():
 
 @pytest.mark.parametrize("version", [21699, 22601, 23008, 24000])
 def test_abi_outside_the_verified_range_refuses_before_entering_nccl(version):
-    """Outside the range someone READ a header for, the field order is unknown, so it refuses.
+    """Outside the range someone read a header for, the field order is unknown, so it refuses.
 
     The refusal names the capability (``nccl.cta_bounds``) rather than a version number, because a
     verl or slime deployment cannot act on "requires 23007": it does not choose that pin. It can act

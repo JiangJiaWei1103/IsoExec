@@ -58,7 +58,6 @@ def test_census_groups_sites_per_family_in_sorted_order():
     assert by["attention.core.gqa"] == ("lm.layers.3.mixer.core", "mtp.0.layers.mixer.core")
     assert by["moe.shared_expert"][0] == "lm.layers.0.mlp.shared"
     assert sum(len(v) for v in by.values()) == len(sites(cfg))
-    # the dense config reaches mlp.act and no moe region
     dense = {r.op_family for r in census(tiny_configs()["tiny_dense"])}
     assert "mlp.act" in dense and not any(f.startswith("moe.") for f in dense)
 
@@ -68,7 +67,6 @@ def test_out_gate_is_the_one_remaining_optional_stage():
 
     assert ("out_gate", "attention.gate") in mixer_sites(ATTN)
     assert ("out_gate", "attention.gate") not in mixer_sites(dataclasses.replace(ATTN, out_gate=None))
-    # every other stage is unconditional
     assert [s for s, _ in mixer_sites(GDN_ROW)] == ["in_proj", "conv", "l2norm", "core", "gating", "out_norm", "o_proj"]
     assert [s for s, _ in mlp_sites(Mlp(intermediate_size=8))] == ["fc1", "act", "fc2"]
     moe = Mlp(intermediate_size=8, num_experts=4, top_k=1)

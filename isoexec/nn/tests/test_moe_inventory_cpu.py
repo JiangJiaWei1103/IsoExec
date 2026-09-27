@@ -1,23 +1,5 @@
-"""PROOF 1 and PROOF 4 (L0, CPU): the walk, the incumbent vocabulary, and the tie.
-
-``inventory(nn.MoE(...))`` must equal ``moe_vocabulary(ns, spec, hidden)`` as an ORDERED LIST --
-names, shapes, held dtypes and ``ShardAxis`` field for field -- and the same for the embedding and
-the head against ``stack_vocabulary``. A dict comparison would pass on a table whose rows are in a
-different order, and the order is load-bearing: it is the order the sharder plans in, the order the
-checkpoint importer walks, and the order the destination plan is compared in.
-
-ONE row moves between the two halves of the inventory, and it is the point of the exercise rather
-than a blemish: ``router.expert_bias`` is a zero-grad PARAMETER on the incumbent and a SYNCED BUFFER
-on the component. Its logical row -- name, shape, fp32, replicated -- is byte-for-byte the same; what
-changes is which half of ``Inventory`` carries it, because the correction bias steers selection only
-and never receives a gradient. ``sync/weights.py`` already expects it in ``named_buffers()``
-(``DECLARED_SYNCED_BUFFERS`` is an allowlist read off the buffer walk), so the component's placement
-is the one the transport was already written for. The comparison below splits the vocabulary by that
-membership and checks BOTH halves in order, so no row is quietly dropped by the split.
-
-PROOF 4, the tie: a tied head is ONE ``nn.Parameter`` under two names. The walk reads the owner off
-parameter identity, the alias never enters the tensor table, and the resulting ``TieDecl`` must be
-the one ``ties_for(cfg)`` states from the config side.
+"""Ordered mixture, embedding and head inventory parity, including parameter-identity ties.
+Selection-only router bias is compared as a synced buffer on the component side.
 """
 
 from __future__ import annotations
@@ -39,7 +21,7 @@ from isoexec.ops.table import OpTable
 from isoexec.schema import col, expert, moe_vocabulary, replicated, row, stack_vocabulary, ties_for, torch_dtype
 from isoexec.sync.weights import DECLARED_SYNCED_BUFFERS
 
-from . import _moe_fixtures as F
+from isoexec.nn.tests import _moe_fixtures as F
 
 CASES = [
     pytest.param(kwargs, id=name)
@@ -104,7 +86,7 @@ def test_the_comparison_is_ordered_and_field_for_field():
 
 
 def test_the_expert_axis_is_the_expert_partition_and_not_the_role_split():
-    """``expert()`` is the FIRST partition. The role split inside an expert only exists at ETP>1 and
+    """``expert()`` is the first partition. The role split inside an expert only exists at ETP>1 and
     is a function of the parameter's name, which is why one declaration covers both degrees."""
     axes = F.component(F.spec()).experts[0].tensor_axes()
     assert set(axes) == {"gate", "up", "down"} and set(axes.values()) == {expert()}
@@ -136,10 +118,7 @@ def test_construction_is_global_shaped_on_meta_and_allocates_nothing():
     assert moe.site is None and moe.placement is None
 
 
-#: Constructing the three components has to touch no kernel package and no architecture probe: the
-#: vLLM plugin path and the pre-instance cache planner build a model for its SHAPES, in every worker
-#: process, before a device is chosen. Run in a subprocess because this session's ``sys.modules``
-#: already holds everything the probe is looking for.
+# Use a fresh subprocess to verify construction imports neither kernels nor the arch probe.
 _CONSTRUCT_PROBE = """
 import sys
 import isoexec.nn.moe as M, isoexec.nn.embed as E, isoexec.nn.head as H
@@ -178,7 +157,6 @@ def test_an_inexpressible_mixture_is_refused_at_construction(kwargs, match):
         MoE(**{"hidden": F.HIDDEN, "num_experts": 8, "top_k": 2, "intermediate": 32, **kwargs})
 
 
-# -- the stack's two ends -------------------------------------------------------------------------
 
 
 def _stack_tree(*, tied: bool) -> nn.Module:
@@ -199,11 +177,11 @@ def test_the_embedding_and_head_equal_the_stack_vocabulary(tied):
 
 
 def test_a_tied_head_is_one_parameter_under_two_names(capsys):
-    """PROOF 4: the tie is resolved from parameter IDENTITY, has exactly one owner, and is the
+    """PROOF 4: the tie is resolved from parameter identity, has exactly one owner, and is the
     declaration ``ties_for(cfg)`` makes from the config side."""
     tree = _stack_tree(tied=True)
     inv = inventory(tree, prefix="lm")
-    assert tree.head.weight is tree.embed.weight  # ONE object; that is what a tie IS
+    assert tree.head.weight is tree.embed.weight  # one object; that is what a tie is
     assert inv.ties == ties_for(F.config(F.spec(), tied_head=True))
     assert [(t.logical, t.aliases, t.owner) for t in inv.ties] == [("lm.embed.weight", ("lm.head.weight",), "first")]
     assert inv.aliases == ("lm.head.weight",)
@@ -225,9 +203,7 @@ def test_a_tie_of_the_wrong_shape_is_refused_rather_than_reshaped():
 
 
 def test_an_engine_head_leaves_its_two_host_shaped_stages_unbound():
-    """On an ENGINE the selected rows are the sampler's and the group is the engine's own, so both
-    stages wait for the adapter -- and neither is defaulted, because a head that assumed the
-    identity would silently run the trainer's stage under the engine's name."""
+    """Engine row selection and log-softmax await host adapter bindings."""
     head = F.head()
     head.apply_placement(F.placement(side="engine"), site="lm.head", op_table=OpTable(mode="reference"))
     waiting = verify_placed(head)["lm.head"]
@@ -238,9 +214,7 @@ def test_an_engine_head_leaves_its_two_host_shaped_stages_unbound():
 
 
 def test_a_trainer_head_resolves_both_stages_and_records_no_test_provider():
-    """On a TRAINER both are a function of the side and of ``Placement.tp.group`` alone, so they are
-    ordinary resolvable ops. A production trainer that had to install them could only install bare
-    callables, which ``OpSlots`` records as ``provider="test"`` in the record a peer reads."""
+    """Trainer head stages resolve with provenance rather than bare fixture callables."""
     head = F.head()
     head.apply_placement(F.placement(), site="lm.head", op_table=OpTable(mode="reference"))
     assert verify_placed(head)["lm.head"] == {}
@@ -289,20 +263,8 @@ def test_a_module_with_parameters_and_no_axes_is_still_refused_under_a_mixture()
 
 
 def test_the_router_dtype_this_tier_holds_is_the_one_the_family_declares():
-    """``nn.moe.ROUTER_DTYPE`` is a COPY of ``ops/moe/spec.py::ROUTER_DTYPE``, and this is the only
-    thing stopping the two from parting.
-
-    It cannot be a read. The held dtype is needed in ``_Router.__init__``, which runs at
-    CONSTRUCTION, and a component must be constructible without importing ``isoexec.ops`` -- the
-    property ``test_purity_cpu.py`` asserts in a subprocess, and the reason a vLLM general plugin
-    can build a model before a device is chosen. Importing the declaration there would pull in
-    ``ops/moe/spec.py``'s module-level ``.._dispatch``, and with it ``core.arch``.
-
-    So the copy is pinned here instead, in a test that imports both and is allowed to. A literal
-    ASSERTED equal to its declaration is a fact with one owner and a check; a literal merely hoped
-    equal is the shape of every drift this tier removes -- the registry would report the new dtype
-    while the router kept scoring in the old one, and the top-k boundary is a DECISION, so the two
-    hosts would route tokens to different experts and agree in the digest that they had not.
+    """Compare the component's fp32 router dtype with the family declaration. The local copy
+    preserves kernel-free construction.
     """
     from isoexec.nn.moe import ROUTER_DTYPE
     from isoexec.ops.moe.spec import ROUTER_DTYPE as DECLARED

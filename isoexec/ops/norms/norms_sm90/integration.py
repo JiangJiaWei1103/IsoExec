@@ -14,7 +14,7 @@ RMS_STAGES = ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final")
 
 def rms(zero_centered: bool):
     """``norms.rms.*`` / ``norms.mla`` callable: ``fn(x, w, eps) -> y`` (same shape as ``x``)."""
-    from .ops import rms_norm
+    from isoexec.ops.norms.norms_sm90.ops import rms_norm
 
     def fn(x, w, eps):
         return rms_norm(x, w, eps, zero_centered)
@@ -24,7 +24,7 @@ def rms(zero_centered: bool):
 
 def gated(zero_centered: bool = True):
     """``norms.gated_out`` callable: ``fn(x [T, hv, dv], z [T, hv, dv], w, eps) -> [T, hv*dv]``."""
-    from .ops import gated_rms_norm
+    from isoexec.ops.norms.norms_sm90.ops import gated_rms_norm
 
     def fn(x, z, w, eps):
         return gated_rms_norm(x, z, w, eps, zero_centered)

@@ -1,65 +1,15 @@
-"""MiMo-7B-RL checkpoint mapping: HF names onto logical names, and every value transform.
-
-The mapping is derived from the CONSTRUCTED MODEL, not from a config: :func:`hf_dialect_map` walks
-``model.lm.layers`` and asks each row what its mixer and its MLP are. The logical names, the shapes,
-the held dtypes and the shard axes all come from the modules that registered the parameters
-(``isoexec.nn.inventory``), so this file owns exactly one thing -- what the CHECKPOINT calls each of
-them, how HF packs several of them into one tensor, and where the stored value is not the held value.
-
-For MiMo the answer to the last two is NONE, and that is a result rather than an omission:
-
-* **no packing recipe.** Every HF tensor is one logical tensor. ``q_proj`` is q (Qwen3.5 hides the
-  output gate in it), ``k_proj`` and ``v_proj`` are k and v (Qwen3.5's GDN row concatenates q|k|v
-  into ``in_proj_qkv``), and the MLP is three separate projections (no stacked expert cube). So
-  ``DialectMap.recipes`` is empty and :func:`hf_key_to_logical` always returns a 1-tuple.
-* **no value transform.** Every tensor is held in the dtype and the convention the checkpoint stores
-  it in, bit for bit. ``hf_value_transforms`` returns ``{}``.
-
-Neither of those is true of Qwen3.5 (four held-dtype/convention differences and 121 recipes on the
-35B), which is what makes MiMo the useful second port: it exercises the path where ``weights.py`` is
-only a rename table, and the shared loader supplies the rest.
-
-=====================================================================================================
-SHARP EDGES (the numbers below protect bits; read before touching any of them)
-=====================================================================================================
-1. PLAIN GAMMA, AND THEREFORE NO TRANSFORM. MiMo's ``input_layernorm`` / ``post_attention_layernorm``
-   / ``model.norm`` are HF ``Qwen2RMSNorm``: the stored value IS gamma, initialized to ONE, and the
-   kernel computes ``x_hat * gamma``. The bytes are copied as they are, exactly as they are for the
-   Qwen3.5 decoder norms -- but for the OPPOSITE reason, and the two must never be swapped. Qwen3.5
-   stores ``gamma - 1`` and executes ``(1 + w)``; MiMo stores ``gamma`` and executes ``gamma``.
-   Loading either checkpoint under the other convention shifts every normalized activation by a
-   factor the weights do not carry, produces entirely plausible numbers, and diverges slowly.
-   The convention is therefore the parameter's identity and travels with its owner --
-   ``isoexec.nn.RMSNorm(convention="rms")``, from ``config.py::NORM`` -- and is checked against the
-   resolved kernel's own declaration at placement. There is nothing for this file to do about it,
-   and that is the design: a value transform here would be the SECOND place the fact lives.
-2. THE MTP TENSORS ARE EXCLUDED BY A CLOSED ALLOWLIST, NOT BY A PREFIX. The released checkpoint
-   ships sixteen tensors under ``model.mtp_layers.0.`` and IsoExec's MiMo contract does not hold
-   them (``model.py``, "MTP"). :data:`EXCLUDED_MTP_KEYS` names all sixteen exactly; an unlisted key
-   under the SAME prefix still refuses. A ``startswith("model.mtp_layers.")`` skip would silently
-   admit a seventeenth tensor a future revision added -- which is the shape of thing that ends up
-   being the parameter nobody loaded. (Qwen3.5 ignores its vision tower by prefix, which is the
-   right call there: a vision tower is an open-ended subtree that the text-only model models none
-   of, while this is a fixed sixteen-tensor head that a deliberate decision drops.)
-3. BIASED QKV. ``q_proj.bias`` / ``k_proj.bias`` / ``v_proj.bias`` are ordinary renames, and their
-   shard rules are the PROJECTIONS' -- ``col()`` for q, ``col(units=kv_heads)`` for k and v -- so a
-   bias always travels with the rows of the projection it is added to. That is declared by
-   ``isoexec/nn/attention.py::tensor_axes`` and read here rather than restated; PROOF 1 compares it
-   against the incumbent vocabulary field for field.
-4. ``tie_word_embeddings`` IS FALSE on this checkpoint: ``lm_head.weight`` is its own
-   ``[151680, 4096]`` tensor and there are no ties. A tied checkpoint is one Parameter under two
-   names, which the model expresses by identity and this file expresses by emitting no head rename.
-=====================================================================================================
+"""MiMo checkpoint names mapped from the constructed model. Each tensor is an ordinary rename with
+unchanged values and plain-gamma conventions; auxiliary MTP keys are excluded explicitly.
 """
 
 from __future__ import annotations
 
 from torch import nn
 
-from ...nn import MLP, Attention
-from ...schema import DialectMap
-from ..dialect import DialectError
-from .model import Model
+from isoexec.nn import MLP, Attention
+from isoexec.schema import DialectMap
+from isoexec.models.dialect import DialectError
+from isoexec.models.mimo_7b.model import Model
 
 HF_DIALECT_NAME = "hf_mimo"
 
@@ -69,14 +19,14 @@ DECODER_PREFIX = "model."
 #: The projection roles of one softmax row, in the order the checkpoint vocabulary lists them.
 PROJECTION_ROLES: tuple[str, ...] = ("q", "k", "v", "o")
 
-#: The roles that also carry a bias (sharp edge 3). ``o_proj`` has none on this architecture.
+#: The roles that also carry a bias. ``o_proj`` has none on this architecture.
 BIAS_ROLES: tuple[str, ...] = ("q", "k", "v")
 
 #: The dense MLP's three projections.
 MLP_ROLES: tuple[str, ...] = ("gate", "up", "down")
 
 #: The MTP head's sixteen tensor suffixes, exactly as the released checkpoint spells them. Closed on
-#: purpose: see sharp edge 2. Anything else under ``model.mtp_layers.`` refuses.
+#: purpose: unknown keys under ``model.mtp_layers.`` still refuse.
 EXCLUDED_MTP_ROLES: tuple[str, ...] = (
     "input_layernorm.weight",
     "post_attention_layernorm.weight",
@@ -104,22 +54,16 @@ EXCLUDED_MTP_KEYS: frozenset[str] = frozenset(f"model.mtp_layers.0.{role}" for r
 #: can find, rather than the absence of a section.
 PACKING_NOTES: dict[str, str] = {}
 
-#: MiMo transforms nothing. Sharp edge 1 says why the plain-gamma convention is NOT one of these.
+#: MiMo transforms nothing. Sharp edge 1 says why the plain-gamma convention is not one of these.
 VALUE_TRANSFORMS: dict[str, str] = {}
 
 
-# --------------------------------------------------------------------------------------------------
 # the mapping, derived from the model
-# --------------------------------------------------------------------------------------------------
 
 
 def _attention_rows(mixer: Attention, ns: str, hf: str) -> list[tuple[str, str]]:
-    """A softmax row's renames: the four projections, then the three biases.
-
-    Refuses a gated or q/k-normed row by name. Those rows exist in the fleet and have HF names of
-    their own (``q_proj`` carries the gate per head on Qwen3.5, and ``q_norm`` / ``k_norm`` are two
-    more tensors); emitting THIS dialect's plain names for one would map the gate's rows onto q and
-    lose two gammas, which is correct numbers computed from the wrong bytes.
+    """Emit four projection renames and three QKV biases. Reject gated or q/k-normalized rows,
+    which require a different checkpoint dialect.
     """
     if mixer.out_gate is not None:
         raise DialectError(
@@ -144,13 +88,8 @@ def _mlp_rows(mlp: MLP, ns: str, hf: str) -> list[tuple[str, str]]:
 
 
 def _block_rows(block: nn.Module, *, ns: str, hf: str) -> list[tuple[str, str]]:
-    """Every rename of ONE decoder row, asked of the row's own modules.
-
-    Both norms come FIRST, then the mixer, then the MLP. That is the order the incumbent's
-    ``hf_dialect_map`` emits and therefore the order the deployment digest covers; it is not the
-    order ``named_parameters()`` walks (which interleaves the norms with their sublayers), and the
-    two being different is exactly why PROOF 3 compares the rename list as an ORDERED sequence
-    instead of as a set.
+    """Emit both norms, then mixer and MLP renames. This order is part of the deployment digest and
+    differs from parameter-registration order.
     """
     renames: list[tuple[str, str]] = [
         (f"{ns}.pre_attn_norm.weight", f"{hf}input_layernorm.weight"),
@@ -166,11 +105,8 @@ def _block_rows(block: nn.Module, *, ns: str, hf: str) -> list[tuple[str, str]]:
 
 
 def hf_dialect_map(model: Model) -> DialectMap:
-    """The materialized HF dialect map of ``model``: one ``(logical name, HF key)`` row for every
-    tensor of the checkpoint this model holds.
-
-    Materialized per row rather than expressed as patterns, so the key set the loader will accept is
-    exactly the key set the deployment digest covers. ``recipes`` is empty: MiMo packs nothing.
+    """Build the exact ordered checkpoint mapping for held model tensors. This family needs no
+    packing recipes.
     """
     lm = model.lm
     renames: list[tuple[str, str]] = [
@@ -185,13 +121,8 @@ def hf_dialect_map(model: Model) -> DialectMap:
 
 
 def hf_value_transforms(model: Model) -> dict[str, str]:
-    """``logical FQN -> transform id`` for every tensor whose HF value is not the held value.
-
-    MiMo has none, and sharp edge 1 is the reason the plain-gamma norm is not one: the convention is
-    the parameter's identity and lives on its owner, so the bytes are copied unchanged. The argument
-    is taken (and the model walked) rather than the mapping being a module-level ``{}``, because a
-    row whose component declared a DIFFERENT convention must be able to say so here -- and this
-    function is where a reader looks for whether it did.
+    """Validate plain-gamma conventions and return no value transforms. Checkpoint values are held
+    unchanged.
     """
     out: dict[str, str] = {}
     for ns, block in _rows(model):
@@ -211,18 +142,14 @@ def hf_value_transforms(model: Model) -> dict[str, str]:
 
 
 def _rows(model: Model):
-    """``(ns, block)`` for every row of the model. MiMo holds no MTP row, so this is the decoder."""
+    """Yield decoder row namespaces and blocks in order."""
     for i, block in enumerate(model.lm.layers):
         yield f"lm.layers.{i}", block
 
 
 def hf_key_to_logical(hf_key: str, dmap: DialectMap) -> tuple[str, ...] | None:
-    """The logical tensor an HF key feeds: a 1-tuple for a rename, ``None`` for a key that is KNOWN
-    and DELIBERATELY DROPPED (the MTP head). Unknown keys REFUSE.
-
-    The drop set is exact (sharp edge 2). ``model.mtp_layers.0.unknown.weight`` refuses even though
-    it shares the prefix, because "this is the MTP head we decided not to hold" and "this is a
-    tensor nobody has looked at" are different statements and only one of them is safe to ignore.
+    """Return logical names for a checkpoint key, or ``None`` for an explicitly excluded MTP key.
+    Raise ``DialectError`` for unknown keys, including unknown keys under the MTP prefix.
     """
     if hf_key in EXCLUDED_MTP_KEYS:
         return None
@@ -239,13 +166,10 @@ def hf_key_to_logical(hf_key: str, dmap: DialectMap) -> tuple[str, ...] | None:
 
 
 def check_dialect_covers(model: Model, dmap: DialectMap) -> None:
-    """Every rename target is a tensor of ``model``, and every tensor is reachable from exactly one
-    HF key.
-
-    The inventory is the authority for what tensors exist -- the modules that registered them -- so
-    this is a check between the checkpoint's names and the model, with no third table in between.
+    """Check that the mapping covers held parameters and synced buffers exactly once, accounting
+    for tied aliases.
     """
-    from ...nn import inventory
+    from isoexec.nn import inventory
 
     tensors = inventory(model)
     physical = {r.physical: r for r in dmap.recipes}

@@ -1,8 +1,5 @@
-"""Execution census and family-owned swish selection for Qwen3.6-27B.
-
-Reference and production builds select the checkpoint's declared gate. Numerical
-regressions independently check swish, so composition parity cannot conceal two
-models resolving the same incorrect gate.
+"""CPU checks of resolved operation ownership and deferred engine slots for Qwen3.6-27B. The shared
+family importer retains the checkpoint's swish output gate.
 """
 
 from __future__ import annotations
@@ -20,7 +17,7 @@ from isoexec.models.tests._ported_resolution import (  # noqa: F401  (the cases 
 )
 from isoexec.nn import resolved_ops
 
-from . import _fixtures as F
+from isoexec.models.qwen3_6_27b.tests.components import _fixtures as F
 
 FIXTURES = F
 MODEL = Model
@@ -28,7 +25,7 @@ MODEL = Model
 CENSUS_REACHES = ("mlp.act", "attention.core.gqa", "attention.gate", "gdn.core")
 CENSUS_ABSENT = ()
 
-#: FOUR here where the 35B-A3B adds six: no mixture means no sequence-parallel pair.
+#: four here where the 35B-A3B adds six: no mixture means no sequence-parallel pair.
 WALK_ADDS = (
     "collectives.all_gather",
     "collectives.cp_gather",
@@ -40,17 +37,10 @@ WALK_ADDS = (
 MTP_HELD = ("mtp.0.proj.weight", "mtp.0.layers.mixer.gate", "mtp.0.layers.mlp.gate")
 
 
-# -- the gate: what is carried, what is selected, and what is not ----------------------------------
 
 
 def test_the_declared_gate_function_reaches_the_component_and_its_record():
-    """The 27B's delta, followed from the checkpoint key to the resolution a peer reads.
-
-    Every attention row of the placed model carries ``out_gate="swish"`` and records it as a
-    declared INPUT of ``attention.gate``. That much the component tier gets right on every host:
-    two peers that each gated self-consistently under different functions would differ here, which
-    is what makes the difference visible to the handshake even where the local binding is wrong.
-    """
+    """Propagate the checkpoint gate function into component construction and binding inputs."""
     model = F.component(F.tiny_hf())
     gates = {site: slots["gate"] for site, slots in resolved_ops(model).items() if "gate" in slots}
     assert set(gates) == {"lm.layers.3.mixer"}  # one attention row in the tiny hybrid
@@ -58,7 +48,7 @@ def test_the_declared_gate_function_reaches_the_component_and_its_record():
     assert resolved.op == "attention.gate"
     assert resolved.inputs == {"gate": "swish"}
     # Two attention mixers carry it: the one decoder row, and the MTP row's mirrored copy --
-    # which is HELD and not executed, so it has no resolution and only the first is above.
+    # which is held and not executed, so it has no resolution and only the first is above.
     assert [m.out_gate for m in model.modules() if hasattr(m, "out_gate")] == ["swish", "swish"]
 
 
@@ -94,20 +84,21 @@ def test_the_incumbent_oracle_explicitly_selects_the_checkpoint_gate():
     assert resolved_ops(component)["lm.layers.3.mixer"]["gate"].impl == "ref.swish_gate"
 
 
-# -- the census ------------------------------------------------------------------------------------
 
 
 def test_an_engine_leaves_exactly_the_cache_bearing_cores_for_attach_core():
     """The third fill path, seen from the model: an engine's cores wait for the adapter."""
     waiting = engine_waiting(F.component(F.tiny_hf(), device="meta", side="engine"))
     assert waiting["lm.layers.0.mixer"] == ["conv", "core"]  # a GDN row
-    assert waiting["lm.layers.3.mixer"] == ["core"]  # a softmax row; its GATE is resolved, not waiting
+    assert waiting["lm.layers.3.mixer"] == ["core"]  # a softmax row; its gate is resolved, not waiting
     assert waiting["lm.layers.0"] == []
     assert waiting["lm.layers.0.mlp"] == []
 
 
 def test_a_trainer_records_no_test_provider_anywhere_in_the_composition():
-    """All operations, including swish, use the normal family binding path."""
+    """All resolved stages must carry provider provenance rather than fixture-callable
+    substitutions.
+    """
     model = F.component(F.tiny_hf())
     assert_no_test_provider(model)
     assert resolved_ops(model)["lm.layers.3.mixer"]["gate"].provider == "ops.reference"

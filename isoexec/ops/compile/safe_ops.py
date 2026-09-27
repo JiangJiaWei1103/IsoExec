@@ -1,11 +1,6 @@
-"""The property classifier: which aten ops may appear inside a bitwise-fused region.
-
-An op is admissible iff it moves bytes or evaluates a single correctly-rounded IEEE-754 primitive
-per element; float reductions are banned because their association tree is inductor's, not ATen's.
-The allowlist is fail-closed -- unknown ops are BANNED -- and transcendentals stay CONDITIONAL
-until the per-primitive sweep proves libdevice-vs-ATen bit equality on the running (arch, torch).
-Division is admitted only because the region config pins ``eager_numerics.division_rounding``.
-"""
+"""Classify operations allowed in bitwise-fused regions, refusing unknown operations and floating reductions.
+Byte movement and correctly rounded elementwise primitives are allowed; transcendentals require provider evidence,
+and division requires the pinned eager_numerics.division_rounding configuration."""
 
 from __future__ import annotations
 

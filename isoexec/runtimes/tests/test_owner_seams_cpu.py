@@ -1,19 +1,5 @@
-"""L0 (CPU): ``sharded_op_table``'s expert-region transform, and the trainer table's in-place trees.
-
-WHAT THIS FILE LOST AND WHY
-
-Its subject was the OWNER-CAPABLE combine: a ``moe.combine`` binding exposing the ``owner_group``
-seam, so that at ETP>1 / EP=1 the transform hands it the group, returns the expert rows UNREDUCED
-with the deferred tree attached, and gives the shared expert the partial-only ``row_parallel``. The
-one binding that ever exposed that seam was the ENGINE's operator table, and an engine no longer
-assembles one, so the four cases that built an engine table are gone from HERE. What remains is the
-transform's own arithmetic (``make_expert_reduce``, ``make_row_parallel_partial``) plus the trainer
-table keeping its in-place trees, which is the half a table can still state.
-
-The layout itself did not go with them. It is the component tier's now: ``ops/moe/resolve.py``
-selects the owner combine at ``side="engine"``, ``nn/moe.py::_combine_owns_reductions`` asks the
-resolved callable the same ``owner_group`` question ``combine_owns_reductions`` asks a table, and
-``nn/tests/test_moe_seams_cpu.py`` is where the component half is stated.
+"""Check expert partial-tree transforms and trainer in-place reductions. Component tests cover the
+engine owner-combine path.
 """
 
 from __future__ import annotations

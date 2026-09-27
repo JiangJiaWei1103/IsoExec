@@ -1,18 +1,5 @@
-"""Shared stage execution and gradient orchestration for sharded storage hosts.
-
-``fsdp/`` and ``fsdp2/`` are two storage strategies over one forward, one recompute policy and one
-gradient protocol; this module is that shared half, and each host below it owns only what native
-storage makes different (which module is wrapped, what a local gradient IS, how the weight stream
-unshards).
-
-The input is an ``isoexec.nn`` model placed, localized, materialized and loaded by
-``runtimes/parallel.py::shard_component``. Its components retain their bindings and
-execute stages directly. ``_HeadStage`` adapts the head for native storage hooks.
-
-``cfg`` beside the model is the CARRIER ``ModelConfig`` -- what ``precision_for`` resolves a
-published variant against and what a scoring caller reads ``vocab`` / ``padded_vocab`` off. It is
-not a second statement of what the model is; the tensors, their axes and the resolved ops are read
-off the tree. This is the same split the Megatron host states through its ``StageSurface``.
+"""Shared stage execution, recomputation and gradient orchestration for FSDP storage hosts.
+Components retain their resolved bindings; schema cfg supplies precision and scoring metadata.
 """
 
 from __future__ import annotations
@@ -22,8 +9,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Sequence
 import torch
 from torch import nn
-from .positions import positions_fn, positions_for_packed
-from ..schema import ModelConfig, SequenceContext, Placement, Axis
+from isoexec.runtimes.positions import positions_fn, positions_for_packed
+from isoexec.schema import ModelConfig, SequenceContext, Placement, Axis
 
 
 class ShardedHostError(RuntimeError):
@@ -31,17 +18,10 @@ class ShardedHostError(RuntimeError):
 
 
 def composition_fingerprint(model: nn.Module) -> str:
-    """sha256 over the canonical JSON of the model's RESOLVED OPS -- what the recompute re-entry
-    asserts.
-
-    ``nn.resolved_ops(model)`` reads the slots used by forward. This fingerprint
-    detects binding changes between gradient forward and recomputation.
-
-    It is deliberately NOT the cross-host execution digest (``checks/execution.py``). That one is a
-    statement about the model two hosts agree on; this is a latch inside one host's backward, it
-    includes whatever this host resolved, and comparing it across hosts would be a category error.
+    """Hash this model's resolved bindings for recompute re-entry checks. This host-local
+    fingerprint includes all bindings and is separate from cross-host execution identity.
     """
-    from ..nn import resolved_ops
+    from isoexec.nn import resolved_ops
 
     doc = {"sites": {site: {slot: [op.op, op.impl, op.version, op.provider]
                             for slot, op in sorted(slots.items())}
@@ -50,23 +30,8 @@ def composition_fingerprint(model: nn.Module) -> str:
 
 
 class _HeadStage(nn.Module):
-    """The RAW head GEMM, as a module.
-
-    The only stage wrapper left, and it exists for two reasons that are both about this host.
-    ``LMHead.forward`` returns TRIMMED FP32 logits -- it runs ``lm_head_slice``, casts and drops the
-    padding columns -- while this host wants the raw GEMM in the binding's declared out dtype and
-    does the cast itself, one line later, so that ``ShardedOutput`` can carry both. That is
-    :meth:`LMHead.head_output`, which is a method and not the forward.
-
-    Calling it directly on the head would be a silent correctness bug under native storage: FSDP
-    installs its unshard on the wrapped module's ``forward``, so a call that bypasses ``forward``
-    reaches a parameter that is still a shard. Wrapping it in a module whose ``forward`` makes that
-    call is what keeps the hook on the path -- which is also why ``apply_fsdp``/``apply_fsdp2`` wrap
-    THIS module and not the head inside it.
-
-    The input seam (the column-parallel head's ``tp_copy``, whose backward sums the partial ``dx``
-    over the TP group) is inside ``head_output`` on this tier; the incumbent had to be handed it
-    separately because the stage bypassed the model's own head call.
+    """Expose the raw head GEMM through forward so native FSDP unshard hooks run. The component
+    retains its TP input seam; the host applies its output conversion and trimming afterward.
     """
 
     def __init__(self, head: nn.Module) -> None:
@@ -77,9 +42,7 @@ class _HeadStage(nn.Module):
         return self.head.head_output(h)
 
 
-# ======================================================================================================
 # the replicated-parameter DP reduce (ignored_params) and the recompute span
-# ======================================================================================================
 
 
 class _QueueReplicatedReduce(torch.autograd.Function):
@@ -138,9 +101,7 @@ class ShardedOutput:
     aux: dict = field(default_factory=dict)
 
 
-# ======================================================================================================
 # the host module
-# ======================================================================================================
 
 
 class ShardedUnifiedModel(nn.Module):
@@ -178,9 +139,9 @@ class ShardedUnifiedModel(nn.Module):
             raise self.install_error(
                 "a sharded host takes a model that went through shard_component() (meta -> materialized)"
             )
-        self._unified_ref = (unified,)  # tuple: NOT registered as a submodule
+        self._unified_ref = (unified,)  # tuple: not registered as a submodule
         self._cfg = cfg
-        # The model's own components ARE the stages: the embedding is the lookup and the norm is the
+        # The model's own components are the stages: the embedding is the lookup and the norm is the
         # stage. Only the head is wrapped, and _HeadStage says why.
         self.embed_stage = unified.lm.embed
         self.layers = unified.lm.layers
@@ -200,7 +161,6 @@ class ShardedUnifiedModel(nn.Module):
         self._grads_finalized = False
         self.mesh = None
 
-    # -- protocol access ---------------------------------------------------------------------------------
 
     @property
     def unified(self) -> nn.Module:
@@ -217,16 +177,13 @@ class ShardedUnifiedModel(nn.Module):
 
     @property
     def cfg(self) -> ModelConfig:
-        """The CARRIER config, handed in at build. An ``isoexec.nn`` model's own ``cfg`` is its
-        family config and is NOT this; a scoring caller reading ``vocab`` / ``padded_vocab`` wants
-        the carrier, which is the config every other host answers that question from."""
+        """Return the schema ModelConfig supplied at build for precision and scoring metadata."""
         return self._cfg
 
     def logical_named_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
         """Yield canonical logical names and the live parameters exposed by the storage host."""
         return self.unified.named_parameters()
 
-    # -- recompute ---------------------------------------------------------------------------------------
 
     def _assert_recompute_entry(self) -> None:
         now = composition_fingerprint(self.unified)
@@ -250,7 +207,6 @@ class ShardedUnifiedModel(nn.Module):
             h = checkpoint(span, h, use_reentrant=False)
         return h
 
-    # -- replicated params (ignored by native storage) ------------------------------------------------------------
 
     def set_requires_replicated_gradient_sync(self, enabled: bool) -> None:
         """Defer ignored-parameter averaging across a native accumulation window."""
@@ -281,7 +237,6 @@ class ShardedUnifiedModel(nn.Module):
             if p.grad is None:
                 p.grad = g
 
-    # -- the finalize-side protocol ----------------------------------------------------------------------
 
     def finalize_grads(self) -> dict:
         """Finalize TP-replicated gradients after native storage backward callbacks drain. Each storage host exposes the local gradient shard explicitly."""
@@ -292,7 +247,7 @@ class ShardedUnifiedModel(nn.Module):
                 "has run its callbacks, not from inside one."
             )
 
-        from ..runtimes.parallel import sum_over_tp_grads
+        from isoexec.runtimes.parallel import sum_over_tp_grads
 
         n = sum_over_tp_grads(self.unified, grad_of=lambda p: self.local_gradient(p))
         self._grads_finalized = True
@@ -341,7 +296,6 @@ class ShardedUnifiedModel(nn.Module):
         self.clip_report = {"total_norm": float(total), "counted_params": counted_n, "max_norm": float(max_norm)}
         return total
 
-    # -- forward -----------------------------------------------------------------------------------------
 
     def forward(
         self,
@@ -375,14 +329,8 @@ class ShardedUnifiedModel(nn.Module):
 
 
 def sequence_context(model: ShardedUnifiedModel, input_ids: torch.Tensor, cu_seqlens: torch.Tensor) -> SequenceContext:
-    """The thd ``SequenceContext`` for a packed batch: positions from :mod:`runtimes.positions`, the
-    one derivation every host shares. ``max_q`` comes off the trainer's own packing, which is
-    already on the host.
-
-    ``model`` is taken and not used because this is the host's own entry point and its callers pass
-    one; the positions are a function of the batch alone, which is the point -- the incumbent asked
-    the MODEL where its sequences began, and the model had no way to know that the caller had not
-    already told it.
+    """Build packed-batch sequence context using shared host position helpers and host-known
+    maximum lengths. ``model`` is retained only for call compatibility.
     """
     cu = cu_seqlens.to(device=input_ids.device, dtype=torch.int32)
     positions = positions_for_packed(positions_fn, input_ids, cu)
@@ -418,7 +366,7 @@ def placement_from_mesh(mesh, *, leaves: int, leaf_dtype: str = "bf16") -> Place
         ep=one,
         dp=dp,
         pp=one,
-        etp=tp,  # EP == 1 here, so the expert-tensor axis IS the tensor axis (same rank, same group)
+        etp=tp,  # EP == 1 here, so the expert-tensor axis is the tensor axis (same rank, same group)
         cp=one,
         side="trainer",
         leaves=leaves,

@@ -1,8 +1,5 @@
-"""PROOF 2 (L0, CPU): the composed model and ``common.Stack`` are BITWISE the same forward.
-
-The driver and the shared cases are :mod:`isoexec.models.tests._ported_parity`. What is this
-model's about the composition is the hybrid's choice of mixer per row, and the router scores every
-mixture row writes into ``aux``.
+"""Bitwise CPU parity between the composed Qwen3.5-35B-A3B model and the independent incumbent
+composition. The hybrid mixer order, routed auxiliary scores and held MTP tensors are covered.
 """
 
 from __future__ import annotations
@@ -16,10 +13,10 @@ from isoexec.models.tests._ported_parity import (  # noqa: F401  (the cases this
     test_the_bit_comparator_sees_what_allclose_cannot,
 )
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_35b_a3b.tests.components import _fixtures as F
 
 FIXTURES = F
-#: The gamma is held ZERO-CENTERED and the op runs ``(1 + w)``, so w = -1 is the exact zero gain.
+#: The gamma is held zero-CENTERED and the op runs ``(1 + w)``, so w = -1 is the exact zero gain.
 FLAT_GAMMA = -1.0
 LABEL = "qwen3_5_35b_a3b.Model"
 

@@ -1,22 +1,6 @@
-"""Text positions for a packed (thd) batch: the one derivation every host shares.
-
-A ``SequenceContext`` carries ``positions`` because no host may re-derive them per layer, and the
-three spellings below are the three shapes a caller already holds when it builds one: a token
-tensor (:func:`positions_fn`), a token tensor plus this batch's ``cu_seqlens``
-(:func:`positions_for_packed`), or the boundaries alone, before any token tensor exists
-(:func:`positions_from_cu_seqlens` -- what a Megatron stage has, since mcore hands it
-``PackedSeqParams`` and the ids arrive separately).
-
-All three fold to the same private helper, which is the point: the trainer's packing IS the engine's
-prefill, so two hosts that disagreed about where sequence 2 starts would disagree about every rotary
-angle after it. Positions are built on CPU and moved once, because an ``arange`` per sequence on the
-device is a launch per sequence for numbers the host already knows.
-
-It sits in ``runtimes/`` rather than in ``schema/`` beside :class:`~isoexec.schema.SequenceContext`
-only because it needs torch and that module is stdlib-only at import; and in ``runtimes/`` rather
-than in any one host because all of them call it. It was a method on the retired ``common.Stack``
-and three free functions beside it, which made a host ask the MODEL where its sequences began -- a
-question the model has no way to answer that the caller did not already tell it.
+"""Shared text-position construction for packed batches from token tensors or sequence boundaries.
+Build positions on CPU and transfer once so hosts agree on per-sequence rotary coordinates
+without per-layer launches.
 """
 
 from __future__ import annotations

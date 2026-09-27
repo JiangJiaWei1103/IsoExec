@@ -1,8 +1,5 @@
-"""The component and independent stack have bitwise equal reference forwards.
-
-The Qwen3.6 swish gate is included. The local gate regression also checks actual
-model operands against independent mathematical swish, so agreement between the
-two compositions is not the only evidence for gate correctness.
+"""Bitwise CPU parity between the composed Qwen3.6-27B model and the independent incumbent
+composition. The shared family importer retains the checkpoint's swish output gate.
 """
 
 from __future__ import annotations
@@ -18,10 +15,10 @@ from isoexec.models.tests._ported_parity import (  # noqa: F401  (the cases this
     test_the_bit_comparator_sees_what_allclose_cannot,
 )
 
-from . import _fixtures as F
+from isoexec.models.qwen3_6_27b.tests.components import _fixtures as F
 
 FIXTURES = F
-#: The gamma is held ZERO-CENTERED and the op runs ``(1 + w)``, so w = -1 is the exact zero gain.
+#: The gamma is held zero-CENTERED and the op runs ``(1 + w)``, so w = -1 is the exact zero gain.
 FLAT_GAMMA = -1.0
 LABEL = "the family Model at the 27B's config"
 

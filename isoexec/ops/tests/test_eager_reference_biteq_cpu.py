@@ -1,34 +1,5 @@
-"""WHICH registered ``eager`` impls the reference arm actually proves, measured rather than assumed.
-
-Every CPU parity proof in this tree -- the model folders' ``test_forward_parity_cpu.py``, the tree
-invariants under ``checks/tests/`` -- builds BOTH of its sides out of ``ops/reference.py``. That is
-the right shape for what those proofs are about (the COMPOSITION: row order, which mixer a row runs,
-where the final norm sits), but it means none of them touches the impl the registry declares and the
-accelerator arm resolves. ``ops/embed/eager.py::embed_lookup`` and ``ops/embed/reference.py::
-ref_embed_lookup`` are two functions, and a proof that ran the second says nothing about the first.
-
-For some op ids the two functions compute the same bits, and then the reference-composition proofs
-DO cover the registered impl, transitively. For others they do not, and the reference arm is running
-different arithmetic from the one production selects. Which of the two an op id is has been a matter
-of reading a docstring; this file measures it.
-
-So each case below is an EQUALITY or an INEQUALITY, and both are claims:
-
-* an equality closes the gap -- the registered impl is bitwise the reference, so every proof written
-  against the reference holds for it;
-* an inequality states a gap that EXISTS -- the reference is a different rounding schedule, no CPU
-  proof of the registered impl follows from it, and the proof it needs is elsewhere. Writing it as a
-  passing assertion rather than a comment is the point: a gap nobody asserts is a gap that silently
-  closes the day somebody "fixes" the reference to match, and the coverage claim moves without
-  anyone deciding it should.
-
-Comparison is on BIT PATTERNS, never ``allclose``: ``+0.0 == -0.0`` is true in float and false in
-bits, and a rounding-schedule change is exactly what produces the difference.
-
-CPU, no device, no kernel. Every function here is plain torch on both sides -- these are the op ids
-whose accelerator "kernel" IS the eager statement -- so what this file measures on a CPU box is what
-the 8xH100 node computes for them.
-"""
+"""Measure which registered eager implementations match their plain-torch references bitwise.
+Both equalities and expected inequalities are asserted on integer views, including signed zero."""
 
 from __future__ import annotations
 
@@ -118,13 +89,7 @@ def test_route_score_eager_is_bitwise_the_reference_router_gemm(inputs):
 
 
 def test_mlp_act_eager_is_NOT_the_reference_and_the_gap_is_real(inputs):
-    """``mlp.act:eager`` is a DIFFERENT rounding schedule from ``ref.silu_mul``.
-
-    ``ops/mlp/eager.py`` computes ``silu(g) * u`` at the activation dtype; ``ops/mlp/reference.py``
-    upcasts both operands to fp32, multiplies there and rounds once. Both files say so. This case
-    measures it, so that "the CPU parity proofs cover mlp.act" stays false out loud: they cover the
-    reference, and the registered impl's own proof is the accelerator battery.
-    """
+    """Witness the eager activation-dtype SiLU/product rounds differing from the fp32 single-round reference."""
     from isoexec.ops.mlp.eager import silu_mul_megatron
     from isoexec.ops.mlp.reference import ref_silu_mul
 

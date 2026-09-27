@@ -1,46 +1,6 @@
-"""The plain-torch REFERENCE of the mixture family: router, mechanics, experts and combine.
-
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd (``[T, ...]``),
-no kernel and no runtime import. It is NOT bitwise with the kernel beside it
-(``ops/moe/eager.py``) and must never be able to pass for one: it is what the L0/L1 CPU
-tests compare against, what the R8 seam gate runs, and what an explicit reference OpTable binds.
-
-The bodies moved here verbatim from ``common/reference.py`` when the reference arm came to sit
-beside its families (``docs/nn-component-api.md`` section 9, migration step 2) -- character for
-character, because a reference whose arithmetic silently moved is the failure mode this tree exists
-to prevent.
-
-Rounding schedules these op ids pin:
-
-``moe.route_score``
-    the fp32 router GEMM -- logits ``[T, E]``, weight held fp32, bf16 activations upcast exactly.
-    The trainer's ``deterministic_fp32_gemm`` runs the same algebra through the installed
-    ``aten::mm`` override, which is what keeps the router weights in the autograd graph and what
-    makes the gating GEMM row-invariant (4.3e-5 row drift without it). ``sigmoid_fp32_gemm`` is
-    ``sigmoid`` over that output; ``torch.sigmoid`` is bitwise prefix-invariant over T, so that half
-    needs no fused twin.
-
-``moe.route_mechanics``
-    delegated to ``ops/moe/routing.py``'s :data:`ROUTING_FUNCTIONS` -- ``Mlp.routing`` names the
-    function, and a second routing arrives with its own entry rather than with a field. The
-    mechanics are already plain torch, so this reference IS the selection the trainer runs; what
-    differs on an accelerator is the fused O2 kernel that absorbs it.
-
-``moe.expert_mlp``
-    per (token, slot): ``fc2(act(fc1(x)) * p)`` with bf16 GEMM boundaries and fp32 out, the routing
-    probability applied PRE-fc2.
-
-``moe.shared_expert``
-    the shared SwiGLU MLP times ``sigmoid(shared_expert_gate(x))``. Elementwise apart from the
-    mm-region GEMMs, so batch/prefix invariant by construction.
-
-``moe.combine``
-    fp32 k-order sum -- slot order IS descending-score order IS the routing's fixed order -- then
-    the shared-expert add, with NO rounding. The bf16 round belongs to the residual seam.
-
-The GEMM and the activation are imported from the families that state them rather than restated
-here: one statement per op id, bound as many times as it runs.
-"""
+"""Plain-torch MoE references: fp32 router, family routing mechanics, bf16 expert GEMM boundaries and shared SwiGLU.
+Routing probabilities apply before fc2; combination keeps its ordered fp32 sum and shared addition unrounded
+until the residual stage, while GEMM and activation definitions come from their owning families."""
 
 from __future__ import annotations
 
@@ -48,15 +8,15 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import BoundOp
-from ...schema import Mlp
-from ..mlp.reference import ref_silu_mul
-from ..mm.reference import ref_mm
-from .carriers import ExpertOutputs, RoutingResult
-from .routing import ROUTING_FUNCTIONS
+from isoexec.core.bindings import BoundOp
+from isoexec.schema import Mlp
+from isoexec.ops.mlp.reference import ref_silu_mul
+from isoexec.ops.mm.reference import ref_mm
+from isoexec.ops.moe.carriers import ExpertOutputs, RoutingResult
+from isoexec.ops.moe.routing import ROUTING_FUNCTIONS
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
-    from ..reference import ReferencePlan
+    from isoexec.ops.reference import ReferencePlan
 
 
 def ref_route_score(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:

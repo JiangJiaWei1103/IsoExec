@@ -1,13 +1,5 @@
-"""The trainer's ``gdn.core`` and ``conv.short``, beside the family that owns both op ids.
-
-Each is one line over the family facade, and that is the point: the facade already selects the
-recurrence and the convolution for the live arch (``ops/_dispatch``), and ``conv_sm90``'s
-``install()`` rebinds the conv call site process-wide, so both callables resolve what was installed
-at the moment they are CALLED rather than at the moment they were bound.
-
-Moved here verbatim from ``runtimes/eager/host.py``; see ``ops/norms/eager.py`` for why. The two
-lines that changed are the function-local imports of this family's facade, now a sibling.
-"""
+"""Trainer GDN and short-convolution wrappers over the selected family providers.
+Convolution resolves the installed module attribute at call time and verifies its identity before execution."""
 
 from __future__ import annotations
 
@@ -17,25 +9,10 @@ import torch
 
 
 def conv_short_native(x: torch.Tensor, w: torch.Tensor, cu_seqlens) -> torch.Tensor:
-    """``ops/gdn/gdn_sm90/gdn_ops.gdn_native_conv`` (vLLM ``causal_conv1d_fn``, silu, varlen) -- what the fla
-    shim's ``causal_conv1d`` runs for mcore's conv1d under GDN_NATIVE_KERNELS/cpr.
-
-    THIS IS A DISPATCHING WRAPPER, and the kernel behind it is a module attribute
-    ``conv_sm90/integration.install()`` rebinds process-wide. Both paths that bind ``conv.short``
-    -- ``ops/gdn/resolve.py`` for a placed tree, ``integration.bind`` for a host table -- record the
-    selected package's ``IMPL``, and before ``install()`` has run this same object reaches vLLM's
-    ``causal_conv1d_fn`` instead: a different recipe, a different twin class, under the sm90 kernel's
-    impl id. That the two paths bind the identical object proves they agree with each other and says
-    nothing about what either one calls, so the identity is checked HERE, of the kernel rather than
-    of the wrapper, at the moment the call would otherwise run the wrong one.
-
-    A REFUSAL and not a retag: the record has already been made and compared by the time a forward
-    runs, so there is nothing left to correct -- installing on the fly would make the numbers match
-    a record whose peer handshake already passed under the other assumption. The refusal names the
-    verb, and no shipped host meets it (``install_trainer_kernels`` runs ``install_arch_impls`` for
-    every selected package with an ``install`` verb).
-    """
-    from . import gdn_native_conv
+    """Dispatch packed SiLU convolution after verifying the installed kernel identity.
+    The selected impl is already recorded in the host handshake, so a missing install must refuse
+    rather than change the kernel or retag the binding during forward."""
+    from isoexec.ops.gdn import gdn_native_conv
 
     _refuse_uninstalled_conv(gdn_native_conv)
     return gdn_native_conv(x.contiguous(), w.squeeze(1), None, cu_seqlens=cu_seqlens.to(torch.int32), activation="silu")
@@ -43,21 +20,10 @@ def conv_short_native(x: torch.Tensor, w: torch.Tensor, cu_seqlens) -> torch.Ten
 
 @cache
 def _conv_kernel(arch: str) -> tuple[str, object] | None:
-    """``(package, the kernel its impl id names)`` for the conv seam on ``arch``, or ``None``.
-
-    Asked of ``_dispatch`` rather than of a flag, because "which package serves the convolution" is
-    a per-arch answer that module already owns, and it is the same question ``ops/gdn/resolve.py``
-    asks to get the impl id it records. An arch that selects no conv package rebinds nothing, and
-    then ``conv_short_native`` IS its own kernel and there is nothing to compare.
-
-    Cached on the ARCH and on nothing else, for the reason ``ops/_resolve._registry`` gives: the
-    answer is a function of the arch, and a cache that outlived a change of arch would answer for a
-    package the live arch never selected -- which is the drift the guard below exists to catch, one
-    level up. What the guard re-reads on every call is the live module ATTRIBUTE, which is the only
-    part ``install()`` can change.
-    """
-    from .._dispatch import selected
-    from .._resolve import integration
+    """Return (selected package, expected conv kernel), or None without a conv package.
+    Cache by architecture; the caller re-reads the installed module attribute on every invocation."""
+    from isoexec.ops._dispatch import selected
+    from isoexec.ops._resolve import integration
 
     package = selected("conv")
     if package is None:
@@ -68,7 +34,7 @@ def _conv_kernel(arch: str) -> tuple[str, object] | None:
 
 def _refuse_uninstalled_conv(live) -> None:
     """Refuse when ``live`` is not the kernel the selected conv package's impl id names."""
-    from .._dispatch import ARCH
+    from isoexec.ops._dispatch import ARCH
 
     named = _conv_kernel(ARCH)
     if named is None or live is named[1]:
@@ -85,7 +51,7 @@ def _refuse_uninstalled_conv(live) -> None:
 
 def gdn_core_native_cpr(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size: int) -> torch.Tensor:
     """Delegate the trainer recurrence and input-layout contract to the GDN family."""
-    from . import gdn_core
+    from isoexec.ops.gdn import gdn_core
 
     return gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size)
 

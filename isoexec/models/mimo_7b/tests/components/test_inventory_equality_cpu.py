@@ -1,9 +1,5 @@
-"""PROOF 1 (L0, CPU): the composed model and the incumbent vocabulary declare the SAME tensors.
-
-The driver and the two shared cases are :mod:`isoexec.models.tests._ported_inventory`.
-
-It needs no placement at all, which is why it is unaffected by the plain-``rms`` resolution gap
-(``test_resolved_ops_cpu.py``): what a model DECLARES is a question about construction.
+"""Ordered tensor-inventory parity for MiMo-7B, including global shapes, held dtypes and shard
+axes. Tiny and released checkpoint geometry are checked on meta.
 """
 
 from __future__ import annotations
@@ -18,7 +14,7 @@ from isoexec.models.tests._ported_inventory import (  # noqa: F401  (the cases t
 from isoexec.nn import inventory
 from isoexec.schema import col, replicated, row
 
-from . import _fixtures as F
+from isoexec.models.mimo_7b.tests.components import _fixtures as F
 
 FIXTURES = F
 MODEL = Model
@@ -37,20 +33,14 @@ def test_the_real_geometry_is_the_one_the_checkpoint_declares():
     assert (cfg.heads, cfg.kv_heads, cfg.head_dim) == (32, 8, 128)
     assert (cfg.intermediate, cfg.rope_theta, cfg.rms_eps) == (11008, 640000.0, 1e-5)
     assert (cfg.qkv_bias, cfg.tied_head) == (True, False)
-    # The checkpoint declares an MTP head and this model holds none of it. See model.py, "MTP".
+    # The checkpoint declares an MTP head and this model holds none of it.
     assert cfg.declared_mtp_depth == 1
     # 36 rows x (2 norms + q,k,v + 3 biases + o + 3 mlp) + embed + final_norm + head.
     assert len(inventory(Model(cfg))) == 36 * 12 + 3 == 435
 
 
 def test_the_model_holds_no_mtp_tensor_at_all():
-    """MiMo's MTP policy, stated as a property of the tree rather than as a comment.
-
-    Qwen3.5 HOLDS its MTP row (``isoexec.nn.Unexecuted`` plus an unexecuted subtree): the tensors
-    are in the inventory, sharded and synced, and only the EXECUTION walks skip them. MiMo excludes
-    the head at import, so there is nothing to skip and nothing to hold -- the difference is visible
-    here as the absence of both a ``mtp`` attribute and any ``mtp.*`` logical name.
-    """
+    """Require the excluded MTP head to be absent from the model and logical tensor inventory."""
     cfg, incumbent_cfg = F.configs(F.real_hf())
     model = Model(cfg)
     assert not hasattr(model, "mtp")
@@ -84,7 +74,7 @@ def test_the_axes_that_are_easy_to_get_silently_wrong():
     # The dense MLP is three tensors and nothing is stacked or packed.
     assert inv["lm.layers.0.mlp.gate"].shard == col() and inv["lm.layers.0.mlp.down"].shard == row()
     assert "lm.layers.0.mlp.router.weight" not in inv
-    # Every gamma is replicated and bf16 -- the plain-gamma convention changes the VALUE, never the
+    # Every gamma is replicated and bf16 -- the plain-gamma convention changes the value, never the
     # storage, which is why no dtype or axis here distinguishes MiMo from Qwen3.5.
     assert inv["lm.final_norm.weight"].shard == replicated()
     assert {t.dtype for t in inv.values()} == {"bf16"}

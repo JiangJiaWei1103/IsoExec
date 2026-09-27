@@ -1,23 +1,5 @@
-"""L0 (CPU): the nn residual seam at n_streams == 1 is the SAME aten graph as ``h + f(norm(h))`` (R8).
-
-The twin of ``isoexec/tests/test_seam_r8_cpu.py``, which asserts R8 of the INCUMBENT ``common.Block``.
-This one asserts it of ``nn.DecoderBlock``, which is the row every shipped folder composes and the
-one a host actually runs.
-
-``DecoderBlock.forward`` runs the seam inline -- pre-norm, sublayer, residual add -- so the block
-itself is traced against a hand-written reference with a ``TorchDispatchMode`` collecting the aten
-op sequence. The sequences must be IDENTICAL and the outputs bitwise equal. Sequence equality is
-the half a bitwise gate cannot supply: a seam that grew a ``contiguous()``, split one cast into two,
-or reordered the round and the add can still produce the same bits on these inputs, and only the
-graph shows it.
-
-A row has both sublayers, so each trace covers both seams composed; the parameter is the MLP
-sublayer's output dtype, which is what distinguishes the two cases -- the attention seam takes a
-bf16 sublayer output, the MoE seam an fp32 one that the seam rounds once.
-
-There is deliberately no incumbent-versus-component trace here. Both files compare their tier
-against the SAME hand-written reference, so agreement with it is agreement with each other, and a
-third comparison would only restate the first two.
+"""Compare decoder residual seams with the direct pre-norm reference using aten traces and exact
+output bits. Cases cover bf16 attention and fp32 MLP outputs before the residual round.
 """
 
 from __future__ import annotations
@@ -32,7 +14,7 @@ from isoexec.ops.norms.reference import ref_rms_zero_centered
 from isoexec.ops.residual.reference import ref_residual_add
 from isoexec.ops.table import OpTable
 
-from . import _fixtures as F
+from isoexec.nn.tests import _fixtures as F
 
 T = 11
 
@@ -70,7 +52,7 @@ def _trace(fn):
 
 
 def _block(mlp_out_dtype: torch.dtype):
-    """A PLACED ``nn.DecoderBlock`` whose two residual adds are real resolutions.
+    """A placed ``nn.DecoderBlock`` whose two residual adds are real resolutions.
 
     Placement is what fills the two seam slots, and it is the whole point of tracing this class
     rather than a bare ``h + y``: the row runs ``residual.add.attn`` and ``residual.add.mlp`` as
@@ -116,30 +98,23 @@ def test_seam_attn_same_aten_graph_and_bits():
 def test_seam_mlp_fp32_sublayer_boundary_cast_same_graph_and_bits():
     ops_seam, out_seam, ops_ref, out_ref = _run(torch.float32)
     assert ops_seam == ops_ref, (ops_seam, ops_ref)
-    assert out_seam.dtype == torch.bfloat16  # ONE bf16 round after the sublayer's boundary cast
+    assert out_seam.dtype == torch.bfloat16  # one bf16 round after the sublayer's boundary cast
     assert torch.equal(out_seam.view(torch.int16), out_ref.view(torch.int16))
     assert "aten._to_copy" in ops_seam  # the declared boundary cast is visible in the graph
 
 
 @pytest.mark.parametrize("mlp_out_dtype", [torch.bfloat16, torch.float32])
 def test_the_seam_moves_no_bytes_of_its_own(mlp_out_dtype):
-    """No ``cat``, ``clone``, ``copy_`` or ``contiguous`` anywhere in the row.
-
-    The graph equality above already implies it, and it is asserted separately because it is the
-    property that decays silently: a seam that starts materializing its input is bit-neutral, costs
-    two full-width copies per row per forward, and would only turn the equality above red long
-    after somebody had also "fixed" the reference to match.
+    """Require the residual seam's aten sequence to match direct pre-norm, sublayer and add
+    composition.
     """
     ops_seam, _out, _ops_ref, _ref = _run(mlp_out_dtype)
     assert [o for o in ops_seam if o in ("aten.cat", "aten.copy_", "aten.clone", "aten.contiguous")] == []
 
 
 def test_the_seam_holds_two_gammas_and_runs_exactly_two_ops_of_its_own():
-    """What the row itself owns: the two pre-norm gammas, and the two residual adds.
-
-    The incumbent twin reads the same statement off ``record_sites`` (``pre_norm`` then
-    ``residual``, per seam). Here it is read off the module that executes -- the parameters it
-    registers and the slots it fills -- which is the tier's whole premise.
+    """The block owns its two norm children and two residual operations, without additional tensor
+    movement.
     """
     block, *_ = _block(torch.bfloat16)
     own = [n for n, _ in block.named_parameters() if not n.startswith(("mixer.", "mlp."))]

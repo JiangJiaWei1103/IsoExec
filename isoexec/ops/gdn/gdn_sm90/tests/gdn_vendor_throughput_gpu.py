@@ -1,30 +1,5 @@
-"""The throughput check that pairs the vendored GDN kernels, per kernel-ownership.md 4.
-
-    *"Vendoring freezes performance, and no gate will tell you. [...] our copy will not track those
-    improvements, and a bitwise gate stays green while throughput quietly decays. Either pair each
-    vendored kernel with a throughput regression check, or accept the freeze knowingly."*
-
-This is that check, and it answers two different questions with the same measurements.
-
-1. **DID VENDORING COST ANYTHING TODAY?** `vendored / upstream` on identical inputs. The two are
-   the same source under the same Triton, so the honest expectation is 1.00 and anything outside a
-   few percent means the copy is not what we think it is (a different config pinned, a different
-   compilation, an accidental `.contiguous()`). This ratio is the regression gate: it fails the run.
-
-2. **WHAT IS THE FREEZE WORTH WATCHING?** `pinned / autotuned` on upstream's own tree. Our nine
-   autotune configs are pinned at index 0 for determinism, which is a numerics decision, not a
-   tuning one -- index 0 is simply the first config the kernel declares. This ratio is the price
-   the contract already pays, measured rather than assumed, and it is the number that tells a
-   future reader whether re-vendoring at a newer upstream is worth a gate re-run. It is REPORTED,
-   never failed on: a slow-but-deterministic kernel is the deal we signed.
-
-   The measurement order matters and is not negotiable: autotuned must be timed BEFORE anything
-   pins, because `pin_fla_autotune_configs` is idempotent and process-global. The original config
-   lists are snapshotted and restored anyway, so this file can be imported after a pin.
-
-Run: one GPU, as a file.
-    python -m isoexec.ops.gdn.gdn_sm90.tests.gdn_vendor_throughput_gpu
-"""
+"""Compare vendored/upstream throughput on identical inputs and report the upstream pinned/autotuned cost.
+The first ratio gates regressions; the second is informational and must be measured before process-wide pinning."""
 
 from __future__ import annotations
 
@@ -87,25 +62,9 @@ def _calibrate(fn, target_ms: float = 25.0) -> int:
 
 
 def _time_ab(fa, fb, *, warmup: int = 10, rounds: int = 25, target_ms: float = 25.0):
-    """Paired A/B timing. Returns (min A, min B, MEDIAN OF PER-ROUND RATIOS).
-
-    Every choice here is forced by what the first version of this file measured -- 3.8us for
-    `l2norm_fwd` in one phase and 43us for the same work in another, and a chunked forward whose
-    vendored/upstream ratio wandered between 0.72 and 1.33 across consecutive measurements:
-
-    * ALTERNATE within a round. These kernels allocate their output on every call, so a burst
-      measures the caching allocator as much as the kernel, and the allocator's state depends on
-      everything timed before it. Timing A and B in separate phases compares two allocator states.
-    * The RATIO is a MEDIAN OF PAIRED RATIOS, not a ratio of aggregates. Contamination on this box
-      is common-mode and arrives in phases -- another process, an allocator fallback to
-      `cudaMalloc`, a clock excursion -- and pairing inside the round is what cancels it. A ratio of
-      two minima taken from different phases does not cancel anything, which is exactly how a
-      1.465x "regression" appeared for two copies of one kernel.
-    * The absolute times shown are MINIMA, because the contaminant is one-sided: the fastest burst
-      is the best estimate of the kernel, while an average reports how busy the box was.
-    * The burst length is CALIBRATED per kernel, so a 4us kernel is not measured three calls at a
-      time and a 5ms kernel does not cost a minute a row.
-    """
+    """Return minimum A/B timings and the median of per-round paired ratios.
+    Alternate calibrated bursts within each round to share allocator/load conditions; minima
+    estimate uncontended cost, while paired ratios reduce common-mode interference."""
     for _ in range(warmup):
         fa()
         fb()
@@ -149,16 +108,8 @@ def _restore(saved):
 
 
 def _pin_upstream():
-    """Re-pin vLLM's tree after `_restore`, bypassing the process-global idempotence guard.
-
-    `pin_fla_autotune_configs()` is idempotent by design -- it must be, because half a dozen call
-    sites invoke it before their first launch. That makes it the wrong tool here: this file
-    deliberately UNPINS upstream to measure the autotuned baseline, and a second call to the public
-    function is a no-op, so every geometry after the first would have compared a pinned vendored
-    tree against an UNPINNED upstream one. That is not a vendoring regression, it is an autotuner
-    dispatch overhead, and it showed up as a fictitious 12% win for the vendored copy in the first
-    full sweep. Pin the tree directly instead.
-    """
+    """Re-pin upstream directly after _restore.
+    The public pin function is process-global and idempotent, so it would leave later cases unpinned."""
     from isoexec.ops.gdn.gdn_sm90.gdn_batch_invariant import (
         _import_upstream,
         _pin_tree,

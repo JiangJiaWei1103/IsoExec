@@ -1,9 +1,5 @@
-"""L0: the config's JSON form and its digest.
-
-``config_json`` is the FORMAT -- the dataclasses are a typed view of it -- so what this pins is the
-exact text: sorted keys, the mixer rows' ``kind`` tags, tuples as lists. ``config_digest`` is the
-sha256 of that text. The three versioned legacy defaults have explicit compatibility
-tests below; every nondefault numerical value participates in the document.
+"""Check canonical config JSON and its SHA256 digest, including kind tags, row order, and versioned
+defaults.
 """
 
 import hashlib

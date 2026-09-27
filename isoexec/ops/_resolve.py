@@ -1,11 +1,5 @@
-"""Family-owned production implementation resolution.
-
-Architecture dispatch and kernel imports happen only when a binding is requested.
-Each family returns the shared BoundOp carrier, with implementation identity read
-from its selected package and recipe version checked against the registry.
-OpTable adds the component's validated numerical settings to that same carrier.
-Unsupported requests fail rather than selecting reference arithmetic.
-"""
+"""Resolve production implementations through their owning families when bindings are requested.
+BoundOp carries the selected implementation and registry version; unsupported requests refuse."""
 
 from __future__ import annotations
 
@@ -15,14 +9,14 @@ from functools import cache
 from types import MappingProxyType
 from typing import Any
 
-from ..core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 
 class ResolutionError(RuntimeError):
     """No implementation of an op id serves the facts it was asked for, on the live arch."""
 
 
-from ._families import FAMILIES
+from isoexec.ops._families import FAMILIES
 
 FAMILY_PACKAGES: Mapping[str, str] = MappingProxyType(
     {prefix: family.package for family in FAMILIES if not family.placement_owned for prefix in family.prefixes}
@@ -35,26 +29,20 @@ def _registry(arch: str):
     every family's ``IMPLS`` is the SELECTED package's, so a registry cached across a change of arch
     would answer for declarations the live arch never selected."""
     del arch  # the key, not an argument: `build_registry` reads ARCH through `_dispatch`
-    from ..core.registry_build import build_registry
+    from isoexec.core.registry_build import build_registry
 
     return build_registry()
 
 
 def registry():
     """The declarations of the live arch."""
-    from . import _dispatch
+    from isoexec.ops import _dispatch
 
     return _registry(_dispatch.ARCH)
 
 
 def declared_version(op: str, impl: str, *, site: str) -> int:
-    """The version ``ops/*/spec.py`` declares for ``(op, impl)``, or a refusal naming the pair.
-
-    Read from the declaration rather than restated at the resolver, for the reason
-    ``nn/_seams._declared_version`` states: an impl id this tier invented would not be refused by
-    the registry, it would reach the peer digest as a per-op DIFFERENCE at a site nobody was looking
-    at. A pair nothing declares has no twin class and no battery, so it refuses here.
-    """
+    """Return the registry version for (op, impl), refusing undeclared pairs."""
     reg = registry()
     if reg.has_op(op):
         spec = reg.get_op(op).impls.get(impl)
@@ -75,7 +63,7 @@ def kernel_package(seam: str, *, op: str, site: str) -> str:
     row names no package has no kernel here, and the caller that reached this module did so because
     the arch says one exists.
     """
-    from . import _dispatch
+    from isoexec.ops import _dispatch
 
     package = _dispatch.selected(seam)
     if package is None:
@@ -88,12 +76,7 @@ def kernel_package(seam: str, *, op: str, site: str) -> str:
 
 
 def package_module(package: str, module: str):
-    """One module of a selected kernel package, imported by the ops root this file lives under.
-
-    Anchored on ``__package__`` rather than spelled ``isoexec.ops.``: a family resolver that wrote
-    the root out would be a second statement of where this tree is, and it would be wrong first in
-    exactly the case that matters -- a vendored or renamed copy.
-    """
+    """Import a module from the selected kernel package relative to this ops root."""
     return importlib.import_module(f"{__package__}.{package}.{module}")
 
 
@@ -130,13 +113,7 @@ def resolution(
 
 
 def refuse(op: str, *, site: str, asked: Mapping[str, Any], on_offer: Any, why: str = "") -> ResolutionError:
-    """The refusal every family raises: the op, what was asked, what is on offer.
-
-    A resolver that answered with a neighbouring implementation instead would run a different
-    function over weights that do not mean what it reads them to mean -- plausible numbers, found at
-    step 300 rather than at placement. So the shape of a miss is a named refusal, and it is built
-    here so every family's reads the same.
-    """
+    """Raise the shared resolution error naming the op, requested facts and supported choices."""
     detail = f" {why}" if why else ""
     return ResolutionError(
         f"{site}: op id {op!r} has no implementation for {dict(asked)!r} on this arch (on offer: {on_offer!r}).{detail}"
@@ -144,14 +121,8 @@ def refuse(op: str, *, site: str, asked: Mapping[str, Any], on_offer: Any, why: 
 
 
 def resolve(op: str, *, site: str, **facts: Any) -> BoundOp:
-    """The implementation of ``op`` on the live arch, for ``facts``.
-
-    ``facts`` are what the family needs to SELECT -- a norm's gamma convention and its width, a
-    rope's constants, a router's mechanics -- and they are named per family in that family's
-    ``resolve.py``. They are not the record: what a component supplies and a peer compares is
-    ``BoundOp.inputs``, which ``ops/table`` keeps on its own side. A fact that selects and is
-    also recorded (``convention``) is passed twice on purpose, because it is doing two jobs.
-    """
+    """Resolve op on the live architecture using family-specific selection facts.
+    Selection facts and recorded BoundOp.inputs have separate roles; some values appear in both."""
     family = op.split(".", 1)[0]
     package = FAMILY_PACKAGES.get(family)
     if package is None:

@@ -1,13 +1,5 @@
-"""L0 (CPU): the GDN mixer's six input projections run as ONE ``mm`` over the packed weight view.
-
-``GDN.forward`` always takes the fused path (a table binds ``mm`` once, so all six sites resolve to
-the same callable -- the only case the column-independence argument applies to); the six outputs are
-column views of that one GEMM's output, and when ``gdn.core`` owns the conv nothing copies them
-before the core sees them. Bit-equality of the fused GEMM against six separate ones is the ``mm``
-region's own contract (fixed K-order, no split-K; cuBLASLt shapes admitted only bit-equal to that
-kernel) and is proven on the GPU by gate_eager_oracle / gate_vllm_engine; here the reference table's fp32
-matmul is checked the same way, which on CPU holds because the reference upcasts and rounds once per
-element.
+"""Check that GDN input projections share one packed GEMM and return column views. CPU reference
+checks complement the GPU kernel’s fixed-order arithmetic tests.
 """
 
 from __future__ import annotations
@@ -110,8 +102,7 @@ def test_in_proj_is_one_mm_over_the_packed_weight_view(conv_subsumed):
     with log:
         m(x, seq)
     gemms = [o for o in spy.up_to_core if o in ("aten.mm", "aten.matmul", "aten.addmm")]
-    assert len(gemms) == 1, spy.up_to_core  # one GEMM for all six projections, not six
-    # every column is the same function of x and its weight rows as a separate GEMM computes
+    assert len(gemms) == 1, spy.up_to_core
     off = 0
     out = ref_mm(x, torch.cat([getattr(m, r) for r in ROLES], dim=0))
     for r in ROLES:
@@ -131,7 +122,7 @@ def test_subsumed_conv_hands_the_core_adjacent_views_of_one_buffer():
     with log:
         m(x, seq)
     moved = [o for o in spy.in_proj_to_core if o in ("aten.cat", "aten.copy_", "aten.clone", "aten.contiguous")]
-    assert moved == [], spy.in_proj_to_core  # pure views between the GEMM and the core
+    assert moved == [], spy.in_proj_to_core
     q, k, v, alpha, beta = spy.args
     base = q.untyped_storage().data_ptr()
     assert all(t.untyped_storage().data_ptr() == base for t in (k, v, alpha, beta))
@@ -146,7 +137,7 @@ def test_subsumed_conv_hands_the_core_adjacent_views_of_one_buffer():
     assert v.shape == (T, m.hv, m.dv) and v.storage_offset() == offsets["v"]
     assert beta.shape == (T, m.hv) and beta.storage_offset() == offsets["beta"]
     assert alpha.shape == (T, m.hv) and alpha.storage_offset() == offsets["alpha"]
-    assert q.stride(0) == k.stride(0) == v.stride(0) == off  # one row of the packed GEMM output
+    assert q.stride(0) == k.stride(0) == v.stride(0) == off
 
 
 def test_a_bound_conv_short_is_cat_then_split_and_a_table_with_neither_refuses():
@@ -158,7 +149,7 @@ def test_a_bound_conv_short_is_cat_then_split_and_a_table_with_neither_refuses()
     seq = _seq(T)
     with log:
         m(x, seq)
-    assert "aten.cat" in spy.in_proj_to_core  # the trainer path builds [T, 2kd+vd] for the conv kernel
+    assert "aten.cat" in spy.in_proj_to_core
     q, _, v, _, _ = spy.args
     assert q.shape == (T, m.hk, m.dk) and v.shape == (T, m.hv, m.dv)
 

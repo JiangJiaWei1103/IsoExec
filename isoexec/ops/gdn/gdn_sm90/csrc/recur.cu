@@ -61,13 +61,8 @@ __global__ __launch_bounds__(128) void recur_kernel(const __grid_constant__ Recu
   int nwin = (end - start + W - 1) / W;
   int si = p.slot_in[seq], so = p.slot_out[seq];
 
-  // The window buffers are DYNAMIC shared memory. Declared static they are a compile error from
-  // W = 32 up: ptxas caps a kernel's static __shared__ at 48 KB on every architecture, and the two
-  // stages of a 32-token window are ~70 KB. The launcher below already opts the kernel in to SM90's
-  // larger limit and passes exactly the byte count laid out here, so this is the allocation those
-  // bytes were always meant for. Extents, types and order are those of the static declaration, so
-  // every access below touches the same bytes it did before; each stage stays 16-byte aligned, which
-  // the bulk copies require.
+  // Dynamic shared memory permits W >= 32 beyond the 48 KB static limit.
+  // The launcher opts into the larger limit; each bulk-copy stage stays 16-byte aligned.
   constexpr int KQN = (W + 1) * 256, GBN = (W + 1) * 4, VN = (W + 1) * VP, ON = W * VP;
   extern __shared__ __align__(16) char dynamic_smem[];
   auto skq = reinterpret_cast<float(*)[KQN]>(dynamic_smem);

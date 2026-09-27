@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping, NamedTuple
 
-from ..core.arch import detect_arch
-from . import Refusal
+from isoexec.core.arch import detect_arch
+from isoexec.checks import Refusal
 
 HOSTS = ("megatron", "vllm", "sglang", "fsdp", "fsdp2", "eager")
 
@@ -21,7 +21,7 @@ class Topology(NamedTuple):
     pp: int
     cp: int
     dp: int
-    #: Qualify the sequence-sharded layout separately from replicated TP execution.
+    # Qualify the sequence-sharded layout separately from replicated TP execution.
     sp: bool = False
 
     @property
@@ -43,10 +43,10 @@ def _etp_rows(host: str, arch: str, tps):
     return tuple((host, arch, tp, 1, tp, 1, 1) for tp in tps)
 
 
-#: Trainer hosts inherit numerical qualification through their eager-reference equivalence checks.
+# Trainer hosts inherit numerical qualification through their eager-reference equivalence checks.
 _EAGER_SWEEP = ("gate_tensor_parallel.py --tps 1,2,4,8", "gate_ep.py")
 
-#: Admit only placements backed by the recorded topology checks.
+# Admit only placements backed by the recorded topology checks.
 _EVIDENCE = "qualification:psc-bridges2/2026-09-17-parallelism"
 _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     # trainer PP=2 at TP=1 (C12-a01: the pipeline trainer behind a non-colocated TP=2 engine)
@@ -66,7 +66,7 @@ _CAMPAIGN_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     # the same at TP=2: TP=2 x DP=2 x EP=4, owners DP-major / TP-minor (C16-a02, colocated)
     ("vllm", "sm90", 2, 4, 1, 1, 1): (f"{_EVIDENCE}/C16",),
 }
-#: Record SP qualification separately, including equivalent expert-TP spellings.
+# Record SP qualification separately, including equivalent expert-TP spellings.
 TOPOLOGY_PROOFS_SP: Mapping[tuple, tuple[str, ...]] = {
     # vLLM TP=2 + IsoExec eager norm-SP (O-ISP2-a02): padded prefill and
     # singleton decode on both ranks at both acknowledged weight versions.
@@ -92,7 +92,7 @@ TOPOLOGY_PROOFS_SP: Mapping[tuple, tuple[str, ...]] = {
 }
 
 ADMITTED: frozenset[tuple] = frozenset(
-    # -- eager: the reference composition, swept by gate_tensor_parallel (TP) and gate_ep (EP x TP x DP) ------
+    # eager: the reference composition, swept by gate_tensor_parallel (TP) and gate_ep (EP x TP x DP)
     _rows("eager", "sm90", (1,))
     + _etp_rows("eager", "sm90", (2, 4, 8))
     + (
@@ -103,7 +103,7 @@ ADMITTED: frozenset[tuple] = frozenset(
         ("eager", "sm90", 1, 8, 1, 1, 1),
         ("eager", "sm90", 4, 8, 1, 1, 1),
     )
-    # -- megatron: gate_megatron's four lanes, smoke_worker/gate_trainer_engine at TP=4, and the
+    # megatron: gate_megatron's four lanes, smoke_worker/gate_trainer_engine at TP=4, and the
     #    35B production shape. Both etp spellings (mpu says 1, the Placement says tp at EP=1).
     + _rows("megatron", "sm90", (1, 2, 4, 8))
     + _etp_rows("megatron", "sm90", (2, 4, 8))
@@ -113,21 +113,21 @@ ADMITTED: frozenset[tuple] = frozenset(
         ("megatron", "sm90", 1, 2, 1, 1, 1),  # gate_megatron --tp 1 --ep 2
         ("megatron", "sm90", 4, 8, 1, 1, 1),  # the 35B production shape
     )
-    # -- vllm: its own expert parallelism is REFUSED at install (wrapper.install_refusals),
+    # vllm: its own expert parallelism is REFUSED at install (wrapper.install_refusals),
     #    and `_from_vllm` pins etp=1, so tp is the only axis a row can differ in.
     + _rows("vllm", "sm90", (1, 2, 4, 8))
-    # -- sglang: `_from_server_args` pins etp=1 and ep>1 is refused.
+    # sglang: `_from_server_args` pins etp=1 and ep>1 is refused.
     + _rows("sglang", "sm90", (1, 2, 4, 8))
-    # -- fsdp2: the mesh's tp axis IS the expert-tensor axis (placement_from_mesh); dp is free.
+    # fsdp2: the mesh's tp axis IS the expert-tensor axis (placement_from_mesh); dp is free.
     + _rows("fsdp2", "sm90", (1,))
     + _etp_rows("fsdp2", "sm90", (2,))
     # Classic FSDP: real DP1/DP2 storage, tied/untied and recompute proof.
     + _rows("fsdp", "sm90", (1,))
-    # -- graduated from QUALIFYING by the SkyRL + IsoExec full-distribution campaign (CAMPAIGN_PROOFS)
+    # graduated from QUALIFYING by the SkyRL + IsoExec full-distribution campaign (CAMPAIGN_PROOFS)
     + tuple(_CAMPAIGN_PROOFS)
 )
 
-#: Which gate proved each row. Every ADMITTED row has an entry; a row with no gate is not admitted.
+# Which gate proved each row. Every ADMITTED row has an entry; a row with no gate is not admitted.
 TOPOLOGY_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     ("eager", "sm90", 1, 1, 1, 1, 1): ("gate_eager_oracle.py", "endurance.py"),
     **{row: _EAGER_SWEEP[:1] for row in _etp_rows("eager", "sm90", (2, 4, 8))},
@@ -310,10 +310,10 @@ def _nearest(envelope: tuple) -> tuple | None:
     return min(same_host, key=lambda row: (sum(a != b for a, b in zip(row[2:], envelope[2:])), row))
 
 
-#: Envelopes proved WITH trainer sequence parallelism: exactly the rows of :data:`TOPOLOGY_PROOFS_SP`.
+# Envelopes proved WITH trainer sequence parallelism: exactly the rows of :data:`TOPOLOGY_PROOFS_SP`.
 ADMITTED_SP: frozenset[tuple] = frozenset(TOPOLOGY_PROOFS_SP)
 
-#: Permit these experimental placements only with the explicit topology-qualification flag.
+# Permit these experimental placements only with the explicit topology-qualification flag.
 _CAMPAIGN = "test_examples/parallelism (SkyRL + IsoExec full-distribution campaign, Bridges-2)"
 QUALIFYING: Mapping[tuple, str] = {
     # Local Qwen3.5-35B sanity run only; this row has no production admission.
@@ -327,8 +327,8 @@ QUALIFYING: Mapping[tuple, str] = {
     ("megatron", "sm90", 2, 1, 2, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
     ("megatron", "sm90", 2, 1, 1, 2, 2, True): f"{_CAMPAIGN} composite C8 (TP=2 + SP x PP=2 x CP=2)",
 }
-#: The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
-#: hands to :func:`check_topology` as ``qualifying=True``.
+# The declared switch a HOST reads (never this module: ``checks/`` does not read the environment) and
+# hands to :func:`check_topology` as ``qualifying=True``.
 QUALIFYING_ENV = "ISOEXEC_TOPOLOGY_QUALIFYING"
 _QUALIFYING_NOTED: set[tuple] = set()
 

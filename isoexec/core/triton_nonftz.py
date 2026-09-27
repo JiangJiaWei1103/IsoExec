@@ -1,10 +1,5 @@
-"""Non-FTZ Triton primitives: replacements for the libdevice calls that flush subnormals to zero.
-
-Triton links libdevice with ``__CUDA_FTZ`` set, so ``libdevice.div_rn``, ``log1p`` and ``rsqrt``
-flush subnormals where ATen does not, and ``libdevice.sqrt`` is not correctly rounded even on
-ordinary normal inputs; ``libdevice.exp``, ``fma_rn`` and the arithmetic operators are safe. Op
-folders import this as ``from ...core.triton_nonftz import ...``; it imports nothing from the isoexec
-tree and stays out of ``core/__init__`` so a bare ``import isoexec.core`` never pulls in triton.
+"""Triton primitives that preserve subnormals and required rounding where libdevice does not. Kept
+out of core package initialization to avoid importing Triton eagerly.
 """
 
 from __future__ import annotations
@@ -19,12 +14,8 @@ except ImportError:  # pragma: no cover
     HAVE_TRITON = False
 
 
-# Smallest positive NORMAL fp32. Below this, values are subnormal and FTZ applies -- so this is the
-# bound an ``rsqrt`` argument has to clear. ``libdevice.rsqrt`` matches ATen on normal inputs but
-# flushes subnormal ones to ``inf``, and there is no known exact replacement: ``div_rn(1, sqrt(x))``
-# double-rounds and differs from ATen's single-rounded ``rsqrtf``. The answer is to bound the
-# argument rather than replace the op, which for an L2/RMS norm costs nothing -- a row's sum of
-# squares is subnormal only if the whole row is below ~1e-19.
+# rsqrt flushes subnormal inputs; clamp to the smallest normal fp32 value. Replacing it with 1 /
+# sqrt(x) would double-round.
 SMALLEST_NORMAL_F32 = 1.17549435e-38
 # 2**-24: below this, log1p(x) == x after fp32 rounding (the x^2/2 term cannot reach the mantissa).
 _LOG1P_LINEAR_BELOW = 5.9604645e-8
@@ -57,11 +48,8 @@ if HAVE_TRITON:
 
     @triton.jit
     def log1p(x):
-        """fp32 ``log1p(x)``, subnormal-preserving. Replaces ``libdevice.log1p``.
-
-        For ``|x| < 2**-24`` the exact series rounds to ``x`` in fp32, so the subnormal and
-        tiny-normal range is answered without reaching the FTZ'd libdevice call. Softplus is then
-        ``tl.where(x > 20.0, x, log1p(libdevice.exp(x)))`` using this log1p.
+        """Compute fp32 log1p without flushing subnormals. For |x| < 2**-24, the correctly rounded
+        result is x.
         """
         return tl.where(tl.abs(x) < _LOG1P_LINEAR_BELOW_TL, x, libdevice.log1p(x))
 

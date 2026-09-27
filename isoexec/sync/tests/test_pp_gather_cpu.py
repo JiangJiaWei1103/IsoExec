@@ -1,13 +1,5 @@
-"""Pipeline schedules and byte-preserving per-recipient cuts (CPU, gloo).
-
-THE THIRTEEN CASES SHARE ONE 4-RANK WORLD. Each one used to spawn its own, so thirteen cases cost
-fifty-two cold ``torch`` imports to run one test function's worth of arithmetic. The world is built
-once in a module-scoped fixture and the workers walk the case list inside it; every case still runs
-in a real distributed group against real gloo collectives.
-
-A case that fails leaves the ranks out of step -- one has returned from a collective the others are
-still inside -- so the workers agree after every case and stop together, rather than reporting a
-cascade of timeouts that buries the first failure.
+"""Check byte-preserving pipeline cuts with a shared four-rank gloo group. Workers synchronize
+failures between cases to avoid cascading timeouts.
 """
 
 import time
@@ -73,9 +65,7 @@ def test_pipeline_peers_that_cut_for_one_destination_agree():
 
 
 def test_pipeline_peers_that_cut_for_different_engine_tp_ranks_refuse():
-    """Trainer TP1 x PP2 against an engine TP2 under the local layout: global ranks 0 and 1 are
-    pipeline peers and pair with engine TP ranks 0 and 1. Stage 0 cut for rank 0 must not be forwarded
-    to engine rank 1 -- the digest would match and the weights would be wrong."""
+    """Reject forwarding a pipeline shard cut for another engine TP rank."""
     peers = [destination_identity(_dst(2, 0)), destination_identity(_dst(2, 1))]
     with pytest.raises(ShardError, match="different destination ranks"):
         agreed_destination(peers)

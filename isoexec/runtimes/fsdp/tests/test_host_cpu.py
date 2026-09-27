@@ -4,10 +4,7 @@ import torch
 from isoexec.runtimes.fsdp.host import FsdpInstallError, _build_fsdp_model, _StageCall, _TiedStages
 from isoexec.runtimes.sharded import ShardedHostError
 
-#: ``component_model=None`` is deliberate in the three refusal cases below and is the whole point of
-#: them: the host takes the model as a required keyword now, and these prove the storage-option
-#: refusals fire before anything reads it. A call that reached the model would raise an
-#: AttributeError on ``None`` rather than the install error each case names.
+# None models verify storage-option refusals occur before any model access.
 NO_MODEL = dict(leaves=8, weights=None, device=None, component_model=None)
 
 
@@ -28,7 +25,7 @@ def test_retained_groups_refuse_before_model_or_mesh_access(reshard):
 
 
 class _Head(torch.nn.Module):
-    """A stand-in for ``nn.LMHead`` under a tie: the SAME Parameter, and ``head_output`` as the call
+    """A stand-in for ``nn.LMHead`` under a tie: the same Parameter, and ``head_output`` as the call
     the stage makes (the component's own method, not its ``forward``, which would trim and cast)."""
 
     def __init__(self, weight):

@@ -11,7 +11,7 @@ class UnboundOpError(KeyError):
     """A module's op id has no binding in the table (and is not subsumed by a neighbour)."""
 
 
-from ...core.bindings import (
+from isoexec.core.bindings import (
     ALL_GATHER,
     CP_GATHER,
     MM,
@@ -26,15 +26,10 @@ from ...core.bindings import (
 class OpBinding:
     fn: Callable[..., Any]
     impl_id: str
-    #: The OTHER ops this one callable computes at this site, each mapped to the impl id whose bits
-    #: it computes for that op. A mapping rather than a list of ids because the impl is the part a
-    #: reader cannot derive: the engine's fused GDN core computes the conv, and WHICH conv it
-    #: computes is what decides the twin class the digest records for ``conv.short``. Per site, not
-    #: per declaration, because the same kernels fold differently on the two hosts.
+    # Other operations computed by this callable, mapped to their implementation IDs at this
+    # site.
     owns: Mapping[str, str] = field(default_factory=dict)
-    #: The caller-supplied inputs the impl declares, PLUS whatever report material the host wants in
-    #: its identity record. The digest reads only the declared keys, so the extras cost nothing.
-    #: The name stays ``pins`` while the host tables still carry both.
+    # Caller inputs plus diagnostic pins; the digest uses only declared input keys.
     pins: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -81,7 +76,7 @@ class OpTable:
 
     def describe(self) -> dict[str, dict[str, Any]]:
         """Describe the binding and its registered equivalence class; no digest inputs change."""
-        from ...core.registry_build import build_registry
+        from isoexec.core.registry_build import build_registry
 
         registry = build_registry(strict=True)
         out = {}
@@ -122,7 +117,7 @@ __all__ = [
 
 def reference_table(*, conventions=None, leaves=None, leaf_dtype=None, selectors=None):
     """Adapt production reference bindings to the independent incumbent's flat table."""
-    from ...ops.reference import ReferencePlan, reference_bindings
+    from isoexec.ops.reference import ReferencePlan, reference_bindings
 
     bound = reference_bindings(ReferencePlan(dict(conventions or {}), leaves, leaf_dtype, dict(selectors or {})))
     return OpTable(

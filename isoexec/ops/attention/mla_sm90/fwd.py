@@ -16,7 +16,7 @@ import torch
 
 from isoexec.ops.build_cache import sm90_build_dir
 
-from .spec import PAGE
+from isoexec.ops.attention.mla_sm90.spec import PAGE
 
 __all__ = ["MlaSm90Plan", "mla_sm90_fwd", "mla_sm90_plan", "mla_sm90_fwd_selfcheck", "PROFILES", "SEG_TABLE",
            "EXEC_OVERRIDE_VARIANTS", "profile_digest", "seg_table_digest", "seg_tokens_for"]

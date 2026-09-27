@@ -1,10 +1,4 @@
-"""L0 (CPU) -- check 3: the toolchain fingerprint and the switch list.
-
-The switch list is ``core/flags.NUMERICS_SWITCHES``, which is derived from the READS (see
-``test_numerics_switches_cpu.py``). What this module still pins is the relationship to the older,
-hand-maintained ``core/flags.FLAGS`` table: every flag ``FLAGS`` classifies FUNCTION and two-sided
-must be a compared switch, so the two tables cannot say different things about the same name.
-"""
+"""Check toolchain fingerprints and agreement between flag classifications and compared switches."""
 
 from __future__ import annotations
 
@@ -26,8 +20,6 @@ def _two_sided_function_flags() -> set:
 
 
 def test_every_two_sided_function_flag_is_a_process_switch():
-    # `A - B == set()` holds when A is empty, so the subject is asserted to exist first: a FLAGS
-    # re-spelling that stops matching FUNCTION/both would otherwise leave this green forever.
     assert _two_sided_function_flags(), "no flag classifies as FUNCTION/both; this proof has no subject"
     missing = sorted(_two_sided_function_flags() - set(PROCESS_SWITCHES))
     assert not missing, f"flags.py classifies these FUNCTION/both and toolchain.py never reports them: {missing}"
@@ -91,10 +83,7 @@ def test_the_sglang_submap_appears_only_for_the_sglang_host():
 
 
 def test_aten_overrides_reports_the_live_library_not_the_deployment_flag(monkeypatch):
-    """M7-S4. ``enable_deterministic_inference`` says what the deployment ASKED for; the field says
-    which library owns ``aten::mm`` in THIS process. They differ on the one host that sets the flag:
-    the SGLang host runs deterministic mode and REFUSES SGLang's aten library so the pinned trainer
-    kernels keep the op. The declaration is used only where there is no library to ask."""
+    """Report the active aten override; deterministic deployment flags alone do not identify it."""
     import sys
     from types import SimpleNamespace
 
@@ -102,9 +91,7 @@ def test_aten_overrides_reports_the_live_library_not_the_deployment_flag(monkeyp
         _SGLANG_BI_MODULE,
     )
 
-    # A COMPLETE stub: `_sglang_switches` reads every ServerArgs field by name (no defaulted
-    # getattr, so a rename raises instead of silently reporting None), and the fingerprint builds
-    # the sglang sub-map on this host.
+    # The stub provides every directly read ServerArgs field.
     sa = SimpleNamespace(
         enable_deterministic_inference=True,
         rl_on_policy_target="fsdp",

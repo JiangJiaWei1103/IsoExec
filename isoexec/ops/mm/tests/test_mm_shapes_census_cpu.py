@@ -1,11 +1,5 @@
-"""CPU proofs that the GEMM census a checkpoint gets is ITS OWN model folder's.
-
-`census_for` named `models.qwen3_5_35b_a3b.profile.gemm_census` outright until M6.4, so every
-checkpoint was censused against the Qwen3.5 folder's site list: a MiMo run's coverage banner
-reported hit/miss against sites MiMo does not have, and `mm_cublaslt._admit_shapes` derived its
-probe list from them. That is the regression these tests hold shut, from both ends -- the resolved
-behaviour, and the source of `mm_shapes.py`, which must name no model folder at all.
-"""
+"""Require each checkpoint's GEMM census to come from its own model folder.
+The generic census module must not hard-code a model profile."""
 
 from __future__ import annotations
 

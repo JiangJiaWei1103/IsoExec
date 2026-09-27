@@ -1,22 +1,5 @@
-"""PROOF 3 (L0, CPU): ``nn.MoE.apply_placement`` derives the expert placement the sharder derives.
-
-The component now owns what ``runtimes/parallel.py::_set_expert_ranges`` and
-``_prune_unheld_experts`` do today: which contiguous range of global expert ids this rank owns, and
-which expert submodules survive on it. This file pins the two against each other across the expert
-grid -- ``ep>1`` (the expert-MODEL split), ``etp>1`` (the expert-TENSOR split) and ``ep=1`` -- and
-checks the three things a shape assertion alone would not:
-
-* the same ``ep_range``;
-* the same surviving expert set IN THE SAME ORDER, under the same GLOBAL keys. The combine folds a
-  token's ``k`` terms in ascending global expert id (``ops/moe/spec.py::COMBINE_ORDER``), and the
-  stacked operand's row order is the ``ModuleList``'s, so a survivor set that was re-keyed ``0..n-1``
-  would have identical shapes and a different fold;
-* the same local shapes, which stay the GENERIC sharder's arithmetic on both sides -- the point is
-  that ``shard_plan`` over the component's inventory and over ``moe_vocabulary`` are the same plan,
-  tensor for tensor, so moving the declaration into the module changed no storage decision.
-
-It lives under ``runtimes/`` rather than ``nn/`` because it is a comparison ACROSS the tier edge and
-``nn -> runtimes`` is forbidden (``checks/lint.py``). The side that may import both is this one.
+"""Compare expert ranges, surviving global keys and local shard shapes across component and
+incumbent placement. Ascending expert order must survive pruning.
 """
 
 from __future__ import annotations
@@ -38,7 +21,7 @@ from isoexec.tests.incumbent import table as incumbent_table
 #: EP=1 and 1 at EP>1, so these rows are the whole two-dimensional space the schema admits.
 GRIDS = [(1, 1), (2, 1), (4, 1), (8, 1), (1, 2), (1, 4), (1, 8)]
 
-#: The rows where the expert TENSOR split is on -- the half of the grid that needs a seam.
+#: The rows where the expert tensor split is on -- the half of the grid that needs a seam.
 ETP_GRIDS = [(ep, tp) for ep, tp in GRIDS if ep == 1 and tp > 1]
 
 
@@ -55,7 +38,7 @@ def _incumbent(mlp, placement):
 
 
 def _component(mlp, placement):
-    """The component's answer, with parameter STORAGE still localized by the generic sharder."""
+    """The component's answer, with parameter storage still localized by the generic sharder."""
     moe = F.component(mlp)
     moe.apply_placement(placement, site=F.SITE, op_table=ImplementationTable(mode='reference'))
     plan = P.shard_plan(F.config(mlp), placement, table=dict(inventory(moe, prefix=F.SITE).tensors))
@@ -83,9 +66,9 @@ def test_the_expert_range_the_survivors_and_their_shapes_agree(ep, tp):
 
 @pytest.mark.parametrize(("ep", "tp"), GRIDS)
 def test_the_shard_plan_is_the_same_over_the_inventory_and_over_the_vocabulary(ep, tp):
-    """Local SHAPES stay the generic sharder's arithmetic: same plan from either declaration.
+    """Local shapes stay the generic sharder's arithmetic: same plan from either declaration.
 
-    Run on an UNPLACED component, so the comparison is against the full global vocabulary at every
+    Run on an unplaced component, so the comparison is against the full global vocabulary at every
     degree -- including the ETP rows, where the seam refusal below stops ``apply_placement`` before
     it could localize anything.
     """
@@ -130,12 +113,8 @@ def test_the_survivors_keep_their_global_ids_in_ascending_order():
 
 @pytest.mark.parametrize(("ep", "tp"), ETP_GRIDS)
 def test_both_tiers_refuse_a_reference_binding_that_exposes_no_expert_seam(ep, tp):
-    """At ETP>1 the expert fc2's K is split, so a binding with no ``n_leaves`` seam would silently
-    run the TP=1 reduction over a fraction of the contraction. Both tiers refuse, by the same name.
-
-    The incumbent half calls ``make_expert_reduce`` rather than the whole ``sharded_op_table``,
-    because the table-wide walk refuses at the stack's ``logprobs.log_softmax`` group seam first --
-    a real refusal, but about another op, and this case is about the expert one.
+    """Reject ETP expert bindings lacking n_leaves. Test the expert wrapper directly so unrelated
+    head seams cannot mask the refusal.
     """
     mlp = F.spec(shared_intermediate=0)
     placement = F.placement(tp, 0, ep=ep)
@@ -160,7 +139,7 @@ def test_both_tiers_refuse_a_shared_expert_that_cannot_take_its_fc2_tree(ep, tp)
 
 
 def test_apply_placement_refuses_re_entry():
-    """The transform is applied ONCE. A second pass would prune an already-pruned expert set."""
+    """The transform is applied once. A second pass would prune an already-pruned expert set."""
     moe = F.component(F.spec(shared_intermediate=0))
     moe.apply_placement(F.placement(ep=2, ep_rank=1), site=F.SITE, op_table=ImplementationTable(mode='reference'))
     with pytest.raises(PlacementError, match="already ran"):

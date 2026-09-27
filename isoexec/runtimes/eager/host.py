@@ -11,8 +11,8 @@ from typing import Mapping
 import torch
 from torch import nn
 
-from ...schema import ModelConfig
-from ..trainer_installs import _INSTALLED, pik_leaves
+from isoexec.schema import ModelConfig
+from isoexec.runtimes.trainer_installs import _INSTALLED, pik_leaves
 
 
 def _build_eager_model(
@@ -27,20 +27,14 @@ def _build_eager_model(
     component_model: nn.Module,
     op_table=None,
 ) -> nn.Module:
-    """Place and load the model at the trivial placement, against the installed trainer kernels.
-
-    ``component_model`` is the model: an UNPLACED, meta-constructed ``isoexec.nn`` tree a model
-    folder ships. ``cfg`` beside it is the CARRIER ``ModelConfig``, which is what the published
-    precision variant resolves against.
-
-    Process-wide kernels must already be installed. The build's OpTable selects
-    bindings for each component, which retains the callable and its identity.
-    Reference arithmetic requires an explicitly supplied reference table.
+    """Place and load an unplaced meta component model at the trivial placement. ``cfg`` supplies
+    schema metadata for published precision; process-wide kernels must already be installed, or
+    the caller must supply an explicit reference table.
     """
     if not _INSTALLED:
         raise RuntimeError("call install_trainer_kernels(model_path) before _build_eager_model")
-    from ...checks.config import config_snapshot as _snapshot
-    from ..parallel import shard_component, trivial_placement
+    from isoexec.checks.config import config_snapshot as _snapshot
+    from isoexec.runtimes.parallel import shard_component, trivial_placement
 
     # Before `shard_component` places the tree: placement prunes what other EP ranks own.
     config_snapshot = _snapshot(component_model)
@@ -55,9 +49,9 @@ def _build_eager_model(
     )
     model.load_report = model.shard_report
     # Attach checks after placement: `nn.place` has resolved every slot on the tree by now.
-    from ...checks.handshake import attach, state_for
-    from ...models import precision_for
-    from ...models.precision import DEFAULT_VARIANT
+    from isoexec.checks.handshake import attach, state_for
+    from isoexec.models import precision_for
+    from isoexec.models.precision import DEFAULT_VARIANT
 
     variant = precision_variant or DEFAULT_VARIANT
     if checks:

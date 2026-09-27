@@ -1,15 +1,5 @@
-"""The plain-torch REFERENCE of ``embed.lookup``: the token embedding gather.
-
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
-and no runtime import. It is NOT bitwise with the kernel beside it (``ops/embed/eager.py``) and must never be able
-to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what an explicit reference OpTable binds.
-
-``F.embedding`` on the logical ``lm.embed.weight`` sub-tensor. Under TP the host's ``shard()``
-replaces it with the vocab-parallel gather plus a ``collectives.tree_all_reduce`` of the masked
-partials: each row has exactly one non-zero addend, so the reduction is order-free and the result
-equals the TP=1 gather bitwise.
-"""
+"""Plain-torch embedding reference over the logical vocabulary weight.
+Tensor-parallel gathering has one nonzero partial per row and preserves the single-rank result."""
 
 from __future__ import annotations
 
@@ -18,10 +8,10 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ...core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
-    from ..reference import ReferencePlan
+    from isoexec.ops.reference import ReferencePlan
 
 
 def ref_embed_lookup(ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:

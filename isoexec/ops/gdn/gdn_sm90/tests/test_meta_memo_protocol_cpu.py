@@ -1,21 +1,5 @@
-"""The key protocol both per-forward GDN memos obey, asked of each of them once.
-
-``packed_meta_cache`` (the host reads of the packed cu-seqlens vector) and ``gdn_cpr``'s
-``sequence_metadata`` (the chunked plan built from it) are different caches over the same tensor,
-and they were written with the same key: ``(id(cu), cu._version)``, with the entry holding a STRONG
-reference so the ``id`` half cannot be recycled under it. Each memo's own file asserted that
-protocol separately -- nine claims, several under the same test name in two files -- so a rule that
-was fixed in one and not the other would read as two green files.
-
-WHY THE KEY IS BOTH HALVES. ``id`` alone collides the moment CPython reuses the address of a freed
-tensor, and a stale plan is a wrong chunk layout rather than a slow one. ``_version`` alone is
-shared across views and bases, so two distinct tensors at version 0 would answer for each other.
-The strong reference is what makes the first half safe, and torch's shared version counter is what
-makes a write through a VIEW invalidate the entry keyed on the base.
-
-Each memo's own file keeps what is its own: what it computes, what its census counts, how many
-reads a thirty-layer forward pays.
-"""
+"""Shared protocol tests for packed_meta_cache and sequence_metadata.
+Keys combine tensor identity and version with a strong reference; writes through aliases must invalidate entries."""
 
 from __future__ import annotations
 

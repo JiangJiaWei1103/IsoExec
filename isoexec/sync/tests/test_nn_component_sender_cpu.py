@@ -1,29 +1,5 @@
-"""PROOF (L0, CPU): the weight-sync SENDER ships the same stream from either model tier.
-
-``sync/weights.py`` has two halves. The receiving half -- ``local_weights``, ``load_weights`` --
-reads ``shard_plan`` and ``ties_for(model.cfg)``, and both tiers answer those already: the plan is
-an attribute of any sharded model and ``tied_head`` is a field of a ``ModelConfig`` and of a model
-folder's family config alike. The SENDING half planned its destination by folding ``model.cfg`` as
-a ``ModelConfig``, which is the one thing an ``isoexec.nn`` model's ``cfg`` is not, so a
-component-tier trainer could receive a resync and never send one.
-
-This file runs both senders over the same checkpoint bytes and subtracts them:
-
-1. ``resharded_metadata`` -- the analytic advertisement a worker makes BEFORE it opens the stream
-   (``megatron_worker.get_weight_metadata``), compared name for name, dtype for dtype, LOCAL shape
-   for LOCAL shape, over a destination matrix that moves TP, ETP and EP.
-2. ``extract_weights`` -- the stream itself, compared as INTEGERS. A destination plan that agreed
-   about shapes and disagreed about RANGES would pass (1) and fail here, which is exactly the
-   failure mode a resync produces: a model that trains.
-3. The advertisement against the stream, per tier. A metadata half that had not been ported would
-   agree with nothing.
-4. The destination plan after a PIPELINE CUT. It is planned over the WHOLE model on purpose --
-   ``sync/pp_gather`` slices names this stage never held -- and a component tier that answered from
-   its placed, cut tree would silently stop slicing the other stages' tensors.
-
-The arch is pinned to the reference for the reason every other nn parity file pins it: the tiny
-geometry has no sm90 kernel at width 32, and the subject here is the SENDER, which resolves nothing
-through either arm's kernels.
+"""Compare component and incumbent weight senders across TP/ETP/EP layouts. Check metadata, tensor
+bytes, and whole-model destination plans after pipeline cuts.
 """
 
 from __future__ import annotations
@@ -45,7 +21,7 @@ from isoexec.schema import Axis, Placement, PlacementSpec
 from isoexec.sync import weights as S
 from isoexec.tests.incumbent import shard as incumbent_shard
 
-#: A handle sentinel. These cases never run a collective; a placement only has to CARRY a group.
+# A handle sentinel. These cases never run a collective; a placement only has to CARRY a group.
 GROUP = object()
 
 
@@ -116,7 +92,7 @@ def bits(t: torch.Tensor) -> torch.Tensor:
     return t.detach().contiguous().view(view)
 
 
-#: ``(label, PlacementSpec, dst_rank, dst_ep_rank)``: the destinations a colocated resync cuts for.
+# ``(label, PlacementSpec, dst_rank, dst_ep_rank)``: the destinations a colocated resync cuts for.
 DESTINATIONS = [
     ("tp1", PlacementSpec(1, 1, 1, 8, side="engine", etp=1), 0, 0),
     ("tp2r0", PlacementSpec(2, 1, 1, 8, side="engine", etp=2), 0, 0),
@@ -189,14 +165,11 @@ def test_the_comparison_is_not_vacuous(senders):
 
 
 def test_the_destination_plan_covers_the_whole_model_after_a_pipeline_cut(cfg, weights):
-    """The plan is the WHOLE model's, on both tiers, and a pipeline cut must not narrow it.
-
-    ``sync/pp_gather.pipeline_gathered_weights`` broadcasts every stage's tensors through ONE
-    destination plan and slices ``if name in dst_plan``: a stage that planned only its own rows
-    would hand the receiver whole tensors where it owed shards, silently.
+    """Pipeline gathers need destination shards for every stage, including tensors not held
+    locally.
     """
     place = _source_placement()
-    rows = P.StageRows(range(0, 1), True, False)  # the first stage alone: no head, no final norm
+    rows = P.StageRows(range(0, 1), True, False)
     spec = PlacementSpec(2, 1, 1, 8, side="engine", etp=2)
 
     stack = build_unified_model(cfg, reference_table())

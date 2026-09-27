@@ -6,16 +6,16 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Mapping
 
-from . import Refusal
-from .toolchain import check_toolchain
-from .topology import Topology
-from .weights import is_newer
+from isoexec.checks import Refusal
+from isoexec.checks.toolchain import check_toolchain
+from isoexec.checks.topology import Topology
+from isoexec.checks.weights import is_newer
 
 # Version 7 compares site-specific, versioned bindings and complete pipeline coverage.
 SCHEMA_VERSION = "7"
 
-#: The attribute :func:`attach` writes. One name, so a host that forgot to attach fails loudly at
-#: the handshake rather than handshaking with defaults.
+# The attribute :func:`attach` writes. One name, so a host that forgot to attach fails loudly at
+# the handshake rather than handshaking with defaults.
 STATE_ATTR = "_isoexec_checks"
 
 
@@ -33,23 +33,23 @@ class CheckState:
     precision: dict = field(default_factory=dict)
     weights: str | None = None
     weight_version: str = "0"
-    #: Record install-time counters so probes cannot count as real model engagement.
+    # Record install-time counters so probes cannot count as real model engagement.
     engagement_floor: dict = field(default_factory=dict)
-    #: The receipt of the last engagement check, so a gate can print what it judged.
+    # The receipt of the last engagement check, so a gate can print what it judged.
     engagement: dict = field(default_factory=dict)
-    #: Whole-model numerical and precision breakdowns, including every PP stage.
+    # Whole-model numerical and precision breakdowns, including every PP stage.
     per_op: dict = field(default_factory=dict)
     per_op_precision: dict = field(default_factory=dict)
     per_site: dict = field(default_factory=dict)
-    #: Check engagement only for operators this model configuration can actually reach.
+    # Check engagement only for operators this model configuration can actually reach.
     reached: frozenset = frozenset()
-    #: Host-owned live capture census, read only when a receipt is requested.
+    # Host-owned live capture census, read only when a receipt is requested.
     capture_facts: Callable[[], dict] | None = None
     peer_handshake: dict = field(default_factory=dict)
     coverage: dict = field(default_factory=dict)
 
 
-#: Keep the installed model accessible to receiver callbacks in the same worker.
+# Keep the installed model accessible to receiver callbacks in the same worker.
 _PROCESS_MODEL: list = []
 
 
@@ -72,8 +72,8 @@ def _complete_execution(model, config, records, precision, placement, topology):
     Only records (plain data) cross the communicator. Local engagement remains
     local; a remote stage's counters cannot witness this rank's execution.
     """
-    from .execution import _digest
-    from ..nn.inspect import verify_placed
+    from isoexec.checks.execution import _digest
+    from isoexec.nn.inspect import verify_placed
 
     local = {
         "rank": 0,
@@ -147,21 +147,21 @@ def state_for(
     reached: "Collection[str] | None" = None,
 ) -> CheckState:
     """Validate actual bindings and record complete model execution before admission."""
-    from ..core.registry_build import build_registry
-    from .execution import (
+    from isoexec.core.registry_build import build_registry
+    from isoexec.checks.execution import (
         check_inputs,
         execution_digest,
         per_op_digests,
         per_op_precision_digests,
         per_site_digests,
     )
-    from .toolchain import toolchain_fingerprint
-    from .topology import check_topology, execution_topology
+    from isoexec.checks.toolchain import toolchain_fingerprint
+    from isoexec.checks.topology import check_topology, execution_topology
 
     registry = build_registry() if registry is None else registry
-    from .config import ConfigSnapshot
-    from .execution import records_from_tree
-    from .toolchain import require_native_rmsnorm_toolchain
+    from isoexec.checks.config import ConfigSnapshot
+    from isoexec.checks.execution import records_from_tree
+    from isoexec.checks.toolchain import require_native_rmsnorm_toolchain
 
     if model is None:
         raise Refusal("state_for.model: a placed model is required")
@@ -184,7 +184,7 @@ def state_for(
     complete_records, complete_precision, coverage = _complete_execution(
         model, config, records, precision, placement, topology
     )
-    from .engagement import baseline
+    from isoexec.checks.engagement import baseline
 
     state = CheckState(
         host=host,
@@ -206,8 +206,8 @@ def state_for(
         reached=frozenset(record.op for record in records) if reached is None else frozenset(reached),
         coverage=coverage,
     )
-    from ..nn.component import Component
-    from ..nn.inspect import executed_modules
+    from isoexec.nn.component import Component
+    from isoexec.nn.inspect import executed_modules
 
     for _, component in executed_modules(model):
         if isinstance(component, Component):
@@ -231,7 +231,7 @@ def check_engagement(model: Any, source: Any, *, side: str, scores_requested: bo
 
     ``source`` is the local record list read from the placed component tree.
     """
-    from .engagement import check_engagement as _check
+    from isoexec.checks.engagement import check_engagement as _check
 
     state = state_of(model)
     reached = state.reached
@@ -316,7 +316,7 @@ def _peer_field(peer: Mapping[str, Any], *path: str) -> Any:
 
 def _execution_detail(ours: Mapping[str, Any], peer: Mapping[str, Any]) -> str:
     """The two-sentence diagnosis that rides beside every execution refusal: which ops, and where."""
-    from .execution import diff_per_op, diff_per_site
+    from isoexec.checks.execution import diff_per_op, diff_per_site
 
     return "; ".join(
         (
@@ -401,9 +401,7 @@ def compare(local: Any, peer: Any) -> dict:
     return {
         "PASS": True,
         "hosts": [local_state.host, peer_state.host],
-        # Which rule each direction compared under, and -- when the two sides hold different stretches
-        # of a pipelined model -- the ops the comparison did not cover. A receipt that said only PASS
-        # would read the same for a pair that compared everything and a pair that compared a third.
+        # Record the comparison rule and uncovered operations for each direction.
         "execution": [here["execution"], there["execution"]],
         "digests": {
             "config": local_msg["digests"]["config"],

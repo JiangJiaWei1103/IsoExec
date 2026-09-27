@@ -19,8 +19,8 @@
 import numpy as np
 import torch
 
-from ._compat import tl, triton
-from ._compat import NULL_BLOCK_ID, PAD_SLOT_ID
+from isoexec.ops.gdn.conv_sm90.vendored._compat import tl, triton
+from isoexec.ops.gdn.conv_sm90.vendored._compat import NULL_BLOCK_ID, PAD_SLOT_ID
 
 
 @triton.jit()

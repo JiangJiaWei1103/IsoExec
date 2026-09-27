@@ -1,9 +1,5 @@
-"""L0 (CPU): the SGLang host's install-time refusals (A7 / A8 / A25 / A30 / A31 / A36 / prefix caching /
-chunked prefill / capture / unresolved ``auto``s), the RunConfig derivation, and the closed loop that the
-deployment ``entry._engine_kwargs_for_model`` builds is exactly the one those refusals admit.
-
-Namespace-shaped ``ServerArgs`` -- sglang is never imported. The gate (``gate_sglang_engine.py``) runs the
-same probes against a LIVE ``ServerArgs``, which is what proves the field names are still SGLang's.
+"""Check SGLang deployment refusals and kwargs against namespace-shaped ServerArgs. Live engine
+gates separately verify upstream field names.
 """
 
 import json
@@ -89,13 +85,8 @@ def _rc(**over):
 
 
 def test_rl_on_policy_target_must_be_unset(tmp_path):
-    """S3: the flag is refused at ANY value, and the deployment this host publishes does not set it.
-
-    ``use_log_softmax_logprob = rl_on_policy_target is not None`` (sglang sampler.py:100) is what routes
-    the sampled logprobs through ``log_softmax(logits.bfloat16().div(T).bfloat16())`` (:186-193) instead
-    of the contract's fp32 divide (:220) + rowinv ``log_softmax`` (:230-234). At temperature 1.0 with a
-    greedy request the branch is not even reached, which is why the difference is invisible to a
-    temperature-1 gate and the refusal has to carry it.
+    """Reject every non-None setting because it selects bf16 temperature arithmetic instead of the
+    contracted fp32 divide and rowinv log-softmax.
     """
     from isoexec.runtimes.sglang import entry
 
@@ -119,7 +110,7 @@ def test_max_running_requests_is_pinned_and_a_caller_can_override_it(tmp_path):
     assert default["max_running_requests"] == entry.MAX_RUNNING_REQUESTS_DEFAULT
     named = entry._engine_kwargs_for_model({"max_running_requests": 8}, _cfg_stub(True), str(tmp_path))
     assert named["max_running_requests"] == 8
-    # the padding posture is NOT a setdefault: a caller may not turn it back on
+    # the padding posture is not a setdefault: a caller may not turn it back on
     assert (
         entry._engine_kwargs_for_model({"disable_cuda_graph_padding": False}, _cfg_stub(True), str(tmp_path))[
             "disable_cuda_graph_padding"
@@ -131,7 +122,7 @@ def test_max_running_requests_is_pinned_and_a_caller_can_override_it(tmp_path):
 def test_moe_runner_backend_auto_is_no_longer_refused():
     """S7: SGLang resolves ``moe_runner_backend='auto'`` per dispatch, so no deployment value could ever
     make it resolved at install time -- the refusal was unresolvable by design and is deleted. Its sibling
-    ``bf16_gemm_backend`` IS a pinnable enum and stays refused (the case above)."""
+    ``bf16_gemm_backend`` is a pinnable enum and stays refused (the case above)."""
     assert install_refusals(_sa(moe_runner_backend="auto"), _rc(), environ={}) == []
 
 
@@ -277,12 +268,8 @@ def test_entry_classes_are_named_after_the_architecture():
 
 
 def test_a_config_shaped_standin_is_unknown_not_admitted(tmp_path):
-    """M7-S8: `_has_gdn_rows` has three answers, and the third one refuses.
-
-    `install_refusals` and `_engine_kwargs_for_model` both take `cfg: ModelConfig | None`, and both
-    are called in tests and harnesses with a config-SHAPED namespace. A namespace is not the canonical
-    record, so the GDN question is unanswered -- and unanswered must take the refusing posture, or a
-    caller could admit prefix reuse for a hybrid by passing something that merely looks like a config.
+    """Treat a namespace-shaped config as unknown and reject features requiring a known GDN row
+    inventory.
     """
     from isoexec.runtimes.sglang import entry
     from isoexec.runtimes.sglang.install import _has_gdn_rows

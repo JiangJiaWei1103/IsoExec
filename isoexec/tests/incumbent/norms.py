@@ -7,12 +7,8 @@ from isoexec.tests.incumbent.bindings import OpTable
 
 
 def check_convention(table: OpTable, op_id: str, kind: str) -> None:
-    """Refuse at construction when the binding of ``op_id`` declares a norm convention (its
-    ``convention`` pin) other than the model's ``kind``.
-
-    A convention mismatch -- ``rms`` weights read by an ``rms_zero_centered`` kernel or the reverse
-    -- is the +-1 checkpoint-mapping bug class: it produces plausible numbers, so it has to refuse
-    here rather than diverge at step 300. An unbound or pinless op declares nothing and passes.
+    """Reject a declared norm convention that differs from the model’s checkpoint convention.
+    Unbound or unpinned entries impose no convention.
     """
     if op_id not in table:
         return

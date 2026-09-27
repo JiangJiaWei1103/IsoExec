@@ -1,26 +1,5 @@
-"""The ACCELERATOR arm of this folder: what the tier resolves when the arch has proven kernels.
-
-``conftest.py`` pins ``ops/_dispatch.ARCH`` to the non-accelerator sentinel for every file here,
-because the rest of the folder compares the nn tier's composition against ``ops/reference.py``
-bit for bit, and that comparison is only defined where the reference is what fills the slots. A pin
-that nothing checks is a subject nobody stated: the suite would go green on a laptop and red on the
-8xH100 node it is meant to guard, and nothing would say which of the two was the intended reading.
-
-This file states the other half. It undoes the pin for itself and asserts, at the arch the pin
-removes, that:
-
-* every op a shipped component resolves RESOLVES -- to a real kernel, under an impl id some
-  ``ops/*/spec.py`` declares, with a declared version and a provider naming the package that served
-  it, and never to ``ops.reference``;
-* the resolution reaches a whole component's ``apply_placement``, not one op id at a time;
-* the seam that CHOOSES rather than refuses -- ``collectives.row_parallel`` -- still takes the
-  kernel on the accelerator and the plain-torch leaf tree on the reference host;
-* and that the four things a resolver must refuse still refuse, BY NAME: a gamma convention nothing
-  on this arch states, a normalized width recipe v1 has no forward for, an op id no family serves,
-  and a fact a family does not take.
-
-The principle underneath all of it: a composition never silently downgrades to a torch reference
-on hardware that has a proven kernel.
+"""CPU checks of accelerator binding selection, declared identities and unsupported inputs. These
+override the reference arch pin without executing GPU kernels.
 """
 
 from __future__ import annotations
@@ -37,10 +16,7 @@ from isoexec.ops.table import OpResolutionError
 #: fleet has, and ``ops/_dispatch.FAMILIES`` declares a package for it on every dispatched family.
 ACCELERATOR = "sm90"
 
-#: One op per resolution PATH, with the facts that select it, and the impl each must come back with.
-#: An arch-dispatched family (a package named by ``_dispatch.FAMILIES``) and the families with no
-#: arch table at all, whose one implementation the host installs process-wide, reach different
-#: branches of ``_resolve.accelerator_provider``, and both must resolve.
+# Cover both architecture-dispatched families and process-wide implementations.
 DISPATCHED: tuple[tuple[str, dict, str], ...] = (
     ("norms.rms.pre_attn", {"convention": "rms_zero_centered", "facts": {"width": 256}}, "sm90_rms_v1"),
     ("norms.gated_out", {"convention": "gated_rms_zero_centered", "facts": {"width": 128}}, "sm90_gated_v1"),
@@ -65,7 +41,7 @@ UNTABLED: tuple[tuple[str, dict, str], ...] = (
 def on_accelerator(monkeypatch):
     """Undo ``conftest.py``'s pin for one test: resolve as the 8xH100 node resolves.
 
-    Patching the same ONE attribute the fixture patched, so this file exercises the seam it is
+    Patching the same one attribute the fixture patched, so this file exercises the seam it is
     asserting rather than a second path to the same answer.
     """
     from isoexec.ops import _dispatch
@@ -75,11 +51,7 @@ def on_accelerator(monkeypatch):
 
 
 def test_the_folder_pin_is_in_effect_and_has_exactly_one_attribute():
-    """``conftest.py`` pinned ``_dispatch.ARCH``; ``live_arch`` must be reading that same attribute.
-
-    If these ever part, a composition can be half pinned -- the dispatched families answering for
-    the sentinel and the untabled ones for the real device -- which is a table no host ever runs.
-    """
+    """Verify the CPU reference arch pin before overriding it for accelerator resolution."""
     from isoexec.ops import _dispatch
 
     assert _resolve.live_arch() == _dispatch.ARCH == NON_ACCELERATOR_ARCH
@@ -103,9 +75,7 @@ def test_every_op_a_component_resolves_takes_a_real_kernel_on_an_accelerator(op,
 
 
 def test_the_declared_version_is_read_off_the_registry_and_not_invented(on_accelerator):
-    """An impl id this tier invented would not be REFUSED by the registry -- it would reach a peer
-    comparison as a per-op difference at a site nobody was looking at. So the version comes out of
-    the declaration, and a pair nothing declares refuses before anything runs."""
+    """The resolved implementation and version must match the registry declaration."""
     from isoexec.core.registry_build import build_registry
     from isoexec.ops._resolve import ResolutionError, declared_version
 
@@ -126,7 +96,7 @@ def test_a_whole_component_resolves_at_apply_placement(on_accelerator):
         "mm", "qk_rope", "core", "gate", "row_parallel", "tp_copy", "kv_gather", "cp_gather"
     }
     assert all(r.provider != _resolve.REFERENCE_PROVIDER for r in resolved.values())
-    # The fused q/k-norm-plus-rope kernel owns BOTH op ids, so the q/k norm has no slot of its own
+    # The fused q/k-norm-plus-rope kernel owns both op ids, so the q/k norm has no slot of its own
     # and the stage says so -- the same shape `rope_sm90/integration.bind` gives a host table.
     stage = resolved["qk_rope"]
     assert stage.op == "norms.qk" and stage.impl == "sm90_qk_norm_rope_v1"
@@ -136,15 +106,7 @@ def test_a_whole_component_resolves_at_apply_placement(on_accelerator):
 
 @pytest.mark.parametrize("convention", ("rms_zero_centered", "rms"))
 def test_an_rms_norm_takes_the_kernel_on_the_accelerator_and_the_reference_off_it(convention, monkeypatch):
-    """The pilot family, end to end and in both directions, on ONE component instance.
-
-    The same ``nn.RMSNorm``, constructed once per convention and placed twice: on ``sm90`` its slot
-    holds ``norms_sm90``'s recipe v1 and on the non-accelerator sentinel it holds
-    ``ops/reference.py``'s plain torch. Both gamma conventions resolve on both arms, because a
-    convention is two functions of one checkpoint rather than a flag -- and the two arms can never
-    compare equal, because the reference's impl id is declared by no ``spec.py`` and carries no
-    version.
-    """
+    """Check that architecture selection reaches the component's norm binding."""
     from isoexec.nn import RMSNorm
     from isoexec.ops import _dispatch
 
@@ -171,7 +133,7 @@ def test_an_rms_norm_takes_the_kernel_on_the_accelerator_and_the_reference_off_i
 
 def test_a_row_with_no_qk_norm_takes_the_standalone_rotation(on_accelerator):
     """The other branch of the same statement: with nothing to fuse, the rope seam's table recipe
-    binds ``rope.apply`` and the q/k norm slot is empty because the ROW has none."""
+    binds ``rope.apply`` and the q/k norm slot is empty because the row has none."""
     attn = F.component(F.spec(qk_norm=None))
     attn.apply_placement(F.placement(), site=F.SITE)
     stage = attn.slots.resolved()["qk_rope"]
@@ -181,13 +143,8 @@ def test_a_row_with_no_qk_norm_takes_the_standalone_rotation(on_accelerator):
 
 
 def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(on_accelerator):
-    """``collectives.row_parallel`` is the seam that SELECTS rather than refuses, so it is the one
-    place where hiding the GPU silently changed which function a component runs.
-
-    Pinned, the slot takes ``ops/reference.py``'s own ``ref.leaf_tree`` -- an impl id no
-    ``spec.py`` declares, so it can never digest equal to the kernel it is a reference for. On the
-    accelerator arch it takes the declared ``pik_tree``. Nothing about the placement changes; only
-    the arch does, which is exactly the difference the folder pin was silently making.
+    """Resolve the declared accelerator tree when available and the distinct reference tree
+    otherwise.
     """
     from isoexec.ops import _dispatch
 
@@ -208,17 +165,10 @@ def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(o
 
 
 def test_the_sequence_parallel_form_of_the_tree_is_the_kernel_here_and_a_refusal_there(on_accelerator):
-    """The SAME statement for the reduce-scatter layout, which used to be chosen ABOVE the arch
-    question and so recorded ``pik_tree_rs`` from a plain-torch composition.
-
-    ``pik_tree_rs`` shares the twin class ``collectives.row_parallel.pik_tree`` with the all-reduce
-    form -- the declaration saying the two are one fixed tree read in two directions -- so a
-    reference recording it landed in the kernel's class exactly as ``pik_tree`` would have. There is
-    no plain-torch reduce-scatter to fall back to, so the reference host refuses.
-    """
+    """SP requires the qualified reduce-scatter tree; no plain-torch reference form is available."""
     from isoexec.ops import _dispatch
 
-    from . import _moe_fixtures as MF
+    from isoexec.nn.tests import _moe_fixtures as MF
 
     placement = MF.placement(tp=2, sp=True)  # the SP degree lives on the mixture fixture's placement
     live = Seams(placement, F.SITE).row_parallel()
@@ -233,7 +183,6 @@ def test_the_sequence_parallel_form_of_the_tree_is_the_kernel_here_and_a_refusal
         _dispatch.ARCH = monkey
 
 
-# -- what a resolver must refuse -------------------------------------------------------------------
 
 
 def test_a_gamma_convention_nothing_on_this_arch_states_refuses_by_name(on_accelerator):
@@ -284,29 +233,14 @@ def test_the_reference_arm_is_untouched_by_any_of_this():
     assert dict(resolved.inputs) == {"eps": 1e-6, "convention": "rms_zero_centered"}
 
 
-# -- what the digest can and cannot see ------------------------------------------------------------
 
 
-#: Input keys a placed component records that the execution fold does NOT hash, each with the one
-#: reason it is admitted. The list is written out rather than derived, because "which decisions can
-#: a peer comparison not see" is the property this whole tier exists to keep short: a key that
-#: appears here and in neither category is a difference two trainers can hold and digest identically.
-#:
-#: They are hashed only when the impl DECLARES them (``checks/execution._digested_inputs`` filters
-#: on the declaration, and hashes an undeclared pair whole). So an entry below is a value recorded
-#: beside a DECLARED impl that declares something else.
-#:
-#: MODEL CONFIGURATION -- compared by ``checks/config.py``, not by the execution digest, because it
-#: is not a decision a composition makes but the model both sides agreed to run.
+# Inputs excluded from a declared implementation's execution digest must be
+# model facts checked by config identity or qualified placement coordinates.
 CONFIGURATION = frozenset({"top_k", "routed_scale", "gated", "routing"})
 
-#: PLACEMENT COORDINATES -- values the implementation is PROVEN independent of, which is the proof
-#: speaking rather than an omission. The fixed leaf tree's result is a function of ``leaves`` and
-#: ``leaf_dtype`` (declared, hashed) and not of how many ranks own them, which is what lets a TP=1
-#: trainer compare bitwise equal to a TP=8 engine; the combine folds a token's k terms in ascending
-#: GLOBAL expert id (``ops/moe/spec.py::COMBINE_ORDER``) precisely so that an EP split cannot
-#: reorder the sum. ``seams`` names which wires were handed to a binding, which is the same
-#: statement again: which collective ran where, not what it computed.
+# Placement coordinates change ownership or transport while preserving the
+# fixed leaf tree and ascending-global-expert fold.
 COORDINATES = frozenset({"tp", "etp", "ep", "ep_movement", "fc2_leaves_local", "dispatch_shard", "seams"})
 
 
@@ -320,7 +254,7 @@ def _unhashed(model, registry) -> dict[str, list[str]]:
             continue  # scoped out of the shared digest on both sides, or an owned record
         spec = registry.get_op(record.op).impls.get(record.impl) if registry.has_op(record.op) else None
         if spec is None:
-            continue  # an undeclared pair is hashed WHOLE, so nothing it records is dropped
+            continue  # an undeclared pair is hashed whole, so nothing it records is dropped
         for key in record.inputs:
             if key not in spec.inputs:
                 out.setdefault(key, set()).add(f"{record.op}:{record.impl}")
@@ -334,38 +268,18 @@ def _unhashed(model, registry) -> dict[str, list[str]]:
         ("ep2", {"ep": 2, "shared": False}),
         ("etp4", {"tp": 4}),
         ("sp", {"tp": 2, "sp": True}),
-        # The engine, where the combine owns both fc2 trees. The layout is held to the SAME bar as
-        # every other placement and is given no category of its own: it records the ``owner_group``
-        # seam NAME (already a coordinate, like every other "which wire ran where") and nothing
-        # else. A ``tree_site`` beside it would be a reduction layout the fold drops, which is the
-        # case this test exists to refuse -- so what says the two layouts compute the same bits is
-        # the owner kernel's per-geometry compare, not a key in the record.
+        # Owner mode is held to the same input rules. Its live bitwise comparison,
+        # not a discarded tree_site key, validates deferred reduction identity.
         ("engine_owner_etp4", {"tp": 4, "side": "engine"}),
     ],
 )
 def test_no_placed_mixture_records_a_decision_the_digest_cannot_see(on_accelerator, label, placement):
-    """The completeness half of the record: everything a site supplies is hashed, or is named here.
-
-    ``checks/execution._fold`` hashes the DECLARED inputs of the selected impl and drops the rest,
-    so an undeclared key on a declared impl is invisible to a peer -- and the owner-combine
-    machinery once carried three such keys (``deferred``, ``deferred_root`` and a ``tree_site``)
-    that named a reduction layout no battery had compared. Two peers with different layouts
-    digested identically and nothing said they were the same bits.
-
-    The layout is back (``nn/moe.py``, "THE OWNER COMBINE IS THE OTHER PLACE THAT TREE CAN RUN") and
-    the keys are not, which is why ``engine_owner_etp4`` is one of the cases below: the mixture
-    records the seam NAME and no more, and what says the two layouts agree is the owner kernel's
-    int16 compare against the composition it replaces, taken on the live operand at every geometry
-    and agreed across the group.
-
-    This is the test that keeps that from coming back by accident. It is not a restatement of the
-    fold: the fold decides what to hash, and this decides what a component is allowed to record
-    without it. A new input key fails here until somebody writes down which of the two reasons
-    admits it, and neither reason can be given for a layout.
+    """Require every unhashed binding input to be a checked model fact or qualified placement
+    coordinate.
     """
     from isoexec.core.registry_build import build_registry
 
-    from . import _moe_fixtures as MF
+    from isoexec.nn.tests import _moe_fixtures as MF
 
     shared = placement.pop("shared", True)
     moe = MF.component(MF.spec(shared_intermediate=MF.SHARED_INTERMEDIATE if shared else 0))
@@ -385,7 +299,7 @@ def test_no_placed_mixture_records_a_decision_the_digest_cannot_see(on_accelerat
     assert expected <= set(unhashed), f"{label}: the walk never reached {expected - set(unhashed)}"
 
 
-#: The ops a mixture row states. The engine and the trainer must hash EQUAL on every one of them --
+#: The ops a mixture row states. The engine and the trainer must hash equal on every one of them --
 #: ``collectives.tp_copy`` is left out because it is the one place they legitimately differ (an
 #: engine holds no gradients, so it wires no input-gradient sum and records ``none``).
 MIXTURE_OPS = (
@@ -399,23 +313,12 @@ MIXTURE_OPS = (
 
 
 def test_the_engine_mixture_owns_its_fc2_trees_at_the_combine_and_still_digests_as_the_trainer(on_accelerator):
-    """The engine's three recipes, the wiring they imply, and the digest that must NOT move with them.
-
-    ``ops/moe/resolve.py`` selects the fused O2 router, the owner combine and the owner-aware shared
-    expert at ``side="engine"``. Two of the three keep the impl id the trainer resolved, because the
-    function is unchanged; the router's MOVES, to ``fused_o2``. This asserts both halves and then the
-    thing that makes the asymmetry legal at all: at the same degrees the two sides produce the SAME
-    per-op digest at every mixture op, because ``fused_o2`` and ``deterministic_sorted_topk`` are one
-    twin class and the deferral is recorded as a seam name rather than as arithmetic.
-
-    The wiring is asked of the CALLABLES, not of a flag: the shared expert's row-parallel seam is the
-    partial-only one, the expert region's wrapper says ``|deferred``, and the combine carries the
-    ``owner_group`` seam. A case that asserted only the digest would pass just as happily if the
-    engine had quietly kept the in-place trees, which is the regression this whole file is about.
+    """Deferred owner reductions must preserve trainer numerical identity without adding discarded
+    decision inputs.
     """
     from isoexec.checks.execution import per_op_digests, records_from_tree
 
-    from . import _moe_fixtures as MF
+    from isoexec.nn.tests import _moe_fixtures as MF
 
     def placed(side):
         moe = MF.component(MF.spec())

@@ -1,6 +1,6 @@
 """Architecture-neutral norms API; importing the facade does not load kernel providers."""
 
-from .._dispatch import facade as _facade
+from isoexec.ops._dispatch import facade as _facade
 
 _EXPORTS = {
     "RECIPE_VERSION": ("ops", "RECIPE_VERSION"),

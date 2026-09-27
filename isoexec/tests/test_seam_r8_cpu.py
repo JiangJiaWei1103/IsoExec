@@ -1,11 +1,5 @@
-"""L0 (CPU): the residual seam at n_streams == 1 is the SAME aten graph as ``h + f(norm(h))`` (R8).
-
-``Block.forward`` runs the seam inline -- pre-norm, sublayer, residual add -- so the block itself is
-traced against a hand-written reference with a TorchDispatchMode collecting the aten op sequence.
-The sequences must be identical AND the outputs bitwise equal. A row has both sublayers, so the
-trace covers both seams composed; the parameter is the MLP sublayer's output dtype, which is what
-distinguishes the two cases -- the attention seam takes a bf16 sublayer output, the MoE seam an fp32
-one that the seam rounds once.
+"""Compare residual seams with h + f(norm(h)) using aten traces and output bits. Cover bf16
+attention outputs and fp32 MoE outputs rounded at the residual add.
 """
 
 import torch

@@ -11,8 +11,8 @@ from isoexec import api
 from isoexec.runtimes.trainer_installs import PIK_LEAVES
 from isoexec.runtimes.sharded import placement_from_mesh, sequence_context
 
-from .config import IntegrationError
-from .scoring import packed_batch, score_outputs
+from isoexec.integrations.verl.config import IntegrationError
+from isoexec.integrations.verl.scoring import packed_batch, score_outputs
 
 
 class IsoExecFSDPEngine(FSDPEngineWithLMHead):
@@ -59,9 +59,7 @@ class IsoExecFSDPEngine(FSDPEngineWithLMHead):
         self.module = api.build(
             self.model_config.local_path,
             host=self.host,
-            # The model is the folder's own ``isoexec.nn`` tree, routed off the checkpoint's own
-            # architecture -- the same call the Megatron engine beside this one makes, so a
-            # deployment cannot put the two storage hosts on two different models.
+            # Build the same checkpoint-routed component tree as other hosts.
             component_model=component_model_for(self.model_config.local_path),
             device_mesh=self.device_mesh,
             placement=placement,
@@ -136,18 +134,18 @@ class IsoExecFSDPEngine(FSDPEngineWithLMHead):
         return norm.item()
 
     def get_per_tensor_param(self, *, layered_summon=False, base_sync_done=False):
-        from .weights import full_weights
+        from isoexec.integrations.verl.weights import full_weights
         return full_weights(self.module), None
 
     def get_per_tensor_param_shard(self, **kwargs):
         raise IntegrationError("rollout.checkpoint_engine: sharded/delta transport is not certified for IsoExec")
 
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
-        from .checkpoint import save
+        from isoexec.integrations.verl.checkpoint import save
         return save(self, local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **kwargs):
-        from .checkpoint import load
+        from isoexec.integrations.verl.checkpoint import load
         return load(self, local_path, hdfs_path, del_local_after_load)
 
 

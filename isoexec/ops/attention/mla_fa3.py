@@ -1,6 +1,6 @@
 """Pinned released FA3 entry point for absorbed MLA, without a runtime import."""
 
-from .spec import FA_VERSION, NUM_SPLITS
+from isoexec.ops.attention.spec import FA_VERSION, NUM_SPLITS
 
 
 def flash_attn_paged(*, q, k, v, q_v, max_seqlen_q, cu_seqlens_q, max_seqlen_k,

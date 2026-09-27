@@ -53,7 +53,7 @@ def test_35b_census_snapshot(cfg35):
     regs = census(cfg35)
     got = {r.op_family: len(r.sites) for r in regs}
     assert got == EXPECTED_35B
-    # what the hybrid does NOT reach
+    # what the hybrid does not reach
     assert not {
         "mlp.act",
         "residual.hc_mix",

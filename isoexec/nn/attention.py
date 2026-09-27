@@ -1,28 +1,6 @@
-"""``Attention``: softmax grouped-query attention, written out.
-
-One forward, five stages -- the q/k/v/gate projections, the q/k norm and rotation as ONE stage, the
-varlen core, the optional output gate, the row-parallel out projection -- and every one of them runs
-a callable out of a slot. The module does not ask which kernel it got; it asks its slots, which
-were filled once, at ``apply_placement``, and recorded what filled them.
-
-The subtlety this component owns, and the sharder must not
-==========================================================
-
-At ``kv_heads < tp`` on a TRAINER the k/v WEIGHT is split below the head: decision 1 splits rather
-than replicates, because ``tp // kv_heads`` ranks holding the same bytes would each compute a
-different partial gradient for them with no reduction over that subgroup anywhere. So this rank's
-k/v projection produces a FRACTION of a head -- and then ``kv_gather`` concatenates the fractions of
-the ranks that share the head, so the activation the core sees is WHOLE heads.
-
-The consequence is that local weight rows and local activation heads answer different questions:
-
-    tp = 4, kv_heads = 2, trainer      k weight rows: (kv_heads * head_dim) / 4   -- half a head
-                                       local kv heads: 1                          -- one whole head
-
-Only this component knows both facts at once (its own ``kv_heads``, and the side that decides the
-below-units policy), which is why the activation arithmetic lives here and the parameter-storage
-arithmetic stays generic in the sharder. Getting it wrong is silent: TP > kv_heads keeps running and
-computes attention over the wrong head geometry.
+"""Softmax grouped-query attention over packed tokens. Trainer KV weights split below the head
+granule, so ``kv_gather`` reconstructs whole activation heads; engines replicate those weights
+instead.
 """
 
 from __future__ import annotations
@@ -35,12 +13,12 @@ from typing import Any
 import torch
 from torch import nn
 
-from ..core.bindings import BoundOp
-from ..core.linear import split_columns
-from ..core.rope import ensure_rope_freqs, resolve_rope
-from ..schema import Attn, Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
-from . import _seams
-from .component import Component, PlacementError
+from isoexec.core.bindings import BoundOp
+from isoexec.core.linear import split_columns
+from isoexec.core.rope import ensure_rope_freqs, resolve_rope
+from isoexec.schema import Attn, Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
+from isoexec.nn import _seams
+from isoexec.nn.component import Component, PlacementError
 
 #: Family policy, not an argument: every projection and gamma of this kind is held bf16.
 HELD_DTYPE = "bf16"
@@ -52,42 +30,20 @@ ROPE_STYLES = ("neox", "interleaved")
 
 
 class Attention(Component):
-    """Softmax grouped-query attention over a packed (thd) batch.
+    """Softmax grouped-query attention over a packed ``[T, H]`` input.
 
-    Parameters are the kind's logical sub-tensors, registered at GLOBAL shape on ``device``:
-    ``q``, ``k``, ``v``, and then ``gate`` / ``q_bias, k_bias, v_bias`` / ``q_norm, k_norm`` when the
-    configuration has them, and ``o`` last. That order is the checkpoint vocabulary's order, and the
-    inspection walk reads it straight off ``named_parameters()``.
+    Parameters register at global shape in checkpoint order on ``device`` (meta by default);
+    placement resolves kernels and local activation geometry. ``heads`` must divide into groups
+    of ``kv_heads``.
 
-    Construction resolves nothing, imports no kernel and touches no device: everything that is a
-    function of the placement, the arch or the side happens in ``apply_placement``.
-
-    Args:
-        hidden: the residual width the projections read and the out projection writes.
-        heads: query heads.
-        kv_heads: key/value heads; ``heads`` must be a whole multiple of it (grouped-query).
-        head_dim: the per-head width. The softmax scale is ``1 / sqrt(head_dim)``.
-        rope_theta: the rotary base. With ``rotary_fraction`` and ``rope_style`` it content-addresses
-            the fp32 angle table, and all three hash into the config digest.
-        rotary_fraction: the fraction of ``head_dim`` that rotates; the rest passes through.
-        rope_style: ``"neox"`` (rotate halves) or ``"interleaved"`` (rotate adjacent pairs). DATA
-            handed to the rope binding, never inferred from a shape.
-        mrope_section: the three multimodal rope sections, summing to ``rotary_dim // 2``, or ``None``
-            for text-only positions. Present iff the checkpoint declares multimodal rope.
-        mrope_interleaved: the Qwen3.5 layout, where the height and width coordinates replace
-            interleaved columns of the temporal table rather than following it.
-        qkv_bias: whether the three projections carry a bias.
-        qk_norm: how the per-head q/k gamma is HELD, or ``None`` for a row with no q/k norm. It is
-            the weights' identity -- the +-1 mapping the loader applies and the kernel is checked
-            against -- so it is an input here and not a flag on a block.
-        eps: the q/k norm epsilon, inside the square root; part of the rounding schedule.
-        out_gate: the gate applied to the attention output, or ``None`` for an ungated mixer.
-        device: ``"meta"`` by default. Construction allocates no bytes.
+    ``head_dim`` sets the softmax scale. ``rope_theta``, ``rotary_fraction`` and ``rope_style``
+    define the rotation; ``mrope_section`` and ``mrope_interleaved`` define multimodal
+    coordinates. ``qkv_bias`` controls projection biases, ``qk_norm`` states the held gamma
+    convention, ``eps`` is inside the norm square root, and ``out_gate`` selects the optional
+    output gate.
     """
 
-    #: ``{slot: op id}``. ``qk_norm`` is filled only when the norm is a SEPARATE op: a rope package
-    #: whose kernel spans both halves owns the whole stage, and then the slot stays unbound, which
-    #: is the ownership statement itself rather than a re-derivation of it out of digest metadata.
+    # The q/k norm slot stays unfilled when one binding owns normalization and rotation.
     SLOT_OPS = MappingProxyType(
         {
             "mm": "mm",
@@ -103,29 +59,14 @@ class Attention(Component):
     )
     SLOTS = tuple(SLOT_OPS)
 
-    #: THE KIND CP IS ADMITTED FOR, AND THE SEAM THAT EARNS THE ADMISSION. A dense row's attention is
-    #: the one stage whose result is not a function of one token's row alone, so it is the one stage a
-    #: context-parallel cut has to put a collective in front of. ``Seams.cp_attention`` installs it --
-    #: ``collectives.cp_gather``/``all_gather_unzigzag_fwd_sum_rs_bwd``, declared in
-    #: ``ops/collectives/spec.py`` -- and it gathers every CP rank's tokens into the global packed
-    #: stream, runs the unmodified core over the whole sequence, and keeps this rank's rows, so that
-    #: cp>1 and cp=1 evaluate the identical attention row (``CP_LAYOUT``). The record is what makes
-    #: the statement checkable: at cp=2 this site resolves a ``collectives.cp_gather`` the cp=1 peer
-    #: does not, where before the refusal landed a cp=2 row resolved byte-identically to a cp=1 one.
-    #:
-    #: Nothing else in the row needs a form of its own. The projections, the norms, the rotation and
-    #: the out projection are each a function of one token's row, and the token count the per-head
-    #: views are built from is this rank's LOCAL count on both sides of the seam -- the wrapper
-    #: gathers inside itself and hands back the owned rows. What the seam does need from the host is
-    #: a ``SequenceContext`` whose ``cu_seqlens`` are the GLOBAL packed boundaries and whose
-    #: ``positions`` are each local token's position inside its own sequence
-    #: (``runtimes/megatron/host.py::_context_parallel_sequence_context``).
+    # CP gathers global packed tokens for the core, then returns local rows.
+    # SequenceContext carries global cu_seqlens and per-sequence positions for local tokens.
     CONTEXT_PARALLEL = (
         "collectives.cp_gather in front of the core: it gathers every CP rank's tokens into the global "
         "packed stream, keeps this rank's output rows, and the adjoint sums the two contributors"
     )
 
-    #: The name the packed ``q|k|v|gate`` operand is REGISTERED under (non-persistent buffer).
+    #: The name the packed ``q|k|v|gate`` operand is registered under (non-persistent buffer).
     packed_proj_name = "qkv_packed"
 
     def __init__(
@@ -164,7 +105,7 @@ class Attention(Component):
         self.mrope_section, self.mrope_interleaved = mrope_section, bool(mrope_interleaved)
         self.qkv_bias, self.qk_norm, self.out_gate = bool(qkv_bias), qk_norm, out_gate
         self.eps, self.scale = float(eps), 1.0 / math.sqrt(head_dim)
-        # Local ACTIVATION geometry; the globals until apply_placement narrows them.
+        # Local activation geometry; the globals until apply_placement narrows them.
         self.heads_local, self.kv_heads_local = heads, kv_heads
 
         dtype, q_dim, kv_dim = torch_dtype(HELD_DTYPE), heads * head_dim, kv_heads * head_dim
@@ -187,11 +128,7 @@ class Attention(Component):
         if qk_norm is None:  # the stage takes the weights per call; absent means "no norm"
             self.q_norm = self.k_norm = None
 
-        # The angle table is a pure function of (rope_theta, rotary_dim, style, mrope), carries no
-        # state and is content-addressed by those fields. It is derived through the schema row
-        # ``resolve_rope`` takes so that the MRoPE column selection -- the subtle half -- has one
-        # implementation. The row is built HERE from this component's own fields and never escapes:
-        # it is an argument to one pure function, not a second copy of the configuration.
+        # Build MRoPE angles through the shared resolver from this component's fields.
         self._rotary = resolve_rope(
             Attn(
                 num_q_heads=heads,
@@ -211,15 +148,10 @@ class Attention(Component):
         #: ``ops/mm/packed_proj.attach``; ``None`` from the hook means "four separate GEMMs".
         self.packed_proj: Callable[[], torch.Tensor | None] | None = None
 
-    # -- declarations -----------------------------------------------------------------------------
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
-        """The shard declaration of each parameter -- heads for q, kv heads for k/v, the contracted
-        dim for ``o``, and a TP-SUMMED replica for the per-head q/k gammas.
-
-        ``sum_over_tp`` on the gammas is not a reduction preference: a per-head gamma is replicated
-        across the TP group but APPLIED per sharded unit, so every rank computes a partial weight
-        gradient over its own heads and the grads carry a sum over the group.
+        """Declare head-sharded projections and the row-parallel output axis. Per-head q/k gammas
+        are replicated but receive a TP sum of partial weight gradients.
         """
         axes: dict[str, ShardAxis] = {"q": col(), "k": col(units=self.kv_heads), "v": col(units=self.kv_heads)}
         if self.out_gate is not None:
@@ -235,12 +167,7 @@ class Attention(Component):
         return axes
 
     def state_specs(self) -> tuple[StateSpec, ...]:
-        """The paged KV of one softmax-GQA row.
-
-        ONE spec: the key and the value entry have the same ``(kv heads, head dim)`` geometry on
-        every shipped model, and vLLM's ``FullAttentionSpec`` is one page shape, so a second
-        declaration could only ever restate the first.
-        """
+        """Declare one paged KV geometry shared by keys and values."""
         return (
             StateSpec(
                 "kv",
@@ -272,7 +199,6 @@ class Attention(Component):
             "held_dtype": HELD_DTYPE,
         }
 
-    # -- placement --------------------------------------------------------------------------------
 
     def _place(self, placement: Placement) -> None:
         site = self.site
@@ -283,13 +209,13 @@ class Attention(Component):
         self.slots.tp_copy = seams.tp_copy()
         self.slots.kv_gather = seams.kv_gather(kv_heads=self.kv_heads)
 
-        # Stateless arithmetic, through the family facades. Arch selection happens HERE.
+        # Stateless arithmetic, through the family facades. Arch selection happens here.
         mm = self.bind_op("mm", site=f"{site}.qkv_proj")
         self.slots.mm = mm
         # Not a function of tp: the o_proj K-reduction is the placement's leaf plan at every degree.
         self.slots.row_parallel = seams.row_parallel()
         if self.out_gate is not None:
-            # ``gate`` is both: the two gate impls are different functions, so the kind SELECTS,
+            # ``gate`` is both: the two gate impls are different functions, so the kind selects,
             # and it is a decision the peer must have made the same way, so it is recorded too.
             self.slots.gate = self.bind_op(
                 "attention.gate",
@@ -310,7 +236,7 @@ class Attention(Component):
             core = self.bind_op(
                 "attention.core.gqa", site=f"{site}.core", inputs={"scale": self.scale, "head_dim": self.head_dim}
             )
-        # The context-parallel seam LAST, because it is a function of the core this side resolved:
+        # The context-parallel seam last, because it is a function of the core this side resolved:
         # the gather and the core that performs it are one statement, so one call states both. At
         # cp=1 the gather is the recorded identity and the core comes back untouched.
         self.slots.cp_gather, core = seams.cp_attention(core)
@@ -318,7 +244,7 @@ class Attention(Component):
             self.slots.core = core
 
     def _set_local_dims(self, placement: Placement) -> None:
-        """Derive this rank's ACTIVATION head counts. See the module docstring for why it is here."""
+        """Derive local activation heads, including whole heads reconstructed by ``kv_gather``."""
         tp = placement.tp.size
         if self.heads % tp:
             raise PlacementError(f"{self.site}: {self.heads} query heads do not divide tp={tp}")
@@ -328,7 +254,7 @@ class Attention(Component):
                 raise PlacementError(f"{self.site}: {self.kv_heads} kv heads do not divide tp={tp}")
             kv_local = self.kv_heads // tp
         else:
-            # Below the unit granule: whatever a side does with the WEIGHT rows, the number of whole
+            # Below the unit granule: whatever a side does with the weight rows, the number of whole
             # kv heads this rank consumes is one -- a trainer splits and `kv_gather` puts the head
             # back together, an engine replicates the head outright.
             if tp % self.kv_heads:
@@ -341,22 +267,8 @@ class Attention(Component):
         self.heads_local, self.kv_heads_local = heads_local, kv_local
 
     def _resolve_qk_rope(self, site: str) -> None:
-        """Fill the ``qk_rope`` stage -- the q/k norm and the rotation as ONE callable.
-
-        Whether that is a single fused kernel or the two ops composed is the rope family's business,
-        and the mixer runs the stage without asking which it got. A rope package whose kernel spans
-        both halves takes ``rope.apply`` off the family's surface, so "does the family serve
-        ``rope.apply``" IS the ownership question -- and it is answered from the AUTHORITY, which is
-        the resolution of ``norms.qk``: a fused kernel says so by listing ``rope.apply`` among the
-        ops it owns, which is the same statement ``rope_sm90/integration.bind`` makes on a host
-        table by installing the fused entry and removing the standalone rotation.
-
-        So the norm is resolved FIRST. On a non-accelerator host its reference binding owns nothing
-        and the rotation is resolved beside it; on an arch whose rope seam ships the fused recipe it
-        owns the rotation and there is none to resolve. The ``qk_norm`` SLOT is then deliberately
-        left unfilled with a settled verb, because the norm is no longer a stage of its own -- which
-        is exactly the shape ``checks/execution.records_from_tree`` reads as "one owner, named
-        once", against a table that binds ``norms.qk`` and does not bind ``rope.apply``.
+        """Resolve q/k normalization before rotation to read fusion ownership from the binding.
+        Build one callable for both stages and leave any subsumed slot explicitly unfilled.
         """
         norm = None
         if self.qk_norm is None:
@@ -372,7 +284,7 @@ class Attention(Component):
             "rope.apply",
             site=f"{site}.positional",
             inputs={"style": self._rotary.style, "rotary_dim": self._rotary.rotary_dim, "theta": self._rotary.theta},
-            # The rope constants are inputs AND facts: a table-driven rope kernel builds its cos/sin
+            # The rope constants are inputs and facts: a table-driven rope kernel builds its cos/sin
             # table from them at resolution, so the family needs them to choose. ``qk_norm`` is a
             # fact alone -- it is how the family knows whether its fused kernel had anything to fuse.
             facts={
@@ -396,26 +308,15 @@ class Attention(Component):
             angles = None if positions_only else ensure_rope_freqs(seq, rotary)
             return rope_fn(q, k, angles, style=rotary.style, rotary_dim=rotary.rotary_dim, seq=seq)
 
-        # Each op this one callable computes, mapped to the impl that computes it. Fused or
-        # composed, the stage says which kernel produced which op's bits -- the same statement a
-        # table binding makes with `OpBinding.owns`, and `BoundOp.ops` reads the keys.
+        # Record every operation computed by this fused or composed callable.
         owns = {"rope.apply": rope.impl}
         if norm is not None:
             owns["norms.qk"] = norm.impl
         self.slots.qk_rope = BoundOp(rope.op, rope.impl, rope.version, rope.provider, rope.inputs, stage, owns=owns)
 
     def _fused_qk_rope(self, norm: BoundOp) -> None:
-        """The stage when ONE kernel normalizes q and k and rotates them (``rope_sm90`` on sm90).
-
-        The resolution's op id is ``norms.qk`` and it OWNS ``rope.apply``, which is what the host
-        table states too, so the two views fold to the same two records: one owner carrying the
-        norm's ``eps`` and ``convention``, and one owned record for the rotation naming the same
-        impl. The ``qk_norm`` slot stays unfilled on purpose -- the norm is not a stage of its own
-        here, and a slot filled with half of a fused kernel would be a second owner for one op.
-
-        ``spec`` is the narrow carrier the kernel reads its MRoPE layout off. It is built from this
-        component's own two values rather than handed ``self``, so the stage closes over data and
-        not over the module that holds it.
+        """Wrap a norm binding that owns ``rope.apply``. Record both operations under the fused
+        implementation and pass this row's MRoPE layout as data.
         """
         fused, rotary = norm.fn, self._rotary
         spec = SimpleNamespace(mrope_section=self.mrope_section, mrope_interleaved=self.mrope_interleaved)
@@ -433,15 +334,8 @@ class Attention(Component):
         self.slots.qk_rope = BoundOp(norm.op, norm.impl, norm.version, norm.provider, norm.inputs, stage, owns=owns)
 
     def attach_core(self, resolved: BoundOp) -> None:
-        """The adapter's ONE injection point: a cache-aware ``attention.core.gqa``.
-
-        Takes a :class:`~isoexec.nn._slots.BoundOp` rather than a bare callable so that the
-        engine's kernel arrives WITH its provenance and shows up in the identity report as the vLLM
-        or SGLang binding it is. Refuses a core that is already filled: a trainer's core is resolved
-        at placement, and overwriting it would be a silent kernel swap on a gradient path. A core
-        for another op id is refused by the SLOT (``_slots.OpSlots``), which is where that contract
-        belongs -- every injection point writes through it, and a copy here was a second statement
-        of one rule.
+        """Attach a cache-aware ``attention.core.gqa`` binding with provenance. Refuse replacement
+        of an existing core, including a trainer core resolved at placement.
         """
         self.require_placed("attach_core")
         if "core" not in self.slots.unfilled():
@@ -451,13 +345,12 @@ class Attention(Component):
             )
         self.slots.core = resolved
 
-    # -- forward ----------------------------------------------------------------------------------
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:
         hq, hk, d = self.heads_local, self.kv_heads_local, self.head_dim
         kv_gather, mm = self.slots.kv_gather, self.slots.mm
         xc = self.slots.tp_copy(x)
-        # The token count the mixer works on is the seam's OUTPUT: under sequence parallelism the
+        # The token count the mixer works on is the seam's output: under sequence parallelism the
         # input is this rank's chunk and tp_copy is the sequence all-gather.
         T = xc.shape[0]
         w = self.packed_proj() if self.packed_proj is not None else None
@@ -466,7 +359,7 @@ class Attention(Component):
             k = kv_gather(mm(xc, self.k)).view(T, hk, d)
             v = kv_gather(mm(xc, self.v)).view(T, hk, d)
             gate = mm(xc, self.gate).view(T, hq, d) if self.gate is not None else None
-        else:  # ONE GEMM; q/k/v/gate are adjacent COLUMN VIEWS of its output, never copies
+        else:  # one GEMM; q/k/v/gate are adjacent column views of its output, never copies
             parts = split_columns(mm(xc, w), self.packed_proj_members())
             q, k, v = parts[0].view(T, hq, d), parts[1].view(T, hk, d), parts[2].view(T, hk, d)
             gate = parts[3].view(T, hq, d) if self.gate is not None else None
@@ -480,7 +373,6 @@ class Attention(Component):
             o = self.slots.gate(o, gate)
         return self.slots.row_parallel(o.reshape(T, -1), self.o)
 
-    # -- the packed-projection hook (duck-typed; see ops/mm/packed_proj.py) ------------------------
 
     def packed_proj_members(self) -> tuple[torch.Tensor, ...]:
         """The projection parameters the fused GEMM concatenates, in column order."""

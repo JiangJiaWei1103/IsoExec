@@ -1,48 +1,6 @@
-"""L0 (CPU) -- the manifest of GPU batteries: every one of them is named, and none is lost.
-
-THE MANIFEST LIVES IN A ``_cpu`` FILE ON PURPOSE. The gate lane is ``pytest isoexec -k cpu``,
-so a completeness check that only ran on a GPU box would be exactly the kind of evidence this
-file exists to stop: present, and never executed. The half that needs a device is
-``test_gpu_battery_runs_gpu.py``, which imports ``BATTERIES`` from here.
-
-THE PROBLEM THIS SOLVES. Roughly two dozen batteries are named ``*_gpu.py`` rather than
-``test_*_gpu.py``, so pytest's default ``python_files`` never collected them. Several are the SOLE
-evidence for a twin class -- ``moe_router_fused_o2_gpu.py`` is the whole of
-``TWIN_PROOFS["moe.route.sorted_topk"]``, ``varlen_paged_seam_biteq_gpu.py`` is the whole of the
-trainer/engine attention seam -- so "the battery exists" and "anything ever runs it" had come
-apart. A file nothing runs is a file nothing notices breaking.
-
-WHY NOT JUST ``python_files = ["test_*.py", "*_gpu.py"]``. Because that fix is worse than the bug.
-Collection IMPORTS a module, and these modules are scripts:
-
-  * ``ops/collectives/tests/seq_p2p_gather_gpu.py`` has no ``main()`` at all -- its body runs at
-    import, reads ``LOCAL_RANK`` and asserts an 8-rank world. Importing it under pytest hangs or
-    errors the session.
-  * ``mm_cublaslt_battery_gpu.py``, ``varlen_vllm_flash_ns1_gpu.py``, ``moe_router_fused_o2_gpu.py``
-    and others ``raise SystemExit(0)`` at module scope when CUDA is absent, which pytest reports as
-    a collection ERROR, not a skip.
-  * ``resolver_biteq_gpu.py`` says in its own docstring why it must not be a pytest file: it
-    installs the trainer's PROCESS-WIDE kernels, which a test session must not do to every other
-    test sharing the process. ``ops/attention/tests/eager_no_runtime_gpu.py`` installs a meta-path
-    finder and needs a fresh interpreter for the same reason.
-
-So each battery is run the way it was designed to be run -- as its own process -- and this file is
-the collected, always-visible index of them. That keeps the process isolation the scripts depend on
-while putting them back inside ``pytest``.
-
-A SKIP IS NOT A PASS. Two separate obligations, and the first one has no GPU in it:
-
-  * ``test_manifest_covers_every_battery_file`` runs ON CPU, always, and fails if any ``*_gpu.py``
-    in the tree is neither in ``BATTERIES`` nor in ``NOT_RUN_HERE`` with a written reason. A new
-    battery that nobody wires up is a red CPU test, not a silence.
-  * ``test_battery`` skips without CUDA -- but with a reason naming the claim that is going
-    unwitnessed, and ``conftest.py`` prints those reasons as a banner at the end of EVERY run so
-    they cannot scroll past unread. Setting ``ISOEXEC_GPU_BATTERIES=required`` turns each skip into
-    a failure, which is what a GPU CI lane should set.
-
-EXIT CODES. A battery that exits non-zero FAILS. A battery that exits 2 -- the tri-state several of
-them document as "the claim could not be made on this node" -- also fails, loudly and separately:
-incomplete is not a pass, and an unbuildable kernel is a gap to report rather than a green tick.
+"""Index isolated GPU batteries and check manifest completeness in the CPU lane. Script batteries
+run in subprocesses because imports may install global kernels, require distributed ranks, or
+exit.
 """
 
 from __future__ import annotations
@@ -57,7 +15,7 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
-#: Set this in a GPU CI lane: every skip below becomes a failure.
+# Set this in a GPU CI lane: every skip below becomes a failure.
 REQUIRE_ENV = "ISOEXEC_GPU_BATTERIES"
 
 
@@ -66,16 +24,16 @@ class Battery:
     """One battery, the way its own docstring says to run it."""
 
     path: str
-    #: What it proves, in one line. This is the text a reader sees when it is SKIPPED, so it says
-    #: what is going unwitnessed rather than naming the file again.
+    # What it proves, in one line. This is the text a reader sees when it is SKIPPED, so it says
+    # what is going unwitnessed rather than naming the file again.
     claim: str
-    #: "script" -> ``python <path>``; "pytest" -> ``python -m pytest <path>`` (for the batteries
-    #: that are already pytest-shaped but whose filename kept them out of collection).
+    # "script" -> ``python <path>``; "pytest" -> ``python -m pytest <path>`` (for the batteries
+    # that are already pytest-shaped but whose filename kept them out of collection).
     mode: str = "script"
     argv: tuple[str, ...] = ()
     timeout_s: int = 900
-    #: Batteries that must not share a device with each other are not marked here; they are
-    #: separate processes and the runner is serial.
+    # Batteries that must not share a device with each other are not marked here; they are
+    # separate processes and the runner is serial.
     extra_env: dict = field(default_factory=dict)
 
     def command(self) -> list[str]:
@@ -86,7 +44,7 @@ class Battery:
 
 
 BATTERIES: tuple[Battery, ...] = (
-    # -- attention ---------------------------------------------------------------------------------
+    # attention
     Battery(
         "isoexec/ops/attention/tests/varlen_paged_seam_biteq_gpu.py",
         "THE SEAM: the trainer's attention.core.gqa:varlen_custom is bitwise-equal to the engines' "
@@ -121,7 +79,7 @@ BATTERIES: tuple[Battery, ...] = (
         "isoexec/ops/attention/rope_sm90/tests/rope_vendor_biteq_gpu.py",
         "the vendored rope kernel is bitwise-equal to the upstream it was copied from.",
     ),
-    # -- mm ----------------------------------------------------------------------------------------
+    # mm
     Battery(
         "isoexec/ops/mm/tests/mm_cublaslt_battery_gpu.py",
         "mm:cublaslt_pinned -- the provider production actually installs -- is M-invariant, "
@@ -156,7 +114,7 @@ BATTERIES: tuple[Battery, ...] = (
         "one reported.",
         mode="pytest",
     ),
-    # -- moe ---------------------------------------------------------------------------------------
+    # moe
     Battery(
         "isoexec/ops/moe/tests/shared_expert_biteq_gpu.py",
         "moe.shared_expert:eager is row/batch invariant -- a token's output is bit-identical alone, "
@@ -170,7 +128,7 @@ BATTERIES: tuple[Battery, ...] = (
         "and the same probs as the dense reference, under the (score desc, index asc) tie rule.",
         timeout_s=1800,
     ),
-    # -- logprobs ----------------------------------------------------------------------------------
+    # logprobs
     Battery(
         "isoexec/ops/logprobs/tests/logprobs_head_biteq_gpu.py",
         "logprobs.head:eager is ROW-INVARIANT -- a row's logits are the same bits scored alone as "
@@ -180,7 +138,7 @@ BATTERIES: tuple[Battery, ...] = (
         argv=("--negative-controls", "--vendor"),
         timeout_s=1800,
     ),
-    # -- gdn ---------------------------------------------------------------------------------------
+    # gdn
     Battery(
         "isoexec/ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
         "half of TWIN_PROOFS['gdn.cpr']: the fused GDN core matches the unfused chain.",
@@ -196,7 +154,7 @@ BATTERIES: tuple[Battery, ...] = (
         "the GDN conv VJP is bitwise-equal to the reference backward.",
         timeout_s=1800,
     ),
-    # -- collectives -------------------------------------------------------------------------------
+    # collectives
     Battery(
         "isoexec/ops/collectives/tests/pik_narrow_leaf_battery_gpu.py",
         "the fixed-tree reduction holds at narrow leaf counts, including the shared expert's fc2.",
@@ -209,7 +167,7 @@ BATTERIES: tuple[Battery, ...] = (
         argv=("--out", os.path.join(tempfile.gettempdir(), "isoexec_pik_autotune_reuse.json")),
         timeout_s=1800,
     ),
-    # -- whole-resolution --------------------------------------------------------------------------
+    # whole-resolution
     Battery(
         "isoexec/checks/tests/resolver_biteq_gpu.py",
         "what the component tier RESOLVES is bit-identical to what the incumbent table BINDS "
@@ -218,10 +176,7 @@ BATTERIES: tuple[Battery, ...] = (
     ),
 )
 
-#: Battery files this runner deliberately does NOT drive, each with the reason. Not an exemption
-#: from existing -- ``test_manifest_covers_every_battery_file`` still requires every file to appear
-#: in one list or the other, so a battery cannot go missing by being forgotten, only by being
-#: written down here.
+# Batteries excluded from this runner still require an explicit reason.
 NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/pik_capture_pool_lifetime_gpu.py": (
         "2-rank torch.distributed.run; a single-process pytest worker cannot launch it"
@@ -268,8 +223,6 @@ def _uncollected_battery_files() -> list[str]:
 def test_manifest_covers_every_battery_file():
     """CPU, always runs: no battery file is invisible to both pytest and this manifest."""
     on_disk = _uncollected_battery_files()
-    # Emptiness would mean the SCAN broke -- a moved tree, a renamed suffix -- not that the
-    # batteries are all collected. The count is deliberately a floor, not an equality.
     assert len(on_disk) >= 20, f"only {len(on_disk)} battery files found; the scan is probably wrong"
     known = {b.path for b in BATTERIES} | set(NOT_RUN_HERE)
     missing = [p for p in on_disk if p not in known]

@@ -1,36 +1,5 @@
-"""WHICH IMPL EACH FLEET MODEL RESOLVES on the accelerator arm, and which declared impls NOTHING does.
-
-``test_tree_accelerator_cpu.py`` beside this file asks whether the component tier and the incumbent
-host table state the SAME composition, for the two folders the incumbent still has a table for. This
-file asks the other question, for all FIVE folders and against no second tier at all: given the
-registry's 65 declared implementations, WHICH ONES CAN A PRODUCTION RUN SELECT?
-
-Two claims, and the second is the one that could not be made before.
-
-1. **The per-model map.** For each model folder, the ``{op id: impl id}`` a placed tree resolves on
-   sm90 is written out here. It is the census a reader needs in order to say "the 35B trainer runs
-   THIS kernel at THIS op", and writing it out is what turns a silent kernel swap -- a resolver
-   default that moves, a fact a component stops passing -- into a named failure. The maps are taken
-   at TP=1 (every collective is the ``none`` sentinel, so the map is the ARITHMETIC) and, for the
-   35B, again at its shipped TP=4 x EP=8 production shape, where the collectives are real.
-
-2. **The orphan closure.** ``declared - reachable`` is asserted to equal :data:`ORPHANS`, a CLOSED,
-   hand-written set with the reason each entry is in it. An impl id in the registry that no arm can
-   emit is not a spare part: it carries a version, it may carry a twin class, and the digest will
-   happily compare two peers that both name it -- so the set of them is a fact about the system that
-   has to be stated somewhere and checked, or it drifts every time a binder moves. This assertion is
-   the statement. It is deliberately an EQUALITY and not a subset: an impl that becomes orphaned
-   fails here, and so does one that stops being orphaned without its entry being removed.
-
-WHAT THIS FILE DOES NOT CLAIM. Nothing here is about bits. A resolution names a kernel; whether that
-kernel computes the right numbers is the twin batteries' claim and ``resolver_biteq_gpu.py``'s, and
-an impl that appears in a map below is reachable, not proven. The two questions are separate and
-this file answers only the first -- which is why it can run anywhere, on any host, with no device.
-
-WHY THE PIN. ``live_arch`` reads ``ops/_dispatch.ARCH``; this file pins it to ``sm90`` so that the
-census is the FLEET's arch rather than the test machine's. Resolution imports a kernel module and
-builds a closure; it launches nothing, so the pin is honest on a CPU box (the same seam
-``test_tree_accelerator_cpu.py`` and ``nn/tests/conftest.py`` already use).
+"""Pin each fleet model’s SM90 implementation map and the exact set of unreachable declarations.
+These CPU checks establish reachability, not numerical equivalence.
 """
 
 from __future__ import annotations
@@ -40,25 +9,16 @@ import pytest
 from isoexec.core.registry_build import build_registry
 from isoexec.nn import place
 
-from ._trees import pin_arch, placement, resolutions
+from isoexec.checks.tests._trees import pin_arch, placement, resolutions
 
-#: The arch every map below is a census of. See the module docstring.
 ACCELERATOR = "sm90"
 
-#: ``{folder key: the module that ships Model/import_hf}``. The five folders `models/__init__.py`
-#: routes a checkpoint to (``SUPPORTED``), read through that table rather than spelled out,
-#: so a folder added there without a row here fails the coverage case at the bottom.
+# Canonical fleet keys; coverage below must track the model routing table.
 FLEET = ("qwen3_5_35b", "qwen3_5_9b", "qwen3_6_27b", "mimo_7b", "glm4_7_flash")
 
 
 def _hf(model: str) -> dict:
-    """The SHIPPED ``config.json`` of ``model``, through its own folder's test fixture.
-
-    The real geometry and not a tiny synthetic: the SM90 norm recipe has a forward for a closed set
-    of normalized widths and the tiny checkpoints are below it, so a census taken on one would be a
-    census of the refusal. Each folder already states where its real config lives (``real_hf``), and
-    reading it from there keeps this file from becoming a second copy of five paths.
-    """
+    """Use shipped checkpoint geometry; tiny fixtures include widths the SM90 recipes refuse."""
     import importlib
 
     return importlib.import_module(f"isoexec.models.{'qwen3_5_35b_a3b' if model == 'qwen3_5_35b' else model}.tests.components._fixtures").real_hf()
@@ -73,13 +33,8 @@ def _model(model: str):
 
 
 def _census(model: str, **placement_kwargs) -> dict[str, tuple[str, ...]]:
-    """``{op id: every impl id the placed tree resolves for it}``, OWNED ids included.
-
-    A TUPLE and not one id, because one op id legitimately takes two implementations in one tree:
-    under sequence parallelism the mixer's ``collectives.tp_copy`` is the sequence all-gather while
-    the mixture's fc1 copy is still the plain identity, and collapsing that to one value would have
-    to pick a winner. Every other op in the fleet resolves one way, and the maps below say so by
-    holding a one-element tuple -- which is the thing that fails if a row ever starts resolving two.
+    """Collect every implementation per op, including owned stages and distinct sequence-parallel
+    seams.
     """
     tree = _model(model)
     place(tree, placement(**placement_kwargs))
@@ -96,12 +51,9 @@ def _expected(written: dict[str, object]) -> dict[str, tuple[str, ...]]:
     return {op: (value,) if isinstance(value, str) else tuple(sorted(value)) for op, value in written.items()}
 
 
-# -- claim 1: the per-model map ---------------------------------------------------------------------
+# claim 1: the per-model map
 
-#: ``{folder: {op id: impl id, or the tuple of them}}`` at ``side=trainer, tp=1``. Every collective is ``none`` -- the
-#: seam's recorded "no movement here" -- so what remains is the arithmetic each checkpoint selects.
-#: ``collectives.cp_gather`` is among them for every folder with a softmax-attention row, and absent
-#: from ``glm4_7_flash``, whose rows are all absorbed-latent and have no such slot to fill.
+# Expected trainer implementations at TP=1, including explicit identity seams.
 TRAINER_TP1: dict[str, dict[str, object]] = {
     # All-mixture hybrid: three GDN rows per softmax row, fused q/k-norm-plus-rope, a sigmoid output
     # gate, and the SM90 mixture. `mlp.act` is absent because no row runs a dense MLP.
@@ -242,12 +194,8 @@ TRAINER_TP1: dict[str, dict[str, object]] = {
     },
 }
 
-#: The 35B at its SHIPPED production shape -- ``megatron sm90 tp=4 ep=8 etp=1 pp=1 cp=1``, the row
-#: ``checks/topology.ADMITTED`` calls "the 35B production shape" -- with and without sequence
-#: parallelism. Only the collectives differ from :data:`TRAINER_TP1`, which is the statement: EP does
-#: not change which mixture kernel runs, it changes what moves around it, and the component tier
-#: records the movement as an input (``nn/moe.py::EP_DISPATCH``/``EP_FOLD``) rather than by minting
-#: a second impl id.
+# Production 35B topology with and without sequence parallelism. EP changes movement, not the
+# mixture implementation ID.
 PRODUCTION_35B_DELTA: dict[str, dict[str, object]] = {
     "trainer_tp4_ep8": {
         "collectives.all_gather": "nccl_bytes_tree_rs_bwd",
@@ -255,11 +203,8 @@ PRODUCTION_35B_DELTA: dict[str, dict[str, object]] = {
     },
     "trainer_tp4_ep8_sp": {
         "collectives.all_gather": "nccl_bytes_tree_rs_bwd",
-        # TWO implementations of each of these, and that is the shape of sequence parallelism: the
-        # rows whose residual stream is sharded by tokens reduce-scatter and sequence-all-gather,
-        # while the mixture's shared fc2 still reduces to the full root and its fc1 copy is still
-        # the plain identity. A run that collapsed either pair to one spelling would be moving a
-        # different amount of data than the peer it is compared against.
+        # Sequence parallelism changes mixer seams while shared-expert fc1/fc2 retain their own
+        # movement.
         "collectives.row_parallel": ("pik_tree", "pik_tree_rs"),
         "collectives.sp_gather": "seq_all_gather_replicated_fwd_slice_bwd",
         "collectives.sp_scatter": "seq_scatter_fwd_all_gather_bwd",
@@ -268,11 +213,9 @@ PRODUCTION_35B_DELTA: dict[str, dict[str, object]] = {
 }
 
 
-# -- claim 2: the orphan closure --------------------------------------------------------------------
+# claim 2: the orphan closure
 
-#: The placements the census below is taken over. Together they reach every collective the tier can
-#: build: TP=1 (none), TP>1 without SP, TP>1 with SP, and the engine side (where the movement the
-#: trainer owns is the engine's own and the seam records ``none``).
+# Survey identity, TP, sequence-parallel, and engine-owned seam layouts.
 SURVEY: tuple[dict, ...] = (
     {"side": "trainer", "tp": 1},
     {"side": "trainer", "tp": 4, "sp": False},
@@ -280,39 +223,20 @@ SURVEY: tuple[dict, ...] = (
     {"side": "trainer", "tp": 4, "ep": 8, "sp": False},
     {"side": "trainer", "tp": 4, "ep": 8, "sp": True},
     {"side": "trainer", "tp": 2, "ep": 2, "sp": False},
-    # The trainer's qualified context-parallel shape (topology T06). Only a model whose every row is
-    # dense softmax attention places here -- a GDN or mixture row states no CP form and refuses,
-    # which the survey below skips -- so MiMo-7B is what reaches the gather and the hybrids do not.
+    # Only dense softmax models admit this context-parallel shape; hybrid rows refuse.
     {"side": "trainer", "tp": 1, "cp": 2},
     {"side": "engine", "tp": 1},
     {"side": "engine", "tp": 4},
 )
 
-#: ``mm`` is the one op whose impl id is READ BACK off an installed object rather than selected
-#: (``ops/mm/trainer.py::mm_impl_id``), so which of its two ids a census names is a property of
-#: whether ``install_mm_cublaslt`` has run in THIS process -- not of any model or placement. Both are
-#: reachable on the shipped trainer (``install_trainer_kernels`` runs the install and the readback
-#: then names ``cublaslt_pinned``), so both are counted as reached and neither is an orphan.
+# mm identity is read from the installed callable. Both installed cuBLASLt and Triton paths are
+# reachable.
 INSTALL_DEPENDENT: frozenset[str] = frozenset({"mm:cublaslt_pinned", "mm:triton_batch_invariant"})
 
-#: Declared ``op:impl`` pairs that NO model folder reaches at ANY placement in :data:`SURVEY`, each
-#: with the reason it is here. The set is checked for EQUALITY below, so this is the one place the
-#: fleet's orphan list lives.
-#:
-#: An entry is not automatically a defect, and the three prefixes say which kind each one is. That
-#: distinction is the value of the list, because it is the sentence somebody has to keep true:
-#:
-#: ``ENGINE`` -- reachable in production, but not through a ``Placement``. A runtime adapter fills
-#:   the slot after placement (``attach_core``), so a placed tree cannot be asked about it and this
-#:   survey cannot see it. The binder is named.
-#: ``LEGACY`` -- reachable only through ``runtimes/parallel.py::sharded_op_table``, the host
-#:   ``OpTable`` arm that ``runtimes/eager``, ``runtimes/fsdp`` and ``runtimes/fsdp2`` still use and
-#:   that the Megatron trainer and both engines no longer do. A run on the migrated hosts cannot
-#:   select these.
-#: ``DEAD`` -- no binder anywhere on any arch this tree qualifies. The id is declared, carries a
-#:   version, in three cases carries a twin class, and nothing can emit it.
+# Exact declarations unreachable by placement: ENGINE entries need adapter attachment, LEGACY
+# entries belong to the incumbent oracle, and DEAD entries have no binder.
 ORPHANS: dict[str, str] = {
-    # -- ENGINE ------------------------------------------------------------------------------------
+    # ENGINE
     "attention.core.gqa:torch_varlen_fa3_ns1_paged": (
         "ENGINE: the paged core both engines pin -- runtimes/vllm/bindings.py::PagedAttentionBinding "
         "and runtimes/sglang/bindings.py::TorchVarlenOverSGLangKV, attached at wrapper.py's attach_core"
@@ -321,11 +245,6 @@ ORPHANS: dict[str, str] = {
         "ENGINE: runtimes/engine_ops.py::SLICE_IMPL, bound by runtimes/engine_surface.py -- the engine "
         "scores the sampled rows where the trainer retains every row"
     ),
-    # -- LEGACY ------------------------------------------------------------------------------------
-    # ``collectives.cp_gather:all_gather_unzigzag_fwd_sum_rs_bwd`` is NOT here any more, and its
-    # absence is the census statement that the component tier implements context parallelism:
-    # ``nn/_seams.py::cp_attention`` builds it and ``nn/attention.py`` records it, so the cp=2 row of
-    # :data:`SURVEY` reaches it on MiMo-7B and the equality below fails if that ever stops.
     "collectives.tree_all_reduce:pik_tree": (
         "LEGACY: on this tier the backward K-reduction is folded into collectives.row_parallel; the "
         "standalone entry is runtimes/parallel.py::sharded_op_table's"
@@ -335,7 +254,7 @@ ORPHANS: dict[str, str] = {
         "ep>1. nn/moe.py::_install_expert_parallel deliberately does not -- it keeps the base id and "
         "records ep_movement='owner_a2a' as an input -- so the migrated hosts never produce it"
     ),
-    # -- UNGRADUATED -------------------------------------------------------------------------------
+    # UNGRADUATED
     "attention.core.mla:sm90_absorbed_segtree": (
         "UNGRADUATED: NOT dead -- ops/attention/resolve.py::core_mla_impl selects it and the kernel "
         "has its own passing GPU suite. It is unreached because the fact that selects it, seg_tokens, "
@@ -344,7 +263,7 @@ ORPHANS: dict[str, str] = {
         "the model folder that constant AND pinning ISOEXEC_MLA_SM90_PROFILE, whose default "
         "(--ftz=true) contradicts the schedule mla_sm90/spec.py documents (--ftz=false)"
     ),
-    # -- DEAD --------------------------------------------------------------------------------------
+    # DEAD
     "attention.core.gqa:vllm_flash_ns1": (
         "DEAD: no binder. vLLM pins torch_varlen_fa3_ns1_paged; this id appears only in "
         "ops/attention/spec.py and in a GPU script pytest does not collect"
@@ -395,7 +314,6 @@ ORPHANS: dict[str, str] = {
     ),
 }
 
-#: The three kinds :data:`ORPHANS` distinguishes, as the prefix each reason opens with.
 ORPHAN_KINDS = ("ENGINE", "LEGACY", "DEAD", "UNGRADUATED")
 
 
@@ -443,12 +361,8 @@ def test_every_folder_in_the_component_table_has_a_map_here():
 
 
 def test_the_declared_impls_no_placement_reaches_are_exactly_the_orphan_list():
-    """Claim 2: ``declared - reachable == ORPHANS``, both directions.
-
-    A placement that refuses (MLA has no sequence-parallel form; a recurrent or mixture row refuses
-    context parallelism) contributes nothing and is skipped rather than failing: this case is about
-    what IS reached, and each refusal is a claim its own folder's tests make. What it may not do is
-    swallow an error that is not a refusal, so only the tier's own two refusal types are caught.
+    """Check the exact orphan set across admitted placements; skip only explicit placement
+    refusals.
     """
     from isoexec.nn._seams import SeamError
     from isoexec.nn.component import PlacementError
@@ -464,7 +378,6 @@ def test_the_declared_impls_no_placement_reaches_are_exactly_the_orphan_list():
             surveyed += 1
             reached.update(f"{op}:{impl}" for op, impls in census.items() for impl in impls if impl != "none")
 
-    # A survey that placed nothing would report every impl orphaned and read as a green failure.
     assert surveyed >= len(FLEET), f"only {surveyed} placements survived the survey"
 
     registry = build_registry()

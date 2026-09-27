@@ -1,12 +1,5 @@
-"""The importer this folder does NOT author, exercised on the checkpoint it does.
-
-``config_from_hf`` IS the family importer -- that is this folder's Tier-0 decision, asserted as
-identity rather than described, because "shared" is only worth anything if it is the same object.
-
-What is left to prove here is about THIS checkpoint: that the committed ``config.json`` imports to
-the geometry the incumbent reads from the same bytes, that the 27B and the 9B differ in exactly one
-field, and that the gate key -- the one field that differs -- is READ and never inferred in either
-direction.
+"""Strict Qwen3.6-27B checkpoint import tests covering geometry, rejected architecture fields and
+provenance. The shared family importer retains the checkpoint's swish output gate.
 """
 
 from __future__ import annotations
@@ -24,7 +17,7 @@ from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf_report
 from isoexec.models.qwen3_6_27b.component_config import HF_27B, MODEL_ID, OUT_GATE
 
-from . import _fixtures as F
+from isoexec.models.qwen3_6_27b.tests.components import _fixtures as F
 
 
 def test_this_folder_shares_the_family_importer_rather_than_agreeing_with_it():
@@ -37,12 +30,7 @@ def test_this_folder_shares_the_family_importer_rather_than_agreeing_with_it():
 
 
 def test_the_named_gate_constant_is_a_signpost_and_not_a_second_source_of_truth():
-    """``OUT_GATE`` is findable prose; the VALUE comes out of the checkpoint through the importer.
-
-    A constant that the config did not have to agree with would be the second place this fact
-    lives, and the whole reason the 27B reads ``output_gate_type`` at all is that a second place is
-    where a wrong gate comes from.
-    """
+    """The checkpoint importer remains authoritative for the output-gate function."""
     assert OUT_GATE == HF_27B["text_config"]["output_gate_type"] == config().out_gate == "swish"
 
 
@@ -61,7 +49,7 @@ def test_the_committed_checkpoint_imports_to_the_geometry_the_incumbent_reads():
         attn_spec.num_kv_heads,
         attn_spec.head_dim,
     )
-    # THE delta, read on both sides from the same bytes.
+    # the delta, read on both sides from the same bytes.
     assert cfg.out_gate == attn_spec.out_gate == "swish"
     assert (cfg.rope_theta, cfg.partial_rotary) == (attn_spec.rope_theta, attn_spec.partial_rotary)
     assert (cfg.mrope_section, cfg.mrope_interleaved) == (attn_spec.mrope_section, attn_spec.mrope_interleaved)
@@ -72,13 +60,8 @@ def test_the_committed_checkpoint_imports_to_the_geometry_the_incumbent_reads():
 
 
 def test_the_27b_and_the_9b_differ_in_exactly_the_fields_a_reader_would_name():
-    """The derivative relationship, made checkable.
-
-    The incumbent folder describes the 27B as a ``dataclasses.replace`` over the 9B's config; this
-    asserts the same thing over the two REAL configs, both produced by the same importer from their
-    own ``config.json``. Seven fields differ: the derived id, four widths and counts, the row list
-    (the same 3:1 pattern over twice as many rows) -- and the gate, which is the only one of the
-    seven that is not a shape, and therefore the only one that changes what a correct model RUNS.
+    """Compare the two dense checkpoint configurations and their expected geometry and gate
+    differences.
     """
     from isoexec.models.qwen3_5_9b.component_config import config as nine_b_config
 
@@ -108,11 +91,8 @@ def test_the_report_records_what_it_assumed_and_what_it_ignored():
     assert report["padded_vocab"].startswith("round_up(vocab_size, 128)")
     assert "mcore clone-of-last" in report["mtp.row"]
     assert "ignored: capacity fact" in report["text_config.max_position_embeddings"]
-    # The gate is STATED by this checkpoint, so it is NOT in the provenance -- the record names
-    # what the importer FILLED IN, and here it filled nothing. The 9B, whose config omits the key,
-    # records ``output_gate_type: "sigmoid"`` as an assumed default in exactly this slot. That
-    # contrast is the record doing its job: "read from the file" and "supplied by the importer"
-    # are different facts about a deployment and a reader must be able to tell them apart.
+    # Swish is explicit in this checkpoint, so the importer records no gate default.
+    # The 9B checkpoint instead records its omitted sigmoid gate as an assumed default.
     from isoexec.models.qwen3_5_9b.component_config import config as nine_b_config
     from isoexec.models.qwen3_5_9b.component_config import HF_9B
 
@@ -123,12 +103,7 @@ def test_the_report_records_what_it_assumed_and_what_it_ignored():
 
 
 def test_the_output_gate_function_is_read_and_never_inferred():
-    """Dropping the key must NOT leave the 27B at swish, and must not be silently wrong either.
-
-    The importer's pinned default is sigmoid, which is the RIGHT default for the family and the
-    WRONG value for this checkpoint -- so a 27B config that lost the key imports to a different
-    model. That is the failure this case pins: the value has to come from the file.
-    """
+    """Read the explicit gate function and record an importer default only when the key is absent."""
     without = copy.deepcopy(HF_27B)
     del without["text_config"]["output_gate_type"]
     assert import_hf(without).out_gate == "sigmoid" != config().out_gate

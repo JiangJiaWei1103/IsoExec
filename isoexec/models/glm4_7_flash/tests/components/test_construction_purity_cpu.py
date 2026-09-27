@@ -1,16 +1,6 @@
-"""PROOF 4 (L0, CPU): building this model on meta imports no kernel, initializes no CUDA, and
-triggers no arch selection.
-
-The driver, and why the proof exists at all, is :mod:`isoexec.models.tests._ported_purity`.
-
-THIS FOLDER'S OWN REASON FOR THE PROOF
-======================================
-
-The other ported folders compose components the tier already ships, so their construction purity is
-mostly the tier's. This one writes a component of its own (``mla.py``), and a component is exactly
-the kind of file that acquires a module-scope kernel import by accident -- a rope table, a core, a
-dtype helper reached through a package that pulls a dispatch table with it. Both probes below
-therefore run against the REAL 47-row model, whose every row holds that mixer.
+"""Subprocess checks that GLM-4.7-Flash meta construction imports no kernels, initializes no CUDA
+and performs no architecture selection. Placement is checked separately through the shared
+purity driver.
 """
 
 from __future__ import annotations
@@ -24,7 +14,7 @@ from isoexec.models.tests._ported_purity import (  # noqa: F401  (the cases this
     test_importing_the_package_constructs_nothing_and_touches_no_device,
 )
 
-from . import _fixtures as F
+from isoexec.models.glm4_7_flash.tests.components import _fixtures as F
 
 BUILD_PROBE = build_probe(
     f"""
@@ -56,7 +46,5 @@ model = Model(import_hf(json.load(open({F.REAL_CONFIG_PATH!r}))))
 """
 )
 
-#: 3 + 47 x 5: 47 rows x (the block, its two norms, its mixer, its MLP), plus the embedding, the
-#: final norm and the head. GLM holds no MTP row, so -- unlike Qwen3.5 -- there is no unexecuted
-#: subtree for the walk to skip and the placed count is every component in the tree.
+# 3 + 47 * 5 placed components; GLM holds no MTP subtree.
 PLACEMENT_EXPECT = ("BEFORE:False", "AFTER:True", "PLACED:238")

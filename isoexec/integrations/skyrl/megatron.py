@@ -7,7 +7,7 @@ import megatron.core.parallel_state as mpu
 from loguru import logger
 from skyrl.train.config import get_config_as_dict
 
-from . import model_folder
+from isoexec.integrations.skyrl import model_folder
 
 
 def channel_config(mc):
@@ -156,10 +156,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
             "trainer.enable_isoexec=true builds a bf16 carrier (params_dtype/pipeline_dtype pinned bf16 by the host's config-field contract); trainer.bf16=false is not wired."
         )
     model_path = section.model.path
-    # The ONE per-process kernel install, and it must precede everything below it:
-    # `_build_megatron_host_model` REFUSES a build whose install record is empty
-    # (`require_trainer_kernel_installs`), and constructing a model folder's tree imports the fla
-    # shim and the GDN kernels, which read the production flag set this install writes.
+    # Install before model construction: imported kernels read these production flags.
     installs = install_trainer_kernels(model_path)
     component_model = model_folder.build(model_path)
     cfg_model = config_for(model_path)
@@ -224,8 +221,6 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         precision_variant=_iso.precision,
         scoring=_iso.resolved_scoring(True),
         score_temperature=_iso.score_temperature,
-        # The model. `cfg_model` beside it is the carrier config -- mcore geometry, the pipeline
-        # cut, the precision variant -- and says nothing about what the model is.
         component_model=component_model,
     )
     self._isoexec_cfg = cfg_model
@@ -236,8 +231,6 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         # Every pipeline stage reports its own rows (the campaign checks that the stages tile the
         # decoder); at PP=1 only rank 0 speaks, as before.
         logger.info(
-            # The module the model was actually BUILT from, off the object, rather than a second
-            # routing of the same checkpoint: a receipt reports what happened.
             f"[ISOEXEC-ISOEXEC] trainer host built: model={type(component_model).__module__}"
             f" stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
         )
@@ -310,7 +303,7 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
     worker.empty_cuda_cache = model_section.megatron_config.empty_cuda_cache
     worker._set_expandable_segments(True)
     if section == "policy" and training:
-        from .online_prescore import install_worker
+        from isoexec.integrations.skyrl.online_prescore import install_worker
 
         install_worker(worker)
 
@@ -322,7 +315,7 @@ def finish_optimizer_step(worker):
 
 
 def save_hf_model(worker, export_dir, tokenizer):
-    from .scoring import _find_isoexec_stage
+    from isoexec.integrations.skyrl.scoring import _find_isoexec_stage
     from isoexec.runtimes.megatron.hf_export import save_hf_weights
 
     stage = _find_isoexec_stage(worker.actor_module)

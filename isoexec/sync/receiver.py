@@ -6,10 +6,10 @@ from collections.abc import Iterable
 
 import torch
 
-from ..checks import Refusal
-from ..checks.weights import WeightDigest
-from .native_weight_sync import is_synced_buffer
-from .weights import DECLARED_SYNCED_BUFFERS, local_weights
+from isoexec.checks import Refusal
+from isoexec.checks.weights import WeightDigest
+from isoexec.sync.native_weight_sync import is_synced_buffer
+from isoexec.sync.weights import DECLARED_SYNCED_BUFFERS, local_weights
 
 
 def destination_identity(placement) -> dict:
@@ -51,9 +51,9 @@ class WeightUpdate:
     """Verify a complete local-shard or full-logical update across bounded buckets."""
 
     def __init__(self, model, *, version: str, layout: str = "local", destination=_IN_PROCESS):
-        from ..api import names
-        from ..schema import ties_for
-        from .native_weight_sync import emits_under_ties
+        from isoexec.api import names
+        from isoexec.schema import ties_for
+        from isoexec.sync.native_weight_sync import emits_under_ties
 
         if layout not in ("local", "full"):
             raise Refusal(f"weight_sync.layout: unsupported {layout!r}")
@@ -80,12 +80,8 @@ class WeightUpdate:
             if layout == "full"
             else self.required
         )
-        # Hash the complete incoming stream while applying only this stage's tensors. Both calls
-        # are asked of the MODEL, on purpose: `model.cfg` is a ModelConfig on the incumbent tier and
-        # a model folder's family config on the component tier, and naming the other pipeline stages
-        # needs the former. `decoder_row_namespaces` is that one tier question, stated once, beside
-        # `stage_rows_of` -- the receiver's other one.
-        from ..runtimes.parallel import decoder_row_namespaces, other_stage_prefixes, stage_rows_of
+        # Hash the full incoming stream while applying only tensors held by this pipeline stage.
+        from isoexec.runtimes.parallel import decoder_row_namespaces, other_stage_prefixes, stage_rows_of
 
         stage = stage_rows_of(model)
         self._other_stage = other_stage_prefixes(decoder_row_namespaces(model), stage) if stage is not None else ()
@@ -211,7 +207,7 @@ class WeightUpdate:
             raise
 
     def _refresh(self):
-        from ..ops.moe import bump_sync_epoch
+        from isoexec.ops.moe import bump_sync_epoch
 
         if not self.refreshed:
             bump_sync_epoch()

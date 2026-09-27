@@ -99,16 +99,10 @@ def test_extensions_load_from_resolved_cache(tmp_path, monkeypatch, module_name,
     build = Path(seen["build_directory"])
     assert build.is_dir()
     assert build.is_relative_to(tmp_path / "torch-extensions" / "isoexec" / family)
-    # The numerical contract, per package, on the command line nvcc actually receives: denormals
-    # kept and no multiply-add contraction. A package that lost either would compile the same
-    # sources to different bits, so this is asserted where the flags are passed, not where they
-    # are declared.
+    # Check non-FTZ and no-contraction flags at the actual nvcc call site.
     flags = seen["extra_cuda_cflags"]
     assert "-gencode=arch=compute_90a,code=sm_90a" in flags, (module_name, flags)
-    # The numerical contract, per package, on the command line nvcc actually receives: denormals
-    # kept and no multiply-add contraction. A package that lost either would compile the same
-    # sources to different bits, so this is asserted where the flags are passed, not only where
-    # they are declared. `mla_sm90` is excluded because its flag profile is a DECLARED variable
-    # (`fwd.PROFILES`, folded into `profile_digest`), not the one profile the other six share.
+    # Check the shared numerical profile at each nvcc call site.
+    # MLA is separate because its selected profile is included in profile_digest.
     if not module_name.startswith("attention.mla_sm90"):
         assert set(NUMERICS_FLAGS) <= set(flags), (module_name, flags)

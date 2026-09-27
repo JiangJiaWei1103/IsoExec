@@ -1,6 +1,6 @@
 """Architecture-neutral gdn API; importing the facade does not load kernel providers."""
 
-from .._dispatch import facade as _facade
+from isoexec.ops._dispatch import facade as _facade
 
 _EXPORTS = {
     "CPR_LAYERS": ("gdn_cpr_state", "CPR_LAYERS"),
@@ -45,7 +45,7 @@ def gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size):
     """Packed GDN core with the selected provider, or the existing reference composition."""
     import torch
 
-    from .._dispatch import backend_module, selected
+    from isoexec.ops._dispatch import backend_module, selected
 
     if selected("gdn") is not None:
         return backend_module("gdn", "").gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens.to(torch.int32))
@@ -72,7 +72,7 @@ def gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size):
 
 def build_state_pool(**kwargs):
     """Construct the state implementation matching the selected GDN arithmetic."""
-    from .._dispatch import backend_module, selected
+    from isoexec.ops._dispatch import backend_module, selected
 
     if selected("gdn") is not None:
         return backend_module("gdn", "").build_state_pool(**kwargs)
@@ -81,7 +81,7 @@ def build_state_pool(**kwargs):
 
 def refuse_incompatible_flags():
     """Validate selected-provider flags; the CPU/reference path installs no GPU state provider."""
-    from .._dispatch import backend_module, selected
+    from isoexec.ops._dispatch import backend_module, selected
 
     if selected("gdn") is not None:
         backend_module("gdn", "").refuse_incompatible_flags()

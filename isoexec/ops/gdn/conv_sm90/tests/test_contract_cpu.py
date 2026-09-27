@@ -8,11 +8,7 @@ from isoexec.ops.gdn.conv_sm90.spec import IMPLS
 
 
 def test_the_package_declares_the_op_its_kernel_serves():
-    """``conv.short`` and nothing else. The arch-bearing ``conv_sm90.short`` is gone: it restated
-    this recipe under an op id no host bound, and what it was really doing -- giving
-    ``_dispatch._assert_proven`` a row naming the arch this kernel was proved on -- the family op
-    id does just as well. The flat form lets an impl name any op, so what this package declares is
-    itself an assertion, and a stray entry here would enter the arch proof silently."""
+    """This package declares only conv.short with its SM90 arithmetic identity."""
     reg = Registry.from_impls(IMPLS)
     assert set(reg.ops) == {"conv.short"}
     impl = reg.ops["conv.short"].impls["sm90_cuda_v1"]

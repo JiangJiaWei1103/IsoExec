@@ -1,18 +1,5 @@
-"""``Block``: one decoder row -- the two residual seams around its mixer and its MLP (design 00
-section 2.2, R7/R8).
-
-For ``h [T, H]`` it computes::
-
-    h = residual_add(h, mixer(rms_norm(h, pre_attn_norm, eps), seq))
-    h = residual_add(h, mlp(rms_norm(h, pre_mlp_norm, eps), seq, aux))
-
-Ops: ``norms.rms.pre_attn``, ``residual.add.attn``, ``norms.rms.pre_mlp``, ``residual.add.mlp``. Each
-seam is the SAME aten graph as ``h + f(norm(h))`` cast back to the residual dtype -- one bf16 round at
-the add, the MoE's fp32 combine rounded by ``residual.add.mlp`` (``tests/test_seam_r8_cpu.py``).
-
-``trace`` is a debug hook a harness may set (``trace(name, tensor)`` for ``attn.pre_norm``,
-``attn.sublayer``, ``mlp.pre_norm``, ``mlp.sublayer``, ``out``); ``None`` in production, and the forward
-is unchanged by it: the hook only OBSERVES the tensors the ops produce.
+"""Incumbent decoder block for parity tests. Residual seams round once to the residual dtype; an
+optional trace hook observes intermediate tensors.
 """
 
 from __future__ import annotations
@@ -23,12 +10,12 @@ import torch.nn as nn
 from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import Attn, MLA, ModelConfig, Row, SequenceContext
 from isoexec.schema import Mlp as MlpSpec
-from .attention import Attention
+from isoexec.tests.incumbent.attention import Attention
 from isoexec.tests.incumbent.bindings import OpTable, require
-from .gdn import GDN
-from .mlp import Mlp
-from .moe.layer import MoE
-from .norms import check_convention
+from isoexec.tests.incumbent.gdn import GDN
+from isoexec.tests.incumbent.mlp import Mlp
+from isoexec.tests.incumbent.moe.layer import MoE
+from isoexec.tests.incumbent.norms import check_convention
 from isoexec.schema import torch_dtype
 
 
@@ -47,7 +34,7 @@ def build_mixer(
     if isinstance(mixer, GdnSpec):
         return GDN(cfg, mixer, ns, table, device)
     if isinstance(mixer, MLA):
-        from .mla import LatentAttention
+        from isoexec.tests.incumbent.mla import LatentAttention
         return LatentAttention(cfg, mixer, ns, table, device)
     raise NotImplementedError(f"{ns}: mixer {type(mixer).__name__} is not in v1")
 

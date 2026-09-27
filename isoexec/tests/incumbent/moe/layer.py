@@ -1,10 +1,5 @@
-"""Top-k mixture of experts with routed and shared expert outputs.
-
-The three carriers this forward passes between its ops -- ``RoutingResult``, ``ExpertOutputs``,
-``SharedExpertPartial`` -- are ``ops/moe/carriers.py``'s, and this module names NONE of them.
-``common/ -> ops/`` is a forbidden import edge, so what a bound callable returns is read
-duck-typed (``routing.scores_full``, ``routed.layout``) -- the same inversion
-``ops/mm/packed_proj.py`` uses in the other direction.
+"""Incumbent top-k MoE with routed and shared outputs. Carrier objects are consumed through the
+bound operation interfaces.
 """
 
 from __future__ import annotations
@@ -60,8 +55,8 @@ class MoE(nn.Module):
         self.shared = _Shared(spec.shared_intermediate, hidden, spec.shared_expert_gate, device) if spec.shared_intermediate else None
         # Store this rank's contiguous expert range; None means all experts.
         self.ep_range: tuple[int, int] | None = None
-        #: The free-alias hook. ``None`` until a build path calls ``ops/moe/moe_sm90/packed_experts.attach``;
-        #: it returns ``(gate_up, down)`` or ``None``, and ``None`` means "stack".
+        # The free-alias hook. ``None`` until a build path calls ``ops/moe/moe_sm90/packed_experts.attach``;
+        # it returns ``(gate_up, down)`` or ``None``, and ``None`` means "stack".
         self.expert_views: Callable[[], tuple[torch.Tensor, torch.Tensor] | None] | None = None
         # geometry-free but PLACEMENT-bearing seams: ``shard_meta`` assigns them, never ``bind()``
         self.sp_gather = identity

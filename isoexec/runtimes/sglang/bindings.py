@@ -1,29 +1,5 @@
-"""SGLang bindings for the unified model (design 04 section 4).
-
-Host-side, free of model math. REUSED from the vLLM host (``runtimes/vllm/bindings.py``) because
-the seams are the same: the StateSpec projections (``project_gdn_state`` / ``project_attention_kv``),
-``CprStatePoolBinding`` (rows come from the ``state_slots`` this host passes explicitly),
-``divide_sharded``. NEW here:
-
-* **Step facts.** SGLang hands the model ``input_ids [T]``, ``positions [T]`` and a ``ForwardBatch``;
-  ``step_facts`` reads the batch ONCE into a frozen ``StepFacts`` (mode, request slots, lengths, KV write
-  locations) that every binding of the step consumes -- pure attribute reads, CPU-testable on a
-  namespace-shaped batch. ``sequence_context`` turns it into the ONE ``SequenceContext`` of schema section 8
-  (``cu_seqlens`` from the extend lengths; a decode step is one token per request).
-* **Attention.** ``TorchVarlenOverSGLangKV`` (the PINNED binding, impl ``torch_varlen_fa3_ns1_paged``):
-  the KV write goes through SGLang's own pool seam (``token_to_kv_pool.set_kv_buffer``), then THE TRAINER'S
-  KERNEL -- ``torch.nn.attention.varlen.varlen_attn_out`` on FA3, ``num_splits=1`` -- reads the pool as
-  ``page_size``-sized pages (``page_table`` from ``req_to_token``) into the CALLER'S ``out`` (A12).
-  ``SGLangFA3Binding`` (impl ``sgl_fa3_kvcache_ns1``) rides SGLang's FA3 backend as design 04 section 4
-  item 3 allows, but only where the seam gate certified it bitwise (``SGL_FA3_BITWISE_HEAD_DIMS``): the
-  M7 probe (the SGLang attention gate retained on the ``debug`` branch) found sgl-kernel's FA3 decode-shaped
-  call (q_len 1) diverges from the trainer kernel at head_dim 64 beyond 128 keys -- the same class of red
-  M5 found in vLLM's fork -- while head_dim 128 was bitwise at every probed length.
-* **GDN state.** ``SGLangGDNStateLayer`` owns one record's cpr pool (``ops/gdn/gdn_sm90/gdn_cpr_state``, REUSED:
-  chunk phase anchored at per-request position 0, A28) keyed by SGLang's ``req_pool_indices`` as the
-  slot id, and drives ``prefill`` / ``decode`` straight off the step facts (no vLLM metadata shim).
-
-Importing this module has no side effects (A20); SGLang is imported lazily inside the calls that need it.
+"""SGLang step metadata, paged attention and recurrent-state adapters. Pools use engine-owned slots
+while component bindings retain IsoExec numerical recipes; engine imports are lazy.
 """
 
 from __future__ import annotations
@@ -36,11 +12,11 @@ from typing import Any
 import torch
 from torch import nn
 
-from ...ops.attention.spec import KV_DTYPE, NUM_SPLITS
-from ...schema import SequenceContext
-from ..engine_surface import GdnLive
-from ..engine_ops import BindingError
-from ..vllm.bindings import (
+from isoexec.ops.attention.spec import KV_DTYPE, NUM_SPLITS
+from isoexec.schema import SequenceContext
+from isoexec.runtimes.engine_surface import GdnLive
+from isoexec.runtimes.engine_ops import BindingError
+from isoexec.runtimes.vllm.bindings import (
     ENGINE_CASES,
     CprStatePoolBinding,
     ProjectedAttentionKV,
@@ -55,7 +31,7 @@ from ..vllm.bindings import (
 
 logger = logging.getLogger(__name__)
 
-#: head dims at which the M7 seam gate certified sgl-kernel FA3 (prefill- AND decode-shaped, page_size 1,
+#: head dims at which the M7 seam gate certified sgl-kernel FA3 (prefill- and decode-shaped, page_size 1,
 #: num_splits=1) bitwise against the trainer's varlen kernel up to 600 keys. head_dim 64 is RED (decode
 #: beyond 128 keys) and therefore refused for the rider binding.
 SGL_FA3_BITWISE_HEAD_DIMS: tuple[int, ...] = (128,)
@@ -66,9 +42,7 @@ SGL_FA3_RED_HEAD_DIMS: tuple[int, ...] = (64,)
 SERVED_MODES: tuple[str, ...] = ("EXTEND", "DECODE")
 
 
-# ======================================================================================================
 # ForwardBatch -> step facts -> SequenceContext
-# ======================================================================================================
 
 
 @dataclass(frozen=True)
@@ -80,7 +54,7 @@ class StepFacts:
     batch_size: int
     req_pool_indices: torch.Tensor  # [B] device int -- the state slot ids
     req_pool_indices_cpu: tuple[int, ...]
-    seq_lens: torch.Tensor  # [B] device int32: tokens per request INCLUDING this step's
+    seq_lens: torch.Tensor  # [B] device int32: tokens per request including this step's
     seq_lens_cpu: tuple[int, ...]
     out_cache_loc: torch.Tensor  # [T] device: KV rows written this step
     positions: torch.Tensor  # [T] int64 absolute positions
@@ -125,15 +99,8 @@ def forward_mode_name(forward_mode) -> str:
 
 
 def step_facts(forward_batch, *, allow_cached_prefix: bool = False) -> StepFacts:
-    """Read one ``ForwardBatch`` into ``StepFacts``. Refuses modes outside ``SERVED_MODES``.
-
-    ``allow_cached_prefix`` is the model's answer, not a knob: ``False`` (the default, and what every
-    config with GDN rows gets) refuses any extend carrying a cached prefix, because the cpr chain
-    cannot resume a prefix it did not scan and a prefix reaching here would mean the scheduler snuck
-    one in past ``install_refusals``. ``True`` is set by the attention backend for an attention-only
-    config (M7-S8), where a cached prefix is exactly the shape the paged varlen kernel already
-    serves: the page table names the cached rows, ``seqused_k`` carries the full length, and
-    ``cu_seqlens`` carries only this step's new tokens.
+    """Read ForwardBatch once into immutable step facts and reject unsupported modes. Cached-prefix
+    extension is allowed only for models without GDN rows.
     """
     mode_name = forward_mode_name(forward_batch.forward_mode)
     if mode_name not in SERVED_MODES:
@@ -206,21 +173,11 @@ def cu_seqlens_for(facts: StepFacts, device) -> torch.Tensor:
 def sequence_context(
     facts: StepFacts, input_ids: torch.Tensor | None, cu_seqlens: torch.Tensor | None = None
 ) -> SequenceContext:
-    """The model's ``SequenceContext`` for this step.
-
-    ``max_q`` / ``max_kv`` are ``StepFacts``' own host-side numbers (SGLang keeps the per-request
-    query and sequence lengths on the CPU), so no attention layer ever reduces ``cu_seqlens`` on the
-    device. The request slot ids are NOT carried here: they ride ``StepFacts.req_pool_indices``,
-    which the GDN core closure already receives.
-
-    ``cu_seqlens`` overrides the per-step ``torch.tensor(...)`` build with a caller-owned tensor. A
-    captured decode graph needs that: building the offsets from a python list is a pageable H2D copy,
-    which is not stream-capturable, and a fresh tensor would give the captured kernels an address that
-    dies with the step. ``DecodeCaptureBuffers.cu_q`` is the persistent tensor the backend passes, and
-    it is ``arange(bs + 1)`` -- exactly what this function would have built for a decode step, which is
-    why the override cannot move a value. Refused when it disagrees with ``facts``.
+    """Build sequence context from host-side step lengths and positions. An optional caller-owned
+    cu_seqlens tensor must match the facts; captured decode supplies persistent offsets to avoid
+    allocation and pageable H2D copies.
     """
-    from ...schema import make_sequence_context
+    from isoexec.schema import make_sequence_context
 
     pos = facts.positions
     if pos.ndim != 1:
@@ -243,20 +200,14 @@ def sequence_context(
     )
 
 
-# ======================================================================================================
 # paged-KV geometry over SGLang's token pool
-# ======================================================================================================
 
 
 def page_table_for(
     req_to_token: torch.Tensor, req_pool_indices: torch.Tensor, max_seq_len: int, page_size: int
 ) -> torch.Tensor:
-    """``[B, ceil(max_seq_len / page_size)]`` int32 page ids for the trainer's paged varlen kernel.
-
-    SGLang stores KV per TOKEN (``req_to_token[req, i]`` is token i's row in the pool) and allocates
-    page-aligned when ``page_size > 1``: a page's tokens occupy ``page_size`` consecutive rows, so the page id
-    is ``row // page_size`` sampled at every ``page_size``-th token. With ``page_size == 1`` the token rows ARE
-    the page ids -- the layout the M7 seam gate certified bitwise for the torch kernel.
+    """Return int32 ``[B, ceil(max_seq_len / page_size)]`` page IDs. Sample page-aligned token rows
+    and divide by page_size; at page_size=1, token rows are page IDs.
     """
     if page_size < 1:
         raise BindingError(f"page_size must be >= 1, got {page_size}")
@@ -268,31 +219,11 @@ def page_table_for(
 
 
 class DecodeCaptureBuffers(nn.Module):
-    """The decode geometry the CAPTURED graph reads by ADDRESS, allocated once (M7-S1 capture).
+    """Persistent decode geometry refilled in place outside the captured graph.
 
-    A CUDA graph records the pointers its kernels were given, not the tensors. ``_geometry`` built a
-    fresh page table, a fresh ``cu_seqlens`` and a fresh ``seqused_k`` on every step, so a captured
-    replay would read three buffers that belonged to the capture-time step and have since been freed
-    or reused. Every one of them therefore moves into a tensor that is allocated ONCE, at
-    ``init_cuda_graph_state(max_bs, max_num_tokens)``, and refilled IN PLACE outside the graph
-    (``init_forward_metadata_out_graph``, which the runner calls at capture, at replay and eagerly).
-
-    Three things about the shapes are load-bearing:
-
-    * ``page_table`` is ``[max_bs, max_pages]`` with ``max_pages = req_to_token.shape[1]`` (SGLang's
-      per-request token capacity, i.e. ``max_context_len`` in pages). The kernel reads only
-      ``ceil(seqused_k[b] / page_size)`` entries of row ``b``, so the columns past this step's longest
-      sequence are never read and may hold an earlier step's ids. The fill is ONE launch --
-      ``torch.index_select(..., out=page_table[:B, :n])`` writes straight into the strided view --
-      so capture costs no extra launch here.
-    * ``cu_q`` is ``arange(max_bs + 1)`` and is **never refilled**: a decode step is one query token
-      per request, so its offsets are ``[0, 1, ..., B]`` for every step at that batch size. Both the
-      attention kernel's ``cu_seqlens_q`` and the model's ``SequenceContext.cu_seqlens`` read
-      ``cu_q[: B + 1]``, which removes the two per-step pageable H2D copies the eager path pays.
-    * ``max_seqlen_k`` is the STATIC bound ``max_pages * page_size``, not this step's true maximum. A
-      python int is baked into the captured kernel, so it must be a bound no schedule may depend on;
-      ``seqused_k`` carries the truth. That widening is bitwise at ``num_splits=1`` -- measured over
-      160 geometry/length cases (M7-SGLANG-REPORT-part3 section 1.2) -- and the gate re-proves it end to end.
+    The page table is capacity-sized; columns beyond seqused_k are unread. cu_q is a fixed
+    arange buffer because decode has one query per request. max_seqlen_k is the static capacity
+    bound, while seqused_k carries actual lengths; this widening is qualified for num_splits=1.
     """
 
     def __init__(self, *, max_bs: int, max_pages: int, page_size: int, device) -> None:
@@ -330,7 +261,7 @@ class DecodeCaptureBuffers(nn.Module):
         return sum(t.numel() * t.element_size() for t in (self.page_table, self.cu_q, self.seqused_k))
 
     def fill(self, facts: StepFacts, req_to_token: torch.Tensor) -> None:
-        """Refill the buffers in place for THIS decode step. Outside the graph, always."""
+        """Refill the buffers in place for this decode step. Outside the graph, always."""
         if facts.mode != "decode":
             raise BindingError(f"the decode capture buffers were filled for a {facts.mode!r} step")
         B = facts.batch_size
@@ -348,7 +279,7 @@ class DecodeCaptureBuffers(nn.Module):
             )
         idx = facts.req_pool_indices.to(torch.long)
         if self.page_size == 1:
-            # The token rows ARE the page ids. One launch: index_select writes through the strided
+            # The token rows are the page ids. One launch: index_select writes through the strided
             # view of the persistent table (verified: torch accepts a non-contiguous ``out``).
             torch.index_select(req_to_token[:, :n_pages], 0, idx, out=self.page_table[:B, :n_pages])
         else:
@@ -358,7 +289,7 @@ class DecodeCaptureBuffers(nn.Module):
         self.fills += 1
 
     def views(self, batch_size: int):
-        """``(page_table, cu_q, seqused_k)`` for a batch of ``batch_size`` -- views of the SAME
+        """``(page_table, cu_q, seqused_k)`` for a batch of ``batch_size`` -- views of the same
         storage every step, which is what makes the captured kernel's pointers stay valid."""
         B = int(batch_size)
         return self.page_table[:B], self.cu_q[: B + 1], self.seqused_k[:B]
@@ -381,18 +312,13 @@ def paged_kv_view(k_buffer: torch.Tensor, page_size: int, num_heads: int, head_d
     return k_buffer.view(-1, page_size, num_heads, head_dim)
 
 
-# ======================================================================================================
-# The attention binding: the trainer's torch FA3 varlen kernel over SGLang's token pool (PINNED)
-# ======================================================================================================
+# The attention binding: the trainer's torch FA3 varlen kernel over SGLang's token pool (pinned)
 
 
 class TorchVarlenOverSGLangKV:
-    """``(q, k, v, *, layer_ref, seq, out) -> None`` over SGLang's paged KV.
-
-    Per layer_ref it holds SGLang's ``RadixAttention`` (no parameters; the ``layer_id`` / head geometry /
-    scale the pool and backends key on). Per step the wrapper calls ``begin_step(facts, pool, req_to_token,
-    page_size)``; the call writes this step's K/V rows through the pool's own seam and runs the trainer's
-    kernel over the pages into the caller's ``out``.
+    """Write step K/V through the engine pool and run the pinned paged-varlen kernel into
+    caller-owned output. ``begin_step`` supplies pools and geometry; layer descriptors supply
+    attention metadata.
     """
 
     impl_id = "torch_varlen_fa3_ns1_paged"
@@ -440,13 +366,8 @@ class TorchVarlenOverSGLangKV:
         page_size: int,
         capture: "DecodeCaptureBuffers | None" = None,
     ) -> None:
-        """Publish this step's pools and geometry source.
-
-        ``capture`` is the backend's persistent :class:`DecodeCaptureBuffers` and is passed for a
-        DECODE step of a capturing deployment -- at capture, at replay, and for a decode batch size
-        with no captured graph. The buffers are refilled HERE, in place, so the addresses the
-        captured kernel holds stay the live ones; ``None`` keeps the per-step allocation the eager
-        deployment has always used, which is what makes "capture off" byte-for-byte the old path.
+        """Publish pools and step geometry. Refill persistent decode-capture buffers in place when
+        supplied; eager mode allocates step-local geometry.
         """
         self._step, self._pool, self._req_to_token, self._page_size = facts, pool, req_to_token, int(page_size)
         self._page_table = self._cu_q = self._seqused_k = None
@@ -487,13 +408,8 @@ class TorchVarlenOverSGLangKV:
         self.run(q, k, v, self.layer(layer_ref), out)
 
     def run(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attn, out: torch.Tensor) -> None:
-        """The kernel, by ``RadixAttention`` descriptor -- what the registered ``AttentionBackend``
-        (``attn_backend.IsoExecAttentionBackend``) calls from ``forward_extend`` / ``forward_decode``.
-
-        The backend receives the descriptor, not a layer reference, so this is the entry that does the
-        work; ``__call__`` is a thin lookup in front of it. ``out`` may be ``[T, hq, dv]`` or
-        ``[T, hq*dv]`` -- the same storage either way, and the kernel writes through the ``[T, hq, dv]``
-        view below, so which one the caller allocated cannot move a bit.
+        """Execute attention for a RadixAttention descriptor. Output may be ``[T, hq, dv]`` or its
+        flattened view; the kernel writes the same storage.
         """
         import torch.nn.attention.varlen as tv
         from torch.nn.attention import current_flash_attention_impl
@@ -539,9 +455,7 @@ class TorchVarlenOverSGLangKV:
         return {"impl_id": self.impl_id, "pins": dict(self.pins), "layers": list(self._layers), "calls": self.calls}
 
 
-# ======================================================================================================
 # The attention binding riding SGLang's own FA3 backend (design 04 section 4 item 3), evidence-gated
-# ======================================================================================================
 
 
 def sgl_fa3_admissible(head_dim: int) -> str | None:
@@ -626,46 +540,16 @@ ATTENTION_BINDINGS = {
 DEFAULT_ATTENTION_IMPL = TorchVarlenOverSGLangKV.impl_id
 
 
-# ======================================================================================================
 # the GDN state layer: one record's cpr pool keyed by SGLang's req_pool_indices
-# ======================================================================================================
 
 
 class SGLangGDNStateLayer(nn.Module):
-    """One GDN row's engine state: the cpr pool (fp32 entry chain + open-chunk buffers + conv window),
-    with SGLang's ``req_pool_indices`` as the slot-id source and ``prefill`` / ``decode`` driven straight
-    off the step facts. SGLang's own mamba pool (built from the HF config, the config-shaping rung of the
-    A9 impersonation ladder) is left allocated and unused -- it is what licenses the hybrid scheduler.
+    """Own one CPR pool keyed by SGLang request-pool indices. Allocate from live local geometry and
+    pinned request capacity during model load.
 
-    The pool is built HERE, in ``__init__`` (which the wrapper runs from ``_bind()``, i.e. inside
-    ``load_model``), and every device tensor in it is a registered buffer with ``persistent=False``
-    (design 00 section 2.5 "Pools": *allocated in materialize as a registered buffer, never lazily on
-    first forward*). The vLLM host's ``GDNStateLayer`` does exactly this; the two mechanisms
-    that depend on it are SGLang's, not vLLM's, but they are the same two:
-
-    * **weight accounting and the memory-saver region.** ``ModelRunner.load_model`` measures
-      ``weight_load_mem_usage = before_avail - after_avail`` around the load, and the load runs inside
-      ``memory_saver_adapter.region(GPU_MEMORY_TYPE_WEIGHTS)``
-      (``model_runner_components/load_model_utils.py``). A pool built on the first forward is outside
-      BOTH: invisible to the arithmetic that sizes the KV cache, and never freed by a
-      ``release_memory_occupation(["weights"])``. Moving the allocation moves the reported weight
-      footprint -- that is the point, not a regression.
-    * **release / resume.** ``Scheduler.release_memory_occupation`` stashes
-      ``_export_static_state(model)`` = ``model.named_buffers()`` cloned, and
-      ``resume_memory_occupation`` writes them back in place
-      (``managers/scheduler_components/weight_updater.py``). ``named_buffers()`` is the ONLY thing it
-      carries: a plain attribute holding a tensor is neither exported nor restored, so after a
-      release/resume the pool would be reading pages the memory saver had recycled.
-
-    The capacity is the PINNED ``ServerArgs.max_running_requests`` (M7-S6), read by the wrapper; there
-    is no widen-on-first-step any more, because there is no "before the first build" any more.
-
-    ``live`` is the tier-neutral view of the row's GDN tensors and LOCAL head geometry
-    (:class:`~isoexec.runtimes.engine_surface.GdnLive`). The pool is sized off the live parameters, so
-    it is built from the row that was sharded rather than from the config, on either model tier; the
-    chunk length comes with the view because the component tier deliberately holds no model-side copy
-    of it (it is a property of the core's ``(impl, version)``, and ``surface._fla_chunk_size`` reads
-    it off the kernel that pins it).
+    Register every pool tensor as a nonpersistent buffer so memory accounting and release/resume
+    include it without adding checkpoint state. SGLang's separate mamba pool remains allocated
+    for hybrid scheduling but is unused by this core.
     """
 
     def __init__(
@@ -687,7 +571,7 @@ class SGLangGDNStateLayer(nn.Module):
         self.lazy_resync = bool(lazy_resync)
         self.calls = {"prefill": 0, "decode": 0}
         # name on the pool -> name of the buffer registered for it, filled by `_register_pool_tensor`
-        # WHILE the pool constructor runs (see `_build_pool`).
+        # while the pool constructor runs (see `_build_pool`).
         self._pool_buffers: dict[str, str] = {}
         self._cc = self._build_pool()
 
@@ -695,16 +579,12 @@ class SGLangGDNStateLayer(nn.Module):
         return self._cc
 
     def _build_pool(self):
-        """Allocate this layer's GDN pool. Called once, from ``__init__``, after ``shard()``.
-
-        Every size comes from the LIVE sharded parameters (``m.k`` / ``m.v`` head counts) and from the
-        pinned capacity; nothing here needs SGLang's ``req_to_token_pool``, which is built after
-        ``load_model`` returns. ``slot_map_hint`` is the capacity because SGLang's slot ids are
-        ``req_pool_indices``, bounded by ``req_to_token_pool.size <= max_running_requests``.
+        """Allocate the pool once after sharding, using live local head geometry and pinned
+        capacity. Request-pool indices must remain within that capacity.
         """
         from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
-        from ...ops.gdn import build_state_pool as build_pool
+        from isoexec.ops.gdn import build_state_pool as build_pool
 
         if int(FLA_CHUNK_SIZE) != self.chunk_size:
             raise BindingError(
@@ -736,12 +616,8 @@ class SGLangGDNStateLayer(nn.Module):
             dtype=conv_weight.dtype,
             device=conv_weight.device,
         )
-        # Where the boundary resync runs. OFF (the default): inside decode, which reads the crossing
-        # mask back to the host and is therefore uncapturable -- the eager deployment's path, byte for
-        # byte what it has always been. ON: `runtimes/sglang/gdn_driver.CprBoundaryDriver` fires the
-        # same resync pre-forward from the scheduler's batch facts, which is what lets decode() be
-        # recorded into a CUDA graph. The flag is the deployment's capture posture, decided by the
-        # wrapper at bind, never an env read.
+        # Capture mode moves boundary resync to the pre-forward driver; eager mode
+        # keeps the pool's device-to-host boundary check inside decode.
         cc.lazy_resync = self.lazy_resync
         logger.info(
             "[isoexec-sglang] %s: %s pool built in __init__ "
@@ -757,30 +633,17 @@ class SGLangGDNStateLayer(nn.Module):
         return cc
 
     def _register_pool_tensor(self, name: str, tensor: torch.Tensor) -> None:
-        """``on_alloc`` for the pool: register one owned device tensor as a buffer of THIS module.
-
-        Called by ``RecurrentGDN._publish`` at the moment each tensor is allocated, so the model owns
-        its state as registered buffers at the point of allocation rather than by mirroring a
-        hand-written list of the pool's attribute names afterwards. A re-publication (``CprGDN``
-        replaces the two tensors its base class allocated) re-registers, because ``register_buffer``
-        overwrites an existing buffer name.
-
-        ``persistent=False``: this is engine state, not checkpoint content, and must not appear in
-        ``state_dict()`` -- ``weights.direct_loader`` matches on parameter names and a persistent
-        buffer would put per-request scratch into that namespace. ``named_buffers()`` still sees it,
-        which is exactly what release/resume needs.
+        """Register each pool allocation as a nonpersistent buffer, replacing prior registrations
+        when republished. named_buffers retains it for release/resume while state_dict excludes
+        request scratch.
         """
         buf = "cpr_" + name.lstrip("_")
         self.register_buffer(buf, tensor, persistent=False)
         self._pool_buffers[name] = buf
 
     def assert_pool_buffers_current(self) -> None:
-        """Every registered buffer IS still the pool's tensor of that name.
-
-        Cheap (a dict lookup and an identity test per tensor, no device work) and run from ``_state()``,
-        i.e. once per layer per forward. Allocation-time registration is the mechanism; this is the
-        check that nothing bypassed it with a direct ``pool.<attr> = ...``. A stale buffer would be a
-        silent fault: release/resume would export and restore a tensor the kernels no longer read.
+        """Check buffer identity against the live pool before execution so release/resume cannot
+        restore stale tensors.
         """
         for name, buf in self._pool_buffers.items():
             if getattr(self._cc, name) is not self._buffers[buf]:
@@ -806,15 +669,13 @@ class SGLangGDNStateLayer(nn.Module):
         return self._pool_bytes_of(self._cc)
 
     def pool_with_live_weights(self):
-        """The pool with the mixer's LIVE weights rebound -- what the boundary driver must resync on.
-
-        The same object ``core`` runs against, through the same rebinding: the native-core resync
-        recomputes the matched prep from ``A_log`` / ``dt_bias``, and a weight sync between two decode
-        steps must reach it (design 04 section 6: derived caches follow ``weight_version``)."""
+        """Rebind live mixer weights before returning the pool for boundary resync. Weight updates
+        must reach A_log/dt_bias preprocessing.
+        """
         return self._state()
 
     def _state(self):
-        """The pool, with the mixer's LIVE weights rebound.
+        """The pool, with the mixer's live weights rebound.
 
         Read every call rather than captured at build: weight sync rebinds ``.data``, and a captured
         tensor would pin the pre-update weights (design 04 section 6: derived caches follow
@@ -829,7 +690,7 @@ class SGLangGDNStateLayer(nn.Module):
     @torch.no_grad()
     def core(self, mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor, facts: StepFacts) -> torch.Tensor:
         """``mixed_qkv [T, D]`` PRE-conv (q|k|v), ``a``/``b`` ``[T, HV]`` -> ``o [T, HV, DV]``."""
-        from ...ops.gdn import defer_ab
+        from isoexec.ops.gdn import defer_ab
 
         cc = self._state()
         if not defer_ab(cc):

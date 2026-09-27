@@ -1,38 +1,6 @@
-"""The routing function of a mixture row -- the ``moe.route_mechanics`` op (design 03 section 1.3).
-
-    route(logits fp32 [T, E], spec: Mlp, *, want_scores_full: bool = True) -> RoutingResult
-        RoutingResult(indices int32 [T, k], probs fp32 [T, k], scores_full fp32 [T, E] | None)
-
-``logits`` is what the ``moe.route_score`` region produced: the fp32 ROUTER LOGITS (the softmax is
-applied over the selected set here). Family contract constants, never fields: scores fp32; tie-break
-``(score desc, index asc)``, stable, sorted; ``probs`` summing to one over the selected set.
-
-``softmax_renorm`` is the only softmax routing this tree implements, and ``Mlp.routing`` is the string that
-names it. The v3 schema carried a ``RoutingKind`` enum with five members and a ``RouterSpec`` with
-seven fields (group top-k, an expert bias, a scaling factor, a renormalize flag); four members had
-no implementation, and of the fields only ``num_experts`` and ``top_k`` were ever read by a shipped
-model. A second routing arrives with its own function and its own gate, not with a field.
-
-Rounding schedule (pinned; this is what the production trainer AND engine run, and it is what HF's
-``softmax -> topk -> renormalize`` equals algebraically): ``top-k over the fp32 logits`` then
-``softmax over the k selected logits``, computed as the batch-invariant row decomposition
-``m = max; e = exp(x - m); p = e / sum(e)``. ``scores_full`` (aux only) is the full softmax by the
-same decomposition, materialized only when asked.
-
-Stable tie-break: ``torch.topk`` does not promise a tie order. ``stable_topk`` implements
-``(score desc, index asc)`` exactly with a stable descending sort.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``moe.route_mechanics:sigmoid_noaux_bias_select``
-    megatron topk_routing_with_score_function's selection half, score_function='sigmoid' + expert_bias branch,
-    deterministic-algorithms dense build. ONE impl at all four sites -- no site asymmetry, so no equivalence
-    proof owed. The n_group=1 / topk_group=1 config is normalized to group_topk=None by
-    runtimes/megatron/mla_spec.force_glm47_flash_provider: with a single group group_limited_topk masks nothing
-    (masked_scores is a value-identical copy) and runs the same torch.topk, so the bypass is bitwise-identical
-    and drops a view/topk/sum/masked_fill chain per layer.
-"""
+"""MoE routing on fp32 [T,E] logits with stable (score descending, expert index ascending) selection.
+Softmax routing applies max/sub/exp/sum/div over selected logits; sigmoid/no-aux routing uses bias only for selection.
+RoutingResult carries int32 [T,k] indices, fp32 probabilities and optional full scores."""
 
 from __future__ import annotations
 
@@ -40,8 +8,8 @@ from typing import Callable
 
 import torch
 
-from ...schema import Mlp
-from .carriers import RoutingResult
+from isoexec.schema import Mlp
+from isoexec.ops.moe.carriers import RoutingResult
 
 
 def stable_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:

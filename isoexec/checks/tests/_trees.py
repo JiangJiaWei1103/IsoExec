@@ -1,13 +1,4 @@
-"""The placed component trees the tree-facing check tests read, and nothing else.
-
-``_fixtures.py`` beside this file is deliberately SYNTHETIC -- four made-up ops, so that a test of
-the digest's rules is not also a test of the registry's authoring. This module is the opposite on
-purpose: the two ported folders are the only things that can answer "does a real model produce a
-complete handshake", and a stand-in tree would answer it about the stand-in.
-
-Everything here is on ``device="meta"``. A composition is a statement about which impl serves which
-op at which site; no byte is needed to make it, and ``nn.place`` needs no storage to resolve a slot.
-"""
+"""Real model trees on meta for component handshake tests."""
 
 from __future__ import annotations
 
@@ -20,21 +11,19 @@ from isoexec.nn import place
 from isoexec.nn.component import Component
 from isoexec.schema import Axis, Placement
 
-#: A process-group sentinel. These tests never run a collective; a placement only has to CARRY one.
+# A process-group sentinel. These tests never run a collective; a placement only has to CARRY one.
 GROUP = object()
 
-#: ``ops/reference.py``'s own leaf plan, so the fixed reduction tree the row-parallel seams build
-#: is the one the plain-torch composition was written for.
+# ``ops/reference.py``'s own leaf plan, so the fixed reduction tree the row-parallel seams build
+# is the one the plain-torch composition was written for.
 LEAVES = 8
 
 _MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "models")
 
-#: The shipped Qwen3.5-35B-A3B ``config.json``, read from the oracle track's fixtures. The TP sweep
-#: needs it: the tiny synthetic checkpoint has four GDN key heads and a GDN row has no gather seam,
-#: so TP=8 is refused on geometry there and the sweep would stop short of the degree it is about.
+# Use shipped geometry: the tiny fixture has too few GDN key heads for TP=8.
 REAL_QWEN = os.path.join(_MODELS, "qwen3_5_35b_a3b", "tests", "fixtures", "qwen3_5_35b_a3b_config.json")
 
-#: The MiMo-7B ``config.json`` the incumbent's own tests read.
+# The MiMo-7B ``config.json`` the incumbent's own tests read.
 REAL_MIMO = os.path.join(_MODELS, "mimo_7b", "tests", "config.json")
 
 
@@ -120,14 +109,7 @@ def mimo_model():
 
 
 def precision_of(hf: dict, folder: str, variant: str = "bf16_triton") -> dict:
-    """``{op_id: ForwardPrecision}`` for this model, from the INCUMBENT folder's published variants.
-
-    The ported folders publish no precision variants of their own yet -- precision is a mapping
-    beside the config and its move is a later step of the cutover -- so the host still supplies one,
-    and the incumbent folder for the same architecture is where it comes from. The handshake does
-    not care which: ``precision`` is a parameter of ``state_for``, and the execution digest hashes
-    the mapping it was handed.
-    """
+    """Read the model folder’s published per-op precision variants."""
     from isoexec.models import precision_for
 
     importer = {
@@ -139,17 +121,8 @@ def precision_of(hf: dict, folder: str, variant: str = "bf16_triton") -> dict:
 
 
 def complete_engine(engine, trainer) -> object:
-    """Fill ``engine``'s adapter-owned slots from ``trainer``'s resolutions, and return it.
-
-    What a real engine adapter does, on a CPU host: an engine model leaves its cache-bearing cores
-    and its head's row selection :class:`~isoexec.nn._slots.Unbound` at placement, because those
-    carry engine-owned handles a component never creates. The adapter attaches them. Here the
-    attached resolutions are the TRAINER's own -- the same plain-torch kernels, arriving with their
-    real provenance rather than as bare callables, which is the difference between an adapter and a
-    substitution (a bare callable would be recorded ``provider="test"`` and refused).
-
-    A slot whose verb begins ``"nothing does:"`` is left alone: that is the configuration saying the
-    slot stays empty for good, and filling it would be inventing an op the model does not run.
+    """Attach trainer resolutions to engine-owned slots with their provenance intact. Leave
+    configuration-disabled slots empty.
     """
     from isoexec.nn import resolved_ops
 

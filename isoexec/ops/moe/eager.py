@@ -1,29 +1,16 @@
-"""The trainer's mixture stages that are not the expert GEMM: router, shared expert, combine.
-
-``moe.expert_mlp`` is the kernel package's (``ops/moe/moe_sm90/integration.py``); these five op ids
-are the arithmetic around it, and they are the trainer's PRODUCTION callables rather than
-references -- ``moe.route_score:deterministic_fp32_gemm`` runs through the installed ``aten::mm``
-override precisely so the router weights stay in the autograd graph, and the combine is the fused
-ascending-expert fp32 fold.
-
-``shared_expert_megatron`` takes its three seams as keyword defaults so a caller at TP=1 needs to
-supply none of them; ``nn/moe.py`` hands over the placement's own collectives through
-``_seams.bind_seam`` instead, which is the same substitution the sharded host table performs.
-
-Moved here verbatim from ``runtimes/eager/host.py``; see ``ops/norms/eager.py`` for why. The three
-lines that changed are function-local imports of sibling packages.
-"""
+"""Trainer routing, shared-expert and combination stages around the expert GEMM provider.
+Router projection uses the installed autograd-aware MM override; placement-aware callers supply collective operations."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
 
-from ...core.linear import packed_view
-from .carriers import ExpertOutputs, RoutingResult
-from ...schema import Mlp as MlpSpec
-from ..collectives.trainer import _identity, row_parallel_trainer
-from ..mm.trainer import mm_trainer
+from isoexec.core.linear import packed_view
+from isoexec.ops.moe.carriers import ExpertOutputs, RoutingResult
+from isoexec.schema import Mlp as MlpSpec
+from isoexec.ops.collectives.trainer import _identity, row_parallel_trainer
+from isoexec.ops.mm.trainer import mm_trainer
 
 
 def route_score_fp32(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
@@ -33,7 +20,7 @@ def route_score_fp32(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
 
 def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_full: bool = True) -> RoutingResult:
     """Select sorted top-k experts and normalize their scores using the trainer's softmax."""
-    from ..mm.mm_batch_invariant import softmax_batch_invariant
+    from isoexec.ops.mm.mm_batch_invariant import softmax_batch_invariant
 
     vals, idx = torch.topk(logits, k=spec.top_k, dim=1, sorted=True)
     probs = softmax_batch_invariant(vals, -1, torch.float32)
@@ -85,12 +72,12 @@ def combine_fixed_order(routed: ExpertOutputs, shared: torch.Tensor | None) -> t
     """``moe_combine_backward.fused_combine`` (what the trainer's rebound ``unpermute`` runs:
     ascending-expert k-order fp32 sum, no rounding) then mcore ``MoELayer.postprocess``'s
     ``output + shared_expert_output`` (fp32 + bf16 -> fp32). The bf16 round is the residual seam's."""
-    from . import fused_combine
+    from isoexec.ops.moe import fused_combine
 
     if routed.layout != "permuted":
         raise ValueError(f"combine_fixed_order expects permuted expert rows, got layout {routed.layout!r}")
     T = routed.routing.indices.shape[0]
-    from . import build_combine_rows
+    from isoexec.ops.moe import build_combine_rows
 
     rows = build_combine_rows(routed.extra, T, rows=routed.combine_rows)
     out = fused_combine(routed.rows, routed.extra, T, rows=rows)

@@ -14,8 +14,8 @@ from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 def _spec(name, full_shape, axis, tp, rank, **kw):
-    # The ENGINE plan: below the granule a unit is replicated. Since M4 that is a per-tensor
-    # POLICY carried on the LocalSpec rather than a module constant, and ``ranges_for`` refuses
+    # The engine plan: below the granule a unit is replicated. Since M4 that is a per-tensor
+    # policy carried on the LocalSpec rather than a module constant, and ``ranges_for`` refuses
     # when it is absent -- so a hand-built spec has to say which branch of decision 1 it is.
     dim = axis.dim if axis.kind in ("col", "row") else None
     below = axis.units is not None and axis.units < tp
@@ -44,7 +44,7 @@ def test_colwise_ranges_contiguous_and_strided_match_megatron_convention():
 
 
 def test_below_units_policy_replicates_whole_units():
-    REP = "replicate"  # the ENGINE branch of decision 1, and every host policy before M4
+    REP = "replicate"  # the engine branch of decision 1, and every host policy before M4
     # 2 kv heads of 64 rows at TP=4: ranks 0,1 hold head 0; ranks 2,3 hold head 1 (never a half head)
     assert [P.colwise_ranges(128, 4, r, units=2, below_units=REP) for r in range(4)] == [
         ((0, 64),),
@@ -54,20 +54,20 @@ def test_below_units_policy_replicates_whole_units():
     ]
     # units >= tp: an ordinary split, whole units per rank; the policy is not consulted
     assert P.colwise_ranges(128, 2, 1, units=2) == ((64, 128),)
-    # the default policy REFUSES rather than guessing what to do below the granule
+    # the default policy refuses rather than guessing what to do below the granule
     with pytest.raises(P.ShardError, match="below tp"):
         P.colwise_ranges(128, 4, 0, units=2)
     with pytest.raises(P.ShardError, match="below_units must be"):
         P.colwise_ranges(128, 4, 0, units=2, below_units="scatter")
-    # DECISION 1, the trainer branch: the granule is ignored and the dim takes the ordinary grid, so
-    # a rank holds a FRACTION of a unit and ``Attention.kv_gather`` reassembles the unit's activation.
+    # decision 1, the trainer branch: the granule is ignored and the dim takes the ordinary grid, so
+    # a rank holds a fraction of a unit and ``Attention.kv_gather`` reassembles the unit's activation.
     assert [P.colwise_ranges(128, 4, r, units=2, below_units="split") for r in range(4)] == [
         ((0, 32),),
         ((32, 64),),
         ((64, 96),),
         ((96, 128),),
     ]
-    # the policy is a function of the SIDE and the ROW: only an attention row has a gather seam
+    # the policy is a function of the side and the row: only an attention row has a gather seam
     assert P.below_units_policy("trainer", "attn") == "split"
     assert P.below_units_policy("trainer", "gdn") == "refuse"
     assert P.below_units_policy("engine", "attn") == "replicate"
@@ -76,7 +76,7 @@ def test_below_units_policy_replicates_whole_units():
         P.below_units_policy("both", "attn")
     with pytest.raises(P.ShardError, match="unknown row kind"):
         P.below_units_policy("trainer", "col")
-    # a split shard is NOT replicated: every rank is its own representative
+    # a split shard is not replicated: every rank is its own representative
     assert P.replica_ranks(4, 2, "split") == (0, 1, 2, 3)
     assert P.replica_ranks(4, 2, "replicate") == (0, 2)
     assert P.units_replicate(4, 2, "split") is False
@@ -97,13 +97,12 @@ def test_segmented_conv_w_and_expert_range():
     segs = ((8, 4), (8, 4), (16, 8))  # q | k | v with hk=4, hv=8
     assert P.segmented_ranges(segs, 2, 1) == ((4, 8), (12, 16), (24, 32))
     assert P.segmented_ranges(segs, 4, 3) == ((6, 8), (14, 16), (28, 32))
-    # hk=2 at tp=4 is BELOW the granule, so the segment takes a policy. On an ENGINE it replicates
-    # (ranks 0,1 share the q and k halves) while hv=8 still splits; on a TRAINER there is no gather
-    # seam on the GDN path at all, so the whole tensor is refused rather than split or replicated.
+    # At TP=4, key_heads=2 is below granule: engines replicate q/k while v splits.
+    # Trainers refuse because GDN has no head-reassembly seam.
     segs2 = ((8, 2), (8, 2), (16, 8))
     assert P.segmented_ranges(segs2, 4, 1, below_units="replicate") == ((0, 4), (8, 12), (20, 24))
     with pytest.raises(P.ShardError, match="below tp"):
-        P.segmented_ranges(segs2, 4, 1)  # the default REFUSES rather than guessing
+        P.segmented_ranges(segs2, 4, 1)  # the default refuses rather than guessing
     assert P.below_units_policy("trainer", "gdn") == "refuse"
     assert P.expert_range(8, 2, 1) == (4, 8) and P.expert_range(256, 8, 3) == (96, 128)
     with pytest.raises(P.ShardError):
@@ -160,7 +159,7 @@ class _SliceReader:
 
 
 def test_read_plain_pads_vocab_rows_beyond_checkpoint():
-    # logical padded vocab 12 rows, checkpoint 10 rows (sharp edge 12), TP=2: rank 1 owns rows 6..12
+    # logical padded vocab 12 rows, checkpoint 10 rows, TP=2: rank 1 owns rows 6..12
     hf = torch.arange(10 * 4, dtype=torch.bfloat16).reshape(10, 4)
     spec = _spec("lm.embed.weight", (12, 4), col(), 2, 1)
     got = P._read_plain(spec, _SliceReader(hf), (10, 4))
@@ -236,7 +235,7 @@ def test_placement_validation_and_expert_parallel_derivation():
     with pytest.raises(P.ShardError, match="must divide"):
         incumbent_shard.validate_placement(pl(16, leaves=8), OpTable({}))
     # production trainer: tp=4, dp=2, ep=8 -> etp=1; engine: tp=8, ep=1 -> etp=8.
-    # ``expert_parallel`` is a READ now, not a derivation from tp*dp/ep: the Placement states the
+    # ``expert_parallel`` is a read now, not a derivation from tp*dp/ep: the Placement states the
     # degree and its ``__post_init__`` refuses the one grid that has no handle.
     assert P.expert_parallel(pl(4, ep=8, dp=2)).etp == 1
     assert P.expert_parallel(pl(8)).etp == 8

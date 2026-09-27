@@ -1,59 +1,6 @@
-"""GLM-4.7-Flash configuration: the HF fields this architecture reads, and nothing else.
-
-The config is the model's INPUT. There is no ``(mixer, mlp)`` row table here: every row runs the
-same MLA mixer, and which rows are dense is the checkpoint's own ``first_k_dense_replace`` -- one
-integer, interpreted by :mod:`.model` and by nothing else. Materializing 47 rows so a generic
-interpreter could walk them was the layer table's job.
-
-Every HF key is read explicitly with a pinned default and an unknown architecture-relevant key
-refuses by name (``models/dialect.py``); the HF dict is never mutated. ``import_hf(hf)`` returns the
-config, ``import_hf_report(hf)`` returns it with the provenance -- every default the importer filled
-and every key it ignored by design -- which is import history rather than model definition.
-
-What is NOT a field, and why
-============================
-
-``norm``, the activation, the routing function, the shared expert's missing gate and the group-wise
-routing GLM does not use are FAMILY CONSTANTS below. A field exists when a checkpoint can vary it;
-each of these has exactly one value on every GLM-4.7-Flash checkpoint, and a one-legal-value field
-is a value two places can disagree about.
-
-:data:`NORM` is ``"rms"``: GLM stores gamma and computes ``x_hat * gamma``, like MiMo and unlike the
-Qwen3.5 families, which store ``gamma - 1``. The two differ by exactly 1, they are both plausible,
-and loading one into the other diverges slowly -- so the convention travels with the parameter's
-owner (``isoexec.nn.RMSNorm(convention=...)``, and the MLA mixer's own ``norms.mla``) and is checked
-against the resolved kernel's declaration at placement.
-
-THE ROTARY LANE ORDER, WHICH THE RELEASED CONFIG DOES NOT STATE
-===============================================================
-
-``rope_interleave`` is ABSENT from the released ``config.json`` and its native default is ``true``.
-The importer therefore pins the default to ``True`` and records it, and :class:`GLMConfig` carries
-``rope_style="interleaved"``: the checkpoint stores the rotary lanes as adjacent ``(real, imag)``
-pairs, and the mixer gathers even and odd lanes into rotate-half coordinates before rotating.
-Assuming ``false`` reads the same bytes in a different order and yields incoherent generation from a
-model whose every shape, name and digest field is correct.
-
-VOCABULARY PADDING
-==================
-
-There is none, and that is read off the incumbent rather than invented: ``padded_vocab == vocab``.
-The released vocabulary, 154880, is already a multiple of the fleet's 128 granule, so for this
-checkpoint the two agree; for any other vocabulary they would not, and choosing a granule here
-would be choosing how many padded rows enter the softmax normalizer of every logprob. That is a
-numerics decision about the family, not about a port, so this importer states what the incumbent
-states and nothing more.
-
-MTP
-===
-
-The released checkpoint declares ``num_nextn_predict_layers: 1`` and ships 212 auxiliary tensors
-under ``model.layers.47.``. IsoExec's GLM contract is that the decoder contract stops at the
-decoder: those tensors are EXCLUDED at import, the model holds none of them, and MTP training is
-unsupported. :attr:`GLMConfig.declared_mtp_depth` records what the checkpoint said so the exclusion
-is a decision in the record rather than a silence, and :mod:`.weights` says exactly which keys are
-dropped. This is MiMo's policy, not Qwen3.5's -- where the MTP row's parameters ARE held, loaded,
-sharded and synced as :class:`~isoexec.nn.Unexecuted`.
+"""GLM-4.7-Flash configuration with strict HF field validation and import provenance. The decoder
+uses plain gamma and interleaved rotary lanes, leaves vocabulary unpadded, and records excluded
+MTP depth.
 """
 
 from __future__ import annotations
@@ -62,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..dialect import DialectError, HFConfigReader
+from isoexec.models.dialect import DialectError, HFConfigReader
 
 #: The checkpoint dialect this folder speaks. The incumbent folder speaks the same one, on purpose:
 #: the two produce the same logical names for the same checkpoint and PROOF 3 compares them.
@@ -71,13 +18,12 @@ HF_DIALECT = "hf_glm4_7_flash"
 #: The model id this folder publishes. ``import_hf`` extends it with the geometry it read.
 MODEL_ID = "glm4_7_flash"
 
-#: The ``model_type`` value that IS this architecture.
+#: The ``model_type`` value that is this architecture.
 MODEL_TYPES = ("glm4_moe_lite",)
 
 #: The ``architectures`` entry this folder recognises. An unknown one refuses rather than guesses.
 ARCHITECTURES = frozenset({"Glm4MoeLiteForCausalLM"})
 
-# -- family constants: one value on every checkpoint, so not fields --------------------------------
 
 #: Every RMSNorm of this family -- the two row norms, the final norm, and the MLA q/kv latent norms
 #: -- stores gamma itself and the kernel computes ``x_hat * gamma``.
@@ -87,10 +33,10 @@ NORM = "rms"
 ACTIVATION = "silu_mul"
 
 #: fp32 sigmoid over the router logits; the checkpoint's ``e_score_correction_bias`` steers
-#: SELECTION only, and the selected UNBIASED scores renormalize and then scale by ``routed_scale``.
+#: selection only, and the selected unbiased scores renormalize and then scale by ``routed_scale``.
 ROUTING = "sigmoid_noaux_bias_select"
 
-#: GLM's always-on shared expert has NO sigmoid gate over the residual, where Qwen3.5's does. It is
+#: GLM's always-on shared expert has no sigmoid gate over the residual, where Qwen3.5's does. It is
 #: a constant rather than a field because no GLM checkpoint ships the gate tensor.
 SHARED_EXPERT_GATE = False
 
@@ -100,14 +46,9 @@ SUPPORTED_MTP_DEPTHS = (0, 1)
 
 @dataclass(frozen=True, kw_only=True)
 class GLMConfig:
-    """The validated configuration of one GLM-4.7-Flash checkpoint.
-
-    ``num_layers`` is the decoder and ``first_k_dense`` splits it: rows ``[0, first_k_dense)`` run a
-    dense SwiGLU MLP and the rest run the mixture. There is no ``layer_types`` here because the
-    checkpoint has no such field -- it has an integer, and :mod:`.model` is what interprets it.
-
-    ``declared_mtp_depth`` is what the CHECKPOINT declares, not what the model builds. The model
-    builds none of it (see the module docstring).
+    """Validated GLM configuration. Rows before ``first_k_dense`` use dense MLPs; the rest use
+    mixtures. ``declared_mtp_depth`` records checkpoint metadata without constructing auxiliary
+    rows.
     """
 
     model_id: str
@@ -201,7 +142,7 @@ def import_hf_report(
     hidden = int(r.take("hidden_size"))
     num_layers = int(r.take("num_hidden_layers"))
     heads = int(r.take("num_attention_heads"))
-    # MLA has ONE shared latent key/value stream, so HF spells the kv head count equal to the query
+    # MLA has one shared latent key/value stream, so HF spells the kv head count equal to the query
     # head count. A checkpoint that spelled anything else is a grouped-query row, not this one.
     kv_heads = int(r.take("num_key_value_heads"))
     if kv_heads != heads:
@@ -227,7 +168,7 @@ def import_hf_report(
     r.take_pinned("partial_rotary_factor", (1.0,), 1.0, why="the MLA row's rotary half IS qk_rope_head_dim")
     r.ignore("max_position_embeddings", "capacity fact (host/engine sizing), not model numerics")
 
-    # The lane order the released config does NOT state. See the module docstring: the native
+    # The lane order the released config does not state. See the module docstring: the native
     # default is true, and assuming false reads the same bytes in a different order.
     rope_interleave = bool(
         r.take_pinned(
@@ -239,7 +180,7 @@ def import_hf_report(
     )
 
     depth = int(r.take_pinned("num_nextn_predict_layers", SUPPORTED_MTP_DEPTHS, 0))
-    # Recorded unconditionally, including at depth 0: the POLICY is what the record has to carry, and
+    # Recorded unconditionally, including at depth 0: the policy is what the record has to carry, and
     # a checkpoint that ships no MTP head and one whose MTP head is dropped must be told apart.
     assumed["num_nextn_predict_layers"] = (
         f"declared {depth}; decoder-only: the checkpoint's auxiliary MTP tensors are excluded by name "
@@ -289,9 +230,7 @@ def import_hf(hf_config: Mapping[str, Any], *, dialect: str = HF_DIALECT) -> GLM
     return import_hf_report(hf_config, dialect=dialect)[0]
 
 
-#: The name ``models/__init__.py`` resolves a checkpoint folder through. This folder is deliberately
-#: NOT in ``models/__init__.py::SUPPORTED`` -- it is the component-tier port of a checkpoint that
-#: already has a production entry -- so nothing dispatches here yet.
+# Canonical family importer alias used by model discovery.
 config_from_hf = import_hf
 
 

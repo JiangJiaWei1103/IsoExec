@@ -1,42 +1,6 @@
-"""MiMo-7B-RL configuration: the HF fields this architecture reads, and nothing else.
-
-The config is the model's INPUT. There is no ``(mixer, mlp)`` row table here, because every row of
-this checkpoint is the same row -- biased-QKV softmax GQA over a dense SwiGLU MLP, thirty-six times
--- and ``num_hidden_layers`` is the checkpoint's own field for how many. Materializing 36 identical
-rows so a generic interpreter could walk them was the layer table's job, and :mod:`.model` builds
-the rows from the integer instead.
-
-Every HF key is read explicitly with a pinned default and an unknown architecture-relevant key
-refuses by name (``models/dialect.py``); the HF dict is never mutated. ``import_hf(hf)`` returns the
-config, ``import_hf_report(hf)`` returns it with the provenance -- every default the importer filled
-and every key it ignored by design -- which is import history rather than model definition.
-
-What is NOT a field, and why
-============================
-
-``norm``, the activation, the rope style and the vocabulary padding granule are FAMILY CONSTANTS
-below. A field exists when a checkpoint can vary it; each of these has exactly one value on every
-MiMo checkpoint, and a one-legal-value field is a value two places can disagree about.
-
-:data:`NORM` is the one that differs from the Qwen families and it is worth saying out loud.
-MiMo's decoder RMSNorm is the ordinary HF ``Qwen2RMSNorm``: it stores gamma and computes
-``x_hat * gamma``. The Qwen3.5 norm stores ``gamma - 1`` and computes ``x_hat * (1 + w)``. The two
-differ by exactly 1, they are both plausible, and loading one into the other diverges slowly rather
-than failing -- which is why the convention travels with the parameter's owner
-(``isoexec.nn.RMSNorm(convention=...)``) and is checked against the resolved kernel's own
-declaration at placement rather than being inferred anywhere.
-
-MTP
-===
-
-The released checkpoint declares ``num_nextn_predict_layers: 1`` and ships sixteen tensors under
-``model.mtp_layers.0.``. IsoExec's policy for this family is that the decoder contract stops at the
-decoder: those tensors are EXCLUDED at import, the model holds none of them, and MTP training is
-unsupported. :attr:`MiMoConfig.declared_mtp_depth` records what the checkpoint said so the exclusion
-is a decision in the record rather than a silence, and :mod:`.weights` names the sixteen keys
-exactly. This is not the Qwen3.5 policy, where the MTP row's parameters ARE held -- loaded, sharded
-and synced -- as ``isoexec.nn.Unexecuted``; see :mod:`.model` for what that difference costs here
-(nothing) and :mod:`.weights` for what it costs there (a closed allowlist instead of a prefix).
+"""MiMo-7B configuration with strict HF field validation and import provenance. The decoder uses
+plain gamma and full-width NeoX rotation; vocabulary padding is TP-independent and declared MTP
+tensors are excluded.
 """
 
 from __future__ import annotations
@@ -45,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..dialect import DialectError, HFConfigReader, normalize_rope, round_up
+from isoexec.models.dialect import DialectError, HFConfigReader, normalize_rope, round_up
 
 #: The checkpoint dialect this folder speaks. The incumbent folder speaks the same one, on purpose:
 #: the two produce the same logical names for the same checkpoint and PROOF 3 compares them.
@@ -54,19 +18,14 @@ HF_DIALECT = "hf_mimo"
 #: The model id this folder publishes. ``import_hf`` extends it with the geometry it read.
 MODEL_ID = "mimo"
 
-#: The ``model_type`` value that IS this architecture.
+#: The ``model_type`` value that is this architecture.
 MODEL_TYPES = ("mimo",)
 
 #: The ``architectures`` entries this folder recognises. An unknown one refuses rather than guesses.
 ARCHITECTURES = frozenset({"MiMoForCausalLM"})
 
-# -- family constants: one value on every checkpoint, so not fields --------------------------------
 
-#: Every RMSNorm of this family stores gamma itself and the kernel computes ``x_hat * gamma``. See
-#: the module docstring: this is the one architectural fact that separates MiMo from Qwen3.5 at the
-#: level of the weights. It reaches the arithmetic as the convention ``isoexec.nn.RMSNorm`` is
-#: constructed with, which ``isoexec.ops.table.OpTable.bind`` SELECTS the implementation on
-#: (``tests/test_resolved_ops_cpu.py::test_both_tiers_place_mimo_at_the_plain_gamma_convention``).
+# MiMo holds plain gamma and computes x_hat * gamma; placement selects this convention.
 NORM = "rms"
 
 #: ``silu(gate) * up``, folded in fp32 and rounded once -- the op ``mlp.act`` names.
@@ -75,7 +34,7 @@ ACTIVATION = "silu_mul"
 #: Rotate halves (NeoX), full width, no scaling. MiMo's ``rope_theta`` is 640000 on the release.
 ROPE_STYLE = "neox"
 
-#: TP-INDEPENDENT vocabulary padding granule, as everywhere else in the fleet: a padded row enters
+#: TP-independent vocabulary padding granule, as everywhere else in the fleet: a padded row enters
 #: the softmax normalizer of every logprob, so it must not vary with the layout. 151680 is already a
 #: multiple of 128, so the shipped checkpoint gets no padding at all.
 VOCAB_PAD_MULTIPLE = 128
@@ -86,14 +45,8 @@ SUPPORTED_MTP_DEPTHS = (0, 1)
 
 @dataclass(frozen=True, kw_only=True)
 class MiMoConfig:
-    """The validated configuration of one MiMo dense decoder checkpoint.
-
-    ``num_layers`` is the decoder, and every row of it is the same row: there is no ``layer_types``
-    here because the checkpoint has no such field and this architecture has no second kind of row.
-
-    ``declared_mtp_depth`` is what the CHECKPOINT declares, not what the model builds. The model
-    builds none of it (see the module docstring); the field exists so that "MiMo ships an MTP head
-    and IsoExec does not run it" is a value in the config rather than a comment in a weights file.
+    """Validated MiMo configuration for repeated dense decoder rows. ``declared_mtp_depth`` records
+    the excluded checkpoint head; no MTP rows are constructed.
     """
 
     model_id: str
@@ -142,11 +95,8 @@ class MiMoConfig:
 
 
 def _rope(reader: HFConfigReader) -> float:
-    """The rope base, and the refusal for every rope this architecture does not have.
-
-    MiMo ropes the FULL head width with the default schedule. A partial rotary factor, a scaling
-    rule or an MRoPE section would each be a different angle table, so each refuses by name rather
-    than being read and ignored.
+    """Read the full-width rotary base. Reject partial rotation, scaling rules and MRoPE because
+    they change the angle table.
     """
     rope = normalize_rope(reader, default_partial_rotary_factor=1.0)
     if rope["rope_type"] != "default" or rope["scaling"] is not None:
@@ -199,7 +149,7 @@ def import_hf_report(
     r.ignore("max_window_layers", "inactive because use_sliding_window=False")
     r.ignore("max_position_embeddings", "capacity fact (host/engine sizing), not model numerics")
 
-    # The gate FUNCTION and the q/k norm are architecture, not defaults: MiMo has neither, and a
+    # The gate function and the q/k norm are architecture, not defaults: MiMo has neither, and a
     # checkpoint that grew one would be a different row, so the absence is pinned rather than assumed.
     qkv_bias = bool(
         r.take_pinned("attention_bias", (True,), True, why="MiMo's q/k/v projections carry a bias")
@@ -210,7 +160,7 @@ def import_hf_report(
         raise DialectError(
             f"{dialect}: num_nextn_predict_layers={depth} is outside {list(SUPPORTED_MTP_DEPTHS)}"
         )
-    # Recorded unconditionally, including at depth 0: the POLICY is what the record has to carry, and
+    # Recorded unconditionally, including at depth 0: the policy is what the record has to carry, and
     # a checkpoint that ships no MTP head and one whose MTP head is dropped must be told apart.
     assumed["num_nextn_predict_layers"] = (
         f"declared {depth}; decoder-only: the checkpoint's MTP tensors are excluded by name "
@@ -247,9 +197,7 @@ def import_hf(hf_config: Mapping[str, Any], *, dialect: str = HF_DIALECT) -> MiM
     return import_hf_report(hf_config, dialect=dialect)[0]
 
 
-#: The name ``models/__init__.py`` resolves a checkpoint folder through. This folder is deliberately
-#: NOT in ``models/__init__.py::SUPPORTED`` -- it is the second port of the component tier, not a
-#: second production entry for the same checkpoint -- so nothing dispatches here yet.
+# Canonical family importer alias used by model discovery.
 config_from_hf = import_hf
 
 

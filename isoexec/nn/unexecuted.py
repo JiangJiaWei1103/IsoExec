@@ -1,30 +1,6 @@
-"""``Unexecuted``: a tensor this model LOADS, SHARDS and SYNCS, and that no op ever executes.
-
-Every fleet model has some -- Qwen3.5's MTP glue is the shipped case, and an eh-projection, an
-adapter, or a head a deployment does not run are the same shape of fact. The tensor is real: it is
-in the checkpoint, it has a logical name, it is sharded by a rule, it travels on every weight sync,
-and a checkpoint that lost it would be a different checkpoint. What it has no part in is
-arithmetic. The name is a statement about EXECUTION, not about storage.
-
-So this is deliberately NOT a :class:`~isoexec.nn.component.Component`. A component executes: it
-declares op slots, resolves them at ``apply_placement`` and appears in ``resolved_ops`` as a site
-with kernels behind it. Wrapping an unexecuted tensor in ``RMSNorm`` -- the nearest component with
-a one-vector parameter -- would claim a resolved ``norms.rms.*`` at a site that never runs, and a
-peer comparison would then read an op that nothing computes. Declaring the axis and nothing else is
-the true statement, and it is all the inspection walk needs: ``inventory`` duck-types on
-``tensor_axes()``, so the sharder, the vocabulary and the loader all see the tensor.
-
-A SUBTREE of them is the large case -- Qwen3.5's MTP row mirrors the last decoder row, so it is
-BUILT from components that would otherwise every one be placed, resolved and reported. The cost is
-peer-visible: a trainer places ``mtp.0.layers.mixer`` and resolves its core while an engine adapter
-leaves the same slot :class:`~isoexec.nn._slots.Unbound`, so the two peers report a per-site
-difference at a site that computes nothing on either of them, plus a ``verify_placed`` entry
-waiting on an ``attach_core`` no adapter will ever call. Real in the record and false in the
-arithmetic, which is the worst shape a comparison can have.
-
-So a subtree says so at its ROOT, by answering :func:`is_unexecuted_subtree`. ``place``,
-``resolved_ops`` and ``verify_placed`` skip it whole; ``inventory`` and ``facts()`` deliberately do
-NOT, because the tensors are still in the checkpoint and still travel on every sync.
+"""Checkpoint tensors retained for loading, sharding and synchronization without execution.
+Unexecuted subtree roots are skipped by operation placement and inspection, while their held
+tensors still narrow to rank ownership.
 """
 
 from __future__ import annotations
@@ -35,7 +11,7 @@ from typing import Any, NoReturn
 import torch
 from torch import nn
 
-from ..schema import ShardAxis, torch_dtype
+from isoexec.schema import ShardAxis, torch_dtype
 
 #: Family policy across the fleet, as everywhere else in this tier: a held tensor is bf16.
 HELD_DTYPE = "bf16"
@@ -46,29 +22,17 @@ UNEXECUTED_SUBTREE = "unexecuted_subtree"
 
 
 def is_unexecuted_subtree(module: nn.Module) -> bool:
-    """Does ``module`` declare that NOTHING on either host executes it or anything below it?
-
-    Duck-typed on the method, like every other declaration the inspection walks read, so a model folder
-    declares it without importing anything and a module that has never heard of the question answers
-    ``False`` by not having it. A root that answers ``True`` is skipped by the three execution walks
-    and by none of the weight-facing ones: the record a peer compares covers what RUNS, and the
-    checkpoint covers what is HELD.
+    """Return whether a module declares its entire subtree unexecuted. Execution walks skip the
+    root and descendants; weight-facing walks retain them.
     """
     declares = getattr(module, UNEXECUTED_SUBTREE, None)
     return bool(declares()) if callable(declares) else False
 
 
 class Unexecuted(nn.Module):
-    """One parameter, its shard rule, and no arithmetic.
-
-    Args:
-        shape: the GLOBAL shape, registered on ``device`` exactly as a component's would be.
-        axis: the ``ShardAxis`` the sharder, the inventory and the loader read.
-        dtype: the held dtype name. Defaults to the fleet's ``"bf16"``.
-        device: ``"meta"`` by default -- construction allocates no bytes.
-
-    The parameter is registered as ``weight``, so the logical name of an instance at ``mtp.0.proj``
-    is ``mtp.0.proj.weight``, which is the checkpoint's own name for it.
+    """Hold one parameter named ``weight`` with a global ``shape`` and shard ``axis``. ``dtype``
+    defaults to bf16 and ``device`` to meta. The tensor remains in weight inventory and
+    synchronization, but calling the module raises an error.
     """
 
     def __init__(
@@ -92,7 +56,7 @@ class Unexecuted(nn.Module):
         return {"weight": self.axis}
 
     def forward(self, *args: Any, **kwargs: Any) -> NoReturn:
-        """Refuses. Being unexecuted is what this module IS, so a call is the mistake, by name."""
+        """Refuses. Being unexecuted is what this module is, so a call is the mistake, by name."""
         del args, kwargs
         raise TypeError(
             f"Unexecuted{tuple(self.weight.shape)} is held and not executed: it is loaded, sharded and "

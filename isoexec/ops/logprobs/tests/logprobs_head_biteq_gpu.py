@@ -1,76 +1,6 @@
-"""The numeric gate for ``logprobs.head:eager`` -- ROW-INVARIANCE, and the end-to-end row_select claim.
-
-WHAT ``logprobs.head:eager`` IS
-
-``ops/logprobs/eager.py::head_bf16(h, w)`` is one call: ``ops/mm/trainer.py::mm_trainer(h, w)``, i.e.
-the installed batch-invariant GEMM ``matmul_persistent(h, w.t())``. It is a GEMM, so it is a GPU op:
-there is no CPU path whose bits mean anything, which is why this is a ``__main__`` script and not a
-``test_*_cpu.py``.
-
-THE ORACLE PROBLEM, STATED HONESTLY
-
-A bf16 GEMM has no independent bitwise oracle and cannot have one. Bitwise equality is equality of a
-ROUNDING SCHEDULE -- which partial sums are formed in which order and rounded where -- so any second
-implementation (ATen/cuBLAS, an fp32 or fp64 accumulation, a numpy reference) is a DIFFERENT
-schedule and disagreeing with it is not a bug. Comparing ``head_bf16`` against ``head_bf16`` at the
-same shape, meanwhile, proves nothing at all.
-
-What IS an independent, falsifiable, bitwise claim -- and is the exact property this whole system
-rests on -- is ROW-INVARIANCE:
-
-    head_bf16(H, W)[idx]   ==bitwise==   head_bf16(H[idx], W)          (SECTION 1)
-
-Row ``r``'s logits are the same bits whether ``r`` was scored alone, in a batch of 2, or inside a
-batch of 8192. The two sides are the same kernel at DIFFERENT M, so neither is derived from the
-other -- and the property is contingent, not an identity: SECTION 3 runs the IDENTICAL comparison
-against ``torch.matmul`` (ATen -> cuBLAS, the GEMM every non-batch-invariant stack uses) and at
-``K >= 4096`` with few output columns it FAILS by real ULPs on the same inputs, while
-``head_bf16`` does not. That disagreement is what makes SECTION 1 falsifiable.
-
-One honest caveat SECTION 3 prints rather than hides: at the PRODUCTION head shape (a vocabulary of
-tens of thousands of columns) cuBLAS has enough output tiles that it does not split K, so ATen
-happens to be row-invariant there too on this machine. At the head's own shape the control
-therefore does not discriminate, and the SECTION 1 pass is evidence about the kernel that is
-actually bound rather than a demonstration that only that kernel could pass.
-
-SECTION 2 closes the loop with ``logprobs.row_select``. ``ops/logprobs/tests/
-test_row_select_biteq_cpu.py`` proves on CPU that the two twin members are the identity and that the
-engine's dim-0 gather commutes with them, so the BYTES entering the head are shared. Composing that
-with SECTION 1 gives the end-to-end statement the gate actually owes:
-
-    trainer:  identity(H) -> head -> take rows idx
-    engine:   sampled_rows(H[idx]) -> head
-    the two are bit-identical on the shared rows.
-
-MEASURED LIMIT OF SECTION 1, stated because it is the kind of thing a gate must not hide: with
-``head_bf16`` REPLACED by ``torch.matmul`` throughout, SECTION 1 still reports 1744/1744 clean at
-these head geometries (H100, torch 2.14, cuBLAS as pinned). So SECTION 1 proves the property HOLDS
-for the bound kernel; it would NOT by itself detect a swap to ATen at the head's shape. SECTION 3
-is where a non-row-invariant GEMM is actually caught, and ``ops/mm``'s own battery plus the ``mm``
-impl id readback are what pin WHICH kernel is bound.
-
-WHAT THIS GATE DOES NOT PROVE. That ``head_bf16``'s VALUES are right. No bitwise oracle for that
-exists (see above). SECTION 5 reports the distance from an fp64 accumulation as a magnitude sanity
-number ONLY -- it is not asserted bitwise and must never be read as one. If the kernel's rounding
-schedule changed in a way that is still row-invariant, this gate would pass and only
-``ops/mm``'s own battery plus the ``mm`` impl version would catch it.
-
-BOTH PROVIDERS. ``mm_impl_id()`` is read back, and if ``install_mm_cublaslt()`` admits the pinned
-cuBLASLt provider on this machine SECTION 1 and 2 are re-run under it, because a trainer that
-installed it runs a different kernel and inherits none of the default path's evidence.
-
-REAL GEOMETRY. Qwen3.5-35B-A3B: hidden 2048, padded vocab 248320 -> a per-rank head of 31040
-columns at engine TP=8, 62080 at trainer TP=4, and the whole 248320 at TP=1. Decode batches (1, 2,
-4), prefill batches across the CPR chunk boundaries (64, 128, 129) and up to 8192.
-
-VENDOR CONVENTION (SECTION 4). The dim-0 selection the CPU file's claim is written against is read
-back out of the pinned vLLM wheel and the SGLang checkout and printed with file:line, so the
-convention is evidence rather than a remembered fact.
-
-Run: one GPU, as a file.
-    CUDA_VISIBLE_DEVICES=5 python -m isoexec.ops.logprobs.tests.logprobs_head_biteq_gpu
-    ... --negative-controls --fp64-distance --vendor
-"""
+"""Check head row invariance and the row-selection composition on both installed GEMM providers.
+Narrow-output ATen controls must expose batch dependence; production vocabulary shapes may also be invariant under ATen.
+The fp64 distance is informational, not a bitwise oracle or provider-identity check."""
 
 from __future__ import annotations
 
@@ -170,9 +100,7 @@ def _selections(T: int, gen) -> tuple[tuple[str, object], ...]:
     return tuple(sels)
 
 
-# =================================================================================================
 # SECTION 1 / 2: row-invariance of the head GEMM, and the end-to-end row_select claim
-# =================================================================================================
 
 
 def _compare(H, W, sel, gemm):
@@ -226,28 +154,13 @@ def run(gemm, name: str, verbose: bool = True) -> tuple[bool, int, int, list[str
     return not failures, cmp_count, bad_total, failures
 
 
-# =================================================================================================
 # SECTION 3: the negative control that makes SECTION 1 mean something
-# =================================================================================================
 
 
 def aten_control() -> tuple[bool, dict]:
-    """The SAME comparison against ``torch.matmul`` (ATen -> cuBLAS), on TWO families of shapes.
-
-    THE DISCRIMINATING SHAPES (``K >= 4096``, few output columns). cuBLAS needs split-K for
-    occupancy when there are too few output tiles, and how it splits depends on M -- so a row's
-    logits genuinely change with the batch around it. These cases must show ATen differing and
-    ``head_bf16`` NOT differing on the very same inputs. That is what makes SECTION 1 a falsifiable
-    property rather than an identity every GEMM satisfies.
-
-    THE PRODUCTION HEAD SHAPES. Reported honestly and NOT asserted: at a real vocabulary head
-    (N in the tens of thousands) there are plenty of output tiles, cuBLAS does not split K, and
-    ATen happens to be row-invariant too on this machine and this cuBLAS build. So at the head's
-    own shape this control does not discriminate, and saying otherwise would be manufacturing
-    agreement. The property still has to be PROVED at the head shape -- SECTION 1 does that -- and
-    it has to be proved for the kernel that is actually bound, because "cuBLAS happens to be
-    row-invariant here today" is not a guarantee anyone may depend on.
-    """
+    """Compare row invariance against ATen at narrow-output and production head shapes.
+    Narrow shapes must expose ATen batch dependence while the bound head remains invariant;
+    production-shape ATen results are informational because large vocabulary heads may also pass."""
     gen = torch.Generator(device="cuda").manual_seed(7)
     def aten(x, w):
         return torch.matmul(x, w.t())
@@ -321,9 +234,7 @@ def bit_controls() -> bool:
     return ok
 
 
-# =================================================================================================
 # SECTION 4: the dim-0 convention, read off the vendor sources
-# =================================================================================================
 
 _VENDOR = (
     ("vLLM", "vllm/v1/worker/gpu_model_runner.py", ("hidden_states[logits_indices]", "compute_logits(")),
@@ -372,20 +283,12 @@ def vendor_convention() -> bool:
     return ok
 
 
-# =================================================================================================
 # SECTION 5: magnitude only -- NOT a bitwise claim
-# =================================================================================================
 
 
 def fp64_distance() -> None:
-    """How far the head's bf16 output is from an fp64 accumulation. REPORTED, NEVER ASSERTED.
-
-    An fp64 reference rounds differently by construction, so a nonzero number here is EXPECTED and
-    a zero would be luck, not evidence. It is printed so the gate's output carries the magnitude of
-    the rounding the bitwise sections are a statement ABOUT. The scale is the row's own magnitude
-    (``max |ref|`` over the row): an elementwise relative error is meaningless where the exact dot
-    product cancels to near zero, which is common in a vocabulary head.
-    """
+    """Report, without asserting, distance from fp64 accumulation scaled by each row's max reference magnitude.
+    Elementwise relative error is unstable near cancellation, and fp64 is not a bitwise oracle."""
     gen = torch.Generator(device="cuda").manual_seed(99)
     for K, N, T in ((2048, 31040, 128), (4096, 18960, 128), (2048, 4096, 1024)):
         H, W = _population((T, K), "normal", gen), _population((N, K), "normal", gen)

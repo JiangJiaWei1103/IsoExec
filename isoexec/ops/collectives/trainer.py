@@ -1,18 +1,5 @@
-"""The trainer's fixed-tree collectives at TP=1, beside the family whose op ids they carry.
-
-``collectives.row_parallel`` and ``collectives.tree_all_reduce`` as the eager trainer runs them:
-``pik.linear.row_parallel_linear`` over the process's leaf plan, and ``pik.allreduce.tree_all_reduce``
-over the same fixed tree. ``_identity`` is the default of the ``tp_copy`` seam -- what a TP=1
-placement and every engine leave in place.
-
-Moved here verbatim from ``runtimes/eager/host.py``; see ``ops/norms/eager.py`` for why. Only the
-two function-local imports of this package's own modules changed, from the host's path to a sibling.
-
-``nn/_seams.py`` does NOT resolve through this module: a seam is a function of a ``Placement``, so
-the component tier builds its collectives from ``ops/collectives/tp_tree.py`` for the placement it
-was handed rather than taking a TP=1 closure someone else built. What lives here is the trainer
-table's half of the same arithmetic, which the shared expert's default argument still names.
-"""
+"""Trainer TP=1 row-parallel and all-reduce bindings using the shared pik leaf plan.
+Placement-aware component bindings use tp_tree factories; tp_copy defaults to identity."""
 
 from __future__ import annotations
 
@@ -25,7 +12,7 @@ def _identity(x):
 
 
 def _pik_plan():
-    from .pik_tp_invariant import get_plan
+    from isoexec.ops.collectives.pik_tp_invariant import get_plan
 
     return get_plan()
 
@@ -69,7 +56,7 @@ def row_parallel_trainer(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 def tree_all_reduce_trainer(partial: torch.Tensor, group=None) -> torch.Tensor:
     """Reduce leaf partials with the same fixed tree used by row-parallel projections."""
-    from .pik_bootstrap import ensure_pik
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
     ensure_pik()
     from pik.allreduce import (

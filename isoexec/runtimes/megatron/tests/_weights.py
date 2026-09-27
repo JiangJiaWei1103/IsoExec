@@ -1,11 +1,4 @@
-"""An HF-keyed state dict for any supported checkpoint, built from the family's own dialect.
-
-One helper rather than one per test file: what it has to get right -- which logical tensors exist,
-what each one is renamed to, and how the packing recipes fold members together -- is a fact about
-the model FAMILY, and ``models.weight_dialect_for`` already answers it for every family. A per-file
-copy is a second answer to that question, and the thing two copies drift about is exactly the
-packing.
-"""
+"""Build HF-keyed fixture tensors using each family's declared renames and packing recipes."""
 
 from __future__ import annotations
 

@@ -1,20 +1,5 @@
-"""CPU tests for the MoE combine's round fold and the no-grad bypass.
-
-The fold moves the caller's trailing ``.to(bfloat16)`` into the kernel's store, so the claim is
-``reference(out_dtype=bf16) == reference(out_dtype=None).to(bf16)``, bit for bit.
-
-A "3. plumbing" section used to stand between the fold tests and the no-grad ones. It asserted that
-all three bindings installable on mcore's ``moe_utils.unpermute`` published the
-``_isoexec_accepts_out_dtype`` marker, and that no fallback branch leaked the private kwarg into
-megatron's own ``unpermute`` (which has no such parameter, so a leak was a TypeError mid-step). All
-three bindings -- ``moe_batch_invariant._deterministic_unpermute``,
-``moe_combine_kernel.fused_deterministic_unpermute`` and
-``moe_combine_backward.differentiable_unpermute`` -- were deleted with the mcore installers that were
-their only callers (kernel-ownership.md §5.2). There is no megatron fallback left to leak into, so
-the section is not merely unused, its subject is gone. The fold itself is unaffected and still gated
-above: it lives in ``fused_fixed_order_combine``'s store, reached from ``fused_combine``, which
-``runtimes/eager/host.py`` calls.
-"""
+"""Check that folding the trailing bf16 cast into the combine store preserves bits.
+Also verify the no-grad bypass."""
 
 from __future__ import annotations
 

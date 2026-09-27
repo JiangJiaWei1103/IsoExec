@@ -1,13 +1,5 @@
-"""Shared machinery of the mla_sm90 conformance suite: backends, request pools, batch assembly, bit diffs.
-
-A *request* owns every logical token of one sequence: its KV row ``kv[p]`` and a query row
-``q[p]`` for every logical position ``p``. A *slice* of a request is one attention call's view of
-it: query rows for positions ``[q_start, q_end)`` over ``used = q_end`` keys (right-aligned, as
-the DESIGN.md position formula requires). A relation assembles slices into packed batches in
-different ways (order, companions, chunking, page ids, fill of unused cache) and compares the
-target rows' raw bits. Because every assembly copies the SAME request tensors, any bit difference
-is the kernel's.
-"""
+"""Backends, request pools, paged batch assembly and raw-bit comparisons for MLA conformance.
+Each assembly copies the same logical request tensors, varying packing, companions, chunking and page placement."""
 
 from __future__ import annotations
 
@@ -19,7 +11,7 @@ from typing import Callable, Optional
 
 import torch
 
-from ..ops import kernel_fwd, kernel_plan
+from isoexec.ops.attention.mla_sm90.ops import kernel_fwd, kernel_plan
 
 LATENT, ROPE, WIDTH, PAGE = 512, 64, 576, 64
 SCALE = 1.0 / math.sqrt(256.0)
@@ -31,9 +23,7 @@ class Unsupported(Exception):
     """The backend cannot express this call (e.g. FlashMLA with ragged query lengths)."""
 
 
-# --------------------------------------------------------------------------------------------------
 # bit comparison
-# --------------------------------------------------------------------------------------------------
 
 _INT = {torch.float64: torch.int64, torch.float32: torch.int32, torch.float16: torch.int16, torch.bfloat16: torch.int16}
 
@@ -74,9 +64,7 @@ def bit_diff(name: str, a: torch.Tensor, b: torch.Tensor, labels: Optional[list]
     return Diff(name, False, tuple(a.shape), n, detail)
 
 
-# --------------------------------------------------------------------------------------------------
 # requests and batch assembly
-# --------------------------------------------------------------------------------------------------
 
 
 @dataclasses.dataclass
@@ -210,9 +198,7 @@ def assemble(slices, *, page_perm_seed: Optional[int] = None, fill: str = "zeros
     )
 
 
-# --------------------------------------------------------------------------------------------------
 # backends
-# --------------------------------------------------------------------------------------------------
 
 
 class Backend:
@@ -290,7 +276,7 @@ class SM90Backend(Backend):
                 h.update(p.name.encode())
                 h.update(p.read_bytes())
         ident["fwd_bwd_source_digest"] = h.hexdigest()[:16]
-        from ..ops import _takes_prompt_lens
+        from isoexec.ops.attention.mla_sm90.ops import _takes_prompt_lens
 
         ident["fwd_signature"] = ("transitional (prompt_lens passed as zeros)" if _takes_prompt_lens(self._fwd)
                                   else "role-free")

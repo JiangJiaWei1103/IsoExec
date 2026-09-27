@@ -1,15 +1,5 @@
-"""The plain-torch REFERENCE of ``collectives.row_parallel``: the leaf tree a K-reduction folds.
-
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
-and no runtime import. It is NOT bitwise with the kernel beside it (``ops/collectives/tp_tree.py``) and must
-never be able to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests
-and the R8 seam gate compare against, and what an explicit reference OpTable binds.
-
-This is the one reference in the tree that states an EXPRESSION TREE rather than a rounding
-schedule, and :func:`ref_row_parallel` says at length why it cannot borrow ``ref_mm``: the leaf
-count, the leaf boundaries, the leaf rounding point, the fold order and the one root round are what
-the placement's leaf plan pins, and ``mm`` gets all five wrong.
-"""
+"""Plain-torch reference for fixed-leaf row-parallel reduction.
+It preserves leaf boundaries, leaf rounding and balanced fp32 folding, but torch GEMMs do not reproduce pik leaf bits."""
 
 from __future__ import annotations
 
@@ -17,10 +7,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
-    from ..reference import ReferencePlan
+    from isoexec.ops.reference import ReferencePlan
 
 
 #: The leaf plan :func:`reference_bindings` states when its caller names no other -- the production
@@ -33,31 +23,9 @@ REF_LEAF_DTYPE = "bf16"
 
 
 def ref_row_parallel(*, leaves: int, leaf_dtype: str = REF_LEAF_DTYPE, tp: int = 1):
-    """The fixed leaf tree a row-parallel K-reduction folds (o_proj, fc2), in plain torch.
-
-    Why this op needs a reference of its own and cannot borrow ``ref_mm``. The reduction contract is
-    the placement's LEAF PLAN, never its TP degree: K is cut into ``leaves`` fixed contiguous leaves,
-    each leaf is summed in fp32 and ROUNDED to ``leaf_dtype``, and the leaves are folded by a fixed
-    balanced binary tree in fp32 with a single round at the root. A rank at TP=C owns a contiguous
-    subtree, so every C dividing the leaf count evaluates the same expression -- which is precisely
-    what makes a TP=1 trainer bitwise equal to a TP=8 engine. ``mm`` is a different function: one
-    fp32 accumulation over the whole K, one round, and no leaf rounding anywhere. Measured on an
-    H100 at the 9B o_proj (K=N=4096, T=230, bf16 leaves, G=8), ``mm`` and the tree disagree in
-    389,929 of 942,080 elements (41.4%), cancellation cases many ulps apart. The divergence is
-    dominated by the contracted leaf rounding, not by the association order: with fp32 leaves the
-    two agree in all but 0--1 elements.
-
-    A REFERENCE, not a bitwise twin of the pik kernel. The leaf sums here are torch's own GEMM, not
-    pik's MMA k-order, so the leaf VALUES differ from a live run exactly as every other entry in
-    this module differs from the kernel it states. What this reproduces exactly is the expression
-    tree -- the leaf count, the leaf boundaries, the leaf rounding point, the fold order and the one
-    root round -- which is the part the contract pins and the part ``mm`` gets wrong.
-
-    ``tp`` is the placement's degree, carried so the closure can refuse rather than answer. Above 1
-    the cross-rank fold is a COLLECTIVE over leaf ranges this rank does not hold, and plain torch
-    has no fixed-tree all-reduce to state it with; folding the local shard's ``leaves`` leaves would
-    put the leaf boundaries at K_local/leaves and return plausible numbers for a different function.
-    """
+    """Fold fixed contiguous K leaves in a balanced fp32 tree with one root round.
+    Each leaf uses torch GEMM and rounds to leaf_dtype, preserving the plan's expression but not pik leaf bits.
+    TP>1 refuses because a local-only reference cannot fold the missing cross-rank subtrees."""
     if leaves < 1 or (leaves & (leaves - 1)) != 0:
         raise ValueError(f"ref_row_parallel: leaves must be a power of two, got {leaves}")
     if leaf_dtype not in ("bf16", "fp32"):
@@ -90,20 +58,8 @@ def ref_row_parallel(*, leaves: int, leaf_dtype: str = REF_LEAF_DTYPE, tp: int =
 
 
 def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
-    """This family's contribution to ``ops/reference.py::reference_bindings``.
-
-    ``leaves`` / ``leaf_dtype`` come off the PLAN because the leaf plan is the caller's -- a
-    ``Placement`` carries it, and a reference table built for one plan must not silently answer for
-    another, which is why they are pinned on the binding as well. A plan that names neither takes
-    :data:`REF_LEAVES` / :data:`REF_LEAF_DTYPE`, which are this family's to state: the assembler
-    would have to import this module at module scope to restate them, and then importing the
-    assembler would import a family facade and with it the arch table.
-
-    The impl id stays in the ``ref.*`` namespace. The registered ``pik_tree`` id would make this
-    table's execution digest EQUAL to the sm90 kernel's, and that is the one comparison the
-    reference must always lose: a reference that can digest the same as an accelerator while
-    computing something else is how a CPU leaf tree once reported a GPU peer's digest.
-    """
+    """Build reference bindings from the caller's leaf plan or this family's defaults.
+    Reference IDs remain distinct from pik_tree because torch leaf GEMMs have different rounding."""
     leaves = REF_LEAVES if plan.leaves is None else plan.leaves
     leaf_dtype = REF_LEAF_DTYPE if plan.leaf_dtype is None else plan.leaf_dtype
     return {

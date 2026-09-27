@@ -17,10 +17,10 @@ from isoexec.schema import (
     validate_config,
 )
 from isoexec.tests.incumbent.bindings import TP_COPY, OpTable, identity, require
-from .block import Block, _NormParam
+from isoexec.tests.incumbent.block import Block, _NormParam
 from isoexec.schema import register_pytrees
-from .norms import check_convention
-from .rope import ensure_rope_freqs, stack_rope_tables
+from isoexec.tests.incumbent.norms import check_convention
+from isoexec.tests.incumbent.rope import ensure_rope_freqs, stack_rope_tables
 from isoexec.schema import sub_tensor_table, torch_dtype
 
 STACK_OPS = ("embed.lookup", "norms.rms.final", "logprobs.head", "logprobs.log_softmax", "logprobs.lm_head_slice")
@@ -111,14 +111,14 @@ class Stack(nn.Module):
         return [*self.lm.layers, *(row.layers for row in self.mtp)]
 
     def bind(self, table: OpTable) -> None:
-        """Re-resolve every op of the whole tree from ``table``. ``shard()`` calls this when the
-        placement's collectives (``collectives.row_parallel``, the vocab-parallel embed, the EP / ETP
-        expert wires) are installed; an engine host binds its paged twins AFTER it."""
+        """Rebind the tree after placement installs collectives; engines attach paged kernels
+        afterward.
+        """
         self._bind_stack(table)
         for block in self.blocks():
             block.bind(table)
 
-    # -- the host-facing surface ------------------------------------------------------------------
+    # the host-facing surface
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_fn(input_ids, self.lm.embed.weight)
@@ -129,16 +129,8 @@ class Stack(nn.Module):
     def forward(
         self, inputs_embeds: torch.Tensor, seq: SequenceContext, aux: dict[str, torch.Tensor] | None = None
     ) -> torch.Tensor:
-        """The decoder: every row in order, then the final norm. Returns the hidden stream.
-
-        ``aux`` is the trainer's side-output dict, threaded through and written IN PLACE by the rows
-        that produce one (the mixture's full router scores), so the caller reads its own dict back.
-        ``None`` means the caller wants none, which is an output-collection choice and never a
-        numerics fork: a row computes the same tensors either way.
-
-        One tensor, not a record: every host reads the hidden stream and nothing else, and a
-        dataclass carrying two permanently empty fields is not a plan for a future model that
-        executes MTP. That model returns a second tensor when it exists.
+        """Run decoder rows and final norm, returning the hidden stream. Populate aux in place when
+        provided; collecting auxiliary outputs does not change numerics.
         """
         h = inputs_embeds
         # Compute rotary frequencies once per forward and carry them in the sequence context.

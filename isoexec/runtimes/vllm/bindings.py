@@ -7,12 +7,12 @@ from typing import Any, Mapping
 
 import torch
 
-from ...ops.attention.spec import KV_DTYPE
-from ...ops.attention.paged_kv import split_paged_kv_cache
+from isoexec.ops.attention.spec import KV_DTYPE
+from isoexec.ops.attention.paged_kv import split_paged_kv_cache
 
-from ...schema.state import gdn_state_specs
-from ...schema import GDN as GdnSpec
-from ...schema import (
+from isoexec.schema.state import gdn_state_specs
+from isoexec.schema import GDN as GdnSpec
+from isoexec.schema import (
     Attn,
     ModelConfig,
     SequenceContext,
@@ -24,9 +24,9 @@ from ...schema import (
 )
 
 # The one engine refusal, declared beside the engine-neutral machinery rather than in either
-# host's package: ``sglang/bindings.py`` used to take it out of THIS module, which made one host
+# host's package: ``sglang/bindings.py`` used to take it out of this module, which made one host
 # the home of the other host's refusal class.
-from ..engine_ops import BindingError
+from isoexec.runtimes.engine_ops import BindingError
 
 # The engine cases this host serves (design 04 section 2 item 5).
 ENGINE_CASES: tuple[str, str] = ("engine_prefill", "engine_decode")
@@ -41,7 +41,7 @@ def divide_sharded(n: int, tp: int, shard: ShardAxis) -> int:
         raise BindingError(f"tp must be >= 1, got {tp}")
     if shard.kind == "replicated" or tp == 1:
         return n
-    from ..parallel import ShardError, colwise_ranges, ranges_extent
+    from isoexec.runtimes.parallel import ShardError, colwise_ranges, ranges_extent
 
     try:
         return ranges_extent(colwise_ranges(n, tp, 0, stride=shard.stride, units=shard.units, below_units="replicate"))
@@ -70,7 +70,7 @@ def project_gdn_state(
     cfg: ModelConfig, index: int, spec: GdnSpec, *, tp: int, conv_layout: str = "DS"
 ) -> ProjectedGDNState:
     """Project a GDN row's ``StateSpec``s onto the cpr pool / vLLM ``MambaSpec`` shapes."""
-    from ..parallel import local_state_shape
+    from isoexec.runtimes.parallel import local_state_shape
 
     if not isinstance(spec, GdnSpec):
         raise BindingError(f"row {index} is not a linear mixer")
@@ -140,8 +140,8 @@ class ProjectedAttentionKV:
 
 def project_attention_kv(cfg: ModelConfig, index: int, spec: Attn, *, tp: int) -> ProjectedAttentionKV:
     """Project a softmax row's paged KV onto vLLM's ``FullAttentionSpec`` geometry."""
-    from ...schema.state import attention_state_specs
-    from ..parallel import local_state_shape
+    from isoexec.schema.state import attention_state_specs
+    from isoexec.runtimes.parallel import local_state_shape
 
     if not isinstance(spec, Attn):
         raise BindingError(f"row {index} is not a softmax attention mixer")
@@ -189,7 +189,7 @@ def vllm_mamba_state_shapes(cfg: ModelConfig, *, tp: int, conv_layout: str = "DS
 
 def vllm_mamba_state_dtypes(cfg: ModelConfig):
     """``(conv dtype, ssm dtype)`` as torch dtypes, from the declared ``StateSpec`` dtypes."""
-    from ...schema import torch_dtype
+    from isoexec.schema import torch_dtype
 
     rows = gdn_rows(cfg)
     if not rows:
@@ -202,7 +202,7 @@ def vllm_mamba_state_dtypes(cfg: ModelConfig):
 
 
 def cpr_chunk_size(cfg: ModelConfig) -> int:
-    """The ONE chunk size every GDN row pins (A28: the chunk phase anchors at per-request pos 0)."""
+    """The one chunk size every GDN row pins (A28: the chunk phase anchors at per-request pos 0)."""
     sizes = {m.chunk_size for _, m in gdn_rows(cfg)}
     if len(sizes) != 1:
         raise BindingError(f"GDN rows pin different chunk sizes: {sorted(sizes)}")
@@ -248,7 +248,7 @@ def engine_sequence_context(
     check_mrope: bool = True,
 ) -> SequenceContext:
     """Build the model's `SequenceContext` from what vLLM hands the model."""
-    from ...schema import make_sequence_context
+    from isoexec.schema import make_sequence_context
 
     pos = collapse_mrope_positions(positions, check=check_mrope)
     if pos.shape[0] != num_tokens:
@@ -265,7 +265,7 @@ def engine_sequence_context(
 
 
 def metadata_facts(attn_metadata) -> tuple[torch.Tensor | None, int | None, int | None, int | None]:
-    """``(query_start_loc, max_query_len, max_seq_len, num_actual_tokens)`` read off ONE layer's
+    """``(query_start_loc, max_query_len, max_seq_len, num_actual_tokens)`` read off one layer's
     metadata object -- a FlashAttention-style object (``query_start_loc``) or a GDN one
     (``non_spec_query_start_loc``)."""
     if attn_metadata is None:
@@ -422,11 +422,10 @@ class CprStatePoolBinding:
         (M7 V9 / design 00 section 2.5 "Pools"), so there is no not-yet-built state to guard."""
         return self.layer(layer_ref).pool()
 
-    # -- row resolution -------------------------------------------------------------------------------
     def _slots(self, layer_ref: str, state_slots) -> torch.Tensor:
         if state_slots is not None:
             return torch.as_tensor(state_slots).to(torch.long)
-        from .gdn_engine_patch import gdn_metadata
+        from isoexec.runtimes.vllm.gdn_engine_patch import gdn_metadata
 
         md = gdn_metadata(self.layer(layer_ref).prefix)
         if md is None:
@@ -459,7 +458,6 @@ class CprStatePoolBinding:
             return 2 * kd, 2 * kd + hv * dv, hv, dv
         raise BindingError(f"{name!r} is not a conv segment")
 
-    # -- protocol -------------------------------------------------------------------------------------
     def read(self, layer_ref: str, name: str, *, state_slots=None) -> torch.Tensor:
         if name not in CPR_STATE_NAMES:
             raise BindingError(f"unknown state name {name!r}; served: {CPR_STATE_NAMES}")

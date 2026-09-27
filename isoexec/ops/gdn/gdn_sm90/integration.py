@@ -1,14 +1,5 @@
-"""Trainer binding: the deterministic SM90 forward with a fast (non-deterministic) chunked backward.
-
-The forward is ``ops.prefill`` -- the arithmetic identity every site shares. The backward has no
-determinism requirement (design decision recorded in README "Backward"), so it uses FLA's fused Triton
-chunk kernels, which are tensor-core chunked and much cheaper than differentiating the token recurrence:
-they recompute their own forward, and their gradients are the gradients of the same mathematical
-function, agreeing with a float64 reference to the tolerance the tests assert.
-
-Gradients are returned for q, k, v, a, b, A_log and dt_bias; the initial state is treated as a constant
-(the trainer never passes one).
-"""
+"""Trainer SM90 recurrence forward with FLA's numerical chunked backward.
+Gradients cover q, k, v, a, b, A_log and dt_bias; initial state is constant and backward is not deterministic."""
 
 from __future__ import annotations
 
@@ -16,13 +7,13 @@ from functools import lru_cache
 
 import torch
 
-from . import ops
+from isoexec.ops.gdn.gdn_sm90 import ops
 
 
 @lru_cache(None)
 def _fla_chunk():
     """The real FLA ``chunk_gated_delta_rule`` (fused Triton backward), loaded once."""
-    from .gdn_fla_backward import get_fla_chunk_backward
+    from isoexec.ops.gdn.gdn_sm90.gdn_fla_backward import get_fla_chunk_backward
 
     return get_fla_chunk_backward()
 

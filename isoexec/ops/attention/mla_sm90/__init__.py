@@ -1,14 +1,5 @@
 """Deterministic absorbed MLA on SM90, derived from DeepSeek FlashMLA (see DESIGN.md).
-
-Exports are lazy: importing the package loads no kernel, and a missing ``fwd``/``bwd`` module (or
-an unbuilt extension) surfaces as an ``ImportError`` only when that symbol is touched. Use
-:func:`available` to probe without raising.
-
-* ``mla_sm90_fwd``, ``mla_sm90_plan``  -- forward stream (``fwd.py``)
-* ``mla_sm90_attention_grads``         -- the op's backward (``bwd.py``, FA3 varlen backward)
-* ``mla_sm90_attention``               -- the autograd trainer op (``ops.py``)
-* ``mla_reference_fwd``, ``reference_attention`` -- float64 oracle
-"""
+Exports load lazily; use available() to probe without raising an import error."""
 
 from __future__ import annotations
 

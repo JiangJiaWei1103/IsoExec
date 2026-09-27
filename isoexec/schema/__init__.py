@@ -1,45 +1,14 @@
-"""The unified-model schema: what a model IS, stated once.
-
-Each module answers one question:
-
-* ``model.py`` -- the ``ModelConfig``: ``Attn`` / ``GDN`` / ``Mlp`` / ``Mtp`` and the materialized
-  ``(mixer, mlp)`` layer table, plus the layout helpers that map a row index to its namespace.
-* ``digest.py`` -- the config's JSON form and its sha256. The JSON is the format; the dataclasses
-  are its typed view. There is no second serializer.
-* ``params.py`` -- what a model's tensors declare: ``ShardAxis``, ``TieDecl``, ``PackingRecipe``,
-  ``DialectMap``, ``StateSpec``, ``LogicalTensor``, and the held-dtype names ``TORCH_DTYPES`` /
-  ``torch_dtype`` resolve.
-* ``sequence.py`` -- ``SequenceContext``: what a host hands the model about the packed batch,
-  and ``make_sequence_context``, the checked constructor every host builds one through.
-* ``kinds.py`` / ``validate.py`` -- the site fold and census, and the arithmetic every config must
-  satisfy.
-* ``vocabulary.py`` -- the fold from a config to EVERY logical tensor the model holds
-  (``sub_tensor_table``), which is the independent oracle a live tree's inventory is compared
-  against, and ``ties_for``.
-* ``state.py`` -- the fold from a config to the engine-side cache each row DECLARES
-  (``state_specs``), so a host can size a paged cache before a model exists.
-
-``run.py`` holds the placement and ``RunConfig`` types the contract layer and the hosts pass around.
-
-The last two arrived when ``common/`` was dissolved. Neither was ever the retired ``Stack``'s:
-both are folds over a ``ModelConfig``, they answer at meta stage before any model exists, and both
-are compared against what a placed ``isoexec.nn`` tree reports about itself. That comparison is only
-worth running while the two sides cannot reach each other, and the tier edge here is the thing that
-guarantees it -- ``schema/`` imports nothing above itself.
-
-Importing this package has no side effects and needs only the standard library. Torch is touched
-only inside two functions, each called explicitly and never at import: ``register_pytrees()``, which
-a host calls before it runs a model, and ``torch_dtype()``, which resolves a held-dtype name a
-declaration here already states.
+"""Shared model configuration, tensor, placement, and sequence declarations. Importing the schema
+requires only the standard library; torch conversion and pytree registration are explicit calls.
 """
 
-from .digest import (
+from isoexec.schema.digest import (
     ConfigFormatError,
     config_digest,
     config_from_json,
     config_json,
 )
-from .kinds import (
+from isoexec.schema.kinds import (
     STACK_SITES,
     KindError,
     RegionDecl,
@@ -53,7 +22,7 @@ from .kinds import (
     sites,
     spans,
 )
-from .model import (
+from isoexec.schema.model import (
     GDN,
     MLA,
     MIXER_KINDS,
@@ -68,7 +37,7 @@ from .model import (
     mtp_rows,
     n_decoder,
 )
-from .params import (
+from isoexec.schema.params import (
     SHARD_KINDS,
     TORCH_DTYPES,
     DialectMap,
@@ -84,11 +53,11 @@ from .params import (
     row,
     torch_dtype,
 )
-from .run import SIDES, Axis, Placement, PlacementSpec, RunConfig, ShardError
-from .sequence import SequenceContext, make_sequence_context, num_tokens, register_pytrees
-from .state import attention_state_specs, gdn_state_specs, row_state_specs, state_specs
-from .validate import SchemaValidationError, validate_config
-from .vocabulary import (
+from isoexec.schema.run import SIDES, Axis, Placement, PlacementSpec, RunConfig, ShardError
+from isoexec.schema.sequence import SequenceContext, make_sequence_context, num_tokens, register_pytrees
+from isoexec.schema.state import attention_state_specs, gdn_state_specs, row_state_specs, state_specs
+from isoexec.schema.validate import SchemaValidationError, validate_config
+from isoexec.schema.vocabulary import (
     EXPERT,
     REPL,
     ROW1,

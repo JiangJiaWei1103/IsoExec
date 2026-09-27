@@ -1,22 +1,6 @@
-"""What IsoExec needs from the libraries under it, stated as RANGES and checked at startup.
-
-WHY A RANGE AND NOT A PIN. IsoExec is one numerical model placed in someone else's training
-system, and verl, slime and SkyRL each pin their own torch, NCCL and engine. A dependency stated as
-an equality is a statement about the environment IsoExec happened to be built in, and every host
-that pins something else is refused for a difference that may not touch a single bit. The cost of
-that is not theoretical: ``nccl_channels.py`` required NCCL 23007 exactly, and SkyRL's pinned
-``torch==2.13.0`` ships 22907, whose ``ncclConfig_t`` prefix is byte-identical -- a production run
-died four minutes into vLLM worker startup over a difference that changes nothing.
-
-So each entry below says what IsoExec USES the library for, which versions were MEASURED, and which
-are ACCEPTED. Widening ``accepted`` is a human act: read the release's headers or changelog for the
-surface named in ``uses``, confirm it is unchanged, and record it here. Widening it because a run
-failed is the mistake this module exists to prevent.
-
-VERIFIED IS NOT ACCEPTED. ``verified`` is where the test gate has actually run. ``accepted`` is
-where IsoExec will consent to run. They differ today -- the gate runs in a torch 2.14 venv while
-SkyRL runs torch 2.13 -- and :func:`survey` reports the gap rather than hiding it, because a claim
-of bitwise agreement is only as good as the environment it was measured in.
+"""Check supported dependency ranges and report versions covered by numerical tests. Accepted
+versions may exceed the verified set; widening support requires reviewing the library interfaces
+used here.
 """
 
 from __future__ import annotations
@@ -24,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import Refusal
+from isoexec.checks import Refusal
 
 
 @dataclass(frozen=True)
@@ -32,29 +16,21 @@ class Dependency:
     """One library IsoExec's numerics rest on."""
 
     name: str
-    #: The surface IsoExec touches. This is what a human re-reads when widening the range.
+    # The surface IsoExec touches. This is what a human re-reads when widening the range.
     uses: str
-    #: Inclusive bounds IsoExec consents to run on, as comparable tuples.
+    # Inclusive bounds IsoExec consents to run on, as comparable tuples.
     accepted: tuple[tuple[int, ...], tuple[int, ...]]
-    #: Where the test gate has actually been run. A subset of ``accepted``, often a single point.
+    # Where the test gate has actually been run. A subset of ``accepted``, often a single point.
     verified: tuple[tuple[int, ...], ...]
-    #: Reads the running version, or returns None when the library is absent.
+    # Reads the running version, or returns None when the library is absent.
     read: Callable[[], tuple[int, ...] | None]
-    #: True when IsoExec cannot run at all without it.
+    # True when IsoExec cannot run at all without it.
     required: bool = True
-    #: What a mismatch costs, which decides whether a RANGE is admissible at all.
-    #:
-    #: ``"abi"`` -- the library's SHAPE is what IsoExec touches (a struct layout, a symbol). Versions
-    #: sharing that shape are interchangeable, so a range is correct and a pin is overreach.
-    #:
-    #: When set, the module that enforces this one with knowledge a static table does not have --
-    #: typically which impls a MODEL actually binds. ``check`` then reports and does not raise,
-    #: because refusing here would refuse deployments that never call the library.
+    # When set, defer enforcement to the named module, which knows the model’s bound
+    # implementations.
     enforced_by: str | None = None
-    #: ``"numerics"`` -- the library COMPUTES something IsoExec's bits depend on. A range is never
-    #: correct here: two releases that differ by one rounding step are not interchangeable, and the
-    #: peers cannot detect it between themselves because both report the same impl id. Widening a
-    #: numerics entry is the manufactured-agreement failure this system exists to refuse.
+    # Numerical dependencies require exact versions; ABI dependencies may admit compatible
+    # ranges.
     kind: str = "abi"
 
 
@@ -70,21 +46,15 @@ def _nccl_version() -> tuple[int, ...] | None:
     try:
         import torch
 
-        # (major, minor) only: the CONFIG LAYOUT is what matters here and it is versioned by the
-        # struct tag (ncclConfig_v21700 / _v22800 / _v23000), which never moves within a minor.
-        # Comparing the full triple against a two-tuple bound also silently fails -- (2,30,7) sorts
-        # ABOVE (2,30) because it is longer, which reads as "outside the range" for the very
-        # version the range was written for.
+        # NCCL config layouts are versioned by minor release; match the bounds’ tuple length.
         return tuple(torch.cuda.nccl.version())[:2]
     except BaseException:  # noqa: BLE001 -- absent CUDA is a legitimate answer here
         return None
 
 
 def _patch_version(module: str, *, distribution: str | None = None) -> Callable[[], tuple[int, ...] | None]:
-    """Version to PATCH granularity, read from installed metadata rather than an import.
-
-    A numerics pin cannot round to (major, minor): 4.5.2 and 4.5.9 are different reductions. Reading
-    the distribution also avoids importing a heavy DSL just to learn its version.
+    """Read exact patch versions from installed metadata without importing the compiler DSL.
+    Numerical pins distinguish patch releases.
     """
 
     def read() -> tuple[int, ...] | None:
@@ -101,7 +71,7 @@ def _patch_version(module: str, *, distribution: str | None = None) -> Callable[
 
 
 def _importable(module: str) -> bool:
-    """Can this module be imported? Some dependencies are a PRESENCE question, not a version one."""
+    """Check module availability without importing it."""
     from importlib.util import find_spec
 
     try:
@@ -123,7 +93,7 @@ def _module_version(module: str) -> Callable[[], tuple[int, ...] | None]:
     return read
 
 
-#: The libraries whose behaviour reaches IsoExec's numbers. Ordered by how badly a mismatch bites.
+# The libraries whose behaviour reaches IsoExec's numbers. Ordered by how badly a mismatch bites.
 DEPENDENCIES: tuple[Dependency, ...] = (
     Dependency(
         name="nccl",
@@ -154,19 +124,13 @@ DEPENDENCIES: tuple[Dependency, ...] = (
         name="nvidia-cutlass-dsl",
         uses="the reduction behind torch.nn.functional.rms_norm, which ops/norms/eager.py binds as "
              "the trainer's RMSNorm oracle (checks/toolchain.py::require_native_rmsnorm_toolchain)",
-        # EXACT, at patch granularity, and it must stay exact. 4.6.2 changes the vendored quack
-        # reduction's rounding at width 128 while the engine's Triton twin still implements 4.5.2's.
-        # Two peers both on 4.6.2 agree on every id and every fingerprint and still compute
-        # different rows -- the one failure the handshake cannot see.
+        # CUTLASS 4.6.2 changes width-128 reduction rounding; the engine twin requires 4.5.2.
         accepted=((4, 5, 2), (4, 5, 2)),
         verified=((4, 5, 2),),
         read=_patch_version("nvidia_cutlass_dsl", distribution="nvidia-cutlass-dsl"),
         required=False,
         kind="numerics",
-        # Enforced where the MODEL is known. Whether this reduction runs at all is a property of the
-        # norm impls a model binds, which a static table cannot see: Qwen3.5-35B-A3B binds a fused
-        # sm90 recipe at all five norm sites and never reaches F.rms_norm, while a model with a width
-        # the recipe cannot serve does reach it. Refusing here would block the first for the second.
+        # Enforce the compiler pin only for models whose bound norms reach this reduction.
         enforced_by="checks/toolchain.py::require_native_rmsnorm_toolchain",
     ),
     Dependency(
@@ -174,13 +138,8 @@ DEPENDENCIES: tuple[Dependency, ...] = (
         uses="torch.nn.attention.activate_flash_attention_impl(FLASH_ATTENTION_3), which the TRAINER "
              "must switch on because it builds no vLLM engine and would otherwise dispatch varlen_attn "
              "to a different kernel than the engine (ops/attention/megatron_varlen_attn.py)",
-        # Presence, not version: what matters is that FA3's module is importable so torch can
-        # activate the impl the engine's varlen backend already uses. Absent, the trainer's attention
-        # is ~1 ULP per layer off the engine's in bf16 -- a residual, not a crash, which is why this
-        # is checked rather than left to surface as a number nobody trusts.
-        # A PRESENCE question expressed in the same shape: present reads as (0,), absent as None,
-        # so `required=True` turns absence into the refusal and the degenerate range keeps the
-        # numerics rule honest -- there is no range of versions here to be wrong about.
+        # Require importable FA3 so trainer and engine use the same attention implementation.
+        # Presence is encoded as (0,); absence is None.
         accepted=((0,), (0,)),
         verified=((0,),),
         read=lambda: (0,) if _importable("flash_attn_interface") else None,

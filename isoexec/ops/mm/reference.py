@@ -1,15 +1,5 @@
-"""The plain-torch REFERENCE of the ``mm`` family: one GEMM with fp32 accumulation.
-
-A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
-and no runtime import. It is NOT bitwise with the kernel beside it (``ops/mm/trainer.py``) and must never be able
-to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what an explicit reference OpTable binds.
-
-``mm:eager`` accumulates in fp32 over the WHOLE K and rounds ONCE, at the end. That is a different
-function from ``collectives.row_parallel``, which folds a fixed leaf tree with a round at every leaf
-boundary -- measured at the 9B o_proj the two disagree in 41.4% of bf16 elements. See
-``ops/collectives/reference.py::ref_row_parallel``, which exists because of it.
-"""
+"""Plain-torch GEMM reference with fp32 accumulation over the whole K dimension and one output round.
+Fixed-leaf row-parallel reduction has separate leaf rounding and uses collectives/reference.py."""
 
 from __future__ import annotations
 
@@ -17,10 +7,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...core.bindings import BoundOp
+from isoexec.core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
-    from ..reference import ReferencePlan
+    from isoexec.ops.reference import ReferencePlan
 
 
 def ref_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:

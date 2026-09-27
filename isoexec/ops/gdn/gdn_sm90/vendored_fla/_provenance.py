@@ -1,24 +1,5 @@
-"""Verify a vendored kernel tree against the upstream it was copied from.
-
-Generic over both vendored trees in this repo (``ops/gdn/gdn_sm90/vendored_fla`` and ``ops/gdn/conv_sm90/vendored``);
-it lives here because there is exactly one implementation of the check and duplicating it would
-duplicate its bugs. It imports no runtime: the caller supplies the upstream directory, so the
-only place that has to touch ``vllm`` is the test, where a deliberate upstream binding is the
-sanctioned ``gate`` category of the runtime-import ledger.
-
-Two checks, in increasing strength:
-
-``check_vendored_hashes``
-    No runtime needed. Recomputes each vendored file's sha256 and compares it with PROVENANCE.json.
-    Catches a hand-edit of a vendored kernel -- which is the one thing vendoring makes easy and
-    must never happen silently, since the vendored numerics are what the contract advertises.
-
-``check_against_upstream``
-    Needs the upstream source on disk. Recomputes ``header + rewrite(upstream)`` from the recorded
-    rules and compares against the vendored text, and re-hashes the upstream file. This is the
-    RE-DIFF of kernel-ownership.md 4: run on a schedule it answers "did upstream move under us",
-    which is the question a bitwise gate against our own frozen copy can never answer.
-"""
+"""Verify both vendored kernel trees against PROVENANCE.json without importing a runtime.
+Local checks compare recorded hashes; upstream checks re-render header + ordered substitutions and compare source hashes."""
 
 from __future__ import annotations
 

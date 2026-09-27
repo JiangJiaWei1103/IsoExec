@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
-from . import ops
+from isoexec.ops.logprobs.logprobs_sm90 import ops
 
 #: How the temperature divide composes with the row reduction; part of the peer handshake's scoring
 #: digest (``checks/handshake``).
@@ -80,8 +80,5 @@ def full_logprobs_for_check_sharded(
     return ops.full_logprobs_sharded(logits_fp32, group=group)
 
 
-#: The registered impl id on the table seam both hosts bind, ``logprobs.log_softmax``
-#: (``spec.py``). The impl declares no inputs: the row recipe's leaves,
-#: strip, lanes and accumulator are the kernel's and are read from ``spec.py`` by the kernel, not
-#: restated on the binding.
+# Registered log-softmax identity; numerical constants are read from spec.py, not repeated as inputs.
 IMPL = "sm90_online_leaf8_v1"

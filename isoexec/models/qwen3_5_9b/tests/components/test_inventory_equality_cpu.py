@@ -1,12 +1,5 @@
-"""PROOF 1 (L0, CPU): the composed model and the incumbent vocabulary declare the SAME tensors.
-
-The driver and the two shared cases are :mod:`isoexec.models.tests._ported_inventory`. The real
-9B is 499 rows.
-
-This folder writes no ``model.py``, so what is under test here is the FAMILY model driven by THIS
-checkpoint's config: whether ``build_mlp``'s dense arm, at the 9B's own widths, declares the
-tensors the incumbent's dense layer table declares. That is the question no other folder's proofs
-answer, and it is the reason a Tier-0 folder still carries this file.
+"""Ordered tensor-inventory parity for Qwen3.5-9B, including global shapes, held dtypes and shard
+axes. Tiny and released checkpoint geometry are checked on meta.
 """
 
 from __future__ import annotations
@@ -21,7 +14,7 @@ from isoexec.models.tests._ported_inventory import (  # noqa: F401  (the cases t
 from isoexec.nn import inventory
 from isoexec.schema import col, replicated, row
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_9b.tests.components import _fixtures as F
 
 FIXTURES = F
 MODEL = Model
@@ -54,13 +47,7 @@ def test_the_real_geometry_is_the_one_the_checkpoint_declares():
 
 
 def test_every_row_holds_a_dense_mlp_and_no_mixture_tensor_anywhere():
-    """The 9B's whole delta from the base member, stated as a property of the tree.
-
-    A port that had reached for ``MoE`` -- the MLP the family's other member takes -- would still
-    build, still place and still run; it would declare a router, 256 expert triples and a shared
-    expert this checkpoint does not ship, and the ordered comparison above would report it as a
-    length difference rather than as the wrong MLP kind it is.
-    """
+    """Require dense MLP components and no router, routed-expert or shared-expert tensors."""
     from isoexec.nn import MLP, MoE
 
     cfg, _ = F.configs(F.real_hf())
@@ -83,15 +70,15 @@ def test_the_axes_that_are_easy_to_get_silently_wrong():
     cfg, _ = F.configs(F.real_hf())
     inv = inventory(Model(cfg))
     gdn, attn = "lm.layers.0.mixer", "lm.layers.3.mixer"
-    # conv_w: the q|k|v channel concat, and q/k count KEY heads while v counts VALUE heads.
+    # conv_w: the q|k|v channel concat, and q/k count key heads while v counts value heads.
     assert inv[f"{gdn}.conv_w"].shard == col(segments=((2048, 16), (2048, 16), (4096, 32)))
     assert inv[f"{gdn}.conv_w"].shape == (2 * 2048 + 4096, 1, 4)
     # the gated out-norm gamma: replicated, but applied per sharded value head, so its grads sum.
     assert inv[f"{gdn}.out_norm"].shard == replicated(reduce="sum_over_tp")
-    # A_log is fp32 upstream and HELD bf16 (the family weights.py sharp edge 3).
+    # A_log is fp32 upstream and held bf16 (the family see the checkpoint mapping).
     assert (inv[f"{gdn}.A_log"].dtype, inv[f"{gdn}.dt_bias"].dtype) == ("bf16", "bf16")
     # the attention o_proj contracts the head axis; q/k/v split by their own head counts. The 9B
-    # has FOUR kv heads where the 35B-A3B has two, which is exactly the unit count a below-granule
+    # has four kv heads where the 35B-A3B has two, which is exactly the unit count a below-granule
     # TP policy answers on.
     assert inv[f"{attn}.o"].shard == row()
     assert inv[f"{attn}.k"].shard == col(units=4) and inv[f"{attn}.q"].shard == col()
@@ -100,7 +87,7 @@ def test_the_axes_that_are_easy_to_get_silently_wrong():
     assert inv["lm.layers.0.mlp.down"].shard == row()
     assert inv["lm.layers.0.mlp.gate"].shape == (12288, 4096)
     assert inv["lm.layers.0.mlp.down"].shape == (4096, 12288)
-    # the MTP row mirrors the LAST decoder row, which is a full-attention row.
+    # the MTP row mirrors the last decoder row, which is a full-attention row.
     assert "mtp.0.layers.mixer.q_norm" in inv and "mtp.0.layers.mixer.conv_w" not in inv
     assert inv["mtp.0.proj.weight"].shape == (4096, 8192)
 

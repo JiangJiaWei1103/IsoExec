@@ -34,7 +34,7 @@ class _TableSet:
         key = (device, float(theta), int(rotary_dim), tuple(sections) if sections else None, bool(interleaved))
         tab = self._tables.get(key)
         if tab is None:
-            from .ops import build_table
+            from isoexec.ops.attention.rope_sm90.ops import build_table
 
             tab = build_table(float(theta), int(rotary_dim), max_positions(), device, mrope_section=sections,
                               mrope_interleaved=bool(interleaved))
@@ -44,7 +44,7 @@ class _TableSet:
 
 def _rope_constants(cfg):
     """(theta, rotary_dim, mrope_section, mrope_interleaved) shared by the model's rope rows."""
-    from ....schema import MLA, Attn
+    from isoexec.schema import MLA, Attn
 
     keys = set()
     for mixer, _ in cfg.layers:
@@ -63,14 +63,9 @@ def rope_apply(cfg):
 
 
 def rope_apply_for(constants):
-    """The same callable, built from the rope CONSTANTS rather than from a whole ``ModelConfig``.
-
-    ``bind`` holds a config and folds it to ``(theta, rotary_dim, mrope_section, mrope_interleaved)``
-    with :func:`_rope_constants`; ``ops/attention/resolve.py`` holds one component's own four values
-    and has no config to fold. Both reach the same closure, so the table path and the tree path
-    cannot build two different kernels for one op id.
-    """
-    from .ops import rope
+    """Build the RoPE callable from theta, rotary_dim, mrope_section and mrope_interleaved.
+    The config binding and component resolver share this closure."""
+    from isoexec.ops.attention.rope_sm90.ops import rope
 
     tables = _TableSet()
 
@@ -98,14 +93,10 @@ def rope_apply_for(constants):
 
 
 def qk_norm_rope(cfg=None):
-    """``norms.qk`` fused callable: ``fn(q, k, wq, wk, eps, *, seq, rotary, spec) -> (q, k)``.
-
-    ``cfg`` is accepted and unread. The kernel's constants arrive per call, on ``rotary`` and
-    ``spec``, so there is nothing for a config to fix at bind time -- which is why
-    ``ops/norms/resolve.py`` can build the identical closure with no config in hand.
-    """
+    """Build fn(q, k, wq, wk, eps, *, seq, rotary, spec) -> (q, k).
+    The unused cfg preserves the signature; constants arrive on rotary and spec."""
     del cfg
-    from .ops import qk_norm_rope as op
+    from isoexec.ops.attention.rope_sm90.ops import qk_norm_rope as op
 
     tables = _TableSet()
     zero_centered = True  # bind() refuses rows whose q/k norm is not zero-centred

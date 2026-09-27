@@ -1,15 +1,10 @@
-"""Unified-host SM90 experts, including the compact grouped training VJP.
-
-Both hosts execute the same CUDA forward. EP transports rows without adding;
-ETP folds the local fixed-width leaves before the existing cross-rank tree.
-Backward recomputes the CUDA forward intermediates and uses native grouped GEMMs.
-The backward arithmetic is not part of the forward score-equality contract.
-"""
+"""Shared SM90 CUDA expert forward with compact grouped-GEMM training backward.
+EP moves bytes and ETP folds fixed-width leaves; backward recomputes intermediates and has no forward bitwise contract."""
 
 import torch
 from torch.autograd.function import once_differentiable
 
-from . import ops
+from isoexec.ops.moe.moe_sm90 import ops
 
 _COUNTS = {"forward": 0, "backward": 0}
 
@@ -64,7 +59,7 @@ def _compact_root(h, down, plan):
     removes a copy of identical bytes; ``owner_wire_sink`` returns None (the allocating path) whenever
     it cannot prove that, and P/H come from the plan, never from an assumed routing width.
     """
-    from .moe_pik_combine_owner import owner_wire_sink
+    from isoexec.ops.moe.moe_sm90.moe_pik_combine_owner import owner_wire_sink
 
     return ops.fc2_compact_root(h, down, plan, out=owner_wire_sink(plan.rows, down.size(1), h.device))
 
@@ -76,8 +71,8 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False):
     roots because it widens before the cross-rank tree. Training retains FP32
     output and the existing VJP even when that storage option is requested.
     """
-    from ..carriers import ExpertOutputs
-    from .moe_fused_permute import compact_route_positions_topk, route_to_permuted_rows
+    from isoexec.ops.moe.carriers import ExpertOutputs
+    from isoexec.ops.moe.moe_sm90.moe_fused_permute import compact_route_positions_topk, route_to_permuted_rows
 
     if not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
         if routing.indices.numel() <= 256 and gate_up.size(0) <= 256:
@@ -118,29 +113,11 @@ expert_mlp.supports_compact_root = True
 #: The registered impl id (``ops/moe/moe_sm90/spec.py``) and the pins it declares.
 IMPL = "cuda_wgmma_v1"
 
-#: The value of the ``act`` input this package's expert region states. ``moe.expert_mlp`` declares
-#: ``act`` as a caller-supplied input, but its VALUE names the activation the fused fc1 epilogue
-#: runs -- ``csrc/chunk_fc1.cuh`` and its siblings spell ``x / (1 + expf(-x))`` inline -- which no
-#: caller can know without naming this kernel. So the kernel names it, once, here: :func:`bind`
-#: pins it on the table entry and ``ops/moe/resolve.py`` states it on the resolution, and the two
-#: paths cannot report different activations for one selected package.
+# Activation implemented by the fused fc1 epilogue, shared by binding and resolver records.
 ACT = "cuda_silu_mul_v1"
 
 
-# =================================================================================================
-# The engine's three recipes for stages this package fuses.
-# =================================================================================================
-#
-# An engine holds no gradients and its mixture runs the whole batch at ETP=TP, which is what these
-# three are functions of; each is the family's own eager stage with a forward-only kernel in front
-# of it and that same stage as the fallback, so a declined shape runs the thing the twin claim is
-# about. ``ops/moe/resolve.py`` selects them at ``side="engine"`` and reads the one impl id that
-# moves off :data:`ENGINE_MECHANICS_IMPL` below, for the reason the resolver tier is built on: an id
-# written down beside a callable can drift from it, and one read off the selected package cannot.
-#
-# They are stated HERE, beside ``IMPL`` and ``ACT``, because this module is already what a resolver
-# asks a selected package about itself. The kernels stay in their own modules; these three lines are
-# the package saying which of them serve which op id.
+# Forward-only engine recipes use their eager stage as fallback; the resolver selects them by side.
 
 #: ``moe.route_mechanics`` on the engine. The ONE id that changes: ``ops/moe/moe_sm90/spec.py``
 #: declares it in twin class ``moe.route.sorted_topk`` with ``deterministic_sorted_topk``, and
@@ -150,7 +127,7 @@ ENGINE_MECHANICS_IMPL = "fused_o2"
 
 def engine_route_mechanics(eager_fn):
     """The fused O2 router (top-k + softmax + dense scatter), declining to ``eager_fn``."""
-    from .moe_router_o2_kernel import engine_route_mechanics_o2
+    from isoexec.ops.moe.moe_sm90.moe_router_o2_kernel import engine_route_mechanics_o2
 
     return engine_route_mechanics_o2(eager_fn)
 
@@ -159,7 +136,7 @@ def engine_combine(eager_fn):
     """The owner combine: the same fixed tree and the same k-order fp32 fold, run for each token by
     the rank that owns it. Exposes ``owner_group``, which is what tells the mixture to defer both
     fc2 cross-rank trees to it. Impl id unchanged (``pik_leaf_tree``)."""
-    from .moe_pik_combine_owner import engine_combine_owner
+    from isoexec.ops.moe.moe_sm90.moe_pik_combine_owner import engine_combine_owner
 
     return engine_combine_owner(eager_fn)
 
@@ -167,6 +144,6 @@ def engine_combine(eager_fn):
 def engine_shared_expert(eager_fn):
     """The shared expert that can hand its fc2 tree to :func:`engine_combine`, with the one-launch
     glu admitted per width. Impl id unchanged (``eager``)."""
-    from .moe_preamble_o12 import engine_shared_expert_owner
+    from isoexec.ops.moe.moe_sm90.moe_preamble_o12 import engine_shared_expert_owner
 
     return engine_shared_expert_owner(eager_fn)

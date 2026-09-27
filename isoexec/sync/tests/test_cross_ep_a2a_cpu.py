@@ -1,20 +1,5 @@
-"""``CrossEPGather``'s destination-sliced all-to-all must deliver the SAME BITS as the all-gather.
-
-The class used to ``all_gather_into_tensor`` the whole logical expert from every EP rank and then
-throw away every part of it the destination shard does not want. At the production shape (trainer
-EP=8, engine TP=8) that is 8x the bytes the IPC transport actually ships -- 512 MiB per (layer,
-role) group, 120 groups, 60 GiB per rank per sync on an EP group the recipe pins to one NCCL
-channel, to deliver 7.5 GiB.
-
-Slicing to each destination BEFORE the exchange is pure index selection plus a copy, so it must be
-bit-preserving. These tests run a real 4-rank gloo group on CPU and compare, expert by expert, the
-tensor the new transport emits against the tensor the old one produced -- including a strided
-(Megatron ``stride=2``) destination axis, a replicated (below-``units``) destination that must fall
-back to the all-gather, and a permuted rank->destination map that a hardcoded identity would fail.
-
-ALL FOUR CLAIMS SHARE ONE 4-RANK WORLD. Each used to spawn its own from a bind/close free-port
-probe, which races every other job on this node between the probe and rank 0's bind; the file
-rendezvous below cannot race, and the four jobs run in sequence inside the one world.
+"""Compare destination-sliced expert exchange with all-gather using four gloo ranks. Cover strided
+and replicated destinations, permuted rank maps, and collective counts on rereads.
 """
 
 from __future__ import annotations
@@ -154,7 +139,7 @@ def _a2a(rank: int, world: int, dst_map: list[int]) -> dict:
     dst_plan = {_name(e, r): _dst_spec(e, r, world, my_dst) for r in ROLES for e in range(NUM_EXPERTS)}
 
     sliced = S.CrossEPGather(model, placement, dst_plan=dst_plan, dst_rank=my_dst)
-    reference = S.CrossEPGather(model, placement)  # the old, unconditional all-gather
+    reference = S.CrossEPGather(model, placement)
 
     # Walk every expert of every group in a fixed order on every rank, exactly as extract_weights
     # does, so both objects see the same schedule.
@@ -167,7 +152,6 @@ def _a2a(rank: int, world: int, dst_map: list[int]) -> dict:
             want = d.slice(full).contiguous() if d.sharded else full
             if got.shape != want.shape or not torch.equal(got, want):
                 mismatch.append((role, e, tuple(got.shape), tuple(want.shape)))
-            # ... and against the truth, independently of either transport.
             truth = _truth(e, role)
             if not torch.equal(want, d.slice(truth).contiguous() if d.sharded else truth):
                 mismatch.append((role, e, "truth", None))
@@ -202,13 +186,7 @@ def _refuse(rank: int, world: int) -> str:
 
 
 def _revisit(rank: int, world: int) -> dict:
-    """The smoke gate's access pattern: walk THIS rank's held range, then re-read expert 0.
-
-    Ranks reach different expert ids, so any eviction policy keyed on "the last expert of the
-    group" would retire the group on the LAST EP rank only, and its re-read would issue a
-    collective no other rank issues. That is a hang, not a wrong answer, so the check is the
-    per-rank collective COUNT -- it has to be identical on every rank.
-    """
+    """Read each rank’s held experts, then expert zero; ranks must issue equal collective counts."""
     import torch.distributed as dist
 
     from isoexec.runtimes.parallel import expert_range
@@ -320,9 +298,7 @@ def test_destination_sliced_all_to_all_is_bit_identical_to_the_all_gather(world,
         # replicates the whole tensor onto every destination and must fall back.
         assert r["a2a_groups"] == 4, r
         assert r["collectives"] == 5, r
-        # The byte counts are ANALYTIC, not a fudge: the buffer each transport allocates is
-        # ep * per * (whole expert) for the all-gather and ep * per * (destination shard) for the
-        # all-to-all, and only (ep-1)/ep of either crosses the wire.
+        # Only (ep-1)/ep of each allocated exchange buffer crosses the wire.
         ref = sliced = 0
         for role, (shape, axis) in ROLES.items():
             elems = 1
@@ -356,5 +332,5 @@ def test_full_refuses_on_a_destination_sliced_group(world):
 
 def test_full_revisiting_an_expert_issues_no_extra_collective(world):
     got = sorted(_payloads(world, "full-revisit"), key=lambda d: d["rank"])
-    assert {d["collectives"] for d in got} == {2}, got  # one per (layer, role) group, on every rank
+    assert {d["collectives"] for d in got} == {2}, got
     assert {d["bitwise"] for d in got} == {2 * (NUM_EXPERTS // WORLD) + 2}, got

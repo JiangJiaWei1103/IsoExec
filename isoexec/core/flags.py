@@ -17,14 +17,14 @@ TRAIN = "train"  # skyrl/train/utils/utils.py  (job-level runtime env; see CHANN
 ENGINE = "engine"  # skyrl/backends/skyrl_train/inference_engines/utils.py (engine path)
 VLLM_ENV = "vllm_env"  # runtimes/vllm/vllm_patches.py ISOEXEC_VLLM_ENV
 
-#: Declare which runtime each forwarding channel reliably reaches.
+# Declare which runtime each forwarding channel reliably reaches.
 CHANNEL_REACH: dict[str, frozenset[str]] = {
     TRAIN: frozenset({"trainer"}),
     ENGINE: frozenset({"engine"}),
     VLLM_ENV: frozenset({"engine"}),
 }
 
-#: Validate runtime-side names at import so misspelled declarations cannot bypass checks.
+# Validate runtime-side names at import so misspelled declarations cannot bypass checks.
 SIDE_VOCABULARY: frozenset[str] = frozenset({"trainer", "engine", "both"})
 
 

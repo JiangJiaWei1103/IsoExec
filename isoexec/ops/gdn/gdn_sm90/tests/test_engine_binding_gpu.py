@@ -1,29 +1,6 @@
-"""The engine BINDING of the sm90 GDN family, at the production TP geometry.
-
-``test_sm90_gpu.py`` proves the identity inside one process and one head count: decode == prefill ==
-trainer forward, for every execution plan, split point and batch composition. What it does not touch
-is the two-host binding path -- the trainer's ``gdn.core`` callable
-(``runtimes/eager/host.gdn_core_native_cpr`` on the arch that selects this family) against the engine's state
-machine (``ops/gdn/gdn_sm90/gdn_sm90_state.Sm90GDN``), at DIFFERENT tensor-parallel degrees. That is this file.
-
-Production geometry (Qwen3.5-35B-A3B: ``linear_num_key_heads`` 16, ``linear_num_value_heads`` 32,
-both head dims 128, conv width 4):
-
-* trainer TP4 -> ``hk = 4``, ``hv = 8`` per rank -- ONE call, the whole packed batch, zero initial state
-* engine TP8 -> ``hk = 2``, ``hv = 4`` per rank -- so TWO engine ranks cover one trainer rank's heads,
-  each through the state pool: a prefill, then a continuation chunk, then token-at-a-time decode
-
-and the claim is that the concatenation of the two engine ranks' per-token outputs, and the fp32 state
-they leave in the pool, are BITWISE the trainer rank's.
-
-**The conv is deliberately the identity here** (width-4 weight ``[0, 0, 0, 1]`` with no activation, so
-``y = 1.0 * x[t]`` exactly, on both the varlen and the single-token form). That is what isolates the
-wiring under test: the engine's prefill conv (``causal_conv1d_fn``) and its decode conv
-(``causal_conv1d_update``) are NOT bitwise each other in general -- that pair is a separate claim of
-the ``gdn.cpr`` twin class, proved by ``ops/gdn/gdn_sm90/tests``' conv battery -- and letting it into these
-assertions would turn a GDN-core equality into a conv equality. So this file proves the GDN core and
-the state pool across the two hosts and the two TP degrees, and proves nothing about the conv.
-"""
+"""Compare one TP4 trainer rank with two TP8 engine ranks through prefill, continuation and decode.
+Outputs and fp32 pool states must agree bitwise; identity convolution isolates the GDN core and state wiring
+from the separate convolution equivalence claim."""
 
 from __future__ import annotations
 
@@ -317,10 +294,7 @@ def test_decode_padding_lanes_are_inert_and_capture_bitwise():
 
 
 def test_the_pool_has_no_cpr_side_state():
-    """The ownership change is the point, so it is asserted rather than described.
-
-    A boundary resync driver that found these attributes would happily run against them.
-    """
+    """Require the SM90 pool to omit CPR boundary-resync state."""
     from isoexec.ops.gdn.gdn_sm90.gdn_cpr_state import layer_batched_resync
 
     pool = _engine_pool(2, 2 * HK_ENGINE * D + HV_ENGINE * D)
@@ -336,12 +310,7 @@ def test_the_pool_has_no_cpr_side_state():
 
 
 def test_the_shared_lifecycle_driver_surface_works_on_this_pool():
-    """Every call the pre-forward driver makes on a GDN layer, on a pool that is not a CprGDN.
-
-    The driver (``runtimes/vllm/gdn_engine_patch.install_cpr_lazy_driver``) is shared: it iterates
-    ``CPR_LAYERS`` and calls these by name. A missing one is an AttributeError in the middle of a
-    scheduler step, so the surface is asserted rather than assumed.
-    """
+    """Check every pool method the shared pre-forward driver calls."""
     lens = [16, 16]
     d = _inputs(lens, seed=4)
     dq, dk, dv, da, db, dA, ddt, _cu = _slice(d, 0)
@@ -368,13 +337,8 @@ def test_the_shared_lifecycle_driver_surface_works_on_this_pool():
 
 
 def test_the_sleep_wake_reset_leaves_the_pool_as_freshly_built():
-    """``ISOEXEC_GDN_CPR_SLEEP`` reset path, against a pool with no cpr side state.
-
-    The real arena needs vLLM's CuMemAllocator, so the ARENA is stood in for here; what is under test
-    is ``gdn_cpr_sleep._reset_layer``, which used to read cpr-only attributes (``pos``, ``_entry_pos``,
-    ``_apc_pending``) unconditionally. A wake that raised there would abort the worker between a train
-    step and the next rollout.
-    """
+    """Check sleep reset with a mock arena and no CPR-only attributes.
+    The real arena requires vLLM's CuMemAllocator."""
     from isoexec.ops.gdn.gdn_sm90.gdn_cpr_sleep import _reset_layer
 
     lens = [16]

@@ -1,18 +1,5 @@
-"""PROOF 3 (L0, CPU): a ported folder's checkpoint mapping is the incumbent's, key for key -- the
-driver, shared by the five folders.
-
-The FULL mapping is compared, not a sample: every rename pair in order, every packing recipe in
-order, and every value transform, for the tiny synthetic checkpoint and for the real one. The order
-matters for the same reason the inventory's does: it is what the deployment digest covers.
-
-The mapping is derived from the constructed MODEL on one side and from a ``ModelConfig`` on the
-other, so equality says the module tree and the layer table name the same checkpoint -- which is
-the half of a port that a forward comparison cannot see. A wrong HF name does not produce wrong
-numbers; it produces correct numbers computed from the wrong bytes, or a silent coverage hole.
-
-A folder supplies a :class:`Dialect` as ``DIALECT`` and an ``hf`` fixture parametrized over its two
-checkpoints (the fixture's param ids are what name the cases), then imports the cases it owes and
-writes its own sharp edges.
+"""Shared ordered comparisons of checkpoint renames, packing recipes and value transforms. Families
+supply their model and incumbent dialect builders; ordering is part of checkpoint identity.
 """
 
 from __future__ import annotations
@@ -52,11 +39,7 @@ class Dialect:
         return self.value_transforms(self.model(cfg)), self.incumbent.hf_value_transforms(incumbent_cfg)
 
     def every_key_resolves(self, hf: dict):
-        """Every HF key the incumbent emits resolves to the same logical tensors on both sides.
-
-        Returns the two maps, so a folder can go on to name the keys that are ITS dialect's --
-        the ones it drops, and the ones from a sibling family it must refuse.
-        """
+        """Check public key lookup for every rename and packed member on both sides."""
         got, want = self.pair(hf)
         keys = [key for _, key in want.renames]
         assert len(set(keys)) == len(keys), "the incumbent emits an HF key twice"
@@ -66,11 +49,7 @@ class Dialect:
 
 
 def assert_in_order(got, want, kind: str) -> None:
-    """Two sequences are equal ELEMENT BY ELEMENT, reporting the first index that differs.
-
-    The length is checked first and the whole-sequence equality last, so a map that is right up to
-    a missing row reads as "rename 412 differs" rather than as two multi-thousand-entry reprs.
-    """
+    """Compare ordered rows field for field, preserving digest-relevant sequence."""
     assert len(got) == len(want), f"{len(got)} {kind}s vs {len(want)}"
     for i, (a, b) in enumerate(zip(got, want)):
         assert a == b, f"{kind} {i}:\n got: {a}\nwant: {b}"

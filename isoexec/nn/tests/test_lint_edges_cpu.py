@@ -1,10 +1,5 @@
-"""The three tier edges ``nn/`` adds, and the one it must leave alone.
-
-``checks/lint.py`` is the authority; this file pins that the third tier's rules are configured there
-and that each is actually ENFORCED on a synthetic tree, not merely listed. The last test is the
-important one: the design adds a tier and weakens no existing rule, so ``core -> ops`` has to
-survive verbatim, with no exemption mechanism, or the free theorem it buys ("this tier transitively
-imports no runtime") quietly becomes a per-file audit.
+"""Synthetic-tree checks of component-tier import boundaries and the existing core-to-ops
+prohibition.
 """
 
 from __future__ import annotations
@@ -21,9 +16,7 @@ def test_the_third_tier_is_scanned_and_carries_no_exemptions():
 
 
 def test_the_tier_below_may_not_import_ops():
-    """It was ``common -> ops`` while ``common/`` was the model-composition tier. That package is
-    gone -- dissolved when the last host came off the ``Stack`` -- and ``core/`` stands where it
-    stood, so the rule is the same rule about the same direction under the name the tree now uses."""
+    """Reject operation imports from the lower core tier."""
     assert ("core", "ops") in lint.FORBIDDEN_LAYER_EDGES
     assert "core" in lint.ZERO_EXEMPTION_ROOTS
     assert not [ex for ex in lint.load_exemptions() if ex.path.startswith("core/")]
@@ -70,15 +63,8 @@ def test_the_component_tier_may_import_ops(tmp_path):
 
 
 def test_the_component_tier_may_not_import_the_tier_it_replaced(tmp_path):
-    """``nn -> common`` used to be permitted, and the tier used it in nine modules.
-
-    Each of those things had a home it belonged in rather than a tier it was nearest to -- the
-    held-dtype names and ``LogicalTensor`` went down to ``schema/params.py``, the fused-projection
-    pair and the angle tables to ``core/linear.py`` and ``core/rope.py`` under BOTH model tiers, and
-    the norm-convention post-condition turned out to be the resolver's own sentence. What was left
-    was the ``Stack`` itself, which no host builds any more and which now lives under ``tests/`` as
-    a parity oracle -- so the rule outlived the package and got wider with it: NO production module,
-    in any scanned root, may import ``isoexec.tests``.
+    """Production components must not import the incumbent implementation; parity tests are a
+    separate allowed boundary.
     """
     path = tmp_path / "m.py"
     path.write_text("from isoexec.tests.incumbent.rope import resolve_rope\n")
@@ -87,9 +73,7 @@ def test_the_component_tier_may_not_import_the_tier_it_replaced(tmp_path):
 
 
 def test_a_parity_proof_may_import_both_tiers_because_that_is_what_it_compares(tmp_path):
-    """The distinction, not an exemption: ``nn/tests/`` builds the incumbent beside the component
-    and compares them bitwise, so forbidding the import would delete the evidence rather than the
-    dependency. A production module under ``nn/`` has no such reason and can claim none."""
+    """Allow tests to import both independent compositions for parity."""
     path = tmp_path / "m.py"
     path.write_text("from isoexec.tests.incumbent.attention import Attention\n")
     assert lint.scan_file_layering(str(path), "nn/tests/test_attention_parity_cpu.py") == []

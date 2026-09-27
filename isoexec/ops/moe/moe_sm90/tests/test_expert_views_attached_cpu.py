@@ -1,17 +1,5 @@
-"""L0 (CPU): EVERY build path attaches the expert-weight packing hook.
-
-``MoE.expert_views`` is installed from the outside (``packed_experts.attach``) rather than imported
-by the layer, because ``isoexec/tests/incumbent/`` may not import ``ops/``. The cost of that inversion is that a build
-path which forgets to attach is SILENT: the layer falls back to the exact ``torch.stack``, so every
-bitwise gate stays green and only the launch count moves. This file is what makes it loud.
-
-Two halves, and the second is the one that matters:
-
-* BEHAVIOUR -- the two functions that materialize a model's storage each attach every mixture layer.
-* CENSUS -- those two are the ONLY functions in ``runtimes/`` that materialize storage, and every
-  build entry point routes through one of them. A third build path has to call ``to_empty`` to exist,
-  so the census catches it, and the message says what to do about it.
-"""
+"""Require every model-storage build path to attach the expert-weight packing hook.
+Missing attachment preserves values through torch.stack but loses the optimized path, so both behavior and build-path census are checked."""
 
 from __future__ import annotations
 
@@ -42,32 +30,20 @@ ISOEXEC = pathlib.Path(__file__).resolve().parents[4]
 #: after ``to_empty`` the parameters exist and are final -- which is the only moment the packer can
 #: take them. Adding a row here is adding a build path; adding one WITHOUT a row fails the census.
 MATERIALIZERS: tuple[tuple[str, str], ...] = (
-    # The live transform (``isoexec.nn`` models). It is a MATERIALIZER and an ATTACHER at once
-    # because it composes what the incumbent's ``shard`` composed -- plan, place, allocate, load --
-    # without an intermediate ``materialize`` to route through: ``nn.place`` prunes the experts this
-    # rank does not hold, so the allocation has to happen after the walk rather than before it.
+    # The live transform plans and places before allocating, since placement prunes unowned experts.
     ("runtimes/parallel.py", "shard_component"),
-    # The retired incumbent transform, which no host calls. It is censused anyway, and that is the
-    # point of a census: four parity proofs still run it against the live one, and a rank whose
-    # incumbent arm silently stopped packing would make them compare a packed tree to an unpacked
-    # one and report the difference as the component tier's.
+    # Include the incumbent transform still used by parity tests.
     ("tests/incumbent/shard.py", "materialize"),
 )
 
-#: The functions that hand a materialized model back to a caller, and therefore MUST have attached
-#: the packing hook by the time they return. ``materialize`` itself does not attach: it allocates
-#: storage and nothing has been loaded into it yet, so it is not a usable model -- ``shard`` (which
-#: composes the three phases) and ``load`` (which fills the storage) are the exits, and both attach.
+# Exits returning usable loaded models must attach packing; allocation-only materialize does not.
 ATTACHERS: tuple[tuple[str, str], ...] = (
     ("runtimes/parallel.py", "shard_component"),
     ("tests/incumbent/shard.py", "shard"),
     ("tests/incumbent/shard.py", "load"),
 )
 
-#: Build entry points that do not materialize storage themselves: each must route through one of the
-#: MATERIALIZERS. There is now exactly ONE such path at every placement -- ``shard()`` -- because M4
-#: deleted the eager host's second transcription (``materialize_and_load``) and the Megatron host's
-#: TP=1/EP=1 branch that called it.
+# Build entry points without their own allocation must route through a listed materializer.
 ROUTERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     # Every trainer host builds an ``isoexec.nn`` model and nothing else, so each has ONE exit.
     ("runtimes/eager/host.py", "_build_eager_model", ("shard_component",)),
@@ -203,10 +179,7 @@ def test_every_materializer_attaches():
         )
 
 
-#: Where a materializer may live. ``runtimes/`` is where every live one is; the second root is the
-#: retired incumbent transform, which is under ``tests/`` and is therefore skipped by the ordinary
-#: "not a test file" rule the walk applies inside each root -- so it is named explicitly rather than
-#: dropped, because four parity proofs still run it.
+# Search live runtime materializers and the explicitly included incumbent test transform.
 MATERIALIZER_ROOTS = ("runtimes", "tests/incumbent")
 
 

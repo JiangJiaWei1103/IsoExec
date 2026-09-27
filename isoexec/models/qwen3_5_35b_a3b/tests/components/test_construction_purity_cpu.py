@@ -1,8 +1,6 @@
-"""PROOF 4 (L0, CPU): building this model on meta imports no kernel, initializes no CUDA, and
-triggers no arch selection.
-
-The driver, and why the proof exists at all, is
-:mod:`isoexec.models.tests._ported_purity`. This file is the probes it runs against the 35B-A3B.
+"""Subprocess checks that Qwen3.5-35B-A3B meta construction imports no kernels, initializes no CUDA
+and performs no architecture selection. Placement is checked separately through the shared
+purity driver.
 """
 
 from __future__ import annotations
@@ -14,7 +12,7 @@ from isoexec.models.tests._ported_purity import (  # noqa: F401  (the cases this
     test_building_the_real_model_on_meta_is_pure,
 )
 
-from . import _fixtures as F
+from isoexec.models.qwen3_5_35b_a3b.tests.components import _fixtures as F
 
 BUILD_PROBE = build_probe(
     f"""
@@ -39,8 +37,5 @@ model = Model(import_hf(TINY_MOE_HF))
 """
 )
 
-#: 4 decoder rows x (the block, its two norms, its mixer, its MLP), plus the embedding, the final
-#: norm and the head. The MTP row is the one subtree the walk skips ON PURPOSE:
-#: ``_MtpRow.unexecuted_subtree`` says nothing under it runs, so its five components are never
-#: placed (they ARE still in the inventory; see PROOF 1).
+# 3 + 4 * 5 placed components; held MTP components are skipped by execution walks.
 PLACEMENT_EXPECT = ("BEFORE:False", "AFTER:True", "PLACED:23")

@@ -1,44 +1,6 @@
-"""The bitwise gate that licenses the vendored GDN kernels: our copies == vLLM's, on REAL shapes.
-
-kernel-ownership.md 5.4: *"Vendor the FLA GDN kernels and `causal_conv1d` into `ops/gdn/gdn_sm90/`,
-`ops/gdn/conv_sm90/`, same discipline."* The discipline of 2a is *"copy with provenance and gate bitwise
-against upstream, never invent new numerics"*. This is that gate, and while it is green, replacing
-vLLM's kernel objects with ours cannot move a single bit of any recorded evidence.
-
-ONE FILE FOR TWO VENDORED TREES. `ops/gdn/gdn_sm90/vendored_fla` and `ops/gdn/conv_sm90/vendored` are one work item
-in the design and one composition at run time -- `conv.short` feeds `gdn.core` in the same forward,
-on head counts derived from the same config -- so they share the geometry table and are gated
-together. Splitting them would duplicate that table, which is the thing most likely to drift.
-
-WHAT IS COMPARED, per kernel and per shape:
-
-  * `torch.equal(ours, upstream)` -- the acceptance condition; and
-  * a raw BIT-PATTERN comparison over the tensors viewed as integers, which is strictly stronger:
-    `torch.equal` calls -0.0 == +0.0, and a sign-of-zero divergence is exactly what a mis-vendored
-    kernel produces first. Zero differing elements passes; anything else fails.
-
-Every autotuned kernel in BOTH trees is pinned to the same config index first (that is what
-`pin_fla_autotune_configs` now does), so this compares arithmetic and not two autotuner races. It
-also proves the pin still reaches the vendored tree: an unpinned kernel would show up here as
-nondeterminism, which the repeat-call check below catches before any cross-tree comparison.
-
-REAL GEOMETRY, not a sweep. A vendored copy is bitwise-equal by construction; a sweep over
-invented shapes only proves the construction argument where nobody looks. The shapes are the ones
-the two models run per rank:
-
-  * Qwen3.5-35B-A3B: 30 GDN layers of 40, K/V head dim 128, 16 key heads, 32 value heads, conv
-    width 4 -- at TP=8 (the engine, `ISOEXEC_ENGINE_TP=8`), TP=4 (the trainer,
-    `tensor_model_parallel_size=4`) and TP=1 (what the single-GPU oracle gates actually run).
-  * the tiny oracle `tiny_qwen35_moe`: 4 key heads, 8 value heads, K/V head dim 32.
-
-SEQUENCE LENGTHS include the CPR chunk boundaries `gate_vllm_engine.py` probes -- its
-`--extra-lengths 56,120` exist so decode crosses 64 and 128 -- plus 1 (decode), an exact multiple
-of the chunk size, and a ragged varlen pack, because the chunk kernels take different branches for
-a partial trailing chunk than for a full one.
-
-Run: one GPU, as a file.
-    python -m isoexec.ops.gdn.gdn_sm90.tests.gdn_vendor_biteq_gpu
-"""
+"""Compare vendored GDN and conv kernels with vLLM on production per-rank geometry and chunk-boundary packs.
+Both trees use identical pinned autotune configs; repeated-call, raw-bit, value and finiteness checks reject
+nondeterminism, signed-zero differences and vacuous NaN agreement."""
 
 from __future__ import annotations
 
@@ -47,9 +9,7 @@ import sys
 
 import torch
 
-# Both trees, side by side. The upstream half is the whole point of this file, and is the `gate`
-# category of the runtime-import ledger: a test that binds upstream deliberately, to prove our
-# numerics equal upstream's bitwise. It is more necessary after vendoring, not less.
+# Import both trees for direct upstream comparison in the runtime-import ledger's gate category.
 from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as V_CONV
 from isoexec.ops.gdn.gdn_sm90 import vendored_fla as _VF  # noqa: F401  (package marker)
 from isoexec.ops.gdn.gdn_sm90.gdn_batch_invariant import pin_fla_autotune_configs
@@ -68,12 +28,10 @@ DEV = "cuda"
 BF16, FP32 = torch.bfloat16, torch.float32
 C = 64  # FLA_CHUNK_SIZE, and the CPR chunk size the contract pins
 
-# ------------------------------------------------------------------------------------------------
 # Real per-rank GDN geometry. (label, H key heads, HV value heads, K, V, conv width).
 # Qwen3.5-35B-A3B: linear_num_key_heads=16, linear_num_value_heads=32, linear_{key,value}_head_dim=128,
 # linear_conv_kernel_dim=4 -- see models/qwen3_5_35b_a3b/tests/fixtures/qwen3_5_35b_a3b_config.json.
 # tiny_qwen35_moe: 4 / 8 / 32 / 32 / 4.
-# ------------------------------------------------------------------------------------------------
 GEOMETRIES = [
     ("35B-A3B @TP8 (engine)", 2, 4, 128, 128, 4),
     ("35B-A3B @TP4 (trainer)", 4, 8, 128, 128, 4),
@@ -94,15 +52,8 @@ PACKS = [
 
 
 class Ledger:
-    """Rows of (kernel, case, differing-by-value, differing-by-bits, non-finite).
-
-    The third column exists because of a trap this gate walked into on its first run. A delta-rule
-    forward on q/k that are NOT L2-normalised is not a contraction: the state diverges and the
-    output fills with NaN. Both trees then produce byte-identical NaNs -- bitdiff 0, a green row
-    that proves nothing -- while `torch.equal` reports every element as differing, because NaN is
-    not equal to itself. Either way the row is worthless, so a non-finite output is a FAILURE of
-    the gate's input population, reported as such rather than silently passed or silently failed.
-    """
+    """Record value differences, raw-bit differences and non-finite outputs per kernel/case.
+    Non-finite output fails: identical NaN bits can hide divergent, unnormalized delta-rule inputs."""
 
     def __init__(self) -> None:
         self.rows: list[tuple[str, str, int, int, int]] = []
@@ -205,9 +156,7 @@ def _upstream():
     )
 
 
-# ------------------------------------------------------------------------------------------------
 # The per-kernel comparisons. Each takes the two module namespaces and returns (ours, theirs).
-# ------------------------------------------------------------------------------------------------
 
 
 def _cmp_l2norm(led, U, t, label):
@@ -240,11 +189,8 @@ def _cmp_index(led, U, cu, label):
 
 def _cmp_chunk(led, U, t, cu, H, HV, label):
     """`gdn.core` prefill: the chunked-parallel forward, exactly as `_gdn_chunk_fwd` calls it."""
-    # L2-NORMALISED, because that is what the op does and what the kernel needs. `gdn_ops` applies
-    # `gdn.l2norm` to q and k before `_gdn_chunk_fwd`; without it the delta rule is not a
-    # contraction, the state diverges over a few hundred tokens and the comparison degenerates to
-    # NaN-vs-NaN. Using our own l2norm for both sides is safe: `_cmp_l2norm` already proved it
-    # bit-identical to upstream's, and a shared input is what makes this a kernel comparison.
+    # Normalize q/k before the chunk scan; otherwise divergent state can yield vacuous NaN agreement.
+    # _cmp_l2norm separately checks the normalization kernel against upstream.
     q = V_l2.l2norm_fwd(_expand(t["q_raw"], H, HV))
     k = V_l2.l2norm_fwd(_expand(t["k_raw"], H, HV))
     ci_v, co_v = V_index.prepare_chunk_indices(cu.clone(), C), V_index.prepare_chunk_offsets(cu.clone(), C)

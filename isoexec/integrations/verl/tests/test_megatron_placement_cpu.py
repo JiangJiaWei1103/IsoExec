@@ -1,15 +1,5 @@
-"""MCore's expert grid and the unified weight-sharding axis have distinct meanings.
-
-``integrations.verl.megatron`` imports ``verl.utils.device`` AND ``megatron.core.parallel_state``
-at module scope, so importing this file needs both. Without the guards below that is a COLLECTION
-error and pytest abandons the entire run before executing anything, which is how a bare
-``pytest isoexec`` came to return in six seconds having proved nothing. BOTH are guarded and not
-just mcore: a venv that carries megatron without verl is a real configuration on this node, and a
-guard that named only one of the two would move the abort rather than remove it.
-
-The skips follow the same convention as the vLLM-gated files and each reason names the claim that
-goes unmade, so ``pytest -rs`` makes a run without either package visibly a run that did not check
-the expert grid.
+"""Check MCore expert-grid and weight-sharding semantics. Skip when optional verl or Megatron
+dependencies are unavailable.
 """
 import unittest
 from unittest.mock import patch

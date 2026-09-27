@@ -1,27 +1,6 @@
-"""PROOF (L0, CPU): the Megatron stage module built out of a model folder's ``isoexec.nn`` tree.
-
-``_build_megatron_host_model(..., component_model=model)`` is how this host builds, full stop. This
-file runs the REAL host over the tiny checkpoint -- the same ``TransformerConfig``, the same
-pipeline cut, the same packed batch -- and states what the build owes at the boundary the stage
-module actually touches.
-
-That boundary is the subject, and it is not the model's. The model's own forward is proven in
-``models/qwen3_5_35b_a3b/tests/test_forward_parity_cpu.py``; the stage module embeds its
-own tokens, runs its own layer loop, applies the final norm itself and calls the RAW head GEMM --
-not the model's ``compute_logits``, which additionally selects rows, casts and trims. A host that
-reached for the wrong head call would pass every model-level check and return a differently shaped
-tensor here; one that reached for ``forward`` instead of the layer loop would apply the final norm
-twice on the head stage.
-
-The arch is pinned to the reference for the same reason every other nn file pins it: the tiny
-geometry has no sm90 kernel at width 32, so on the 8xH100 node this guards, an unpinned run would
-exercise kernels for a reason that is not the subject. The SHIPPED-geometry, real-kernel arm is not
-a unit test -- it needs a 67 GiB checkpoint and a GPU -- and is run separately.
-
-``checks=False``, and that is not a gap: the reference composition is deliberately refused by
-``checks/execution.py`` (``provider="reference"`` impls have no registry entry), so a digest taken
-here would be a digest of a composition no deployment may run. The execution-digest half belongs to
-the kernel arm.
+"""Exercise the Megatron stage adapter over a tiny reference-pinned component model. Check
+embedding, row-loop, final-norm and raw-head boundaries; production execution-digest admission
+is covered by real-kernel tests.
 """
 
 from __future__ import annotations
@@ -36,16 +15,16 @@ from isoexec.models.qwen3_5_35b_a3b.config import import_hf as carrier_import
 from isoexec.models.qwen3_5_35b_a3b import Model
 from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 
-from ._weights import hf_weights
+from isoexec.runtimes.megatron.tests._weights import hf_weights
 
 H = pytest.importorskip("isoexec.runtimes.megatron.host")  # needs megatron-core
 PSP = pytest.importorskip("megatron.core.packed_seq_params")
 
-#: Two packed sequences of 4 and 5 tokens -- the trainer's packing IS the engine's prefill.
+#: Two packed sequences of 4 and 5 tokens -- the trainer's packing is the engine's prefill.
 LENGTHS = (4, 5)
 
 
-# This file's subject is the REFERENCE composition, and the stage is built once for the whole
+# This file's subject is the reference composition, and the stage is built once for the whole
 # file, so the pin has to outlive a function scope.
 from isoexec.ops.tests._arch_pin import _reference_composition_module as _reference_composition  # noqa: F401  (autouse here)
 
@@ -89,7 +68,6 @@ def stage(cfg, weights):
     )
 
 
-# ---- what the host built ------------------------------------------------------------------------
 
 
 def test_the_stage_holds_the_folders_own_model_and_resolved_its_ops(stage):
@@ -123,12 +101,7 @@ def test_the_stage_surface_has_one_adapter(stage, cfg):
         assert callable(getattr(stage.surface, call)), call
 
 
-# ---- the pipeline cut ----------------------------------------------------------------------------
-#
-# The host used to state these two through its own `_slice_stage`, which wrapped the sharder's cut
-# and its refusal. That wrapper is gone with the incumbent tier -- `shard_component` performs the
-# cut -- so the two things it guaranteed are stated here instead: the cut refuses rows it does not
-# have, and a refusal from the sharder reaches the caller as this host's own refusal type.
+# Pipeline slicing must reject absent rows and propagate sharder errors as host refusals.
 
 
 @pytest.mark.parametrize("rows", [range(3, 5), range(-1, 2), range(0, 4, 2)])
@@ -160,7 +133,6 @@ def test_a_sharder_refusal_reaches_the_caller_as_a_host_refusal(cfg, weights, mo
         )
 
 
-# ---- the forward --------------------------------------------------------------------------------
 
 
 def test_the_stage_returns_fp32_logits_over_the_packed_batch(stage, cfg):
@@ -175,8 +147,8 @@ def test_the_stage_returns_fp32_logits_over_the_packed_batch(stage, cfg):
 
 
 def test_the_layer_loop_and_the_three_surface_calls_each_run(stage, cfg):
-    """The head is reached as the RAW head GEMM, which is what makes the stage's shape its own: it
-    is NOT the model's ``compute_logits`` (that selects rows, casts to fp32 and trims padding)."""
+    """The head is reached as the raw head GEMM, which is what makes the stage's shape its own: it
+    is not the model's ``compute_logits`` (that selects rows, casts to fp32 and trims padding)."""
     ids, packed = _batch(cfg.vocab)
     seq, _T = stage._sequence_context(ids, packed)
     with torch.no_grad():
@@ -202,17 +174,10 @@ def test_the_log_softmax_stage_runs_at_every_temperature(stage, cfg):
     assert not torch.equal(bits(cold), bits(warm)), "temperature did not reach the log_softmax"
 
 
-# ---- the declarations ---------------------------------------------------------------------------
 
 
 def test_the_inventory_is_the_checkpoint_vocabulary_row_for_row(stage, cfg, capsys):
-    """``nn.inventory`` is what the stage, the checkpoint writer and the weight sync read.
-
-    Compared against ``schema.vocabulary.sub_tensor_table`` -- the model's tensors as the CARRIER
-    config declares them -- because that is an INDEPENDENT statement of the same fact, derived from
-    a different file by a different fold. An inventory read off the tree agreeing with it is the
-    one cheap check that the tree is the model the checkpoint describes.
-    """
+    """Compare component inventory with the independent schema vocabulary in order."""
     reference = sub_tensor_table(cfg)
     assert set(stage.table) == set(reference), (
         f"only inventory {sorted(set(stage.table) - set(reference))[:4]}, "
@@ -232,7 +197,6 @@ def test_every_parameter_the_stage_holds_was_loaded_from_the_checkpoint(stage):
     assert all(torch.isfinite(p).all() for p in held.values())
 
 
-# ---- the host-installed fusions -----------------------------------------------------------------
 
 
 def test_the_build_attaches_both_fusions(stage, capsys):
@@ -277,12 +241,11 @@ def test_the_packed_projection_alias_is_live(stage, cfg):
     )
 
 
-# ---- the process-wide kernel installs this host owes ---------------------------------------------
 
 
 def test_an_accelerator_build_without_the_installs_is_refused(cfg, weights, monkeypatch):
     """Without it the build succeeds, the checkpoint is resident, the optimizer is built, and
-    ``conv.short`` refuses MID-FORWARD -- ``ops/gdn/trainer._refuse_uninstalled_conv``, whose own
+    ``conv.short`` refuses MID-forward -- ``ops/gdn/trainer._refuse_uninstalled_conv``, whose own
     message names ``install_trainer_kernels`` as the verb nobody ran.
 
     Both halves of the condition are forced here: the accelerator arch (the module fixture pins the

@@ -1,31 +1,5 @@
-"""The pik all-reduce must not be able to change transport in silence.
-
-WHAT WENT WRONG. ``pik.allreduce.tree_all_reduce`` dispatched to the symmetric-memory P2P path
-and wrapped it in ``except Exception: pass``, falling through to the NCCL transport. Both
-transports evaluate the identical tree, so the fallback is bitwise-invisible -- and therefore
-COMPLETELY invisible, because bitwise-identical is the only property anything in this stack
-checks. The engine printed "pik P2P symmetric-memory all-reduce KEPT" at install time (a
-statement about ``_disable_pik_p2p`` not having been called) and nothing afterwards could tell
-you whether symmetric memory had actually enrolled. Measured cost of being wrong, world=4 H100
-NVLink under graph replay: 19.2 us vs 47.7 us per [128, 2048] fp32 combine, ~120 combines per
-decode step.
-
-WHAT IS GATED HERE, all on CPU with both transports stubbed -- this is a test of the DISPATCH and
-its bookkeeping, not of either transport's arithmetic (that is ``pik``'s own bitwise suite and the
-world-4 GPU probe):
-
-  1. a P2P failure is counted AND warned about, with the exception in the message;
-  2. it warns exactly ONCE per process (this runs per row-parallel layer per token) while the
-     COUNTERS keep counting -- "once" must not decay into "once and then no idea";
-  3. the transport hook fires on the first resolution and again on the first degradation, which is
-     what carries the transport into the F1 install fingerprint;
-  4. a hook registered late still fires (registration order vs. the first forward is not something
-     an install site can control);
-  5. ``pik_tp_invariant``'s hook installs a callback that records the fingerprint.
-
-Run (CPU only, torch is the only requirement -- no triton, no megatron, no vLLM):
-    uv run --isolated --extra dev python -m pytest <thisfile> -q
-"""
+"""Check that P2P fallback records counters, warns once and notifies transport hooks, including late registration.
+CPU stubs exercise dispatch and observability; GPU tests cover transport arithmetic."""
 
 from __future__ import annotations
 

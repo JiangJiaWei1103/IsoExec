@@ -125,7 +125,7 @@ def test_35b_import_report():
     assert ad["linear_attn.chunk_size"] == CPR_CHUNK_SIZE
     assert ad["architectures"] == ["Qwen3_5MoeForConditionalGeneration"]
     assert "text_config.layer_types" not in ad  # given explicitly in the file
-    # keys present in the file are NOT recorded as assumed
+    # keys present in the file are not recorded as assumed
     assert "text_config.attn_output_gate" not in ad and "text_config.mamba_ssm_dtype" not in ad
 
 
@@ -192,7 +192,6 @@ def test_import_does_not_mutate_input():
     assert raw == snapshot
 
 
-# --- refusals ---------------------------------------------------------------------------------------
 
 
 def _mut(base, **text_over):
@@ -313,7 +312,7 @@ def test_uniform_full_attention_is_admitted():
 
 
 def test_an_interval_this_profile_does_not_admit_is_still_refused():
-    """2 is a perfectly well-formed HF value and is NOT admitted: the relaxation is 1 and 4, not any k."""
+    """2 is a perfectly well-formed HF value and is not admitted: the relaxation is 1 and 4, not any k."""
     assert 2 not in ADMITTED_FULL_ATTENTION_INTERVALS
     with pytest.raises(DialectError, match="structural constraints"):
         import_hf(_dense_hf_at_interval(2))

@@ -8,8 +8,8 @@ import torch.distributed as dist
 # The recipe version is DECLARED in spec.py and imported here, never restated. The import runs in
 # this direction because spec.py must stay import-light -- reading op metadata may not load a
 # kernel -- so it cannot import this module, while this module already depends on the package.
-from ._extension import extension
-from .spec import LEAVES, RECIPE_VERSION, STRIP  # noqa: F401  (RECIPE_VERSION is re-exported here)
+from isoexec.ops.logprobs.logprobs_sm90._extension import extension
+from isoexec.ops.logprobs.logprobs_sm90.spec import LEAVES, RECIPE_VERSION, STRIP  # noqa: F401  (RECIPE_VERSION is re-exported here)
 
 _FLOATS = (torch.float32, torch.bfloat16)
 

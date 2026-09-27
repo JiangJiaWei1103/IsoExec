@@ -1,65 +1,6 @@
-"""The grandfathered exemption, measured: where do ``cublaslt_pinned`` and Triton actually differ?
-
-``mm`` is the one op whose two impls are DELIBERATELY not twins. ``spec.py`` says so outright --
-"cuBLASLt here, Triton there" is a real bit divergence rather than a member swap -- and which impl a
-process gets is decided at install time, not by the registry: ``install_trainer_kernels()`` flips
-production to ``cublaslt_pinned`` and every other process resolves ``triton_batch_invariant``. So
-the question "which shapes route where" has a bitwise answer, and the only thing that reports it
-today is a banner.
-
-THE GAP THIS CLOSES. ``mm_cublaslt._admit_shapes`` admits a shape two different ways:
-
-  * a DERIVED (census) shape must pass ``_biteq_vs_triton`` -- "where the two kernels happen to
-    agree bit for bit, swapping one in cannot move the gate". That is the whole argument for why
-    extending the table is bitwise-neutral.
-  * the five GRANDFATHERED shapes in ``_LEGACY_CUBLASLT_SHAPES`` are admitted with
-    ``require_biteq=False``. They get M-invariance, cross-bucket and determinism, and nothing
-    compares them to the kernel they displace.
-
-Those five are not an obscure corner: they are GDN ``in_proj_qkvzba``, GDN ``out_proj`` + attention
-``o_proj``, attention ``qkv``, and both shared-expert projections -- i.e. most of what the 35B
-actually multiplies. They are therefore the one place a cuBLASLt-vs-Triton bit divergence can enter
-a production trainer with no check standing in front of it.
-
-WHAT IS COMPARED. The two providers as a process really gets them, not their internals:
-``V.matmul_persistent`` after ``install_mm_cublaslt()`` (what ``ops/mm/trainer.mm_trainer`` calls in
-production) against ``V._isoexec_stock_matmul_persistent`` (the vendored Triton kernel every
-uninstalled process calls, and the fallthrough for any declined shape). Independent kernels, not one
-function against itself.
-
-NON-VACUITY IS THE WHOLE RISK HERE. A declined shape falls through to Triton, so a comparison on a
-shape cuBLASLt never served is Triton against Triton -- it would pass while proving nothing. Every
-shape's result is therefore gated on ``cublaslt_census()`` showing the ``served`` counter ADVANCED
-across the call, and a shape whose counter did not move is a FAILURE, never a pass.
-
-REAL GEOMETRY. The five legacy shapes, at M values that straddle the decode/trainer bucket boundary
-the provider pins at 1024: M in {1, 17, 320, 1023, 1024, 8192}.
-
-INPUT POPULATIONS. Four, wider than the admission probe's two: normals, an underflow population at
-2**-9 (where two kernels that disagree at all disagree first), a large-magnitude population, and one
-carrying signed zeros.
-
-HOW IT IS COMPARED. ``ops/_testing.bitwise_equal`` plus an element count -- integer bit views, never
-``allclose`` and never ``torch.equal``, which reports ``-0.0 == +0.0``.
-
-WHAT IS ASSERTED. NOT that the two agree. They are not twins and this file does not pretend
-otherwise: it asserts the measured divergence census equals ``RECORDED_DIVERGENCE`` below. Today
-that is zero mismatching elements on all five shapes over the whole grid -- so the exemption is not
-currently hiding anything -- and if a toolchain bump, a new cuBLASLt algo pin or a Triton change
-makes one of them diverge, this fails and names the shape instead of the run drifting quietly.
-
-NEGATIVE CONTROLS (``--negative-controls``): a 1-ulp perturbation of one input element must produce
-a non-zero mismatch count, and a deliberately declined shape must be reported as NOT served rather
-than silently comparing equal.
-
-Run: one GPU, as a file.
-    PYTHONPATH=/path/to/IsoExec python -m isoexec.ops.mm.tests.mm_cublaslt_legacy_biteq_gpu
-    ... --negative-controls
-
-EXIT CODE. 0 = the census matches. 1 = it does not, or a shape was never served. 2 = the comparison
-could not be made (no CUDA, or the cuBLASLt provider would not install on this node) -- incomplete
-is not a pass.
-"""
+"""Measure the recorded Triton/cuBLASLt divergence census on the five legacy admission-exempt shapes.
+Each shape must advance the served counter; --negative-controls checks input perturbation and a declined shape.
+Exit codes distinguish matching census (0), mismatch or non-service (1), and unavailable comparison (2)."""
 
 from __future__ import annotations
 

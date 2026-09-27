@@ -1,10 +1,5 @@
-"""CPU tests for the per-forward GDN sequence-metadata memo (``sequence_metadata``).
-
-The memo must be a host-work change only: a hit returns exactly what a rebuild would have. What
-this memo computes is here; the KEY protocol it shares with ``packed_meta_cache`` -- ``(id(cu),
-cu._version)``, the strong reference, the invalidations, the declines, the flag -- is asked of both
-memos in ``test_meta_memo_protocol_cpu.py``.
-"""
+"""Check sequence-metadata memo values and per-forward reuse.
+Shared key and lifetime checks live in test_meta_memo_protocol_cpu.py."""
 
 import pytest
 

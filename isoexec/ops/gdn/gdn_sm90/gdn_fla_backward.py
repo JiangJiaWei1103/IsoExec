@@ -1,15 +1,5 @@
-"""Load FLA's fused Triton GDN backward without disturbing the IsoExec forward shim.
-
-The loader temporarily removes the synthetic ``fla`` modules used by the trainer forward, imports the real
-FLA package from ``ISOEXEC_FLA_SOURCE``, keeps the resolved callable, then restores the shim.
-
-WHO THE FLAG GOVERNS, AND WHO IT DOES NOT. ``ISOEXEC_GDN_FLA_BACKWARD`` is read by ``gdn_ops.py``'s
-five autograd Functions and by nothing else: with it off they differentiate the fp32 torch
-reference instead. The sm90 trainer core does NOT consult it -- ``integration.py::_Core.backward``
-calls ``_fla_grads`` unconditionally and has no reference arm -- so on that path this checkout is a
-requirement and not a lever. Both statements matter to a reader of the refusal below, which is
-raised for both callers and used to name only the first one.
-"""
+"""Load FLA's fused backward from ISOEXEC_FLA_SOURCE while temporarily replacing and then restoring the fla shim.
+ISOEXEC_GDN_FLA_BACKWARD controls gdn_ops autograd paths; the SM90 trainer core always requires FLA."""
 
 from __future__ import annotations
 
@@ -21,18 +11,9 @@ logger = logging.getLogger(__name__)
 
 
 def _default_fla_source() -> str:
-    """A repo-local ``third_party/flash-linear-attention`` checkout, if one is there.
-
-    FLA is loaded from source rather than installed: transformers gates
-    ``from fla.modules import FusedRMSNormGated`` on the distribution being present, and if it is,
-    that import resolves to this package's ``fla`` shim and fails.
-
-    Nothing in this tree PLACES that checkout any more, and no directory here is named
-    ``third_party``. ``tools/bootstrap_env.py`` clones FLA beside the repo and writes
-    ``ISOEXEC_FLA_SOURCE`` into the environment file it generates, so the environment variable is
-    the ordinary path and this is a legacy layout kept only because a deployment using it still
-    resolves. A worker with neither gets ``""``, which is the case the refusal below is written for.
-    """
+    """Find the legacy repo-local third_party/flash-linear-attention checkout, or return empty.
+    Bootstrap normally sets ISOEXEC_FLA_SOURCE to a sibling checkout; installing FLA as a
+    distribution would make transformers import FusedRMSNormGated from the incompatible fla shim."""
     from pathlib import Path
 
     candidate = Path(__file__).resolve().parents[4] / "third_party" / "flash-linear-attention"
@@ -76,14 +57,7 @@ def get_fla_chunk_backward():
         try:
             real = importlib.import_module("fla.ops.gated_delta_rule")
         except ModuleNotFoundError as exc:
-            # Reached on the first backward, which is far from the cause, so the message has to
-            # carry the whole diagnosis rather than surface a bare ModuleNotFoundError from a Ray
-            # actor. It states what is missing FIRST, because the flag is not always why: the sm90
-            # core needs this checkout whatever the flag says, and a message that opened with
-            # "ISOEXEC_GDN_FLA_BACKWARD=1 needs ..." sent a reader to turn off a lever that was
-            # already off and would not have helped. The certified revision is NAMED and not
-            # quoted: README.md holds that hash, and a copy here is a second home for a pinned
-            # value that was observed disagreeing with the first everywhere else in this tree.
+        # SM90 always requires this checkout; the optional backward flag governs other paths.
             env = os.environ.get("ISOEXEC_FLA_SOURCE", "").strip()
             raise ModuleNotFoundError(
                 f"'import fla' found nothing: ISOEXEC_FLA_SOURCE={env or '<unset>'!r}, "

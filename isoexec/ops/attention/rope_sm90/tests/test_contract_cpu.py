@@ -12,11 +12,7 @@ from isoexec.ops.attention.rope_sm90 import spec
 
 
 def test_registers_impls_on_existing_ops():
-    """This package declares ``rope.apply`` and contributes the fused impl to the norm family's
-    ``norms.qk``, which the fused kernel spans. ``Registry.add`` groups on the op each impl names,
-    so the contribution EXTENDS whatever ``norms_sm90`` declared for that op rather than replacing
-    it -- and, unlike the get-or-create it replaces, it no longer depends on norms being declared
-    first, which ``core/registry_build._FAMILIES`` arranges for the impl ORDER alone."""
+    """Fused q/k norm/RoPE extends both op declarations without replacing existing norm implementations."""
     from isoexec.ops.norms.norms_sm90.spec import IMPLS as NORMS_IMPLS
 
     for first, second in ((NORMS_IMPLS, spec.IMPLS), (spec.IMPLS, NORMS_IMPLS)):
@@ -59,13 +55,7 @@ def test_flags_are_classified():
 
 @pytest.mark.parametrize("model", ["tiny_dense", "tiny_moe"])
 def test_the_trainer_table_absorbs_the_rotation_into_the_qk_norm(model, monkeypatch):
-    """The fused entry says which impl computes the rotation it absorbed: its own.
-
-    The ENGINE half of this comparison is gone with the engine's operator table: an engine builds
-    an ``isoexec.nn`` model and resolves ``norms.qk`` through the same family facade this table
-    reads, so the two sides naming one impl is what ``runtimes/*/tests/test_nn_engine_tier_cpu.py``
-    asserts per op, and there is no second table here to subtract.
-    """
+    """The fused owner identifies its own rotation implementation in the shared resolver."""
     from isoexec.ops import _dispatch
 
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")

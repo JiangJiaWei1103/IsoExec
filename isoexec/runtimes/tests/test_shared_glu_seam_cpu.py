@@ -1,15 +1,5 @@
-"""L0 (CPU): the shared expert's glu epilogue is a SEAM, and its admitted one-launch twin.
-
-``host.shared_expert_glu`` / ``shared_expert_megatron`` take ``epilogue`` / ``glu_epilogue``
-(default: the eager ``shared_glu_epilogue``), and ``moe_preamble_o12.engine_shared_glu_epilogue``
-is the admitted twin that fills it: on a non-CUDA / non-bf16 / non-contiguous operand it IS the
-eager chain (fallback, counted).
-
-The caller that hands it in is ``moe_preamble_o12.engine_shared_expert_owner``, which
-``ops/moe/resolve.py`` selects for ``moe.shared_expert`` at ``side="engine"`` -- on both of its
-branches, so the fusion is live at TP=1 and at the owner placement alike. What this file states is
-the seam itself: that it exists on both family functions, and that the twin is bitwise the eager
-chain wherever the kernel cannot run.
+"""Check shared-expert GLU epilogue seams and bitwise eager fallback for unsupported fused
+operands.
 """
 
 from __future__ import annotations

@@ -1,17 +1,5 @@
-"""Which accelerator this process is running on, detected once and named as a string.
-
-Kernel bit patterns are arch-specific, so an implementation's identity is ``impl@version x arch``:
-``ImplSpec.supported_archs`` scopes every declaration to the archs its bits were proved on, and the
-resolver refuses an op whose selected package does not name the live arch.
-
-ARCH HOMOGENEITY IS ENFORCED IN ``checks/toolchain.py`` AND NOWHERE HERE. ``toolchain_fingerprint``
-puts :func:`detect_arch`'s answer in the handshake message under ``"arch"``, ``COMPARED`` names that
-field, and ``check_toolchain`` refuses any field on which the two sides disagree. A local assert
-here would state it a second time, where no reader is looking and no peer is present.
-
-Detection is CPU-safe and falls back to the :data:`NON_ACCELERATOR_ARCH` sentinel. A caller that
-needs a real accelerator rejects the sentinel through :func:`is_accelerator_arch` rather than
-keying anything on it.
+"""Detect the current accelerator architecture without creating a CUDA context when NVML is
+available. Peer architecture agreement is checked by the toolchain handshake.
 """
 
 from __future__ import annotations
@@ -31,21 +19,8 @@ def is_accelerator_arch(arch: str) -> bool:
 
 
 def _capability_over_nvml_ctypes(index: int) -> tuple[int, int] | None:
-    """``(major, minor)`` read straight out of ``libnvidia-ml.so.1``, or ``None`` if it cannot say.
-
-    The same three NVML calls :func:`_capability_without_cuda_init` makes through ``pynvml``, made
-    through ``ctypes`` instead, because ``pynvml`` is a SEPARATE wheel and the driver library is
-    not: a host can have every NVIDIA driver component and still not have the Python binding
-    installed. That is not a hypothetical -- it is this fleet's runtime venv, where the missing
-    binding silently dropped ``detect_arch`` onto the ``get_device_capability()`` fallback below and
-    put a CUDA context in every process that imports this package, which is exactly the hazard the
-    NVML read exists to avoid and which no test could see with the GPUs hidden.
-
-    torch reaches for the driver the same way for the same reason (``torch.cuda._raw_device_count_nvml``
-    loads ``libnvidia-ml.so.1`` by ctypes), so this adds no dependency the environment did not
-    already have. Every call is return-code checked and the whole thing is wrapped: an NVML that
-    answers differently than it did on the vendored binding must fall through to the torch path
-    rather than guess, because this value scopes every impl declaration and rides the handshake.
+    """Query compute capability through the driver library when pynvml is unavailable. Return None
+    if NVML cannot provide a checked result.
     """
     import ctypes
 
@@ -68,27 +43,8 @@ def _capability_over_nvml_ctypes(index: int) -> tuple[int, int] | None:
 
 
 def _capability_without_cuda_init(torch) -> tuple[int, int] | None:
-    """``(major, minor)`` for the current device, read over NVML, or ``None`` if NVML cannot say.
-
-    WHY NOT ``torch.cuda.get_device_capability()``: it goes through ``_lazy_init`` and creates a CUDA
-    CONTEXT on the calling process. ``ARCH`` below is resolved at IMPORT of this package, and this
-    package is imported by the vLLM general plugin -- so the plain capability read made
-    ``register_plugin()`` initialize CUDA in every vLLM process before vLLM had chosen the
-    worker's device. vLLM's own reason for offering string model registration is exactly that hazard
-    (``models/registry.py:985-987``: "avoid initializing CUDA when importing the model ... `Cannot
-    re-initialize CUDA in forked subprocess`"), and design 00 section 3.0 states it as a requirement.
-
-    NVML answers the same question out of the driver, with no context:
-    ``torch.cuda._get_nvml_device_index`` applies ``CUDA_VISIBLE_DEVICES`` so the NVML index matches
-    the torch device ordinal, and ``nvmlDeviceGetCudaComputeCapability`` returns the same pair
-    ``get_device_capability()`` would. Verified on this node: ``(9, 0)`` from both, and
-    ``torch.cuda.is_initialized()`` still False after the NVML read.
-
-    The ``pynvml`` binding is optional and :func:`_capability_over_nvml_ctypes` is the same three
-    calls without it. The DEVICE INDEX is not optional and is taken from torch either way: NVML
-    indexes physical devices and ``CUDA_VISIBLE_DEVICES`` may reorder or restrict them, so reading
-    NVML index 0 directly would name a different GPU than ordinal 0 on a host that sets it --
-    which, on a mixed-arch node, is a wrong arch in the handshake message rather than a failure.
+    """Read compute capability through NVML without creating a CUDA context. Resolve the physical
+    device through torch to honor CUDA_VISIBLE_DEVICES.
     """
     try:
         from torch.cuda import _get_nvml_device_index
@@ -120,17 +76,9 @@ def _arch_tag(major: int, minor: int) -> str:
 
 
 def detect_arch() -> str:
-    """Return the current CUDA compute arch as a short tag.
-
-    (9, 0) -> "sm90"; (10, x) -> "sm100"; (M, N) -> "sm{M}{N}"; no torch or no visible CUDA
-    device -> NON_ACCELERATOR_ARCH. Once CUDA reports itself available a failure to read the device
-    capability propagates instead of collapsing to the sentinel, which would otherwise be reported
-    as this host's arch.
-
-    The capability is read over NVML first (see ``_capability_without_cuda_init``) so that importing
-    this package does not create a CUDA context. ``torch.cuda.is_available()`` and ``device_count()``
-    do not initialize CUDA (measured); only the capability read did. The torch path stays as the
-    fallback for a host without NVML -- there the arch is still correct, it just costs a context.
+    """Return sm90, sm100, or the device capability tag; return NON_ACCELERATOR_ARCH when no CUDA
+    device is available. Prefer NVML, falling back to torch capability detection, which may
+    initialize CUDA.
     """
     try:
         import torch  # deferred: core stays importable in an environment without torch
@@ -149,8 +97,6 @@ def detect_arch() -> str:
     return _arch_tag(*torch.cuda.get_device_capability())
 
 
-#: Resolved once at import. ``ops/_dispatch.py`` selects an arch package against it, and
-#: ``checks/toolchain.py`` puts :func:`detect_arch`'s answer in the handshake message under
-#: ``"arch"``, where ``COMPARED`` makes a mismatch between the two sides a refusal.
+# Capture architecture for dispatch; toolchain checks compare it between peers.
 ARCH: str = detect_arch()
 
