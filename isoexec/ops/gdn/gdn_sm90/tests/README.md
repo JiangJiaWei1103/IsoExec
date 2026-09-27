@@ -39,6 +39,10 @@ Claim -> test:
 - `gdn.conv:causal_conv1d_update` `equivalence_proof` (split-exactness, fn/update composition) -> `gdn_native_kernel_parity_test_gpu.py` (1 GPU; also gates `causal_conv1d_fn`, `gdn.core:native_fused_sigmoid`, `gdn.l2norm:l2norm_fwd`)
 - `conv.short` fused VJP == the eager reference VJP, bit for bit -> `gdn_conv_vjp_biteq_gpu.py` (1 GPU; production geometries, sequence packs incl. length-0/length-1, hazard populations at the toy shape AND at every production width, the sigmoid's fp32-subnormal window swept directly and through the whole VJP, batch invariance)
 - CPR slot lookup matches the integer ATen mapping, including strided block-table columns and maps -> `test_cpr_rows_cpu.py` (CPU envelopes plus CUDA comparisons and graph replay with a strided column).
+- `gdn.core` portable state inference -> `test_state_inference_cpu.py` (CPU;
+  fp32 `ssm` geometry, per-request granularity, sharding, and head grouping).
+  Convolution state inference is tested in `ops/conv/tests/`. Neither inference
+  test executes kernels or establishes runtime state round-trip equality.
 
 CPU envelopes (pytest): state pools `test_state_pool_cpu.py`/`test_assign_many_cpu.py`;
 CPR core `test_cpr_*_cpu.py`, `test_meta_abstract_contracts_cpu.py`; native conv backward
