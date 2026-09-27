@@ -1,6 +1,7 @@
 """Real host forward / sampling boundary over two CPU Gloo ranks."""
 
 import contextlib
+from isoexec.ops.table import OpTable as ImplementationTable
 import copy
 from dataclasses import replace
 import io
@@ -34,8 +35,9 @@ def _worker(rank, port, directory):
     import torch.distributed as dist
 
     from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
-    from isoexec.nn import _resolve, inventory, resolve as resolve_op
+    from isoexec.models.qwen3_5_35b_a3b import Model
+    from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
+    from isoexec.nn import inventory
     from isoexec.ops import _dispatch
     from isoexec.ops.collectives import tp_tree
     from isoexec.ops.collectives.tests.test_seq_parallel_cpu import _install_cpu_shims, _install_fake_pik_linear
@@ -60,10 +62,17 @@ def _worker(rank, port, directory):
     # the arch-selection call for that op alone. Same stand-in the Stack arm of this file used
     # before the port, at the one seam that needs it.
     _dispatch.ARCH = NON_ACCELERATOR_ARCH
-    _live = _resolve.accelerator_provider
-    _resolve.accelerator_provider = lambda op: (
-        "ops.collectives" if op == "collectives.row_parallel" else _live(op)
-    )
+    class CpuLayoutTable(ImplementationTable):
+        """Use reference arithmetic with the explicitly installed CPU collective shims."""
+
+        def bind(self, op, **kwargs):
+            return ImplementationTable(mode="reference").bind(op, **kwargs)
+
+        def require_production(self, op, *, site):
+            if op != "collectives.row_parallel":
+                raise AssertionError(f"unexpected simulated production operation: {site}: {op}")
+
+    table = CpuLayoutTable()
     one, tp = Axis(1, 0), Axis(2, rank, dist.group.WORLD)
     placement = Placement(tp=tp, ep=one, dp=one, pp=one, etp=tp, cp=one, side="engine", leaves=8)
     records = []
@@ -75,7 +84,7 @@ def _worker(rank, port, directory):
             for enabled in (False, True):
                 live = replace(placement, sp=enabled)
                 model = Model(cfg)
-                parallel.shard_component(model, live, device="cpu", weights=None)
+                parallel.shard_component(model, live, device="cpu", weights=None, op_table=table)
                 # Replicated parameters (notably norms and a below-TP KV head) must agree.
                 # Equal local shards are a valid repeated-block global model.
                 torch.manual_seed(173)
@@ -92,7 +101,7 @@ def _worker(rank, port, directory):
                 # against itself, so what the core reads its keys from is not the subject.
                 surface = engine_surface(model, inventory=inventory(model), snapshot=None)
                 for row in surface.rows:
-                    row.attach_core(resolve_op("attention.core.gqa", site=f"{row.ns}.mixer.core"))
+                    row.attach_core(row.block.mixer._op_table.bind("attention.core.gqa", site=f"{row.ns}.mixer.core"))
                 # At TP>1 the vocabulary is column-split, but this rank's head holds its own shard
                 # and the wrapper's ``compute_logits`` gathers before it trims, exactly as in
                 # production; the normalizer's group is the same one the wrapper hands over.

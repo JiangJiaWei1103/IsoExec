@@ -47,6 +47,8 @@ import time
 import pytest
 import torch
 
+from isoexec.ops.table import OpTable
+
 WORLD = 2
 #: Two packed sequences of 8 and 12 tokens. Both are multiples of ``2*cp`` = 4, which is what the
 #: zigzag cut requires and what the worker's own padding guarantees
@@ -94,8 +96,8 @@ def _body(rank: int, world: int, out: dict) -> None:
     reference = F.component(row, device="cpu")
     contextual = F.component(row, device="cpu")
     F.mirror_weights(reference, contextual, seed=SEED)
-    place(reference, _placement(1, 0, None), prefix=F.SITE)
-    place(contextual, _placement(world, rank, group), prefix=F.SITE)
+    place(reference, _placement(1, 0, None), prefix=F.SITE, op_table=OpTable(mode="reference"))
+    place(contextual, _placement(world, rank, group), prefix=F.SITE, op_table=OpTable(mode="reference"))
 
     # (1) the installation: the cp=2 module resolves the gather, the cp=1 module records no movement
     gather = contextual.slots.resolved()["cp_gather"]
@@ -206,8 +208,8 @@ def test_the_two_ranks_between_them_hold_every_token_exactly_once(results):
     """The other half of ``the_cut_is_real``: a claim about "this rank's rows" is only a claim about
     the batch if the ranks tile it. ``cp_layout.gathered_to_global`` refuses a layout that does not,
     and this is that refusal read back from the live run."""
-    assert sum(results[rank]["local_row_count"] for rank in results) == CU[-1]
-    for rank, res in results.items():
+    assert sum(res["local_row_count"] for res in results.values()) == CU[-1]
+    for res in results.values():
         assert res["local_row_count"] == res["expected_row_count"] == CU[-1] // WORLD
 
 

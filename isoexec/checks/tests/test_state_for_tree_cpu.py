@@ -1,19 +1,18 @@
 """L0 (CPU) -- the handshake over a PLACED COMPONENT TREE: install, message, comparison, refusals.
 
-Step C's deliverable in one file. ``state_for`` takes two forms and exactly one per call: the
-``cfg=``/``table=`` form the five incumbent folders still install through, and the
-``model=``/``config=`` form a folder that composes ``isoexec.nn`` installs through. This file is the
-second one, end to end -- a real model is constructed, placed, installed, stamped, and compared
-against a peer -- because the only thing that can answer "does a ported folder produce a complete
-handshake" is a ported folder.
+``state_for`` validates the placed ``model`` against its pre-placement ``config`` snapshot.
+A real model is constructed, placed, installed, stamped, and compared against a peer;
+the legacy ``cfg``/``table`` call form is explicitly refused.
 
-The two experimental folders are both exercised. They are not the same case: Qwen3.5-35B-A3B is a
+Two unified model folders are exercised. Qwen3.5-35B-A3B is a
 hybrid GDN/attention mixture with an MTP row the document covers and the records do not, and
 MiMo-7B is a dense softmax decoder. A rule that only worked on one of them would be a rule about
 that one.
 """
 
 from __future__ import annotations
+
+from isoexec.ops.table import OpTable as ReferenceOpTable
 
 import pytest
 
@@ -78,13 +77,14 @@ def _mimo_peers():
 def test_a_ported_folder_produces_a_complete_handshake_message(peers):
     trainer, _ = peers()
     message = handshake(trainer)
-    assert message["schema_version"] == SCHEMA_VERSION == "6"
+    assert message["schema_version"] == SCHEMA_VERSION == "7"
     assert set(message) == {
         "schema_version",
         "digests",
         "per_op",
         "per_op_precision",
         "per_site",
+        "coverage",
         "toolchain",
         "topology",
         "scoring",
@@ -140,54 +140,12 @@ def test_the_engagement_floor_is_read_off_the_records():
     assert eng.baseline(records_from_tree(trainer)) == {}
 
 
-# -- the two install forms, and everything between them --------------------------------------------
+# -- installation refusals -----------------------------------------------------------------------
 
 
-def test_the_table_form_still_installs_unchanged():
-    from isoexec.checks.handshake import state_of
-    from isoexec.models.qwen3_5_35b_a3b import tiny_configs
-    from isoexec.models.qwen3_5_35b_a3b.config import precision_for
-    from isoexec.tests.incumbent.trainer_table import trainer_op_table
-    from isoexec.schema import region_ids_used
-
-    cfg = tiny_configs()["tiny_moe"]
-    model = type("M", (), {})()
-    state = attach(
-        model,
-        state_for(
-            **HOST,
-            cfg=cfg,
-            table=trainer_op_table(cfg),
-            precision=precision_for(cfg, "bf16_triton"),
-            scoring="contracted",
-            placement=T.placement(),
-        ),
-    )
-    from isoexec.checks.config import config_digest
-
-    assert state.config == config_digest(cfg)
-    assert set(state.per_site) == {"*"}
-    reached = state_of(model).reached
-    # Both sides fold the same `cfg`, so they shrink together; pin that the fold reached something.
-    assert reached, "the state reached no regions; the equality would be over two empty sets"
-    assert reached == frozenset(region_ids_used(cfg))
-
-
-def test_naming_both_forms_refuses():
-    from isoexec.models.qwen3_5_35b_a3b import tiny_configs
-
-    model = T.qwen_model()
-    place(model, T.placement())
-    with pytest.raises(Refusal) as exc:
-        state_for(
-            **HOST,
-            cfg=tiny_configs()["tiny_moe"],
-            model=model,
-            precision={},
-            scoring="contracted",
-            placement=T.placement(),
-        )
-    assert str(exc.value).startswith("state_for: a host installs from a config and an OpTable")
+def test_legacy_table_install_is_not_a_production_api():
+    with pytest.raises(TypeError, match="unexpected keyword argument 'cfg'"):
+        state_for(**HOST, cfg=object(), table=object(), precision={}, scoring="contracted")
 
 
 def test_a_snapshot_with_no_model_refuses():
@@ -206,36 +164,25 @@ def test_a_model_with_no_snapshot_refuses_and_says_what_the_type_is_for():
     """A bare hex string is refused on purpose: the TYPE is the guarantee that the document was
     captured before placement could prune the tree, and a string cannot carry it."""
     model = T.qwen_model()
-    place(model, T.placement())
+    place(model, T.placement(), op_table=ReferenceOpTable(mode="reference"))
     with pytest.raises(Refusal) as exc:
         state_for(**HOST, model=model, config="0" * 64, precision={}, scoring="contracted", placement=T.placement())
     text = str(exc.value)
-    assert text.startswith("state_for.config:") and "config_snapshot(model) returned, not str" in text
+    assert text.startswith("state_for.config:") and "ConfigSnapshot taken before placement" in text
 
     with pytest.raises(Refusal, match=r"state_for\.config:"):
         state_for(**HOST, model=model, precision={}, scoring="contracted", placement=T.placement())
-
-
-def test_half_a_table_form_refuses():
-    from isoexec.models.qwen3_5_35b_a3b import tiny_configs
-
-    with pytest.raises(Refusal) as exc:
-        state_for(
-            **HOST, cfg=tiny_configs()["tiny_moe"], precision={}, scoring="contracted", placement=T.placement()
-        )
-    assert str(exc.value).startswith("state_for: the table form needs both cfg= and table=")
 
 
 # -- the refusals a host meets AT INSTALL, where it can still do something about them ---------------
 
 
 def test_a_substituted_op_refuses_at_install():
-    """A slot filled with a bare callable records ``provider="test"``. Step B made that visible in
-    the fold; this is where the visibility stops the host installing."""
+    """A slot filled with a bare callable records ``provider="test"``. The fold refuses it; this is where the visibility stops the host installing."""
     hf = T.qwen_hf()
     snapshot = config_snapshot(T.qwen_model())
     model = T.qwen_model()
-    place(model, T.placement())
+    place(model, T.placement(), op_table=ReferenceOpTable(mode="reference"))
     model.lm.layers[3].mixer.slots.core = lambda *a, **k: None
     with pytest.raises(SubstitutedImpl) as exc:
         _install(model, snapshot, hf, "qwen3_5_35b_a3b")
@@ -250,111 +197,49 @@ def test_a_slot_still_owing_a_verb_refuses_at_install():
     hf = T.qwen_hf()
     snapshot = config_snapshot(T.qwen_model())
     engine = T.qwen_model()
-    place(engine, T.placement(side="engine"))
+    place(engine, T.placement(side="engine"), op_table=ReferenceOpTable(mode="reference"))
     with pytest.raises(UnfilledSlot) as exc:
         _install(engine, snapshot, hf, "qwen3_5_35b_a3b", host="vllm")
     text = str(exc.value)
     assert text.startswith("digests.execution: lm.layers.0.mixer.")
     assert "is still unbound and" in text
-    assert "attach_core" in text and "a stage nobody has supplied" in text
+    assert "attach_core" in text and "complete required runtime attachments" in text
 
 
 def test_a_settled_slot_is_admitted_because_it_is_a_statement():
     """The other side of the same rule: a verb beginning "nothing does:" says the configuration
     leaves the slot empty for good, and the site simply runs one op fewer. At TP=1 the shared
     expert's own kernel owns its whole fc2 contraction, so ``shared_row_parallel`` is that case."""
-    from isoexec.checks.execution import SETTLED_SLOT
     from isoexec.nn import verify_placed
 
     trainer, _ = _qwen_peers()
     verbs = [verb for slots in verify_placed(trainer).values() for verb in slots.values()]
-    assert verbs and all(verb.startswith(SETTLED_SLOT) for verb in verbs)
+    assert verbs and not any(verify_placed(trainer, required_only=True).values())
 
 
-# -- the pipeline-stage pair, built out of two real stages ------------------------------------------
+def test_missing_component_refuses_even_at_pp_one():
+    model = T.qwen_model()
+    snapshot = config_snapshot(model)
+    del model.lm.final_norm
+    place(model, T.placement(), op_table=ReferenceOpTable(mode="reference"))
+    with pytest.raises(Refusal, match="component sites differ.*final_norm"):
+        state_for(**HOST, model=model, config=snapshot, precision={}, scoring="contracted", placement=T.placement())
 
 
-def _stage(hf, keep: str):
-    """One PP stage of the tiny Qwen model: the rows this stage holds, and no others.
-
-    Slicing is the HOST's, which is why it happens after construction and before placement -- and
-    why the config snapshot is taken on the whole model first. Both stages then stamp the same
-    ``digests.config`` and differ only in what they execute, which is exactly the situation the
-    intersection rule exists for.
-    """
-    from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
-
-    model = Model(import_hf(hf), device="meta")
-    if keep == "first":
-        del model.lm.layers[2:]
-        del model.lm.final_norm
-        del model.lm.head
-    else:
-        del model.lm.layers[:2]
-        del model.lm.embed
-    place(model, T.placement())
-    return model
+def test_pipeline_requires_a_live_complete_census():
+    model = T.qwen_model()
+    snapshot = config_snapshot(model)
+    place(model, T.placement(), op_table=ReferenceOpTable(mode="reference"))
+    with pytest.raises(Refusal, match="digests.execution.coverage"):
+        state_for(host="megatron", arch="sm90", model=model, config=snapshot, precision={},
+                  scoring="contracted", placement=T.placement(pp=2))
 
 
-def _pp_pair():
-    hf = T.qwen_hf()
-    snapshot = config_snapshot(T.qwen_model())
-    precision = T.precision_of(hf, "qwen3_5_35b_a3b")
-    peers = []
-    for keep in ("first", "last"):
-        model = _stage(hf, keep)
-        peers.append(
-            attach(
-                model,
-                state_for(
-                    host="megatron",
-                    arch="sm90",
-                    model=model,
-                    config=snapshot,
-                    precision=precision,
-                    scoring="contracted",
-                    placement=T.placement(pp=2),
-                    precision_variant="bf16_triton",
-                ),
-            )
-        )
-        peers[-1] = model
-    return peers
+def test_successful_admission_freezes_the_bindings_it_certifies():
+    from isoexec.nn._slots import SlotError
 
-
-def test_two_pipeline_stages_agree_on_the_config_and_compare_on_the_intersection():
-    """The whole rule, on two stages of one model.
-
-    ``digests.config`` is EQUAL, because the snapshot was taken on the whole tree before either
-    stage was sliced out of it -- two stages are the same model. ``digests.execution`` cannot be,
-    because each stage folds only the ops it holds; so the per-op maps are compared on the ops both
-    of them run, and the ops only one side holds are recorded rather than refused.
-    """
-    first, last = _pp_pair()
-    assert handshake(first)["digests"]["config"] == handshake(last)["digests"]["config"]
-    assert handshake(first)["digests"]["execution"] != handshake(last)["digests"]["execution"]
-
-    receipt = check(first, handshake(last))
-    assert receipt["execution"]["rule"] == "intersection"
-    per_op = receipt["execution"]["per_op"]
-    assert per_op["compared"] > 0
-    assert per_op["here_only"] == ["embed.lookup"]
-    assert "logprobs.head" in per_op["peer_only"] and "norms.rms.final" in per_op["peer_only"]
-    # Precision is the other half of the execution digest and follows the same rule; both stages
-    # were handed the whole model's precision map, so its intersection is the whole of it.
-    assert receipt["execution"]["precision"]["here_only"] == []
-    # ...and the comparison runs in both directions, which is what ``compare`` does at a seam.
-    assert check(last, handshake(first))["execution"]["rule"] == "intersection"
-
-
-def test_a_stage_that_disagrees_inside_the_intersection_refuses():
-    """The rule narrows what is compared; it never weakens the comparison of what is."""
-    first, last = _pp_pair()
-    message = handshake(last)
-    shared = sorted(set(message["per_op"]) & set(handshake(first)["per_op"]))
-    message["per_op"] = {**message["per_op"], shared[0]: "f" * 64}
-    with pytest.raises(Refusal) as exc:
-        check(first, message)
-    text = str(exc.value)
-    assert text.startswith("digests.execution.per_op:")
-    assert f"([{shared[0]!r}])" in text
+    trainer, _ = _qwen_peers()
+    norm = trainer.lm.final_norm
+    assert norm.slots.frozen
+    with pytest.raises(SlotError, match="finalized"):
+        norm.slots.norm = norm.slots.resolved()["norm"]

@@ -55,7 +55,8 @@ _PLACE_TAIL = """
 print("BEFORE:" + str(any(m.split(".")[:2] == ["isoexec", "ops"] for m in sys.modules)))
 one = Axis(1, 0, None)
 p = Placement(tp=one, ep=one, dp=one, pp=one, etp=one, cp=one, side="trainer", leaves=8)
-print("PLACED:" + str(len(place(model, p))))
+from isoexec.ops.table import OpTable
+print("PLACED:" + str(len(place(model, p, op_table=OpTable(mode="reference")))))
 print("AFTER:" + str("isoexec.core.arch" in sys.modules))
 """
 

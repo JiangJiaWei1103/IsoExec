@@ -10,7 +10,7 @@ impl id, and a binding says per site which of them it folds in.
 
 from __future__ import annotations
 
-from isoexec.core.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 from isoexec.core.registry import (
     ImplSpec,
     OneOf,

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.checks.execution import (
+from isoexec.tests.incumbent.checks import (
     check_inputs,
     execution_digest,
     execution_view,

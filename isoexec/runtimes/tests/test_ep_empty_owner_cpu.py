@@ -11,7 +11,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from isoexec.core.bindings import OpBinding
+from isoexec.tests.incumbent.bindings import OpBinding
 from isoexec.ops.moe.carriers import ExpertOutputs
 from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.runtimes import parallel as P

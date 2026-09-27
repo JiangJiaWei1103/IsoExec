@@ -18,7 +18,7 @@ from typing import Callable
 
 import torch
 
-from isoexec.core.bindings import OpTable
+from isoexec.tests.incumbent.bindings import OpTable
 
 MM = "mm"
 ROW_PARALLEL = "collectives.row_parallel"

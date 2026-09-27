@@ -21,11 +21,9 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.schema import gdn_state_specs
-from isoexec.schema import gdn_vocabulary
 from isoexec.nn import inventory
 from isoexec.nn.gdn import GDN
-from isoexec.schema import col, replicated, row
+from isoexec.schema import col, gdn_state_specs, gdn_vocabulary, replicated, row
 
 from . import _gdn_fixtures as F
 

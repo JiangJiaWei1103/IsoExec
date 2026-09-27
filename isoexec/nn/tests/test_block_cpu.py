@@ -15,6 +15,7 @@ from torch import nn
 
 from isoexec.nn import MLP, DecoderBlock, inventory, place, resolved_ops
 from isoexec.nn._slots import TEST_PROVIDER
+from isoexec.ops.table import OpTable
 from isoexec.schema import replicated
 
 from . import _fixtures as F
@@ -72,7 +73,7 @@ def test_the_residual_adds_are_resolved_ops_and_not_test_substitutions():
     with a provider a peer comparison can read. Inline ``h + y`` would leave both ids unowned, and
     a bare callable would be recorded ``test`` -- correct for a substitution, wrong for a row."""
     block = _block()
-    place(block, F.placement(), prefix=F.NS)
+    place(block, F.placement(), prefix=F.NS, op_table=OpTable(mode="reference"))
     seams = resolved_ops(block)[F.NS]
     assert [r.op for r in seams.values()] == ["residual.add.attn", "residual.add.mlp"]
     assert {r.provider for r in seams.values()} == {"ops.reference"}
@@ -83,7 +84,7 @@ def test_the_row_does_not_place_its_children_the_walk_does():
     """A composite that placed its own children would be refused for re-entry when the walk
     arrived. Each child is placed once, under its own FQN, by the one walk."""
     block = _block()
-    sites = place(block, F.placement(), prefix=F.NS)
+    sites = place(block, F.placement(), prefix=F.NS, op_table=OpTable(mode="reference"))
     assert sites[0] == F.NS
     assert f"{F.NS}.pre_attn_norm" in sites and f"{F.NS}.mixer" in sites and f"{F.NS}.mlp" in sites
     assert block.pre_mlp_norm.site == f"{F.NS}.pre_mlp_norm"
@@ -111,7 +112,7 @@ def test_a_sublayer_that_is_not_a_module_is_refused_at_construction():
 def test_the_row_runs_both_seams_in_order():
     """Two joins, in order, each reading the slot: the composition, on real numbers."""
     block = DecoderBlock(mixer=_Sublayer(), mlp=_Sublayer(), hidden=F.HIDDEN, eps=F.EPS, device="cpu")
-    place(block, F.placement(), prefix=F.NS)
+    place(block, F.placement(), prefix=F.NS, op_table=OpTable(mode="reference"))
     with torch.no_grad():
         block.pre_attn_norm.weight.fill_(-1.0)  # zero-centered gamma of -1 is an exact zero gain
         block.pre_mlp_norm.weight.fill_(-1.0)

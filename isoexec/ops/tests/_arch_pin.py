@@ -7,7 +7,7 @@ device those files compare the sm90 kernels against the plain-torch oracle: a di
 nobody wrote, and on the 8xH100 node these proofs guard it fails outright. Unpinned, they pass only
 on a machine that happens to have no GPU.
 
-THE PIN IS ONE ATTRIBUTE: ``ops/_dispatch.ARCH``, which ``isoexec.nn._resolve.live_arch`` and
+THE PIN IS ONE ATTRIBUTE: ``ops/_dispatch.ARCH``, which ``isoexec.ops.table.live_arch`` and
 ``_dispatch.selected`` both read, so nothing can be half pinned. It does not HIDE the accelerator;
 it states which arm of the test this is. ``isoexec/nn/tests/test_accelerator_resolution_cpu.py``
 and ``isoexec/checks/tests/test_tree_accelerator_cpu.py`` undo the pin for themselves and state the

@@ -242,7 +242,8 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
             f" stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
         )
         logger.info(f"[ISOEXEC-ISOEXEC] pg_collection {pg_collection_report(pg_collection)}")
-        logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {len(attested)} op(s): {attested}")
+        bound_count = sum(len(ops) for ops in attested.values())
+        logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {bound_count} operation sites in {len(attested)} components: {attested}")
         from isoexec import api as _api
 
         logger.info(f"[ISOEXEC-CHECKS] trainer handshake: {_api.handshake(model)['digests']}")

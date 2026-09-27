@@ -14,7 +14,7 @@ from typing import Callable
 
 import torch
 
-from isoexec.core.bindings import OpTable, UnboundOpError, require
+from isoexec.tests.incumbent.bindings import OpTable, UnboundOpError, require
 from isoexec.core.rope import RotaryTables, ensure_rope_freqs, inv_freq, resolve_rope, rotary_freqs, stack_rope_tables
 from isoexec.schema import Attn
 

@@ -116,7 +116,7 @@ def _rc(**over):
 #: -- what vLLM was configured to do -- and "which model folder was named" is one rule, tested once
 #: (:func:`test_a_deployment_that_names_no_model_folder_is_refused`). Defaulting it here keeps that
 #: one rule from being restated in forty cases that are about something else.
-FOLDER = "isoexec.models.qwen3_5_35b_experimental"
+FOLDER = "isoexec.models.qwen3_5_35b_a3b"
 
 
 def install_refusals(vllm_config, run_config, cfg=None):

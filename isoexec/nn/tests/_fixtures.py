@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import torch
 
-from isoexec.tests.incumbent.attention import Attention as CommonAttention
-from isoexec.ops.reference import reference_table
 from isoexec.nn import Attention
 from isoexec.schema import Attn, Axis, Mlp, ModelConfig, Placement
+from isoexec.tests.incumbent.attention import Attention as CommonAttention
+from isoexec.tests.incumbent.bindings import reference_table
 
 #: A handle sentinel. These tests never run a collective; a placement only has to CARRY a group.
 GROUP = object()
@@ -67,7 +67,13 @@ def config(row: Attn) -> ModelConfig:
 
 def incumbent(row: Attn, *, device: str = "meta") -> CommonAttention:
     """``common.Attention`` over the plain-torch reference table -- the parity oracle."""
-    return CommonAttention(config(row), row, NS, reference_table(), device)
+    return CommonAttention(
+        config(row),
+        row,
+        NS,
+        reference_table(selectors={"attention.gate": {"gate": row.out_gate or "sigmoid"}}),
+        device,
+    )
 
 
 def component(row: Attn, *, device: str = "meta") -> Attention:
@@ -94,9 +100,7 @@ def placement(tp: int = 1, rank: int = 0, *, side: str = "trainer") -> Placement
     """A ``Placement`` at the TP degree under test; every other axis is 1."""
     one = Axis(1, 0, None)
     tp_axis = Axis(tp, rank, GROUP if tp > 1 else None)
-    return Placement(
-        tp=tp_axis, ep=one, dp=one, pp=one, etp=tp_axis if tp > 1 else one, cp=one, side=side, leaves=8
-    )
+    return Placement(tp=tp_axis, ep=one, dp=one, pp=one, etp=tp_axis if tp > 1 else one, cp=one, side=side, leaves=8)
 
 
 def mirror_weights(

@@ -46,7 +46,7 @@ from ._trees import pin_arch, placement, resolutions
 ACCELERATOR = "sm90"
 
 #: ``{folder key: the module that ships Model/import_hf}``. The five folders `models/__init__.py`
-#: routes a checkpoint to (``COMPONENT_FOLDERS``), read through that table rather than spelled out,
+#: routes a checkpoint to (``SUPPORTED``), read through that table rather than spelled out,
 #: so a folder added there without a row here fails the coverage case at the bottom.
 FLEET = ("qwen3_5_35b", "qwen3_5_9b", "qwen3_6_27b", "mimo_7b", "glm4_7_flash")
 
@@ -61,15 +61,15 @@ def _hf(model: str) -> dict:
     """
     import importlib
 
-    return importlib.import_module(f"isoexec.models.{model}_experimental.tests._fixtures").real_hf()
+    return importlib.import_module(f"isoexec.models.{'qwen3_5_35b_a3b' if model == 'qwen3_5_35b' else model}.tests.components._fixtures").real_hf()
 
 
 def _model(model: str):
     """The folder's ``Model``, on meta, unplaced."""
     import importlib
 
-    folder = importlib.import_module(f"isoexec.models.{model}_experimental")
-    return folder.Model(folder.import_hf(dict(_hf(model))))
+    folder = importlib.import_module(f"isoexec.models.{'qwen3_5_35b_a3b' if model == 'qwen3_5_35b' else model}")
+    return folder.Model(importlib.import_module(folder.__name__ + ".component_config").import_hf(dict(_hf(model))))
 
 
 def _census(model: str, **placement_kwargs) -> dict[str, tuple[str, ...]]:
@@ -339,7 +339,7 @@ ORPHANS: dict[str, str] = {
     "attention.core.mla:sm90_absorbed_segtree": (
         "UNGRADUATED: NOT dead -- ops/attention/resolve.py::core_mla_impl selects it and the kernel "
         "has its own passing GPU suite. It is unreached because the fact that selects it, seg_tokens, "
-        "is a max-context no ModelConfig carries (glm4_7_flash_experimental/config.py discards "
+        "is a max-context no ModelConfig carries (glm4_7_flash/config.py discards "
         "max_position_embeddings as a capacity fact, not model numerics). Graduating it means giving "
         "the model folder that constant AND pinning ISOEXEC_MLA_SM90_PROFILE, whose default "
         "(--ftz=true) contradicts the schedule mla_sm90/spec.py documents (--ftz=false)"
@@ -403,7 +403,7 @@ ORPHAN_KINDS = ("ENGINE", "LEGACY", "DEAD", "UNGRADUATED")
 def on_accelerator(monkeypatch):
     """Resolve as the fleet's 8xH100 node resolves, on whatever host this runs on.
 
-    The ONE attribute ``nn/_resolve.live_arch`` and ``ops/_dispatch.selected`` both read, so nothing
+    The ONE attribute ``ops/table.live_arch`` and ``ops/_dispatch.selected`` both read, so nothing
     here can be half pinned. No device is touched: a resolution imports a module and builds a
     closure.
     """
@@ -431,14 +431,14 @@ def test_the_35b_production_shape_changes_only_the_collectives(shape):
 
 
 def test_every_folder_in_the_component_table_has_a_map_here():
-    """The fleet is read off ``models/__init__.COMPONENT_FOLDERS``, so a sixth folder fails here.
+    """The fleet is read off ``models/__init__.SUPPORTED``, so a sixth folder fails here.
 
     Without this the coverage claim would be "every model I remembered to list", which is the shape
     of statement that goes quietly false.
     """
-    from isoexec.models import COMPONENT_FOLDERS
+    from isoexec.models import SUPPORTED
 
-    declared = {folder.removesuffix("_experimental") for folder in COMPONENT_FOLDERS.values()}
+    declared = {"qwen3_5_35b" if folder == "qwen3_5_35b_a3b" else folder for folder in SUPPORTED}
     assert declared == set(FLEET) == set(TRAINER_TP1)
 
 
@@ -456,9 +456,9 @@ def test_the_declared_impls_no_placement_reaches_are_exactly_the_orphan_list():
     reached: set[str] = set(INSTALL_DEPENDENT)
     surveyed = 0
     for model in FLEET:
-        for placement in SURVEY:
+        for topology in SURVEY:
             try:
-                census = _census(model, **placement)
+                census = _census(model, **topology)
             except (PlacementError, SeamError):
                 continue
             surveyed += 1

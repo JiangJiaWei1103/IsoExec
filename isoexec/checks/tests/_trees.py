@@ -11,6 +11,8 @@ op at which site; no byte is needed to make it, and ``nn.place`` needs no storag
 
 from __future__ import annotations
 
+from isoexec.ops.table import OpTable as ReferenceOpTable
+
 import json
 import os
 
@@ -76,7 +78,7 @@ def resolutions(model) -> list:
 
 
 def pin_arch(monkeypatch, arch: str) -> str:
-    """Pin ``ops/_dispatch.ARCH`` -- the ONE attribute ``nn/_resolve.live_arch`` and
+    """Pin ``ops/_dispatch.ARCH`` -- the ONE attribute ``ops/table.live_arch`` and
     ``_dispatch.selected`` both read, so nothing can be half pinned.
 
     No device is touched: a resolution imports a module and builds a closure. Pinning states which
@@ -103,14 +105,16 @@ def mimo_hf() -> dict:
 
 def qwen_model(*, real: bool = False):
     """The Qwen3.5 experimental ``Model`` on meta, unplaced."""
-    from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+    from isoexec.models.qwen3_5_35b_a3b import Model
+    from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 
     return Model(import_hf(qwen_hf(real=real)), device="meta")
 
 
 def mimo_model():
     """The MiMo-7B experimental ``Model`` on meta, unplaced."""
-    from isoexec.models.mimo_7b_experimental import Model, import_hf
+    from isoexec.models.mimo_7b import Model
+    from isoexec.models.mimo_7b.component_config import import_hf
 
     return Model(import_hf(mimo_hf()), device="meta")
 
@@ -147,7 +151,6 @@ def complete_engine(engine, trainer) -> object:
     A slot whose verb begins ``"nothing does:"`` is left alone: that is the configuration saying the
     slot stays empty for good, and filling it would be inventing an op the model does not run.
     """
-    from isoexec.checks.execution import SETTLED_SLOT
     from isoexec.nn import resolved_ops
 
     source = resolved_ops(trainer)
@@ -155,7 +158,7 @@ def complete_engine(engine, trainer) -> object:
         if not isinstance(module, Component) or module.site is None:
             continue
         for slot, unbound in list(module.slots.unfilled().items()):
-            if unbound.fill_verb.startswith(SETTLED_SLOT):
+            if not unbound.required:
                 continue
             resolved = source[module.site][slot]
             if slot == "core" and hasattr(module, "attach_core"):
@@ -165,12 +168,13 @@ def complete_engine(engine, trainer) -> object:
     return engine
 
 
-def placed_pair(model_factory, **kwargs):
+def placed_pair(model_factory, *, op_table=None, **kwargs):
     """``(trainer, engine)`` for one model: both placed, the engine's adapter slots attached."""
+    op_table = ReferenceOpTable(mode="reference") if op_table is None else op_table
     trainer = model_factory(**kwargs)
-    place(trainer, placement(side="trainer"))
+    place(trainer, placement(side="trainer"), op_table=op_table)
     engine = model_factory(**kwargs)
-    place(engine, placement(side="engine"))
+    place(engine, placement(side="engine"), op_table=op_table)
     return trainer, complete_engine(engine, trainer)
 
 

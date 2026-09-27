@@ -29,7 +29,6 @@ import torch
 from torch import nn
 
 from ..schema import Placement, SequenceContext
-from . import _resolve
 from .component import Component
 from .norm import RMSNorm
 
@@ -102,8 +101,8 @@ class DecoderBlock(Component):
 
     def _place(self, placement: Placement) -> None:
         del placement  # a residual join is elementwise: no seam, no side dependence, no degree
-        self.slots.residual_attn = _resolve.resolve("residual.add.attn", site=f"{self.site}.seam_attn.residual")
-        self.slots.residual_mlp = _resolve.resolve("residual.add.mlp", site=f"{self.site}.seam_mlp.residual")
+        self.slots.residual_attn = self.bind_op("residual.add.attn", site=f"{self.site}.seam_attn.residual")
+        self.slots.residual_mlp = self.bind_op("residual.add.mlp", site=f"{self.site}.seam_mlp.residual")
 
     # -- forward ----------------------------------------------------------------------------------
 

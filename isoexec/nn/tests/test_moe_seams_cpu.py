@@ -21,10 +21,12 @@ import pytest
 import torch
 
 from isoexec.checks.execution import Record, per_op_digests, records_from_tree
-from isoexec.nn import SeamError, Seams, _resolve
-from isoexec.nn._slots import ResolvedOp
+from isoexec.nn import SeamError, Seams
+from isoexec.nn._slots import BoundOp
 from isoexec.nn.component import PlacementError
+from isoexec.ops import table as _resolve
 from isoexec.ops.collectives.spec import SP_SEAM_VERSION
+from isoexec.ops.table import OpTable
 
 from . import _moe_fixtures as F
 
@@ -42,30 +44,30 @@ def _double(monkeypatch) -> None:
     component asks -- does this binding expose the wire? The substitution goes through the ONE
     resolution point the component uses, and shows up in the identity report as a substitution.
     """
-    real = _resolve.resolve
+    real = _resolve.OpTable.bind
 
-    def fake(op, *, site, inputs=None, convention=None, facts=None):
-        r = real(op, site=site, inputs=inputs, convention=convention, facts=facts)
+    def fake(self, op, *, site, inputs=None, convention=None, facts=None):
+        r = real(self, op, site=site, inputs=inputs, convention=convention, facts=facts)
         if op == "moe.expert_mlp":
 
             def experts(x, routing, gate_up, down, *, n_leaves=None):
                 return r.fn(x, routing, gate_up, down)
 
-            return ResolvedOp(r.op, "double.experts", None, "test", r.inputs, experts)
+            return BoundOp(r.op, "double.experts", None, "test", r.inputs, experts)
         if op == "moe.shared_expert":
 
             def shared(x, gate, up, down, expert_gate, *, row_parallel=None, tp_copy=None):
                 return r.fn(x, gate, up, down, expert_gate)
 
-            return ResolvedOp(r.op, "double.shared", None, "test", r.inputs, shared)
+            return BoundOp(r.op, "double.shared", None, "test", r.inputs, shared)
         return r
 
-    monkeypatch.setattr(_resolve, "resolve", fake)
+    monkeypatch.setattr(_resolve.OpTable, "bind", fake)
 
 
 def _placed(*, tp=1, ep=1, sp=False, shared=True, leaves=8, side="trainer"):
     moe = F.component(F.spec(shared_intermediate=F.SHARED_INTERMEDIATE if shared else 0))
-    moe.apply_placement(F.placement(tp=tp, ep=ep, sp=sp, leaves=leaves, side=side), site=F.SITE)
+    moe.apply_placement(F.placement(tp=tp, ep=ep, sp=sp, leaves=leaves, side=side), site=F.SITE, op_table=OpTable(mode="reference"))
     return moe
 
 
@@ -125,7 +127,7 @@ def test_the_ep_wrappers_keep_the_resolved_impl_id_and_record_the_movement():
     literal was how a plain-torch fold acquired a kernel's twin class.
     """
     moe = _placed(ep=2, shared=False)
-    base = {op: _resolve.resolve(op, site=F.SITE, inputs={}).impl for op in ("moe.expert_mlp", "moe.combine")}
+    base = {op: _resolve.OpTable(mode="reference").bind(op, site=F.SITE, inputs={}).impl for op in ("moe.expert_mlp", "moe.combine")}
     experts, combine = moe.slots.resolved()["expert_mlp"], moe.slots.resolved()["combine"]
     assert (experts.impl, combine.impl) == (base["moe.expert_mlp"], base["moe.combine"])
     assert experts.inputs["ep"] == combine.inputs["ep"] == 2
@@ -250,8 +252,8 @@ def test_a_sequence_parallel_reduce_scatter_has_no_plain_torch_statement():
     """
     placement = F.placement(tp=2, sp=True)
     with pytest.raises(SeamError, match="no plain-torch statement"):
-        Seams(placement, F.SITE).row_parallel()
+        Seams(placement, F.SITE, op_table=OpTable(mode="reference")).row_parallel()
     # Inside a region something already gathered, the same placement is the plain fixed tree, and
     # THAT has a reference. The mixture's shared expert is the shipped case.
-    inside = Seams(placement, F.SITE).row_parallel(inside_sp_gather=True)
+    inside = Seams(placement, F.SITE, op_table=OpTable(mode="reference")).row_parallel(inside_sp_gather=True)
     assert (inside.impl, inside.provider) == ("ref.leaf_tree", _resolve.REFERENCE_PROVIDER)

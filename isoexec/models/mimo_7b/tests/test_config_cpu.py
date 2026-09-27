@@ -39,7 +39,7 @@ def test_biased_attention_forward_and_backward_without_qk_norm():
     import torch
     from isoexec.tests.incumbent.attention import Attention
     from isoexec.ops.mm.reference import ref_mm
-    from isoexec.ops.reference import reference_table
+    from isoexec.tests.incumbent.bindings import reference_table
     from isoexec.schema import SequenceContext
     cfg = import_hf(RAW)
     spec = dataclasses.replace(cfg.layers[0][0], num_q_heads=4, num_kv_heads=2, head_dim=8)
@@ -86,7 +86,7 @@ def _decoder_logits_vs_hf_qwen2(base_table):
     from transformers import Qwen2Config, Qwen2ForCausalLM
     from isoexec.tests.incumbent import build_unified_model
     from isoexec.ops.norms.reference import ref_rms
-    from isoexec.core.bindings import OpBinding, OpTable
+    from isoexec.tests.incumbent.bindings import OpBinding, OpTable
     from isoexec.schema import SequenceContext
     raw = dict(RAW, hidden_size=32, num_hidden_layers=2, num_attention_heads=4,
                num_key_value_heads=2, head_dim=8, intermediate_size=64, vocab_size=128)
@@ -126,7 +126,7 @@ def test_decoder_matches_independent_hf_qwen2_reference():
     the test below measures it on the DEFAULT table, which is the composition every other test uses.
     """
     import torch
-    from isoexec.ops.reference import reference_table
+    from isoexec.tests.incumbent.bindings import reference_table
     actual, expected = _decoder_logits_vs_hf_qwen2(reference_table(leaf_dtype='fp32'))
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
 
@@ -149,7 +149,7 @@ def test_production_leaf_rounding_perturbs_the_decoder_by_one_bf16_round():
     means the leaf plan changed, and the thing to do is find out why.
     """
     import torch
-    from isoexec.ops.reference import reference_table
+    from isoexec.tests.incumbent.bindings import reference_table
     # `reference_table()` with no argument: the leaf plan the module itself states, so if
     # REF_LEAF_DTYPE ever moves this case follows it instead of restating the old answer.
     actual, expected = _decoder_logits_vs_hf_qwen2(reference_table())

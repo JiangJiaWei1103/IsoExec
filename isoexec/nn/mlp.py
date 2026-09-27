@@ -24,7 +24,6 @@ import torch
 from torch import nn
 
 from ..schema import Placement, SequenceContext, ShardAxis, col, row, torch_dtype
-from . import _resolve
 from .component import Component
 
 #: Family policy, not an argument: both fc1 projections and the fc2 are held bf16.
@@ -119,11 +118,11 @@ class MLP(Component):
         seams = self.seams
         self.slots.tp_copy = seams.tp_copy()
         self.slots.row_parallel = seams.row_parallel()
-        self.slots.mm = _resolve.resolve("mm", site=f"{site}.fc1")
+        self.slots.mm = self.bind_op("mm", site=f"{site}.fc1")
         # No inputs on `act`: the activation is not a value handed to the callable, it is which
         # callable this is, which `(impl, version)` already says. The constructor validated it
         # against the family's domain; restating it here is the second copy that can drift.
-        self.slots.act = _resolve.resolve("mlp.act", site=f"{site}.act", facts={"activation": self.activation})
+        self.slots.act = self.bind_op("mlp.act", site=f"{site}.act", facts={"activation": self.activation})
 
     # -- forward ----------------------------------------------------------------------------------
 

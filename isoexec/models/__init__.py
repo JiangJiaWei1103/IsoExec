@@ -1,17 +1,9 @@
-"""Per-model definitions and the ONE generic contract builder.
+"""Canonical model discovery, construction, checkpoint metadata and precision policy.
 
-A model folder is DATA: `config.py` (the canonical `ModelConfig` + its one-way HF dialect importer),
-`weights.py` (logical sub-tensor table with a `ShardAxis` each, dialect map, packing recipes),
-`profile.py` (claims, evidence, published precision variants). There is no per-model `contract.py`
-and no per-model composition policy: the census is a fold over the layer table, and what a host
-binds is compared against what the OTHER host bound (`checks/execution.py`) rather than against a
-per-model authored expectation.
-
-A folder that also ships the COMPONENT tier ships two more names beside those -- `Model` and
-`import_hf` -- and :func:`build_component_model` at the bottom of this file is the one call that
-turns a folder NAME into a model. Every host makes it: the vLLM engine, the SGLang engine and the
-trainer launcher alike, each from the folder its own deployment door named.
-
+Each supported folder owns its composed Model and family-native component_config,
+plus schema config, weight metadata and profiling needed by deployment checks.
+Hosts route raw checkpoint architecture facts to one canonical folder. Model
+construction registers meta tensors; placement resolves implementations later.
 """
 
 from __future__ import annotations
@@ -86,20 +78,14 @@ def config_for(model_path: str):
 #: variant and cannot be run: precision is a variant a model folder SHIPS, never one a caller invents.
 def _precision_variants(config) -> dict:
     """The ``{variant name: {region -> ForwardPrecision}}`` table the config's family publishes."""
-    from .qwen3_5_35b_a3b import MODEL_ID as QWEN35_ID
-    from .qwen3_5_35b_a3b import precision_variants as qwen35_variants
+    import importlib
 
-    from .mimo_7b import precision_variants as mimo_variants
-    from .glm4_7_flash import precision_variants as glm_variants
-    known = {QWEN35_ID: qwen35_variants, "mimo": mimo_variants, "glm4_7_flash": glm_variants}
-    family = config.model_id.split("/", 1)[0]
-    for pid, variants in known.items():
-        if family == pid or family.startswith(pid + "_"):
-            return variants
-    raise ResolutionError(
-        f"no model folder publishes precision variants for model_id {config.model_id!r} "
-        f"(known families: {sorted(known)}); an unknown model must never run under a guessed precision"
-    )
+    folder = _folder_for_config(config)
+    module = importlib.import_module(f"{__name__}.{folder}")
+    variants = getattr(module, "precision_variants", None)
+    if variants is None:
+        raise ResolutionError(f"models/{folder}/ publishes no precision variants for {config.model_id!r}")
+    return variants
 
 
 def precision_for(config, variant: str) -> dict:
@@ -190,41 +176,13 @@ def gemm_census_for(config, *, tp: int, etp: int) -> tuple:
     return tuple(census(config, tp=int(tp), etp=int(etp)))
 
 
-#: What a model folder owes the COMPONENT tier: the model class and its own HF importer. The
-#: incumbent tier's folder surface is `config.py`/`weights.py`/`profile.py`, above; a folder that
-#: ships an ``isoexec.nn`` model ships these two beside them.
-FOLDER_SURFACE = ("Model", "import_hf")
-
-#: Which folder ships the COMPONENT model for each folder `_folder_for` routes a checkpoint to.
-#: Two rows per family and not one, for as long as the two tiers live in two folders: the incumbent
-#: folder owns `config.py`/`weights.py`/`profile.py` and the component folder owns `Model`. When the
-#: component folders take the incumbent names this table collapses into `_folder_for` and the
-#: distinction disappears -- which is the point, and why it is a table and not a suffix rule.
-COMPONENT_FOLDERS = {
-    "glm4_7_flash": "glm4_7_flash_experimental",
-    "mimo_7b": "mimo_7b_experimental",
-    "qwen3_5_35b_a3b": "qwen3_5_35b_experimental",
-    "qwen3_5_9b": "qwen3_5_9b_experimental",
-    "qwen3_6_27b": "qwen3_6_27b_experimental",
-}
+# The construction surface lives beside each family's schema and checkpoint metadata.
+FOLDER_SURFACE = ("Model", "model_config_from_hf")
 
 
 def component_folder_for(raw) -> str:
-    """The importable module path of the folder whose ``Model`` this raw `config.json` builds.
-
-    The component half of :func:`_folder_for`, and routed off the SAME fact -- the checkpoint's own
-    architecture -- so a deployment cannot put the trainer and an engine on two different models by
-    naming two folders. It is a routing answer rather than a deployment declaration for exactly the
-    reason `config_for` is one: which model a checkpoint IS is not a thing an operator chooses.
-    """
-    folder = _folder_for(raw)
-    component = COMPONENT_FOLDERS.get(folder)
-    if component is None:
-        raise ResolutionError(
-            f"models/{folder}/ ships no component model, so this checkpoint has no tree to build; "
-            f"add its folder and a COMPONENT_FOLDERS row rather than naming another family's"
-        )
-    return f"{__name__}.{component}"
+    """The canonical model package selected by a checkpoint's architecture facts."""
+    return f"{__name__}.{_folder_for(raw)}"
 
 
 def component_model_for(model_path: str):
@@ -239,23 +197,11 @@ def component_model_for(model_path: str):
 
 
 def build_component_model(folder: str, hf_config):
-    """The folder's ``Model``, on meta, over its own importer's config.
+    """Construct a canonical folder's Model on meta from its family-native importer.
 
-    Two calls into one module and no third source of truth: the family config comes from the SAME
-    folder as the model, so a checkpoint field the folder reads differently from the incumbent
-    importer is a difference the two tiers' own configs carry rather than one this file bridges.
-
-    It lives here, with the rest of the model-folder contract, because it is host-neutral: a vLLM
-    engine, an SGLang engine and the SkyRL trainer launcher all build their component model with
-    this one call, from the folder name their own deployment door gave them
-    (``runtimes/vllm/registration.COMPONENT_MODEL_KEY``, ``runtimes/sglang/entry.COMPONENT_MODEL_KEY``).
-    It stood in ``runtimes/vllm/surface.py``, which made a trainer name the vLLM runtime to build
-    its own model.
-
-    The folder is usually ROUTED and not named: :func:`component_folder_for` answers it from the
-    checkpoint's own architecture, and :func:`component_model_for` is this call beside that routing
-    for a caller that holds a path. This one takes the folder by name because vLLM and SGLang hold a
-    config their framework already read rather than a directory.
+    Runtime callers holding a parsed checkpoint use this entry point; callers
+    holding a directory use component_model_for. Schema config_for remains the
+    metadata entry point used for published precision and build coverage.
     """
     import importlib
 
@@ -269,17 +215,10 @@ def build_component_model(folder: str, hf_config):
     missing = [name for name in FOLDER_SURFACE if not hasattr(module, name)]
     if missing:
         raise ResolutionError(f"{folder} does not export {missing}; that is the component tier's folder surface")
-    return module.Model(module.import_hf(dict(hf_config)))
-
-
-# `build_for` stood here: it dispatched a checkpoint to the generic contract builder, and it went
-# with the builder (M6.3). What a caller wanted from it -- "give me the composition this checkpoint
-# resolves to" -- is `config_for(path)` plus the host's own `api.build`, and what it is compared
-# against is the OTHER SIDE's resolved table, not a second derivation from the same file.
+    return module.Model(module.model_config_from_hf(dict(hf_config)))
 
 
 __all__ = [
-    "COMPONENT_FOLDERS",
     "FOLDER_SURFACE",
     "ResolutionError",
     "SUPPORTED",

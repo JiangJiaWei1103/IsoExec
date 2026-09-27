@@ -32,6 +32,7 @@ against plain torch and fail for a reason that is not the subject.
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
 
@@ -45,7 +46,8 @@ from isoexec.runtimes.tests._engine_tier import (
 )
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
-from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+from isoexec.models.qwen3_5_35b_a3b import Model
+from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.nn import inventory, resolved_ops
 from isoexec.runtimes import parallel as P
 from isoexec.runtimes.sglang.bindings import TorchVarlenOverSGLangKV
@@ -57,7 +59,7 @@ from isoexec.runtimes.sglang.wrapper import (
 from isoexec.runtimes.engine_surface import ATTN, GDN_KIND, engine_surface
 
 #: The folder the component tier builds from, spelled once.
-FOLDER = "isoexec.models.qwen3_5_35b_experimental"
+FOLDER = "isoexec.models.qwen3_5_35b_a3b"
 
 
 # This file's subject is the REFERENCE composition, and the two trees are placed once for the
@@ -79,7 +81,7 @@ def _refuse(*_a, **_k):
 def _place(side: str):
     """A whole tiny model, sharded and placed for ``side`` at TP=1, with no checkpoint bytes."""
     model = Model(import_hf(TINY_MOE_HF))
-    P.shard_component(model, P.trivial_placement(side=side), device="cpu", weights=None)
+    P.shard_component(model, P.trivial_placement(side=side), device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
     return model
 
 
@@ -100,7 +102,7 @@ def _install_sglang_seams(model) -> dict:
                 engine_resolution("attention.core.gqa", TorchVarlenOverSGLangKV.impl_id, _refuse)
             )
         elif row.kind == GDN_KIND:
-            row.attach_core(gdn_core_resolution(f"{row.ns}.mixer", _refuse))
+            row.attach_core(gdn_core_resolution(f"{row.ns}.mixer", _refuse, table=row.block.mixer._op_table))
         else:  # pragma: no cover -- the component tier serves no other kind, and says so by name
             raise AssertionError(row.kind)
     # The head's two stages, through the surface -- the same call ``_bind_head_stages`` makes.
@@ -145,7 +147,7 @@ def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
     assert component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: None}), path) == routed
     assert component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: routed}), path) == routed
     with pytest.raises(BindingError, match="two models in one run"):
-        component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: "isoexec.models.mimo_7b_experimental"}), path)
+        component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: "isoexec.models.mimo_7b"}), path)
     with pytest.raises(BindingError, match=COMPONENT_MODEL_KEY):
         component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: True}), path)
 
@@ -180,24 +182,22 @@ def test_the_engine_leaves_no_slot_waiting_on_a_verb(arms):
     assert_no_slot_is_waiting(arms[1])
 
 
-def test_every_core_this_host_attaches_names_this_host(arms):
-    """The provider is report material, and a record stamped ``runtimes.vllm`` here would be false.
-
-    ``nn/attention.py::attach_core`` promises the engine's kernel "shows up in the identity report as
-    the vLLM or SGLang binding it is". Nothing hashes the provider, so this is the only place that
-    sentence can be held to. What the fold DOES refuse is ``provider="test"`` -- a slot filled with a
-    bare callable -- so a real provider is also what keeps that refusal meaningful.
-    """
+def test_attached_cores_preserve_production_or_explicit_reference_identity(arms):
+    """Runtime adapters identify production recipes; explicit reference builds stay reference."""
     _trainer, engine = arms
     attached = {
-        f"{site}.{slot}": resolved.provider
+        f"{site}.{slot}": resolved
         for site, slots in resolved_ops(engine).items()
         for slot, resolved in slots.items()
         if slot in ("core", "lm_head_slice", "log_softmax")
     }
     assert attached, "the fixture attached nothing"
-    wrong = {k: v for k, v in attached.items() if v != ENGINE_PROVIDER}
-    assert not wrong, wrong
+    for site, binding in attached.items():
+        if binding.impl.startswith("ref."):
+            assert binding.provider == "ops.reference" and binding.version is None, site
+        else:
+            assert binding.provider == ENGINE_PROVIDER and binding.version is not None, site
+
 
 
 def test_the_gdn_core_settles_the_convolution_it_computes(arms):
@@ -315,7 +315,7 @@ def test_the_two_engines_state_one_composition(capsys):
                 vllm_engine_resolution("attention.core.gqa", PagedAttentionBinding.impl_id, _refuse)
             )
         else:
-            row.attach_core(vllm_gdn_core_resolution(f"{row.ns}.mixer", _refuse))
+            row.attach_core(vllm_gdn_core_resolution(f"{row.ns}.mixer", _refuse, table=row.block.mixer._op_table))
     surface.attach_head_stages(provider=VLLM_PROVIDER, group=None)
 
     left, right = _composition(vllm), _composition(sgl)

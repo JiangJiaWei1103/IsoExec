@@ -49,10 +49,10 @@ from typing import Any
 import torch
 from torch import nn
 
+from ..core.bindings import BoundOp
 from ..core.linear import packed_view, split_columns
 from ..schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
-from . import _resolve
-from ._slots import ResolvedOp, Unbound
+from ._slots import Unbound
 from .component import Component, PlacementError
 
 #: Family policy, not an argument: every projection, gate row and gamma of this kind is held bf16.
@@ -144,8 +144,7 @@ class GDN(Component):
         sizes = (hidden, key_heads, value_heads, key_head_dim, value_head_dim, conv_kernel)
         if min(sizes) < 1:
             raise ValueError(
-                f"GDN: hidden/key_heads/value_heads/key_head_dim/value_head_dim/conv_kernel must be >= 1, "
-                f"got {sizes}"
+                f"GDN: hidden/key_heads/value_heads/key_head_dim/value_head_dim/conv_kernel must be >= 1, got {sizes}"
             )
         if value_heads % key_heads:
             raise ValueError(f"GDN: {value_heads} value heads is not a whole multiple of {key_heads} key heads")
@@ -277,15 +276,15 @@ class GDN(Component):
         self.slots.row_parallel = seams.row_parallel()
 
         # Stateless arithmetic, through the family facades. Arch selection happens HERE.
-        self.slots.mm = _resolve.resolve("mm", site=f"{site}.in_proj")
-        self.slots.out_norm = _resolve.resolve(
+        self.slots.mm = self.bind_op("mm", site=f"{site}.in_proj")
+        self.slots.out_norm = self.bind_op(
             "norms.gated_out",
             site=f"{site}.out_norm",
             inputs={"eps": self.eps},
             convention=self.out_norm_convention,
             # The out-norm normalizes over ONE value head, so the width the norm family has to
             # admit is the value head's, not the row's output width. It is a fact and not an
-            # input: see ``isoexec.nn._resolve.resolve``.
+            # input: see ``isoexec.ops.table.OpTable.bind``.
             facts={"width": self.value_head_dim},
         )
 
@@ -351,24 +350,23 @@ class GDN(Component):
         the gating in-kernel and leaves the convolution a stage of its own; the engine's core also
         absorbs the convolution, because it is the thing holding the paged conv window. That is one
         statement about one bound callable at one site, which is what ``OpBinding.owns`` and
-        :attr:`ResolvedOp.ops` say. It is deliberately NOT a property of the declaration: a
+        :attr:`BoundOp.ops` say. It is deliberately NOT a property of the declaration: a
         per-component ``subsumes`` would have to be true of both hosts at once, and it is not.
         """
         op = self.slots.op_of("core")
-        resolved = _resolve.resolve(op, site=f"{site}.core")
+        resolved = self.bind_op(op, site=f"{site}.core")
         # The ownership statement travels with the RESOLUTION, and each arm states it from its own
         # authority: ``OpBinding.owns`` in ``ops/reference.py`` on a non-accelerator host, the
         # kernel package's own ``_OWNED`` on an accelerator. Neither is derived from the other, and
         # a core that claimed to own nothing is refused two lines below rather than assumed.
-        # ``ResolvedOp.owns`` states the whole set, this callable's own op id included, because
-        # ``fn.owns`` -- what the identity report reads -- lists every op the stage computes.
+        # ``BoundOp.owns`` states the whole set, this callable's own op id included, because
+        # the explicit binding metadata lists every op the stage computes.
         owns = dict(resolved.owns) or {op: resolved.impl}
         stage = self._core_stage(resolved.fn)
-        stage.owns = owns
         self._refuse_unowned_stages(owns)
         # No inputs: every operand of the delta rule is a tensor the forward hands it, and the one
         # scalar it has -- the chunk length -- is the kernel's pin. An empty record is the statement.
-        self.slots.core = ResolvedOp(resolved.op, resolved.impl, resolved.version, resolved.provider, {}, stage)
+        self.slots.core = BoundOp(resolved.op, resolved.impl, resolved.version, resolved.provider, {}, stage, owns=owns)
         self._settle_conv(site, owns)
 
     @staticmethod
@@ -404,18 +402,20 @@ class GDN(Component):
         op = self.slots.op_of("conv")
         if op in owns:
             self.slots.declare_unbound(
-                "conv", f"nothing does: the {owns[op]} core reads the paged conv window and computes {op} in-kernel"
+                "conv",
+                f"nothing does: the {owns[op]} core reads the paged conv window and computes {op} in-kernel",
+                required=False,
             )
         else:
             # Reached on a trainer, and on an engine whose core does not absorb the convolution.
             # The second is a resolution at ATTACH time rather than at placement, which is the only
             # moment an attached core can have said what it computes.
-            self.slots.conv = _resolve.resolve(op, site=f"{site}.conv")
+            self.slots.conv = self.bind_op(op, site=f"{site}.conv")
 
-    def attach_core(self, resolved: ResolvedOp) -> None:
+    def attach_core(self, resolved: BoundOp) -> None:
         """The adapter's ONE injection point: a state-bearing ``gdn.core``.
 
-        Takes a :class:`~isoexec.nn._slots.ResolvedOp` rather than a bare callable so that the
+        Takes a :class:`~isoexec.nn._slots.BoundOp` rather than a bare callable so that the
         engine's kernel arrives WITH its provenance and shows up in the identity report as the vLLM
         or SGLang binding it is. Refuses a core that is already filled: a trainer's core is resolved
         at placement, and overwriting it would be a silent kernel swap on a gradient path.

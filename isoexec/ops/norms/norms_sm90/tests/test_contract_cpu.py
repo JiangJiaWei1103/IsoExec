@@ -74,7 +74,8 @@ def _cfg(name):
     [("qwen3_6_27b", True, False, True), ("GLM-4.7-Flash", False, True, False), ("MiMo-7B-RL", False, False, False)],
 )
 def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
-    from isoexec.core.bindings import OpBinding
+    from isoexec.tests.incumbent.bindings import OpBinding
+    from isoexec.tests.incumbent.op_adapters import bind_norms_sm90
 
     cfg = _cfg(model)
     entries = {op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}
@@ -85,7 +86,7 @@ def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
         entries["norms.gated_out"] = OpBinding(
             lambda *a: None, "eager", pins={"convention": "gated_rms_zero_centered"}
         )
-    I.bind(entries, cfg)
+    bind_norms_sm90(entries, cfg)
     for op in I.RMS_STAGES:
         assert entries[op].impl_id == RMS_IMPL
         assert entries[op].pins["convention"] == ("rms_zero_centered" if zero_centered else "rms")
@@ -97,12 +98,13 @@ def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
 
 
 def test_bind_refuses_an_unsupported_width():
-    from isoexec.core.bindings import OpBinding
+    from isoexec.tests.incumbent.bindings import OpBinding
+    from isoexec.tests.incumbent.op_adapters import bind_norms_sm90
 
     cfg = _cfg("MiMo-7B-RL")
     bad = type(cfg)(**{**{f: getattr(cfg, f) for f in cfg.__dataclass_fields__}, "hidden": 4095})
     with pytest.raises(ValueError, match="4095"):
-        I.bind({op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}, bad)
+        bind_norms_sm90({op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}, bad)
 
 
 def test_cpu_tensors_are_rejected_before_any_kernel_runs():

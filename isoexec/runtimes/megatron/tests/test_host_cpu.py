@@ -1,6 +1,7 @@
 """CPU tests for Megatron stage interfaces, parameter attributes, and checkpoint layouts."""
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import inspect
 
@@ -11,8 +12,8 @@ from isoexec.schema import LogicalTensor, ties_for
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF, TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as carrier_import
-from isoexec.models.qwen3_5_35b_experimental import Model
-from isoexec.models.qwen3_5_35b_experimental import import_hf as component_import
+from isoexec.models.qwen3_5_35b_a3b import Model
+from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf as component_import
 from isoexec.nn import inventory
 from isoexec.runtimes.parallel import StageRows, shard_component, slice_component_stage
 from isoexec.runtimes.megatron import (
@@ -95,7 +96,7 @@ def _cut(cfg, offset, count, pre, post, *, raw=None, placement=None):
     if placement is None:
         slice_component_stage(model, rows)
     else:
-        shard_component(model, placement, device="meta", weights=None, stage_rows=rows)
+        shard_component(model, placement, device="meta", weights=None, stage_rows=rows, op_table=ImplementationTable(mode='reference'))
     return model, whole
 
 
@@ -420,7 +421,7 @@ def test_a_tensor_parallel_reference_placement_is_refused_at_the_unseamed_bindin
     t, one = Axis(2, 0, object()), Axis(1, 0, None)
     pl = Placement(tp=t, ep=one, dp=one, pp=one, etp=t, cp=one, side="trainer", leaves=8, leaf_dtype="bf16")
     with pytest.raises(PlacementError, match="has no keyword-only seam"):
-        shard_component(_tree(tiny["tiny_moe"]), pl, device="meta", weights=None)
+        shard_component(_tree(tiny["tiny_moe"]), pl, device="meta", weights=None, op_table=ImplementationTable(mode='reference'))
 
 
 def test_tie_roles():
@@ -1081,6 +1082,20 @@ def test_the_replica_is_zero_stamped_shared_and_never_the_checkpoint_writer(tiny
     assert rid == (1, 0, 0) and not is_main_replica(rid)
     owner = HostTopology(pp_rank=0, pp_size=2)
     assert is_main_replica(replica_id(sub_tensor_table(cfg)["lm.embed.weight"].shard, owner))
+
+
+def test_the_mtp_replica_is_held_without_claiming_embedding_execution(tiny):
+    from isoexec.checks.execution import records_from_tree
+    from isoexec.nn import Unexecuted, resolved_ops
+
+    _, _, model, weight, _ = _pp2_head_stage_with_replica(tiny["tiny_moe"])
+    assert isinstance(model.lm.embed, Unexecuted)
+    assert model.lm.embed.weight is weight
+    assert "lm.embed.weight" in dict(model.named_parameters())
+    assert "lm.embed" not in resolved_ops(model)
+    assert all(record.op != "embed.lookup" for record in records_from_tree(model))
+    with pytest.raises(TypeError, match="held and not executed"):
+        model.lm.embed(torch.tensor([0]))
 
 
 def test_the_replica_matches_the_owners_tp_local_shape(tiny):

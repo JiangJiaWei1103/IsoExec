@@ -3,10 +3,7 @@
 Two processes that resolved different model configurations are not running the same model, whatever
 their kernels agree about. This module states that digest for both of the sources a host can have.
 
-THE TABLE SOURCE. ``config_digest(cfg)`` is ``schema/digest.py``'s sha256 over canonical
-``ModelConfig`` JSON, for the folders that still run ``common/Stack`` + ``OpTable``.
-
-THE TREE SOURCE. A folder that composes ``isoexec.nn`` has no ``ModelConfig`` at the handshake; it
+A folder that composes ``isoexec.nn`` has no ``ModelConfig`` at the handshake; it
 has the model. :func:`config_document` hashes what the CONSTRUCTED tree declares:
 
 * ``facts`` -- ``{site: component.facts()}`` for every :class:`~isoexec.nn.component.Component`:
@@ -123,8 +120,7 @@ def component_facts(model: Any) -> dict[str, dict]:
         if isinstance(module, Component):
             site = path or "<root>"
             out[site] = {
-                str(key): _plain(value, where=f"{site}.facts().{key}")
-                for key, value in sorted(module.facts().items())
+                str(key): _plain(value, where=f"{site}.facts().{key}") for key, value in sorted(module.facts().items())
             }
     return out
 
@@ -178,6 +174,7 @@ class ConfigSnapshot:
     digest: str
     components: int
     tensors: int
+    execution_sites: tuple[str, ...] = ()
 
 
 def config_snapshot(model: Any) -> ConfigSnapshot:
@@ -189,7 +186,10 @@ def config_snapshot(model: Any) -> ConfigSnapshot:
     refusal is by site, because ``Component.placed`` is exactly the witness -- placement is the one
     moment that prunes, and a component that has been placed is a component that has been past it.
 
-    Pipeline slicing has no such witness: a host that builds only its own stage's rows has a tree
+    The snapshot retains expected execution sites so install-time PP aggregation can
+    verify that all stages together cover this model.
+
+    Pipeline slicing before this call has no such witness: a host that builds only its own stage's rows has a tree
     that was never whole, and nothing in it records what was left out. That one is a HOST
     obligation, stated here and checked by the handshake only in the sense that two stages that
     snapshotted different subsets will disagree at ``digests.config`` and say so.
@@ -205,7 +205,12 @@ def config_snapshot(model: Any) -> ConfigSnapshot:
                 f"before nn.place() and hand the result to state_for(config=...)"
             )
     doc = config_document(model)
-    return ConfigSnapshot(digest=_digest(doc), components=len(doc["facts"]), tensors=len(doc["inventory"]))
+    from ..nn.inspect import executed_modules
+
+    sites = tuple(sorted(path or "<root>" for path, module in executed_modules(model) if isinstance(module, Component)))
+    return ConfigSnapshot(
+        digest=_digest(doc), components=len(doc["facts"]), tensors=len(doc["inventory"]), execution_sites=sites
+    )
 
 
 __all__ = [

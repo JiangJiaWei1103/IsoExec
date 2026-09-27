@@ -15,7 +15,7 @@ for its ``tp_copy``. A tier that publishes two thirds of a contract publishes an
 The class binds the two values every builder repeats -- the ``Placement`` this rank received once,
 and the site a refusal is named under -- and :meth:`Seams.at` narrows the site for a seam that
 belongs to one part of a component. Each method is keyword-only over exactly what it adds,
-validates its own domain, and returns a :class:`ResolvedOp`. That is what ``validate_placement``
+validates its own domain, and returns a :class:`BoundOp`. That is what ``validate_placement``
 did from the outside, comparing a binding's DECLARED leaf plan against the live ``Placement``;
 here there is one value, so there is nothing to compare and the refusals that remain are each
 collective's own.
@@ -37,8 +37,8 @@ import inspect
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.bindings import BoundOp
 from ..schema import Placement
-from ._slots import ResolvedOp
 
 #: The impl id a seam records where the placement asks for no movement at all.
 NO_MOVEMENT = "none"
@@ -68,7 +68,7 @@ def accepts_kw(fn, name: str) -> bool:
     return any(q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values())
 
 
-def bind_seam(resolved: ResolvedOp, *, site: str, **kw: Any) -> ResolvedOp:
+def bind_seam(resolved: BoundOp, *, site: str, **kw: Any) -> BoundOp:
     """``resolved`` with ``kw`` partially applied, or a refusal naming the seam it does not expose.
 
     Refusing is the point. A binding that reduces over a sharded K and exposes no seam would keep
@@ -78,8 +78,7 @@ def bind_seam(resolved: ResolvedOp, *, site: str, **kw: Any) -> ResolvedOp:
     ran where is a placement COORDINATE and not arithmetic, so the fold does not hash it
     (``nn/_slots.py`` says which inputs are hashed and why).
 
-    The partially applied callable carries the wrapped one's ``owns`` forward, because that is the only
-    home of "what else this callable computes".
+    The returned binding preserves the wrapped binding's explicit ``owns`` metadata.
     """
     from .component import PlacementError
 
@@ -96,9 +95,8 @@ def bind_seam(resolved: ResolvedOp, *, site: str, **kw: Any) -> ResolvedOp:
         return fn(*a, **kw, **k)
 
     bound.__name__ = bound.__qualname__ = getattr(fn, "__name__", "bound") + "|sharded"
-    bound.owns = dict(getattr(fn, "owns", ()) or {})
-    return ResolvedOp(
-        resolved.op, resolved.impl, resolved.version, resolved.provider, {**resolved.inputs, "seams": tuple(kw)}, bound
+    return BoundOp(
+        resolved.op, resolved.impl, resolved.version, resolved.provider, {**resolved.inputs, "seams": tuple(kw)}, bound, owns=resolved.owns
     )
 
 
@@ -119,16 +117,14 @@ def _declared_version(op: str, impl_id: str) -> int:
 def no_movement(x):
     """The callable a seam slot holds where the placement asks for no movement at all.
 
-    Stated here rather than taken from ``core/bindings.py``, which is the HOST TABLE's module: the
-    Stack's per-module wires take their identity from there because a table entry needs one, and a
-    component tier that imported it for a one-line function would be reaching into the carrier this
-    refactor deletes to say something it owns. What "no movement" means at a seam is a seam fact.
+    This seam records an explicit identity when placement needs no communication.
+    The shared BoundOp carrier retains its operation identity for inspection.
     """
     return x
 
 
-def _identity(op: str, **inputs) -> ResolvedOp:
-    return ResolvedOp(op, NO_MOVEMENT, None, PROVIDER, inputs, no_movement)
+def _identity(op: str, **inputs) -> BoundOp:
+    return BoundOp(op, NO_MOVEMENT, None, PROVIDER, inputs, no_movement)
 
 
 @dataclass(frozen=True)
@@ -148,6 +144,7 @@ class Seams:
 
     placement: Placement
     site: str
+    op_table: Any = None
 
     def at(self, part: str) -> Seams:
         """The same placement, at ``f"{site}.{part}"``.
@@ -158,11 +155,11 @@ class Seams:
         """
         if not part:
             raise SeamError(f"{self.site}: Seams.at needs a non-empty part name")
-        return Seams(self.placement, f"{self.site}.{part}")
+        return Seams(self.placement, f"{self.site}.{part}", self.op_table)
 
     # -- the column-parallel input wire ------------------------------------------------------------
 
-    def tp_copy(self) -> ResolvedOp:
+    def tp_copy(self) -> BoundOp:
         """The column-parallel input wire: identity forward, fixed-tree TP sum backward.
 
         A trainer needs it because every column-parallel rank computes a partial input gradient over
@@ -181,9 +178,9 @@ class Seams:
         fn = make_seq_all_gather(placement) if sp else make_tp_copy(placement)
         inputs = {"tp": tp, "side": side, "sp": sp, "leaves": int(placement.leaves), "leaf_dtype": placement.leaf_dtype}
         version = _declared_version("collectives.tp_copy", impl)
-        return ResolvedOp("collectives.tp_copy", impl, version, PROVIDER, inputs, fn)
+        return BoundOp("collectives.tp_copy", impl, version, PROVIDER, inputs, fn)
 
-    def tp_grad_sum(self) -> ResolvedOp:
+    def tp_grad_sum(self) -> BoundOp:
         """The trainer's partial-input-gradient wire alone: identity forward, tree TP sum backward.
 
         :meth:`tp_copy` is the MODULE-INPUT seam and becomes the token all-gather under sequence
@@ -202,11 +199,11 @@ class Seams:
         impl = "identity_fwd_tree_sum_bwd"
         inputs = {"tp": tp, "side": side, "leaves": int(placement.leaves), "leaf_dtype": placement.leaf_dtype}
         version = _declared_version("collectives.tp_copy", impl)
-        return ResolvedOp("collectives.tp_copy", impl, version, PROVIDER, inputs, make_tp_copy(placement))
+        return BoundOp("collectives.tp_copy", impl, version, PROVIDER, inputs, make_tp_copy(placement))
 
     # -- reassembly below the unit granule ---------------------------------------------------------
 
-    def kv_gather(self, *, kv_heads: int) -> ResolvedOp:
+    def kv_gather(self, *, kv_heads: int) -> BoundOp:
         """Reassemble WHOLE kv heads from the ranks that share one, when the trainer split below one.
 
         The component owns this seam because it knows both halves of the fact. Below the unit granule a
@@ -227,11 +224,11 @@ class Seams:
         fn = make_kv_gather(placement, kv_heads)  # refuses a tp that is not a multiple of the head count
         inputs = {"tp": tp, "side": side, "kv_heads": kv_heads}
         version = _declared_version("collectives.all_gather", impl)
-        return ResolvedOp("collectives.all_gather", impl, version, PROVIDER, inputs, fn)
+        return BoundOp("collectives.all_gather", impl, version, PROVIDER, inputs, fn)
 
     # -- the sequence-parallel pair ----------------------------------------------------------------
 
-    def sp_gather(self) -> ResolvedOp:
+    def sp_gather(self) -> BoundOp:
         """The sequence all-gather a block whose consumers are REPLICATED puts in front of itself.
 
         A sequence-parallel residual stream carries this rank's token chunk. A mixture's router and shared
@@ -253,9 +250,9 @@ class Seams:
 
         inputs = {"tp": tp, "sp": sp, "rank": placement.tp.rank}
         fn = make_seq_all_gather_replicated(placement)
-        return ResolvedOp(op, impl, _declared_version(op, impl), PROVIDER, inputs, fn)
+        return BoundOp(op, impl, _declared_version(op, impl), PROVIDER, inputs, fn)
 
-    def sp_scatter(self) -> ResolvedOp:
+    def sp_scatter(self) -> BoundOp:
         """The inverse of :meth:`sp_gather`: the full stream back to this rank's token chunk.
 
         Forward is a slice and a COPY -- not a view, because the residual join downstream writes in place
@@ -272,11 +269,11 @@ class Seams:
         from ..ops.collectives.tp_bytes import make_seq_scatter
 
         inputs = {"tp": tp, "sp": sp, "rank": placement.tp.rank}
-        return ResolvedOp(op, impl, _declared_version(op, impl), PROVIDER, inputs, make_seq_scatter(placement))
+        return BoundOp(op, impl, _declared_version(op, impl), PROVIDER, inputs, make_seq_scatter(placement))
 
     # -- the context-parallel attention seam -------------------------------------------------------
 
-    def cp_attention(self, core: ResolvedOp | None) -> tuple[ResolvedOp, ResolvedOp | None]:
+    def cp_attention(self, core: BoundOp | None) -> tuple[BoundOp, BoundOp | None]:
         """``(the cp_gather record, the attention core that performs it)`` at this placement.
 
         ONE builder returning BOTH halves, because they are one statement and a caller that made half of it
@@ -319,17 +316,16 @@ class Seams:
             )
         from ..ops.collectives.cp_gather import make_cp_attention_core, make_cp_gather
 
-        gather = ResolvedOp(op, impl, _declared_version(op, impl), PROVIDER, {"cp": cp}, make_cp_gather(placement))
+        gather = BoundOp(op, impl, _declared_version(op, impl), PROVIDER, {"cp": cp}, make_cp_gather(placement))
         wrapped = make_cp_attention_core(core.fn, placement)
-        # The gather is an op THIS callable computes, so the statement lives on the callable -- the
-        # one home ``_slots.ResolvedOp.owns`` gives it -- and ``checks/execution.records_from_tree``
-        # checks it against the owner record above instead of emitting a second, input-less one.
-        wrapped.owns = {**core.owns, core.op: core.impl, op: impl}
-        return gather, ResolvedOp(core.op, core.impl, core.version, core.provider, core.inputs, wrapped)
+        # The composed binding explicitly owns the gather. records_from_tree checks this claim
+        # against the separate gather binding instead of emitting another input-less record.
+        owns = {**core.owns, core.op: core.impl, op: impl}
+        return gather, BoundOp(core.op, core.impl, core.version, core.provider, core.inputs, wrapped, owns=owns)
 
     # -- the row-parallel K-reduction --------------------------------------------------------------
 
-    def row_parallel(self, *, inside_sp_gather: bool = False, deferred_root: bool = False) -> ResolvedOp:
+    def row_parallel(self, *, inside_sp_gather: bool = False, deferred_root: bool = False) -> BoundOp:
         """The K-reduction of a row-parallel projection (o_proj, fc2): the placement's fixed leaf tree.
 
         A function of the LEAF PLAN, at every TP INCLUDING 1 -- not the ``mm`` resolution, however tempting
@@ -341,17 +337,15 @@ class Seams:
         domain check admits tp=1 for the same reason, so nothing about the factory changes across the
         degree; only which rank owns which leaf range does.
 
-        On a NON-ACCELERATOR host the factory still BUILDS (its pik imports are all call-time) but cannot
-        RUN, so the slot takes ``ops/collectives/reference.py::ref_row_parallel`` -- the same leaf plan in
-        plain torch -- under the reference provider, with ``version=None`` and with THAT table's own impl
-        id, ``ref.leaf_tree``.
+        An explicitly selected reference OpTable binds
+        ``ops/collectives/reference.py::ref_row_parallel``: the same leaf plan in plain torch,
+        under the reference provider, with ``version=None`` and impl id ``ref.leaf_tree``.
+        Production selection on a non-accelerator host refuses.
 
-        THE IMPL ID IS THE WHOLE COMPARISON. Nothing in the digest hashes the provider or the version, so
-        what a peer reads is the op id, the impl id and the inputs. ``pik_tree`` IS declared, with twin
-        class ``collectives.row_parallel.pik_tree``, so a CPU reference recording it folded to the same
-        twin class and the same leaf plan as a real SM90 kernel and digested EQUAL to it at every o_proj
-        and fc2 -- the one comparison a reference must always lose. ``ref.leaf_tree`` is declared by no
-        ``spec.py`` on purpose (``checks/execution.py::_declared``): an undeclared id from the reference
+        The digest compares each site's versioned numerical identity and declared inputs. Provider
+        names are informational. ``pik_tree`` has a declared twin class, so a reference must use
+        its distinct implementation ID rather than claim that qualified recipe. No ``spec.py`` declares
+        ``ref.leaf_tree``, intentionally (``checks/execution.py::_declared``): an undeclared id from the reference
         provider is a class of ONE. It is read off ``ops/reference.py``'s own binding rather than spelled
         here, and the callable is rebuilt for THIS placement's leaf plan, because that binding answers for
         its own default plan.
@@ -411,9 +405,10 @@ class Seams:
         inputs = {"tp": tp, "leaves": g, "leaf_dtype": placement.leaf_dtype}
         # The same fixed tree, scattered: this rank keeps its own token slice of the root.
         scattered = bool(placement.sp) and tp > 1 and not inside_sp_gather
-        from ._resolve import REFERENCE_PROVIDER, accelerator_provider, reference_binding
+        from ..ops.table import REFERENCE_PROVIDER, OpTable, reference_binding
 
-        if accelerator_provider(op) is None:
+        table = self.op_table if self.op_table is not None else OpTable()
+        if table.mode == "reference":
             if deferred_root:
                 raise SeamError(
                     f"{site}.row_parallel: the owner-combine layout hands on an unreduced partial with the pik "
@@ -430,9 +425,10 @@ class Seams:
                 )
             from ..ops.collectives.reference import ref_row_parallel
 
-            ref_impl = reference_binding(op, site=f"{site}.row_parallel").impl_id
+            ref_impl = reference_binding(op, site=f"{site}.row_parallel").impl
             fn = ref_row_parallel(leaves=g, leaf_dtype=placement.leaf_dtype, tp=tp)
-            return ResolvedOp(op, ref_impl, None, REFERENCE_PROVIDER, inputs, fn)
+            return BoundOp(op, ref_impl, None, REFERENCE_PROVIDER, inputs, fn)
+        table.require_production(op, site=f"{site}.row_parallel")
         from ..ops.collectives.tp_tree import make_row_parallel, make_row_parallel_partial, make_row_parallel_rs
 
         impl = "pik_tree_rs" if scattered else "pik_tree"
@@ -440,7 +436,7 @@ class Seams:
             fn = make_row_parallel_partial(placement)
         else:
             fn = make_row_parallel_rs(placement) if scattered else make_row_parallel(placement)
-        return ResolvedOp(op, impl, _declared_version(op, impl), PROVIDER, inputs, fn)
+        return BoundOp(op, impl, _declared_version(op, impl), PROVIDER, inputs, fn)
 
 
 __all__ = [

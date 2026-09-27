@@ -25,11 +25,13 @@ has no sm90 kernel at width 32.
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import torch
 
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
-from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+from isoexec.models.qwen3_5_35b_a3b import Model
+from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.nn import GDN, MoE, inventory
 from isoexec.ops.moe.moe_sm90 import packed_experts
 from isoexec.runtimes import parallel as P
@@ -43,7 +45,7 @@ from isoexec.ops.tests._arch_pin import _reference_composition_module as _refere
 def _engine_model():
     """The tiny hybrid MoE, sharded and placed for an ENGINE at the trivial placement."""
     model = Model(import_hf(TINY_MOE_HF))
-    P.shard_component(model, P.trivial_placement(side="engine"), device="cpu", weights=None)
+    P.shard_component(model, P.trivial_placement(side="engine"), device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
     return model
 
 
@@ -54,7 +56,7 @@ def test_the_engine_core_receives_the_in_projections_own_column_views():
     ``q`` against the column view this row's one GEMM produces, as INTEGERS. A conv that ran and
     happened to be near enough would fail this, which is the point of comparing bits.
     """
-    from isoexec.nn import ResolvedOp
+    from isoexec.nn import BoundOp
 
     model = _engine_model()
     surface = engine_surface(model, inventory=inventory(model), snapshot=None)
@@ -66,11 +68,11 @@ def test_the_engine_core_receives_the_in_projections_own_column_views():
 
     # ``owns`` is what says "this core computes the convolution", and it is the SAME statement the
     # production ``gdn_core_resolution`` makes -- read off the callable, never off the host.
-    spy_core.owns = {"gdn.core": "spy", "gdn.l2norm": "spy", "gdn.gating": "spy", "conv.short": "spy"}
+    owned_ops = {"gdn.core": "spy", "gdn.l2norm": "spy", "gdn.gating": "spy", "conv.short": "spy"}
     gdn_rows = [row for row in surface.rows if row.kind == GDN_KIND]
     assert gdn_rows, "the fixture holds no GDN row"
     for row in gdn_rows:
-        row.attach_core(ResolvedOp("gdn.core", "spy", None, "runtimes.vllm", {}, spy_core))
+        row.attach_core(BoundOp("gdn.core", "spy", None, "runtimes.vllm", {}, spy_core, owns=owned_ops))
 
     mixer = gdn_rows[0].block.mixer
     assert isinstance(mixer, GDN)

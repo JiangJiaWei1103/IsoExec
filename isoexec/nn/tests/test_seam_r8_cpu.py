@@ -27,9 +27,10 @@ import torch
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from isoexec.nn import DecoderBlock, place, resolved_ops
 from isoexec.ops.norms.reference import ref_rms_zero_centered
 from isoexec.ops.residual.reference import ref_residual_add
-from isoexec.nn import DecoderBlock, place, resolved_ops
+from isoexec.ops.table import OpTable
 
 from . import _fixtures as F
 
@@ -83,7 +84,7 @@ def _block(mlp_out_dtype: torch.dtype):
     mixer = _Stub((torch.randn(H, H) * 0.05).to(torch.bfloat16), torch.bfloat16)
     mlp = _Stub((torch.randn(H, H) * 0.05).to(torch.bfloat16), mlp_out_dtype)
     block = DecoderBlock(mixer=mixer, mlp=mlp, hidden=H, eps=eps, device="cpu")
-    place(block, F.placement(), prefix=F.NS)
+    place(block, F.placement(), prefix=F.NS, op_table=OpTable(mode="reference"))
     for p in block.parameters():
         p.requires_grad_(False)
     with torch.no_grad():

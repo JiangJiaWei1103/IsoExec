@@ -12,7 +12,7 @@ its shard declaration and its cache spec are facts about the KIND rather than ab
 and a second copy in a second model folder is the drift this tier exists to remove. Nothing in it
 mentions GLM.
 
-It spent one release in ``models/glm4_7_flash_experimental/`` under a write boundary that stopped at
+It spent one release in ``models/glm4_7_flash/`` under a write boundary that stopped at
 ``isoexec/models/``, and its header there named the one import that proved it was in the wrong place:
 ``from ...nn import _seams``. This tier published ``Component`` and ``resolve`` so an author writing
 a component it does not ship has an honest option, and published no way to build the two placement
@@ -26,7 +26,7 @@ The arithmetic is the incumbent's, stage for stage
 ==================================================
 
 ``common/mla.py::LatentAttention`` is the oracle this component is compared against bitwise
-(``models/glm4_7_flash_experimental/tests/test_forward_parity_cpu.py``), so the forward below
+(``models/glm4_7_flash/tests/test_forward_parity_cpu.py``), so the forward below
 performs the same operations in the same order with the same operands. Two things are stated here that the incumbent leaves implicit,
 and both are stated because a component owns them and a table-driven module did not:
 
@@ -51,10 +51,9 @@ from typing import Any
 import torch
 from torch import nn
 
+from ..core.bindings import BoundOp
 from ..core.rope import RotaryTables, ensure_rope_freqs, rotary_freqs
 from ..schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
-from . import _resolve
-from ._slots import ResolvedOp
 from .component import Component, PlacementError
 
 #: Family policy, not an argument: every projection and latent gamma of this kind is held bf16.
@@ -286,12 +285,12 @@ class LatentAttention(Component):
         self.slots.row_parallel = seams.row_parallel()
 
         # Stateless arithmetic, through the family facades. Arch selection happens HERE.
-        self.slots.mm = _resolve.resolve("mm", site=f"{site}.projections")
+        self.slots.mm = self.bind_op("mm", site=f"{site}.projections")
         # ``width`` is a FACT and not an input, for the reason ``norm.py`` states: the
         # SM90 recipe has a forward for a closed set of normalized widths, so the family needs it to
         # choose, while the width itself is a shape both peers already agree on through the config.
-        def latent_norm(role: str, width: int) -> ResolvedOp:
-            return _resolve.resolve(
+        def latent_norm(role: str, width: int) -> BoundOp:
+            return self.bind_op(
                 "norms.mla",
                 site=f"{site}.{role}",
                 inputs={"eps": self.eps},
@@ -301,7 +300,7 @@ class LatentAttention(Component):
 
         self.slots.q_latent_norm = latent_norm("q_norm", self.q_lora_rank)
         self.slots.kv_latent_norm = latent_norm("kv_norm", self.kv_lora_rank)
-        self.slots.rope = _resolve.resolve(
+        self.slots.rope = self.bind_op(
             "rope.apply",
             site=f"{site}.positional",
             # ``style`` is the rotation the component RUNS, and it is rotate-half whatever the
@@ -325,16 +324,16 @@ class LatentAttention(Component):
         if placement.side == "engine":
             self.slots.declare_unbound("core", "the engine adapter calls attach_core with its cache-aware core")
         else:
-            self.slots.core = _resolve.resolve(
+            self.slots.core = self.bind_op(
                 "attention.core.mla",
                 site=f"{site}.core",
                 inputs={"scale": self.scale, "head_dim": self.head_dim, "kv_lora_rank": self.kv_lora_rank},
             )
 
-    def attach_core(self, resolved: ResolvedOp) -> None:
+    def attach_core(self, resolved: BoundOp) -> None:
         """The adapter's ONE injection point: a cache-aware ``attention.core.mla``.
 
-        Takes a :class:`~isoexec.nn._slots.ResolvedOp` rather than a bare callable so the engine's
+        Takes a :class:`~isoexec.nn._slots.BoundOp` rather than a bare callable so the engine's
         kernel arrives WITH its provenance. Refuses a core that is already filled: a trainer's core
         is resolved at placement, and overwriting it would be a silent kernel swap on a gradient path.
         """

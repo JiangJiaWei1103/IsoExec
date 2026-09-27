@@ -23,7 +23,7 @@ import pytest
 
 from isoexec.core.registry_build import build_registry
 from isoexec.ops import _resolve
-from isoexec.ops._resolve import FAMILY_PACKAGES, OpResolution, ResolutionError
+from isoexec.ops._resolve import FAMILY_PACKAGES, BoundOp, ResolutionError
 
 _ROOT = Path(__file__).resolve().parents[3]
 
@@ -77,7 +77,7 @@ def test_every_op_the_routing_table_claims_resolves_to_a_declared_kernel(op, fac
     """The four properties, on every op: a callable, a declared impl id, its declared version, and a
     provider naming the ops package that served it."""
     resolved = _resolve.resolve(op, site=SITE, **facts)
-    assert isinstance(resolved, OpResolution)
+    assert isinstance(resolved, BoundOp)
     assert resolved.op == op
     assert callable(resolved.fn)
     assert resolved.provider.startswith("ops.")

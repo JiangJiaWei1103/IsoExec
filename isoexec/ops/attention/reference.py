@@ -3,8 +3,7 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
 and no runtime import. It is NOT bitwise with the kernel beside it (``ops/attention/varlen_core.py``) and must
 never be able to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests
-and the R8 seam gate compare against, and what ``isoexec.nn.resolve`` answers with off an
-accelerator.
+and the R8 seam gate compare against, and what an explicit reference OpTable binds.
 
 ``rope.apply`` lives here for the reason ``ops/attention/rope.py`` states: the rotation is consumed
 by the GQA and MLA rows and by nothing else, so the family that owns those rows owns it.
@@ -22,7 +21,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -66,7 +65,7 @@ def ref_rope_apply(q, k, freqs, *, style: str, rotary_dim: int, seq=None):
 def ref_attention_core(q, k, v, cu_seqlens, max_seqlen: int, scale: float) -> torch.Tensor:
     """Causal GQA per packed sequence, fp32 softmax; returns [T, hq, dv] in q's dtype."""
     del max_seqlen
-    T, hq, d = q.shape
+    T, hq, _d = q.shape
     hk = k.shape[1]
     rep = hq // hk
     out = torch.empty(T, hq, v.shape[-1], dtype=q.dtype, device=q.device)
@@ -89,6 +88,31 @@ def ref_attention_gate(o: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     return (o.to(torch.float32) * torch.sigmoid(gate.to(torch.float32))).to(o.dtype)
 
 
+def ref_attention_gate_swish(o: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Apply ``o * silu(gate)`` in fp32, then round once to the output dtype."""
+    return (o.to(torch.float32) * torch.nn.functional.silu(gate.to(torch.float32))).to(o.dtype)
+
+
+GATE_BINDINGS = {
+    "sigmoid": BoundOp(
+        "attention.gate",
+        "ref.sigmoid_gate",
+        None,
+        "ops.reference",
+        inputs={"gate": "sigmoid"},
+        fn=ref_attention_gate,
+    ),
+    "swish": BoundOp(
+        "attention.gate",
+        "ref.swish_gate",
+        None,
+        "ops.reference",
+        inputs={"gate": "swish"},
+        fn=ref_attention_gate_swish,
+    ),
+}
+
+
 def ref_mla_core(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
     """Unabsorbed torch algebra reference, not the contracted absorbed forward."""
     heads = q_nope.shape[1]
@@ -100,21 +124,33 @@ def ref_mla_core(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
     return ref_attention_core(q, k, values, seq.cu_seqlens, seq.max_q, scale)
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``."""
-    del plan  # nothing here is a function of the caller's leaf plan or gamma conventions
+def bindings(plan: ReferencePlan) -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``."""
+    selectors = plan.selectors.get("attention.gate", {})
+    unknown = selectors.keys() - {"gate"}
+    if unknown:
+        raise ValueError(f"attention.gate: unsupported reference selectors {sorted(unknown)}")
+    gate = selectors.get("gate", "sigmoid")
+    if gate not in GATE_BINDINGS:
+        raise ValueError(f"attention.gate: no reference binding for gate {gate!r} (on offer: {tuple(GATE_BINDINGS)})")
     return {
-        "rope.apply": ReferenceBinding(ref_rope_apply, "ref.rope"),
-        "attention.core.gqa": ReferenceBinding(ref_attention_core, "ref.attention"),
-        "attention.core.mla": ReferenceBinding(ref_mla_core, "ref.mla_unabsorbed"),
-        "attention.gate": ReferenceBinding(ref_attention_gate, "ref.sigmoid_gate"),
+        "rope.apply": BoundOp("rope.apply", "ref.rope", None, "ops.reference", fn=ref_rope_apply),
+        "attention.core.gqa": BoundOp(
+            "attention.core.gqa", "ref.attention", None, "ops.reference", fn=ref_attention_core
+        ),
+        "attention.core.mla": BoundOp(
+            "attention.core.mla", "ref.mla_unabsorbed", None, "ops.reference", fn=ref_mla_core
+        ),
+        "attention.gate": GATE_BINDINGS[gate],
     }
 
 
 __all__ = [
+    "GATE_BINDINGS",
     "bindings",
     "ref_attention_core",
     "ref_attention_gate",
+    "ref_attention_gate_swish",
     "ref_mla_core",
     "ref_rope_apply",
 ]

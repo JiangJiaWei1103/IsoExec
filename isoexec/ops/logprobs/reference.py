@@ -3,7 +3,7 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
 and no runtime import. It is NOT bitwise with the kernel beside it (``ops/logprobs/eager.py``) and must never be able
 to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what ``isoexec.nn.resolve`` answers with off an accelerator.
+gate compare against, and what an explicit reference OpTable binds.
 
 ``logprobs.lm_head_slice``
     the trainer half of the row-selection stage: the hidden states unchanged, so the head runs over
@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 from ..mm.reference import ref_mm
 from .temperature import temperature_divide
 
@@ -60,13 +60,17 @@ def ref_lm_head_slice(h):
     return h
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``."""
+def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``."""
     del plan
     return {
-        "logprobs.lm_head_slice": ReferenceBinding(ref_lm_head_slice, "ref.identity"),
-        "logprobs.head": ReferenceBinding(ref_head, "ref.head_bf16"),
-        "logprobs.log_softmax": ReferenceBinding(ref_log_softmax, "ref.log_softmax"),
+        "logprobs.lm_head_slice": BoundOp(
+            "logprobs.lm_head_slice", "ref.identity", None, "ops.reference", fn=ref_lm_head_slice
+        ),
+        "logprobs.head": BoundOp("logprobs.head", "ref.head_bf16", None, "ops.reference", fn=ref_head),
+        "logprobs.log_softmax": BoundOp(
+            "logprobs.log_softmax", "ref.log_softmax", None, "ops.reference", fn=ref_log_softmax
+        ),
     }
 
 

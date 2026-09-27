@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.core.bindings import OpBinding, OpTable
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
@@ -178,7 +178,9 @@ def test_the_only_arch_dependence_is_the_norm_recipe_and_it_is_not_the_combine(m
     # on both arches, and the pin above changes no input to the gate.
     cfg = tiny_configs()["tiny_moe"]
     entries = {P.COMBINE: pinned_combine, "moe.expert_mlp": _reference_expert_mlp()}
-    _dispatch._integration(_dispatch.selected("moe")).bind(entries, cfg)
+    from isoexec.tests.incumbent.op_adapters import bind_moe_sm90
+
+    bind_moe_sm90(entries, cfg)
     assert entries["moe.expert_mlp"].impl_id != "ref.experts", "the sm90 bind did run"
     assert entries[P.COMBINE] is pinned_combine
     assert pinned_combine.impl_id == "pik_leaf_tree"

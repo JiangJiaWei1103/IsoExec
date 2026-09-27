@@ -3,7 +3,7 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
 and no runtime import. It is NOT bitwise with the kernel beside it (``ops/residual/eager.py``) and must never be able
 to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what ``isoexec.nn.resolve`` answers with off an accelerator.
+gate compare against, and what an explicit reference OpTable binds.
 
 ``h_out = h_in + sublayer_out``, both bf16, ONE aten add (fp32 opmath, one bf16 round). The sublayer
 output is cast to ``h.dtype`` at its boundary (``boundary_out_dtype``) and the add rounds once; the
@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -33,11 +33,13 @@ def ref_residual_add(h: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return h + y.to(h.dtype)
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``: ONE function, two sites."""
+def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``: ONE function, two sites."""
     del plan
-    add = ReferenceBinding(ref_residual_add, "ref.add")
-    return {"residual.add.attn": add, "residual.add.mlp": add}
+    return {
+        op: BoundOp(op, "ref.add", None, "ops.reference", fn=ref_residual_add)
+        for op in ("residual.add.attn", "residual.add.mlp")
+    }
 
 
 __all__ = [

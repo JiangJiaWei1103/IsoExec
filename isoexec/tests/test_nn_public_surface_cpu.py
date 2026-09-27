@@ -1,31 +1,7 @@
-"""L0 (CPU): a component this tier does not ship, written against the PUBLIC surface alone.
-
-WHY THIS FILE EXISTS
-
-``isoexec/nn/__init__.py`` argues at length that ``resolve`` is public so an author writing a
-genuinely novel component has an honest option -- the alternative being a bare callable stamped
-``provider="test"``, inline arithmetic with no owner in the identity report, or a private import
-with a lint waiver. The argument was two thirds true. ``resolve`` published the stateless-arithmetic
-fill path and ``attach_core`` is the adapter's own, but placement MOVEMENT -- the column-parallel
-input wire and the row-parallel K-reduction, which every mixer needs and no mixer can compute for
-itself -- had no public name at all. The one component that actually took the option reached into
-``nn/_seams`` for them, said so in its own header, and was right.
-
-So this file is the argument's test rather than its restatement, and it lives OUTSIDE
-``isoexec/nn/tests/`` on purpose: a proof that an out-of-tier author can write a component is worth
-nothing from inside the tier, where the private modules are one dot away and a fixture could supply
-what the surface does not. :class:`ResidualProjector` below is out-of-tier in every sense the tier
-can check -- defined outside the package, composing nothing from it, and
-:func:`test_this_module_imports_nothing_private` reads this file's own import statements and refuses
-any ``_``-prefixed name from ``isoexec``. If the public surface is ever narrowed back, this module
-stops importing before it stops asserting.
-
-What it does NOT prove: that the seams a component builds here MOVE the right bytes. That is
-``test_moe_seams_cpu.py`` and ``test_accelerator_resolution_cpu.py``, which pin every impl id, every
-version and both arch arms for each seam. This one proves only that an author can reach them.
-"""
+"""An external component binds arithmetic and placement seams through the public API."""
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import ast
 import pathlib
@@ -38,11 +14,10 @@ from isoexec.nn import (
     NO_MOVEMENT,
     Component,
     PlacementError,
-    ResolvedOp,
+    BoundOp,
     SeamError,
     Seams,
     place,
-    resolve,
     resolved_ops,
 )
 from isoexec.schema import Axis, Placement, col, row
@@ -93,7 +68,7 @@ class ResidualProjector(Component):
         self.slots.tp_copy = seams.tp_copy()
         self.slots.row_parallel = seams.row_parallel()
         # The stateless-arithmetic fill path, through the family facade.
-        self.slots.mm = resolve("mm", site=f"{self.site}.projections")
+        self.slots.mm = self.bind_op("mm", site=f"{self.site}.projections")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         mm = self.slots.mm
@@ -102,7 +77,7 @@ class ResidualProjector(Component):
 
 def built(tp: int = 1, **kw) -> ResidualProjector:
     module = ResidualProjector()
-    place(module, placement(tp=tp, **kw), prefix=SITE)
+    place(module, placement(tp=tp, **kw), prefix=SITE, op_table=ImplementationTable(mode='reference'))
     return module
 
 
@@ -119,7 +94,7 @@ def test_an_out_of_tier_component_fills_every_slot_with_a_real_resolution():
     """
     slots = resolved_ops(built())[SITE]
     assert set(slots) == set(ResidualProjector.SLOTS)
-    assert all(isinstance(r, ResolvedOp) for r in slots.values())
+    assert all(isinstance(r, BoundOp) for r in slots.values())
     assert "test" not in {r.provider for r in slots.values()}
     assert slots["row_parallel"].op == "collectives.row_parallel"
     assert slots["tp_copy"].op == "collectives.tp_copy"
@@ -144,22 +119,22 @@ def test_the_whole_seam_surface_is_reachable_without_a_component():
     ``Component.seams`` is the convenience; :class:`Seams` is the surface. A caller that has a
     placement and no component (a degree sweep proving what tp changes, a fixture) constructs one.
     """
-    seams = Seams(placement(tp=1), SITE)
+    seams = Seams(placement(tp=1), SITE, ImplementationTable(mode="reference"))
     for built_seam in (seams.tp_copy(), seams.tp_grad_sum(), seams.kv_gather(kv_heads=2), seams.sp_gather(),
                        seams.sp_scatter()):
-        assert isinstance(built_seam, ResolvedOp) and built_seam.impl == NO_MOVEMENT
-    assert isinstance(seams.row_parallel(), ResolvedOp)
-    assert isinstance(seams.row_parallel(inside_sp_gather=True), ResolvedOp)
+        assert isinstance(built_seam, BoundOp) and built_seam.impl == NO_MOVEMENT
+    assert isinstance(seams.row_parallel(), BoundOp)
+    assert isinstance(seams.row_parallel(inside_sp_gather=True), BoundOp)
     # The context-parallel seam is the one builder that returns a PAIR, because the gather and the
     # core that performs it are one statement: at cp=1 the gather is the identity and the core it
     # was handed comes back untouched, which is what an out-of-tier attention row would see.
     gather, core = seams.cp_attention(None)
-    assert isinstance(gather, ResolvedOp) and gather.impl == NO_MOVEMENT and core is None
+    assert isinstance(gather, BoundOp) and gather.impl == NO_MOVEMENT and core is None
 
 
 def test_at_narrows_the_site_so_two_contractions_get_two_names():
     """``seams.at("fc1")`` is how a component whose PARTS take different seams says which part."""
-    seams = Seams(placement(tp=1), SITE)
+    seams = Seams(placement(tp=1), SITE, ImplementationTable(mode="reference"))
     assert seams.at("fc1").site == f"{SITE}.fc1"
     assert seams.at("fc1").at("shared").site == f"{SITE}.fc1.shared"
     assert seams.at("fc1").placement is seams.placement
@@ -170,7 +145,7 @@ def test_at_narrows_the_site_so_two_contractions_get_two_names():
 def test_a_refusal_from_a_seam_names_the_site_the_component_was_placed_at():
     """The site is why the seam takes one: a refusal has to say WHERE, and only the walk knows."""
     with pytest.raises(SeamError, match=rf"{SITE}\.row_parallel: tp=4 must divide leaves=2"):
-        Seams(placement(tp=4, leaves=2), SITE).row_parallel()
+        Seams(placement(tp=4, leaves=2), SITE, ImplementationTable(mode="reference")).row_parallel()
 
 
 def test_seams_are_unavailable_before_placement_and_say_why():

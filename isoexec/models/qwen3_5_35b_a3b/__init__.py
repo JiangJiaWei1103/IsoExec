@@ -1,8 +1,8 @@
-"""Qwen3.5 (35B-A3B MoE hybrid and 9B dense hybrid) as unified-model data: config importer,
-weights tables, profile. No forward code (lint L1); no import-time side effects (A20).
+"""Qwen3.5/3.6 family model construction and deployment metadata.
 
-The folder is ``qwen3_5_35b_a3b`` (not ``qwen3_5``) because the legacy ``models/qwen3_5.py`` module
-must keep working and a same-named package would shadow it.
+Model uses component_config through model_config_from_hf. Existing config_from_hf
+returns schema metadata for published precision, checkpoint vocabulary and build
+coverage. Both paths read the same checkpoint; component tests compare them.
 """
 
 from .config import (
@@ -35,3 +35,10 @@ __all__ = [
     "hf_key_to_logical",
     "sub_tensor_table",
 ]
+
+
+# Construction uses family-native configuration; schema metadata remains available above.
+from .model import Model
+from .component_config import import_hf as model_config_from_hf
+
+__all__ += ["Model", "model_config_from_hf"]

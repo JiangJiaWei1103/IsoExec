@@ -27,7 +27,6 @@ import torch
 from torch import nn
 
 from ..schema import Placement, ShardAxis, replicated, torch_dtype
-from . import _resolve
 from .component import Component
 
 #: The three sites the contract types ``norms.rms`` by.
@@ -104,8 +103,8 @@ class RMSNorm(Component):
         # ``width`` is a FACT and not an input: the SM90 recipe has a forward for a closed set of
         # normalized widths and refuses the rest, so the family needs it to choose -- while the
         # width itself is a shape both peers already agree on through the config, not a decision
-        # either of them made. See ``isoexec.nn._resolve.resolve``.
-        self.slots.norm = _resolve.resolve(
+        # either of them made. See ``isoexec.ops.table.OpTable.bind``.
+        self.slots.norm = self.bind_op(
             op, site=site, inputs={"eps": self.eps}, convention=self.convention, facts={"width": self.hidden}
         )
 

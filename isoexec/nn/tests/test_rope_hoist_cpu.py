@@ -11,7 +11,7 @@ WHERE THE HOIST LIVES HERE. There is no ``Stack.forward`` on this tier and no pr
 one filler is ``core/rope.py::ensure_rope_freqs``, called from ``nn/attention.py::forward``'s rope
 stage. The first attention row of a forward computes the table and writes it onto the
 ``SequenceContext``; every later row reads it. ``Model.forward`` in the shipped folders deliberately
-does not build it (``models/qwen3_5_35b_experimental/model.py::Model.forward``), which is what makes
+does not build it (``models/qwen3_5_35b_a3b/model.py::Model.forward``), which is what makes
 a host that drives the layer loop itself get the same one table with no host-side edit.
 
 WHY THE COUNTER IS ON ``inv_freq`` AND NOT ON ``rotary_freqs``. Only the 1-D positions branch of
@@ -33,6 +33,7 @@ from torch import nn
 
 from isoexec.core import rope as rope_mod  # where the angle table is DEFINED, so a patch here is seen
 from isoexec.nn import MLP, Attention, DecoderBlock, place
+from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
 
 from . import _fixtures as F
@@ -114,7 +115,7 @@ def _sequence(*, mrope: bool = False):
 
 def _rows_and_input(seed: int = 0):
     rows = _Rows()
-    place(rows, F.placement(), prefix="lm")
+    place(rows, F.placement(), prefix="lm", op_table=OpTable(mode="reference"))
     _fill(rows, seed=seed)
     gen = torch.Generator().manual_seed(seed + 100)
     h = (torch.randn(CU_SEQLENS[-1], F.HIDDEN, generator=gen) * 0.5).to(torch.bfloat16)
@@ -185,14 +186,15 @@ def _hybrid(*, full_attention_interval: int = 2):
     MRoPE is on in this geometry ([3, T] positions), so this is also the arm that would go unguarded
     under a counter on ``rotary_freqs``.
     """
+    from isoexec.models.qwen3_5_35b_a3b import Model
+    from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
     from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
-    from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
 
     hf = copy.deepcopy(TINY_MOE_HF)
     hf["text_config"]["full_attention_interval"] = full_attention_interval
     cfg = import_hf(hf)
     model = Model(cfg, device="cpu")
-    place(model, F.placement())
+    place(model, F.placement(), op_table=OpTable(mode="reference"))
     _fill(model, seed=7)
     ids = torch.randint(0, cfg.vocab, (CU_SEQLENS[-1],), generator=torch.Generator().manual_seed(11))
     return cfg, model, ids
@@ -259,13 +261,13 @@ def test_a_positions_only_rope_binding_is_never_handed_the_per_forward_angles(po
     Both arms, because the flag's absence has to keep meaning "hand me the angles": a stage that
     stopped building the table for EVERY binding would satisfy the positions-only arm alone.
     """
-    from isoexec.nn import _resolve
+    from isoexec.ops import table as _resolve
 
     seen: list[object] = []
-    real = _resolve.resolve
+    real = _resolve.OpTable.bind
 
-    def probe(op, **kw):
-        got = real(op, **kw)
+    def probe(self, op, **kw):
+        got = real(self, op, **kw)
         if op != "rope.apply":
             return got
 
@@ -278,7 +280,7 @@ def test_a_positions_only_rope_binding_is_never_handed_the_per_forward_angles(po
             rope.positions_only = True
         return dataclasses.replace(got, fn=rope)
 
-    monkeypatch.setattr(_resolve, "resolve", probe)
+    monkeypatch.setattr(_resolve.OpTable, "bind", probe)
     rows, h = _rows_and_input(seed=5)
     seq = _sequence()
     with _Counter() as c, torch.no_grad():
@@ -304,13 +306,13 @@ def test_a_fused_owner_is_handed_this_rows_own_mrope_layout(monkeypatch):
     equivalent case in ``isoexec/tests/test_qk_rope_stage_cpu.py`` reads the INCUMBENT stage, and
     a mutation that replaced the carrier with ``(None, False)`` left the whole lane green.
     """
-    from isoexec.nn import _resolve
+    from isoexec.ops import table as _resolve
 
     calls: list[dict] = []
-    real = _resolve.resolve
+    real = _resolve.OpTable.bind
 
-    def probe(op, **kw):
-        got = real(op, **kw)
+    def probe(self, op, **kw):
+        got = real(self, op, **kw)
         if op != "norms.qk":
             return got
 
@@ -319,11 +321,11 @@ def test_a_fused_owner_is_handed_this_rows_own_mrope_layout(monkeypatch):
             return q, k
 
         fused.owns = {"norms.qk": got.impl, "rope.apply": got.impl}
-        return dataclasses.replace(got, fn=fused)
+        return dataclasses.replace(got, fn=fused, owns={"norms.qk": got.impl, "rope.apply": got.impl})
 
-    monkeypatch.setattr(_resolve, "resolve", probe)
+    monkeypatch.setattr(_resolve.OpTable, "bind", probe)
     row = F.component(F.spec(mrope=True))
-    row.apply_placement(F.placement(), site=F.SITE)
+    row.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
     assert row.slots.unfilled()["qk_norm"].fill_verb.startswith("nothing does:")
 
     _fill(row, seed=9)

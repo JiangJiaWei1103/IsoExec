@@ -29,14 +29,14 @@ import pytest
 import torch
 from torch import nn
 
-from isoexec.schema import moe_vocabulary, stack_vocabulary, ties_for, torch_dtype
 from isoexec.nn import RMSNorm, inventory, verify_placed
 from isoexec.nn.component import PlacementError
 from isoexec.nn.embed import Embedding
 from isoexec.nn.head import LMHead
 from isoexec.nn.inspect import InventoryError
 from isoexec.nn.moe import BIAS_ROUTING, MoE
-from isoexec.schema import col, expert, replicated, row
+from isoexec.ops.table import OpTable
+from isoexec.schema import col, expert, moe_vocabulary, replicated, row, stack_vocabulary, ties_for, torch_dtype
 from isoexec.sync.weights import DECLARED_SYNCED_BUFFERS
 
 from . import _moe_fixtures as F
@@ -229,7 +229,7 @@ def test_an_engine_head_leaves_its_two_host_shaped_stages_unbound():
     stages wait for the adapter -- and neither is defaulted, because a head that assumed the
     identity would silently run the trainer's stage under the engine's name."""
     head = F.head()
-    head.apply_placement(F.placement(side="engine"), site="lm.head")
+    head.apply_placement(F.placement(side="engine"), site="lm.head", op_table=OpTable(mode="reference"))
     waiting = verify_placed(head)["lm.head"]
     assert set(waiting) == {"lm_head_slice", "log_softmax"}
     assert "engine adapter assigns it" in waiting["lm_head_slice"]
@@ -242,7 +242,7 @@ def test_a_trainer_head_resolves_both_stages_and_records_no_test_provider():
     ordinary resolvable ops. A production trainer that had to install them could only install bare
     callables, which ``OpSlots`` records as ``provider="test"`` in the record a peer reads."""
     head = F.head()
-    head.apply_placement(F.placement(), site="lm.head")
+    head.apply_placement(F.placement(), site="lm.head", op_table=OpTable(mode="reference"))
     assert verify_placed(head)["lm.head"] == {}
     resolved = head.slots.resolved()
     assert set(resolved) == {"head", "lm_head_slice", "log_softmax", "tp_copy"}
@@ -259,7 +259,7 @@ def test_a_trainer_head_refuses_a_log_softmax_that_cannot_take_the_vocab_paralle
     column shard and returning a plausible distribution."""
     head = LMHead(vocab=F.VOCAB, hidden=F.HIDDEN, padded_vocab=F.PADDED_VOCAB)
     with pytest.raises(PlacementError, match=r"no keyword-only seam 'group'"):
-        head.apply_placement(F.placement(tp=4), site="lm.head")
+        head.apply_placement(F.placement(tp=4), site="lm.head", op_table=OpTable(mode="reference"))
 
 
 def test_an_undivisible_vocabulary_is_refused_by_both_ends():
@@ -271,7 +271,7 @@ def test_an_undivisible_vocabulary_is_refused_by_both_ends():
     ]
     for piece in pieces:
         with pytest.raises(PlacementError, match="does not divide tp="):
-            piece.apply_placement(F.placement(tp=4), site="lm.x")
+            piece.apply_placement(F.placement(tp=4), site="lm.x", op_table=OpTable(mode="reference"))
 
 
 def test_a_module_with_parameters_and_no_axes_is_still_refused_under_a_mixture():
@@ -304,9 +304,8 @@ def test_the_router_dtype_this_tier_holds_is_the_one_the_family_declares():
     while the router kept scoring in the old one, and the top-k boundary is a DECISION, so the two
     hosts would route tokens to different experts and agree in the digest that they had not.
     """
-    from isoexec.ops.moe.spec import ROUTER_DTYPE as DECLARED
-
     from isoexec.nn.moe import ROUTER_DTYPE
+    from isoexec.ops.moe.spec import ROUTER_DTYPE as DECLARED
 
     assert ROUTER_DTYPE == DECLARED, (
         f"nn/moe.py holds the router {ROUTER_DTYPE!r} while ops/moe/spec.py declares {DECLARED!r}; "

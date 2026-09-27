@@ -84,9 +84,9 @@ from typing import Any
 import torch
 from torch import nn
 
+from ..core.bindings import BoundOp
 from ..schema import Mlp, Placement, SequenceContext, ShardAxis, col, expert, replicated, row, torch_dtype
-from . import _resolve, _seams
-from ._slots import ResolvedOp
+from . import _seams
 from .component import Component, PlacementError
 
 #: Family policy, not an argument: every expert and shared-expert projection is held bf16.
@@ -355,8 +355,10 @@ class MoE(Component):
         # ``routing`` is both: sorted top-k with a softmax renormalization and sigmoid scores with a
         # no-aux bias are two SELECTION FUNCTIONS, so it chooses the mechanics, and it is a decision
         # the peer must have made the same way, so it is recorded on both stages.
-        self.slots.route_score = _resolve.resolve(
-            "moe.route_score", site=f"{site}.score", inputs={"routing": self.routing},
+        self.slots.route_score = self.bind_op(
+            "moe.route_score",
+            site=f"{site}.score",
+            inputs={"routing": self.routing},
             facts={"routing": self.routing},
         )
         # ``side`` is the mixture's second selecting fact, on this stage and on the two below. An
@@ -365,7 +367,7 @@ class MoE(Component):
         # what each one is and which of the three impl ids moves. It is a fact and not an input: the
         # peer is the OTHER side by construction, so recording it would make every handshake a
         # difference, and what the peer must agree on is the twin class the fold already reads.
-        self.slots.route_select = _resolve.resolve(
+        self.slots.route_select = self.bind_op(
             "moe.route_mechanics",
             site=f"{site}.mechanics",
             inputs={"routing": self.routing, "top_k": self.top_k, "routed_scale": self.routed_scale},
@@ -383,8 +385,8 @@ class MoE(Component):
         # expert fc1 epilogue runs, and on an arch whose expert kernel fuses that epilogue only the
         # kernel knows what to call it (``ops/moe/moe_sm90/integration.ACT``), so the kernel states
         # it and this row's model-side name is what a reference composition records instead. See
-        # ``isoexec.nn._resolve.resolve``.
-        self.slots.expert_mlp = _resolve.resolve(
+        # ``isoexec.ops.table.OpTable.bind``.
+        self.slots.expert_mlp = self.bind_op(
             "moe.expert_mlp",
             site=f"{site}.experts",
             inputs={
@@ -393,17 +395,21 @@ class MoE(Component):
                 "leaf_dtype": placement.leaf_dtype,
             },
         )
-        self.slots.combine = _resolve.resolve(
-            "moe.combine", site=f"{site}.combine", inputs={"top_k": self.top_k},
+        self.slots.combine = self.bind_op(
+            "moe.combine",
+            site=f"{site}.combine",
+            inputs={"top_k": self.top_k},
             facts={"side": placement.side},
         )
         if self.shared is not None:
-            self.slots.shared_expert = _resolve.resolve(
-                "moe.shared_expert", site=f"{site}.shared", inputs={"gated": self.shared_expert_gate},
+            self.slots.shared_expert = self.bind_op(
+                "moe.shared_expert",
+                site=f"{site}.shared",
+                inputs={"gated": self.shared_expert_gate},
                 facts={"side": placement.side},
             )
         else:
-            self.slots.declare_unbound("shared_expert", "nothing does: this row has no shared expert")
+            self.slots.declare_unbound("shared_expert", "nothing does: this row has no shared expert", required=False)
 
         # Placement movement, from the Placement this component receives once.
         seams = self.seams
@@ -496,7 +502,9 @@ class MoE(Component):
         asks, and the same check ``runtimes/parallel.sharded_op_table`` makes of a host table.
         """
         if self.shared is None:
-            self.slots.declare_unbound("shared_row_parallel", "nothing does: this row has no shared expert")
+            self.slots.declare_unbound(
+                "shared_row_parallel", "nothing does: this row has no shared expert", required=False
+            )
             return
         if placement.tp.size == 1:
             # ``owner`` cannot be true here: it needs etp>1 at ep=1, and ``Placement`` refuses that
@@ -506,6 +514,7 @@ class MoE(Component):
             self.slots.declare_unbound(
                 "shared_row_parallel",
                 "nothing does: at tp=1 the shared expert's own kernel owns its whole fc2 contraction",
+                required=False,
             )
             return
         resolved = self.slots.resolved()["shared_expert"]
@@ -592,16 +601,21 @@ class MoE(Component):
             # makes.
             compact_root = owner and n_leaves == 1 and getattr(base.fn, "supports_compact_root", False)
             fn = expert_reduce(
-                inner.fn, etp=etp, group=placement.etp.group, deferred=owner, tp_copy=tp_copy,
+                inner.fn,
+                etp=etp,
+                group=placement.etp.group,
+                deferred=owner,
+                tp_copy=tp_copy,
                 compact_root=compact_root,
             )
-            self.slots.expert_mlp = ResolvedOp(
+            self.slots.expert_mlp = BoundOp(
                 base.op,
                 base.impl,
                 base.version,
                 base.provider,
                 {**inner.inputs, "etp": etp, "fc2_leaves_local": n_leaves},
                 fn,
+                owns=base.owns,
             )
             if owner:
                 # The group the combine now owes both trees over. NOTHING NEW IS RECORDED for the
@@ -614,8 +628,14 @@ class MoE(Component):
                 bound = _seams.bind_seam(
                     combine, site=f"{self.site}.combine", **{SEAM_OWNER_GROUP: placement.etp.group}
                 )
-                self.slots.combine = ResolvedOp(
-                    bound.op, bound.impl, bound.version, bound.provider, {**bound.inputs, "etp": etp}, bound.fn,
+                self.slots.combine = BoundOp(
+                    bound.op,
+                    bound.impl,
+                    bound.version,
+                    bound.provider,
+                    {**bound.inputs, "etp": etp},
+                    bound.fn,
+                    owns=bound.owns,
                 )
         if ep > 1:
             from ..ops.moe.expert_parallel import ep_combine, expert_dispatch
@@ -629,22 +649,24 @@ class MoE(Component):
                 combine=combine.fn,
                 placement=placement,
             )
-            self.slots.expert_mlp = ResolvedOp(
+            self.slots.expert_mlp = BoundOp(
                 base.op,
                 base.impl,
                 base.version,
                 base.provider,
                 {**base.inputs, "ep": ep, "ep_movement": EP_DISPATCH, "dispatch_shard": placement.tp.size},
                 fn,
+                owns=base.owns,
             )
             # The returned rows are already folded, so the combine's remaining job is the shared add.
-            self.slots.combine = ResolvedOp(
+            self.slots.combine = BoundOp(
                 combine.op,
                 combine.impl,
                 combine.version,
                 combine.provider,
                 {**combine.inputs, "ep": ep, "ep_movement": EP_FOLD},
                 ep_combine(combine.fn, ep=ep),
+                owns=combine.owns,
             )
 
     # -- the packed-expert hook (duck-typed; see ops/moe/moe_sm90/packed_experts.py) ---------------

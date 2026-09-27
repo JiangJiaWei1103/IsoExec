@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.checks.execution import per_op_digests
+from isoexec.tests.incumbent.checks import per_op_digests
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.tests.incumbent.trainer_table import trainer_op_table
 from isoexec.runtimes.trainer_installs import PIK_LEAVES, pik_leaves

@@ -15,11 +15,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from isoexec.schema import attention_state_specs
-from isoexec.schema import attention_vocabulary
 from isoexec.nn import Component, RMSNorm, inventory
 from isoexec.nn.inspect import InventoryError
-from isoexec.schema import replicated
+from isoexec.schema import attention_state_specs, attention_vocabulary, replicated
 
 from . import _fixtures as F
 

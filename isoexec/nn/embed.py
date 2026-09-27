@@ -27,9 +27,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from ..core.bindings import BoundOp
 from ..schema import Placement, ShardAxis, col, torch_dtype
-from . import _resolve
-from ._slots import ResolvedOp
 from .component import Component, PlacementError
 
 #: Family policy, not an argument: the embedding table is held bf16 on both sides.
@@ -85,7 +84,7 @@ class Embedding(Component):
                 f"{self.site}: the padded vocabulary {self.vocab} does not divide tp={tp}; the vocab-parallel "
                 f"select maps a token id to its owner by integer division and needs equal shards"
             )
-        base = _resolve.resolve("embed.lookup", site=f"{self.site}.lookup", inputs={"tp": tp})
+        base = self.bind_op("embed.lookup", site=f"{self.site}.lookup", inputs={"tp": tp})
         if tp == 1:
             self.slots.lookup = base
             return
@@ -94,13 +93,14 @@ class Embedding(Component):
         # The registered impl id is PRESERVED: the gather-and-select computes the same bits the
         # single-rank lookup does, so an id of its own would digest as a different op against a peer
         # that only differs in degree. What changed is the movement, and it is recorded as an input.
-        self.slots.lookup = ResolvedOp(
+        self.slots.lookup = BoundOp(
             base.op,
             base.impl,
             base.version,
             base.provider,
             {**base.inputs, "vocab_parallel": VOCAB_PARALLEL},
             make_vocab_parallel_embed(base.fn, placement),
+            owns=base.owns,
         )
 
     # -- forward ----------------------------------------------------------------------------------

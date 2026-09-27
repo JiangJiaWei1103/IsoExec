@@ -1,46 +1,28 @@
-"""The CUTLASS requirement applies to deployments that actually run ``F.rms_norm``."""
-
+"""Compiler admission reads the bindings that will actually execute."""
 import pytest
-
 from isoexec.checks import Refusal, toolchain
+from isoexec.checks.execution import Record
 
 
-class _Table:
-    def __init__(self, impls):
-        self._impls = impls
-
-    def op_ids(self):
-        return list(self._impls)
-
-    def __getitem__(self, op):
-        return type("B", (), {"impl_id": self._impls[op]})()
+def _record(impl):
+    return Record("layer.norm", "norms.rms.final", impl, 1, "ops.norms", {})
 
 
-def _patch_table(monkeypatch, impls):
-    import isoexec.tests.incumbent.trainer_table as tt
-    monkeypatch.setattr(tt, "trainer_op_table", lambda cfg: _Table(impls))
+def test_only_fused_norms_do_not_require_the_eager_compiler(monkeypatch):
+    monkeypatch.setattr(toolchain.metadata, "version", lambda package: "4.6.2")
+    records = [_record("sm90_rms_v1")]
+    assert toolchain._selects_an_eager_norm(records) is False
+    toolchain.require_native_rmsnorm_toolchain(records)
 
 
-def test_a_model_with_only_fused_norms_does_not_need_the_pin(monkeypatch):
-    """The 35B's shape: five norm sites, every one a fused sm90 recipe."""
-    _patch_table(monkeypatch, {
-        "norms.rms.pre_attn": "sm90_rms_v1", "norms.rms.pre_mlp": "sm90_rms_v1",
-        "norms.rms.final": "sm90_rms_v1", "norms.qk": "sm90_qk_norm_rope_v1",
-        "norms.gated_out": "sm90_gated_v1",
-    })
-    assert toolchain._selects_an_eager_norm(object()) is False
-    toolchain.require_native_rmsnorm_toolchain(object())  # must not raise, whatever is installed
+@pytest.mark.parametrize("impl", sorted(toolchain.EAGER_NORM_IMPLS))
+def test_any_actual_eager_norm_requires_the_qualified_compiler(monkeypatch, impl):
+    monkeypatch.setattr(toolchain.metadata, "version", lambda package: "4.6.2")
+    records = [_record("sm90_rms_v1"), _record(impl)]
+    assert toolchain._selects_an_eager_norm(records) is True
+    with pytest.raises(Refusal, match="requires 4.5.2"):
+        toolchain.require_native_rmsnorm_toolchain(records)
 
 
-@pytest.mark.parametrize("eager_impl", ["eager_torch_rms", "eager_zero_centered", "eager"])
-def test_a_model_that_binds_any_eager_norm_still_needs_the_pin(monkeypatch, eager_impl):
-    _patch_table(monkeypatch, {"norms.rms.final": "sm90_rms_v1", "norms.qk": eager_impl})
-    assert toolchain._selects_an_eager_norm(object()) is True
-
-
-def test_an_unanswerable_resolution_keeps_the_requirement(monkeypatch):
-    """``None`` is not ``False``: guessing wrong costs a silent rounding difference."""
-    import isoexec.tests.incumbent.trainer_table as tt
-    monkeypatch.setattr(tt, "trainer_op_table", lambda cfg: (_ for _ in ()).throw(RuntimeError("no")))
-    assert toolchain._selects_an_eager_norm(object()) is None
+def test_unknown_selection_keeps_requirement():
     assert toolchain._selects_an_eager_norm(None) is None

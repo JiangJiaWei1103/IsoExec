@@ -26,7 +26,7 @@ from isoexec.tests.incumbent import (  # noqa: E402
     MoE,
     build_unified_model,
 )
-from isoexec.ops.reference import reference_table  # noqa: E402
+from isoexec.tests.incumbent.bindings import reference_table  # noqa: E402
 from isoexec.schema import (  # noqa: E402
     sub_tensor_table,
     torch_dtype,

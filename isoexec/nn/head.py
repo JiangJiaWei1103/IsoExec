@@ -23,7 +23,7 @@ engine the selected rows are the sampler's and the group is the engine's own, so
 :class:`~isoexec.nn._slots.Unbound` for the adapter. On a TRAINER the row selection is every row --
 a fact about the side, not the host -- and the normalizer needs only ``Placement.tp.group``, so
 both are ordinary resolvable ops, resolved here through the same public
-:func:`~isoexec.nn.resolve` every other stateless stage goes through. Leaving them unbound on a
+:func:`~isoexec.ops.table.OpTable.bind` every other stateless stage goes through. Leaving them unbound on a
 trainer instead cost nothing in the numbers and everything in the record: a production trainer has
 only bare callables to install there, ``OpSlots`` records those as ``provider="test"``, and every
 trainer in the fleet then reported two ``test`` providers at its own head.
@@ -50,7 +50,7 @@ import torch
 from torch import nn
 
 from ..schema import Placement, ShardAxis, col, torch_dtype
-from . import _resolve, _seams
+from . import _seams
 from .component import Component, PlacementError
 
 #: Family policy, not an argument: the head is held bf16, tied or not.
@@ -157,7 +157,7 @@ class LMHead(Component):
         # dx and no one else sums them. Under SP the same seam's forward is the token all-gather,
         # because the head reads the full stream.
         self.slots.tp_copy = self.seams.tp_copy()
-        self.slots.head = _resolve.resolve(
+        self.slots.head = self.bind_op(
             "logprobs.head", site=f"{self.site}.head", inputs={"tp": tp, "boundary_out_dtype": "fp32"}
         )
         # The two remaining stages, by side. See "Which side owes them" in the module docstring.
@@ -194,8 +194,8 @@ class LMHead(Component):
         normalizing over a fraction of the vocabulary.
         """
         site = self.site
-        self.slots.lm_head_slice = _resolve.resolve("logprobs.lm_head_slice", site=f"{site}.lm_head_slice")
-        log_softmax = _resolve.resolve("logprobs.log_softmax", site=f"{site}.log_softmax")
+        self.slots.lm_head_slice = self.bind_op("logprobs.lm_head_slice", site=f"{site}.lm_head_slice")
+        log_softmax = self.bind_op("logprobs.log_softmax", site=f"{site}.log_softmax")
         if placement.tp.size > 1:
             log_softmax = _seams.bind_seam(log_softmax, site=f"{site}.log_softmax", **{SEAM_GROUP: placement.tp.group})
         self.slots.log_softmax = log_softmax

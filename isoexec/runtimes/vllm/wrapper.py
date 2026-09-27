@@ -53,7 +53,7 @@ from ..engine_surface import (
     engine_surface,
 )
 from .loader import LOAD_FORMAT
-from .registration import COMPONENT_MODEL_KEY, component_model_folder
+from .registration import component_model_folder
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -485,18 +485,18 @@ ENGINE_PROVIDER = "runtimes.vllm"
 
 
 def engine_resolution(op: str, impl: str, fn, *, inputs=None, owns=None):
-    """One binding of THIS host as a :class:`~isoexec.nn._slots.ResolvedOp`."""
+    """One binding of THIS host as a :class:`~isoexec.core.bindings.BoundOp`."""
     return _engine_resolution(op, impl, fn, inputs=inputs, owns=owns, provider=ENGINE_PROVIDER)
 
 
-def gdn_core_resolution(site: str, fn):
+def gdn_core_resolution(site: str, fn, *, table):
     """This host's state-bearing ``gdn.core``, NAMED by the kernel package the arch selected."""
-    return _gdn_core_resolution(site, fn, provider=ENGINE_PROVIDER)
+    return _gdn_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
-def mla_core_resolution(site: str, fn):
+def mla_core_resolution(site: str, fn, *, table):
     """This host's cache-bearing ``attention.core.mla``, NAMED by the family facade."""
-    return _mla_core_resolution(site, fn, provider=ENGINE_PROVIDER)
+    return _mla_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
 # GDN state ownership and engine cache metadata.
@@ -984,8 +984,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
 
     def _pp_axis(self) -> Axis:
         """The pipeline axis from vLLM's RESOLVED PP group (not from the request): size 1 when vLLM
-        built no pipeline. The group handle is carried for the report only -- this host never
-        communicates on it; vLLM's worker moves the stream between stages."""
+        built no pipeline. Admission uses the group to collect execution metadata
+        across stages; vLLM's worker moves activation streams between stages."""
         size = int(self.vllm_config.parallel_config.pipeline_parallel_size)
         if size == 1:
             return Axis(1, 0, None)
@@ -1112,7 +1112,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
                     prefix=f'{ns}.mixer.core')
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                row.attach_core(mla_core_resolution(f"{ns}.mixer", stage(attn)))
+                row.attach_core(mla_core_resolution(f"{ns}.mixer", stage(attn), table=row.block.mixer._op_table))
                 n_mla += 1
             elif row.kind == ATTN:
                 pk = project_attention_kv(self.cfg, index, records[index][0], tp=self.tp_size)
@@ -1155,7 +1155,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 )
                 self.state_layers.append(st)
                 self.state_binding.bind(ns, st)
-                row.attach_core(gdn_core_resolution(f"{ns}.mixer", _gdn_core_stage_fn(st)))
+                row.attach_core(gdn_core_resolution(f"{ns}.mixer", _gdn_core_stage_fn(st), table=row.block.mixer._op_table))
                 n_gdn += 1
         self._bind_head_stages()
         held = self.stage_rows.rows if self.stage_rows is not None else range(n_decoder(self.cfg))
@@ -1230,6 +1230,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
             state_for(
                 host="vllm",
                 **self.surface.composition(),
+                placement=self.placement,
                 precision=precision_for(self.cfg, variant),
                 scoring="contracted",
                 score_temperature=self.run_config.score_temperature,

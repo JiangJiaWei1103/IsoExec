@@ -68,9 +68,12 @@ to be capable of reporting "equal", and the difference it reports is not an arti
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pytest
 
 from isoexec.nn import Attention, Component, LatentAttention, PlacementError, place, resolved_ops
+from isoexec.ops.table import OpTable
 from isoexec.schema import Axis, Placement
 
 from . import _fixtures as F
@@ -107,7 +110,7 @@ def placement(cp: int, *, tp: int = 1, side: str = "trainer") -> Placement:
 
 def _placed_attention(cp: int, *, side: str = "trainer") -> Attention:
     module = F.component(F.spec())
-    place(module, placement(cp, side=side), prefix=F.SITE)
+    place(module, placement(cp, side=side), prefix=F.SITE, op_table=OpTable(mode="reference"))
     return module
 
 
@@ -178,7 +181,7 @@ def test_a_kind_that_states_no_form_still_refuses_a_context_parallel_placement_b
     """
     module = {"gdn": GF.component(GF.spec()), "moe": MF.component(MF.spec())}[kind]
     with pytest.raises(PlacementError, match="context parallelism") as exc:
-        place(module, placement(cp=2), prefix=F.SITE)
+        place(module, placement(cp=2), prefix=F.SITE, op_table=OpTable(mode="reference"))
     message = str(exc.value)
     assert F.SITE in message, "a refusal at placement names the site the composition would run at"
     assert "cp=1" in message, "and says what to do instead"
@@ -205,7 +208,7 @@ def test_the_refusal_is_the_contract_s_and_not_each_kind_s_to_remember():
     """
 
     class Novel(Component):
-        SLOT_OPS = {"mm": "mm"}
+        SLOT_OPS: ClassVar[dict] = {"mm": "mm"}
         SLOTS = ("mm",)
 
         def facts(self):
@@ -216,7 +219,7 @@ def test_the_refusal_is_the_contract_s_and_not_each_kind_s_to_remember():
 
     assert Novel.CONTEXT_PARALLEL is None
     with pytest.raises(PlacementError, match="states no context-parallel form"):
-        place(Novel(), placement(cp=2), prefix=F.SITE)
+        place(Novel(), placement(cp=2), prefix=F.SITE, op_table=OpTable(mode="reference"))
 
 
 def test_a_kind_that_states_a_form_is_placed_rather_than_refused():
@@ -224,7 +227,7 @@ def test_a_kind_that_states_a_form_is_placed_rather_than_refused():
     that built the ``cp_gather`` seam turned it on by stating the form it built."""
 
     class WithForm(Component):
-        SLOT_OPS: dict = {}
+        SLOT_OPS: ClassVar[dict] = {}
         SLOTS: tuple = ()
         CONTEXT_PARALLEL = "gathers the full sequence and keeps this rank's rows"
 
@@ -235,7 +238,7 @@ def test_a_kind_that_states_a_form_is_placed_rather_than_refused():
             self.saw_cp = placement.cp.size
 
     module = WithForm()
-    place(module, placement(cp=2), prefix=F.SITE)
+    place(module, placement(cp=2), prefix=F.SITE, op_table=OpTable(mode="reference"))
     assert module.saw_cp == 2
 
 

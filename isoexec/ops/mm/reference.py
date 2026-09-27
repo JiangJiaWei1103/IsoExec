@@ -3,7 +3,7 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
 and no runtime import. It is NOT bitwise with the kernel beside it (``ops/mm/trainer.py``) and must never be able
 to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what ``isoexec.nn.resolve`` answers with off an accelerator.
+gate compare against, and what an explicit reference OpTable binds.
 
 ``mm:eager`` accumulates in fp32 over the WHOLE K and rounds ONCE, at the end. That is a different
 function from ``collectives.row_parallel``, which folds a fixed leaf tree with a round at every leaf
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -28,10 +28,10 @@ def ref_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return (x.to(torch.float32) @ w.to(torch.float32).t()).to(x.dtype)
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``."""
+def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``."""
     del plan  # ``mm`` has one reference and no leaf plan: one fp32 accumulation over the whole K
-    return {"mm": ReferenceBinding(ref_mm, "ref.mm")}
+    return {"mm": BoundOp("mm", "ref.mm", None, "ops.reference", fn=ref_mm)}
 
 
 __all__ = [

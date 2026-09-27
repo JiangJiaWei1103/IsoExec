@@ -36,8 +36,8 @@ from dataclasses import dataclass, field
 import torch
 from torch import nn
 
+from ..core.bindings import BoundOp
 from ..schema import TORCH_DTYPES, LogicalTensor, Placement, ShardAxis, TieDecl
-from ._slots import ResolvedOp
 from .component import Component, PlacementError
 from .unexecuted import is_unexecuted_subtree
 
@@ -211,15 +211,15 @@ def inventory(model: nn.Module, *, prefix: str = "") -> Inventory:
     return Inventory(tensors=tensors, buffers=buffers, ties=ties, aliases=aliases)
 
 
-def resolved_ops(model: nn.Module) -> dict[str, dict[str, ResolvedOp]]:
-    """``{site: {slot: ResolvedOp}}`` for every placed component of ``model``.
+def resolved_ops(model: nn.Module) -> dict[str, dict[str, BoundOp]]:
+    """``{site: {slot: BoundOp}}`` for every placed component of ``model``.
 
     What the hand-maintained ``describe()`` methods were for, and it cannot drift from what executes
     because it reads the slots the forward reads. A component ``apply_placement`` never reached is
     refused by its module path rather than skipped: a silently absent site is a site whose ops nobody
     compared. The one subtree that IS absent is the unexecuted one, which ``place`` never resolved.
     """
-    out: dict[str, dict[str, ResolvedOp]] = {}
+    out: dict[str, dict[str, BoundOp]] = {}
     for path, module in executed_modules(model):
         if not isinstance(module, Component):
             continue
@@ -232,7 +232,7 @@ def resolved_ops(model: nn.Module) -> dict[str, dict[str, ResolvedOp]]:
     return out
 
 
-def place(model: nn.Module, placement: Placement, *, prefix: str = "") -> tuple[str, ...]:
+def place(model: nn.Module, placement: Placement, *, prefix: str = "", op_table=None) -> tuple[str, ...]:
     """Resolve every component of ``model`` for ``placement``. Returns the sites placed, in order.
 
     The ONE tree walk the design gives ``apply_placement`` -- four lines that were being written by
@@ -271,19 +271,26 @@ def place(model: nn.Module, placement: Placement, *, prefix: str = "") -> tuple[
             f"be empty. Pass prefix= the FQN this subtree occupies in the model (the path "
             f"named_modules() would give it), so that every refusal it raises names where it is."
         )
+    if op_table is None:
+        from ..ops.table import OpTable
+
+        op_table = OpTable()
     placed: list[str] = []
     for path, module, executed in _split_walk(model, prefix=prefix):
         if not executed:
             _narrow_held(module, placement, prefix=path)
             continue
         if isinstance(module, Component):
-            module.apply_placement(placement, site=path)
+            module.apply_placement(placement, site=path, op_table=op_table)
             placed.append(path)
     return tuple(placed)
 
 
-def verify_placed(model: nn.Module) -> dict[str, dict[str, str]]:
+def verify_placed(model: nn.Module, *, required_only: bool = False) -> dict[str, dict[str, str]]:
     """``{site: {slot: the verb that fills it}}`` -- the slots still waiting, per placed component.
+
+    With ``required_only=True``, omit configuration-absent or fused-away slots
+    using their explicit required flag, independent of diagnostic prose.
 
     An empty inner mapping means the component is fully installed. A site with entries is not
     necessarily wrong: an engine's ``core`` waits for ``attach_core``, an ungated row's ``gate`` waits
@@ -299,7 +306,9 @@ def verify_placed(model: nn.Module) -> dict[str, dict[str, str]]:
             continue
         if module.site is None:
             raise InventoryError(f"{path or '<root>'}: {type(module).__name__} was never placed")
-        out[module.site] = {slot: u.fill_verb for slot, u in module.slots.unfilled().items()}
+        out[module.site] = {
+            slot: u.fill_verb for slot, u in module.slots.unfilled().items() if u.required or not required_only
+        }
     return out
 
 

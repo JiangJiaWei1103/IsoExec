@@ -3,7 +3,7 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
 and no runtime import. It is NOT bitwise with the kernel beside it (``ops/embed/eager.py``) and must never be able
 to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what ``isoexec.nn.resolve`` answers with off an accelerator.
+gate compare against, and what an explicit reference OpTable binds.
 
 ``F.embedding`` on the logical ``lm.embed.weight`` sub-tensor. Under TP the host's ``shard()``
 replaces it with the vocab-parallel gather plus a ``collectives.tree_all_reduce`` of the masked
@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -28,10 +28,10 @@ def ref_embed_lookup(ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return F.embedding(ids, w)
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``."""
+def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``."""
     del plan
-    return {"embed.lookup": ReferenceBinding(ref_embed_lookup, "ref.embedding")}
+    return {"embed.lookup": BoundOp("embed.lookup", "ref.embedding", None, "ops.reference", fn=ref_embed_lookup)}
 
 
 __all__ = [

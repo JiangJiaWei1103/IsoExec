@@ -19,11 +19,10 @@ import itertools
 import pytest
 import torch
 
-from isoexec.schema import make_sequence_context
-from isoexec.schema import dense_vocabulary
 from isoexec.nn import inventory
 from isoexec.nn.mlp import MLP
-from isoexec.schema import col, row
+from isoexec.ops.table import OpTable
+from isoexec.schema import col, dense_vocabulary, make_sequence_context, row
 
 from . import _gdn_fixtures as F
 
@@ -44,7 +43,7 @@ def _sequence(cu):
 
 def _run(spec, *, seed, cu=CU_SEQLENS, scales=None, weight_scale=1.0, x_scale=1.0, nan_at=None):
     left, right = F.mlp_incumbent(spec, device="cpu"), F.mlp_component(spec, device="cpu")
-    right.apply_placement(F.placement(), site=F.MLP_SITE)
+    right.apply_placement(F.placement(), site=F.MLP_SITE, op_table=OpTable(mode="reference"))
     F.mirror_weights(left, right, seed=seed, scales=scales, default=weight_scale)
     gen = torch.Generator().manual_seed(seed + 1)
     x = (torch.randn(cu[-1], F.HIDDEN, generator=gen, dtype=torch.float32) * x_scale).to(torch.bfloat16)
@@ -155,7 +154,7 @@ def test_the_parity_oracle_is_not_comparing_a_module_against_itself():
     left, right = F.mlp_incumbent(spec), F.mlp_component(spec)
     assert type(left) is not type(right)
     assert hasattr(left, "ops") and not hasattr(right, "ops")  # a table on one side, slots on the other
-    right.apply_placement(F.placement(), site=F.MLP_SITE)
+    right.apply_placement(F.placement(), site=F.MLP_SITE, op_table=OpTable(mode="reference"))
     assert set(right.slots.resolved()) == {"mm", "act", "row_parallel", "tp_copy"}
     # fc2 runs the leaf tree, NOT mm: the fallback that conflated them is the 41.4% disagreement.
     assert right.slots.resolved()["row_parallel"].op == "collectives.row_parallel"

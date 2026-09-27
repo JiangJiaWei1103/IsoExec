@@ -135,24 +135,18 @@ def test_mlp_act_eager_is_NOT_the_reference_and_the_gap_is_real(inputs):
     assert _differing(got, want) > got.numel() // 100
 
 
-def test_the_reference_arm_has_no_swish_gate_so_it_cannot_prove_eager_swish(inputs):
-    """``ops/reference.py`` binds ONE ``attention.gate`` and it is the sigmoid.
-
-    Qwen3.6-27B declares ``output_gate_type: "swish"`` and the accelerator arm selects
-    ``attention.gate:eager_swish`` for it (``checks/tests/test_fleet_resolution_cpu.py`` pins that
-    map). On a non-accelerator host the same component resolves ``ref.sigmoid_gate``, because the
-    reference table states no swish and the gate fact does not select there -- so a CPU proof
-    written against the reference agrees with itself about a function the checkpoint does not run.
-
-    That is asserted here, at the op tier where the missing binding actually is, rather than only
-    noted in the 27B folder's docstring: the two functions differ on nearly every element, so the
-    substitution is not a last-bit matter, and if somebody adds the swish reference this case fails
-    and the 27B's coverage claim gets revisited on purpose.
-    """
+def test_the_swish_reference_matches_eager_swish_and_differs_from_sigmoid(inputs):
+    """Explicit swish selection covers the production eager schedule on these operands."""
     from isoexec.ops.attention.attention_gate import attention_gate_swish
-    from isoexec.ops.attention.reference import bindings, ref_attention_gate
+    from isoexec.ops.attention.reference import bindings, ref_attention_gate_swish
+    from isoexec.ops.reference import ReferencePlan
 
-    assert bindings(plan=None)["attention.gate"].fn is ref_attention_gate
-    swish, sigmoid = attention_gate_swish(inputs["x"], inputs["y"]), ref_attention_gate(inputs["x"], inputs["y"])
+    plan = ReferencePlan(selectors={"attention.gate": {"gate": "swish"}})
+    selected = bindings(plan)["attention.gate"]
+    assert selected.fn is ref_attention_gate_swish
+    swish = selected.fn(inputs["x"], inputs["y"])
+    eager = attention_gate_swish(inputs["x"], inputs["y"])
+    sigmoid = bindings(ReferencePlan())["attention.gate"].fn(inputs["x"], inputs["y"])
+    assert _same_bits(swish, eager)
     assert not _same_bits(swish, sigmoid)
     assert _differing(swish, sigmoid) > (swish.numel() * 9) // 10

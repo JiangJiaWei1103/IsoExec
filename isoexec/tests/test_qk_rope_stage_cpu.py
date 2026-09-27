@@ -13,11 +13,11 @@ import dataclasses
 import pytest
 import torch
 
-from isoexec.core.bindings import OpBinding, OpTable, UnboundOpError
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable, UnboundOpError
 from isoexec.schema import make_sequence_context
 from isoexec.ops.attention.reference import ref_rope_apply
 from isoexec.ops.norms.reference import ref_qk_norm_zero_centered
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.tests.incumbent.rope import qk_rope_stage, resolve_rope
 from isoexec.schema import Attn
 

@@ -37,7 +37,7 @@ _CLASS_BY_CAPS = {
 
 
 #: ``additional_config["isoexec"][...]``: the model folder this engine builds its model from (e.g.
-#: ``"isoexec.models.qwen3_5_35b_experimental"``). Absent is REFUSED at install
+#: ``"isoexec.models.qwen3_5_35b_a3b"``). Absent is REFUSED at install
 #: it is ROUTED from the checkpoint (``models.component_folder_for``) and this key only has to
 #: agree: there is no second model tier behind it.
 #:

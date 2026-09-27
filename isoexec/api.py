@@ -257,7 +257,7 @@ def _build_eager(
     leaves = pik_leaves()
     if placement.leaves != leaves:
         raise ApiError(
-            f"api.build(host='eager') with leaves={placement.leaves}: the trainer OpTable pins "
+            f"api.build(host='eager') with leaves={placement.leaves}: the installed trainer kernels use "
             f"leaves={leaves} on collectives.row_parallel and collectives.tree_all_reduce "
             "(the ReductionPlan ISOEXEC_PIK_LEAVES builds), and the manifest compares that pin by value."
         )
@@ -297,9 +297,8 @@ def _build_megatron(
     """The mcore stage module. ``topo`` defaults to ``HostTopology.from_placement(placement)`` and
     ``pg_collection`` to ``placement.host_groups`` -- the two inputs the sixteen-parameter
     constructor made the caller derive twice, once for the Placement and once for the host."""
-    from .runtimes.megatron.host import _build_megatron_host_model
-
     _require_component_model("megatron", component_model)
+    from .runtimes.megatron.host import _build_megatron_host_model
     if pg_collection is None:
         pg_collection = placement.host_groups
     return _build_megatron_host_model(

@@ -121,11 +121,11 @@ ENGINE_PROVIDER = "runtimes.sglang"
 
 
 def engine_resolution(op: str, impl: str, fn, *, inputs=None, owns=None):
-    """One binding of THIS host as a :class:`~isoexec.nn._slots.ResolvedOp`."""
+    """One binding of THIS host as a :class:`~isoexec.core.bindings.BoundOp`."""
     return _engine_resolution(op, impl, fn, inputs=inputs, owns=owns, provider=ENGINE_PROVIDER)
 
 
-def gdn_core_resolution(site: str, fn):
+def gdn_core_resolution(site: str, fn, *, table):
     """This host's state-bearing ``gdn.core``, NAMED by the kernel package the arch selected.
 
     The identity is asked of the family facade and never spelled here; see ``engine_ops`` for the
@@ -135,12 +135,12 @@ def gdn_core_resolution(site: str, fn):
     paged conv window in kernel, and what it must not do is name a different convolution from the
     one the peer ran standalone.
     """
-    return _gdn_core_resolution(site, fn, provider=ENGINE_PROVIDER)
+    return _gdn_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
-def mla_core_resolution(site: str, fn):
+def mla_core_resolution(site: str, fn, *, table):
     """This host's cache-bearing ``attention.core.mla``, NAMED by the family facade."""
-    return _mla_core_resolution(site, fn, provider=ENGINE_PROVIDER)
+    return _mla_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
 # ======================================================================================================
@@ -594,7 +594,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
                 self.state_layers.append(st)
                 self.state_binding.bind(ns, st)
                 row.attach_core(
-                    gdn_core_resolution(f"{ns}.mixer", _gdn_core_stage_fn(st, lambda: self._require_facts()))
+                    gdn_core_resolution(f"{ns}.mixer", _gdn_core_stage_fn(st, lambda: self._require_facts()), table=row.block.mixer._op_table)
                 )
                 n_gdn += 1
         self._bind_head_stages()
@@ -704,15 +704,12 @@ class UnifiedModelSGLangWrapper(nn.Module):
         from ...models import precision_for
 
         variant = self.run_config.precision_variant
-        # The two forms of `state_for`, one per model tier: a composition READ off an assembled
-        # OpTable, or one read off the placed tree beside the snapshot taken before it was placed.
-        # They fold to the same records and therefore to the same execution digest; what differs is
-        # where the composition was read, and a call that named both would describe two models.
         attach(
             self,
             state_for(
                 host="sglang",
                 **self.surface.composition(),
+                placement=self.placement,
                 precision=precision_for(self.cfg, variant),
                 scoring="contracted",
                 score_temperature=self.run_config.score_temperature,

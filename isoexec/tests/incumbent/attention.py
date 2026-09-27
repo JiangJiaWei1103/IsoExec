@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 
 from isoexec.schema import Attn, ModelConfig, SequenceContext
-from isoexec.core.bindings import TP_COPY, OpTable, identity, require
+from isoexec.tests.incumbent.bindings import TP_COPY, OpTable, identity, require
 from .linear import row_parallel_fn, split_columns
 from .norms import check_convention
 from .rope import qk_rope_stage, resolve_rope

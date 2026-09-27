@@ -37,43 +37,25 @@ _RMSNORM_CUTLASS_VERSION = "4.5.2"
 EAGER_NORM_IMPLS = frozenset({"eager_torch_rms", "eager_zero_centered", "eager"})
 
 
-def _selects_an_eager_norm(cfg) -> bool | None:
-    """Does this model bind an eager (``F.rms_norm``) norm anywhere? ``None`` when unknowable.
-
-    ``None`` is not ``False``: a caller that cannot answer must keep the requirement, because the
-    cost of guessing wrong is a silent rounding difference, not a crash.
-    """
-    if cfg is None:
+def _selects_an_eager_norm(records) -> bool | None:
+    """Inspect actual import-light bindings before admitting model execution."""
+    if records is None:
         return None
-    try:
-        from ..tests.incumbent.trainer_table import trainer_op_table
-
-        table = trainer_op_table(cfg)
-        return any(table[op].impl_id in EAGER_NORM_IMPLS
-                   for op in table.op_ids() if op.startswith("norms"))
-    except BaseException:  # noqa: BLE001 -- an unanswerable question keeps the requirement
-        return None
+    return any(record.op.startswith("norms.") and record.impl in EAGER_NORM_IMPLS for record in records)
 
 
-def require_native_rmsnorm_toolchain(cfg=None) -> None:
+def require_native_rmsnorm_toolchain(records=None) -> None:
     """Keep the eager RMSNorm oracle on the compiler its fused twin was certified against.
 
     CUTLASS 4.6.2 changes PyTorch's vendored quack reduction rounding at width
     128. Equal versions on both peers cannot detect this: the engine's Triton
-    twin still implements the 4.5.2 reduction. Refuse before installing kernels.
+    twin still implements the 4.5.2 reduction. Refuse before executing kernels.
 
-    SCOPED TO DEPLOYMENTS THAT ACTUALLY RUN IT. The requirement is about ``F.rms_norm``, so a model
-    whose every norm site resolves to a fused sm90 recipe never executes the reduction this pins --
-    Qwen3.5-35B-A3B binds ``sm90_rms_v1``, ``sm90_qk_norm_rope_v1`` and ``sm90_gated_v1`` at all five
-    of its norm sites. Refusing that deployment blocks a run over a library it does not call, which
-    is what an unconditional check did: SkyRL pins ``nvidia-cutlass-dsl==4.6.2`` for an unrelated
-    megatron/flash-attn import, and a production run died on it four minutes in.
-
-    It is scoping, NOT relaxing. ``cfg=None`` keeps the requirement, an unanswerable resolution keeps
-    it, and any model that binds an eager norm at any site keeps it -- the width the sm90 recipe
-    cannot serve is exactly the width that falls back to the reduction in question.
+    Admission runs after import-light callable selection and before execution.
+    Only actual bound eager norms require this compiler. With no records supplied,
+    selection is unknown and the requirement remains in force.
     """
-    if _selects_an_eager_norm(cfg) is False:
+    if _selects_an_eager_norm(records) is False:
         return
     package = "nvidia-cutlass-dsl"
     try:

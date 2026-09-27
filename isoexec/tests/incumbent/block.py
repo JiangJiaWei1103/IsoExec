@@ -24,7 +24,7 @@ from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import Attn, MLA, ModelConfig, Row, SequenceContext
 from isoexec.schema import Mlp as MlpSpec
 from .attention import Attention
-from isoexec.core.bindings import OpTable, require
+from isoexec.tests.incumbent.bindings import OpTable, require
 from .gdn import GDN
 from .mlp import Mlp
 from .moe.layer import MoE

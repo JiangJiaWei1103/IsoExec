@@ -114,29 +114,6 @@ def gdn_native_conv(x, weight, bias, *, cu_seqlens, activation="silu"):
 IMPL = "sm90_cuda_v1"
 
 
-def bind(entries: dict, cfg=None) -> None:
-    """Retag ``conv.short`` IN PLACE (call through ``ops/_dispatch``); the callable is unchanged --
-    it resolves the conv :func:`install` rebound.
-
-    ``conv.short`` occurs two ways and both are retagged: standalone, as the trainer binds it, and
-    as a value inside the engine's ``gdn.core.owns``, where the fused core computes the conv rather
-    than calling it. They are the same op id naming the same kernel, so the seam rewrites both.
-
-    THE TREE PATH IS ``ops/gdn/resolve.py``. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
-    from ....core.bindings import OpBinding
-
-    for op_id, b in list(entries.items()):
-        owned = {k: (IMPL if k == "conv.short" else v) for k, v in b.owns.items()}
-        if op_id == "conv.short":
-            entries[op_id] = OpBinding(b.fn, IMPL, owns=owned, pins=dict(b.pins or {}))
-        elif owned != dict(b.owns):
-            entries[op_id] = OpBinding(b.fn, b.impl_id, owns=owned, pins=dict(b.pins or {}))
-
-
 def install() -> bool:
     """Rebind IsoExec's conv call sites to the SM90 kernels. Idempotent; returns True once active."""
     if _INSTALLED:

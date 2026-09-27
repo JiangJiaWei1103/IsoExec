@@ -38,8 +38,8 @@ from typing import Any, Mapping
 import torch
 import torch.nn as nn
 
-from isoexec.core.bindings import ALL_GATHER, CP_GATHER, MM, ROW_PARALLEL, TP_COPY, TREE_ALL_REDUCE
-from isoexec.core.bindings import OpTable
+from isoexec.tests.incumbent.bindings import ROW_PARALLEL
+from isoexec.tests.incumbent.bindings import OpTable
 from isoexec.runtimes.parallel import (
     LocalSpec,
     ShardError,
@@ -66,7 +66,6 @@ from isoexec.schema import (
     DialectMap,
     ModelConfig,
     Placement,
-    layer_ns,
     sub_tensor_table,
 )
 from isoexec.tests.incumbent import Attention, GDN, MoE, Stack

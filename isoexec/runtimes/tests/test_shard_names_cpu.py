@@ -13,13 +13,13 @@ import pytest
 import torch
 
 from isoexec.tests.incumbent import build_unified_model
-from isoexec.core.bindings import (
+from isoexec.tests.incumbent.bindings import (
     OpBinding,
     OpTable,
     identity,
 )
 from isoexec.core.bindings import MM, ROW_PARALLEL
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.models.qwen3_5_35b_a3b import (
     sub_tensor_table,
     tiny_configs,

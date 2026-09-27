@@ -1,121 +1,32 @@
-"""Which KERNEL serves an op id on the live arch, asked of the family that owns the op id.
+"""Family-owned production implementation resolution.
 
-This is the accelerator half of ``isoexec.nn``'s one resolution call. ``nn/_resolve.py`` answers for
-a NON-accelerator host out of ``ops/reference.py``; on an arch that has proven kernels it asks
-here, and the family answers with the implementation it actually selected.
-
-Four properties, and each one is a defect this tier has already paid for.
-
-**Arch selection happens at the CALL, never at import.** Every entry point below reaches
-``ops/_dispatch.selected`` through a function call, and the family modules it imports are imported
-inside :func:`resolve`. Importing ``isoexec.ops.norms`` -- or its ``spec.py``, or this module --
-selects nothing, loads no kernel and touches no device, which is what keeps the vLLM plugin path and
-pre-instance cache planning import-light (``docs/nn-component-api.md`` section 7).
-
-**The impl id is READ OFF what was selected.** Never a literal in a resolver. Where a kernel package
-already states its own id -- ``norms_sm90.integration.RMS_IMPL``, ``moe_sm90.integration.IMPL`` --
-the resolver reads that attribute, so the id and the callable come out of the same module; where the
-process INSTALLS one of several providers, the resolver reads the id back off the installed object
-(``ops/mm/trainer.py::mm_impl_id``). That readback is the pattern the whole tier is built on: a
-recorded id that was written down beside a callable can drift from it, and one that was read off it
-cannot. The ``provider`` field died of exactly that drift.
-
-**The version is READ OFF the declaration.** :func:`declared_version` looks ``(op, impl)`` up in the
-built registry. An impl id this tier invented would not be refused by the digest -- it would reach a
-peer comparison as a per-op DIFFERENCE -- so a pair nothing declares refuses here, by name, before
-anything runs.
-
-**A fact nothing serves REFUSES, by name.** :class:`ResolutionError` names the op, what was asked
-and what is on offer -- the same shape ``nn/_resolve.reference_binding`` uses for a norm convention
-nothing states. Falling back to a neighbouring implementation is how a model runs plausible numbers
-for a different function; the whole slot mechanism exists to make that impossible.
-
-WHAT THIS RETURNS, and why it is not a ``ResolvedOp``. ``ops -> nn`` is a forbidden edge with no
-exemption (``checks/lint.py``), so a family cannot name the component tier's record type.
-:class:`OpResolution` is the neutral statement of the same four things, and ``nn/_resolve`` is the
-one place that turns it into a ``ResolvedOp`` with the caller's own inputs beside it.
-
-WHAT HAPPENS TO ``integration.bind``. The retaggers in ``ops/*/integration.py`` rewrite impl ids on
-a host TABLE; the resolvers answer for a component TREE. Both are live and both are the same
-statement about the same kernels, which is why every resolver below reads its id from the very
-attribute the retagger writes -- ``bind`` and ``resolve`` cannot name different impls for one
-selected package without the shared constant changing under both. The retaggers stay for as long as
-``runtimes/*/`` assembles an ``OpTable``, and they go with the host tables in migration step 8.
+Architecture dispatch and kernel imports happen only when a binding is requested.
+Each family returns the shared BoundOp carrier, with implementation identity read
+from its selected package and recipe version checked against the registry.
+OpTable adds the component's validated numerical settings to that same carrier.
+Unsupported requests fail rather than selecting reference arithmetic.
 """
 
 from __future__ import annotations
 
 import importlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
 from functools import cache
 from types import MappingProxyType
 from typing import Any
+
+from ..core.bindings import BoundOp
 
 
 class ResolutionError(RuntimeError):
     """No implementation of an op id serves the facts it was asked for, on the live arch."""
 
 
-#: ``op-id family prefix -> the ops package whose ``resolve.py`` answers for it``.
-#:
-#: Not every key is a package of its own, and that is the same statement ``_dispatch.FAMILIES``
-#: makes one level down: ``rope.apply`` and ``norms.qk`` are consumed by attention rows and nothing
-#: else, and ``conv.short`` by GDN rows and nothing else, so each is answered by the family whose
-#: configuration facts its kernels read. ``collectives.*`` is deliberately absent: a collective is a
-#: function of a ``Placement``, so ``nn/_seams.py`` builds it from the placement it was handed
-#: rather than asking an arch table for a closure somebody else's degree built.
+from ._families import FAMILIES
+
 FAMILY_PACKAGES: Mapping[str, str] = MappingProxyType(
-    {
-        "attention": "attention",
-        "conv": "gdn",
-        "embed": "embed",
-        "gdn": "gdn",
-        "logprobs": "logprobs",
-        "mlp": "mlp",
-        "mm": "mm",
-        "moe": "moe",
-        "norms": "norms",
-        "residual": "residual",
-        "rope": "attention",
-    }
+    {prefix: family.package for family in FAMILIES if not family.placement_owned for prefix in family.prefixes}
 )
-
-
-@dataclass(frozen=True)
-class OpResolution:
-    """One op id, resolved: the implementation, where it came from, and what it also computes.
-
-    ``owns`` is ``{op id: impl id}`` for the OTHER ops this one callable computes -- the GDN core's
-    in-kernel l2 norm and gate, the fused q/k-norm-plus-rope kernel's rotation. It is the same
-    statement ``OpBinding.owns`` makes on a table binding, and it is on the RESOLUTION rather than
-    on the declaration because it is a property of the callable that was selected: the engine's GDN
-    core absorbs the convolution and the trainer's does not, and no per-op declaration can be true
-    of both (``docs/nn-component-api.md`` section 10).
-
-    ``inputs`` is what the IMPLEMENTATION states about itself, for the declared inputs whose value
-    is a property of the kernel rather than of the model -- ``moe.expert_mlp``'s ``act``, which
-    names the activation the fused fc1 epilogue runs and which the host table pins as
-    ``cuda_silu_mul_v1``. A caller cannot know it without naming the kernel, so the kernel says it,
-    for the same reason the impl id is read off the selected package. It is empty for every
-    implementation that fixes nothing its declaration calls an input.
-    """
-
-    op: str
-    impl: str
-    version: int | None
-    provider: str
-    fn: Callable[..., Any]
-    owns: Mapping[str, str] = field(default_factory=dict)
-    inputs: Mapping[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not callable(self.fn):
-            raise TypeError(f"OpResolution({self.op!r}, {self.impl!r}).fn is not callable")
-        if not self.op or not self.impl:
-            raise ValueError(f"OpResolution needs an op id and an impl id, got {self.op!r}/{self.impl!r}")
-        object.__setattr__(self, "owns", MappingProxyType(dict(self.owns)))
-        object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
 
 
 @cache
@@ -171,7 +82,7 @@ def kernel_package(seam: str, *, op: str, site: str) -> str:
         raise ResolutionError(
             f"{site}: seam {seam!r} selects no kernel package on arch {_dispatch.ARCH!r}, so {op!r} has no "
             f"accelerator implementation to resolve; the plain-torch statement of it is "
-            f"ops/reference.py, which is what a non-accelerator host resolves"
+            f"ops/reference.py and requires an explicitly selected OpTable(mode='reference')"
         )
     return package
 
@@ -187,12 +98,12 @@ def package_module(package: str, module: str):
 
 
 def integration(package: str):
-    """The selected package's ``integration`` module -- the one that also states the table ids."""
+    """The selected package's callable factories and implementation identities."""
     return package_module(package, "integration")
 
 
 def provider_of(package: str) -> str:
-    """``ops.<package>`` -- the same spelling ``nn/_resolve.accelerator_provider`` answers with."""
+    """``ops.<package>`` -- the same spelling ``ops/table.accelerator_provider`` answers with."""
     return f"ops.{package}"
 
 
@@ -205,9 +116,9 @@ def resolution(
     site: str,
     owns: Mapping[str, str] | None = None,
     inputs: Mapping[str, Any] | None = None,
-) -> OpResolution:
-    """An :class:`OpResolution` with its version read off the declaration. The one constructor."""
-    return OpResolution(
+) -> BoundOp:
+    """An :class:`BoundOp` with its version read off the declaration. The one constructor."""
+    return BoundOp(
         op=op,
         impl=impl,
         version=declared_version(op, impl, site=site),
@@ -228,18 +139,17 @@ def refuse(op: str, *, site: str, asked: Mapping[str, Any], on_offer: Any, why: 
     """
     detail = f" {why}" if why else ""
     return ResolutionError(
-        f"{site}: op id {op!r} has no implementation for {dict(asked)!r} on this arch "
-        f"(on offer: {on_offer!r}).{detail}"
+        f"{site}: op id {op!r} has no implementation for {dict(asked)!r} on this arch (on offer: {on_offer!r}).{detail}"
     )
 
 
-def resolve(op: str, *, site: str, **facts: Any) -> OpResolution:
+def resolve(op: str, *, site: str, **facts: Any) -> BoundOp:
     """The implementation of ``op`` on the live arch, for ``facts``.
 
     ``facts`` are what the family needs to SELECT -- a norm's gamma convention and its width, a
     rope's constants, a router's mechanics -- and they are named per family in that family's
     ``resolve.py``. They are not the record: what a component supplies and a peer compares is
-    ``ResolvedOp.inputs``, which ``nn/_resolve`` keeps on its own side. A fact that selects and is
+    ``BoundOp.inputs``, which ``ops/table`` keeps on its own side. A fact that selects and is
     also recorded (``convention``) is passed twice on purpose, because it is doing two jobs.
     """
     family = op.split(".", 1)[0]
@@ -255,7 +165,7 @@ def resolve(op: str, *, site: str, **facts: Any) -> OpResolution:
 
 __all__ = [
     "FAMILY_PACKAGES",
-    "OpResolution",
+    "BoundOp",
     "ResolutionError",
     "declared_version",
     "integration",

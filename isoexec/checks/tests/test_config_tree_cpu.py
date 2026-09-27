@@ -13,6 +13,8 @@ the other half -- what DOES move the document, and therefore why the snapshot is
 
 from __future__ import annotations
 
+from isoexec.ops.table import OpTable as ReferenceOpTable
+
 import pytest
 
 from isoexec.checks.config import (
@@ -62,7 +64,7 @@ def test_the_mtp_row_is_in_the_document_although_nothing_executes_it():
     from isoexec.checks.execution import records_from_tree
 
     model = T.qwen_model()
-    place(model, T.placement())
+    place(model, T.placement(), op_table=ReferenceOpTable(mode="reference"))
     records = records_from_tree(model)
     # The point is that the config document covers MORE of the tree than the execution records do.
     # An empty record list makes that trivially and misleadingly true.
@@ -86,7 +88,7 @@ def test_the_digest_is_one_hex_across_tp_and_pp(tp, pp):
     """
     one_hex = {tree_config_digest(T.mimo_model())}
     model = T.mimo_model()
-    place(model.lm.layers, T.placement(tp=tp, pp=pp), prefix="lm.layers")
+    place(model.lm.layers, T.placement(tp=tp, pp=pp), prefix="lm.layers", op_table=ReferenceOpTable(mode="reference"))
     one_hex.add(tree_config_digest(model))
     assert one_hex == {"6d1840c4b076b9aeedaca2cbe0a0247405a45a998c2056505a1798d7a49c890c"}
 
@@ -102,7 +104,7 @@ def test_the_hybrid_mixers_hash_the_same_at_every_degree_too(tp, pp):
     base = tree_config_digest(T.qwen_model(real=True))
     model = T.qwen_model(real=True)
     for index, row in enumerate(model.lm.layers):
-        place(row.mixer, T.placement(tp=tp, pp=pp), prefix=f"lm.layers.{index}.mixer")
+        place(row.mixer, T.placement(tp=tp, pp=pp), prefix=f"lm.layers.{index}.mixer", op_table=ReferenceOpTable(mode="reference"))
     assert tree_config_digest(model) == base == "481c0b48e2d9bf399b135f951cf04cd0e23a0a53f643d9b9ec74b2733ba042a1"
 
 
@@ -115,7 +117,7 @@ def test_expert_pruning_moves_the_document():
     neither of them got wrong -- which is the whole reason the snapshot precedes placement."""
     whole = T.qwen_model()
     pruned = T.qwen_model()
-    place(pruned, T.placement(ep=2))
+    place(pruned, T.placement(ep=2), op_table=ReferenceOpTable(mode="reference"))
     assert tree_config_digest(pruned) != tree_config_digest(whole)
     assert len(config_document(pruned)["inventory"]) < len(config_document(whole)["inventory"])
 
@@ -133,7 +135,7 @@ def test_a_pipeline_slice_moves_the_document():
 def test_the_snapshot_refuses_a_tree_placement_has_already_reached():
     """The guard that makes "before placement" a check rather than a comment."""
     model = T.qwen_model()
-    place(model, T.placement())
+    place(model, T.placement(), op_table=ReferenceOpTable(mode="reference"))
     with pytest.raises(PlacedBeforeSnapshot) as exc:
         config_snapshot(model)
     text = str(exc.value)
@@ -179,7 +181,8 @@ def test_a_tie_is_in_the_document_and_rotates_the_digest():
     sync that fills them moves a different number of tensors."""
     import copy
 
-    from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+    from isoexec.models.qwen3_5_35b_a3b import Model
+    from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 
     plain = copy.deepcopy(T.qwen_hf())
     # A tied head beside an MTP row is refused by the importer (the MTP row reads the embedding as a

@@ -11,8 +11,9 @@ import pytest
 
 from isoexec.checks import Refusal
 from isoexec.checks import engagement as eng
-from isoexec.core.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 from isoexec.core.registry_build import build_registry
+from isoexec.tests.incumbent.checks import records_from_table
 
 
 def _fn(x, *a, **k):
@@ -68,7 +69,7 @@ def test_an_op_this_config_never_reaches_owes_nothing():
         }
     )
     counts = eng.check_engagement(
-        table, side="engine", since={"logprobs.log_softmax:sm90_online_leaf8_v1": -1}, reached=reached
+        records_from_table(table), side="engine", since={"logprobs.log_softmax:sm90_online_leaf8_v1": -1}, reached=reached
     )
     assert counts["moe.expert_mlp:cuda_wgmma_v1"]["owed"] is False
 
@@ -95,21 +96,21 @@ def test_the_row_parallel_leaf_tree_is_not_topology_conditional():
 
 def test_an_unbound_impl_owes_nothing():
     table = OpTable({"mm": OpBinding(_fn, "triton_batch_invariant")})
-    assert eng.engagement(table) == {}
-    assert eng.check_engagement(table, side="trainer") == {}
+    assert eng.engagement(records_from_table(table)) == {}
+    assert eng.check_engagement(records_from_table(table), side="trainer") == {}
 
 
 def test_a_bound_impl_that_served_zero_calls_refuses(monkeypatch):
     table = OpTable({"logprobs.log_softmax": OpBinding(_fn, "sm90_online_leaf8_v1")})
     monkeypatch.setitem(eng.CENSUS, ("logprobs.log_softmax", "sm90_online_leaf8_v1"), lambda: {"calls": 9, "served": 0})
     with pytest.raises(Refusal, match=r"engagement\.logprobs\.log_softmax:sm90_online_leaf8_v1: the trainer"):
-        eng.check_engagement(table, side="trainer")
+        eng.check_engagement(records_from_table(table), side="trainer")
 
 
 def test_a_bound_impl_that_served_passes_and_returns_the_census(monkeypatch):
     table = OpTable({"logprobs.log_softmax": OpBinding(_fn, "sm90_online_leaf8_v1")})
     monkeypatch.setitem(eng.CENSUS, ("logprobs.log_softmax", "sm90_online_leaf8_v1"), lambda: {"served": 3})
-    assert eng.check_engagement(table, side="engine") == {"logprobs.log_softmax:sm90_online_leaf8_v1": {"served": 3}}
+    assert eng.check_engagement(records_from_table(table), side="engine") == {"logprobs.log_softmax:sm90_online_leaf8_v1": {"served": 3}}
 
 
 def test_the_cublaslt_provider_now_has_a_counter():

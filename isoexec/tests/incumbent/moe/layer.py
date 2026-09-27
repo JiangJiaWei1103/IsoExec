@@ -14,7 +14,7 @@ from typing import Callable
 import torch
 import torch.nn as nn
 
-from isoexec.core.bindings import OpTable, identity, require
+from isoexec.tests.incumbent.bindings import OpTable, identity, require
 from isoexec.schema import Mlp as MlpSpec
 from isoexec.schema import ModelConfig, SequenceContext
 from isoexec.schema import moe_vocabulary, torch_dtype

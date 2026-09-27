@@ -5,7 +5,7 @@ and which proofs keep it alive. It is here because two kinds of proof still name
 
 * the RESOLUTION comparisons (``checks/tests/test_tree_accelerator_cpu.py``,
   ``checks/tests/resolver_biteq_gpu.py``, ``checks/tests/test_fleet_resolution_cpu.py``), which ask
-  whether ``isoexec.nn.resolve`` selects the same callable the incumbent table bound -- most often
+  whether ``isoexec.ops.table.OpTable.bind`` selects the same callable the incumbent table bound -- most often
   the very same object -- for the same config on the same arch;
 * the SEAM comparisons (``runtimes/tests/test_owner_seams_cpu.py``,
   ``test_ep_combine_class_cpu.py``, ``test_ep_sp_local_cpu.py``,
@@ -28,8 +28,8 @@ from typing import Any, Callable, Mapping
 
 import torch
 
-from isoexec.core.bindings import ALL_GATHER, CP_GATHER, MM, ROW_PARALLEL, TP_COPY, TREE_ALL_REDUCE
-from isoexec.core.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import ALL_GATHER, CP_GATHER, ROW_PARALLEL, TP_COPY, TREE_ALL_REDUCE
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 from isoexec.ops.collectives.tp_bytes import make_vocab_parallel_embed
 from isoexec.ops.collectives.tp_tree import (
     make_row_parallel,
@@ -54,7 +54,7 @@ from isoexec.runtimes.parallel import (
     _accepts_kw,
     expert_parallel,
 )
-from isoexec.schema import ModelConfig, Placement
+from isoexec.schema import Placement
 
 
 def _with_seam(binding: OpBinding, op_id: str, **kw) -> OpBinding:

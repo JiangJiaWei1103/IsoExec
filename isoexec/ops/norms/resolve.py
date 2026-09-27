@@ -10,19 +10,18 @@ refusal here, by name, exactly as ``ops/norms/reference.py::NORM_CONVENTIONS`` r
 non-accelerator side.
 
 ``width`` is the normalized dimension. Recipe v1 has a forward for ``N % 256 == 0``, ``N == 128`` and
-``N == 384`` and for no other width, and the refusal is the same one ``norms_sm90/integration.bind``
-raises when it checks the model's widths against ``supported_width``: a model with a 32-wide GDN
+``N == 384`` and for no other width. Selection checks the model's widths against
+the kernel package's ``supported_width``: a model with a 32-wide GDN
 out-norm has no SM90 norm, and answering with the eager torch statement instead would be a silent
 downgrade on hardware that has a proven kernel for the widths it does serve.
 
 ``norms.qk`` IS A ROPE QUESTION on this arch, and this module asks it rather than answering it.
 ``ops/attention/rope_sm90`` ships ONE kernel that normalizes q and k and rotates them, declares it
-on both ``norms.qk`` and ``rope.apply``, and ``integration.bind`` installs it under ``norms.qk``
-while REMOVING the standalone ``rope.apply`` entry -- the table's shape is the ownership statement.
-The resolver makes the same statement with :attr:`OpResolution.owns`, so a component that resolves
+on both ``norms.qk`` and ``rope.apply``. The resolver records both operations in
+:attr:`BoundOp.owns`, so a component that resolves
 ``norms.qk`` and finds ``rope.apply`` among the ops it owns knows not to resolve the rotation
 separately. The callable it gets back is the fused one, with the fused signature
-(``fn(q, k, wq, wk, eps, *, seq, rotary, spec)``), which is the same callable the host table binds.
+(``fn(q, k, wq, wk, eps, *, seq, rotary, spec)``).
 
 Nothing here imports a kernel at module scope, and neither does reading ``spec.py``: the imports
 below are function-local so that importing this family -- to read op metadata on a CPU box, or
@@ -33,7 +32,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .._resolve import OpResolution, integration, kernel_package, package_module, provider_of, refuse, resolution
+from ...core.bindings import BoundOp
+from .._resolve import integration, kernel_package, package_module, provider_of, refuse, resolution
 
 #: The three site-typed RMS stages and the latent norm, and the conventions each admits on an
 #: accelerator. Written out rather than read off the kernel, because a domain is a statement: the
@@ -45,7 +45,7 @@ MLA_CONVENTIONS: tuple[str, ...] = ("rms",)
 GATED_CONVENTIONS: tuple[str, ...] = ("gated_rms_zero_centered",)
 
 #: The convention the fused q/k-norm-plus-rope kernel serves, and the one the eager q/k norm does.
-#: ``rope_sm90/integration.bind`` refuses a row whose q/k norm is not zero-centred and nothing else
+#: The fused recipe refuses a row whose q/k norm is not zero-centred and nothing else
 #: on this arch states a plain-gamma q/k norm, so asking for one refuses rather than falling back.
 QK_CONVENTIONS: tuple[str, ...] = ("rms_zero_centered",)
 
@@ -71,12 +71,12 @@ def _supported_width(package: str, width: int, *, op: str, site: str, recipe: st
             why=(
                 f"{recipe} has no forward for width {int(width)}; this model has no SM90 norm at this "
                 f"site, and the eager torch statement is a different rounding schedule rather than a "
-                f"fallback (ops/norms/norms_sm90/integration.py::bind refuses the same width)."
+                f"fallback. The selected package's supported_width defines this domain."
             ),
         )
 
 
-def _fused_qk(site: str, *, convention: str) -> OpResolution | None:
+def _fused_qk(site: str, *, convention: str) -> BoundOp | None:
     """The rope seam's fused q/k-norm-plus-rope kernel, or ``None`` if this arch's seam has none."""
     from .._dispatch import selected
 
@@ -107,8 +107,7 @@ def _fused_qk(site: str, *, convention: str) -> OpResolution | None:
         provider=provider_of(package),
         site=site,
         # ONE kernel, TWO op ids. The rotation has no standalone binding on this arch and the
-        # component must not resolve one; saying so here is the same statement `bind` makes by
-        # removing the table's `rope.apply` entry.
+        # component leaves the separate rotation slot optional because this binding owns it.
         owns={"norms.qk": impl, "rope.apply": impl},
     )
 

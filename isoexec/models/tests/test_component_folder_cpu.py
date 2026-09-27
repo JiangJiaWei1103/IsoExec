@@ -12,20 +12,20 @@ from __future__ import annotations
 import pytest
 
 from isoexec.schema import sub_tensor_table
-from isoexec.models import COMPONENT_FOLDERS, FOLDER_SURFACE, ResolutionError, build_component_model
+from isoexec.models import SUPPORTED, FOLDER_SURFACE, ResolutionError, build_component_model
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
 
-FOLDER = "isoexec.models.qwen3_5_35b_experimental"
+FOLDER = "isoexec.models.qwen3_5_35b_a3b"
 
 
 def test_a_module_without_the_folder_surface_is_refused_by_name():
     """A folder is ``Model`` plus its own ``import_hf``; anything else refuses before a build."""
     with pytest.raises(ResolutionError, match="not importable"):
-        build_component_model("isoexec.models.no_such_folder_experimental", TINY_MOE_HF)
+        build_component_model("isoexec.models.no_such_folder", TINY_MOE_HF)
     with pytest.raises(ResolutionError, match="does not export"):
         build_component_model("isoexec.models.dialect", TINY_MOE_HF)
-    assert FOLDER_SURFACE == ("Model", "import_hf")
+    assert FOLDER_SURFACE == ("Model", "model_config_from_hf")
 
 
 def test_the_folder_builds_the_model_on_meta_through_its_own_importer():
@@ -48,10 +48,10 @@ def test_every_supported_checkpoint_folder_has_a_component_folder():
     which would surface as an ImportError at a deployment's first build."""
     from isoexec.models import SUPPORTED
 
-    assert set(COMPONENT_FOLDERS) == set(SUPPORTED)
+    assert len(SUPPORTED) == len(set(SUPPORTED))
 
 
-@pytest.mark.parametrize("folder", sorted(COMPONENT_FOLDERS.values()))
+@pytest.mark.parametrize("folder", sorted(SUPPORTED))
 def test_every_component_folder_ships_the_folder_surface(folder):
     """The table names modules that exist and export what the component tier builds through."""
     import importlib
@@ -73,7 +73,7 @@ def test_a_checkpoint_routes_to_one_folder_for_both_halves_of_the_model(tmp_path
 
     (tmp_path / "config.json").write_text(json.dumps(TINY_MOE_HF))
     raw = raw_config_for(str(tmp_path))
-    assert component_folder_for(raw) == f"isoexec.models.{COMPONENT_FOLDERS[_folder_for(raw)]}"
+    assert component_folder_for(raw) == f"isoexec.models.{_folder_for(raw)}"
     assert component_folder_for(raw) == FOLDER
 
 

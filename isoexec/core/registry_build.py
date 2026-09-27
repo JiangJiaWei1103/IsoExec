@@ -15,22 +15,9 @@ import importlib
 
 from .registry import Registry, RegistryError
 
-# Families in a fixed order, for deterministic registry construction. This tuple IS the set of
-# `ops/<family>/spec.py` declaration modules; listing a family here makes its ops INSTALLED keys
-# that every model manifest must then cover, so "quant" is deliberately absent: no current target
-# model executes block-FP8, and naming an impl no fingerprint could confirm is worse than leaving
-# the family out. "rope" and "conv" are absent because they are not families -- `rope.apply` and
-# `norms.qk` are consumed only by attention and `conv.short` only by gdn, so each is declared by
-# the family whose configuration facts its kernels read, and each family's spec unions the arch
-# packages it ships. They remain rows in `ops/_dispatch.FAMILIES`, which selects kernel packages
-# rather than declaring ops. Norms precedes attention only so `norms.qk` lists the eager reference
-# before rope_sm90's fused recipe: flat declarations merge regardless of order.
-_FAMILIES = ("mm", "norms", "attention", "logprobs", "gdn", "moe",
-             "collectives", "embed", "residual", "mlp")
-
-# The isoexec package root, derived from this module's name so family imports are absolute: a
-# relative import_module here misresolves the level, since the anchor is a module, not a package.
+# Keep the catalog import independent of the installed package name.
 _ISOEXEC_ROOT = __name__.rsplit(".core.", 1)[0]
+_FAMILIES = tuple(f.package for f in importlib.import_module(f"{_ISOEXEC_ROOT}.ops._families").FAMILIES)
 
 
 def declare_into(reg: Registry, mod) -> Registry:
@@ -47,14 +34,16 @@ def declare_into(reg: Registry, mod) -> Registry:
     return reg
 
 
-def build_registry(*, strict: bool = False) -> Registry:
+def build_registry(*, strict: bool = True) -> Registry:
     """Build and validate the Registry; ``strict`` raises on a missing family instead of skipping it."""
     reg = Registry()
     missing = []
     for fam in _FAMILIES:
         try:
             mod = importlib.import_module(f"{_ISOEXEC_ROOT}.ops.{fam}.spec")
-        except ModuleNotFoundError:
+        except ModuleNotFoundError as exc:
+            if exc.name not in (f"{_ISOEXEC_ROOT}.ops.{fam}", f"{_ISOEXEC_ROOT}.ops.{fam}.spec"):
+                raise
             missing.append(fam)
             continue
         declare_into(reg, mod)
@@ -68,4 +57,3 @@ def build_registry(*, strict: bool = False) -> Registry:
 
 # No impl carries a contract "route" any more: `route` was read only by the contract builder, which
 # is gone, and no check compares it.
-

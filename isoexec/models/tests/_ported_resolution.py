@@ -30,6 +30,8 @@ A folder supplies these module-level names and imports the cases it owes:
 
 from __future__ import annotations
 
+from isoexec.ops.table import OpTable
+
 from isoexec.nn import inventory, place, resolved_ops, verify_placed
 from isoexec.schema.kinds import census
 
@@ -37,7 +39,7 @@ from isoexec.schema.kinds import census
 def owned(model) -> dict[str, set[str]]:
     """``{op id: {impl ids}}`` over every slot of every placed component.
 
-    ``ResolvedOp.ops`` is the whole statement: a composed or fused stage lists every op id whose
+    ``BoundOp.ops`` is the whole statement: a composed or fused stage lists every op id whose
     bits it computes, so the GDN core's in-kernel l2 norm and gating appear here under the core's
     impl exactly as they appear in the census as ops of their own.
     """
@@ -79,7 +81,7 @@ def assert_no_test_provider(model) -> None:
     that a substituted op is visible in the identity report. A production trainer must have none.
 
     Nothing in these folders can make one appear: there is no fixture table and no redirect of
-    ``isoexec.nn``'s internals, so every slot of a placed model holds a ``ResolvedOp`` the tier's
+    ``isoexec.nn``'s internals, so every slot of a placed model holds a ``BoundOp`` the tier's
     own resolver built, with a real impl id from ``ops/reference.py``. A fixture that injected
     callables instead would show up here.
     """
@@ -160,7 +162,7 @@ def test_nothing_under_the_mtp_row_is_placed_reported_or_waiting_on_anything(req
     hf = f.tiny_hf()
     for side in ("trainer", "engine"):
         model = request.module.MODEL(f.configs(hf)[0], device="meta")
-        placed = place(model, f.placement(side=side))
+        placed = place(model, f.placement(side=side), op_table=OpTable(mode="reference"))
         assert [site for site in placed if site.startswith("mtp")] == [], side
         assert [site for site in resolved_ops(model) if site.startswith("mtp")] == [], side
         assert [site for site in verify_placed(model) if site.startswith("mtp")] == [], side

@@ -1,7 +1,7 @@
 """Reports show the registry's proof class without modifying digest inputs."""
 
-from isoexec.checks.execution import execution_digest
-from isoexec.core.bindings import (
+from isoexec.tests.incumbent.checks import execution_digest
+from isoexec.tests.incumbent.bindings import (
     OpBinding,
     OpTable,
     identity,

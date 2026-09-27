@@ -71,7 +71,7 @@ def test_the_trainer_table_absorbs_the_rotation_into_the_qk_norm(model, monkeypa
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
     # The fixture's 32-wide gated norm has no sm90 kernel, so norms stays on the reference impls.
     monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, "sm90", None)
-    from isoexec.checks.execution import check_inputs, execution_view
+    from isoexec.tests.incumbent.checks import check_inputs, execution_view
     from isoexec.core.registry_build import build_registry
     from isoexec.models.qwen3_5_35b_a3b.config import tiny_configs
     from isoexec.tests.incumbent.trainer_table import trainer_op_table

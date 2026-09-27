@@ -61,8 +61,6 @@ imported inside the functions that apply it.
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import json
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -164,12 +162,6 @@ def check_run_config(run_config: RunConfig, placement: Placement) -> None:
     live = placement_spec_of(placement)
     if p != live:
         raise Fsdp2InstallError(f"RunConfig.placement {p} != the live Placement's spec {live}")
-
-
-# ``composition_fingerprint`` stood here, as a second copy of ``sharded.py``'s, hashing this host's
-# derived ``OpTable``. There is no derived table any more -- the component tier resolves its own ops
-# -- and the shared one hashes what ``nn.place`` filled, so it is re-exported above rather than
-# restated. It remains this host's recompute RE-ENTRY latch and is still not a cross-host digest.
 
 
 # ======================================================================================================
@@ -412,6 +404,7 @@ def _build_fsdp2_model(
     mp_policy=None,
     freeze_mtp: bool = True,
     component_model: nn.Module,
+    op_table=None,
 ) -> FSDP2UnifiedModel:
     """mesh -> ``Placement`` -> ``shard_component(placement)`` -> per-layer ``fully_shard`` over the
     mesh's DP dim -> the host module.
@@ -444,7 +437,7 @@ def _build_fsdp2_model(
 
     config_snapshot = _snapshot(component_model)
     try:
-        unified = shard_component(component_model, placement, device=device, weights=weights)
+        unified = shard_component(component_model, placement, device=device, weights=weights, op_table=op_table)
     except ShardError as e:
         raise Fsdp2InstallError(f"shard_component() refused: {e}") from e
     fingerprint = composition_fingerprint(unified)

@@ -19,10 +19,11 @@ import pytest
 import torch
 from torch import nn
 
-from isoexec.ops.logprobs.reference import ref_lm_head_slice, ref_log_softmax
-from isoexec.ops.reference import reference_table
-from isoexec.tests.incumbent.stack import Stack
 from isoexec.nn._slots import UnfilledSlotError
+from isoexec.ops.logprobs.reference import ref_lm_head_slice, ref_log_softmax
+from isoexec.ops.table import OpTable
+from isoexec.tests.incumbent.bindings import reference_table
+from isoexec.tests.incumbent.stack import Stack
 
 from . import _moe_fixtures as F
 
@@ -38,8 +39,8 @@ def _pair(*, tied: bool, seed: int, weight_scale: float = 1.0):
     stack = _stack(tied=tied)
     embed = F.embedding(device="cpu")
     head = F.head(tied_to=embed.weight if tied else None, device="cpu")
-    embed.apply_placement(F.placement(), site="lm.embed")
-    head.apply_placement(F.placement(), site="lm.head")
+    embed.apply_placement(F.placement(), site="lm.embed", op_table=OpTable(mode="reference"))
+    head.apply_placement(F.placement(), site="lm.head", op_table=OpTable(mode="reference"))
     gen = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         w = (torch.randn(F.PADDED_VOCAB, F.HIDDEN, generator=gen, dtype=torch.float32) * weight_scale).to(
@@ -107,7 +108,7 @@ def test_compute_logits_agrees_with_the_row_selection_the_trainer_resolved(tied)
 def test_an_engine_head_whose_stages_nothing_filled_refuses_as_an_installation_mistake():
     """The two slots an ENGINE genuinely owes: the sampler's rows and the engine's own group."""
     head = F.head(device="cpu")
-    head.apply_placement(F.placement(side="engine"), site="lm.head")
+    head.apply_placement(F.placement(side="engine"), site="lm.head", op_table=OpTable(mode="reference"))
     with pytest.raises(UnfilledSlotError, match=r"lm\.head\.lm_head_slice: .*engine adapter"):
         head(_hidden(13))
     with pytest.raises(UnfilledSlotError, match=r"lm\.head\.log_softmax: .*vocab-parallel"):
@@ -165,14 +166,14 @@ def test_the_embedding_records_the_vocab_parallel_movement_at_tp_above_one():
     """The registered impl id is PRESERVED -- the arithmetic is identical at every degree -- and the
     movement is recorded as an input instead."""
     embed = F.embedding()
-    embed.apply_placement(F.placement(tp=4), site="lm.embed")
+    embed.apply_placement(F.placement(tp=4), site="lm.embed", op_table=OpTable(mode="reference"))
     lookup = embed.slots.resolved()["lookup"]
     assert lookup.op == "embed.lookup" and lookup.impl == "ref.embedding"
     assert lookup.inputs["vocab_parallel"] == "select_masked_then_tree_all_reduce"
     assert embed.slots.lookup.__name__ == "vocab_parallel_embed_tp4"
 
     plain = F.embedding()
-    plain.apply_placement(F.placement(tp=1), site="lm.embed")
+    plain.apply_placement(F.placement(tp=1), site="lm.embed", op_table=OpTable(mode="reference"))
     assert "vocab_parallel" not in plain.slots.resolved()["lookup"].inputs
 
 

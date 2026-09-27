@@ -1,6 +1,6 @@
 """The half of a ported folder's ``_fixtures.py`` that says nothing about which model it is.
 
-Each ``models/*_experimental/tests/_fixtures.py`` states its own checkpoint -- the two HF dicts,
+Each ``models/*/tests/components/_fixtures.py`` states its own checkpoint -- the two HF dicts,
 the two importers, the oracle ``Stack`` and the placed ``Model`` -- and re-exports the helpers
 below for everything that is the same question asked of every model: what a ``Placement`` at a TP
 degree is, what a packed batch is, how both sides get the same weights, and what "are these bits

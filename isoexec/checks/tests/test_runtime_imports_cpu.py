@@ -308,7 +308,7 @@ def test_the_permitted_direction_is_permitted(sandbox):
     (root / "ops" / "moe").mkdir(parents=True)
     (root / "ops" / "moe" / "w.py").write_text(
         "from ...core.linear import packed_view\n"
-        "from isoexec.core.bindings import OpBinding\n"
+        "from isoexec.core.bindings import BoundOp\n"
     )
     assert _run_lint_against(str(root), ledger) == []
 
@@ -351,3 +351,13 @@ def test_cli_exits_nonzero_on_a_layering_violation(sandbox, monkeypatch):
     monkeypatch.setattr(ri, "ISOEXEC_DIR", str(root))
     monkeypatch.setattr(ri, "EXEMPTIONS_PATH", ledger)
     assert ri.main([]) == 1
+
+
+@pytest.mark.parametrize("path", ["checks/new.py", "runtimes/new.py", "models/new.py", "api.py"])
+def test_every_shipping_root_refuses_test_only_imports(sandbox, path):
+    root, ledger = sandbox
+    source = root / path
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("from isoexec.tests.incumbent import Stack\n")
+    failures = _run_lint_against(str(root), ledger)
+    assert any("FORBIDDEN LAYERING IMPORT" in message and path in message for message in failures)

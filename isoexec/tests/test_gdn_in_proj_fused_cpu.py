@@ -16,10 +16,10 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from isoexec.core.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 from isoexec.tests.incumbent.gdn import GDN
 from isoexec.ops.mm.reference import ref_mm
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import SequenceContext

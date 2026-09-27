@@ -23,7 +23,7 @@ import inspect
 import pytest
 import torch
 
-from isoexec.core.bindings import OpBinding
+from isoexec.tests.incumbent.bindings import OpBinding
 from isoexec.ops.moe.carriers import ExpertOutputs
 from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
@@ -44,7 +44,16 @@ def _placement(tp, group=None):
 
 
 def _trainer_table():
-    return trainer_op_table(tiny_configs()["tiny_moe"])
+    from dataclasses import replace
+    from isoexec.schema import GDN
+
+    cfg = tiny_configs()["tiny_moe"]
+    # Binding metadata needs a width supported by the selected norm recipe.
+    cfg = replace(cfg, layers=tuple(
+        (replace(mixer, value_head_dim=128) if isinstance(mixer, GDN) else mixer, mlp)
+        for mixer, mlp in cfg.layers
+    ))
+    return trainer_op_table(cfg)
 
 
 def test_trainer_table_at_tp2_keeps_the_in_place_trees():

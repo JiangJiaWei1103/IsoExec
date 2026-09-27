@@ -10,8 +10,8 @@ from isoexec.tests.incumbent import (
     build_unified_model,
     make_sequence_context,
 )
-from isoexec.core.bindings import OpBinding, OpTable
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.runtimes.positions import positions_for_packed
 from isoexec.schema import state_specs
 from isoexec.schema import torch_dtype

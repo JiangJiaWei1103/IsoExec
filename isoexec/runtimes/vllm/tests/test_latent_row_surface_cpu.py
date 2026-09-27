@@ -24,18 +24,20 @@ the load-bearing one -- that the component's OWN ``state_specs()`` is byte-for-b
 compares at install and what both engines size their pages from before any model exists.
 
 Not proved here: the absorbed kernel, the paged latent pool, or a live forward. Those need a GPU
-and a real engine, and the row's arithmetic is the component's own -- ``glm4_7_flash_experimental``
+and a real engine, and the row's arithmetic is the component's own -- ``glm4_7_flash``
 compares it bitwise against ``common/mla.py``.
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
 import torch
 
 from isoexec.schema import row_state_specs
 from isoexec.models.glm4_7_flash.config import config_from_hf as incumbent_import
-from isoexec.models.glm4_7_flash_experimental import Model, import_hf
+from isoexec.models.glm4_7_flash import Model
+from isoexec.models.glm4_7_flash.component_config import import_hf
 from isoexec.models.tests.test_glm4_7_flash_cpu import HF as TINY_GLM_HF
 from isoexec.nn import inventory, place
 from isoexec.runtimes.engine_ops import BindingError
@@ -55,7 +57,7 @@ def _placed(tp: int = 1):
         tp=axis, ep=one, dp=one, pp=one, etp=axis, cp=one, side="engine", leaves=8, leaf_dtype="bf16"
     )
     model = Model(import_hf(TINY_GLM_HF), device="meta")
-    place(model, placement)
+    place(model, placement, op_table=ImplementationTable(mode='reference'))
     return model
 
 

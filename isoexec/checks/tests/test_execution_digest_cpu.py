@@ -6,7 +6,7 @@ import dataclasses
 
 import pytest
 
-from isoexec.checks.execution import (
+from isoexec.tests.incumbent.checks import (
     IllegalInput,
     MissingInput,
     UnregisteredImpl,
@@ -14,7 +14,7 @@ from isoexec.checks.execution import (
     execution_digest,
     execution_view,
 )
-from isoexec.core.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 
 from . import _fixtures as fx
 
@@ -133,13 +133,13 @@ def test_two_owners_naming_different_impls_refuse():
 
 def test_the_trainer_tp_wires_are_out_of_the_digest():
     """Trainer-only TP movement must not change the trainer/engine execution digest."""
-    from isoexec.checks.execution import (
+    from isoexec.tests.incumbent.checks import (
         PLACEMENT_SCOPED,
         check_inputs,
         execution_digest,
         execution_view,
     )
-    from isoexec.core.bindings import OpBinding, OpTable
+    from isoexec.tests.incumbent.bindings import OpBinding, OpTable
     from isoexec.core.registry import (
         ANY,
         OneOf,
@@ -204,14 +204,14 @@ def test_isinstance_impl_spec():
 
 
 def _records(table):
-    from isoexec.checks.execution import records_from_table
+    from isoexec.tests.incumbent.checks import records_from_table
 
     return records_from_table(table)
 
 
 def test_the_adapter_states_one_record_per_owned_op_id_in_the_fold_order():
     """A binding states a pair for itself and one more for each op its callable also computes."""
-    from isoexec.checks.execution import TABLE_PROVIDER, WHOLE_MODEL_SITE
+    from isoexec.tests.incumbent.checks import TABLE_PROVIDER, WHOLE_MODEL_SITE
 
     records = _records(fx.engine_table())
     assert [(r.op, r.impl, r.owned) for r in records] == [
@@ -230,7 +230,7 @@ def test_the_adapter_states_one_record_per_owned_op_id_in_the_fold_order():
 
 
 def test_the_table_and_its_records_fold_to_the_same_view():
-    """Step A's whole claim: the adapter is transparent, so no shipped digest moves."""
+    """The test-only oracle adapter and its records produce the same numerical identity."""
     reg = fx.registry()
     for table in (fx.trainer_table(), fx.engine_table()):
         assert execution_view(_records(table), reg) == execution_view(table, reg)
@@ -239,27 +239,23 @@ def test_the_table_and_its_records_fold_to_the_same_view():
         )
 
 
-def test_neither_version_nor_provider_is_hashed():
-    """Both ride along for diagnosis: the peers run one wheel, and a trainer and an engine
-    computing the same proven arithmetic legitimately name different providers."""
-    import dataclasses as dc
-
-    from isoexec.checks.execution import per_op_digests
-
+def test_version_mismatch_refuses_but_provider_names_do_not_change_identity():
+    from isoexec.checks import Refusal
+    from isoexec.checks.execution import execution_digest
     reg = fx.registry()
     records = _records(fx.trainer_table())
-    # `retagged` is derived from `records`, so an empty `records` makes both views `{}` and proves
-    # "neither version nor provider is hashed" without hashing anything.
-    assert records, "the table produced no records; the retag would be a retag of nothing"
-    retagged = [dc.replace(r, version=7, provider="ops.gdn_sm90") for r in records]
-    assert execution_view(retagged, reg) == execution_view(records, reg)
-    assert per_op_digests(retagged, reg) == per_op_digests(records, reg)
+    retagged = [dataclasses.replace(r, provider="ops.other") for r in records]
+    assert execution_digest(retagged, {}, reg) == execution_digest(records, {}, reg)
+    changed = [dataclasses.replace(r, version=7) for r in records]
+    with pytest.raises(Refusal, match="binding version 7"):
+        execution_digest(changed, {}, reg)
+
 
 
 def test_an_owned_record_is_not_judged_against_the_declared_inputs_of_its_impl():
     """The caller supplies inputs to the OWNER. An owned op that also declares one is not a host
     that skipped a decision, so it must not refuse -- but a BINDING that supplied nothing is."""
-    from isoexec.core.bindings import OpBinding
+    from isoexec.tests.incumbent.bindings import OpBinding
 
     reg = fx.registry()
     reg.add(fx.impl("fused_l2", {"eps": fx.OneOf(1e-6)}, op="gdn.l2norm"))
@@ -282,7 +278,7 @@ def test_an_owned_record_is_not_judged_against_the_declared_inputs_of_its_impl()
 
 
 def _reference_record(op, impl, inputs, *, provider):
-    from isoexec.checks.execution import Record
+    from isoexec.tests.incumbent.checks import Record
 
     return Record("lm.layers.0.attn", op, impl, None, provider, inputs)
 
@@ -290,7 +286,7 @@ def _reference_record(op, impl, inputs, *, provider):
 def test_a_reference_impl_the_registry_does_not_declare_is_admitted_as_a_class_of_one():
     """`ops/reference.py` states every op in plain torch under ids no spec.py declares, and that
     absence is the point: a reference must never compare equal to the kernel it is a reference for."""
-    from isoexec.checks.execution import REFERENCE_PROVIDER
+    from isoexec.tests.incumbent.checks import REFERENCE_PROVIDER
 
     reg = fx.registry()
     view = execution_view(
@@ -310,7 +306,7 @@ def test_the_same_undeclared_pair_from_any_other_provider_refuses():
 
 def test_a_reference_record_for_a_pair_the_registry_DOES_declare_is_judged_normally():
     """The admission is narrow: it covers the missing declaration, not the provider."""
-    from isoexec.checks.execution import REFERENCE_PROVIDER
+    from isoexec.tests.incumbent.checks import REFERENCE_PROVIDER
 
     reg = fx.registry()
     view = execution_view(
@@ -323,7 +319,7 @@ def test_a_reference_record_for_a_pair_the_registry_DOES_declare_is_judged_norma
 
 
 def test_per_site_is_one_entry_for_a_table_and_one_per_site_for_records():
-    from isoexec.checks.execution import SITE_DIGEST_HEX, Record, per_site_digests
+    from isoexec.tests.incumbent.checks import SITE_DIGEST_HEX, Record, per_site_digests
 
     reg = fx.registry()
     table_sites = per_site_digests(fx.trainer_table(), reg)
@@ -343,7 +339,7 @@ def test_per_site_is_one_entry_for_a_table_and_one_per_site_for_records():
 
 def test_a_placement_scoped_op_contributes_to_no_site():
     """It is out of the numerical digest, so it is out of the per-site breakdown that explains it."""
-    from isoexec.checks.execution import Record, per_site_digests
+    from isoexec.tests.incumbent.checks import Record, per_site_digests
     from isoexec.core.registry import ANY, OneOf
 
     reg = fx.registry()
@@ -355,10 +351,9 @@ def test_a_placement_scoped_op_contributes_to_no_site():
     assert per_site_digests([scoped], reg) == {}
 
 
-def test_per_op_is_a_full_digest_and_per_site_is_short():
-    """Under a pipeline deployment the peers hold different subsets of sites, so the per-op map is
-    the compared evidence on the intersection rather than a hint beside the whole-model digest."""
-    from isoexec.checks.execution import SITE_DIGEST_HEX, per_op_digests, per_site_digests
+def test_per_op_and_per_site_are_full_digests():
+    """Both breakdowns preserve full numerical evidence after pipeline aggregation."""
+    from isoexec.tests.incumbent.checks import SITE_DIGEST_HEX, per_op_digests, per_site_digests
 
     reg = fx.registry()
     per_op = per_op_digests(fx.trainer_table(), reg)
@@ -368,7 +363,7 @@ def test_per_op_is_a_full_digest_and_per_site_is_short():
 
 
 def test_diff_per_site_names_the_three_ways_two_peers_can_disagree():
-    from isoexec.checks.execution import diff_per_site
+    from isoexec.tests.incumbent.checks import diff_per_site
 
     assert diff_per_site({}, {"a": "1"}) == "neither side reported a per-site breakdown"
     assert diff_per_site({"a": "1"}, {"a": "1"}) == "the per-site breakdowns agree"

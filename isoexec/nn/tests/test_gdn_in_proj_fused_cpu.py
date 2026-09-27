@@ -24,12 +24,13 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from isoexec.core.bindings import OpBinding, OpTable
-from isoexec.tests.incumbent.gdn import GDN as CommonGDN
+from isoexec.nn._slots import BoundOp, Unbound
 from isoexec.ops.mm.reference import ref_mm
-from isoexec.ops.reference import reference_table
-from isoexec.nn._slots import ResolvedOp, Unbound
+from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
+from isoexec.tests.incumbent.bindings import OpBinding, reference_table
+from isoexec.tests.incumbent.bindings import OpTable as IncumbentOpTable
+from isoexec.tests.incumbent.gdn import GDN as CommonGDN
 
 from . import _gdn_fixtures as F
 
@@ -121,16 +122,16 @@ def _mixer(log: _AtenLog, *, conv_subsumed: bool):
     arm declares the answer -- ``nn/gdn.py::_settle_conv`` reads it off the resolution.
     """
     gdn = F.component(F.spec(), device="cpu")
-    gdn.apply_placement(F.placement(side="engine" if conv_subsumed else "trainer"), site=F.SITE)
+    gdn.apply_placement(F.placement(side="engine" if conv_subsumed else "trainer"), site=F.SITE, op_table=OpTable(mode="reference"))
     spy = _Spy(log, gdn.slots.mm)
     if conv_subsumed:
         # An adapter-shaped core: a plain function carrying the ownership statement, arriving as a
-        # ResolvedOp. ``owns`` cannot go on the bound method, so the spy is wrapped once here.
+        # BoundOp. ``owns`` cannot go on the bound method, so the spy is wrapped once here.
         def engine_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens):
             return spy.core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens)
 
         engine_core.owns = {op: "fake_paged_recurrence" for op in (*TRAINER_CORE_OPS, "conv.short")}
-        gdn.attach_core(ResolvedOp("gdn.core", "fake_paged_recurrence", 1, "test.adapter", {}, engine_core))
+        gdn.attach_core(BoundOp("gdn.core", "fake_paged_recurrence", 1, "test.adapter", {}, engine_core, owns=engine_core.owns))
     else:
         gdn.slots.core = spy.core
     gdn.slots.mm = spy.mm
@@ -147,7 +148,7 @@ def test_in_proj_is_one_mm_over_the_packed_weight_view(conv_subsumed):
 
     This is the launch-count gate. Rewriting ``nn/gdn.py::forward`` to project each role separately
     is bit-equal and keeps every impl id, so nothing that compares BITS can see it: with the fusion
-    removed, ``models/qwen3_5_35b_experimental/tests/`` (the whole parity suite, incumbent vs
+    removed, ``models/qwen3_5_35b_a3b/tests/`` (the whole parity suite, incumbent vs
     component on integer bit patterns), ``nn/tests/test_gdn_parity_cpu.py`` and
     ``checks/tests/test_fleet_resolution_cpu.py`` were measured to stay green -- 72 tests, all
     passing, while five extra GEMM launches per GDN row per forward had appeared. This assertion is
@@ -250,7 +251,7 @@ def _incumbent_up_to_core(log: _AtenLog, *, conv_subsumed: bool) -> list[str]:
     entries["gdn.core"] = OpBinding(core_fn, core.impl_id, owns=owns, pins=core.pins)
     entries["mm"] = OpBinding(spy.mm, base["mm"].impl_id)
     row = F.spec()
-    mixer = CommonGDN(F.config(row), row, F.NS, OpTable(entries), torch.device("cpu"))
+    mixer = CommonGDN(F.config(row), row, F.NS, IncumbentOpTable(entries), torch.device("cpu"))
     _fill(mixer)
     x, seq = _x(4), _seq()
     with log, torch.no_grad():

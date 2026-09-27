@@ -251,6 +251,57 @@ def resolved_topology(
     return Topology(host=host, arch=arch or detect_arch(), **degrees, sp=sp)
 
 
+def execution_topology(
+    host: str,
+    *,
+    arch: str | None = None,
+    placement: Any = None,
+    mpu: Any = None,
+    vllm_config: Any = None,
+    server_args: Any = None,
+) -> Topology:
+    """Resolve the host's topology and verify the placement used for execution.
+
+    A live placement supplies communicators for the pipeline census even when
+    the host owns the authoritative degrees. It is then consistency evidence,
+    not a second topology source. MPU has no sequence-layout API, so its SP
+    layout still comes from the placed model.
+    """
+    host_sources = {"megatron": mpu, "vllm": vllm_config, "sglang": server_args}
+    for owner, source in host_sources.items():
+        if source is not None and owner != host:
+            raise Refusal(f"topology: {owner} source cannot describe host {host!r}")
+    host_owned = any(source is not None for source in host_sources.values())
+    topology = resolved_topology(
+        host,
+        arch=arch,
+        placement=None if host_owned else placement,
+        mpu=mpu,
+        vllm_config=vllm_config,
+        server_args=server_args,
+    )
+    if not host_owned or placement is None:
+        return topology
+    for axis, actual in degrees_from_placement(placement).items():
+        expected = getattr(topology, axis)
+        # At EP=1 the placement aliases expert TP to dense TP, while host
+        # configuration/MPU may report the unused expert-parallel degree as 1.
+        equivalent_etp = (
+            axis == "etp"
+            and topology.ep == 1
+            and actual in (1, topology.tp)
+            and expected in (1, topology.tp)
+        )
+        if actual != expected and not equivalent_etp:
+            raise Refusal(f"topology: placement.{axis}={actual} disagrees with host {axis}={expected}")
+    placed_sp = bool(getattr(placement, "sp", False))
+    if mpu is not None:
+        return topology._replace(sp=placed_sp)
+    if placed_sp != topology.sp:
+        raise Refusal(f"topology: placement.sp={placed_sp} disagrees with host sp={topology.sp}")
+    return topology
+
+
 def _nearest(envelope: tuple) -> tuple | None:
     """The admitted row for the same host/arch that differs in the fewest degrees, for the message."""
     same_host = [row for row in ADMITTED if row[0] == envelope[0] and row[1] == envelope[1]]

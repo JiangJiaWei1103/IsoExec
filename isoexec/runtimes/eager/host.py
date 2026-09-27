@@ -1,15 +1,7 @@
-"""The eager host: one process, the trivial placement, the production trainer's kernels.
+"""Single-process trainer using component bindings and the trivial placement.
 
-One function, and the rest of what stood here went to the two places it belonged. The process-wide
-installs are ``runtimes/trainer_installs.py`` -- both engine wrappers and three launchers reach for
-them, and none of them wanted an eager host. The trainer ``OpTable`` is
-``tests/incumbent/trainer_table.py`` -- no host assembles a table any more, and what that table is
-still for is stating, independently, what the incumbent bound for a config so the component tier's
-own resolution can be compared against it.
-
-What is left is the host itself: the smallest trainer this build ships, the one ``api.build`` uses
-for a single-process oracle run, and the reason it exists is that TP=1 with no capture and no state
-pools is the arm every bitwise comparison starts from.
+Process-wide kernel installation lives in ``runtimes/trainer_installs.py``.
+This host places, loads and executes the supplied canonical model.
 """
 
 from __future__ import annotations
@@ -33,6 +25,7 @@ def _build_eager_model(
     scoring: str = "contracted",
     checks: bool = True,
     component_model: nn.Module,
+    op_table=None,
 ) -> nn.Module:
     """Place and load the model at the trivial placement, against the installed trainer kernels.
 
@@ -40,16 +33,9 @@ def _build_eager_model(
     folder ships. ``cfg`` beside it is the CARRIER ``ModelConfig``, which is what the published
     precision variant resolves against.
 
-    There is no ``table=`` argument any more, and no table. WHICH KERNELS the production trainer
-    runs is still this path's subject, and it is still decided here -- ``install_trainer_kernels``
-    performs the process-wide installs (the aten overrides, the pik plan, the arch selection) and
-    the components resolve against exactly those. What a caller can no longer do is substitute one
-    op of a composition for another with nothing anywhere recording that it happened, which is what
-    the argument allowed and what every other host on this tier already refuses.
-
-    The ``_INSTALLED`` guard is first because every refusal below it would otherwise be a worse
-    error later: a component resolving on an arch whose kernels were never installed selects the
-    plain-torch reference and runs, which is a silent arithmetic substitution rather than a crash.
+    Process-wide kernels must already be installed. The build's OpTable selects
+    bindings for each component, which retains the callable and its identity.
+    Reference arithmetic requires an explicitly supplied reference table.
     """
     if not _INSTALLED:
         raise RuntimeError("call install_trainer_kernels(model_path) before _build_eager_model")
@@ -65,6 +51,7 @@ def _build_eager_model(
         placement if placement is not None else trivial_placement(side="trainer", leaves=pik_leaves()),
         device=device,
         weights=weights,
+        op_table=op_table,
     )
     model.load_report = model.shard_report
     # Attach checks after placement: `nn.place` has resolved every slot on the tree by now.

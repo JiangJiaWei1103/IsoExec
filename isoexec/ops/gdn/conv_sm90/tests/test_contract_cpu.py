@@ -42,7 +42,9 @@ def test_cpu_inputs_refused_and_the_arch_seam_selects_the_family():
     # `registry_build._FAMILIES` -- the conv's facts are the GDN row's and `ops/gdn/spec.py`
     # declares it. The row stays because a seam names one kernel package per arch and gdn ships two.
     assert _dispatch.FAMILIES["conv"].archs == {"sm90": "gdn.conv_sm90", "cpu": None}
-    assert _dispatch.FAMILIES["conv"].verbs == ("bind", "install")  # retags conv.short; rebinds the conv
+    assert _dispatch.FAMILIES["conv"].verbs == ("install",)  # installs the convolution adapter
+    # Per-site implementation identity is returned by the family resolver; production
+    # dispatch no longer mutates a host table through a bind verb.
     from isoexec.core.registry_build import _FAMILIES
 
     assert "conv" not in _FAMILIES

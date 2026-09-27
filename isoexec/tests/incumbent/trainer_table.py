@@ -6,7 +6,7 @@ facades -- so this function has no production caller. It is here, and not delete
 second derivation in the comparison that proves the first one right:
 
 * ``checks/tests/test_tree_accelerator_cpu.py`` and ``checks/tests/resolver_biteq_gpu.py`` ask
-  whether ``isoexec.nn.resolve`` selects the same implementation this table bound, for the same
+  whether ``isoexec.ops.table.OpTable.bind`` selects the same implementation this table bound, for the same
   config on the same arch -- most often the very same function object, which is the strongest form
   the claim has.
 * ``checks/tests/test_cross_host_digest_cpu.py`` and ``test_state_for_tree_cpu.py`` feed it to
@@ -32,7 +32,7 @@ a divergence is a real difference rather than a difference of setup.
 
 from __future__ import annotations
 
-from isoexec.core.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 from isoexec.runtimes.trainer_installs import pik_leaves
 # Resolve shared operator implementations without importing Megatron into bindings.
 #
@@ -55,10 +55,7 @@ from isoexec.ops.moe.eager import (
     combine_fixed_order,
     route_mechanics_megatron,
     route_score_fp32,
-    shared_expert_gate_score,
-    shared_expert_glu,
     shared_expert_megatron,
-    shared_glu_epilogue,
 )
 from isoexec.ops.norms.eager import gated_out_norm_zero_centered, rms_plain, rms_zero_centered
 from isoexec.ops.residual.eager import residual_add_megatron
@@ -165,7 +162,7 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
     elif routing - {"softmax_renorm"}:
         raise ValueError(f"mixed or unsupported router mechanics: {routing}")
     # Select the same architecture-specific recipe on both runtimes.
-    from isoexec.ops._dispatch import bind_arch_impls
+    from isoexec.tests.incumbent.op_adapters import bind_arch_impls
 
     bind_arch_impls(e, cfg)
     return OpTable(e)

@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import torch
 
-from isoexec.tests.incumbent.moe.layer import MoE as CommonMoE
-from isoexec.ops.reference import reference_table
 from isoexec.nn.embed import Embedding
 from isoexec.nn.head import LMHead
 from isoexec.nn.moe import MoE
 from isoexec.schema import Attn, Axis, Mlp, ModelConfig, Placement
+from isoexec.tests.incumbent.bindings import reference_table
+from isoexec.tests.incumbent.moe.layer import MoE as CommonMoE
 
 #: A handle sentinel. These tests never run a collective; a placement only has to CARRY a group.
 GROUP = object()

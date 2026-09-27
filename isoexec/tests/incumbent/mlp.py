@@ -12,7 +12,7 @@ import torch.nn as nn
 
 from isoexec.schema import Mlp as MlpSpec
 from isoexec.schema import ModelConfig, SequenceContext
-from isoexec.core.bindings import TP_COPY, OpTable, identity, require
+from isoexec.tests.incumbent.bindings import TP_COPY, OpTable, identity, require
 from .linear import row_parallel_fn
 from isoexec.schema import dense_vocabulary, torch_dtype
 

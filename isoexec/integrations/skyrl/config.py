@@ -3,8 +3,6 @@
 from isoexec.checks import dependencies
 from isoexec.config import IsoExecConfig
 
-from . import model_folder
-
 
 def preserve_weights_on_sleep(cfg):
     """MLA needs level-1 sleep to retain its absorbed projection state."""
@@ -19,9 +17,6 @@ def preserve_weights_on_sleep(cfg):
 
 def resolve(cfg):
     trainer, engine = cfg.trainer, cfg.generator.inference_engine
-    # Before the early return: a retired tier field set beside enable_isoexec=false is still a
-    # deployment that believes it selected something, and that is a refusal rather than a no-op.
-    model_folder.refuse_retired_field(trainer)
     if not trainer.enable_isoexec:
         return None
     # The dependency envelope is checked HERE, at config validation, and not where the library is

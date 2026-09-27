@@ -19,11 +19,12 @@ It lives under ``runtimes/`` rather than ``nn/`` because it is a comparison ACRO
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
 
 from isoexec.tests.incumbent import build_unified_model
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.nn.component import PlacementError
 from isoexec.nn.tests import _gdn_fixtures as F
 from isoexec.runtimes import parallel as P
@@ -59,7 +60,7 @@ def _incumbent(spec, placement):
 
 def _component(spec, placement):
     gdn = F.component(spec)
-    gdn.apply_placement(placement, site=F.SITE)
+    gdn.apply_placement(placement, site=F.SITE, op_table=ImplementationTable(mode='reference'))
     return gdn
 
 
@@ -173,7 +174,7 @@ def test_context_parallelism_is_refused_before_any_geometry_is_derived():
     """A refusal that ran after the narrowing would leave a half-placed component behind."""
     gdn = F.component(_spec(4, 8))
     with pytest.raises(PlacementError, match=r"cp=2"):
-        gdn.apply_placement(F.placement(1, 0, side="trainer", cp=2), site=F.SITE)
+        gdn.apply_placement(F.placement(1, 0, side="trainer", cp=2), site=F.SITE, op_table=ImplementationTable(mode='reference'))
     assert (gdn.key_heads_local, gdn.value_heads_local) == (4, 8)  # untouched globals
     assert set(gdn.slots.unfilled()) == set(gdn.SLOTS)
 
@@ -182,5 +183,5 @@ def test_apply_placement_refuses_re_entry():
     """The transform is applied ONCE. A second pass would halve already-derived geometry again."""
     gdn = _component(_spec(4, 8), F.placement(2, 0))
     with pytest.raises(PlacementError, match="already ran"):
-        gdn.apply_placement(F.placement(2, 0), site=F.SITE)
+        gdn.apply_placement(F.placement(2, 0), site=F.SITE, op_table=ImplementationTable(mode='reference'))
     assert (gdn.key_heads_local, gdn.value_heads_local) == (2, 4)

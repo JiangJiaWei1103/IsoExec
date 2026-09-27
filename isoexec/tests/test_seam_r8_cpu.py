@@ -14,7 +14,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from isoexec.tests.incumbent.block import Block
 from isoexec.ops.norms.reference import ref_rms_zero_centered
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.ops.residual.reference import ref_residual_add
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.schema import record_sites

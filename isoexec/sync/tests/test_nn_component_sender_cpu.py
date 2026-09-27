@@ -27,6 +27,7 @@ through either arm's kernels.
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
 import torch
@@ -36,8 +37,9 @@ from isoexec.schema import sub_tensor_table, torch_dtype
 from isoexec.models.qwen3_5_35b_a3b import weights as incumbent_weights
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
-from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
-from isoexec.ops.reference import reference_table
+from isoexec.models.qwen3_5_35b_a3b import Model
+from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement, PlacementSpec
 from isoexec.sync import weights as S
@@ -104,7 +106,7 @@ def senders(cfg, weights):
     """The same checkpoint, loaded once per tier, both at the trivial trainer placement."""
     place = _source_placement()
     stack = incumbent_shard.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=weights)
-    component = P.shard_component(Model(import_hf(TINY_MOE_HF)), place, device="cpu", weights=weights)
+    component = P.shard_component(Model(import_hf(TINY_MOE_HF)), place, device="cpu", weights=weights, op_table=ImplementationTable(mode='reference'))
     return stack, component
 
 
@@ -201,7 +203,7 @@ def test_the_destination_plan_covers_the_whole_model_after_a_pipeline_cut(cfg, w
     incumbent_shard.slice_stage(stack, rows)  # the incumbent cut is the caller's; shard_component does its own
     stack = incumbent_shard.shard(stack, place, device="cpu", weights=weights, stage_rows=rows)
     component = P.shard_component(
-        Model(import_hf(TINY_MOE_HF)), place, device="cpu", weights=weights, stage_rows=rows
+        Model(import_hf(TINY_MOE_HF)), place, device="cpu", weights=weights, stage_rows=rows, op_table=ImplementationTable(mode='reference')
     )
 
     left = S.destination_plan(stack, spec, dst_rank=1)

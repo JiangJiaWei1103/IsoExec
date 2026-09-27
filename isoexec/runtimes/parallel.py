@@ -11,44 +11,25 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 import torch
 import torch.nn as nn
 
-from ..core.bindings import (
-    ALL_GATHER,
-    CP_GATHER,
-    MM,
-    ROW_PARALLEL,
-    TP_COPY,
-    TREE_ALL_REDUCE,
-    OpBinding,
-    OpTable,
-)
 from ..schema import LogicalTensor, sub_tensor_table
 from ..models.qwen3_5_35b_a3b.weights import (
     HF_DIALECT_NAME,
     ONES_TO_ZERO_CENTERED,
-    hf_dialect_map,
-    hf_key_to_logical,
-    hf_value_transforms,
 )
 from ..ops.collectives.tp_bytes import make_vocab_parallel_embed
 from ..ops.collectives.tp_tree import (
     make_row_parallel,
     make_row_parallel_partial,
-    make_row_parallel_rs,
     make_tree_all_reduce,
 )
 from ..ops.moe import expert_parallel as _expert_parallel
 
-# The EP / ETP movement itself lives beside the family it wraps, because the component tier builds
-# the same wires and ``nn -> runtimes`` is forbidden. What stays here is the OpBinding shape: the
-# impl ids and pins a host attests, which are a table concern and not the movement's.
+# Expert-parallel movement is shared by components and runtime placement.
 from ..ops.moe.expert_parallel import (
     EP_WIRE_DTYPE,
     SEAM_N_LEAVES,
-    ep_combine,
     ep_routing_census,
     ep_routing_census_state,
-    expert_dispatch,
-    expert_reduce,
     token_shard,
 )
 from ..schema import GDN as GdnSpec
@@ -1276,28 +1257,21 @@ def component_shard_plan(
 
 
 def component_weights_module(model: nn.Module):
-    """The ``weights.py`` beside the module this model's class is defined in.
-
-    A model folder is ``config.py`` / ``model.py`` / ``weights.py``, and the checkpoint vocabulary
-    of the model in hand is the one in ITS folder. Resolved from ``type(model).__module__`` rather
-    than from a registry keyed on a model id, because the object is already the answer: two
-    checkpoints of one family build the same class out of the same folder and read the same
-    ``weights.py``, and a folder whose model this is not cannot be reached this way at all.
-    """
+    """Load the checkpoint mapping owned by the component model's family."""
     import importlib
 
     package = type(model).__module__.rpartition(".")[0]
     try:
-        module = importlib.import_module(f"{package}.weights")
+        module = importlib.import_module(f"{package}.component_weights")
     except ImportError as exc:
         raise ShardError(
             f"{type(model).__name__} is defined in {type(model).__module__!r} and there is no "
-            f"{package}.weights beside it: a component model's checkpoint vocabulary is its own "
+            f"{package}.component_weights beside it: a component model's checkpoint vocabulary is its own "
             f"folder's, and this load has no way to say what an HF key means"
         ) from exc
     missing = [n for n in ("hf_dialect_map", "hf_value_transforms", "hf_key_to_logical") if not hasattr(module, n)]
     if missing:
-        raise ShardError(f"{package}.weights does not define {missing}; that is the checkpoint-vocabulary surface")
+        raise ShardError(f"{package}.component_weights does not define {missing}; that is the checkpoint-vocabulary surface")
     return module
 
 
@@ -1381,8 +1355,7 @@ def _refuse_component_context_parallel(model: nn.Module, placement: Placement) -
 def validate_component_placement(model: nn.Module, placement: Placement) -> dict[str, Any]:
     """:func:`validate_placement` for a PLACED component tree: the same facts, read off the slots.
 
-    The leaf half is identical and shared. The expert half cannot be: there is no ``OpTable`` whose
-    ``moe.combine`` entry to compare, so the impl is read off each mixture's own resolved slot --
+    The leaf checks are shared. Expert checks read each mixture's resolved ``moe.combine`` slot --
     which is the impl that will actually run -- and judged against the same twin class, whose
     membership IS the claim that a token's k contributions fold the same way at every EP layout.
 
@@ -1426,6 +1399,7 @@ def shard_component(
     weights: str | Mapping[str, torch.Tensor] | None = None,
     stage_rows: StageRows | None = None,
     weights_module=None,
+    op_table=None,
 ) -> nn.Module:
     """Plan, place, materialize and load an ``isoexec.nn`` model at ``placement`` -- the component
     tier's :func:`shard`.
@@ -1465,7 +1439,10 @@ def shard_component(
     logical = dict(inventory(model).tensors)
     plan = component_shard_plan(model, placement, logical)
 
-    sites = place(model, placement)
+    from ..ops.table import OpTable
+
+    table = OpTable() if op_table is None else op_table
+    sites = place(model, placement, op_table=table)
     facts = validate_component_placement(model, placement)
 
     held = {name: spec for name, spec in plan.items() if spec.ep_local}
@@ -1501,7 +1478,7 @@ def shard_component(
             **facts,
         },
         "placed_sites": len(sites),
-        "rebound": False,  # the tier has no table to rebind: `place` resolved the placement's seams
+        "rebound": False,  # placement binds component slots directly
     }
     if stage_rows is not None:
         report["stage_rows"] = {

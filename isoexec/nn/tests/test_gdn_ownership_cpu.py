@@ -22,9 +22,10 @@ import itertools
 import pytest
 import torch
 
-from isoexec.schema import make_sequence_context
-from isoexec.nn._slots import ResolvedOp, SlotError, Unbound
+from isoexec.nn._slots import BoundOp, SlotError, Unbound
 from isoexec.nn.component import PlacementError
+from isoexec.ops.table import OpTable
+from isoexec.schema import make_sequence_context
 
 from . import _gdn_fixtures as F
 
@@ -36,7 +37,7 @@ TRAINER_CORE_OPS = ("gdn.core", "gdn.l2norm", "gdn.gating")
 
 def _placed(side: str = "trainer"):
     gdn = F.component(F.spec(), device="cpu")
-    gdn.apply_placement(F.placement(side=side), site=F.SITE)
+    gdn.apply_placement(F.placement(side=side), site=F.SITE, op_table=OpTable(mode="reference"))
     return gdn
 
 
@@ -49,7 +50,7 @@ def _fake_core(owns, *, record=None):
         return torch.zeros(v.shape, dtype=v.dtype, device=v.device)
 
     engine_core.owns = dict(owns)
-    return ResolvedOp("gdn.core", "fake_paged_recurrence", 1, "test.adapter", {}, engine_core)
+    return BoundOp("gdn.core", owns.get("gdn.core", "fake_paged_recurrence"), 1, "test.adapter", {}, engine_core, owns=owns)
 
 
 def _sequence():
@@ -125,7 +126,7 @@ def test_a_core_that_claims_neither_in_kernel_stage_is_refused(owns):
 def test_attach_core_refuses_another_op_id():
     gdn = _placed("engine")
     wrong = _fake_core({op: "x" for op in TRAINER_CORE_OPS})
-    wrong = ResolvedOp("attention.core.gqa", wrong.impl, wrong.version, wrong.provider, {}, wrong.fn)
+    wrong = BoundOp("attention.core.gqa", wrong.impl, wrong.version, wrong.provider, {}, wrong.fn, owns=wrong.owns)
     with pytest.raises(SlotError, match=r"takes 'gdn\.core'"):
         gdn.attach_core(wrong)
 

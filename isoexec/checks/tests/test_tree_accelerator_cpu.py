@@ -41,11 +41,12 @@ from __future__ import annotations
 
 import pytest
 
-from isoexec.checks.execution import PLACEMENT_SCOPED, TABLE_PROVIDER
-from isoexec.core.bindings import OpTable
+from isoexec.tests.incumbent.checks import PLACEMENT_SCOPED, TABLE_PROVIDER
+from isoexec.tests.incumbent.bindings import OpTable
 from isoexec.core.arch import NON_ACCELERATOR_ARCH, is_accelerator_arch
-from isoexec.nn import _resolve, place, resolved_ops
-from isoexec.nn._resolve import OpResolutionError
+from isoexec.nn import place, resolved_ops
+from isoexec.ops import table as _resolve
+from isoexec.ops.table import OpResolutionError
 
 from . import _trees as T
 from .test_tree_table_invariant_cpu import assert_states_the_same_composition
@@ -219,11 +220,10 @@ def test_the_engine_side_places_too_and_its_adapter_slots_are_the_only_ones_wait
     Getting that split wrong would show up here as an engine that refused at placement or as a
     trainer-only op quietly resolving on the engine arm.
     """
-    from isoexec.checks.execution import SETTLED_SLOT
     from isoexec.nn import verify_placed
 
     del module, hf
-    trainer, engine = T.placed_pair(factory)  # the adapter's own slots are attached by the fixture
+    trainer, engine = T.placed_pair(factory, op_table=_resolve.OpTable())  # the adapter's own slots are attached by the fixture
     # Every assertion in this test reads `resolved_ops(engine)`/`verify_placed(engine)`. A
     # placement that registered no sites makes all three hold over zero sites -- the same guard the
     # trainer-side test above already has.
@@ -231,9 +231,8 @@ def test_the_engine_side_places_too_and_its_adapter_slots_are_the_only_ones_wait
     assert set(resolved_ops(engine)) == set(resolved_ops(trainer))
     owed = {
         f"{site}.{slot}": verb
-        for site, slots in verify_placed(engine).items()
+        for site, slots in verify_placed(engine, required_only=True).items()
         for slot, verb in slots.items()
-        if not verb.startswith(SETTLED_SLOT)
     }
     assert not owed, f"an engine model still owes {owed}"
     assert not [

@@ -1,7 +1,7 @@
 """The reference-arm contract: what every family's ``reference.py`` owes ``ops/reference.py``.
 
 ``test_resolve_cpu.py`` states the same subject for the ACCELERATOR arm -- which kernel serves an op
-id on the live arch. This file states it for the arm ``isoexec.nn.resolve`` takes when no kernel
+id on the live arch. This file states it for the arm ``isoexec.ops.table.OpTable.bind`` takes when no kernel
 package is selected: the plain-torch statement of every v1 op id, assembled out of the nine families
 that own them.
 
@@ -30,7 +30,8 @@ import sys
 
 import pytest
 
-from isoexec.ops.binding import ReferenceBinding
+from isoexec.core.bindings import BoundOp
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.core.registry_build import build_registry
 from isoexec.ops import reference as ops_reference
 from isoexec.ops.collectives.reference import REF_LEAF_DTYPE, REF_LEAVES
@@ -39,7 +40,6 @@ from isoexec.ops.reference import (
     ReferencePlan,
     family_bindings,
     reference_bindings,
-    reference_table,
 )
 
 #: Every op id the reference arm states, written out rather than read off the table it is checking.
@@ -95,7 +95,7 @@ def test_every_family_answers_the_one_call_shape():
         entries = family_bindings(family, plan)
         assert entries, f"ops/{family}/reference.py states no op id"
         for op, binding in entries.items():
-            assert isinstance(binding, ReferenceBinding), f"{family} bound {op!r} to {type(binding).__name__}"
+            assert isinstance(binding, BoundOp), f"{family} bound {op!r} to {type(binding).__name__}"
             assert op not in seen, f"{op!r} claimed by both {seen[op]} and {family}"
             seen[op] = family
     assert frozenset(seen) == V1_OP_IDS
@@ -143,16 +143,16 @@ def test_the_leaf_plan_is_the_callers_and_is_declared_on_the_binding():
     is where that conversion is checked.
     """
     default = reference_bindings(ReferencePlan())["collectives.row_parallel"]
-    assert dict(default.declares) == {"leaves": REF_LEAVES, "leaf_dtype": REF_LEAF_DTYPE}
+    assert dict(default.inputs) == {"leaves": REF_LEAVES, "leaf_dtype": REF_LEAF_DTYPE}
     other = reference_bindings(ReferencePlan(leaves=4, leaf_dtype="fp32"))["collectives.row_parallel"]
-    assert dict(other.declares) == {"leaves": 4, "leaf_dtype": "fp32"}
+    assert dict(other.inputs) == {"leaves": 4, "leaf_dtype": "fp32"}
     assert other.fn is not default.fn
 
 
 def test_the_stack_adapter_carries_every_field():
     """``reference_table`` is the ONE boundary that names ``OpTable``, and it must lose nothing.
 
-    The reference arm states :class:`ReferenceBinding`; the tiers still on the Stack -- ``common/``,
+    The reference arm states :class:`BoundOp`; the tiers still on the Stack -- ``common/``,
     ``runtimes/eager``, ``runtimes/fsdp*`` and the L0/L1 fixtures that build an incumbent to compare
     against -- look their ops up in a flat ``OpTable``. So the arm converts at the moment they ask,
     and this is the assertion that the conversion is a change of carrier and not of content: the same
@@ -169,9 +169,9 @@ def test_the_stack_adapter_carries_every_field():
     assert frozenset(table.op_ids()) == frozenset(bound)
     for op, b in bound.items():
         entry = table[op]
-        assert entry.fn.__qualname__ == b.fn.__qualname__ and entry.impl_id == b.impl_id
+        assert entry.fn.__qualname__ == b.fn.__qualname__ and entry.impl_id == b.impl
         assert dict(entry.owns) == dict(b.owns)
-        assert dict(entry.pins) == dict(b.declares)
+        assert dict(entry.pins) == dict(b.inputs)
 
 
 def test_the_adapter_rebinds_the_same_object():
@@ -193,7 +193,7 @@ def test_a_stated_norm_convention_selects_its_own_implementation(op, convention,
     """A convention SELECTS. ``rms`` and ``rms_zero_centered`` read the same gamma bytes two ways,
     so which one a site runs is a lookup and never a flag on one function."""
     binding = reference_bindings(ReferencePlan(conventions={op: convention}))[op]
-    assert binding.impl_id == impl and binding.declares["convention"] == convention
+    assert binding.impl == impl and binding.inputs["convention"] == convention
 
 
 @pytest.mark.parametrize(
@@ -225,7 +225,7 @@ def test_two_families_claiming_one_op_id_refuse(monkeypatch):
 
     def collide(family, plan):
         if family == "mlp":
-            return {"mm": ReferenceBinding(lambda x, w: x, "ref.not_mm")}
+            return {"mm": BoundOp("mm", "ref.not_mm", None, "ops.reference", fn=lambda x, w: x)}
         return family_bindings(family, plan)
 
     monkeypatch.setattr(ops_reference, "family_bindings", collide)
@@ -238,14 +238,14 @@ _IMPORT_PROBE = """
 import sys
 import isoexec.ops.reference
 leaked = sorted(m for m in sys.modules if m.split(".")[:2] in (["isoexec", "ops"], ["isoexec", "core"])
-                and m not in ("isoexec.ops", "isoexec.ops.reference", "isoexec.ops.binding"))
+                and m not in ("isoexec.ops", "isoexec.ops.reference", "isoexec.core", "isoexec.core.bindings", "isoexec.ops._families"))
 print("PULLED:" + ",".join(leaked))
 """
 
 _BUILD_PROBE = """
 import sys
 import torch
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import reference_table
 reference_table()
 print("CUDA_INIT:" + str(torch.cuda.is_initialized()))
 print("RUNTIME:" + ",".join(sorted(m for m in sys.modules if m.split(".")[0] in ("vllm", "megatron"))))

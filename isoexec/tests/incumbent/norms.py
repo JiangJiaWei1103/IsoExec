@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from isoexec.core.bindings import OpTable
+from isoexec.tests.incumbent.bindings import OpTable
 
 
 def check_convention(table: OpTable, op_id: str, kind: str) -> None:

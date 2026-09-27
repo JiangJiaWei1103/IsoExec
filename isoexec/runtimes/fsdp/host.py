@@ -276,6 +276,7 @@ def _build_fsdp_model(
     freeze_mtp=True,
     cpu_offload=False,
     component_model: nn.Module,
+    op_table=None,
 ):
     """mesh -> ``Placement`` -> ``shard_component(placement)`` -> per-layer FSDP -> the host module.
 
@@ -308,7 +309,7 @@ def _build_fsdp_model(
 
     config_snapshot = _snapshot(component_model)
     try:
-        unified = shard_component(component_model, placement, device=device, weights=weights)
+        unified = shard_component(component_model, placement, device=device, weights=weights, op_table=op_table)
     except ShardError as e:
         raise FsdpInstallError(f"shard_component() refused: {e}") from e
     if freeze_mtp:

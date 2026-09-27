@@ -10,6 +10,20 @@ IsoExec was extracted from SkyRL-IsoExec `6ae8530`. The
 files and hashes. [Current status](STATUS.md) records qualification and remaining
 work, with links to dated validation reports.
 
+## Model and operation architecture
+
+A unified model composes `isoexec.nn` modules from one canonical model package.
+During placement, a private `isoexec.ops.table.OpTable` resolves each component's
+implementations. Forward and validation read the same immutable bindings, with
+per-site numerical settings and explicit fused ownership. Engine adapters supply
+runtime resources before validation.
+
+See the [model layout](docs/model-module-refactor.md),
+[component setup](docs/nn-component-api.md), [private table](docs/op-table-redesign.md)
+and [execution checks](docs/contract-redesign.md). Schema metadata remains in use
+for published precision and installation coverage. The old interpreter and flat
+table are test-only numerical parity oracles.
+
 ## Framework use
 
 Install this package in every trainer and rollout worker environment, using the

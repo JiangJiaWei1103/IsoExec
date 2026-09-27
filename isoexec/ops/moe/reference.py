@@ -3,8 +3,7 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd (``[T, ...]``),
 no kernel and no runtime import. It is NOT bitwise with the kernel beside it
 (``ops/moe/eager.py``) and must never be able to pass for one: it is what the L0/L1 CPU
-tests compare against, what the R8 seam gate runs, and what ``isoexec.nn.resolve``
-answers with on a non-accelerator host.
+tests compare against, what the R8 seam gate runs, and what an explicit reference OpTable binds.
 
 The bodies moved here verbatim from ``common/reference.py`` when the reference arm came to sit
 beside its families (``docs/nn-component-api.md`` section 9, migration step 2) -- character for
@@ -49,7 +48,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 from ...schema import Mlp
 from ..mlp.reference import ref_silu_mul
 from ..mm.reference import ref_mm
@@ -110,15 +109,19 @@ def ref_combine(routed: ExpertOutputs, shared: torch.Tensor | None) -> torch.Ten
     return acc
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``."""
+def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``."""
     del plan
     return {
-        "moe.route_score": ReferenceBinding(ref_route_score, "ref.router_gemm_fp32"),
-        "moe.route_mechanics": ReferenceBinding(ref_route_mechanics, "ref.stable_topk_softmax"),
-        "moe.expert_mlp": ReferenceBinding(ref_expert_mlp, "ref.experts"),
-        "moe.shared_expert": ReferenceBinding(ref_shared_expert, "ref.shared"),
-        "moe.combine": ReferenceBinding(ref_combine, "ref.k_order_combine"),
+        "moe.route_score": BoundOp(
+            "moe.route_score", "ref.router_gemm_fp32", None, "ops.reference", fn=ref_route_score
+        ),
+        "moe.route_mechanics": BoundOp(
+            "moe.route_mechanics", "ref.stable_topk_softmax", None, "ops.reference", fn=ref_route_mechanics
+        ),
+        "moe.expert_mlp": BoundOp("moe.expert_mlp", "ref.experts", None, "ops.reference", fn=ref_expert_mlp),
+        "moe.shared_expert": BoundOp("moe.shared_expert", "ref.shared", None, "ops.reference", fn=ref_shared_expert),
+        "moe.combine": BoundOp("moe.combine", "ref.k_order_combine", None, "ops.reference", fn=ref_combine),
     }
 
 

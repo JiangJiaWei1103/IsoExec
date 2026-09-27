@@ -25,6 +25,7 @@ separately.
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
 
@@ -37,7 +38,8 @@ from isoexec.runtimes.tests._engine_tier import (
 )
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
-from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+from isoexec.models.qwen3_5_35b_a3b import Model
+from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.nn import inventory
 from isoexec.runtimes import parallel as P
 from isoexec.runtimes.engine_surface import ATTN, GDN_KIND, engine_surface
@@ -71,7 +73,7 @@ def _refuse(*_a, **_k):
 def _place(side: str):
     """A whole tiny model, sharded and placed for ``side`` at TP=1, with no checkpoint bytes."""
     model = Model(import_hf(TINY_MOE_HF))
-    P.shard_component(model, P.trivial_placement(side=side), device="cpu", weights=None)
+    P.shard_component(model, P.trivial_placement(side=side), device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
     return model
 
 
@@ -91,7 +93,7 @@ def _install_engine_seams(model) -> dict:
                 engine_resolution("attention.core.gqa", PagedAttentionBinding.impl_id, _refuse)
             )
         elif row.kind == GDN_KIND:
-            row.attach_core(gdn_core_resolution(f"{row.ns}.mixer", _refuse))
+            row.attach_core(gdn_core_resolution(f"{row.ns}.mixer", _refuse, table=row.block.mixer._op_table))
         else:  # pragma: no cover -- the component tier serves no other kind, and says so by name
             raise AssertionError(row.kind)
     # The head's two stages, through the surface -- the same call ``_bind_head_stages`` makes, at
@@ -144,7 +146,7 @@ def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
     # A key that agrees is accepted; one that disagrees is two models in one run.
     agreeing = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: routed}})
     assert component_model_folder(agreeing, path) == routed
-    other = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: "isoexec.models.mimo_7b_experimental"}})
+    other = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: "isoexec.models.mimo_7b"}})
     with pytest.raises(BindingError, match="two models in one run"):
         component_model_folder(other, path)
     with pytest.raises(BindingError, match=COMPONENT_MODEL_KEY):
@@ -189,3 +191,37 @@ def test_only_the_engine_owned_ops_are_bound_differently(arms, capsys):
 
 def test_the_engine_inventory_is_the_vocabulary_row_for_row(arms, cfg, capsys):
     assert_inventory_is_the_vocabulary(arms[1], cfg, capsys)
+
+
+@pytest.mark.parametrize("targets", [None, [1, 3]])
+def test_explicit_reference_head_executes_its_selected_family(targets, monkeypatch):
+    import torch
+    import isoexec.runtimes.engine_surface as surface_module
+    from isoexec.checks.execution import Record, execution_view
+    from isoexec.core.registry_build import build_registry
+    from isoexec.ops.logprobs.temperature import temperature_divide
+
+    def production_call(*args, **kwargs):
+        raise AssertionError("an explicit reference head must not execute a production normalizer")
+
+    monkeypatch.setattr(surface_module, "log_softmax_rowinv_full", production_call)
+    model = _place("engine")
+    surface = engine_surface(model, inventory=inventory(model), snapshot=None)
+    surface.attach_head_stages(provider=ENGINE_PROVIDER, group=None)
+    binding = model.lm.head.slots.resolved()["log_softmax"]
+    assert binding.impl == "ref.log_softmax"
+    assert binding.provider == "ops.reference" and binding.version is None
+
+    logits = torch.tensor([[0.0, 2.0, -1.0, 0.25], [-0.5, 1.5, 3.0, -2.0]])
+    targets = None if targets is None else torch.tensor(targets)
+    temperature = 0.7
+    actual = model.lm.head.slots.log_softmax(logits, targets, temperature)
+    expected = torch.log_softmax(temperature_divide(logits, temperature), dim=-1)
+    if targets is not None:
+        expected = expected.gather(-1, targets[:, None]).squeeze(-1)
+    assert torch.equal(actual, expected)
+
+    record = Record("lm.head", binding.op, binding.impl, binding.version, binding.provider, binding.inputs)
+    identity = execution_view([record], build_registry())[binding.op]["lm.head"]
+    assert identity["twin_class"] == "logprobs.log_softmax:ref.log_softmax"
+    assert identity["version"] is None

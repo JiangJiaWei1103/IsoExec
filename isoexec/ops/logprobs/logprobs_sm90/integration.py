@@ -85,19 +85,3 @@ def full_logprobs_for_check_sharded(
 #: strip, lanes and accumulator are the kernel's and are read from ``spec.py`` by the kernel, not
 #: restated on the binding.
 IMPL = "sm90_online_leaf8_v1"
-
-
-def bind(entries: dict, cfg=None) -> None:
-    """Bind the architecture-selected log-softmax implementation to a host table.
-
-    THE TREE PATH IS ``ops/logprobs/resolve.py``. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
-    from ....core.bindings import OpBinding
-
-    b = entries.get("logprobs.log_softmax")
-    if b is None:
-        return
-    entries["logprobs.log_softmax"] = OpBinding(b.fn, IMPL, owns=dict(b.owns), pins=dict(b.pins or {}))

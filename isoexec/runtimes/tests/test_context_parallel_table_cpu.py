@@ -56,7 +56,7 @@ def test_the_table_keeps_the_attention_binding_and_gains_the_registered_gather()
 
 
 def test_the_gather_is_registered_and_placement_scoped():
-    from isoexec.checks.execution import PLACEMENT_SCOPED, execution_digest, execution_view
+    from isoexec.tests.incumbent.checks import PLACEMENT_SCOPED, execution_digest, execution_view
     from isoexec.core.registry_build import build_registry
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
     assert CP_GATHER in PLACEMENT_SCOPED

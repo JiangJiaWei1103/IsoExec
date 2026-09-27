@@ -1,31 +1,8 @@
-"""Compare the operators and numerical settings actually bound by each runtime.
+"""Canonical, site-specific numerical identities of the bound component tree.
 
-What is folded is a list of RECORDS -- one per ``(site, op)`` pair the composition executes -- and
-not the ``OpTable`` a host assembles. The table is still what the shipped hosts build, and
-:func:`records_from_table` reads it, so no digest moves; what changes is the SHAPE the fold reads,
-and that shape is one a walk of the placed module tree can also produce. A tree knows the thing a
-table cannot say: WHICH SITE ran the op. A table states one composition for the whole model, so it
-answers ``"*"`` to that question and :func:`per_site_digests` has a single entry; a tree answers a
-module path per layer, and the same fold then says not only which op two peers disagree about but
-where.
-
-A record carries ``version`` and ``provider`` that nothing hashes. Both ride along for diagnosis
-only, and deliberately: the two peers run the same wheel, so the version is the toolchain check's
-business rather than this one's, and the provider legitimately differs between a trainer and an
-engine computing the same op with the same proven arithmetic. Hashing either would refuse a pair
-that agrees on everything the numbers depend on.
-
-:func:`records_from_tree` is the second adapter: the same record shape, read off a PLACED component
-tree instead of a table. It is the one that can answer "where", so it is also the one that meets
-three statements a table never makes -- a seam recorded as ``"none"`` because the placement asks for
-no movement, the two sequence-parallel seam op ids no ``spec.py`` declares yet, and a slot nothing
-has filled. Each is settled once, here, and the reasoning is on the function.
-
-The two adapters are not expected to produce IDENTICAL records. A table pins what its own declared
-impls need; a component records the caller-supplied values it was BUILT with, and an undeclared
-reference impl (which has no declared-key filter) therefore carries the constructor's own arguments
--- the norms' ``eps``, ``row_parallel``'s ``tp``. That difference is legitimate and is stated as a
-set in ``tests/test_tree_table_invariant_cpu.py`` rather than absorbed by a tolerance.
+Execution and validation read the same immutable binding. Provider names are
+informational; declared recipe versions and qualified equivalence membership are
+numerical identity. Placement-only byte movements are checked but not compared.
 """
 
 from __future__ import annotations
@@ -36,13 +13,12 @@ import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from ..core.bindings import OpTable
 from ..core.registry import ANY, ImplSpec, OneOf, Registry
 from . import Refusal
 
 
 class UnregisteredImpl(Refusal):
-    """A table binds an op id or an impl id the registry does not declare."""
+    """A binding names an op or implementation absent from the registry."""
 
 
 class MissingInput(Refusal):
@@ -65,17 +41,7 @@ class UnfilledSlot(Refusal):
     """A slot of the placed tree is still waiting on a verb somebody owes it."""
 
 
-#: The site a record carries when its source states none. An ``OpTable`` is one statement for the
-#: whole model -- it cannot say that layer 3's norm differs from layer 4's -- so every record read
-#: off one answers ``"*"`` and the whole table is one site.
-WHOLE_MODEL_SITE = "*"
-
-#: The provider recorded for a record read off an ``OpTable``: the binding names a callable and an
-#: impl id, and the module that holds the statement is the most a table can say about where it came
-#: from. Nothing hashes it.
-TABLE_PROVIDER = "core.bindings"
-
-#: The provider of the plain-torch statement of an op id (``nn/_resolve.py`` names the same string;
+#: The provider of the plain-torch statement of an op id (``ops/table.py`` names the same string;
 #: it is repeated rather than imported because ``checks/`` must not depend on the ``nn`` tier).
 REFERENCE_PROVIDER = "ops.reference"
 
@@ -94,16 +60,8 @@ TEST_PROVIDER = "test"
 #: :func:`_declared`.
 NO_MOVEMENT = "none"
 
-#: How ``nn/_slots.py::Unbound.fill_verb`` spells "nothing fills this slot, and that is the answer"
-#: -- an ungated row's ``gate``, a GDN row whose core absorbs the convolution. Any other verb is one
-#: somebody still owes, which :func:`records_from_tree` refuses rather than folds.
-SETTLED_SLOT = "nothing does:"
-
-#: ``per_site`` stays short: ``runtimes/sglang/wrapper.py`` refuses a metadata message longer than
-#: its ``truncate_size``, and one site per placed component is many more entries than one op id per
-#: op. ``per_op`` is a full digest, because under a pipeline deployment the two peers hold different
-#: subsets of sites and the per-op map stops being diagnosis and becomes the compared evidence.
-SITE_DIGEST_HEX = 12
+#: Full hashes preserve site-specific numerical evidence in the handshake.
+SITE_DIGEST_HEX = 64
 
 
 @dataclass(frozen=True)
@@ -134,95 +92,46 @@ class Record:
         return self.inputs is None
 
 
-def records_from_table(table: OpTable, *, provider: str = TABLE_PROVIDER) -> list[Record]:
-    """The records an ``OpTable`` states: one per binding, then one per op each binding owns.
-
-    The adapter from the shipped source to the folded one. It emits the pairs in the order the fold
-    used to read them off the table -- every ``op_id`` in sorted order, the binding itself before the
-    ops it owns -- so the single-owner rule sees the same "previous" owner it always did.
-
-    ``provider`` defaults to :data:`TABLE_PROVIDER` and every shipped host leaves it there, because
-    an ``OpBinding`` carries no provider and the module that holds the statement is the most a table
-    can say about where it came from. It is a parameter because the ASSEMBLER of a table sometimes
-    knows more: ``ops/reference.py`` builds one whose every impl is that module's own plain-torch
-    statement, and a caller who states :data:`REFERENCE_PROVIDER` is naming a fact about the table it
-    just built, not widening the fold -- the undeclared-reference admission already admits exactly
-    those impl ids as classes of one.
-    """
-    out: list[Record] = []
-    for op_id in table.op_ids():
-        binding = table[op_id]
-        out.append(Record(WHOLE_MODEL_SITE, op_id, binding.impl_id, None, provider, binding.pins))
-        for owned_op, owned_impl in sorted(binding.owns.items()):
-            out.append(Record(WHOLE_MODEL_SITE, owned_op, owned_impl, None, provider, None))
-    return out
-
-
 def _owned_impl(resolved: Any, op: str, *, site: str, slot: str) -> str:
-    """The impl ``resolved``'s callable computes ``op`` with, where ``op`` is not its own op id.
-
-    ``ResolvedOp.ops`` reads the KEYS of ``fn.owns``; this reads the values, which is the part a
-    reader cannot derive. Which conv the engine's fused GDN core computes decides the twin class
-    ``conv.short`` digests as, and only the stage that was built knows it.
-    """
-    owns = getattr(resolved.fn, "owns", None)
+    """Read explicit fused ownership from the binding used by forward."""
+    owns = resolved.owns
     if not isinstance(owns, Mapping) or op not in owns:
         raise Refusal(
             f"digests.execution: {site}.{slot}: the stage lists {op!r} among the ops it computes and its "
-            f"callable's owns names no impl for it; an owned op with no impl id has no twin class"
+            f"binding's owns names no impl for it; an owned op with no impl id has no twin class"
         )
     return owns[op]
 
 
 def records_from_tree(model: Any) -> list[Record]:
-    """The records a PLACED component tree states: one per op id each resolved slot owns.
+    """Read every executed binding and its explicit fused ownership.
 
-    The site is the module path ``place`` stamped on the component, which is the half of the
-    diagnosis an ``OpTable`` cannot give. Within one site a slot that resolves op ``O`` is the OWNER
-    record for ``O`` -- it holds the caller-supplied inputs -- and a neighbouring stage that also
-    lists ``O`` among the ops it computes is the SAME resolution named a second time, so it is
-    checked for agreement and then dropped rather than emitted as an owned record that would state
-    an empty input set over the top of the real one. (Qwen3.5's softmax row is the shipped case: the
-    ``qk_norm`` slot resolves ``norms.qk`` with its ``eps``, and the ``qk_rope`` stage that runs the
-    norm and the rotation as one callable lists it again. A rope package whose kernel spans both
-    halves leaves ``qk_norm`` unfilled, and then the owned record is the only one and is correct.)
-
-    TWO STATEMENTS A TABLE NEVER MAKES, and what this adapter does with each.
-
-    1. ``impl="none"`` -- ``nn/_seams.py`` fills a seam slot with the identity and the impl id
-       :data:`NO_MOVEMENT` where the placement asks for no movement at all (``tp_copy`` at TP=1).
-       It is recorded rather than left empty on purpose, and the fold keeps it a statement: ``"none"``
-       is admitted as a DISTINGUISHED NON-IMPL (:func:`_declared` looks up no declaration for it,
-       because there is no kernel and a registry entry would put "no movement" in the same
-       vocabulary as the movements) and folds to the class of one ``"{op}:none"``. So a peer that
-       ran a seam and a peer that did not can never read as equal -- the singleton class of the
-       identity is not the class of any kernel. What makes the QUALIFIED trainer-TP=4/engine-TP=8
-       pair still compare equal is not the impl id but :data:`PLACEMENT_SCOPED`, which takes the op
-       out of the shared digest on BOTH sides, so the two are equal by the scope rule rather than
-       by a collision between "moved nothing" and "moved bytes".
-
-    2. an ``Unbound`` slot. ``verify_placed`` reports the slots nothing has filled and the verb that
-       fills each, and the distinction it draws is the one that matters here: a verb that begins
-       :data:`SETTLED_SLOT` says the configuration leaves the slot empty for good (an ungated row's
-       ``gate``, a shared expert's ``row_parallel`` at TP=1), and that site simply runs one op fewer.
-       Any other verb -- ``attach_core``, ``apply_placement`` -- names something somebody still owes,
-       and folding then would digest a half-installed model and compare it to a peer as though it
-       were the composition. So it refuses, by site and slot, before any digest exists.
+    Required unbound slots refuse admission. Configuration-absent slots are marked
+    explicitly by the component and need no record. If a fused stage repeats an op
+    separately bound at the same site, its implementation must agree with that
+    binding; the standalone binding supplies the numerical inputs.
     """
     from ..nn.inspect import resolved_ops, verify_placed
 
-    for site, unfilled in verify_placed(model).items():
+    for site, unfilled in verify_placed(model, required_only=True).items():
         for slot, verb in unfilled.items():
-            if not verb.startswith(SETTLED_SLOT):
-                raise UnfilledSlot(
-                    f"digests.execution: {site}.{slot} is still unbound and {verb}. A composition is folded "
-                    f"after it is installed: an unfilled slot that names a verb is a stage nobody has "
-                    f"supplied, and its digest would claim this peer runs an op it cannot call"
-                )
+            raise UnfilledSlot(
+                f"digests.execution: {site}.{slot} is still unbound and {verb}; "
+                "complete required runtime attachments before validating execution"
+            )
     out: list[Record] = []
     for site, slots in resolved_ops(model).items():
         owner_of_op = {resolved.op: (slot, resolved.impl) for slot, resolved in slots.items()}
         for slot, resolved in slots.items():
+            if (
+                resolved.version is None
+                and resolved.impl != NO_MOVEMENT
+                and resolved.provider not in {REFERENCE_PROVIDER, TEST_PROVIDER}
+            ):
+                raise Refusal(
+                    f"digests.execution: {site}.{slot}: production binding {resolved.op}:{resolved.impl} "
+                    "does not declare its recipe version"
+                )
             out.append(
                 Record(site, resolved.op, resolved.impl, resolved.version, resolved.provider, dict(resolved.inputs))
             )
@@ -233,8 +142,7 @@ def records_from_tree(model: Any) -> list[Record]:
                 held = owner_of_op.get(op)
                 if held is None:
                     # An owned op carries no inputs of its own: the caller supplies them to the
-                    # owner. ``version`` is None for the same reason ``records_from_table`` states
-                    # none -- it describes the impl id the OWNER names, not this one.
+                    # owner. The registry supplies the owned implementation recipe version.
                     out.append(Record(site, op, impl, None, resolved.provider, None))
                 elif held[1] != impl:
                     raise Refusal(
@@ -244,25 +152,14 @@ def records_from_tree(model: Any) -> list[Record]:
     return out
 
 
-def _records(source: Sequence[Record] | OpTable) -> Sequence[Record]:
-    """The records of ``source``. An ``OpTable`` is admitted and adapted, because it is still what
-    every shipped host assembles; the placed-tree walk hands in records directly."""
-    return records_from_table(source) if isinstance(source, OpTable) else source
-
-
 def twin_class_of(op_id: str, spec: ImplSpec) -> str:
     """The impl's proven-equal class, or its own singleton class ``"{op}:{impl_id}"``."""
     return spec.twin_class or f"{op_id}:{spec.impl_id}"
 
 
 def _where(record: Record) -> str:
-    """``"{site}: "``, or ``""`` when the source states no site.
-
-    A table is one composition for the whole model, so prefixing every refusal it raises with the
-    ``"*"`` placeholder would be noise in front of the only site there is. A tree names the module
-    path, and that is precisely the half of the diagnosis the table cannot give, so it is said.
-    """
-    return "" if record.site == WHOLE_MODEL_SITE else f"{record.site}: "
+    """Prefix a refusal with its logical site; the historical test oracle uses "*"."""
+    return "" if record.site == "*" else f"{record.site}: "
 
 
 def _spec(registry: Registry, record: Record) -> ImplSpec:
@@ -358,9 +255,7 @@ def _undeclared_inputs(record: Record) -> dict[str, Any]:
     """Every value an admitted record with no declaration was built with: with no declaration there
     is no declared-key filter, and such a record carries its caller's own arguments rather than host
     report material."""
-    return {
-        key: _plain(record.inputs[key], where=f"{record.op}:{record.impl}.{key}") for key in sorted(record.inputs)
-    }
+    return {key: _plain(record.inputs[key], where=f"{record.op}:{record.impl}.{key}") for key in sorted(record.inputs)}
 
 
 #: Exclude trainer-only byte movements from the numerical execution digest.
@@ -384,90 +279,72 @@ PLACEMENT_SCOPED: frozenset[str] = frozenset(
 )
 
 
+def _numerical_identity(record: Record, spec: ImplSpec | None, registry: Registry) -> dict:
+    if spec is None:
+        return {"twin_class": f"{record.op}:{record.impl}", "version": record.version}
+    if record.version is not None and record.version != spec.version:
+        raise Refusal(
+            f"digests.execution: {_where(record)}{record.op}:{record.impl} binding version "
+            f"{record.version} disagrees with declared version {spec.version}"
+        )
+    if spec.twin_class:
+        # A proof qualifies these concrete recipes. Changing any member's version
+        # changes the class identity on both hosts, even when they bind different members.
+        versions = {
+            impl.impl_id: impl.version
+            for impl in registry.get_op(record.op).impls.values()
+            if impl.twin_class == spec.twin_class
+        }
+        return {"twin_class": spec.twin_class, "recipes": dict(sorted(versions.items()))}
+    return {"twin_class": twin_class_of(record.op, spec), "version": spec.version}
+
+
 def _fold(records: Sequence[Record], registry: Registry) -> tuple[dict[str, dict], dict[str, dict]]:
-    """``(the whole view, {site: that site's half of it})`` over ``records``.
-
-    ONE loop, because an owned op is not a special case: a record states an ``(op, impl)`` pair and
-    every pair is looked up in the registry the same way. The two results are built in lockstep, so
-    a site's digest covers exactly the entries of the whole-model digest that came from it -- a site
-    contributing only placement-scoped movement contributes no entry and reports none.
-
-    The whole-model view is ONE entry per op, so two sites that fold to different entries for one op
-    are not a view this function can state: the second would silently overwrite the first and the
-    digest would report whichever the walk reached last. It refuses instead, naming both sites.
-    (This is invisible to an ``OpTable``: every record read off one answers ``"*"``, a dict has one
-    binding per op, and ``OpTable``'s constructor already refuses an owned op that is also bound.)
-    """
-    view: dict[str, dict] = {}
-    per_site: dict[str, dict] = {}
-    owner_of: dict[str, str] = {}
-    site_of: dict[str, str] = {}
+    """Return op->site->entry and site->op->entry without collapsing logical sites."""
+    by_op: dict[str, dict] = {}
+    by_site: dict[str, dict] = {}
+    owners: dict[tuple[str, str], str] = {}
     for record in records:
         if record.provider == TEST_PROVIDER:
             raise SubstitutedImpl(
-                f"digests.execution: {_where(record)}{record.op} is served by {record.impl!r} under provider "
-                f"{TEST_PROVIDER!r}, which is what a slot filled with a bare callable records. A substitution "
-                f"is never a production composition, and a digest that carried one would certify a stand-in"
+                f"digests.execution: {_where(record)}{record.op} is served by {record.impl!r} "
+                f"under provider {TEST_PROVIDER!r}; a substitution is never a production composition"
             )
+        spec = _declared(registry, record)
+        identity = _numerical_identity(record, spec, registry)
+        inputs = (
+            {} if record.owned else (_digested_inputs(record, spec) if spec is not None else _undeclared_inputs(record))
+        )
         if record.op in PLACEMENT_SCOPED:
-            # Out of the digest, still judged where it exists: a placement's own byte movement is
-            # not a fact the two peers must share, but an illegal value is still illegal. An owned
-            # one is judged on the record that owns it, which is the record that has the inputs.
-            if not record.owned:
-                spec = _declared(registry, record)
-                if spec is not None:
-                    for key, value in _digested_inputs(record, spec).items():
-                        reason = _input_refusal(spec.inputs[key], value)
-                        if reason is not None:
-                            raise IllegalInput(
-                                f"digests.execution: {_where(record)}{record.op}.{key}={value!r}: {reason}"
-                            )
+            if spec is not None:
+                for key, value in inputs.items():
+                    reason = _input_refusal(spec.inputs[key], value)
+                    if reason is not None:
+                        raise IllegalInput(f"digests.execution: {_where(record)}{record.op}.{key}={value!r}: {reason}")
             continue
+        key = (record.site, record.op)
         if record.owned:
-            # A source's own shape already refuses an owned op that is also bound (``OpTable``'s
-            # constructor does), so the only way two owners can collide here is two callables each
-            # naming the same op as one it also computes.
-            previous = owner_of.get(record.op)
-            if previous is not None and previous != record.impl:
+            previous = owners.setdefault(key, record.impl)
+            if previous != record.impl:
                 raise Refusal(
-                    f"digests.execution: {record.op!r} is owned by two bindings naming different impls "
-                    f"({previous!r} and {record.impl!r}); a stage has exactly one owner"
+                    f"digests.execution: {_where(record)}{record.op!r} is owned by two bindings "
+                    f"naming different impls ({previous!r} and {record.impl!r})"
                 )
-            owner_of[record.op] = record.impl
-            spec = _declared(registry, record)
-            # An owned op carries no inputs: the caller supplies them to the owner.
-            inputs: dict[str, Any] = {}
-        else:
-            spec = _declared(registry, record)
-            inputs = (
-                _digested_inputs(record, spec) if spec is not None else _undeclared_inputs(record)
-            )
-        entry = {
-            "twin_class": twin_class_of(record.op, spec) if spec is not None else f"{record.op}:{record.impl}",
-            "inputs": inputs,
-        }
-        first = site_of.get(record.op)
-        if first is not None and view[record.op] != entry:
+        entry = {**identity, "inputs": inputs}
+        previous = by_site.setdefault(record.site, {}).setdefault(record.op, entry)
+        if previous != entry:
             raise Refusal(
-                f"digests.execution: {record.op!r} folds to different records at site {first!r} and site "
-                f"{record.site!r} ({view[record.op]} vs {entry}); the whole-model view states one entry "
-                f"per op, so two sites that disagree about one op have no single entry to state"
+                f"digests.execution: {_where(record)}{record.op!r} has conflicting bindings "
+                f"({previous} vs {entry}); one logical site must have one numerical identity"
             )
-        site_of.setdefault(record.op, record.site)
-        view[record.op] = entry
-        per_site.setdefault(record.site, {})[record.op] = entry
-    return view, per_site
+        by_op.setdefault(record.op, {})[record.site] = entry
+    return by_op, by_site
 
 
-def execution_view(source: Sequence[Record] | OpTable, registry: Registry) -> dict[str, dict]:
-    """Describe registered operator equivalence classes and supplied inputs, including fused operations.
-
-    ``{op: {"twin_class", "inputs"}}``, in op-id order. The twin class is what makes a trainer's
-    standalone binding and an engine's fused one compare equal when a battery proved they are, and
-    the declared inputs are the decisions a caller made that the other side must have made too.
-    """
-    view, _ = _fold(_records(source), registry)
-    return dict(sorted(view.items()))
+def execution_view(source: Sequence[Record], registry: Registry) -> dict[str, dict]:
+    """Return ``{op: {logical_site: numerical_identity_and_inputs}}``."""
+    view, _ = _fold(source, registry)
+    return {op: dict(sorted(sites.items())) for op, sites in sorted(view.items())}
 
 
 def _precision_view(precision: Mapping[str, Any]) -> dict[str, dict]:
@@ -497,39 +374,20 @@ def _registry(registry: Registry | None) -> Registry:
     return registry
 
 
-def per_op_digests(source: Sequence[Record] | OpTable, registry: Registry | None = None) -> dict[str, str]:
-    """A digest per operator, so an execution mismatch can name the ops it is about.
-
-    A FULL digest rather than a short one. Under a pipeline deployment the two peers hold different
-    subsets of sites, so their whole-model digests cannot be equal and this map -- compared on the
-    ops both sides actually run -- is the evidence rather than the diagnosis beside it. Evidence is
-    not truncated.
-    """
-    view, _ = _fold(_records(source), _registry(registry))
+def per_op_digests(source: Sequence[Record], registry: Registry | None = None) -> dict[str, str]:
+    """Hash each operator across its logical sites for mismatch diagnosis."""
+    view, _ = _fold(source, _registry(registry))
     return {op: _digest(entry) for op, entry in sorted(view.items())}
 
 
 def per_op_precision_digests(precision: Mapping[str, Any]) -> dict[str, str]:
-    """A digest per operator of the PRECISION block, for the same reason :func:`per_op_digests` exists.
-
-    ``execution_digest`` hashes the ops and the precision together, so under a pipeline deployment --
-    where the two peers hold different subsets of sites and that one number cannot be equal -- the
-    precision half needs the same per-op breakdown the op half already had, or half the execution
-    comparison would simply stop happening. The entries are exactly the rows :func:`_precision_view`
-    contributes to ``execution_digest``, hashed one at a time; nothing about the whole-model digest
-    moves.
-    """
+    """Hash each operator precision declaration for mismatch diagnosis."""
     return {op_id: _digest(entry) for op_id, entry in sorted(_precision_view(precision).items())}
 
 
-def per_site_digests(source: Sequence[Record] | OpTable, registry: Registry | None = None) -> dict[str, str]:
-    """A short digest per site, so an execution mismatch can name WHERE it is, not only which op.
-
-    From an ``OpTable`` this is one entry, ``"*"``: a table states one composition for the whole
-    model. It becomes the other half of the diagnosis when the records come off the placed tree,
-    where a site is a module path and "layer 37's norm differs" is a sentence a reader can act on.
-    """
-    _, per_site = _fold(_records(source), _registry(registry))
+def per_site_digests(source: Sequence[Record], registry: Registry | None = None) -> dict[str, str]:
+    """Hash each logical site across its bound operators for mismatch diagnosis."""
+    _, per_site = _fold(source, _registry(registry))
     return {
         site: _digest(dict(sorted(entries.items())))[:SITE_DIGEST_HEX] for site, entries in sorted(per_site.items())
     }
@@ -579,15 +437,13 @@ def diff_per_site(local: Mapping[str, str], peer: Mapping[str, str]) -> str:
     return "; ".join(parts) or "the per-site breakdowns agree"
 
 
-def execution_digest(
-    source: Sequence[Record] | OpTable, precision: Mapping[str, Any], registry: Registry | None = None
-) -> str:
+def execution_digest(source: Sequence[Record], precision: Mapping[str, Any], registry: Registry | None = None) -> str:
     """Hash the resolved operators and precision settings."""
     doc = {"ops": execution_view(source, _registry(registry)), "precision": _precision_view(precision)}
     return _digest(doc)
 
 
-def check_inputs(source: Sequence[Record] | OpTable, registry: Registry) -> None:
+def check_inputs(source: Sequence[Record], registry: Registry) -> None:
     """Install-time: every declared input is supplied, and supplied inside the impl's domain.
 
     Owned ops are checked too: an owned record names an ``(op, impl)`` pair the registry must
@@ -596,7 +452,7 @@ def check_inputs(source: Sequence[Record] | OpTable, registry: Registry) -> None
     value a caller supplied, and this judges it, here, where the host is still installing rather
     than at the seam where the peer is waiting.
     """
-    for record in _records(source):
+    for record in source:
         if record.provider == TEST_PROVIDER:
             raise SubstitutedImpl(
                 f"digests.execution: {_where(record)}{record.op} is served by {record.impl!r} under provider "
@@ -624,11 +480,8 @@ __all__ = [
     "NO_MOVEMENT",
     "PLACEMENT_SCOPED",
     "REFERENCE_PROVIDER",
-    "SETTLED_SLOT",
     "SITE_DIGEST_HEX",
-    "TABLE_PROVIDER",
     "TEST_PROVIDER",
-    "WHOLE_MODEL_SITE",
     "IllegalInput",
     "MissingInput",
     "Record",
@@ -644,7 +497,6 @@ __all__ = [
     "per_op_digests",
     "per_op_precision_digests",
     "per_site_digests",
-    "records_from_table",
     "records_from_tree",
     "twin_class_of",
 ]

@@ -6,7 +6,7 @@ pipeline cut, the same packed batch -- and states what the build owes at the bou
 module actually touches.
 
 That boundary is the subject, and it is not the model's. The model's own forward is proven in
-``models/qwen3_5_35b_experimental/tests/test_forward_parity_cpu.py``; the stage module embeds its
+``models/qwen3_5_35b_a3b/tests/test_forward_parity_cpu.py``; the stage module embeds its
 own tokens, runs its own layer loop, applies the final norm itself and calls the RAW head GEMM --
 not the model's ``compute_logits``, which additionally selects rows, casts and trims. A host that
 reached for the wrong head call would pass every model-level check and return a differently shaped
@@ -25,6 +25,7 @@ the kernel arm.
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
 import torch
@@ -32,7 +33,8 @@ import torch
 from isoexec.schema import sub_tensor_table
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as carrier_import
-from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+from isoexec.models.qwen3_5_35b_a3b import Model
+from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 
 from ._weights import hf_weights
 
@@ -83,7 +85,7 @@ def weights(cfg):
 @pytest.fixture(scope="module")
 def stage(cfg, weights):
     return H._build_megatron_host_model(
-        cfg, weights=weights, device="cpu", component_model=Model(import_hf(TINY_MOE_HF)), checks=False
+        cfg, weights=weights, device="cpu", component_model=Model(import_hf(TINY_MOE_HF)), checks=False, op_table=ImplementationTable(mode='reference')
     )
 
 
@@ -105,7 +107,7 @@ def test_the_host_takes_no_operator_table(cfg, weights):
     assert "table" not in signature(H._build_megatron_host_model).parameters
     with pytest.raises(TypeError, match="table"):
         H._build_megatron_host_model(
-            cfg, weights=weights, device="cpu", table={}, component_model=Model(import_hf(TINY_MOE_HF))
+            cfg, weights=weights, device="cpu", table={}, component_model=Model(import_hf(TINY_MOE_HF)), op_table=ImplementationTable(mode='reference')
         )
 
 
@@ -154,7 +156,7 @@ def test_a_sharder_refusal_reaches_the_caller_as_a_host_refusal(cfg, weights, mo
     monkeypatch.setattr(parallel, "shard_component", refuse)
     with pytest.raises(H.HostInstallError, match="the sharder said no"):
         H._build_megatron_host_model(
-            cfg, weights=weights, device="cpu", component_model=Model(import_hf(TINY_MOE_HF)), checks=False
+            cfg, weights=weights, device="cpu", component_model=Model(import_hf(TINY_MOE_HF)), checks=False, op_table=ImplementationTable(mode='reference')
         )
 
 
@@ -293,7 +295,7 @@ def test_an_accelerator_build_without_the_installs_is_refused(cfg, weights, monk
     monkeypatch.setattr(eager_host, "_INSTALLED", {})
     with pytest.raises(H.HostInstallError, match="install_trainer_kernels"):
         H._build_megatron_host_model(
-            cfg, weights=weights, device="cpu", component_model=Model(import_hf(TINY_MOE_HF)), checks=False
+            cfg, weights=weights, device="cpu", component_model=Model(import_hf(TINY_MOE_HF)), checks=False, op_table=ImplementationTable(mode='reference')
         )
 
 

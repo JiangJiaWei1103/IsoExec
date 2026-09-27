@@ -29,6 +29,7 @@ here is the SHARDER, which resolves nothing through either arm's kernels.
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
 import torch
@@ -38,10 +39,11 @@ from isoexec.schema import sub_tensor_table, torch_dtype
 from isoexec.models.qwen3_5_35b_a3b import weights as incumbent_weights
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
-from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+from isoexec.models.qwen3_5_35b_a3b import Model
+from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.nn import MoE, inventory, is_unexecuted_subtree, resolved_ops, verify_placed
 from isoexec.nn import place as nn_place
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
 from isoexec.tests.incumbent import shard as incumbent_shard
@@ -201,7 +203,7 @@ def test_the_two_transforms_load_the_same_bytes(cfg, family_cfg):
     place = placement()
 
     incumbent = incumbent_shard.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=weights)
-    component = P.shard_component(Model(family_cfg), place, device="cpu", weights=weights)
+    component = P.shard_component(Model(family_cfg), place, device="cpu", weights=weights, op_table=ImplementationTable(mode='reference'))
 
     left, right = dict(incumbent.named_parameters()), dict(component.named_parameters())
     assert set(left) == set(right), f"parameter names differ: {sorted(set(left) ^ set(right))[:8]}"
@@ -218,7 +220,7 @@ def test_both_transforms_attach_the_expert_packing_hook(cfg, family_cfg):
     """``moe.attach`` must take on BOTH paths: the fallback is bit-exact, so a miss is silent."""
     place = placement()
     incumbent = incumbent_shard.shard(build_unified_model(cfg, reference_table()), place, device="cpu", weights=None)
-    component = P.shard_component(Model(family_cfg), place, device="cpu", weights=None)
+    component = P.shard_component(Model(family_cfg), place, device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
     layers = incumbent.shard_report["packed_expert_layers"]
     assert layers > 0, "the tiny MoE must have mixture layers for this to test anything"
     assert component.shard_report["packed_expert_layers"] == layers
@@ -226,9 +228,9 @@ def test_both_transforms_attach_the_expert_packing_hook(cfg, family_cfg):
 
 def test_the_component_transform_runs_once(family_cfg):
     """A second placement would re-derive geometry that was already halved. Refused, not repeated."""
-    model = P.shard_component(Model(family_cfg), placement(), device="cpu", weights=None)
+    model = P.shard_component(Model(family_cfg), placement(), device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
     with pytest.raises(P.ShardError, match="already sharded"):
-        P.shard_component(model, placement(), device="cpu", weights=None)
+        P.shard_component(model, placement(), device="cpu", weights=None, op_table=ImplementationTable(mode='reference'))
 
 
 # ---- 4. the placed tree -------------------------------------------------------------------------
@@ -270,7 +272,7 @@ def _placed_at(family_cfg, place_):
     """A component model, its plan, and its tree placed -- in ``shard_component``'s own order."""
     model = Model(family_cfg)
     plan = P.component_shard_plan(model, place_, dict(inventory(model).tensors))
-    nn_place(model, place_)
+    nn_place(model, place_, op_table=ImplementationTable(mode='reference'))
     return model, plan
 
 

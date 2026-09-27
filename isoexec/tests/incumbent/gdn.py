@@ -9,7 +9,7 @@ import torch.nn as nn
 
 from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import ModelConfig, SequenceContext
-from isoexec.core.bindings import TP_COPY, OpTable, UnboundOpError, identity, require
+from isoexec.tests.incumbent.bindings import TP_COPY, OpTable, UnboundOpError, identity, require
 from .linear import packed_view, row_parallel_fn, split_columns
 from .norms import check_convention
 from isoexec.schema import gdn_vocabulary, torch_dtype

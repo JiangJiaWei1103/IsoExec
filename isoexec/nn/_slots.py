@@ -1,51 +1,18 @@
-"""Per-instance op slots: the callables a component executes, and where each one came from.
+"""A component's closed set of operation slots.
 
-A component does not hold an ``OpTable``. It holds a closed, attribute-addressed set of SLOTS, one
-per callable its ``forward`` invokes, and each slot records the resolution that filled it rather
-than only the callable:
-
-* the record lives ON the object that executes, so there is nothing for a process-global table of
-  resolved callables to drift from -- the digest reads the module that runs;
-* a slot filled by assigning a bare callable is recorded with ``provider="test"``, so a substituted
-  op is VISIBLE in the identity report and can never quietly become a production fallback;
-* a slot that nothing has filled holds :class:`Unbound`, a callable that RAISES naming the site,
-  the slot and the verb that fills it. Never ``None``, because a ``None`` mid-forward reports
-  itself as ``'NoneType' object is not callable`` from inside the arithmetic instead of as the
-  installation mistake it is.
-
-``ResolvedOp.inputs`` carries the CALLER-SUPPLIED values the callable was actually built with and
-nothing else. Kernel-fixed properties (``num_splits``, ``kv_dtype``, the all-gather's concatenation
-order) are implied by ``(impl, version)`` and are written once in the family's ``spec.py``;
-repeating them here would be a second copy of a value. The values are passed to the factory and
-recorded from the same expression, so the recorded value and the built one cannot part.
-
-WHAT THE PEER COMPARISON ACTUALLY READS is narrower than ``inputs``.
-``checks/execution.py::_digested_inputs`` hashes the keys the SELECTED IMPL DECLARES and drops
-every other key a site supplied; only a record whose ``(op, impl)`` pair the registry declares
-nothing for is hashed whole, which is how a reference impl stays a class of one. So an input key is
-one of three things, and a component author owes the reader which:
-
-* DECLARED by the impl -- ``leaves``, ``leaf_dtype``, ``convention``, ``act``. Hashed. A decision
-  the peer must have made the same way, and a record that omits one refuses as ``MissingInput``.
-* MODEL CONFIGURATION -- ``top_k``, ``routing``, ``routed_scale``, ``gated``. Not hashed here and
-  compared by ``checks/config.py`` instead: it is not a decision a composition made but the model
-  both sides agreed to run. It is recorded because that is what the callable was BUILT with.
-* a placement COORDINATE the implementation is PROVEN independent of -- ``tp``, ``etp``, ``ep``,
-  ``side``, ``rank``, and which seams were handed in. Not hashed, and that is the proof speaking:
-  the fixed leaf tree's result is a function of ``leaves`` and ``leaf_dtype`` and not of how many
-  ranks own them, which is what lets a TP=1 trainer compare equal to a TP=8 engine.
-
-There is no fourth category. A value that changes the arithmetic is either declared by the impl it
-changes, or it is a difference two peers cannot see -- so ``nn`` builds no composition that records
-one, and ``nn/tests/test_accelerator_resolution_cpu.py`` refuses any key in none of the three.
+Slots retain immutable core.bindings.BoundOp objects and return their callables to
+forward. Inspection reads those same bindings, including explicit fusion ownership.
+Bare callable assignment is recorded as a test substitution, never as production
+selection. Unfilled slots fail with their component site and required setup step.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
-from types import MappingProxyType
+from dataclasses import dataclass
 from typing import Any
+
+from ..core.bindings import BoundOp
 
 #: The provider recorded for a slot filled by assigning a bare callable.
 TEST_PROVIDER = "test"
@@ -72,79 +39,41 @@ class Unbound:
     site: str
     slot: str
     fill_verb: str
+    required: bool = True
 
     def __call__(self, *args: Any, **kwargs: Any):
         raise UnfilledSlotError(f"{self.site}.{self.slot}: nothing has filled this slot; {self.fill_verb}")
 
 
-@dataclass(frozen=True)
-class ResolvedOp:
-    """One filled slot: which op it is, which implementation, from where, built with what.
-
-    ``version`` is ``None`` when the provider declares none. The plain-torch references carry no
-    version, and recording a fabricated ``1`` for them would make a reference compare EQUAL to a peer's
-    real v1 kernel -- the one comparison this record exists to make fail. A consumer that requires a
-    version refuses ``None``; it cannot be fooled by it.
-
-    ``owns`` is ``{op id: impl id}`` for every op this one callable computes, its own included, and it
-    is empty for the ordinary op that computes only itself (the GDN scan folds the q/k l2 norm and the
-    gate in kernel; the fused q/k-norm-plus-rope kernel computes the rotation). It is a PROPERTY over
-    ``fn.owns`` and not a field, because the statement has exactly one home and that home is the
-    callable: :attr:`ops` reads its keys and ``checks/execution.py::_owned_impl`` reads its values, and
-    a copy on the record is a second home that was observed disagreeing with the first. The RESOLVERS
-    state it from their own authority and ``nn/_resolve.py`` stamps it onto the callable.
-    """
-
-    op: str
-    impl: str
-    version: int | None
-    provider: str
-    inputs: Mapping[str, Any] = field(default_factory=dict)
-    fn: Callable[..., Any] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        if not callable(self.fn):
-            raise TypeError(f"ResolvedOp({self.op!r}, {self.impl!r}).fn is not callable")
-        if not self.op or not self.impl:
-            raise ValueError(f"ResolvedOp needs an op id and an impl id, got {self.op!r}/{self.impl!r}")
-        object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
-
-    @property
-    def owns(self) -> Mapping[str, str]:
-        """``{op id: impl id}`` for every op the callable computes. See the class docstring."""
-        return MappingProxyType(dict(getattr(self.fn, "owns", ()) or {}))
-
-    @property
-    def ops(self) -> tuple[str, ...]:
-        """Every op id this callable executes -- ``(self.op,)`` unless it is a composed stage.
-
-        The keys of :attr:`owns`, which the builder of a composed stage stamps on the callable it
-        returns rather than declaring it beside the op: the q/k norm and the rotation are ONE stage
-        of a softmax row, and whether that is two ops or one fused kernel is the rope family's
-        statement, settled where the stage is built.
-        """
-        return tuple(self.owns) or (self.op,)
-
-
 #: Names ``OpSlots`` keeps for itself; everything else is a slot.
-_RESERVED = frozenset({"site", "_ops", "_values", "_verbs"})
+_RESERVED = frozenset({"site", "_ops", "_values", "_verbs", "_frozen"})
 
 
 class OpSlots:
     """The closed, attribute-addressed slot set of ONE component instance.
 
     Reading a slot yields the callable (``slots.core(q, k, v, ...)``). Assigning a
-    :class:`ResolvedOp` records a resolution with its provenance; assigning a bare callable records
+    :class:`BoundOp` records a resolution with its provenance; assigning a bare callable records
     a test substitution; assigning anything else, or any name outside the declared set, refuses.
     Writing ``slots.site`` re-stamps the site on every slot still :class:`Unbound`, which is how a
     component constructed long before it is placed still refuses under its real FQN.
     """
 
     def __init__(self, slot_ops: Mapping[str, str], *, site: str, fill_verb: str = "apply_placement fills it") -> None:
+        object.__setattr__(self, "_frozen", False)
         object.__setattr__(self, "_ops", dict(slot_ops))
         object.__setattr__(self, "_verbs", {slot: fill_verb for slot in slot_ops})
         object.__setattr__(self, "site", site)
         object.__setattr__(self, "_values", {s: Unbound(site, s, fill_verb) for s in slot_ops})
+
+    @property
+    def frozen(self) -> bool:
+        """Whether execution validation has finalized this component's bindings."""
+        return self._frozen
+
+    def freeze(self) -> None:
+        """Prevent a validated binding from changing without rebuilding the model."""
+        object.__setattr__(self, "_frozen", True)
 
     # -- reading ----------------------------------------------------------------------------------
 
@@ -157,7 +86,7 @@ class OpSlots:
             raise SlotError(f"{self.site}: {name!r} is not one of the declared slots {tuple(self._ops)}") from None
         # An unfilled slot yields the refusing sentinel ITSELF, so the caller always has something
         # callable in hand and the refusal reads as an installation mistake rather than a TypeError.
-        return value.fn if isinstance(value, ResolvedOp) else value
+        return value.fn if isinstance(value, BoundOp) else value
 
     def __contains__(self, name: str) -> bool:
         return name in self._ops
@@ -172,9 +101,9 @@ class OpSlots:
         except KeyError:
             raise SlotError(f"{self.site}: {slot!r} is not one of the declared slots {tuple(self._ops)}") from None
 
-    def resolved(self) -> dict[str, ResolvedOp]:
-        """``{slot: ResolvedOp}`` for the filled slots, in declaration order."""
-        return {s: v for s, v in self._values.items() if isinstance(v, ResolvedOp)}
+    def resolved(self) -> dict[str, BoundOp]:
+        """``{slot: BoundOp}`` for the filled slots, in declaration order."""
+        return {s: v for s, v in self._values.items() if isinstance(v, BoundOp)}
 
     def unfilled(self) -> dict[str, Unbound]:
         """``{slot: Unbound}`` for the slots nothing has filled, in declaration order."""
@@ -183,6 +112,8 @@ class OpSlots:
     # -- filling ----------------------------------------------------------------------------------
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if self._frozen:
+            raise SlotError(f"{self.site}: operation bindings are finalized; rebuild before changing {name!r}")
         if name == "site":
             self._retarget(value)
             return
@@ -193,28 +124,30 @@ class OpSlots:
             raise SlotError(f"{self.site}: {name!r} is not one of the declared slots {tuple(self._ops)}")
         self._values[name] = self._record(name, value)
 
-    def declare_unbound(self, slot: str, fill_verb: str) -> None:
+    def declare_unbound(self, slot: str, fill_verb: str, *, required: bool = True) -> None:
         """Leave ``slot`` unfilled and say what fills it -- an engine's ``attach_core``, or nothing."""
+        if self._frozen:
+            raise SlotError(f"{self.site}: operation bindings are finalized; rebuild before changing {slot!r}")
         self.op_of(slot)  # refuses a slot outside the declared set
         self._verbs[slot] = fill_verb
-        self._values[slot] = Unbound(self.site, slot, fill_verb)
+        self._values[slot] = Unbound(self.site, slot, fill_verb, required)
 
-    def _record(self, slot: str, value: Any) -> ResolvedOp | Unbound:
+    def _record(self, slot: str, value: Any) -> BoundOp | Unbound:
         if isinstance(value, Unbound):
             return value
-        if isinstance(value, ResolvedOp):
+        if isinstance(value, BoundOp):
             self._refuse_other_op(slot, value)
             return value
         if not callable(value):
-            raise TypeError(f"{self.site}.{slot}: a slot holds a callable or a ResolvedOp, got {type(value).__name__}")
+            raise TypeError(f"{self.site}.{slot}: a slot holds a callable or a BoundOp, got {type(value).__name__}")
         # A bare callable is a SUBSTITUTION. It is recorded as one so that it shows up in the
         # identity report as `test`, where a peer comparison sees it, rather than passing for
         # whatever the resolver would have put here.
         name = getattr(value, "__qualname__", None) or getattr(value, "__name__", type(value).__name__)
         module = getattr(value, "__module__", "?")
-        return ResolvedOp(self._ops[slot], f"{module}.{name}", None, TEST_PROVIDER, {}, value)
+        return BoundOp(self._ops[slot], f"{module}.{name}", None, TEST_PROVIDER, {}, value)
 
-    def _refuse_other_op(self, slot: str, value: ResolvedOp) -> None:
+    def _refuse_other_op(self, slot: str, value: BoundOp) -> None:
         """What this slot set will accept into ``slot``, in the two sentences it takes to say it.
 
         ``SLOT_OPS`` is a contract or it is decoration: without this, an adapter could fill ``core`` with a
@@ -248,17 +181,17 @@ class OpSlots:
         object.__setattr__(self, "site", site)
         for slot, value in self._values.items():
             if isinstance(value, Unbound):
-                self._values[slot] = Unbound(site, slot, self._verbs[slot])
+                self._values[slot] = Unbound(site, slot, self._verbs[slot], value.required)
 
     def __repr__(self) -> str:
-        parts = [f"{s}={v.impl if isinstance(v, ResolvedOp) else 'UNBOUND'}" for s, v in self._values.items()]
+        parts = [f"{s}={v.impl if isinstance(v, BoundOp) else 'UNBOUND'}" for s, v in self._values.items()]
         return f"OpSlots({self.site}: {', '.join(parts)})"
 
 
 __all__ = [
     "TEST_PROVIDER",
+    "BoundOp",
     "OpSlots",
-    "ResolvedOp",
     "SlotError",
     "Unbound",
     "UnfilledSlotError",

@@ -34,12 +34,14 @@ their own twin classes) and its own caller-argument set and calls the same funct
 
 from __future__ import annotations
 
+from isoexec.ops.table import OpTable as ReferenceOpTable
+
 import dataclasses
 
 import pytest
 
 from isoexec.checks import Refusal
-from isoexec.checks.execution import (
+from isoexec.tests.incumbent.checks import (
     REFERENCE_PROVIDER,
     SubstitutedImpl,
     UnfilledSlot,
@@ -48,10 +50,11 @@ from isoexec.checks.execution import (
     records_from_table,
     records_from_tree,
 )
-from isoexec.core.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 from isoexec.core.registry_build import build_registry
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
-from isoexec.models.qwen3_5_35b_experimental import Model, import_hf
+from isoexec.models.qwen3_5_35b_a3b import Model
+from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.nn import place, resolved_ops
 
 from ._trees import placement
@@ -75,7 +78,7 @@ def placed_model(*, tp: int = 1, side: str = "trainer") -> Model:
     walk that resolves every component's slots, and it needs no storage to do it.
     """
     model = Model(import_hf(TINY_MOE_HF), device="meta")
-    place(model, placement(tp=tp, side=side))
+    place(model, placement(tp=tp, side=side), op_table=ReferenceOpTable(mode="reference"))
     return model
 
 
@@ -221,7 +224,7 @@ def test_the_tree_and_the_table_state_the_same_composition():
 
 def test_the_tree_says_where_and_the_table_cannot():
     """The half of the diagnosis that motivates the tree adapter at all."""
-    from isoexec.checks.execution import per_site_digests
+    from isoexec.tests.incumbent.checks import per_site_digests
 
     registry = build_registry()
     sites = per_site_digests(records_from_tree(placed_model()), registry)
@@ -236,7 +239,7 @@ def test_the_tree_says_where_and_the_table_cannot():
 def test_the_seam_a_placement_does_not_need_is_recorded_and_stays_out_of_the_digest():
     """``impl="none"`` is a statement, not an absence -- and the scope rule is what makes the
     qualified trainer/engine pair equal, not a collision between "moved nothing" and "moved bytes"."""
-    from isoexec.checks.execution import NO_MOVEMENT, PLACEMENT_SCOPED
+    from isoexec.tests.incumbent.checks import NO_MOVEMENT, PLACEMENT_SCOPED
 
     records = records_from_tree(placed_model())
     identities = {r.op for r in records if r.impl == NO_MOVEMENT}
@@ -273,8 +276,9 @@ def test_the_impl_id_none_is_the_same_string_the_nn_tier_records():
     # spells it this way, which is what lets the adapter tell "nothing fills this" from "you do".
     from isoexec.nn import verify_placed
 
-    verbs = [v for slots in verify_placed(placed_model()).values() for v in slots.values()]
-    assert verbs and all(v.startswith(execution.SETTLED_SLOT) for v in verbs)
+    model = placed_model()
+    assert any(verify_placed(model).values())
+    assert not any(verify_placed(model, required_only=True).values())
 
 
 # -- what the fold must refuse --------------------------------------------------------------------
@@ -294,28 +298,26 @@ def test_an_owned_impl_the_registry_lacks_refuses_and_names_the_site():
     # provider must be a KERNEL package, not ``ops.reference``: an undeclared id from the
     # reference provider is admitted by design (a plain-torch statement is a class of one and can
     # never compare equal to a kernel), so the control has to be the case that admission excludes.
-    core.fn.owns = {
+    owned = {
         "gdn.core": "native_fused_sigmoid",
         "gdn.gating": "native_fused_sigmoid",
         "gdn.l2norm": "no_such_l2",
     }
-    mixer.slots.core = dataclasses.replace(core, impl="native_fused_sigmoid", provider="ops.gdn_sm90")
+    mixer.slots.core = dataclasses.replace(core, impl="native_fused_sigmoid", version=1, provider="ops.gdn_sm90", owns=owned)
     with pytest.raises(UnregisteredImpl) as exc:
         execution_view(records_from_tree(model), build_registry())
     assert "lm.layers.0.mixer" in str(exc.value) and "no_such_l2" in str(exc.value)
 
 
-def test_two_sites_folding_to_different_records_for_one_op_refuse():
-    """A whole-model view is one entry per op, so two sites that disagree have none to state."""
+def test_two_sites_can_bind_different_numerical_settings():
+    from isoexec.checks.execution import execution_view as site_view
     model = placed_model()
     norm = _site(model, "lm.layers.3.pre_attn_norm")
     resolved = norm.slots.resolved()["norm"]
     norm.slots.norm = dataclasses.replace(resolved, inputs={**resolved.inputs, "eps": 1e-05})
-    with pytest.raises(Refusal) as exc:
-        execution_view(records_from_tree(model), build_registry())
-    assert "folds to different records" in str(exc.value)
-    # Both ends are named: where the op was first stated, and the site that disagrees with it.
-    assert "lm.layers.0.pre_attn_norm" in str(exc.value) and "lm.layers.3.pre_attn_norm" in str(exc.value)
+    view = site_view(records_from_tree(model), build_registry())["norms.rms.pre_attn"]
+    assert view["lm.layers.0.pre_attn_norm"] != view["lm.layers.3.pre_attn_norm"]
+
 
 
 def test_a_test_provider_record_anywhere_refuses():
@@ -363,7 +365,7 @@ def test_a_settled_slot_is_not_a_refusal():
 
 
 def _seam(op: str, impl: str, **inputs):
-    from isoexec.checks.execution import COLLECTIVES_PROVIDER, Record
+    from isoexec.tests.incumbent.checks import COLLECTIVES_PROVIDER, Record
 
     return Record("lm.layers.0.mlp", op, impl, None, COLLECTIVES_PROVIDER, inputs)
 
@@ -379,7 +381,7 @@ def test_the_two_sequence_parallel_seams_are_now_declared_and_judged_normally():
     names the two ids, but by asking the registry for the declaration and then judging a record
     against it.
     """
-    from isoexec.checks.execution import check_inputs, execution_view, per_op_digests
+    from isoexec.tests.incumbent.checks import check_inputs, execution_view, per_op_digests
 
     registry = build_registry()
     # The declaration itself, asked of the registry rather than restated in a constant here.
@@ -406,7 +408,7 @@ def test_the_two_sequence_parallel_seams_are_now_declared_and_judged_normally():
 def test_a_declared_seam_that_skips_its_declared_input_now_refuses():
     """What the declaration BOUGHT. Under the interim a seam record carried whatever the caller
     passed and nothing judged it; the declaration makes ``tp`` a decision the host owes."""
-    from isoexec.checks.execution import MissingInput, check_inputs
+    from isoexec.tests.incumbent.checks import MissingInput, check_inputs
 
     with pytest.raises(MissingInput) as exc:
         check_inputs([_seam("collectives.sp_gather", "seq_all_gather_replicated_fwd_slice_bwd", sp=True)], build_registry())
@@ -429,7 +431,7 @@ def test_an_identity_seam_on_an_op_that_is_not_placement_scoped_is_a_class_of_on
     ``"{op}:none"``, which is not the class of any kernel, so a peer that ran the op and a peer that
     recorded no movement can never read as equal.
     """
-    from isoexec.checks.execution import COLLECTIVES_PROVIDER, NO_MOVEMENT, PLACEMENT_SCOPED, Record
+    from isoexec.tests.incumbent.checks import COLLECTIVES_PROVIDER, NO_MOVEMENT, PLACEMENT_SCOPED, Record
 
     op = "collectives.row_parallel"
     assert op not in PLACEMENT_SCOPED
@@ -449,7 +451,7 @@ def test_a_slot_and_a_fused_stage_naming_one_op_state_it_once_with_the_inputs():
     assert dict(records[0].inputs) == {"eps": 1e-06, "convention": "rms_zero_centered"}
     # The stage does list it, and names the same impl -- which is what makes the two one record.
     stage = placed_model().get_submodule("lm.layers.3.mixer").slots.resolved()["qk_rope"]
-    assert stage.fn.owns["norms.qk"] == records[0].impl == "ref.qk_zero_centered"
+    assert stage.owns["norms.qk"] == records[0].impl == "ref.qk_zero_centered"
 
 
 def test_a_stage_that_names_a_different_impl_for_a_slot_of_the_same_site_refuses():
@@ -458,7 +460,7 @@ def test_a_stage_that_names_a_different_impl_for_a_slot_of_the_same_site_refuses
     model = placed_model()
     mixer = model.get_submodule("lm.layers.3.mixer")
     stage = mixer.slots.resolved()["qk_rope"]
-    stage.fn.owns = {**stage.fn.owns, "norms.qk": "ref.qk_plain"}
+    mixer.slots.qk_rope = dataclasses.replace(stage, owns={**stage.owns, "norms.qk": "ref.qk_plain"})
     with pytest.raises(Refusal) as exc:
         records_from_tree(model)
     assert "lm.layers.3.mixer" in str(exc.value) and "one site computes one op one way" in str(exc.value)

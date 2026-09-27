@@ -5,15 +5,9 @@ gradient protocol; this module is that shared half, and each host below it owns 
 storage makes different (which module is wrapped, what a local gradient IS, how the weight stream
 unshards).
 
-WHAT IT TAKES
-=============
-
-An ``isoexec.nn`` model a model folder ships, already through
-``runtimes/parallel.py::shard_component`` -- placed, localized, materialized and loaded. The stage
-modules below are the model's OWN components (``lm.embed``, ``lm.layers``, ``lm.final_norm``), not
-wrappers around parameter holders: on the component tier the embedding IS the lookup and the norm
-IS the stage, so the two classes that used to pair a bare ``nn.Parameter`` with a callable read off
-an ``OpTable`` have nothing left to pair. :class:`_HeadStage` is the exception and says why.
+The input is an ``isoexec.nn`` model placed, localized, materialized and loaded by
+``runtimes/parallel.py::shard_component``. Its components retain their bindings and
+execute stages directly. ``_HeadStage`` adapts the head for native storage hooks.
 
 ``cfg`` beside the model is the CARRIER ``ModelConfig`` -- what ``precision_for`` resolves a
 published variant against and what a scoring caller reads ``vocab`` / ``padded_vocab`` off. It is
@@ -25,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 import torch
 from torch import nn
 from .positions import positions_fn, positions_for_packed
@@ -40,10 +34,8 @@ def composition_fingerprint(model: nn.Module) -> str:
     """sha256 over the canonical JSON of the model's RESOLVED OPS -- what the recompute re-entry
     asserts.
 
-    ``nn.resolved_ops(model)`` is ``{site: {slot: ResolvedOp}}`` read off the slots the forward
-    reads, so this hashes what executes rather than what a table was asked for. It replaced a hash
-    of ``OpTable.describe()`` when the component tier arrived, and it answers the same question the
-    table hash answered: "did the composition change between the grad forward and its recompute?"
+    ``nn.resolved_ops(model)`` reads the slots used by forward. This fingerprint
+    detects binding changes between gradient forward and recomputation.
 
     It is deliberately NOT the cross-host execution digest (``checks/execution.py``). That one is a
     statement about the model two hosts agree on; this is a latch inside one host's backward, it
@@ -380,17 +372,6 @@ class ShardedUnifiedModel(nn.Module):
             logits = _QueueReplicatedReduce.apply(self, logits)
         lp = u.log_probs(logits, targets, temperature) if targets is not None else None
         return self.output_type(embeds=embeds, hidden=h, head_raw=raw, logits_fp32=logits, token_logprobs=lp, aux=aux)
-
-
-# ``route_score_fp32_autograd`` and ``sharded_trainer_op_table`` stood here. Both existed because a
-# flat ``OpTable`` bound ``moe.route_score`` to the eager host's Triton call, which is a plain
-# function: the router weight never received a gradient through it (M6 finding 1), so a TRAINING
-# host had to derive its own table with that one entry rebound to an autograd-carrying
-# ``torch.mm(x.float(), w.float().t())``. The component tier resolves that op itself, and what it
-# resolves -- ``ops/moe/eager.py::route_score_fp32`` -- is that expression, character for character,
-# under the same ``deterministic_fp32_gemm`` impl id. There is no table to derive and no entry left
-# to rebind, so a host-local override of one op id would now be an override of the model's own
-# answer with nothing to distinguish it from a typo.
 
 
 def sequence_context(model: ShardedUnifiedModel, input_ids: torch.Tensor, cu_seqlens: torch.Tensor) -> SequenceContext:

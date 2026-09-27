@@ -3,10 +3,10 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
 and no runtime import. It is NOT bitwise with the kernel beside it (``ops/gdn/trainer.py``) and must never be able
 to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what ``isoexec.nn.resolve`` answers with off an accelerator.
+gate compare against, and what an explicit reference OpTable binds.
 
 :func:`ref_gdn_core` computes the l2 norm and the gating IN-KERNEL, exactly as the fused impl does,
-which is why ``ops/reference.py::reference_table`` binds it as the OWNER of ``gdn.l2norm`` and
+which is why ``ops/reference.py::reference_bindings`` binds it as the OWNER of ``gdn.l2norm`` and
 ``gdn.gating``. A reference table that bound those two separately would state a composition the
 production fused kernel never runs, and the digest would then compare a different set of stages.
 
@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -79,8 +79,8 @@ def ref_gdn_gating(o):
     return o
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``.
+def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``.
 
     ``gdn.core`` OWNS ``gdn.l2norm`` and ``gdn.gating`` because :func:`ref_gdn_core` computes both
     in-kernel, like the production fused impl -- so a table built from this module skips exactly the
@@ -88,10 +88,13 @@ def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     """
     del plan
     return {
-        "conv.short": ReferenceBinding(ref_conv_short, "ref.conv_silu"),
-        "gdn.core": ReferenceBinding(
-            ref_gdn_core,
+        "conv.short": BoundOp("conv.short", "ref.conv_silu", None, "ops.reference", fn=ref_conv_short),
+        "gdn.core": BoundOp(
+            "gdn.core",
             "ref.gdn_recurrent",
+            None,
+            "ops.reference",
+            fn=ref_gdn_core,
             owns={"gdn.l2norm": "ref.gdn_recurrent", "gdn.gating": "ref.gdn_recurrent"},
         ),
     }

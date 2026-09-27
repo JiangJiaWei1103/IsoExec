@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from ..core.bindings import OpTable
 from . import Refusal
 
 
@@ -197,25 +196,12 @@ def owes_engagement(
     return int(degrees.get(axis, 1)) > 1
 
 
-def bound_impls(source: OpTable | Sequence[Any]) -> list[tuple[str, str]]:
-    """``[(op id, impl id)]`` for the impls ``source`` BINDS, from either source of a composition.
-
-    An ``OpTable`` states its bindings and this reads them in ``op_ids()`` order, exactly as this
-    module always has. A record list -- what a walk of the placed component tree produces -- states
-    one record per ``(site, op)`` pair, so the same pair recurs at every site that resolved it; the
-    caller keys by ``"op:impl"`` and the repetition collapses.
-
-    OWNED records are left out, and the omission matches the table: an owned op is an op some other
-    record's callable also computes, and a table lists it under ``OpBinding.owns`` rather than as a
-    binding of its own. The census asks "did the impl this process SELECTED serve calls", and the
-    impl a fused stage folds in is witnessed by the owner's counter, not by one of its own.
-    """
-    if isinstance(source, OpTable):
-        return [(op_id, source[op_id].impl_id) for op_id in source.op_ids()]
+def bound_impls(source: Sequence[Any]) -> list[tuple[str, str]]:
+    """Read local callable identities; fused sub-ops are witnessed by their owner."""
     return [(record.op, record.impl) for record in source if not record.owned]
 
 
-def engagement(source: OpTable | Sequence[Any]) -> dict[str, dict]:
+def engagement(source: Sequence[Any]) -> dict[str, dict]:
     """``{"op:impl": counts}`` for every bound impl this composition has a census for."""
     out: dict[str, dict] = {}
     for op_id, impl_id in bound_impls(source):
@@ -225,7 +211,7 @@ def engagement(source: OpTable | Sequence[Any]) -> dict[str, dict]:
     return out
 
 
-def baseline(source: OpTable | Sequence[Any]) -> dict[str, int]:
+def baseline(source: Sequence[Any]) -> dict[str, int]:
     """``{"op:impl": served}`` at INSTALL time -- the floor a real forward must rise above.
 
     Absolute ``served > 0`` is not the right test and the field said so. ``install_mm_cublaslt``
@@ -239,7 +225,7 @@ def baseline(source: OpTable | Sequence[Any]) -> dict[str, int]:
 
 
 def check_engagement(
-    source: OpTable | Sequence[Any],
+    source: Sequence[Any],
     *,
     side: str,
     since: Mapping[str, int] | None = None,

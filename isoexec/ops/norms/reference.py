@@ -3,7 +3,7 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
 and no runtime import. It is NOT bitwise with the kernel beside it (``ops/norms/eager.py``) and must never be able
 to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests and the R8 seam
-gate compare against, and what ``isoexec.nn.resolve`` answers with off an accelerator.
+gate compare against, and what an explicit reference OpTable binds.
 
 A ``norms.*`` op id is stated once per gamma CONVENTION (:data:`NORM_CONVENTIONS`), because a
 convention is two functions of one checkpoint rather than a flag on one function: ``rms`` and
@@ -12,11 +12,9 @@ site runs is a property of the weights that site holds, so choosing one is a loo
 fallback -- reading ``rms`` weights with an ``rms_zero_centered`` implementation is the +-1
 checkpoint-mapping bug class, and it produces plausible numbers rather than an error.
 
-Two doors reach these entries and neither owns them. ``isoexec.nn.resolve`` SELECTS out of
-:data:`NORM_CONVENTIONS`, per component, with the convention the component was constructed with; a
-caller that takes a flat ``OpTable`` names the same choice in ``ops/reference.py::reference_table``'s
-``conventions`` argument. A convention one tier can run is therefore one the other can run too, and
-an op id that states only one convention refuses the others from both.
+An explicit reference OpTable selects from NORM_CONVENTIONS per component.
+ReferencePlan supplies defaults for callers assembling a complete reference catalog.
+A convention absent from a norm's declarations is refused by both paths.
 
 ``ops/norms/resolve.py`` states the accelerator half of this same domain, and the two are meant to
 be read together: what the SM90 recipe admits there is what this module states here.
@@ -30,7 +28,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
@@ -71,7 +69,8 @@ def ref_gated_out(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float)
 #: convention and no second copy of the arithmetic: ``ref_rms`` is the function the MLA latent norm
 #: has always been bound to and the function the three decoder norm ids run when the model's gammas
 #: are held as gamma, and ``ref.rms`` is its impl id at all four sites.
-_RMS = ReferenceBinding(ref_rms, "ref.rms", declares={"convention": "rms"})
+def _rms_binding(op: str) -> BoundOp:
+    return BoundOp(op, "ref.rms", None, "ops.reference", {"convention": "rms"}, ref_rms)
 
 
 #: Every norm op id this module states, as ``op id -> convention -> binding``.
@@ -81,29 +80,40 @@ _RMS = ReferenceBinding(ref_rms, "ref.rms", declares={"convention": "rms"})
 #: of them a site runs is a property of the weights the site holds. Two bindings of two functions is
 #: what that is; the arithmetic is written once above and bound here as many times as it runs.
 #:
-#: Two doors reach these entries and neither owns them. ``isoexec.nn.resolve`` SELECTS out of this
-#: mapping, per component, with the convention the component was constructed with; a caller that
-#: takes a flat ``OpTable`` instead (``common/Stack``, the runtime hosts) names the same choice in
-#: ``reference_table``'s ``conventions`` argument. A convention one tier can run is therefore one
-#: the other can run too, and an op id that states only one convention refuses the others from both.
-NORM_CONVENTIONS: Mapping[str, Mapping[str, ReferenceBinding]] = {
+#: OpTable selects per component; ReferencePlan supplies catalog defaults.
+NORM_CONVENTIONS: Mapping[str, Mapping[str, BoundOp]] = {
     "norms.rms.pre_attn": {
-        "rms_zero_centered": ReferenceBinding(
-            ref_rms_zero_centered, "ref.rms_zero_centered", declares={"convention": "rms_zero_centered"}
+        "rms_zero_centered": BoundOp(
+            "norms.rms.pre_attn",
+            "ref.rms_zero_centered",
+            None,
+            "ops.reference",
+            fn=ref_rms_zero_centered,
+            inputs={"convention": "rms_zero_centered"},
         ),
-        "rms": _RMS,
+        "rms": _rms_binding("norms.rms.pre_attn"),
     },
     "norms.rms.pre_mlp": {
-        "rms_zero_centered": ReferenceBinding(
-            ref_rms_zero_centered, "ref.rms_zero_centered", declares={"convention": "rms_zero_centered"}
+        "rms_zero_centered": BoundOp(
+            "norms.rms.pre_mlp",
+            "ref.rms_zero_centered",
+            None,
+            "ops.reference",
+            fn=ref_rms_zero_centered,
+            inputs={"convention": "rms_zero_centered"},
         ),
-        "rms": _RMS,
+        "rms": _rms_binding("norms.rms.pre_mlp"),
     },
     "norms.rms.final": {
-        "rms_zero_centered": ReferenceBinding(
-            ref_rms_zero_centered, "ref.rms_zero_centered", declares={"convention": "rms_zero_centered"}
+        "rms_zero_centered": BoundOp(
+            "norms.rms.final",
+            "ref.rms_zero_centered",
+            None,
+            "ops.reference",
+            fn=ref_rms_zero_centered,
+            inputs={"convention": "rms_zero_centered"},
         ),
-        "rms": _RMS,
+        "rms": _rms_binding("norms.rms.final"),
     },
     # One convention only, and that is a statement rather than a gap: no shipped kind holds a
     # plain-gamma q/k norm (``nn/attention.py::QK_NORMS``) and ``ops/norms/norms_sm90/spec.py``
@@ -111,21 +121,38 @@ NORM_CONVENTIONS: Mapping[str, Mapping[str, ReferenceBinding]] = {
     # state. Asking for ``rms`` here refuses by name, which is what it should do until a kind holds
     # one -- and when one does, it is an entry beside this one and nothing else changes.
     "norms.qk": {
-        "rms_zero_centered": ReferenceBinding(
-            ref_qk_norm_zero_centered, "ref.qk_zero_centered", declares={"convention": "rms_zero_centered"}
+        "rms_zero_centered": BoundOp(
+            "norms.qk",
+            "ref.qk_zero_centered",
+            None,
+            "ops.reference",
+            fn=ref_qk_norm_zero_centered,
+            inputs={"convention": "rms_zero_centered"},
         )
     },
-    "norms.mla": {"rms": _RMS},
+    "norms.mla": {"rms": _rms_binding("norms.mla")},
     "norms.gated_out": {
-        "gated_rms_zero_centered": ReferenceBinding(
-            ref_gated_out_zero_centered, "ref.gated_rms_zero_centered", declares={"convention": "gated_rms_zero_centered"}
+        "gated_rms_zero_centered": BoundOp(
+            "norms.gated_out",
+            "ref.gated_rms_zero_centered",
+            None,
+            "ops.reference",
+            fn=ref_gated_out_zero_centered,
+            inputs={"convention": "gated_rms_zero_centered"},
         ),
-        "gated_rms": ReferenceBinding(ref_gated_out, "ref.gated_rms", declares={"convention": "gated_rms"}),
+        "gated_rms": BoundOp(
+            "norms.gated_out",
+            "ref.gated_rms",
+            None,
+            "ops.reference",
+            fn=ref_gated_out,
+            inputs={"convention": "gated_rms"},
+        ),
     },
 }
 
 
-#: What :func:`reference_table` binds each norm op id under when its caller names no other: the
+#: What :func:`reference_bindings` binds each norm op id under when its caller names no other: the
 #: zero-centred HF Qwen3.5 form wherever this module states one, which is the form every shipped
 #: reference forward already ran. Written out rather than read off the order of the entries above,
 #: because a default is a choice and a reordering must not silently become a different forward.
@@ -139,8 +166,8 @@ DEFAULT_NORM_CONVENTIONS: Mapping[str, str] = {
 }
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``, one op id per entry.
+def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``, one op id per entry.
 
     ``plan.conventions`` names the convention each ``norms.*`` op id is bound in, overriding
     :data:`DEFAULT_NORM_CONVENTIONS` per op out of :data:`NORM_CONVENTIONS`. An op id this module

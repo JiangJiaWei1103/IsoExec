@@ -1,27 +1,7 @@
-"""OpTable bindings for rope_sm90, selected on both hosts by ``ops/_dispatch`` (arch ``sm90``).
+"""SM90 rotary and fused q/k-norm callable factories.
 
-The recipe (rope_sm90 v1) is a different function from ``rope.apply:eager/fused`` and
-``norms.qk:eager_zero_centered``, so the trainer and the engine must switch together: both hosts'
-table builders call ``bind_arch_impls``, which reaches :func:`bind` here.
-
-What :func:`bind` installs:
-
-* a model with q/k norm (Qwen3.5/3.6): ``norms.qk`` -> ``sm90_qk_norm_rope_v1``, which OWNS
-  ``rope.apply`` (the kernel computes both ops, and is declared on both). REMOVING the standalone
-  ``rope.apply`` entry is how this package claims the whole q/k-norm + rope stage:
-  ``common/rope.qk_rope_stage`` builds the mixer's one stage callable out of whichever rope ops the
-  table still binds, so an absent ``rope.apply`` resolves to this fused signature
-  ``fn(q, k, wq, wk, eps, seq=, rotary=, spec=)`` and a present one to norm-then-rope. The claim is
-  the table's shape, not a flag the mixer reads off ``owns`` (that field stays digest metadata and
-  digest material).
-* otherwise (MiMo, GLM MLA): ``rope.apply`` -> ``sm90_table_v1``. The callable reads
-  ``seq.positions`` and ignores ``freqs`` (``positions_only``), and accepts ``input_pairs="interleaved"``
-  so ``common/mla.py`` can hand it the raw MLA views instead of gathering them (the output is always in
-  rotate-half order, the order the MLA core and its cache already use).
-
-The cos/sin table is model state, not per-forward state: one table per (device, theta, rotary_dim,
-MRoPE sections), built on first use and sized by ``ISOEXEC_ROPE_SM90_MAX_POSITIONS`` (default 262144; a
-position outside it is a device assert). The capacity never changes bits.
+The attention and norm family resolvers select these implementations. Fused
+ownership is recorded on the BoundOp returned by the norm resolver.
 """
 
 from __future__ import annotations
@@ -141,39 +121,10 @@ def qk_norm_rope(cfg=None):
     return fused
 
 
-def bind(entries: dict, cfg) -> None:
-    """Rebind the rope / q-k-norm entries of a host table IN PLACE (call through ``ops/_dispatch``).
-
-    THE TREE PATH IS ``ops/attention/resolve.py`` for ``rope.apply`` and ``ops/norms/resolve.py`` for the fused
-    ``norms.qk``, each answering for the op id its own family owns. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
-    from ....core.bindings import OpBinding
-    from ....schema import Attn
-
-    qk_rows = [m for m, _ in cfg.layers if isinstance(m, Attn) and m.qk_norm is not None]
-    if qk_rows and "norms.qk" in entries:
-        if any(m.qk_norm != "rms_zero_centered" for m in qk_rows):
-            raise ValueError("rope_sm90: only zero-centred q/k norm rows are bound")
-        entries["norms.qk"] = OpBinding(
-            qk_norm_rope(cfg),
-            QK_IMPL,
-            owns={"rope.apply": QK_IMPL},
-            pins={"convention": "rms_zero_centered"},
-        )
-        entries.pop("rope.apply", None)
-        return
-    if "rope.apply" in entries:
-        entries["rope.apply"] = OpBinding(rope_apply(cfg), ROPE_IMPL)
-
-
 __all__ = [
     "MAX_POSITIONS_FLAG",
     "QK_IMPL",
     "ROPE_IMPL",
-    "bind",
     "max_positions",
     "qk_norm_rope",
     "rope_apply",

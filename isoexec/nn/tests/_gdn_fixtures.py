@@ -12,13 +12,13 @@ spelling of "are these bits equal" across every proof in the tier.
 
 from __future__ import annotations
 
-from isoexec.tests.incumbent.gdn import GDN as CommonGDN
-from isoexec.tests.incumbent.mlp import Mlp as CommonMlp
-from isoexec.ops.reference import reference_table
 from isoexec.nn.gdn import GDN
 from isoexec.nn.mlp import MLP
 from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import Axis, Mlp, ModelConfig, Placement
+from isoexec.tests.incumbent.bindings import reference_table
+from isoexec.tests.incumbent.gdn import GDN as CommonGDN
+from isoexec.tests.incumbent.mlp import Mlp as CommonMlp
 
 from ._fixtures import GROUP, bits, mirror_weights  # noqa: F401  (re-exported for the proof files)
 

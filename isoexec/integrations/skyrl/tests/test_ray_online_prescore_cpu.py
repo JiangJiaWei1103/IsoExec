@@ -45,13 +45,20 @@ def participant(collector, plan, tp_rank):
     """One TP rank: preflight, wait for the whole group, then report its compared slice."""
     row = plan.calls[0][0]
     base = PrescoreReport(
-        plan.id, "ray-probe:00000000000000000001", 1, 0,
-        (0, 0, 0, tp_rank), (1, 1, 1, TP), (row,), (), False,
+        plan.id,
+        "ray-probe:00000000000000000001",
+        1,
+        0,
+        (0, 0, 0, tp_rank),
+        (1, 1, 1, TP),
+        (row,),
+        (),
+        False,
     )
-    ray.get(collector.preflight.remote(base))
+    ray.get(collector.preflight.remote(base), timeout=60)
     deadline = time.monotonic() + 60
     while True:
-        status = ray.get(collector.preflight_status.remote(plan.id, 0))
+        status = ray.get(collector.preflight_status.remote(plan.id, 0), timeout=60)
         if status.get("error"):
             raise RuntimeError(status["error"])
         if status.get("ready"):
@@ -60,9 +67,12 @@ def participant(collector, plan, tp_rank):
             raise RuntimeError(f"preflight timeout: {status}")
         time.sleep(0.02)
     start, stop = tp_rank * SHARD, (tp_rank + 1) * SHARD
-    ray.get(collector.report.remote(
-        dataclasses.replace(base, shards=(ComparedShard(row, start, stop, SHARD),), completed=True)
-    ))
+    ray.get(
+        collector.report.remote(
+            dataclasses.replace(base, shards=(ComparedShard(row, start, stop, SHARD),), completed=True)
+        ),
+        timeout=60,
+    )
     return status
 
 
@@ -101,13 +111,13 @@ def test_the_collector_tiles_one_row_across_two_ray_worker_processes(private_ray
     row = RowIdentity(7, 0, 3, (10, 11))
     plan = PrescorePlan("ray-transport", 1, 1, VOCAB, ((row,),))
 
-    assert ray.get(collector.begin.remote(plan)) == plan.id
+    assert ray.get(collector.begin.remote(plan), timeout=60) == plan.id
 
-    statuses = ray.get([participant.remote(collector, plan, rank) for rank in range(TP)])
+    statuses = ray.get([participant.remote(collector, plan, rank) for rank in range(TP)], timeout=60)
     # Every rank observed the barrier open, which only happens once ALL of them had preflighted.
     assert all(status["ready"] for status in statuses)
 
-    receipt = ray.get(collector.finalize.remote(plan.id))
+    receipt = ray.get(collector.finalize.remote(plan.id), timeout=60)
     assert receipt["rows"] == 1
     assert receipt["compared_elements"] == VOCAB
     assert receipt["participant_completions"] == TP
@@ -122,7 +132,7 @@ def test_finalize_refuses_a_plan_whose_participants_never_reported(private_ray):
     collector = ray.remote(num_cpus=0, max_restarts=0, max_task_retries=0)(PrescoreCollector).remote()
     row = RowIdentity(1, 0, 0, (5,))
     plan = PrescorePlan("ray-transport-empty", 1, 1, VOCAB, ((row,),))
-    assert ray.get(collector.begin.remote(plan)) == plan.id
+    assert ray.get(collector.begin.remote(plan), timeout=60) == plan.id
 
-    with pytest.raises(Exception):
-        ray.get(collector.finalize.remote(plan.id))
+    with pytest.raises(ray.exceptions.RayTaskError, match="prescore.coverage"):
+        ray.get(collector.finalize.remote(plan.id), timeout=60)

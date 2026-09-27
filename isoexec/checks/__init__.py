@@ -6,13 +6,9 @@ constants, same weights, measured*. That is eight comparisons, one module each:
 ===  ================  =====================================================================
  #   Module            What it compares
 ===  ================  =====================================================================
- 1   ``config``        the model config digest, at the handshake -- the config object's
-                       canonical JSON, or, for a folder that composes ``isoexec.nn``, the
-                       document the constructed component tree declares
- 2   ``execution``     the resolved composition + precision digest, after install -- folded
-                       from the host's ``OpTable`` or from a walk of the placed component
-                       tree, which also says WHERE (per site) and compares per op under a
-                       pipeline deployment
+ 1   ``config``        the pre-placement component tree configuration digest
+ 2   ``execution``     the resolved composition + precision digest, after install -- read from actual component bindings at each logical site,
+                       aggregated across every pipeline stage
  3   ``toolchain``     torch / triton / cuda / nccl / pinned wheels / process switches
  4   ``weights``       a rolling digest over the bytes a weight sync actually moved
  5   ``logprob``       trainer logprobs vs the engine's, against a declared bound

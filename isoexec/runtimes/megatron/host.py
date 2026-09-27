@@ -693,10 +693,9 @@ class IsoExecModel(MegatronModule):
 def require_trainer_kernel_installs() -> None:
     """Refuse a build whose forward would reach kernels this process never installed.
 
-    ``nn.place`` is this host's one resolution walk and it consults no table, so nothing on the build
-    path notices an uninstalled process; what notices is ``conv.short``, MID-FORWARD, after the
-    checkpoint is resident and the optimizer is built. This states the requirement at install time
-    instead.
+    ``nn.place`` selects component bindings through the build's ``OpTable``.
+    The selected kernels also depend on process-wide installation, which must
+    complete before checkpoint loading or optimizer construction.
 
     IT REFUSES AND DOES NOT INSTALL, deliberately, for two reasons:
 
@@ -709,7 +708,7 @@ def require_trainer_kernel_installs() -> None:
     * A build function that acquires process-wide side effects makes the install point two.
 
     Scoped to a real accelerator by :func:`~isoexec.core.arch.is_accelerator_arch`, read off the
-    attribute ``nn.place`` itself resolves against (``ops/_dispatch.ARCH``, see ``nn/_resolve``).
+    attribute captured by ``ops.table.OpTable`` (``ops/_dispatch.ARCH``).
     On the non-accelerator arch nothing is selected, nothing is rebound, and
     ``install_trainer_kernels`` itself refuses, so a build pinned to that arch -- every CPU test of
     this host -- owes nothing.
@@ -754,23 +753,21 @@ def needs_mtp_embedding_replica(cfg: ModelConfig, *, pp_size: int, pre_process: 
 def install_mtp_embedding_replica(
     model: nn.Module, placement, device, *, trainable: bool, table: Mapping[str, LogicalTensor]
 ) -> torch.Tensor:
-    """Allocate the head stage's zero-initialized MTP embedding replica and return its weight.
+    """Allocate the head stage's held MTP embedding replica and return its weight.
 
-    The replica is a real :class:`~isoexec.nn.Embedding` and it is PLACED, not merely allocated: it
-    lives at ``lm.embed`` on the head stage, mcore's embedding-group all-reduce writes the owner's
-    bytes into it, and the MTP row that reads it reads it through the same vocabulary-parallel seam
-    the first stage's embedding uses. An unplaced module there would resolve no ``embed.lookup`` and
-    refuse mid-forward at a site the peer comparison reports as installed.
+    The MTP subtree is not executed by the unified model. This tensor participates
+    in Megatron's embedding-group synchronization and checkpoint replica handling,
+    but must not advertise an additional ``embed.lookup`` execution site on the
+    head stage. ``Unexecuted`` retains its shard declaration without binding ops.
     """
-    from ...nn import Embedding, place
+    from ...nn import Unexecuted
     from ..parallel import plan_tensors
 
     if model.lm.embed is not None:
         raise HostInstallError("the MTP embedding replica is already installed on this stage")
     row = table[MTP_EMBED_REPLICA]
     spec = plan_tensors({MTP_EMBED_REPLICA: row}, placement, row_kinds={}, expert_counts={})[MTP_EMBED_REPLICA]
-    embed = Embedding(vocab=row.shape[0], hidden=row.shape[1], device="meta")
-    place(embed, placement, prefix="lm.embed")
+    embed = Unexecuted(row.shape, row.shard, dtype=row.dtype, device="meta")
     # Allocated ZEROED and directly on the device: the replica's whole initial value is zero (the
     # embedding-group SUM below is what writes the owner's bytes into it), so there is no meta stage
     # to materialize and this is not a build path that could lose an expert-packing hook it has no
@@ -815,11 +812,12 @@ def _build_megatron_host_model(
     scoring: str = "contracted",
     checks: bool = True,
     component_model: nn.Module,
+    op_table=None,
 ) -> IsoExecModel:
     """Build, shard, load, and annotate this rank's Megatron pipeline stage.
 
     ``component_model`` is the model: an UNPLACED, meta-constructed ``isoexec.nn`` tree, which is a
-    model folder's own ``nn.Module`` (e.g. ``models.qwen3_5_35b_experimental.Model(family_cfg)``).
+    model folder's own ``nn.Module`` (e.g. ``models.qwen3_5_35b_a3b.Model(family_cfg)``).
     This shards and places it; the stage module, the mcore carrier config, the checkpoint writer,
     the DDP wrap and the optimizer all read it through one :class:`StageSurface`.
 
@@ -896,7 +894,7 @@ def _build_megatron_host_model(
     config_snapshot = _snapshot(component_model)
     whole = _inventory(component_model)
     try:
-        unified = shard_component(component_model, live, device=device, weights=weights, stage_rows=rows)
+        unified = shard_component(component_model, live, device=device, weights=weights, stage_rows=rows, op_table=op_table)
     except ShardError as exc:
         raise HostInstallError(str(exc)) from exc
     surface = stage_surface(unified, cfg=cfg, inventory=whole)
@@ -952,8 +950,7 @@ def _build_megatron_host_model(
     model.stage = {"offset": offset, "count": count, "pre_process": pre, "post_process": post}
     # Attach checks after placement: `nn.place` has resolved every slot on the tree by now.
     if checks:
-        # The composition is READ off the placed tree, beside the snapshot taken before it was
-        # placed -- there is no table to read it from and no second derivation to disagree with.
+        # Compare bindings retained by the placed tree with the pre-placement model snapshot.
         attach(
             model,
             state_for(
@@ -962,7 +959,7 @@ def _build_megatron_host_model(
                 config=config_snapshot,
                 precision=precision_for(cfg, precision_variant),
                 scoring=scoring,
-                placement=placement,
+                placement=live,
                 nccl_channels=_nccl_channel_caps(placement),
                 precision_variant=precision_variant,
                 qualifying_topology=_topology_qualifying_declared(),

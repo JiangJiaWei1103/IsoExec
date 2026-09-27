@@ -49,12 +49,18 @@ def test_config_matches_the_pinned_public_header(tmp_path):
     subprocess.run([compiler, "-I", str(header.parent), "-I", str(packages / "nvidia/cu13/include"),
                     str(source), "-o", str(binary)], check=True, capture_output=True, text=True)
     values = dict(line.split() for line in subprocess.check_output([str(binary)], text=True).splitlines())
-    actual = channels._NcclConfig(16)
+    actual = channels._NcclConfig(16, 23007)
     actual.minCTAs = channels._UNDEFINED
     actual.maxCTAs = channels._UNDEFINED
     for name, _ in channels._NcclConfig._fields_:
         assert int(values[f"{name}.offset"]) == getattr(channels._NcclConfig, name).offset
-        assert int(values[f"{name}.value"]) == (getattr(actual, name) or 0)
+        if name == "size":
+            # The runtime advertises only its supported prefix; the public
+            # header initializes the complete, extensible configuration struct.
+            assert actual.size == ctypes.sizeof(channels._NcclConfig)
+            assert actual.size <= int(values["size.value"])
+        else:
+            assert int(values[f"{name}.value"]) == (getattr(actual, name) or 0)
 
 
 def test_init_uses_config_on_the_original_communicator_and_records_acceptance():

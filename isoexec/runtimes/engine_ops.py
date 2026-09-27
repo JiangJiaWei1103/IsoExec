@@ -3,7 +3,7 @@
 A stage arrives at the component WITH its provenance: through ``attach_core`` and through the two
 head slots ``nn/head.py`` leaves unbound, recorded on the module that runs it. The three facts a
 binding carries (the op id, the impl id, the declared version) are stated here, once, in the shape
-a component takes -- an :class:`~isoexec.nn._slots.ResolvedOp` -- and both engine hosts build them
+a component takes -- an :class:`~isoexec.core.bindings.BoundOp` -- and both engine hosts build them
 through these functions. Nothing in any of them is vLLM's or SGLang's: the only per-host fact is
 the PROVIDER, which is a parameter, so a module of its own is what stops one host reaching into
 the other's for machinery neither owns.
@@ -19,6 +19,7 @@ provider is what keeps that refusal meaningful.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 
 import torch
 
@@ -77,13 +78,7 @@ def log_softmax_rowinv_full(
 
 
 def _declared_version(op: str, impl: str) -> int | None:
-    """The version ``ops/*/spec.py`` declares for ``(op, impl)``, read off the built registry.
-
-    Read rather than written down for the reason ``nn/_seams._declared_version`` gives: a version is
-    the only declared signal that a schedule changed, and a host that wrote its own copy would be
-    stating a fact it does not own. ``None`` where the registry declares nothing, which is what an
-    ``OpTable``'s records answer for every entry.
-    """
+    """Read a recipe's declared version; undeclared recipes fail execution admission."""
     from ..core.registry_build import build_registry
 
     registry = build_registry()
@@ -102,37 +97,16 @@ def engine_resolution(
     owns=None,
     provider: str,
 ):
-    """One engine binding as a :class:`~isoexec.nn._slots.ResolvedOp`.
+    """Describe the engine callable and its explicit fused-operation ownership."""
+    from ..core.bindings import BoundOp
 
-    ``owns`` belongs on the CALLABLE and nowhere else: ``ResolvedOp.owns`` is a property over
-    ``fn.owns`` and ``checks/execution.py::_owned_impl`` reads the same attribute, so a copy beside
-    it would be a second home for one sentence.
-
-    It goes on a SHIM rather than on the function handed in, for the reason ``nn/_resolve._owning``
-    gives: a resolution is a per-SITE answer and must not leave state on a callable the process
-    shares. ``lm_head_slice_sampled_rows`` is a module-level function bound at every head, and two
-    rows binding one stage object would otherwise have the second row's ownership statement read
-    back at the first. ``functools.wraps`` carries the wrapped callable's own attributes and its
-    ``__wrapped__`` link forward, so ``inspect.signature`` -- which is how ``bind_seam`` decides
-    whether a binding exposes a seam -- still reaches the real one.
-    """
-    import functools
-
-    from ..nn import ResolvedOp
-
-    if owns:
-        inner = fn
-
-        @functools.wraps(inner)
-        def stage(*args, **kwargs):
-            return inner(*args, **kwargs)
-
-        stage.owns = dict(owns)
-        fn = stage
-    return ResolvedOp(op, impl, _declared_version(op, impl), provider, dict(inputs or {}), fn)
+    return BoundOp(
+        op, impl, _declared_version(op, impl), provider,
+        dict(inputs or {}), fn, owns=dict(owns or {}),
+    )
 
 
-def gdn_core_resolution(site: str, fn, *, provider: str):
+def gdn_core_resolution(site: str, fn, *, table, provider: str):
     """The engine's state-bearing ``gdn.core``, NAMED by the kernel package the arch selected.
 
     The identity is not written here, and that is the whole content of this function. On an arch
@@ -157,16 +131,17 @@ def gdn_core_resolution(site: str, fn, *, provider: str):
     each host's pool asserts that chunk length against its own framework's constant when it is
     built.
     """
-    from ..nn import resolve
-
-    core = resolve("gdn.core", site=f"{site}.core")
+    core = table.bind("gdn.core", site=f"{site}.core")
     owns = dict(core.owns) or {core.op: core.impl}
     owns[core.op] = core.impl
-    owns["conv.short"] = resolve("conv.short", site=f"{site}.conv").impl
-    return engine_resolution(core.op, core.impl, fn, owns=owns, provider=provider)
+    owns["conv.short"] = table.bind("conv.short", site=f"{site}.conv").impl
+    # Explicit reference builds retain their reference identity. A host adapter
+    # cannot turn an undeclared reference recipe into a production implementation
+    # merely by changing the provider label.
+    return replace(core, fn=fn, owns=owns, provider=core.provider if table.mode == "reference" else provider)
 
 
-def mla_core_resolution(site: str, fn, *, provider: str):
+def mla_core_resolution(site: str, fn, *, table, provider: str):
     """The engine's cache-bearing ``attention.core.mla``, NAMED by the family facade.
 
     Same reading as :func:`gdn_core_resolution` one function up, and for the same reason: the
@@ -180,10 +155,8 @@ def mla_core_resolution(site: str, fn, *, provider: str):
     the two latent norms and the up projections are the mixer's own slots, each resolved and
     reported under its own op.
     """
-    from ..nn import resolve
-
-    core = resolve("attention.core.mla", site=f"{site}.core")
-    return engine_resolution(core.op, core.impl, fn, provider=provider)
+    core = table.bind("attention.core.mla", site=f"{site}.core")
+    return replace(core, fn=fn, provider=core.provider if table.mode == "reference" else provider)
 
 
 

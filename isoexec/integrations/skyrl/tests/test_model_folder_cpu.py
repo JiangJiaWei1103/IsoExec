@@ -9,6 +9,7 @@ logs is read off the placed tree, which is the composition.
 """
 
 import json
+from isoexec.ops.table import OpTable as ImplementationTable
 from types import SimpleNamespace as NS
 
 import pytest
@@ -17,7 +18,7 @@ from isoexec.integrations.skyrl import model_folder
 from isoexec.integrations.skyrl.config import resolve
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 
-FOLDER = "isoexec.models.qwen3_5_35b_experimental"
+FOLDER = "isoexec.models.qwen3_5_35b_a3b"
 
 
 def config():
@@ -81,10 +82,10 @@ def test_it_is_the_component_half_of_the_routing_the_carrier_config_already_uses
     carrier ``ModelConfig`` describing one model and a tree composing another, and the mcore
     schedule would cut a pipeline the tensors do not have.
     """
-    from isoexec.models import COMPONENT_FOLDERS, _folder_for, raw_config_for
+    from isoexec.models import _folder_for, raw_config_for
 
     raw = raw_config_for(_checkpoint(tmp_path))
-    assert model_folder.resolve(_checkpoint(tmp_path)) == f"isoexec.models.{COMPONENT_FOLDERS[_folder_for(raw)]}"
+    assert model_folder.resolve(_checkpoint(tmp_path)) == f"isoexec.models.{_folder_for(raw)}"
 
 
 def test_the_resolved_deployment_record_carries_no_folder(monkeypatch, tmp_path):
@@ -111,37 +112,8 @@ def test_there_is_no_deployment_field_for_the_folder():
         importlib.import_module("isoexec.integrations.skyrl.tier")
 
 
-def test_the_retired_tier_field_refuses_rather_than_being_ignored():
-    """SkyRL still ships the field. A setting this package silently stopped honouring is the one
-    thing a retired knob must not be: the operator who wrote it would believe it took."""
-    cfg = config()
-    model_folder.refuse_retired_field(cfg.trainer)  # unset: nothing to refuse
-
-    for value in (FOLDER, "isoexec.models.qwen3_5_9b_experimental"):
-        setattr(cfg.trainer, model_folder.RETIRED_FIELD, value)
-        with pytest.raises(ValueError, match=model_folder.RETIRED_PATH.replace(".", r"\.")):
-            model_folder.refuse_retired_field(cfg.trainer)
-        with pytest.raises(ValueError, match="routed from the checkpoint"):
-            resolve(cfg)
-
-    # ...and beside enable_isoexec=false too: that run also believes it selected something.
-    cfg.trainer.enable_isoexec = False
-    with pytest.raises(ValueError, match=model_folder.RETIRED_PATH.replace(".", r"\.")):
-        resolve(cfg)
 
 
-def test_skyrl_still_ships_the_field_this_refusal_is_for():
-    """Skipped, never passed vacuously, when the top-level name ``skyrl`` resolves to THIS package:
-    collecting this directory puts ``isoexec/integrations`` on ``sys.path``, and from there
-    ``import skyrl`` finds ``isoexec.integrations.skyrl``. When SkyRL drops the field this case
-    goes, and so does :func:`model_folder.refuse_retired_field`."""
-    skyrl = pytest.importorskip("skyrl")
-    if "isoexec" in (getattr(skyrl, "__file__", "") or ""):
-        pytest.skip("the name 'skyrl' resolves to isoexec.integrations.skyrl under this collection")
-    from skyrl.train.config import SkyRLTrainConfig
-
-    trainer = SkyRLTrainConfig.from_cli_overrides({}).trainer
-    assert hasattr(trainer, model_folder.RETIRED_FIELD) and getattr(trainer, model_folder.RETIRED_FIELD) is None
 
 
 def test_a_checkpoint_with_no_config_is_refused(tmp_path):
@@ -192,7 +164,7 @@ def test_a_disagreeing_key_at_the_engines_door_refuses_by_name(tmp_path):
     agreeing = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: FOLDER}})
     assert component_model_folder(agreeing, path) == FOLDER
     other = SimpleNamespace(
-        additional_config={"isoexec": {COMPONENT_MODEL_KEY: "isoexec.models.qwen3_5_9b_experimental"}}
+        additional_config={"isoexec": {COMPONENT_MODEL_KEY: "isoexec.models.qwen3_5_9b"}}
     )
     with pytest.raises(BindingError, match="two models in one run"):
         component_model_folder(other, path)
@@ -235,25 +207,40 @@ def test_the_host_refuses_a_build_with_no_model():
 # -- the attestation ---------------------------------------------------------------------------------
 
 
-def test_the_attestation_reads_the_placed_tree(monkeypatch):
+def test_the_attestation_reads_the_placed_tree():
     """No ``ops`` attribute anywhere on the model -- the tree IS the composition."""
     import importlib
 
-    from isoexec.core.arch import NON_ACCELERATOR_ARCH
     from isoexec.nn import place
-    from isoexec.ops import _dispatch
     from isoexec.runtimes.parallel import trivial_placement
 
-    # The reference composition, pinned as every other nn file pins it: the tiny geometry has no
-    # sm90 kernel at width 32, and which kernels a real arch selects is not this subject.
-    monkeypatch.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
     folder = importlib.import_module(FOLDER)
-    model = folder.Model(folder.import_hf(TINY_MOE_HF))
+    model = folder.Model(folder.model_config_from_hf(TINY_MOE_HF))
     assert not hasattr(model, "ops")
-    place(model, trivial_placement(side="trainer"))
+    place(model, trivial_placement(side="trainer"), op_table=ImplementationTable(mode='reference'))
     attested = model_folder.attested_ops(model)
-    assert attested and all(isinstance(op, str) and isinstance(impl, str) for op, impl in attested.items())
+    assert attested and all(
+        isinstance(site, str) and all(isinstance(op, str) and isinstance(impl, str) for op, impl in ops.items())
+        for site, ops in attested.items()
+    )
     # The same pairs `digests.execution` folds, read through the same adapter.
     from isoexec.checks.execution import records_from_tree
 
-    assert attested == {record.op: record.impl for record in records_from_tree(model)}
+    reported = {(site, op, impl) for site, ops in attested.items() for op, impl in ops.items()}
+    assert reported == {(record.site, record.op, record.impl) for record in records_from_tree(model)}
+
+
+def test_attestation_preserves_different_implementations_at_different_sites():
+    from torch import nn
+    from isoexec.nn import RMSNorm, place
+    from isoexec.runtimes.parallel import trivial_placement
+
+    model = nn.ModuleDict({
+        "plain": RMSNorm(hidden=32, convention="rms"),
+        "zero_centered": RMSNorm(hidden=32, convention="rms_zero_centered"),
+    })
+    place(model, trivial_placement(side="trainer"), op_table=ImplementationTable(mode="reference"))
+    assert model_folder.attested_ops(model) == {
+        "plain": {"norms.rms.pre_attn": "ref.rms"},
+        "zero_centered": {"norms.rms.pre_attn": "ref.rms_zero_centered"},
+    }

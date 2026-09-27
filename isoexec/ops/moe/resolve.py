@@ -42,8 +42,8 @@ string claiming an equality nothing measured.
 ``act`` IS THE KERNEL'S, NOT THE CALLER'S. ``moe.expert_mlp`` declares ``act`` as a caller-supplied
 input and its value names the activation the fused fc1 epilogue runs, which no caller can know
 without naming the kernel. So it is read off ``moe_sm90/integration.ACT`` -- the same constant
-``bind`` pins on the table entry -- and carried on :attr:`OpResolution.inputs`, where
-``nn/_resolve`` folds it into the record. The leaf plan beside it is genuinely the caller's: it is
+``bind`` pins on the table entry -- and carried on :attr:`BoundOp.inputs`, where
+``ops/table`` folds it into the record. The leaf plan beside it is genuinely the caller's: it is
 the ``Placement``'s, and the component supplies it.
 
 ``moe.shared_expert`` resolves to the callable with its three seams still at their TP=1 defaults.

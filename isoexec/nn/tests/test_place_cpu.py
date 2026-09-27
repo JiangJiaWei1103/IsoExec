@@ -12,6 +12,7 @@ import pytest
 from torch import nn
 
 from isoexec.nn import Component, PlacementError, RMSNorm, place, resolved_ops, verify_placed
+from isoexec.ops.table import OpTable
 
 from . import _fixtures as F
 
@@ -51,7 +52,7 @@ def test_every_component_is_placed_under_its_own_module_path():
     model = nn.Module()
     model.norm = RMSNorm(hidden=F.HIDDEN, role="final")
     model.rows = nn.ModuleList([_Nothing(), _Nothing()])
-    sites = place(model, F.placement())
+    sites = place(model, F.placement(), op_table=OpTable(mode="reference"))
     assert sites == ("norm", "rows.0", "rows.1")
     assert [m.site for m in model.modules() if isinstance(m, Component)] == list(sites)
 
@@ -66,25 +67,25 @@ def test_the_walk_descends_through_containers_that_are_not_components():
     row.mixer = _Nothing()
     model = nn.Module()
     model.rows = nn.ModuleList([row])
-    assert place(model, F.placement()) == ("rows.0.mixer",)
+    assert place(model, F.placement(), op_table=OpTable(mode="reference")) == ("rows.0.mixer",)
 
 
 def test_a_component_pruned_while_the_walk_runs_is_never_placed():
     """The walk consumes ``named_modules()`` lazily, so "placed" and "held" stay the same set."""
     model = nn.Module()
     model.row = _Pruner()
-    assert place(model, F.placement()) == ("row", "row.kept")
+    assert place(model, F.placement(), op_table=OpTable(mode="reference")) == ("row", "row.kept")
     assert "dropped" not in dict(model.named_modules())
 
 
 def test_a_bare_component_root_is_refused_rather_than_placed_at_the_empty_site():
     with pytest.raises(PlacementError, match=r"prefix="):
-        place(RMSNorm(hidden=F.HIDDEN), F.placement())
+        place(RMSNorm(hidden=F.HIDDEN), F.placement(), op_table=OpTable(mode="reference"))
 
 
 def test_a_prefix_places_a_subtree_under_the_fqn_it_will_occupy():
     norm = RMSNorm(hidden=F.HIDDEN, role="pre_attn")
-    assert place(norm, F.placement(), prefix=f"{F.NS}.pre_attn_norm") == (f"{F.NS}.pre_attn_norm",)
+    assert place(norm, F.placement(), prefix=f"{F.NS}.pre_attn_norm", op_table=OpTable(mode="reference")) == (f"{F.NS}.pre_attn_norm",)
     assert list(resolved_ops(norm)) == [f"{F.NS}.pre_attn_norm"]
 
 
@@ -93,9 +94,9 @@ def test_the_walk_refuses_a_second_pass_over_the_same_tree():
     resolve over already-derived activation geometry and silently halve it again."""
     model = nn.Module()
     model.norm = RMSNorm(hidden=F.HIDDEN, role="final")
-    place(model, F.placement())
+    place(model, F.placement(), op_table=OpTable(mode="reference"))
     with pytest.raises(PlacementError, match="already ran"):
-        place(model, F.placement())
+        place(model, F.placement(), op_table=OpTable(mode="reference"))
 
 
 def test_placing_an_engine_model_leaves_its_cores_waiting_and_does_not_refuse():
@@ -108,5 +109,5 @@ def test_placing_an_engine_model_leaves_its_cores_waiting_and_does_not_refuse():
     """
     model = nn.Module()
     model.mixer = F.component(F.spec(), device="meta")
-    assert place(model, F.placement(side="engine")) == ("mixer",)
+    assert place(model, F.placement(side="engine"), op_table=OpTable(mode="reference")) == ("mixer",)
     assert list(verify_placed(model)["mixer"]) == ["core"]

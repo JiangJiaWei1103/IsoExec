@@ -44,7 +44,7 @@ This file is downstream of all of it: it is handed a model and says what one eng
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -56,6 +56,7 @@ from .engine_ops import (
     SLICE_IMPL,
     BindingError,
     engine_resolution,
+    gather_vocab,
     lm_head_slice_sampled_rows,
     log_softmax_rowinv_full,
 )
@@ -250,15 +251,20 @@ def engine_surface(model: nn.Module, *, inventory, snapshot) -> EngineSurface:
         # imports the arch's kernels, and this module is on the vLLM plugin's import path, whose
         # one rule is that importing it initializes no CUDA.
         from ..nn import bind_seam
-        from ..nn import resolve as resolve_op
 
         slots = model.lm.head.slots
         slots.lm_head_slice = engine_resolution(
             "logprobs.lm_head_slice", SLICE_IMPL, lm_head_slice_sampled_rows, provider=provider
         )
         site = "lm.head.log_softmax"
-        family = resolve_op("logprobs.log_softmax", site=site)
-        stage = engine_resolution(family.op, family.impl, log_softmax_rowinv_full, provider=provider)
+        family = model.lm.head._op_table.bind("logprobs.log_softmax", site=site)
+        if model.lm.head._op_table.mode == "reference":
+            def reference_log_softmax(logits, targets, temperature=1.0, *, group=None):
+                return family.fn(gather_vocab(logits, group), targets, temperature)
+
+            stage = replace(family, fn=reference_log_softmax)
+        else:
+            stage = replace(family, fn=log_softmax_rowinv_full, provider=provider)
         slots.log_softmax = stage if group is None else bind_seam(stage, site=site, group=group)
 
     return EngineSurface(
@@ -295,7 +301,7 @@ def _decoder_rows(model: nn.Module) -> tuple[EngineRow, ...]:
     that ships in a model folder rather than in the tier is served by the same three branches as one
     that ships in ``isoexec/nn``. A type test would have made "which package is this class in" part
     of the engine's binding decision, which it is not -- and the latent row is the standing proof
-    that the answer moves: it arrived in ``models/glm4_7_flash_experimental``, it is
+    that the answer moves: it arrived in ``models/glm4_7_flash``, it is
     ``isoexec/nn/mla.py`` now, and nothing here changed when it did.
 
     The MTP row is not here and could not be: it declares itself an unexecuted subtree, so
@@ -399,19 +405,21 @@ def _tree_records(model: nn.Module) -> Sequence[Any]:
 
 
 def _component_ops_report(sites: Mapping[str, Mapping[str, Any]]) -> dict:
-    """``{op id: impl id}`` over every placed site, plus the site count.
+    """Report primary and fused implementation choices at each component site.
 
-    Not one entry per site: a receipt is read by a human and sent over a wire an SGLang peer
-    truncates, and the per-SITE evidence a comparison actually reads is ``CheckState.per_site``,
-    which the handshake already carries. Two sites that resolved one op differently would be refused
-    by the execution fold before this is ever printed, so the flat map cannot hide one.
+    Different sites may select different implementations of the same operation.
+    Numerical settings remain in execution validation; this is diagnostic output.
     """
-    ops: dict[str, str] = {}
-    for slots in sites.values():
+    by_site: dict[str, dict[str, str]] = {}
+    for site, slots in sorted(sites.items()):
+        ops: dict[str, str] = {}
         for resolved in slots.values():
-            for op, impl in (resolved.owns or {f"{resolved.op}": resolved.impl}).items():
+            for op, impl in {**resolved.owns, resolved.op: resolved.impl}.items():
+                if op in ops and ops[op] != impl:
+                    raise BindingError(f"{site}: conflicting reported implementations for {op}: {ops[op]!r}, {impl!r}")
                 ops[op] = impl
-    return {"sites": len(sites), "ops": dict(sorted(ops.items()))}
+        by_site[site] = dict(sorted(ops.items()))
+    return {"sites": len(sites), "ops": by_site}
 
 
 __all__ = [

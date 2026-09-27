@@ -20,6 +20,7 @@ import itertools
 import pytest
 import torch
 
+from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
 
 from . import _fixtures as F
@@ -40,7 +41,7 @@ def _sequence(*, mrope: bool):
 def _run(row, *, seed: int, scales=None, weight_scale: float = 1.0, plant_nan: bool = False, x_scale: float = 1.0):
     """Both modules, same weights, same input, same seeded context -> their two outputs."""
     left, right = F.incumbent(row, device="cpu"), F.component(row, device="cpu")
-    right.apply_placement(F.placement(), site=F.SITE)
+    right.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
     F.mirror_weights(left, right, seed=seed, scales=scales, default=weight_scale)
     gen = torch.Generator().manual_seed(seed + 1)
     x = (torch.randn(CU_SEQLENS[-1], F.HIDDEN, generator=gen, dtype=torch.float32) * x_scale).to(torch.bfloat16)
@@ -107,5 +108,5 @@ def test_the_parity_oracle_is_not_comparing_a_module_against_itself():
     left, right = F.incumbent(row), F.component(row)
     assert type(left) is not type(right)
     assert hasattr(left, "ops") and not hasattr(right, "ops")  # a table on one side, slots on the other
-    right.apply_placement(F.placement(), site=F.SITE)
+    right.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
     assert set(right.slots.resolved()) >= {"mm", "core", "qk_rope", "row_parallel"}

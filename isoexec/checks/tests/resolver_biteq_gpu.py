@@ -53,13 +53,13 @@ import traceback
 
 import torch
 
-from isoexec.checks.execution import (
+from isoexec.tests.incumbent.checks import (
     TABLE_PROVIDER,
     execution_view,
     records_from_table,
     records_from_tree,
 )
-from isoexec.core.bindings import OpTable
+from isoexec.tests.incumbent.bindings import OpTable
 from isoexec.schema import make_sequence_context
 from isoexec.core.rope import resolve_rope
 from isoexec.core.registry_build import build_registry
@@ -140,7 +140,7 @@ def ported():
 
 
 def tree_bindings(model):
-    """``{op id: ResolvedOp}`` over a placed tree, refusing two sites that resolved one op two ways."""
+    """``{op id: BoundOp}`` over a placed tree, refusing two sites that resolved one op two ways."""
     held = {}
     for site, slots in resolved_ops(model).items():
         for resolved in slots.values():

@@ -9,7 +9,7 @@ held for the whole gate while a qualified family quietly stopped building.
 That is not hypothetical: ``IsoExecModel`` read ``unified.mtp`` unconditionally, which every
 Qwen3.5 tree has and the GLM-4.7-Flash tree does not, and no test went red. This file is the guard.
 
-One case per row of ``models.COMPONENT_FOLDERS``, driven through the SAME two doors production
+One case per row of ``models.SUPPORTED``, driven through the SAME two doors production
 uses -- ``models.component_folder_for`` for the routing and ``models.build_component_model`` for
 the tree -- so a family that is added without a working trainer build fails here rather than in a
 run. The tiny synthetic checkpoints are the families' own test fixtures; what is under test is the
@@ -17,16 +17,17 @@ HOST, not the arithmetic, which each folder's own parity file owns.
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import importlib
 
 import pytest
 import torch
 
-from isoexec.models import COMPONENT_FOLDERS, _folder_for, build_component_model, component_folder_for
-from isoexec.models.mimo_7b_experimental.tests._fixtures import TINY_MIMO_HF
+from isoexec.models import SUPPORTED, _folder_for, build_component_model, component_folder_for
+from isoexec.models.mimo_7b.tests.components._fixtures import TINY_MIMO_HF
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF, TINY_MOE_HF
-from isoexec.models.qwen3_6_27b_experimental.tests._fixtures import TINY_27B_HF
+from isoexec.models.qwen3_6_27b.tests.components._fixtures import TINY_27B_HF
 from isoexec.models.tests.test_glm4_7_flash_cpu import HF as TINY_GLM_HF
 
 from ._weights import hf_weights
@@ -34,7 +35,7 @@ from ._weights import hf_weights
 H = pytest.importorskip("isoexec.runtimes.megatron.host")  # needs megatron-core
 PSP = pytest.importorskip("megatron.core.packed_seq_params")
 
-#: ``{case name: the family's tiny checkpoint config.json}``, one per row of COMPONENT_FOLDERS.
+#: ``{case name: the family's tiny checkpoint config.json}``, one per row of SUPPORTED.
 #: Every distinct MIXER, MLP and output-gate this build ships is represented: GDN+GQA hybrid with a
 #: mixture (qwen3.5 moe) and dense (qwen3.5 dense), the same dense stack with a swish output gate
 #: (qwen3.6 27b), MLA with a mixture (glm4.7-flash), and plain GQA (mimo-7b).
@@ -57,9 +58,9 @@ def _carrier(raw):
 
 
 def test_every_supported_family_is_covered_by_a_case():
-    """A folder added to ``COMPONENT_FOLDERS`` without a case here would leave this census green
+    """A folder added to ``SUPPORTED`` without a case here would leave this census green
     while saying nothing about the family it added."""
-    assert {_folder_for(raw) for raw in CHECKPOINTS.values()} == set(COMPONENT_FOLDERS)
+    assert {_folder_for(raw) for raw in CHECKPOINTS.values()} == set(SUPPORTED)
 
 
 @pytest.mark.parametrize("name", sorted(CHECKPOINTS))
@@ -70,7 +71,7 @@ def test_the_host_builds_and_runs_every_family(name):
         weights=hf_weights(cfg),
         device="cpu",
         component_model=build_component_model(component_folder_for(raw), raw),
-        checks=False,
+        checks=False, op_table=ImplementationTable(mode='reference'),
     )
     assert stage.load_report["loaded"] == len(dict(stage.named_parameters()))
 

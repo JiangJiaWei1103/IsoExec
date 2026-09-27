@@ -1,25 +1,9 @@
-"""Every v1 op id bound to its plain-torch REFERENCE, assembled from the families that state them.
+"""Family-owned reference bindings, assembled without loading accelerator kernels.
 
-The mirror of ``ops/_resolve.py``: that module routes an op id to the family whose kernels serve it
-on the live arch, this one asks every family for the plain-torch statement of the op ids it owns.
-A family's accelerator domain (``resolve.py``), its production trainer callables and its reference
-are three files you read together instead of three tiers you correlate.
-
-ONE PROTOCOL, NINE FAMILIES. Each ``ops/<family>/reference.py`` exposes ``bindings(plan)`` and is
-the only place those ids' references are written down. This module knows no family's op ids and no
-family's arithmetic; it hands over the plan, merges, and refuses a second claim on one op id.
-
-WHAT A REFERENCE MUST NEVER BE ABLE TO DO. These are one half of a bitwise-equality claim rather
-than decoration, and they are NOT bitwise with the kernels they state. A reference that could pass
-for a kernel is worse than no reference at all: an earlier bug had a CPU reference digest
-byte-identical to a GPU peer's because the leaf tree the reference folded was not recorded, so the
-two sides agreed while computing different functions. That is why ``collectives.row_parallel``
-binds ``ref.leaf_tree`` and not the registered ``pik_tree`` id, and why its leaf plan is PINNED on
-the binding.
-
-Nothing here is arch-dispatched and nothing here imports a kernel: a reference is what a host runs
-when no kernel was selected, and ``nn/_resolve.py`` takes this arm exactly when
-``accelerator_provider`` answers ``None``.
+Every family exposes bindings(plan), returning the shared BoundOp carrier. The
+assembler rejects duplicate operation claims. Reference implementation IDs remain
+outside production numerical equivalence classes; OpTable selects them only for
+an explicitly requested reference build.
 """
 
 from __future__ import annotations
@@ -27,28 +11,12 @@ from __future__ import annotations
 import importlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
-from .binding import ReferenceBinding
+from ..core.bindings import BoundOp
+from ._families import FAMILIES
 
-#: The families that state a reference, in the order their op ids read in a forward. Each names a
-#: package under this one whose ``reference.py`` exposes ``bindings(plan)``.
-#:
-#: ``collectives`` is here and absent from ``ops/_resolve.py::FAMILY_PACKAGES``, and both are right:
-#: a collective is RESOLVED from the placement, but a flat reference table still has to BIND one,
-#: because ``common/linear.py::row_parallel_fn`` looks ``collectives.row_parallel`` up by op id and
-#: an unbound id there silently ran plain ``mm`` -- a different function at every o_proj and fc2.
-REFERENCE_FAMILIES: tuple[str, ...] = (
-    "embed",
-    "norms",
-    "attention",
-    "gdn",
-    "mlp",
-    "moe",
-    "residual",
-    "mm",
-    "collectives",
-    "logprobs",
-)
+REFERENCE_FAMILIES = tuple(family.package for family in FAMILIES)
 
 
 @dataclass(frozen=True)
@@ -65,6 +33,9 @@ class ReferencePlan:
     (``ops/collectives/reference.py::REF_LEAVES``), read THERE rather than restated here -- restating
     it would make merely importing the assembler import a family facade and with it the arch table.
 
+    ``selectors`` supplies per-op selection facts, such as the attention output gate.
+    Each family validates and selects its own supported variants.
+
     The plan goes to every family and most ignore it. One call shape means this module holds no table
     of which family takes which argument, which is the second copy that would go stale.
     """
@@ -72,9 +43,10 @@ class ReferencePlan:
     conventions: Mapping[str, str] = field(default_factory=dict)
     leaves: int | None = None
     leaf_dtype: str | None = None
+    selectors: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
-def family_bindings(family: str, plan: ReferencePlan) -> Mapping[str, ReferenceBinding]:
+def family_bindings(family: str, plan: ReferencePlan) -> Mapping[str, BoundOp]:
     """The op ids ``ops/<family>/reference.py`` states, bound for ``plan``.
 
     Imported through ``__package__`` rather than spelled ``isoexec.ops.``, for the reason
@@ -85,51 +57,24 @@ def family_bindings(family: str, plan: ReferencePlan) -> Mapping[str, ReferenceB
     return module.bindings(plan)
 
 
-def reference_bindings(plan: ReferencePlan) -> dict[str, ReferenceBinding]:
+def reference_bindings(plan: ReferencePlan) -> dict[str, BoundOp]:
     """Every family's contribution, merged, refusing an op id two families both claim.
 
     A duplicate is not a merge conflict to resolve by import order -- it is two references for one
     op id, and which of them a table ends up holding would depend on the order of a tuple above.
     """
-    out: dict[str, ReferenceBinding] = {}
+    out: dict[str, BoundOp] = {}
     owner: dict[str, str] = {}
     for family in REFERENCE_FAMILIES:
         for op, binding in family_bindings(family, plan).items():
             if op in out:
                 raise ValueError(
                     f"reference_table: op id {op!r} is stated by both ops/{owner[op]}/reference.py "
-                    f"({out[op].impl_id}) and ops/{family}/reference.py ({binding.impl_id}); one op "
+                    f"({out[op].impl}) and ops/{family}/reference.py ({binding.impl}); one op "
                     f"id has one reference, and which of two a table held would depend on import order"
                 )
             out[op], owner[op] = binding, family
     return out
-
-
-def reference_table(
-    *,
-    conventions: Mapping[str, str] | None = None,
-    leaves: int | None = None,
-    leaf_dtype: str | None = None,
-):
-    """Every v1 op id bound to its torch reference, as a flat ``OpTable`` -- the STACK's adapter.
-
-    THE ONLY LINE OF THE REFERENCE ARM THAT NAMES ``OpTable``. What the arm states is
-    :func:`reference_bindings`. An ``OpTable`` is the HOST TABLE's type, which the tiers still on the
-    Stack (``common/``, ``runtimes/eager``, ``runtimes/fsdp*``, and the L0/L1 fixtures that build an
-    incumbent to compare against) need -- so they get one HERE, by conversion, at the moment they ask;
-    the component tier never sees it, and this function goes with the Stack.
-
-    ``gdn.core`` OWNS ``gdn.l2norm`` and ``gdn.gating`` here, like the production fused kernel, so a
-    table built from this module skips the same steps the eager host skips. An op id no family states
-    is simply absent and ``OpTable`` refuses a lookup of it by name; a norm convention no family states
-    refuses in ``ops/norms/reference.py``. Neither falls back to a neighbouring binding.
-    """
-    from ..core.bindings import OpBinding, OpTable
-
-    bound = reference_bindings(ReferencePlan(dict(conventions or {}), leaves, leaf_dtype))
-    return OpTable(
-        {op: OpBinding(b.fn, b.impl_id, owns=dict(b.owns), pins=dict(b.declares)) for op, b in bound.items()}
-    )
 
 
 __all__ = [
@@ -137,5 +82,4 @@ __all__ = [
     "ReferencePlan",
     "family_bindings",
     "reference_bindings",
-    "reference_table",
 ]

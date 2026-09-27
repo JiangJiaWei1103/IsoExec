@@ -6,7 +6,7 @@ else, so it is declared and resolved here rather than in a family of its own.
 THE GQA CORE TAKES NO FACTS. ``num_splits=1``, the FA3 activation and the KV cache dtype are the
 module constants in ``spec.py`` -- the kernels read them, and they are implied by
 ``(op, impl, version)``. A resolver that took them as arguments would be making a second copy of a
-value, which is the drift ``4198611`` records and the reason ``ResolvedOp.inputs`` carries caller
+value, which is the drift ``4198611`` records and the reason ``BoundOp.inputs`` carries caller
 arguments only.
 
 THE MLA CORE TAKES EXACTLY ONE, and it is the exception that proves that rule rather than a breach
@@ -24,8 +24,8 @@ refuses by name.
 
 THE ROTATION MAY NOT BE THIS FAMILY'S TO SERVE. ``rope_sm90`` ships one kernel that normalizes q and
 k and rotates them; where a row has a q/k norm, that kernel owns the whole stage and the standalone
-``rope.apply`` has no binding at all -- ``integration.bind`` removes the table entry, and this
-module refuses the op with the same sentence. The component resolves ``norms.qk`` instead and finds
+``rope.apply`` needs no separate binding, and this module refuses a standalone request for that
+configuration. The component resolves ``norms.qk`` instead and finds
 ``rope.apply`` among the ops it owns. Where a row has NO q/k norm (MiMo, GLM's MLA rows) the fused
 kernel has nothing to fuse and the standalone table recipe is what serves.
 
@@ -57,7 +57,6 @@ CORE_GQA_IMPL = "varlen_custom"
 #: broken while both sides still look right.
 CORE_MLA_FA3_IMPL = "fa3_absorbed_ns1"
 CORE_MLA_SEGTREE_IMPL = "sm90_absorbed_segtree"
-
 
 
 def core_mla_impl(seg_tokens: int | None) -> str:
@@ -105,8 +104,7 @@ def _rope(site: str, *, style, rotary_dim, theta, mrope_section, mrope_interleav
             why=(
                 f"ops/{package} ships ONE kernel for the q/k norm and the rotation and declares it on "
                 f"both op ids, so a row with a q/k norm has no standalone rotation to bind -- resolve "
-                f"'norms.qk' and read 'rope.apply' off the resolution's owns. This is the same shape "
-                f"the host table takes: integration.bind installs the fused entry and pops 'rope.apply'."
+                f"'norms.qk' and read 'rope.apply' off the binding's explicit owns metadata."
             ),
         )
     if style != "neox":

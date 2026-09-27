@@ -170,25 +170,3 @@ def engine_shared_expert(eager_fn):
     from .moe_preamble_o12 import engine_shared_expert_owner
 
     return engine_shared_expert_owner(eager_fn)
-
-
-def bind(entries: dict, cfg) -> None:
-    """Bind ``moe.expert_mlp`` on a host table IN PLACE (call through ``ops/_dispatch``).
-
-    A dense model has no expert region to bind.
-
-    THE TREE PATH IS ``ops/moe/resolve.py``, which states ``ACT`` on the resolution the same way this pins it. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
-    from ....core.bindings import OpBinding
-
-    incumbent = entries.get("moe.expert_mlp")
-    if incumbent is None or not any(m.is_moe for _, m in cfg.layers):
-        return
-    # `leaves` is the ETP=1 fc2 leaf count the contract pins on this entry; shard() divides it later.
-    leaves = int((incumbent.pins or {}).get("leaves", 8))
-    entries["moe.expert_mlp"] = OpBinding(
-        expert_mlp, IMPL, pins={"leaves": leaves, "leaf_dtype": "bf16", "act": ACT}
-    )

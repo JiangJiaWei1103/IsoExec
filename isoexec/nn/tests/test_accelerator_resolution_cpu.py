@@ -28,9 +28,10 @@ from __future__ import annotations
 import pytest
 
 from isoexec.core.arch import NON_ACCELERATOR_ARCH, is_accelerator_arch
-from isoexec.nn import SeamError, Seams, _resolve, _seams
-from isoexec.nn._resolve import OpResolutionError
+from isoexec.nn import SeamError, Seams, _seams
 from isoexec.nn.tests import _fixtures as F
+from isoexec.ops import table as _resolve
+from isoexec.ops.table import OpResolutionError
 
 #: The arch of the node these proofs run on. Any real accelerator tag would do; this is the one the
 #: fleet has, and ``ops/_dispatch.FAMILIES`` declares a package for it on every dispatched family.
@@ -90,7 +91,7 @@ def test_the_folder_pin_is_in_effect_and_has_exactly_one_attribute():
 def test_every_op_a_component_resolves_takes_a_real_kernel_on_an_accelerator(op, asked, impl, on_accelerator):
     """The resolution, on both paths. This is what the folder pin removes."""
     assert _resolve.accelerator_provider(op) is not None
-    resolved = _resolve.resolve(op, site="lm.layers.0.mixer", **asked)
+    resolved = _resolve.OpTable().bind(op, site="lm.layers.0.mixer", **asked)
     assert resolved.op == op
     assert resolved.impl == impl
     # Never the plain-torch statement, and never a fabricated version: the id is declared, so the
@@ -110,7 +111,7 @@ def test_the_declared_version_is_read_off_the_registry_and_not_invented(on_accel
 
     registry = build_registry()
     for op, asked, impl in DISPATCHED + UNTABLED:
-        resolved = _resolve.resolve(op, site="lm.layers.0.mixer", **asked)
+        resolved = _resolve.OpTable().bind(op, site="lm.layers.0.mixer", **asked)
         assert registry.get_op(op).impls[resolved.impl].version == resolved.version
     with pytest.raises(ResolutionError, match="no ops/\\*/spec.py declares"):
         declared_version("norms.rms.pre_attn", "invented_here", site="lm.layers.0.pre_attn_norm")
@@ -129,7 +130,7 @@ def test_a_whole_component_resolves_at_apply_placement(on_accelerator):
     # and the stage says so -- the same shape `rope_sm90/integration.bind` gives a host table.
     stage = resolved["qk_rope"]
     assert stage.op == "norms.qk" and stage.impl == "sm90_qk_norm_rope_v1"
-    assert stage.fn.owns == {"norms.qk": "sm90_qk_norm_rope_v1", "rope.apply": "sm90_qk_norm_rope_v1"}
+    assert stage.owns == {"norms.qk": "sm90_qk_norm_rope_v1", "rope.apply": "sm90_qk_norm_rope_v1"}
     assert attn.slots.unfilled()["qk_norm"].fill_verb.startswith("nothing does:")
 
 
@@ -150,7 +151,8 @@ def test_an_rms_norm_takes_the_kernel_on_the_accelerator_and_the_reference_off_i
     def place_fresh(arch: str):
         monkeypatch.setattr(_dispatch, "ARCH", arch)
         norm = RMSNorm(hidden=256, eps=1e-6, convention=convention, role="pre_attn")
-        norm.apply_placement(F.placement(), site="lm.layers.0.pre_attn_norm")
+        norm.apply_placement(F.placement(), site="lm.layers.0.pre_attn_norm",
+                             op_table=_resolve.OpTable(mode="reference" if arch == NON_ACCELERATOR_ARCH else "production"))
         return norm.slots.resolved()["norm"]
 
     kernel = place_fresh(ACCELERATOR)
@@ -174,7 +176,7 @@ def test_a_row_with_no_qk_norm_takes_the_standalone_rotation(on_accelerator):
     attn.apply_placement(F.placement(), site=F.SITE)
     stage = attn.slots.resolved()["qk_rope"]
     assert (stage.op, stage.impl) == ("rope.apply", "sm90_table_v1")
-    assert stage.fn.owns == {"rope.apply": "sm90_table_v1"}
+    assert stage.owns == {"rope.apply": "sm90_table_v1"}
     assert attn.slots.unfilled()["qk_norm"].fill_verb == "nothing does: this row has no q/k norm"
 
 
@@ -198,7 +200,7 @@ def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(o
     assert monkey == ACCELERATOR
     _dispatch.ARCH = NON_ACCELERATOR_ARCH
     try:
-        pinned = Seams(placement, F.SITE).row_parallel()
+        pinned = Seams(placement, F.SITE, op_table=_resolve.OpTable(mode="reference")).row_parallel()
     finally:
         _dispatch.ARCH = monkey
     assert (pinned.impl, pinned.provider, pinned.version) == ("ref.leaf_tree", _resolve.REFERENCE_PROVIDER, None)
@@ -226,7 +228,7 @@ def test_the_sequence_parallel_form_of_the_tree_is_the_kernel_here_and_a_refusal
     _dispatch.ARCH = NON_ACCELERATOR_ARCH
     try:
         with pytest.raises(SeamError, match="no plain-torch statement"):
-            Seams(placement, F.SITE).row_parallel()
+            Seams(placement, F.SITE, op_table=_resolve.OpTable(mode="reference")).row_parallel()
     finally:
         _dispatch.ARCH = monkey
 
@@ -238,7 +240,7 @@ def test_a_gamma_convention_nothing_on_this_arch_states_refuses_by_name(on_accel
     """The +-1 checkpoint-mapping bug class. A plain-gamma q/k norm is stated by no package on this
     arch, so asking for one refuses rather than running the zero-centred kernel over gamma."""
     with pytest.raises(OpResolutionError) as exc:
-        _resolve.resolve("norms.qk", site=F.SITE, inputs={"eps": 1e-6}, convention="rms")
+        _resolve.OpTable().bind("norms.qk", site=F.SITE, inputs={"eps": 1e-6}, convention="rms")
     message = str(exc.value)
     assert "norms.qk" in message and "'rms'" in message and "rms_zero_centered" in message
     assert F.SITE in message, "the refusal names the site that asked"
@@ -249,7 +251,7 @@ def test_a_width_the_recipe_has_no_forward_for_refuses_by_name(on_accelerator):
     a 32-wide GDN out-norm has no SM90 norm, and the eager torch statement is a different rounding
     schedule rather than a fallback."""
     with pytest.raises(OpResolutionError) as exc:
-        _resolve.resolve(
+        _resolve.OpTable().bind(
             "norms.gated_out", site=F.SITE, convention="gated_rms_zero_centered", facts={"width": 32}
         )
     message = str(exc.value)
@@ -258,21 +260,21 @@ def test_a_width_the_recipe_has_no_forward_for_refuses_by_name(on_accelerator):
 
 def test_an_op_id_no_family_serves_refuses_and_names_the_families_that_do(on_accelerator):
     with pytest.raises(OpResolutionError, match="no ops family resolves op id"):
-        _resolve.resolve("quant.block_fp8", site=F.SITE)
+        _resolve.OpTable().bind("quant.block_fp8", site=F.SITE)
 
 
 def test_a_fact_a_family_does_not_take_refuses_rather_than_being_ignored(on_accelerator):
     """A fact nobody reads is a decision nobody made. Silently dropping it is how a caller believes
     it selected something it did not."""
     with pytest.raises(OpResolutionError) as exc:
-        _resolve.resolve("residual.add.attn", site=F.SITE, facts={"rounding": "fp32"})
+        _resolve.OpTable().bind("residual.add.attn", site=F.SITE, facts={"rounding": "fp32"})
     assert "rounding" in str(exc.value)
 
 
 def test_the_reference_arm_is_untouched_by_any_of_this():
     """The pin is still in effect for this test, and the reference composition still resolves --
     the accelerator arm is an addition, not a replacement."""
-    resolved = _resolve.resolve(
+    resolved = _resolve.OpTable(mode="reference").bind(
         "norms.rms.pre_attn", site=F.SITE, inputs={"eps": 1e-6}, convention="rms_zero_centered",
         facts={"width": 256},
     )

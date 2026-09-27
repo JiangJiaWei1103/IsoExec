@@ -13,12 +13,13 @@ It lives under ``runtimes/`` rather than ``nn/`` because it is a comparison ACRO
 """
 
 from __future__ import annotations
+from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
 
 from isoexec.tests.incumbent import build_unified_model
 from isoexec.core.bindings import identity
-from isoexec.ops.reference import reference_table
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.nn.component import PlacementError
 from isoexec.nn.tests import _fixtures as F
 from isoexec.runtimes import parallel as P
@@ -48,7 +49,7 @@ def _incumbent(row, placement):
 
 def _component(row, placement):
     attn = F.component(row)
-    attn.apply_placement(placement, site=F.SITE)
+    attn.apply_placement(placement, site=F.SITE, op_table=ImplementationTable(mode='reference'))
     return attn
 
 
@@ -106,5 +107,5 @@ def test_apply_placement_refuses_re_entry():
     """The transform is applied ONCE. A second pass would halve already-derived geometry again."""
     attn = _component(F.spec(), F.placement(2, 0))
     with pytest.raises(PlacementError, match="already ran"):
-        attn.apply_placement(F.placement(2, 0), site=F.SITE)
+        attn.apply_placement(F.placement(2, 0), site=F.SITE, op_table=ImplementationTable(mode='reference'))
     assert attn.heads_local == F.HEADS // 2

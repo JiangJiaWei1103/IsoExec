@@ -35,11 +35,11 @@ from typing import Any
 import torch
 from torch import nn
 
+from ..core.bindings import BoundOp
 from ..core.linear import split_columns
 from ..core.rope import ensure_rope_freqs, resolve_rope
 from ..schema import Attn, Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
-from . import _resolve, _seams
-from ._slots import ResolvedOp
+from . import _seams
 from .component import Component, PlacementError
 
 #: Family policy, not an argument: every projection and gamma of this kind is held bf16.
@@ -148,8 +148,7 @@ class Attention(Component):
     ) -> None:
         if min(hidden, heads, kv_heads, head_dim) < 1:
             raise ValueError(
-                f"Attention: hidden/heads/kv_heads/head_dim must be >= 1, "
-                f"got {(hidden, heads, kv_heads, head_dim)}"
+                f"Attention: hidden/heads/kv_heads/head_dim must be >= 1, got {(hidden, heads, kv_heads, head_dim)}"
             )
         if heads % kv_heads:
             raise ValueError(f"Attention: {heads} query heads is not a whole multiple of {kv_heads} kv heads")
@@ -285,21 +284,21 @@ class Attention(Component):
         self.slots.kv_gather = seams.kv_gather(kv_heads=self.kv_heads)
 
         # Stateless arithmetic, through the family facades. Arch selection happens HERE.
-        mm = _resolve.resolve("mm", site=f"{site}.qkv_proj")
+        mm = self.bind_op("mm", site=f"{site}.qkv_proj")
         self.slots.mm = mm
         # Not a function of tp: the o_proj K-reduction is the placement's leaf plan at every degree.
         self.slots.row_parallel = seams.row_parallel()
         if self.out_gate is not None:
             # ``gate`` is both: the two gate impls are different functions, so the kind SELECTS,
             # and it is a decision the peer must have made the same way, so it is recorded too.
-            self.slots.gate = _resolve.resolve(
+            self.slots.gate = self.bind_op(
                 "attention.gate",
                 site=f"{site}.out_gate",
                 inputs={"gate": self.out_gate},
                 facts={"gate": self.out_gate},
             )
         else:
-            self.slots.declare_unbound("gate", "nothing does: this row has no output gate")
+            self.slots.declare_unbound("gate", "nothing does: this row has no output gate", required=False)
         self._resolve_qk_rope(site)
 
         # Engine state. The paged core reads the host's KV cache, an object this component must
@@ -308,7 +307,7 @@ class Attention(Component):
         if placement.side == "engine":
             self.slots.declare_unbound("core", "the engine adapter calls attach_core with its cache-aware core")
         else:
-            core = _resolve.resolve(
+            core = self.bind_op(
                 "attention.core.gqa", site=f"{site}.core", inputs={"scale": self.scale, "head_dim": self.head_dim}
             )
         # The context-parallel seam LAST, because it is a function of the core this side resolved:
@@ -361,17 +360,15 @@ class Attention(Component):
         """
         norm = None
         if self.qk_norm is None:
-            self.slots.declare_unbound("qk_norm", "nothing does: this row has no q/k norm")
+            self.slots.declare_unbound("qk_norm", "nothing does: this row has no q/k norm", required=False)
         else:
-            norm = _resolve.resolve(
-                "norms.qk", site=f"{site}.qk_norm", inputs={"eps": self.eps}, convention=self.qk_norm
-            )
+            norm = self.bind_op("norms.qk", site=f"{site}.qk_norm", inputs={"eps": self.eps}, convention=self.qk_norm)
             if "rope.apply" in norm.owns:
                 self._fused_qk_rope(norm)
                 return
             self.slots.qk_norm = norm
         norm_fn = None if norm is None else self.slots.qk_norm
-        rope = _resolve.resolve(
+        rope = self.bind_op(
             "rope.apply",
             site=f"{site}.positional",
             inputs={"style": self._rotary.style, "rotary_dim": self._rotary.rotary_dim, "theta": self._rotary.theta},
@@ -401,13 +398,13 @@ class Attention(Component):
 
         # Each op this one callable computes, mapped to the impl that computes it. Fused or
         # composed, the stage says which kernel produced which op's bits -- the same statement a
-        # table binding makes with `OpBinding.owns`, and `ResolvedOp.ops` reads the keys.
-        stage.owns = {"rope.apply": rope.impl}
+        # table binding makes with `OpBinding.owns`, and `BoundOp.ops` reads the keys.
+        owns = {"rope.apply": rope.impl}
         if norm is not None:
-            stage.owns["norms.qk"] = norm.impl
-        self.slots.qk_rope = ResolvedOp(rope.op, rope.impl, rope.version, rope.provider, rope.inputs, stage)
+            owns["norms.qk"] = norm.impl
+        self.slots.qk_rope = BoundOp(rope.op, rope.impl, rope.version, rope.provider, rope.inputs, stage, owns=owns)
 
-    def _fused_qk_rope(self, norm: ResolvedOp) -> None:
+    def _fused_qk_rope(self, norm: BoundOp) -> None:
         """The stage when ONE kernel normalizes q and k and rotates them (``rope_sm90`` on sm90).
 
         The resolution's op id is ``norms.qk`` and it OWNS ``rope.apply``, which is what the host
@@ -426,18 +423,19 @@ class Attention(Component):
         def stage(q, k, wq, wk, eps, seq):
             return fused(q, k, wq, wk, eps, seq=seq, rotary=rotary, spec=spec)
 
-        stage.owns = dict(norm.owns)
+        owns = dict(norm.owns)
         self.slots.declare_unbound(
             "qk_norm",
             f"nothing does: the {norm.impl} kernel normalizes q and k and rotates them in one stage, "
             f"so the q/k norm has no binding of its own and the stage owns both op ids",
+            required=False,
         )
-        self.slots.qk_rope = ResolvedOp(norm.op, norm.impl, norm.version, norm.provider, norm.inputs, stage)
+        self.slots.qk_rope = BoundOp(norm.op, norm.impl, norm.version, norm.provider, norm.inputs, stage, owns=owns)
 
-    def attach_core(self, resolved: ResolvedOp) -> None:
+    def attach_core(self, resolved: BoundOp) -> None:
         """The adapter's ONE injection point: a cache-aware ``attention.core.gqa``.
 
-        Takes a :class:`~isoexec.nn._slots.ResolvedOp` rather than a bare callable so that the
+        Takes a :class:`~isoexec.nn._slots.BoundOp` rather than a bare callable so that the
         engine's kernel arrives WITH its provenance and shows up in the identity report as the vLLM
         or SGLang binding it is. Refuses a core that is already filled: a trainer's core is resolved
         at placement, and overwriting it would be a silent kernel swap on a gradient path. A core

@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 from isoexec.schema import MLA, ModelConfig, SequenceContext
-from isoexec.core.bindings import TP_COPY, identity, require
+from isoexec.tests.incumbent.bindings import TP_COPY, identity, require
 from .linear import row_parallel_fn
 from .rope import RotaryTables, ensure_rope_freqs, rotary_freqs
 from isoexec.schema import mla_vocabulary, torch_dtype

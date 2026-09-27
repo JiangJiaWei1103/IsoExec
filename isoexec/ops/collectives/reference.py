@@ -3,8 +3,7 @@
 A reference is the SEMANTIC statement of an op id: readable eager torch, layouts thd, no kernel
 and no runtime import. It is NOT bitwise with the kernel beside it (``ops/collectives/tp_tree.py``) and must
 never be able to pass for one; ``ops/reference.py`` says why. It is what the L0/L1 CPU tests
-and the R8 seam gate compare against, and what ``isoexec.nn.resolve`` answers with off an
-accelerator.
+and the R8 seam gate compare against, and what an explicit reference OpTable binds.
 
 This is the one reference in the tree that states an EXPRESSION TREE rather than a rounding
 schedule, and :func:`ref_row_parallel` says at length why it cannot borrow ``ref_mm``: the leaf
@@ -18,13 +17,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ..binding import ReferenceBinding
+from ...core.bindings import BoundOp
 
 if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py imports this module, never the reverse
     from ..reference import ReferencePlan
 
 
-#: The leaf plan :func:`reference_table` states when its caller names no other -- the production
+#: The leaf plan :func:`reference_bindings` states when its caller names no other -- the production
 #: contract (``runtimes/eager/host.py::PIK_LEAVES``, i.e. ``ISOEXEC_PIK_LEAVES``'s default) with the
 #: bf16 wire every shipped ``Placement`` carries.
 REF_LEAVES = 8
@@ -90,8 +89,8 @@ def ref_row_parallel(*, leaves: int, leaf_dtype: str = REF_LEAF_DTYPE, tp: int =
     return ref_row_parallel_leaf_tree
 
 
-def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
-    """This family's contribution to ``ops/reference.py::reference_table``.
+def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
+    """This family's contribution to ``ops/reference.py::reference_bindings``.
 
     ``leaves`` / ``leaf_dtype`` come off the PLAN because the leaf plan is the caller's -- a
     ``Placement`` carries it, and a reference table built for one plan must not silently answer for
@@ -108,10 +107,13 @@ def bindings(plan: "ReferencePlan") -> dict[str, ReferenceBinding]:
     leaves = REF_LEAVES if plan.leaves is None else plan.leaves
     leaf_dtype = REF_LEAF_DTYPE if plan.leaf_dtype is None else plan.leaf_dtype
     return {
-        "collectives.row_parallel": ReferenceBinding(
-            ref_row_parallel(leaves=leaves, leaf_dtype=leaf_dtype),
+        "collectives.row_parallel": BoundOp(
+            "collectives.row_parallel",
             "ref.leaf_tree",
-            declares={"leaves": leaves, "leaf_dtype": leaf_dtype},
+            None,
+            "ops.reference",
+            fn=ref_row_parallel(leaves=leaves, leaf_dtype=leaf_dtype),
+            inputs={"leaves": leaves, "leaf_dtype": leaf_dtype},
         )
     }
 

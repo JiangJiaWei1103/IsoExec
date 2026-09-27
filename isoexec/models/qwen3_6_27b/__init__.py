@@ -1,13 +1,17 @@
-"""Qwen3.6-27B — a dense hybrid of the same family, expressed as a DERIVATIVE of Qwen3.5-9B
-(design 06 section 2 / ruling R4): plain typed Python over the base config, with CI free to compute
-the `asdict` diff as the machine-checkable delta record.
+"""Qwen3.6-27B dense hybrid model construction and deployment metadata.
 
-One delta is numerics, not shape: the checkpoint declares `output_gate_type: "swish"` where the
-Qwen3.5 models use sigmoid. It rides `Attn.out_gate`, so the composition names a different
-`attention.gate` impl (`eager_swish`) and the digests differ accordingly. Reading that key is what
-stops the 27B from silently executing the 3.5 gate.
+Model uses component_config through model_config_from_hf. Existing config_from_hf
+returns schema metadata for published precision, checkpoint vocabulary and build
+coverage. Both paths read the same checkpoint; component tests compare them.
 """
 
 from .config import HF_27B, MODEL_ID, config, config_from_hf
 
 __all__ = ["MODEL_ID", "HF_27B", "config", "config_from_hf"]
+
+
+# Construction uses family-native configuration; schema metadata remains available above.
+from ..qwen3_5_35b_a3b.model import Model
+from .component_config import import_hf as model_config_from_hf
+
+__all__ += ["Model", "model_config_from_hf"]

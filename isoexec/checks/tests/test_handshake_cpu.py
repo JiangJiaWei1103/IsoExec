@@ -65,6 +65,7 @@ def test_the_message_has_the_shape_the_design_declares_and_is_byte_stable():
         "per_op",
         "per_op_precision",
         "per_site",
+        "coverage",
         "toolchain",
         "topology",
         "scoring",
@@ -145,14 +146,14 @@ def test_a_digest_mismatch_names_the_ops_it_is_about():
     with pytest.raises(Refusal) as excinfo:
         check(local, peer_msg)
     text = str(excinfo.value)
-    assert text.startswith("digests.execution:")
+    assert text.startswith("digests.execution")
     assert "differing: ['moe.expert_mlp']" in text
     # ...and WHERE, which is the half a pipeline peer needs: one site differs, one is only theirs.
     assert "differing sites: ['*']" in text
     assert "placed on the peer only: ['engine_prefill']" in text
 
 
-# -- the pipeline-stage intersection rule ----------------------------------------------------------
+# -- complete model coverage ----------------------------------------------------------
 
 
 def _stage(ops: dict, precision: dict | None = None, **over):
@@ -175,61 +176,27 @@ def test_two_stages_that_cover_the_same_ops_are_compared_by_the_whole_digest():
     assert receipt["execution"]["per_op"] == {"compared": 2, "here_only": [], "peer_only": []}
 
 
-def test_two_stages_holding_different_op_subsets_compare_on_the_intersection():
-    """The PP case. The two whole-model digests cannot be equal and comparing them would refuse
-    every pipeline pair; every op both stages run agrees, so the pair passes."""
-    here = _stage({"mm": "a" * 64, "norms.rms.pre_attn": "b" * 64})
-    peer = _stage({"mm": "a" * 64, "logprobs.head": "c" * 64})
-    receipt = check(here, handshake(peer))
-    assert receipt["execution"]["rule"] == "intersection"
-    # The asymmetric ops are RECORDED rather than refused: that is what a pipeline stage is.
-    assert receipt["execution"]["per_op"] == {
-        "compared": 1,
-        "here_only": ["norms.rms.pre_attn"],
-        "peer_only": ["logprobs.head"],
-    }
-    assert receipt["digests"]["execution"] != handshake(peer)["digests"]["execution"]
-
-
-def test_a_difference_inside_the_intersection_refuses_and_names_the_ops():
-    here = _stage({"mm": "a" * 64, "norms.rms.pre_attn": "b" * 64})
-    peer = _stage({"mm": "z" * 64, "logprobs.head": "c" * 64})
-    with pytest.raises(Refusal) as excinfo:
+def test_missing_operator_at_pp_one_never_weakens_comparison():
+    here = _stage({"mm": "a" * 64, "moe.expert_mlp": "b" * 64})
+    peer = _stage({"mm": "a" * 64})
+    with pytest.raises(Refusal, match="complete model coverage"):
         check(here, handshake(peer))
-    text = str(excinfo.value)
-    assert text.startswith("digests.execution.per_op:")
-    assert "1 of the 1 operators both stages run disagree (['mm'])" in text
-    assert "differing: ['mm']" in text
 
 
-def test_an_empty_intersection_refuses_rather_than_comparing_nothing():
-    """Two stages that share no op have established nothing. A check that passes because it found
-    nothing to look at reports an agreement it never made."""
-    here = _stage({"norms.rms.pre_attn": "b" * 64})
-    peer = _stage({"logprobs.head": "c" * 64})
-    with pytest.raises(Refusal) as excinfo:
-        check(here, handshake(peer))
-    text = str(excinfo.value)
-    assert text.startswith("digests.execution.per_op:")
-    assert "hold no operator in common (1 here, 1 there)" in text
-    assert "same failure as a peer that stamped nothing" in text
+def test_identical_digest_does_not_hide_missing_operator():
+    here = _stage({"mm": "a" * 64, "moe.expert_mlp": "b" * 64})
+    message = handshake(here)
+    del message["per_op"]["moe.expert_mlp"]
+    with pytest.raises(Refusal, match="moe.expert_mlp"):
+        check(here, message)
 
 
-def test_precision_follows_the_same_rule_on_the_intersection():
-    """``digests.execution`` hashes the ops and the precision together, so the stage rule has to
-    reach both halves or the precision comparison silently stops happening under PP."""
-    here = _stage(
-        {"mm": "a" * 64, "norms.rms.pre_attn": "b" * 64},
-        precision={"mm": "1" * 64, "norms.rms.pre_attn": "2" * 64},
-    )
-    peer = _stage(
-        {"mm": "a" * 64, "logprobs.head": "c" * 64},
-        precision={"mm": "9" * 64, "logprobs.head": "3" * 64},
-    )
-    with pytest.raises(Refusal) as excinfo:
-        check(here, handshake(peer))
-    assert str(excinfo.value).startswith("digests.execution.precision:")
-    assert "(['mm'])" in str(excinfo.value)
+def test_precision_coverage_is_complete():
+    here = _stage({"mm": "a" * 64})
+    message = handshake(here)
+    message["per_op_precision"] = {}
+    with pytest.raises(Refusal, match="per_op_precision"):
+        check(here, message)
 
 
 def test_a_peer_that_reports_no_per_op_breakdown_refuses():
@@ -238,7 +205,7 @@ def test_a_peer_that_reports_no_per_op_breakdown_refuses():
     here = _stage({"mm": "a" * 64, "norms.rms.pre_attn": "b" * 64})
     peer_msg = handshake(_stage({"mm": "a" * 64}))
     peer_msg["per_op"] = {}
-    with pytest.raises(Refusal, match=r"digests\.execution\.per_op: .*no operator in common"):
+    with pytest.raises(Refusal, match=r"digests\.execution\.per_op: .*complete model coverage"):
         check(here, peer_msg)
 
 
@@ -287,7 +254,7 @@ def test_invalid_score_temperature_refuses(temperature):
 def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
     from isoexec.checks import engagement as eng
     from isoexec.checks.handshake import check_engagement
-    from isoexec.core.bindings import OpBinding, OpTable
+    from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 
     calls = {"mm": 1, "logprobs.log_softmax": 0}
     table = OpTable({
@@ -299,6 +266,8 @@ def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
         ("logprobs.log_softmax", "sm90_online_leaf8_v1"): lambda: {"served": calls["logprobs.log_softmax"]},
     })
     model = _model(reached=frozenset(calls))
+    from isoexec.tests.incumbent.checks import records_from_table
+    table = records_from_table(table)
     result = check_engagement(model, table, side="engine", scores_requested=False)
     assert result["logprobs.log_softmax:sm90_online_leaf8_v1"]["owed"] is False
     with pytest.raises(Refusal, match="logprobs.log_softmax"):

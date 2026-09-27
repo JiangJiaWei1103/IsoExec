@@ -1,7 +1,7 @@
 """Direct GLM MLA/MoE decoder weight mapping with explicit MTP exclusions."""
 from functools import lru_cache
 
-from ...schema import DialectMap, n_decoder
+from ...schema import DialectMap
 from ..dialect import DialectError
 
 MLA_ROLES = {"q_down": "q_a_proj", "q_norm": "q_a_layernorm", "q_up": "q_b_proj",

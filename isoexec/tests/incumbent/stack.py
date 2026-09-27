@@ -16,7 +16,7 @@ from isoexec.schema import (
     n_decoder,
     validate_config,
 )
-from isoexec.core.bindings import TP_COPY, OpTable, identity, require
+from isoexec.tests.incumbent.bindings import TP_COPY, OpTable, identity, require
 from .block import Block, _NormParam
 from isoexec.schema import register_pytrees
 from .norms import check_convention

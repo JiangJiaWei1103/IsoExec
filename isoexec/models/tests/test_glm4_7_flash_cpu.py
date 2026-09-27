@@ -1,5 +1,4 @@
 import copy
-import dataclasses
 
 import pytest
 import torch
@@ -87,8 +86,8 @@ def test_sigmoid_bias_only_selects_and_batches_are_invariant():
 def test_tiny_glm_reference_forward_backward():
     from isoexec.tests.incumbent import build_unified_model
     from isoexec.ops.norms.reference import ref_rms
-    from isoexec.ops.reference import reference_table
-    from isoexec.core.bindings import OpBinding, OpTable
+    from isoexec.tests.incumbent.bindings import reference_table
+    from isoexec.tests.incumbent.bindings import OpBinding, OpTable
     cfg = config_from_hf(HF)
     ref = reference_table()
     entries = {name: ref[name] for name in ref.op_ids()}
@@ -117,8 +116,8 @@ def test_tiny_glm_logits_match_native_hf_architecture():
     from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
     from isoexec.tests.incumbent import build_unified_model
     from isoexec.ops.norms.reference import ref_rms
-    from isoexec.ops.reference import reference_table
-    from isoexec.core.bindings import OpBinding
+    from isoexec.tests.incumbent.bindings import reference_table
+    from isoexec.tests.incumbent.bindings import OpBinding
     cfg = config_from_hf(HF)
     table = reference_table().with_entries({name: OpBinding(ref_rms, 'ref.rms', pins={'convention': 'rms'})
         for name in ('norms.rms.pre_attn', 'norms.rms.pre_mlp', 'norms.rms.final')})
@@ -156,8 +155,8 @@ def test_tiny_glm_logits_match_native_hf_architecture():
 @pytest.mark.parametrize('interleave', [None, True, False])
 def test_glm_rotary_checkpoint_lane_order(interleave):
     """Check the actual projected lanes, not weak random end-logit agreement."""
-    from isoexec.ops.reference import reference_table
-    from isoexec.core.bindings import OpBinding
+    from isoexec.tests.incumbent.bindings import reference_table
+    from isoexec.tests.incumbent.bindings import OpBinding
     raw = dict(HF)
     if interleave is not None:
         raw['rope_interleave'] = interleave

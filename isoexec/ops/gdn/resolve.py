@@ -13,13 +13,13 @@ WHAT THE CORE OWNS is the one statement this resolver makes that a declaration c
 computes the q/k l2 norm and the gate IN KERNEL, so a site that binds it has no separate owner for
 those two op ids -- and the ENGINE's core owns the convolution as well, because it is the thing
 holding the paged conv window, while the trainer's does not. That is a property of the callable at
-a site, not of the op, which is why it rides on :attr:`OpResolution.owns` and why the op ids are
+a site, not of the op, which is why it rides on :attr:`BoundOp.owns` and why the op ids are
 read off ``gdn_sm90/integration._OWNED`` rather than written out again here.
 
 WHAT THE CONVOLUTION RESOLVES TO is the op's callable, and the process names the kernel behind it.
 ``conv_sm90.install()`` rebinds ``gdn_ops.gdn_native_conv`` process-wide and ``conv_short_native``
-reaches that attribute at CALL time, which is the same split ``integration.bind`` describes when it
-says the callable is unchanged and only the impl id is retagged. The split is sound in one
+reaches that attribute at CALL time. The callable remains the same while the installed kernel
+determines its implementation identity. The split is sound in one
 direction only: the impl id recorded here names ``conv_sm90``'s kernel, and before ``install()`` the
 attribute is still vLLM's ``causal_conv1d_fn`` -- a different recipe and a different twin class
 under the sm90 kernel's id. So the identity of the KERNEL, not of the dispatching wrapper, is

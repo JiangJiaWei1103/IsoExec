@@ -89,6 +89,10 @@ SCANNED_ROOTS = ("ops", "core", "nn", "schema")
 # short and inviting, and the imports it needs are exactly the forbidden ones.
 SCANNED_FILES = ("api.py",)
 
+# Import layering applies to every shipping module, including runtime adapters.
+LAYER_ROOTS = (*SCANNED_ROOTS, "checks", "runtimes", "models", "distributed", "integrations", "lifecycle", "sync", "debug")
+LAYER_FILES = ("__init__.py", "api.py", "config.py")
+
 # Roots that must stay at zero violations and zero exemptions, forever.
 ZERO_EXEMPTION_ROOTS = ("core", "nn", "schema")
 
@@ -119,7 +123,7 @@ FORBIDDEN_LAYER_EDGES: tuple[tuple[str, str], ...] = (
 #:
 #: The distinction is the whole point rather than an exemption. Every parity proof that says the
 #: component tier reproduces the tier it replaced has to import BOTH -- ``nn/tests/`` for the five
-#: kinds, ``models/*_experimental/tests/`` for the whole forward, ``runtimes/tests/`` for the
+#: kinds, ``models/*/tests/components/`` for the whole forward, ``runtimes/tests/`` for the
 #: placement arithmetic -- so forbidding that would delete the evidence rather than the dependency.
 #: A production module has no such reason, and there is no mechanism for it to claim one: an
 #: ``isoexec.tests`` import from shipping code means the incumbent is load-bearing again, which is
@@ -129,7 +133,7 @@ PRODUCTION_TEST_IMPORT_ROOT = "tests"
 #: Kept as the general form: ``(importer root, imported root)`` pairs that fire on production source
 #: only. Every scanned root is forbidden to reach the retired tier.
 PRODUCTION_ONLY_LAYER_EDGES: tuple[tuple[str, str], ...] = tuple(
-    (root, PRODUCTION_TEST_IMPORT_ROOT) for root in SCANNED_ROOTS
+    (root, PRODUCTION_TEST_IMPORT_ROOT) for root in (*LAYER_ROOTS, *LAYER_FILES)
 )
 
 
@@ -155,7 +159,7 @@ LAYER_EDGE_REASONS: dict[tuple[str, str], str] = {
             "    core/ for the torch helpers. A PARITY TEST may import it, and that is why this rule does\n"
             "    not fire on test files."
         )
-        for root in SCANNED_ROOTS
+        for root in (*LAYER_ROOTS, *LAYER_FILES)
     },
     ("core", "ops"): (
         "core/ is the shared-machinery tier and ops/ is the op-implementation and registry tier;\n"
@@ -440,8 +444,8 @@ def _walk_py(isoexec_dir: str, roots: Iterable[str], files: Iterable[str] = SCAN
 
 def scan_layering(
     isoexec_dir: str | None = None,
-    roots: Iterable[str] = SCANNED_ROOTS,
-    files: Iterable[str] = SCANNED_FILES,
+    roots: Iterable[str] = LAYER_ROOTS,
+    files: Iterable[str] = LAYER_FILES,
 ) -> list[LayerViolation]:
     """Every forbidden cross-root import under ``roots``. Deduplicated per (file, target)."""
     isoexec_dir = isoexec_dir or ISOEXEC_DIR

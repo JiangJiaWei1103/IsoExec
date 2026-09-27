@@ -28,7 +28,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..ops.table import OpTable
 
 from torch import nn
 
@@ -42,7 +45,13 @@ class PlacementError(ValueError):
 
 
 class Component(nn.Module):
-    """Base of every ``isoexec.nn`` component: the slot set, the site, and the placement protocol."""
+    """Base component: operation slots, site identity and placement protocol.
+
+    Numerical configuration is fixed at placement. Changing constructor settings
+    such as epsilon or gamma convention requires rebuilding and revalidating the
+    model. Slot finalization prevents binding replacement; it does not intercept
+    arbitrary Python attribute assignment or mutate PyTorch's parameter lifecycle.
+    """
 
     #: ``{slot: op id}``. ``SLOTS`` -- the closed set a reader addresses -- is its keys.
     SLOT_OPS: Mapping[str, str] = MappingProxyType({})
@@ -126,7 +135,7 @@ class Component(nn.Module):
 
     # -- placement --------------------------------------------------------------------------------
 
-    def apply_placement(self, placement: Placement, *, site: str) -> None:
+    def apply_placement(self, placement: Placement, *, site: str, op_table: OpTable | None = None) -> None:
         """Resolve this component for ``placement``, under the FQN ``site``.
 
         Called once, by the one tree walk the sharder performs anyway, with ``site`` taken from
@@ -143,11 +152,27 @@ class Component(nn.Module):
             )
         if not site:
             raise PlacementError(f"{type(self).__name__}.apply_placement needs a non-empty site (a named_modules path)")
+        if op_table is None:
+            from ..ops.table import OpTable
+
+            op_table = OpTable()
+        self._op_table = op_table
         self.site = site
         self.placement = placement
         self.slots.site = site
         self._refuse_unstated_context_parallel(placement)
         self._place(placement)
+
+    def bind_op(self, op: str, *, site: str | None = None, inputs=None, convention=None, facts=None):
+        """Resolve a component operation using this build's implementation table.
+
+        Component subclasses call this during placement. Runtime adapters may use
+        it to finish resource-dependent bindings before execution validation.
+        """
+        own_site = self.require_placed("bind_op")
+        return self._op_table.bind(
+            op, site=own_site if site is None else site, inputs=inputs, convention=convention, facts=facts
+        )
 
     def _refuse_unstated_context_parallel(self, placement: Placement) -> None:
         """Refuse ``cp > 1`` for a kind that states no context-parallel form. See :attr:`CONTEXT_PARALLEL`.
@@ -183,8 +208,8 @@ class Component(nn.Module):
         """The placement movement available at this component's site.
 
         The second of the three fill paths of ``docs/nn-component-api.md`` section 1 (:attr:`slots` takes
-        what the adapter attaches, ``nn.resolve`` answers for stateless arithmetic). A property over the
-        placement :meth:`apply_placement` recorded rather than an argument threaded through ``_place``, so
+        what the adapter attaches, ``bind_op`` uses this build's OpTable for stateless arithmetic).
+        A property over the placement :meth:`apply_placement` recorded rather than an argument threaded through ``_place``, so
         the two values every seam is built from are stated once, where they were recorded; a component that
         wants one part's seams narrows it (``self.seams.at("fc1")``).
         """
@@ -193,7 +218,7 @@ class Component(nn.Module):
                 f"{type(self).__name__}.seams: apply_placement has not run, so there is no Placement to "
                 f"build placement movement from"
             )
-        return Seams(self.placement, self.require_placed("seams"))
+        return Seams(self.placement, self.require_placed("seams"), self._op_table)
 
     def require_placed(self, what: str) -> str:
         """The site, or a refusal naming what was attempted before placement."""

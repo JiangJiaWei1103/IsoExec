@@ -87,31 +87,3 @@ IMPL = "cuda_recurrence_v1"
 
 #: The ops the fused recurrence also computes, wherever a binding says it owns them.
 _OWNED = ("gdn.l2norm", "gdn.gating")
-
-
-def bind(entries: dict, cfg=None) -> None:
-    """Retag ``gdn.core`` on a host table IN PLACE (call through ``ops/_dispatch``).
-
-    The callables are unchanged: the trainer's already dispatches to :func:`gdn_sm90_core` and the
-    engine's builds ``Sm90GDN`` on the arch that selects this package; this names what they run.
-    Pins are kept as the host set them -- the digest reads only the inputs this impl declares, and
-    it declares none.
-
-    The retag follows the op ids WHEREVER they occur, including as values inside another binding's
-    ``owns``: the one kernel computes the l2norm and the gate too, so a binding that folds them in
-    must name THIS impl id for them, not the eager core's. That used to be smuggled in by both
-    impls sharing one twin class, which is what let one class name four ops.
-
-    THE TREE PATH IS ``ops/gdn/resolve.py``, which reads this module's ``IMPL`` and ``_OWNED``. This retagger and that resolver make ONE statement about
-    the same selected package, which is why both read the impl id from the module constant above:
-    they cannot name different kernels for one op without that constant changing under both.
-    ``bind`` is the host-``OpTable`` path only; a placed ``isoexec.nn`` tree never reaches it.
-    """
-    from ....core.bindings import OpBinding
-
-    for op_id, b in list(entries.items()):
-        owned = {k: (IMPL if k in _OWNED else v) for k, v in b.owns.items()}
-        if op_id == "gdn.core":
-            entries[op_id] = OpBinding(b.fn, IMPL, owns=owned, pins=dict(b.pins or {}))
-        elif owned != dict(b.owns):
-            entries[op_id] = OpBinding(b.fn, b.impl_id, owns=owned, pins=dict(b.pins or {}))

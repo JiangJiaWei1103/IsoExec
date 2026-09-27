@@ -28,6 +28,7 @@ import itertools
 import pytest
 import torch
 
+from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
 
 from . import _moe_fixtures as F
@@ -47,7 +48,7 @@ def _run(mlp, *, seed: int, scales=None, weight_scale: float = 1.0, plant_nan: b
          aux: bool = False):
     """Both modules, same weights, same input, same sequence context -> their two outputs."""
     left, right = F.incumbent(mlp, device="cpu"), F.component(mlp, device="cpu")
-    right.apply_placement(F.placement(), site=F.SITE)
+    right.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
     F.mirror_weights(left, right, seed=seed, scales=scales, default=weight_scale)
     gen = torch.Generator().manual_seed(seed + 1)
     x = (torch.randn(CU_SEQLENS[-1], F.HIDDEN, generator=gen, dtype=torch.float32) * x_scale).to(torch.bfloat16)
@@ -126,7 +127,7 @@ def test_the_parity_oracle_is_not_comparing_a_module_against_itself():
     left, right = F.incumbent(mlp), F.component(mlp)
     assert type(left) is not type(right)
     assert hasattr(left, "ops") and not hasattr(right, "ops")  # a table on one side, slots on the other
-    right.apply_placement(F.placement(), site=F.SITE)
+    right.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
     assert set(right.slots.resolved()) >= {"route_score", "route_select", "expert_mlp", "combine", "shared_expert"}
     # And the oracle really is the incumbent's own composition, not a second call into the component.
     assert left.forward.__func__ is not right.forward.__func__
