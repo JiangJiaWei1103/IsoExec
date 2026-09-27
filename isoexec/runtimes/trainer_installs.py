@@ -68,7 +68,6 @@ TRAINER_ENV: dict[str, str] = {
     "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
     "ISOEXEC_MOE_COMBINE_SORT": "1",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND": "1",
-    "ISOEXEC_LOGPROB_GATHER_BF16_WIRE": "1",
     "VLLM_BATCH_INVARIANT": "1",
 }
 PIK_LEAVES = 8  # ISOEXEC_PIK_LEAVES default; the fc2 leaf count at ETP=1 (== leaves // etp)

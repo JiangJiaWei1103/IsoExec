@@ -220,7 +220,7 @@ _KNOWN_BANNED: dict[str, str] = {
     "rms_norm": "folds a float reduction",
     "group_norm": "folds a float reduction",
     "native_group_norm": "folds a float reduction",
-    "mm": "matmul: batch-invariant dispatcher override must not be lowered past (compile_guard)",
+    "mm": "matmul: batch-invariant dispatcher override must not be lowered past",
     "addmm": "matmul: dispatcher override",
     "bmm": "matmul: dispatcher override",
     "baddbmm": "matmul: dispatcher override",

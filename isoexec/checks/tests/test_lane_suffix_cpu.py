@@ -12,6 +12,17 @@ battery that pytest does not collect at all. Together they say a test file is ei
 lane-named, or named in a manifest with a written reason. The failure both refuse is the same one
 -- evidence that exists and never runs.
 
+THE THIRD DIRECTION, and the one both of those missed: a file that CLAIMS the CPU lane in its name
+and that ``python_files`` never matches. ``*_gpu.py`` is covered, because the GPU manifest
+enumerates every one of them; a collected file is covered, because the rule above lane-names it.
+A ``*_cpu.py`` that does not begin with ``test_`` is in neither set, and
+``test_every_cpu_lane_file_is_collected`` below is what closes that. It was a real hole:
+``integrations/skyrl/tests/ray_online_prescore_cpu.py`` sat in the tree as a ``main()`` script with
+zero references, the only multi-process Ray-transport witness for ``PrescoreCollector``, collected
+by nothing and run by no one. Unlike a ``*_gpu.py`` script, a ``_cpu`` name is a promise that the
+file passes on any runner, so there is no reason for one not to be collected -- the rule is
+therefore an equality with an exemption list, not a manifest.
+
 WHY A SUFFIX RATHER THAN A MARKER. A marker is applied inside the file, so the file has to be
 imported before anyone knows what lane it is in, and a lane selector then has to be a ``-m``
 expression that a CPU box cannot evaluate for a module whose import needs CUDA. The suffix is in
@@ -59,6 +70,22 @@ UNSUFFIXED: dict[str, str] = {
 }
 
 
+#: ``*_cpu.py`` files deliberately left uncollected, each with the reason. Empty on purpose: a
+#: ``_cpu`` suffix promises the file passes with no CUDA device, so "pytest must not collect it"
+#: needs an argument. Shared helpers belong in a ``_name.py`` module (see
+#: ``ops/collectives/tests/_gloo_harness.py``), which carries no lane suffix and is not scanned.
+UNCOLLECTED_CPU: dict[str, str] = {}
+
+
+def _cpu_lane_files() -> list[str]:
+    """Every ``*_cpu.py`` under ``isoexec/``, repo-relative, sorted."""
+    return sorted(
+        path.relative_to(_REPO_ROOT).as_posix()
+        for path in (_REPO_ROOT / "isoexec").rglob("*_cpu.py")
+        if "__pycache__" not in path.parts
+    )
+
+
 def _collected_test_files() -> list[str]:
     """Every file a default ``pytest isoexec`` collects as a test module, repo-relative, sorted."""
     found: set[str] = set()
@@ -83,6 +110,31 @@ def test_every_collected_test_file_names_its_lane():
         "with `git mv`, and update the references to it. If a rename is blocked, add it to "
         "UNSUFFIXED with the reason."
     )
+
+
+def test_every_cpu_lane_file_is_collected():
+    """A file named ``_cpu`` that ``python_files`` never matches runs in no lane at all."""
+    on_disk = _cpu_lane_files()
+    assert len(on_disk) >= 250, f"only {len(on_disk)} `_cpu.py` files found; the scan is probably wrong"
+
+    collected = set(_collected_test_files())
+    uncollected = [p for p in on_disk if p not in collected and p not in UNCOLLECTED_CPU]
+    assert not uncollected, (
+        "files claim the CPU lane in their name but pytest's `python_files` "
+        f"{list(_COLLECTED_GLOBS)} never matches them, so no lane runs them: {uncollected}. "
+        "Rename each to `test_*_cpu.py` with `git mv` and give it real test functions (a `main()` "
+        "script is not collected even once the name matches), or add it to UNCOLLECTED_CPU with "
+        "the reason it must stay out."
+    )
+
+
+def test_uncollected_cpu_list_has_no_stale_entries():
+    """An entry that outlived its file would quietly re-license the next uncollected file."""
+    on_disk = set(_cpu_lane_files())
+    stale = sorted(p for p in UNCOLLECTED_CPU if p not in on_disk)
+    assert not stale, f"UNCOLLECTED_CPU names files that are gone or already renamed: {stale}"
+    for path, reason in UNCOLLECTED_CPU.items():
+        assert reason.strip(), f"{path} is exempted with no reason"
 
 
 def test_unsuffixed_list_has_no_stale_entries():

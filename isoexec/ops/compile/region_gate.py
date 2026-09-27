@@ -28,11 +28,14 @@ from .safe_ops import OpClass, classify_graph, fusable_op_count
 #: gets stricter; verdicts recorded by the weaker gate then stop resolving until re-admitted.
 GATE_VERSION = 2
 
-#: ``torch._inductor.config`` keys pinned for a region-direct compile. Shares every numerics key
-#: with ``compile_guard.REQUIRED_INDUCTOR_CONFIG`` and differs on the lite-mode scoping keys
-#: deliberately: with ``fallback_by_default`` on, a region compile emits no fused kernel at all.
+#: ``torch._inductor.config`` keys pinned for a region-direct compile. The numerics keys are the
+#: whole point: they are what keeps a compiled region's rounding identical to eager. The
+#: whole-engine opt-in guard that used to state the same keys is gone -- ``vllm/registration.py``
+#: now pins ``CompilationMode.NONE`` unconditionally -- so this table is the tree's only statement
+#: of them. ``fallback_by_default`` is deliberately NOT set here: with it on, a region compile
+#: emits no fused kernel at all, and this gate exists to admit fused regions.
 REGION_INDUCTOR_CONFIG: dict[str, Any] = {
-    # Eager numerics, identical to the compile guard's.
+    # Eager numerics.
     "emulate_precision_casts": True,  # per-op rounding preserved; fp fusion off; toolkit libdevice
     "eager_numerics.division_rounding": True,  # Triton's div.full vs eager's div_rn
     # No graph-rewriting passes.

@@ -988,19 +988,6 @@ FLAGS: List[Flag] = [
         "stays fp32 because the downstream fixed-order sum dtype follows its input, so a bf16 root would change "
         "it. A first-call losslessness self-check falls back permanently; fires only when world == G.",
     ),
-    Flag(
-        "ISOEXEC_LOGPROB_GATHER_BF16_WIRE",
-        "0",
-        ("trainer",),
-        "the IsoExec full-vocab log-softmax all_gather ships the low-precision dtype its payload was "
-        "widened FROM (bf16/fp16) and widens back on arrival; the gathered fp32 buffer is unchanged",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="DEPLOYMENT because narrow, exchange, widen is the identity on this payload rather than an "
-        "approximation: the fp32 the gather branch sees is itself a widened bf16, so shipping the dtype it was "
-        "widened from and widening back on arrival reproduces the gathered fp32 buffer exactly. Both the "
-        "forward and the backward recompute call sites declare the source dtype.",
-    ),
     # Trainer-only MLA backward tuning and optional implementation switches.
     Flag(
         "ISOEXEC_GDN_PADDED_DECODE",
@@ -1052,17 +1039,6 @@ FLAGS: List[Flag] = [
     ),
     # Engine-side and both-side flags read in the vLLM actor or its worker subprocess.
     Flag(
-        "ISOEXEC_COMPILE",
-        "0",
-        ("engine",),
-        "opt-in to torch.compile under the compile guard; absent => compilation is forced OFF",
-        FUNCTION,
-        (TRAIN, ENGINE),
-        notes="Consulted by the engine actor and reported by the worker subprocess, whose probe exists to surface an "
-        "actor/worker disagreement. FUNCTION: inductor lowering that escapes the dispatcher moves bits, which "
-        "is what the compile guard required-config check exists to prevent.",
-    ),
-    Flag(
         "ISOEXEC_GDN_CPR_HOST_META",
         "1",
         ("engine",),
@@ -1104,7 +1080,15 @@ FLAGS: List[Flag] = [
         DIAGNOSTIC,
         (TRAIN, ENGINE),
         notes="An invariant check that is on in one runtime and off in the other is worse than off in both, so it is "
-        "forwarded on both channels.",
+        "forwarded on both channels. NOT WIRED IN THIS PACKAGE: `lifecycle/ordering.py` states four weight-sync "
+        "ordering invariants, and all four observe seams the FRAMEWORK owns, not IsoExec -- "
+        "`worker_dispatch.save_weights_for_sampler` (reapply after the final wake), `vllm_engine.sleep` (a "
+        "kv_cache-scoped sleep must not also offload 'weights'), `vllm_worker.load_weights` (synchronize + "
+        "ipc_collect before the RPC returns) and `megatron_worker.broadcast_to_inference_engines` (flush the "
+        "prefix cache). The extraction from SkyRL-IsoExec brought the checks and left their call sites behind, so "
+        "this flag currently gates nothing: it is read only by `ordering.lifecycle_asserts_enabled`, which nothing "
+        "in-tree calls. The checks are observation-only and fail-soft, so they are kept as the integration "
+        "contract for a framework to call; they are not dead numerics.",
     ),
     Flag(
         "ISOEXEC_AUTOFUSE_FAST_CFG",
@@ -1196,7 +1180,6 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_BWD_COMPILE",
     "ISOEXEC_BWD_COMPILE_LEDGER",
     "ISOEXEC_BWD_COMPILE_ROLE",
-    "ISOEXEC_COMPILE",
     "ISOEXEC_GDN",
     "ISOEXEC_GDN_ANALYTIC_CONV_BWD",
     "ISOEXEC_GDN_CHUNKED_PREFILL",
@@ -1222,7 +1205,6 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_GDN_PIN_CONFIGS",
     "ISOEXEC_GDN_SEQ_META_CACHE",
     "ISOEXEC_GDN_SLOT_MAP_SIZE",
-    "ISOEXEC_LOGPROB_GATHER_BF16_WIRE",
     "ISOEXEC_MLA_SM90_CUDA_HOME",
     "ISOEXEC_MLA_SM90_CUTLASS",
     "ISOEXEC_MLA_SM90_PROFILE",
