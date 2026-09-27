@@ -42,6 +42,7 @@ from __future__ import annotations
 import itertools
 import multiprocessing as mp
 import os
+import time
 
 import pytest
 import torch
@@ -157,11 +158,28 @@ def results():
     ctx = mp.get_context("spawn")
     out = ctx.Manager().dict()
     procs = [ctx.Process(target=_run, args=(r, WORLD, out, "127.0.0.1", port)) for r in range(WORLD)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=600)
-    assert [p.exitcode for p in procs] == [0] * WORLD
+    # One deadline for the world, and stragglers are killed rather than joined one at a time. The
+    # per-process `join(timeout=600)` this replaces made a worker that dies inside the collective
+    # cost the gate ten minutes PER RANK before the exitcode assertion, and left the survivors
+    # running after it -- the shape `runtimes/tests/test_ep_empty_owner_cpu.py` already avoids.
+    try:
+        for p in procs:
+            p.start()
+        deadline = time.monotonic() + 180
+        for p in procs:
+            p.join(timeout=max(0, deadline - time.monotonic()))
+        assert not any(p.is_alive() for p in procs), "the cp=2 gloo world timed out"
+        assert [p.exitcode for p in procs] == [0] * WORLD
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            if p.pid is not None:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
     return dict(out)
 
 

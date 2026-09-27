@@ -89,7 +89,11 @@ def test_a_row_without_qk_norm_resolves_no_norm_and_ropes_the_projections():
 @pytest.mark.parametrize("positions_only", [False, True])
 def test_a_positions_only_binding_is_never_handed_the_per_forward_angles(positions_only):
     """``ops/attention/rope_sm90``'s table recipe reads ``seq.positions``; building the angle table for it
-    would be eight launches a forward that nothing consumes."""
+    would be eight launches a forward that nothing consumes.
+
+    The INCUMBENT half. ``nn/tests/test_rope_hoist_cpu.py`` carries the twin over the tier
+    production runs; this case alone stayed green while that branch was deleted from ``nn``.
+    """
     seen = []
 
     def rope(q, k, freqs, *, style, rotary_dim, seq=None):

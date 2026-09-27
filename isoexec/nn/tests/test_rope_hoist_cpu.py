@@ -24,6 +24,7 @@ one primitive both branches build the table from, so counting it covers both and
 from __future__ import annotations
 
 import copy
+import dataclasses
 import itertools
 
 import pytest
@@ -237,3 +238,104 @@ def test_every_attention_row_of_a_shipped_model_wants_the_same_angles():
     assert len(rows) >= 2
     schedules = {tuple(row.facts()[k] for k in SCHEDULE) for row in rows}
     assert len(schedules) == 1, f"attention rows disagree on {SCHEDULE}: {sorted(schedules, key=repr)}"
+
+
+# -- the other half of the same economy: the rows that must NOT get a table -------------------------
+
+
+@pytest.mark.parametrize("positions_only", [False, True])
+def test_a_positions_only_rope_binding_is_never_handed_the_per_forward_angles(positions_only, monkeypatch):
+    """``rope_sm90``'s table recipe reads ``seq.positions`` and ignores the precomputed angles
+    (``ops/attention/rope_sm90/integration.py`` sets ``apply.positions_only``). Building the table
+    for it is the same eight launches a forward the hoist above exists to save, spent on a tensor
+    the kernel never reads.
+
+    THE TWIN OF ``isoexec/tests/test_qk_rope_stage_cpu.py``'s case of this name, which reads the
+    flag off ``isoexec/tests/incumbent/rope.py::qk_rope_stage``. ``nn/attention.py`` makes the same
+    decision in its own ``stage`` closure, and until this test existed, deleting the branch there
+    -- ``positions_only = False``, table built on every forward -- left the whole ``pytest isoexec
+    -k cpu`` lane green: the incumbent copy kept passing because the incumbent still had it.
+
+    Both arms, because the flag's absence has to keep meaning "hand me the angles": a stage that
+    stopped building the table for EVERY binding would satisfy the positions-only arm alone.
+    """
+    from isoexec.nn import _resolve
+
+    seen: list[object] = []
+    real = _resolve.resolve
+
+    def probe(op, **kw):
+        got = real(op, **kw)
+        if op != "rope.apply":
+            return got
+
+        def rope(q, k, freqs, *, style, rotary_dim, seq=None):
+            seen.append(freqs)
+            return q, k  # the rotation itself is not what this case judges
+
+        rope.owns = dict(getattr(got.fn, "owns", {}) or {})
+        if positions_only:
+            rope.positions_only = True
+        return dataclasses.replace(got, fn=rope)
+
+    monkeypatch.setattr(_resolve, "resolve", probe)
+    rows, h = _rows_and_input(seed=5)
+    seq = _sequence()
+    with _Counter() as c, torch.no_grad():
+        rows(h, seq, {})
+
+    assert seen, "the probe binding was never called; this case resolved something else"
+    assert (seen[0] is None) is positions_only, (
+        f"positions_only={positions_only} but the stage handed the rope binding {type(seen[0]).__name__}"
+    )
+    assert (seq.rope_freqs is None) is positions_only, (
+        "a positions-only binding must leave the context's angle field empty, and an ordinary one must fill it"
+    )
+    assert c.n == (0 if positions_only else 1), f"{c.n} angle tables built for positions_only={positions_only}"
+
+
+def test_a_fused_owner_is_handed_this_rows_own_mrope_layout(monkeypatch):
+    """The fused arm of the same stage: ONE kernel normalizes q and k and rotates them, and it
+    reads the MRoPE layout off the narrow ``spec`` carrier ``_fused_qk_rope`` builds.
+
+    That carrier is built from the component's own two values. If it were built from anything else
+    -- a default, another row's, the folder's -- an MRoPE model would rotate on the wrong section
+    split and still return finite numbers. Nothing in the CPU lane watched it on this tier: the
+    equivalent case in ``isoexec/tests/test_qk_rope_stage_cpu.py`` reads the INCUMBENT stage, and
+    a mutation that replaced the carrier with ``(None, False)`` left the whole lane green.
+    """
+    from isoexec.nn import _resolve
+
+    calls: list[dict] = []
+    real = _resolve.resolve
+
+    def probe(op, **kw):
+        got = real(op, **kw)
+        if op != "norms.qk":
+            return got
+
+        def fused(q, k, wq, wk, eps, *, seq, rotary, spec):
+            calls.append({"eps": eps, "rotary": rotary, "spec": spec})
+            return q, k
+
+        fused.owns = {"norms.qk": got.impl, "rope.apply": got.impl}
+        return dataclasses.replace(got, fn=fused)
+
+    monkeypatch.setattr(_resolve, "resolve", probe)
+    row = F.component(F.spec(mrope=True))
+    row.apply_placement(F.placement(), site=F.SITE)
+    assert row.slots.unfilled()["qk_norm"].fill_verb.startswith("nothing does:")
+
+    _fill(row, seed=9)
+    seq = _sequence(mrope=True)
+    gen = torch.Generator().manual_seed(21)
+    h = (torch.randn(CU_SEQLENS[-1], F.HIDDEN, generator=gen) * 0.5).to(torch.bfloat16)
+    with torch.no_grad():
+        row(h, seq)
+
+    assert len(calls) == 1, f"the fused owner ran {len(calls)} times for one row"
+    got = calls[0]
+    assert got["eps"] == F.EPS
+    assert got["spec"].mrope_section == row.mrope_section == (3, 3, 2)
+    assert got["spec"].mrope_interleaved is row.mrope_interleaved is True
+    assert got["rotary"] is row._rotary, "the stage must hand the kernel this row's own rotary tables"

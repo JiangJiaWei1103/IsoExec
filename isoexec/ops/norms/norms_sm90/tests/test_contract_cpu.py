@@ -106,6 +106,11 @@ def test_bind_refuses_an_unsupported_width():
 
 
 def test_cpu_tensors_are_rejected_before_any_kernel_runs():
+    """A bare ``raises(Exception)`` here is satisfied by the extension failing to import, which is
+    the opposite of the claim: it would report "rejected" for a call that never reached the entry
+    point. The rejection this pins is the device guard's, so it is a ``RuntimeError`` that names
+    the device -- an ImportError or a missing attribute no longer passes for it."""
     x = torch.zeros(4, 2048)
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError) as caught:
         O.rms_norm(x, torch.zeros(2048), 1e-6, True)
+    assert "cpu" in str(caught.value).lower(), caught.value

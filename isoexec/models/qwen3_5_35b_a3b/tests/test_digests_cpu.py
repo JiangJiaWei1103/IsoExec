@@ -6,19 +6,10 @@ handshake event: a trainer and an engine on different values refuse each other b
 (``digests.config``), so re-pin only with an explicit ``# digest-bump:`` commit trailer carrying the
 old -> new pair per entry.
 
-M6.3 SHRANK THIS FILE, AND WHAT IT DROPPED. The fixture used to pin an identity TRIPLE per entry:
-``semantic`` (which was exactly this digest), ``numerical_policy`` (this digest plus the precision
-variant) and ``deployment`` (a sha of the string ``"hf"``, identical on every row of every model
-forever). Only the first survives, and the values are unchanged.
-
-* ``numerical_policy`` folded precision into a CONFIG identity, which put the same model at two
-  precision variants behind two model digests. Precision is a variant chosen BESIDE the config;
-  where it belongs is check 2, whose digest carries the precision dict beside the resolved op table
-  -- and there it is compared against the other side's RESOLVED table rather than against a
-  derivation both sides make from the same file. ``checks/tests/test_execution_digest_cpu.py``
-  asserts the rotation.
-* ``deployment`` named the checkpoint dialect. There is one importer and one dialect; a constant
-  compared against itself is not a check.
+ONE digest per entry, not three. Precision belongs to check 2, whose digest compares the other
+side's RESOLVED op table rather than a derivation both sides make from the same file
+(``checks/tests/test_execution_digest_cpu.py`` asserts that rotation); and the checkpoint dialect
+is a constant on every row of every model, which compared against itself is not a check.
 """
 
 import dataclasses
