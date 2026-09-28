@@ -624,7 +624,7 @@ void launch(const PrefillParams &p, int64_t max_chunks, int per_sm, cudaStream_t
 // are long (a longer chain would cost more than a late start). A pack of many short sequences is grouped
 // down to the roles the SMs take at once: a role's fixed cost -- barrier setup, the first stage's
 // latency, the drain -- is then paid per group rather than per sequence, and every chain starts at once;
-// chains stay within about GROUP_CHAIN chunks. Measured in PERFORMANCE.md; any grouping gives the same bits.
+// chains stay within about GROUP_CHAIN chunks. Any grouping gives the same bits.
 int prefill_groups(int nseq, int64_t max_chunks, int roles_per_group, int sms) {
   if (int64_t(nseq) * roles_per_group <= sms || max_chunks > int64_t(GROUP_MAX_AVG) * nseq) return nseq;
   const int64_t groups = std::max<int64_t>(sms / roles_per_group, (max_chunks + GROUP_CHAIN - 1) / GROUP_CHAIN);
@@ -632,8 +632,8 @@ int prefill_groups(int nseq, int64_t max_chunks, int roles_per_group, int sms) {
 }
 
 // The sweep's value rows per CTA, an execution choice (every width is bitwise identical): 16 rows (8 CTAs
-// per head, a shorter chain step) while the sweeps fit the machine side by side, else 32 (measured,
-// PERFORMANCE.md); `rows` 16 or 32 forces a width, 0 chooses. The schedule is a test hook (ops.py):
+// per head, a shorter chain step) while the sweeps fit the machine side by side, else 32.
+// `rows` 16 or 32 forces a width, 0 chooses. The schedule is a test hook (ops.py):
 // `on_demand` is a compatibility no-op after separating the launches. `ctas_per_sm` sizes the output
 // grid (2 are resident; more start only as others finish), `one_group` puts every
 // sequence of a head and slab in one role.

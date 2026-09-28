@@ -39,24 +39,6 @@ call the same adapters directly; `integration.bind`, reached through `ops/_dispa
 selected recipe on both host tables. The adapters do not evaluate reference functions or introduce
 periodic checks. Existing callers handle unsupported-layout declines.
 
-## Recipe choice: measured alternatives (H100, V = 248320, CUDA-graph mean of 20 incl. ~9 us replay floor)
+## Tests
 
-| candidate | N=1 | N=32 | N=512 | max err vs f64 | verdict |
-|---|---|---|---|---|---|
-| two sweeps (exact leaf max, then sum exp(x-M)), 256 lanes, fp32 acc | 0.020 | 0.053* | 0.76 | 2.2e-6 | rejected: 3 reads + 1 write, slower at large N |
-| two sweeps, 1024 lanes, fp64 acc | 0.028 | 0.063 | 0.72 | 2.1e-6 | rejected |
-| online normalizer, 1024 lanes, fp64 acc | 0.036 | 0.065 | 0.81 | 2.7e-6 | rejected: fp64 accumulation 1.5x slower leaf pass |
-| online normalizer, 1024 lanes, fp32 acc | 0.028 | 0.058 | 0.67 | 2.7e-6 | rejected: slower than 256 lanes at N=512 |
-| **online normalizer, 256 lanes, fp32 acc** | 0.028 | 0.053 | 0.60 | 2.7e-6 | **chosen** (single read sweep) |
-| native `log_softmax(dim=-1, dtype=fp32)` | 0.057 | 0.094 | 0.70 | - | reference |
-
-(*) one noisy outlier (0.26) observed for this cell. Output formula: `float((double(x) - M) - logS)`
-cost 0.45 ms of write pass at N=512 vs 0.39 ms for fp32 `(x - M) - L32` (1.9e-6 vs 2.3e-6 max error):
-fp32 chosen. `__fdividef` temperature was rejected: not bitwise equal to ATen's divide; `__fdiv_rn` is.
-64 lanes: N=1 latency 0.035 ms (chains too long). Adversarial ascending rows (rescale at every column)
-keep max error at 3.9e-6.
-
-## Gates and benchmarks
-
-See `tests/README.md` for the claim map and `/mnt/local_storage/logs/logprobs-sm90-bench-20260917/`
-for the 3-way benchmark (`report_sm90.md`).
+See [tests/README.md](tests/README.md) for numerical and integration coverage.

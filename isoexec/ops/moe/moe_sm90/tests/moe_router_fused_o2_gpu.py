@@ -798,93 +798,6 @@ def test_sync():
     eq("graph replay #2 on new data: routing_probs", gp, rp2)
 
 
-def _bench(fn, iters=50):
-    """Median wall time of `fn` inside a replayed CUDA graph, as production decode runs it."""
-    for _ in range(5):
-        fn()
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    s = torch.cuda.Stream()
-    s.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(s):
-        for _ in range(3):
-            fn()
-    torch.cuda.current_stream().wait_stream(s)
-    with torch.cuda.graph(g):
-        fn()
-    torch.cuda.synchronize()
-    ts = []
-    for _ in range(iters):
-        e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
-        e0.record()
-        g.replay()
-        e1.record()
-        torch.cuda.synchronize()
-        ts.append(e0.elapsed_time(e1) * 1000.0)
-    ts.sort()
-    return ts[len(ts) // 2]
-
-
-def test_count():
-    """Counts CUDA kernel launches per MoE layer, eager vs fused."""
-    print("[COUNT] CUDA kernel launches per MoE layer (torch profiler), eager vs fused")
-    from torch.profiler import ProfilerActivity, profile
-
-    lg = gating_logits(320, seed=1)
-
-    def eager():
-        rp, rm = ref_router_dense(lg, K)
-        ref_permute_index(rm, rp, K)
-
-    def fused():
-        fp_, fm = fused_router_dense(lg, K)
-        fused_permute_index(fm, fp_, K)
-
-    import collections
-
-    def kcount(fn):
-        for _ in range(3):
-            fn()
-        torch.cuda.synchronize()
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            fn()
-            torch.cuda.synchronize()
-        c = collections.Counter()
-        for evt in prof.key_averages():
-            if evt.device_time_total > 0 and evt.self_device_time_total > 0:
-                c[evt.key] += evt.count
-        return c
-
-    ce, cf = kcount(eager), kcount(fused)
-    ne, nf = sum(ce.values()), sum(cf.values())
-    print(f"  eager: {ne:>4} launches/layer -> {ne * 40:>5}/step (ledger P8: 23.8/layer, 952.0/step)")
-    for k_, v in ce.most_common():
-        print(f"      {v:>3}  {k_[:80]}")
-    print(f"  fused: {nf:>4} launches/layer -> {nf * 40:>5}/step")
-    for k_, v in cf.most_common():
-        print(f"      {v:>3}  {k_[:80]}")
-    print(f"  REMOVED: {(ne - nf) * 40} launches/step  (ledger O2 predicts 792)")
-
-
-def test_bench():
-    print("[BENCH] full P8 cluster, eager vs fused, inside a replayed CUDA graph (us per MoE layer)")
-    print(f"  {'T':>7} {'eager us':>10} {'fused us':>10} {'speedup':>9}   {'x40 layers eager->fused (ms)':>30}")
-    for T in (320, 512, 2048, 8192):
-        lg = gating_logits(T, seed=T)
-
-        def eager():
-            rp, rm = ref_router_dense(lg, K)
-            ref_permute_index(rm, rp, K)
-
-        def fused():
-            fp_, fm = fused_router_dense(lg, K)
-            fused_permute_index(fm, fp_, K)
-
-        a = _bench(eager)
-        b = _bench(fused)
-        print(f"  {T:>7} {a:>10.2f} {b:>10.2f} {a/b:>8.2f}x   {a*40/1000:>13.3f} -> {b*40/1000:.3f}")
-
-
 TESTS = {
     "ref": test_ref,
     "hazard": test_hazard,
@@ -900,16 +813,11 @@ TESTS = {
     "steps": test_steps,
     "invar": test_invar,
     "sync": test_sync,
-    "count": test_count,
-    "bench": test_bench,
 }
 
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     names = list(TESTS) if which == "all" else [which]
-    if which == "all":
-        names.remove("bench")
-        names.remove("count")
     for n in names:
         print()
         TESTS[n]()

@@ -85,30 +85,6 @@ input-gradient arithmetic are unchanged. Partial storage is at most1024*N fp32 v
 N=2048), and no partial buffer is allocated for a gated norm without affine weights. Grads remain
 correct against float64 autograd and pass exact repeated and CUDA-graph checks (`tests/test_sm90.py`).
 
-## Performance (H100, CUDA graph, mean of 20)
-
-The table below is historical, measured before deterministic dW folding. Forward arithmetic is
-unchanged; its backward timings do not describe the corrected implementation. The two-rank
-T=20480 reproduction measured warm backward medians of0.186–0.192ms for RMS N=2048 and
-0.196–0.206ms for gated N=128/hv=8, versus0.158–0.171ms and0.148–0.165ms before the fix.
-Those CUDA-event measurements include the autograd call and are not this table's graph benchmark.
-
-Against the kernel each site actually dispatches — vLLM `_C` / Inductor / FLA on the engine,
-TransformerEngine and FLA `FusedRMSNormGated` on the trainer — and against the current IsoExec
-binding. Full tables: `/mnt/local_storage/logs/norms-sm90-bench-20260917/final/report.md`.
-
-| site (median of the shapes measured) | vs native | vs current IsoExec |
-|---|---|---|
-| trainer RMSNorm fwd+bwd (H 2048/4096/5120) | 1.01x (0.49x at H=5120) | 0.38x |
-| trainer gated out-norm fwd+bwd | 1.06x | 0.15x |
-| trainer MLA latent norms fwd+bwd (N 768/512) | 1.10x / 1.42x | 0.89x / 0.97x |
-| engine norms, prefill | 0.62–0.72x (MLA q_a 1.01x) | 0.84–1.18x |
-| engine norms, decode | 0.80–1.05x | 0.49–1.27x |
-| eager host time, every site | 0.20–0.71x | 0.16–0.44x |
-
-Eager numbers are host-bound: one pybind call replaces `F.rms_norm`'s Python dispatch or an eager op
-chain. Graph numbers are device time.
-
 ## Files
 
 `csrc/common.cuh` (lane map, loads/stores, the fold), `csrc/fwd.cuh`, `csrc/bwd.cuh`,

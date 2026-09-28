@@ -324,7 +324,7 @@ def choose_prefill_mode(n, T, hv, cu_seqlens_cpu=None):
     balanced, multi-chunk packs with at least 64 sequence-head items. Single-chunk packs and few long
     sequences keep the two-pass path. Without host lengths, or outside the measured length range,
     keep that general path as well. Fully fused remains available to the private test/tuning hook;
-    it has no broad crossover advantage over prepared on the measured grid (PERFORMANCE.md).
+    it has no broad crossover advantage over prepared on the measured grid.
     """
     if _MODE is not None:
         return {"two_pass": 0, "fused": 1, "prepared": 2}[_MODE]
@@ -425,7 +425,7 @@ _DECODE_SPLITS = (1, 2, 4, 8)
 def choose_decode_split(num_seqs: int, hv: int) -> int:
     """CTAs per head for a decode step (execution only; every split is bitwise identical). Few heads in
     flight want a head's rows read and processed by several SMs at once; from ~128 heads the grid fills
-    the machine and repeating the key-side work per CTA only costs (measured, PERFORMANCE.md)."""
+    the machine and repeating the key-side work per CTA adds overhead."""
     heads = num_seqs * hv
     if heads <= 64:
         return 4

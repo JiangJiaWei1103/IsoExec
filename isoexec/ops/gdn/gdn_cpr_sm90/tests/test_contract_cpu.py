@@ -46,7 +46,7 @@ def test_record_images_are_permutations(fn, numel):
 @pytest.mark.parametrize("n,hv,want", [(1, 4, 4), (16, 4, 4), (17, 4, 2), (32, 4, 2), (33, 4, 1), (1, 32, 4),
                                        (2, 32, 4), (3, 32, 2), (4, 32, 2), (5, 32, 1), (1000, 6, 1)])
 def test_decode_split_heuristic(n, hv, want):
-    """The measured policy (PERFORMANCE.md): 4 CTAs per head up to 64 heads in flight, 2 up to 128, then 1."""
+    """The decode policy: 4 CTAs per head up to 64 heads in flight, 2 up to 128, then 1."""
     assert G.choose_decode_split(n, hv) == want
 
 

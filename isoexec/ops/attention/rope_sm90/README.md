@@ -73,24 +73,6 @@ transcription of the same recipe: same bits, slower.
   tensor. The engine binding rotates its own projection views in place whenever autograd is off.
 * Backward accumulates weight-gradient partials over 16 tokens with atomic float2 adds, then sums.
 
-## Rejected alternatives (H100, CUDA-graph replay, mean ms)
-
-| Alternative | Measurement | Why rejected |
-|---|---|---|
-| In-kernel double `cos/sin` from positions (no table) | MiMo q32+k8 T=10240: 0.150 vs table 0.087; T=20480: 0.296 vs 0.198; decode 0.0032 vs 0.0027 | bit-identical to the table but 1.5-1.7x slower at prefill/train |
-| In-kernel fp32 `cosf/sinf` of an fp32 angle | same speed as the table (0.098 / 0.193) | 2.9% of output bits differ: fp32 `pos * inv_freq` loses angle bits at large positions |
-| bf16 cos/sin table (vLLM layout) | -- | cos/sin rounded to bf16 precision before the product |
-| 32 fixed lanes (8-term chains) + warp tree for `ss` | Qwen q/k T=10240: 0.065 vs tree 0.026; T=20480 4+1 heads: 0.177 vs 0.085 | 2-2.5x slower than the pair-unit tree layout |
-| One element per thread, 256 threads/row, same tree | T=20480 4+1 heads: 0.263 | 3x slower than two elements per thread |
-| Token blocks for q/k norm (2/4/8 rows per block) | T=20480: 0.107 / 0.155 / 0.188 vs 0.085 (1 row) | slower; the recipe is unchanged either way |
-| `__frsqrt_rn` or libdevice `rsqrtf` for `inv` | 0.0871 / 0.0845 vs 0.0868; 0 of the sampled bf16 outputs changed | no speed gain; `1/sqrt` is correctly rounded in two IEEE ops and transcribes exactly into torch for the bit tests |
-| Thread per element pair, 512 threads/token block (first rope kernel) | MiMo q-only T=20480: 0.172 vs 0.146 (pair units, 128 threads/block) | slower; also no b32 packing |
-| Per-thread sequential loops (thread = head) | MiMo T=20480: 4.78 | ~30x slower: this architecture wants width, not chains |
-| Always copy pass-through lanes in the kernel (2 or 8 elements/thread), or always clone | Qwen rope-only q2+k1: T=10240 in-kernel 0.0213 / 0.0204 vs clone 0.0179; T=2048 0.0061 / 0.0063 vs clone 0.0067; decode 0.0018 vs clone 0.0038 | neither wins everywhere: size-based plan (clone at >= 4M elements) |
-| bf16 round-trip between norm and rope (vLLM kernel) | -- | an extra narrowing and lost precision; the fused op has no unfused twin to match |
-| Backward weight grads from full `[T,H,d]` fp32 products + `torch.sum` | T=20480 4+1 heads: 0.185 + 0.149 ms vs 0.168 + 0.018 (16-token atomic partials) | the reduction dominated |
-| Position assert removed | no measurable difference | kept: an out-of-table position is a device assert |
-
 ## Building
 
 The first kernel call compiles the extension with `torch.utils.cpp_extension.load` (about 30 s),
@@ -113,33 +95,6 @@ The table capacity is `ISOEXEC_ROPE_SM90_MAX_POSITIONS` (default 262144, bits in
 Registry: `spec.py` (family `rope_sm90` in `core/registry_build._FAMILIES`). Trainer and engine
 execution views digest equal where the seam selects it (`tests/test_contract_cpu.py`).
 
-## Benchmark (H100, `bench_norms_rope_isoexec_vs_vllm.py --cudagraph --rope-sm90`, 2026-09-17)
+## Tests
 
-Mean of 20 CUDA-event timed calls after 5 warmups; CUDA-graph column = graph replay / reps. "native" is
-the fastest kernel vLLM (engine) or TransformerEngine (trainer) dispatches at the site; "iso" is the
-current IsoExec path. Trainer rows are forward + backward. Full table:
-`/mnt/local_storage/logs/rope-sm90-bench-20260917/report.md`.
-
-| site | shape | eager new / native / iso ms | graph new / native / iso ms | graph new/native | graph new/iso |
-|---|---|---|---|---|---|
-| Qwen3.5-35B engine qk-norm+rope, decode 1 | q[1,2,256] k[1,1,256] | 0.030 / 0.133 / 0.418 | 0.0022 / 0.0078 / 0.0109 | 0.29x | 0.21x |
-| same, decode 512 | q[512,2,256] | 0.029 / 0.129 / 0.455 | 0.0032 / 0.0087 / 0.0185 | 0.37x | 0.18x |
-| same, prefill 10240 | q[10240,2,256] | 0.045 / 0.146 / 0.461 | 0.031 / 0.045 / 0.073 | 0.69x | 0.43x |
-| Qwen3.5-35B trainer TP4 qk-norm+rope fwd+bwd, 20480 | q[20480,4,256] k[.,1,256] | 0.336 / 0.678 / 1.479 | 0.283 / 0.341 / 0.926 | 0.83x | 0.31x |
-| Qwen3.6-27B trainer TP4 qk-norm+rope fwd+bwd, 20480 | q[20480,6,256] | 0.425 / 0.737 / 1.675 | 0.380 / 0.433 / 1.237 | 0.88x | 0.31x |
-| MiMo-7B engine rope, decode 64 | q[64,32,128] k[.,8,128] | 0.015 / 0.027 / 0.132 | 0.0020 / 0.0046 / 0.0033 | 0.44x | 0.62x |
-| MiMo-7B engine rope, prefill 10240 | q[10240,32,128] | 0.091 / 0.137 / 0.144 | 0.088 / 0.136 / 0.090 | 0.64x | 0.97x |
-| MiMo-7B trainer rope fwd+bwd, 20480 | q[20480,32,128] k[.,8,128] | 0.368 / 0.469 / 3.356 | 0.333 / 0.433 / 3.196 | 0.77x | 0.10x |
-| GLM-4.7-Flash engine MLA rope, decode 256 | q_pe[256,5,64] k_pe[.,1,64] | 0.049 / 0.055 / 0.211 | 0.0018 / 0.0028 / 0.0072 | 0.65x | 0.25x |
-| GLM-4.7-Flash engine MLA rope, prefill 10240 | q_pe[10240,5,64] | 0.048 / 0.051 / 0.222 | 0.0090 / 0.0137 / 0.0252 | 0.66x | 0.36x |
-| GLM-4.7-Flash trainer MLA rope fwd+bwd, 10240 | q[10240,20,64] | 0.185 / 0.240 / 1.139 | 0.057 / 0.116 / 0.637 | 0.49x | 0.09x |
-
-Not dispatched when the flag is on, reported for completeness: the norm-only op (`table=None`) is slower
-than TE RMSNorm fwd+bwd at T >= 8192 (1.02-1.41x) and than vLLM Inductor forward at prefill (1.03-1.30x);
-the fused op replaces both at every Qwen site.
-
-## Tests and benchmark
-
-See [tests/README.md](tests/README.md). Benchmark arm: `--rope-sm90` in
-`/home/ray/default/bench_norms_rope_isoexec_vs_vllm.py`; results in
-`/mnt/local_storage/logs/rope-sm90-bench-20260917/report.md`.
+See [tests/README.md](tests/README.md) for numerical and integration coverage.

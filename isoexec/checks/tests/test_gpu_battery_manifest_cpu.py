@@ -178,6 +178,9 @@ BATTERIES: tuple[Battery, ...] = (
 
 # Batteries excluded from this runner still require an explicit reason.
 NOT_RUN_HERE: dict[str, str] = {
+    "isoexec/ops/moe/moe_sm90/tests/owner_graph_tp8_gpu.py": (
+        "8-rank NCCL owner-combine graph and saved-reference check; needs torchrun"
+    ),
     "isoexec/ops/collectives/tests/pik_capture_pool_lifetime_gpu.py": (
         "2-rank torch.distributed.run; a single-process pytest worker cannot launch it"
     ),
@@ -189,19 +192,13 @@ NOT_RUN_HERE: dict[str, str] = {
         "function is called, so it can never be collected, only launched"
     ),
     "isoexec/ops/collectives/tests/pik_workspace_lifetime_gpu.py": (
-        "writes a trace to a required --out path; a diagnostic, not a claim about arithmetic"
+        "requires --out for its workspace ownership, stream-lifetime and graph-replay receipt"
     ),
     "isoexec/runtimes/megatron/tests/grad_kernels_gpu.py": (
         "needs a live megatron.core plus a built model; belongs to the trainer gate, not a unit run"
     ),
     "isoexec/runtimes/vllm/tests/gdn_slot_map_gpu.py": (
         "needs a built vLLM engine and its cumem allocator; belongs to the engine gate"
-    ),
-    "isoexec/ops/gdn/shared/tests/gdn_vendor_throughput_gpu.py": (
-        "a throughput benchmark, not a correctness claim; its pass condition is a time"
-    ),
-    "isoexec/ops/mm/tests/mm_vendor_throughput_gpu.py": (
-        "a throughput benchmark, not a correctness claim; its pass condition is a time"
     ),
 }
 

@@ -6,14 +6,6 @@ needs no Triton, CUTLASS, vLLM, or SGLang dependency. Unified IsoExec selects th
 `integration.py` preserves the existing routing, EP transport, ETP tree, and
 combine seams, and adds a native grouped-GEMM backward for training.
 
-The unified integration passes engine/trainer score checks, TP4/EP8/DP2
-composition, and a native SkyRL PPO step with zero score gap, finite gradients,
-and changed weights. See [integration qualification](qualification-integration.json).
-Backward uses native grouped GEMMs; shape invariance is asserted for forward,
-not for the backward reductions. The five-step production comparison in
-[TP8_PERFORMANCE.md](TP8_PERFORMANCE.md#production-validation) records zero
-pre-update score mismatch and the remaining end-to-end overhead over native.
-
 ```python
 import torch
 from isoexec.ops.moe.moe_sm90 import moe
@@ -98,7 +90,6 @@ supported toolkit.
 export CUDA_HOME=/path/to/matching/cuda
 export ISOEXEC_MOE_SM90_BUILD_DIR=/path/to/build-cache  # optional
 python -m pytest -q isoexec/ops/moe/moe_sm90/tests
-python -m isoexec.ops.moe.moe_sm90.benchmark --output /path/to/results.json
 ```
 
 The default cache is under `TORCH_EXTENSIONS_DIR/isoexec/moe-sm90` (with a user-cache
@@ -109,22 +100,8 @@ replayed with changing routes and in-place weight updates. There is no device to
 host count readback. Invalid expert IDs or offset values cause a device assertion;
 structural input errors are checked on the host.
 
-## Performance evidence
-
-[Measured H100 results and tuning history](PERFORMANCE.md) include the remaining
-gap to unrestricted cuBLAS on larger synthetic cases. The implementation does
-not universally match the fastest full-K native GEMM.
-
-`benchmark.py` times CUDA graph replays with prebuilt routing metadata. It compares
-against the existing fixed-order Triton kernels, cuBLAS strided batched GEMM,
-cuBLAS plus a fused CUDA activation, direct FP32-output cuBLAS FC2, and a cuBLAS
-implementation that materializes and folds the rounded leaves. Uniform expert
-populations favor the native batched baseline. Full-K cuBLAS does less arithmetic
-than the rounded-tree operation and is not a numerical substitute.
-
-The benchmark reports warm-weight microbenchmarks, not end-to-end model latency.
-Use `--shape E,M,H,I,L` repeatedly to select cases, with `M` the rows per expert.
-The colocated tests check bit patterns rather than numerical equality for every
-invariance claim; see [tests/README.md](tests/README.md).
+Backward uses native grouped GEMMs; the forward invariance contract does not
+extend to backward reductions. See [tests/README.md](tests/README.md) for numerical
+and integration coverage.
 
 Instruction/layout reference: [NVIDIA PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html).

@@ -11,7 +11,6 @@ void gather_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
                  at::Tensor, at::Tensor, int64_t);
 void combine_cuda(const at::Tensor &, const at::Tensor &, const at::Tensor &,
                   at::Tensor);
-void native_bmm_cuda(const at::Tensor &, const at::Tensor &, at::Tensor);
 void activation_cuda(const at::Tensor &, const at::Tensor &, at::Tensor);
 
 void counts_plan_cuda(const at::Tensor &, at::Tensor, at::Tensor, at::Tensor,
@@ -42,6 +41,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("route", &route_cuda);
   m.def("gather", &gather_cuda);
   m.def("combine", &combine_cuda);
-  m.def("native_bmm", &native_bmm_cuda);
   m.def("activation", &activation_cuda);
 }

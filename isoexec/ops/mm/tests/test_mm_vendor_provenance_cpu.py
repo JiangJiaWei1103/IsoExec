@@ -21,10 +21,7 @@ V = importlib.import_module("isoexec.ops.mm.mm_batch_invariant")
 #: either side is a test failure rather than a silent skip.
 UPSTREAM_MODULE = "vllm.model_executor.layers.batch_invariant"
 
-RERUN = (
-    "ops/mm/tests/mm_vendor_biteq_gpu.py AND mm_vendor_throughput_gpu.py, since a vendored kernel "
-    "that no longer tracks upstream tuning is the one cost §4 names"
-)
+RERUN = "ops/mm/tests/mm_vendor_biteq_gpu.py"
 
 
 def test_provenance_record_is_complete():

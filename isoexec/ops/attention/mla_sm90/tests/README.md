@@ -6,17 +6,15 @@ relation is a function in `_relations.py` that runs a backend over assembled pag
 raw bits (integer views, never `torch.equal`) or measures error against `reference.py`.
 
 ```bash
-PY=/mnt/local_storage/isoexec-build-clean/envs/core/bin/python
-cd /home/ray/default/IsoExec
 # pytest entry points (GPU tests skip without an SM90 device; kernel tests skip until fwd/bwd import)
-CUDA_VISIBLE_DEVICES=4 PYTHONPATH=. $PY -m pytest -q isoexec/ops/attention/mla_sm90/tests
+CUDA_VISIBLE_DEVICES=4 PYTHONPATH=. python -m pytest -q isoexec/ops/attention/mla_sm90/tests
 # CLI: pass/fail table over backends, JSON report (each relation runs in a child process with a timeout)
-CUDA_VISIBLE_DEVICES=4 PYTHONPATH=. $PY -m isoexec.ops.attention.mla_sm90.tests.conformance --report out.json
-CUDA_VISIBLE_DEVICES=4 PYTHONPATH=. $PY -m isoexec.ops.attention.mla_sm90.tests.conformance \
+CUDA_VISIBLE_DEVICES=4 PYTHONPATH=. python -m isoexec.ops.attention.mla_sm90.tests.conformance --report out.json
+CUDA_VISIBLE_DEVICES=4 PYTHONPATH=. python -m isoexec.ops.attention.mla_sm90.tests.conformance \
     --backends flashmla_head,fa3_ns0,fa3_ns1 --relations sensitivity --ctx 32789 --report sens.json
 ```
 
-Backends: `mla_sm90`, `flashmla_head` (`/mnt/local_storage/flashmla-build/src`), `flashmla_vllm`,
+Backends: `mla_sm90`, `flashmla_head`, `flashmla_vllm`,
 `fa3_ns0`, `fa3_ns1`. Knobs: `--heads`, `--seg` (or `ISOEXEC_MLA_SM90_SEG`), `--ctx`, `--repeats`,
 `--timeout`, `--no-isolate`. A failing check reports its name, shape and the first differing index as
 `(row, head, column)` with the row's `request@logical_position` label.
@@ -59,72 +57,18 @@ self-consistency (dense softmax, invariance to page ids and poison, absorbed == 
 | `phase_dependent_program` | `role_split_detected` (witness: every row with border > SEG changes under the role split) |
 | `null_lane_and_empty_batch` | `degenerate_shapes` |
 | `occupancy_split_nondeterminism` | `test_sensitivity_gpu.py` (FlashMLA and FA3 ns0 must fail) |
-| `bf16_probability_cast` | `fwd_vs_reference` (measured tolerances below) |
+| `bf16_probability_cast` | `fwd_vs_reference` (tolerances below) |
 
-## Tolerances (measured, `_relations.TOLERANCES`)
+## Tolerances (`_relations.TOLERANCES`)
 
 Inputs: q, KV ~ N(0, 1) bf16 ("unit") and q ~ N(0, 9) ("peaky"), scale 1/16, h_q = 5.
 
-| Quantity | Metric | Measured | Tolerance |
-|---|---|---|---|
-| forward `out` | max abs error / max abs V | FlashMLA HEAD 1.36e-3, FA3 2.79e-3 | 5e-3 |
-| forward `lse` | max abs error | FlashMLA 1.03e-5, FA3 2.28e-5 | 1e-4 |
-| op `y` | relative Frobenius | bf16 root rounding alone 1.6e-3 | 1e-2 |
-| op grads (bf16 operands) | relative Frobenius | bound already used by `ops/attention/tests/test_mla_absorbed_cpu.py` | 2.5e-2 |
+| Quantity | Metric | Tolerance |
+|---|---|---|
+| forward `out` | max abs error / max abs V | 5e-3 |
+| forward `lse` | max abs error | 1e-4 |
+| op `y` | relative Frobenius | 1e-2 |
+| op grads (bf16 operands) | relative Frobenius | 2.5e-2 |
 
 The bf16 probability cast makes the forward lossy by design. The tolerances bound the program, not a kernel
 bug: a kernel bug (wrong mask, wrong position, lost segment) produces errors of order 1e-1 or more.
-
-## Sensitivity (the suite detects known nondeterminism)
-
-H100, h_q = 5, SEG 512. `F` = fail (detected), `P` = pass.
-
-| Relation | ctx | flashmla_head | flashmla_vllm | fa3_ns0 | fa3_ns1 |
-|---|---|---|---|---|---|
-| batch_composition | 1045 | F (B=64 decode; 512-row chunks at B=2..6) | F | F | P |
-| batch_composition | 2581 | F | F | F | P |
-| batch_composition | 8213 | F | F | F | P |
-| batch_composition | 32789 | F (decode fails with 1 to 3 companions) | F | F | P |
-| batch_composition | 131093 | F (decode fails with 3 companions) | F | F | P |
-| decode_vs_multirow | 1045 to 131093 | F | F | F | P |
-
-The full suite at ctx 8213 (logs under `/mnt/local_storage/isoexec-mla-sm90/logs/conformance/`):
-FlashMLA also fails `chunked_prefill` and `boundary_lengths` (and `logprob_contract`, below); FA3 ns0 also fails
-`row_placement` (`max_seqlen_q` changes the split) and `boundary_lengths`; FA3 ns0 and ns1 both fail
-`nonfinite_unused_pages` (NaN V in the last tile reaches the output, the hazard `pack_latent` documents).
-Stock FlashMLA never returns for `s_q = 0` with B > 0, so the harness does not call it there.
-
-## Results against mla_sm90
-
-Filled from runs whose outcomes all carry one `witness.kernel_identity` (see "Attribution"). Superseded role-split
-results are not listed.
-
-Role-free forward, `fwd_profile_digest` 4896a3e85b530ef2 in every run below. Logs and JSON:
-`/mnt/local_storage/isoexec-mla-sm90/logs/conformance/rolefree/`.
-
-| Run | fwd/bwd source digest | Relations | Result |
-|---|---|---|---|
-| h_q 5, SEG 512 | 88e13117f087ebb5 | all 20 | 20 pass |
-| h_q 20, SEG 512 | 88e13117f087ebb5 | all 20 | 20 pass |
-| h_q 10, SEG 256 (`logprob_contract`, `role_split_detected`, decode/chunked/boundary, `cuda_graph`) | 88e13117f087ebb5 | 6 | 6 pass |
-| h_q 20, SEG 1024 (same 6) | 88e13117f087ebb5 | 6 | 6 pass |
-| h_q 10, SEG 512 | ee5eb7d12337f814 | all 20 | 20 pass |
-| h_q 10, SEG 512 (`logprob_contract`, backward and op relations) | f1d03b5286eaad97 | 7 | 7 pass |
-
-`logprob_contract`: 46 bitwise checks per run, rows up to 9 segments, no skips. `role_split_detected`: every row
-with border > SEG changed under the emulated role split (SEG 512: positions 512, 513, 1024, 1576) and no row with
-border <= SEG did. pytest (`tests/` plus `core/tests/test_op_gate_alignment_cpu.py`, h_q 5/10/20, one identity
-enforced across the session): 102 passed.
-
-Incumbents, `logprob_contract` at h_q 5, 10 and 20: flashmla_head FAIL, flashmla_vllm FAIL, fa3_ns0 FAIL,
-fa3_ns1 PASS. FA3 ns1 is the unsplit chain for every row, which is also role-free (and slow at long-context
-decode); FlashMLA first differs at decode row R@64 (index (3, 0, 70)); FA3 ns0 at decode row R@510.
-
-Worst numerical errors (all consistent runs): `out` 2.95e-3 x max|V|, `lse` 2.2e-5, `dq` 3.2e-3, `dkv` 3.3e-3,
-op `y` 2.8e-3, op grads 3.7e-3.
-
-## Attribution
-
-Every outcome records `witness.kernel_identity`: the forward `profile_digest()`, a digest of the fwd/bwd sources,
-and the role-free forward signature. A run whose outcomes carry more than one identity was
-taken while the kernels were being edited and is not evidence.

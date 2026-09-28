@@ -3,9 +3,8 @@
 Run on an SM90 GPU (skips otherwise):
 
 ```bash
-source /mnt/local_storage/isoexec-build-clean/env.sh
-CUDA_VISIBLE_DEVICES=<gpu> PYTHONPATH=. $PY isoexec/ops/gdn/conv_sm90/tests/test_conv_sm90_gpu.py
-PYTHONPATH=. $PY isoexec/ops/gdn/conv_sm90/tests/test_contract_cpu.py
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. python isoexec/ops/gdn/conv_sm90/tests/test_conv_sm90_gpu.py
+PYTHONPATH=. python isoexec/ops/gdn/conv_sm90/tests/test_contract_cpu.py
 ```
 
 Every equality claim compares integer bit patterns (`ops._testing.bitwise_equal`); every hazard is

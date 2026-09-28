@@ -22,7 +22,7 @@ UNSUFFIXED: dict[str, str] = {
         "GPU-only (skips without SM90). Also cited in TWIN_PROOFS['moe.expert_mlp.sm90_wgmma_v1']"
     ),
     "isoexec/ops/moe/moe_sm90/tests/test_tp8.py": (
-        "GPU-only (skips without SM90). Cited by name in moe_sm90/TP8_PERFORMANCE.md, which is not "
+        "GPU-only (skips without SM90). Cited by name in moe_sm90/tests/README.md, which is not "
         "a test file"
     ),
     "isoexec/ops/norms/norms_sm90/tests/test_sm90.py": (

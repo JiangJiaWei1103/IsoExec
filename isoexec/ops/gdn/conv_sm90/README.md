@@ -33,23 +33,6 @@ Backward: one fused reverse walk per token tile (recomputed pre-activation, SiLU
 partials). Two execution layouts chosen by size (`ops.bwd_plan`). No bitwise contract; validated against
 float64 autograd.
 
-## Design decisions (measured, H100, CUDA-graph mean of 20, ms)
+## Tests
 
-- Execution: token tiles x channel groups; each thread owns 8 channels (one 16-byte bf16 load/store per
-  step) and walks its tile with the window in registers. Plan (tile, threads) varies with T; bits never do
-  (tested across all compiled plans).
-- Weights loaded as packed 16-byte groups instead of scalar loads: decode N=512 0.0114 -> ~0.0061 per
-  call (vLLM 0.0065); the scalar weight loads outnumbered the data loads.
-- SiLU provider: hardware `exp2f` measured only 2-5% faster than `expf` (T=20480: 0.0968 vs 0.1025; the
-  forward is memory-bound, no-activation 0.089) and is an approximation: rejected.
-- Forward tile: 8-token tiles win at every production size (T=20480, D=2560: 0.105 vs 0.124 at 32; 64-token tiles are latency-bound, T=2048: 0.047 vs 0.0165).
-- State I/O: an in-kernel final-state write from the last tile raced with earlier tiles still reading the old
-  window (caught by the split battery). Fix v1: separate write-back launch (+3-6 us). Final: the tile holding
-  a sequence's first token owns every state access (computes the <=2 spill tokens, writes after its loop).
-- Backward layouts: per-tile CTAs (dw/db partials [tiles, D, 5] folded by ATen) win at T*D > 12M
-  (T=20480, D=2048: 0.27 vs 0.32); one CTA per channel group with one thread per tile and shared-memory
-  fold wins below (T=2048, D=2048: 0.044 vs 0.060). `exp2f` in the derivative: no gain, not used.
-
-## Gates and benchmarks
-
-`tests/README.md` (claim map); 3-way benchmark in `/mnt/local_storage/logs/conv-sm90-bench-20260917/`.
+See [tests/README.md](tests/README.md) for numerical and integration coverage.

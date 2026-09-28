@@ -1,20 +1,11 @@
 # Gated DeltaNet core on SM90, chunk-parallel with recurrent decode (`gdn_cpr_sm90`)
 
-A hand-written CUDA family for the gated delta rule (Qwen3.5 / 3.6 linear attention) with **one
-arithmetic identity for decode, prefill, chunked prefill and trainer forward**, evaluated in
+The default SM90 GDN provider (`cuda_cpr_v1`) implements the gated delta rule
+(Qwen3.5 / 3.6 linear attention) in CUDA with **one arithmetic identity for decode, prefill, chunked prefill and trainer forward**, evaluated in
 tensor-core chunk form. Prefill and the trainer forward are chunk-parallel; decode evaluates one row
 of the same chunk arithmetic per token and replaces the boundary state in the same launch when a chunk
 completes. Head geometry `head_k_dim = head_v_dim = 128`, bf16 activations, an fp32 boundary state, any
 head counts with `hv % hk == 0`.
-
-This is the default SM90 GDN op-table provider, registered as `cuda_cpr_v1` for both trainer and
-engine bindings. [Registration qualification](QUALIFICATION.md) records the tests, integration
-changes, measured tradeoffs and the limits of the single-GPU component evidence.
-
-The two-pass path now runs its sweep and output work in separate, ordered launches. This removes the
-shared-memory role transitions that produced asynchronous write/write racecheck warnings. The
-[diagnostic audit and reproducers](diagnostics/README.md) record the historical reports, replacement
-architecture, measured cost, and exact validation coverage.
 
 ```python
 from isoexec.ops.gdn.gdn_cpr_sm90 import CprState, decode, prefill
@@ -56,8 +47,7 @@ in-launch). `refuse_incompatible_flags()` rejects engine flags this state machin
 `spec.py` declares the fused core as `cuda_cpr_v1` on `gdn.core`, `gdn.l2norm` and `gdn.gating`, and
 the two reference `conv.short` forms in twin class `gdn.cpr`. `ops/_dispatch` selects this core on SM90;
 the separate convolution seam selects `sm90_cuda_v1`, used by both production bindings.
-The neutral GDN facade resolves live shared state and metadata from `gdn/shared`; the retired
-`gdn_sm90` token-recurrence provider and its `Plan`/`choose_plan` API are no longer shipped.
+The neutral GDN facade resolves live shared state and metadata from `gdn/shared`.
 
 ## Numerical contract (identity `cuda_cpr_v1`)
 
@@ -98,13 +88,10 @@ Claims, all **bitwise** (`tests/README.md` maps each to its test):
   grouping, grid size, decode split 1/2/4/8 CTAs per head), CUDA graph or eager, NULL lanes with NaN
   inputs next to real ones, slot moves, forks, reused and NaN-poisoned pools.
 
-Deliberately not claimed: bit equality with FLA, FlashInfer, vLLM or the retired `gdn_sm90`
-strict fp32 token recurrence. Comparisons with `gdn_sm90` below are historical measurements,
-not a supported benchmark lane in the current checkout. **Precision class.** Against a float64 reference of the same
-mathematical function the tests require outputs and the boundary state within max-rel 1.5e-2 and
-rel-L2 1e-2; measured, outputs land at max-rel ~6e-3 / rms ~4e-3 (FLA 5.4-5.9e-3 / 3.8e-3, `gdn_sm90`
-2-3e-3 / 1.7e-3) -- the bf16 tensor-core class of FLA and FlashInfer, because `S^`, `u`, `w`, `d` and the
-gates' products are bf16 operands. The state itself is fp32 and only rounded when used as an operand.
+The arithmetic identity is specific to this family; bit equality with FLA, FlashInfer or vLLM
+is not claimed. Against a float64 reference of the same mathematical function, tests require
+outputs and boundary state within max-rel 1.5e-2 and rel-L2 1e-2. The state is fp32 and rounded
+when used as a bf16 tensor-core operand.
 
 The trainer backward (`integration.py`) is FLA's chunked backward kernels fed **this forward's own
 intermediates**: the trainer forward (`ops.trainer_forward`, the same output bits as the stateless
@@ -117,8 +104,8 @@ this family (`csrc/backward.cu`). FLA's kernels are loaded through `fla_backward
 names, argument lists and stage keywords it relies on and names what moved when an FLA checkout differs.
 The gradients are those of the same function, not FLA's bits; the tests require, against a float64
 reference, rel-L2 <= 1e-2 (<= 5e-2 for `dA_log`, `ddt_bias`) and rel-max <= 5e-2; against FLA's own
-gradients max |diff| <= 5e-2 max |FLA| (the band used by the retired `gdn_sm90`); and the saved tensors within rel-L2
-1e-2 of FLA's forward intermediates (measured ~3e-3). The backward has no determinism requirement.
+gradients max |diff| <= 5e-2 max |FLA|; and the saved tensors within rel-L2
+1e-2 of FLA's forward intermediates. The backward has no determinism requirement.
 
 **Memory tradeoff** (activations kept from forward to backward; bf16 unless noted). Per GDN layer and
 token at hk/hv per rank: full saves = `qn, kn` 2x256 hk + rstd 8 hk + `v, w, v_new` 3x256 hv + `A` 128 hv
@@ -130,7 +117,7 @@ token at hk/hv per rank: full saves = `qn, kn` 2x256 hk + rstd 8 hk + `v, w, v_n
 | 8192 | 110 MB | 42 MB | 43 MB | 3.3 GB | 1.3 GB | +2.0 GB |
 | 20480 | 274 MB | 106 MB | 107 MB | 8.2 GB | 3.2 GB | +5.0 GB |
 
-Full saves are the default (fwd+bwd 1.31-1.41x faster than FLA's vs 1.17-1.19x lean; PERFORMANCE.md);
+Full saves are the default;
 `gdn_cpr_sm90_core(..., save_states=False)` is the choice when the extra GBs per microbatch are not
 available. With per-layer activation recompute the difference is live for one layer only.
 
@@ -144,7 +131,7 @@ One record per (slot, value head), 168,704 bytes: the fp32 boundary state `S_c` 
 contiguous, so a column prefix moves with one bulk copy per slab), the X rows (fp32), the open 16-row
 block's P rows, `G` and `beta`, and `pos` (8 equal copies -- one per decode CTA of a head, so the CTAs
 never order against each other). Rows past `pos mod 64` hold anything (stale rows, NaN) and are never
-read as data. Memory cost: 2.6x the retired `gdn_sm90`'s 64 KB fp32 state per (slot, head).
+read as data.
 
 ### Prefill: a plan and two passes (`csrc/prefill.cuh`)
 * **Plan** (one CTA): reads each sequence's input position from its record, numbers the pack's chunks
@@ -193,20 +180,18 @@ The swapped-operand chains are the transpose of the recipe's chains, bit for bit
 chains; `test_mma_facts_gpu.py`). Both variants compile without register spills. No CTA waits on another.
 
 * **Fully fused:** `wy_chunk.cuh` prepares each chunk directly in shared memory before the state/output
-  step. No intermediate operands or state go through global memory. Next-chunk raw-input prefetch was
-  tested but slowed this implementation; it is not enabled.
+  step. No intermediate operands or state go through global memory.
 * **Prepared:** the parallel WY kernel prepares the pack's chunks, then the sequence-owned CTAs consume
   those tiles through two shared-memory buffers. Bulk copies of the next chunk overlap the current
   state/output step. The boundary state and deltas never go through the global hand-off workspace.
   Trainer saves and engine records still go to their required destinations. This retains the expensive
   WY work's chunk parallelism while removing the sweep/output coordination and state hand-offs.
 
-`ops.choose_prefill_mode` selects prepared mode for the measured crossover: at least 16 sequences and
+`ops.choose_prefill_mode` selects prepared mode when there are at least 16 sequences and
 64 sequence/head items, all lengths greater than 64, mean length at most 1280 and longest length at most
 twice the mean. This requires host `cu_seqlens_cpu`; unknown or skewed lengths, single-chunk sequences,
-and few long sequences keep the two-pass path. Fully fused remains available to private tests and
-benchmarks; it has no broad crossover advantage over prepared on the measured grid. These thresholds are
-performance choices, not numerical requirements.
+and few long sequences keep the two-pass path. Fully fused is available through the execution-mode
+control. These thresholds are performance choices, not numerical requirements.
 
 Stateless packs whose exact chunk bound proves every nonempty sequence is a multiple of 64 use
 separate full-chunk kernel instantiations. This removes partial-chunk and state-slot branches without
@@ -243,45 +228,9 @@ whose B column is all +0 leaves the accumulator bit-identical -- checked), and t
 past `j` inside that block are masked to +0 in registers, which is exactly the zero extension. Appending
 row `j` in place happens inside the step, so an interior step ends at its output.
 
-### Alternatives rejected (historical measurements)
-
-The [archive instructions](benchmarks/README.md) locate the original performance narrative.
-* Token recurrence for the outputs instead of chunk form: loses at every size.
-* Overlapping pass 1 with the sweep -- a side stream spinning on pass-1 flags, or PDL with the sweep as
-  primary -- can deadlock (a spinning CTA can starve the kernel it waits for); PDL the other way round and
-  staged prefill are safe but only save a launch gap or lose to per-stage ramps.
-* Cluster multicast of W/k^ to a head's slab CTAs, two consumer warpgroups per sweep CTA, consumers
-  storing to the workspace themselves: all slower (lockstep, shared tensor pipe, copies on the chain).
-* A persistent pass 1, and a 512-thread pass 1 sharing a key head's work across two value heads: slower
-  (no free shared memory to prefetch; one 16-warp CTA per SM loses the overlap of two 8-warp CTAs).
-* Chunk size 16: ~6 us faster decode at N=512 but ~2x slower prefill.
-* Skipping the zero-state delta chain and the last boundary update of stateless sequences inside the
-  sweep step: bitwise, but the extra branches cost the long chains ~3% (register allocation).
-* Pass 1's KK/KQ as WGMMA chains instead of mma.sync: bitwise, 1-10% slower pass 1 (the epilogue, not
-  the products, is the cost).
-
-## Gaps
-* **The requested FlashInfer/FLA speed target remains unmet.** Prepared mode improves many-sequence
-  training forward, but the full 16–512-sequence grid still has rows slower than the faster vendor.
-  `PERFORMANCE.md` reports actual trainer saves separately from output-only prefill at trainer head
-  counts. The earlier “train fwd” many-sequence table timed only the latter. The benchmark's strict
-  `--require-vendor-parity` check fails on slower, incorrect or missing measurements.
-* Fully fused raw-input prefetch has no measured benefit yet. The prepared mode pipelines completed
-  WY tiles instead, at the cost of a smaller global workspace. Neither this compromise nor faster
-  dispatch establishes vendor parity.
-* Pass 1 pays a first-execution cost: a CTA's phases run ~2x slower the first time their code executes on
-  an SM, ~15K cycles per SM per launch -- instruction fetch of ~86 KB of straight-line code.
-* Pass 1's blocked X solve (earlier blocks level by level, ~5 us of a ~17 us CTA) is its largest phase.
-* Trainer backward: FLA's `dhu` and `dqkwg` are the largest remaining pieces; `dqkwg` recomputes per
-  value head what the forward's output units already hold.
-* Decode at N = 1 is a dependent chain of ~3.3K cycles after the rows land.
-
 ## Tests and tooling
 `tests/` (pytest, SM90; the prefill tests run in all three modes): identity and splits, slots and NULL lanes, packs of many sequences
 (grouped roles), poisoned records, composition and graphs, a graph/eager stress test with slot reuse,
 forward progress under the worst schedule, the engine state, gradients, and the hardware facts the
 identity rests on (`test_mma_facts_gpu.py`). Run with `ISOEXEC_GDN_CPR_SM90_BUILD_DIR` pointing outside
-the synced tree. [PERFORMANCE.md](PERFORMANCE.md) summarizes the dated measurements and links
-the retained comparison data. `python -m isoexec.ops.gdn.gdn_cpr_sm90.bench` writes fresh results
-for the current comparison lanes; use the [archived revision](benchmarks/README.md) to reproduce
-the historical lane set.
+the source tree. See [tests/README.md](tests/README.md) for the claim map.

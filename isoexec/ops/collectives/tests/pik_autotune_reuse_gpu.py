@@ -2,16 +2,13 @@
 
 Run on one explicitly assigned GPU with private PIK/TRITON caches and --out outside
 the source workspace. The real fused-tree autotuner and its full current config
-space are exercised. Compilation is primed before paired timing, so reported
-first-use timings isolate tuning-cache misses rather than compilation order.
+space are exercised; exact-M outputs and graph replay remain bitwise unchanged.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import statistics
-import time
 from pathlib import Path
 
 import torch
@@ -56,15 +53,9 @@ def check_warm_graph(pg, ac):
             with torch.cuda.graph(graph):
                 for _ in range(100):
                     pg._dispatch(x, w, out, leaf, leaves, "fused", dtype)
-            times = []
-            for _ in range(5):
-                begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                begin.record()
-                for _ in range(30):
-                    graph.replay()
-                end.record()
-                end.synchronize()
-                times.append(begin.elapsed_time(end) / 3000)
+            for _ in range(3):
+                graph.replay()
+            torch.cuda.synchronize()
             assert torch.equal(out.view(torch.int32), reference.view(torch.int32))
             cfg = tuner.best_config
             row = {
@@ -72,7 +63,6 @@ def check_warm_graph(pg, ac):
                 "M": m,
                 "seed_M": seed_m if floor == 1 else m,
                 "floor": floor,
-                "graph_kernel_ms": statistics.median(times),
                 "config": {"kwargs": cfg.kwargs, "warps": cfg.num_warps, "stages": cfg.num_stages},
             }
             rows.append(row)
@@ -188,7 +178,7 @@ def main():
         "cache_provider": str(ac.__file__),
         "device": torch.cuda.get_device_name(),
         "cases": [],
-        "scope": "Real fused schedule; cache-miss timing after compilation priming, not end-to-end training",
+        "scope": "Real fused schedule; tuning-key reuse, exact arguments, output bits and graph replay",
     }
     for index, (name, leaf, leaves, width, dtype, padded) in enumerate(cases):
         if args.cases and name not in args.cases.split(","):
@@ -219,7 +209,7 @@ def main():
             references[m] = out.clone()
 
         # Exact-M priming also establishes an independent bitwise oracle and
-        # compiles every shape specialization before either measured arm.
+        # compiles every shape specialization before either cache-policy arm.
         ac._BUCKET_FLOOR = 0
         tuner.cache.clear()
         reference_mismatches = {}
@@ -260,30 +250,16 @@ def main():
 
                 tuner.fn.add_pre_run_hook(observe)
                 before = benches[0]
-                start = time.perf_counter()
                 pg._dispatch(x, w, out, leaf, leaves, "fused", dtype)
                 torch.cuda.synchronize()
-                elapsed = time.perf_counter() - start
                 tuner.fn.pre_run_hooks.remove(observe)
                 assert observed and all(v == (m, x.stride(0), x.stride(1), w.stride(0), w.stride(1)) for v in observed)
                 mismatch = int((out.view(torch.int32) != references[m].view(torch.int32)).sum().item())
                 assert mismatch == 0, (name, floor, m, mismatch)
-                # Median of three event-timed batches; no tuning or hooks here.
-                times = []
-                for _ in range(3):
-                    begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                    begin.record()
-                    for _ in range(30):
-                        pg._dispatch(x, w, out, leaf, leaves, "fused", dtype)
-                    end.record()
-                    end.synchronize()
-                    times.append(begin.elapsed_time(end) / 30)
                 rows.append(
                     {
                         "M": m,
                         "benchmark_calls": benches[0] - before,
-                        "first_use_seconds": elapsed,
-                        "warm_ms": statistics.median(times),
                         "bit_mismatches": mismatch,
                         "actual_arguments_verified": True,
                     }
@@ -309,7 +285,6 @@ def main():
                     "graph_bitwise": True,
                     "cache_entries": len(tuner.cache),
                     "benchmark_calls": sum(r["benchmark_calls"] for r in rows),
-                    "first_use_seconds": sum(r["first_use_seconds"] for r in rows),
                 }
             )
             print(json.dumps({"case": name, **{k: v for k, v in case["arms"][-1].items() if k != "rows"}}), flush=True)

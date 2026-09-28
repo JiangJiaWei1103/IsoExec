@@ -20,8 +20,6 @@ installation, and retained reference execution paths:
 Import these canonical modules directly within GDN. External callers use the
 architecture-neutral `isoexec.ops.gdn` facade. Its attributes are resolved live,
 so convolution installation changes the same module objects seen by all callers.
-The vendored FLA source and provenance hashes are unchanged by this relocation.
+Vendored FLA provenance is recorded in `vendored_fla/PROVENANCE.json`.
 
-The superseded token-recurrence CUDA backend (`gdn_sm90`) and its exclusive
-extension, state implementation, and tests have been removed. CPR kernel
-qualification remains in `../gdn_cpr_sm90/tests/`.
+Production arithmetic tests live in `../gdn_cpr_sm90/tests/`.

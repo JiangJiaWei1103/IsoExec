@@ -3,8 +3,7 @@
 Run (one SM90 GPU; CPU tests need no GPU):
 
 ```bash
-source /mnt/local_storage/isoexec-build-clean/env.sh
-CUDA_VISIBLE_DEVICES=<gpu> PYTHONPATH=. $PY -m pytest -q isoexec/ops/attention/rope_sm90/tests
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. python -m pytest -q isoexec/ops/attention/rope_sm90/tests
 ```
 
 Every equality claim compares integer bit views (`ops._testing.bitwise_equal`), never `torch.equal`.

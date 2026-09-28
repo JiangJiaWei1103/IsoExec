@@ -158,12 +158,6 @@
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Here it is `softmax_batch_invariant`, the MoE router's fp32 softmax and the NINTH vendored symbol (perf2 R6, 2026-09-07): 160 comparisons over the real router shapes (tiny MoE 8 experts / k=2, 35B-A3B 128 / k=8) x five populations (normal, all-equal ties, wide exponent, signed zeros, -inf masks) x {CPU, CUDA}, compared as raw bit patterns rather than by torch.equal, which is blind to sign-of-zero."
     },
     {
-      "path": "ops/mm/tests/mm_vendor_throughput_gpu.py",
-      "prefix": "vllm",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. THE \u00a74 FREEZE CHECK: A/Bs the vendored kernel against the installed upstream on the real shapes, so a wheel bump that retunes mm under us is loud instead of a silent throughput decay behind a green bitwise gate. Reaches upstream via mm_vendor_biteq_gpu._upstream and reads vllm.__version__."
-    },
-    {
       "path": "ops/mm/tests/test_mm_vendor_provenance_cpu.py",
       "prefix": "vllm",
       "category": "gate",
@@ -234,18 +228,6 @@
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.get_mla_metadata",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
-    },
-    {
-      "path": "ops/gdn/gdn_cpr_sm90/bench.py",
-      "prefix": "vllm.model_executor.layers.fla.ops",
-      "category": "gate",
-      "reason": "Benchmark-only numerical agreement and throughput comparison against installed FlashInfer/vLLM reference arms. These imports are isolated in the benchmark harness; the CPR implementation and production op-table binding never call upstream forward kernels."
-    },
-    {
-      "path": "ops/gdn/gdn_cpr_sm90/bench.py",
-      "prefix": "vllm.model_executor.layers.mamba.gdn",
-      "category": "gate",
-      "reason": "Benchmark-only numerical agreement and throughput comparison against installed FlashInfer/vLLM reference arms. These imports are isolated in the benchmark harness; the CPR implementation and production op-table binding never call upstream forward kernels."
     }
   ]
 }
