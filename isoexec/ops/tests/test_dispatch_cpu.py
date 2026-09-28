@@ -11,7 +11,7 @@ from isoexec.ops import _dispatch
 # SM90 package per dispatch entry; attention owns rope and GDN owns conv.
 SM90_PACKAGES = {
     "conv": "gdn.conv_sm90",
-    "gdn": "gdn.gdn_sm90",
+    "gdn": "gdn.gdn_cpr_sm90",
     "logprobs": "logprobs.logprobs_sm90",
     "moe": "moe.moe_sm90",
     "norms": "norms.norms_sm90",
@@ -24,7 +24,8 @@ def test_every_seam_has_a_cpu_row_and_an_sm90_package():
     for name, fam in _dispatch.FAMILIES.items():
         assert fam.archs[NON_ACCELERATOR_ARCH] is None, name
         assert fam.archs["sm90"] == SM90_PACKAGES[name], name
-        assert fam.reference_package == SM90_PACKAGES[name], name
+        reference = "gdn.gdn_sm90" if name == "gdn" else SM90_PACKAGES[name]
+        assert fam.reference_package == reference, name
         assert set(fam.verbs) <= {"bind", "install"}, name
 
 

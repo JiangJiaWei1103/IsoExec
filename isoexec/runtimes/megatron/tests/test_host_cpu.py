@@ -589,6 +589,8 @@ def test_a_non_first_stage_takes_the_packed_length_from_cu_seqlens_not_from_the_
     seq, T = stage._sequence_context(padded_ids, psp)
     assert T == 36 and seq.input_ids is None and seq.max_q == 20
     assert seq.cu_seqlens.tolist() == [0, 20, 36]
+    assert seq.cu_seqlens_cpu.device.type == "cpu"
+    assert seq.cu_seqlens_cpu.data_ptr() == cu.data_ptr()
     # ... and with more than one sample per microbatch those unread ids are [b, s], b > 1.
     seq, T = stage._sequence_context(torch.zeros((2, 60), dtype=torch.long), psp)
     assert T == 36 and seq.input_ids is None

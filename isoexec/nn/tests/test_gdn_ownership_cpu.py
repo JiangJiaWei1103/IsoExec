@@ -61,8 +61,12 @@ def test_a_trainer_core_owns_l2norm_and_gating_and_leaves_the_conv_its_own_stage
 def test_the_core_call_convention_carries_no_chunk_length():
     """One copy of the cpr chunk, on the callable that uses it. Nothing here to compare it against."""
     gdn = _placed("trainer")
-    params = list(inspect.signature(gdn.slots.core).parameters)
-    assert params == ["q", "k", "v", "alpha", "beta", "A_log", "dt_bias", "cu_seqlens"]
+    params = inspect.signature(gdn.slots.core).parameters
+    assert [name for name, p in params.items() if p.kind != p.KEYWORD_ONLY] == [
+        "q", "k", "v", "alpha", "beta", "A_log", "dt_bias", "cu_seqlens"
+    ]
+    assert params["cu_seqlens_cpu"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert params["cu_seqlens_cpu"].default is None
     assert dict(gdn.slots.resolved()["core"].inputs) == {}
     assert not hasattr(gdn, "chunk_size")
 

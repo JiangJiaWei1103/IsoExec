@@ -500,9 +500,10 @@ class IsoExecModel(MegatronModule):
             cu = getattr(packed_seq_params, "cu_seqlens_q", None)
         if cu is None:
             raise ValueError("packed_seq_params carries no cu_seqlens_q(_padded)")
+        cu_cpu = cu.detach().to(device="cpu", dtype=torch.int32)
         cu = cu.to(device=input_ids.device, dtype=torch.int32)
         # Compute maximum sequence length once per microbatch, avoiding per-layer device synchronization.
-        lengths = (cu[1:] - cu[:-1]).tolist()
+        lengths = (cu_cpu[1:] - cu_cpu[:-1]).tolist()
         placement = getattr(self.unified, "placement", None)
         cp = int(placement.cp.size) if placement is not None else 1
         if cp > 1:
@@ -519,6 +520,7 @@ class IsoExecModel(MegatronModule):
         seq = SequenceContext(
             positions=positions_from_cu_seqlens(cu),
             cu_seqlens=cu,
+            cu_seqlens_cpu=cu_cpu,
             max_q=max(lengths),
             input_ids=ids,
         )

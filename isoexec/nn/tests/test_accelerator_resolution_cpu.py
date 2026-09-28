@@ -22,7 +22,7 @@ DISPATCHED: tuple[tuple[str, dict, str], ...] = (
     ("norms.gated_out", {"convention": "gated_rms_zero_centered", "facts": {"width": 128}}, "sm90_gated_v1"),
     ("moe.combine", {}, "pik_leaf_tree"),
     ("conv.short", {}, "sm90_cuda_v1"),
-    ("gdn.core", {}, "cuda_recurrence_v1"),
+    ("gdn.core", {}, "cuda_cpr_v1"),
     ("logprobs.log_softmax", {}, "sm90_online_leaf8_v1"),
     ("moe.expert_mlp", {}, "cuda_wgmma_v1"),
 )

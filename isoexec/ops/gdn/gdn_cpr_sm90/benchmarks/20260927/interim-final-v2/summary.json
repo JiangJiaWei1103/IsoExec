@@ -1,0 +1,28 @@
+{
+  "qwen3_5_35b_a3b": {
+    "rows": 30,
+    "failures": 22,
+    "all_cpr_outputs_bitwise_equal": true,
+    "bitwise_comparisons": 180,
+    "arm_errors": [],
+    "selected_modes": {
+      "two_pass": 16,
+      "fused": 0,
+      "prepared": 14
+    }
+  },
+  "qwen3_6_27b": {
+    "rows": 30,
+    "failures": 24,
+    "all_cpr_outputs_bitwise_equal": true,
+    "bitwise_comparisons": 180,
+    "arm_errors": [],
+    "selected_modes": {
+      "two_pass": 14,
+      "fused": 0,
+      "prepared": 16
+    }
+  },
+  "same_csrc_hashes": true,
+  "same_host_hashes": true
+}

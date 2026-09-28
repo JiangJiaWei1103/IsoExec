@@ -332,10 +332,12 @@ def sequence_context(model: ShardedUnifiedModel, input_ids: torch.Tensor, cu_seq
     """Build packed-batch sequence context using shared host position helpers and host-known
     maximum lengths. ``model`` is retained only for call compatibility.
     """
+    cu_cpu = cu_seqlens.detach().to(device="cpu", dtype=torch.int32)
     cu = cu_seqlens.to(device=input_ids.device, dtype=torch.int32)
     positions = positions_for_packed(positions_fn, input_ids, cu)
-    lengths = (cu[1:] - cu[:-1]).tolist()
-    return SequenceContext(positions=positions, cu_seqlens=cu, max_q=max(lengths), input_ids=input_ids)
+    lengths = (cu_cpu[1:] - cu_cpu[:-1]).tolist()
+    return SequenceContext(positions=positions, cu_seqlens=cu, max_q=max(lengths), input_ids=input_ids,
+                           cu_seqlens_cpu=cu_cpu)
 
 
 def dominant_dtype(params: Iterable[nn.Parameter]) -> torch.dtype | None:

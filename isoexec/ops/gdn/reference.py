@@ -35,7 +35,8 @@ def ref_gdn_l2norm(q, k):
     return n(q), n(k)
 
 
-def ref_gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens) -> torch.Tensor:
+def ref_gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens,
+                 *, cu_seqlens_cpu=None) -> torch.Tensor:
     """Recurrent gated delta rule in fp32 (l2norm + gating in-kernel, like the fused impl):
     S_t = S_{t-1} * exp(g_t); delta = beta_t * (v_t - k_t S_{t-1}exp(g_t)); S_t += k_t^T delta; o_t = q_t S_t."""
     T, hk, dk = q.shape
@@ -48,7 +49,7 @@ def ref_gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens) -> torch.Tens
     b = torch.sigmoid(beta.to(torch.float32))
     vf = v.to(torch.float32)
     out = torch.empty(T, hv, dv, dtype=torch.float32, device=v.device)
-    cu = cu_seqlens.tolist()
+    cu = (cu_seqlens if cu_seqlens_cpu is None else cu_seqlens_cpu).tolist()
     for i in range(len(cu) - 1):
         S = torch.zeros(hv, dk, dv, dtype=torch.float32, device=v.device)
         for t in range(cu[i], cu[i + 1]):

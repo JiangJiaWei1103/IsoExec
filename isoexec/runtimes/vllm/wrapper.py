@@ -705,8 +705,8 @@ def _gdn_core_stage_fn(state_layer):
     legacy chunk_size argument; pool construction reads the kernel pin.
     """
 
-    def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size=None):
-        del A_log, dt_bias, cu_seqlens, chunk_size  # read live off the mixer by the state layer
+    def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size=None, *, cu_seqlens_cpu=None):
+        del A_log, dt_bias, cu_seqlens, chunk_size, cu_seqlens_cpu  # read live off the mixer by the state layer
         T = q.shape[0]
         hv, dv = v.shape[1], v.shape[2]
         q2, k2, v2 = q.reshape(T, -1), k.reshape(T, -1), v.reshape(T, -1)

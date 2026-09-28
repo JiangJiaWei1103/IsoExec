@@ -68,9 +68,9 @@ TRAINER_TP1: dict[str, dict[str, object]] = {
         "collectives.tp_copy": "none",
         "conv.short": "sm90_cuda_v1",
         "embed.lookup": "eager",
-        "gdn.core": "cuda_recurrence_v1",
-        "gdn.gating": "cuda_recurrence_v1",
-        "gdn.l2norm": "cuda_recurrence_v1",
+        "gdn.core": "cuda_cpr_v1",
+        "gdn.gating": "cuda_cpr_v1",
+        "gdn.l2norm": "cuda_cpr_v1",
         "logprobs.head": "eager",
         "logprobs.lm_head_slice": "identity",
         "logprobs.log_softmax": "sm90_online_leaf8_v1",
@@ -99,9 +99,9 @@ TRAINER_TP1: dict[str, dict[str, object]] = {
         "collectives.tp_copy": "none",
         "conv.short": "sm90_cuda_v1",
         "embed.lookup": "eager",
-        "gdn.core": "cuda_recurrence_v1",
-        "gdn.gating": "cuda_recurrence_v1",
-        "gdn.l2norm": "cuda_recurrence_v1",
+        "gdn.core": "cuda_cpr_v1",
+        "gdn.gating": "cuda_cpr_v1",
+        "gdn.l2norm": "cuda_cpr_v1",
         "logprobs.head": "eager",
         "logprobs.lm_head_slice": "identity",
         "logprobs.log_softmax": "sm90_online_leaf8_v1",
@@ -127,9 +127,9 @@ TRAINER_TP1: dict[str, dict[str, object]] = {
         "collectives.tp_copy": "none",
         "conv.short": "sm90_cuda_v1",
         "embed.lookup": "eager",
-        "gdn.core": "cuda_recurrence_v1",
-        "gdn.gating": "cuda_recurrence_v1",
-        "gdn.l2norm": "cuda_recurrence_v1",
+        "gdn.core": "cuda_cpr_v1",
+        "gdn.gating": "cuda_cpr_v1",
+        "gdn.l2norm": "cuda_cpr_v1",
         "logprobs.head": "eager",
         "logprobs.lm_head_slice": "identity",
         "logprobs.log_softmax": "sm90_online_leaf8_v1",
@@ -344,4 +344,3 @@ def test_every_orphan_says_which_kind_it_is():
     """
     unclassified = sorted(pair for pair, why in ORPHANS.items() if not why.startswith(ORPHAN_KINDS))
     assert not unclassified
-

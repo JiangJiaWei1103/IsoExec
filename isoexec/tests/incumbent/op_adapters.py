@@ -68,7 +68,9 @@ def bind_gdn_sm90(entries: dict, cfg=None) -> None:
     """Retag GDN and its owned stages with the selected implementation IDs. Preserve the existing
     callables and pins.
     """
-    from isoexec.ops.gdn.gdn_sm90.integration import _OWNED, IMPL
+    from isoexec.ops.gdn import integration
+
+    _OWNED, IMPL = integration._OWNED, integration.IMPL
 
     for op_id, b in list(entries.items()):
         owned = {k: (IMPL if k in _OWNED else v) for k, v in b.owns.items()}
@@ -105,6 +107,7 @@ _ADAPTERS = {
     "attention.rope_sm90": bind_rope_sm90,
     "moe.moe_sm90": bind_moe_sm90,
     "gdn.gdn_sm90": bind_gdn_sm90,
+    "gdn.gdn_cpr_sm90": bind_gdn_sm90,
     "gdn.conv_sm90": bind_conv_sm90,
     "logprobs.logprobs_sm90": bind_logprobs_sm90,
 }

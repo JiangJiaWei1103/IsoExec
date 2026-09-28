@@ -321,7 +321,8 @@ class GDN(Component):
             v = qkv[:, 2 * kd : 2 * kd + vd].reshape(T, hv, dv)
         else:  # the core owns the conv: q/k/v stay the adjacent column views of the one GEMM
             q, k, v = q.reshape(T, hk, dk), k.reshape(T, hk, dk), v.reshape(T, hv, dv)
-        o = self.slots.core(q, k, v, alpha, beta, self.A_log, self.dt_bias, seq.cu_seqlens)
+        metadata = {} if seq.cu_seqlens_cpu is None else {"cu_seqlens_cpu": seq.cu_seqlens_cpu}
+        o = self.slots.core(q, k, v, alpha, beta, self.A_log, self.dt_bias, seq.cu_seqlens, **metadata)
         y = self.slots.out_norm(o, z.reshape(T, hv, dv), self.out_norm, self.eps)
         return self.slots.row_parallel(y, self.o)
 

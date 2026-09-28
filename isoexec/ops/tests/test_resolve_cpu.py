@@ -134,10 +134,10 @@ def test_a_row_with_a_qk_norm_has_no_standalone_rotation_to_resolve():
 
 def test_the_gdn_core_owns_the_ops_its_kernel_folds_in():
     """Ownership is the resolution's statement, read off the package's own list rather than a copy."""
-    from isoexec.ops.gdn.gdn_sm90 import integration as gdn_sm90
+    from isoexec.ops.gdn import integration
 
     core = _resolve.resolve("gdn.core", site=SITE)
-    assert dict(core.owns) == {"gdn.core": core.impl, **{op: core.impl for op in gdn_sm90._OWNED}}
+    assert dict(core.owns) == {"gdn.core": core.impl, **{op: core.impl for op in integration._OWNED}}
 
 
 def test_the_expert_region_states_the_activation_its_own_kernel_runs():

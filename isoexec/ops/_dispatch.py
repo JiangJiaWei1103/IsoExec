@@ -30,7 +30,7 @@ class Family:
 # One row per kernel package; a registry family may have several architecture-selected packages.
 FAMILIES: dict[str, Family] = {
     "conv": Family(("install",), {"sm90": "gdn.conv_sm90", "cpu": None}, "gdn.conv_sm90"),
-    "gdn": Family((), {"sm90": "gdn.gdn_sm90", "cpu": None}, "gdn.gdn_sm90"),
+    "gdn": Family((), {"sm90": "gdn.gdn_cpr_sm90", "cpu": None}, "gdn.gdn_sm90"),
     "logprobs": Family((), {"sm90": "logprobs.logprobs_sm90", "cpu": None}, "logprobs.logprobs_sm90"),
     "moe": Family((), {"sm90": "moe.moe_sm90", "cpu": None}, "moe.moe_sm90"),
     "norms": Family((), {"sm90": "norms.norms_sm90", "cpu": None}, "norms.norms_sm90"),

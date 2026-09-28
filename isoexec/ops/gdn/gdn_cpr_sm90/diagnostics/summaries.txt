@@ -1,0 +1,76 @@
+Selected diagnostic excerpts, 2026-09-27 and 2026-09-28, H100 SM90.
+These are individual runs, not a clean-package certification.
+Scheduling can change the number of grouped reports.
+No suppressions; asynchronous-copy checking enabled.
+
+Tool: Compute Sanitizer 2026.3.0.0, build 38855100 (CUDA component 13.4.92).
+Compiler for these excerpts: nvcc 12.8, sm_90a.
+
+Archived pre-change extension, mixed stateless two-pass pack:
+========= RACECHECK SUMMARY: 12 hazards displayed (4 errors, 8 warnings)
+
+Same mixed pack after direct releases by all 128 consumers:
+========= RACECHECK SUMMARY: 8 hazards displayed (0 errors, 8 warnings)
+
+Representative unresolved hazard detail from an isolated combined-kernel variant
+with extra producer completion waits (those waits did not resolve it and were not retained):
+========= Warning: (Warp Level Programming) Potential WAW hazard detected (invalid async operation synchronization) at __shared__ 0x4800 in block (152,0,0) :
+=========     Write Thread (128,0,0) at gdn_cpr::PrefillParams::k_tile(int, int) const+0x16480 in tile.cuh:172
+=========     Write Thread (128,0,0) at gdn_cpr::bulk_load(void *, const void *, int, unsigned long *)+0x1f5c0 in tile.cuh:172
+=========     Current Value : 0, Incoming Value : ?
+
+Isolated diagnostic: all mixed-pack sweeps in one launch, all outputs in another:
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+This experiment motivated replacing the combined kernel with separate launches.
+
+Preserved tma_release.cu, default warp-leader variant:
+diagnostic kernel completed
+========= RACECHECK SUMMARY: 6 hazards displayed (6 errors, 0 warnings)
+
+Preserved tma_release.cu, -DALL_READERS=1:
+========= COMPUTE-SANITIZER
+diagnostic kernel completed
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+
+Preserved tma_release.cu, -DALL_READERS=1 -DINJECT_RACE=1 (deliberate positive control):
+diagnostic kernel completed
+========= RACECHECK SUMMARY: 8 hazards displayed (8 errors, 0 warnings)
+
+The standalone release diagnostic reproduces the removed read/write reports.
+It does not reproduce the historical combined-kernel WAW warning.
+The combined kernel has now been removed; no false-positive claim is made.
+See README.md for commands, tool versions, retained synchronization change, and limits.
+
+2026-09-28 split-launch prototype (same mixed stateless diagnostic):
+completed two_pass: 24 sequences, 2927 tokens
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+
+Bitwise prototype comparison against archived combined kernel:
+24 cases: engine, stateless, trainer saves; 2048/8192/20480 tokens; 1/4/64/128/256/512 sequences.
+All outputs, meaningful engine record bytes and meaningful trainer saves equal.
+Unused h allocation padding excluded from comparison because it is uninitialized by both kernels.
+CUDA-graph examples, microseconds, archived combined -> split prototype:
+engine,20480 tokens,4 sequences: 251.91 -> 263.09
+trainer-save,8192 tokens,4 sequences: 191.46 -> 208.59
+trainer-save,20480 tokens,4 sequences: 458.39 -> 498.04
+trainer-save,20480 tokens,64 sequences: 436.72 -> 415.82
+
+2026-09-28 FINAL RETAINED SOURCE, separate sweep/output kernels and obsolete counters removed.
+Compute Sanitizer 2026.3.0.0, nvcc12.8, H100 SM90, no suppressions.
+Focused correctness (packs, splits/slots, concurrent oversubscribed graph):
+191 passed in 57.07s
+
+Mixed-pack stateless/fresh/continue/trainer, comparing two_pass with both fused and prepared:
+Racecheck:
+8 passed, 89 deselected in 323.83s (0:05:23)
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+Memcheck:
+8 passed, 89 deselected in 4.62s
+========= ERROR SUMMARY: 0 errors
+Synccheck:
+8 passed, 89 deselected in 2.14s
+========= ERROR SUMMARY: 0 errors
+
+Zero-start single-chunk pack:
+completed two_pass: 64 sequences, 2048 tokens
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

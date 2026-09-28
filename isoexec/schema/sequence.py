@@ -17,6 +17,10 @@ class SequenceContext:
     [R+1]. max_q and max_kv are host integers; max_kv may be an upper bound and must not
     determine numerical scheduling.
 
+    cu_seqlens_cpu optionally retains the same boundaries on the host. Trainer packing builds
+    it once per microbatch; GDN uses it to size scratch and choose a schedule without a device
+    synchronization in every layer. It must describe the same packed batch.
+
     rope_freqs is populated once per forward; callers must not reuse a context after changing
     positions. rope_cos_sin is reserved for the existing pytree layout and has no current
     writer.
@@ -29,6 +33,7 @@ class SequenceContext:
     input_ids: "Tensor | None" = None  # token-conditioned layers (hash routing)
     rope_freqs: "Tensor | None" = None  # filled per forward; see the class docstring
     rope_cos_sin: "tuple[Tensor, Tensor] | None" = None  # the fused kernel's form of rope_freqs
+    cu_seqlens_cpu: "Tensor | None" = None
 
 
 def make_sequence_context(
@@ -38,6 +43,7 @@ def make_sequence_context(
     max_q: int,
     max_kv: "int | None" = None,
     input_ids: "Tensor | None" = None,
+    cu_seqlens_cpu: "Tensor | None" = None,
 ) -> SequenceContext:
     """Validate packed sequence metadata without importing torch. Callers supply max_q to avoid a
     device synchronization when deriving it.
@@ -48,6 +54,11 @@ def make_sequence_context(
         raise ValueError(f"2-D positions are the three MRoPE rows [3, T], got {tuple(positions.shape)}")
     if cu_seqlens.dim() != 1 or cu_seqlens.numel() < 2:
         raise ValueError(f"cu_seqlens must be [R+1] with R >= 1, got {tuple(cu_seqlens.shape)}")
+    if cu_seqlens_cpu is not None:
+        if cu_seqlens_cpu.device.type != "cpu" or cu_seqlens_cpu.dim() != 1:
+            raise ValueError("cu_seqlens_cpu must be a one-dimensional CPU tensor")
+        if cu_seqlens_cpu.numel() != cu_seqlens.numel():
+            raise ValueError("cu_seqlens_cpu must have the same number of boundaries as cu_seqlens")
     if int(max_q) < 1:
         raise ValueError(f"max_q must be a positive host int, got {max_q!r}")
     if max_kv is not None and int(max_kv) < int(max_q):
@@ -58,6 +69,7 @@ def make_sequence_context(
         max_q=int(max_q),
         max_kv=None if max_kv is None else int(max_kv),
         input_ids=input_ids,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
 
 

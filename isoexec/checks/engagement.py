@@ -57,12 +57,22 @@ def _cublaslt() -> dict:
     return cublaslt_census()
 
 
+def _gdn_cpr_core() -> dict:
+    """Count this implementation's launch submissions, including CUDA graph capture."""
+    from isoexec.ops.gdn import IMPL, ops
+
+    if IMPL != "cuda_cpr_v1":
+        raise RuntimeError(f"cuda_cpr_v1 engagement requested while selected GDN core is {IMPL}")
+    return ops.census()
+
+
 # ``(op_id, impl_id) -> () -> {"served": int, ...}``. The impls that can silently decline.
 CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("logprobs.log_softmax", "sm90_online_leaf8_v1"): _logprobs_sm90,
     ("moe.route_mechanics", "fused_o2"): _router_o2,
     ("moe.expert_mlp", "cuda_wgmma_v1"): _sm90_experts,
     ("gdn.core", "cuda_recurrence_v1"): _gdn_core,
+    ("gdn.core", "cuda_cpr_v1"): _gdn_cpr_core,
     ("mm", "cublaslt_pinned"): _cublaslt,
 }
 

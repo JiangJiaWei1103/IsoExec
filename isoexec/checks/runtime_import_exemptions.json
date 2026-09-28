@@ -234,6 +234,18 @@
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.get_mla_metadata",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
+    },
+    {
+      "path": "ops/gdn/gdn_cpr_sm90/bench.py",
+      "prefix": "vllm.model_executor.layers.fla.ops",
+      "category": "gate",
+      "reason": "Benchmark-only numerical agreement and throughput comparison against installed FlashInfer/vLLM reference arms. These imports are isolated in the benchmark harness; the CPR implementation and production op-table binding never call upstream forward kernels."
+    },
+    {
+      "path": "ops/gdn/gdn_cpr_sm90/bench.py",
+      "prefix": "vllm.model_executor.layers.mamba.gdn",
+      "category": "gate",
+      "reason": "Benchmark-only numerical agreement and throughput comparison against installed FlashInfer/vLLM reference arms. These imports are isolated in the benchmark harness; the CPR implementation and production op-table binding never call upstream forward kernels."
     }
   ]
 }

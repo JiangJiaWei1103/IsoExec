@@ -1,0 +1,79 @@
+kernel
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/qualification-20260928/kernel-tests.log
+432 passed, 14 warnings in 53.33s
+
+runtime
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/runtime-qualification/both-engines.log
+16 passed in 9.48s
+
+cpu
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/qualification-20260928/default-cpu-final.log
+1099 passed, 6 skipped, 23 warnings, 2 subtests passed in 110.71s (0:01:50)
+
+engine_cpu
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/qualification-20260928/engine-cpu-tests.log
+485 passed, 25 skipped, 45 warnings in 51.83s
+
+resolver
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/qualification-20260928/resolver-biteq.log
+  [PASS] attention.core.gqa: SAME OBJECT -- isoexec.ops.attention.varlen_core.attention_core_varlen
+  [PASS] attention.gate: SAME OBJECT -- isoexec.ops.attention.attention_gate.attention_gate_sigmoid
+  [PASS] conv.short: SAME OBJECT -- isoexec.ops.gdn.trainer.conv_short_native
+  [PASS] embed.lookup: SAME OBJECT -- isoexec.ops.embed.eager.embed_lookup
+  [PASS] gdn.core: BIT-IDENTICAL -- cuda_cpr_v1
+  [PASS] logprobs.head: SAME OBJECT -- isoexec.ops.logprobs.eager.head_bf16
+  [PASS] logprobs.lm_head_slice: SAME OBJECT -- isoexec.ops.logprobs.eager.lm_head_slice_identity
+  [PASS] logprobs.log_softmax: SAME OBJECT -- isoexec.ops.logprobs.eager.log_softmax_rowinv
+  [PASS] mm: SAME OBJECT -- isoexec.ops.mm.trainer.mm_trainer
+  [PASS] moe.combine: SAME OBJECT -- isoexec.ops.moe.eager.combine_fixed_order
+  [PASS] moe.expert_mlp: SAME OBJECT -- isoexec.ops.moe.moe_sm90.integration.expert_mlp
+  [PASS] moe.route_mechanics: SAME OBJECT -- isoexec.ops.moe.eager.route_mechanics_megatron
+  [PASS] moe.route_score: SAME OBJECT -- isoexec.ops.moe.eager.route_score_fp32
+  [PASS] moe.shared_expert: SAME OBJECT -- isoexec.ops.moe.eager.shared_expert_megatron
+  [PASS] norms.gated_out: BIT-IDENTICAL -- sm90_gated_v1
+  [PASS] norms.qk: BIT-IDENTICAL -- sm90_qk_norm_rope_v1
+  [PASS] norms.rms.final: BIT-IDENTICAL -- sm90_rms_v1
+  [PASS] norms.rms.pre_attn: BIT-IDENTICAL -- sm90_rms_v1
+  [PASS] norms.rms.pre_mlp: BIT-IDENTICAL -- sm90_rms_v1
+  [PASS] residual.add.attn: SAME OBJECT -- isoexec.ops.residual.eager.residual_add_megatron
+  [PASS] residual.add.mlp: SAME OBJECT -- isoexec.ops.residual.eager.residual_add_megatron
+  [PASS] execution view: 25 ops equal
+  [PASS] attention.core.gqa: SAME OBJECT -- isoexec.ops.attention.varlen_core.attention_core_varlen
+  [PASS] embed.lookup: SAME OBJECT -- isoexec.ops.embed.eager.embed_lookup
+  [PASS] logprobs.head: SAME OBJECT -- isoexec.ops.logprobs.eager.head_bf16
+  [PASS] logprobs.lm_head_slice: SAME OBJECT -- isoexec.ops.logprobs.eager.lm_head_slice_identity
+  [PASS] logprobs.log_softmax: SAME OBJECT -- isoexec.ops.logprobs.eager.log_softmax_rowinv
+  [PASS] mlp.act: SAME OBJECT -- isoexec.ops.mlp.eager.silu_mul_megatron
+  [PASS] mm: SAME OBJECT -- isoexec.ops.mm.trainer.mm_trainer
+  [PASS] norms.rms.final: BIT-IDENTICAL -- sm90_rms_v1
+  [PASS] norms.rms.pre_attn: BIT-IDENTICAL -- sm90_rms_v1
+  [PASS] norms.rms.pre_mlp: BIT-IDENTICAL -- sm90_rms_v1
+  [PASS] residual.add.attn: SAME OBJECT -- isoexec.ops.residual.eager.residual_add_megatron
+  [PASS] residual.add.mlp: SAME OBJECT -- isoexec.ops.residual.eager.residual_add_megatron
+  [PASS] rope.apply: BIT-IDENTICAL -- sm90_table_v1
+  [PASS] execution view: 14 ops equal
+[resolver-biteq] RESULT: 36 PASS / 0 FAIL / 0 NOT CHECKED
+
+sanitizer_memcheck
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/sweep-clean-20260928/final-memcheck.log
+8 passed, 89 deselected in 4.62s
+========= ERROR SUMMARY: 0 errors
+
+sanitizer_racecheck
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/sweep-clean-20260928/final-racecheck.log
+8 passed, 89 deselected in 323.83s (0:05:23)
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+
+sanitizer_synccheck
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/sweep-clean-20260928/final-synccheck.log
+8 passed, 89 deselected in 2.14s
+========= ERROR SUMMARY: 0 errors
+
+sanitizer_tests
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/sweep-clean-20260928/final-tests.log
+191 passed in 57.07s
+
+sanitizer_zero-racecheck
+Source: /mnt/local_store/isoexec-gdn-cpr-sm90/sweep-clean-20260928/final-zero-racecheck.log
+completed two_pass: 64 sequences, 2048 tokens
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)

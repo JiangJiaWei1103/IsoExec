@@ -1,0 +1,60 @@
+{
+  "versions": {
+    "torch": "2.14.0.dev20260620+cu130",
+    "triton": "3.7.1+git5d6048aa",
+    "vllm": "1.0.0.dev20260620+cu130",
+    "flashinfer-python": "0.6.12",
+    "flash-linear-attention": null
+  },
+  "cuda": "13.0",
+  "gpu": "index, uuid, name, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], utilization.gpu [%]\n0, GPU-05dc0f5f-3901-7c85-822f-e5d6237b0f2b, NVIDIA H100 80GB HBM3, 345 MHz, 2619 MHz, 700.00 W, 0 %\n1, GPU-7afa54ab-4747-184d-6db6-13a72872b56f, NVIDIA H100 80GB HBM3, 345 MHz, 2619 MHz, 700.00 W, 0 %\n2, GPU-6136c5d6-8483-43a2-40c9-5cf746a6436d, NVIDIA H100 80GB HBM3, 345 MHz, 2619 MHz, 700.00 W, 0 %\n3, GPU-53fa7566-7e6d-b557-b0fc-aae7fb6cadb6, NVIDIA H100 80GB HBM3, 795 MHz, 2619 MHz, 700.00 W, 0 %\n4, GPU-497877ed-918d-92ee-77dd-37c6156aca66, NVIDIA H100 80GB HBM3, 345 MHz, 2619 MHz, 700.00 W, 0 %\n5, GPU-bd73b791-f855-ec61-88c1-e51f691c3b19, NVIDIA H100 80GB HBM3, 345 MHz, 2619 MHz, 700.00 W, 0 %\n6, GPU-71838c91-1596-8f58-0532-0644cc600328, NVIDIA H100 80GB HBM3, 1980 MHz, 2619 MHz, 700.00 W, 0 %\n7, GPU-56e18429-1ade-c646-e0d8-94ee3930079e, NVIDIA H100 80GB HBM3, 345 MHz, 2619 MHz, 700.00 W, 0 %\n",
+  "source_sha256": {
+    "backward.cu": "8674e4c7b47ee76f35738734471f328288aa476302b40c28961dfaa79ebce449",
+    "bindings.cpp": "2c1dcfac507a9bd16a34f1bf307cc502a183f139b9ae2edbf741e2017cb9a4ca",
+    "decode.cu": "cf914545fdf40686c82a2caf9b0ea873f310fdc6606132ec8b940f7a3a268283",
+    "fused.cu": "52dc9e168abd960472b9482e669407e6f4ca22d64531c91689f056c319107fed",
+    "launch.h": "203f1544e0df02f527fbeb5617153024046795ebe837539173e15009004c918e",
+    "prefill.cu": "32547295205f3ecfbfb1da55c2dc7d6fd75974eb550af8ae207b72f9b1eb5c99",
+    "prefill.cuh": "2b60688435782a925ed025ea7ac08b191c869a17f28d7142d14a9ff0b47e473b",
+    "recipe.cuh": "86cfd8e159aeaabb88fc9fa76d63fb89c67e01fea4bd94335ba833224092abbd",
+    "state.cuh": "0dc7ecc0e2d9ba3a2e3ffd01ec99463e414fe075ea75cb4cfeab05094e0ccebf",
+    "sweep.cu": "af57c4f0bbb02257844d53191680d7bffee326a4771a00c5f771525ee7ae431f",
+    "tile.cuh": "6a40a45242689c6ad2af7f59567239cb469960a82968e219e66fb429c2728c5f",
+    "wy.cu": "7b141475e11b9136f7160e1dfffb1036c99edc6806f198af471cb66b65c4a96e",
+    "wy_chunk.cuh": "68c300bff55f753c61c7e0856fad7fe564633714d334a691953062c5944ff141"
+  },
+  "host_source_sha256": {
+    "ops.py": "067e030b1b4ba9e4f91682421a41b3a67f70bcb34a47ed736b2ba11403816a70",
+    "bench.py": "382c97be16354a322509735a4ab3aac84474ed5ff4a8be49e709be779f36458a",
+    "spec.py": "4932e68ae2403a5fab4b903b044a8068b1e4e543de9bbd36dd1400bad6dc6a5f"
+  },
+  "timestamp_utc": "2026-09-27T23:28:11.727585+00:00",
+  "command": [
+    "/home/ray/default/IsoExec/isoexec/ops/gdn/gdn_cpr_sm90/bench.py",
+    "--model",
+    "qwen3_5_35b_a3b",
+    "--sections",
+    "many,prefill,train_fwd",
+    "--require-vendor-parity",
+    "--out",
+    "/mnt/local_store/isoexec-gdn-cpr-sm90/interim-final-v2"
+  ],
+  "cuda_visible_devices": "3",
+  "fla_source": "/home/ray/default/flash-linear-attention",
+  "timing": {
+    "warmup": 5,
+    "runs": 20,
+    "graph_reps": 1
+  },
+  "semantics": {
+    "cpr": "dispatched prefill output only (plus engine state when applicable)",
+    "cpr_two_pass": "forced two-pass prefill",
+    "cpr_fused": "forced fused prefill",
+    "cpr_prepared": "parallel WY preparation then fused state/output; uses a WY workspace",
+    "cpr_train": "trainer_forward with all backward saves",
+    "cpr_train_prepared": "prepared mode with all backward saves",
+    "native": "FlashInfer output only (plus engine state when applicable)",
+    "fla": "FLA under no_grad (plus engine state when applicable)",
+    "fla_train": "FLA autograd forward with backward saves"
+  }
+}

@@ -128,7 +128,7 @@ def test_gdn_state_pool_matches_selected_arithmetic(monkeypatch, arch, expected)
     original = importlib.import_module
 
     def load(name, package=None):
-        if name == "isoexec.ops.gdn.gdn_sm90":
+        if name == f"isoexec.ops.{_dispatch.FAMILIES['gdn'].archs['sm90']}":
             return selected
         if name == "isoexec.ops.gdn.gdn_sm90.gdn_cpr_state":
             return reference

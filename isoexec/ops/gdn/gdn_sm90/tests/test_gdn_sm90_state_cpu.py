@@ -1,13 +1,5 @@
-"""L0 (CPU) -- what the SM90 engine GDN state machine refuses.
-
-Selecting the SM90 GDN core deletes machinery, not just a kernel: the boundary resync, the fp32 entry
-chain, the open-chunk buffers and the chunk-boundary checkpoint store are gone. Several cpr flags
-configure exactly that machinery. A launch that sets one of them and is silently admitted believes it
-ran a composition nobody wrote, so each is REFUSED by name -- and this file is what makes that a fact
-instead of an intention.
-
-No GPU and no vLLM: the judgement is a function of the arch and the environment.
-"""
+"""Check flag admission for the original SM90 recurrence state implementation.
+Tests select this provider explicitly; production uses the CPR provider."""
 
 from __future__ import annotations
 
@@ -22,6 +14,7 @@ from isoexec.ops.gdn.gdn_sm90 import gdn_sm90_state as S
 def _admitted(monkeypatch):
     """The combination the state machine admits; each test then breaks exactly one thing."""
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    monkeypatch.setitem(_dispatch.FAMILIES["gdn"].archs, "sm90", "gdn.gdn_sm90")
     monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
     monkeypatch.setenv("ISOEXEC_GDN_NATIVE_KERNELS", "1")
     for name in ("ISOEXEC_GDN_NATIVE_STATE", "ISOEXEC_GDN_CPR_APC"):
