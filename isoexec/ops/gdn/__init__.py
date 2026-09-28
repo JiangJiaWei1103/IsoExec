@@ -4,10 +4,9 @@ import importlib
 
 from isoexec.ops._dispatch import facade as _facade
 
-# Engine ownership, flags, metadata and the reference adapters are shared by both
-# SM90 cores. Keep their module objects identical: copying their globals would split
-# the slot maps, layer lists and installed convolution adapters between providers.
-# They currently live beside the original core, but do not select its arithmetic.
+# State ownership, flags, metadata and reference adapters have one canonical owner.
+# Resolve their live attributes so convolution installation and mutable state globals
+# are shared by the trainer, engine, and CPU reference helpers.
 _SHARED_EXPORTS = {
     "CPR_LAYERS": ("gdn_cpr_state", "CPR_LAYERS"),
     "GDN_CPR_MIN_STATE_SHAPES": ("gdn_ops", "GDN_CPR_MIN_STATE_SHAPES"),
@@ -43,7 +42,7 @@ _EXPORTS = {
     "prefill": ("ops", "prefill"),
 }
 
-# Execution tuning is provider-specific (for example gdn_sm90.ops.Plan); it is
+# Execution tuning is provider-specific; it is
 # deliberately not exported as part of the architecture-neutral family contract.
 
 __all__ = list(_EXPORTS) + list(_SHARED_EXPORTS)
@@ -60,7 +59,7 @@ def gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, *, cu_seqlens_cpu
         metadata = {} if cu_seqlens_cpu is None else {"cu_seqlens_cpu": cu_seqlens_cpu}
         return backend_module("gdn", "").gdn_core(
             q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens.to(torch.int32), **metadata)
-    reference = backend_module("gdn", "gdn_ops", reference=True)
+    from isoexec.ops.gdn.shared import gdn_ops as reference
     hv, hk = v.shape[1], q.shape[1]
     rep = hv // hk
     if rep > 1:
@@ -85,7 +84,9 @@ def build_state_pool(**kwargs):
 
     if selected("gdn") is not None:
         return backend_module("gdn", "").build_state_pool(**kwargs)
-    return backend_module("gdn", "gdn_cpr_state", reference=True).build_cpr_gdn(**kwargs)
+    from isoexec.ops.gdn.shared.gdn_cpr_state import build_cpr_gdn
+
+    return build_cpr_gdn(**kwargs)
 
 
 def refuse_incompatible_flags():
@@ -105,7 +106,7 @@ def __getattr__(name):
 
     selected("gdn")  # shared helpers do not bypass the unsupported-architecture gate
     module, symbol = _SHARED_EXPORTS[name]
-    provider = importlib.import_module(f"{__name__}.gdn_sm90.{module}")
+    provider = importlib.import_module(f"{__name__}.shared.{module}")
     return provider if symbol is None else getattr(provider, symbol)
 
 

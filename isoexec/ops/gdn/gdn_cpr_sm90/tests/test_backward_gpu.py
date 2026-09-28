@@ -47,9 +47,9 @@ def test_backward_matches_float64_reference(lanes, hk, hv, save_states):
 @pytest.mark.parametrize("save_states", [True, False])
 def test_backward_agrees_with_fla_chunk(save_states):
     """Agreement with upstream FLA's own forward+backward gradients (a different rounding of the same
-    function), in the band gdn_sm90's backward test uses: max |ours - FLA| <= 5e-2 max |FLA|."""
+    function), within the backward tolerance: max |ours - FLA| <= 5e-2 max |FLA|."""
     try:
-        from isoexec.ops.gdn.gdn_sm90.gdn_fla_backward import get_fla_chunk_backward
+        from isoexec.ops.gdn.shared.gdn_fla_backward import get_fla_chunk_backward
 
         chunk = get_fla_chunk_backward()
     except Exception as exc:  # pragma: no cover - FLA checkout missing
@@ -89,7 +89,7 @@ def test_trainer_saves_are_flas_intermediates(hk, hv):
         import inspect
 
         from isoexec.ops.gdn.gdn_cpr_sm90.fla_backward import load
-        from isoexec.ops.gdn.gdn_sm90.gdn_fla_backward import get_fla_chunk_backward
+        from isoexec.ops.gdn.shared.gdn_fla_backward import get_fla_chunk_backward
 
         F = load()
         ns = inspect.unwrap(get_fla_chunk_backward()).__globals__

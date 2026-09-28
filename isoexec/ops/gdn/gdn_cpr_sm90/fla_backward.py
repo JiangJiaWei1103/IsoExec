@@ -4,7 +4,7 @@ The backward (integration.py) runs FLA's chunked GDN backward kernels on this fa
 intermediates. FLA does not export the pieces it needs -- the backward's stages, and the two Triton kernels
 launched without their wrappers' per-value-head group sums (``csrc/backward.cu`` does those) -- so they are
 taken from the namespaces of the FLA functions that use them. That couples this module to one FLA revision:
-the certified one named in the repository README ('Framework use'), loaded through ``gdn_sm90``'s loader
+the certified one named in the repository README ('Framework use'), loaded through the shared GDN loader
 (the owner of the ``fla`` import, which swaps the trainer's shim out of ``sys.modules`` around it).
 :func:`load` checks every name and every kernel parameter this module relies on and names what moved.
 
@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import torch
 
-from isoexec.ops.gdn.gdn_sm90.gdn_fla_backward import get_fla_chunk_backward
+from isoexec.ops.gdn.shared.gdn_fla_backward import get_fla_chunk_backward
 
 #: Stages of ``chunk_gated_delta_rule_bwd`` and helpers, read from ``fla.ops.gated_delta_rule.chunk``.
 _CHUNK_NAMES = ("fused_beta_sigmoid", "fused_beta_sigmoid_bwd", "prepare_chunk_indices", "gdn_gate_chunk_cumsum",

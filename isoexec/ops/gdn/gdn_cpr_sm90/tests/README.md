@@ -67,6 +67,6 @@ oracle (`reference.gdn_reference`, `reference.materialize`) use tolerances, neve
 | CPU inputs are refused before the extension builds; the extension compiles exactly the csrc translation units; the stored tile-image index maps are permutations; the decode split heuristic's thresholds; the FLA loader names the internals a checkout lacks; wrong pools, empty packs with tokens, bad `cu_seqlens` and sweep widths are refused | `test_contract_cpu.py` |
 
 What the battery does **not** license: any arch other than sm_90a, head dimensions other than 128,
-bitwise agreement with FLA / FlashInfer / vLLM / `gdn_sm90` (never claimed), determinism of the backward
+bitwise agreement with FLA / FlashInfer / vLLM / the retired `gdn_sm90` (never claimed), determinism of the backward
 (FLA's, explicitly not required), and slot aliasing within one call (a slot written by one sequence and
 read by another in the same launch is outside the contract).

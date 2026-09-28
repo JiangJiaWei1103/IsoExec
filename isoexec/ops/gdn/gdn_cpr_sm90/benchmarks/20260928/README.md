@@ -6,19 +6,23 @@ write/write warning pattern. See the [current diagnostic audit](../../diagnostic
 the precise sanitizer coverage; timing results are not sanitizer qualification.
 
 The requested faster-of-FLA-and-FlashInfer target remains unmet. The exact failure counts are in
-[summary.json](summary.json); [PERFORMANCE.md](../../PERFORMANCE.md) gives the full 48-row many-sequence
-grid and the regular-shape costs. September 27 results remain in the neighboring `20260927` directory.
+[summary.json](summary.json); [PERFORMANCE.md](../../PERFORMANCE.md) summarizes the result and regular-shape costs.
+Complete raw data and September 27 snapshots are [archived in Git](../README.md).
 
-- Raw model JSON contains all arms and correctness checks. `_graph` and `_eager` values are
+- Archived raw model JSON contains all arms and correctness checks. `_graph` and `_eager` values are
   **milliseconds**. `cpr_train` includes all backward saves; `cpr` at trainer geometry is output-only.
 - `selected_mode` records actual automatic dispatch. Paired forced two-pass, fused and prepared arms
   are retained, as are FlashInfer output-only and both FLA output-only/autograd-forward arms.
-- [comparison.csv](comparison.csv) and [comparison.md](comparison.md) use **microseconds**. Prior is
+- [comparison.csv](comparison.csv) retains all 60 rows in **microseconds**. Prior is
   the September 27 final dispatch, not the earlier original kernel or contended measurements.
 - Metadata records the software, GPU, starting clocks, source hashes and command for each model.
   Both models ran sequentially on otherwise idle GPU 3, with 5 warmups and 20 timed graph replays.
 
-From the repository root, run each model separately:
+To measure the current checkout, run each model separately from its repository root.
+Its supported comparison lanes may differ from this archived run. To reproduce
+the historical lane set, use source revision
+`339231671de6279b59496129f50e0eacb6ce72d0` and the recorded environment; the
+metadata hashes identify the benchmark and kernel sources used in this snapshot:
 
 ```bash
 env CUDA_VISIBLE_DEVICES=3 PYTHONPATH=. \
@@ -35,4 +39,6 @@ env CUDA_VISIBLE_DEVICES=3 PYTHONPATH=. \
 
 The strict acceptance flag intentionally returns exit status 1 for these measurements after writing
 all results. It does not round ratios, suppress slow rows, or substitute a favorable forced mode.
-Local logs, builds and report-generation scripts are retained under the command's output directory.
+The metadata and summary describe the measured snapshot, including the `current_*_matches`
+checks performed at measurement time; those checks do not describe later checkouts.
+Provision `/mnt/local_store` before rerunning; do not redirect generated state into the workspace.

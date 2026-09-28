@@ -103,7 +103,7 @@ def test_function_local_imports_are_caught(tmp_path):
 def test_dynamic_imports_are_caught(tmp_path):
     """importlib.import_module binds a runtime just as hard as an import statement.
 
-    ops/gdn/gdn_sm90/gdn_batch_invariant.py::_autotuner is a live example, and an import-statement-only
+    ops/gdn/shared/gdn_batch_invariant.py::_autotuner is a live example, and an import-statement-only
     scan waves it straight through.
     """
     f = tmp_path / "m.py"

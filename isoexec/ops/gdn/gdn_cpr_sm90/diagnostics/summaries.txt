@@ -41,36 +41,5 @@ It does not reproduce the historical combined-kernel WAW warning.
 The combined kernel has now been removed; no false-positive claim is made.
 See README.md for commands, tool versions, retained synchronization change, and limits.
 
-2026-09-28 split-launch prototype (same mixed stateless diagnostic):
-completed two_pass: 24 sequences, 2927 tokens
-========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
-
-Bitwise prototype comparison against archived combined kernel:
-24 cases: engine, stateless, trainer saves; 2048/8192/20480 tokens; 1/4/64/128/256/512 sequences.
-All outputs, meaningful engine record bytes and meaningful trainer saves equal.
-Unused h allocation padding excluded from comparison because it is uninitialized by both kernels.
-CUDA-graph examples, microseconds, archived combined -> split prototype:
-engine,20480 tokens,4 sequences: 251.91 -> 263.09
-trainer-save,8192 tokens,4 sequences: 191.46 -> 208.59
-trainer-save,20480 tokens,4 sequences: 458.39 -> 498.04
-trainer-save,20480 tokens,64 sequences: 436.72 -> 415.82
-
-2026-09-28 FINAL RETAINED SOURCE, separate sweep/output kernels and obsolete counters removed.
-Compute Sanitizer 2026.3.0.0, nvcc12.8, H100 SM90, no suppressions.
-Focused correctness (packs, splits/slots, concurrent oversubscribed graph):
-191 passed in 57.07s
-
-Mixed-pack stateless/fresh/continue/trainer, comparing two_pass with both fused and prepared:
-Racecheck:
-8 passed, 89 deselected in 323.83s (0:05:23)
-========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
-Memcheck:
-8 passed, 89 deselected in 4.62s
-========= ERROR SUMMARY: 0 errors
-Synccheck:
-8 passed, 89 deselected in 2.14s
-========= ERROR SUMMARY: 0 errors
-
-Zero-start single-chunk pack:
-completed two_pass: 64 sequences, 2048 tokens
-========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+Final retained-source test and sanitizer excerpts are in
+../qualification/20260928/results.txt; commands and coverage are in README.md.

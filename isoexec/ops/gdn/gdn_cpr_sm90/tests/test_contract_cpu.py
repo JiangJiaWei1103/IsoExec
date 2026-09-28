@@ -113,3 +113,40 @@ def test_declarations_cover_only_the_fused_core_stages():
         impl = op.impls[IMPL]
         assert impl.version == 1 and impl.supported_archs == frozenset({"sm90"})
         assert not impl.twin_class and not impl.inputs
+
+
+@pytest.fixture
+def admitted_engine_flags(monkeypatch):
+    from isoexec.ops.gdn.gdn_cpr_sm90 import engine_state
+
+    monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "cpr")
+    monkeypatch.setenv("ISOEXEC_GDN_NATIVE_KERNELS", "1")
+    monkeypatch.delenv("ISOEXEC_GDN_NATIVE_STATE", raising=False)
+    monkeypatch.delenv("ISOEXEC_GDN_CPR_APC", raising=False)
+    monkeypatch.setattr(engine_state, "_NOTED", True)
+    engine_state.refuse_incompatible_flags()
+    return engine_state
+
+
+@pytest.mark.parametrize("name,value", [
+    ("ISOEXEC_GDN_KERNEL", "recurrent"),
+    ("ISOEXEC_GDN_NATIVE_KERNELS", "0"),
+    ("ISOEXEC_GDN_NATIVE_STATE", "1"),
+    ("ISOEXEC_GDN_CPR_APC", "1"),
+    ("ISOEXEC_GDN_CPR_APC", "shared"),
+])
+def test_engine_flags_refuse_incompatible_state_before_cuda(admitted_engine_flags, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match=name) as exc:
+        admitted_engine_flags.refuse_incompatible_flags()
+    assert "ops/gdn/gdn_cpr_sm90" in str(exc.value)
+
+
+def test_engine_flags_report_all_incompatibilities(admitted_engine_flags, monkeypatch):
+    invalid = {"ISOEXEC_GDN_KERNEL": "recurrent", "ISOEXEC_GDN_NATIVE_KERNELS": "0",
+               "ISOEXEC_GDN_NATIVE_STATE": "1", "ISOEXEC_GDN_CPR_APC": "1"}
+    for name, value in invalid.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError) as exc:
+        admitted_engine_flags.refuse_incompatible_flags()
+    assert all(name in str(exc.value) for name in invalid)

@@ -30,27 +30,6 @@ def _sm90_experts() -> dict:
     return {"served": counts["forward"], **counts}
 
 
-def _gdn_core() -> dict:
-    """Combine trainer-entry and engine-state counters; the BV=64 relaunch counter alone does not
-    cover every geometry.
-    """
-    from isoexec.ops.gdn import fused_rows_census
-    from isoexec.ops.gdn import fused_split_census
-    from isoexec.ops.gdn import native_core_census
-    from isoexec.ops.gdn import native_cpr_entry_census
-
-    parts = {
-        "native_cpr_entry": native_cpr_entry_census(),
-        "native_core_bv64": native_core_census(),
-        "cpr_fused_rows": fused_rows_census(),
-        "fused_split": fused_split_census(),
-    }
-    return {
-        "served": sum(int(p.get("served", 0)) for p in parts.values()),
-        "detail": parts,
-    }
-
-
 def _cublaslt() -> dict:
     from isoexec.ops.mm.mm_cublaslt import cublaslt_census
 
@@ -71,7 +50,6 @@ CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("logprobs.log_softmax", "sm90_online_leaf8_v1"): _logprobs_sm90,
     ("moe.route_mechanics", "fused_o2"): _router_o2,
     ("moe.expert_mlp", "cuda_wgmma_v1"): _sm90_experts,
-    ("gdn.core", "cuda_recurrence_v1"): _gdn_core,
     ("gdn.core", "cuda_cpr_v1"): _gdn_cpr_core,
     ("mm", "cublaslt_pinned"): _cublaslt,
 }

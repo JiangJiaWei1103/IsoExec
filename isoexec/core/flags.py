@@ -320,7 +320,7 @@ FLAGS: List[Flag] = [
         FUNCTION,
         (TRAIN,),
         notes="Default and vocabulary are core/gdn_kernel_env's, which both the declaration site (models/qwen3_5) "
-        "and the executing sites (ops/gdn/gdn_sm90/gdn_ops) now parse through. 'chunk' was the executing default while no "
+        "and the executing sites (ops/gdn/shared/gdn_ops) now parse through. 'chunk' was the executing default while no "
         "model declares a chunk composition, so unset named a function the process did not run.",
     ),
     Flag(
@@ -802,13 +802,13 @@ FLAGS: List[Flag] = [
         "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
     ),
     Flag(
-        "ISOEXEC_GDN_SM90_BUILD_DIR", "", ("both",),
+        "ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "", ("both",),
         "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
         default_dynamic=True,
         notes="Path only; kernel sources, compiler flags and arithmetic are unchanged.",
     ),
     Flag(
-        "ISOEXEC_GDN_SM90_BUILD_VERBOSE", "0", ("both",),
+        "ISOEXEC_GDN_CPR_SM90_BUILD_VERBOSE", "0", ("both",),
         "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
     ),
     Flag(
@@ -1293,8 +1293,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_CONV_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_LOGPROBS_SM90_BUILD_DIR": "a filesystem cache location",
     "ISOEXEC_LOGPROBS_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
-    "ISOEXEC_GDN_SM90_BUILD_DIR": "a filesystem cache location",
-    "ISOEXEC_GDN_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
+    "ISOEXEC_GDN_CPR_SM90_BUILD_DIR": "a filesystem cache location",
+    "ISOEXEC_GDN_CPR_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_MOE_SM90_BUILD_DIR": "a filesystem cache location",
     "ISOEXEC_MOE_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "NCCL_ALGO": "reported inside the nccl sub-map (checks/toolchain.NOT_COMPARED)",

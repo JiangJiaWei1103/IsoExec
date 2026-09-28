@@ -112,7 +112,7 @@ def test_synthetic_future_provider_supplies_exports_and_declarations(monkeypatch
         assert gdn.build_state_pool(capacity=7) is sentinel
         assert calls == [{"capacity": 7}]
         assert _dispatch.declarations("gdn") is metadata
-        assert not any("gdn_sm90" in name for name in imported)
+        assert not any("gdn_cpr_sm90" in name for name in imported)
     finally:
         _dispatch._assert_proven.cache_clear()
 
@@ -124,14 +124,14 @@ def test_gdn_state_pool_matches_selected_arithmetic(monkeypatch, arch, expected)
     monkeypatch.setattr(_dispatch, "ARCH", arch)
     calls = []
     selected = SimpleNamespace(build_state_pool=lambda **kwargs: calls.append(("selected", kwargs)))
-    reference = SimpleNamespace(build_cpr_gdn=lambda **kwargs: calls.append(("reference", kwargs)))
+    from isoexec.ops.gdn.shared import gdn_cpr_state
+
+    monkeypatch.setattr(gdn_cpr_state, "build_cpr_gdn", lambda **kwargs: calls.append(("reference", kwargs)))
     original = importlib.import_module
 
     def load(name, package=None):
         if name == f"isoexec.ops.{_dispatch.FAMILIES['gdn'].archs['sm90']}":
             return selected
-        if name == "isoexec.ops.gdn.gdn_sm90.gdn_cpr_state":
-            return reference
         return original(name, package)
 
     monkeypatch.setattr(importlib, "import_module", load)
@@ -150,8 +150,10 @@ def test_reference_gdn_core_uses_kernel_chunk_and_expands_heads(monkeypatch):
         calls.append((args, kwargs))
         return args[2]
 
-    reference = SimpleNamespace(fla_chunk_size=lambda: 64, gdn_native_cpr=core)
-    monkeypatch.setattr(_dispatch, "backend_module", lambda *args, **kwargs: reference)
+    from isoexec.ops.gdn.shared import gdn_ops
+
+    monkeypatch.setattr(gdn_ops, "fla_chunk_size", lambda: 64)
+    monkeypatch.setattr(gdn_ops, "gdn_native_cpr", core)
     q = torch.ones(3, 1, 2)
     v = torch.ones(3, 2, 2)
     gate = torch.ones(3, 2)

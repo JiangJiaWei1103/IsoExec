@@ -17,13 +17,7 @@ def _fn(x, *a, **k):
 
 def test_every_census_entry_names_a_registered_op_and_impl():
     registry = build_registry()
-    # The census spans selectable providers; a selected registry contains only that
-    # provider's declarations. Validate the other GDN entries against their own specs.
-    from isoexec.ops.gdn.gdn_sm90.spec import IMPLS as recurrence_impls
-    from isoexec.ops.gdn.gdn_cpr_sm90.spec import IMPLS as cpr_impls
-
     declared = {(op, impl) for op, spec in registry.ops.items() for impl in spec.impls}
-    declared.update((spec.op, spec.impl_id) for spec in (*recurrence_impls, *cpr_impls))
     assert eng.CENSUS, "the census is empty; this proof has no subject"
     for op_id, impl_id in eng.CENSUS:
         assert (op_id, impl_id) in declared, (op_id, impl_id)
@@ -39,7 +33,6 @@ def test_the_decliners_are_all_covered_or_explained():
         ("moe.route_mechanics", "fused_o2"),
         # All placements keep the base expert ID; its counter covers internal geometry paths.
         ("moe.expert_mlp", "cuda_wgmma_v1"),
-        ("gdn.core", "cuda_recurrence_v1"),
         ("gdn.core", "cuda_cpr_v1"),
         ("mm", "cublaslt_pinned"),
     }

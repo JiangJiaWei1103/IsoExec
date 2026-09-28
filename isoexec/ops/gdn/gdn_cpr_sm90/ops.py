@@ -349,12 +349,12 @@ def prefill(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, state=None, slot_in=No
     (NULL = fresh) and leaves its state in ``state[slot_out[n]]`` (defaults to ``slot_in``; NULL =
     discard). Without ``state`` every sequence starts fresh and nothing is written back (trainer). A pack
     with no tokens still moves its sequences' slots (``slot_out`` holds the state afterwards, as for any
-    other pack; ``gdn_sm90`` returns without touching the pool there). A slot written by one sequence must
+    other pack). A slot written by one sequence must
     not be read by another sequence of the same call.
 
     ``cu_seqlens_cpu`` (optional, the host copy of ``cu_seqlens``) sizes the workspace to the pack's
     chunks; without it the workspace is sized for any lengths. ``max_seqlen`` is accepted for API parity
-    with ``gdn_sm90`` and not needed. ``sweep_rows`` (16 or 32 value rows per sequential CTA; None chooses)
+    with existing callers and is not needed. ``sweep_rows`` (16 or 32 value rows per sequential CTA; None chooses)
     is an execution choice; results are bitwise identical.
     """
     del max_seqlen

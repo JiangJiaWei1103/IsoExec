@@ -140,17 +140,17 @@ BATTERIES: tuple[Battery, ...] = (
     ),
     # gdn
     Battery(
-        "isoexec/ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
+        "isoexec/ops/gdn/shared/tests/gdn_native_kernel_parity_test_gpu.py",
         "half of TWIN_PROOFS['gdn.cpr']: the fused GDN core matches the unfused chain.",
         timeout_s=1800,
     ),
     Battery(
-        "isoexec/ops/gdn/gdn_sm90/tests/gdn_vendor_biteq_gpu.py",
+        "isoexec/ops/gdn/shared/tests/gdn_vendor_biteq_gpu.py",
         "the vendored GDN kernel is bitwise-equal to the upstream it was copied from.",
         timeout_s=1800,
     ),
     Battery(
-        "isoexec/ops/gdn/gdn_sm90/tests/gdn_conv_vjp_biteq_gpu.py",
+        "isoexec/ops/gdn/shared/tests/gdn_conv_vjp_biteq_gpu.py",
         "the GDN conv VJP is bitwise-equal to the reference backward.",
         timeout_s=1800,
     ),
@@ -197,7 +197,7 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/runtimes/vllm/tests/gdn_slot_map_gpu.py": (
         "needs a built vLLM engine and its cumem allocator; belongs to the engine gate"
     ),
-    "isoexec/ops/gdn/gdn_sm90/tests/gdn_vendor_throughput_gpu.py": (
+    "isoexec/ops/gdn/shared/tests/gdn_vendor_throughput_gpu.py": (
         "a throughput benchmark, not a correctness claim; its pass condition is a time"
     ),
     "isoexec/ops/mm/tests/mm_vendor_throughput_gpu.py": (

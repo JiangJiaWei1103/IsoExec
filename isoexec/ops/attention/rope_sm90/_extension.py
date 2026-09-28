@@ -15,6 +15,6 @@ def extension():
         __file__,
         SOURCES,
         # qknorm.cu's warp reduction is CCCL's <cuda/warp> (CCCL 3.x), which a toolkit whose own
-        # bundled CCCL predates it carries beside itself, exactly as gdn_sm90 takes it.
+        # bundled CCCL predates it carries beside itself.
         include_cccl=True,
     )

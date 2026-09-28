@@ -34,7 +34,7 @@ natively). Rows may be strided views (e.g. of one fused `mixed_qkv` row) with 16
 slot discards the state; both NULL touches no state record, while prefill still computes its output rows. `slot_out` defaults to
 `slot_in`; different slots move a sequence. Empty sequences and `N = 0` batches are accepted; a stateful
 `T = 0` pack still moves its sequences' slots (`slot_out` holds the state afterwards, as for any other
-pack -- `gdn_sm90` returns without touching the pool there). `cu_seqlens_cpu`, a host copy of
+pack). `cu_seqlens_cpu`, a host copy of
 `cu_seqlens` when the caller has one, sizes the stateless workspace exactly; stateful calls allow up to
 63 existing open-chunk rows per sequence. Without host lengths it allows `T/64 + 2N` chunks.
 The host copy must describe the same pack: its shape, endpoints and monotonicity are checked, but its
@@ -49,13 +49,15 @@ vLLM's are not); inputs must be complete on the stream the call is made on (a ha
 on a side stream without `side.wait_stream(current)` reads its slot tensors before they are written).
 
 **Engine and registry.** `build_state_pool(...)` (`engine_state.py`) is the vLLM-facing state machine:
-the same ownership layer as `gdn_sm90`'s (vLLM's mamba pages as the slot-id source behind a private slot
-map, row 0 the NULL row, the installed conv adapters, `-1` graph padding lanes, the discard-at-sleep arena)
-over a pool of this family's records; decode is fully graph-capturable (the chunk-boundary resync is
+it uses the lifecycle helpers in `isoexec.ops.gdn.shared` (vLLM's mamba pages as the slot-id source
+behind a private slot map, row 0 the NULL row, `-1` graph padding lanes and the discard-at-sleep arena),
+with installed adapters from `conv_sm90` over a pool of this family's records; decode is fully graph-capturable (the chunk-boundary resync is
 in-launch). `refuse_incompatible_flags()` rejects engine flags this state machine has no subject for.
 `spec.py` declares the fused core as `cuda_cpr_v1` on `gdn.core`, `gdn.l2norm` and `gdn.gating`, and
 the two reference `conv.short` forms in twin class `gdn.cpr`. `ops/_dispatch` selects this core on SM90;
 the separate convolution seam selects `sm90_cuda_v1`, used by both production bindings.
+The neutral GDN facade resolves live shared state and metadata from `gdn/shared`; the retired
+`gdn_sm90` token-recurrence provider and its `Plan`/`choose_plan` API are no longer shipped.
 
 ## Numerical contract (identity `cuda_cpr_v1`)
 
@@ -96,8 +98,9 @@ Claims, all **bitwise** (`tests/README.md` maps each to its test):
   grouping, grid size, decode split 1/2/4/8 CTAs per head), CUDA graph or eager, NULL lanes with NaN
   inputs next to real ones, slot moves, forks, reused and NaN-poisoned pools.
 
-Deliberately not claimed: bit equality with FLA, FlashInfer, vLLM or `gdn_sm90` (a different identity:
-the strict fp32 token recurrence). **Precision class.** Against a float64 reference of the same
+Deliberately not claimed: bit equality with FLA, FlashInfer, vLLM or the retired `gdn_sm90`
+strict fp32 token recurrence. Comparisons with `gdn_sm90` below are historical measurements,
+not a supported benchmark lane in the current checkout. **Precision class.** Against a float64 reference of the same
 mathematical function the tests require outputs and the boundary state within max-rel 1.5e-2 and
 rel-L2 1e-2; measured, outputs land at max-rel ~6e-3 / rms ~4e-3 (FLA 5.4-5.9e-3 / 3.8e-3, `gdn_sm90`
 2-3e-3 / 1.7e-3) -- the bf16 tensor-core class of FLA and FlashInfer, because `S^`, `u`, `w`, `d` and the
@@ -114,7 +117,7 @@ this family (`csrc/backward.cu`). FLA's kernels are loaded through `fla_backward
 names, argument lists and stage keywords it relies on and names what moved when an FLA checkout differs.
 The gradients are those of the same function, not FLA's bits; the tests require, against a float64
 reference, rel-L2 <= 1e-2 (<= 5e-2 for `dA_log`, `ddt_bias`) and rel-max <= 5e-2; against FLA's own
-gradients max |diff| <= 5e-2 max |FLA| (the band `gdn_sm90` uses); and the saved tensors within rel-L2
+gradients max |diff| <= 5e-2 max |FLA| (the band used by the retired `gdn_sm90`); and the saved tensors within rel-L2
 1e-2 of FLA's forward intermediates (measured ~3e-3). The backward has no determinism requirement.
 
 **Memory tradeoff** (activations kept from forward to backward; bf16 unless noted). Per GDN layer and
@@ -141,7 +144,7 @@ One record per (slot, value head), 168,704 bytes: the fp32 boundary state `S_c` 
 contiguous, so a column prefix moves with one bulk copy per slab), the X rows (fp32), the open 16-row
 block's P rows, `G` and `beta`, and `pos` (8 equal copies -- one per decode CTA of a head, so the CTAs
 never order against each other). Rows past `pos mod 64` hold anything (stale rows, NaN) and are never
-read as data. Memory cost: 2.6x `gdn_sm90`'s 64 KB fp32 state per (slot, head).
+read as data. Memory cost: 2.6x the retired `gdn_sm90`'s 64 KB fp32 state per (slot, head).
 
 ### Prefill: a plan and two passes (`csrc/prefill.cuh`)
 * **Plan** (one CTA): reads each sequence's input position from its record, numbers the pack's chunks
@@ -240,7 +243,9 @@ whose B column is all +0 leaves the accumulator bit-identical -- checked), and t
 past `j` inside that block are masked to +0 in registers, which is exactly the zero extension. Appending
 row `j` in place happens inside the step, so an interior step ends at its output.
 
-### Alternatives rejected (measurements in PERFORMANCE.md)
+### Alternatives rejected (historical measurements)
+
+The [archive instructions](benchmarks/README.md) locate the original performance narrative.
 * Token recurrence for the outputs instead of chunk form: loses at every size.
 * Overlapping pass 1 with the sweep -- a side stream spinning on pass-1 flags, or PDL with the sweep as
   primary -- can deadlock (a spinning CTA can starve the kernel it waits for); PDL the other way round and
@@ -276,5 +281,7 @@ row `j` in place happens inside the step, so an interior step ends at its output
 (grouped roles), poisoned records, composition and graphs, a graph/eager stress test with slot reuse,
 forward progress under the worst schedule, the engine state, gradients, and the hardware facts the
 identity rests on (`test_mma_facts_gpu.py`). Run with `ISOEXEC_GDN_CPR_SM90_BUILD_DIR` pointing outside
-the synced tree. `PERFORMANCE.md` holds the tables; `python -m isoexec.ops.gdn.gdn_cpr_sm90.bench`
-produces them.
+the synced tree. [PERFORMANCE.md](PERFORMANCE.md) summarizes the dated measurements and links
+the retained comparison data. `python -m isoexec.ops.gdn.gdn_cpr_sm90.bench` writes fresh results
+for the current comparison lanes; use the [archived revision](benchmarks/README.md) to reproduce
+the historical lane set.

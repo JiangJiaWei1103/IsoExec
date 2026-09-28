@@ -1,4 +1,4 @@
-"""Benchmark: gdn_cpr_sm90 against gdn_sm90, native vLLM / FlashInfer, upstream FLA and the retired Triton CPR chain.
+"""Benchmark: gdn_cpr_sm90 against native vLLM / FlashInfer, upstream FLA and the retired Triton CPR chain.
 
 Production shapes (Qwen3.5-35B-A3B / 9B: Hk16 Hv32; Qwen3.6-27B: Hk16 Hv48; K = V = 128):
   engine TP8   decode N in {1,8,32,64,128,256,512}; prefill T = 2048 (1x2048), 4096 (2x2048), 10240 (5x2048)
@@ -13,11 +13,10 @@ Arms (identical inputs; q/k/v are views of one post-conv mixed_qkv row, as the e
           cpr / cpr_fused at those shapes remain stateless prefill, so their costs are separately visible
   cpr_prepared / cpr_train_prepared   parallel WY preparation followed by fused state/output per sequence;
           this third mode writes WY operands to a workspace and is distinct from the fully fused mode
-  sm90    gdn_sm90 (strict token recurrence), same state handling
   native  vLLM on SM90: fused_post_conv_prep + FlashInfer chunk_gated_delta_rule (prefill, trainer fwd),
           fused_recurrent_gated_delta_rule_packed_decode (decode)
   fla     upstream FLA chunk_gated_delta_rule, in-kernel l2norm/gating (trainer fwd, fwd+bwd; prefill)
-  oldcpr  the retired Triton CPR forward gdn_sm90/gdn_cpr.gdn_native_cpr_fwd (host-synchronising: eager only)
+  oldcpr  the retired Triton CPR forward shared/gdn_cpr.gdn_native_cpr_fwd (host-synchronising: eager only)
 
 Timing: CUDA events, 5 warmup + 20 timed calls, mean; eager and CUDA graph (graph replays hold `reps` calls).
 Decode is timed with 16-step graphs for every arm. cpr is reported per chunk quarter: `rows0-15` ... `rows48-63`
@@ -131,10 +130,8 @@ class Arms:
     def __init__(self):
         from isoexec.ops.gdn.gdn_cpr_sm90 import ops as cpr
         from isoexec.ops.gdn.gdn_cpr_sm90.integration import gdn_cpr_sm90_core
-        from isoexec.ops.gdn.gdn_sm90 import ops as sm90
-        from isoexec.ops.gdn.gdn_sm90.integration import gdn_sm90_core
 
-        self.cpr, self.cpr_core, self.sm90, self.sm90_core = cpr, gdn_cpr_sm90_core, sm90, gdn_sm90_core
+        self.cpr, self.cpr_core = cpr, gdn_cpr_sm90_core
         from vllm.model_executor.layers.fla.ops import fused_gdn_prefill_post_conv as v_prep
         from vllm.model_executor.layers.fla.ops import fused_recurrent as v_rec
         from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as Q
@@ -146,7 +143,7 @@ class Arms:
 
         self.fla = chunk_gated_delta_rule
         try:
-            from isoexec.ops.gdn.gdn_sm90 import gdn_cpr
+            from isoexec.ops.gdn.shared import gdn_cpr
 
             self.oldcpr = gdn_cpr.gdn_native_cpr_fwd
         except Exception:  # noqa: BLE001
@@ -184,7 +181,6 @@ def prefill_case(A: Arms, hk, hv, T, lanes, engine: bool):
     rows = torch.arange(1, N + 1, device="cuda", dtype=torch.int32)
     null = torch.full((N,), -1, device="cuda", dtype=torch.int32)
     cpr_pool = A.cpr.CprState.allocate(N + 1, hv, "cuda") if engine else None
-    sm90_pool = torch.zeros(N + 1, hv, 128, 128, device="cuda", dtype=FP32) if engine else None
     ssm_n = torch.zeros(N + 1, hv, 128, 128, device="cuda", dtype=FP32)
     # Fresh prompts on every replay, matching CPR's NULL input slots. Do not feed a previous replay's
     # final state into the next one, or time allocating/zeroing a different initial state for each arm.
@@ -199,12 +195,6 @@ def prefill_case(A: Arms, hk, hv, T, lanes, engine: bool):
             return A.cpr.prefill(q, k, v, a, b, A_log, dt_bias, cu, state=cpr_pool, slot_in=null, slot_out=rows,
                                  cu_seqlens_cpu=cu_host)
         return A.cpr.prefill(q, k, v, a, b, A_log, dt_bias, cu, cu_seqlens_cpu=cu_host)
-
-    def sm90():
-        if engine:
-            return A.sm90.prefill(q, k, v, a, b, A_log, dt_bias, cu, state=sm90_pool, slot_in=null, slot_out=rows,
-                                  max_seqlen=max(lanes))
-        return A.sm90.prefill(q, k, v, a, b, A_log, dt_bias, cu, max_seqlen=max(lanes))
 
     def native():
         qn, kn, vn, g, beta = A.v_prep.fused_post_conv_prep(conv_output=y, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
@@ -243,7 +233,7 @@ def prefill_case(A: Arms, hk, hv, T, lanes, engine: bool):
 
     arms = {"cpr": (cpr, True), "cpr_two_pass": (cpr_two_pass, True), "cpr_fused": (cpr_fused, True),
             "cpr_prepared": (cpr_prepared, True),
-            "sm90": (sm90, True), "native": (native, True),
+            "native": (native, True),
             "fla": (fla, True)}
     if not engine:
         def cpr_train():
@@ -312,7 +302,7 @@ def train_fb_case(A: Arms, hk, hv, T, lanes):
             grads = torch.autograd.grad(o, leaves, do.unsqueeze(0))
         return (o.detach()[0], *grads)
 
-    return {"cpr": (run(A.cpr_core), False), "sm90": (run(A.sm90_core), False), "fla": (fla, False)}
+    return {"cpr": (run(A.cpr_core), False), "fla": (fla, False)}
 
 
 def decode_case(A: Arms, hk, hv, N):
@@ -328,9 +318,8 @@ def decode_case(A: Arms, hk, hv, N):
     for _ in range(5):
         A.cpr.decode(q, k, v, a, b, A_log, dt_bias, cpr_pool, idx)
     snap = cpr_pool.data.clone()
-    sm90_pool = torch.zeros(N + 1, hv, 128, 128, device="cuda", dtype=FP32)
-    sm90_pool[1:] = S0
-    ssm_n = sm90_pool.clone()
+    ssm_n = torch.zeros(N + 1, hv, 128, 128, device="cuda", dtype=FP32)
+    ssm_n[1:] = S0
     out_c = torch.empty(N, hv, 128, device="cuda", dtype=BF16)
     out_n = torch.empty(N, 1, hv, 128, device="cuda", dtype=BF16)
 
@@ -342,16 +331,13 @@ def decode_case(A: Arms, hk, hv, N):
             cpr_pool.pos[1:] = j   # rows before j hold earlier steps' values; rows past j are never read
         return reset
 
-    def sm90():
-        return A.sm90.decode(q, k, v, a, b, A_log, dt_bias, sm90_pool, idx)
-
     def native():
         A.v_rec.fused_recurrent_gated_delta_rule_packed_decode(
             mixed_qkv=y, a=a, b=b, A_log=A_log, dt_bias=dt_bias, scale=128 ** -0.5, initial_state=ssm_n, out=out_n,
             ssm_state_indices=idx, use_qk_l2norm_in_kernel=True)
         return out_n[:, 0]
 
-    return cpr, at_row, sm90, native, snap, cpr_pool
+    return cpr, at_row, native, snap, cpr_pool
 
 
 # ------------------------------------------------------------------------------------------------ driver
@@ -450,7 +436,7 @@ def main():
     if "decode" in sections:
         hk, hv = Hk // 8, Hv // 8
         for N in DECODE_N:
-            cpr, at_row, sm90, native, snap, pool = decode_case(A, hk, hv, N)
+            cpr, at_row, native, snap, pool = decode_case(A, hk, hv, N)
             r = dict(site="decode", shape=f"N={N} hk={hk} hv={hv}")
             try:
                 quarters = {j: time_graph(cpr, at_row(j), reps=16) for j in (0, 16, 32, 48)}
@@ -462,9 +448,6 @@ def main():
                 r["cpr_boundary_extra_graph"] = time_graph(cpr, at_row(63), reps=1) - time_graph(cpr, at_row(56), reps=1)
                 at_row(5)()
                 r["cpr_eager"] = time_eager(cpr)   # consecutive steps from row 5
-                r["sm90_graph"] = time_graph(sm90, reps=16)
-                r["sm90_coldL2_graph"] = time_graph(sm90, reps=16, cold=True)
-                r["sm90_eager"] = time_eager(sm90)
                 r["native_graph"] = time_graph(native, reps=16)
                 r["native_coldL2_graph"] = time_graph(native, reps=16, cold=True)
                 r["native_eager"] = time_eager(native)

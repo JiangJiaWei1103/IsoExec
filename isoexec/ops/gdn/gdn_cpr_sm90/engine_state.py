@@ -1,16 +1,13 @@
 """Engine state for this family: the vLLM-facing state machine over a :class:`~.ops.CprState` pool.
 
-The same state-OWNERSHIP layer as ``gdn_sm90``'s :class:`Sm90GDN` -- vLLM's mamba pages are the slot-id
-source behind a private device slot map (row 0 = the null row), the conv window and the installed
-``causal_conv1d_fn`` / ``causal_conv1d_update`` adapters, the ``-1`` padding contract for CUDA-graph replay
-lanes, the discard-at-sleep arena -- with this family's record in place of the fp32 running state: one
-168,704-byte record per (row, value head) instead of 64 KB (the boundary state, its bf16 image, the open
-chunk's rows and the position; ``csrc/state.cuh``). Nothing is host-driven: the chunk-boundary resync
-happens inside the decode launch, so decode captures into a CUDA graph with nothing left outside it.
+Shared state ownership supplies the slot map, convolution window and installed
+``causal_conv1d_fn`` / ``causal_conv1d_update`` adapters, padding contract, and
+discard-at-sleep arena. This provider owns the 168,704-byte CPR record per
+(row, value head): boundary state, bf16 image, open-chunk rows and position.
+Chunk-boundary resync happens inside the decode launch for CUDA graph capture.
 
-This module is the family's one point of contact with the shared engine layer, which lives beside the
-``gdn_sm90`` family (``gdn_recurrent_state``, ``gdn_cpr_state``, ``gdn_cpr_sleep``, ``gdn_ops``,
-``gdn_sm90_state``) and the conv package; the kernels themselves never import it.
+This module connects the provider to ``gdn.shared`` and the convolution package;
+the arithmetic kernels do not import the shared engine layer.
 """
 
 from __future__ import annotations
@@ -20,10 +17,10 @@ import os
 import torch
 
 from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as conv
-from isoexec.ops.gdn.gdn_sm90.gdn_cpr_sleep import alloc_cpr_arena, register_layer
-from isoexec.ops.gdn.gdn_sm90.gdn_cpr_state import CPR_LAYERS, _dev_idx, cpr_apc_enabled
-from isoexec.ops.gdn.gdn_sm90.gdn_ops import gdn_kernel_mode, gdn_native_kernels_enabled
-from isoexec.ops.gdn.gdn_sm90.gdn_recurrent_state import RecurrentGDN, chunked_prefill_enabled, native_state_enabled
+from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_layer
+from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_LAYERS, _dev_idx, cpr_apc_enabled
+from isoexec.ops.gdn.shared.gdn_ops import gdn_kernel_mode, gdn_native_kernels_enabled
+from isoexec.ops.gdn.shared.gdn_recurrent_state import RecurrentGDN, chunked_prefill_enabled, native_state_enabled
 from isoexec.ops.gdn.gdn_cpr_sm90 import ops
 from isoexec.ops.gdn.gdn_cpr_sm90._extension import extension
 
@@ -39,8 +36,7 @@ def _say(msg: str) -> None:
 
 
 def refuse_incompatible_flags() -> None:
-    """Refuse, in one message, flags whose subject this state machine does not have (the same engine
-    contract as ``gdn_sm90``: the cpr branch, the native in-kernel prep, a private pool, no APC store)."""
+    """Require the CPR branch, in-kernel preparation, a private pool, and no APC store."""
     global _NOTED
     bad: list[str] = []
     mode = gdn_kernel_mode()
@@ -112,7 +108,7 @@ class CprSm90GDN(RecurrentGDN):
         extension()   # compile at bind, never under CUDA-graph capture
         CPR_LAYERS.append(self)
 
-    # -- shared-driver surface (see gdn_sm90_state.Sm90GDN) ------------------------------------------
+    # -- shared-driver surface ------------------------------------------
     def note_slot_positions(self, slot_pos) -> None:
         """Latch scheduler lifecycle ownership; positions live in the records, so none are mirrored."""
         self._driver_managed = True

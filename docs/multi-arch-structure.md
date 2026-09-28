@@ -22,37 +22,33 @@ An aten or Triton kernel runs on sm100 and codegens differently there. Roughly h
 the second kind, so the field must survive — but it should be *derived* on the first kind and *written* on
 the second.
 
-**2. The arch packages are the families**
+**2. Shared GDN support is separate from its kernel provider**
 
-`ops/gdn/gdn_sm90/` is ~7,000 Python lines. The part that is actually Hopper — `csrc/`, the extension
-builder with its `compute_90a` gencode, the wgmma launch gate, the state adapter, `integration.py` — is
-under 900. The remaining ~6,100 lines are family code: the CPR and FLA state machines, metadata caches, the
-float64 oracle, vendored FLA. `gdn_ops.py`'s own docstring calls it *"one implementation used by both the
-engine and the trainer."* `moe_sm90` has the same shape; `conv/conv_sm90/vendored/` holds the Triton
-*reference* the sm90 kernel replaces.
-
-Consequences, all of which arrive together the day `gdn_sm100/` exists: the portable impls are declared
-inside an sm90 package and must be re-declared per arch; `Family.reference_package` points at the sm90
-package, so a CPU box imports "sm90" to read reference metadata; adding a second arch either duplicates
-6,100 lines or imports them from a sibling, which puts sm100 behavior under an sm90 path and breaks a test
-that already asserts sm100 imports nothing named `gdn_sm90`.
-
-**Recommended layout** — hoist the family out, leaving the arch package holding only kernels:
+The GDN layout now separates state ownership, metadata, convolution adapters and reference helpers
+from the production CPR kernels:
 
 ```
 ops/gdn/
-  __init__.py     facade, arch-neutral, lazy (unchanged shape)
-  spec.py         family declarations: op vocabulary + the portable impls
-  gdn_ops.py, gdn_cpr_state.py, reference.py, vendored_fla/, ...   <- hoisted
-  tests/          family tests
-  sm90/           renamed from gdn_sm90; the name says arch and nothing else
-    spec.py       ARCH = "sm90"; only this package's kernels
-    ops.py, _extension.py, csrc/, integration.py, tests/
-  sm100/          future; same shape; imports ../gdn_ops, never ../sm90
+  __init__.py       lazy family facade
+  spec.py          family declarations
+  shared/          state, slots, metadata, FLA loader and reference helpers
+    vendored_fla/  pinned independent arithmetic and provenance
+    tests/         shared lifecycle and reference validation
+  gdn_cpr_sm90/    production CPR kernels, trainer binding and engine state
+    csrc/
+    tests/
+  conv_sm90/      short-convolution provider
 ```
 
-Lintable rule: `ops/<f>/sm<N>/` may import `ops/<f>/*` and other families' facades, never a sibling arch
-package; nothing outside `ops/<f>/` imports `ops/<f>/sm<N>/`.
+The superseded token-recurrence backend has been removed. Shared mutable state has one canonical
+module owner under `shared/`; the CPR provider and family facade import that same owner. The shared
+package still contains arithmetic required by reference state paths and independent validation.
+It is not a promise of support for another accelerator.
+
+CPU declaration inspection reads the CPR provider's metadata without selecting it for execution.
+CPU/reference helpers resolve explicitly through `shared/`. A future accelerator should use the
+family facade and shared support without importing another accelerator's kernel package. Other
+families still need the same dependency review before their shared support can be extracted.
 
 **3. Selection: decentralized declaration, centralized resolution**
 
@@ -138,8 +134,8 @@ carrying `mma`, `k_step` and a verification flag, is the tree's own best stateme
 
 Before any sm100 code exists, in decreasing order of what gets more expensive later:
 
-1. Hoist family code out of the `*_sm90` packages. Mechanical moves and import rewrites; digest-neutral
-   today; a restructure afterwards.
+1. Extract shared support from the remaining architecture packages after reviewing their dependencies.
+   GDN support now lives in `gdn/shared/`; its production provider is `gdn_cpr_sm90`.
 2. Family `spec.py` holds the portable impls; arch `spec.py` holds `ARCH` and its own kernels; derive the
    selection rows from `ARCH`.
 3. Key `TWIN_PROOFS` by `(class, arch)` with the subset rule; rename the arch-bearing class names.

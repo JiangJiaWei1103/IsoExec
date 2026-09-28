@@ -12,7 +12,6 @@ from isoexec.models.tests._ported_parity import (  # noqa: F401  (the cases this
     test_every_host_stage_is_bit_identical_to_the_incumbent,
     test_no_row_writes_an_aux_entry_because_no_row_of_this_checkpoint_is_a_mixture,
     test_signed_zeros_and_nans_agree_bit_for_bit,
-    test_the_bit_comparator_sees_what_allclose_cannot,
 )
 
 from isoexec.models.qwen3_5_9b.tests.components import _fixtures as F

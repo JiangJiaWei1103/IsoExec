@@ -43,12 +43,12 @@ def test_every_advertised_family_export_exists_with_cpr(cpr_provider):
 ])
 def test_cpr_provider_shares_lifecycle_and_live_adapters(cpr_provider, name):
     module, symbol = gdn._SHARED_EXPORTS[name]
-    owner = importlib.import_module(f"isoexec.ops.gdn.gdn_sm90.{module}")
+    owner = importlib.import_module(f"isoexec.ops.gdn.shared.{module}")
     assert getattr(gdn, name) is (owner if symbol is None else getattr(owner, symbol))
 
 
 def test_shared_conv_lookup_observes_installation(cpr_provider, monkeypatch):
-    from isoexec.ops.gdn.gdn_sm90 import gdn_ops
+    from isoexec.ops.gdn.shared import gdn_ops
 
     first, second = object(), object()
     monkeypatch.setattr(gdn_ops, "gdn_native_conv", first)

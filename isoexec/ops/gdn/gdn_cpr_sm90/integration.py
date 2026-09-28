@@ -92,7 +92,7 @@ def gdn_cpr_sm90_core(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, max_seqlen=N
                        cu_seqlens_cpu=None):
     """Trainer forward (packed varlen, zero initial state) with gradients. Returns [T, hv, 128] bf16.
 
-    ``max_seqlen`` is accepted for API parity with ``gdn_sm90`` and not needed. ``save_states`` (default)
+    ``max_seqlen`` is accepted for caller compatibility and is not needed. ``save_states`` (default)
     keeps the forward's w, u, chunk states and deltas for the backward; False trades that memory for
     FLA's recompute of them.
     ``cu_seqlens_cpu`` carries the trainer's once-per-batch host boundaries through forward and

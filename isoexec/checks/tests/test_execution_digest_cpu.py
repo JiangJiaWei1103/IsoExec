@@ -292,7 +292,7 @@ def test_a_reference_impl_the_registry_does_not_declare_is_admitted_as_a_class_o
 
 def test_the_same_undeclared_pair_from_any_other_provider_refuses():
     reg = fx.registry()
-    record = _reference_record("conv.short", "ref.conv", {}, provider="ops.gdn_sm90")
+    record = _reference_record("conv.short", "ref.conv", {}, provider="ops.gdn.conv_sm90")
     with pytest.raises(UnregisteredImpl, match="ref.conv"):
         execution_view([record], reg)
 
@@ -320,7 +320,7 @@ def test_per_site_is_one_entry_for_a_table_and_one_per_site_for_records():
     assert len(table_sites["*"]) == SITE_DIGEST_HEX
 
     mm = ("mm", "triton_batch_invariant", None, "ops.mm", {"provider": "bi"})
-    conv = ("conv.short", "causal_conv1d_fn", None, "ops.gdn_sm90", {})
+    conv = ("conv.short", "causal_conv1d_fn", None, "ops.gdn.conv_sm90", {})
     sites = per_site_digests(
         [Record("layer.0", *mm), Record("layer.1", *mm), Record("layer.1", *conv)], reg
     )

@@ -13,7 +13,6 @@ from isoexec.models.tests._ported_parity import (  # noqa: F401  (the cases this
     assert_two_mechanisms,
     test_every_host_stage_is_bit_identical_to_the_incumbent,
     test_signed_zeros_and_nans_agree_bit_for_bit,
-    test_the_bit_comparator_sees_what_allclose_cannot,
 )
 from isoexec.nn import LatentAttention
 

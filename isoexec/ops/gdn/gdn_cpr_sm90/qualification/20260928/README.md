@@ -2,7 +2,8 @@
 
 [Results](results.txt) retain final summary lines and original log locations.
 [Source hashes](source_sha256.json) identify the kernel package and registration
-files at closeout. They are a source snapshot, not a build attestation.
+files at closeout. They are a historical source snapshot, not a build attestation
+or qualification of later refactors; preserve these hashes when source changes.
 See [qualification scope](../../QUALIFICATION.md) for coverage and limits, and
 [benchmark results](../../benchmarks/20260928/README.md) for timing evidence.
 

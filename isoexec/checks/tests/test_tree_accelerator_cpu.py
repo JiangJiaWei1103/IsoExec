@@ -88,23 +88,16 @@ def test_the_folder_pin_is_in_effect_and_has_exactly_one_attribute():
 
 
 @pytest.mark.parametrize(("name", "factory", "module", "hf"), PORTED, ids=[p[0] for p in PORTED])
-def test_a_ported_model_places_on_an_accelerator_and_names_real_kernels(name, factory, module, hf, on_accelerator):
-    """Accelerator placement must resolve declared kernels at every site."""
-    del name, module, hf
+def test_the_placed_tree_and_the_incumbent_table_state_the_same_composition(name, factory, module, hf, on_accelerator):
+    """THE STEP B INVARIANT, on the accelerator arm. See the module docstring."""
     model = _placed(factory)
+    table = _incumbent_table(module, hf())
     records = T.resolutions(model)
     assert records
     kernels = [r for r in records if not r.op.startswith("collectives.")]
     assert kernels and all(r.provider.startswith("ops.") for r in kernels)
     assert not [r for r in kernels if r.provider == _resolve.REFERENCE_PROVIDER]
     assert all(r.version is not None for r in kernels)
-
-
-@pytest.mark.parametrize(("name", "factory", "module", "hf"), PORTED, ids=[p[0] for p in PORTED])
-def test_the_placed_tree_and_the_incumbent_table_state_the_same_composition(name, factory, module, hf, on_accelerator):
-    """THE STEP B INVARIANT, on the accelerator arm. See the module docstring."""
-    model = _placed(factory)
-    table = _incumbent_table(module, hf())
     runs = _tree_ops(model)
     bound = set(table.op_ids()) | {owned for op in table.op_ids() for owned in table[op].owns}
     assert runs and bound, f"{name}: tree ran {len(runs)} ops and the table bound {len(bound)}"
@@ -126,19 +119,12 @@ def test_the_placed_tree_and_the_incumbent_table_state_the_same_composition(name
     restricted = OpTable({op: table[op] for op in table.op_ids() if op in runs})
     extra = assert_states_the_same_composition(model, restricted, tree_only={}, provider=TABLE_PROVIDER)
     assert extra == {}, f"{name}: on a declared composition there is nothing for a tree-only key to be"
-    print(f"\n  {name}: {len(restricted.op_ids())} ops, same twin class and same inputs on both sides.")
-
-
-@pytest.mark.parametrize(("name", "factory", "module", "hf"), PORTED, ids=[p[0] for p in PORTED])
-def test_every_impl_the_tree_resolves_is_the_one_the_incumbent_table_binds(name, factory, module, hf, on_accelerator):
-    """The same claim without the fold, so a failure says WHICH op rather than which digest."""
-    model = _placed(factory)
-    table = _incumbent_table(module, hf())
+    # Compare implementation IDs separately from folded twin classes and inputs.
     stated = {op: table[op].impl_id for op in table.op_ids()}
     for op in table.op_ids():
         stated.update(table[op].owns)
     held: dict[str, str] = {}
-    for resolved in T.resolutions(model):
+    for resolved in records:
         held[resolved.op] = resolved.impl
         held.update(getattr(resolved.fn, "owns", {}) or {})
     shared = sorted(set(held) & set(stated))
@@ -193,14 +179,7 @@ def test_a_model_whose_widths_the_recipe_refuses_is_refused_at_placement_too(on_
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
     with pytest.raises(ValueError, match="no forward for widths"):
         trainer_op_table(import_hf(T.qwen_hf()))
-    with pytest.raises(OpResolutionError, match="no forward for width"):
-        place(T.qwen_model(), T.placement(side="trainer"))
-
-
-def test_the_refusal_names_the_site_that_asked(on_accelerator):
-    """A refusal a check could not act on is a refusal nobody can fix: it names the FQN, so the
-    reading is "this site has no kernel", not "the tier is broken"."""
-    with pytest.raises(OpResolutionError) as exc:
+    with pytest.raises(OpResolutionError, match="no forward for width") as exc:
         place(T.qwen_model(), T.placement(side="trainer"))
     site, _, _rest = str(exc.value).partition(":")
     assert site.startswith("lm."), site

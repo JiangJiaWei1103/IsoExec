@@ -1,7 +1,7 @@
 """SM90 Gated DeltaNet core, chunk-parallel with recurrent decode: one chunk-form identity for decode,
 (chunked) prefill and trainer forward, with the boundary resync inside the decode launch.
 
-The family surface matches ``gdn_sm90``'s: ``prefill``, ``decode``, ``gdn_core`` (trainer),
+The family surface provides: ``prefill``, ``decode``, ``gdn_core`` (trainer),
 ``build_state_pool`` (the engine state machine) and ``refuse_incompatible_flags``.
 """
 

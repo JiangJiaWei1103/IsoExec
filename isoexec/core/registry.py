@@ -26,7 +26,7 @@ TWIN_PROOFS: Dict[str, tuple] = {
     # The fused GDN core includes convolution, Q/K normalization, and gating.
     "gdn.cpr": (
         DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_gdn.py",
-        "isoexec/ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
+        "isoexec/ops/gdn/shared/tests/gdn_native_kernel_parity_test_gpu.py",
     ),
     # Sorted top-k with the (score desc, index asc) tie rule: the fused O2 router produces the same
     # selection and the same probs as the dense reference.

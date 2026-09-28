@@ -68,43 +68,43 @@
       "reason": "INVERTED DIRECTION: this file REPLACES the runtime's numerics with ours, so the import is the patch TARGET, not a borrowed kernel. Vendoring cannot remove it -- the whole point is to reach into the runtime and overwrite its arithmetic. Here: the scatter used inside the pik row-parallel forward body. Live via the same installer. The unified/engine path imports only get_plan/ensure_pik from this module, so this is trainer-side only."
     },
     {
-      "path": "ops/gdn/gdn_sm90/gdn_batch_invariant.py",
+      "path": "ops/gdn/shared/gdn_batch_invariant.py",
       "prefix": "vllm.model_executor.layers.fla.ops",
       "category": "c",
-      "reason": "INVERTED direction, and the two live imports are the only ones left in ops/gdn/gdn_sm90/ after kernel-ownership.md \u00a75.4 vendored the FLA kernels into ops/gdn/gdn_sm90/vendored_fla. Neither can be vendored away, because neither reads upstream numerics -- both WRITE ours into vLLM's modules. (1) pin_gdn_rmsnorm_rows_per_block rebinds `fla.ops.layernorm_guard.calc_rows_per_block` to a constant so vLLM's own RMSNormGated (layers.layernorm.RMSNormGated.forward_cuda -> layernorm_guard.rmsnorm_fn) stops sizing its fp32 tile from the row count; the engine keeps that norm, only _forward_core is rebound. (2) _import_upstream pins vLLM's copies of the nine autotuned FLA kernels to the same config index as ours, because QwenGatedDeltaNetAttention._warmup_prefill_kernels still launches them during V1 profiling and our _forward_core rebind does not reach it. A copy of either would pin nothing."
+      "reason": "INVERTED direction, and the two live imports are the only ones left in ops/gdn/shared/ after kernel-ownership.md \u00a75.4 vendored the FLA kernels into ops/gdn/shared/vendored_fla. Neither can be vendored away, because neither reads upstream numerics -- both WRITE ours into vLLM's modules. (1) pin_gdn_rmsnorm_rows_per_block rebinds `fla.ops.layernorm_guard.calc_rows_per_block` to a constant so vLLM's own RMSNormGated (layers.layernorm.RMSNormGated.forward_cuda -> layernorm_guard.rmsnorm_fn) stops sizing its fp32 tile from the row count; the engine keeps that norm, only _forward_core is rebound. (2) _import_upstream pins vLLM's copies of the nine autotuned FLA kernels to the same config index as ours, because QwenGatedDeltaNetAttention._warmup_prefill_kernels still launches them during V1 profiling and our _forward_core rebind does not reach it. A copy of either would pin nothing."
     },
     {
-      "path": "ops/gdn/gdn_sm90/gdn_cpr_sleep.py",
+      "path": "ops/gdn/shared/gdn_cpr_sleep.py",
       "prefix": "vllm.device_allocator.cumem",
       "category": "c",
       "reason": "vLLM's sleep/wake memory allocator. Memory plumbing, explicitly named in kernel-ownership.md \u00a72c."
     },
     {
-      "path": "ops/gdn/gdn_sm90/gdn_cpr_sleep.py",
+      "path": "ops/gdn/shared/gdn_cpr_sleep.py",
       "prefix": "vllm.v1.worker",
       "category": "c",
       "reason": "vLLM GPU worker lifecycle hook for sleep/wake. Process plumbing, named in kernel-ownership.md \u00a72c."
     },
     {
-      "path": "ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
+      "path": "ops/gdn/shared/tests/gdn_native_kernel_parity_test_gpu.py",
       "prefix": "vllm.model_executor.layers.fla.ops",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Parity of our native GDN kernels against vLLM's FLA -- exactly the gate \u00a75.4 will need."
     },
     {
-      "path": "ops/gdn/gdn_sm90/tests/gdn_native_kernel_parity_test_gpu.py",
+      "path": "ops/gdn/shared/tests/gdn_native_kernel_parity_test_gpu.py",
       "prefix": "vllm.model_executor.layers.mamba.ops.causal_conv1d",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Parity of the conv path against vLLM's causal_conv1d."
     },
     {
-      "path": "ops/gdn/gdn_sm90/tests/gdn_vendor_biteq_gpu.py",
+      "path": "ops/gdn/shared/tests/gdn_vendor_biteq_gpu.py",
       "prefix": "vllm.model_executor.layers.fla.ops",
       "category": "gate",
-      "reason": "THE gate that licenses ops/gdn/gdn_sm90/vendored_fla: every vendored FLA kernel compared against vLLM's own copy on the real 35B-A3B and tiny-oracle GDN geometries, by torch.equal AND by raw bit pattern. Binding upstream here is the point, and is more necessary after vendoring than before -- without it the copy is a fork nobody is checking (kernel-ownership.md \u00a72a, \u00a75.4)."
+      "reason": "THE gate that licenses ops/gdn/shared/vendored_fla: every vendored FLA kernel compared against vLLM's own copy on the real 35B-A3B and tiny-oracle GDN geometries, by torch.equal AND by raw bit pattern. Binding upstream here is the point, and is more necessary after vendoring than before -- without it the copy is a fork nobody is checking (kernel-ownership.md \u00a72a, \u00a75.4)."
     },
     {
-      "path": "ops/gdn/gdn_sm90/tests/gdn_vendor_biteq_gpu.py",
+      "path": "ops/gdn/shared/tests/gdn_vendor_biteq_gpu.py",
       "prefix": "vllm.model_executor.layers.mamba.ops.causal_conv1d",
       "category": "gate",
       "reason": "Same gate, for ops/gdn/conv_sm90/vendored: causal_conv1d_fn (varlen prefill) and causal_conv1d_update (in-place decode window slide) against vLLM's copies, output and conv_state both."

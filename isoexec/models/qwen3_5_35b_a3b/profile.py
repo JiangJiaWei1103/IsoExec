@@ -167,7 +167,7 @@ TOPOLOGY: tuple[TopologyAxisFact, ...] = (
         kind="pinned",
         degree=1,
         collective_plan="none",
-        proof="ops/gdn/gdn_sm90/tests/test_packed_meta_cache_cpu.py",
+        proof="ops/gdn/shared/tests/test_packed_meta_cache_cpu.py",
     ),
 )
 
@@ -182,7 +182,7 @@ STATES: tuple[StateFact, ...] = (
         state_id="gdn_recurrent_state",
         invalidated_by=("weight_sync", "sleep_wake"),
         replay_safe=True,
-        ref="ops/gdn/gdn_sm90/gdn_cpr_sleep.py::_reset_layer",
+        ref="ops/gdn/shared/gdn_cpr_sleep.py::_reset_layer",
     ),
 )
 

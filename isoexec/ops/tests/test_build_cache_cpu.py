@@ -15,18 +15,18 @@ def test_default_cache_is_writable_and_source_isolated(tmp_path, monkeypatch):
     kernel = source / "kernel.cu"
     kernel.write_text("version one")
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(cache))
-    monkeypatch.delenv("ISOEXEC_GDN_SM90_BUILD_DIR", raising=False)
+    monkeypatch.delenv("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", raising=False)
 
-    first = sm90_build_dir("ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90", "torch-test", source)
+    first = sm90_build_dir("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90", "torch-test", source)
     # The requested cache itself may legitimately live under /mnt/local_storage.
     # Portability means honoring that root, not forbidding a particular mount.
-    assert first.is_relative_to(cache / "isoexec" / "gdn-sm90")
+    assert first.is_relative_to(cache / "isoexec" / "gdn_cpr-sm90")
     same_sources = tmp_path / "second-checkout"
     same_sources.mkdir()
     (same_sources / "kernel.cu").write_text("version one")
-    assert sm90_build_dir("ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90", "torch-test", same_sources) == first
+    assert sm90_build_dir("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90", "torch-test", same_sources) == first
     kernel.write_text("version two")
-    assert sm90_build_dir("ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90", "torch-test", source) != first
+    assert sm90_build_dir("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90", "torch-test", source) != first
 
 
 def test_explicit_cache_override_preserves_existing_contract(tmp_path, monkeypatch):
@@ -34,16 +34,16 @@ def test_explicit_cache_override_preserves_existing_contract(tmp_path, monkeypat
     source.mkdir()
     override = tmp_path / "explicit"
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "unused"))
-    monkeypatch.setenv("ISOEXEC_GDN_SM90_BUILD_DIR", str(override))
-    assert sm90_build_dir("ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90", "tag", source) == override
+    monkeypatch.setenv("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", str(override))
+    assert sm90_build_dir("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90", "tag", source) == override
     assert sm90_build_dir(
-        "ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90", "tag", source, append_tag_to_override=True
+        "ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90", "tag", source, append_tag_to_override=True
     ) == override / "tag"
 
 
 def test_source_records_have_unambiguous_boundaries(tmp_path, monkeypatch):
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "cache"))
-    monkeypatch.delenv("ISOEXEC_GDN_SM90_BUILD_DIR", raising=False)
+    monkeypatch.delenv("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", raising=False)
     left, right = tmp_path / "left", tmp_path / "right"
     left.mkdir()
     right.mkdir()
@@ -51,8 +51,8 @@ def test_source_records_have_unambiguous_boundaries(tmp_path, monkeypatch):
     (left / "b.h").write_bytes(b"Y")
     (right / "a.h").write_bytes(b"X")
     (right / "b.h").write_bytes(b"b.hY")
-    assert sm90_build_dir("ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90", "tag", left) != sm90_build_dir(
-        "ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90", "tag", right
+    assert sm90_build_dir("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90", "tag", left) != sm90_build_dir(
+        "ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90", "tag", right
     )
 
 
@@ -69,7 +69,7 @@ def test_cache_uses_xdg_fallback_when_torch_directory_is_absent(tmp_path, monkey
 @pytest.mark.parametrize(
     "module_name,override,family",
     [
-        ("gdn.gdn_sm90._extension", "ISOEXEC_GDN_SM90_BUILD_DIR", "gdn-sm90"),
+        ("gdn.gdn_cpr_sm90._extension", "ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90"),
         ("attention.rope_sm90._extension", "ISOEXEC_ROPE_SM90_BUILD_DIR", "rope-sm90"),
         ("gdn.conv_sm90._extension", "ISOEXEC_CONV_SM90_BUILD_DIR", "conv-sm90"),
         ("logprobs.logprobs_sm90._extension", "ISOEXEC_LOGPROBS_SM90_BUILD_DIR", "logprobs-sm90"),

@@ -87,29 +87,17 @@ def _run(mlp_out_dtype: torch.dtype):
     return ops_seam, out_seam, ops_ref, out_ref
 
 
-def test_seam_attn_same_aten_graph_and_bits():
-    ops_seam, out_seam, ops_ref, out_ref = _run(torch.bfloat16)
+@pytest.mark.parametrize("mlp_out_dtype", [torch.bfloat16, torch.float32])
+def test_seam_matches_direct_composition_without_tensor_movement(mlp_out_dtype):
+    ops_seam, out_seam, ops_ref, out_ref = _run(mlp_out_dtype)
     assert ops_seam == ops_ref, (ops_seam, ops_ref)
     assert out_seam.dtype == torch.bfloat16
     assert torch.equal(out_seam.view(torch.int16), out_ref.view(torch.int16))
-    assert any("rms_norm" in o or "rsqrt" in o for o in ops_seam) and "aten.add" in ops_seam
-
-
-def test_seam_mlp_fp32_sublayer_boundary_cast_same_graph_and_bits():
-    ops_seam, out_seam, ops_ref, out_ref = _run(torch.float32)
-    assert ops_seam == ops_ref, (ops_seam, ops_ref)
-    assert out_seam.dtype == torch.bfloat16  # one bf16 round after the sublayer's boundary cast
-    assert torch.equal(out_seam.view(torch.int16), out_ref.view(torch.int16))
-    assert "aten._to_copy" in ops_seam  # the declared boundary cast is visible in the graph
-
-
-@pytest.mark.parametrize("mlp_out_dtype", [torch.bfloat16, torch.float32])
-def test_the_seam_moves_no_bytes_of_its_own(mlp_out_dtype):
-    """Require the residual seam's aten sequence to match direct pre-norm, sublayer and add
-    composition.
-    """
-    ops_seam, _out, _ops_ref, _ref = _run(mlp_out_dtype)
-    assert [o for o in ops_seam if o in ("aten.cat", "aten.copy_", "aten.clone", "aten.contiguous")] == []
+    assert any("rms_norm" in op or "rsqrt" in op for op in ops_seam)
+    assert "aten.add" in ops_seam
+    if mlp_out_dtype == torch.float32:
+        assert "aten._to_copy" in ops_seam  # the declared boundary cast
+    assert not set(ops_seam) & {"aten.cat", "aten.copy_", "aten.clone", "aten.contiguous"}
 
 
 def test_the_seam_holds_two_gammas_and_runs_exactly_two_ops_of_its_own():

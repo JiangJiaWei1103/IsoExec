@@ -96,7 +96,7 @@ def gdn_native_conv(x, weight, bias, *, cu_seqlens, activation="silu"):
     return ops.conv(x, weight, bias, cu_seqlens=cu_seqlens, activation=activation)
 
 
-#: The registered impl id on ``conv.short`` (``ops/gdn/gdn_sm90/spec.py``).
+#: The registered impl id on ``conv.short`` (``ops/gdn/conv_sm90/spec.py``).
 IMPL = "sm90_cuda_v1"
 
 
@@ -104,7 +104,7 @@ def install() -> bool:
     """Rebind IsoExec's conv call sites to the SM90 kernels. Idempotent; returns True once active."""
     if _INSTALLED:
         return True
-    from isoexec.ops.gdn.gdn_sm90 import gdn_ops
+    from isoexec.ops.gdn.shared import gdn_ops
     from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as vendored
 
     _INSTALLED["fn"] = vendored.causal_conv1d_fn
@@ -120,7 +120,7 @@ def install() -> bool:
 def uninstall() -> None:
     if not _INSTALLED:
         return
-    from isoexec.ops.gdn.gdn_sm90 import gdn_ops
+    from isoexec.ops.gdn.shared import gdn_ops
     from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as vendored
 
     vendored.causal_conv1d_fn = _INSTALLED.pop("fn")

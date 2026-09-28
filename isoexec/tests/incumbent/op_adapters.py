@@ -64,7 +64,7 @@ def bind_moe_sm90(entries: dict, cfg) -> None:
     entries["moe.expert_mlp"] = OpBinding(expert_mlp, IMPL, pins={"leaves": leaves, "leaf_dtype": "bf16", "act": ACT})
 
 
-def bind_gdn_sm90(entries: dict, cfg=None) -> None:
+def bind_gdn_cpr_sm90(entries: dict, cfg=None) -> None:
     """Retag GDN and its owned stages with the selected implementation IDs. Preserve the existing
     callables and pins.
     """
@@ -106,8 +106,7 @@ _ADAPTERS = {
     "norms.norms_sm90": bind_norms_sm90,
     "attention.rope_sm90": bind_rope_sm90,
     "moe.moe_sm90": bind_moe_sm90,
-    "gdn.gdn_sm90": bind_gdn_sm90,
-    "gdn.gdn_cpr_sm90": bind_gdn_sm90,
+    "gdn.gdn_cpr_sm90": bind_gdn_cpr_sm90,
     "gdn.conv_sm90": bind_conv_sm90,
     "logprobs.logprobs_sm90": bind_logprobs_sm90,
 }

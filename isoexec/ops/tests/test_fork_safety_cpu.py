@@ -21,12 +21,12 @@ except Exception as exc:  # vLLM is not installed in every validation environmen
     print("PLUGIN_SKIPPED:" + type(exc).__name__)
 %(extra)s
 print("CUDA_INIT:" + str(torch.cuda.is_initialized()))
-print("FLA_LOADED:" + str("isoexec.ops.gdn.gdn_sm90.vendored_fla.utils" in __import__("sys").modules))
+print("FLA_LOADED:" + str("isoexec.ops.gdn.shared.vendored_fla.utils" in __import__("sys").modules))
 """
 
 #: The positive control's one extra line: the module whose import-time ``_check_platform()`` is the
 #: hazard. Written out here rather than in the probe so the two probes differ by exactly it.
-_HOIST = "import isoexec.ops.gdn.gdn_sm90.vendored_fla.utils  # noqa: F401"
+_HOIST = "import isoexec.ops.gdn.shared.vendored_fla.utils  # noqa: F401"
 
 
 def _run(extra: str = "") -> dict[str, str]:

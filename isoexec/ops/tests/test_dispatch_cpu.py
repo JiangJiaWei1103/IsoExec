@@ -24,7 +24,7 @@ def test_every_seam_has_a_cpu_row_and_an_sm90_package():
     for name, fam in _dispatch.FAMILIES.items():
         assert fam.archs[NON_ACCELERATOR_ARCH] is None, name
         assert fam.archs["sm90"] == SM90_PACKAGES[name], name
-        reference = "gdn.gdn_sm90" if name == "gdn" else SM90_PACKAGES[name]
+        reference = SM90_PACKAGES[name]
         assert fam.reference_package == reference, name
         assert set(fam.verbs) <= {"bind", "install"}, name
 
