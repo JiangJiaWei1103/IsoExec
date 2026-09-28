@@ -23,11 +23,27 @@ def _rotate_interleaved(x: torch.Tensor) -> torch.Tensor:
     return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
 
-def ref_rope_apply(q, k, freqs, *, style: str, rotary_dim: int, seq=None):
-    """Partial rotary on the first ``rotary_dim`` dims, fp32 cos/sin and fp32 math, one round per tensor.
+def ref_rope_apply(q, k, freqs=None, *, style: str, rotary_dim: int, seq=None, rotary=None, input_pairs=None):
+    """Partial rotary with fp32 angles and math, rounding once per tensor.
 
-    ``seq`` is part of the call convention (the fused twin parks its cos/sin on it); the reference
-    computes and carries nothing."""
+    The binding owns reference angle preparation and checkpoint lane conversion.
+    Explicit angle tensors remain useful to callers of this semantic oracle.
+    """
+    if freqs is None:
+        from isoexec.core.rope import ensure_rope_freqs
+
+        if seq is None or rotary is None:
+            raise ValueError("ref_rope_apply: seq and rotary are required without explicit freqs")
+        freqs = ensure_rope_freqs(seq, rotary)
+    if input_pairs is not None and input_pairs != style:
+        if input_pairs != "interleaved" or style != "neox":
+            raise ValueError(f"ref_rope_apply: unsupported lane conversion {input_pairs!r} to {style!r}")
+        def gather(x):
+            rotated, suffix = x[..., :rotary_dim], x[..., rotary_dim:]
+            halves = rotated.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
+            return torch.cat((halves, suffix), dim=-1)
+
+        q, k = gather(q), gather(k)
     cos, sin = torch.cos(freqs), torch.sin(freqs)
 
     def one(x):

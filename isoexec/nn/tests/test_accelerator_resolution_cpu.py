@@ -348,3 +348,26 @@ def test_the_engine_mixture_owns_its_fc2_trees_at_the_combine_and_still_digests_
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_engine_etp_refuses_a_combine_without_its_owner_seam(on_accelerator, monkeypatch):
+    """A malformed production binding cannot silently select trainer reductions."""
+    from dataclasses import replace
+
+    from isoexec.nn import PlacementError
+    from isoexec.nn.tests import _moe_fixtures as MF
+
+    real = _resolve.OpTable.bind
+
+    def bind(self, op, **kw):
+        got = real(self, op, **kw)
+        if op == "moe.combine":
+            def missing_owner(experts, shared):
+                raise AssertionError("placement must refuse before execution")
+            return replace(got, fn=missing_owner)
+        return got
+
+    monkeypatch.setattr(_resolve.OpTable, "bind", bind)
+    moe = MF.component(MF.spec())
+    with pytest.raises(PlacementError, match="production engine ETP requires.*owner_group"):
+        moe.apply_placement(MF.placement(tp=4, side="engine"), site=MF.SITE)

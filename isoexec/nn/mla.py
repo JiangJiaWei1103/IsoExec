@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from isoexec.core.bindings import BoundOp
-from isoexec.core.rope import RotaryTables, ensure_rope_freqs, rotary_freqs
+from isoexec.core.rope import RotaryTables, rotary_freqs
 from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from isoexec.nn.component import Component, PlacementError
 
@@ -287,20 +287,11 @@ class LatentAttention(Component):
         return self.slots.row_parallel(out.reshape(t, heads * v_dim), self.o)
 
     def _rotate(self, q_pe: torch.Tensor, k_pe: torch.Tensor, seq: SequenceContext):
-        """Rotate checkpoint lanes in rotate-half coordinates. Bindings supporting raw interleaved
-        lanes receive them directly; other bindings receive explicitly gathered halves.
-        """
-        rope = self.slots.rope
-        if getattr(rope, "accepts_interleaved_pairs", False):
-            return rope(
-                q_pe, k_pe, None, style="neox", rotary_dim=self.qk_rope_head_dim, seq=seq, input_pairs=self.rope_style
-            )
-        angles = ensure_rope_freqs(seq, self._rotary)
-        if self.rope_style == "interleaved":
-            # Gather adjacent real/imaginary pairs into halves for both queries and cached keys.
-            q_pe = q_pe.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-            k_pe = k_pe.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-        return rope(q_pe, k_pe, angles, style="neox", rotary_dim=self.qk_rope_head_dim, seq=seq)
+        """Let the selected rotation binding handle checkpoint lane order and angle tables."""
+        return self.slots.rope(
+            q_pe, k_pe, None, style="neox", rotary_dim=self.qk_rope_head_dim,
+            seq=seq, rotary=self._rotary, input_pairs=self.rope_style,
+        )
 
     def extra_repr(self) -> str:
         return (

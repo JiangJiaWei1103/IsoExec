@@ -246,5 +246,23 @@ def test_a_resolver_module_names_no_kernel_at_module_scope():
                 assert not any("_sm90" in n for n in names), f"{path.name}: module-scope kernel import"
 
 
+@pytest.mark.parametrize("arch", ("cpu", "sm100"))
+def test_binding_refuses_a_declared_recipe_not_proven_on_active_arch(monkeypatch, arch):
+    from isoexec.core.registry import ImplSpec, Registry
+    from isoexec.ops import _dispatch
+
+    registry = Registry.from_impls((
+        ImplSpec(op="mm", impl_id="sm90_only", version=7, supported_archs=frozenset({"sm90"})),
+    ))
+    monkeypatch.setattr(_resolve, "registry", lambda: registry)
+    monkeypatch.setattr(_dispatch, "ARCH", arch)
+    with pytest.raises(ResolutionError, match=f"mm:sm90_only is not proven on architecture '{arch}'"):
+        _resolve.resolution("mm", "sm90_only", lambda x: x, provider="ops.mm", site=SITE)
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    binding = _resolve.resolution("mm", "sm90_only", lambda x: x, provider="ops.mm", site=SITE)
+    assert binding.version == 7
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))

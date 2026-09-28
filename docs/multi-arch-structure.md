@@ -1,11 +1,13 @@
 # Multi-architecture op structure
 
-Design against the `ops-registration-refactor` branch. Companion to [OpTable redesign](op-table-redesign.md)
-and [`isoexec.nn` component API](nn-component-api.md). Documentation only.
+Design notes originating on the `ops-registration-refactor` branch. Companion to
+[OpTable redesign](op-table-redesign.md) and [`isoexec.nn` component API](nn-component-api.md).
+The proposals below are not a description of an implemented multi-architecture API.
 
-Every implementation in the tree declares `supported_archs = {"sm90"}` — all 69 of them. sm100 support is
-coming. This note records what the single-architecture assumption has shaped, and what to change before the
-first sm100 kernel exists rather than after.
+Production declarations currently qualify SM90. The registry now excludes historical eager and
+vendor implementations retained by the test oracle, and the SM90 GDN default is `gdn_cpr_sm90`.
+This note records remaining single-architecture assumptions and proposals for a future accelerator.
+Counts and package-size estimates below describe the original design baseline, not the current tree.
 
 **1. `supported_archs` is two fields wearing one name**
 
@@ -14,7 +16,7 @@ It reads as a tautology, and on half the declarations it is one. The distinction
 | Declaration | Meaning of `{"sm90"}` |
 | --- | --- |
 | `sm90_rms_v1`, `sm90_cuda_v1`, `cuda_wgmma_v1` | **Tautology.** The impl id already names the arch. |
-| `aten_reference`, `causal_conv1d_fn`, `eager_zero_centered`, `elementwise_shifted_sum` | **The load-bearing claim in the registry:** this portable kernel's bits were checked *here and nowhere else*. |
+| `triton_batch_invariant`, `varlen_custom`, embedding/residual `eager` | **The load-bearing claim in the registry:** this portable kernel's bits were checked *here and nowhere else*. |
 
 An aten or Triton kernel runs on sm100 and codegens differently there. Roughly half the declarations are of
 the second kind, so the field must survive — but it should be *derived* on the first kind and *written* on
@@ -67,12 +69,13 @@ rejection reason for a human; IsoExec chooses a numerical identity that two proc
 identically and then compare. With a priority list, a failed `supports()` is a fallthrough to the next
 candidate — the silent downgrade the README forbids. Refusal-not-fallback has to be structural.
 
-**4. Arch admission is currently five mechanisms with three vocabularies and one hole**
+**4. Architecture admission spans several mechanisms**
 
-- `FAMILIES` + `_assert_proven` covers **6 of 11 families**. `attention`, `mm`, `collectives`, `embed`,
-  `mlp` and `residual` declare `supported_archs` that nothing checks against the live arch. Harmless today
-  because a non-sm90 box refuses at the first dispatched family; not harmless once any family gains an
-  sm100 row.
+- `FAMILIES` + `_assert_proven` validates selected kernel packages. Family resolution also checks
+  every selected implementation's `supported_archs` before constructing its production binding,
+  including plain families such as `attention`, `mm`, `embed`, `mlp` and `residual`.
+  Placement-owned collectives and runtime attachment factories have separate binding paths; a
+  future accelerator needs those paths audited as well.
 - `checks/toolchain.py` performs the real trainer≠engine arch refusal.
 - ~~`HardwareTarget.assert_homogeneous` in `core/arch.py` promises that refusal and **has no callers**.~~
   **Done** (ordering step 6): `HardwareTarget`, `assert_homogeneous` and `ArchMismatchError` are deleted,
@@ -83,8 +86,9 @@ candidate — the silent downgrade the README forbids. Refusal-not-fallback has 
   sm100 at call time, *after* selection succeeded), others spell `major < 9`, i.e. "Hopper or newer", which
   would **silently admit sm100 into FA3 and Hopper paths**.
 
-Fix: enforce at binding time — after arch selection applies, refuse any bound impl whose declaration
-excludes the live arch — and collapse the ad-hoc guards to set membership against the one resolved `ARCH`.
+Family binding now refuses a declaration that excludes the live architecture. Remaining work for
+another accelerator includes auditing runtime/placement bindings and consolidating ad-hoc guards
+against the resolved `ARCH`.
 
 **5. Proofs must be scoped by arch**
 

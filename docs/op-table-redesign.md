@@ -16,6 +16,12 @@ The default is production selection. CPU/reference execution must explicitly use
 `OpTable(mode="reference")`; an unsupported production request fails instead of
 silently substituting reference arithmetic.
 
+Missing providers, failed required installations and unsupported kernel inputs
+are errors. Reference recipes remain explicit test oracles. A selected provider
+may still use qualified shape-specific kernels, storage copies or collective
+transports within its declared numerical contract; those are part of the
+production implementation, not alternate table defaults.
+
 `table.bind(op, site=..., inputs=..., convention=..., facts=...)` delegates to the
 operation family. It returns the immutable `core.bindings.BoundOp` holding the
 callable, operation ID, implementation ID and version, provider, numerical inputs

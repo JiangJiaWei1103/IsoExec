@@ -91,7 +91,7 @@ def test_registry_propagates_internal_import_failures(monkeypatch):
 
     monkeypatch.setattr(registry_build.importlib, "import_module", broken_import)
     with pytest.raises(ModuleNotFoundError, match="missing implementation dependency"):
-        registry_build.build_registry(strict=False)
+        registry_build.build_registry()
 
 
 def test_reference_gate_selection_matches_independent_swish_math_and_gradients():

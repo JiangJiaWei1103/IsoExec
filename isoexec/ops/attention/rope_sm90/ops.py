@@ -1,6 +1,6 @@
 """SM90 RoPE and fused q/k norm: device-double cos/sin tables rounded to fp32, fp32 RN rotation,
 and one output-dtype round; fused norm adds a balanced sum-of-squares tree and (x*inv)*(1+w).
-Unsupported shapes use the same torch rounding recipe; backward provides numerical gradients without invariance."""
+Unsupported forward and backward requests refuse; reference recipes require explicit calls."""
 
 from __future__ import annotations
 
@@ -49,17 +49,9 @@ def _rope_raw(q, k, positions, tab: RopeTable, in_i: bool, out_i: bool, transpos
     out = extension().rope(q, k, positions, tab.table, tab.m1, tab.m2, in_i, out_i, transpose, False)
     if out:
         return out[0], out[1]
-    _check_positions(positions, q.shape[0])
-    f = lambda x: _ref.rope_recipe(x, positions, tab.table, tab.m1, tab.m2, in_interleaved=in_i,  # noqa: E731
-                                   out_interleaved=out_i, transpose=transpose)
-    return f(q), (None if k is None else f(k))
-
-
-def _check_positions(positions, T):
-    if not isinstance(positions, torch.Tensor) or positions.dtype != torch.int64:
-        raise ValueError("positions must be an int64 tensor")
-    if not ((positions.ndim == 1 and positions.shape[0] == T) or (positions.ndim == 2 and positions.shape == (3, T))):
-        raise ValueError(f"positions must be [T] or [3, T], got {tuple(positions.shape)} for T={T}")
+    raise ValueError("SM90 rope declined the operands: requires CUDA [T,H,D] bf16/fp16/fp32 tensors, "
+                     "int64 positions [T] or [3,T], and 0 < rotary_dim <= D divisible by 4; "
+                     "use the explicit reference recipe for unsupported inputs")
 
 
 class _RopeFn(torch.autograd.Function):
@@ -115,11 +107,9 @@ def _qk_fwd_raw(q, k, wq, wk, positions, tab, eps, zc, want_inv):
                                           float(eps), zc, want_inv)
     if out:
         return out[0], out[1], out[2]
-    if tab is not None:
-        _check_positions(positions, q.shape[0])
-    yq, iq = _ref.qk_norm_rope_recipe(q, wq, positions, table, eps, m1, m2, zero_centered=zc)
-    yk, ik = _ref.qk_norm_rope_recipe(k, wk, positions, table, eps, m1, m2, zero_centered=zc)
-    return yq, yk, (torch.cat((iq, ik), dim=1).contiguous() if want_inv else None)
+    raise ValueError("SM90 qk_norm_rope forward declined the operands: requires CUDA [T,H,D] "
+                     "bf16/fp16/fp32 tensors with D in {64,128,256}, matching per-head weights "
+                     "and supported RoPE metadata; use the explicit reference recipe for unsupported inputs")
 
 
 class _QKNormRopeFn(torch.autograd.Function):
@@ -145,25 +135,10 @@ class _QKNormRopeFn(torch.autograd.Function):
         out = extension().qknorm_rope_backward(dyq, dyk, q, k, wq, wk, inv, positions if tab is not None else None,
                                                table, m1, m2, zc, want_w, _GRAD_SHIFT)
         if not out:
-            return _qk_backward_autograd(q, k, wq, wk, positions, tab, eps, zc, dyq, dyk, needs)
+            raise ValueError("SM90 qk_norm_rope backward declined the operands or saved inverse norms")
         dxq, dxk, gwq, gwk = out
         return (dxq if needs[0] else None, dxk if needs[1] else None, gwq if needs[2] else None,
                 gwk if needs[3] else None, None, None, None, None)
-
-
-def _qk_backward_autograd(q, k, wq, wk, positions, tab, eps, zc, dyq, dyk, needs):
-    """Declined-shape backward: fp32 autograd through the calculus (no invariance claim)."""
-    rot = 0 if tab is None else tab.rotary_dim
-    with torch.enable_grad():
-        ins = [t.detach().float().requires_grad_(True) for t in (q, k, wq, wk)]
-        cos = sin = None
-        if rot:
-            cos, sin = _ref.gather_cos_sin(tab.table, positions, tab.m1, tab.m2)
-        yq = _ref.qk_norm_rope_float64(ins[0], ins[2], cos, sin, float(eps), rot, zc)
-        yk = _ref.qk_norm_rope_float64(ins[1], ins[3], cos, sin, float(eps), rot, zc)
-        grads = torch.autograd.grad((yq, yk), ins, (dyq.float(), dyk.float()))
-    dtypes = (q.dtype, k.dtype, wq.dtype, wk.dtype)
-    return tuple(g.to(dt) if n else None for g, dt, n in zip(grads, dtypes, needs[:4])) + (None,) * 4
 
 
 def qk_norm_rope(q: torch.Tensor, k: torch.Tensor, wq: torch.Tensor, wk: torch.Tensor, positions: torch.Tensor | None,

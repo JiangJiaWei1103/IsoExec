@@ -42,11 +42,19 @@ def registry():
 
 
 def declared_version(op: str, impl: str, *, site: str) -> int:
-    """Return the registry version for (op, impl), refusing undeclared pairs."""
+    """Return the recipe version only when the declaration admits the active architecture."""
+    from isoexec.ops import _dispatch
+
     reg = registry()
     if reg.has_op(op):
         spec = reg.get_op(op).impls.get(impl)
         if spec is not None:
+            if _dispatch.ARCH not in spec.supported_archs:
+                raise ResolutionError(
+                    f"{site}: {op}:{impl} is not proven on architecture {_dispatch.ARCH!r} "
+                    f"(supported_archs: {sorted(spec.supported_archs)}); a declaration must admit "
+                    "the active architecture before a production binding can be built"
+                )
             return spec.version
     on_offer = sorted(reg.get_op(op).impls) if reg.has_op(op) else []
     raise ResolutionError(

@@ -19,7 +19,6 @@ from isoexec.ops.mm import mm_runtime_seam as seam
 
 _HERE = pathlib.Path(__file__).parent
 _LOG_ONCE = False
-_DISABLED = False  # set permanently True if the init-time self-check fails -> pure fallthrough.
 _WRAPPER = None  # stable identity of OUR installed wrapper (for true idempotency).
 
 # An implementation ID proves binding, while served > 0 proves execution.
@@ -328,8 +327,8 @@ def _call(ext, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 def install_mm_cublaslt() -> bool:
     """Install pinned cuBLASLt around the current vendored matmul provider; idempotent and default off.
-    Both runtimes must install the same composition because admitted legacy shapes need not match Triton."""
-    global _LOG_ONCE, _DISABLED, _WRAPPER, _EXT, _ADMITTED, _CENSUS_SITES, _DROPPED
+    Enabled installation failures refuse. Both runtimes must install the same composition because admitted legacy shapes need not match Triton."""
+    global _LOG_ONCE, _WRAPPER, _EXT, _ADMITTED, _CENSUS_SITES, _DROPPED
 
     # Install mm_tiles first so cuBLASLt is the outer provider.
     # Do this before the cuBLASLt flag check: mm_tiles has its own independent, idempotent enablement.
@@ -338,8 +337,6 @@ def install_mm_cublaslt() -> bool:
     install_mm_tiles()
 
     if not mm_cublaslt_enabled():
-        return False
-    if _DISABLED:
         return False
 
     # Idempotency by stable identity: a no-op when our exact wrapper is already the outermost
@@ -353,20 +350,17 @@ def install_mm_cublaslt() -> bool:
         ext = _ext()
         ext.init()
     except Exception as e:  # noqa: BLE001
-        print(f"[ISOEXEC-MM-CUBLASLT] build/init failed ({type(e).__name__}: {e}) -- Triton fallthrough.", flush=True)
-        _DISABLED = True
-        return False
+        raise RuntimeError("enabled IsoExec cuBLASLt provider build/init failed") from e
 
     _EXT = ext
 
     # Init-time self-check, per shape. Pins both buckets for every candidate so no pinning happens
     # during graph capture later. A shape that fails any gate falls through to Triton; only an empty
-    # result disables the provider.
+    # result refuses installation.
     try:
         admitted, sites, dropped = _admit_shapes(ext)
     except Exception as e:  # noqa: BLE001
-        print(f"[ISOEXEC-MM-CUBLASLT] self-check raised ({type(e).__name__}: {e}) -- Triton fallthrough.", flush=True)
-        admitted, sites, dropped = set(), {}, [f"self-check raised {type(e).__name__}: {e}"]
+        raise RuntimeError("enabled IsoExec cuBLASLt provider self-check failed") from e
     finally:
         # The probes are the largest transient allocation this process makes before the model loads
         # (GiB, for a vocabulary-wide head). Hand the blocks back to the driver rather than leaving
@@ -375,12 +369,8 @@ def install_mm_cublaslt() -> bool:
     for reason in dropped:
         print(f"[ISOEXEC-MM-CUBLASLT] SHAPE DROPPED (fail-closed, Triton fallthrough) {reason}", flush=True)
     if not admitted:
-        print(
-            "[ISOEXEC-MM-CUBLASLT] no shape passed the self-check -- provider disabled " "(pure Triton fallthrough).",
-            flush=True,
-        )
-        _DISABLED = True
-        return False
+        raise RuntimeError("enabled IsoExec cuBLASLt provider has no admitted shapes; "
+                           "no shape passed the self-check")
     _ADMITTED, _CENSUS_SITES, _DROPPED = admitted, sites, dropped
 
     # The fallthrough is whatever matmul_persistent is right now (the vendored kernel, or

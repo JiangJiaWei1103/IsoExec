@@ -9,7 +9,7 @@ from isoexec.ops._resolve import refuse, resolution
 
 #: The activations this family implements, as ``name -> impl id``. The names are the ones
 #: ``nn/mlp.py::ACTIVATIONS`` and ``schema``'s ``Mlp.activation`` use.
-ACTIVATIONS: dict[str, str] = {"silu_mul": "eager", "silu": "eager"}
+ACTIVATIONS: dict[str, str] = {"silu_mul": "eager"}
 
 
 def resolve(op: str, *, site: str, activation: str = "silu_mul", **unused: Any):

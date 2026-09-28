@@ -1,4 +1,4 @@
-"""Torch transcriptions of the rope_sm90 v1 rounding recipe, also used as unsupported-shape fallbacks.
+"""Torch transcriptions of the rope_sm90 v1 rounding recipe, for explicitly requested reference execution.
 Separate float64 definitions provide autograd references for backward checks."""
 
 from __future__ import annotations

@@ -390,16 +390,17 @@ def test_empty_and_declined_shapes():
     w = torch.zeros(64, dtype=BF, device=DEV)
     a, b = qk_norm_rope(e, e[:, :1], w, w, pe, tab, 1e-6)
     assert a.shape == (0, 4, 64)
-    # rotary_dim % 4 == 2 and qk head_dim outside {64,128,256}: torch recipe, same function
+    # Unsupported shapes require an explicit reference call; production refuses.
     t6 = build_table(1e4, 6, 100, DEV)
     x = rnd(9, 3, 10)
     p = pos_of(9, 100)
-    assert bitwise_equal(rope(x, None, p, t6)[0], R.rope_recipe(x, p, t6.table))
+    with pytest.raises(ValueError, match="SM90 rope declined"):
+        rope(x, None, p, t6)
     t8 = build_table(1e4, 8, 100, DEV)
     q = rnd(9, 3, 100)
     wq = rnd(100, scale=0.5)
-    y = qk_norm_rope(q, q, wq, wq, p, t8, 1e-6)[0]
-    assert bitwise_equal(y, R.qk_norm_rope_recipe(q, wq, p, t8.table, 1e-6)[0])
+    with pytest.raises(ValueError, match="SM90 qk_norm_rope forward declined"):
+        qk_norm_rope(q, q, wq, wq, p, t8, 1e-6)
     with pytest.raises(ValueError):
         rope(x, None, p.int(), t6)
 

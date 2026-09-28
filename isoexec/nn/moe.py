@@ -298,7 +298,14 @@ class MoE(Component):
         """
         if ep != 1 or etp <= 1:
             return False
-        return _seams.accepts_kw(self.slots.resolved()["combine"].fn, SEAM_OWNER_GROUP)
+        combine = self.slots.resolved()["combine"]
+        owner = _seams.accepts_kw(combine.fn, SEAM_OWNER_GROUP)
+        if self._op_table.mode == "production" and self.placement.side == "engine" and not owner:
+            raise PlacementError(
+                f"{self.site}: production engine ETP requires moe.combine ({combine.impl!r}) "
+                f"to expose the {SEAM_OWNER_GROUP!r} seam for its deferred fc2 reductions"
+            )
+        return owner
 
     def narrow_held(self, placement: Placement, *, site: str) -> int:
         """Keep this rank's contiguous expert range, preserving original global keys and ascending

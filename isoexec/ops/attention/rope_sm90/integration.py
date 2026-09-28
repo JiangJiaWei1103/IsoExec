@@ -64,12 +64,15 @@ def rope_apply(cfg):
 
 def rope_apply_for(constants):
     """Build the RoPE callable from theta, rotary_dim, mrope_section and mrope_interleaved.
-    The config binding and component resolver share this closure."""
+    The config binding and component resolver share this closure. The canonical
+    call accepts ``rotary`` for reference angle preparation; this kernel uses its
+    bound constants and sequence positions directly.
+    """
     from isoexec.ops.attention.rope_sm90.ops import rope
 
     tables = _TableSet()
 
-    def apply(q, k, freqs=None, *, style: str, rotary_dim: int, seq=None, input_pairs: str | None = None):
+    def apply(q, k, freqs=None, *, style: str, rotary_dim: int, seq=None, rotary=None, input_pairs: str | None = None):
         if style != "neox":
             raise ValueError(f"rope_sm90 rope.apply binds rotate-half rows only, got style={style!r}")
         if constants is None or rotary_dim != constants[1]:
@@ -87,8 +90,6 @@ def rope_apply_for(constants):
         return rope(q, k, seq.positions, tab, style=pairs, out_style="neox")
 
     apply.resident_tensors = tables.resident_tensors
-    apply.positions_only = True
-    apply.accepts_interleaved_pairs = True
     return apply
 
 

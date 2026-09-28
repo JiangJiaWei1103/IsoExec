@@ -104,7 +104,7 @@ def test_declare_into_adds_a_modules_flat_declarations():
 
 
 def test_production_registry_is_lint_clean_and_fully_declared():
-    reg = build_registry(strict=True)
+    reg = build_registry()
     assert reg.lint() == []
     for op in reg.ops.values():
         for impl in op.impls.values():
@@ -115,7 +115,7 @@ def test_production_registry_is_lint_clean_and_fully_declared():
 
 
 def test_regions_are_registered_with_their_production_implementations():
-    reg = build_registry(strict=True)
+    reg = build_registry()
     for rid, impl in (
         ("logprobs.head", "eager"),
         ("embed.lookup", "eager"),
@@ -160,7 +160,7 @@ def test_an_op_is_a_name_and_its_impls():
         "op",
         "twin_class",
     }
-    assert "gdn.state" not in build_registry(strict=True).ops
+    assert "gdn.state" not in build_registry().ops
 
 
 def test_a_twin_class_may_not_span_two_op_ids():
@@ -172,4 +172,4 @@ def test_a_twin_class_may_not_span_two_op_ids():
     assert reg.lint() and "spans 2 op ids" in reg.lint()[0]
     one_op = Registry.from_impls([_impl("a", op="mm", twin_class=cls), _impl("b", op="mm", twin_class=cls)])
     assert not one_op.lint()
-    assert not build_registry(strict=True).lint()
+    assert not build_registry().lint()

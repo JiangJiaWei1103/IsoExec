@@ -37,7 +37,10 @@ def _refuse_uninstalled_conv(live) -> None:
     from isoexec.ops._dispatch import ARCH
 
     named = _conv_kernel(ARCH)
-    if named is None or live is named[1]:
+    if named is None:
+        raise RuntimeError("conv.short has no selected production convolution kernel; "
+                           "reference execution requires OpTable(mode='reference')")
+    if live is named[1]:
         return
     package = named[0]
     raise RuntimeError(

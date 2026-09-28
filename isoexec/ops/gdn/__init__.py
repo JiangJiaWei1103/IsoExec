@@ -24,7 +24,6 @@ _SHARED_EXPORTS = {
     "gdn_cpr_min_pages": ("gdn_ops", "gdn_cpr_min_pages"),
     "gdn_cpr_state": ("gdn_cpr_state", None),
     "gdn_native_conv": ("gdn_ops", "gdn_native_conv"),
-    "gdn_native_cpr": ("gdn_ops", "gdn_native_cpr"),
     "gdn_native_kernels_enabled": ("gdn_ops", "gdn_native_kernels_enabled"),
     "gdn_recurrent_state": ("gdn_recurrent_state", None),
     "layer_batched_resync": ("gdn_cpr_state", "layer_batched_resync"),

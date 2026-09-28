@@ -267,15 +267,15 @@ def activate_trainer_flash_attention_impl():
             activate_flash_attention_impl,
             current_flash_attention_impl,
         )
-    except Exception as e:  # pragma: no cover - old torch without the flash-impl API
-        logger.warning("[isoexec] torch flash-attn impl API unavailable, trainer attn may not match engine: %s", e)
-        return None
+    except ImportError as exc:
+        raise RuntimeError("IsoExec trainer attention requires torch's FA3 activation API") from exc
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
-        logger.warning("[isoexec] FA3 requires SM 9.0+; trainer attention will NOT be bitwise == engine")
-        return current_flash_attention_impl()
+        raise RuntimeError("IsoExec trainer FA3 attention requires an SM90 or newer CUDA device")
     if current_flash_attention_impl() != FLASH_IMPL:
         activate_flash_attention_impl(FLASH_IMPL)
     impl = current_flash_attention_impl()
+    if impl != FLASH_IMPL:
+        raise RuntimeError(f"IsoExec trainer attention requires {FLASH_IMPL!r}, but torch selected {impl!r}")
     print(
         f"[ISOEXEC-TRAINER] activated flash-attn impl = {impl} (== engine varlen_backend FA3) "
         f"-> trainer varlen_attn bitwise == engine",

@@ -213,9 +213,9 @@ def test_every_attention_row_of_a_shipped_model_wants_the_same_angles():
 
 
 
-@pytest.mark.parametrize("positions_only", [False, True])
-def test_a_positions_only_rope_binding_is_never_handed_the_per_forward_angles(positions_only, monkeypatch):
-    """A binding that consumes positions directly must not trigger unused angle-table construction."""
+@pytest.mark.parametrize("reference_angles", [False, True])
+def test_the_rope_binding_owns_angle_preparation(reference_angles, monkeypatch):
+    """Both bindings receive one contract; only the reference prepares forward angles."""
     from isoexec.ops import table as _resolve
 
     seen: list[object] = []
@@ -226,13 +226,13 @@ def test_a_positions_only_rope_binding_is_never_handed_the_per_forward_angles(po
         if op != "rope.apply":
             return got
 
-        def rope(q, k, freqs, *, style, rotary_dim, seq=None):
-            seen.append(freqs)
-            return q, k  # the rotation itself is not what this case judges
+        def rope(q, k, freqs, *, style, rotary_dim, seq=None, rotary=None, input_pairs=None):
+            seen.append((freqs, rotary))
+            if reference_angles:
+                return got.fn(q, k, freqs, style=style, rotary_dim=rotary_dim,
+                              seq=seq, rotary=rotary, input_pairs=input_pairs)
+            return q, k
 
-        rope.owns = dict(getattr(got.fn, "owns", {}) or {})
-        if positions_only:
-            rope.positions_only = True
         return dataclasses.replace(got, fn=rope)
 
     monkeypatch.setattr(_resolve.OpTable, "bind", probe)
@@ -241,14 +241,10 @@ def test_a_positions_only_rope_binding_is_never_handed_the_per_forward_angles(po
     with _Counter() as c, torch.no_grad():
         rows(h, seq, {})
 
-    assert seen, "the probe binding was never called; this case resolved something else"
-    assert (seen[0] is None) is positions_only, (
-        f"positions_only={positions_only} but the stage handed the rope binding {type(seen[0]).__name__}"
-    )
-    assert (seq.rope_freqs is None) is positions_only, (
-        "a positions-only binding must leave the context's angle field empty, and an ordinary one must fill it"
-    )
-    assert c.n == (0 if positions_only else 1), f"{c.n} angle tables built for positions_only={positions_only}"
+    assert len(seen) == 2
+    assert all(freqs is None and rotary is not None for freqs, rotary in seen)
+    assert (seq.rope_freqs is not None) is reference_angles
+    assert c.n == int(reference_angles)
 
 
 def test_a_fused_owner_is_handed_this_rows_own_mrope_layout(monkeypatch):
@@ -288,3 +284,53 @@ def test_a_fused_owner_is_handed_this_rows_own_mrope_layout(monkeypatch):
     assert got["spec"].mrope_section == row.mrope_section == (3, 3, 2)
     assert got["spec"].mrope_interleaved is row.mrope_interleaved is True
     assert got["rotary"] is row._rotary, "the stage must hand the kernel this row's own rotary tables"
+
+
+@pytest.mark.parametrize("input_pairs", ["neox", "interleaved"])
+def test_mla_passes_raw_lanes_to_the_production_rope_factory(input_pairs, monkeypatch):
+    """Exercise the shipped factory contract on CPU without building tables or launching kernels."""
+    from isoexec.core.bindings import BoundOp
+    from isoexec.nn import LatentAttention
+    from isoexec.ops.attention.rope_sm90 import integration, ops
+
+    calls = []
+    table = object()
+    monkeypatch.setattr(integration._TableSet, "get", lambda *args: table)
+
+    def rope(q, k, positions, tab, **kwargs):
+        calls.append((q, k, positions, tab, kwargs))
+        return q, k
+
+    monkeypatch.setattr(ops, "rope", rope)
+    mixer = LatentAttention(hidden=16, heads=2, q_lora_rank=8, kv_lora_rank=8,
+                            qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4,
+                            rope_theta=10000, rope_style=input_pairs)
+    fn = integration.rope_apply_for((10000.0, 4, None, False))
+    mixer.slots.rope = BoundOp("rope.apply", integration.ROPE_IMPL, 1, "ops.attention", {}, fn)
+    q = torch.randn(23, 2, 4, requires_grad=True)
+    k = torch.randn(23, 1, 4, requires_grad=True)
+    seq = _sequence()
+    with _Counter() as counter:
+        got_q, got_k = mixer._rotate(q, k, seq)
+    assert got_q is q and got_k is k
+    assert len(calls) == 1
+    seen_q, seen_k, positions, tab, kwargs = calls[0]
+    assert seen_q is q and seen_k is k and positions is seq.positions and tab is table
+    assert kwargs == {"style": input_pairs, "out_style": "neox"}
+    assert counter.n == 0 and seq.rope_freqs is None
+
+
+def test_reference_pair_conversion_preserves_unrotated_lanes():
+    from isoexec.ops.attention.reference import ref_rope_apply
+
+    q, k = torch.randn(23, 2, 8), torch.randn(23, 1, 8)
+    freqs = rope_mod.rotary_freqs(_sequence().positions, 10000.0, 4)
+
+    def gathered(x):
+        return torch.cat((x[..., :4:2], x[..., 1:4:2], x[..., 4:]), dim=-1)
+
+    got = ref_rope_apply(q, k, freqs, style="neox", rotary_dim=4, input_pairs="interleaved")
+    expected = ref_rope_apply(gathered(q), gathered(k), freqs, style="neox", rotary_dim=4)
+    for actual, wanted, source in zip(got, expected, (q, k)):
+        assert torch.equal(actual, wanted)
+        assert torch.equal(actual[..., 4:], source[..., 4:])

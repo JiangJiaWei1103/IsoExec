@@ -19,8 +19,8 @@ def declare_into(reg: Registry, mod) -> Registry:
     return reg
 
 
-def build_registry(*, strict: bool = True) -> Registry:
-    """Build and validate the Registry; ``strict`` raises on a missing family instead of skipping it."""
+def build_registry() -> Registry:
+    """Build and validate the complete registry, refusing missing family declarations."""
     reg = Registry()
     missing = []
     for fam in _FAMILIES:
@@ -32,8 +32,8 @@ def build_registry(*, strict: bool = True) -> Registry:
             missing.append(fam)
             continue
         declare_into(reg, mod)
-    if strict and missing:
-        raise RegistryError(f"strict build: op families missing a spec module: {missing}")
+    if missing:
+        raise RegistryError(f"op families missing a spec module: {missing}")
     problems = reg.lint()
     if problems:
         raise RegistryError("registry declaration lint failed:\n  " + "\n  ".join(problems))

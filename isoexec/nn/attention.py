@@ -15,7 +15,7 @@ from torch import nn
 
 from isoexec.core.bindings import BoundOp
 from isoexec.core.linear import split_columns
-from isoexec.core.rope import ensure_rope_freqs, resolve_rope
+from isoexec.core.rope import resolve_rope
 from isoexec.schema import Attn, Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from isoexec.nn import _seams
 from isoexec.nn.component import Component, PlacementError
@@ -297,16 +297,14 @@ class Attention(Component):
             },
         )
         rotary, rope_fn = self._rotary, rope.fn
-        # A positions-only binding reads seq.positions and ignores precomputed angles; asking for
-        # them anyway would build the per-forward table for a kernel that never looks at it.
-        positions_only = bool(getattr(rope_fn, "positions_only", False))
 
         def stage(q, k, wq, wk, eps, seq):
             if norm_fn is not None:
                 q = norm_fn(q, wq, eps)
                 k = norm_fn(k, wk, eps)
-            angles = None if positions_only else ensure_rope_freqs(seq, rotary)
-            return rope_fn(q, k, angles, style=rotary.style, rotary_dim=rotary.rotary_dim, seq=seq)
+            return rope_fn(
+                q, k, None, style=rotary.style, rotary_dim=rotary.rotary_dim, seq=seq, rotary=rotary
+            )
 
         # Record every operation computed by this fused or composed callable.
         owns = {"rope.apply": rope.impl}

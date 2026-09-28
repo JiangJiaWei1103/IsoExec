@@ -43,11 +43,8 @@ def mm_trainer(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 def mm_impl_id() -> str:
     """The REGISTERED `mm` impl this process actually resolved, read off the installed object."""
-    try:
-        installed = getattr(_mm().matmul_persistent, "_isoexec_cublaslt", False)
-        return "cublaslt_pinned" if installed else "triton_batch_invariant"
-    except Exception:  # pragma: no cover - the vendored module unimportable: nothing was installed
-        return "triton_batch_invariant"
+    installed = getattr(_mm().matmul_persistent, "_isoexec_cublaslt", False)
+    return "cublaslt_pinned" if installed else "triton_batch_invariant"
 
 
 # The latest recorded (provider object, impl ID); later placement supersedes earlier plan-only resolution.
