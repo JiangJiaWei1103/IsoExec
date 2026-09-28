@@ -24,12 +24,6 @@ _SM90 = frozenset({"sm90"})
 
 IMPLS: tuple[ImplSpec, ...] = (
     ImplSpec(
-        op="logprobs.log_softmax",
-        impl_id="aten_reference",
-        version=1,
-        supported_archs=_SM90,
-    ),
-    ImplSpec(
         op="logprobs.head",
         impl_id="eager",
         version=1,

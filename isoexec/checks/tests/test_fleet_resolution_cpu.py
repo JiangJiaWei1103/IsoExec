@@ -233,88 +233,38 @@ SURVEY: tuple[dict, ...] = (
 # reachable.
 INSTALL_DEPENDENT: frozenset[str] = frozenset({"mm:cublaslt_pinned", "mm:triton_batch_invariant"})
 
-# Exact declarations unreachable by placement: ENGINE entries need adapter attachment, LEGACY
-# entries belong to the incumbent oracle, and DEAD entries have no binder.
+# Exact declarations unreachable by placement. Engine bindings and alternative adapters attach
+# outside the model placement survey; the combine counterpart supports runtime EP admission.
 ORPHANS: dict[str, str] = {
-    # ENGINE
     "attention.core.gqa:torch_varlen_fa3_ns1_paged": (
-        "ENGINE: the paged core both engines pin -- runtimes/vllm/bindings.py::PagedAttentionBinding "
-        "and runtimes/sglang/bindings.py::TorchVarlenOverSGLangKV, attached at wrapper.py's attach_core"
+        "ENGINE: runtimes/vllm/bindings.py::PagedAttentionBinding and "
+        "runtimes/sglang/bindings.py::TorchVarlenOverSGLangKV attach the paged core at runtime"
     ),
     "logprobs.lm_head_slice:sampled_rows": (
-        "ENGINE: runtimes/engine_ops.py::SLICE_IMPL, bound by runtimes/engine_surface.py -- the engine "
-        "scores the sampled rows where the trainer retains every row"
+        "ENGINE: runtimes/engine_ops.py::SLICE_IMPL is bound by runtimes/engine_surface.py; "
+        "the engine scores sampled rows while the trainer retains every row"
     ),
-    "collectives.tree_all_reduce:pik_tree": (
-        "LEGACY: on this tier the backward K-reduction is folded into collectives.row_parallel; the "
-        "standalone entry is runtimes/parallel.py::sharded_op_table's"
-    ),
-    "moe.expert_mlp:cuda_wgmma_v1_ep_owner_a2a": (
-        "LEGACY: runtimes/parallel.py::make_expert_parallel still mints this id by concatenation at "
-        "ep>1. nn/moe.py::_install_expert_parallel deliberately does not -- it keeps the base id and "
-        "records ep_movement='owner_a2a' as an input -- so the migrated hosts never produce it"
-    ),
-    # UNGRADUATED
-    "attention.core.mla:sm90_absorbed_segtree": (
-        "UNGRADUATED: NOT dead -- ops/attention/resolve.py::core_mla_impl selects it and the kernel "
-        "has its own passing GPU suite. It is unreached because the fact that selects it, seg_tokens, "
-        "is a max-context no ModelConfig carries (glm4_7_flash/config.py discards "
-        "max_position_embeddings as a capacity fact, not model numerics). Graduating it means giving "
-        "the model folder that constant AND pinning ISOEXEC_MLA_SM90_PROFILE, whose default "
-        "(--ftz=true) contradicts the schedule mla_sm90/spec.py documents (--ftz=false)"
-    ),
-    # DEAD
     "attention.core.gqa:vllm_flash_ns1": (
-        "DEAD: no binder. vLLM pins torch_varlen_fa3_ns1_paged; this id appears only in "
-        "ops/attention/spec.py and in a GPU script pytest does not collect"
+        "ALTERNATIVE: retained vLLM attention proof counterpart, qualified by "
+        "ops/attention/tests/varlen_vllm_flash_ns1_gpu.py; current wrappers use the paged core"
     ),
     "attention.core.gqa:sgl_fa3_kvcache_ns1": (
-        "DEAD: runtimes/sglang/bindings.py::SGLangFA3Binding declares it, but wrapper.py instantiates "
-        "TorchVarlenOverSGLangKV (or the MLA binding) and never this class"
+        "ALTERNATIVE: runtimes/sglang/bindings.py::SGLangFA3Binding remains available; "
+        "the current wrapper selects TorchVarlenOverSGLangKV or MLA instead"
     ),
     "moe.combine:pik_leaf_tree_ep_owner_fold": (
-        "DEAD: both tiers now keep the base id at ep>1 (nn/moe.py::EP_FOLD is an input; "
-        "runtimes/parallel.py::make_ep_combine keeps base.impl_id), so nothing mints it"
+        "PROOF: runtimes/parallel.py::combine_twin_members reads moe.combine.korder_fp32 "
+        "for EP admission. This historical fold is its proof counterpart; current placements "
+        "keep pik_leaf_tree and record owner movement separately"
     ),
-    "moe.route_score:sigmoid_fp32_gemm": (
-        "DEAD: ops/moe/resolve.py returns SCORE_IMPL unconditionally, so even the sigmoid routing "
-        "scores through deterministic_fp32_gemm"
-    ),
-    "conv.short:causal_conv1d_fn": (
-        "DEAD on a qualified arch: the literal lives in runtimes/eager/host.py and conv_sm90's bind "
-        "retags it to sm90_cuda_v1 on sm90, which is the only accelerator row there is"
-    ),
-    "conv.short:causal_conv1d_update": "DEAD: no binder reports it; the engine reports conv.short as sm90_cuda_v1",
-    "conv.short:elementwise_shifted_sum": "DEAD: no binder anywhere",
-    "gdn.core:native_fused_sigmoid": (
-        "DEAD on a qualified arch: a superseded host-table literal, retagged to cuda_recurrence_v1 by "
-        "gdn_sm90's bind (checks/engagement.py keeps it only for historical witnesses)"
-    ),
-    "gdn.gating:native_fused_sigmoid": "DEAD: as above (owned by the gdn.core id of the same name)",
-    "gdn.l2norm:native_fused_sigmoid": "DEAD: as above (owned by the gdn.core id of the same name)",
-    "logprobs.log_softmax:aten_reference": (
-        "DEAD on a qualified arch: a host-table literal retagged by logprobs_sm90's bind; the resolver "
-        "reads the id off the selected package and sm90 is the only row"
-    ),
-    "norms.gated_out:eager": "DEAD on a qualified arch: a host-table literal retagged by norms_sm90's bind",
-    "norms.mla:eager_torch_rms": "DEAD on a qualified arch: as above, for the latent norm",
-    "norms.qk:eager_zero_centered": (
-        "DEAD on a qualified arch: ops/norms/resolve.py reaches QK_EAGER_IMPL only when the rope seam "
-        "ships no fused kernel, and the one arch row with a norms package is sm90, which ships one"
-    ),
-    "norms.rms.final:eager_zero_centered": "DEAD on a qualified arch: a host-table literal retagged by norms_sm90's bind",
-    "norms.rms.final:eager_torch_rms": "DEAD on a qualified arch: as above",
-    "norms.rms.pre_attn:eager_zero_centered": "DEAD on a qualified arch: as above",
-    "norms.rms.pre_attn:eager_torch_rms": "DEAD on a qualified arch: as above",
-    "norms.rms.pre_mlp:eager_zero_centered": "DEAD on a qualified arch: as above",
-    "norms.rms.pre_mlp:eager_torch_rms": "DEAD on a qualified arch: as above",
-    "rope.apply:eager": (
-        "DEAD on a qualified arch: ops/attention/resolve.py::_rope reaches ROPE_EAGER_IMPL only when "
-        "the rope seam selects no package, which on a non-accelerator arch routes to ops/reference.py"
+    "attention.core.mla:sm90_absorbed_segtree": (
+        "UNGRADUATED: ops/attention/resolve.py::core_mla_impl selects this tested alternative "
+        "when seg_tokens is present. models/glm4_7_flash/component_config.py does not carry "
+        "that capacity fact, so the fleet selects fa3_absorbed_ns1"
     ),
 }
 
-ORPHAN_KINDS = ("ENGINE", "LEGACY", "DEAD", "UNGRADUATED")
+ORPHAN_KINDS = ("ENGINE", "ALTERNATIVE", "PROOF", "UNGRADUATED")
 
 
 @pytest.fixture(autouse=True)
@@ -389,9 +339,8 @@ def test_the_declared_impls_no_placement_reaches_are_exactly_the_orphan_list():
 def test_every_orphan_says_which_kind_it_is():
     """The reasons are the deliverable, so their SHAPE is checked too.
 
-    An ``ENGINE`` entry is reachable in production and a ``DEAD`` one is not; an entry whose reason
-    began with neither would be an orphan nobody had classified, which is the state this list exists
-    to replace.
+    Reasons distinguish runtime attachment, retained alternatives, proof dependencies and
+    ungraduated model configuration. Every remaining declaration needs one of these reasons.
     """
     unclassified = sorted(pair for pair, why in ORPHANS.items() if not why.startswith(ORPHAN_KINDS))
     assert not unclassified

@@ -276,10 +276,7 @@ class SM90Backend(Backend):
                 h.update(p.name.encode())
                 h.update(p.read_bytes())
         ident["fwd_bwd_source_digest"] = h.hexdigest()[:16]
-        from isoexec.ops.attention.mla_sm90.ops import _takes_prompt_lens
-
-        ident["fwd_signature"] = ("transitional (prompt_lens passed as zeros)" if _takes_prompt_lens(self._fwd)
-                                  else "role-free")
+        ident["fwd_signature"] = "role-free"
         return ident
 
     def overrides(self) -> list:

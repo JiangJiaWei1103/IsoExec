@@ -111,21 +111,21 @@ def test_production_registry_is_lint_clean_and_fully_declared():
             assert impl.op == op.name
             assert not impl.twin_class or impl.twin_class in TWIN_PROOFS
     # The digest compares the log-softmax implementation actually bound by each host.
-    assert set(reg.get_op("logprobs.log_softmax").impls) == {"aten_reference", "sm90_online_leaf8_v1"}
+    assert set(reg.get_op("logprobs.log_softmax").impls) == {"sm90_online_leaf8_v1"}
 
 
-def test_new_schema3_regions_are_registered_with_eager_references():
+def test_regions_are_registered_with_their_production_implementations():
     reg = build_registry(strict=True)
     for rid, impl in (
         ("logprobs.head", "eager"),
         ("embed.lookup", "eager"),
-        ("norms.qk", "eager_zero_centered"),
+        ("norms.qk", "sm90_qk_norm_rope_v1"),
         ("attention.gate", "eager_swish"),
         ("residual.add.attn", "eager"),
         ("residual.add.mlp", "eager"),
         ("moe.shared_expert", "eager"),
     ):
-        # Reference implementations must remain registered and bindable.
+        # Production implementations must remain registered and bindable.
         assert impl in reg.get_op(rid).impls
     # The head's fp32 boundary and the core's bf16 cache are the KERNELS' -- implied by
     # (op, impl_id, version) and written once beside them -- so neither op declares an input.

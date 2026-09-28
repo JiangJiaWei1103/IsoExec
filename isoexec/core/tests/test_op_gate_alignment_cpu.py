@@ -34,10 +34,6 @@ UNTESTED_CLAIMS: dict[tuple[str, str, str], str] = {
         "named by nn/tests/test_moe_seams_cpu.py, runtimes/tests/test_ep_combine_class_cpu.py and "
         "checks/tests/test_fleet_resolution_cpu.py"
     ),
-    ("moe", "moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"): (
-        "named by nn/tests/test_moe_seams_cpu.py, checks/tests/test_engagement_cpu.py and "
-        "checks/tests/test_fleet_resolution_cpu.py"
-    ),
     ("moe", "moe.route_mechanics", "deterministic_sorted_topk"): (
         "named by nn/tests/test_accelerator_resolution_cpu.py and "
         "checks/tests/test_fleet_resolution_cpu.py"

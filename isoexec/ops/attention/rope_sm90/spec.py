@@ -1,5 +1,5 @@
-"""Import-light declarations for eager RoPE, SM90 table RoPE and fused q/k norm/RoPE.
-Eager uses operand-dtype cos/sin with three bf16 rounds; SM90 uses device-double tables rounded to fp32,
+"""Import-light declarations for SM90 table RoPE and fused q/k norm/RoPE.
+SM90 uses device-double tables rounded to fp32,
 fp32 rotation and one narrowing, with a balanced fp32 norm reduction in the fused variant.
 These recipes have no twin claim; a rounding change requires a version bump."""
 
@@ -27,7 +27,6 @@ HAZARDS = (
 )
 
 IMPLS: tuple[ImplSpec, ...] = (
-    ImplSpec(op="rope.apply", impl_id="eager", version=1, supported_archs=_SM90),
     # The table recipe takes nothing: its cos/sin source and rotation order are the recipe itself,
     # identified by the version, not a schedule the host may choose between.
     ImplSpec(op="rope.apply", impl_id=ROPE_IMPL, version=RECIPE_VERSION, supported_archs=_SM90),

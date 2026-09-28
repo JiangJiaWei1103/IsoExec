@@ -49,11 +49,11 @@ def _refuse_uninstalled_conv(live) -> None:
     )
 
 
-def gdn_core_native_cpr(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size: int) -> torch.Tensor:
+def gdn_core_native_cpr(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens) -> torch.Tensor:
     """Delegate the trainer recurrence and input-layout contract to the GDN family."""
     from isoexec.ops.gdn import gdn_core
 
-    return gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size)
+    return gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens)
 
 
 __all__ = ["conv_short_native", "gdn_core_native_cpr"]

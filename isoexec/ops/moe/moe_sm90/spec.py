@@ -1,5 +1,5 @@
 """Import-light declarations for SM90 experts, routing and combination.
-Twin classes cover WGMMA/EP experts, sorted-topk/O2 routing and fixed-order/EP combination;
+Twin classes cover sorted-topk/O2 routing and fixed-order/EP combination;
 leaf plan, leaf dtype and activation are the expert region's inputs."""
 
 
@@ -28,12 +28,6 @@ IMPLS: tuple[ImplSpec, ...] = (
         supported_archs=_SM90,
     ),
     ImplSpec(
-        op="moe.route_score",
-        impl_id="sigmoid_fp32_gemm",
-        version=1,
-        supported_archs=_SM90,
-    ),
-    ImplSpec(
         op="moe.route_mechanics",
         impl_id="deterministic_sorted_topk",
         version=1,
@@ -56,15 +50,6 @@ IMPLS: tuple[ImplSpec, ...] = (
         version=1,
         supported_archs=_SM90,
         inputs=dict(_EXPERT_INPUTS),
-        twin_class="moe.expert_mlp.sm90_wgmma_v1",
-    ),
-    ImplSpec(
-        op="moe.expert_mlp",
-        impl_id="cuda_wgmma_v1_ep_owner_a2a",
-        version=1,
-        supported_archs=_SM90,
-        inputs=dict(_EXPERT_INPUTS),
-        twin_class="moe.expert_mlp.sm90_wgmma_v1",
     ),
     ImplSpec(
         op="moe.combine",

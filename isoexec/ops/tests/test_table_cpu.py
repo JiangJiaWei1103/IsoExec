@@ -16,6 +16,36 @@ def test_production_does_not_fall_back_to_reference(monkeypatch):
     assert OpTable(mode="reference").bind("mm", site="lm.head").provider == "ops.reference"
 
 
+@pytest.mark.parametrize(
+    ("op", "facts"),
+    (
+        ("rope.apply", {"style": "neox", "rotary_dim": 64, "theta": 10000}),
+        ("norms.qk", {"convention": "rms_zero_centered"}),
+    ),
+)
+def test_family_resolvers_refuse_missing_rope_provider(monkeypatch, op, facts):
+    from isoexec.ops._resolve import ResolutionError, resolve
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    selected = _dispatch.selected
+    monkeypatch.setattr(_dispatch, "selected", lambda family: None if family == "rope" else selected(family))
+    with pytest.raises(ResolutionError, match="reference"):
+        resolve(op, site="lm.attn", **facts)
+    assert OpTable(mode="reference").bind(op, site="lm.attn", facts=facts).provider == "ops.reference"
+
+
+@pytest.mark.parametrize("missing", ("qk_norm_rope", "QK_IMPL"))
+def test_qk_norm_refuses_incomplete_fused_provider(monkeypatch, missing):
+    from isoexec.ops.attention.rope_sm90 import integration
+    from isoexec.ops.norms.resolve import resolve
+    from isoexec.ops._resolve import ResolutionError
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    monkeypatch.delattr(integration, missing)
+    with pytest.raises(ResolutionError, match="no fused q/k norm"):
+        resolve("norms.qk", site="lm.attn", convention="rms_zero_centered")
+
+
 def test_build_context_is_immutable_and_refuses_architecture_drift(monkeypatch):
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
     table = OpTable()

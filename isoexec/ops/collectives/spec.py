@@ -32,19 +32,12 @@ SP_GATHER_BACKWARD = "own_chunk_no_reduction"
 SP_SEAM_VERSION = 1
 
 _SM90 = frozenset({"sm90"})
-#: The leaf-tree plan both collectives ops take from their caller. `leaves` is config
+#: The leaf-tree plan row-parallel implementations take from their caller. `leaves` is config
 #: (ISOEXEC_PIK_LEAVES on the bridge path, `Placement.leaves` on the unified one); `leaf_dtype` is
 #: the wire dtype.
 _TREE_INPUTS = {"leaves": ANY, "leaf_dtype": OneOf("bf16", "fp32")}
 
 IMPLS: tuple[ImplSpec, ...] = (
-    ImplSpec(
-        op="collectives.tree_all_reduce",
-        impl_id="pik_tree",
-        version=1,
-        supported_archs=_SM90,
-        inputs=dict(_TREE_INPUTS),
-    ),
     # Declare all-reduce and SP reduce-scatter as equivalent layouts of the same fixed-tree result.
     ImplSpec(
         op="collectives.row_parallel",

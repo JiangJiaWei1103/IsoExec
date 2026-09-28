@@ -6,6 +6,7 @@ tree.
 from __future__ import annotations
 
 from isoexec.tests.incumbent.bindings import OpBinding, OpTable
+from isoexec.tests.incumbent.gdn_contract import legacy_core
 from isoexec.runtimes.trainer_installs import pik_leaves
 # Import arithmetic from its owning families; this module only assembles the oracle table.
 from isoexec.ops.attention.attention_gate import attention_gate_sigmoid, attention_gate_swish
@@ -79,7 +80,7 @@ def trainer_op_table(cfg: ModelConfig) -> OpTable:
         # GDN owns normalization and gating; convolution stays separate. The handshake
         # fingerprints the active FLA autotune pins.
         "gdn.core": OpBinding(
-            gdn_core_native_cpr,
+            legacy_core(gdn_core_native_cpr, check_reference_chunk=True),
             "native_fused_sigmoid",
             owns={"gdn.l2norm": "native_fused_sigmoid", "gdn.gating": "native_fused_sigmoid"},
         ),

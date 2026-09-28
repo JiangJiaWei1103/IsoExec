@@ -41,7 +41,7 @@ __all__ = list(_EXPORTS)
 __all__ += ["build_state_pool", "gdn_core", "refuse_incompatible_flags"]
 
 
-def gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size):
+def gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens):
     """Packed GDN core with the selected provider, or the existing reference composition."""
     import torch
 
@@ -50,8 +50,6 @@ def gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size):
     if selected("gdn") is not None:
         return backend_module("gdn", "").gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens.to(torch.int32))
     reference = backend_module("gdn", "gdn_ops", reference=True)
-    if int(reference.fla_chunk_size()) != int(chunk_size):
-        raise ValueError(f"GDN.chunk_size {chunk_size} != the kernel's pinned chunk {reference.fla_chunk_size()}")
     hv, hk = v.shape[1], q.shape[1]
     rep = hv // hk
     if rep > 1:

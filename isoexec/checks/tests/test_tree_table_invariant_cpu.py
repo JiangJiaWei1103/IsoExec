@@ -218,11 +218,11 @@ def test_an_owned_impl_the_registry_lacks_refuses_and_names_the_site():
     core = mixer.slots.resolved()["core"]
     # Use kernel provenance: undeclared reference implementations are intentionally admitted.
     owned = {
-        "gdn.core": "native_fused_sigmoid",
-        "gdn.gating": "native_fused_sigmoid",
+        "gdn.core": "cuda_recurrence_v1",
+        "gdn.gating": "cuda_recurrence_v1",
         "gdn.l2norm": "no_such_l2",
     }
-    mixer.slots.core = dataclasses.replace(core, impl="native_fused_sigmoid", version=1, provider="ops.gdn_sm90", owns=owned)
+    mixer.slots.core = dataclasses.replace(core, impl="cuda_recurrence_v1", version=1, provider="ops.gdn_sm90", owns=owned)
     with pytest.raises(UnregisteredImpl) as exc:
         execution_view(records_from_tree(model), build_registry())
     assert "lm.layers.0.mixer" in str(exc.value) and "no_such_l2" in str(exc.value)

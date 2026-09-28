@@ -111,7 +111,7 @@ def _trainer_forward(d):
 
     q, k, v, a, b, A_log, dt_bias, cu = d
     assert _dispatch.selected("gdn") == "gdn.gdn_sm90"
-    return gdn_core_native_cpr(q, k, v, a, b, A_log, dt_bias, cu, C)
+    return gdn_core_native_cpr(q, k, v, a, b, A_log, dt_bias, cu)
 
 
 def _trainer_state(d):

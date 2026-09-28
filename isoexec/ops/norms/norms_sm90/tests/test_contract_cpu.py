@@ -18,17 +18,16 @@ def test_declarations():
         "norms.rms.pre_mlp",
         "norms.rms.final",
         "norms.mla",
-        "norms.qk",
         "norms.gated_out",
     }
     SM90 = {RMS_IMPL, GATED_IMPL}
     for op in reg.ops.values():
         for impl in op.impls.values():
             assert impl.supported_archs == frozenset({"sm90"})
-            if impl.impl_id in SM90:
-                assert impl.version == RECIPE_VERSION
-                # a class of one: recipe v1 reproduces no other impl's bits, so it claims no twin
-                assert not impl.twin_class
+            assert impl.impl_id in SM90
+            assert impl.version == RECIPE_VERSION
+            # Recipe v1 reproduces no other implementation's bits.
+            assert not impl.twin_class
 
 
 def test_the_recipe_version_has_one_definition():
@@ -40,9 +39,9 @@ def test_the_recipe_version_has_one_definition():
 
 def test_the_mla_norm_is_declared_here():
     """``norms.mla`` is ``norms.rms`` at latent width -- eps and gamma convention, a norm's facts --
-    so both impls are declared with the norms, not with the attention rows that bind them."""
+    so its implementation is declared with the norms."""
     reg = Registry.from_impls(IMPLS)
-    assert list(reg.ops["norms.mla"].impls) == ["eager_torch_rms", RMS_IMPL]
+    assert list(reg.ops["norms.mla"].impls) == [RMS_IMPL]
 
 
 def test_recipe_widths():

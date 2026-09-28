@@ -10,7 +10,7 @@ class OpFamily:
     placement_owned: bool = False
 
 
-# Declaration order keeps the standalone q/k norm before attention's fused recipe.
+# Stable family order shared by registry assembly and reference selection.
 FAMILIES = (
     OpFamily("mm", ("mm",)),
     OpFamily("norms", ("norms",)),

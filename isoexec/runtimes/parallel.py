@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import os
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
@@ -903,21 +902,6 @@ def load_weights(
         "unloaded_mtp_zero_filled": len(unloaded_mtp),
         "dialect": dialect.name,
     }
-
-
-# The placement-derived collectives are built in ``ops/collectives`` and imported at the top of
-# this module; ``sharded_op_table`` below is what installs them.
-
-
-def _accepts_kw(fn, name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    p = params.get(name)
-    if p is not None and p.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-        return True
-    return any(q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values())
 
 
 def expert_data_parallel_degree(tp: int, dp: int, ep: int) -> int:

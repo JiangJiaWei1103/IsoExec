@@ -4,6 +4,7 @@ ModelConfig and Placement without reading component trees.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, Mapping
 
 import torch
@@ -31,10 +32,21 @@ from isoexec.runtimes.parallel import (
     SEAM_ROW_PARALLEL,
     ExpertParallel,
     ShardError,
-    _accepts_kw,
     expert_parallel,
 )
 from isoexec.schema import Placement
+
+
+def _accepts_kw(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    p = params.get(name)
+    if p is not None and p.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+        return True
+    return any(q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values())
+
 
 
 def _with_seam(binding: OpBinding, op_id: str, **kw) -> OpBinding:

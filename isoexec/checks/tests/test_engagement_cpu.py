@@ -25,18 +25,14 @@ def test_every_census_entry_names_a_registered_op_and_impl():
 
 def test_the_decliners_are_all_covered_or_explained():
     """One entry per impl that can serve a call and decline it silently (design 00 section 2.8) --
-    and a WRITTEN reason for each of the plan's eight that has no usable counter."""
+    with a reason for each active implementation that has no usable counter."""
     assert set(eng.CENSUS) == {
         # The SM90 log-softmax adapters decline (unsupported vocabulary or layout -> None, caller keeps
         # the incumbent), so they owe an engagement proof.
         ("logprobs.log_softmax", "sm90_online_leaf8_v1"),
         ("moe.route_mechanics", "fused_o2"),
-        # The two SM90 expert impls (plain and the trainer's EP>1 all-to-all wrapper) share one
-        # counter: they are the same kernel, and moe_sm90 switches internal paths per geometry.
+        # All placements keep the base expert ID; its counter covers internal geometry paths.
         ("moe.expert_mlp", "cuda_wgmma_v1"),
-        ("moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"),
-        ("collectives.tree_all_reduce", "pik_tree"),
-        ("gdn.core", "native_fused_sigmoid"),
         ("gdn.core", "cuda_recurrence_v1"),
         ("mm", "cublaslt_pinned"),
     }
@@ -69,17 +65,14 @@ def test_an_op_this_config_never_reaches_owes_nothing():
     assert counts["moe.expert_mlp:cuda_wgmma_v1"]["owed"] is False
 
 
-def test_a_topology_conditional_entry_owes_nothing_at_degree_one():
-    """An ACROSS-rank reduction bound at TP=1 has nothing to reduce across; refusing it refused
-    every single-GPU gate (measured 2026-09-07, gate_vllm_engine tiny and endurance)."""
-    assert not eng.owes_engagement("collectives.tree_all_reduce", "pik_tree", {"tp": 1})
-    assert eng.owes_engagement("collectives.tree_all_reduce", "pik_tree", {"tp": 4})
-    assert eng.owes_engagement("logprobs.log_softmax", "sm90_online_leaf8_v1", {"tp": 1})
+def test_current_census_entries_require_engagement_at_every_degree():
+    for op, impl in eng.CENSUS:
+        for tp in (1, 4):
+            assert eng.owes_engagement(op, impl, {"tp": tp})
 
 
 def test_the_row_parallel_leaf_tree_is_not_topology_conditional():
     """The row-parallel leaf reduction runs at TP=1 and still requires a serve."""
-    assert ("collectives.row_parallel", "pik_tree") not in eng.TOPOLOGY_CONDITIONAL
     assert eng.owes_engagement("collectives.row_parallel", "pik_tree", {"tp": 1})
     assert eng.owes_engagement("collectives.row_parallel", "pik_tree", {"tp": 8})
 

@@ -29,34 +29,20 @@ HAZARDS = (
 )
 
 RMS_STAGES = ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final")
-_ZC = {"convention": OneOf("rms_zero_centered")}
 _GATED = {"convention": OneOf("gated_rms_zero_centered")}
 
 IMPLS: tuple[ImplSpec, ...] = (
-    # One declaration for all three RMS stages: they are the same function at three points in the
-    # layer, and a stage whose declaration drifted from its siblings would be a second rounding
-    # schedule hiding behind one recipe version.
+    # The SM90 recipe serves either caller-supplied gamma convention at all RMS stages.
     *(
-        impl
-        for stage in RMS_STAGES
-        for impl in (
-            ImplSpec(op=stage, impl_id="eager_zero_centered", version=1, supported_archs=_SM90, inputs=dict(_ZC)),
-            # The plain-gamma form. A DIFFERENT function from the zero-centred one, so a class of
-            # one: nothing is proved bitwise-equal to it and nothing may be substituted for it.
-            ImplSpec(op=stage, impl_id="eager_torch_rms", version=1, supported_archs=_SM90),
-            # The SM90 recipe serves either gamma convention; the caller supplies which one runs.
-            ImplSpec(
-                op=stage,
-                impl_id=RMS_IMPL,
-                version=RECIPE_VERSION,
-                supported_archs=_SM90,
-                inputs={"convention": OneOf("rms", "rms_zero_centered")},
-            ),
+        ImplSpec(
+            op=stage,
+            impl_id=RMS_IMPL,
+            version=RECIPE_VERSION,
+            supported_archs=_SM90,
+            inputs={"convention": OneOf("rms", "rms_zero_centered")},
         )
+        for stage in RMS_STAGES
     ),
-    # The q/k eager reference. `rope_sm90` contributes the fused norm+rope impl to this same op.
-    ImplSpec(op="norms.qk", impl_id="eager_zero_centered", version=1, supported_archs=_SM90, inputs=dict(_ZC)),
-    ImplSpec(op="norms.gated_out", impl_id="eager", version=1, supported_archs=_SM90, inputs=dict(_GATED)),
     ImplSpec(
         op="norms.gated_out",
         impl_id=GATED_IMPL,
@@ -64,15 +50,7 @@ IMPLS: tuple[ImplSpec, ...] = (
         supported_archs=_SM90,
         inputs=dict(_GATED),
     ),
-    # The MLA latent norm: the eager reference the trainer binds, then the SM90 recipe, which runs
-    # it at the plain-gamma convention only.
-    ImplSpec(
-        op="norms.mla",
-        impl_id="eager_torch_rms",
-        version=1,
-        supported_archs=_SM90,
-        inputs={"convention": OneOf("rms")},
-    ),
+    # The MLA latent norm uses plain gamma.
     ImplSpec(
         op="norms.mla",
         impl_id=RMS_IMPL,

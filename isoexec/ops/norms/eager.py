@@ -1,4 +1,4 @@
-"""Production eager RMS, q/k and gated norms used when no fused recipe is selected."""
+"""Eager RMS, q/k and gated norm expressions retained for incumbent comparison fixtures."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ def rms_zero_centered(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Ten
 
 
 def rms_plain(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    """The registered plain-gamma torch RMSNorm convention."""
+    """The plain-gamma torch RMSNorm expression used by incumbent fixtures."""
     return F.rms_norm(x, (x.shape[-1],), w, eps)
 
 

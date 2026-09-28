@@ -78,12 +78,15 @@ def test_the_reference_experts_at_ep_two_cannot_digest_equal_to_an_sm90_peer():
     """The same control for the other EP-wrapped stage. It was already correct -- the id was derived
     from the base rather than spelled -- and it is pinned so that the two stages cannot part again.
     """
+    from isoexec.tests.incumbent.registry import oracle_registry
+
+    registry = oracle_registry()
     records = records_from_tree(_placed(ep=2, shared=False))
     reference = next(r for r in records if r.op == "moe.expert_mlp")
-    mine = per_op_digests([reference])["moe.expert_mlp"]
+    mine = per_op_digests([reference], registry)["moe.expert_mlp"]
     for impl in ("cuda_wgmma_v1_ep_owner_a2a", "cuda_wgmma_v1"):
         peer = Record(reference.site, "moe.expert_mlp", impl, 1, "ops.moe", dict(reference.inputs))
-        assert mine != per_op_digests([peer])["moe.expert_mlp"]
+        assert mine != per_op_digests([peer], registry)["moe.expert_mlp"]
 
 
 

@@ -30,16 +30,6 @@ def _sm90_experts() -> dict:
     return {"served": counts["forward"], **counts}
 
 
-def _pik_transport() -> dict:
-    from isoexec.ops.collectives.pik_tp_invariant import pik_transport_status
-
-    status = pik_transport_status()
-    # `transport_counts` reports per-transport call counts; any of them is a serve, and which one
-    # ran is latency, not bits (the tree is the same tree). "state" is a label, not a count.
-    served = sum(v for k, v in status.items() if k != "state" and isinstance(v, int))
-    return {"served": served, "transport": status.get("state"), "detail": status}
-
-
 def _gdn_core() -> dict:
     """Combine trainer-entry and engine-state counters; the BV=64 relaunch counter alone does not
     cover every geometry.
@@ -72,9 +62,6 @@ CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("logprobs.log_softmax", "sm90_online_leaf8_v1"): _logprobs_sm90,
     ("moe.route_mechanics", "fused_o2"): _router_o2,
     ("moe.expert_mlp", "cuda_wgmma_v1"): _sm90_experts,
-    ("moe.expert_mlp", "cuda_wgmma_v1_ep_owner_a2a"): _sm90_experts,
-    ("collectives.tree_all_reduce", "pik_tree"): _pik_transport,
-    ("gdn.core", "native_fused_sigmoid"): _gdn_core,
     ("gdn.core", "cuda_recurrence_v1"): _gdn_core,
     ("mm", "cublaslt_pinned"): _cublaslt,
 }
@@ -90,14 +77,8 @@ NOT_CENSUSED: Mapping[tuple[str, str], str] = {
     ),
     ("collectives.row_parallel", "pik_tree"): (
         "the leaf-tree GEMM runs on every forward at every TP, including 1, and pik exposes no "
-        "served counter for it; _pik_transport counts the all-reduce, which is a different question"
+        "served counter for it; transport counts measure communication, not the local reduction"
     ),
-}
-
-# Tree all-reduce requires serves only above TP=1. Row-parallel leaf reductions run at TP=1 and
-# must not receive this exemption.
-TOPOLOGY_CONDITIONAL: Mapping[tuple[str, str], str] = {
-    ("collectives.tree_all_reduce", "pik_tree"): "tp",
 }
 
 
@@ -107,17 +88,9 @@ def owes_engagement(
     degrees: Mapping[str, int] | None,
     reached: Collection[str] | None = None,
 ) -> bool:
-    """Require engagement only for reached operations whose topology-conditional communication axis
-    exceeds one.
-    """
-    if reached is not None and op_id not in reached:
-        return False
-    axis = TOPOLOGY_CONDITIONAL.get((op_id, impl_id))
-    if axis is None:
-        return True
-    if degrees is None:
-        return True
-    return int(degrees.get(axis, 1)) > 1
+    """Require engagement for reached operations; current kernels also run at degree one."""
+    del impl_id, degrees
+    return reached is None or op_id in reached
 
 
 def bound_impls(source: Sequence[Any]) -> list[tuple[str, str]]:
@@ -174,7 +147,6 @@ def check_engagement(
 __all__ = [
     "CENSUS",
     "NOT_CENSUSED",
-    "TOPOLOGY_CONDITIONAL",
     "baseline",
     "bound_impls",
     "check_engagement",

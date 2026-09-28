@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from isoexec.ops._resolve import provider_of, refuse, resolution
+from isoexec.ops._resolve import integration, kernel_package, provider_of, refuse, resolution
 
 #: Output-gate kinds and their registered implementations.
 GATES: dict[str, tuple[str, str]] = {
@@ -27,23 +27,10 @@ def core_mla_impl(seg_tokens: int | None) -> str:
     None selects FA3; a segment span selects the tree recipe and changes its rounding schedule."""
     return CORE_MLA_FA3_IMPL if seg_tokens is None else CORE_MLA_SEGTREE_IMPL
 
-#: The rope seam's legacy arm: the eager rotation ``ops/attention/rope.py`` states, under the impl
-#: id ``rope_sm90/spec.py`` declares for it. Reached when the live arch selects no rope package.
-ROPE_EAGER_IMPL = "eager"
-
 
 def _rope(site: str, *, style, rotary_dim, theta, mrope_section, mrope_interleaved, qk_norm):
-    """``rope.apply``: the arch's table kernel, or the eager rotation on an arch with no rope seam."""
-    from isoexec.ops._dispatch import selected
-
-    package = selected("rope")
-    if package is None:
-        from isoexec.ops.attention.rope import rope_apply_eager
-
-        return resolution("rope.apply", ROPE_EAGER_IMPL, rope_apply_eager, provider="ops.attention", site=site)
-
-    from isoexec.ops._resolve import integration
-
+    """Resolve the selected architecture's standalone rotation kernel."""
+    package = kernel_package("rope", op="rope.apply", site=site)
     integ = integration(package)
     if qk_norm is not None and getattr(integ, "qk_norm_rope", None) is not None:
         raise refuse(
@@ -100,7 +87,7 @@ def resolve(
 
             return resolution(op, impl, mla_core_absorbed, provider="ops.attention", site=site)
         if type(seg_tokens) is not int or seg_tokens <= 0 or seg_tokens % 128:
-        # Reject invalid spans before recording them in the execution digest.
+            # Reject invalid spans before recording them in the execution digest.
             raise refuse(op, site=site, asked={"seg_tokens": seg_tokens},
                          on_offer="a positive multiple of 128",
                          why="seg_tokens is the span the SEG-tree merges over, not a capacity knob.")
@@ -119,8 +106,6 @@ def resolve(
         return resolution(op, impl, getattr(attention_gate, symbol), provider="ops.attention", site=site)
 
     if op == "rope.apply":
-        # The seam row is `rope`, and `_dispatch.selected` -- which `_rope` calls -- refuses a
-        # package whose own declarations do not list this arch before it names one.
         return _rope(site, style=style, rotary_dim=rotary_dim, theta=theta, mrope_section=mrope_section,
                      mrope_interleaved=mrope_interleaved, qk_norm=qk_norm)
 
@@ -130,4 +115,4 @@ def resolve(
 
 
 __all__ = ["CORE_GQA_IMPL", "CORE_MLA_FA3_IMPL", "CORE_MLA_SEGTREE_IMPL", "GATES",
-           "ROPE_EAGER_IMPL", "core_mla_impl", "resolve"]
+           "core_mla_impl", "resolve"]

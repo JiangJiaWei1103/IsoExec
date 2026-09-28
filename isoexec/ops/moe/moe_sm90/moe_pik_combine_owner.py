@@ -1879,7 +1879,7 @@ def engine_combine_owner(eager_fn):
             raise RuntimeError(
                 "[ISOEXEC-MOE] owner combine was handed half a seam: "
                 f"owner_group={'set' if owner_group is not None else 'None'}, routed.layout={routed.layout!r}, "
-                f"shared={type(shared).__name__}. runtimes/parallel.sharded_op_table wires the group, the deferred "
+                f"shared={type(shared).__name__}. nn.MoE placement wires the group, the deferred "
                 "expert rows and the deferred shared expert together; refusing rather than reducing twice or never"
             )
         return _engine_owner_dispatch(routed, shared, owner_group, eager_fn)

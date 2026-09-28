@@ -126,6 +126,5 @@ op `y` 2.8e-3, op grads 3.7e-3.
 ## Attribution
 
 Every outcome records `witness.kernel_identity`: the forward `profile_digest()`, a digest of the fwd/bwd sources,
-and whether the forward still has the retired `prompt_lens` signature (`ops.kernel_fwd` passes zeros to such a
-kernel, which selects the segmented program for every row). A run whose outcomes carry more than one identity was
+and the role-free forward signature. A run whose outcomes carry more than one identity was
 taken while the kernels were being edited and is not evidence.

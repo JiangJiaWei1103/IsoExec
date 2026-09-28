@@ -13,7 +13,4 @@ if TYPE_CHECKING:  # never executed: it names what the lazy ``__getattr__`` belo
 __all__ = ("IMPLS",)
 
 
-# Scan first, then conv: `conv.short` lists the vendored varlen form the twin class is written
-# against before the SM90 recipe that replaces it. Flat declarations merge whatever the order, so
-# this fixes presentation, not correctness.
 __getattr__ = family_impls(__name__, "gdn", "conv")

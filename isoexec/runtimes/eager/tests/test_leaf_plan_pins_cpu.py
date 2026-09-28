@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 
 from isoexec.tests.incumbent.checks import per_op_digests
+from isoexec.tests.incumbent.registry import oracle_registry
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.tests.incumbent.trainer_table import trainer_op_table
 from isoexec.runtimes.trainer_installs import PIK_LEAVES, pik_leaves
@@ -43,12 +44,13 @@ def test_the_default_environment_leaves_every_leaf_pin_where_it_was(monkeypatch)
 
 def test_a_changed_leaf_count_moves_the_recorded_input(monkeypatch):
     """The lie, as a test: G=16 arithmetic must not be declared as G=8."""
-    base = per_op_digests(_table(monkeypatch, None))
+    registry = oracle_registry()
+    base = per_op_digests(_table(monkeypatch, None), registry)
     table = _table(monkeypatch, "16")
     assert pik_leaves() == 16
     for op in LEAF_PLAN_OPS:
         assert table[op].pins["leaves"] == 16, f"{op} still declares the default while G=16 executes"
-    moved = per_op_digests(table)
+    moved = per_op_digests(table, registry)
     for op in ("collectives.row_parallel", "moe.expert_mlp"):
         assert moved[op] != base[op], f"{op}: a different reduction tree produced the same digest"
 

@@ -26,9 +26,9 @@ def test_registers_impls_on_existing_ops():
         assert fused_rope.version == 1 and not fused_rope.twin_class and not fused_rope.inputs
         assert set(qk.inputs) == {"convention"} and "rms_zero_centered" in qk.inputs["convention"]
         assert not rope.inputs
-        # norms' eager reference survives the join: both packages' impls live on the one op.
-        assert set(reg.get_op("norms.qk").impls) == {"eager_zero_centered", spec.QK_IMPL}
-        assert set(reg.get_op("rope.apply").impls) == {"eager", spec.ROPE_IMPL, spec.QK_IMPL}
+        # Fused q/k normalization is declared by the rope package alone.
+        assert set(reg.get_op("norms.qk").impls) == {spec.QK_IMPL}
+        assert set(reg.get_op("rope.apply").impls) == {spec.ROPE_IMPL, spec.QK_IMPL}
         assert not reg.lint()
 
 
@@ -62,11 +62,11 @@ def test_the_trainer_table_absorbs_the_rotation_into_the_qk_norm(model, monkeypa
     # The fixture's 32-wide gated norm has no sm90 kernel, so norms stays on the reference impls.
     monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, "sm90", None)
     from isoexec.tests.incumbent.checks import check_inputs, execution_view
-    from isoexec.core.registry_build import build_registry
+    from isoexec.tests.incumbent.registry import oracle_registry
     from isoexec.models.qwen3_5_35b_a3b.config import tiny_configs
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
     cfg = tiny_configs()[model]
-    reg = build_registry()
+    reg = oracle_registry()
     trainer = trainer_op_table(cfg)
     check_inputs(trainer, reg)
     assert "rope.apply" not in trainer and trainer["norms.qk"].impl_id == spec.QK_IMPL

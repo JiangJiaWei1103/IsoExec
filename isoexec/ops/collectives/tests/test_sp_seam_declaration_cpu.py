@@ -27,7 +27,6 @@ def test_the_family_declares_the_two_sequence_parallel_seams_and_nothing_else_ne
     """
     reg = Registry.from_impls(spec.IMPLS)
     assert set(reg.ops) == {
-        "collectives.tree_all_reduce",
         "collectives.row_parallel",
         "collectives.tp_copy",
         "collectives.all_gather",

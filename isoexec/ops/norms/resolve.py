@@ -14,15 +14,8 @@ RMS_CONVENTIONS: tuple[str, ...] = ("rms", "rms_zero_centered")
 MLA_CONVENTIONS: tuple[str, ...] = ("rms",)
 GATED_CONVENTIONS: tuple[str, ...] = ("gated_rms_zero_centered",)
 
-#: The convention the fused q/k-norm-plus-rope kernel serves, and the one the eager q/k norm does.
-#: The fused recipe refuses a row whose q/k norm is not zero-centred and nothing else
-#: on this arch states a plain-gamma q/k norm, so asking for one refuses rather than falling back.
+# The selected fused q/k norm supports zero-centered gamma only.
 QK_CONVENTIONS: tuple[str, ...] = ("rms_zero_centered",)
-
-#: The eager torch q/k norm, for an arch whose rope seam ships no fused kernel. Its impl id is
-#: ``ops/norms/norms_sm90/spec.py``'s, and its callable is ``ops/norms/eager.py``'s -- the same pair
-#: ``runtimes/eager/host.py`` binds before the rope seam retags it.
-QK_EAGER_IMPL = "eager_zero_centered"
 
 
 def _supported_width(package: str, width: int, *, op: str, site: str, recipe: str) -> None:
@@ -87,23 +80,17 @@ def resolve(op: str, *, site: str, convention: str | None = None, width: int | N
     if unused:
         raise refuse(op, site=site, asked=unused, on_offer=("convention", "width"),
                      why="the norms resolver selects on the gamma convention and the normalized width.")
-    # The fused q/k-norm-plus-rope kernel is the ROPE seam's, so it is asked for before this
-    # family's own package is named: an arch whose rope seam ships the fused recipe serves
-    # ``norms.qk`` out of it whatever the norms seam selects.
     if op == "norms.qk":
         fused = _fused_qk(site, convention=convention)
         if fused is not None:
             return fused
+        raise refuse(
+            op, site=site, asked={"convention": convention}, on_offer=(),
+            why="The selected architecture has no fused q/k norm; reference execution requires OpTable(mode='reference').",
+        )
 
     package = kernel_package("norms", op=op, site=site)
     integ = integration(package)
-
-    if op == "norms.qk":
-        if convention not in QK_CONVENTIONS:
-            raise refuse(op, site=site, asked={"convention": convention}, on_offer=QK_CONVENTIONS)
-        from isoexec.ops.norms.eager import rms_zero_centered
-
-        return resolution(op, QK_EAGER_IMPL, rms_zero_centered, provider=provider_of(package), site=site)
 
     if op in RMS_STAGES or op == "norms.mla":
         admitted = RMS_CONVENTIONS if op in RMS_STAGES else MLA_CONVENTIONS
@@ -137,7 +124,6 @@ __all__ = [
     "GATED_CONVENTIONS",
     "MLA_CONVENTIONS",
     "QK_CONVENTIONS",
-    "QK_EAGER_IMPL",
     "RMS_CONVENTIONS",
     "RMS_STAGES",
     "resolve",

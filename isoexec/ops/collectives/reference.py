@@ -13,8 +13,8 @@ if TYPE_CHECKING:  # the plan is DUCK-TYPED at runtime -- ops/reference.py impor
     from isoexec.ops.reference import ReferencePlan
 
 
-#: The leaf plan :func:`reference_bindings` states when its caller names no other -- the production
-#: contract (``runtimes/eager/host.py::PIK_LEAVES``, i.e. ``ISOEXEC_PIK_LEAVES``'s default) with the
+#: The leaf plan :func:`bindings` states when its caller names no other -- the production
+#: contract (``runtimes/trainer_installs.py::PIK_LEAVES``, i.e. ``ISOEXEC_PIK_LEAVES``'s default) with the
 #: bf16 wire every shipped ``Placement`` carries.
 REF_LEAVES = 8
 

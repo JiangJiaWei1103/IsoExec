@@ -9,7 +9,7 @@ from isoexec.tests.incumbent.checks import (
     execution_digest,
     execution_view,
 )
-from isoexec.core.registry_build import build_registry
+from isoexec.tests.incumbent.registry import oracle_registry
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.models.qwen3_5_35b_a3b.config import (
     precision_for,
@@ -27,7 +27,7 @@ def _no_sm90_norm(monkeypatch):
 @pytest.mark.parametrize("model", ["tiny_moe", "tiny_dense"])
 def test_the_trainer_table_folds_to_a_view_the_registry_answers_for(model):
     cfg = tiny_configs()[model]
-    registry = build_registry()
+    registry = oracle_registry()
     trainer = trainer_op_table(cfg)
     check_inputs(trainer, registry)
     assert trainer.op_ids(), "the trainer table binds no ops; there is nothing to digest"
@@ -44,7 +44,7 @@ def test_the_trainer_binds_the_convolution_as_a_stage_of_its_own():
     assert "conv.short" in trainer
     assert trainer["moe.expert_mlp"].impl_id == "cuda_wgmma_v1"
     assert trainer["logprobs.lm_head_slice"].impl_id == "identity"
-    registry = build_registry()
+    registry = oracle_registry()
     view = execution_view(trainer, registry)
     conv_impl = trainer["conv.short"].impl_id
     expected = f"conv.short:{conv_impl}" if conv_impl == "sm90_cuda_v1" else "gdn.cpr"

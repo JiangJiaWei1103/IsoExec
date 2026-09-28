@@ -152,8 +152,7 @@ def case_rope(table, tree, row: Attn):
 
 
 def case_gdn_core(table, tree, key_heads, value_heads, head_dim):
-    """Compare GDN recurrence with explicit and default chunk sizes. The component passes None to
-    use the kernel’s own chunk size.
+    """Compare the legacy oracle chunk argument with the component’s kernel-owned chunk size.
     """
     T = CU[-1]
     q = rand(T, key_heads, head_dim)

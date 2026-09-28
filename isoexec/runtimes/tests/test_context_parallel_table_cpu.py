@@ -54,14 +54,14 @@ def test_the_table_keeps_the_attention_binding_and_gains_the_registered_gather()
 
 def test_the_gather_is_registered_and_placement_scoped():
     from isoexec.tests.incumbent.checks import PLACEMENT_SCOPED, execution_digest, execution_view
-    from isoexec.core.registry_build import build_registry
+    from isoexec.tests.incumbent.registry import oracle_registry
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
     assert CP_GATHER in PLACEMENT_SCOPED
     cfg = _cfg((ATTN, Mlp(intermediate_size=16)))
     table = trainer_op_table(cfg)
     placement = _placement()
     sharded = incumbent_table.sharded_op_table(table, placement, incumbent_shard.validate_placement(placement, table))
-    registry = build_registry()
+    registry = oracle_registry()
     assert "all_gather_unzigzag_fwd_sum_rs_bwd" in set(registry.get_op("collectives.cp_gather").impls)
     # Compare numerical execution settings after resolving placement-specific bindings.
     assert CP_GATHER not in execution_view(sharded, registry)

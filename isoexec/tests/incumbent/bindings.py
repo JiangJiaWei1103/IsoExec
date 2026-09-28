@@ -76,9 +76,9 @@ class OpTable:
 
     def describe(self) -> dict[str, dict[str, Any]]:
         """Describe the binding and its registered equivalence class; no digest inputs change."""
-        from isoexec.core.registry_build import build_registry
+        from isoexec.tests.incumbent.registry import oracle_registry
 
-        registry = build_registry(strict=True)
+        registry = oracle_registry()
         out = {}
         for op_id, binding in sorted(self._entries.items()):
             spec = registry.get_op(op_id).impls.get(binding.impl_id) if registry.has_op(op_id) else None
@@ -118,11 +118,18 @@ __all__ = [
 def reference_table(*, conventions=None, leaves=None, leaf_dtype=None, selectors=None):
     """Adapt production reference bindings to the independent incumbent's flat table."""
     from isoexec.ops.reference import ReferencePlan, reference_bindings
+    from isoexec.tests.incumbent.gdn_contract import legacy_core
 
     bound = reference_bindings(ReferencePlan(dict(conventions or {}), leaves, leaf_dtype, dict(selectors or {})))
+
     return OpTable(
         {
-            op: OpBinding(b.fn, b.impl, owns={k: v for k, v in b.owns.items() if k != op}, pins=dict(b.inputs))
+            op: OpBinding(
+                legacy_core(b.fn) if op == "gdn.core" else b.fn,
+                b.impl,
+                owns={k: v for k, v in b.owns.items() if k != op},
+                pins=dict(b.inputs),
+            )
             for op, b in bound.items()
         }
     )

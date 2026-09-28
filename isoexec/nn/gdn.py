@@ -253,23 +253,11 @@ class GDN(Component):
         resolved = self.bind_op(op, site=f"{site}.core")
         # Read complete fusion ownership from this bound callable, including its own op.
         owns = dict(resolved.owns) or {op: resolved.impl}
-        stage = self._core_stage(resolved.fn)
         self._refuse_unowned_stages(owns)
         # No inputs: every operand of the delta rule is a tensor the forward hands it, and the one
         # scalar it has -- the chunk length -- is the kernel's pin. An empty record is the statement.
-        self.slots.core = BoundOp(resolved.op, resolved.impl, resolved.version, resolved.provider, {}, stage, owns=owns)
+        self.slots.core = BoundOp(resolved.op, resolved.impl, resolved.version, resolved.provider, {}, resolved.fn, owns=owns)
         self._settle_conv(site, owns)
-
-    @staticmethod
-    def _core_stage(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
-        """Adapt the core call without a model-side chunk length. Pass ``None`` for the legacy
-        argument; chunk size is a kernel pin.
-        """
-
-        def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens):
-            return fn(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, None)
-
-        return core
 
     def _refuse_unowned_stages(self, owns: Mapping[str, str]) -> None:
         missing = [op for op in CORE_FUSED_OPS if op not in owns]

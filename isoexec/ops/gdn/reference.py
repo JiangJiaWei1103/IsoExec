@@ -35,10 +35,9 @@ def ref_gdn_l2norm(q, k):
     return n(q), n(k)
 
 
-def ref_gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size: int) -> torch.Tensor:
+def ref_gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens) -> torch.Tensor:
     """Recurrent gated delta rule in fp32 (l2norm + gating in-kernel, like the fused impl):
     S_t = S_{t-1} * exp(g_t); delta = beta_t * (v_t - k_t S_{t-1}exp(g_t)); S_t += k_t^T delta; o_t = q_t S_t."""
-    del chunk_size
     T, hk, dk = q.shape
     hv, dv = v.shape[1], v.shape[2]
     rep = hv // hk

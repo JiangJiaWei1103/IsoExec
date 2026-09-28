@@ -123,39 +123,18 @@ def _unabsorb_fwd(o_latent, w_uv, out=None):
     return y
 
 
-def _takes_prompt_lens(fn) -> bool:
-    import inspect
-
-    try:
-        return "prompt_lens" in inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-
-
 def kernel_fwd(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale, seg_tokens, max_seqlen_q, **kw):
-    """Call ``fwd.mla_sm90_fwd`` with the role-free contract.
-
-    Transitional shim: a forward built against the retired role contract still takes ``prompt_lens``; passing
-    zeros puts every row on the segmented program, which IS the role-free program. Remove once no such
-    kernel exists.
-    """
+    """Call ``fwd.mla_sm90_fwd`` with the role-free contract."""
     from isoexec.ops.attention.mla_sm90.fwd import mla_sm90_fwd
 
-    if _takes_prompt_lens(mla_sm90_fwd):
-        zeros = torch.zeros_like(seqused_k, dtype=torch.int32)
-        return mla_sm90_fwd(q, kv_cache, block_table, cu_seqlens_q, seqused_k, zeros, softmax_scale, seg_tokens,
-                            max_seqlen_q, **kw)
     return mla_sm90_fwd(q, kv_cache, block_table, cu_seqlens_q, seqused_k, softmax_scale, seg_tokens, max_seqlen_q,
                         **kw)
 
 
 def kernel_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, **kw):
-    """``fwd.mla_sm90_plan`` under the role-free contract (same transitional shim as :func:`kernel_fwd`)."""
+    """Call ``fwd.mla_sm90_plan`` with the role-free contract."""
     from isoexec.ops.attention.mla_sm90.fwd import mla_sm90_plan
 
-    if _takes_prompt_lens(mla_sm90_plan):
-        zeros = torch.zeros_like(seqused_k, dtype=torch.int32)
-        return mla_sm90_plan(cu_seqlens_q, seqused_k, zeros, seg_tokens, h_q, max_seqlen_q, **kw)
     return mla_sm90_plan(cu_seqlens_q, seqused_k, seg_tokens, h_q, max_seqlen_q, **kw)
 
 

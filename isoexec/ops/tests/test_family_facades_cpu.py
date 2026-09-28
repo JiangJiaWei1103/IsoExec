@@ -140,7 +140,7 @@ def test_gdn_state_pool_matches_selected_arithmetic(monkeypatch, arch, expected)
     assert calls == [(expected, {"max_num_seqs": 4, "on_alloc": allocator})]
 
 
-def test_reference_gdn_core_keeps_chunk_check_and_head_expansion(monkeypatch):
+def test_reference_gdn_core_uses_kernel_chunk_and_expands_heads(monkeypatch):
     from isoexec.ops import gdn
 
     monkeypatch.setattr(_dispatch, "ARCH", "cpu")
@@ -156,13 +156,18 @@ def test_reference_gdn_core_keeps_chunk_check_and_head_expansion(monkeypatch):
     v = torch.ones(3, 2, 2)
     gate = torch.ones(3, 2)
     cu = torch.tensor([0, 3], dtype=torch.int64)
-    assert torch.equal(gdn.gdn_core(q, q, v, gate, gate, None, None, cu, 64), v)
+    assert torch.equal(gdn.gdn_core(q, q, v, gate, gate, None, None, cu), v)
     args, kwargs = calls[0]
     assert args[0].shape == (1, 3, 2, 2)
     assert kwargs["cu_seqlens"].dtype == torch.int32
+    from isoexec.tests.incumbent.gdn_contract import legacy_core
+
+    legacy = legacy_core(gdn.gdn_core, check_reference_chunk=True)
+    for chunk in (64, None):
+        assert torch.equal(legacy(q, q, v, gate, gate, None, None, cu, chunk), v)
     with pytest.raises(ValueError, match="pinned chunk"):
-        gdn.gdn_core(q, q, v, gate, gate, None, None, cu, 32)
-    assert len(calls) == 1
+        legacy(q, q, v, gate, gate, None, None, cu, 32)
+    assert len(calls) == 3
     assert gdn.refuse_incompatible_flags() is None
 
 
