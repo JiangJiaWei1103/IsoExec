@@ -56,6 +56,7 @@ oracle (`reference.gdn_reference`, `reference.materialize`) use tolerances, neve
 | Gradients agree with FLA's own chunked forward+backward (max abs diff ≤ 5e-2 · max abs FLA), with and without saved states | `test_backward_gpu.py::test_backward_agrees_with_fla_chunk` |
 | The trainer forward's saves (qn, kn, rstd, v, A, w, h, v_new) are FLA's forward intermediates within bf16 rounding (rel-L2 ≤ 1e-2), in FLA's layouts and chunk order | `test_backward_gpu.py::test_trainer_saves_are_flas_intermediates` |
 | Forward bits do not depend on grad mode | `test_backward_gpu.py::test_forward_bits_do_not_depend_on_grad_mode` |
+| The default trainer forward omits w, h and v_new while preserving output bits and the remaining saved tensors | `test_backward_gpu.py::test_trainer_default_omits_recomputable_states` |
 | HW fact: mma.sync m16n8k16 bf16 is placement invariant (row/column permutation, isolation among zeros) | `test_mma_facts_gpu.py::test_mma_placement_invariance` |
 | HW fact: +0-coefficient k-terms contribute nothing for any finite other operand (mma.sync; ffma for partial sums ≠ −0) | `test_mma_facts_gpu.py::test_masked_operand_invariance` |
 | HW fact: skipping a k16 step whose B column is all +0 leaves the accumulator bit-identical (A normal/1e30/1e-38/denormal/−0; seeds random/+0/−0) | `test_mma_facts_gpu.py::test_zero_column_k16_step_can_be_skipped` |

@@ -79,7 +79,8 @@ def test_trainer_family_wrapper_passes_host_boundaries(monkeypatch):
 
 
 @pytest.mark.parametrize("grad", [False, True])
-def test_autograd_core_preserves_host_metadata_in_forward_and_backward(monkeypatch, grad):
+@pytest.mark.parametrize("save_states", [None, False, True], ids=["default", "recompute", "save"])
+def test_autograd_core_preserves_host_metadata_in_forward_and_backward(monkeypatch, grad, save_states):
     cu_cpu = torch.tensor([0, 2], dtype=torch.int32)
     leaves = [torch.ones(shape, requires_grad=grad) for shape in
               [(2, 1, 1)] * 3 + [(2, 1)] * 2 + [(1,)] * 2]
@@ -89,7 +90,8 @@ def test_autograd_core_preserves_host_metadata_in_forward_and_backward(monkeypat
         seen.append(("prefill", cu_seqlens_cpu))
         return args[0].clone()
 
-    def trainer(*args, save_states=True, cu_seqlens_cpu=None):
+    def trainer(*args, save_states, cu_seqlens_cpu=None):
+        assert save_states is expected_save_states
         seen.append(("trainer", cu_seqlens_cpu))
         return args[0].clone(), {"saved": args[0]}
 
@@ -100,7 +102,9 @@ def test_autograd_core_preserves_host_metadata_in_forward_and_backward(monkeypat
     monkeypatch.setattr(integration.ops, "prefill", prefill)
     monkeypatch.setattr(integration.ops, "trainer_forward", trainer)
     monkeypatch.setattr(integration, "_fla_grads", backward)
-    out = integration.gdn_cpr_sm90_core(*leaves, cu_cpu, cu_seqlens_cpu=cu_cpu)
+    expected_save_states = False if save_states is None else save_states
+    kwargs = {} if save_states is None else {"save_states": save_states}
+    out = integration.gdn_cpr_sm90_core(*leaves, cu_cpu, cu_seqlens_cpu=cu_cpu, **kwargs)
     if grad:
         assert len(torch.autograd.grad(out.sum(), leaves)) == 7
     assert [phase for phase, _ in seen] == (["trainer", "backward"] if grad else ["prefill"])

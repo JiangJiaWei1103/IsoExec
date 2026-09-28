@@ -385,9 +385,8 @@ def prefill(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, state=None, slot_in=No
     return out
 
 
-def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=True, cu_seqlens_cpu=None):
-    """The trainer forward (stateless ``prefill``, same output bits) that also writes what FLA's chunked
-    backward reads, in FLA's layouts, so the backward recomputes nothing of the forward (integration.py).
+def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=False, cu_seqlens_cpu=None):
+    """Stateless prefill with backward intermediates in FLA's layouts; output bits match ``prefill``.
 
     Returns ``(out, saved)``; ``saved`` holds ``qn``, ``kn`` [T, hk, 128] bf16 (l2-normalized, ``qn``
     without the attention scale), ``q_rstd``, ``k_rstd`` [T, hk] fp32 (inverse norms), ``v`` [T, hv, 128]
@@ -395,7 +394,7 @@ def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=Tr
     [T, hv, 128] bf16, ``h`` [NT, hv, 128, 128] bf16 (``S^`` at each chunk start, value-major = FLA's
     ``state_v_first``; the sequences' chunks back to back, NT allocated as ``T // 64 + N``) and ``v_new``
     [T, hv, 128] bf16 (the deltas). ``u`` is not saved: the backward does not read it.
-    ``save_states=False`` leaves out ``w``, ``h`` and ``v_new`` (empty tensors) and the backward recomputes
+    The default ``save_states=False`` leaves out ``w``, ``h`` and ``v_new`` (empty tensors); backward recomputes
     them from what is kept; that keeps about 40% of the full saves' memory at hk = 4, hv = 8.
     """
     _check_inputs(q, k, v, a, b)

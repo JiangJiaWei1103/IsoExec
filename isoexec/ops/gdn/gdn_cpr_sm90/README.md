@@ -93,14 +93,12 @@ is not claimed. Against a float64 reference of the same mathematical function, t
 outputs and boundary state within max-rel 1.5e-2 and rel-L2 1e-2. The state is fp32 and rounded
 when used as a bf16 tensor-core operand.
 
-The trainer backward (`integration.py`) is FLA's chunked backward kernels fed **this forward's own
-intermediates**: the trainer forward (`ops.trainer_forward`, the same output bits as the stateless
-prefill) also writes, in FLA's layouts, the normalized q/k and their inverse norms, contiguous v, the WY
-inverse `A = X`, `w`, the chunk states `h = S^` (value-major, FLA's `state_v_first`) and `v_new` = the
-deltas. The backward then runs only FLA's backward kernels (`dv_local`, `dhu`, `dqkwg`,
-`prepare_wy_repr_bwd`, the gate/beta backward) -- no l2norm, kkt/solve, w/u or state recurrence -- with
-the dq/dk group sums over each key head's value heads and the l2norm backward fused into one pass of
-this family (`csrc/backward.cu`). FLA's kernels are loaded through `fla_backward.py`, which checks the
+The trainer backward (`integration.py`) uses FLA's chunked kernels. By default, the trainer forward
+retains normalized q/k, their inverse norms, contiguous v and the WY inverse `A`; backward reconstructs
+`w, u, h, v_new`. With `save_states=True`, forward also retains `w`, chunk states `h` (value-major,
+FLA's `state_v_first`) and deltas `v_new`, avoiding their reconstruction. Both modes fuse the dq/dk
+group sums and l2norm backward into one pass (`csrc/backward.cu`), and preserve the stateless prefill's
+forward bits. FLA's kernels are loaded through `fla_backward.py`, which checks the
 names, argument lists and stage keywords it relies on and names what moved when an FLA checkout differs.
 The gradients are those of the same function, not FLA's bits; the tests require, against a float64
 reference, rel-L2 <= 1e-2 (<= 5e-2 for `dA_log`, `ddt_bias`) and rel-max <= 5e-2; against FLA's own
@@ -112,14 +110,14 @@ token at hk/hv per rank: full saves = `qn, kn` 2x256 hk + rstd 8 hk + `v, w, v_n
 + `h` 32 KB hv per chunk; `save_states=False` and FLA keep q/k/v/A (+ FLA's gates). Qwen3.5-35B-A3B,
 30 GDN layers of 40, trainer TP4 (hk 4, hv 8):
 
-| T per microbatch | full saves / layer | lean / layer | FLA / layer | full, 30 layers | lean (= FLA), 30 layers | extra over FLA |
+| T per microbatch | full saves / layer | lean / layer | FLA / layer | full, 30 layers | lean, 30 layers | extra over FLA |
 |---|---|---|---|---|---|---|
 | 8192 | 110 MB | 42 MB | 43 MB | 3.3 GB | 1.3 GB | +2.0 GB |
 | 20480 | 274 MB | 106 MB | 107 MB | 8.2 GB | 3.2 GB | +5.0 GB |
 
-Full saves are the default;
-`gdn_cpr_sm90_core(..., save_states=False)` is the choice when the extra GBs per microbatch are not
-available. With per-layer activation recompute the difference is live for one layer only.
+`save_states=False` is the default, including calls through `isoexec.nn`. Passing `save_states=True`
+directly to `gdn_cpr_sm90_core` trades more retained memory for less backward recomputation.
+With per-layer activation recompute, the extra retained states are live during the replayed layer's backward.
 
 ## Design
 

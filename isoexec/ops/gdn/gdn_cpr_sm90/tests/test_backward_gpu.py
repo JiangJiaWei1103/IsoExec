@@ -19,13 +19,14 @@ pytestmark = SM90
 NAMES = ("q", "k", "v", "a", "b", "A_log", "dt_bias")
 
 
-@pytest.mark.parametrize("save_states", [True, False])
+@pytest.mark.parametrize("save_states", [None, True, False], ids=["default", "save", "recompute"])
 @pytest.mark.parametrize("lanes,hk,hv", [([37, 70], 2, 4), ([200, 1, 129, 64], 2, 6)])
 def test_backward_matches_float64_reference(lanes, hk, hv, save_states):
     d = make(lanes, hk, hv, seed=31)
     leaves = [d[n].detach().clone().requires_grad_(True) for n in NAMES]
     do = (torch.randn(sum(lanes), hv, 128, device=DEV) * 0.01).to(BF)
-    o = gdn_cpr_sm90_core(*leaves, d["cut"], save_states=save_states)
+    kwargs = {} if save_states is None else {"save_states": save_states}
+    o = gdn_cpr_sm90_core(*leaves, d["cut"], **kwargs)
     grads = torch.autograd.grad(o, leaves, do)
     assert all(g is not None for g in grads), "every differentiable input must receive a gradient"
     for g, t in zip(grads, leaves):
@@ -80,6 +81,21 @@ def test_forward_bits_do_not_depend_on_grad_mode():
     assert bitwise_equal(o0, o1.detach())
 
 
+def test_trainer_default_omits_recomputable_states():
+    from isoexec.ops.gdn.gdn_cpr_sm90 import ops
+
+    data = make([37, 70], 2, 4, seed=35)
+    args = [data[name] for name in NAMES] + [data["cut"]]
+    output, saved = ops.trainer_forward(*args)
+    full_output, full_saved = ops.trainer_forward(*args, save_states=True)
+    assert bitwise_equal(output, full_output)
+    for name in ("w", "h", "v_new"):
+        assert saved[name].numel() == 0
+        assert full_saved[name].numel() > 0
+    for name in ("qn", "kn", "q_rstd", "k_rstd", "v", "A"):
+        assert bitwise_equal(saved[name], full_saved[name]), name
+
+
 @pytest.mark.parametrize("hk,hv", [(2, 4), (2, 6)])
 def test_trainer_saves_are_flas_intermediates(hk, hv):
     """What the trainer forward saves for the backward is, layout and meaning, what FLA's own forward
@@ -99,7 +115,8 @@ def test_trainer_saves_are_flas_intermediates(hk, hv):
 
     lanes = [130, 1, 64, 257]
     d = make(lanes, hk, hv, seed=34)
-    _, saved = ops.trainer_forward(d["q"], d["k"], d["v"], d["a"], d["b"], d["A_log"], d["dt_bias"], d["cut"])
+    _, saved = ops.trainer_forward(d["q"], d["k"], d["v"], d["a"], d["b"], d["A_log"], d["dt_bias"], d["cut"],
+                                   save_states=True)
     cu = d["cut"].long()
     q4, k4, v4, a4, b4 = (d[n].unsqueeze(0).contiguous() for n in ("q", "k", "v", "a", "b"))
     qn, q_rstd = ns["l2norm_fwd"](q4)

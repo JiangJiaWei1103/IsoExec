@@ -1,22 +1,7 @@
-"""Trainer binding: the deterministic CPR forward with FLA's fused chunked backward.
+"""Deterministic CPR forward with FLA's chunked backward and fused Q/K gradient reduction.
 
-The forward is ``ops.trainer_forward`` -- bitwise the stateless ``ops.prefill`` every engine site
-evaluates (README "Numerical contract") -- which also writes what FLA's chunked backward reads, in FLA's
-layouts: the normalized q/k with their inverse norms, contiguous v, the WY inverse A, w, the chunk
-states h (``S^``, value-major = FLA's ``state_v_first``) and v_new (the deltas). The backward is FLA's
-chunked backward kernels (``chunk_gated_delta_rule_bwd`` without its forward recompute: no l2norm,
-kkt/solve, w/u or state recurrence runs in it; its dqkwg and WY-backward kernels launched without their
-per-value-head group sums), then one pass of this family (``csrc/backward.cu``) for those group sums and
-the l2norm backward, and FLA's gate and beta-sigmoid backward. The
-backward has no determinism requirement; its gradients are those of the same mathematical function fed
-the forward's own intermediates, and agree with a float64 reference to the tolerance the tests assert.
-``save_states=False`` keeps only q/k/v/A (about 40% of the memory) and recomputes w, u (FLA's
-``recompute_w_u_fwd``) and h, v_new (FLA's ``chunk_gated_delta_rule_fwd_h``) in the backward.
-
-Gradients are returned for q, k, v, a, b, A_log and dt_bias; the trainer never passes an initial state.
-
-FLA's internals are reached in one module, ``fla_backward.py``, which checks them against the revision
-this backward was written for.
+Backward recomputes chunk states by default; ``save_states=True`` retains them instead.
+Gradient correctness is tolerance-based; backward determinism is not required.
 """
 
 from __future__ import annotations
@@ -88,13 +73,12 @@ class _Core(torch.autograd.Function):
         return (*[gr.to(dt) for gr, dt in zip(g, ctx.dtypes)], None, None, None)
 
 
-def gdn_cpr_sm90_core(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, max_seqlen=None, save_states=True,
+def gdn_cpr_sm90_core(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, max_seqlen=None, save_states=False,
                        cu_seqlens_cpu=None):
     """Trainer forward (packed varlen, zero initial state) with gradients. Returns [T, hv, 128] bf16.
 
-    ``max_seqlen`` is accepted for caller compatibility and is not needed. ``save_states`` (default)
-    keeps the forward's w, u, chunk states and deltas for the backward; False trades that memory for
-    FLA's recompute of them.
+    ``max_seqlen`` is accepted for caller compatibility and is not needed. By default, backward
+    recomputes w, u, chunk states and deltas; ``save_states=True`` retains w, h and v_new instead.
     ``cu_seqlens_cpu`` carries the trainer's once-per-batch host boundaries through forward and
     backward, enabling measured prefill plans without a per-layer device-to-host copy.
     """

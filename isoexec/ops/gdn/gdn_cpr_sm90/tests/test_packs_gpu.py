@@ -151,7 +151,8 @@ def test_prefill_modes_agree(mode, other_mode):
     for m in ("two_pass", other_mode):
         with G._prefill_mode(m):
             if mode == "trainer":
-                runs[m] = G.trainer_forward(d["q"], d["k"], d["v"], d["a"], d["b"], d["A_log"], d["dt_bias"], d["cut"])
+                runs[m] = G.trainer_forward(d["q"], d["k"], d["v"], d["a"], d["b"], d["A_log"], d["dt_bias"], d["cut"],
+                                             save_states=True)
                 continue
             st = fresh(2 * n + 1, hv)
             if mode == "continue":
@@ -190,7 +191,7 @@ def test_fused_many_sequences_with_slowly_decaying_state():
     runs = {}
     for mode in ("two_pass", "fused", "prepared"):
         with G._prefill_mode(mode):
-            runs[mode] = G.trainer_forward(*args, cu_seqlens_cpu=torch.tensor(d["cu"]))
+            runs[mode] = G.trainer_forward(*args, save_states=True, cu_seqlens_cpu=torch.tensor(d["cu"]))
     o2, s2 = runs["two_pass"]
     nt = sum((length + 63) // 64 for length in lanes)
     for mode in ("fused", "prepared"):
@@ -223,8 +224,8 @@ def test_full_chunk_specialization_matches_general_and_decode():
     reference = None
     for mode in ("two_pass", "fused", "prepared"):
         with G._prefill_mode(mode):
-            general, general_saves = G.trainer_forward(*args)
-            whole, whole_saves = G.trainer_forward(*args, cu_seqlens_cpu=host_cu)
+            general, general_saves = G.trainer_forward(*args, save_states=True)
+            whole, whole_saves = G.trainer_forward(*args, save_states=True, cu_seqlens_cpu=host_cu)
         assert bitwise_equal(general, whole), mode
         for name in general_saves:
             a, b = general_saves[name], whole_saves[name]
