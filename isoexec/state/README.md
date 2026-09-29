@@ -44,11 +44,14 @@ into the shared types before state inference starts requiring it.
 semantic constructor kwargs. They accept no live model or module metadata,
 support only `tp=1`, and are not wired into existing wrappers in this PR.
 
-`isoexec.model.binding.bind_stateful_op()` resolves the exact
-`StateRef.module_path`, verifies the live module's `stateful_op_id`, and calls
-its explicit `bind_stateful_op(op_id, fn)` method. It does not inspect `spec`,
-infer facts, or guess an internal callable attribute. Existing wrappers do not
-call it yet; authored/native path mapping remains a later migration.
+`isoexec.model.binding.bind_stateful_op()` resolves either the exact
+`StateRef.module_path` or an explicit lowering-provided native path, verifies
+the live module's `stateful_op_id`, and calls its
+`bind_stateful_op(op_id, fn)` method. Mapping validation requires the intact
+native model and exactly one authored/native correspondence per `StateRef`,
+resolving every target before slicing, sharding, or realization. It
+does not inspect `spec`, infer facts, or derive native paths. Existing wrappers
+do not call it yet; the lowering producer remains a later migration.
 
 GQA and MLA inference live in `isoexec/ops/attention/state.py`. GQA produces
 separate `k` and `v` entries with shape `(num_kv_heads, head_dim)` and `col(dim=0)`.

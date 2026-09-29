@@ -1,13 +1,21 @@
-"""Bind a callable to the nn.Module identified by a StateRef."""
+"""Bind through a direct StateRef or a lowering-provided authored/native path mapping."""
 
 import pytest
 from torch import nn
 
-from isoexec.model.binding import bind_stateful_op
-from isoexec.state.contract import StateRef
+from isoexec.model.binding import (
+    StatefulOpModulePathMapping,
+    bind_stateful_op,
+    validate_stateful_op_module_path_mappings,
+)
+from isoexec.model.contract import ModelContract
+from isoexec.schema import replicated
+from isoexec.state.contract import StateDecl, StateRef, StateSpec
 from isoexec.state.validation import ContractError
 
 OP_ID = "attention.core.gqa"
+MLA_OP_ID = "attention.core.mla"
+STATE_SPECS = (StateSpec("state", (1,), "bf16", replicated(), "per_request"),)
 
 
 class StatefulModule(nn.Module):
@@ -26,6 +34,25 @@ class StatefulModule(nn.Module):
         if self.bound is not None:
             raise ContractError("stateful op is already bound")
         self.bound = (op_id, fn)
+
+
+def _contract():
+    return ModelContract(
+        state_decls=(
+            StateDecl("layers.0.mixer", STATE_SPECS),
+            StateDecl("layers.1.mixer", STATE_SPECS),
+        ),
+        state_refs=(
+            StateRef("layers.0.mixer", OP_ID, "layers.0.mixer"),
+            StateRef("layers.1.mixer", MLA_OP_ID, "layers.1.mixer"),
+        ),
+    )
+
+
+MAPPINGS = (
+    StatefulOpModulePathMapping("layers.0.mixer", "native.attention", OP_ID),
+    StatefulOpModulePathMapping("layers.1.mixer", "native.latent_attention", MLA_OP_ID),
+)
 
 
 @pytest.mark.parametrize("module_path", ["", "layer.attention"])
@@ -81,3 +108,24 @@ def test_module_refusal_prevents_repeated_binding():
     with pytest.raises(ContractError, match="module_path ''.*stateful op is already bound"):
         bind_stateful_op(target, ref, lambda: None)
     assert target.bound == (OP_ID, first)
+
+
+def test_lowering_mappings_bind_different_native_paths_without_inference():
+    native_model = nn.Module()
+    native_model.native = nn.Module()
+    native_model.native.attention = StatefulModule(OP_ID)
+    native_model.native.latent_attention = StatefulModule(MLA_OP_ID)
+    functions = {"layers.0.mixer": lambda: None, "layers.1.mixer": lambda: None}
+    contract = _contract()
+    validate_stateful_op_module_path_mappings(contract, MAPPINGS, native_model=native_model)
+    mapping_by_path = {mapping.authored_module_path: mapping for mapping in MAPPINGS}
+    for ref in contract.state_refs:
+        bind_stateful_op(
+            native_model,
+            ref,
+            functions[ref.module_path],
+            mapping=mapping_by_path[ref.module_path],
+        )
+
+    assert native_model.native.attention.bound == (OP_ID, functions["layers.0.mixer"])
+    assert native_model.native.latent_attention.bound == (MLA_OP_ID, functions["layers.1.mixer"])
