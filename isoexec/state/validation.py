@@ -1,14 +1,17 @@
 """Validate portable state fields and model-wide identity and reference invariants."""
 
 from collections.abc import Container
+from typing import TYPE_CHECKING
 
-from isoexec.model.contract import ModelContract
 from isoexec.schema import ShardAxis
 from isoexec.state.contract import StateDecl, StateRef, StateSpec
 
+if TYPE_CHECKING:
+    from isoexec.model.validation import validate_model_contract
+
 
 class ContractError(ValueError):
-    """The state system cannot represent or project the requested state."""
+    """Portable model declarations cannot represent the requested semantics."""
 
 
 def validate_id(value: str, field: str) -> None:
@@ -65,20 +68,23 @@ def validate_state_spec(spec: StateSpec) -> None:
         raise ContractError("v1 does not represent partial retention of one logical entry")
 
 
-def validate_model_contract(contract: ModelContract, *, op_ids: Container[str]) -> None:
+def validate_state_declarations(
+    state_decls: tuple[StateDecl, ...],
+    state_refs: tuple[StateRef, ...],
+    *,
+    op_ids: Container[str],
+) -> None:
     """Validate state fields and references against IDs declared by the op registry.
 
     Sema checks live module paths and compares each module's inferred specs;
     this function validates the materialized declarations and references.
     """
-    if not isinstance(contract, ModelContract):
-        raise ContractError("expected a ModelContract")
-    if type(contract.state_decls) is not tuple or type(contract.state_refs) is not tuple:
-        raise ContractError("ModelContract.state_decls and state_refs must be tuples")
+    if type(state_decls) is not tuple or type(state_refs) is not tuple:
+        raise ContractError("state_decls and state_refs must be tuples")
 
     # Validate state declarations.
     decls = {}
-    for decl in contract.state_decls:
+    for decl in state_decls:
         if not isinstance(decl, StateDecl):
             raise ContractError("expected a StateDecl")
         validate_id(decl.state_id, "StateDecl.state_id")
@@ -97,7 +103,7 @@ def validate_model_contract(contract: ModelContract, *, op_ids: Container[str]) 
     # Validate state references.
     module_paths = set()
     referenced_state_ids = set()
-    for ref in contract.state_refs:
+    for ref in state_refs:
         if not isinstance(ref, StateRef):
             raise ContractError("expected a StateRef")
         for field in ("op_id", "state_id"):
@@ -118,3 +124,21 @@ def validate_model_contract(contract: ModelContract, *, op_ids: Container[str]) 
     unused = decls.keys() - referenced_state_ids
     if unused:
         raise ContractError(f"StateDecl has no StateRef: {sorted(unused)}")
+
+
+def __getattr__(name: str):
+    if name == "validate_model_contract":
+        from isoexec.model.validation import validate_model_contract
+
+        return validate_model_contract
+    raise AttributeError(name)
+
+
+__all__ = [
+    "ContractError",
+    "validate_id",
+    "validate_model_contract",
+    "validate_state_declarations",
+    "validate_state_shard",
+    "validate_state_spec",
+]

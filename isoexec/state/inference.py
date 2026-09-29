@@ -1,4 +1,4 @@
-"""Map op IDs to op-owned state inference, pending registry integration."""
+"""Map stateful op IDs to op-owned state inference."""
 
 from isoexec.ops.attention.state import infer_attention_state_specs, infer_mla_state_specs
 from isoexec.ops.gdn.conv_state import infer_conv_state_specs

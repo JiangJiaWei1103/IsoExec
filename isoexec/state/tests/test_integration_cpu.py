@@ -10,10 +10,10 @@ from torch import nn
 from isoexec.core.registry import ImplSpec
 from isoexec.core.registry_build import build_registry
 from isoexec.model.contract import ModelContract
+from isoexec.model.sema import build_model_contract
 from isoexec.schema import col, replicated
 from isoexec.state.contract import StateDecl, StateRef, StateSpec
 from isoexec.state.inference import STATE_SPECS_BY_OP
-from isoexec.state.sema import build_model_contract
 from isoexec.state.tests._fixtures import GDN, REGISTERED_OP_IDS, Attention, LatentAttention, attention_spec
 
 

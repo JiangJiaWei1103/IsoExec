@@ -1,14 +1,14 @@
 # State
 
-`sema.build_model_contract()` builds an `isoexec.model.contract.ModelContract`
-whose current fields are state-only, from an
-`nn.Module`, registered op IDs, and a mapping of stateful op IDs to inference
-functions.
+`isoexec.model.sema.build_model_contract()` builds a
+`isoexec.model.contract.ModelContract` from an `nn.Module`, registered op IDs,
+and op-owned inference functions. The state package owns state declarations and
+state inference; model-level assembly also collects any registered `op_facts`.
 
 ```python
 from isoexec.core.registry_build import build_registry
+from isoexec.model.sema import build_model_contract
 from isoexec.state.inference import STATE_SPECS_BY_OP
-from isoexec.state.sema import build_model_contract
 
 op_registry = build_registry()
 contract = build_model_contract(
@@ -21,9 +21,23 @@ contract = build_model_contract(
 - `contract.py`: portable `StateSpec`, `StateDecl`, and `StateRef`; it re-exports
   the model-owned `ModelContract` for compatibility.
 - `../model/contract.py`: the one canonical `ModelContract` definition.
-- `sema.py`: module traversal, inference dispatch, and contract materialization.
-- `validation.py`: state field and model-wide identity/reference checks.
-- `inference.py`: the mapping to op-owned rules, pending registry integration.
+- `../model/sema.py`: model-level collection and `ModelContract` assembly.
+- `../model/inference.py`: the mapping to op-owned facts inference and
+  validation.
+- `sema.py`: module traversal and state inference dispatch; its old
+  `build_model_contract` import remains temporarily available for compatibility.
+- `validation.py`: state field and identity/reference checks; its old
+  `validate_model_contract` import remains temporarily available for compatibility.
+- `inference.py`: the mapping to op-owned state inference rules.
+
+GQA and MLA `op_facts` inference lives in
+`isoexec/ops/attention/facts.py`. Values are keyed by `StateRef.module_path`, so
+two invocations of the same `op_id` retain their own geometry and final `scale`.
+The mapping and its typed values are immutable. Omitting `op_facts_registry`
+preserves the existing state-only inputs and behavior. Until the authoring schema
+defines final `scale`, facts-enabled GQA/MLA metadata extends the existing
+`Attn`/`MLA` metadata with that field. A later schema migration can move `scale`
+into the shared types before state inference starts requiring it.
 
 GQA and MLA inference live in `isoexec/ops/attention/state.py`. GQA produces
 separate `k` and `v` entries with shape `(num_kv_heads, head_dim)` and `col(dim=0)`.
@@ -63,6 +77,14 @@ does not register an op. An unknown op, or a stateful invocation with missing or
 non-callable inference, is an error. An invalid `stateful_op_id` is rejected,
 including `None`; it does not make the module stateless.
 
+## Compatibility
+
+Each refactor PR preserves the inputs and call paths accepted by its
+`upstream/main` base. If the final interface depends on a later schema or
+producer change, the earlier PR accepts the current inputs, the later PR
+migrates every producer, and only then may a follow-up remove that compatibility.
+A consumer must not require a field before the PR supplying it has landed.
+
 ## Invariants
 
 - Each stateful module is inferred once per build.
@@ -79,9 +101,10 @@ including `None`; it does not make the module stateless.
   paths to the same stateful instance, including through an aliased parent,
   are rejected. Stateless module instances may appear at multiple paths.
 
-`validate_model_contract()` checks the materialized fields and reference links;
-Sema additionally checks the live module tree and each invocation's inferred
-requirements before returning that contract.
+`isoexec.model.validation.validate_model_contract()` checks all materialized
+fields and reference links. State inference additionally checks the live module
+tree and each invocation's inferred requirements before assembly returns that
+contract.
 
 Sema does not execute or trace `forward()`. Exactly-once stateful invocation per
 root forward remains a runtime requirement: static traversal cannot detect
@@ -97,9 +120,9 @@ after possible state mutation are outside this builder.
   Model authors using those components do not provide `StateSpec` or perform
   inference registration. Each managed stateful invocation needs a registered
   module path; the GDN component supplies separate `conv` and `core` children.
-- State inference and Sema own portable requirements, reference validation,
-  and assembly of the model-owned contract. Parameters, aliases, other
-  model fields, and execution identity remain separate integration work.
+- State inference owns state requirements and reference validation. Model Sema
+  owns assembly of the model-owned contract. Parameters, aliases, other model
+  fields, and execution identity remain separate integration work.
 - Host integration consumes the validated contract, selected implementation
   requirements, and host config. Runtime realization and binding, KV sharing,
   and repeated/skipped invocation enforcement are follow-ups.
@@ -118,24 +141,30 @@ case adds a registered test-only op with opaque metadata through a read-only
 inference mapping and verifies that the existing declarations/references stay
 unchanged.
 
-These checks establish state-only construction and validation; they do not
-establish native runtime support, GPU parity, or state round-trip equality.
+These checks establish contract collection and validation; they do not establish
+production authoring integration, host projection, native runtime support, GPU
+parity, or state round-trip equality.
 
 Run from the repository root:
 
 ```bash
-pytest isoexec/state/tests \
+pytest isoexec/model/tests isoexec/state/tests \
+  isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_state_inference_cpu.py -q
-ruff check isoexec/state \
+ruff check isoexec/model isoexec/state \
+  isoexec/ops/attention/facts.py \
+  isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/state.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/conv_state.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
   isoexec/ops/gdn/state.py \
   isoexec/ops/gdn/tests/test_state_inference_cpu.py
-ruff format --check isoexec/state \
+ruff format --check isoexec/model isoexec/state \
+  isoexec/ops/attention/facts.py \
+  isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/state.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/conv_state.py \
@@ -150,7 +179,8 @@ CUDA-only dependencies:
 ```bash
 uv run --no-project --python 3.12 \
   --with torch==2.11.0 --with pytest --with numpy \
-  python -m pytest isoexec/state/tests \
+  python -m pytest isoexec/model/tests isoexec/state/tests \
+  isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_state_inference_cpu.py -q

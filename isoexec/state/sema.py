@@ -1,4 +1,4 @@
-"""Build a model's state contract from module metadata and op-owned inference.
+"""Infer state declarations and references for model contract assembly.
 
 Stateful modules expose ``stateful_op_id`` and ``spec``. The module path is the
 state identity. A parent may contain multiple stateful children alongside
@@ -11,31 +11,32 @@ or skipped calls inside ``forward()``; those require runtime enforcement.
 """
 
 from collections.abc import Callable, Container, Mapping
+from typing import TYPE_CHECKING
 
 from torch import nn
 
-from isoexec.model.contract import ModelContract
 from isoexec.state.contract import StateDecl, StateRef, StateSpec
-from isoexec.state.validation import ContractError, validate_id, validate_model_contract, validate_state_spec
+from isoexec.state.validation import ContractError, validate_id, validate_state_spec
+
+if TYPE_CHECKING:
+    from isoexec.model.sema import build_model_contract
 
 _ROOT_STATE_ID = "<root>"
 
 
-def build_model_contract(
+def _infer_state_decls_and_refs(
     model: nn.Module,
     *,
     op_ids: Container[str],
     inference_registry: Mapping[str, Callable[..., tuple[StateSpec, ...]]],
-) -> ModelContract:
-    """Infer, validate, and materialize state without executing ``forward()``.
+) -> tuple[tuple[StateDecl, ...], tuple[StateRef, ...]]:
+    """Check live module metadata and infer the model's state requirements.
 
     ``op_ids`` comes from op registration; ``inference_registry`` maps stateful
     op IDs to inference functions. Each stateful module's ``spec`` is passed
-    unchanged to its op's function once per build.
+    unchanged to its op's function once per build. Model contract assembly
+    validates the returned declarations and references.
     """
-    if not isinstance(model, nn.Module):
-        raise ContractError("build_model_contract requires an nn.Module")
-
     decls: dict[str, StateDecl] = {}
     refs: dict[str, StateRef] = {}
     module_path_by_object: dict[int, str] = {}
@@ -91,9 +92,18 @@ def build_model_contract(
 
         refs[module_path] = StateRef(module_path, op_id, state_id)
 
-    contract = ModelContract(
-        state_decls=tuple(decls[key] for key in sorted(decls)),
-        state_refs=tuple(refs[key] for key in sorted(refs)),
+    return (
+        tuple(decls[key] for key in sorted(decls)),
+        tuple(refs[key] for key in sorted(refs)),
     )
-    validate_model_contract(contract, op_ids=op_ids)
-    return contract
+
+
+def __getattr__(name: str):
+    if name == "build_model_contract":
+        from isoexec.model.sema import build_model_contract
+
+        return build_model_contract
+    raise AttributeError(name)
+
+
+__all__ = ["build_model_contract"]

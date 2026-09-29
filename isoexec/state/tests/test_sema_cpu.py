@@ -6,12 +6,12 @@ from torch import nn
 from isoexec import schema
 from isoexec.core.registry import ImplSpec, Registry
 from isoexec.model.contract import ModelContract
+from isoexec.model.sema import build_model_contract
 from isoexec.ops.attention.state import infer_attention_state_specs
 from isoexec.ops.gdn.conv_state import infer_conv_state_specs
 from isoexec.ops.gdn.state import infer_gdn_state_specs
 from isoexec.state.contract import StateDecl, StateRef, StateSpec
 from isoexec.state.inference import STATE_SPECS_BY_OP
-from isoexec.state.sema import build_model_contract
 from isoexec.state.tests._fixtures import (
     GDN,
     REGISTERED_OP_IDS,
