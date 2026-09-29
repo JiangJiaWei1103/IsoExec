@@ -352,6 +352,13 @@ class Attention(Component):
             )
         self.slots.core = resolved
 
+    def bind_stateful_op(self, op_id: str, binding: BoundOp) -> None:
+        if op_id != self.stateful_op_id:
+            raise PlacementError(f"{self.site}: expected stateful op {self.stateful_op_id!r}, got {op_id!r}")
+        if not isinstance(binding, BoundOp) or binding.op != op_id:
+            raise PlacementError(f"{self.site}: stateful op {op_id!r} requires a matching BoundOp")
+        self.attach_core(binding)
+
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:
         hq, hk, d = self.heads_local, self.kv_heads_local, self.head_dim

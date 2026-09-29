@@ -47,7 +47,10 @@ metadata and are not wired into existing wrappers in this PR.
 `isoexec.model.binding.bind_stateful_op()` resolves either the exact
 `StateRef.module_path` or an explicit lowering-provided native path, verifies
 the live module's `stateful_op_id`, and calls its
-`bind_stateful_op(op_id, fn)` method. Mapping validation requires the intact
+`bind_stateful_op(op_id, binding)` method. Production GQA/MLA components retain
+the complete `BoundOp` and delegate installation to their existing
+`attach_core()` method; generic callable bindings remain supported for
+compatibility. Mapping validation requires the intact
 native model and exactly one authored/native correspondence per `StateRef`,
 resolving every target before slicing, sharding, or realization. It
 does not inspect `spec`, infer facts, or derive native paths. Existing wrappers
@@ -141,9 +144,10 @@ after possible state mutation are outside this builder.
   realization and binding, KV sharing, and repeated/skipped invocation
   enforcement are follow-ups.
 
-GQA/MLA authoring metadata is integrated into `isoexec.nn`; runtime binding and
-GDN authoring remain separate work. The CPU fixtures continue to cover generic
-stateful modules independently of the production attention components.
+GQA/MLA authoring metadata and component-level BoundOp installation are
+integrated into `isoexec.nn`; wrapper migration and GDN authoring remain
+separate work. The CPU fixtures continue to cover generic stateful modules
+independently of the production attention components.
 `kv_sharing_target_layer_name`, target resolution, multiple `StateRef` objects
 for one `StateDecl`, and KV-sharing execution remain outside this implementation.
 

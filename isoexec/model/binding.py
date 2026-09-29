@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from torch import nn
 
+from isoexec.core.bindings import BoundOp
 from isoexec.state.contract import StateRef
 from isoexec.state.validation import ContractError, validate_id
 
@@ -94,11 +95,11 @@ def validate_stateful_op_module_path_mappings(
 def bind_stateful_op(
     model: nn.Module,
     ref: StateRef,
-    fn: Callable[..., object],
+    fn: Callable[..., object] | BoundOp,
     *,
     mapping: StatefulOpModulePathMapping | None = None,
 ) -> None:
-    """Bind one callable through its direct or lowering-mapped module path."""
+    """Bind one callable or provenance-carrying BoundOp through its resolved module path."""
     if not isinstance(model, nn.Module):
         raise ContractError("bind_stateful_op requires an nn.Module")
     if not isinstance(ref, StateRef):
@@ -131,11 +132,14 @@ def _bind_stateful_op(
     *,
     module_path: str,
     op_id: str,
-    fn: Callable[..., object],
+    fn: Callable[..., object] | BoundOp,
     context: str,
 ) -> None:
-    if not callable(fn):
-        raise ContractError(f"{context}: stateful op binding must be callable")
+    if isinstance(fn, BoundOp):
+        if fn.op != op_id:
+            raise ContractError(f"{context}: BoundOp declares op {fn.op!r}")
+    elif not callable(fn):
+        raise ContractError(f"{context}: stateful op binding must be callable or a BoundOp")
 
     _module, bind = _resolve_stateful_op(model, module_path=module_path, op_id=op_id, context=context)
     try:
@@ -162,5 +166,5 @@ def _resolve_stateful_op(
 
     bind = getattr(module, "bind_stateful_op", None)
     if not callable(bind):
-        raise ContractError(f"{context}: module must provide callable bind_stateful_op(op_id, fn)")
+        raise ContractError(f"{context}: module must provide callable bind_stateful_op(op_id, binding)")
     return module, bind

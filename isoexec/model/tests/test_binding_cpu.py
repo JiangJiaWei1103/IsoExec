@@ -3,13 +3,16 @@
 import pytest
 from torch import nn
 
+from isoexec.core.bindings import BoundOp
 from isoexec.model.binding import (
     StatefulOpModulePathMapping,
     bind_stateful_op,
     validate_stateful_op_module_path_mappings,
 )
 from isoexec.model.contract import ModelContract
-from isoexec.schema import replicated
+from isoexec.nn import Attention, LatentAttention
+from isoexec.ops.table import OpTable
+from isoexec.schema import Axis, Placement, replicated
 from isoexec.state.contract import StateDecl, StateRef, StateSpec
 from isoexec.state.validation import ContractError
 
@@ -53,6 +56,11 @@ MAPPINGS = (
     StatefulOpModulePathMapping("layers.0.mixer", "native.attention", OP_ID),
     StatefulOpModulePathMapping("layers.1.mixer", "native.latent_attention", MLA_OP_ID),
 )
+
+
+def _engine_placement():
+    one = Axis(1, 0, None)
+    return Placement(tp=one, ep=one, dp=one, pp=one, etp=one, cp=one, side="engine", leaves=8)
 
 
 @pytest.mark.parametrize("module_path", ["", "layer.attention"])
@@ -129,3 +137,34 @@ def test_lowering_mappings_bind_different_native_paths_without_inference():
 
     assert native_model.native.attention.bound == (OP_ID, functions["layers.0.mixer"])
     assert native_model.native.latent_attention.bound == (MLA_OP_ID, functions["layers.1.mixer"])
+
+
+def test_production_attention_components_retain_the_complete_bound_op():
+    modules = (
+        Attention(hidden=16, heads=4, kv_heads=2, head_dim=4, rope_theta=10000.0),
+        LatentAttention(
+            hidden=16,
+            heads=4,
+            q_lora_rank=8,
+            kv_lora_rank=8,
+            qk_nope_head_dim=4,
+            qk_rope_head_dim=4,
+            v_head_dim=4,
+            rope_theta=10000.0,
+        ),
+    )
+    for module in modules:
+        module.apply_placement(_engine_placement(), site="mixer", op_table=OpTable(mode="reference"))
+        binding = BoundOp(
+            module.stateful_op_id,
+            "paged",
+            7,
+            "test.runtime",
+            {"scale": module.scale},
+            lambda *args: args,
+            owns={module.stateful_op_id: "paged"},
+        )
+
+        bind_stateful_op(module, StateRef("", module.stateful_op_id, "<root>"), binding)
+
+        assert module.slots.resolved()["core"] is binding
