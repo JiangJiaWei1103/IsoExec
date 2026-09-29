@@ -10,6 +10,7 @@ from isoexec.ops.attention.facts import (
     validate_gqa_op_facts,
     validate_mla_op_facts,
 )
+from isoexec.ops.gdn.facts import infer_gdn_op_facts, validate_gdn_op_facts
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,10 @@ OP_FACTS_BY_OP = MappingProxyType(
         "attention.core.mla": OpFactsRule(
             infer=infer_mla_op_facts,
             validate=validate_mla_op_facts,
+        ),
+        "gdn.core": OpFactsRule(
+            infer=infer_gdn_op_facts,
+            validate=validate_gdn_op_facts,
         ),
     }
 )

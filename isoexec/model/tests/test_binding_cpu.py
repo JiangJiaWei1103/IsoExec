@@ -10,7 +10,7 @@ from isoexec.model.binding import (
     validate_stateful_op_module_path_mappings,
 )
 from isoexec.model.contract import ModelContract
-from isoexec.nn import Attention, LatentAttention
+from isoexec.nn import GDN, Attention, LatentAttention
 from isoexec.ops.table import OpTable
 from isoexec.schema import Axis, Placement, replicated
 from isoexec.state.contract import StateDecl, StateRef, StateSpec
@@ -139,7 +139,7 @@ def test_lowering_mappings_bind_different_native_paths_without_inference():
     assert native_model.native.latent_attention.bound == (MLA_OP_ID, functions["layers.1.mixer"])
 
 
-def test_production_attention_components_retain_the_complete_bound_op():
+def test_production_stateful_components_retain_the_complete_bound_op():
     modules = (
         Attention(hidden=16, heads=4, kv_heads=2, head_dim=4, rope_theta=10000.0),
         LatentAttention(
@@ -152,17 +152,28 @@ def test_production_attention_components_retain_the_complete_bound_op():
             v_head_dim=4,
             rope_theta=10000.0,
         ),
+        GDN(
+            hidden=16,
+            key_heads=2,
+            value_heads=4,
+            key_head_dim=4,
+            value_head_dim=8,
+            conv_kernel=4,
+        ),
     )
     for module in modules:
         module.apply_placement(_engine_placement(), site="mixer", op_table=OpTable(mode="reference"))
+        owns = {module.stateful_op_id: "paged"}
+        if module.stateful_op_id == "gdn.core":
+            owns.update({op: "paged" for op in ("gdn.l2norm", "gdn.gating", "conv.short")})
         binding = BoundOp(
             module.stateful_op_id,
             "paged",
             7,
             "test.runtime",
-            {"scale": module.scale},
+            {"scale": module.scale} if hasattr(module, "scale") else {},
             lambda *args: args,
-            owns={module.stateful_op_id: "paged"},
+            owns=owns,
         )
 
         bind_stateful_op(module, StateRef("", module.stateful_op_id, "<root>"), binding)

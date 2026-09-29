@@ -14,9 +14,10 @@ from torch import nn
 
 from isoexec.core.bindings import BoundOp
 from isoexec.core.linear import packed_view, split_columns
-from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from isoexec.nn._slots import Unbound
 from isoexec.nn.component import Component, PlacementError
+from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
+from isoexec.schema.op_metadata import GDNMetadata
 
 # Parameters are held bf16. A_log is fp32 in HF; the output gamma is loaded
 # from plain fp32 gamma as bf16 (gamma - 1), matching trainer-held values.
@@ -51,6 +52,7 @@ class GDN(Component):
             "tp_copy": "collectives.tp_copy",
         }
     )
+    stateful_op_id = SLOT_OPS["core"]
     SLOTS = tuple(SLOT_OPS)
 
     # CP cannot cross the recurrent state or convolution halo without communication.
@@ -88,6 +90,13 @@ class GDN(Component):
         # The convention cannot be `self.out_norm`: that name belongs to the gamma parameter, which
         # is what the forward hands the kernel. The suffix says which of the two a reader has.
         self.out_norm_convention = out_norm
+        self.spec = GDNMetadata(
+            num_key_heads=key_heads,
+            num_value_heads=value_heads,
+            key_head_dim=key_head_dim,
+            value_head_dim=value_head_dim,
+            conv_kernel=conv_kernel,
+        )
         # Local activation geometry; the globals until apply_placement narrows them.
         self.key_heads_local, self.value_heads_local = key_heads, value_heads
         self.key_dim_local, self.value_dim_local = self.key_dim, self.value_dim
@@ -295,6 +304,14 @@ class GDN(Component):
         self._refuse_unowned_stages(owns)
         self.slots.core = resolved
         self._settle_conv(self.site, owns)
+
+    def bind_stateful_op(self, op_id: str, binding: BoundOp) -> None:
+        """Validate op_id and the BoundOp, then delegate installation to attach_core()."""
+        if op_id != self.stateful_op_id:
+            raise PlacementError(f"{self.site}: expected stateful op {self.stateful_op_id!r}, got {op_id!r}")
+        if not isinstance(binding, BoundOp) or binding.op != op_id:
+            raise PlacementError(f"{self.site}: stateful op {op_id!r} requires a matching BoundOp")
+        self.attach_core(binding)
 
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:

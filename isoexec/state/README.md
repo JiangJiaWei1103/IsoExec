@@ -39,6 +39,10 @@ components construct frozen `GQAMetadata`/`MLAMetadata` values extending the
 legacy `Attn`/`MLA` inputs with final `scale`. Their execution and ModelContract
 inference read that same stored value.
 
+GDN facts inference records the aggregate component's model-owned head geometry
+and `conv_kernel`. Kernel-selected chunk size and execution ownership are not
+stored in `ModelContract`.
+
 `isoexec.runtimes.vllm.projection` and
 `isoexec.runtimes.sglang.projection` convert GQA/MLA facts into each host's
 TP-local semantic constructor kwargs. They accept no live model or module
@@ -64,23 +68,22 @@ MLA produces a replicated `kv_latent` entry with shape
 
 `isoexec/ops/gdn/conv_state.py` derives `conv_q`, `conv_k`, and `conv_v` from the
 existing `GDN` metadata, carrying `conv_kernel - 1` inputs in logical bf16.
-`isoexec/ops/gdn/state.py` derives only the fp32 `ssm` matrix, with shape
-`(num_value_heads, key_head_dim, value_head_dim)`. These entries are `per_request`
-with `col(dim=0)`; convolution width and chunk size do not change the `ssm` shape.
+`isoexec/ops/gdn/state.py` preserves recurrence-only inference for legacy
+`schema.GDN`, while production `GDNMetadata` produces one aggregate declaration
+containing those convolution tails plus the fp32 `ssm` matrix. These entries are
+`per_request` with `col(dim=0)`.
 
-The GDN component is represented by separate stateful children:
+Production `isoexec.nn.GDN` is one stateful module:
 
 ```text
-GDN parent
-  conv: stateful_op_id="conv.short" -> conv_q / conv_k / conv_v
-  core: stateful_op_id="gdn.core"   -> ssm
+GDN: stateful_op_id="gdn.core" -> conv_q / conv_k / conv_v / ssm
 ```
 
-Both children expose the same canonical `GDN` metadata as `spec`; each rule
-reads the fields it needs. Each child gets its own `module_path` and a `state_id`
-derived from that path. The parent has no stateful declaration. A runtime
-binding that subsumes convolution still has to account for both declarations;
-fusion does not merge or duplicate their portable state requirements.
+Its frozen `GDNMetadata` contains model-owned geometry and `conv_kernel`.
+Whether the selected core currently records `conv.short` in `BoundOp.owns`
+changes execution ownership only; it does not add or remove portable state.
+The previous two-child fixture remains supported temporarily so callers can
+migrate without changing existing state-only behavior in this PR.
 
 Components declare state with one `stateful_op_id` and canonical metadata in
 `spec`. Sema uses that ID for inference and `StateRef.op_id`; an ordinary `op_id`
@@ -133,9 +136,9 @@ after possible state mutation are outside this builder.
 - Op registration supplies the registered `op_ids` and the inference callable
   for each supported stateful op. The current mapping can be replaced by another
   `Mapping` without changing Sema or the op-owned inference functions.
-- GQA/MLA component construction supplies `stateful_op_id` and canonical `spec`.
+- GQA/MLA/GDN component construction supplies `stateful_op_id` and canonical `spec`.
   Model authors using those components do not provide `StateSpec` or perform
-  inference registration. GDN authoring integration remains separate work.
+  inference registration.
 - State inference owns state requirements and reference validation. Model Sema
   owns assembly of the model-owned contract. Parameters, aliases, other model
   fields, and execution identity remain separate integration work.
@@ -144,10 +147,10 @@ after possible state mutation are outside this builder.
   realization and binding, KV sharing, and repeated/skipped invocation
   enforcement are follow-ups.
 
-GQA/MLA authoring metadata and component-level BoundOp installation are
-integrated into `isoexec.nn`; wrapper migration and GDN authoring remain
-separate work. The CPU fixtures continue to cover generic stateful modules
-independently of the production attention components.
+GQA/MLA/GDN authoring metadata and component-level BoundOp installation are
+integrated into `isoexec.nn`; wrapper migration remains separate work. The CPU
+fixtures continue to cover the legacy two-child GDN representation during the
+rolling migration.
 `kv_sharing_target_layer_name`, target resolution, multiple `StateRef` objects
 for one `StateDecl`, and KV-sharing execution remain outside this implementation.
 

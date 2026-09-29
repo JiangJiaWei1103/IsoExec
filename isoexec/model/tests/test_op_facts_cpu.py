@@ -7,16 +7,21 @@ from torch import nn
 
 from isoexec.model.inference import OP_FACTS_BY_OP, OpFactsRule
 from isoexec.model.sema import build_model_contract
-from isoexec.nn import Attention, LatentAttention
+from isoexec.models.qwen3_5_35b_a3b import TINY_MOE_HF, model_config_from_hf
+from isoexec.models.qwen3_5_35b_a3b import Model as Qwen35Model
+from isoexec.nn import GDN, Attention, LatentAttention
 from isoexec.ops.attention.facts import GQAOpFacts, MLAOpFacts, validate_gqa_op_facts
 from isoexec.ops.attention.state import infer_attention_state_specs, infer_mla_state_specs
+from isoexec.ops.gdn.facts import GDNOpFacts
+from isoexec.ops.gdn.state import infer_gdn_state_specs
 from isoexec.schema import MLA, Attn, replicated
 from isoexec.schema.op_metadata import GQAMetadata, MLAMetadata
-from isoexec.state.contract import StateSpec
+from isoexec.state.contract import StateRef, StateSpec
 from isoexec.state.validation import ContractError
 
 GQA_OP_ID = "attention.core.gqa"
 MLA_OP_ID = "attention.core.mla"
+GDN_OP_ID = "gdn.core"
 
 
 def gqa_metadata(*, num_q_heads=8, scale=0.37):
@@ -55,10 +60,11 @@ class StatefulOp(nn.Module):
 def build(model, *, op_facts_registry=OP_FACTS_BY_OP):
     return build_model_contract(
         model,
-        op_ids={GQA_OP_ID, MLA_OP_ID},
+        op_ids={GQA_OP_ID, MLA_OP_ID, GDN_OP_ID},
         inference_registry={
             GQA_OP_ID: infer_attention_state_specs,
             MLA_OP_ID: infer_mla_state_specs,
+            GDN_OP_ID: infer_gdn_state_specs,
         },
         op_facts_registry=op_facts_registry,
     )
@@ -105,6 +111,47 @@ def test_production_attention_components_author_the_same_scale_execution_and_con
     assert contract.op_facts == {
         "gqa": GQAOpFacts(4, 2, 4, 4, gqa.scale),
         "mla": MLAOpFacts(4, 8, 4, mla.scale),
+    }
+
+
+def test_production_gdn_authors_one_aggregate_stateful_op():
+    gdn = GDN(
+        hidden=16,
+        key_heads=2,
+        value_heads=4,
+        key_head_dim=4,
+        value_head_dim=8,
+        conv_kernel=4,
+    )
+
+    contract = build(gdn)
+
+    assert contract.state_refs == (StateRef("", GDN_OP_ID, "<root>"),)
+    assert contract.op_facts == {"": GDNOpFacts(2, 4, 4, 8, 4)}
+    assert {spec.name: spec.shape for spec in contract.state_decls[0].specs} == {
+        "conv_q": (2, 4, 3),
+        "conv_k": (2, 4, 3),
+        "conv_v": (4, 8, 3),
+        "ssm": (4, 4, 8),
+    }
+
+
+def test_production_qwen_decoder_collects_mixed_gdn_and_gqa_contracts():
+    model = Qwen35Model(model_config_from_hf(TINY_MOE_HF), device="meta")
+
+    contract = build(model.lm)
+
+    assert [(ref.module_path, ref.op_id) for ref in contract.state_refs] == [
+        ("layers.0.mixer", GDN_OP_ID),
+        ("layers.1.mixer", GDN_OP_ID),
+        ("layers.2.mixer", GDN_OP_ID),
+        ("layers.3.mixer", GQA_OP_ID),
+    ]
+    assert {decl.state_id: tuple(spec.name for spec in decl.specs) for decl in contract.state_decls} == {
+        "layers.0.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "layers.1.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "layers.2.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "layers.3.mixer": ("k", "v"),
     }
 
 

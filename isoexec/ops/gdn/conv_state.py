@@ -1,13 +1,14 @@
 """Portable state inference for the GDN component's short convolution."""
 
 from isoexec.schema import GDN, col
+from isoexec.schema.op_metadata import GDNMetadata
 from isoexec.state.contract import StateSpec
 from isoexec.state.validation import ContractError
 
 
-def infer_conv_state_specs(spec: GDN) -> tuple[StateSpec, ...]:
+def infer_conv_state_specs(spec: GDN | GDNMetadata) -> tuple[StateSpec, ...]:
     """Describe the Q/K/V input histories carried between convolution calls."""
-    if not isinstance(spec, GDN):
+    if not isinstance(spec, (GDN, GDNMetadata)):
         raise ContractError("conv.short requires GDN metadata")
     for field in ("num_key_heads", "num_value_heads", "key_head_dim", "value_head_dim"):
         value = getattr(spec, field)
