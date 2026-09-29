@@ -39,6 +39,11 @@ defines final `scale`, facts-enabled GQA/MLA metadata extends the existing
 `Attn`/`MLA` metadata with that field. A later schema migration can move `scale`
 into the shared types before state inference starts requiring it.
 
+`isoexec.runtimes.vllm.projection` and
+`isoexec.runtimes.sglang.projection` convert GQA/MLA facts into each host's
+semantic constructor kwargs. They accept no live model or module metadata,
+support only `tp=1`, and are not wired into existing wrappers in this PR.
+
 GQA and MLA inference live in `isoexec/ops/attention/state.py`. GQA produces
 separate `k` and `v` entries with shape `(num_kv_heads, head_dim)` and `col(dim=0)`.
 MLA produces a replicated `kv_latent` entry with shape
@@ -124,8 +129,9 @@ after possible state mutation are outside this builder.
   owns assembly of the model-owned contract. Parameters, aliases, other model
   fields, and execution identity remain separate integration work.
 - Host integration consumes the validated contract, selected implementation
-  requirements, and host config. Runtime realization and binding, KV sharing,
-  and repeated/skipped invocation enforcement are follow-ups.
+  requirements, and host config. Production wrapper migration, runtime
+  realization and binding, KV sharing, and repeated/skipped invocation
+  enforcement are follow-ups.
 
 State declarations are not yet integrated into `isoexec.nn` or `OpTable`.
 The CPU fixtures exercise the proposed stateful module interface.
@@ -152,7 +158,9 @@ pytest isoexec/model/tests isoexec/state/tests \
   isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
-  isoexec/ops/gdn/tests/test_state_inference_cpu.py -q
+  isoexec/ops/gdn/tests/test_state_inference_cpu.py \
+  isoexec/runtimes/vllm/tests/test_projection_cpu.py \
+  isoexec/runtimes/sglang/tests/test_projection_cpu.py -q
 ruff check isoexec/model isoexec/state \
   isoexec/ops/attention/facts.py \
   isoexec/ops/attention/tests/test_op_facts_cpu.py \
