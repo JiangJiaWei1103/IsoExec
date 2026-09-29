@@ -8,6 +8,8 @@ from isoexec.ops.attention.facts import (
     validate_mla_op_facts,
 )
 from isoexec.runtimes.errors import ProjectionError
+from isoexec.runtimes.projection import divide_sharded
+from isoexec.schema import col
 from isoexec.state.validation import ContractError
 
 _GQA_OP_ID = "attention.core.gqa"
@@ -17,11 +19,18 @@ _MLA_OP_ID = "attention.core.mla"
 def gqa_constructor_kwargs(contract: ModelContract, module_path: str, *, tp: int) -> dict[str, int | float]:
     """Return SGLang's GQA semantic kwargs; layer identity and native names stay host-owned."""
     facts = _gqa_facts(contract, module_path, tp=tp)
+    num_heads = divide_sharded(facts.num_q_heads, tp, col())
+    num_kv_heads = divide_sharded(facts.num_kv_heads, tp, col(units=facts.num_kv_heads))
+    if num_heads % num_kv_heads:
+        raise ProjectionError(
+            f"module_path {module_path!r}: local query heads {num_heads} "
+            f"must be divisible by local KV heads {num_kv_heads}"
+        )
     return {
-        "num_heads": facts.num_q_heads,
+        "num_heads": num_heads,
         "head_dim": facts.head_dim,
         "scaling": facts.scale,
-        "num_kv_heads": facts.num_kv_heads,
+        "num_kv_heads": num_kv_heads,
         "v_head_dim": facts.v_head_dim,
     }
 
@@ -29,8 +38,10 @@ def gqa_constructor_kwargs(contract: ModelContract, module_path: str, *, tp: int
 def mla_constructor_kwargs(contract: ModelContract, module_path: str, *, tp: int) -> dict[str, int | float]:
     """Return SGLang's MLA semantic kwargs; layer identity and native names stay host-owned."""
     facts = _mla_facts(contract, module_path, tp=tp)
+    if facts.num_q_heads % tp:
+        raise ProjectionError(f"module_path {module_path!r}: MLA query heads {facts.num_q_heads} must divide tp={tp}")
     return {
-        "num_heads": facts.num_q_heads,
+        "num_heads": facts.num_q_heads // tp,
         "head_dim": facts.kv_lora_rank + facts.qk_rope_head_dim,
         "scaling": facts.scale,
         "num_kv_heads": 1,
@@ -43,8 +54,8 @@ def _gqa_facts(contract: ModelContract, module_path: str, *, tp: int) -> GQAOpFa
         raise ProjectionError("GQA projection requires a ModelContract")
     if type(module_path) is not str:
         raise ProjectionError("GQA projection requires module_path to be a string")
-    if type(tp) is not int or tp != 1:
-        raise ProjectionError(f"GQA ModelContract projection supports only tp=1, got {tp!r}")
+    if type(tp) is not int or tp < 1:
+        raise ProjectionError(f"GQA ModelContract projection requires tp to be a positive integer, got {tp!r}")
 
     refs = [ref for ref in contract.state_refs if ref.module_path == module_path]
     if len(refs) != 1:
@@ -67,8 +78,8 @@ def _mla_facts(contract: ModelContract, module_path: str, *, tp: int) -> MLAOpFa
         raise ProjectionError("MLA projection requires a ModelContract")
     if type(module_path) is not str:
         raise ProjectionError("MLA projection requires module_path to be a string")
-    if type(tp) is not int or tp != 1:
-        raise ProjectionError(f"MLA ModelContract projection supports only tp=1, got {tp!r}")
+    if type(tp) is not int or tp < 1:
+        raise ProjectionError(f"MLA ModelContract projection requires tp to be a positive integer, got {tp!r}")
 
     refs = [ref for ref in contract.state_refs if ref.module_path == module_path]
     if len(refs) != 1:

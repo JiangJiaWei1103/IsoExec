@@ -1,4 +1,4 @@
-"""TP=1 SGLang constructor projection from ModelContract, without a live model."""
+"""TP-aware SGLang constructor projection from ModelContract, without a live model."""
 
 import sys
 from types import MappingProxyType
@@ -40,19 +40,21 @@ def mla_contract(*, op_id=MLA_OP_ID, facts=MLA_FACTS, include_facts=True):
     )
 
 
-def test_sglang_projects_gqa_facts_without_reinterpreting_state_geometry():
-    assert gqa_constructor_kwargs(gqa_contract(), MODULE_PATH, tp=1) == {
-        "num_heads": 8,
+@pytest.mark.parametrize("tp,num_heads,num_kv_heads", [(1, 8, 2), (2, 4, 1), (4, 2, 1), (8, 1, 1)])
+def test_sglang_gqa_projection_applies_production_tp_sharding(tp, num_heads, num_kv_heads):
+    assert gqa_constructor_kwargs(gqa_contract(), MODULE_PATH, tp=tp) == {
+        "num_heads": num_heads,
         "head_dim": 4,
         "scaling": 0.37,
-        "num_kv_heads": 2,
+        "num_kv_heads": num_kv_heads,
         "v_head_dim": 4,
     }
 
 
-def test_sglang_projects_mla_facts_without_live_module_metadata():
-    assert mla_constructor_kwargs(mla_contract(), MODULE_PATH, tp=1) == {
-        "num_heads": 16,
+@pytest.mark.parametrize("tp,num_heads", [(1, 16), (2, 8), (4, 4), (8, 2), (16, 1)])
+def test_sglang_mla_projection_applies_production_tp_sharding(tp, num_heads):
+    assert mla_constructor_kwargs(mla_contract(), MODULE_PATH, tp=tp) == {
+        "num_heads": num_heads,
         "head_dim": 40,
         "scaling": 0.29,
         "num_kv_heads": 1,
@@ -80,9 +82,9 @@ def test_sglang_projection_refuses_a_state_ref_for_the_wrong_op(project, contrac
 @pytest.mark.parametrize(
     "project,contract", [(gqa_constructor_kwargs, gqa_contract), (mla_constructor_kwargs, mla_contract)]
 )
-def test_sglang_projection_refuses_tp_before_tp_rules_are_implemented(project, contract):
-    with pytest.raises(ProjectionError, match="supports only tp=1"):
-        project(contract(), MODULE_PATH, tp=2)
+def test_sglang_projection_refuses_tp_that_cannot_shard_query_heads(project, contract):
+    with pytest.raises(ProjectionError, match="tp"):
+        project(contract(), MODULE_PATH, tp=3)
 
 
 def test_sglang_projection_imports_no_sglang_package():

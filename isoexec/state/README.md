@@ -41,8 +41,8 @@ into the shared types before state inference starts requiring it.
 
 `isoexec.runtimes.vllm.projection` and
 `isoexec.runtimes.sglang.projection` convert GQA/MLA facts into each host's
-semantic constructor kwargs. They accept no live model or module metadata,
-support only `tp=1`, and are not wired into existing wrappers in this PR.
+TP-local semantic constructor kwargs. They accept no live model or module
+metadata and are not wired into existing wrappers in this PR.
 
 `isoexec.model.binding.bind_stateful_op()` resolves either the exact
 `StateRef.module_path` or an explicit lowering-provided native path, verifies
