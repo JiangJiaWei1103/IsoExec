@@ -1,6 +1,7 @@
 # State
 
-`sema.build_model_contract()` builds a state-only `ModelContract` from an
+`sema.build_model_contract()` builds an `isoexec.model.contract.ModelContract`
+whose current fields are state-only, from an
 `nn.Module`, registered op IDs, and a mapping of stateful op IDs to inference
 functions.
 
@@ -17,7 +18,9 @@ contract = build_model_contract(
 )
 ```
 
-- `contract.py`: portable `StateSpec`, `StateDecl`, `StateRef`, and `ModelContract`.
+- `contract.py`: portable `StateSpec`, `StateDecl`, and `StateRef`; it re-exports
+  the model-owned `ModelContract` for compatibility.
+- `../model/contract.py`: the one canonical `ModelContract` definition.
 - `sema.py`: module traversal, inference dispatch, and contract materialization.
 - `validation.py`: state field and model-wide identity/reference checks.
 - `inference.py`: the mapping to op-owned rules, pending registry integration.
@@ -95,7 +98,7 @@ after possible state mutation are outside this builder.
   inference registration. Each managed stateful invocation needs a registered
   module path; the GDN component supplies separate `conv` and `core` children.
 - State inference and Sema own portable requirements, reference validation,
-  and state-only `ModelContract` materialization. Parameters, aliases, other
+  and assembly of the model-owned contract. Parameters, aliases, other
   model fields, and execution identity remain separate integration work.
 - Host integration consumes the validated contract, selected implementation
   requirements, and host config. Runtime realization and binding, KV sharing,

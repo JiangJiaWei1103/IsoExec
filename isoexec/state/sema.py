@@ -14,7 +14,8 @@ from collections.abc import Callable, Container, Mapping
 
 from torch import nn
 
-from isoexec.state.contract import ModelContract, StateDecl, StateRef, StateSpec
+from isoexec.model.contract import ModelContract
+from isoexec.state.contract import StateDecl, StateRef, StateSpec
 from isoexec.state.validation import ContractError, validate_id, validate_model_contract, validate_state_spec
 
 _ROOT_STATE_ID = "<root>"

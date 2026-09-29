@@ -2,8 +2,9 @@ from dataclasses import replace
 
 import pytest
 
+from isoexec.model.contract import ModelContract
 from isoexec.schema import ShardAxis, col, replicated
-from isoexec.state.contract import ModelContract, StateDecl, StateRef, StateSpec
+from isoexec.state.contract import StateDecl, StateRef, StateSpec
 from isoexec.state.tests._fixtures import REGISTERED_OP_IDS, single_spec_contract
 from isoexec.state.validation import ContractError, validate_model_contract, validate_state_spec
 

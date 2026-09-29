@@ -1,9 +1,12 @@
 """Portable state declarations and module references."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from isoexec.schema import ShardAxis
+
+if TYPE_CHECKING:
+    from isoexec.model.contract import ModelContract
 
 
 @dataclass(frozen=True)
@@ -31,9 +34,13 @@ class StateRef:
     state_id: str
 
 
-@dataclass(frozen=True)
-class ModelContract:
-    """The model's portable state declarations and references."""
+def __getattr__(name: str):
+    """Retain the former state-contract import without owning the model type."""
+    if name == "ModelContract":
+        from isoexec.model.contract import ModelContract
 
-    state_decls: tuple[StateDecl, ...]
-    state_refs: tuple[StateRef, ...]
+        return ModelContract
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["ModelContract", "StateDecl", "StateRef", "StateSpec"]
