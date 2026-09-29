@@ -53,11 +53,8 @@ WHAT IS NOT VERBATIM, and why. Exactly three module-level substitutions, each re
     this constant is off every live path -- but it is reproduced so the copy is complete rather than
     subtly narrower than what it replaces.
 
-WHAT VENDORING COSTS, stated so it is not discovered later (§4). Upstream keeps tuning ``mm`` and
-this copy will not track it: a bitwise gate stays green while throughput decays. That cost is paid
-for, not accepted blindly -- ``tests/mm_vendor_throughput_gpu.py`` measures this copy against the
-installed upstream on the real per-rank shapes and fails on a regression, and the provenance test
-says when upstream moved so somebody can go look at why.
+The provenance test detects upstream source changes; the bitwise gate validates
+the retained numerical behavior. Neither measures throughput regressions.
 
 THE SEAM. This module is pure torch+triton and imports no runtime. Installing it into a live vLLM
 process -- the inverted direction, where we write OUR numerics into the engine -- is

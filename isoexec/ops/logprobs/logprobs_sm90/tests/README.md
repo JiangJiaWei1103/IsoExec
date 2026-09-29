@@ -1,9 +1,8 @@
 # logprobs_sm90 v1 gates
 
 ```bash
-source /mnt/local_storage/isoexec-build-clean/env.sh
-CUDA_VISIBLE_DEVICES=<gpu> PYTHONPATH=. $PY isoexec/ops/logprobs/logprobs_sm90/tests/test_logprobs_sm90_gpu.py
-PYTHONPATH=. $PY isoexec/ops/logprobs/logprobs_sm90/tests/test_contract_cpu.py
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. python isoexec/ops/logprobs/logprobs_sm90/tests/test_logprobs_sm90_gpu.py
+PYTHONPATH=. python isoexec/ops/logprobs/logprobs_sm90/tests/test_contract_cpu.py
 ```
 
 | Claim | Test |
@@ -18,6 +17,6 @@ PYTHONPATH=. $PY isoexec/ops/logprobs/logprobs_sm90/tests/test_contract_cpu.py
 | Standalone registration, geometry support table, CPU refusal / adapter decline | `test_contract_cpu.py` |
 | No adapter reference evaluation or additional collectives across 513 calls; counters, temperature, autograd and declines preserved; V1 hook resolves adapters at call time | `test_adapter_cpu.py` |
 
-The TP test emulates ranks in one process (only GPU 5 was available): each rank's leaf-state kernel runs on
+The TP test emulates ranks in one process: each rank's leaf-state kernel runs on
 its own contiguous shard and the collectives are replaced by their exact byte semantics (`all_gather`
 concatenation, `-0.0`-filled owner sum). A multi-process NCCL run is not part of this battery.

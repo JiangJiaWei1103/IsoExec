@@ -1,11 +1,14 @@
 """Public metadata and weight APIs accept wrappers without importing a framework."""
+import os
+import subprocess
 import sys
+
 import pytest
 import torch
 from torch import nn
 
 from isoexec import api
-from isoexec.common.host_protocol import logical_model
+from isoexec.runtimes.host_protocol import logical_model
 from isoexec.schema import Axis, ModelConfig, Placement
 from isoexec.runtimes.parallel import shard_plan
 
@@ -40,7 +43,6 @@ class HostFixture(nn.Module):
 
 @pytest.mark.parametrize("tied", [False, True])
 def test_public_names_metadata_and_weights_use_logical_owners(tied):
-    before = set(sys.modules)
     model = LogicalFixture(tied=tied)
     host = HostFixture(model)
     assert logical_model(model) is model
@@ -51,8 +53,29 @@ def test_public_names_metadata_and_weights_use_logical_owners(tied):
     assert {name: shape for name, dtype, shape in metadata} == {name: list(p.shape) for name, p in expected.items()}
     for name, tensor in api.weights(host, dst=model.placement):
         assert tensor.data_ptr() == expected[name].data_ptr()
-    imported = set(sys.modules) - before
-    assert not any(name.split('.')[0] in ('vllm', 'sglang', 'megatron') for name in imported)
+
+
+def test_the_public_surface_reaches_no_runtime_in_a_clean_process():
+    """Check imports in a fresh process so modules loaded by earlier tests cannot hide eager
+    runtime imports.
+    """
+    script = (
+        "import sys\n"
+        "from isoexec import api\n"
+        "from isoexec.tests.test_host_protocol_cpu import HostFixture, LogicalFixture\n"
+        "for tied in (False, True):\n"
+        "    model = LogicalFixture(tied=tied)\n"
+        "    host = HostFixture(model)\n"
+        "    api.names(host)\n"
+        "    list(api.weights_metadata(host, dst=model.placement))\n"
+        "    list(api.weights(host, dst=model.placement))\n"
+        "bad = sorted({m.split('.')[0] for m in sys.modules} & {'vllm', 'sglang', 'megatron'})\n"
+        "assert not bad, bad\n"
+    )
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    env = dict(os.environ, PYTHONPATH=repo + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, cwd=repo)
+    assert run.returncode == 0, run.stdout + run.stderr[-3000:]
 
 
 def test_public_load_normalizes_wrapper_and_refuses_transient_storage():

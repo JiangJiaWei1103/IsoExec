@@ -1,31 +1,14 @@
-"""The unified-model schema: what a model IS, stated once.
-
-Five modules, and each answers one question:
-
-* ``model.py`` -- the ``ModelConfig``: ``Attn`` / ``GDN`` / ``Mlp`` / ``Mtp`` and the materialized
-  ``(mixer, mlp)`` layer table, plus the layout helpers that map a row index to its namespace.
-* ``digest.py`` -- the config's JSON form and its sha256. The JSON is the format; the dataclasses
-  are its typed view. There is no second serializer.
-* ``params.py`` -- what a model's tensors declare: ``ShardAxis``, ``TieDecl``, ``PackingRecipe``,
-  ``DialectMap``, ``StateSpec``.
-* ``sequence.py`` -- ``SequenceContext``: what a host hands the model about the packed batch.
-* ``kinds.py`` / ``validate.py`` -- the site fold and census, and the arithmetic every config must
-  satisfy.
-
-``run.py`` holds the placement and ``RunConfig`` types the contract layer and the hosts pass around.
-
-Importing this package has no side effects and needs only the standard library; torch is touched
-only inside ``register_pytrees()``, which ``common/`` calls explicitly.
+"""Shared model configuration, tensor, placement, and sequence declarations. Importing the schema
+requires only the standard library; torch conversion and pytree registration are explicit calls.
 """
 
-from .digest import (
+from isoexec.schema.digest import (
     ConfigFormatError,
     config_digest,
     config_from_json,
     config_json,
 )
-from .kinds import (
-    REGION_IDS,
+from isoexec.schema.kinds import (
     STACK_SITES,
     KindError,
     RegionDecl,
@@ -39,7 +22,7 @@ from .kinds import (
     sites,
     spans,
 )
-from .model import (
+from isoexec.schema.model import (
     GDN,
     MLA,
     MIXER_KINDS,
@@ -54,9 +37,12 @@ from .model import (
     mtp_rows,
     n_decoder,
 )
-from .params import (
+from isoexec.schema.params import (
     SHARD_KINDS,
+    TORCH_DTYPES,
     DialectMap,
+    HeldDtypeError,
+    LogicalTensor,
     PackingRecipe,
     ShardAxis,
     StateSpec,
@@ -65,10 +51,29 @@ from .params import (
     expert,
     replicated,
     row,
+    torch_dtype,
 )
-from .run import SIDES, Axis, Placement, PlacementSpec, RunConfig
-from .sequence import SequenceContext, register_pytrees
-from .validate import SchemaValidationError, validate_config
+from isoexec.schema.run import SIDES, Axis, Placement, PlacementSpec, RunConfig, ShardError
+from isoexec.schema.sequence import SequenceContext, make_sequence_context, num_tokens, register_pytrees
+from isoexec.schema.state import attention_state_specs, gdn_state_specs, row_state_specs, state_specs
+from isoexec.schema.validate import SchemaValidationError, validate_config
+from isoexec.schema.vocabulary import (
+    EXPERT,
+    REPL,
+    ROW1,
+    SUM_OVER_TP,
+    VocabularyError,
+    attention_vocabulary,
+    dense_vocabulary,
+    gdn_vocabulary,
+    mla_vocabulary,
+    moe_vocabulary,
+    mtp_glue_vocabulary,
+    row_vocabulary,
+    stack_vocabulary,
+    sub_tensor_table,
+    ties_for,
+)
 
 __all__ = [
     "MLA",
@@ -101,17 +106,44 @@ __all__ = [
     "TieDecl",
     "PackingRecipe",
     "DialectMap",
+    "LogicalTensor",
+    "TORCH_DTYPES",
+    "torch_dtype",
+    "HeldDtypeError",
     # sequence
     "SequenceContext",
+    "make_sequence_context",
+    "num_tokens",
     "register_pytrees",
+    # vocabulary: the config -> logical tensor fold
+    "VocabularyError",
+    "REPL",
+    "SUM_OVER_TP",
+    "ROW1",
+    "EXPERT",
+    "attention_vocabulary",
+    "mla_vocabulary",
+    "gdn_vocabulary",
+    "moe_vocabulary",
+    "dense_vocabulary",
+    "row_vocabulary",
+    "stack_vocabulary",
+    "mtp_glue_vocabulary",
+    "sub_tensor_table",
+    "ties_for",
+    # state: the config -> declared cache fold
+    "attention_state_specs",
+    "gdn_state_specs",
+    "row_state_specs",
+    "state_specs",
     # run / placement
     "Axis",
     "Placement",
     "PlacementSpec",
     "RunConfig",
     "SIDES",
+    "ShardError",
     # kinds / census
-    "REGION_IDS",
     "STACK_SITES",
     "RegionDecl",
     "KindError",

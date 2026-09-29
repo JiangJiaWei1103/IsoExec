@@ -7,11 +7,12 @@ from verl.utils.device import get_device_id
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 
 from isoexec import api
-from isoexec.runtimes.eager.host import PIK_LEAVES
+
+from isoexec.runtimes.trainer_installs import PIK_LEAVES
 from isoexec.runtimes.sharded import placement_from_mesh, sequence_context
 
-from .config import IntegrationError
-from .scoring import packed_batch, score_outputs
+from isoexec.integrations.verl.config import IntegrationError
+from isoexec.integrations.verl.scoring import packed_batch, score_outputs
 
 
 class IsoExecFSDPEngine(FSDPEngineWithLMHead):
@@ -53,9 +54,13 @@ class IsoExecFSDPEngine(FSDPEngineWithLMHead):
             from torch.distributed.fsdp import MixedPrecision
             policy = MixedPrecision(param_dtype=None, reduce_dtype=reduce_dtype, buffer_dtype=None,
                                     cast_forward_inputs=False, cast_root_forward_inputs=False)
+        from isoexec.models import component_model_for
+
         self.module = api.build(
             self.model_config.local_path,
             host=self.host,
+            # Build the same checkpoint-routed component tree as other hosts.
+            component_model=component_model_for(self.model_config.local_path),
             device_mesh=self.device_mesh,
             placement=placement,
             checkpoint=self.model_config.local_path,
@@ -129,18 +134,18 @@ class IsoExecFSDPEngine(FSDPEngineWithLMHead):
         return norm.item()
 
     def get_per_tensor_param(self, *, layered_summon=False, base_sync_done=False):
-        from .weights import full_weights
+        from isoexec.integrations.verl.weights import full_weights
         return full_weights(self.module), None
 
     def get_per_tensor_param_shard(self, **kwargs):
         raise IntegrationError("rollout.checkpoint_engine: sharded/delta transport is not certified for IsoExec")
 
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
-        from .checkpoint import save
+        from isoexec.integrations.verl.checkpoint import save
         return save(self, local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **kwargs):
-        from .checkpoint import load
+        from isoexec.integrations.verl.checkpoint import load
         return load(self, local_path, hdfs_path, del_local_after_load)
 
 

@@ -1,4 +1,6 @@
-"""Tensor- and sequence-parallel byte movement with fixed-tree gradient reductions."""
+"""Tensor- and sequence-parallel byte movement with consumer-specific adjoints.
+Partial input gradients use fixed-tree reduction; replicated complete gradients select the local chunk,
+and discarded rows receive zero gradients."""
 
 from __future__ import annotations
 
@@ -8,7 +10,7 @@ from collections.abc import Callable
 
 import torch
 
-from ...schema import Placement
+from isoexec.schema import Placement
 
 
 class TpBytesError(ValueError):
@@ -43,7 +45,7 @@ class _TpCopy(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g: torch.Tensor):  # type: ignore[override]
-        from .pik.allreduce import tree_all_reduce
+        from isoexec.ops.collectives.pik.allreduce import tree_all_reduce
 
         return tree_all_reduce(g.contiguous(), group=ctx.group), None
 
@@ -81,7 +83,7 @@ class _AllGather(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g: torch.Tensor):  # type: ignore[override]
-        from .pik.allreduce import tree_reduce_scatter
+        from isoexec.ops.collectives.pik.allreduce import tree_reduce_scatter
 
         T, n = ctx.shape
         lo, hi = ctx.slots
@@ -138,7 +140,7 @@ def _seq_chunk(total: int, tp: int, what: str) -> int:
 
 def _gather_dim0_p2p(x: torch.Tensor, tp: int, group) -> torch.Tensor:
     """Rank-ordered byte concatenation from the existing double-buffered P2P input pool."""
-    from .pik import allreduce as ar
+    from isoexec.ops.collectives.pik import allreduce as ar
 
     n = x.numel()
     pool = ar._sym_in_pool(n, x.device, group, x.dtype)
@@ -162,7 +164,7 @@ def _gather_dim0(x: torch.Tensor, tp: int, group) -> torch.Tensor:
     if x.device.type == "meta" or x.numel() == 0:  # shape propagation / empty stream: no wire
         return x.new_empty(shape)
     if x.is_cuda:
-        from .pik import allreduce as ar
+        from isoexec.ops.collectives.pik import allreduce as ar
 
         if ar.p2p_available(group):
             try:
@@ -195,7 +197,7 @@ class _SeqAllGather(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g: torch.Tensor):  # type: ignore[override]
-        from .pik.allreduce import tree_reduce_scatter
+        from isoexec.ops.collectives.pik.allreduce import tree_reduce_scatter
 
         return tree_reduce_scatter(g.contiguous(), group=ctx.group, root_dtype=g.dtype), None, None
 
@@ -266,6 +268,47 @@ def make_seq_scatter(placement: Placement) -> Callable[[torch.Tensor], torch.Ten
     return seq_scatter
 
 
+# Vocabulary parallelism. The forward gathers bytes and selects; the adjoint masks and sums
+# nothing, because a token's embedding row has exactly one owning shard. That is why it sits
+# beside the movements above rather than beside the fixed reduction tree.
+
+
+class _OwnerSelect(torch.autograd.Function):
+    """Select each token's owning vocabulary shard by copying bytes; mask local gradients in backward."""
+
+    @staticmethod
+    def forward(ctx, local: torch.Tensor, owner: torch.Tensor, rank: int, tp: int, group):  # type: ignore[override]
+        import torch.distributed as dist
+
+        T, H = int(local.shape[0]), int(local.shape[1])
+        ctx.save_for_backward(owner)
+        ctx.rank = rank
+        # Use a flat receive buffer for Gloo compatibility without changing the gathered bytes.
+        flat = local.new_empty(tp * T, H)
+        dist.all_gather_into_tensor(flat, local.contiguous(), group=group)
+        return flat.view(tp, T, H)[owner, torch.arange(T, device=local.device)]
+
+    @staticmethod
+    def backward(ctx, g: torch.Tensor):  # type: ignore[override]
+        (owner,) = ctx.saved_tensors
+        return g * (owner == ctx.rank).unsqueeze(1).to(g.dtype), None, None, None, None
+
+
+def make_vocab_parallel_embed(base_fn, placement: Placement):
+    """Gather local embedding lookups and select the owning shard without altering signed zeros."""
+    tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
+
+    def f(ids: torch.Tensor, w_local: torch.Tensor) -> torch.Tensor:
+        rows = int(w_local.shape[0])
+        start = rank * rows
+        owner = torch.div(ids, rows, rounding_mode="floor")
+        local = base_fn((ids - start).clamp(0, rows - 1), w_local)
+        return _OwnerSelect.apply(local, owner, rank, tp, group)
+
+    f.__name__ = f.__qualname__ = f"vocab_parallel_embed_tp{tp}"
+    return f
+
+
 __all__ = [
     "TpBytesError",
     "make_all_gather",
@@ -274,4 +317,5 @@ __all__ = [
     "make_seq_all_gather_replicated",
     "make_seq_scatter",
     "make_tp_copy",
+    "make_vocab_parallel_embed",
 ]

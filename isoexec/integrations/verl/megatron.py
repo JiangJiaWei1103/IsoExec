@@ -8,12 +8,13 @@ from verl.utils.device import get_device_id
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
 from isoexec import api
-from isoexec.runtimes.eager.host import PIK_LEAVES
+
+from isoexec.runtimes.trainer_installs import PIK_LEAVES
 from isoexec.runtimes.megatron.host import default_ddp_config, mpu_process_groups, wrap_ddp_and_optimizer
 from isoexec.schema import Axis, Placement
 
-from .config import IntegrationError
-from .scoring import packed_batch, score_outputs
+from isoexec.integrations.verl.config import IntegrationError
+from isoexec.integrations.verl.scoring import packed_batch, score_outputs
 
 
 def placement_from_mpu():
@@ -65,10 +66,13 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         for field, (requested, actual) in expected.items():
             if requested != actual:
                 raise IntegrationError(f"actor.megatron.{field}={requested}: initialized MCore group has size {actual}")
-        from .config import recompute_options
+        from isoexec.integrations.verl.config import recompute_options
         recompute, span = recompute_options(self.engine_config)
+        # Construct after registration establishes import-time kernel flags.
+        from isoexec.models import component_model_for
         model = api.build(self.model_config.local_path, host="megatron", placement=placement,
                           checkpoint=self.model_config.local_path,
+                          component_model=component_model_for(self.model_config.local_path),
                           score_temperature=self.model_config.isoexec_score_temperature,
                           device=torch.device("cuda", torch.cuda.current_device()),
                           recompute=recompute, recompute_span=span)
@@ -129,9 +133,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
     def postprocess_micro_batch_func(self, output, data, forward_only, loss_function, local_cp_size=None):
         result = super().postprocess_micro_batch_func(
             output, data, forward_only, loss_function, local_cp_size=local_cp_size)
-        # MCore retains this reporting payload for the whole accumulation window.
-        # Keep the native loss graph, but do not keep checkpoint closures (and
-        # their router-score tensors) alive through already-consumed outputs.
+        # Detach retained reports so consumed outputs do not keep checkpoint closures alive.
         report = result[-1]
         if "model_output" in report:
             report["model_output"] = {key: value.detach() for key, value in report["model_output"].items()}
@@ -154,7 +156,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
 
     def get_per_tensor_param(self, *, layered_summon=False, base_sync_done=False):
         from verl.utils.megatron_utils import unwrap_model
-        from .weights import full_weights
+        from isoexec.integrations.verl.weights import full_weights
         self.to("cuda", model=True, optimizer=False, grad=False)
         return full_weights(unwrap_model(self.module[0])), None
 
@@ -162,7 +164,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         raise IntegrationError("rollout.checkpoint_engine: sharded/delta transport is not certified for IsoExec")
 
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
-        from .checkpoint import save
+        from isoexec.integrations.verl.checkpoint import save
         self.to("cuda", model=True, optimizer=True, grad=False)
         try:
             return save(self, local_path, hdfs_path, global_step, max_ckpt_to_keep)
@@ -170,7 +172,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
             self.to("cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer, grad=False)
 
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **kwargs):
-        from .checkpoint import load
+        from isoexec.integrations.verl.checkpoint import load
         self.to("cuda", model=True, optimizer=True, grad=False)
         try:
             return load(self, local_path, hdfs_path, del_local_after_load)

@@ -1,11 +1,5 @@
-"""Bitwise gate for the fused MoE router (top-k + softmax + dense scatter) and permute sort.
-
-Sections: REF (reference transcription is faithful), HAZARD (exp / division / fp32 reduction order),
-FFMA (contraction, with live positive controls), ROUTER, TIES, SORT, DEGEN, SYNC, BENCH.
-
-Run: CUDA_VISIBLE_DEVICES=0 VLLM_BATCH_INVARIANT=1 uv run --isolated --extra isoexec \
-       python isoexec/ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py [ref|hazard|ffma|router|ties|sort|degen|sync|bench|all]
-"""
+"""Bitwise fused_o2 router and permute-sort checks covering transcendental rounding, non-FTZ division,
+contraction controls, ties, degenerate shapes and synchronization."""
 
 import os
 import sys
@@ -81,7 +75,6 @@ def gating_logits(T, e=E, seed=0):
     return x @ w
 
 
-# =================================================================================================
 def test_ref():
     """The reference transcription matches the production softmax and megatron's routing."""
     print("[REF] reference transcription vs the real production ops")
@@ -117,7 +110,6 @@ def test_ref():
         print("  skip megatron cross-check (megatron not importable in this env)")
 
 
-# =================================================================================================
 def test_hazard():
     """Measures the three Triton-vs-ATen hazards this kernel touches, printing diff counts."""
     print("[HAZARD] exp / division / fp32 reduction order -- measured element diffs vs ATen")
@@ -246,7 +238,6 @@ def test_hazard():
         _fail.append("reduction-order control vacuous (every order agreed)")
 
 
-# =================================================================================================
 def test_ffma():
     """The kernel is invariant to fp contraction, with live positive controls first so a pass
     cannot be an artefact of the harness being unable to see contraction at all."""
@@ -317,7 +308,6 @@ def test_ffma():
     print("  -> verdict: this kernel has no fp32 accumulator fed by a product; it MATCHES EAGER.")
 
 
-# =================================================================================================
 def _router_case(name, lg, k=K, scale=None):
     # say which path ran: outside its envelope `fused_router_dense` falls back to eager, and a
     # fallback compares the reference against itself
@@ -347,7 +337,6 @@ def test_router():
     _router_case("scaling_factor=2.5", gating_logits(320, seed=9), scale=2.5)
 
 
-# =================================================================================================
 def _tie_rows(T=64, e=E):
     """Adversarial exact-tie patterns; tie-break order decides which experts run."""
     base = gating_logits(T, e=e, seed=42)
@@ -389,16 +378,7 @@ def test_ties():
         eq(f"tie: {name} -> permuted_probs", fs[1], rs[1])
 
 
-# =================================================================================================
-# The [T,k] form and its consumer-level discharge -- what `moe.route_mechanics:fused_o2` BINDS.
-#
-# The kernel's `EMIT_TOPK` mode stores the selection loop's registers instead of scattering them
-# dense. Membership and the (index, prob) pairing are bitwise; the COLUMN POSITION inside an
-# exactly-tied group is not claimed, so the checks below are stated where the claim actually is:
-# after the re-densification every consumer of a RoutingResult performs. `_densify` IS the region
-# prologue's two `scatter_` calls (`moe_fused_permute.route_to_permuted_rows`), and a scatter over
-# the top-k's distinct column indices is a bijection onto the written positions -- so equality here
-# is equality of everything downstream, ties included.
+# Check [T,k] routing after re-densification: distinct-index scatter makes paired tied-column permutations invisible.
 
 
 def _densify(probs, idx, e):
@@ -467,16 +447,15 @@ def test_topk():
         eq("topk bitwise over repeats (indices)", b[1], a[1])
 
 
-# =================================================================================================
 def test_binding():
     """`engine_route_mechanics_o2` -- the production caller, with its declines and its census."""
     print("[BIND] the engine table binding for moe.route_mechanics")
-    from isoexec.common.moe.routing import RoutingResult
+    from isoexec.ops.moe.carriers import RoutingResult
     from isoexec.ops.moe.moe_sm90 import moe_router_o2_kernel as m2
     from isoexec.schema import Mlp
 
     def eager(logits, spec, want_scores_full=True):
-        """`runtimes.eager.host.route_mechanics_megatron`, transcribed to avoid importing a host."""
+        """`ops/moe/eager.py::route_mechanics_megatron`, transcribed to avoid importing a host."""
         p, i = ref_router_topk(logits, spec.top_k, scaling_factor=None)
         full = torch.softmax(logits, -1, dtype=torch.float32) if want_scores_full else None
         return RoutingResult(indices=i, probs=p, scores_full=full)
@@ -513,7 +492,6 @@ def test_binding():
         _fail.append("binding: want_scores_full did not register as a decline")
 
 
-# =================================================================================================
 def _sort_case(name, rmap, rprobs, k):
     fs, fp_, fc = fused_permute_index(rmap, rprobs, k)
     rs, rp_, rc = ref_permute_index(rmap, rprobs, k)
@@ -586,7 +564,6 @@ def test_sort():
         _sort_case(f"T={T} (straddles BLOCK_T=512)", rm, rp, K)
 
 
-# =================================================================================================
 def test_dist():
     """Bitwise equality on adversarial logit distributions, not just well-conditioned `randn` rows:
     real residual streams carry massive-activation outliers that dominate an fp32 reduction."""
@@ -629,7 +606,6 @@ def test_dist():
         eq(f"dist: {name} -> sorted_indices", fs[0], rs[0])
 
 
-# =================================================================================================
 def test_ftz():
     """The kernel flushes no subnormal, via ``ftz_check.assert_no_ftz``, which itself fails when the
     reference holds no subnormal and the input therefore could not detect FTZ."""
@@ -657,7 +633,6 @@ def test_ftz():
     assert_no_ftz("control: libdevice.div_rn must flush", a / b, o, fail_list=_fail, expect_flush=True)
 
 
-# =================================================================================================
 def test_steps():
     """The path carries no state: 200 consecutive calls at changing ragged shapes stay bitwise vs
     eager, and the first shape is re-checked at the end."""
@@ -693,7 +668,6 @@ def test_steps():
     eq("...and its map", fused_router_dense(first, K)[1], rm0)
 
 
-# =================================================================================================
 def test_invar():
     """A token's dense row is a pure function of its own logits, independent of T and position.
 
@@ -719,7 +693,6 @@ def test_invar():
     print("     unable to reach this kernel. No 8-rank test is required; this is the argument.")
 
 
-# =================================================================================================
 def test_degen():
     print("[DEGEN] non-finite rows and the host-side envelope")
     lg = gating_logits(64, seed=13)
@@ -762,7 +735,6 @@ def test_degen():
     )
 
 
-# =================================================================================================
 def test_sync():
     print("[SYNC] determinism, sync-freedom, CUDA-graph capture + replay")
     lg = gating_logits(320, seed=21)
@@ -826,95 +798,6 @@ def test_sync():
     eq("graph replay #2 on new data: routing_probs", gp, rp2)
 
 
-# =================================================================================================
-def _bench(fn, iters=50):
-    """Median wall time of `fn` inside a replayed CUDA graph, as production decode runs it."""
-    for _ in range(5):
-        fn()
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    s = torch.cuda.Stream()
-    s.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(s):
-        for _ in range(3):
-            fn()
-    torch.cuda.current_stream().wait_stream(s)
-    with torch.cuda.graph(g):
-        fn()
-    torch.cuda.synchronize()
-    ts = []
-    for _ in range(iters):
-        e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
-        e0.record()
-        g.replay()
-        e1.record()
-        torch.cuda.synchronize()
-        ts.append(e0.elapsed_time(e1) * 1000.0)
-    ts.sort()
-    return ts[len(ts) // 2]
-
-
-def test_count():
-    """Counts CUDA kernel launches per MoE layer, eager vs fused."""
-    print("[COUNT] CUDA kernel launches per MoE layer (torch profiler), eager vs fused")
-    from torch.profiler import ProfilerActivity, profile
-
-    lg = gating_logits(320, seed=1)
-
-    def eager():
-        rp, rm = ref_router_dense(lg, K)
-        ref_permute_index(rm, rp, K)
-
-    def fused():
-        fp_, fm = fused_router_dense(lg, K)
-        fused_permute_index(fm, fp_, K)
-
-    import collections
-
-    def kcount(fn):
-        for _ in range(3):
-            fn()
-        torch.cuda.synchronize()
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            fn()
-            torch.cuda.synchronize()
-        c = collections.Counter()
-        for evt in prof.key_averages():
-            if evt.device_time_total > 0 and evt.self_device_time_total > 0:
-                c[evt.key] += evt.count
-        return c
-
-    ce, cf = kcount(eager), kcount(fused)
-    ne, nf = sum(ce.values()), sum(cf.values())
-    print(f"  eager: {ne:>4} launches/layer -> {ne * 40:>5}/step (ledger P8: 23.8/layer, 952.0/step)")
-    for k_, v in ce.most_common():
-        print(f"      {v:>3}  {k_[:80]}")
-    print(f"  fused: {nf:>4} launches/layer -> {nf * 40:>5}/step")
-    for k_, v in cf.most_common():
-        print(f"      {v:>3}  {k_[:80]}")
-    print(f"  REMOVED: {(ne - nf) * 40} launches/step  (ledger O2 predicts 792)")
-
-
-def test_bench():
-    print("[BENCH] full P8 cluster, eager vs fused, inside a replayed CUDA graph (us per MoE layer)")
-    print(f"  {'T':>7} {'eager us':>10} {'fused us':>10} {'speedup':>9}   {'x40 layers eager->fused (ms)':>30}")
-    for T in (320, 512, 2048, 8192):
-        lg = gating_logits(T, seed=T)
-
-        def eager():
-            rp, rm = ref_router_dense(lg, K)
-            ref_permute_index(rm, rp, K)
-
-        def fused():
-            fp_, fm = fused_router_dense(lg, K)
-            fused_permute_index(fm, fp_, K)
-
-        a = _bench(eager)
-        b = _bench(fused)
-        print(f"  {T:>7} {a:>10.2f} {b:>10.2f} {a/b:>8.2f}x   {a*40/1000:>13.3f} -> {b*40/1000:.3f}")
-
-
-# =================================================================================================
 TESTS = {
     "ref": test_ref,
     "hazard": test_hazard,
@@ -930,16 +813,11 @@ TESTS = {
     "steps": test_steps,
     "invar": test_invar,
     "sync": test_sync,
-    "count": test_count,
-    "bench": test_bench,
 }
 
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     names = list(TESTS) if which == "all" else [which]
-    if which == "all":
-        names.remove("bench")
-        names.remove("count")
     for n in names:
         print()
         TESTS[n]()

@@ -34,8 +34,7 @@ Hazards exercised (with their witnesses): `signed_zero`, `subnormal` (`test_matc
 Run (one GPU):
 
 ```bash
-source /mnt/local_storage/isoexec-build-clean/env.sh
-CUDA_VISIBLE_DEVICES=3 $PY -m pytest -q isoexec/ops/norms/norms_sm90/tests
+CUDA_VISIBLE_DEVICES=0 python -m pytest -q isoexec/ops/norms/norms_sm90/tests
 ```
 # norms/tests
 

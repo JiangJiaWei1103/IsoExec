@@ -8,8 +8,9 @@ from typing import Callable
 
 import torch
 
-from ...schema import Placement
-from .cp_layout import gathered_to_global, local_positions, local_to_global
+from isoexec.schema import Placement
+from isoexec.ops.collectives.cp_layout import gathered_to_global, local_positions, local_to_global
+from isoexec.ops.collectives.spec import CP_LAYOUT
 
 
 class CpGatherError(ValueError):
@@ -149,7 +150,7 @@ def make_cp_attention_core(inner: Callable[..., torch.Tensor], placement: Placem
             raise CpGatherError(f"the inner attention core returned {out.shape[0]} rows for {layout.total} tokens")
         return _KeepOwned.apply(out, layout.mine)
 
-    core.cp_layout = "gather_full_keep_owned"
+    core.cp_layout = CP_LAYOUT
     return core
 
 

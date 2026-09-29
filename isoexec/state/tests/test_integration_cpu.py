@@ -7,14 +7,13 @@ import pytest
 import torch
 from torch import nn
 
-from isoexec.core.registry import OpSpec
+from isoexec.core.registry import ImplSpec
 from isoexec.core.registry_build import build_registry
 from isoexec.schema import col, replicated
-
-from ..contract import ModelContract, StateDecl, StateRef, StateSpec
-from ..inference import STATE_SPECS_BY_OP
-from ..sema import build_model_contract
-from ._fixtures import GDN, REGISTERED_OP_IDS, Attention, LatentAttention, attention_spec
+from isoexec.state.contract import ModelContract, StateDecl, StateRef, StateSpec
+from isoexec.state.inference import STATE_SPECS_BY_OP
+from isoexec.state.sema import build_model_contract
+from isoexec.state.tests._fixtures import GDN, REGISTERED_OP_IDS, Attention, LatentAttention, attention_spec
 
 
 class Model(nn.Module):
@@ -78,13 +77,15 @@ def test_all_stateful_ops_build_the_same_contract_without_weight_values(device):
 
 def test_registered_op_extends_a_mixed_model_through_a_read_only_mapping():
     model = Model(device="meta")
-    op_registry = build_registry(strict=True)
+    op_registry = build_registry()
     original = build_model_contract(model, op_ids=op_registry.ops.keys(), inference_registry=STATE_SPECS_BY_OP)
 
     model.extra = nn.Module()
     model.extra.stateful_op_id = "test.stateful"
     model.extra.spec = object()
-    op_registry.register_op(OpSpec(model.extra.stateful_op_id))
+    op_registry.add(
+        ImplSpec(op=model.extra.stateful_op_id, impl_id="test", version=1, supported_archs=frozenset({"cpu"}))
+    )
     specs = (StateSpec("history", (2, 3), "bf16", replicated(), "per_request"),)
     infer_state_specs = Mock(return_value=specs)
     inference_registry = MappingProxyType({**STATE_SPECS_BY_OP, model.extra.stateful_op_id: infer_state_specs})

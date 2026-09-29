@@ -25,6 +25,10 @@ isoexec = ["**/*.cu", "**/*.cuh", "**/*.cpp", "**/*.h", "**/*.json", "**/*.yaml"
 [tool.pytest.ini_options]
 testpaths = ["isoexec"]
 addopts = "--import-mode=importlib"
+consider_namespace_packages = true
+# GPU script batteries run in isolated subprocesses through test_gpu_battery_runs_gpu.py.
+# The CPU manifest check requires every battery to be listed or explicitly excluded.
+python_files = ["test_*.py", "*_test.py"]
 
 [tool.ruff]
 line-length = 120

@@ -1,20 +1,5 @@
-"""CPU tests for the MoE combine's round fold and the no-grad bypass.
-
-The fold moves the caller's trailing ``.to(bfloat16)`` into the kernel's store, so the claim is
-``reference(out_dtype=bf16) == reference(out_dtype=None).to(bf16)``, bit for bit.
-
-A "3. plumbing" section used to stand between the fold tests and the no-grad ones. It asserted that
-all three bindings installable on mcore's ``moe_utils.unpermute`` published the
-``_isoexec_accepts_out_dtype`` marker, and that no fallback branch leaked the private kwarg into
-megatron's own ``unpermute`` (which has no such parameter, so a leak was a TypeError mid-step). All
-three bindings -- ``moe_batch_invariant._deterministic_unpermute``,
-``moe_combine_kernel.fused_deterministic_unpermute`` and
-``moe_combine_backward.differentiable_unpermute`` -- were deleted with the mcore installers that were
-their only callers (kernel-ownership.md §5.2). There is no megatron fallback left to leak into, so
-the section is not merely unused, its subject is gone. The fold itself is unaffected and still gated
-above: it lives in ``fused_fixed_order_combine``'s store, reached from ``fused_combine``, which
-``runtimes/eager/host.py`` calls.
-"""
+"""Check that folding the trailing bf16 cast into the combine store preserves bits.
+Also verify the no-grad bypass."""
 
 from __future__ import annotations
 
@@ -43,9 +28,7 @@ def _fixed_order_combine_reference(permuted_tokens, rows, *, permuted_probs=None
     return out if out_dtype is None else out.to(out_dtype)
 
 
-# =================================================================================================
 # the adversarial fp32 population
-# =================================================================================================
 def _bf16_tie_values(n: int) -> torch.Tensor:
     """fp32 values exactly halfway between adjacent bf16 values (low 16 bits == 0x8000).
 
@@ -118,9 +101,7 @@ SHAPES = [
 ]
 
 
-# =================================================================================================
 # 1. the fold identity
-# =================================================================================================
 @pytest.mark.parametrize("T,E,K,H", SHAPES)
 def test_fold_is_byte_identical_to_the_trailing_cast(T, E, K, H):
     routing = _routing(T, E, K, seed=11 + T)
@@ -170,9 +151,7 @@ def test_fold_preserves_nan_inf_and_signed_zero():
     assert (a[1, 3].view(torch.int16).item() & 0xFFFF) == 0x8000
 
 
-# =================================================================================================
 # 2. the accumulate axis is not the store axis
-# =================================================================================================
 def test_accumulate_and_store_are_different_axes():
     """Positive control: bf16-accumulate and fp32-accumulate-then-round are different functions,
     which is what makes ``legal_fold_dtype``'s guard load-bearing.
@@ -218,9 +197,7 @@ def test_reference_matches_the_production_eager_expression():
         out = out + permuted.index_select(0, rows[:, j].contiguous())
     assert torch.equal(out.view(torch.uint8), _fixed_order_combine_reference(permuted, rows).view(torch.uint8))
 
-# =================================================================================================
 # 4. the no-grad bypass
-# =================================================================================================
 def _stub_kernel(monkeypatch):
     """Replace the GPU-only Triton call with the pure-torch reference so the wiring is CPU-testable."""
 

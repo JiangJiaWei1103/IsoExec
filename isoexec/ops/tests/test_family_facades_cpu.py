@@ -15,12 +15,22 @@ from isoexec.ops import _dispatch
 
 _ROOT = Path(__file__).resolve().parents[2]
 
+# Dispatch entry -> lazy facade; rope lives under attention and conv under GDN.
+FACADES = {
+    "conv": "isoexec.ops.gdn.conv",
+    "gdn": "isoexec.ops.gdn",
+    "logprobs": "isoexec.ops.logprobs",
+    "moe": "isoexec.ops.moe",
+    "norms": "isoexec.ops.norms",
+    "rope": "isoexec.ops.attention.rope",
+}
+
 
 def test_importing_facades_does_not_import_backend_kernels(tmp_path):
-    code = """
+    code = f"""
 import importlib, sys
-for name in ("conv", "gdn", "logprobs", "moe", "norms", "rope"):
-    importlib.import_module("isoexec.ops." + name)
+for name in {sorted(FACADES.values())!r}:
+    importlib.import_module(name)
 assert not any("_sm90" in name for name in sys.modules if name.startswith("isoexec.ops."))
 import torch
 assert not torch.cuda.is_initialized()
@@ -35,7 +45,8 @@ assert not torch.cuda.is_initialized()
 
 @pytest.mark.parametrize("family", _dispatch.FAMILIES)
 def test_facade_exports_resolve_only_the_requested_module(monkeypatch, family):
-    facade = importlib.import_module(f"isoexec.ops.{family}")
+    assert set(FACADES) == set(_dispatch.FAMILIES)
+    facade = importlib.import_module(FACADES[family])
     calls = []
     sentinel = object()
 
@@ -73,17 +84,12 @@ def test_unsupported_accelerator_cannot_use_facade_reference_escape(monkeypatch)
 
 def test_synthetic_future_provider_supplies_exports_and_declarations(monkeypatch):
     """A test-only provider proves dispatch follows the row, without shipping unproved kernels."""
-    from isoexec.core.registry import ImplSpec, OpSpec
+    from isoexec.core.registry import ImplSpec
     from isoexec.ops import gdn
 
-    def register(reg):
-        reg.register_op(
-            OpSpec(name="gdn.core").add_impl(
-                ImplSpec(impl_id="test_future_core", version=1, supported_archs=frozenset({"sm100"}))
-            )
-        )
-
-    metadata = SimpleNamespace(register=register)
+    metadata = SimpleNamespace(
+        IMPLS=(ImplSpec(op="gdn.core", impl_id="test_future_core", version=1, supported_archs=frozenset({"sm100"})),)
+    )
     sentinel = object()
     calls = []
     provider = SimpleNamespace(build_state_pool=lambda **kwargs: (calls.append(kwargs), sentinel)[1])
@@ -92,7 +98,7 @@ def test_synthetic_future_provider_supplies_exports_and_declarations(monkeypatch
 
     def load(name, package=None):
         imported.append(name)
-        if name == "isoexec.ops.gdn.test_future._register":
+        if name == "isoexec.ops.gdn.test_future.spec":
             return metadata
         if name == "isoexec.ops.gdn.test_future":
             return provider
@@ -106,7 +112,7 @@ def test_synthetic_future_provider_supplies_exports_and_declarations(monkeypatch
         assert gdn.build_state_pool(capacity=7) is sentinel
         assert calls == [{"capacity": 7}]
         assert _dispatch.declarations("gdn") is metadata
-        assert not any("gdn_sm90" in name for name in imported)
+        assert not any("gdn_cpr_sm90" in name for name in imported)
     finally:
         _dispatch._assert_proven.cache_clear()
 
@@ -118,14 +124,14 @@ def test_gdn_state_pool_matches_selected_arithmetic(monkeypatch, arch, expected)
     monkeypatch.setattr(_dispatch, "ARCH", arch)
     calls = []
     selected = SimpleNamespace(build_state_pool=lambda **kwargs: calls.append(("selected", kwargs)))
-    reference = SimpleNamespace(build_cpr_gdn=lambda **kwargs: calls.append(("reference", kwargs)))
+    from isoexec.ops.gdn.shared import gdn_cpr_state
+
+    monkeypatch.setattr(gdn_cpr_state, "build_cpr_gdn", lambda **kwargs: calls.append(("reference", kwargs)))
     original = importlib.import_module
 
     def load(name, package=None):
-        if name == "isoexec.ops.gdn.gdn_sm90":
+        if name == f"isoexec.ops.{_dispatch.FAMILIES['gdn'].archs['sm90']}":
             return selected
-        if name == "isoexec.ops.gdn.gdn_sm90.gdn_cpr_state":
-            return reference
         return original(name, package)
 
     monkeypatch.setattr(importlib, "import_module", load)
@@ -134,7 +140,7 @@ def test_gdn_state_pool_matches_selected_arithmetic(monkeypatch, arch, expected)
     assert calls == [(expected, {"max_num_seqs": 4, "on_alloc": allocator})]
 
 
-def test_reference_gdn_core_keeps_chunk_check_and_head_expansion(monkeypatch):
+def test_reference_gdn_core_uses_kernel_chunk_and_expands_heads(monkeypatch):
     from isoexec.ops import gdn
 
     monkeypatch.setattr(_dispatch, "ARCH", "cpu")
@@ -144,19 +150,26 @@ def test_reference_gdn_core_keeps_chunk_check_and_head_expansion(monkeypatch):
         calls.append((args, kwargs))
         return args[2]
 
-    reference = SimpleNamespace(fla_chunk_size=lambda: 64, gdn_native_cpr=core)
-    monkeypatch.setattr(_dispatch, "backend_module", lambda *args, **kwargs: reference)
+    from isoexec.ops.gdn.shared import gdn_ops
+
+    monkeypatch.setattr(gdn_ops, "fla_chunk_size", lambda: 64)
+    monkeypatch.setattr(gdn_ops, "gdn_native_cpr", core)
     q = torch.ones(3, 1, 2)
     v = torch.ones(3, 2, 2)
     gate = torch.ones(3, 2)
     cu = torch.tensor([0, 3], dtype=torch.int64)
-    assert torch.equal(gdn.gdn_core(q, q, v, gate, gate, None, None, cu, 64), v)
+    assert torch.equal(gdn.gdn_core(q, q, v, gate, gate, None, None, cu), v)
     args, kwargs = calls[0]
     assert args[0].shape == (1, 3, 2, 2)
     assert kwargs["cu_seqlens"].dtype == torch.int32
+    from isoexec.tests.incumbent.gdn_contract import legacy_core
+
+    legacy = legacy_core(gdn.gdn_core, check_reference_chunk=True)
+    for chunk in (64, None):
+        assert torch.equal(legacy(q, q, v, gate, gate, None, None, cu, chunk), v)
     with pytest.raises(ValueError, match="pinned chunk"):
-        gdn.gdn_core(q, q, v, gate, gate, None, None, cu, 32)
-    assert len(calls) == 1
+        legacy(q, q, v, gate, gate, None, None, cu, 32)
+    assert len(calls) == 3
     assert gdn.refuse_incompatible_flags() is None
 
 

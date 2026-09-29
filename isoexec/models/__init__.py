@@ -1,12 +1,5 @@
-"""Per-model definitions and the ONE generic contract builder.
-
-A model folder is DATA: `config.py` (the canonical `ModelConfig` + its one-way HF dialect importer),
-`weights.py` (logical sub-tensor table with a `ShardAxis` each, dialect map, packing recipes),
-`profile.py` (claims, evidence, published precision variants). There is no per-model `contract.py`
-and no per-model composition policy: the census is a fold over the layer table, and what a host
-binds is compared against what the OTHER host bound (`checks/execution.py`) rather than against a
-per-model authored expectation.
-
+"""Canonical model discovery, construction and deployment metadata. Construction registers meta
+tensors; placement resolves implementations later.
 """
 
 from __future__ import annotations
@@ -22,7 +15,7 @@ class ResolutionError(ValueError):
 
 
 #: The supported model set. A checkpoint is dispatched to the folder whose `claims` predicate
-#: recognises it -- from the config's OWN architecture facts, never a path substring. Adding a model
+#: recognises it -- from the config's own architecture facts, never a path substring. Adding a model
 #: is adding a folder and a row here.
 SUPPORTED = ("glm4_7_flash", "mimo_7b", "qwen3_5_35b_a3b", "qwen3_5_9b", "qwen3_6_27b")
 
@@ -48,8 +41,10 @@ def _folder_for(raw) -> str:
     )
 
 
-def config_for(model_path: str):
-    """The canonical `ModelConfig` for a checkpoint directory, through its own folder's importer."""
+def raw_config_for(model_path: str) -> dict:
+    """Read the checkpoint's raw ``config.json`` once. Avoid ``AutoConfig`` defaults, which would
+    change the fields seen by strict importers.
+    """
     import json
 
     cfg_path = os.path.join(model_path or "", "config.json")
@@ -60,40 +55,35 @@ def config_for(model_path: str):
             f"config.json is the entry condition"
         )
     with open(cfg_path, "r", encoding="utf-8") as fh:
-        raw = json.load(fh)
+        return json.load(fh)
+
+
+def config_for(model_path: str):
+    """The canonical `ModelConfig` for a checkpoint directory, through its own folder's importer."""
     import importlib
 
-    folder = _folder_for(raw)
-    mod = importlib.import_module(f"{__name__}.{folder}")
+    raw = raw_config_for(model_path)
+    mod = importlib.import_module(f"{__name__}.{_folder_for(raw)}")
     return mod.config_from_hf(raw)
 
 
 #: The published precision variants, per model family. A family with no entry has no published
-#: variant and cannot be run: precision is a variant a model folder SHIPS, never one a caller invents.
+#: variant and cannot be run: precision is a variant a model folder ships, never one a caller invents.
 def _precision_variants(config) -> dict:
     """The ``{variant name: {region -> ForwardPrecision}}`` table the config's family publishes."""
-    from .qwen3_5_35b_a3b import MODEL_ID as QWEN35_ID
-    from .qwen3_5_35b_a3b import precision_variants as qwen35_variants
+    import importlib
 
-    from .mimo_7b import precision_variants as mimo_variants
-    from .glm4_7_flash import precision_variants as glm_variants
-    known = {QWEN35_ID: qwen35_variants, "mimo": mimo_variants, "glm4_7_flash": glm_variants}
-    family = config.model_id.split("/", 1)[0]
-    for pid, variants in known.items():
-        if family == pid or family.startswith(pid + "_"):
-            return variants
-    raise ResolutionError(
-        f"no model folder publishes precision variants for model_id {config.model_id!r} "
-        f"(known families: {sorted(known)}); an unknown model must never run under a guessed precision"
-    )
+    folder = _folder_for_config(config)
+    module = importlib.import_module(f"{__name__}.{folder}")
+    variants = getattr(module, "precision_variants", None)
+    if variants is None:
+        raise ResolutionError(f"models/{folder}/ publishes no precision variants for {config.model_id!r}")
+    return variants
 
 
 def precision_for(config, variant: str) -> dict:
-    """A PUBLISHED precision variant, materialized over this config's census.
-
-    The one generic entry point for check 2's precision half. Precision is a mapping BESIDE the
-    config (``models/precision.py``): the same model at two variants is one model, and it is the
-    execution digest -- not the config digest -- that tells the two runs apart.
+    """Materialize a published precision variant over the model census. Precision changes execution
+    identity without changing model configuration identity.
     """
     variants = _precision_variants(config)
     if variant not in variants:
@@ -101,30 +91,106 @@ def precision_for(config, variant: str) -> dict:
             f"precision variant {variant!r} is not published for {config.model_id!r} "
             f"(published: {sorted(variants)}); the surface never synthesizes a variant"
         )
-    from .precision import expand_precision
+    from isoexec.models.precision import expand_precision
 
     return expand_precision(variants[variant], config)
 
 
-# `build_for` stood here: it dispatched a checkpoint to the generic contract builder, and it went
-# with the builder (M6.3). What a caller wanted from it -- "give me the composition this checkpoint
-# resolves to" -- is `config_for(path)` plus the host's own `api.build`, and what it is compared
-# against is the OTHER SIDE's resolved table, not a second derivation from the same file.
-
-
-__all__ = ["ResolutionError", "SUPPORTED", "config_for", "precision_for"]
+def _folder_for_config(config) -> str:
+    """Return the family package publishing metadata for this resolved config. Several
+    checkpoint-specific importers may share one publishing family.
+    """
+    family = config.model_id.split("/", 1)[0]
+    if family == "mimo":
+        return "mimo_7b"
+    if family == "glm4_7_flash":
+        return "glm4_7_flash"
+    if family == "qwen3_5" or family.startswith("qwen3_5_"):
+        return "qwen3_5_35b_a3b"
+    raise ResolutionError(
+        f"no model folder publishes for model_id {config.model_id!r} (families with a publishing "
+        f"folder: mimo, glm4_7_flash, qwen3_5*); add the folder rather than widening a predicate"
+    )
 
 
 def weight_dialect_for(config):
     """The model family's checkpoint I/O vocabulary, shared by every host."""
     import importlib
-    family = config.model_id.split("/", 1)[0]
-    if family == "mimo":
-        folder = "mimo_7b"
-    elif family == "glm4_7_flash":
-        folder = "glm4_7_flash"
-    elif family == "qwen3_5" or family.startswith("qwen3_5_"):
-        folder = "qwen3_5_35b_a3b"
-    else:
-        raise ResolutionError(f"no checkpoint weight dialect for model_id {config.model_id!r}")
-    return importlib.import_module(f"{__name__}.{folder}.weights")
+
+    return importlib.import_module(f"{__name__}.{_folder_for_config(config)}.weights")
+
+
+def gemm_census_for(config, *, tp: int, etp: int) -> tuple:
+    """Return the family's published dense GEMM census at the requested parallelism. Refuse when
+    the package has no census, since an empty census would falsely claim no GEMMs.
+    """
+    import importlib
+
+    folder = _folder_for_config(config)
+    module = f"{__name__}.{folder}.profile"
+    try:
+        profile = importlib.import_module(module)
+    except ModuleNotFoundError as e:
+        if e.name != module:  # a real import failure inside the profile, not a missing profile
+            raise
+        raise ResolutionError(
+            f"models/{folder}/ publishes no profile.py, so there is no GEMM census for model_id "
+            f"{config.model_id!r}; add gemm_census(config, tp, etp) there rather than borrowing "
+            f"another folder's site list"
+        ) from e
+    census = getattr(profile, "gemm_census", None)
+    if census is None:
+        raise ResolutionError(
+            f"models/{folder}/profile.py publishes no gemm_census(), so there is no GEMM census for "
+            f"model_id {config.model_id!r}"
+        )
+    return tuple(census(config, tp=int(tp), etp=int(etp)))
+
+
+# The construction surface lives beside each family's schema and checkpoint metadata.
+FOLDER_SURFACE = ("Model", "model_config_from_hf")
+
+
+def component_folder_for(raw) -> str:
+    """The canonical model package selected by a checkpoint's architecture facts."""
+    return f"{__name__}.{_folder_for(raw)}"
+
+
+def component_model_for(model_path: str):
+    """Read a checkpoint directory once and construct its unplaced model on meta."""
+    raw = raw_config_for(model_path)
+    return build_component_model(component_folder_for(raw), raw)
+
+
+def build_component_model(folder: str, hf_config):
+    """Construct a canonical model from a parsed checkpoint through its family importer.
+    ``config_for`` supplies schema metadata for precision and coverage.
+    """
+    import importlib
+
+    try:
+        module = importlib.import_module(folder)
+    except ImportError as exc:
+        raise ResolutionError(
+            f"{folder!r} is not importable: the component tier builds from a model folder that "
+            f"ships {list(FOLDER_SURFACE)}"
+        ) from exc
+    missing = [name for name in FOLDER_SURFACE if not hasattr(module, name)]
+    if missing:
+        raise ResolutionError(f"{folder} does not export {missing}; that is the component tier's folder surface")
+    return module.Model(module.model_config_from_hf(dict(hf_config)))
+
+
+__all__ = [
+    "FOLDER_SURFACE",
+    "ResolutionError",
+    "SUPPORTED",
+    "build_component_model",
+    "component_folder_for",
+    "component_model_for",
+    "config_for",
+    "gemm_census_for",
+    "precision_for",
+    "raw_config_for",
+    "weight_dialect_for",
+]

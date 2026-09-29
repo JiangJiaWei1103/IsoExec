@@ -40,13 +40,10 @@ def main():
             dy = torch.randn(shape if family == 'rms' else (args.tokens, 1024), device='cuda', dtype=torch.bfloat16)
             first = None
             row = {'case': name, 'rank': rank, 'tokens': args.tokens, 'repeats': args.repeats,
-                   'cross_rank_failures': 0, 'repeat_failures': 0, 'nonfinite': 0, 'backward_ms': []}
+                   'cross_rank_failures': 0, 'repeat_failures': 0, 'nonfinite': 0}
             for repeat in range(args.repeats):
                 y = ops.rms_norm(x, w, 1e-6, True) if family == 'rms' else ops.gated_rms_norm(x, z, w, 1e-6, True)
-                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                start.record()
                 grads = torch.autograd.grad(y, (x, w) if family == 'rms' else (x, w, z), dy)
-                end.record()
                 dw = grads[1]
                 reference = dw.clone()
                 dist.broadcast(reference, 0)
@@ -64,8 +61,6 @@ def main():
                 row['cross_rank_failures'] += bool(cross)
                 row['repeat_failures'] += bool(changed)
                 row['nonfinite'] += int((~torch.isfinite(dw)).sum().item())
-                end.synchronize()
-                row['backward_ms'].append(start.elapsed_time(end))
                 if (cross or changed) and 'first_fault' not in row:
                     row['first_fault'] = {'repeat': repeat, 'different_bytes_cross_rank': cross,
                                           'different_bytes_repeat': changed}
@@ -79,7 +74,7 @@ def main():
                                                         for k in ['forward', 'dx'] + (['dz'] if z is not None else []))
             records.append(row)
             (args.out / f'rank{rank}.json').write_text(json.dumps(records, indent=2))
-            print(json.dumps({k:v for k,v in row.items() if k not in ['backward_ms','first_hashes']}), flush=True)
+            print(json.dumps({k:v for k,v in row.items() if k != 'first_hashes'}), flush=True)
             del x, w, z, dy, first
     dist.barrier()
     dist.destroy_process_group()

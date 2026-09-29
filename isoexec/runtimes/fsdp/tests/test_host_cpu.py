@@ -1,41 +1,46 @@
-from types import SimpleNamespace
-
 import pytest
 import torch
 
 from isoexec.runtimes.fsdp.host import FsdpInstallError, _build_fsdp_model, _StageCall, _TiedStages
 from isoexec.runtimes.sharded import ShardedHostError
 
+# None models verify storage-option refusals occur before any model access.
+NO_MODEL = dict(leaves=8, weights=None, device=None, component_model=None)
+
 
 def test_cpu_offload_refuses_before_model_or_mesh_access():
     with pytest.raises(FsdpInstallError, match="cpu_offload=True"):
-        _build_fsdp_model(None, None, None, leaves=8, weights=None, device=None, cpu_offload=True)
+        _build_fsdp_model(None, None, None, cpu_offload=True, **NO_MODEL)
 
 
 def test_wide_recompute_refuses_before_model_or_mesh_access():
     with pytest.raises(ShardedHostError, match="recompute_span"):
-        _build_fsdp_model(None, None, None, leaves=8, weights=None, device=None, recompute_span=2)
+        _build_fsdp_model(None, None, None, recompute_span=2, **NO_MODEL)
 
 
 @pytest.mark.parametrize("reshard", [False, 1, 2, None])
 def test_retained_groups_refuse_before_model_or_mesh_access(reshard):
     with pytest.raises(FsdpInstallError, match="reshard_after_forward"):
-        _build_fsdp_model(
-            None, None, None, leaves=8, weights=None, device=None, reshard_after_forward=reshard
-        )
+        _build_fsdp_model(None, None, None, reshard_after_forward=reshard, **NO_MODEL)
+
+
+class _Head(torch.nn.Module):
+    """A stand-in for ``nn.LMHead`` under a tie: the same Parameter, and ``head_output`` as the call
+    the stage makes (the component's own method, not its ``forward``, which would trim and cast)."""
+
+    def __init__(self, weight):
+        super().__init__()
+        self.weight = weight
+
+    def head_output(self, value):
+        return value @ self.weight.t()
 
 
 def test_tied_stage_calls_enter_one_registered_owner_and_accumulate_both_uses():
     embed = torch.nn.Embedding(5, 3, device="cpu", dtype=torch.float32)
     with torch.no_grad():
         embed.weight.fill_(0.25)
-    logical = SimpleNamespace(
-        lm=SimpleNamespace(embed=embed),
-        embed_fn=lambda ids, weight: torch.nn.functional.embedding(ids, weight),
-        head_fn=lambda value, weight: value @ weight.t(),
-        tp_copy=lambda value: value,
-    )
-    owner = _TiedStages(logical)
+    owner = _TiedStages(embed, _Head(embed.weight))
     parent = torch.nn.Module()
     parent.owner = owner
     parent.embed = _StageCall(owner, head=False)

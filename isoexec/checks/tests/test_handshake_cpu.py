@@ -1,9 +1,4 @@
-"""L0 (CPU) -- the handshake message and its comparison (checks 1, 2, 3 at the seam).
-
-One test per field of the design section 2.8 message: tamper it on the peer's side and the refusal
-must name it. A refusal that says "the handshake failed" is a stop; a refusal that says
-``digests.execution`` is a diagnosis.
-"""
+"""Check handshake comparisons and field-specific mismatch diagnostics."""
 
 from __future__ import annotations
 
@@ -29,16 +24,18 @@ class _Model:
 
 
 def _state(**over) -> CheckState:
-    base = dict(
-        host="megatron",
-        config="c" * 64,
-        execution="e" * 64,
-        toolchain=toolchain_fingerprint(host="megatron"),
-        topology=Topology("megatron", "sm90", 4, 8, 1, 1, 1, 2),
-        scoring="contracted",
-        weight_version="run-7:12",
-        per_op={"mm": "aaaaaaaaaaaa", "moe.expert_mlp": "bbbbbbbbbbbb"},
-    )
+    base = {
+        "host": "megatron",
+        "config": "c" * 64,
+        "execution": "e" * 64,
+        "toolchain": toolchain_fingerprint(host="megatron"),
+        "topology": Topology("megatron", "sm90", 4, 8, 1, 1, 1, 2),
+        "scoring": "contracted",
+        "weight_version": "run-7:12",
+        "per_op": {"mm": "a" * 64, "moe.expert_mlp": "b" * 64},
+        "per_op_precision": {"mm": "1" * 64, "moe.expert_mlp": "2" * 64},
+        "per_site": {"*": "cccccccccccc"},
+    }
     base.update(over)
     return CheckState(**base)
 
@@ -61,6 +58,9 @@ def test_the_message_has_the_shape_the_design_declares_and_is_byte_stable():
         "schema_version",
         "digests",
         "per_op",
+        "per_op_precision",
+        "per_site",
+        "coverage",
         "toolchain",
         "topology",
         "scoring",
@@ -126,20 +126,76 @@ def test_topology_is_carried_but_not_compared():
 
 
 def test_a_digest_mismatch_names_the_ops_it_is_about():
-    """The house rule is that a refusal is a DIAGNOSIS. Two 64-hex strings are a stop; the per-op
-    breakdown that rides beside them turns "your composition differs" into "your moe.expert_mlp
-    differs", which is what a reader can act on."""
+    """A whole-model execution mismatch must identify the differing operations."""
     local, peer = _model(), _model()
     peer_msg = handshake(peer)
     peer_msg["digests"] = {**peer_msg["digests"], "execution": "f" * 64}
-    peer_msg["per_op"] = {**peer_msg["per_op"], "moe.expert_mlp": "deadbeefcafe"}
-    peer_msg["per_op"].pop("mm", None)
+    peer_msg["per_op"] = {**peer_msg["per_op"], "moe.expert_mlp": "d" * 64}
+    peer_msg["per_site"] = {"*": "dddddddddddd", "engine_prefill": "eeeeeeeeeeee"}
     with pytest.raises(Refusal) as excinfo:
         check(local, peer_msg)
     text = str(excinfo.value)
-    assert text.startswith("digests.execution:")
+    assert text.startswith("digests.execution")
     assert "differing: ['moe.expert_mlp']" in text
-    assert "bound here only: ['mm']" in text
+    # ...and WHERE, which is the half a pipeline peer needs: one site differs, one is only theirs.
+    assert "differing sites: ['*']" in text
+    assert "placed on the peer only: ['engine_prefill']" in text
+
+
+# complete model coverage
+
+
+def _stage(ops: dict, precision: dict | None = None, **over):
+    """A peer holding only ``ops``. Its whole-model execution digest is its own and differs from
+    every other stage's, which is the situation the rule exists for."""
+    return _model(
+        per_op=ops,
+        per_op_precision={op: "f" * 64 for op in ops} if precision is None else precision,
+        execution="stage:" + "+".join(sorted(ops)),
+        **over,
+    )
+
+
+def test_two_stages_that_cover_the_same_ops_are_compared_by_the_whole_digest():
+    """The condition is COVERAGE, not a flag: equal op sets take the equality path, and a peer
+    cannot ask for the weaker rule."""
+    ops = {"mm": "a" * 64, "moe.expert_mlp": "b" * 64}
+    receipt = check(_stage(ops), handshake(_stage(ops)))
+    assert receipt["execution"]["rule"] == "whole"
+    assert receipt["execution"]["per_op"] == {"compared": 2, "here_only": [], "peer_only": []}
+
+
+def test_missing_operator_at_pp_one_never_weakens_comparison():
+    here = _stage({"mm": "a" * 64, "moe.expert_mlp": "b" * 64})
+    peer = _stage({"mm": "a" * 64})
+    with pytest.raises(Refusal, match="complete model coverage"):
+        check(here, handshake(peer))
+
+
+def test_identical_digest_does_not_hide_missing_operator():
+    here = _stage({"mm": "a" * 64, "moe.expert_mlp": "b" * 64})
+    message = handshake(here)
+    del message["per_op"]["moe.expert_mlp"]
+    with pytest.raises(Refusal, match="moe.expert_mlp"):
+        check(here, message)
+
+
+def test_precision_coverage_is_complete():
+    here = _stage({"mm": "a" * 64})
+    message = handshake(here)
+    message["per_op_precision"] = {}
+    with pytest.raises(Refusal, match="per_op_precision"):
+        check(here, message)
+
+
+def test_a_peer_that_reports_no_per_op_breakdown_refuses():
+    """Under the stage rule the breakdown IS the evidence, so a peer that omitted it has stamped
+    nothing to compare rather than agreed."""
+    here = _stage({"mm": "a" * 64, "norms.rms.pre_attn": "b" * 64})
+    peer_msg = handshake(_stage({"mm": "a" * 64}))
+    peer_msg["per_op"] = {}
+    with pytest.raises(Refusal, match=r"digests\.execution\.per_op: .*complete model coverage"):
+        check(here, peer_msg)
 
 
 def test_capture_receipt_reads_the_live_census_without_comparing_host_regimes():
@@ -187,7 +243,7 @@ def test_invalid_score_temperature_refuses(temperature):
 def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
     from isoexec.checks import engagement as eng
     from isoexec.checks.handshake import check_engagement
-    from isoexec.common.bindings import OpBinding, OpTable
+    from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 
     calls = {"mm": 1, "logprobs.log_softmax": 0}
     table = OpTable({
@@ -199,6 +255,8 @@ def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
         ("logprobs.log_softmax", "sm90_online_leaf8_v1"): lambda: {"served": calls["logprobs.log_softmax"]},
     })
     model = _model(reached=frozenset(calls))
+    from isoexec.tests.incumbent.checks import records_from_table
+    table = records_from_table(table)
     result = check_engagement(model, table, side="engine", scores_requested=False)
     assert result["logprobs.log_softmax:sm90_online_leaf8_v1"]["owed"] is False
     with pytest.raises(Refusal, match="logprobs.log_softmax"):

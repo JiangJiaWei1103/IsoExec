@@ -1,11 +1,10 @@
 """Architecture-neutral moe API; importing the facade does not load kernel providers."""
 
-from .._dispatch import exported as _exported
+from isoexec.ops._dispatch import facade as _facade
 
 _EXPORTS = {
     "GroupedPlan": ("ops", "GroupedPlan"),
     "RoutePlan": ("ops", "RoutePlan"),
-    "_PikTreeAllReduce": ("moe_batch_invariant", "_PikTreeAllReduce"),
     "_install_moe_matmul_invariance": ("moe_batch_invariant", "_install_moe_matmul_invariance"),
     "attach": ("packed_experts", "attach"),
     "build_combine_rows": ("moe_combine_kernel", "build_combine_rows"),
@@ -27,14 +26,8 @@ _EXPORTS = {
     "materialize_meta_experts": ("packed_experts", "materialize_meta_experts"),
     "moe": ("ops", "moe"),
     "moe_batch_invariant": ("moe_batch_invariant", None),
-    "moe_combine_backward": ("moe_combine_backward", None),
-    "moe_combine_kernel": ("moe_combine_kernel", None),
-    "moe_combine_rows_kernel": ("moe_combine_rows_kernel", None),
-    "moe_fused_permute": ("moe_fused_permute", None),
-    "moe_ordered_dispatch": ("moe_ordered_dispatch", None),
     "moe_pik_combine_owner": ("moe_pik_combine_owner", None),
     "moe_preamble_o12": ("moe_preamble_o12", None),
-    "moe_router_o2_kernel": ("moe_router_o2_kernel", None),
     "ops": ("ops", None),
     "packed_experts": ("packed_experts", None),
     "param_storage": ("param_storage", None),
@@ -48,10 +41,4 @@ _EXPORTS = {
 
 __all__ = list(_EXPORTS)
 
-
-def __getattr__(name):
-    return _exported("moe", name, _EXPORTS)
-
-
-def __dir__():
-    return sorted(set(globals()) | set(__all__))
+__getattr__, __dir__ = _facade("moe", _EXPORTS, globals())

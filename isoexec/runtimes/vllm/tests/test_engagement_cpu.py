@@ -9,7 +9,7 @@ from isoexec.runtimes.vllm import engagement
 
 
 def test_empty_state_skips_and_first_live_sample_checks_once(monkeypatch):
-    model = SimpleNamespace(_engagement_checked=False, table=object())
+    model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
     calls = []
     monkeypatch.setattr(engagement, "check_engagement", lambda *a, **kw: calls.append("check"))
 
@@ -31,7 +31,7 @@ def test_empty_state_skips_and_first_live_sample_checks_once(monkeypatch):
 
 
 def test_failed_check_does_not_latch(monkeypatch):
-    model = SimpleNamespace(_engagement_checked=False, table=object())
+    model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
 
     def refuse(*args, **kwargs):
         raise Refusal("engagement: expected negative")
@@ -48,7 +48,7 @@ class _StageOutput:
 
 
 def test_a_non_last_pipeline_stage_is_checked_when_it_hands_its_stream_on(monkeypatch):
-    model = SimpleNamespace(_engagement_checked=False, table=object())
+    model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
     calls = []
     monkeypatch.setattr(engagement, "check_engagement", lambda *a, **kw: calls.append(kw["side"]))
     outputs = iter([None, "EMPTY_MODEL_RUNNER_OUTPUT", _StageOutput(), _StageOutput()])

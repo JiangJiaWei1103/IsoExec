@@ -9,7 +9,7 @@ from isoexec.core.registry_build import build_registry
 from isoexec.state.inference import STATE_SPECS_BY_OP
 from isoexec.state.sema import build_model_contract
 
-op_registry = build_registry(strict=True)
+op_registry = build_registry()
 contract = build_model_contract(
     model,
     op_ids=op_registry.ops.keys(),
@@ -28,9 +28,9 @@ MLA produces a replicated `kv_latent` entry with shape
 `(kv_lora_rank + qk_rope_head_dim,)`. All three entries use logical `bf16`,
 `per_token`, `tokens_per_entry=1`, and `retention="full_history"`.
 
-`isoexec/ops/conv/state.py` derives `conv_q`, `conv_k`, and `conv_v` from the
+`isoexec/ops/gdn/conv_state.py` derives `conv_q`, `conv_k`, and `conv_v` from the
 existing `GDN` metadata, carrying `conv_kernel - 1` inputs in logical bf16.
-`isoexec/ops/gdn/gdn_sm90/state.py` derives only the fp32 `ssm` matrix, with shape
+`isoexec/ops/gdn/state.py` derives only the fp32 `ssm` matrix, with shape
 `(num_value_heads, key_head_dim, value_head_dim)`. These entries are `per_request`
 with `col(dim=0)`; convolution width and chunk size do not change the `ssm` shape.
 
@@ -101,8 +101,8 @@ after possible state mutation are outside this builder.
   requirements, and host config. Runtime realization and binding, KV sharing,
   and repeated/skipped invocation enforcement are follow-ups.
 
-The current `isoexec.nn` authoring API and the new op registration plumbing are
-not implemented here. The CPU fixtures exercise the agreed module interface.
+State declarations are not yet integrated into `isoexec.nn` or `OpTable`.
+The CPU fixtures exercise the proposed stateful module interface.
 `kv_sharing_target_layer_name`, target resolution, multiple `StateRef` objects
 for one `StateDecl`, and KV-sharing execution remain outside this implementation.
 
@@ -123,22 +123,22 @@ Run from the repository root:
 ```bash
 pytest isoexec/state/tests \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
-  isoexec/ops/conv/tests/test_state_inference_cpu.py \
-  isoexec/ops/gdn/gdn_sm90/tests/test_state_inference_cpu.py -q
+  isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
+  isoexec/ops/gdn/tests/test_state_inference_cpu.py -q
 ruff check isoexec/state \
   isoexec/ops/attention/state.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
-  isoexec/ops/conv/state.py \
-  isoexec/ops/conv/tests/test_state_inference_cpu.py \
-  isoexec/ops/gdn/gdn_sm90/state.py \
-  isoexec/ops/gdn/gdn_sm90/tests/test_state_inference_cpu.py
+  isoexec/ops/gdn/conv_state.py \
+  isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
+  isoexec/ops/gdn/state.py \
+  isoexec/ops/gdn/tests/test_state_inference_cpu.py
 ruff format --check isoexec/state \
   isoexec/ops/attention/state.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
-  isoexec/ops/conv/state.py \
-  isoexec/ops/conv/tests/test_state_inference_cpu.py \
-  isoexec/ops/gdn/gdn_sm90/state.py \
-  isoexec/ops/gdn/gdn_sm90/tests/test_state_inference_cpu.py
+  isoexec/ops/gdn/conv_state.py \
+  isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
+  isoexec/ops/gdn/state.py \
+  isoexec/ops/gdn/tests/test_state_inference_cpu.py
 ```
 
 For the macOS CPU environment used here, without resolving the project's
@@ -149,6 +149,6 @@ uv run --no-project --python 3.12 \
   --with torch==2.11.0 --with pytest --with numpy \
   python -m pytest isoexec/state/tests \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
-  isoexec/ops/conv/tests/test_state_inference_cpu.py \
-  isoexec/ops/gdn/gdn_sm90/tests/test_state_inference_cpu.py -q
+  isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
+  isoexec/ops/gdn/tests/test_state_inference_cpu.py -q
 ```

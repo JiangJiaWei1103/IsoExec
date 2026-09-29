@@ -1,8 +1,5 @@
-"""CPU tests for the FSDP2 host's build-time refusals (no CUDA, no distributed).
-
-Every case here is a refusal that must fire BEFORE the host touches a device: ``_build_fsdp2_model``
-validates the host options first, so these tests can call it with placeholder arguments and still
-observe the refusal (a check that fired late would raise something else here and fail the test).
+"""CPU checks that storage-option refusals precede device or model access, including recompute span
+and mixed-precision policy.
 """
 
 from __future__ import annotations
@@ -11,7 +8,7 @@ import pytest
 import torch
 from torch.distributed.fsdp import MixedPrecisionPolicy
 
-from ..host import (
+from isoexec.runtimes.fsdp2.host import (
     RECOMPUTE_SPAN,
     Fsdp2InstallError,
     _build_fsdp2_model,
@@ -42,17 +39,20 @@ def test_check_recompute_span_refuses_anything_but_one(span: int) -> None:
 def test_build_refuses_recompute_span_gt_1_before_any_work() -> None:
     """``_build_fsdp2_model(..., recompute_span=2)`` refuses on the first statement.
 
-    The placeholder ``cfg``/``device_mesh`` prove the refusal precedes the meta build AND the
+    The placeholder ``cfg``/``device_mesh`` prove the refusal precedes the meta build and the
     Placement build: if it did not, the failure would be an AttributeError on ``None``, not
     ``Fsdp2InstallError``.
     """
     with pytest.raises(Fsdp2InstallError) as e:
-        _build_fsdp2_model(None, None, None, leaves=8, weights=None, device=None, recompute_span=2)
+        # component_model=None is deliberate and is part of the claim: the refusal must precede
+        # anything that reads the model.
+        _build_fsdp2_model(
+            None, None, None, leaves=8, weights=None, device=None, recompute_span=2, component_model=None
+        )
     assert "recompute_span=2" in str(e.value)
     assert "PRE_BACKWARD" in str(e.value)
 
 
-# -- F1: the mixed-precision rule ------------------------------------------------------------------
 
 
 def test_mp_policy_default_is_admitted() -> None:

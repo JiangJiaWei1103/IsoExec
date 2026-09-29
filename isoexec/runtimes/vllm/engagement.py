@@ -2,8 +2,8 @@
 
 from functools import wraps
 
-from ...checks import Refusal
-from ...checks.handshake import check_engagement
+from isoexec.checks import Refusal
+from isoexec.checks.handshake import check_engagement
 
 
 def _check_once(runner, boundary: str) -> None:
@@ -11,7 +11,9 @@ def _check_once(runner, boundary: str) -> None:
     if model is None:
         raise Refusal(f"engagement: vLLM {boundary} has no attached IsoExec model")
     if not model._engagement_checked:
-        check_engagement(model, model.table, side="engine")
+        # The composition this process installed: the records walked off the placed tree. The
+        # census reads the ``(op, impl)`` pairs out of it.
+        check_engagement(model, model.engagement_source, side="engine")
         model._engagement_checked = True
 
 

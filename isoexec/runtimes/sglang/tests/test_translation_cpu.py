@@ -1,8 +1,5 @@
-"""L0 (CPU): the SGLang host's ``ForwardBatch`` -> ``StepFacts`` -> ``SequenceContext`` translation, the
-paged-KV geometry over SGLang's token pool, and the seam-gated admissibility of the SGLang-FA3 rider.
-
-Nothing here imports sglang: the translations are pure attribute reads over a namespace-shaped batch,
-which is the point -- they are the part of the host that must be provable without a GPU or an engine.
+"""Check ForwardBatch-to-StepFacts translation, packed sequence boundaries and paged-KV geometry
+without importing SGLang.
 """
 
 from types import SimpleNamespace
@@ -48,9 +45,7 @@ def _fb(mode="EXTEND", lens=(3, 5), prefix=None, **over):
     return fb
 
 
-# ------------------------------------------------------------------------------------------------------
 # step_facts
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_forward_mode_name_accepts_enum_like_and_str():
@@ -69,12 +64,9 @@ def test_extend_facts():
 
 
 def test_cu_seqlens_is_zero_plus_the_cumsum_of_extend_seq_lens():
-    """S6 (verify, no change): the varlen kernel's ``cu_seqlens`` is exactly
-    ``[0] + cumsum(extend_seq_lens)`` on an extend step and ``[0] + cumsum([1] * B)`` on a decode step --
-    NOT a cumsum over ``seq_lens`` (which include the cached prefix). ``StepFacts.cu_seqlens_list`` reads
-    ``query_lens``, which is ``extend_seq_lens_cpu`` in extend mode, so the property holds by
-    construction; this pins it so a future edit to ``query_lens`` cannot quietly change the kernel's
-    row boundaries."""
+    """Query boundaries use new extend lengths or one token per decode request, excluding
+    cached-prefix lengths.
+    """
     import itertools
 
     for lens in ((3, 5), (1, 1, 1), (7,), (2, 9, 4, 1)):
@@ -126,9 +118,7 @@ def test_positions_length_is_checked():
         step_facts(fb)
 
 
-# ------------------------------------------------------------------------------------------------------
 # SequenceContext
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_sequence_context_prefill():
@@ -148,9 +138,7 @@ def test_sequence_context_decode_bounds():
     assert (seq.max_q, seq.max_kv) == (1, 9)
 
 
-# ------------------------------------------------------------------------------------------------------
 # paged geometry over SGLang's token pool
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_page_table_page_size_one_is_the_token_rows():
@@ -181,21 +169,21 @@ def test_paged_kv_view_shapes():
         paged_kv_view(torch.zeros(7, 2, 4), 4, 2, 4)
 
 
-# ------------------------------------------------------------------------------------------------------
 # the attention seam: what the M7 seam gate licenses
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_pinned_binding_is_the_trainer_kernel():
     pins = TorchVarlenOverSGLangKV.pins
     assert TorchVarlenOverSGLangKV.impl_id == "torch_varlen_fa3_ns1_paged"
     assert pins["kernel"] == "torch.nn.attention.varlen.varlen_attn_out"
-    assert pins["num_splits"] == 1 and pins["flash_impl"] == "FA3"
+    # num_splits and the FA3 generation are the kernel's, written once in ops/attention/spec.py; the
+    # binding records only what the digest does not read.
+    assert not {"num_splits", "flash_impl", "kv_dtype"} & set(pins)
     assert pins["bitwise_equal_to"] == "varlen_custom"
 
 
 def test_sgl_fa3_rider_is_refused_at_the_red_head_dim():
-    """The M7 seam gate measured sgl-kernel FA3 decode-shaped attention NOT bitwise with the trainer
+    """The M7 seam gate measured sgl-kernel FA3 decode-shaped attention not bitwise with the trainer
     kernel at head_dim 64 beyond 128 keys. The rider must refuse that geometry, not ride it."""
     for d in SGL_FA3_RED_HEAD_DIMS:
         reason = sgl_fa3_admissible(d)

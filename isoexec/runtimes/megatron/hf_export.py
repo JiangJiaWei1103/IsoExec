@@ -10,12 +10,12 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from ...common.vocabulary import sub_tensor_table, torch_dtype
-from ...models.qwen3_5_35b_a3b.weights import (
+from isoexec.schema import sub_tensor_table, torch_dtype
+from isoexec.models.qwen3_5_35b_a3b.weights import (
     ONES_TO_ZERO_CENTERED,
 )
-from ...runtimes.parallel import _Store
-from ...schema import layer_ns
+from isoexec.runtimes.parallel import _Store
+from isoexec.schema import ModelConfig, layer_ns
 
 
 class HFRepacker:
@@ -23,7 +23,7 @@ class HFRepacker:
 
     def __init__(self, cfg, source_shapes):
         self.table = sub_tensor_table(cfg)
-        from ...models import weight_dialect_for
+        from isoexec.models import weight_dialect_for
         dialect = weight_dialect_for(cfg)
         self.dialect = dialect.hf_dialect_map(cfg)
         self.transforms = dialect.hf_value_transforms(cfg)
@@ -127,7 +127,7 @@ class HFRepacker:
 
 def _vote_error(tag, error):
     if dist.is_initialized():
-        from ...distributed.store import (
+        from isoexec.distributed.store import (
             store_all_gather,
         )
 
@@ -146,13 +146,16 @@ def _vote_error(tag, error):
         raise RuntimeError(f"hf_export: {failures[0]}")
 
 
-def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3):
-    """Write a complete language-model export; install the HF index only after all shards."""
+def save_hf_weights(model, output_dir, source_checkpoint, *, cfg: ModelConfig, shard_bytes=1024**3):
+    """Write the full language-model export, publishing the HF index after all shards succeed.
+    ``cfg`` is the host's schema ModelConfig supplying HF packing metadata, not the model's
+    family-native configuration.
+    """
     from safetensors.torch import save_file
 
-    from ... import api
-    from ...schema import PlacementSpec
-    from ...sync.pp_gather import pipeline_gathered_weights
+    from isoexec import api
+    from isoexec.schema import PlacementSpec
+    from isoexec.sync.pp_gather import pipeline_gathered_weights
 
     writer = not dist.is_initialized() or dist.get_rank() == 0
     output = Path(output_dir)
@@ -168,8 +171,8 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3
             store = _Store(os.fspath(source_checkpoint))
             try:
                 keys = set(store.keys())
-                from ...models import weight_dialect_for
-                source_dialect = weight_dialect_for(model.cfg).hf_dialect_map(model.cfg)
+                from isoexec.models import weight_dialect_for
+                source_dialect = weight_dialect_for(cfg).hf_dialect_map(cfg)
                 shapes = {
                     hf: store.shape(hf)
                     for _, hf in source_dialect.renames
@@ -177,7 +180,7 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, shard_bytes=1024**3
                 }
             finally:
                 store.close()
-            repacker = HFRepacker(model.cfg, shapes)
+            repacker = HFRepacker(cfg, shapes)
             temp = tempfile.TemporaryDirectory(prefix=".hf-export-", dir=output)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"

@@ -1,73 +1,46 @@
-"""Construction-time scaffolding for the isoexec op abstraction.
-
-What is left after M6.3: the registry (which ops exist, which impls each declares, what each impl
-pins and which twin class it belongs to), the arch target, and the flag table. The contract build,
-its delivery, the obligation ledger, the install fingerprint and the process contract are gone --
-``checks/`` compares two RESOLVED compositions instead of comparing each side against an authored
-expectation both sides derive from the same source.
-
-``flags.py`` stays for two live jobs and no third: it is the Ray env-forwarding table
-(``actor_forwarding_tuple``, read by ``train/utils/utils.py`` and ``inference_engines/utils.py``),
-and it is the classification ``checks/toolchain.py`` builds its message from
-(``NUMERICS_SWITCHES`` / ``SIDE_LOCAL_SWITCHES``). Nothing at runtime consults it as a gate.
+"""Registry, binding, architecture, and flag metadata. Lazy exports keep component construction
+free of architecture probes.
 """
 
-from __future__ import annotations
+from importlib import import_module
 
-from .arch import (
-    ARCH,
-    ArchMismatchError,
-    HardwareTarget,
-    assert_homogeneous,
-    detect_arch,
-)
-from .flags import (
-    FLAGS,
-    NUMERICS_SWITCHES,
-    SIDE_LOCAL_SWITCHES,
-    Flag,
-    actor_forwarding_list,
-    by_disposition,
-    latent_split_brain,
-    malformed_sides,
-    no_channel_split_brain,
-    split_brain_report,
-    wrong_channel_split_brain,
-)
-from .registry import (
-    ENGINE_SITES,
-    INVARIANCE,
-    LM_SITES,
-    PER_MODEL,
-    TRAINER_SITES,
-    TWIN_PROOFS,
-    ImplSpec,
-    OneOf,
-    OpSpec,
-    Registry,
-    RegistryError,
-)
+# Lazy export map keeps package imports free of architecture probes.
+_EXPORTS = {
+    "ANY": "registry",
+    "ARCH": "arch",
+    "FLAGS": "flags",
+    "Flag": "flags",
+    "ImplSpec": "registry",
+    "NUMERICS_SWITCHES": "flags",
+    "OneOf": "registry",
+    "OpSpec": "registry",
+    "Registry": "registry",
+    "RegistryError": "registry",
+    "SIDE_LOCAL_SWITCHES": "flags",
+    "TWIN_PROOFS": "registry",
+    "actor_forwarding_list": "flags",
+    "by_disposition": "flags",
+    "detect_arch": "arch",
+    "latent_split_brain": "flags",
+    "malformed_sides": "flags",
+    "no_channel_split_brain": "flags",
+    "runnable_batteries": "registry",
+    "split_brain_report": "flags",
+    "wrong_channel_split_brain": "flags",
+}
+
 
 __all__ = [
-    # arch
     "ARCH",
-    "ArchMismatchError",
-    "HardwareTarget",
-    "assert_homogeneous",
     "detect_arch",
-    # registry
     "Registry",
     "OpSpec",
     "ImplSpec",
-    "PER_MODEL",
+    "ANY",
     "OneOf",
     "RegistryError",
-    "INVARIANCE",
     "TWIN_PROOFS",
-    "TRAINER_SITES",
-    "ENGINE_SITES",
-    "LM_SITES",
-    # flags
+    "runnable_batteries",
     "FLAGS",
     "Flag",
     "NUMERICS_SWITCHES",
@@ -80,3 +53,16 @@ __all__ = [
     "split_brain_report",
     "by_disposition",
 ]
+
+
+def __getattr__(name):
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{module}", __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

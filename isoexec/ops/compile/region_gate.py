@@ -1,17 +1,5 @@
-"""The region gate: a compiled region runs only after proving bit-equality against eager.
-
-The ladder is trace (under the same inductor config the compile will use, since
-``emulate_precision_casts`` is read at trace time) -> classify every node with ``safe_ops`` ->
-refuse regions with too few fusable ops -> compile under ``REGION_INDUCTOR_CONFIG`` -> scan the
-generated code for banned constructs and for at least one emitted kernel -> compare compiled
-against eager bit for bit. Every rung fails closed.
-
-The comparison operands are the gate's own hazard populations, not just the caller's inputs: a
-region can be bit-identical on randn at every shape and diverge on signed zeros. The returned
-artifact is a :class:`PinnedCompiledRegion`, which runs every call under the admitted config patch
-and refuses shapes outside the admitted key, so a guard trip cannot silently regenerate code under
-ambient config. The verdict is a record, not a side effect: nothing here mutates any model.
-"""
+"""Admit compiled regions only after tracing, classifying operations, checking generated code and comparing hazard inputs bitwise.
+PinnedCompiledRegion preserves the admitted compiler configuration and shape key; each admission stage fails closed."""
 
 from __future__ import annotations
 
@@ -21,18 +9,17 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Sequence
 
-from .cfgpin import make_config_pin
-from .safe_ops import OpClass, classify_graph, fusable_op_count
+from isoexec.ops.compile.cfgpin import make_config_pin
+from isoexec.ops.compile.safe_ops import OpClass, classify_graph, fusable_op_count
 
 #: Strictness version of this gate, folded into ``config_fingerprint``. Bump it whenever the gate
 #: gets stricter; verdicts recorded by the weaker gate then stop resolving until re-admitted.
 GATE_VERSION = 2
 
-#: ``torch._inductor.config`` keys pinned for a region-direct compile. Shares every numerics key
-#: with ``compile_guard.REQUIRED_INDUCTOR_CONFIG`` and differs on the lite-mode scoping keys
-#: deliberately: with ``fallback_by_default`` on, a region compile emits no fused kernel at all.
+# Pin inductor numerics for region compilation.
+# fallback_by_default must stay unset so admission can require an emitted fused kernel.
 REGION_INDUCTOR_CONFIG: dict[str, Any] = {
-    # Eager numerics, identical to the compile guard's.
+    # Eager numerics.
     "emulate_precision_casts": True,  # per-op rounding preserved; fp fusion off; toolkit libdevice
     "eager_numerics.division_rounding": True,  # Triton's div.full vs eager's div_rn
     # No graph-rewriting passes.
@@ -159,7 +146,7 @@ def config_fingerprint(config: dict[str, Any] | None = None, decomps: dict | Non
     cfg = REGION_INDUCTOR_CONFIG if config is None else config
     payload = {"_gate_version": GATE_VERSION, **cfg}
     if decomps:
-        from .decomp import decomp_names
+        from isoexec.ops.compile.decomp import decomp_names
 
         payload["_bitwise_decomps"] = decomp_names(decomps)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
@@ -280,12 +267,8 @@ _HAZARD_BUILDERS: dict[str, Callable] = {
 }
 
 
-#: A fresh ``torch.compile`` wrapper is not a fresh dynamo frame: dynamo caches on the wrapped
-#: function's ``__code__`` object and counts recompiles per code object, so many shape keys over one
-#: region function exhaust the default cap and are then served eager, silently. :func:`fresh_frame`
-#: is the fix; this raised cap is a backstop for the ``decomps`` path (whose compile target is a
-#: GraphModule with no code object to clone). Raising it is safe because the compile count is bounded
-#: by the fusion ledger, not by dynamo.
+# Dynamo counts recompiles by code object: fresh_frame isolates artifacts.
+# This raised cap covers GraphModule targets without cloneable code objects; ledger size bounds compilation.
 PINNED_DYNAMO_CONFIG: dict[str, Any] = {
     "recompile_limit": 4096,
     "accumulated_recompile_limit": 65536,
@@ -410,17 +393,12 @@ def compile_pinned(
     config: dict[str, Any] | None = None,
     decomps: dict | None = None,
 ) -> PinnedCompiledRegion:
-    """Compile ``fn`` fresh under the pinned config and wrap it, one dynamo wrapper per artifact.
-
-    With ``decomps`` the compile target is the traced, table-rewritten graph, so recompiles cannot
-    lose the repair. This does not run the admission ladder; callers must hold a ledger verdict for
-    (site, shape) first. The compile target is :func:`fresh_frame`'s clone of ``fn`` under
-    :func:`pinned_dynamo_patch`. The returned region carries ``engaged``, which is False when dynamo
-    produced no compiled frame; an unengaged artifact is eager and must not be reported as COMPILED.
-    """
+    """Compile a fresh frame under pinned configuration and wrap the admitted artifact.
+    Decomposition repairs remain on the graph target across recompiles; callers must already hold a ledger verdict.
+    An unengaged wrapper produced no compiled frame and must be reported as eager."""
     import torch._inductor.config as icfg
 
-    from .decomp import compile_rewritten
+    from isoexec.ops.compile.decomp import compile_rewritten
 
     cfg = dict(REGION_INDUCTOR_CONFIG if config is None else config)
     target = fresh_frame(fn) if not decomps else fn
@@ -500,7 +478,7 @@ def _admit_region(fn, example_inputs, v, min_fusable, admitted_transcendentals, 
     # table-rewritten graph, so the repair is baked into what dynamo traces.
     from torch._inductor.utils import run_and_get_code
 
-    from .decomp import compile_rewritten
+    from isoexec.ops.compile.decomp import compile_rewritten
 
     # fresh_frame + pinned_dynamo_patch for the reason compile_pinned uses them: an offline sweep
     # walks a whole shape ladder through one region function, and on a shared code object the later

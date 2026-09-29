@@ -8,7 +8,7 @@ from isoexec.checks.weights import (SENTINEL_DIGEST, SENTINEL_HANDSHAKE, SENTINE
                                    SENTINEL_VERSION, WeightDigest, decode_json, encode_json, sentinel_bytes)
 from isoexec.schema import PlacementSpec
 
-from .config import IntegrationError
+from isoexec.integrations.verl.config import IntegrationError
 
 
 class LogicalWeightStream(Iterator[tuple[str, torch.Tensor]]):
@@ -33,13 +33,13 @@ def close_weights(weights):
 
 
 def full_weights(model) -> LogicalWeightStream:
-    from isoexec.common.host_protocol import StorageWeightHost
+    from isoexec.runtimes.host_protocol import StorageWeightHost
     borrowed = isinstance(model, StorageWeightHost) and model.borrowed_weight_storage
     return LogicalWeightStream(model, borrowed_storage=borrowed)
 
 
 def _full_weights(model):
-    from isoexec.common.host_protocol import logical_model
+    from isoexec.runtimes.host_protocol import logical_model
     placement = logical_model(model).placement
     dst = api.destination(PlacementSpec(tp=1, ep=1, etp=1, dp=1,
                                         side="engine", leaves=placement.leaves,

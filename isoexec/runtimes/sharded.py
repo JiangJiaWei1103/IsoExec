@@ -1,76 +1,48 @@
-"""Shared stage execution and gradient orchestration for sharded storage hosts."""
+"""Shared stage execution, recomputation and gradient orchestration for FSDP storage hosts.
+Components retain their resolved bindings; schema cfg supplies precision and scoring metadata.
+"""
 
 from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 import torch
 from torch import nn
-from ..common import Stack, OpTable, OpBinding
-from ..common.stack import positions_for_packed
-from ..schema import ModelConfig, SequenceContext, Placement, Axis
+from isoexec.runtimes.positions import positions_fn, positions_for_packed
+from isoexec.schema import ModelConfig, SequenceContext, Placement, Axis
 
 
 class ShardedHostError(RuntimeError):
     """A storage-host configuration cannot preserve the requested model behavior."""
 
 
-def composition_fingerprint(table: OpTable) -> str:
-    """sha256 over the canonical JSON of ``table.describe()`` -- what the recompute re-entry asserts.
+def composition_fingerprint(model: nn.Module) -> str:
+    """Hash this model's resolved bindings for recompute re-entry checks. This host-local
+    fingerprint includes all bindings and is separate from cross-host execution identity.
+    """
+    from isoexec.nn import resolved_ops
 
-    The OpTable is one table for every case (a case tag selects bindings, never numerics; this host
-    runs identical entries for ``trainer_fwd`` and ``trainer_recompute`` by construction)."""
-    doc = {"bindings": table.describe()}
+    doc = {"sites": {site: {slot: [op.op, op.impl, op.version, op.provider]
+                            for slot, op in sorted(slots.items())}
+                     for site, slots in sorted(resolved_ops(model).items())}}
     return hashlib.sha256(json.dumps(doc, sort_keys=True, default=str).encode()).hexdigest()
 
 
-class _EmbedStage(nn.Module):
-    """``embed.lookup`` over the (shared) ``_Embed`` module: ``forward(ids) -> [T, H]``."""
-
-    def __init__(self, embed: nn.Module, fn: Callable) -> None:
-        super().__init__()
-        self.embed = embed
-        self._fn = fn
-
-    def forward(self, ids: torch.Tensor) -> torch.Tensor:
-        return self._fn(ids, self.embed.weight)
-
-
-class _FinalNormStage(nn.Module):
-    """``norms.rms.final`` over the (shared) ``_NormParam`` module."""
-
-    def __init__(self, norm: nn.Module, fn: Callable, eps: float) -> None:
-        super().__init__()
-        self.norm = norm
-        self._fn = fn
-        self._eps = eps
-
-    def forward(self, h: torch.Tensor) -> torch.Tensor:
-        return self._fn(h, self.norm.weight, self._eps)
-
-
 class _HeadStage(nn.Module):
-    """``logprobs.head`` over the (shared) ``_Head`` module (or the embedding under a tied head):
-    the raw head GEMM in the binding's declared out dtype.
+    """Expose the raw head GEMM through forward so native FSDP unshard hooks run. The component
+    retains its TP input seam; the host applies its output conversion and trimming afterward.
+    """
 
-    ``tp_copy`` is the unified model's own wire (``Stack.tp_copy``), passed in rather than reached
-    for: this stage BYPASSES ``Stack.head_output``, so without it the column-parallel head's partial
-    ``dx`` would never be summed over the TP group on this host and only on this host."""
-
-    def __init__(self, head: nn.Module, fn: Callable, tp_copy: Callable) -> None:
+    def __init__(self, head: nn.Module) -> None:
         super().__init__()
         self.head = head
-        self._fn = fn
-        self._tp_copy = tp_copy
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
-        return self._fn(self._tp_copy(h), self.head.weight)
+        return self.head.head_output(h)
 
 
-# ======================================================================================================
 # the replicated-parameter DP reduce (ignored_params) and the recompute span
-# ======================================================================================================
 
 
 class _QueueReplicatedReduce(torch.autograd.Function):
@@ -129,13 +101,13 @@ class ShardedOutput:
     aux: dict = field(default_factory=dict)
 
 
-# ======================================================================================================
 # the host module
-# ======================================================================================================
 
 
 class ShardedUnifiedModel(nn.Module):
-    """Shared packed forward, recompute, and gradient orchestration. Storage hosts own stage wrapping, expose local gradients, and choose a public result type. The logical tree remains unregistered here so canonical tensor names survive wrapper paths."""
+    """Shared packed forward, recompute, and gradient orchestration. Storage hosts own stage wrapping,
+    expose local gradients, and choose a public result type. The logical tree remains unregistered
+    here so canonical tensor names survive wrapper paths."""
 
     install_error = ShardedHostError
     output_type = ShardedOutput
@@ -155,26 +127,31 @@ class ShardedUnifiedModel(nn.Module):
 
     def __init__(
         self,
-        unified: Stack,
+        unified: nn.Module,
         *,
+        cfg: ModelConfig,
         recompute: bool = False,
         recompute_span: int = 1,
         fingerprint: str | None = None,
     ) -> None:
         super().__init__()
         if getattr(unified, "placement", None) is None:
-            raise self.install_error("a sharded host takes a model that went through shard() (meta -> materialized)")
-        self._unified_ref = (unified,)  # tuple: NOT registered as a submodule
-        self.embed_stage = _EmbedStage(unified.lm.embed, unified.embed_fn)
+            raise self.install_error(
+                "a sharded host takes a model that went through shard_component() (meta -> materialized)"
+            )
+        self._unified_ref = (unified,)  # tuple: not registered as a submodule
+        self._cfg = cfg
+        # The model's own components are the stages: the embedding is the lookup and the norm is the
+        # stage. Only the head is wrapped, and _HeadStage says why.
+        self.embed_stage = unified.lm.embed
         self.layers = unified.lm.layers
-        self.final_norm_stage = _FinalNormStage(unified.lm.final_norm, unified.final_norm_fn, unified.eps)
-        head_holder = unified.lm.head if unified.lm.head is not None else unified.lm.embed
-        self.head_stage = _HeadStage(head_holder, unified.head_fn, unified.tp_copy)
-        self.tied_head = unified.lm.head is None
+        self.final_norm_stage = unified.lm.final_norm
+        self.head_stage = _HeadStage(unified.lm.head)
+        self.tied_head = bool(unified.lm.head.tied)
         self.mtp = unified.mtp
         self.recompute = bool(recompute)
         self.recompute_span = recompute_span
-        self.fingerprint = fingerprint if fingerprint is not None else composition_fingerprint(unified.ops)
+        self.fingerprint = fingerprint if fingerprint is not None else composition_fingerprint(unified)
         self.recompute_log: list[str] = []
         self.fingerprint_checks = 0
         self.replicated_params: dict[str, nn.Parameter] = {}  # ignored by native storage; DP-averaged by the host
@@ -184,10 +161,9 @@ class ShardedUnifiedModel(nn.Module):
         self._grads_finalized = False
         self.mesh = None
 
-    # -- protocol access ---------------------------------------------------------------------------------
 
     @property
-    def unified(self) -> Stack:
+    def unified(self) -> nn.Module:
         return self._unified_ref[0]
 
     @property
@@ -201,16 +177,16 @@ class ShardedUnifiedModel(nn.Module):
 
     @property
     def cfg(self) -> ModelConfig:
-        return self.unified.cfg
+        """Return the schema ModelConfig supplied at build for precision and scoring metadata."""
+        return self._cfg
 
     def logical_named_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
         """Yield canonical logical names and the live parameters exposed by the storage host."""
         return self.unified.named_parameters()
 
-    # -- recompute ---------------------------------------------------------------------------------------
 
     def _assert_recompute_entry(self) -> None:
-        now = composition_fingerprint(self.unified.ops)
+        now = composition_fingerprint(self.unified)
         if now != self.fingerprint:
             raise RuntimeError(
                 "recompute re-entry: the composition fingerprint changed since build "
@@ -231,7 +207,6 @@ class ShardedUnifiedModel(nn.Module):
             h = checkpoint(span, h, use_reentrant=False)
         return h
 
-    # -- replicated params (ignored by native storage) ------------------------------------------------------------
 
     def set_requires_replicated_gradient_sync(self, enabled: bool) -> None:
         """Defer ignored-parameter averaging across a native accumulation window."""
@@ -262,7 +237,6 @@ class ShardedUnifiedModel(nn.Module):
             if p.grad is None:
                 p.grad = g
 
-    # -- the finalize-side protocol ----------------------------------------------------------------------
 
     def finalize_grads(self) -> dict:
         """Finalize TP-replicated gradients after native storage backward callbacks drain. Each storage host exposes the local gradient shard explicitly."""
@@ -273,7 +247,7 @@ class ShardedUnifiedModel(nn.Module):
                 "has run its callbacks, not from inside one."
             )
 
-        from ..runtimes.parallel import sum_over_tp_grads
+        from isoexec.runtimes.parallel import sum_over_tp_grads
 
         n = sum_over_tp_grads(self.unified, grad_of=lambda p: self.local_gradient(p))
         self._grads_finalized = True
@@ -322,7 +296,6 @@ class ShardedUnifiedModel(nn.Module):
         self.clip_report = {"total_norm": float(total), "counted_params": counted_n, "max_norm": float(max_norm)}
         return total
 
-    # -- forward -----------------------------------------------------------------------------------------
 
     def forward(
         self,
@@ -351,44 +324,20 @@ class ShardedUnifiedModel(nn.Module):
         logits = raw.to(torch.float32)
         if grad and self.replicated_params:
             logits = _QueueReplicatedReduce.apply(self, logits)
-        lp = u.compute_logprobs(logits, targets, temperature) if targets is not None else None
+        lp = u.log_probs(logits, targets, temperature) if targets is not None else None
         return self.output_type(embeds=embeds, hidden=h, head_raw=raw, logits_fp32=logits, token_logprobs=lp, aux=aux)
 
 
-def route_score_fp32_autograd(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
-    """``moe.route_score`` for a TRAINING host: mcore ``TopKRouter.gating``'s ``torch.mm(x.float(),
-    w.float().t())`` through the installed ``aten::mm`` override (``mm_fwd_scope`` -> the same
-    ``matmul_persistent`` kernel the eager host calls directly; M2 verified explicit == override
-    bitwise) WITH autograd -- the eager binding calls the Triton kernel as a plain function and the
-    router weight never receives a gradient there (M6 finding 1)."""
-    return torch.mm(x.to(torch.float32).contiguous(), router_w.to(torch.float32).t())
-
-
-def sharded_trainer_op_table(cfg: ModelConfig) -> OpTable:
-    """The eager host's production-callable table with ``moe.route_score`` rebound to the autograd-
-    carrying form. ``install_trainer_kernels`` must have run (the aten overrides are process-wide)."""
-    from .eager import host as eager_host
-
-    if not eager_host._INSTALLED:
-        raise ShardedHostError("call runtimes.eager.host.install_trainer_kernels(model_path) first, or pass an OpTable")
-    base = eager_host.trainer_op_table(cfg)
-    entries = dict(base._entries)  # derive, never mutate the eager table
-    entries["moe.route_score"] = OpBinding(
-        route_score_fp32_autograd,
-        "deterministic_fp32_gemm",
-        pins={"router_dtype": "fp32", "boundary_out_dtype": "fp32", "autograd": "aten::mm override"},
-    )
-    return OpTable(entries)
-
-
 def sequence_context(model: ShardedUnifiedModel, input_ids: torch.Tensor, cu_seqlens: torch.Tensor) -> SequenceContext:
-    """The thd ``SequenceContext`` for a packed batch: positions from the model's ``positions_fn``
-    (the collator's positions are the model's, never a host re-derivation). ``max_q`` comes off the
-    trainer's own packing, which is already on the host."""
+    """Build packed-batch sequence context using shared host position helpers and host-known
+    maximum lengths. ``model`` is retained only for call compatibility.
+    """
+    cu_cpu = cu_seqlens.detach().to(device="cpu", dtype=torch.int32)
     cu = cu_seqlens.to(device=input_ids.device, dtype=torch.int32)
-    positions = positions_for_packed(model.unified.positions_fn, input_ids, cu)
-    lengths = (cu[1:] - cu[:-1]).tolist()
-    return SequenceContext(positions=positions, cu_seqlens=cu, max_q=max(lengths), input_ids=input_ids)
+    positions = positions_for_packed(positions_fn, input_ids, cu)
+    lengths = (cu_cpu[1:] - cu_cpu[:-1]).tolist()
+    return SequenceContext(positions=positions, cu_seqlens=cu, max_q=max(lengths), input_ids=input_ids,
+                           cu_seqlens_cpu=cu_cpu)
 
 
 def dominant_dtype(params: Iterable[nn.Parameter]) -> torch.dtype | None:
@@ -404,7 +353,7 @@ def placement_from_mesh(mesh, *, leaves: int, leaf_dtype: str = "bf16") -> Place
     if names not in (("dp",), ("dp", "tp")):
         raise ShardedHostError(
             f"a sharded host takes a mesh with dims ('dp',) or ('dp', 'tp'), got {names!r}; the DP axis is the "
-            "storage mesh fully_shard chunks over and the TP axis is the model-parallel one shard() plans with"
+            "storage mesh fully_shard chunks over and the TP axis is the model-parallel one shard_component() plans with"
         )
     dp_mesh = mesh["dp"]
     dp = Axis(dp_mesh.size(), dp_mesh.get_local_rank(), dp_mesh.get_group() if dp_mesh.size() > 1 else None)
@@ -419,7 +368,7 @@ def placement_from_mesh(mesh, *, leaves: int, leaf_dtype: str = "bf16") -> Place
         ep=one,
         dp=dp,
         pp=one,
-        etp=tp,  # EP == 1 here, so the expert-tensor axis IS the tensor axis (same rank, same group)
+        etp=tp,  # EP == 1 here, so the expert-tensor axis is the tensor axis (same rank, same group)
         cp=one,
         side="trainer",
         leaves=leaves,

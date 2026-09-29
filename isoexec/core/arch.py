@@ -1,58 +1,70 @@
-"""HardwareTarget: architecture as a first-class dimension of a composition.
-
-Kernel bit patterns are arch-specific, so an implementation's identity is ``impl@version x arch``:
-``arch`` is folded into the manifest hash, every recorded signature is arch-scoped, and the
-weight-sync handshake refuses trainer-arch != engine-arch. Detection is CPU-safe and falls back to
-the ``NON_ACCELERATOR_ARCH`` sentinel, which ``Manifest.hash`` rejects rather than mis-key on.
+"""Detect the current accelerator architecture without creating a CUDA context when NVML is
+available. Peer architecture agreement is checked by the toolchain handshake.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 # Reserved arch tag for hosts where no accelerator was detected. It never collides with a real
-# accelerator key, and the manifest-hash boundary rejects it instead of accepting it as a key.
+# accelerator key, so a caller that must have a real one rejects it rather than keying on it.
 NON_ACCELERATOR_ARCH: str = "cpu"
 
 
 def is_accelerator_arch(arch: str) -> bool:
     """True iff ``arch`` names a real accelerator, i.e. non-empty and not the sentinel.
 
-    Manifest hashing requires this: keying a bitwise gate table on the non-accelerator sentinel is
-    a silent mis-key away from the real table.
+    Arch-scoped lookup requires this: keying a bitwise gate table on the non-accelerator sentinel
+    is a silent mis-key away from the real table.
     """
     return bool(arch) and arch != NON_ACCELERATOR_ARCH
 
 
+def _capability_over_nvml_ctypes(index: int) -> tuple[int, int] | None:
+    """Query compute capability through the driver library when pynvml is unavailable. Return None
+    if NVML cannot provide a checked result.
+    """
+    import ctypes
+
+    try:
+        lib = ctypes.CDLL("libnvidia-ml.so.1")
+        if lib.nvmlInit_v2() != 0:
+            return None
+        try:
+            handle = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(index), ctypes.byref(handle)) != 0:
+                return None
+            major, minor = ctypes.c_int(), ctypes.c_int()
+            if lib.nvmlDeviceGetCudaComputeCapability(handle, ctypes.byref(major), ctypes.byref(minor)) != 0:
+                return None
+            return int(major.value), int(minor.value)
+        finally:
+            lib.nvmlShutdown()
+    except Exception:
+        return None
+
+
 def _capability_without_cuda_init(torch) -> tuple[int, int] | None:
-    """``(major, minor)`` for the current device, read over NVML, or ``None`` if NVML cannot say.
-
-    WHY NOT ``torch.cuda.get_device_capability()``: it goes through ``_lazy_init`` and creates a CUDA
-    CONTEXT on the calling process. ``ARCH`` below is resolved at IMPORT of this package, and this
-    package is imported by the vLLM general plugin -- so the plain capability read made
-    ``register_plugin()`` initialize CUDA in every vLLM process before vLLM had chosen the
-    worker's device. vLLM's own reason for offering string model registration is exactly that hazard
-    (``models/registry.py:985-987``: "avoid initializing CUDA when importing the model ... `Cannot
-    re-initialize CUDA in forked subprocess`"), and design 00 section 3.0 states it as a requirement.
-
-    NVML answers the same question out of the driver, with no context:
-    ``torch.cuda._get_nvml_device_index`` applies ``CUDA_VISIBLE_DEVICES`` so the NVML index matches
-    the torch device ordinal, and ``nvmlDeviceGetCudaComputeCapability`` returns the same pair
-    ``get_device_capability()`` would. Verified on this node: ``(9, 0)`` from both, and
-    ``torch.cuda.is_initialized()`` still False after the NVML read.
+    """Read compute capability through NVML without creating a CUDA context. Resolve the physical
+    device through torch to honor CUDA_VISIBLE_DEVICES.
     """
     try:
-        import pynvml
         from torch.cuda import _get_nvml_device_index
     except Exception:
         return None
     try:
+        index = _get_nvml_device_index(0)
+    except Exception:
+        return None
+    try:
+        import pynvml
+    except Exception:
+        return _capability_over_nvml_ctypes(index)
+    try:
         pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(_get_nvml_device_index(0))
+        handle = pynvml.nvmlDeviceGetHandleByIndex(index)
         major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
         return int(major), int(minor)
     except Exception:
-        return None
+        return _capability_over_nvml_ctypes(index)
 
 
 def _arch_tag(major: int, minor: int) -> str:
@@ -64,17 +76,9 @@ def _arch_tag(major: int, minor: int) -> str:
 
 
 def detect_arch() -> str:
-    """Return the current CUDA compute arch as a short tag.
-
-    (9, 0) -> "sm90"; (10, x) -> "sm100"; (M, N) -> "sm{M}{N}"; no torch or no visible CUDA
-    device -> NON_ACCELERATOR_ARCH. Once CUDA reports itself available a failure to read the device
-    capability propagates instead of collapsing to the sentinel, which would otherwise be baked
-    into a manifest hash.
-
-    The capability is read over NVML first (see ``_capability_without_cuda_init``) so that importing
-    this package does not create a CUDA context. ``torch.cuda.is_available()`` and ``device_count()``
-    do not initialize CUDA (measured); only the capability read did. The torch path stays as the
-    fallback for a host without NVML -- there the arch is still correct, it just costs a context.
+    """Return sm90, sm100, or the device capability tag; return NON_ACCELERATOR_ARCH when no CUDA
+    device is available. Prefer NVML, falling back to torch capability detection, which may
+    initialize CUDA.
     """
     try:
         import torch  # deferred: core stays importable in an environment without torch
@@ -93,38 +97,6 @@ def detect_arch() -> str:
     return _arch_tag(*torch.cuda.get_device_capability())
 
 
-# Resolved once at import; the manifest folds this constant into its hash.
+# Capture architecture for dispatch; toolchain checks compare it between peers.
 ARCH: str = detect_arch()
 
-
-class ArchMismatchError(RuntimeError):
-    """Raised when trainer-arch != engine-arch: a heterogeneous deployment refuses to run."""
-
-
-@dataclass(frozen=True)
-class HardwareTarget:
-    """The arch dimension of a composition; two targets are equal iff their arch tags are equal."""
-
-    arch: str
-
-    @classmethod
-    def current(cls) -> "HardwareTarget":
-        return cls(arch=ARCH)
-
-    def supports(self, supported_archs) -> bool:
-        return self.arch in set(supported_archs)
-
-    def assert_homogeneous(self, other_arch: str) -> None:
-        """Assert the other runtime runs the same arch. A mismatch is refuse-to-run, never a warning."""
-        if self.arch != other_arch:
-            raise ArchMismatchError(
-                f"arch handshake failed: this side is {self.arch!r}, other side is "
-                f"{other_arch!r}. IsoExec requires trainer-arch == engine-arch; no cross-arch "
-                f"bitwise claim is ever made."
-            )
-
-
-def assert_homogeneous(arch_a: str, arch_b: str) -> None:
-    """Free-function form of the handshake assert, for call sites holding two bare tags."""
-    if arch_a != arch_b:
-        raise ArchMismatchError(f"arch handshake failed: {arch_a!r} != {arch_b!r}.")

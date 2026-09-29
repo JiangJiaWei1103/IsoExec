@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import multiprocessing as mp
-
 import pytest
 import torch
+
+from isoexec.ops.collectives.tests._gloo_harness import run_world
 
 WORLD = 4
 T, N = 5, 3
@@ -50,7 +50,7 @@ def _install_cpu_shims():
     return PA
 
 
-def _body(rank: int, world: int, out: dict, rendezvous: str) -> None:
+def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     import torch.distributed as dist
 
     from isoexec.ops.collectives.tp_bytes import (
@@ -59,7 +59,7 @@ def _body(rank: int, world: int, out: dict, rendezvous: str) -> None:
         make_tp_copy,
     )
 
-    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world)
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
     _install_cpu_shims()
     group = dist.group.WORLD
     pl = _placement(world, rank, group)
@@ -109,25 +109,9 @@ def _body(rank: int, world: int, out: dict, rendezvous: str) -> None:
     dist.destroy_process_group()
 
 
-def _run(rank, world, out, rendezvous):
-    _body(rank, world, out, rendezvous)
-
-
 @pytest.fixture(scope="module")
 def results(tmp_path_factory):
-    # A bind/close "free port" probe races other jobs before rank 0 starts.
-    rendezvous = str(tmp_path_factory.mktemp("tp-bytes-rendezvous") / "store")
-    ctx = mp.get_context("spawn")
-    mgr = ctx.Manager()
-    out = mgr.dict()
-    procs = [ctx.Process(target=_run, args=(r, WORLD, out, rendezvous)) for r in range(WORLD)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=240)
-    codes = [p.exitcode for p in procs]
-    assert codes == [0] * WORLD, f"worker exit codes {codes}"
-    return dict(out)
+    return run_world(_body, world=WORLD, rendezvous=tmp_path_factory.mktemp("tp-bytes") / "store")
 
 
 def test_all_gather_is_the_rank_ordered_concat(results):

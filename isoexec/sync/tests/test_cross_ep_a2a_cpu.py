@@ -1,24 +1,15 @@
-"""``CrossEPGather``'s destination-sliced all-to-all must deliver the SAME BITS as the all-gather.
-
-The class used to ``all_gather_into_tensor`` the whole logical expert from every EP rank and then
-throw away every part of it the destination shard does not want. At the production shape (trainer
-EP=8, engine TP=8) that is 8x the bytes the IPC transport actually ships -- 512 MiB per (layer,
-role) group, 120 groups, 60 GiB per rank per sync on an EP group the recipe pins to one NCCL
-channel, to deliver 7.5 GiB.
-
-Slicing to each destination BEFORE the exchange is pure index selection plus a copy, so it must be
-bit-preserving. These tests run a real 4-rank gloo group on CPU and compare, expert by expert, the
-tensor the new transport emits against the tensor the old one produced -- including a strided
-(Megatron ``stride=2``) destination axis, a replicated (below-``units``) destination that must fall
-back to the all-gather, and a permuted rank->destination map that a hardcoded identity would fail.
+"""Compare destination-sliced expert exchange with all-gather using four gloo ranks. Cover strided
+and replicated destinations, permuted rank maps, and collective counts on rereads.
 """
 
 from __future__ import annotations
 
-import os
+import time
+import traceback
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 
 from isoexec.runtimes.parallel import (
     LocalSpec,
@@ -50,6 +41,9 @@ ROLES = {
     # this one must fall back to the all-gather rather than exchange ragged splits.
     "flat": ((4, 6), col(units=1)),
 }
+
+DST_MAPS = {"identity": [0, 1, 2, 3], "permuted": [2, 0, 3, 1]}
+JOBS = (*(f"a2a-{name}" for name in DST_MAPS), "full-refuses", "full-revisit")
 
 
 def _name(e: int, role: str) -> str:
@@ -136,7 +130,7 @@ def _placement(rank: int, ep: int, group) -> Placement:
     )
 
 
-def _body(rank: int, world: int, dst_map: list[int], out: dict) -> None:
+def _a2a(rank: int, world: int, dst_map: list[int]) -> dict:
     import torch.distributed as dist
 
     model = _StubModel(rank, world)
@@ -145,7 +139,7 @@ def _body(rank: int, world: int, dst_map: list[int], out: dict) -> None:
     dst_plan = {_name(e, r): _dst_spec(e, r, world, my_dst) for r in ROLES for e in range(NUM_EXPERTS)}
 
     sliced = S.CrossEPGather(model, placement, dst_plan=dst_plan, dst_rank=my_dst)
-    reference = S.CrossEPGather(model, placement)  # the old, unconditional all-gather
+    reference = S.CrossEPGather(model, placement)
 
     # Walk every expert of every group in a fixed order on every rank, exactly as extract_weights
     # does, so both objects see the same schedule.
@@ -158,12 +152,11 @@ def _body(rank: int, world: int, dst_map: list[int], out: dict) -> None:
             want = d.slice(full).contiguous() if d.sharded else full
             if got.shape != want.shape or not torch.equal(got, want):
                 mismatch.append((role, e, tuple(got.shape), tuple(want.shape)))
-            # ... and against the truth, independently of either transport.
             truth = _truth(e, role)
             if not torch.equal(want, d.slice(truth).contiguous() if d.sharded else truth):
                 mismatch.append((role, e, "truth", None))
 
-    out.update(
+    return dict(
         rank=rank,
         my_dst=my_dst,
         mismatch=mismatch,
@@ -178,43 +171,124 @@ def _body(rank: int, world: int, dst_map: list[int], out: dict) -> None:
     )
 
 
-def _worker(rank: int, world: int, port: int, dst_map: list[int], q) -> None:  # pragma: no cover - child
+def _refuse(rank: int, world: int) -> str:
+    """`full()` must not silently hand back a shard: the full expert was never moved."""
     import torch.distributed as dist
 
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+    model = _StubModel(rank, world)
+    dst_plan = {_name(e, r): _dst_spec(e, r, world, rank) for r in ROLES for e in range(NUM_EXPERTS)}
+    g = S.CrossEPGather(model, _placement(rank, world, dist.group.WORLD), dst_plan=dst_plan, dst_rank=rank)
     try:
-        out: dict = {}
-        _body(rank, world, dst_map, out)
-        q.put(out)
+        g.full(NS, "gate", 0)
+    except Exception as exc:  # noqa: BLE001 - the refusal IS the result
+        return str(exc)
+    return "NO REFUSAL"
+
+
+def _revisit(rank: int, world: int) -> dict:
+    """Read each rank’s held experts, then expert zero; ranks must issue equal collective counts."""
+    import torch.distributed as dist
+
+    from isoexec.runtimes.parallel import expert_range
+
+    model = _StubModel(rank, world)
+    g = S.CrossEPGather(model, _placement(rank, world, dist.group.WORLD))
+    bitwise = 0
+    lo, hi = expert_range(NUM_EXPERTS, world, rank)
+    for role in ("gate", "down"):
+        for e in range(lo, hi):
+            bitwise += int(torch.equal(g.full(NS, role, e), _truth(e, role)))
+        bitwise += int(torch.equal(g.full(NS, role, 0), _truth(0, role)))
+    return {"rank": rank, "collectives": g.collectives, "bitwise": bitwise}
+
+
+def _job(rank: int, world: int, job: str):
+    if job.startswith("a2a-"):
+        return _a2a(rank, world, DST_MAPS[job[len("a2a-") :]])
+    if job == "full-refuses":
+        return _refuse(rank, world)
+    return _revisit(rank, world)
+
+
+def _worker(rank: int, world: int, store: str, out) -> None:  # pragma: no cover - child
+    import torch.distributed as dist
+    from datetime import timedelta
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store}", rank=rank, world_size=world, timeout=timedelta(seconds=60)
+    )
+    try:
+        halted = None
+        for job in JOBS:
+            if halted:
+                out[(rank, job)] = ("error", halted)
+                continue
+            try:
+                out[(rank, job)] = ("ok", _job(rank, world, job))
+                failed = 0
+            except BaseException:  # noqa: BLE001 - reported to the parent, not swallowed
+                out[(rank, job)] = ("error", traceback.format_exc())
+                failed = 1
+            flag = torch.tensor([failed])
+            try:
+                dist.all_reduce(flag)
+            except BaseException as exc:  # noqa: BLE001
+                out[(rank, job)] = ("error", f"the world desynchronised after this job: {exc!r}")
+                flag = torch.tensor([1])
+            if int(flag):
+                halted = f"not run: job {job!r} failed on some rank and the world was stopped"
     finally:
         dist.destroy_process_group()
 
 
-def _run(dst_map: list[int]) -> list[dict]:
-    import socket
-
-    import torch.multiprocessing as mp
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+@pytest.fixture(scope="module")
+def world(tmp_path_factory):
+    # A file rendezvous: a bind/close "free port" probe races other jobs before rank 0 starts,
+    # which is how this file came to fail under load rather than because of what it asserts.
+    store = str(tmp_path_factory.mktemp("cross-ep-rendezvous") / "store")
     ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    procs = [ctx.Process(target=_worker, args=(r, WORLD, port, dst_map, q)) for r in range(WORLD)]
-    for p in procs:
-        p.start()
-    results = [q.get(timeout=180) for _ in range(WORLD)]
-    for p in procs:
-        p.join(timeout=60)
-        assert p.exitcode == 0, f"rank exited {p.exitcode}"
-    return sorted(results, key=lambda r: r["rank"])
+    manager = ctx.Manager()
+    out = manager.dict()
+    procs = [ctx.Process(target=_worker, args=(r, WORLD, store, out)) for r in range(WORLD)]
+    try:
+        for p in procs:
+            p.start()
+        deadline = time.monotonic() + 300
+        for p in procs:
+            p.join(timeout=max(0, deadline - time.monotonic()))
+        yield {
+            "results": dict(out),
+            "codes": [p.exitcode for p in procs],
+            "alive": [p.is_alive() for p in procs],
+        }
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+            p.join(5)
 
 
-@pytest.mark.parametrize("dst_map", [[0, 1, 2, 3], [2, 0, 3, 1]], ids=["identity", "permuted"])
-def test_destination_sliced_all_to_all_is_bit_identical_to_the_all_gather(dst_map):
-    results = _run(dst_map)
+def _payloads(world, job):
+    """Every rank's result for ``job``, in rank order, failing on the first recorded error."""
+    got = []
+    for rank in range(WORLD):
+        assert (rank, job) in world["results"], f"rank {rank} recorded no result for {job!r}"
+        status, payload = world["results"][(rank, job)]
+        assert status == "ok", payload
+        got.append(payload)
+    return got
+
+
+def test_the_four_rank_world_started_and_exited_cleanly(world):
+    assert not any(world["alive"]), "the cross-EP gloo world timed out"
+    assert world["codes"] == [0] * WORLD, world["codes"]
+
+
+@pytest.mark.parametrize("dst_map_name", list(DST_MAPS), ids=list(DST_MAPS))
+def test_destination_sliced_all_to_all_is_bit_identical_to_the_all_gather(world, dst_map_name):
+    dst_map = DST_MAPS[dst_map_name]
+    results = sorted(_payloads(world, f"a2a-{dst_map_name}"), key=lambda r: r["rank"])
     assert [r["mismatch"] for r in results] == [[]] * WORLD
     assert [r["my_dst"] for r in results] == dst_map
 
@@ -224,9 +298,7 @@ def test_destination_sliced_all_to_all_is_bit_identical_to_the_all_gather(dst_ma
         # replicates the whole tensor onto every destination and must fall back.
         assert r["a2a_groups"] == 4, r
         assert r["collectives"] == 5, r
-        # The byte counts are ANALYTIC, not a fudge: the buffer each transport allocates is
-        # ep * per * (whole expert) for the all-gather and ep * per * (destination shard) for the
-        # all-to-all, and only (ep-1)/ep of either crosses the wire.
+        # Only (ep-1)/ep of each allocated exchange buffer crosses the wire.
         ref = sliced = 0
         for role, (shape, axis) in ROLES.items():
             elems = 1
@@ -253,92 +325,12 @@ def test_destination_sliced_all_to_all_is_bit_identical_to_the_all_gather(dst_ma
         assert r["ref_cache_after"] == len(ROLES), r
 
 
-def test_full_refuses_on_a_destination_sliced_group():
-    """`full()` must not silently hand back a shard: the full expert was never moved."""
-    import socket
-
-    import torch.multiprocessing as mp
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    procs = [ctx.Process(target=_refuse_worker, args=(r, WORLD, port, q)) for r in range(WORLD)]
-    for p in procs:
-        p.start()
-    msgs = [q.get(timeout=180) for _ in range(WORLD)]
-    for p in procs:
-        p.join(timeout=60)
+def test_full_refuses_on_a_destination_sliced_group(world):
+    msgs = _payloads(world, "full-refuses")
     assert all("destination-sliced" in m for m in msgs), msgs
 
 
-def _refuse_worker(rank: int, world: int, port: int, q) -> None:  # pragma: no cover - child
-    import torch.distributed as dist
-
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group("gloo", rank=rank, world_size=world)
-    try:
-        model = _StubModel(rank, world)
-        dst_plan = {_name(e, r): _dst_spec(e, r, world, rank) for r in ROLES for e in range(NUM_EXPERTS)}
-        g = S.CrossEPGather(model, _placement(rank, world, dist.group.WORLD), dst_plan=dst_plan, dst_rank=rank)
-        try:
-            g.full(NS, "gate", 0)
-            q.put("NO REFUSAL")
-        except Exception as exc:
-            q.put(str(exc))
-    finally:
-        dist.destroy_process_group()
-
-
-def _revisit_worker(rank: int, world: int, port: int, q) -> None:  # pragma: no cover - child
-    """The smoke gate's access pattern: walk THIS rank's held range, then re-read expert 0.
-
-    Ranks reach different expert ids, so any eviction policy keyed on "the last expert of the
-    group" would retire the group on the LAST EP rank only, and its re-read would issue a
-    collective no other rank issues. That is a hang, not a wrong answer, so the check is the
-    per-rank collective COUNT -- it has to be identical on every rank.
-    """
-    import torch.distributed as dist
-
-    from isoexec.runtimes.parallel import expert_range
-
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group("gloo", rank=rank, world_size=world)
-    try:
-        model = _StubModel(rank, world)
-        g = S.CrossEPGather(model, _placement(rank, world, dist.group.WORLD))
-        bitwise = 0
-        lo, hi = expert_range(NUM_EXPERTS, world, rank)
-        for role in ("gate", "down"):
-            for e in range(lo, hi):
-                bitwise += int(torch.equal(g.full(NS, role, e), _truth(e, role)))
-            bitwise += int(torch.equal(g.full(NS, role, 0), _truth(0, role)))
-        q.put({"rank": rank, "collectives": g.collectives, "bitwise": bitwise})
-    except Exception as exc:  # noqa: BLE001
-        q.put({"rank": rank, "error": f"{type(exc).__name__}: {exc}"})
-    finally:
-        dist.destroy_process_group()
-
-
-def test_full_revisiting_an_expert_issues_no_extra_collective():
-    import socket
-
-    import torch.multiprocessing as mp
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    procs = [ctx.Process(target=_revisit_worker, args=(r, WORLD, port, q)) for r in range(WORLD)]
-    for p in procs:
-        p.start()
-    got = sorted((q.get(timeout=180) for _ in range(WORLD)), key=lambda d: d["rank"])
-    for p in procs:
-        p.join(timeout=60)
-    assert all("error" not in d for d in got), got
-    assert {d["collectives"] for d in got} == {2}, got  # one per (layer, role) group, on every rank
+def test_full_revisiting_an_expert_issues_no_extra_collective(world):
+    got = sorted(_payloads(world, "full-revisit"), key=lambda d: d["rank"])
+    assert {d["collectives"] for d in got} == {2}, got
     assert {d["bitwise"] for d in got} == {2 * (NUM_EXPERTS // WORLD) + 2}, got

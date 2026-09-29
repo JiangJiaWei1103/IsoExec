@@ -9,12 +9,13 @@ from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.runtimes import parallel
 from isoexec.runtimes.tests.test_shard_names_cpu import _meta, _placement
 from isoexec.sync.weights import local_weights
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 @pytest.fixture(scope="module")
 def source():
     cfg = tiny_configs()["tiny_moe"]
-    model = parallel.materialize(parallel.shard_meta(_meta(cfg), _placement(1, 0)), "cpu")
+    model = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), _placement(1, 0)), "cpu")
     with torch.no_grad():
         for index, p in enumerate(model.parameters()):
             p.fill_((index % 31) / 32)
@@ -26,8 +27,8 @@ def test_full_broadcast_applies_every_local_parameter(source, tp, ep):
     payload = list(api.weights(source, dst=source.placement))
     for rank in range(tp):
         for ep_rank in range(ep):
-            target = parallel.materialize(
-                parallel.shard_meta(_meta(source.cfg), _placement(tp, rank, ep=ep, ep_rank=ep_rank)), "cpu"
+            target = incumbent_shard.materialize(
+                incumbent_shard.shard_meta(_meta(source.cfg), _placement(tp, rank, ep=ep, ep_rank=ep_rank)), "cpu"
             )
             count = api.load(target, payload, layout="full")
             assert count == len(api.names(target))

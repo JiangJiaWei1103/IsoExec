@@ -3,8 +3,7 @@
 from collections.abc import Container
 
 from isoexec.schema import ShardAxis
-
-from .contract import ModelContract, StateDecl, StateRef, StateSpec
+from isoexec.state.contract import ModelContract, StateDecl, StateRef, StateSpec
 
 
 class ContractError(ValueError):

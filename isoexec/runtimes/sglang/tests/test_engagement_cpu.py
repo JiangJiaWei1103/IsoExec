@@ -1,4 +1,6 @@
-"""A captured engine certifies its first live sample, not its graph warmups."""
+"""Certify engagement on the first live sample rather than capture warmups, using current component
+records.
+"""
 
 from types import SimpleNamespace
 
@@ -9,7 +11,7 @@ from isoexec.runtimes.sglang import engagement
 
 
 def test_first_live_sampling_checks_after_sample_once(monkeypatch):
-    model = SimpleNamespace(_engagement_checked=False, table=object())
+    model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
     calls = []
     monkeypatch.setattr(engagement, "check_engagement", lambda *a, **kw: calls.append("check"))
     sample = engagement.after_sampling(lambda logits, batch: calls.append("sample"), model)
@@ -20,7 +22,7 @@ def test_first_live_sampling_checks_after_sample_once(monkeypatch):
 
 
 def test_refused_sampling_never_latches(monkeypatch):
-    model = SimpleNamespace(_engagement_checked=False, table=object())
+    model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
 
     def refuse(*args, **kwargs):
         raise Refusal("engagement: expected negative")
@@ -33,7 +35,7 @@ def test_refused_sampling_never_latches(monkeypatch):
 
 
 def test_unscored_warmup_defers_only_score_check_and_later_score_still_refuses(monkeypatch):
-    model = SimpleNamespace(_engagement_checked=False, table=object())
+    model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
     checked = []
 
     def verify(*args, **kwargs):

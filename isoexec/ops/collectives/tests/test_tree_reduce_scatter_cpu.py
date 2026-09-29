@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib
 import os
 import pathlib
+import socket
 import sys
+import time
 import types
 
 import pytest
@@ -110,9 +112,10 @@ def test_p2p_scatter_reads_owned_peer_slices(monkeypatch, rank, wire):
     assert events == ["barrier", "kernel", "flip"]
 
 
-def _worker(rank: int, results):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29537")
+def _worker(rank: int, results, port: int):
+    # The parent chooses the rendezvous port to avoid joining another concurrent test's process group.
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group("gloo", rank=rank, world_size=_WORLD)
     try:
         ar, plan = _load_pik_cpu()
@@ -213,19 +216,42 @@ def _worker(rank: int, results):
         dist.destroy_process_group()
 
 
+def _free_port() -> int:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
 def test_tree_reduce_scatter_algebra_gloo():
     ctx = mp.get_context("spawn")
+    port = _free_port()
     with ctx.Manager() as mgr:
         results = mgr.dict()
-        procs = [ctx.Process(target=_worker, args=(r, results)) for r in range(_WORLD)]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(180)
-        for r in range(_WORLD):
-            assert not procs[r].exitcode, f"rank {r} exited {procs[r].exitcode}"
-            assert r in results, f"rank {r} produced no result"
-            assert results[r] == [], f"rank {r} failures: {results[r]}"
+        procs = [ctx.Process(target=_worker, args=(r, results, port)) for r in range(_WORLD)]
+        try:
+            for p in procs:
+                p.start()
+            deadline = time.monotonic() + 180
+            for p in procs:
+                p.join(timeout=max(0, deadline - time.monotonic()))
+            assert not any(p.is_alive() for p in procs), "the gloo world timed out"
+            for r in range(_WORLD):
+                assert not procs[r].exitcode, f"rank {r} exited {procs[r].exitcode}"
+                assert r in results, f"rank {r} produced no result"
+                assert results[r] == [], f"rank {r} failures: {results[r]}"
+        finally:
+            # A timed-out rank must not outlive the assertion that reported it.
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+            for p in procs:
+                if p.pid is not None:
+                    p.join(timeout=5)
+                    if p.is_alive():
+                        p.kill()
+                        p.join(timeout=5)
 
 
 if __name__ == "__main__":

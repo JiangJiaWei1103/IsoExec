@@ -7,7 +7,7 @@ import torch
 
 
 def test_workspace_defaults_reach_fresh_actors_and_direct_host(monkeypatch):
-    from isoexec.runtimes.eager.host import apply_trainer_env
+    from isoexec.runtimes.trainer_installs import apply_trainer_env
     from isoexec.runtimes.environment import resolved_environment
 
     expected = {"CUBLAS_WORKSPACE_CONFIG": ":16:8", "CUBLASLT_WORKSPACE_SIZE": "1"}

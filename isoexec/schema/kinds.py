@@ -1,53 +1,10 @@
-"""Region ids, the per-row site fold, and the census."""
+"""The per-row site fold and the census: the op ids a config reaches are what it emits."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .model import GDN, Attn, Mlp, ModelConfig, Row, layer_ns
-
-# Declare stable operator IDs for numerical stages.
-REGION_IDS: frozenset[str] = frozenset(
-    {
-        "mm",
-        "attention.core.gqa",
-        "attention.core.mla",
-        "norms.mla",
-        "attention.gate",
-        # kv_dtype is a PINNED CONSTANT on attention.core.* entries (A36).
-        "rope.apply",
-        "gdn.core",
-        "gdn.gating",
-        "gdn.l2norm",
-        "conv.short",
-        "norms.rms.pre_attn",
-        "norms.rms.pre_mlp",
-        "norms.rms.final",
-        "norms.qk",
-        "norms.gated_out",
-        "residual.add.attn",
-        "residual.add.mlp",
-        "mlp.act",  # dense MLP only; inside moe.expert_mlp the activation is a PINNED CONSTANT (A37)
-        "moe.route_score",
-        "moe.route_mechanics",
-        "moe.expert_mlp",
-        "moe.combine",
-        "moe.shared_expert",
-        "logprobs.head",  # the head GEMM -- own region, frozen fp32 out (A36)
-        "logprobs.log_softmax",
-        "logprobs.lm_head_slice",
-        "collectives.tree_all_reduce",
-        "collectives.row_parallel",
-        "collectives.nccl_pin",
-        # Register placement movements without adding them to the model's numerical site census.
-        "collectives.tp_copy",
-        "collectives.all_gather",
-        # The TRAINER's context-parallel wire (``ops/collectives/cp_gather.py``), bound at cp > 1 only:
-        # placement movement like the two above -- no census site emits it.
-        "collectives.cp_gather",
-        "embed.lookup",
-    }
-)
+from isoexec.schema.model import GDN, Attn, Mlp, ModelConfig, Row, layer_ns
 
 Stage = tuple[str, str]
 Stages = tuple[Stage, ...]
@@ -63,12 +20,12 @@ class RegionDecl:
 
 
 class KindError(ValueError):
-    """A row whose spec type has no site fold, or a fold emitting an id outside REGION_IDS."""
+    """A row whose spec type has no site fold."""
 
 
 def mixer_sites(mixer: Attn | GDN) -> Stages:
     """The ``(stage, op id)`` tuple of a row's mixer. Total over the mixer types."""
-    from .model import MLA
+    from isoexec.schema.model import MLA
     if isinstance(mixer, MLA):
         return (("projections", "mm"), ("latent_norm", "norms.mla"),
                 ("positional", "rope.apply"), ("core", "attention.core.mla"), ("o_proj", "mm"))
@@ -130,9 +87,6 @@ def row_sites(ns: str, row: Row) -> tuple[tuple[str, str], ...]:
     for stage, op in (("pre_norm", "norms.rms.pre_mlp"), ("residual", "residual.add.mlp")):
         out.append((f"{ns}.seam_mlp.{stage}", op))
     out += [(f"{ns}.mlp.{stage}", op) for stage, op in mlp_sites(mlp)]
-    for _, op in out:
-        if op not in REGION_IDS:
-            raise KindError(f"{ns} emits op id {op!r} outside REGION_IDS")
     return tuple(out)
 
 
@@ -148,8 +102,6 @@ def sites(cfg: ModelConfig) -> tuple[tuple[str, str], ...]:
     for i in range(len(cfg.layers)):
         out.extend(record_sites(cfg, i))
     for stage, op in STACK_SITES:
-        if op not in REGION_IDS:
-            raise KindError(f"stack site {stage!r} emits op id {op!r} outside REGION_IDS")
         out.append((f"lm.{stage}", op))
     return tuple(out)
 
@@ -182,7 +134,6 @@ def spans(cfg: ModelConfig, prof: object | None = None) -> tuple[()]:
 
 
 __all__ = [
-    "REGION_IDS",
     "STACK_SITES",
     "RegionDecl",
     "KindError",

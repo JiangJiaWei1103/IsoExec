@@ -1,26 +1,21 @@
-"""L0 (CPU): ``shard()`` on the meta-constructed tiny MoE -- logical names survive, shapes divide per
-ShardAxis (incl. kv-head replication at TP=4 and the segmented conv_w), module dims follow, the
-collectives are installed, TP=1 == a plain whole-tensor load bitwise, TP=2/4 shards assemble to the
-TP=1 tensors bitwise, the sync round trip is byte-preserving, TieDecl owner rule.
-
-The TP=1 oracle is ``_direct_load`` HERE, not another module: the eager host used to carry a second
-transcription of the loader (``materialize_and_load``) and this file compared the two, but the eager
-host is ``shard()`` at the trivial placement since M4, so comparing it against itself would prove
-nothing. The independent transcription now lives in the test, which is where an oracle belongs."""
+"""Check logical names, local shard geometry, reconstruction and weight synchronization on a tiny
+mixture. TP=1 uses an independent direct loader so parity does not compare the shared loader
+with itself.
+"""
 
 import dataclasses
 
 import pytest
 import torch
 
-from isoexec.common import build_unified_model
-from isoexec.common.bindings import (
+from isoexec.tests.incumbent import build_unified_model
+from isoexec.tests.incumbent.bindings import (
     OpBinding,
     OpTable,
     identity,
 )
-from isoexec.common.linear import MM, ROW_PARALLEL
-from isoexec.common.reference import reference_table
+from isoexec.core.bindings import MM, ROW_PARALLEL
+from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.models.qwen3_5_35b_a3b import (
     sub_tensor_table,
     tiny_configs,
@@ -40,26 +35,35 @@ from isoexec.schema import (
     layer_ns,
 )
 from isoexec.sync import weights as S
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 GROUP = object()  # a handle sentinel: shard() never creates groups and the CPU tests never run a collective
 
 
 def _table() -> OpTable:
-    """The reference table with the three seams shard() fills at TP>1 (the reference math ignores them)."""
+    """The reference table with the three seams shard() fills at TP>1 (the reference math ignores
+    them), and the SHIPPED ``moe.combine``, which EP>1 requires by name."""
+    from isoexec.ops.moe.eager import combine_fixed_order
     t = reference_table()
     se, em, ls = t["moe.shared_expert"].fn, t["moe.expert_mlp"].fn, t["logprobs.log_softmax"].fn
     return t.with_entries(
         {
-            # BOTH seams shard() fills at TP>1: the fc2 K-reduction and (on a trainer) the fc1
-            # input wire. A binding that lacks either is refused BY NAME rather than run at TP=1
-            # numerics, which is what `test_refusals` checks with the undecorated reference table.
+            # Use the qualified host combine identity for EP planning. The reference
+            # combine is outside the required twin class; these tests do not execute it.
+            "moe.combine": OpBinding(combine_fixed_order, "pik_leaf_tree"),
+            # The seams shard() fills at TP>1: the shared-expert fc2 K-reduction and (on a trainer)
+            # the fc1 input wire. A binding that lacks either is refused by name rather than run at
+            # TP=1 numerics, which is what `test_refusals` checks with the undecorated table.
             "moe.shared_expert": OpBinding(
                 lambda x, g, u, d, eg, *, row_parallel=None, tp_copy=None: se(x, g, u, d, eg),
                 "ref_shared|seam",
             ),
             "moe.expert_mlp": OpBinding(lambda x, r, gu, d, *, n_leaves=8: em(x, r, gu, d), "ref_experts|seam"),
             "logprobs.log_softmax": OpBinding(lambda lg, tg, T, *, group=None: ls(lg, tg, T), "ref_lsm|seam"),
-            ROW_PARALLEL: OpBinding(t[MM].fn, "ref_row_parallel", pins={"leaves": 8, "leaf_dtype": "bf16"}),
+            # `collectives.row_parallel` is not overridden here. It used to be, onto `ref_mm` under
+            # the id `ref_row_parallel`, purely to carry the leaves/leaf_dtype pins `validate_placement`
+            # compares -- which is the ref.mm-under-the-row-parallel-id substitution the reference
+            # table now makes unnecessary: it binds the leaf tree itself, with those pins.
         }
     )
 
@@ -155,7 +159,7 @@ def _random_logical(cfg):
 
 
 def _hf_state(cfg, logical):
-    """Pack random LOGICAL tensors into the HF dialect (inverse of renames o recipes o transforms)."""
+    """Pack random logical tensors into the HF dialect (inverse of renames o recipes o transforms)."""
     dmap, recipes, transforms = hf_dialect_map(cfg), {}, hf_value_transforms(cfg)
     for r in dmap.recipes:
         recipes[r.physical] = r
@@ -191,7 +195,7 @@ def _hf_state(cfg, logical):
 def tiny():
     cfg = tiny_configs()["tiny_moe"]
     hf = _hf_state(cfg, _random_logical(cfg))
-    host = _direct_load(cfg, hf, P.materialize(P.shard_meta(_meta(cfg), _trivial()), "cpu"))
+    host = _direct_load(cfg, hf, incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), _trivial()), "cpu"))
     return cfg, hf, host
 
 
@@ -201,7 +205,7 @@ def _params(m):
 
 def test_tp1_shard_is_a_plain_whole_tensor_load_bitwise(tiny):
     cfg, hf, host = tiny
-    m = P.shard(_meta(cfg), _trivial(), device="cpu", weights=hf)
+    m = incumbent_shard.shard(_meta(cfg), _trivial(), device="cpu", weights=hf)
     a, b = _params(host), _params(m)
     assert set(a) == set(b) == set(sub_tensor_table(cfg))
     for n in a:
@@ -219,7 +223,7 @@ def test_tp_shards_keep_names_divide_shapes_and_assemble_bitwise(tiny, tp):
     cfg, hf, host = tiny
     table = sub_tensor_table(cfg)
     ref = _params(host)
-    models = [P.shard(_meta(cfg), _placement(tp, r), device="cpu", weights=hf) for r in range(tp)]
+    models = [incumbent_shard.shard(_meta(cfg), _placement(tp, r), device="cpu", weights=hf) for r in range(tp)]
     shards = {n: [dict(m.named_parameters())[n].detach() for m in models] for n in table}
     for m in models:
         assert set(dict(m.named_parameters())) == set(table)
@@ -245,11 +249,7 @@ def test_tp_shards_keep_names_divide_shapes_and_assemble_bitwise(tiny, tp):
     # collectives installed
     assert attn.row_parallel is m0.ops[ROW_PARALLEL].fn and gdn.row_parallel is m0.ops[ROW_PARALLEL].fn
     assert attn.mm is m0.ops[MM].fn and m0.ops[ROW_PARALLEL].impl_id == "pik_tree"
-    # The sharded bindings keep the REGISTERED impl id and record the placement as PINS. A
-    # decorated id ("eager|vocab_parallel_select", "cuda_wgmma_v1+pik_tree_etp") names no registered
-    # impl, so the FIRST_FORWARD fingerprint compare -- string equality against a manifest that can
-    # only name registered impls -- could never match it on any TP>1 deployment. What the
-    # decoration was distinguishing is still distinguished, in the field the comparator reads.
+    # Preserve registered implementation IDs and record placement as inputs.
     base = host.ops
     emb = m0.ops["embed.lookup"]
     assert emb.impl_id == base["embed.lookup"].impl_id and emb.pins["tp"] == tp
@@ -258,7 +258,7 @@ def test_tp_shards_keep_names_divide_shapes_and_assemble_bitwise(tiny, tp):
     assert experts.impl_id == base["moe.expert_mlp"].impl_id
     assert experts.pins["etp"] == tp and experts.pins["fc2_leaves_local"] == 8 // tp
     # state dims divided per unit
-    st = P.sharded_state_shapes(m0)
+    st = incumbent_shard.sharded_state_shapes(m0)
     assert st["lm.layers.0"]["conv_q"] == (4 // tp, 32, 4) and st["lm.layers.0"]["ssm"] == (8 // tp, 32, 32)
     assert st["lm.layers.3"]["kv"] == (max(1, 2 // tp), 64)
     # every shard assembles to the TP=1 tensor bitwise
@@ -268,22 +268,18 @@ def test_tp_shards_keep_names_divide_shapes_and_assemble_bitwise(tiny, tp):
             full.view(torch.int16 if full.dtype == torch.bfloat16 else torch.int32),
             ref[n].view(torch.int16 if full.dtype == torch.bfloat16 else torch.int32),
         ), n
-    if tp == 4:  # ENGINE side: kv heads replicate, so ranks 0,1 hold head 0 and are identical
+    if tp == 4:  # engine side: kv heads replicate, so ranks 0,1 hold head 0 and are identical
         assert torch.equal(shards["lm.layers.3.mixer.k"][0], shards["lm.layers.3.mixer.k"][1])
         assert not torch.equal(shards["lm.layers.3.mixer.k"][0], shards["lm.layers.3.mixer.k"][2])
 
 
 @pytest.mark.parametrize("tp", [2, 4])
 def test_trainer_splits_below_units_instead_of_replicating(tiny, tp):
-    """DECISION 1, the trainer branch: no parameter is held by a proper subgroup of the TP group.
-
-    The tiny row has 2 kv heads of 64 columns. At TP=4 an ENGINE gives ranks 0 and 1 the same whole
-    head; a TRAINER gives every rank its own 32-column block of the ordinary grid, and the head's
-    ACTIVATION is put back together by ``Attention.kv_gather`` over the two ranks that share it. The
-    module's ``num_kv_heads`` is the activation count on BOTH sides -- what the attention core
-    consumes is whole heads either way."""
+    """Below the KV head granule, trainers split weights and gather activation heads; engines
+    replicate whole heads.
+    """
     cfg, hf, host = tiny
-    models = [P.shard(_meta(cfg), _placement(tp, r, side="trainer"), device="cpu", weights=hf) for r in range(tp)]
+    models = [incumbent_shard.shard(_meta(cfg), _placement(tp, r, side="trainer"), device="cpu", weights=hf) for r in range(tp)]
     plan = models[0].shard_plan
     ref = _params(host)
     k = "lm.layers.3.mixer.k"
@@ -293,7 +289,7 @@ def test_trainer_splits_below_units_instead_of_replicating(tiny, tp):
     assert tuple(models[0].lm.layers[3].mixer.k.shape) == (128 // tp, 256)
     for r in range(1, tp):
         assert not torch.equal(dict(models[r].named_parameters())[k], dict(models[0].named_parameters())[k])
-    # the ACTIVATION count is still whole heads
+    # the activation count is still whole heads
     assert models[0].lm.layers[3].mixer.num_kv_heads == max(1, 2 // tp)
     # the blocks the ranks sharing head 0 hold concatenate to the head's rows of the full tensor
     step = max(1, tp // 2)
@@ -313,7 +309,7 @@ def test_trainer_splits_below_units_instead_of_replicating(tiny, tp):
 def test_sync_round_trip_is_byte_preserving(tiny):
     cfg, hf, host = tiny
     ref = _params(host)
-    tp2 = [P.shard(_meta(cfg), _placement(2, r), device="cpu", weights=hf) for r in range(2)]
+    tp2 = [incumbent_shard.shard(_meta(cfg), _placement(2, r), device="cpu", weights=hf) for r in range(2)]
     loc = {n: [dict(m.named_parameters())[n].detach() for m in tp2] for n in ref}
 
     def provider(name, local, spec):  # the collective-free stand-in for the TP-group all-gather
@@ -330,13 +326,13 @@ def test_sync_round_trip_is_byte_preserving(tiny):
         assert (
             out[n].dtype == ref[n].dtype and torch.equal(out[n], ref[n]) and tuple(out[n].shape) == tuple(ref[n].shape)
         ), n
-    fresh = P.shard(_meta(cfg), _trivial(), device="cpu")
+    fresh = incumbent_shard.shard(_meta(cfg), _trivial(), device="cpu")
     loaded = S.load_weights(fresh, out.items())
     assert loaded == set(ref)
     for n, p in fresh.named_parameters():
         assert torch.equal(p.detach(), ref[n]), n
     # TP=2 -> TP=4 rank 3 == the direct TP=4 rank-3 load; metadata matches what is sent
-    direct = dict(P.shard(_meta(cfg), _placement(4, 3), device="cpu", weights=hf).named_parameters())
+    direct = dict(incumbent_shard.shard(_meta(cfg), _placement(4, 3), device="cpu", weights=hf).named_parameters())
     out4 = dict(
         S.extract_weights(
             tp2[1],
@@ -354,7 +350,7 @@ def test_sync_round_trip_is_byte_preserving(tiny):
     for n in ref:
         assert torch.equal(out4[n], direct[n].detach()), n
         assert meta[n] == (str(direct[n].dtype).split(".")[-1], tuple(direct[n].shape)), n
-    # the gather decision is RANK-INDEPENDENT: both source ranks gather exactly the same tensor set for any
+    # the gather decision is RANK-independent: both source ranks gather exactly the same tensor set for any
     # destination rank (a collective sequence that differs per rank deadlocks the TP group)
     calls = {}
     for r in range(2):
@@ -392,7 +388,7 @@ def test_sync_round_trip_is_byte_preserving(tiny):
 
 def test_tiedecl_owner_emits_once_and_aliases_refuse(tiny):
     cfg, hf, host = tiny
-    m = P.shard(_meta(cfg), _trivial(), device="cpu", weights=hf)
+    m = incumbent_shard.shard(_meta(cfg), _trivial(), device="cpu", weights=hf)
     m.cfg = dataclasses.replace(cfg, tied_head=True)
     names = [n for n, _ in S.extract_weights(m, dst_placement_spec=PlacementSpec(1, 1, 1, 8, side="engine", etp=1))]
     assert "lm.embed.weight" in names and "lm.head.weight" not in names and len(names) == len(set(names))
@@ -405,24 +401,24 @@ def test_tiedecl_owner_emits_once_and_aliases_refuse(tiny):
 
 def test_refusals(tiny):
     cfg, hf, host = tiny
-    # EP>1 is implemented, but the EP process group is HOST-owned: shard() never creates one
+    # EP>1 is implemented, but the EP process group is host-owned: shard() never creates one
     with pytest.raises(P.ShardError, match="ep>1 needs Placement.ep.group"):
-        P.shard(_meta(cfg), _placement(2, 0, ep=2, dp=2, ep_group=None), device="cpu")
+        incumbent_shard.shard(_meta(cfg), _placement(2, 0, ep=2, dp=2, ep_group=None), device="cpu")
     with pytest.raises(P.ShardError, match="do not divide over ep"):
-        P.shard(_meta(cfg), _placement(1, 0, ep=3, dp=3), device="cpu")
+        incumbent_shard.shard(_meta(cfg), _placement(1, 0, ep=3, dp=3), device="cpu")
     with pytest.raises(P.ShardError):  # 4 q heads do not split 8 ways (q declares no units)
-        P.shard(_meta(cfg), _placement(8, 0), device="cpu")
+        incumbent_shard.shard(_meta(cfg), _placement(8, 0), device="cpu")
     with pytest.raises(P.ShardError, match="disagrees"):
-        P.shard(_meta(cfg), _placement(2, 0, leaves=4), device="cpu")
-    m = P.shard(_meta(cfg), _trivial(), device="cpu")
+        incumbent_shard.shard(_meta(cfg), _placement(2, 0, leaves=4), device="cpu")
+    m = incumbent_shard.shard(_meta(cfg), _trivial(), device="cpu")
     with pytest.raises(P.ShardError, match="already sharded"):
-        P.shard(m, _trivial(), device="cpu")
+        incumbent_shard.shard(m, _trivial(), device="cpu")
     # a host binding without the seam is refused by name, never run at TP=1 numerics
     bare = _meta(cfg, reference_table())
     with pytest.raises(P.ShardError, match="seam"):
-        P.shard(bare, _placement(2, 0), device="cpu")
+        incumbent_shard.shard(bare, _placement(2, 0), device="cpu")
     with pytest.raises(P.ShardError, match="not loaded"):
-        P.shard(
+        incumbent_shard.shard(
             _meta(cfg),
             _trivial(),
             device="cpu",
@@ -440,12 +436,12 @@ def test_expert_parallel_plan_and_weights(tiny):
     i0 = next(i for i, (_, mlp) in enumerate(decoder_rows(cfg)) if mlp.is_moe)
     ns0 = layer_ns(cfg, i0)
     n_exp = decoder_rows(cfg)[i0][1].num_experts
-    full = P.shard(_meta(cfg), _trivial(), device="cpu", weights=hf)
+    full = incumbent_shard.shard(_meta(cfg), _trivial(), device="cpu", weights=hf)
     fp = dict(full.named_parameters())
     held_seen: set[int] = set()
     for ep in (2, 4):
         for r in range(ep):
-            m = P.shard(_meta(cfg), _placement(1, 0, ep=ep, dp=ep, ep_rank=r), device="cpu", weights=hf)
+            m = incumbent_shard.shard(_meta(cfg), _placement(1, 0, ep=ep, dp=ep, ep_rank=r), device="cpu", weights=hf)
             lo, hi = n_exp * r // ep, n_exp * (r + 1) // ep
             assert m.shard_report["expert_ranges"][ns0] == [lo, hi]
             for layer in m.lm.layers:
@@ -465,7 +461,7 @@ def test_expert_parallel_plan_and_weights(tiny):
                     if ep == 2:
                         held_seen.add(e)
                 else:
-                    # the PLAN still carries the row (the sync reads it); the MODULE does not
+                    # the plan still carries the row (the sync reads it); the module does not
                     assert not spec.ep_local, name
                     assert name not in live, f"{name} is still registered at ep={ep} rank={r}"
             assert m.shard_report["placement"]["ep"] == ep
@@ -478,10 +474,10 @@ def test_expert_parallel_sync_is_ep_local(tiny):
     """The sync layer keys off ``ep_local``: a rank emits and requires only the experts it holds."""
     cfg, hf, _host = tiny
     spec = PlacementSpec(1, 2, 2, 8, "bf16", side="engine", etp=1)
-    src = P.shard(_meta(cfg), _placement(1, 0, ep=2, dp=2, ep_rank=0), device="cpu", weights=hf)
+    src = incumbent_shard.shard(_meta(cfg), _placement(1, 0, ep=2, dp=2, ep_rank=0), device="cpu", weights=hf)
     sent = dict(S.extract_weights(src, dst_placement_spec=spec, dst_rank=0, dst_ep_rank=0))
     assert not any("experts.4." in k or "experts.7." in k for k in sent)
-    dst = P.shard(_meta(cfg), _placement(1, 0, ep=2, dp=2, ep_rank=0), device="cpu", weights=None)
+    dst = incumbent_shard.shard(_meta(cfg), _placement(1, 0, ep=2, dp=2, ep_rank=0), device="cpu", weights=None)
     loaded = S.load_weights(dst, sent.items())
     assert loaded == set(sent)
     for n, p in dst.named_parameters():
@@ -490,13 +486,9 @@ def test_expert_parallel_sync_is_ep_local(tiny):
 
 
 def test_expert_parallel_refuses_etp(tiny):
-    """EP>1 with ETP>1 is a 2-D expert grid (a dispatched row must reach every ETP rank holding a
-    slice of its expert) and ``Placement`` carries no handle for it -- refused, not guessed.
-
-    The refusal moved INTO ``Placement.__post_init__`` in M4: the grid used to be derived from
-    ``tp*dp/ep`` inside ``shard()``, so it could only be refused once a model was being sharded.
-    Now such a placement cannot be constructed at all, which is also what stops a host from building
-    one and handing it to the sync layer."""
+    """Placement rejects the unsupported two-dimensional EP/ETP grid before sharding or weight
+    synchronization.
+    """
     with pytest.raises(ValueError, match="2-D grid"):
         _placement(2, 1, ep=2, dp=2, ep_rank=1, etp=2)
     assert P.expert_parallel(_placement(2, 1, ep=2, dp=2, ep_rank=1)).etp == 1

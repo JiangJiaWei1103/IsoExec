@@ -56,7 +56,7 @@ def test_owned_reduction_kernels_match_recorded_source_bytes():
 
 
 def test_owned_conv_metadata_preserves_recorded_source():
-    root = Path(__file__).resolve().parents[1] / "ops/gdn/gdn_sm90"
+    root = Path(__file__).resolve().parents[1] / "ops/gdn/shared"
     source = (root / "conv_metadata.py").read_text()
     recorded = json.loads((root / "conv_metadata.json").read_text())
     node = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef))

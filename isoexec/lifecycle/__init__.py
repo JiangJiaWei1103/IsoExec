@@ -1,5 +1,4 @@
-"""IsoExec weight-sync lifecycle contract: the sync-path ordering invariants as executable,
-observation-only asserts wired at their seams, so a reorder trips a warning instead of silently
-reintroducing an OOM or a stale-weights rollout.
-
-Importing this package has no side effects (kept empty on purpose)."""
+"""Weight-sync lifecycle checks for framework-owned wake, load, drain, and cache-flush hooks.
+Frameworks call these checks at their integration boundaries; importing the package has no side
+effects.
+"""

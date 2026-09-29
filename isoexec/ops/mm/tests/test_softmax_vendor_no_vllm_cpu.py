@@ -1,29 +1,5 @@
-"""The eager reference host runs its ROUTER with vLLM uninstallable.
-
-``runtimes/eager/host.py`` is the reference trainer every gate compares against, and until
-``softmax_batch_invariant`` was vendored (``ops/mm/mm_batch_invariant.py``, kernel-ownership.md
-section 2a) it could not be built in a process without vLLM: ``route_mechanics_megatron`` reached
-the MoE router's fp32 softmax through a forwarder in ``ops/moe/moe_sm90/moe_batch_invariant.py`` that did
-``from vllm.model_executor.layers import batch_invariant``.
-
-``runtimes/eager/tests/test_host_no_megatron_cpu.py`` holds the STATIC line -- no ``import vllm``
-text anywhere under ``runtimes/eager/``. It cannot see this, because the import was a lazy one in
-another package that the host called into. So this holds the DYNAMIC line, in a subprocess where
-vLLM is made unimportable in the two ways that matter:
-
-  * ``sys.modules["vllm"] = None`` -- a ``None`` entry in ``sys.modules`` makes ``import vllm``
-    raise ``ImportError`` even though the wheel is installed, which is the spelling the task
-    specifies and the cheapest faithful simulation of "not installed";
-  * a ``sys.meta_path`` finder that refuses every ``vllm`` and ``vllm.*`` name, so a submodule
-    import that does not go through the poisoned top-level entry is refused too.
-
-A subprocess, because vLLM is genuinely installed in this venv and is imported by other tests in the
-same session; poisoning ``sys.modules`` in-process would leak into them.
-
-The child runs the router path FOR REAL on CPU tensors -- ``route_mechanics_megatron`` on a fp32
-score matrix -- rather than merely importing the module, because an import proves only that the
-lazy import has not fired yet.
-"""
+"""Run the eager router on CPU in a subprocess that blocks all vLLM imports.
+Executing the route exposes lazy runtime dependencies that import-only checks cannot detect."""
 
 from __future__ import annotations
 
@@ -31,7 +7,8 @@ import pathlib
 import subprocess
 import sys
 
-_REPO = pathlib.Path(__file__).resolve().parents[3]
+# Child cwd must contain the isoexec package so python -c can import it without inherited PYTHONPATH.
+_REPO = pathlib.Path(__file__).resolve().parents[4]
 
 _CHILD = r'''
 import sys, types
@@ -73,7 +50,7 @@ assert p.dtype is torch.float32, p.dtype
 assert torch.allclose(p.sum(-1), torch.ones(2)), p.sum(-1)
 
 # 2. The eager host's router path, which is what actually used to import vLLM.
-from isoexec.runtimes.eager.host import route_mechanics_megatron
+from isoexec.ops.moe.eager import route_mechanics_megatron
 from isoexec.schema import Mlp
 
 spec = Mlp(intermediate_size=128, num_experts=4, top_k=2, routing="softmax_renorm", activation="silu_mul")

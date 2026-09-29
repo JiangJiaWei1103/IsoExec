@@ -1,26 +1,6 @@
-"""L0 (CPU): the cpr GDN state pool is the model's own REGISTERED BUFFERS, allocated in ``__init__``.
-
-M7-S5. Two mechanisms in SGLang depend on this and on nothing else, and both are silent when it is
-wrong:
-
-* ``ModelRunner.load_model`` builds the model inside
-  ``memory_saver_adapter.region(GPU_MEMORY_TYPE_WEIGHTS)`` and measures
-  ``weight_load_mem_usage = before_avail - after_avail`` around the whole load. A pool built on the
-  first forward is outside both, so the KV-cache budget is computed as if the pool did not exist and a
-  ``release_memory_occupation(["weights"])`` never frees it.
-* ``Scheduler.release_memory_occupation`` stashes ``_export_static_state(model)``, which is
-  ``model.named_buffers()`` cloned and NOTHING else, and ``resume_memory_occupation`` writes them back
-  in place. A plain attribute holding a tensor is neither exported nor restored.
-
-So the test runs SGLang's OWN ``_export_static_state`` / ``_import_static_state`` over a module tree
-holding a state layer, rather than asserting against a paraphrase of them. The pool itself is stubbed:
-building a real ``CprGDN`` needs CUDA and the FLA kernels, while everything this file is about --- which
-tensors become buffers, when, under what names, and with which persistence --- is pure ``nn.Module``
-bookkeeping that must hold on a CPU.
-
-The one thing a stub cannot check is that ``_build_pool`` actually hands ``on_alloc`` to the pool
-constructor, so that is checked at the SOURCE, the way ``test_refusal_fields_cpu`` checks the refusal
-surface.
+"""Check load-time CPR allocation and nonpersistent buffer registration with SGLang's export/import
+state helpers. Stub pools cover CPU lifecycle behavior; source checks verify allocation
+callbacks are wired.
 """
 
 from __future__ import annotations
@@ -39,14 +19,36 @@ from isoexec.runtimes.sglang.bindings import (
     BindingError,
     SGLangGDNStateLayer,
 )
+from isoexec.runtimes.engine_surface import GdnLive
 
 CHUNK = 64
 
 
-class _StubMixer:
-    """The three attributes ``SGLangGDNStateLayer.__init__`` reads before the pool is built."""
+class _StubMixer(nn.Module):
+    """The GDN parameters :class:`~isoexec.runtimes.engine_surface.GdnLive` reads off a row.
 
-    chunk_size = CHUNK
+    A real module rather than a namespace because ``GdnLive`` reaches the tensors through it on every
+    call -- a weight sync rebinds ``.data`` and the pool must see the object the module holds now --
+    and because that is the one property of the view this stub has to preserve.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv_w = nn.Parameter(torch.zeros(24, 1, 4), requires_grad=False)
+        self.A_log = nn.Parameter(torch.zeros(2), requires_grad=False)
+        self.dt_bias = nn.Parameter(torch.zeros(2), requires_grad=False)
+
+
+def _live() -> GdnLive:
+    """The tier-neutral view of one GDN row: the same record on the Stack and component tiers."""
+    return GdnLive(
+        mixer=_StubMixer(),
+        key_heads=2,
+        value_heads=2,
+        key_head_dim=4,
+        value_head_dim=4,
+        chunk_size=CHUNK,
+    )
 
 
 class _StubPool:
@@ -79,12 +81,10 @@ class _Layer(SGLangGDNStateLayer):
 
 
 def _layer(capacity: int = 4) -> _Layer:
-    return _Layer(prefix="lm.layers.0.mixer.state", mixer=_StubMixer(), projection=None, capacity=capacity)
+    return _Layer(prefix="lm.layers.0.mixer.state", live=_live(), projection=None, capacity=capacity)
 
 
-# ------------------------------------------------------------------------------------------------------
 # allocation happens in __init__, and every allocated tensor is a buffer at that moment
-# ------------------------------------------------------------------------------------------------------
 
 
 def test_pool_exists_after_construction_with_no_forward():
@@ -129,6 +129,17 @@ def test_republication_reregisters_instead_of_leaving_a_stale_buffer():
     st.assert_pool_buffers_current()
 
 
+def test_the_row_is_held_through_the_view_and_never_registered_as_a_submodule():
+    """The live view reads current mixer weights without registering a second parameter subtree."""
+    live = _live()
+    st = _Layer(prefix="lm.layers.0.mixer.state", live=live, projection=None, capacity=4)
+    assert list(st.named_parameters()) == [], "the row's parameters were re-registered on the state layer"
+    assert st._live[0] is live
+    fresh = torch.ones(24, 1, 4)
+    live.mixer.conv_w.data = fresh
+    assert live.conv_weight().data_ptr() == fresh.data_ptr()
+
+
 def test_a_bypassing_assignment_is_caught_not_silently_tolerated():
     st = _layer()
     st.pool().conv_state = torch.ones(5, 3, dtype=torch.bfloat16)  # no _publish, so no re-registration
@@ -136,9 +147,7 @@ def test_a_bypassing_assignment_is_caught_not_silently_tolerated():
         st.assert_pool_buffers_current()
 
 
-# ------------------------------------------------------------------------------------------------------
 # SGLang's own release/resume state functions carry the pool
-# ------------------------------------------------------------------------------------------------------
 
 
 def _model_with(st) -> nn.Module:
@@ -157,7 +166,7 @@ def test_sglang_export_import_static_state_round_trips_the_pool():
     before = {n: b.clone() for n, b in model.named_buffers()}
 
     stash = weight_updater._export_static_state(model)
-    # What release() does to the WEIGHTS region: the pages go away. Simulated by clobbering them.
+    # What release() does to the weights region: the pages go away. Simulated by clobbering them.
     for _, b in model.named_buffers():
         b.zero_()
     weight_updater._import_static_state(model, stash)
@@ -182,9 +191,7 @@ def test_a_plain_attribute_pool_would_NOT_survive_the_round_trip():
     assert torch.equal(model.not_a_buffer, torch.zeros(4))
 
 
-# ------------------------------------------------------------------------------------------------------
 # the one claim a stub pool cannot make: _build_pool hands on_alloc to the real constructor
-# ------------------------------------------------------------------------------------------------------
 
 
 def _fn_ast(fn):
@@ -237,17 +244,15 @@ def test_pool_factory_uses_family_provider(monkeypatch):
         "vllm.model_executor.layers.fla.ops.utils",
         SimpleNamespace(FLA_CHUNK_SIZE=CHUNK),
     )
-    mixer = SimpleNamespace(
-        chunk_size=CHUNK,
-        conv_w=torch.zeros(512, 1, 4, dtype=torch.bfloat16),
-        k=torch.empty(256, 8),
-        v=torch.empty(256, 8),
-        dk=128,
-        dv=128,
-        A_log=torch.zeros(2),
-        dt_bias=torch.zeros(2),
+    # The local head geometry comes off the view and not off the parameter shapes: the two tiers
+    # spell that geometry under different attribute names, and reading it once in the adapter is
+    # what lets this constructor be the same constructor on both.
+    mixer = _StubMixer()
+    mixer.conv_w = nn.Parameter(torch.zeros(512, 1, 4, dtype=torch.bfloat16), requires_grad=False)
+    live = GdnLive(
+        mixer=mixer, key_heads=2, value_heads=2, key_head_dim=128, value_head_dim=128, chunk_size=CHUNK
     )
-    layer = SGLangGDNStateLayer(prefix="test.state", mixer=mixer, projection=None, capacity=4)
+    layer = SGLangGDNStateLayer(prefix="test.state", live=live, projection=None, capacity=4)
     assert len(calls) == 1
     kw = calls[0]
     assert kw["slot_map_hint"] == kw["max_num_seqs"] == 4

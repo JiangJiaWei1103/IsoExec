@@ -2,7 +2,7 @@
 
 from functools import wraps
 
-from ...checks.handshake import check_engagement
+from isoexec.checks.handshake import check_engagement
 
 
 def after_sampling(sample, model):
@@ -15,7 +15,9 @@ def after_sampling(sample, model):
         result = sample(logits_output, forward_batch)
         scores_requested = bool(forward_batch.return_logprob)
         if not model._engagement_checked or (scores_requested and not scores_checked):
-            check_engagement(model, model.table, side="engine", scores_requested=scores_requested)
+            # The census is keyed on the records walked off the placed tree; the wrapper asks its
+            # surface for them and this site asks the wrapper.
+            check_engagement(model, model.engagement_source, side="engine", scores_requested=scores_requested)
             model._engagement_checked = True
             scores_checked |= scores_requested
         return result

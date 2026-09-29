@@ -7,6 +7,8 @@ import megatron.core.parallel_state as mpu
 from loguru import logger
 from skyrl.train.config import get_config_as_dict
 
+from isoexec.integrations.skyrl import model_folder
+
 
 def channel_config(mc):
     """Configure the framework's original groups before MCore creates them."""
@@ -129,7 +131,7 @@ def validate_model_options(mc):
 def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bool) -> List[nn.Module]:
     from isoexec import api
     from isoexec.models import config_for
-    from isoexec.runtimes.eager.host import install_trainer_kernels
+    from isoexec.runtimes.trainer_installs import install_trainer_kernels
     from isoexec.runtimes.megatron.checkpoint import HostTopology
     from isoexec.runtimes.megatron.host import (
         default_ddp_config,
@@ -154,7 +156,9 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
             "trainer.enable_isoexec=true builds a bf16 carrier (params_dtype/pipeline_dtype pinned bf16 by the host's config-field contract); trainer.bf16=false is not wired."
         )
     model_path = section.model.path
+    # Install before model construction: imported kernels read these production flags.
     installs = install_trainer_kernels(model_path)
+    component_model = model_folder.build(model_path)
     cfg_model = config_for(model_path)
     tp = mpu.get_tensor_model_parallel_world_size()
     dp = mpu.get_data_parallel_world_size(with_context_parallel=False)
@@ -217,19 +221,22 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         precision_variant=_iso.precision,
         scoring=_iso.resolved_scoring(True),
         score_temperature=_iso.score_temperature,
+        component_model=component_model,
     )
     self._isoexec_cfg = cfg_model
     self._isoexec_placement = placement
-    attested = {op: model.unified.ops[op].impl_id for op in model.unified.ops.op_ids()}
+    attested = model_folder.attested_ops(model.unified)
     self._isoexec_attested = dict(attested)
     if self._rank == 0 or int(mpu.get_pipeline_model_parallel_world_size()) > 1:
         # Every pipeline stage reports its own rows (the campaign checks that the stages tile the
         # decoder); at PP=1 only rank 0 speaks, as before.
         logger.info(
-            f"[ISOEXEC-ISOEXEC] trainer host built: stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
+            f"[ISOEXEC-ISOEXEC] trainer host built: model={type(component_model).__module__}"
+            f" stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.load_report} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
         )
         logger.info(f"[ISOEXEC-ISOEXEC] pg_collection {pg_collection_report(pg_collection)}")
-        logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {len(attested)} op(s): {attested}")
+        bound_count = sum(len(ops) for ops in attested.values())
+        logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {bound_count} operation sites in {len(attested)} components: {attested}")
         from isoexec import api as _api
 
         logger.info(f"[ISOEXEC-CHECKS] trainer handshake: {_api.handshake(model)['digests']}")
@@ -296,7 +303,7 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
     worker.empty_cuda_cache = model_section.megatron_config.empty_cuda_cache
     worker._set_expandable_segments(True)
     if section == "policy" and training:
-        from .online_prescore import install_worker
+        from isoexec.integrations.skyrl.online_prescore import install_worker
 
         install_worker(worker)
 
@@ -308,13 +315,15 @@ def finish_optimizer_step(worker):
 
 
 def save_hf_model(worker, export_dir, tokenizer):
-    from .scoring import _find_isoexec_stage
+    from isoexec.integrations.skyrl.scoring import _find_isoexec_stage
     from isoexec.runtimes.megatron.hf_export import save_hf_weights
 
     stage = _find_isoexec_stage(worker.actor_module)
     if stage is None:
         raise RuntimeError("trainer.enable_isoexec=true has no exportable stage")
-    save_hf_weights(stage.unified, export_dir, worker._logical_model_path)
+    # `stage.surface.cfg` and not `stage.unified.cfg`: the carrier ModelConfig is a stage-surface
+    # fact, while `unified.cfg` is the model folder's own family config.
+    save_hf_weights(stage.unified, export_dir, worker._logical_model_path, cfg=stage.surface.cfg)
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
         worker.strategy.hf_config.save_pretrained(export_dir)
         tokenizer.save_pretrained(export_dir)

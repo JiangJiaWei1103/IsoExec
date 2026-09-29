@@ -1,23 +1,5 @@
-"""L1 (GPU): the COLUMN-SLICE exactness decision 1 rests on.
-
-The trainer branch of decision 1 splits a kv projection's output columns into ``tp`` equal blocks,
-each rank computes ``mm_trainer(x, W[a:b])``, and ``Attention.kv_gather`` concatenates the blocks
-back. That reassembly is only bitwise correct if
-
-    mm_trainer(x, W[a:b]) == mm_trainer(x, W)[:, a:b]
-
-exactly -- i.e. the GEMM's K-reduction does not depend on N. It should not: the batch-invariant
-kernel fixes its K schedule per (K, dtype) and tiles the output, so a column's value is decided by
-the K loop alone. But "should not" is the same sentence that has been wrong twice in this tree, and
-the failure mode is a kv head that is silently a few ULPs off on a trainer at TP=4 and nowhere else,
-which no forward gate compares (they all run whole heads).
-
-The shapes are the ones the shipped configurations actually produce, per rank:
-``(K, N_local)`` for the tiny MoE at TP=2/4, the h8 tiny at TP=8 and the 9B/35B at TP=8.
-
-This is deliberately NOT an extension of ``ops/mm/gemm_census``: the census is frozen and describes
-what the MODEL calls. This is a property of the kernel, proven where kernel properties are proven.
-"""
+"""Require mm_trainer(x, W[a:b]) to equal mm_trainer(x, W)[:, a:b] bitwise.
+Production per-rank projection shapes check that changing output width preserves the K-reduction result."""
 
 from __future__ import annotations
 
@@ -43,9 +25,7 @@ def installed():
     ckpt = os.environ.get("ISOEXEC_ORACLE_ROOT", "/mnt/local_store/isoexec-fixtures") + "/tiny_qwen35_moe"
     if not os.path.isdir(ckpt):
         pytest.skip(f"needs the tiny oracle checkpoint at {ckpt}")
-    from isoexec.runtimes.eager.host import (
-        install_trainer_kernels,
-    )
+    from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
     return install_trainer_kernels(ckpt)
 
@@ -53,8 +33,7 @@ def installed():
 @pytest.mark.parametrize("K,N,tp", CASES)
 def test_column_slice_is_exact(installed, K, N, tp):
     """Every rank's block of ``mm(x, W_full)`` equals its own ``mm(x, W_block)``, bit for bit."""
-    from isoexec.runtimes.eager.host import mm_trainer
-
+    from isoexec.ops.mm.trainer import mm_trainer
     del installed
     g = torch.Generator(device="cuda").manual_seed(20260907 + K + N + tp)
     for T in (1, 37, 230, 1024):

@@ -1,18 +1,5 @@
-"""The ``api.py`` surface, checked without a GPU, a runtime, or a checkpoint.
-
-Four claims, and each of them is a claim the design makes rather than a restatement of the code:
-
-1. the seven names of design section 3.0 exist and are exported;
-2. ``import isoexec.api`` pulls in NO runtime and NO ``runtimes/*`` module -- checked over the AST
-   (every ``runtimes`` import inside a function body) AND by actually importing the module in a
-   subprocess with ``vllm``/``megatron``/``sglang`` poisoned, because an AST check cannot see an
-   import that arrives through ``.schema`` or ``.checks``;
-3. ``BUILD_OPTS`` is closed: every key it lists is a real parameter of the constructor that host's
-   ``_build_*`` calls, and an unlisted key refuses.
-
-The fourth claim -- that the per-host constructors are reached from ``api.py`` and from
-``runtimes/<host>/`` only -- lands with the internalization itself, in
-``test_api_internal_cpu.py``.
+"""Check public API exports, closed build options, and lazy runtime imports using AST and
+fresh-process checks.
 """
 
 from __future__ import annotations
@@ -31,7 +18,7 @@ ISOEXEC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 API_PATH = os.path.join(ISOEXEC_DIR, "api.py")
 REPO = os.path.dirname(ISOEXEC_DIR)
 
-#: design section 3.0's surface, verbatim.
+# design section 3.0's surface, verbatim.
 SEVEN = ("build", "register", "weights", "load", "names", "handshake", "check")
 
 
@@ -47,9 +34,7 @@ def test_hosts_partition_into_trainer_and_engine():
     assert set(api.BUILD_OPTS) == set(api.HOSTS), "every host needs a row in the closed option table"
 
 
-# ======================================================================================================
 # claim 2: no runtime at import
-# ======================================================================================================
 
 
 def _module_level_imports(path: str) -> list[str]:
@@ -67,9 +52,10 @@ def _module_level_imports(path: str) -> list[str]:
 def test_api_imports_no_runtime_and_no_runtimes_package_at_module_scope():
     targets = _module_level_imports(API_PATH)
     for t in targets:
-        root = t.lstrip(".").split(".", 1)[0]
+        target = t.lstrip(".").removeprefix("isoexec.")
+        root = target.split(".", 1)[0]
         assert root not in ("vllm", "megatron", "sglang", "torch"), f"api.py imports {t!r} at module scope"
-        assert not t.lstrip(".").startswith("runtimes"), (
+        assert not target.startswith("runtimes"), (
             f"api.py imports {t!r} at module scope; every runtimes/* import must live inside a function "
             "body so that importing the surface builds nothing and initializes no CUDA"
         )
@@ -81,7 +67,7 @@ def test_every_runtimes_import_in_api_is_function_local():
     nested = 0
     for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
         for node in ast.walk(fn):
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("runtimes"):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").removeprefix("isoexec.").startswith("runtimes"):
                 nested += 1
     assert nested >= 5, f"expected the per-host builds to import runtimes/* inside their bodies, found {nested}"
 
@@ -117,9 +103,7 @@ def test_importing_api_initializes_no_cuda():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
-# ======================================================================================================
 # claim 3: the option table is closed, and every key in it is real
-# ======================================================================================================
 
 
 @pytest.mark.parametrize("host", ["eager", "megatron", "fsdp2"])
@@ -136,7 +120,7 @@ def test_an_unknown_host_option_refuses_by_name():
     with pytest.raises(api.ApiError) as e:
         api.build("/nonexistent", host="eager", placement=None, reompute=True)  # typo on purpose
     assert "reompute" in str(e.value)
-    assert "table" in str(e.value), "the refusal must list what the host does take"
+    assert "component_model" in str(e.value), "the refusal must list what the host does take"
 
 
 def test_an_unknown_host_refuses():

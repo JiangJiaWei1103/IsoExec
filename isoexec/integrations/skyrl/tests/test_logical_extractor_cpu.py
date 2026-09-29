@@ -19,6 +19,7 @@ from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.runtimes import parallel as P
 from isoexec.runtimes.tests.test_shard_names_cpu import _meta, _placement
 from isoexec.sync.weights import local_weights
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 @pytest.fixture
@@ -51,7 +52,7 @@ def extractor_module(monkeypatch):
 
 
 def _extractor(module, monkeypatch, *, colocated=True):
-    source = P.materialize(P.shard_meta(_meta(tiny_configs()["tiny_moe"]), _placement(1, 0)), "cpu")
+    source = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(tiny_configs()["tiny_moe"]), _placement(1, 0)), "cpu")
     with torch.no_grad():
         for i, p in enumerate(source.parameters()):
             p.copy_(((torch.arange(p.numel()).reshape(p.shape) + i) % 127).to(p.dtype))
@@ -120,7 +121,7 @@ def test_local_extractor_binds_live_ep_and_stamps_the_stream(extractor_module, m
         for name, t in zip(chunk.names, chunk.tensors)
         if not name.startswith(SENTINEL_PREFIX)
     }
-    target = P.materialize(P.shard_meta(_meta(source.cfg), _placement(2, 1, ep=4, ep_rank=3, dp=2)), "cpu")
+    target = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(source.cfg), _placement(2, 1, ep=4, ep_rank=3, dp=2)), "cpu")
     expected = dict(local_weights(target, api.weights(source, dst=source.placement)))
     assert sent.keys() == expected.keys()
     for name in sent:

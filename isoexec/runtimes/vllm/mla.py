@@ -10,8 +10,8 @@ import torch
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl, FlashAttentionMetadataBuilder
 from vllm.v1.attention.backend import MultipleOf, AttentionCGSupport
 
-from ...ops.mla.absorbed import absorb_query, absorbed_kernel, unabsorb_output
-from ...ops.mla.fa3 import flash_attn_paged
+from isoexec.ops.attention.mla_absorbed import absorb_query, absorbed_kernel, unabsorb_output
+from isoexec.ops.attention.mla_fa3 import flash_attn_paged
 
 
 class MLAMetadataBuilder(FlashAttentionMetadataBuilder):

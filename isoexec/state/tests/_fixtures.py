@@ -7,10 +7,9 @@ from isoexec.core.registry_build import build_registry
 from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import MLA
 from isoexec.schema import Attn as AttnSpec
+from isoexec.state.contract import ModelContract, StateDecl, StateRef, StateSpec
 
-from ..contract import ModelContract, StateDecl, StateRef, StateSpec
-
-REGISTERED_OP_IDS = frozenset(build_registry(strict=True).ops)
+REGISTERED_OP_IDS = frozenset(build_registry().ops)
 
 
 def attention_spec(**kwargs) -> AttnSpec:

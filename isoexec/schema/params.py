@@ -1,29 +1,5 @@
-"""What a model's TENSORS declare about themselves: how a parameter is split across a
-tensor-parallel group (``ShardAxis``), how parameters are tied / packed / renamed by a checkpoint
-dialect (``TieDecl``, ``PackingRecipe``, ``DialectMap``), and what cache a layer kind needs
-(``StateSpec``) -- design 00 sections 2.3 and 2.5.
-
-``ShardAxis`` (design 00 section 2.3)
-
-One axis per parameter, declared by the module that owns the parameter and never inferred from its
-name. It is what ``shard_meta``, weight sync, the engine state projection, Megatron's
-``sharded_state_dict`` and FSDP2's clip-grad all read.
-
-* ``kind`` says which way the tensor is cut: ``col`` along its output rows, ``row`` along its
-  contracted dim, ``expert`` along the expert id, ``replicated`` not at all.
-* ``units`` is the indivisible granule along ``dim`` -- heads, usually. ``None`` means the dim is
-  element-wise divisible. What happens when TP exceeds the unit count is a per-host lowering policy
-  (``runtimes/parallel.BELOW_UNITS_POLICY``), not a field.
-* ``segments`` covers a packed weight whose slices have different unit counts: the GDN ``conv_w``
-  channel axis is ``q | k | v``, where q and k count key heads and v counts value heads, so one
-  uniform column split would cut it in the wrong places.
-* ``reduce`` declares the gradient reduction the parameter needs BEYOND data parallel.
-  ``sum_over_tp`` is for a TP-replicated tensor applied PER SHARDED UNIT -- a per-head q/k norm, the
-  GDN gated out-norm over value heads: every rank computes a partial weight gradient over its own
-  heads, so the grads must be SUM all-reduced over the TP group. It used to be recovered from a
-  suffix table in the Megatron host; it is a property of the parameter, so the parameter states it.
-
-Import-time rule (lint L2): stdlib only.
+"""Declare tensor sharding, checkpoint mappings, held dtypes, and engine cache requirements. Shard
+rules come from parameter owners; torch dtype resolution is lazy.
 """
 
 from __future__ import annotations
@@ -32,6 +8,23 @@ from dataclasses import dataclass
 from typing import Literal
 
 SHARD_KINDS = ("replicated", "col", "row", "expert")
+
+# The held-dtype names a declaration uses, and the ``torch`` attribute each one resolves to.
+TORCH_DTYPES = {"bf16": "bfloat16", "fp32": "float32", "fp16": "float16"}
+
+
+class HeldDtypeError(ValueError):
+    """A held-dtype name no declaration in this schema can mean."""
+
+
+def torch_dtype(name: str):
+    """'bf16' | 'fp32' | 'fp16' -> torch.dtype (imported lazily; the table itself is torch-free)."""
+    import torch
+
+    try:
+        return getattr(torch, TORCH_DTYPES[name])
+    except KeyError:
+        raise HeldDtypeError(f"unknown held dtype {name!r}") from None
 
 
 @dataclass(frozen=True)
@@ -74,16 +67,8 @@ def expert() -> ShardAxis:
 
 @dataclass(frozen=True)
 class StateSpec:
-    """One engine-side cache a layer kind declares (design 00 section 2.5).
-
-    ``shape`` is CONCRETE, read off the owning row's spec -- there is no symbol namespace and no
-    resolver, because a shape a second function has to resolve is a shape two things can disagree
-    about. ``reuse`` is vLLM's ``mamba_cache_mode`` vocabulary: ``"all"`` = any prefix is a resume
-    point, ``"align"`` = only the chunk boundaries are, ``"none"`` = no resume. A joint resume point
-    lies in the INTERSECTION of every declared reuse lattice (hybrid profiles therefore need
-    ``block_size_tokens % chunk == 0``).
-    ``granularity`` describes whether state is indexed per token or per request. The host determines
-    its storage organization.
+    """An engine cache with concrete shape, dtype, indexing granularity, and prefix-reuse policy.
+    Joint resume points must satisfy every cache's reuse boundaries.
     """
 
     name: str  # "kv", "conv_q", "conv_k", "conv_v", "ssm"
@@ -126,8 +111,21 @@ class DialectMap:
     recipes: tuple[PackingRecipe, ...]
 
 
+@dataclass(frozen=True)
+class LogicalTensor:
+    """A logical tensor's name, global shape, held dtype, and shard declaration."""
+
+    name: str
+    shape: tuple[int, ...]
+    dtype: str
+    shard: ShardAxis
+
+
 __all__ = [
     "SHARD_KINDS",
+    "TORCH_DTYPES",
+    "HeldDtypeError",
+    "LogicalTensor",
     "ShardAxis",
     "col",
     "row",
@@ -137,4 +135,5 @@ __all__ = [
     "TieDecl",
     "PackingRecipe",
     "DialectMap",
+    "torch_dtype",
 ]

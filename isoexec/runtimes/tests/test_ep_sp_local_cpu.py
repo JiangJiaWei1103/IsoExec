@@ -11,12 +11,14 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from isoexec.common.bindings import OpBinding, identity
-from isoexec.common.moe.layer import ExpertOutputs, MoE
-from isoexec.common.moe.routing import RoutingResult
+from isoexec.tests.incumbent.bindings import OpBinding, identity
+from isoexec.tests.incumbent.moe.layer import MoE
+from isoexec.ops.moe.carriers import ExpertOutputs
+from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.ops.collectives.tp_bytes import make_seq_all_gather_replicated, make_seq_scatter
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
+from isoexec.tests.incumbent import table as incumbent_table
 
 WORLD, EXPERTS, H, I, K, T = 2, 4, 3, 4, 2, 6
 
@@ -74,7 +76,7 @@ def _worker(rank, store):
                     xp = P.expert_parallel(placement)
                     params = {key: (value[held] if key in ("gate_up", "down") else value)
                               .clone().requires_grad_() for key, value in values.items()}
-                    dispatch = P.make_expert_parallel(OpBinding(_experts, "cpu_bmm"), xp,
+                    dispatch = incumbent_table.make_expert_parallel(OpBinding(_experts, "cpu_bmm"), xp,
                                                       _combine, placement).fn
                     seen = []
 
@@ -100,7 +102,7 @@ def _worker(rank, store):
                         shared_expert=shared_expert if shared_dtype is not None else None,
                         shared=SimpleNamespace(gate=params["shared"], up=None, down=None,
                                                expert_gate=params["shared_gate"]),
-                        combine=P.make_ep_combine(OpBinding(_combine, "cpu_combine"), xp).fn,
+                        combine=incumbent_table.make_ep_combine(OpBinding(_combine, "cpu_combine"), xp).fn,
                         sp_gather=make_seq_all_gather_replicated(placement) if sp else identity,
                         sp_scatter=make_seq_scatter(placement) if sp else identity,
                     )
@@ -162,7 +164,7 @@ def test_ep_sp_local_outputs_and_gradients(tmp_path):
 def test_local_combine_rejects_broadcastable_full_shared_rows():
     routing = RoutingResult(torch.zeros(4, 1, dtype=torch.int32), torch.ones(4, 1), None)
     routed = ExpertOutputs(torch.zeros(1, H), "combined_local", routing)
-    combine = P.make_ep_combine(OpBinding(_combine, "cpu_combine"), SimpleNamespace(ep=2)).fn
+    combine = incumbent_table.make_ep_combine(OpBinding(_combine, "cpu_combine"), SimpleNamespace(ep=2)).fn
     # Broadcasting would silently turn a one-row local result into a full four-row stream.
     with pytest.raises(P.ShardError, match="same local row shape"):
         combine(routed, torch.ones(4, H))
@@ -180,7 +182,7 @@ def test_local_ep_rejects_unequal_slices_before_dispatch(monkeypatch):
         raise AssertionError("Invalid SP geometry entered a collective")
 
     monkeypatch.setattr(dist, "all_to_all_single", unexpected_collective)
-    dispatch = P.make_expert_parallel(OpBinding(_experts, "cpu_bmm"), P.expert_parallel(placement),
+    dispatch = incumbent_table.make_expert_parallel(OpBinding(_experts, "cpu_bmm"), P.expert_parallel(placement),
                                       _combine, placement).fn
     routing = RoutingResult(torch.zeros(3, K, dtype=torch.int32), torch.ones(3, K), None)
     with pytest.raises(P.ShardError, match="equal TP token slices"):

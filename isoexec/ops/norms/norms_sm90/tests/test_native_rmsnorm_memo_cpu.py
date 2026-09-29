@@ -165,7 +165,7 @@ def test_installer_wired_into_process_wide_install():
     import ast
     import inspect
 
-    from isoexec.runtimes.eager import host
+    from isoexec.runtimes import trainer_installs as host
 
     src = inspect.getsource(host.install_trainer_kernels)
     calls = {

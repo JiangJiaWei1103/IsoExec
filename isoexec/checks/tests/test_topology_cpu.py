@@ -2,20 +2,49 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from isoexec.checks import Refusal
 from isoexec.checks.topology import (
     ADMITTED,
+    ADMITTED_SP,
+    QUALIFYING,
     TOPOLOGY_PROOFS,
+    TOPOLOGY_PROOFS_SP,
     Topology,
     check_topology,
     degrees_from_placement,
     resolved_topology,
 )
 
+CAMPAIGN = "qualification:psc-bridges2/2026-09-17-parallelism/"
+
+
+def axes(**degrees):
+    """A framework-free placement: the trainer's own statement of its parallel degrees."""
+    sp = degrees.pop("sp", False)
+    return SimpleNamespace(sp=sp, **{name: SimpleNamespace(size=size) for name, size in degrees.items()})
+
+
+def vllm(*, tp=1, pp=1, dp=1, pcp=1, dcp=1, expert_parallel=False, isoexec=None):
+    """A resolved vLLM config, the shape ``resolved_topology`` reads an engine's degrees off."""
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+            data_parallel_size=dp,
+            enable_expert_parallel=expert_parallel,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+        ),
+        additional_config={} if isoexec is None else {"isoexec": isoexec},
+    )
+
 
 def test_every_admitted_row_names_the_gate_that_proved_it():
+    assert ADMITTED, "no admitted topology row; this proof has no subject"
     assert set(ADMITTED) == set(TOPOLOGY_PROOFS)
     assert all(TOPOLOGY_PROOFS[row] for row in ADMITTED)
 
@@ -73,51 +102,83 @@ def test_sglang_tp4_gate_admits_only_the_proved_parallelism():
         check_topology(resolved_topology("sglang", arch="sm90", server_args=args))
 
 
-class _ParallelConfig:
-    tensor_parallel_size = 4
-    pipeline_parallel_size = 1
-    data_parallel_size = 1
-    enable_expert_parallel = False
-    prefill_context_parallel_size = 1
-    decode_context_parallel_size = 1
-
-
-class _VllmConfig:
-    parallel_config = _ParallelConfig()
-    additional_config: dict = {}
-
-
 def test_vllm_topology_comes_from_the_resolved_parallel_config():
-    topology = resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig())
+    topology = resolved_topology("vllm", arch="sm90", vllm_config=vllm(tp=4))
     assert topology.envelope == ("vllm", "sm90", 4, 1, 1, 1, 1)
     check_topology(topology)
+
+
+# Qualified topology cases, keyed by the campaign evidence that admitted each shape.
+GRADUATED = {
+    # host, source, expected envelope, sp, the campaign cases whose evidence admitted it
+    "vllm-tp2xpp2-C5-C7": ("vllm", dict(vllm_config=vllm(tp=2, pp=2)), ("vllm", "sm90", 2, 1, 1, 2, 1), False, ("C5", "C7")),
+    "vllm-pp2-alone-I05": ("vllm", dict(vllm_config=vllm(pp=2)), ("vllm", "sm90", 1, 1, 1, 2, 1), False, ("I05",)),
+    # IsoExec EP uses additional_config while vLLM’s native expert-parallel switch stays off.
+    "vllm-tp1xdp2xep2-engine-owned-I06": (
+        "vllm", dict(vllm_config=vllm(dp=2, isoexec={"engine_ep": 2})), ("vllm", "sm90", 1, 2, 1, 1, 1), False,
+        ("I06", "C17"),
+    ),
+    "vllm-tp2xdp2xep4-engine-owned-C16": (
+        "vllm", dict(vllm_config=vllm(tp=2, dp=2, isoexec={"engine_ep": 4})), ("vllm", "sm90", 2, 4, 1, 1, 1), False,
+        ("C16",),
+    ),
+    "vllm-tp2-sequence-parallel-O-ISP2": (
+        "vllm", dict(vllm_config=vllm(tp=2, isoexec={"engine_sp": True})), ("vllm", "sm90", 2, 1, 1, 1, 1), True,
+        ("O-ISP2",),
+    ),
+    "megatron-pp2-C12": ("megatron", dict(placement=axes(tp=1, pp=2)), ("megatron", "sm90", 1, 1, 1, 2, 1), False, ("C12",)),
+    "megatron-cp2-T06": ("megatron", dict(placement=axes(tp=1, cp=2)), ("megatron", "sm90", 1, 1, 1, 1, 2), False, ("T06",)),
+    "megatron-tp2-sequence-parallel-C17": (
+        "megatron", dict(placement=axes(tp=2, ep=1, etp=2, dp=1, sp=True)), ("megatron", "sm90", 2, 1, 2, 1, 1), True,
+        ("C17",),
+    ),
+    "megatron-tp2-sp-x-pp2-C1-C5": (
+        "megatron", dict(placement=axes(tp=2, ep=1, etp=2, dp=1, pp=2, sp=True)), ("megatron", "sm90", 2, 1, 2, 2, 1),
+        True, ("C1", "C5"),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", GRADUATED)
+def test_a_graduated_shape_resolves_its_envelope_and_names_the_run_that_proved_it(case):
+    host, source, envelope, sp, cases = GRADUATED[case]
+    topology = resolved_topology(host, arch="sm90", **source)
+    assert topology.envelope == envelope
+    assert topology.sp is sp
+    assert check_topology(topology) is topology, "a graduated row needs no qualification flag"
+    proofs = TOPOLOGY_PROOFS_SP if sp else TOPOLOGY_PROOFS
+    assert proofs[envelope] == tuple(CAMPAIGN + c for c in cases)
+    assert envelope + (sp,) not in QUALIFYING
+
+
+# Degrees beyond every proved shape. Refused with the qualification flag ON, which is the point:
+# the flag admits the rows somebody is qualifying, not everything past the envelope.
+BEYOND_THE_ENVELOPE = {
+    "vllm-tp2xpp4": ("vllm", dict(vllm_config=vllm(tp=2, pp=4))),
+    "vllm-tp4xdp2xep8": ("vllm", dict(vllm_config=vllm(tp=4, dp=2, isoexec={"engine_ep": 8}))),
+    "megatron-cp4": ("megatron", dict(placement=axes(tp=1, cp=4))),
+    "megatron-tp8-sp-x-pp4": ("megatron", dict(placement=axes(tp=8, ep=1, etp=8, dp=1, pp=4, sp=True))),
+}
+
+
+@pytest.mark.parametrize("case", BEYOND_THE_ENVELOPE)
+def test_a_shape_no_run_has_proved_is_refused_even_under_the_qualification_flag(case):
+    host, source = BEYOND_THE_ENVELOPE[case]
+    with pytest.raises(Refusal):
+        check_topology(resolved_topology(host, arch="sm90", **source), qualifying=True)
 
 
 @pytest.mark.parametrize("tp", [1, 2])
 @pytest.mark.parametrize("pcp,dcp", [(2, 1), (1, 2), (2, 2)])
 def test_inference_cp_is_refused_instead_of_being_reported_as_cp_one(tp, pcp, dcp):
-    from types import SimpleNamespace
-
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            enable_expert_parallel=False,
-            prefill_context_parallel_size=pcp,
-            decode_context_parallel_size=dcp,
-        ),
-        additional_config={},
-    )
     with pytest.raises(Refusal, match="inference context parallelism is not supported"):
-        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=config), qualifying=True)
+        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=vllm(tp=tp, pcp=pcp, dcp=dcp)), qualifying=True)
 
 
 @pytest.mark.parametrize("tp", [1, 2])
 def test_no_inference_cp_row_can_be_enabled_by_the_qualification_switch(tp):
-    from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
-
     rows = [*ADMITTED, *ADMITTED_SP, *(row[:-1] for row in QUALIFYING)]
+    assert [row for row in rows if row[0] == "vllm"], "no vllm row in any table; nothing to refuse"
     assert not [row for row in rows if row[0] == "vllm" and row[6] != 1]
     with pytest.raises(Refusal):
         check_topology(Topology("vllm", "sm90", tp, 1, 1, 1, 2, 1), qualifying=True)
@@ -128,232 +189,67 @@ class _Axis:
         self.size = size
 
 
-class _Placement:
+class _PartialPlacement:
+    """A placement carrying only the axes the trainer has always carried."""
+
     tp = _Axis(2)
     ep = _Axis(1)
     dp = _Axis(4)
 
 
 def test_the_placement_seam_defaults_the_axes_it_does_not_carry_yet():
-    degrees = degrees_from_placement(_Placement())
+    degrees = degrees_from_placement(_PartialPlacement())
     assert degrees == {"tp": 2, "ep": 1, "etp": 1, "pp": 1, "cp": 1, "dp": 4}
-
-
-class _SpPlacement:
-    tp = _Axis(2)
-    ep = _Axis(1)
-    etp = _Axis(2)
-    dp = _Axis(1)
-    sp = True
 
 
 def test_sequence_parallelism_is_its_own_admission_dimension():
     """A TP row proved with the replicated residual stream does not admit the sequence-sharded one."""
-    plain = resolved_topology("megatron", arch="sm90", placement=_Placement())
-    assert plain.sp is False and check_topology(plain) is plain  # (2,1,1,1,1) is an admitted TP row
-    class _Sp8(_SpPlacement):  # TP=8 + SP: no run has proved the sequence-sharded stream at this degree
-        tp = _Axis(8)
-        etp = _Axis(8)
+    plain = resolved_topology("megatron", arch="sm90", placement=_PartialPlacement())
+    assert plain.sp is False and check_topology(plain) is plain
 
-    sp = resolved_topology("megatron", arch="sm90", placement=_Sp8())
+    # TP=8 + SP: no run has proved the sequence-sharded stream at this degree.
+    sp = resolved_topology("megatron", arch="sm90", placement=axes(tp=8, ep=1, etp=8, dp=1, sp=True))
     assert sp.sp is True and sp.envelope == ("megatron", "sm90", 8, 1, 8, 1, 1)
-    assert sp.envelope in ADMITTED  # ... the same envelope IS admitted without SP
+    assert sp.envelope in ADMITTED
     with pytest.raises(Refusal, match="WITH sequence parallelism"):
         check_topology(sp)
-    # TP=2 + SP graduated with campaign case C17: the SAME dimension, now proved at that shape
-    proved = resolved_topology("megatron", arch="sm90", placement=_SpPlacement())
-    assert proved.envelope == ("megatron", "sm90", 2, 1, 2, 1, 1) and check_topology(proved) is proved
     # only the framework-free placement can state it
-    assert resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig()).sp is False
-
-
-def test_vllm_tp2_sequence_parallelism_graduated_with_online_evidence():
-    from isoexec.checks.topology import ADMITTED_SP, QUALIFYING, TOPOLOGY_PROOFS_SP
-
-    class _EngineSpParallel(_ParallelConfig):
-        tensor_parallel_size = 2
-
-    class _EngineSp(_VllmConfig):
-        parallel_config = _EngineSpParallel()
-        additional_config = {"isoexec": {"engine_sp": True}}
-
-    topology = resolved_topology("vllm", arch="sm90", vllm_config=_EngineSp())
-    assert topology.sp is True
-    assert topology.envelope in ADMITTED_SP
-    assert topology.envelope + (True,) not in QUALIFYING
-    assert check_topology(topology) is topology
-    assert TOPOLOGY_PROOFS_SP[topology.envelope] == (
-        "qualification:psc-bridges2/2026-09-17-parallelism/O-ISP2",
-    )
+    assert resolved_topology("vllm", arch="sm90", vllm_config=vllm(tp=4)).sp is False
 
 
 def test_qualifying_rows_are_admitted_only_when_the_host_declares_a_qualification_run(capsys):
-    from isoexec.checks.topology import ADMITTED_SP, QUALIFYING
-
-    class _SpStagedCp(_SpPlacement):  # TP=2 + SP x PP=2 x CP=2: under qualification by composite C8
-        pp = _Axis(2)
-        cp = _Axis(2)
-
-    sp = resolved_topology("megatron", arch="sm90", placement=_SpStagedCp())
+    # TP=2 + SP x PP=2 x CP=2: under qualification by composite C8.
+    sp = resolved_topology("megatron", arch="sm90", placement=axes(tp=2, ep=1, etp=2, dp=1, pp=2, cp=2, sp=True))
     assert sp.envelope + (True,) in QUALIFYING and sp.envelope not in ADMITTED_SP
     with pytest.raises(Refusal, match="under qualification"):
         check_topology(sp)
     assert check_topology(sp, qualifying=True) is sp
     assert "[ISOEXEC-TOPOLOGY] QUALIFYING" in capsys.readouterr().out
-    # a shape nobody is qualifying stays refused, flag or no flag
-    class _Wild(_SpPlacement):
-        tp = _Axis(8)
-        etp = _Axis(8)
-        pp = _Axis(4)
-
-    wild = resolved_topology("megatron", arch="sm90", placement=_Wild())
-    with pytest.raises(Refusal):
-        check_topology(wild, qualifying=True)
-    # the pipeline-only trainer shape GRADUATED with campaign case C12: no flag, and the proof is named
-    class _Pp2:
-        tp = _Axis(1)
-        pp = _Axis(2)
-
-    pp2 = resolved_topology("megatron", arch="sm90", placement=_Pp2())
-    assert check_topology(pp2) is pp2
-    assert TOPOLOGY_PROOFS[pp2.envelope] == (
-        "qualification:psc-bridges2/2026-09-17-parallelism/C12",
-    )
-
-
-def test_engine_pipeline_stages_are_admitted_at_the_shapes_runs_proved():
-    """vLLM's RESOLVED pipeline degree reaches the envelope. TP=2 x PP=2 graduated with campaign cases
-    C5 / C7 and PP=2 alone with I05; a deeper pipeline no run has proved stays refused."""
-
-    class _StagedParallel(_ParallelConfig):
-        tensor_parallel_size = 2
-        pipeline_parallel_size = 2
-
-    class _Staged(_VllmConfig):
-        parallel_config = _StagedParallel()
-
-    staged = resolved_topology("vllm", arch="sm90", vllm_config=_Staged())
-    assert staged.envelope == ("vllm", "sm90", 2, 1, 1, 2, 1)
-    assert check_topology(staged) is staged  # no qualification flag needed any more
-    assert TOPOLOGY_PROOFS[staged.envelope] == (
-        "qualification:psc-bridges2/2026-09-17-parallelism/C5",
-        "qualification:psc-bridges2/2026-09-17-parallelism/C7",
-    )
-
-    class _StagesOnlyParallel(_StagedParallel):
-        tensor_parallel_size = 1
-
-    class _StagesOnly(_VllmConfig):
-        parallel_config = _StagesOnlyParallel()
-
-    alone = resolved_topology("vllm", arch="sm90", vllm_config=_StagesOnly())
-    assert check_topology(alone) is alone  # PP=2 alone graduated with campaign case I05
-    assert TOPOLOGY_PROOFS[alone.envelope] == (
-        "qualification:psc-bridges2/2026-09-17-parallelism/I05",
-    )
-
-    class _DeeperParallel(_StagedParallel):
-        pipeline_parallel_size = 4
-
-    class _Deeper(_VllmConfig):
-        parallel_config = _DeeperParallel()
-
-    with pytest.raises(Refusal):
-        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=_Deeper()), qualifying=True)
 
 
 def test_graduated_rows_carry_their_evidence_and_left_the_qualifying_table():
     """A campaign row graduates WITH the evidence ID of the attempt that passed, and a graduated
     row is no longer a qualifying one (one table answers for a shape, never two)."""
-    from isoexec.checks.topology import ADMITTED_SP, QUALIFYING, TOPOLOGY_PROOFS_SP
-
+    assert TOPOLOGY_PROOFS_SP, "no SP topology proof; this proof has no subject"
     assert set(ADMITTED_SP) == set(TOPOLOGY_PROOFS_SP) and all(TOPOLOGY_PROOFS_SP.values())
     campaign = [
         proof
         for proofs in (*TOPOLOGY_PROOFS_SP.values(), *TOPOLOGY_PROOFS.values())
         for proof in proofs
-        if proof.startswith("qualification:psc-bridges2/")
+        if proof.startswith(CAMPAIGN)
     ]
     assert campaign and all(proof.rsplit("/", 1)[-1] for proof in campaign)
+    assert QUALIFYING, "no qualifying row; 'a graduated row is no longer qualifying' has no subject"
     for key in QUALIFYING:
         assert key[:-1] not in (ADMITTED_SP if key[-1] else ADMITTED), key
-
-    class _SpStaged(_SpPlacement):  # TP=2 + SP x PP=2: campaign cases C1 / C5
-        pp = _Axis(2)
-
-    staged = resolved_topology("megatron", arch="sm90", placement=_SpStaged())
-    assert staged.sp is True and check_topology(staged) is staged
-
-
-def test_trainer_context_parallelism_is_admitted_at_degree_two_only():
-    class _Cp2:
-        tp = _Axis(1)
-        cp = _Axis(2)
-
-    cp2 = resolved_topology("megatron", arch="sm90", placement=_Cp2())
-    assert cp2.envelope == ("megatron", "sm90", 1, 1, 1, 1, 2)
-    assert check_topology(cp2) is cp2  # graduated with campaign case T06
-    assert TOPOLOGY_PROOFS[cp2.envelope] == (
-        "qualification:psc-bridges2/2026-09-17-parallelism/T06",
-    )
-
-    class _Cp4(_Cp2):
-        cp = _Axis(4)
-
-    with pytest.raises(Refusal):
-        check_topology(resolved_topology("megatron", arch="sm90", placement=_Cp4()), qualifying=True)
 
 
 def test_only_one_source_may_be_given():
     with pytest.raises(Refusal, match="more than one source"):
-        resolved_topology("vllm", arch="sm90", vllm_config=_VllmConfig(), placement=_Placement())
+        resolved_topology("vllm", arch="sm90", vllm_config=vllm(tp=4), placement=_PartialPlacement())
 
 
-def test_engine_owned_expert_parallelism_is_attested_from_the_resolved_config():
-    """The engine's EP is IsoExec's own dispatch over vLLM's EP group with vLLM's switch OFF: the degree
-    travels in ``additional_config["isoexec"]["engine_ep"]``. Reading only ``enable_expert_parallel``
-    would attest EP=1 and walk past the qualifying row."""
-
-    class _DpParallel(_ParallelConfig):
-        tensor_parallel_size = 1
-        data_parallel_size = 2
-
-    class _OwnedEp(_VllmConfig):
-        parallel_config = _DpParallel()
-        additional_config = {"isoexec": {"engine_ep": 2}}
-
-    owned = resolved_topology("vllm", arch="sm90", vllm_config=_OwnedEp())
-    assert owned.envelope == ("vllm", "sm90", 1, 2, 1, 1, 1)
-    assert check_topology(owned) is owned  # graduated: campaign case I06 passed at TP=1 x DP=2 x EP=2
-
-    # the wider shape (TP=2 x DP=2 x EP=4) graduated with campaign case C16
-    class _WideParallel(_DpParallel):
-        tensor_parallel_size = 2
-
-    class _WideOwnedEp(_VllmConfig):
-        parallel_config = _WideParallel()
-        additional_config = {"isoexec": {"engine_ep": 4}}
-
-    wide = resolved_topology("vllm", arch="sm90", vllm_config=_WideOwnedEp())
-    assert wide.envelope == ("vllm", "sm90", 2, 4, 1, 1, 1)
-    assert check_topology(wide) is wide
-    assert TOPOLOGY_PROOFS[wide.envelope] == (
-        "qualification:psc-bridges2/2026-09-17-parallelism/C16",
-    )
-
-    # a degree no run has proved (TP=4 x DP=2 x EP=8) is refused, qualification flag or not
-    class _WiderParallel(_DpParallel):
-        tensor_parallel_size = 4
-
-    class _WiderOwnedEp(_VllmConfig):
-        parallel_config = _WiderParallel()
-        additional_config = {"isoexec": {"engine_ep": 8}}
-
-    with pytest.raises(Refusal):
-        check_topology(resolved_topology("vllm", arch="sm90", vllm_config=_WiderOwnedEp()), qualifying=True)
-
-    class _NoIsoExec(_VllmConfig):
-        parallel_config = _DpParallel()
-        additional_config = None
-
-    assert resolved_topology("vllm", arch="sm90", vllm_config=_NoIsoExec()).envelope == ("vllm", "sm90", 1, 1, 1, 1, 1)
+def test_an_engine_without_an_isoexec_block_attests_the_plain_degrees():
+    """``additional_config`` may be absent entirely; that is EP=1, not a crash."""
+    plain = SimpleNamespace(parallel_config=vllm(dp=2).parallel_config, additional_config=None)
+    assert resolved_topology("vllm", arch="sm90", vllm_config=plain).envelope == ("vllm", "sm90", 1, 1, 1, 1, 1)

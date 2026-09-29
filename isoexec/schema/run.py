@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-#: The two sides of the composition. A trainer holds gradients; an engine does not.
+# The two sides of the composition. A trainer holds gradients; an engine does not.
 SIDES = ("trainer", "engine")
 
-#: The leaf dtypes the pik fixed tree admits on the wire.
+# The leaf dtypes the pik fixed tree admits on the wire.
 LEAF_DTYPES = ("bf16", "fp32")
+
+
+class ShardError(ValueError):
+    """A placement, shard rule, or checkpoint combination cannot be represented."""
 
 
 @dataclass(frozen=True)
@@ -41,7 +45,7 @@ class Placement:
     leaves: int
     leaf_dtype: str = "bf16"
     host_groups: "object | None" = None
-    #: SP partitions the TP residual stream by tokens without changing weight-shard shapes.
+    # SP partitions the TP residual stream by tokens without changing weight-shard shapes.
     sp: bool = False
 
     def __post_init__(self) -> None:
@@ -137,4 +141,4 @@ class RunConfig:
             raise ValueError("score_temperature must be finite and positive")
 
 
-__all__ = ["Axis", "LEAF_DTYPES", "Placement", "PlacementSpec", "RunConfig", "SIDES"]
+__all__ = ["Axis", "LEAF_DTYPES", "Placement", "PlacementSpec", "RunConfig", "SIDES", "ShardError"]

@@ -8,8 +8,9 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 
-from ...schema import GDN, ModelConfig, decoder_rows
-from .loader import LOAD_FORMAT
+from isoexec.schema import GDN, ModelConfig, decoder_rows
+from isoexec.runtimes.engine_ops import BindingError
+from isoexec.runtimes.vllm.loader import LOAD_FORMAT
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,36 @@ _CLASS_BY_CAPS = {
 }
 
 
+# Optional additional_config model-folder override; raw checkpoint routing is authoritative.
+COMPONENT_MODEL_KEY = "component_model"
+
+
+def component_model_folder(vllm_config, model_path: str) -> str:
+    """Route raw checkpoint architecture to the canonical model folder. An additional_config folder
+    override is accepted only when it agrees.
+    """
+    from isoexec.models import component_folder_for
+    from isoexec.runtimes.vllm.wrapper import read_hf_config_dict
+
+    routed = component_folder_for(read_hf_config_dict(model_path))
+    settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec") or {}
+    named = settings.get(COMPONENT_MODEL_KEY)
+    if named is None:
+        return routed
+    if not isinstance(named, str) or not named:
+        raise BindingError(
+            f"additional_config.isoexec.{COMPONENT_MODEL_KEY} names the model folder the component "
+            f"tier builds from (an importable module path), got {named!r}"
+        )
+    if named != routed:
+        raise BindingError(
+            f"additional_config.isoexec.{COMPONENT_MODEL_KEY}={named!r} builds this engine out of a "
+            f"different model folder than the one this checkpoint routes to ({routed!r}), which is "
+            f"two models in one run. Leave the key unset: the folder is read off the checkpoint."
+        )
+    return routed
+
+
 def capabilities_for_config(cfg: ModelConfig) -> ModelCapabilities:
     """Derived from the canonical config's records -- the only place architecture becomes protocol."""
     hybrid = any(isinstance(m, GDN) for m, _ in decoder_rows(cfg))
@@ -50,7 +81,7 @@ def arch_name_for(caps: ModelCapabilities) -> str:
 
 def wrapper_class_for(caps: ModelCapabilities) -> type:
     """Return the wrapper class for the requested model capabilities."""
-    from . import wrapper
+    from isoexec.runtimes.vllm import wrapper
 
     return getattr(wrapper, _CLASS_BY_CAPS[caps][1])
 
@@ -91,6 +122,23 @@ MAMBA_SSM_CACHE_DTYPE = "float32"
 MAMBA_CACHE_MODE_WITH_PREFIX_CACHING = "align"
 
 
+def _drop_unset(config):
+    """Recursively omit dataclass fields whose value is their None default. CLI JSON round trips
+    otherwise turn absent optional booleans into explicit null values that vLLM rejects.
+    """
+    out = {}
+    for field in fields(config):
+        if not field.init:
+            continue
+        value = getattr(config, field.name)
+        if field.default is None and value is None:
+            continue
+        if is_dataclass(value) and not isinstance(value, type):
+            value = _drop_unset(value)
+        out[field.name] = value
+    return out
+
+
 def _engine_kwargs_for_model(
     kwargs: dict,
     cfg: ModelConfig,
@@ -119,15 +167,11 @@ def _engine_kwargs_for_model(
     if compilation is None:
         compilation = {}
     if is_dataclass(compilation) and not isinstance(compilation, type):
-        compilation = {
-            field.name: getattr(compilation, field.name)
-            for field in fields(compilation)
-            if field.init and not (field.default is None and getattr(compilation, field.name) is None)
-        }
+        compilation = _drop_unset(compilation)
     if not isinstance(compilation, Mapping):
         raise ValueError("compilation_config: expected a mapping, dataclass, or JSON object")
     compilation = dict(compilation)
-    compilation["mode"] = 0  # CompilationMode.NONE
+    compilation["mode"] = 0  # CompilationMode.none
     compilation["cudagraph_mode"] = cudagraph_mode
     # Admission probes must execute before capture freezes the selected kernel.
     compilation["cudagraph_num_of_warmups"] = max(1, compilation.get("cudagraph_num_of_warmups", 0))
@@ -157,13 +201,13 @@ def register_plugin() -> None:
     _register_model_to_vllm()
     # The `isoexec` load format: `get_model_loader` resolves it worker-side, so the registration has
     # to exist in the worker, not only where the kwargs were built.
-    from .loader import install_loader
+    from isoexec.runtimes.vllm.loader import install_loader
 
     install_loader()
-    from ...ops.attention import (
+    from isoexec.ops.attention import (
         varlen_backend,  # noqa: F401  -- @register_backend(CUSTOM)
     )
-    from .vllm_patches import (
+    from isoexec.runtimes.vllm.vllm_patches import (
         patch_vllm_cumem_sleep,
         patch_vllm_sampler_logprobs_rowinv,
         patch_vllm_sampler_temperature,
@@ -176,7 +220,7 @@ def register_plugin() -> None:
 
     # IsoExec supplies the deterministic GDN core required by batch-invariant execution.
     if os.environ.get("ISOEXEC_GDN") == "1":
-        from .gdn_engine_patch import lift_gdn_batch_invariance_veto
+        from isoexec.runtimes.vllm.gdn_engine_patch import lift_gdn_batch_invariance_veto
 
         lift_gdn_batch_invariance_veto()
 
@@ -184,12 +228,14 @@ def register_plugin() -> None:
 
 
 __all__ = [
+    "COMPONENT_MODEL_KEY",
     "LOAD_FORMAT",
     "DEFAULT_CUDAGRAPH_MODE",
     "MAMBA_SSM_CACHE_DTYPE",
     "MAMBA_CACHE_MODE_WITH_PREFIX_CACHING",
     "ModelCapabilities",
     "capabilities_for_config",
+    "component_model_folder",
     "arch_name_for",
     "wrapper_class_for",
     "register_plugin",

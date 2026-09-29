@@ -8,29 +8,40 @@ import torch
 from isoexec.core.registry import Registry
 from isoexec.ops.norms.norms_sm90 import integration as I
 from isoexec.ops.norms.norms_sm90 import ops as O
-from isoexec.ops.norms.norms_sm90._register import GATED_IMPL, RMS_IMPL, VERSION, register
+from isoexec.ops.norms.norms_sm90.spec import GATED_IMPL, IMPLS, RECIPE_VERSION, RMS_IMPL
 
 
 def test_declarations():
-    reg = Registry()
-    register(reg)
+    reg = Registry.from_impls(IMPLS)
     assert set(reg.ops) == {
         "norms.rms.pre_attn",
         "norms.rms.pre_mlp",
         "norms.rms.final",
         "norms.mla",
-        "norms.qk",
         "norms.gated_out",
-        "norms_sm90.add_rms",
     }
-    SM90 = {RMS_IMPL, GATED_IMPL, "cuda_v1"}
+    SM90 = {RMS_IMPL, GATED_IMPL}
     for op in reg.ops.values():
         for impl in op.impls.values():
             assert impl.supported_archs == frozenset({"sm90"})
-            if impl.impl_id in SM90:
-                assert impl.version == VERSION
-                # a class of one: recipe v1 reproduces no other impl's bits, so it claims no twin
-                assert not impl.twin_class
+            assert impl.impl_id in SM90
+            assert impl.version == RECIPE_VERSION
+            # Recipe v1 reproduces no other implementation's bits.
+            assert not impl.twin_class
+
+
+def test_the_recipe_version_has_one_definition():
+    """``spec.py`` declares it and ``ops.py`` imports it. Two copies of the version is the one
+    drift a reader cannot see: the number is the only declared signal that the rounding schedule
+    changed, so a stale second copy reads as agreement."""
+    assert O.RECIPE_VERSION is RECIPE_VERSION
+
+
+def test_the_mla_norm_is_declared_here():
+    """``norms.mla`` is ``norms.rms`` at latent width -- eps and gamma convention, a norm's facts --
+    so its implementation is declared with the norms."""
+    reg = Registry.from_impls(IMPLS)
+    assert list(reg.ops["norms.mla"].impls) == [RMS_IMPL]
 
 
 def test_recipe_widths():
@@ -62,7 +73,8 @@ def _cfg(name):
     [("qwen3_6_27b", True, False, True), ("GLM-4.7-Flash", False, True, False), ("MiMo-7B-RL", False, False, False)],
 )
 def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
-    from isoexec.common.bindings import OpBinding
+    from isoexec.tests.incumbent.bindings import OpBinding
+    from isoexec.tests.incumbent.op_adapters import bind_norms_sm90
 
     cfg = _cfg(model)
     entries = {op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}
@@ -73,7 +85,7 @@ def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
         entries["norms.gated_out"] = OpBinding(
             lambda *a: None, "eager", pins={"convention": "gated_rms_zero_centered"}
         )
-    I.bind(entries, cfg)
+    bind_norms_sm90(entries, cfg)
     for op in I.RMS_STAGES:
         assert entries[op].impl_id == RMS_IMPL
         assert entries[op].pins["convention"] == ("rms_zero_centered" if zero_centered else "rms")
@@ -85,15 +97,21 @@ def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
 
 
 def test_bind_refuses_an_unsupported_width():
-    from isoexec.common.bindings import OpBinding
+    from isoexec.tests.incumbent.bindings import OpBinding
+    from isoexec.tests.incumbent.op_adapters import bind_norms_sm90
 
     cfg = _cfg("MiMo-7B-RL")
     bad = type(cfg)(**{**{f: getattr(cfg, f) for f in cfg.__dataclass_fields__}, "hidden": 4095})
     with pytest.raises(ValueError, match="4095"):
-        I.bind({op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}, bad)
+        bind_norms_sm90({op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}, bad)
 
 
 def test_cpu_tensors_are_rejected_before_any_kernel_runs():
+    """A bare ``raises(Exception)`` here is satisfied by the extension failing to import, which is
+    the opposite of the claim: it would report "rejected" for a call that never reached the entry
+    point. The rejection this pins is the device guard's, so it is a ``RuntimeError`` that names
+    the device -- an ImportError or a missing attribute no longer passes for it."""
     x = torch.zeros(4, 2048)
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError) as caught:
         O.rms_norm(x, torch.zeros(2048), 1e-6, True)
+    assert "cpu" in str(caught.value).lower(), caught.value

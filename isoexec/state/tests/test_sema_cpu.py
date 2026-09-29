@@ -4,16 +4,24 @@ import pytest
 from torch import nn
 
 from isoexec import schema
-from isoexec.core.registry import OpSpec, Registry
+from isoexec.core.registry import ImplSpec, Registry
 from isoexec.ops.attention.state import infer_attention_state_specs
-from isoexec.ops.conv.state import infer_conv_state_specs
-from isoexec.ops.gdn.gdn_sm90.state import infer_gdn_state_specs
-
-from ..contract import ModelContract, StateDecl, StateRef, StateSpec
-from ..inference import STATE_SPECS_BY_OP
-from ..sema import build_model_contract
-from ..validation import ContractError
-from ._fixtures import GDN, REGISTERED_OP_IDS, Attention, LatentAttention, Model, attention_spec, gdn_spec, mla_spec
+from isoexec.ops.gdn.conv_state import infer_conv_state_specs
+from isoexec.ops.gdn.state import infer_gdn_state_specs
+from isoexec.state.contract import ModelContract, StateDecl, StateRef, StateSpec
+from isoexec.state.inference import STATE_SPECS_BY_OP
+from isoexec.state.sema import build_model_contract
+from isoexec.state.tests._fixtures import (
+    GDN,
+    REGISTERED_OP_IDS,
+    Attention,
+    LatentAttention,
+    Model,
+    attention_spec,
+    gdn_spec,
+    mla_spec,
+)
+from isoexec.state.validation import ContractError
 
 
 def test_nn_module_model_definition_derives_gqa_state_at_attention_path():
@@ -270,7 +278,7 @@ def test_injected_inference_accepts_an_op_with_opaque_metadata():
     specs = (StateSpec("history", (2, 3), "bf16", schema.replicated(), "per_request"),)
     infer = Mock(return_value=specs)
     op_registry = Registry()
-    op_registry.register_op(OpSpec(module.stateful_op_id))
+    op_registry.add(ImplSpec(op=module.stateful_op_id, impl_id="test", version=1, supported_archs=frozenset({"cpu"})))
 
     contract = build_model_contract(
         module, op_ids=op_registry.ops.keys(), inference_registry={module.stateful_op_id: infer}

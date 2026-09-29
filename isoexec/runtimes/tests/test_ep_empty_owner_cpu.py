@@ -11,11 +11,12 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from isoexec.common.bindings import OpBinding
-from isoexec.common.moe.layer import ExpertOutputs
-from isoexec.common.moe.routing import RoutingResult
+from isoexec.tests.incumbent.bindings import OpBinding
+from isoexec.ops.moe.carriers import ExpertOutputs
+from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
+from isoexec.tests.incumbent import table as incumbent_table
 
 WORLD, EXPERTS, H, I, K = 2, 4, 3, 4, 2
 
@@ -74,7 +75,7 @@ def _worker(rank, store, tp, routing_case):
         x, probs = full_x[mine].clone().requires_grad_(), full_p[mine].clone().requires_grad_()
         held = slice(rank * (EXPERTS // WORLD), (rank + 1) * (EXPERTS // WORLD))
         local_weights = [w[held].clone().requires_grad_() for w in weights]
-        dispatch = P.make_expert_parallel(
+        dispatch = incumbent_table.make_expert_parallel(
             OpBinding(_experts, "batched_bmm"), P.expert_parallel(placement), _combine, placement
         ).fn
         routing = RoutingResult(indices[mine], probs, None)

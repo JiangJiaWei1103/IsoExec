@@ -10,28 +10,18 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from ...common import (
-    GDN,
-    Attention,
-    OpBinding,
-    OpTable,
-    build_unified_model,
-    temperature_divide,
-)
-from ...ops.collectives.pik_tp_invariant import (
+from isoexec.ops.collectives.pik_tp_invariant import (
     pik_transport_status as _pik_transport_status,
 )
-from ...schema import GDN as GDNRecord
-from ...schema import Axis, ModelConfig, PlacementSpec, RunConfig, decoder_rows, n_decoder
-from ..parallel import (
+from isoexec.schema import GDN as GDNRecord
+from isoexec.schema import Axis, ModelConfig, PlacementSpec, RunConfig, decoder_rows, n_decoder
+from isoexec.runtimes.parallel import (
     StageRows,
     placement_from_spec,
-    shard,
-    slice_stage,
-    stage_reached_ops,
+    shard_component,
     trivial_placement,
 )
-from .bindings import (
+from isoexec.runtimes.vllm.bindings import (
     ENGINE_CASES,
     KV_DTYPE,
     BindingError,
@@ -39,7 +29,6 @@ from .bindings import (
     PagedAttentionBinding,
     ProjectedGDNState,
     attention_rows,
-    cpr_chunk_size,
     engine_sequence_context,
     gdn_rows,
     metadata_facts,
@@ -48,7 +37,23 @@ from .bindings import (
     vllm_mamba_state_dtypes,
     vllm_mamba_state_shapes,
 )
-from .loader import LOAD_FORMAT
+from isoexec.models import build_component_model
+from isoexec.runtimes.engine_ops import (
+    SLICE_IMPL,
+    gather_vocab,
+    gdn_core_resolution as _gdn_core_resolution,
+    mla_core_resolution as _mla_core_resolution,
+)
+from isoexec.runtimes.engine_ops import engine_resolution as _engine_resolution
+from isoexec.runtimes.engine_surface import (
+    ATTN,
+    GDN_KIND,
+    MLA_KIND,
+    GdnLive,
+    engine_surface,
+)
+from isoexec.runtimes.vllm.loader import LOAD_FORMAT
+from isoexec.runtimes.vllm.registration import component_model_folder
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -59,8 +64,8 @@ logger = logging.getLogger(__name__)
 
 def _install_sleepable_moe_allocator():
     """Bind the vLLM-owned CuMem allocator to the architecture-neutral MoE storage seam."""
-    from ...ops.moe import set_buffer_allocator
-    from .vllm_plugin import alloc_sleepable
+    from isoexec.ops.moe import set_buffer_allocator
+    from isoexec.runtimes.vllm.vllm_plugin import alloc_sleepable
 
     set_buffer_allocator(alloc_sleepable)
 
@@ -106,7 +111,7 @@ def capture_regime_from_vllm(vllm_config) -> str:
 
 
 def owned_engine_ep(vllm_config) -> int:
-    """The expert-parallel degree THIS HOST runs (``additional_config["isoexec"]["engine_ep"]``), 1 when
+    """The expert-parallel degree this host runs (``additional_config["isoexec"]["engine_ep"]``), 1 when
     the deployment asked for none. Never vLLM's ``enable_expert_parallel``: that is vLLM's all2all."""
     return int(((vllm_config.additional_config or {}).get("isoexec") or {}).get("engine_ep", 1) or 1)
 
@@ -146,7 +151,7 @@ def run_config_from_vllm(vllm_config) -> RunConfig:
 
 
 def read_hf_config_dict(model_path: str) -> dict:
-    """The checkpoint's RAW ``config.json`` (local dir or hub id). The vLLM ``hf_config`` object is not
+    """The checkpoint's raw ``config.json`` (local dir or hub id). The vLLM ``hf_config`` object is not
     used: ``hf_overrides`` has replaced ``architectures`` with ours, and ``to_dict()`` adds transformers'
     defaults, both of which the strict importer would (rightly) refuse."""
     local = os.path.join(model_path, "config.json")
@@ -164,7 +169,7 @@ def model_config_for(model_path: str) -> ModelConfig:
     cfg = _CFG_CACHE.get(model_path)
     if cfg is None:
         import importlib
-        from ...models import _folder_for
+        from isoexec.models import _folder_for
 
         raw = read_hf_config_dict(model_path)
         importer = importlib.import_module(f"isoexec.models.{_folder_for(raw)}")
@@ -191,7 +196,7 @@ def _model_row_kinds(cfg: ModelConfig | None) -> tuple[bool | None, bool | None]
     if cfg is None:
         return None, None
     rows = decoder_rows(cfg)
-    # ``GDNRecord`` is the schema RECORD, not ``common.GDN`` (the nn.Module this file also imports).
+    # ``GDNRecord`` is the schema record, not ``common.GDN`` (the nn.Module this file also imports).
     return any(isinstance(m, GDNRecord) for m, _ in rows), any(mlp.is_moe for _, mlp in rows)
 
 
@@ -214,7 +219,6 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
     speculative_config = vllm_config.speculative_config
     has_gdn, has_moe = _model_row_kinds(cfg)
 
-    # --- what the engine RETURNS (A25) ------------------------------------------------------------
     mode = model_config.logprobs_mode
     if mode in PROCESSED_LOGPROBS_MODES:
         out.append(
@@ -263,7 +267,6 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             "so the returned logprob would carry the mask. Lift path: return the mask with the rollout"
         )
 
-    # --- what the attention path is allowed to be (A36) -------------------------------------------
     if not model_config.disable_cascade_attn:
         out.append(
             "cascade attention splits one query's KV into a shared-prefix pass and a suffix pass and "
@@ -279,7 +282,6 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             f"cache_dtype={kv_dtype!r} model dtype={model_dtype}"
         )
 
-    # --- topology (A8) ----------------------------------------------------------------------------
     tp = int(parallel_config.tensor_parallel_size)
     pp = int(parallel_config.pipeline_parallel_size)
     dp = int(parallel_config.data_parallel_size)
@@ -358,7 +360,6 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
     if world != tp * pp:
         out.append(f"A8: the vLLM worker world ({world}) must be exactly TP x PP ({tp} x {pp})")
 
-    # --- features that reinterpret weights or state -----------------------------------------------
     if vllm_config.lora_config is not None:
         out.append("A31: engine LoRA (unmerged base + A.B) is a different rounding schedule; v1 is merged-only")
     if vllm_config.kv_transfer_config is not None:
@@ -382,7 +383,6 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 + ("; the model's rows are unknown here, which refuses)" if has_gdn is None else ")")
             )
 
-    # --- prefix caching + chunked prefill: ADMITTED, and checked where they land -------------------
     prefix_caching = bool(cache_config.enable_prefix_caching)
     chunked = bool(scheduler_config.enable_chunked_prefill)
     mamba_cache_mode = cache_config.mamba_cache_mode
@@ -402,7 +402,6 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 "STEP, so a whole-prompt prefill has no step boundary to cache at"
             )
 
-    # --- the RunConfig describes THIS deployment ---------------------------------------------------
     if run_config.placement.tp != tp:
         out.append(
             f"RunConfig.placement.tp={run_config.placement.tp} disagrees with the engine tensor_parallel_size={tp}"
@@ -454,7 +453,7 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
     if has_gdn is not False and (prefix_caching or chunked or capturing):
         # Use the state implementation's continuation and capture checks, including its resync setup.
         try:
-            from .gdn_engine_patch import assert_engine_args_compatible
+            from isoexec.runtimes.vllm.gdn_engine_patch import assert_engine_args_compatible
 
             assert_engine_args_compatible(
                 {
@@ -466,151 +465,29 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             )
         except Exception as e:  # noqa: BLE001 -- the refusal text is the evidence
             out.append(f"engine args: {e}")
-    from .sequence_parallel import install_refusals as sequence_parallel_refusals
+    from isoexec.runtimes.vllm.sequence_parallel import install_refusals as sequence_parallel_refusals
 
     out.extend(sequence_parallel_refusals(vllm_config, cfg))
     return out
 
 
-# Engine operator table.
+# Provider provenance for cores attached by this engine.
+ENGINE_PROVIDER = "runtimes.vllm"
 
 
-def _unbound_attention(*args, **kwargs):
-    raise BindingError("attention.core.gqa reached before the host bound this layer's paged attention (bind() not run)")
+def engine_resolution(op: str, impl: str, fn, *, inputs=None, owns=None):
+    """One binding of this host as a :class:`~isoexec.core.bindings.BoundOp`."""
+    return _engine_resolution(op, impl, fn, inputs=inputs, owns=owns, provider=ENGINE_PROVIDER)
 
 
-def _unbound_gdn_core(*args, **kwargs):
-    raise BindingError("gdn.core reached before the host bound this layer's cpr state pool (bind() not run)")
+def gdn_core_resolution(site: str, fn, *, table):
+    """This host's state-bearing ``gdn.core``, named by the kernel package the arch selected."""
+    return _gdn_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
-def lm_head_slice_sampled_rows(h: torch.Tensor) -> torch.Tensor:
-    """Keep sampled hidden rows unchanged; vLLM has already selected them."""
-    return h
-
-
-def gather_vocab(logits_local: torch.Tensor, group) -> torch.Tensor:
-    """All-gather a vocab-parallel logits shard along the vocab dim in rank order (a byte copy)."""
-    if group is None:
-        return logits_local
-    world = torch.distributed.get_world_size(group=group)
-    if world == 1:
-        return logits_local
-    parts = [torch.empty_like(logits_local) for _ in range(world)]
-    torch.distributed.all_gather(parts, logits_local.contiguous(), group=group)
-    return torch.cat(parts, dim=-1)
-
-
-def log_softmax_rowinv_full(
-    logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0, *, group=None
-):
-    """Compute full engine logprobs, or select requested tokens, using the shared numerical recipe."""
-    from ...ops.logprobs import full_logprobs
-
-    logits_fp32 = gather_vocab(logits_fp32, group)
-    # The divide is the engines' divide, by a float32 tensor -- see common.stack.temperature_divide.
-    x = temperature_divide(logits_fp32, temperature)
-    full = full_logprobs(x, src_dtype=x.dtype, reference=lambda: torch.log_softmax(x, dim=-1, dtype=torch.float32))
-    if full is None:
-        raise RuntimeError("selected logprobs provider declined the full-row layout; refusing to serve silently different bits")
-    if targets is None:
-        return full
-    return full.gather(-1, targets.to(torch.long).unsqueeze(-1)).squeeze(-1)
-
-
-def engine_fused_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
-    """Bind the engine's deterministic fused router."""
-    if "moe.route_mechanics" not in base:
-        return
-    from ...ops.moe import engine_route_mechanics_o2
-
-    m = base["moe.route_mechanics"]
-    if m.impl_id != "sigmoid_noaux_bias_select":
-        entries["moe.route_mechanics"] = OpBinding(engine_route_mechanics_o2(m.fn), "fused_o2", pins=dict(m.pins or {}))
-
-
-def engine_shared_expert_owner(eager_fn):
-    """Compute shared-expert partials with the reduction seam supplied by the placement."""
-    import inspect
-
-    from ...common.moe.layer import SharedExpertPartial
-    from ...ops.moe import engine_shared_glu_epilogue
-    from ..eager.host import (
-        row_parallel_trainer,
-        shared_expert_gate_score,
-        shared_expert_glu,
-        shared_glu_epilogue,
-    )
-
-    # Admit fused GLU per width against the eager rounding sequence.
-    glu = engine_shared_glu_epilogue(shared_glu_epilogue)
-    try:
-        eager_takes_glu = "glu_epilogue" in inspect.signature(eager_fn).parameters
-    except (TypeError, ValueError):  # pragma: no cover - a callable with no introspectable signature
-        eager_takes_glu = False
-
-    def shared(x, gate, up, down, expert_gate, *, row_parallel=row_parallel_trainer):
-        if not getattr(row_parallel, "partial_only", False):
-            if eager_takes_glu:
-                return eager_fn(x, gate, up, down, expert_gate, row_parallel=row_parallel, glu_epilogue=glu)
-            return eager_fn(x, gate, up, down, expert_gate, row_parallel=row_parallel)
-        from ...ops.moe import stage_shared_partial
-
-        h = shared_expert_glu(x, gate, up, epilogue=glu)
-        T, H = int(h.shape[0]), int(down.shape[0])
-        dst = stage_shared_partial(T, H, row_parallel.wire_dtype(), row_parallel.group, x.device)
-        part = row_parallel(h, down, out=dst)
-        g = shared_expert_gate_score(x, expert_gate) if expert_gate is not None else None
-        return SharedExpertPartial(partial=part, gate=g, finish=row_parallel.finish)
-
-    shared.__name__ = shared.__qualname__ = "engine_shared_expert_owner"
-    shared.accepts_partial_row_parallel = True  # type: ignore[attr-defined]
-    return shared
-
-
-def engine_owner_moe(entries: dict, base: OpTable, cfg: ModelConfig) -> None:
-    """Bind the owner-side expert combine and its matching shared-expert implementation."""
-    if "moe.combine" not in base or "moe.expert_mlp" not in base:
-        return
-    from ...ops.moe import engine_combine_owner
-
-    c = base["moe.combine"]
-    entries["moe.combine"] = OpBinding(
-        engine_combine_owner(c.fn), c.impl_id, subsumes=c.subsumes, pins=dict(c.pins or {})
-    )
-    if "moe.shared_expert" in base:
-        se = base["moe.shared_expert"]
-        entries["moe.shared_expert"] = OpBinding(
-            engine_shared_expert_owner(se.fn),
-            se.impl_id,
-            subsumes=se.subsumes,
-            # An extra key the comparator does not read, like `seams`: it says which launch computes
-            # the region's glu, not what the region computes.
-            pins={**dict(se.pins or {}), "glu_epilogue": "fused_o12_admitted"},
-        )
-
-
-def engine_op_table(cfg: ModelConfig, base: OpTable, *, chunk_size: int | None = None) -> OpTable:
-    """Adapt the trainer operator table to the engine's cache, sampler, and expert-combine interfaces."""
-    C = chunk_size if chunk_size is not None else (cpr_chunk_size(cfg) if gdn_rows(cfg) else None)
-    entries = {k: base[k] for k in base.op_ids() if k not in ("conv.short", "gdn.l2norm", "gdn.gating")}
-    engine_fused_moe(entries, base, cfg)
-    engine_owner_moe(entries, base, cfg)
-    entries["attention.core.gqa"] = OpBinding(
-        _unbound_attention, PagedAttentionBinding.impl_id, pins=dict(PagedAttentionBinding.pins)
-    )
-    entries["gdn.core"] = OpBinding(
-        _unbound_gdn_core,
-        "native_fused_sigmoid",
-        subsumes=("conv.short", "gdn.l2norm", "gdn.gating"),
-        pins={"kernel": "cpr", "state": "cpr_pool", "chunk_size": C, "ssm_state_dtype": "fp32"},
-    )
-    entries["logprobs.lm_head_slice"] = OpBinding(lm_head_slice_sampled_rows, "sampled_rows")
-    entries["logprobs.log_softmax"] = OpBinding(log_softmax_rowinv_full, "aten_reference")
-    # Apply architecture retagging after rebuilding engine-specific bindings.
-    from ...ops._dispatch import bind_arch_impls
-
-    bind_arch_impls(entries, cfg)
-    return OpTable(entries)
+def mla_core_resolution(site: str, fn, *, table):
+    """This host's cache-bearing ``attention.core.mla``, named by the family facade."""
+    return _mla_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
 # GDN state ownership and engine cache metadata.
@@ -636,15 +513,18 @@ def state_layer_cls():
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
     class GDNStateLayer(nn.Module, MambaBase):
-        """Store one GDN layer's recurrent pool and vLLM cache-slot mapping."""
+        """Own one recurrent pool and vLLM cache-slot mapping. Size it from the live mixer's local
+        geometry and the kernel-owned chunk length.
+        """
 
-        def __init__(self, *, vllm_config, prefix: str, mixer: GDN, projection: ProjectedGDNState, min_pages: bool):
+        def __init__(self, *, vllm_config, prefix: str, live: GdnLive, projection: ProjectedGDNState, min_pages: bool):
             super().__init__()
             self.prefix = prefix
-            self._mixer = [mixer]  # a list, not a submodule: the mixer's params must not be double-registered
+            # a list, not a submodule: the mixer's params must not be double-registered
+            self._live = [live]
             self.projection = projection
             self.min_pages = bool(min_pages)
-            self.chunk_size = int(mixer.chunk_size)
+            self.chunk_size = int(live.chunk_size)
             self.max_num_seqs = int(vllm_config.scheduler_config.max_num_seqs)
             self.kv_cache = (torch.tensor([]), torch.tensor([]))
             ctx = vllm_config.compilation_config.static_forward_context
@@ -652,28 +532,26 @@ def state_layer_cls():
                 raise ValueError(f"duplicate layer name {prefix!r} in vLLM's static forward context")
             ctx[prefix] = self
             # name on the pool -> name of the buffer registered for it, filled by `_register_pool_tensor`
-            # WHILE the pool constructor runs (see `_build_pool`).
+            # while the pool constructor runs (see `_build_pool`).
             self._pool_buffers: dict[str, str] = {}
             self._cc = self._build_pool()
 
-        # -- vLLM's MambaBase protocol ------------------------------------------------------------------
         @property
         def mamba_type(self):
             return MambaAttentionBackendEnum.GDN_ATTN
 
         def get_state_shape(self):
             if self.min_pages:
-                from ...ops.gdn import GDN_CPR_MIN_STATE_SHAPES
+                from isoexec.ops.gdn import GDN_CPR_MIN_STATE_SHAPES
 
                 return GDN_CPR_MIN_STATE_SHAPES
             return (self.projection.conv_shape, self.projection.ssm_shape)
 
         def get_state_dtype(self):
-            from ...common.vocabulary import torch_dtype
+            from isoexec.schema import torch_dtype
 
             return (torch_dtype(self.projection.conv_dtype), torch_dtype(self.projection.ssm_dtype))
 
-        # -- the pool ---------------------------------------------------------------------------------------
         def pool(self):
             return self._cc
 
@@ -681,30 +559,29 @@ def state_layer_cls():
             """Allocate the layer's recurrent pool from live shard dimensions and sequence capacity."""
             from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
 
-            from ...ops.gdn import build_state_pool as build_pool
+            from isoexec.ops.gdn import build_state_pool as build_pool
 
             if int(FLA_CHUNK_SIZE) != self.chunk_size:
                 raise BindingError(
                     f"{self.prefix}: GDN.chunk_size {self.chunk_size} != the cpr kernel's pinned chunk {FLA_CHUNK_SIZE}"
                 )
-            m = self._mixer[0]
-            conv_weight = m.conv_w.squeeze(1)  # [D, W]
+            live = self._live[0]
+            conv_weight = live.conv_weight()  # [D, W]
             if conv_weight.is_meta:
                 raise BindingError(
                     f"{self.prefix}: the pool is allocated in __init__ and sized off the LIVE parameters, "
                     "so the state layer must be constructed after shard() (bind(), not build)"
                 )
-            dk, dv = m.dk, m.dv
-            hk_local = int(m.k.shape[0]) // dk  # the LIVE (sharded) head counts, off the parameters
-            hv_local = int(m.v.shape[0]) // dv
+            dk, dv = live.key_head_dim, live.value_head_dim
+            hk_local, hv_local = live.key_heads, live.value_heads
             cc = build_pool(
                 max_num_seqs=self.max_num_seqs,
                 chunk_size=self.chunk_size,
                 on_alloc=self._register_pool_tensor,
                 conv_weight=conv_weight,
                 conv_bias=None,
-                A_log=m.A_log,
-                dt_bias=m.dt_bias,
+                A_log=live.a_log(),
+                dt_bias=live.dt_bias(),
                 num_k_heads=hk_local,
                 head_k_dim=dk,
                 num_v_heads=hv_local,
@@ -757,16 +634,16 @@ def state_layer_cls():
         def _state(self):
             """Return recurrent state with current weights rebound after synchronization."""
             self.assert_pool_buffers_current()
-            m = self._mixer[0]
-            self._cc.conv_weight, self._cc.conv_bias = m.conv_w.squeeze(1), None
-            self._cc.A_log, self._cc.dt_bias = m.A_log, m.dt_bias
+            live = self._live[0]
+            self._cc.conv_weight, self._cc.conv_bias = live.conv_weight(), None
+            self._cc.A_log, self._cc.dt_bias = live.a_log(), live.dt_bias()
             return self._cc
 
         @torch.no_grad()
         def core(self, mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor):
             """``mixed_qkv [T, D]`` PRE-conv (q|k|v), ``a``/``b`` ``[T, HV]`` -> ``o [T_actual, HV, DV]`` or
             ``None`` during vLLM's metadata-less dummy run."""
-            from .gdn_engine_patch import gdn_layer_core, gdn_metadata
+            from isoexec.runtimes.vllm.gdn_engine_patch import gdn_layer_core, gdn_metadata
 
             md = gdn_metadata(self.prefix)
             if md is None:
@@ -823,18 +700,13 @@ def adjacent_columns(*parts: torch.Tensor) -> torch.Tensor | None:
     return torch.as_strided(base, (T, width), (rs, 1), off)
 
 
-def _install_core(mixer, placeholder, twin) -> None:
-    """Bind the engine core once per layer after sharding."""
-    if mixer.core is not placeholder:
-        raise BindingError(f"{mixer.ns}: core is already bound ({mixer.core!r}); bind() runs once, after shard()")
-    mixer.core = twin
-
-
 def _gdn_core_stage_fn(state_layer):
-    """Run the GDN core using adjacent pre-convolution projections and the bound recurrent state."""
+    """Run the recurrent core from adjacent pre-convolution projection views. Ignore the optional
+    legacy chunk_size argument; pool construction reads the kernel pin.
+    """
 
-    def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size):
-        del A_log, dt_bias, cu_seqlens, chunk_size  # read live off the mixer by the state layer
+    def core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size=None, *, cu_seqlens_cpu=None):
+        del A_log, dt_bias, cu_seqlens, chunk_size, cu_seqlens_cpu  # read live off the mixer by the state layer
         T = q.shape[0]
         hv, dv = v.shape[1], v.shape[2]
         q2, k2, v2 = q.reshape(T, -1), k.reshape(T, -1), v.reshape(T, -1)
@@ -858,7 +730,7 @@ def _gdn_core_stage_fn(state_layer):
 
 def _checks_receipt(model) -> dict | None:
     """The composition this host states, for ``describe()``. ``None`` before ``attach``."""
-    from ...checks.handshake import STATE_ATTR
+    from isoexec.checks.handshake import STATE_ATTR
 
     state = getattr(model, STATE_ATTR, None)
     if state is None:
@@ -891,7 +763,7 @@ def _check_vllm_surface() -> None:
     if _SURFACE_CHECKED:
         return
     _SURFACE_CHECKED = True
-    from .compat import check_vllm_compat
+    from isoexec.runtimes.vllm.compat import check_vllm_compat
 
     check_vllm_compat()
 
@@ -902,7 +774,7 @@ def _row_indices(rows) -> list[int]:
 
 
 def _min_pages() -> bool:
-    from ...ops.gdn import gdn_cpr_min_pages
+    from isoexec.ops.gdn import gdn_cpr_min_pages
 
     return bool(gdn_cpr_min_pages())
 
@@ -916,11 +788,10 @@ class UnifiedModelVLLMWrapper(nn.Module):
     supports_pp = True
     ARCH = ARCH_DENSE
 
-    # -- vLLM reads the state geometry off the CLASS before any instance exists -------------------------
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config):
         if _min_pages():
-            from ...ops.gdn import GDN_CPR_MIN_STATE_SHAPES
+            from isoexec.ops.gdn import GDN_CPR_MIN_STATE_SHAPES
 
             return GDN_CPR_MIN_STATE_SHAPES
         cfg = model_config_for(vllm_config.model_config.model)
@@ -944,7 +815,6 @@ class UnifiedModelVLLMWrapper(nn.Module):
         n = len(input_tokens)
         return torch.arange(n, dtype=torch.long).unsqueeze(0).repeat(3, 1), 0
 
-    # -- construction -----------------------------------------------------------------------------------
     @property
     def logical_model(self):
         return self.core_model
@@ -954,18 +824,21 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self.vllm_config = vllm_config
         self.model_path = vllm_config.model_config.model
         self.run_config = run_config or _RUN_CONFIG_OVERRIDE or run_config_from_vllm(vllm_config)
-        # The canonical config comes FIRST: the refusals that depend on which rows the model has
+        # The canonical config comes first: the refusals that depend on which rows the model has
         # (spec decode over GDN state, engine DP over a fixed-order expert combine) refuse without it.
         self.cfg = model_config_for(self.model_path)
-        from .sequence_parallel import requested as engine_sp_requested
+        from isoexec.runtimes.vllm.sequence_parallel import requested as engine_sp_requested
 
         self.engine_sp = engine_sp_requested(vllm_config)
+        # The model FOLDER this engine builds from, routed from the checkpoint this engine was
+        # pointed at. Everything downstream reads ``self.surface``.
+        self.component_model = component_model_folder(vllm_config, self.model_path)
         refusals = install_refusals(vllm_config, self.run_config, self.cfg)
         if refusals:
             raise RuntimeError("[isoexec-vllm] REFUSED at install:\n  - " + "\n  - ".join(refusals))
         self.tp_size = int(self.run_config.placement.tp)
         self._materialized = False
-        # Check 6's two latches (see ``forward``): the engine's first REAL batch, then the check.
+        # Check 6's two latches (see ``forward``): the engine's first real batch, then the check.
         self._engagement_checked = False
         self.load_report: dict | None = None
         # The weight-sync name map (see `_named_parameters` / `_param_names`), rebuilt only when
@@ -974,7 +847,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self._sync_names: set[str] = set()
 
         # Alias the relocated FLA package after CUDA device selection.
-        from .fla_compat import install_fla_namespace_compat
+        from isoexec.runtimes.vllm.fla_compat import install_fla_namespace_compat
 
         install_fla_namespace_compat()
 
@@ -984,14 +857,14 @@ class UnifiedModelVLLMWrapper(nn.Module):
         # Install native-pool MoE packing even when registration bypasses the general plugin.
         _install_sleepable_moe_allocator()
 
-        # The reference host's process-wide installs (explicit, once; the SAME kernels the trainer runs).
-        from ..eager.host import install_trainer_kernels, trainer_op_table
+        # The reference host's process-wide installs (explicit, once; the same kernels the trainer runs).
+        from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
         self.installs = install_trainer_kernels(self.model_path)
 
         # Sampler pins, in the worker process where the sampler runs (V1 Sampler.compute_logprobs is the
         # live producer of prompt + sampled logprobs; temperature 1.0 divide is the identity).
-        from .vllm_patches import (
+        from isoexec.runtimes.vllm.vllm_patches import (
             patch_vllm_sampler_logprobs_rowinv,
             patch_vllm_sampler_temperature,
         )
@@ -1004,19 +877,20 @@ class UnifiedModelVLLMWrapper(nn.Module):
             "logits_gather": logits_gather_mode(),
         }
 
-        # Bindings + model (meta): the reference table with the two engine seams.
+        # Place the canonical meta model against the already installed kernels.
+        from isoexec.checks.config import config_snapshot
+
         self.attention_binding = PagedAttentionBinding()
         self.state_binding = CprStatePoolBinding()
-        self.base_table = trainer_op_table(self.cfg)
-        self.table = engine_op_table(self.cfg, self.base_table)
-        self.core_model = build_unified_model(self.cfg, self.table)
+        self.core_model = build_component_model(self.component_model, read_hf_config_dict(self.model_path))
+        # Snapshot the global meta tree before expert pruning or pipeline slicing.
+        self._config_snapshot = config_snapshot(self.core_model)
         self.attn_layers = nn.ModuleList()
         self.state_layers = nn.ModuleList()
 
         # Shard first, then bind engine operations and attach the resolved checks.
         self._install()
 
-    # -- install = shard() (materialize + load + collectives) then bind (the two engine seams) ----------------
     def _install(self) -> None:
         self._materialize()
         self._bind()
@@ -1078,9 +952,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
         return counts.pop() if counts else 0
 
     def _pp_axis(self) -> Axis:
-        """The pipeline axis from vLLM's RESOLVED PP group (not from the request): size 1 when vLLM
-        built no pipeline. The group handle is carried for the report only -- this host never
-        communicates on it; vLLM's worker moves the stream between stages."""
+        """The pipeline axis from vLLM's resolved PP group (not from the request): size 1 when vLLM
+        built no pipeline. Admission uses the group to collect execution metadata
+        across stages; vLLM's worker moves activation streams between stages."""
         size = int(self.vllm_config.parallel_config.pipeline_parallel_size)
         if size == 1:
             return Axis(1, 0, None)
@@ -1113,30 +987,30 @@ class UnifiedModelVLLMWrapper(nn.Module):
         placement = self._placement()
         if placement.tp.size > 1:
             # Use P2P on one-rank-per-GPU engine groups unless explicitly disabled.
-            from ...ops.collectives.pik_tp_invariant import select_engine_transport
+            from isoexec.ops.collectives.pik_tp_invariant import select_engine_transport
 
             self.pik_transport_intent = select_engine_transport("ENGINE")
-        from ...schema import MLA
-
         stage_rows = self._stage_rows(placement.pp)
-        if stage_rows is not None:
-            slice_stage(self.core_model, stage_rows)
-        shard(self.core_model, placement, device=device, weights=self.model_path,
-              pack_experts_at_allocation=any(isinstance(mixer, MLA) for mixer, _ in self.cfg.layers),
-              stage_rows=stage_rows)
+        # Capture global inventory before shard_component performs the pipeline cut and placement.
+        from isoexec.nn import inventory as _inventory
+
+        whole = _inventory(self.core_model)
+        shard_component(
+            self.core_model, placement, device=device, weights=self.model_path, stage_rows=stage_rows
+        )
+        self.surface = engine_surface(self.core_model, inventory=whole, snapshot=self._config_snapshot)
         self.placement = placement
         if placement.sp:
-            from .sequence_parallel import EngineSequenceParallel
+            from isoexec.runtimes.vllm.sequence_parallel import EngineSequenceParallel
 
             self._engine_sp_layout = EngineSequenceParallel(placement)
         self.stage_rows = stage_rows
         self.is_first_stage = stage_rows is None or stage_rows.pre
         self.is_last_stage = stage_rows is None or stage_rows.post
         self._pp_forwards_noted = 0
-        self.table = self.core_model.ops  # the sharded table (collectives installed)
         self.load_report = dict(getattr(self.core_model, "shard_report", {}))
         # shard() replaces every meta parameter with a real one, so the name map built before it
-        # would hand `load_weights` the meta tensors. This is the ONLY point that invalidates it.
+        # would hand `load_weights` the meta tensors. This is the only point that invalidates it.
         self._param_cache = None
         self._sync_names = set()
         self._materialized = True
@@ -1153,18 +1027,19 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 flush=True,
             )
 
-    # -- bind: the host-specific step of design 04 section 1.1 ----------------------------------------------
     def _bind(self) -> None:
-        from ...common.mla import LatentAttention
+        """Attach cache-bearing cores by each held row's declared kind and retain their binding
+        provenance. Core ownership determines whether convolution remains a separate slot.
+        """
         vc: VllmConfig = self.vllm_config
         cache_config = vc.cache_config
         gdn = gdn_rows(self.cfg)
         if gdn:
-            from ...ops.gdn import (
+            from isoexec.ops.gdn import (
                 pin_fla_autotune_configs,
                 pin_gdn_rmsnorm_rows_per_block,
             )
-            from .gdn_engine_patch import (
+            from isoexec.runtimes.vllm.gdn_engine_patch import (
                 install_cpr_lazy_driver,
                 lift_gdn_batch_invariance_veto,
             )
@@ -1180,31 +1055,38 @@ class UnifiedModelVLLMWrapper(nn.Module):
         min_pages = _min_pages() if gdn else False
         layout = _conv_layout()
         n_attn = n_gdn = n_mla = 0
-        for layer in self.core_model.lm.layers:
-            mixer, ns, index = layer.mixer, layer.ns, layer.index
-            if isinstance(mixer, LatentAttention):
-                from .mla import make_attention, stage, install_kv_wake_reset
+        # The mixer records, by decoder-row index: what the cache projections read. They come from
+        # the carrier config, because vLLM sized its pages from that same config before any model
+        # existed; ``_check_state_declarations`` is where the component's own declaration of the
+        # same cache is compared against this one.
+        records = decoder_rows(self.cfg)
+        for row in self.surface.rows:
+            ns, index = row.ns, row.index
+            if row.kind == MLA_KIND:
+                from isoexec.runtimes.vllm.mla import make_attention, stage, install_kv_wake_reset
                 if vc.model_config.enable_sleep_mode:
                     install_kv_wake_reset()
-                spec = mixer.spec
-                attn = make_attention(num_heads=mixer.num_q_heads, kv_lora_rank=spec.kv_lora_rank,
-                    qk_rope_head_dim=spec.qk_rope_head_dim, scale=mixer.scale, cache_config=cache_config,
+                self._check_state_declarations(row, ns, index)
+                latent = row.latent
+                attn = make_attention(num_heads=row.local_units[0], kv_lora_rank=latent.kv_lora_rank,
+                    qk_rope_head_dim=latent.qk_rope_head_dim, scale=row.scale, cache_config=cache_config,
                     prefix=f'{ns}.mixer.core')
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                _install_core(mixer, self.table['attention.core.mla'].fn, stage(attn))
+                row.attach_core(mla_core_resolution(f"{ns}.mixer", stage(attn), table=row.block.mixer._op_table))
                 n_mla += 1
-            elif isinstance(mixer, Attention):
-                pk = project_attention_kv(self.cfg, index, mixer.spec, tp=self.tp_size)
-                if (mixer.num_q_heads, mixer.num_kv_heads) != (pk.num_q_heads_local, pk.num_kv_heads_local):
+            elif row.kind == ATTN:
+                pk = project_attention_kv(self.cfg, index, records[index][0], tp=self.tp_size)
+                self._check_state_declarations(row, pk.layer_ref, index)
+                if row.local_units != (pk.num_q_heads_local, pk.num_kv_heads_local):
                     raise BindingError(
-                        f"{ns}: shard() left ({mixer.num_q_heads}, {mixer.num_kv_heads}) local heads but the projection says "
+                        f"{ns}: shard() left {row.local_units} local heads but the projection says "
                         f"({pk.num_q_heads_local}, {pk.num_kv_heads_local})"
                     )
                 attn = PagedAttention(
                     num_heads=pk.num_q_heads_local,
                     head_size=pk.head_dim,
-                    scale=mixer.scale,
+                    scale=row.scale,
                     num_kv_heads=pk.num_kv_heads_local,
                     cache_config=cache_config,
                     quant_config=None,
@@ -1213,21 +1095,30 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 )
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                _install_core(
-                    mixer, self.table["attention.core.gqa"].fn, _attention_stage_fn(self.attention_binding, ns)
+                # No inputs, for the reason ``gdn_core_resolution`` gives at length: the kernel, the
+                # backend and the causal window are implied by ``(impl, version)`` and are reported
+                # by ``attention_binding.describe()``, which the receipt already carries.
+                row.attach_core(
+                    engine_resolution(
+                        "attention.core.gqa",
+                        PagedAttentionBinding.impl_id,
+                        _attention_stage_fn(self.attention_binding, ns),
+                    )
                 )
                 n_attn += 1
-            elif isinstance(mixer, GDN):
-                proj = project_gdn_state(self.cfg, index, mixer.spec, tp=self.tp_size, conv_layout=layout)
-                if (mixer.hk, mixer.hv) != (proj.local["num_key_heads"], proj.local["num_value_heads"]):
-                    raise BindingError(f"{ns}: shard() local heads ({mixer.hk}, {mixer.hv}) != projection {proj.local}")
+            elif row.kind == GDN_KIND:
+                proj = project_gdn_state(self.cfg, index, records[index][0], tp=self.tp_size, conv_layout=layout)
+                self._check_state_declarations(row, proj.layer_ref, index)
+                if row.local_units != (proj.local["num_key_heads"], proj.local["num_value_heads"]):
+                    raise BindingError(f"{ns}: shard() local heads {row.local_units} != projection {proj.local}")
                 st = StateLayer(
-                    vllm_config=vc, prefix=f"{ns}.mixer.state", mixer=mixer, projection=proj, min_pages=min_pages
+                    vllm_config=vc, prefix=f"{ns}.mixer.state", live=row.gdn, projection=proj, min_pages=min_pages
                 )
                 self.state_layers.append(st)
                 self.state_binding.bind(ns, st)
-                _install_core(mixer, self.table["gdn.core"].fn, _gdn_core_stage_fn(st))
+                row.attach_core(gdn_core_resolution(f"{ns}.mixer", _gdn_core_stage_fn(st), table=row.block.mixer._op_table))
                 n_gdn += 1
+        self._bind_head_stages()
         held = self.stage_rows.rows if self.stage_rows is not None else range(n_decoder(self.cfg))
         want_attn = sum(1 for index in _row_indices(attention_rows(self.cfg)) if index in held)
         want_gdn = sum(1 for index in _row_indices(gdn) if index in held)
@@ -1244,47 +1135,78 @@ class UnifiedModelVLLMWrapper(nn.Module):
             flush=True,
         )
 
+    def _check_state_declarations(self, row, layer_ref: str, index: int) -> None:
+        """Compare component state_specs with the config-derived cache geometry used before model
+        construction. Reject empty declarations for rows that require a cache binding.
+        """
+        if not row.state_specs:
+            raise BindingError(
+                f"{layer_ref}: this row declares no engine state. Every kind an engine binds a core for "
+                f"holds one -- paged KV, a paged latent, a cpr pool -- so a row that declares none is a "
+                f"component whose cache this host cannot compare against the config fold it sized from"
+            )
+        from isoexec.schema import row_state_specs
+
+        declared = tuple(row_state_specs(decoder_rows(self.cfg)[index]))
+        if tuple(row.state_specs) != declared:
+            raise BindingError(
+                f"{layer_ref}: the component declares engine state {list(row.state_specs)} and the config "
+                f"fold declares {list(declared)}; vLLM sized its pages from the second before this model "
+                f"existed, so a difference here is a cache the forward does not fit"
+            )
+
+    def _bind_head_stages(self) -> None:
+        """Attach shared engine head stages using this host's provider and vocabulary group, or
+        None at TP=1.
+        """
+        tp = self.placement.tp
+        self.surface.attach_head_stages(
+            provider=ENGINE_PROVIDER, group=None if tp.size == 1 else tp.group
+        )
+
     def _attach_checks(self) -> None:
         """Attach compatibility checks after sharding and all engine bindings are complete."""
-        from ...checks.handshake import attach, state_for
-        from ...models import precision_for
-        from .nccl_channels import channel_limits
+        from isoexec.checks.handshake import attach, state_for
+        from isoexec.models import precision_for
+        from isoexec.runtimes.vllm.nccl_channels import channel_limits
 
         variant = self.run_config.precision_variant
+        # `state_for`'s tree form: the composition read off the placed tree, beside the config
+        # snapshot taken before it was placed. The surface hands over both under the keywords that
+        # form takes, so this call names the composition once and names where it was read.
         attach(
             self,
             state_for(
                 host="vllm",
-                cfg=self.cfg,
-                table=self.table,
+                **self.surface.composition(),
+                placement=self.placement,
                 precision=precision_for(self.cfg, variant),
                 scoring="contracted",
                 score_temperature=self.run_config.score_temperature,
                 vllm_config=self.vllm_config,
                 nccl_channels=channel_limits(),
                 precision_variant=variant,
-                # A qualification harness declares ISOEXEC_TOPOLOGY_QUALIFYING=1; the HOST reads it
+                # A qualification harness declares ISOEXEC_TOPOLOGY_QUALIFYING=1; the host reads it
                 # and the check receives it as an argument (checks/ never reads the environment).
                 qualifying_topology=os.environ.get("ISOEXEC_TOPOLOGY_QUALIFYING", "0") == "1",
-                # A pipeline stage owes engagement evidence only for the op ids whose sites it holds.
-                reached=(
-                    None if self.stage_rows is None else stage_reached_ops(self.cfg, self.stage_rows)
-                ),
+                # A pipeline stage owes engagement evidence only for the op ids whose sites it
+                # holds, and the tree form needs no fold of the config to say which: the records
+                # name the ops this stage resolved, so it derives `reached` itself.
+                reached=None,
             ),
         )
 
         if "isoexec" in (self.vllm_config.additional_config or {}):
-            from .scoring_temperature import install
+            from isoexec.runtimes.vllm.scoring_temperature import install
 
             install(self, self.run_config.score_temperature)
 
-        from .engagement import install as install_engagement_check
+        from isoexec.runtimes.vllm.engagement import install as install_engagement_check
 
         install_engagement_check()
 
-    # -- vLLM model protocol ------------------------------------------------------------------------------
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.core_model.embed_input_ids(input_ids)
+        return self.surface.embed_input_ids(input_ids)
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_input_ids(input_ids)
@@ -1369,18 +1291,21 @@ class UnifiedModelVLLMWrapper(nn.Module):
             check_mrope=not torch.cuda.is_current_stream_capturing(),
         )
         if not staged:
-            h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
+            h = inputs_embeds if inputs_embeds is not None else self.surface.embed_input_ids(input_ids)
             if getattr(self, "engine_sp", False):
-                from ...checks.handshake import state_of
+                from isoexec.checks.handshake import state_of
 
                 return self._engine_sp_layout.forward(
-                    self.core_model, h, seq, actual_tokens=_n_actual, max_query_len=max_q,
+                    self.surface, h, seq, actual_tokens=_n_actual, max_query_len=max_q,
                     weight_version=state_of(self).weight_version,
                 )
-            return self.core_model.forward(h, seq).hidden
+            # ``run_rows`` then ``final_norm`` is what the model's own ``forward`` composes, spelled
+            # out here so the staged branch below is the same two calls with the norm made
+            # conditional -- one decoder path, not two that have to be kept equal.
+            return self.surface.final_norm(self.surface.run_rows(h, seq))
         # Embed on the first stage, run local decoder rows, and normalize only on the final stage.
         if self.is_first_stage:
-            h = inputs_embeds if inputs_embeds is not None else self.core_model.embed_input_ids(input_ids)
+            h = inputs_embeds if inputs_embeds is not None else self.surface.embed_input_ids(input_ids)
             source = "embed"
         else:
             h = intermediate_tensors["hidden_states"]
@@ -1391,12 +1316,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
                     f"{self._stream_dtype()}"
                 )
         self._note_pp_forward(T, h, source)
-        if self.core_model.rope_tables is not None:
-            from ...common.rope import ensure_rope_freqs
-
-            ensure_rope_freqs(seq, self.core_model.rope_tables)
-        for layer in self.core_model.lm.layers:
-            h = layer(h, seq, None)
+        h = self.surface.run_rows(h, seq)
         if not self.is_last_stage:
             from vllm.sequence import IntermediateTensors
 
@@ -1406,19 +1326,18 @@ class UnifiedModelVLLMWrapper(nn.Module):
                     f"{self._stream_dtype()}; the copy would re-round it (A36)"
                 )
             return IntermediateTensors({"hidden_states": h})
-        return self.core_model.final_norm(h)
+        return self.surface.final_norm(h)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Compute the model's FP32 logits, gather vocabulary shards in rank order, and remove padding."""
         if not getattr(self, "is_last_stage", True):
             raise BindingError("compute_logits on a pipeline stage that does not own the head (A8)")
-        h = self.core_model.lm_head_slice_fn(hidden_states)
-        local = (self.core_model.head_output(h, replicated_tokens=True)
-                 if getattr(self, "engine_sp", False) else self.core_model.head_output(h))
+        h = self.surface.lm_head_slice(hidden_states)
+        local = (self.surface.head_output(h, replicated_tokens=True)
+                 if getattr(self, "engine_sp", False) else self.surface.head_output(h))
         group = self.placement.tp.group if getattr(self, "placement", None) is not None else None
-        return self.core_model.trim_to_vocab(gather_vocab(local, group).to(torch.float32))
+        return self.surface.trim_to_vocab(gather_vocab(local, group).to(torch.float32))
 
-    # -- weights ----------------------------------------------------------------------------------------------
     def _name_map(self) -> tuple[dict, set[str]]:
         """Cache logical parameter names and vLLM prefixes for repeated weight-sync chunks."""
         if self._param_cache is None:
@@ -1429,7 +1348,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         return self._param_cache
 
     def _param_names(self) -> set[str]:
-        # A COPY, 0.66 ms: before the cache every caller got a private set, and handing out an alias
+        # A copy, 0.66 ms: before the cache every caller got a private set, and handing out an alias
         # to long-lived internal state would be a semantic change riding along with a perf one.
         return set(self._name_map()[1])
 
@@ -1437,14 +1356,18 @@ class UnifiedModelVLLMWrapper(nn.Module):
         """Load synchronized logical shards into live parameters; checkpoint loading uses a separate path."""
         if not self._materialized:
             raise RuntimeError("[isoexec-vllm] weight sync arrived before the model was materialized")
-        from ... import api
+        from isoexec import api
 
         self._name_map()  # fills `_sync_names`
         known = self._sync_names
         # Skip tensors belonging to other stages by declared name rules; reject unknown names.
-        from ..parallel import other_stage_prefixes
+        from isoexec.runtimes.parallel import decoder_row_namespaces, other_stage_prefixes
 
-        other = other_stage_prefixes(self.cfg, self.stage_rows) if self.stage_rows is not None else ()
+        other = (
+            other_stage_prefixes(decoder_row_namespaces(self.core_model), self.stage_rows)
+            if self.stage_rows is not None
+            else ()
+        )
 
         def _logical(name: str) -> str | None:
             for pre in ("core_model.", "unimodel.", "module.", ""):
@@ -1467,10 +1390,24 @@ class UnifiedModelVLLMWrapper(nn.Module):
         print(f"[ISOEXEC-ISOEXEC] load_weights: {n} logical tensors copied (weight sync)", flush=True)
         return self._param_names()
 
-    # -- report material -----------------------------------------------------------------------------------
+    def compute_logprobs(self, logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0):
+        """``logprobs.log_softmax`` over ``logits / T``, through whichever tier holds the stage."""
+        return self.surface.log_probs(logits_fp32, targets, temperature)
+
+    @property
+    def engagement_source(self):
+        """Read current operation/implementation pairs from the placed tree through the engine
+        surface.
+        """
+        return self.surface.engagement_source()
+
     def describe(self) -> dict:
         return {
             "arch": self.ARCH,
+            # The model folder this engine built from: what a deployment declared and what a
+            # reader opens. It replaced a ``model_tier`` field, which could only ever say
+            # "component" and so said nothing a reader could act on.
+            "component_model": self.component_model,
             "run_config": {
                 "profile_variant": self.run_config.profile_variant,
                 "precision_variant": self.run_config.precision_variant,
@@ -1486,10 +1423,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
             },
             "bound": getattr(self, "bound", None),
             "vocab": {"vocab_size": self.cfg.vocab, "padded_vocab_size": self.cfg.padded_vocab},
+            # The logical tensor count of the whole model, as this tier reads it: a ``ModelConfig``
+            # fold on one side, the modules that registered the parameters on the other.
+            "inventory": len(self.surface.table),
             # What this host will hand a peer, in place of the contract identities that used to be
             # reported here: the digests it resolved, which are what the peer compares.
             "checks": _checks_receipt(self),
-            "table": self.table.describe(),
+            "table": self.surface.ops_report(),
             "attention": self.attention_binding.describe(),
             "state": self.state_binding.describe(),
             "sampler_pins": self.sampler_pins,
@@ -1562,17 +1502,16 @@ __all__ = [
     "read_hf_config_dict",
     "model_config_for",
     "install_refusals",
+    "ENGINE_PROVIDER",
+    "gdn_core_resolution",
+    "mla_core_resolution",
+    "SLICE_IMPL",
+    "engine_resolution",
     "PROCESSED_LOGPROBS_MODES",
     "ADMITTED_LOGPROBS_MODE",
     "AUX_HIDDEN_STATE_SPEC_METHODS",
-    "engine_fused_moe",
-    "engine_owner_moe",
-    "engine_shared_expert_owner",
     "adjacent_columns",
-    "engine_op_table",
     "gather_vocab",
-    "lm_head_slice_sampled_rows",
-    "log_softmax_rowinv_full",
     "state_layer_cls",
     "UnifiedModelVLLMWrapper",
     "UnifiedModelVLLMHybridWrapper",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
-from . import ops
+from isoexec.ops.logprobs.logprobs_sm90 import ops
 
 #: How the temperature divide composes with the row reduction; part of the peer handshake's scoring
 #: digest (``checks/handshake``).
@@ -80,17 +80,5 @@ def full_logprobs_for_check_sharded(
     return ops.full_logprobs_sharded(logits_fp32, group=group)
 
 
-#: The registered impl id on BOTH ``logprobs_sm90.log_softmax`` and the table seam
-#: ``logprobs.log_softmax`` (``_register.py``), and the pins that impl declares.
+# Registered log-softmax identity; numerical constants are read from spec.py, not repeated as inputs.
 IMPL = "sm90_online_leaf8_v1"
-PINS = {"leaves": ops.LEAVES, "strip": ops.STRIP, "lanes": ops.LANES, "accum": "fp32"}
-
-
-def bind(entries: dict, cfg=None) -> None:
-    """Bind the architecture-selected log-softmax implementation to a host table."""
-    from ....common.bindings import OpBinding
-
-    b = entries.get("logprobs.log_softmax")
-    if b is None:
-        return
-    entries["logprobs.log_softmax"] = OpBinding(b.fn, IMPL, subsumes=b.subsumes, pins=dict(PINS))

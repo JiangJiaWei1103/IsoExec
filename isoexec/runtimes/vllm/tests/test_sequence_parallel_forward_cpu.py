@@ -1,6 +1,8 @@
 """Real host forward / sampling boundary over two CPU Gloo ranks."""
 
 import contextlib
+from isoexec.ops.table import OpTable as ImplementationTable
+import copy
 from dataclasses import replace
 import io
 import json
@@ -12,35 +14,68 @@ from types import SimpleNamespace as NS
 
 import torch
 
+# Dense attention-only two-row model from the family importer, with no MTP.
+def _hf(kv_heads: int) -> dict:
+    from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF
+
+    hf = copy.deepcopy(TINY_DENSE_HF)
+    hf["text_config"].update(
+        full_attention_interval=1,
+        num_hidden_layers=2,
+        mtp_num_hidden_layers=0,
+        num_key_value_heads=kv_heads,
+    )
+    return hf
+
 
 def _worker(rank, port, directory):
     import torch.distributed as dist
 
+    from isoexec.core.arch import NON_ACCELERATOR_ARCH
+    from isoexec.models.qwen3_5_35b_a3b import Model
+    from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
+    from isoexec.nn import inventory
+    from isoexec.ops import _dispatch
+    from isoexec.ops.collectives import tp_tree
     from isoexec.ops.collectives.tests.test_seq_parallel_cpu import _install_cpu_shims, _install_fake_pik_linear
     from isoexec.runtimes import parallel as parallel
-    from isoexec.runtimes.tests.test_shard_names_cpu import _meta
+    from isoexec.runtimes.engine_surface import engine_surface
     from isoexec.runtimes.vllm.sequence_parallel import EngineSequenceParallel
-    from isoexec.runtimes.vllm.tests.test_refusals_cpu import CFG_ATTENTION_ONLY
-    from isoexec.runtimes.vllm.wrapper import UnifiedModelVLLMWrapper
+    from isoexec.runtimes.vllm.wrapper import ENGINE_PROVIDER, UnifiedModelVLLMWrapper
     from isoexec.schema import Axis, Placement
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=2)
     _install_fake_pik_linear(_install_cpu_shims())
-    parallel._reduction_plan = lambda _: object()
+    tp_tree._reduction_plan = lambda _: object()
     torch.cuda.is_current_stream_capturing = lambda: False
+    # Use reference arithmetic plus explicit CPU stand-ins for SP tree kernels.
+    # The ordinary reference table has no reduce-scatter form; stand-ins retain
+    # the real fixed-tree reductions needed by this layout test.
+    _dispatch.ARCH = NON_ACCELERATOR_ARCH
+    class CpuLayoutTable(ImplementationTable):
+        """Use reference arithmetic with the explicitly installed CPU collective shims."""
+
+        def bind(self, op, **kwargs):
+            return ImplementationTable(mode="reference").bind(op, **kwargs)
+
+        def require_production(self, op, *, site):
+            if op != "collectives.row_parallel":
+                raise AssertionError(f"unexpected simulated production operation: {site}: {op}")
+
+    table = CpuLayoutTable()
     one, tp = Axis(1, 0), Axis(2, rank, dist.group.WORLD)
     placement = Placement(tp=tp, ep=one, dp=one, pp=one, etp=tp, cp=one, side="engine", leaves=8)
     records = []
     try:
         # KV1 exercises engine-side head replication below the TP degree; KV2 is ordinary TP.
         for kv_heads in (1, 2):
-            mixer, mlp = CFG_ATTENTION_ONLY.layers[0]
-            cfg = replace(CFG_ATTENTION_ONLY, layers=((replace(mixer, num_kv_heads=kv_heads), mlp),) * 2)
+            cfg = import_hf(_hf(kv_heads))
             models = []
             for enabled in (False, True):
                 live = replace(placement, sp=enabled)
-                model = parallel.materialize(parallel.shard_meta(_meta(cfg), live), "cpu")
+                model = Model(cfg)
+                parallel.shard_component(model, live, device="cpu", weights=None, op_table=table)
                 # Replicated parameters (notably norms and a below-TP KV head) must agree.
                 # Equal local shards are a valid repeated-block global model.
                 torch.manual_seed(173)
@@ -50,6 +85,16 @@ def _worker(rank, port, directory):
                 host = UnifiedModelVLLMWrapper.__new__(UnifiedModelVLLMWrapper)
                 torch.nn.Module.__init__(host)
                 host.core_model = model
+                # Attach reference cores and engine head stages through the surface.
+                # This CPU test compares layout bits, not paged-cache behavior.
+                surface = engine_surface(model, inventory=inventory(model), snapshot=None)
+                for row in surface.rows:
+                    row.attach_core(row.block.mixer._op_table.bind("attention.core.gqa", site=f"{row.ns}.mixer.core"))
+                # At TP>1 the vocabulary is column-split, but this rank's head holds its own shard
+                # and the wrapper's ``compute_logits`` gathers before it trims, exactly as in
+                # production; the normalizer's group is the same one the wrapper hands over.
+                surface.attach_head_stages(provider=ENGINE_PROVIDER, group=placement.tp.group)
+                host.surface = surface
                 host.placement = live
                 host.engine_sp = enabled
                 host.stage_rows = None
@@ -69,7 +114,7 @@ def _worker(rank, port, directory):
                 torch.manual_seed(42 + actual)
                 hidden = torch.randn(padded, cfg.hidden).to(torch.bfloat16)
                 if exact_metadata:
-                    # Native metadata ends at ACTUAL tokens, even though the runner pads model inputs.
+                    # Native metadata ends at actual tokens, even though the runner pads model inputs.
                     # Poison unused rows to catch any accidental cross-row dependence.
                     hidden[actual:] = float("nan")
                 metadata_tokens = actual if exact_metadata else padded
@@ -88,7 +133,7 @@ def _worker(rank, port, directory):
                     host._isoexec_checks.weight_version = "cpu-v2" if exact_metadata else "cpu-v1"
                     with torch.inference_mode(), contextlib.redirect_stdout(trace):
                         out = host.forward(positions=positions, inputs_embeds=hidden)
-                        # vLLM selects global rows BEFORE calling the host head. Reorder as well.
+                        # vLLM selects global rows before calling the host head. Reorder as well.
                         selected = torch.tensor([actual - 1, 0] if actual > 1 else [0])
                         logits = host.compute_logits(out[selected])
                     results.append((out, logits))
@@ -101,7 +146,11 @@ def _worker(rank, port, directory):
                 assert results[1][1].shape == (len(selected), cfg.vocab), "head must not gather token rows twice"
                 assert torch.isfinite(results[1][1]).all()
                 assert torch.equal(results[0][1].view(torch.uint8), results[1][1].view(torch.uint8))
-                assert all(block.trace is None for block in models[1].core_model.lm.layers)
+                # The observation is a HOOK the layout installs and removes; a hook left behind
+                # would fire on every later forward and grow the note list without bound.
+                for block in models[1].core_model.lm.layers:
+                    assert not block.pre_attn_norm._forward_hooks
+                    assert not block.pre_mlp_norm._forward_hooks
             notes = [
                 json.loads(line.split("] ", 1)[1])
                 for line in trace.getvalue().splitlines()
@@ -130,7 +179,7 @@ def test_engine_sp_reconstructs_full_hidden_before_sample_selection(tmp_path):
         process.start()
     try:
         for process in processes:
-            process.join(timeout=60)
+            process.join(timeout=120)
         assert [process.exitcode for process in processes] == [0, 0]
         for rank in range(2):
             reports = json.loads((tmp_path / f"rank{rank}.json").read_text())

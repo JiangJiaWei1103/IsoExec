@@ -21,12 +21,13 @@ from isoexec.runtimes.tests.test_shard_names_cpu import (
     _random_logical,
     _trivial,
 )
+from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 def test_glm_export_preserves_all_latent_and_expert_weights_and_fp32_router_bias():
-    from isoexec.models.tests.test_glm4_7_flash import HF
+    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
     from isoexec.models.glm4_7_flash import config_from_hf, hf_key_to_logical
-    from isoexec.common.vocabulary import torch_dtype
+    from isoexec.schema import torch_dtype
     cfg = config_from_hf(HF)
     repacker = HFRepacker(cfg, {})
     values = {name: torch.full(spec.shape, 0.031251, dtype=torch_dtype(spec.dtype))
@@ -77,7 +78,7 @@ def test_repacking_roundtrip_independent_loader(kind):
         for n, t in exported.items()
     }
     model = _direct_load(
-        cfg, direct_hf, P.materialize(P.shard_meta(_meta(cfg), _trivial()), "cpu")
+        cfg, direct_hf, incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), _trivial()), "cpu")
     )
     assert set(exported) == {hf for _, hf in repacker.dialect.renames}
     for name, tensor in model.named_parameters():
@@ -126,7 +127,9 @@ def test_writer_shards_and_drains_on_error(tmp_path, monkeypatch, fail):
     source = tmp_path / "source"
     source.mkdir()
     save_file(_hf_state(cfg, logical), str(source / "model.safetensors"))
-    model = SimpleNamespace(cfg=cfg, placement=_trivial())
+    # No `cfg` on the model: the export takes the CARRIER config from its caller, which is what
+    # lets a component-tier model -- whose own `cfg` is its family config -- be exported at all.
+    model = SimpleNamespace(placement=_trivial())
     consumed = []
 
     def stream(*args, **kwargs):
@@ -140,10 +143,10 @@ def test_writer_shards_and_drains_on_error(tmp_path, monkeypatch, fail):
     output = tmp_path / "export"
     if fail:
         with pytest.raises(RuntimeError, match="unknown or repeated"):
-            save_hf_weights(model, output, source, shard_bytes=1024)
+            save_hf_weights(model, output, source, cfg=cfg, shard_bytes=1024)
         assert not (output / "model.safetensors.index.json").exists()
     else:
-        save_hf_weights(model, output, source, shard_bytes=1024)
+        save_hf_weights(model, output, source, cfg=cfg, shard_bytes=1024)
         index = json.loads((output / "model.safetensors.index.json").read_text())
         actual = {}
         for filename in set(index["weight_map"].values()):

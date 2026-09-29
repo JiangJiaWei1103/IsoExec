@@ -1,10 +1,4 @@
-"""L0 (CPU) -- check 8, rule 3: a refusal must name a field the pinned engine config has.
-
-Scanned against a stub tree, not the shipped one: the shipped runtimes still read their engine
-configs through ``getattr(sa, name, default)`` wrappers, and this rule's job in this commit is to
-exist and be correct, not to retro-fix them (the count is in the M6 report). It goes hard in CI when
-the runtimes are rewritten.
-"""
+"""Test engine-config field diagnostics against stub runtime trees."""
 
 from __future__ import annotations
 
@@ -47,6 +41,8 @@ def test_a_defaulted_getattr_over_an_engine_config_is_a_violation(tmp_path):
 def test_a_plain_attribute_read_is_not_a_violation_by_itself(tmp_path):
     root = _write(tmp_path, STUB)
     problems = refusal_field_violations(root, roots=(os.path.join("runtimes", "vllm"),))
+    # Require the stub violation to be visited before trusting an empty result.
+    assert problems, "the refusal-field scan produced nothing at all; it read no file"
     assert not any("enable_deterministic_inference" in p and "DEFAULTED" in p for p in problems)
 
 
@@ -58,6 +54,13 @@ def test_an_unverifiable_run_is_a_failure_not_a_pass(tmp_path):
     problems = refusal_field_violations(root, roots=(os.path.join("runtimes", "vllm"),))
     if _engine_config_fields() is None:
         assert any("UNVERIFIABLE REFUSAL FIELDS" in p for p in problems)
+    else:
+        # When engine fields are available, require validation rather than an unverifiable
+        # report.
+        assert not any("UNVERIFIABLE REFUSAL FIELDS" in p for p in problems), (
+            "the engine config fields are readable here, so the lint must not report itself "
+            f"unverifiable: {problems}"
+        )
 
 
 def test_the_scanner_reads_both_forms(tmp_path):

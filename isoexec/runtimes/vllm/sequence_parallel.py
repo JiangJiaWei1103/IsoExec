@@ -14,7 +14,7 @@ def requested(vllm_config) -> bool:
 
 
 def _model_refusal(cfg) -> str | None:
-    from ...schema import Attn
+    from isoexec.schema import Attn
 
     if cfg is None or any(not isinstance(mixer, Attn) or mlp.is_moe for mixer, mlp in cfg.layers):
         return "engine SP requires a dense attention-only model; GDN, MLA and MoE are not qualified"
@@ -113,11 +113,15 @@ def install_refusals(vllm_config, cfg) -> list[str]:
     return reasons
 
 
+# Observe both pre-norm output token counts to verify each row runs its local SP chunk.
+NORM_SITES = (("attn.pre_norm", "pre_attn_norm"), ("mlp.pre_norm", "pre_mlp_norm"))
+
+
 class EngineSequenceParallel:
     """Scatter once before local norms; reconstruct global hidden rows before sampling."""
 
     def __init__(self, placement):
-        from ...ops.collectives.tp_bytes import make_seq_all_gather_replicated, make_seq_scatter
+        from isoexec.ops.collectives.tp_bytes import make_seq_all_gather_replicated, make_seq_scatter
 
         self.tp, self.rank = placement.tp.size, placement.tp.rank
         self.scatter = make_seq_scatter(placement)
@@ -125,7 +129,8 @@ class EngineSequenceParallel:
         self._version = None
         self._phases = set()
 
-    def forward(self, model, hidden, seq, *, actual_tokens, max_query_len, weight_version):
+    def forward(self, surface, hidden, seq, *, actual_tokens, max_query_len, weight_version):
+        """Run scattered decoder rows and the final norm through the shared engine surface."""
         total = int(hidden.shape[0])
         if hidden.ndim != 2 or total % self.tp:
             raise ValueError(
@@ -138,31 +143,38 @@ class EngineSequenceParallel:
         if weight_version != self._version:
             self._version, self._phases = weight_version, set()
         observe = actual_tokens is not None and int(actual_tokens) > 0 and phase not in self._phases
-        notes, previous = [], []
-        if observe:
-            for block in model.lm.layers:
-                old = block.trace
-
-                def trace(name, value, *, index=block.index, prior=old):
-                    if name in ("attn.pre_norm", "mlp.pre_norm"):
-                        notes.append({"layer": index, "site": name, "tokens": int(value.shape[0])})
-                    if prior is not None:
-                        prior(name, value)
-
-                previous.append((block, old))
-                block.trace = trace
+        notes, handles = [], []
         try:
-            local = model.forward(self.scatter(hidden), seq).hidden
+            if observe:
+                for row in surface.rows:
+                    for site, attribute in NORM_SITES:
+                        norm = getattr(row.block, attribute, None)
+                        if norm is None:
+                            raise ValueError(
+                                f"engine SP: decoder row {row.ns} has no {attribute!r}, so this layout cannot "
+                                f"see whether the row normalized this rank's token chunk or the whole stream. "
+                                f"A row it can drive is one with the two pre-norms nn.DecoderBlock declares"
+                            )
+                        handles.append(
+                            norm.register_forward_hook(
+                                lambda _module, _inputs, output, ns=row.ns, site=site: notes.append(
+                                    {"layer": ns, "site": site, "tokens": int(output.shape[0])}
+                                )
+                            )
+                        )
+            local = surface.final_norm(surface.run_rows(self.scatter(hidden), seq))
         finally:
-            for block, old in previous:
-                block.trace = old
+            # Every hook this call installed comes off on every exit, including the refusal above:
+            # a hook left on a shared module would fire on every later forward of this process.
+            for handle in handles:
+                handle.remove()
         if tuple(local.shape) != (chunk, hidden.shape[1]):
             raise ValueError("engine SP model did not preserve the local residual/norm stream")
         result = self.gather(local)
         if tuple(result.shape) != tuple(hidden.shape):
             raise ValueError("engine SP failed to reconstruct all padded hidden rows")
         if observe:
-            if len(notes) != 2 * len(model.lm.layers) or any(note["tokens"] != chunk for note in notes):
+            if len(notes) != len(NORM_SITES) * len(surface.rows) or any(note["tokens"] != chunk for note in notes):
                 raise ValueError("engine SP norms did not execute on every layer's local token chunk")
             print(
                 "[ISOEXEC-ENGINE-SP] "

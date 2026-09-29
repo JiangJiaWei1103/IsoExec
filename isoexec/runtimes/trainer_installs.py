@@ -1,0 +1,157 @@
+"""Explicit process-wide kernel installation, environment defaults and live reduction-plan access.
+Environment defaults never overwrite deployment values, and recorded leaf counts come from the
+plan kernels actually use.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import torch
+
+from isoexec.ops.logprobs.temperature import temperature_divide
+
+TRAINER_ENV: dict[str, str] = {
+    # ATen caches these on first native GEMM, including the installer's self-check.
+    # Fresh framework actors must inherit them before importing numerical runtimes.
+    "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+    "CUBLASLT_WORKSPACE_SIZE": "1",
+    "ISOEXEC": "1",
+    "ISOEXEC_PIK": "1",
+    "ISOEXEC_PIK_FASTLAUNCH": "1",
+    "ISOEXEC_MM_CUBLASLT": "1",
+    "ISOEXEC_MM_TILES": "1",
+    "ISOEXEC_MM_TILES_DECODE_BUCKET": "1",
+    "ISOEXEC_MM_FWD_ONLY": "1",
+    "ISOEXEC_MM_FWD_ONLY_BMM": "1",
+    "ISOEXEC_NATIVE_NORM_MEMO": "1",
+    "ISOEXEC_GDN": "1",
+    "ISOEXEC_GDN_KERNEL": "cpr",
+    "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+    "ISOEXEC_GDN_CHUNKED_PREFILL": "1",
+    "ISOEXEC_GDN_CPR_MIN_PAGES": "1",
+    "ISOEXEC_GDN_CPR_SLEEP": "1",
+    "ISOEXEC_GDN_FLA_BACKWARD": "1",
+    "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
+    "ISOEXEC_MOE_ROUTER_O2": "1",
+    "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
+    "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
+    "ISOEXEC_MOE_COMBINE_SORT": "1",
+    "ISOEXEC_MOE_COMBINE_FOLD_ROUND": "1",
+    "VLLM_BATCH_INVARIANT": "1",
+}
+PIK_LEAVES = 8  # ISOEXEC_PIK_LEAVES default; the fc2 leaf count at ETP=1 (== leaves // etp)
+
+
+def pik_leaves() -> int:
+    """Read the leaf count from the live reduction plan, including ISOEXEC_PIK_LEAVES overrides.
+    Binding inputs and placements must describe that plan rather than the module default.
+    """
+    from isoexec.ops.collectives.pik_tp_invariant import get_plan
+
+    return int(get_plan().num_leaves)
+_INSTALLED: dict[str, Any] = {}
+
+# Install the trainer's process-wide kernel bindings.
+
+
+def apply_trainer_env(model_path: str | None) -> dict[str, str]:
+    """``setdefault`` the production flag set (import-time readers such as the fla shim and
+    the kernels consult it) and the model path the mm census derives shapes from."""
+    applied = {}
+    for k, v in TRAINER_ENV.items():
+        os.environ.setdefault(k, v)
+        applied[k] = os.environ[k]
+    if model_path is not None:
+        os.environ.setdefault("ISOEXEC_MODEL_PATH", model_path)
+        applied["ISOEXEC_MODEL_PATH"] = os.environ["ISOEXEC_MODEL_PATH"]
+    return applied
+
+
+def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
+    """Perform the trainer's process-wide kernel installs once and return what was installed."""
+    if _INSTALLED:
+        return dict(_INSTALLED)
+    if not torch.cuda.is_available():
+        raise RuntimeError("the eager host binds CUDA kernels; no CUDA device is available")
+    applied = apply_trainer_env(model_path)
+    from isoexec.ops.attention.megatron_varlen_attn import (
+        activate_trainer_flash_attention_impl,
+        enable_trainer_batch_invariant,
+    )
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+    from isoexec.ops.mm import mm_shapes
+    from isoexec.ops.mm.mm_cublaslt import install_mm_cublaslt
+    rec: dict[str, Any] = {"env": applied}
+    # Memoize only the device-derived part of normalization admission; preserve kernel selection.
+    from isoexec.ops.norms import install_native_rmsnorm_memo
+
+    rec["native_norm_memo"] = bool(install_native_rmsnorm_memo())
+    from isoexec.ops.moe import moe_batch_invariant as _mbi
+
+    _mbi._install_moe_matmul_invariance()  # aten::mm / aten::addmm -> mm_fwd_scope (returns None)
+    rec["moe_matmul_invariance"] = getattr(_mbi, "_matmul_invariance_lib", None) is not None
+    rec["trainer_batch_invariant"] = bool(enable_trainer_batch_invariant())
+    if model_path is not None:
+        mm_shapes.set_live_context(model_path=model_path, tp=1, etp=1, side="TRAINER")
+    rec["mm_cublaslt"] = bool(install_mm_cublaslt())
+    rec["fa3"] = activate_trainer_flash_attention_impl()
+    ensure_pik()
+    rec["pik"] = True
+    # Install architecture-specific families that bind through module attributes.
+    from isoexec.ops._dispatch import install_arch_impls, resolved
+
+    rec["arch_impls"] = resolved()  # the whole resolution, in the launch receipt
+    rec.update(install_arch_impls())
+    _INSTALLED.update(rec)
+    return dict(rec)
+@torch.no_grad()
+def compute_full_logprobs_for_check(
+    logits_fp32: torch.Tensor, temperature: float | torch.Tensor = 1.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the trainer's full `[N, V]` logprob rows and exact fp32 temperature scalar."""
+    temperature_fp32 = torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
+    if temperature_fp32.ndim != 0:
+        raise ValueError(f"temperature must be a scalar, got shape={tuple(temperature_fp32.shape)}")
+    if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
+        raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
+    tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
+
+    from isoexec.ops.logprobs import full_logprobs_for_check
+
+    return full_logprobs_for_check(tempered), temperature_fp32
+
+
+def compute_full_logprobs_for_check_shard(
+    logits_fp32: torch.Tensor,
+    temperature: float | torch.Tensor = 1.0,
+    *,
+    vocab_start_index: int,
+    vocab_end_index: int,
+    group,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This rank's `[N, V_local]` slice of the full logprob rows, plus the exact temperature scalar."""
+    temperature_fp32 = torch.as_tensor(temperature, dtype=torch.float32, device=logits_fp32.device)
+    if temperature_fp32.ndim != 0:
+        raise ValueError(f"temperature must be a scalar, got shape={tuple(temperature_fp32.shape)}")
+    if not bool(torch.isfinite(temperature_fp32).item()) or not bool((temperature_fp32 > 0.0).item()):
+        raise ValueError(f"temperature must be finite and positive, got {float(temperature_fp32.item())!r}")
+    tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
+    from isoexec.ops.logprobs import full_logprobs_for_check_sharded
+
+    rows = full_logprobs_for_check_sharded(
+        tempered, vocab_start_index=vocab_start_index, vocab_end_index=vocab_end_index, group=group
+    )
+    return rows, temperature_fp32
+
+
+__all__ = [
+    "PIK_LEAVES",
+    "TRAINER_ENV",
+    "apply_trainer_env",
+    "compute_full_logprobs_for_check",
+    "compute_full_logprobs_for_check_shard",
+    "install_trainer_kernels",
+    "pik_leaves",
+]

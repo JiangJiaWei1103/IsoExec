@@ -1,5 +1,6 @@
 """Resolve the one-flag SkyRL integration from SkyRL's existing configuration."""
 
+from isoexec.checks import dependencies
 from isoexec.config import IsoExecConfig
 
 
@@ -18,6 +19,16 @@ def resolve(cfg):
     trainer, engine = cfg.trainer, cfg.generator.inference_engine
     if not trainer.enable_isoexec:
         return None
+    # Check dependency compatibility before workers start.
+    rows = dependencies.check(host="skyrl")
+    gap = dependencies.unverified(rows)
+    if gap:
+        print(
+            f"[ISOEXEC-DEPENDENCIES] accepted but NOT gate-verified here: {', '.join(gap)}. "
+            f"These are inside the declared range and IsoExec will run, but the test gate has not "
+            f"been run against them; a bitwise claim is only as strong as where it was measured.",
+            flush=True,
+        )
     checks = {
         "trainer.strategy": (trainer.strategy, "megatron"),
         "generator.inference_engine.backend": (engine.backend, "vllm"),
@@ -56,13 +67,11 @@ def resolve(cfg):
             f"tensor_parallel_size with data_parallel_size > 1, got expert_parallel_size={engine_ep}, "
             f"data_parallel_size={engine.data_parallel_size}, tensor_parallel_size={engine.tensor_parallel_size}"
         )
-    # Validate pipeline parallelism against the live mesh and model capabilities.
     engine_pp = engine.pipeline_parallel_size
     if not isinstance(engine_pp, int) or isinstance(engine_pp, bool) or engine_pp < 1:
         raise ValueError(
             f"generator.inference_engine.pipeline_parallel_size must be a positive integer, got {engine_pp!r}"
         )
-    # Validate both the CP degree and the model's supported row types.
     cp = trainer.policy.megatron_config.context_parallel_size
     if cp not in (1, 2) or isinstance(cp, bool):
         raise ValueError(
@@ -147,7 +156,7 @@ def resolve(cfg):
 def engine_args(cfg, args):
     """Register the model after normal SkyRL option resolution, preserving transport."""
     from isoexec import api
-    from isoexec.runtimes.eager.host import apply_trainer_env
+    from isoexec.runtimes.trainer_installs import apply_trainer_env
     from isoexec.runtimes.vllm.vllm_patches import apply_vllm_isoexec_env, neutralize_vllm_nccl_channel_pin
     import os
 
@@ -167,6 +176,7 @@ def engine_args(cfg, args):
         setattr(args, name, value)
     args.worker_extension_cls = "isoexec.integrations.skyrl.vllm.WorkerExtension"
     args.additional_config["isoexec"]["capability_resolution"] = cfg.trainer._isoexec_feature_resolution
+    # Both hosts derive the model folder from the same checkpoint.
 
 
 def engine_runtime_env(args):

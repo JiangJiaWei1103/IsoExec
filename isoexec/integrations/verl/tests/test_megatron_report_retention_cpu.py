@@ -12,6 +12,7 @@ pytest.importorskip("megatron.core")
 
 from megatron.core.tensor_parallel import random as checkpoint
 from verl.utils.metric import AggregationType, Metric
+from verl.workers.engine.megatron import transformer_impl
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
 from isoexec.integrations.verl.megatron import IsoExecMegatronEngine
@@ -85,25 +86,36 @@ def test_reporting_releases_checkpoint_aux_without_changing_native_loss_or_gradi
             retained.append(sum(ref() is not None for ref in refs))
         values = [item["model_output"]["log_probs"].values().detach().clone() for item in reports]
         metrics = [item["metrics"]["loss_metric"].values for item in reports]
-        del reports, host
+        reports.clear()
+        host.last_aux = None
         gc.collect()
         assert not any(ref() is not None for ref in refs)
         return retained, values, gradients, losses, metrics
 
-    control = run(MegatronEngineWithLMHead.postprocess_micro_batch_func, keep_aux=True)
-    assert control[0] == [layers * count for count in range(1, microbatches + 1)]
-    for postprocess, keep_aux in (
-        (MegatronEngineWithLMHead.postprocess_micro_batch_func, False),  # core fix alone
-        (IsoExecMegatronEngine.postprocess_micro_batch_func, True),  # reporting fix alone
-        (IsoExecMegatronEngine.postprocess_micro_batch_func, False),  # both boundaries
-    ):
-        fixed = run(postprocess, keep_aux=keep_aux)
-        # The model exposes its most recent aux, but prior microbatches die.
-        assert fixed[0] == [layers] * microbatches
-        for expected_group, actual_group in zip(control[1:4], fixed[1:4]):
-            assert all(torch.equal(expected, actual) for expected, actual in zip(expected_group, actual_group))
-        assert control[4] == fixed[4]
-        assert all(gradient.count_nonzero() == gradient.numel() for gradient in fixed[2])
+    # Keep the real detached-report path and construct graph retention explicitly as the
+    # negative control.
+    native = run(MegatronEngineWithLMHead.postprocess_micro_batch_func, keep_aux=True)
+    assert native[0] == [layers] * microbatches
+    with monkeypatch.context() as legacy_reporting:
+        legacy_reporting.setattr(transformer_impl, "detach_tree", lambda value: value)
+        control = run(MegatronEngineWithLMHead.postprocess_micro_batch_func, keep_aux=True)
+        assert control[0] == [layers * count for count in range(1, microbatches + 1)]
+        for postprocess, keep_aux in (
+            (MegatronEngineWithLMHead.postprocess_micro_batch_func, False),  # core fix alone
+            (IsoExecMegatronEngine.postprocess_micro_batch_func, True),  # reporting fix alone
+            (IsoExecMegatronEngine.postprocess_micro_batch_func, False),  # both boundaries
+        ):
+            fixed = run(postprocess, keep_aux=keep_aux)
+            # The model exposes its most recent aux, but prior microbatches die.
+            assert fixed[0] == [layers] * microbatches
+            for expected_group, actual_group in zip(control[1:4], fixed[1:4]):
+                assert all(torch.equal(expected, actual) for expected, actual in zip(expected_group, actual_group))
+            assert control[4] == fixed[4]
+            assert all(gradient.count_nonzero() == gradient.numel() for gradient in fixed[2])
+
+    for expected_group, actual_group in zip(control[1:4], native[1:4]):
+        assert all(torch.equal(expected, actual) for expected, actual in zip(expected_group, actual_group))
+    assert control[4] == native[4]
 
 
 def test_forward_only_reporting_keeps_values_without_loss_graph():

@@ -25,10 +25,8 @@ def main():
     import torch
     from torch.nn.attention import activate_flash_attention_impl
 
-    from isoexec.runtimes.eager.host import (
-        apply_trainer_env,
-        attention_core_varlen,
-    )
+    from isoexec.ops.attention.varlen_core import attention_core_varlen
+    from isoexec.runtimes.trainer_installs import apply_trainer_env
 
     apply_trainer_env(None)
     activate_flash_attention_impl("FA3")

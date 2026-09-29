@@ -7,9 +7,12 @@ import functools
 import inspect
 import os
 
-from ...checks import Refusal
+from isoexec.checks import Refusal
 
-NCCL_VERSION = 23007
+# Verified NCCL versions share the seven-field prefix through maxCTAs.
+# Widen this range only after checking the target release's nccl.h field order
+# and ABI; a reordered field could silently change collective channel geometry.
+NCCL_ABI_VERIFIED = (22602, 23007)
 _UNDEFINED = -(1 << 31)
 _PROCESS_PINS = ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS")
 _CAP = None
@@ -17,6 +20,10 @@ _RECEIPTS = []
 
 
 class _NcclConfig(ctypes.Structure):
+    """The ncclConfig_t prefix through maxCTAs, with seven fields. Its size advertises only the
+    initialized prefix, leaving later fields at NCCL defaults across supported ABIs.
+    """
+
     _fields_ = [
         ("size", ctypes.c_size_t),
         ("magic", ctypes.c_uint),
@@ -25,29 +32,17 @@ class _NcclConfig(ctypes.Structure):
         ("cgaClusterSize", ctypes.c_int),
         ("minCTAs", ctypes.c_int),
         ("maxCTAs", ctypes.c_int),
-        ("netName", ctypes.c_void_p),
-        ("splitShare", ctypes.c_int),
-        ("trafficClass", ctypes.c_int),
-        ("commName", ctypes.c_void_p),
-        ("collnetEnable", ctypes.c_int),
-        ("CTAPolicy", ctypes.c_int),
-        ("shrinkShare", ctypes.c_int),
-        ("nvlsCTAs", ctypes.c_int),
-        ("nChannelsPerNetPeer", ctypes.c_int),
-        ("nvlinkCentricSched", ctypes.c_int),
-        ("graphUsageMode", ctypes.c_int),
-        ("numRmaCtx", ctypes.c_int),
-        ("maxP2pPeers", ctypes.c_int),
-        ("graphStreamOrdering", ctypes.c_int),
     ]
 
-    def __init__(self, max_ctas):
+    def __init__(self, max_ctas, runtime_version):
         super().__init__()
         self.size = ctypes.sizeof(type(self))
         self.magic = 0xCAFE_BEEF
-        self.version = NCCL_VERSION
-        for name, field_type in self._fields_[3:]:
-            setattr(self, name, _UNDEFINED if field_type is ctypes.c_int else None)
+        #: The version the caller targets. It is the running library's own, because this struct is
+        #: built at runtime against whatever is loaded, not compiled against one release's header.
+        self.version = runtime_version
+        self.blocking = _UNDEFINED
+        self.cgaClusterSize = _UNDEFINED
         self.minCTAs = 1
         self.maxCTAs = max_ctas
 
@@ -80,8 +75,14 @@ def _device_identity() -> str:
 def _initialize_rank(library, world_size, unique_id, rank, cap):
     _require_unpinned()
     version = library.ncclGetRawVersion()
-    if version != NCCL_VERSION:
-        raise Refusal(f"nccl.version: InitRankConfig ABI requires {NCCL_VERSION}, got {version}")
+    low, high = NCCL_ABI_VERIFIED
+    if not low <= version <= high:
+        raise Refusal(
+            f"nccl.cta_bounds: this build sets minCTAs/maxCTAs through ncclConfig_t, and the field "
+            f"order is verified for NCCL {low}..{high}; got {version}. Read that release's nccl.h and "
+            f"confirm the first seven fields (size, magic, version, blocking, cgaClusterSize, "
+            f"minCTAs, maxCTAs) are unchanged, then widen NCCL_ABI_VERIFIED."
+        )
     if ctypes.sizeof(unique_id) != 128:
         raise Refusal("nccl.unique_id: expected the pinned 128-byte ncclUniqueId")
     try:
@@ -91,7 +92,7 @@ def _initialize_rank(library, world_size, unique_id, rank, cap):
     initialize.restype = ctypes.c_int
     initialize.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int,
                           type(unique_id), ctypes.c_int, ctypes.POINTER(_NcclConfig)]
-    config = _NcclConfig(cap)
+    config = _NcclConfig(cap, version)
     communicator = ctypes.c_void_p()
     # Report group membership before initialization so duplicate-device errors are diagnosable.
     print(f"[ISOEXEC-NCCL] InitRankConfig pid={os.getpid()} world={world_size} rank={rank} max_ctas={cap} "
@@ -107,7 +108,7 @@ def install_pynccl_channel_policy(cap=None):
     """Use InitRankConfig for the original PyNccl communicator, including transfer."""
     global _CAP
     if cap is None:
-        from ...ops.collectives.nccl_identity import engine_channel_cap
+        from isoexec.ops.collectives.nccl_identity import engine_channel_cap
 
         resolved = engine_channel_cap()
         if resolved not in ("8", "16"):
@@ -179,7 +180,7 @@ def install_engine_channel_policy(cap=16):
     import torch.distributed as dist
 
     install_pynccl_channel_policy(cap)
-    from ...ops.collectives.nccl_identity import declare_engine_channels
+    from isoexec.ops.collectives.nccl_identity import declare_engine_channels
 
     declare_engine_channels(cap)
     for name in ("init_process_group", "new_group"):

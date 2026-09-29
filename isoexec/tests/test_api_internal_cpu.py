@@ -1,14 +1,5 @@
-"""The per-host constructors are internal.
-
-Five constructors and four registration helpers carry a leading underscore and are out of their
-modules' ``__all__``. The underscore is a statement, and this file is what makes it enforceable: a
-new call site that reaches past ``api.py`` for a host's constructor cannot appear without someone
-deliberately editing the exemption list below.
-
-Why these particular names. Each one is a function whose SIGNATURE is the host's private business --
-``_build_megatron_host_model`` takes sixteen parameters, ``_build_fsdp2_model`` thirteen, and both
-change whenever the host's internals do. A framework that binds to them binds to the internals; a
-framework that binds to ``api.build`` binds to five named parameters and a closed option table.
+"""Enforce private host constructors and registration helpers; integrations must enter through the
+public API.
 """
 
 from __future__ import annotations
@@ -20,8 +11,8 @@ import pytest
 ISOEXEC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.dirname(ISOEXEC_DIR)
 
-#: symbol -> the host package that owns it (relative to the isoexec package). ``None`` means the
-#: symbol exists once per engine host and each copy stays inside its own ``runtimes/<host>/``.
+# symbol -> the host package that owns it (relative to the isoexec package). ``None`` means the
+# symbol exists once per engine host and each copy stays inside its own ``runtimes/<host>/``.
 INTERNAL = {
     "_build_eager_model": "runtimes/eager",
     "_build_megatron_host_model": "runtimes/megatron",
@@ -33,9 +24,7 @@ INTERNAL = {
     "_isoexec_engine_arg_overrides": "runtimes/vllm",
 }
 
-#: Files allowed to NAME an internal constructor from outside its host package, each because it
-#: names it as prose or as data rather than calling it. Kept short on purpose: every entry here is a
-#: place where the rule has to be re-read by a human.
+# External references to private constructors that are data or documentation, not calls.
 NAMED_ELSEWHERE = {
     # The surface itself: it is the one caller.
     "isoexec/api.py",

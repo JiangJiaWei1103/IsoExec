@@ -1,70 +1,7 @@
-"""Owner-computes MoE pik combine for the engine no-gather path.
-
-The landed pik-fc2 combine all-reduces the full permuted expert output ``[P, H]`` fp32 over the ETP
-group, so every rank computes every row's tree root and k-sums and rounds every token -- a
-``world``-fold redundant compute and peer read. The per-token expression is rank-independent::
-
-    out[t] = bf16_round( SUM_{j=0..k-1} treeroot[ rows[t,j] ] )    (fp32 sum, ascending expert)
-    treeroot[r] = fp32 balanced-tree( partial_0[r], ..., partial_{world-1}[r] )   (left = lower rank)
-
-so the T tokens are partitioned into ``world`` contiguous slices and each OWNER computes the full
-chain for its own tokens, reading only its tokens' k rows from each peer. The finished bf16 rows are
-then exchanged by a symmetric-memory push -- the combine kernel writes each owned row straight into
-every peer's symm output buffer and one barrier completes the exchange -- which keeps NCCL out of the
-hot path and leaves the whole combine CUDA-graph capturable.
-
-BITS ARE UNCHANGED throughout: same peer partials, same tree order, same ascending-expert fp32 adds,
-same single bf16 round. Only the executing rank and the transport moved.
-
-Gated by ISOEXEC_MOE_PIK_OWNER_COMBINE (default off). The unified engine table binds
-``engine_combine_owner`` and receives its group through the explicit ``owner_group`` seam;
-it does not depend on a foreign dispatcher marker. Unsupported shapes use the eager
-composition. Shapes are static (T, H, world and k are host-known); transport barriers
-are stream-ordered.
-
-Two optional refinements sit on top, both integer/plumbing-only:
-
-  * ISOEXEC_MOE_OC_ROWS32 builds ``my_rows`` [s, k] int32 as a VIEW of the counting-sort kernel's
-    own [T, k] int32 output when ``T % world == 0``, instead of int64-argsort -> pad -> slice ->
-    contiguous -> int32 cast. Same permutation, same dtype the kernel already consumed.
-  * ISOEXEC_MOE_OC_WIRE_STAGE lets the fc2 leaf-tree GEMM store the wire bytes directly into this
-    module's symmetric staging buffer. At ``n_leaves == 1`` the leaftree kernel's fp32 store is a
-    lossless promotion of the bf16 leaf value, so ``_stage`` can detect staged bytes by pointer
-    compare and skip the copy entirely. It is rank-local by design: granting or refusing the sink
-    changes no rendezvous structure, so ranks may disagree freely and a refused rank just pays the
-    copy.
-
-ISOEXEC_PIK_FUSED_OWNER_COMBINE (default off) folds the two barriers into the push kernel using
-pik's own barrier emitter, three launches to one. See ``_oc_core`` for why fusion cannot move a bit
-and ``_oc_admit`` for the per-shape live re-proof.
-
-HOW IT REACHES THE UNIFIED HOST (2026-09-06). Everything above this line was armed by two mcore
-instance seams -- ``install_moe_pik_owner_combine`` wrapping the token dispatcher's ``combine`` on
-dispatchers marked ``_isoexec_engine_nogather``, and ``moe_preamble_o12`` rebinding
-``SharedExpertMLP.forward`` to stash a (partial, gate) payload on that dispatcher -- and both seams
-died with the bridge, so none of it ran on the unified host: ``owner_wire_sink`` refused
-``group_not_recorded`` at every layer because only an owner exchange records the group. The unified
-binding is the LAST section of this file: ``engine_combine_owner`` is what
-``runtimes/vllm/wrapper.engine_op_table`` binds at ``moe.combine`` (impl id unchanged:
-``pik_leaf_tree``, the same fixed tree executed by a different rank), ``runtimes/parallel.py::
-sharded_op_table`` hands it the ETP group through the ``owner_group`` seam and defers both fc2
-cross-rank trees to it (``permuted_partial`` rows, ``SharedExpertPartial``), and the kernel is a
-SEPARATE core from the bridge's ``_shared_owner_core`` because the two hosts' compositions differ by
-one rounding: mcore's postprocess added a bf16-rounded routed sum to the bf16 shared output
-(``bf16(bf16(ksum) + shared)``), while schema 3's ``moe.combine`` returns the fp32 k-sum and the
-residual seam rounds once (``bf16(ksum + fp32(shared))``). Same trees, same leaves, same k-order
-fp32 fold, one round -- the unified host's own composition, per owned token.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``moe.combine:pik_leaf_tree_ep_owner_fold``
-    The EP>1 trainer combine. Each (token, expert) row is computed exactly once, by the rank owning that expert,
-    and PLACED -- never added -- into its ascending-global-id k-slot, so no cross-rank float addition exists to
-    reassociate and the 0.0 + -0.0 signed-zero hazard cannot arise. Folding at the owner (before the TP restore)
-    cuts the restore from [T*k, H] to [T, H]. Bitwise-equal to pik_leaf_tree at EP=1 by construction and by
-    measurement.
-"""
+"""Owner-computes MoE combination: each token owner folds peer partials with the fixed tree and ascending-expert fp32 sum.
+The unified path seeds the routed sum from its first term, preserves the shared branch's bf16 root/gate rounds,
+and narrows routed + fp32(shared) once; symmetric-memory exchange is stream-ordered and graph-capturable.
+Fused barriers and direct wire staging require their admission checks; unsupported shapes use the eager composition."""
 
 from __future__ import annotations
 
@@ -87,7 +24,7 @@ _CACHE_DIR = pathlib.Path(os.environ.get("PIK_CACHE", pathlib.Path.home() / ".ca
 
 def _ensure_canonical_pik():
     """Load PIK under its single supported runtime identity before importing a child module."""
-    from ...collectives.pik_bootstrap import ensure_pik
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
     return ensure_pik()
 
@@ -145,22 +82,13 @@ def kernel({ins}, rows_ptr, out_ptr, T, H, K: tl.constexpr, BLOCK: tl.constexpr)
 """
 
 
-# Push variant: identical arithmetic to the kernel above (same tree, same k-sum, same single bf16
-# round), but instead of writing one local [s,H] slice followed by an NCCL all_gather, each rank pushes
-# its finished bf16 rows into EVERY peer's symmetric output buffer at global offset (out_base + t)*H,
-# and one symm-mem barrier completes every rank's output. This removes NCCL from the combine hot path
-# so the whole combine is CUDA-graph capturable. Only the transport moved; bits are unchanged.
+# Push each owner's bf16 rows directly to peer output buffers, then barrier before copy-out.
+# The tree, expert sum and final round match the local-store/all-gather form.
 
 
 def _oc_core(world: int, k: int, in_bf16: bool) -> str:
-    """The float-touching body of the owner push: offsets, the tree, the k-sum, the round, the stores.
-
-    Shared VERBATIM by ``_PUSH_TMPL`` (barrier + kernel + barrier, 3 launches) and ``_FUSED_PUSH_TMPL``
-    (both barriers folded into the kernel, 1 launch). Because this string is the only part of either
-    kernel that touches a float and both templates paste it unchanged, the fused variant is
-    bitwise-equal to the unfused one by construction. ``k`` is unread here -- K is a ``tl.constexpr``
-    and the loop is a ``static_range`` -- but it keys the generated variant.
-    """
+    """Generate the float arithmetic shared verbatim by separate-barrier and fused-barrier push templates.
+    Offsets, peer tree, expert sum, rounding and stores are identical; k keys the generated constexpr variant."""
     stores = "".join(f"    tl.store(out{i} + goff, res, mask=hmask)\n" for i in range(world))
     return f"""    t = tl.program_id(0)
     hb = tl.program_id(1)
@@ -205,18 +133,11 @@ def _owner_push_kernel(world: int, k: int, in_bf16: bool):
     return _load(tag, _push_src(world, k, in_bf16))
 
 
-# Exact shared+routed owner composition: deliberately a SEPARATE kernel family from
-# ``_owner_push_kernel``, so the shipped routed owner stays byte-for-byte unchanged. It evaluates the
-# existing two branches at their existing rounding points and only co-schedules them:
-#
-#   routed = bf16(ascending_k_sum(tree(rank routed leaves)))
-#   shared = bf16(bf16(tree(rank shared leaves)) * gate_bf16)
+# Shared/routed bridge composition retains each branch's rounds:
+#   routed = bf16(ascending_k_sum(tree(routed leaves)))
+#   shared = bf16(bf16(tree(shared leaves)) * gate_bf16)
 #   result = bf16(routed + shared)
-#
-# ``gate_bf16`` is the already-rounded result of torch.sigmoid(shared_gate_logits); keeping the
-# sigmoid outside this kernel makes the proof independent of its implementation.
-# ``enable_fp_fusion=False`` is load-bearing: without it LLVM may reach through a bf16 cast and
-# contract the shared multiply with the final add, deleting a rounding point.
+# The already-rounded sigmoid gate remains external; disable FP fusion to preserve the multiply/add rounds.
 
 
 def _named_tree_src(world: int, in_bf16: bool, *, inp: str, tmp: str, base: str, indent: str) -> str:
@@ -300,23 +221,10 @@ def _shared_owner_push_kernel(world: int, k: int, routed_bf16: bool, shared_bf16
     return _load(tag, _shared_push_src(world, k, routed_bf16, shared_bf16))
 
 
-# Fused push: the same push kernel with the leading and trailing barriers folded in.
-#
-# The barrier is NOT re-implemented here -- ``pik.codegen._fused_barrier`` emits it, the same function
-# that emits pik's fused all-reduce barrier, so the flag layout, release/acquire scopes, epoch
-# comparison and ``tl.debug_barrier()`` placement are inherited verbatim.
-#
-# The one thing NOT inherited is the flag index. pik's kernels are 1-D, so the flag slot is
-# ``program_id(0)``. This grid is 2-D -- (owned tokens, H blocks) -- and two blocks sharing a slot
-# would race on the local epoch counter and publish one epoch for two arrivals. So the slot is the
-# FLAT block id, ``program_id(0) * NHB + program_id(1)``, and the flag stride NB must be at least
-# ``s * NHB``.
-#
-# The spin cannot deadlock when the grid exceeds what the GPU holds resident: a block publishes to
-# every peer before it waits on any peer, and the published flag is a monotone epoch in symmetric
-# memory that persists after the block retires. A resident block b of rank R waiting on block b of
-# peer P is satisfied whether P's block b is running, queued or long retired. Ranks need only run the
-# same grid, which SPMD gives; an oversized grid costs throughput, not liveness.
+# Reuse pik's release/acquire barrier emitter with flat flag index pid0*NHB+pid1.
+# Each 2-D block needs its own epoch slot and NB >= s*NHB.
+# Blocks publish to every peer before waiting; monotone epochs survive block retirement.
+# All ranks must launch the same grid.
 _FUSED_PUSH_TMPL = """
 import triton
 import triton.language as tl
@@ -370,18 +278,12 @@ def _sym_pool(n, device, group, dtype):
     return pik_sym_pool(n, device, group, dtype)
 
 
-# Dedicated double-buffered symmetric OUTPUT pool for the push exchange. It MUST NOT share the input
-# pool: that pool's key includes dtype, so at bf16 wire a bf16 output pool would hash to the same
-# buffers the kernel reads as peers and the push would clobber them mid-read. Keyed on (device, world)
-# and always bf16, so it can never alias the input staging. Double-buffering keeps a rank from
-# overwriting a buffer peers may still be reading: barrier N+1 is stream-ordered after every peer
-# issued its read of buffer N, so buffer N is free again only at N+2.
+# Keep bf16 output separate from input staging to prevent push/read aliasing.
+# Double-buffer phases are reusable at N+2 after peers complete their reads of phase N.
 _OUT_SYM: dict = {}
 
-# Shared FC2 leaves must never alias routed FC2 leaves even when both are bf16.  A single owner
-# kernel reads both populations after one group-wide barrier; aliasing them would turn that kernel
-# into a read-after-overwrite race.  Keep an independent double-buffered allocation, keyed on group
-# membership rather than world size so two same-sized process groups cannot silently share it.
+# Shared and routed fc2 leaves need separate double buffers, even with identical dtypes.
+# Key by group membership so equal-sized groups cannot alias.
 _SHARED_IN_SYM: dict = {}
 
 
@@ -410,11 +312,8 @@ def _p2p_ok(group) -> bool:
         return False
 
 
-# Wire-stage sink: producer-side staging (see the module docstring). The fc2 leaf-tree kernel asks for
-# a bf16 [P,H] view of the current-phase staging buffer and stores the wire bytes straight into it; the
-# exchange then detects the staged pointer and skips its cast-copy. The group cannot be known at the
-# fc2 call site (the dispatcher owns it), so the sink is refused until the first owner combine records
-# it. Every refusal is fail-open and names itself in _WIRE_REASONS.
+# FC2 may write directly into current-phase staging; pointer equality then skips the exchange copy.
+# Until owner combine records the group, refuse the sink and count the reason.
 _WIRE_ENV = "ISOEXEC_MOE_OC_WIRE_STAGE"
 
 # ``None`` is a VALID group -- torch.distributed's default process group -- so it cannot serve as the
@@ -477,27 +376,10 @@ def _wire_refuse(reason: str, detail: str = ""):
 
 
 def owner_wire_sink(P: int, H: int, device):
-    """A bf16 [P,H] view of the current-phase symmetric staging buffer, or None to use the fp32 path.
-
-    ``None`` is always safe: the exchange's pointer compare simply misses and the copy runs. Refuses
-    under CUDA-graph capture if the pool would have to grow, because a symmetric allocation mid-capture
-    hangs rather than erroring. Every refusal is named in ``wire_stage_counts()['refused_by_reason']``.
-
-    Pool sharing: the bf16 _SymInPool is keyed (device, world, wire dtype), so another sym_partial user
-    could share it. A caller that staged into this pool between fc2 and the combine WITHOUT reducing
-    would be silently wrong -- it would overwrite the wire bytes AND leave the phase matching, so the
-    exchange's pointer compare would hit. No such path exists: the only op between fc2 and the combine
-    is ``moe.shared_expert``, and at the owner placement its cross-rank tree is DEFERRED
-    (``make_row_parallel_partial``) while its producer staging is ``_SHARED_IN_SYM`` -- a separate
-    registry and a separate allocation, kept non-aliasing on purpose (see above). Every other user of
-    this pool (pik's row-parallel sites, and the reference path's deferred routed/shared trees) both
-    stages and REDUCES, which flips, so it cannot interleave. Any new sym_partial caller must re-check
-    this.
-
-    Pool growth is a collective while the grant decision is rank-local, but disagreement cannot
-    deadlock: a granting rank grows the pool in the sink and a refusing rank grows the same pool at its
-    exchange's ``_stage`` moments later, and neither needs the other in between.
-    """
+    """Return a bf16 [P,H] view of current-phase symmetric staging, or None for the copy path.
+    Refuse capture-time pool growth; eager grants and refusals rendezvous at the sink or subsequent _stage.
+    Shared-expert staging uses a separate allocation so nothing overwrites routed bytes before combine;
+    new sym_partial callers must preserve this lifetime and phase contract."""
     if not (wire_stage_enabled() and owner_combine_enabled()):
         return None
     group, dev = _WIRE_GROUP["group"], _WIRE_GROUP["device"]
@@ -508,8 +390,8 @@ def owner_wire_sink(P: int, H: int, device):
     if not _p2p_ok(group):
         return _wire_refuse("no_symm_p2p")
     try:
-        from ....ops.collectives.pik_tp_invariant import get_plan
-        from .moe_batch_invariant import _pik_bf16_wire_enabled
+        from isoexec.ops.collectives.pik_tp_invariant import get_plan
+        from isoexec.ops.moe.moe_sm90.moe_batch_invariant import _pik_bf16_wire_enabled
 
         if not _pik_bf16_wire_enabled():
             return _wire_refuse("bf16_wire_off")
@@ -545,11 +427,8 @@ def owner_wire_sink(P: int, H: int, device):
     return v
 
 
-# Flag pool for the in-kernel barrier: pik's ``_FlagPool`` object, reused as-is, but NOT pik's
-# registry. ``pik.allreduce._flag_pool`` keys on (device, world_size), which would (a) give a
-# same-sized but different-membership group a pool rendezvoused against the wrong peers -- this path
-# runs on ``tp_ep_group``, which only happens to equal the TP group at EP=1 -- and (b) let the two
-# paths' very different block counts thrash each other's NB.
+# Reuse pik's flag-pool implementation in a separate registry keyed by group membership.
+# Sharing by world size would rendezvous with wrong peers or thrash incompatible block counts.
 _OC_FLAGS: dict = {}
 _OC_FLAG_KEEP: list = []
 
@@ -578,13 +457,8 @@ def _oc_flag_pool(nb: int, device, group):
     return pool
 
 
-# Fused-path enablement, mirroring ``pik.allreduce``'s admission machinery. RANK UNIFORMITY IS A
-# CORRECTNESS REQUIREMENT: the unfused path's barriers are separate symm-mem rendezvous kernels while
-# the fused path's live inside the push kernel on a different flag buffer, so two ranks disagreeing
-# about which they run HANG rather than run slowly -- one parked at a barrier no peer will reach, the
-# other spinning on a flag no peer will publish. Every input to the decision is therefore either
-# group-wide by construction (world, T, H, k, wire, BLOCK) or made group-wide by a collective: the env
-# flag via ``_oc_group_on`` and each per-shape verdict via ``_agree``.
+# Fused and unfused paths use different barriers, so rank disagreement deadlocks.
+# Geometry is group-wide; _oc_group_on and _agree make enablement and admission group-wide too.
 _FUSED_ENV = "ISOEXEC_PIK_FUSED_OWNER_COMBINE"
 
 
@@ -686,20 +560,9 @@ def _oc_reject(key, reason: str, detail: str = "") -> None:
 
 
 def _oc_admit(key, ex, group, device) -> bool:
-    """Prove the fused exchange bitwise-equal to the reference, at this geometry, on these operands.
-
-    Runs both paths back to back on the live staged partial, reference first. Each exchange flips both
-    double-buffered pools exactly once, so two exchanges leave both pools on the phase they started on
-    and the caller's real call runs afterwards as if admission had not happened.
-
-    The compare is an int16 bit-pattern compare on the bf16 result, not allclose: a reassociated tree
-    is usually still allclose.
-
-    The verdict is AGREED, not decided locally -- the local answer is AND-ed across the group, so a
-    single dissenting rank puts the whole group on the reference path. Every exit goes through
-    ``_agree``, including the exception path, so a rank whose kernel failed to launch still takes part
-    in the collective its peers are running.
-    """
+    """Require live bitwise equality between fused and reference exchange with group-wide agreement.
+    Two back-to-back exchanges restore both double-buffer phases; every exit, including exceptions,
+    participates in _agree so ranks cannot choose different barrier paths."""
     _ensure_canonical_pik()
     from pik.allreduce import _agree  # type: ignore
 
@@ -851,28 +714,10 @@ class _Exchange:
         return self._finish(pool, opool, out_sym)
 
     def fused(self):
-        """The same exchange as ONE launch: the two barriers are the kernel's prologue and epilogue.
-
-        The double-buffer safety argument still holds with the leading barrier at the front of the
-        kernel rather than behind it:
-
-          INPUT pool. Rank R's ``copy_`` for call N+1 writes buffer (N+1)%2 and is stream-ordered after
-          R's call-N kernel. That kernel cleared its leading wait, so every peer had arrived at call N,
-          hence retired its call-(N-1) kernel and its reads of buffer (N-1)%2 == (N+1)%2. The buffer R
-          is about to overwrite is one nobody is reading -- the N+2 rule ``_SymPool`` states.
-
-          OUTPUT pool. R's call-N+2 kernel pushes into peers' out buffer phase N%2 only after its
-          leading wait clears, which requires every peer to have retired its N+1 kernel and therefore
-          completed its call-N copy-out of that phase.
-
-          TRAILING. R's kernel retires only once all its blocks passed the trailing wait, and block b
-          passes only after every peer's block b published region 1, which a peer does after
-          ``tl.debug_barrier()`` following its stores. So every peer push into R's out buffer has
-          landed, and is visible through the release/acquire sys-scope pair, before R's copy-out.
-
-        Nothing here touches a value: the stores are to the same addresses, each output element is
-        written by exactly one (rank, block) pair, and the arithmetic is the same ``_oc_core`` string.
-        """
+        """Run the shared owner arithmetic with leading and trailing barriers inside one kernel.
+        The leading wait makes input/output phase N reusable at N+2 after peer reads/copy-outs complete.
+        The trailing release/acquire wait follows every peer block's stores and debug barrier,
+        so copy-out observes all pushes; each output has one writer."""
         import triton
 
         nhb = triton.cdiv(self.H, self.block)
@@ -996,12 +841,7 @@ class _SharedExchange:
         return result
 
 
-# Grid crossover for the in-kernel barrier. That barrier publishes to every peer ONCE PER BLOCK, so a
-# rank issues grid*world remote atomics per region where the device-wide symm-mem barrier issues
-# world. Its cost is therefore roughly linear in the grid and flat in payload, while the device-wide
-# barrier pair it replaces does not grow with the grid at all. Fusion only pays at a very small grid;
-# the gate below defaults to 8 blocks. This is a REFUSAL, not a tuning knob -- no production decode
-# geometry is near it, so the flag is safe to set on and simply will not engage, saying so in the log.
+# Fused barriers issue grid*world remote atomics, so admit only small grids (default at most 8 blocks).
 _MAX_BLOCKS_ENV = "ISOEXEC_PIK_FUSED_OWNER_MAX_BLOCKS"
 
 
@@ -1379,13 +1219,8 @@ def _shared_owner_dispatch(
 
     if verdict is None:
         if shared_owner_memory_profile_active():
-            # vLLM's profile forward is immediately followed by CUDA-graph memory estimation, and
-            # neither phase may validate: the eager profile pass provisions the maximum pools and
-            # capture may only reuse them, never perform a host-visible agreement or compare.
-            #
-            # Evaluate the reference BEFORE provisioning. Its NCCL transport has temporary
-            # gather/reduce buffers, and allocating candidate pools first would make those transients
-            # overlap the persistent candidate floor -- the artificial peak this scope exists to remove.
+            # Profile provisions pools; graph capture only reuses them and cannot perform host-visible admission.
+            # Run the reference before provisioning so NCCL transients do not overlap the persistent candidate pool.
             ref = _shared_owner_reference(
                 routed_partial,
                 shared_partial,
@@ -1529,18 +1364,18 @@ def _build_rows(sorted_indices, T, k, rows=None):
     directly -- the identical permutation, minus the int64 materialization the general path converts
     away afterwards -- and falls back to the int64 path whenever the kernel declines.
     """
-    from .moe_fused_permute import validate_combine_rows
+    from isoexec.ops.moe.moe_sm90.moe_fused_permute import validate_combine_rows
 
     rows = validate_combine_rows(rows, sorted_indices, T)
     if rows is not None:
         return rows
     if _rows32_enabled():
-        from .moe_combine_rows_kernel import stable_combine_rows
+        from isoexec.ops.moe.moe_sm90.moe_combine_rows_kernel import stable_combine_rows
 
         rows = stable_combine_rows(sorted_indices, T, dtype=torch.int32)
         if rows is not None:
             return rows
-    from .moe_combine_rows_kernel import stable_argsort_order
+    from isoexec.ops.moe.moe_sm90.moe_combine_rows_kernel import stable_argsort_order
 
     order = stable_argsort_order(sorted_indices, T)
     return order.view(T, k)
@@ -1559,8 +1394,8 @@ def _wire_bf16(partial, group) -> bool:
     """
     if partial.dtype == torch.bfloat16:
         return True
-    from ....ops.collectives.pik_tp_invariant import get_plan
-    from .moe_batch_invariant import _bf16_wire, _pik_bf16_wire_enabled
+    from isoexec.ops.collectives.pik_tp_invariant import get_plan
+    from isoexec.ops.moe.moe_sm90.moe_batch_invariant import _bf16_wire, _pik_bf16_wire_enabled
 
     if not (
         _pik_bf16_wire_enabled()
@@ -1574,39 +1409,17 @@ def _wire_bf16(partial, group) -> bool:
     return _bf16_wire["ok"]
 
 
-# ======================================================================================================
-# THE UNIFIED HOST'S OWNER COMBINE -- the engine table's `moe.combine` binding
-# ======================================================================================================
-#
-# What the eager composition computes at TP>1 today, per token t, on every rank (schema 3):
-#
-#   routed_fp32[t] = SUM_{j<k, ascending expert} tree_ETP( rows_r[ rows[t,j] ] )   seeded by the j=0 term
-#                    (make_expert_reduce: pik tree over the fp32 [P,H] partial; combine_fixed_order:
-#                     _combine_topk_kernel, fp32 accumulate, NO round)
-#   shared_bf16[t] = bf16( bf16( tree_ETP( shared_leaf_r[t] ) ) * gate_bf16[t] )
-#                    (row_parallel_linear's bf16 root; shared_expert_megatron's `y * sigmoid(logits)`)
-#   out_fp32[t]    = routed_fp32[t] + fp32(shared_bf16[t])          (combine_fixed_order's `out + shared`)
-#   h'[t]          = h[t] + bf16(out_fp32[t])                        (residual_add_megatron's `.to(h.dtype)`)
-#
-# and what the unified owner kernel computes for the tokens THIS rank owns, reading every peer's
-# leaves over NVLink: the same expression with the seam's bf16 round folded into the store. Only two
-# things move -- which rank evaluates a token's trees (a `world`-fold redundancy removed) and the
-# transport (one symmetric-memory push, no [P,H] all-reduce, no separate shared all-reduce). Nothing
-# in the expression moves, and the admission below refuses to believe that until it has compared the
-# bit patterns of both compositions on live operands at each geometry, group-wide.
+# Unified owner composition, per token:
+#   routed = ascending-expert fp32 sum of ETP roots, seeded by the first term
+#   shared = bf16(bf16(ETP tree(shared leaves)) * gate_bf16)
+#   result = bf16(routed + fp32(shared))
+# The owner folds the residual-boundary cast into its store; live group-wide admission checks these bits.
 
 
 def _unified_owner_core(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool) -> str:
-    """Float-touching body of the unified host's owner push (see the block comment above).
-
-    Pinned, and read back by ``tests/test_owner_combine_unified_cpu.py``: the k-sum is SEEDED by its
-    first term (``if j == 0: routed_acc = rt0`` -- a pure copy, as ``_combine_topk_kernel`` and
-    ``_fixed_order_combine`` seed theirs; ``0.0 + -0.0`` would flip a signed zero), the routed sum is
-    never rounded before the final add, the shared branch keeps ``row_parallel_linear``'s bf16 root
-    round and the bf16 gate product, and there is exactly ONE bf16 round of the sum, at the store.
-    Owner slots past ``T`` (world padding) read row 0 of the routed peers and token ``T-1`` of the
-    shared peers -- in-bounds reads whose results are dropped by the ``[:T]`` copy-out.
-    """
+    """Generate unified owner arithmetic: seed routed fp32 sum from its first term, preserving signed zero.
+    Keep the shared bf16 root and gate-product rounds, then narrow their sum once at the store.
+    Padded owner slots read safe rows and are discarded by [:T] copy-out."""
     stores = "".join(f"    tl.store(out{i} + goff, result, mask=hmask)\n" for i in range(world))
     routed_tree = _named_tree_src(world, routed_bf16, inp="rin", tmp="rt", base="rbase", indent="        ")
     src = f"""    t = tl.program_id(0)
@@ -1866,7 +1679,7 @@ def _engine_reject(key, reason: str) -> None:
 def _engine_reference(routed, shared, eager_fn):
     """The current composition, from the deferred pieces: the expert region's own tree on the rows,
     the shared expert's own tree + gate, then the eager combine. fp32 ``[T,H]``."""
-    from ....common.moe.layer import ExpertOutputs
+    from isoexec.ops.moe.carriers import ExpertOutputs
 
     red = ExpertOutputs(
         rows=routed.reduce(routed.rows),
@@ -1935,7 +1748,7 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
     the int16 bit patterns of ``bf16(reference)`` and the candidate, on PRIVATE CLONES of both partials
     so that neither path's staging can alias the other's symmetric buffer mid-compare. The verdict is
     ``_agree``d: one dissenting rank puts the whole group on the reference path for that geometry."""
-    from ....common.moe.layer import ExpertOutputs, SharedExpertPartial
+    from isoexec.ops.moe.carriers import ExpertOutputs, SharedExpertPartial
 
     _ENGINE_COUNTS["calls"] += 1
     T, k = routed.routing.indices.shape
@@ -2053,16 +1866,9 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
 
 
 def engine_combine_owner(eager_fn):
-    """``moe.combine`` for the engine table: the eager ``combine_fixed_order`` with the owner combine in
-    front of it, engaged only where ``shard()`` wired the seam.
-
-    ``eager_fn`` is ``base["moe.combine"].fn``. The keyword-only ``owner_group`` is the seam
-    ``runtimes/parallel.sharded_op_table`` fills at ETP>1 / EP=1 -- and its PRESENCE on this callable
-    is what tells ``shard()`` to defer both fc2 trees to the combine (``combine_owns_reductions``).
-    At TP=1, or in any table the placement did not wire, the pieces arrive already reduced and this is
-    ``eager_fn`` exactly. Half a seam -- a group without deferred pieces, or deferred pieces without a
-    group -- is refused, never guessed at: it would mean reducing twice or not at all."""
-    from ....common.moe.layer import SharedExpertPartial
+    """Wrap eager combination with the engine owner path when owner_group and deferred pieces are supplied.
+    Without owner wiring, run eager_fn; refuse a group without deferred pieces or deferred pieces without a group."""
+    from isoexec.ops.moe.carriers import SharedExpertPartial
 
     def combine(routed, shared, *, owner_group=None):
         deferred = routed.layout == "permuted_partial"
@@ -2073,7 +1879,7 @@ def engine_combine_owner(eager_fn):
             raise RuntimeError(
                 "[ISOEXEC-MOE] owner combine was handed half a seam: "
                 f"owner_group={'set' if owner_group is not None else 'None'}, routed.layout={routed.layout!r}, "
-                f"shared={type(shared).__name__}. runtimes/parallel.sharded_op_table wires the group, the deferred "
+                f"shared={type(shared).__name__}. nn.MoE placement wires the group, the deferred "
                 "expert rows and the deferred shared expert together; refusing rather than reducing twice or never"
             )
         return _engine_owner_dispatch(routed, shared, owner_group, eager_fn)

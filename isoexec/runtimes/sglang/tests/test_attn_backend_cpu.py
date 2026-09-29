@@ -1,18 +1,5 @@
-"""L0 (CPU): the registered ``isoexec`` attention backend --- registration, the allow-lists, the hooks.
-
-M7-S1. Three claims, none of which needs a GPU:
-
-1. **Registration is a function call, not an import.** SGLang's model registry imports EVERY module of
-   this package looking for ``EntryClass``; a module-scope ``@register_attention_backend`` would need
-   ``sglang`` at import time, inside that import loop, and would break A20 for the whole package.
-2. **The three allow-lists.** ``ServerArgs`` resolution raises for an ``attention_backend`` outside
-   ``DETERMINISTIC_ATTENTION_BACKEND_CHOICES`` and *silently turns the radix cache off* for one outside
-   ``RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND``. The second failure mode is the dangerous one:
-   it is a warning, not an error, so a missing entry would look like a working deployment with prefix
-   caching quietly disabled.
-3. **The mirrored tuple in ``install.py`` matches the live list.** The refusal is written against a
-   frozen copy so it is CPU-testable without sglang; if upstream's list and ours drift, the refusal is
-   answering a question about a world that no longer exists.
+"""Check explicit backend registration, deterministic allowlists and compatibility with the
+installed SGLang hook API.
 """
 
 from __future__ import annotations
@@ -76,7 +63,7 @@ def test_the_three_choice_lists_admit_the_backend_after_install():
         "a backend outside this list gets disable_radix_cache=True forced on with only a warning -- "
         "S8's radix admission would silently do nothing"
     )
-    # NOT extended: the chunked-PREFIX cache reads a KV layout this backend does not implement.
+    # not extended: the chunked-PREFIX cache reads a KV layout this backend does not implement.
     assert AB.BACKEND_NAME not in sa_mod.CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS
 
 
@@ -96,7 +83,7 @@ def test_the_mirrored_deterministic_list_matches_upstreams():
 
 def test_the_backend_implements_the_hooks_the_pinned_abc_declares():
     """The audit named ``init_forward_metadata_capture_cuda_graph`` /
-    ``init_forward_metadata_replay_cuda_graph``. At the PINNED checkout those are gone from the ABC --
+    ``init_forward_metadata_replay_cuda_graph``. At the pinned checkout those are gone from the ABC --
     its own docstring says out-of-tree backends "must migrate to
     ``init_forward_metadata_out_graph(fb, in_capture)``" -- so the class implements the pair that
     replaced them. This test is the record of that divergence."""
@@ -136,7 +123,7 @@ def test_get_cuda_graph_seq_len_fill_value_is_one_not_zero():
 
 def test_find_host_refuses_a_model_that_is_not_ours():
     pytest.importorskip("sglang")
-    from isoexec.runtimes.sglang.bindings import BindingError
+    from isoexec.runtimes.engine_ops import BindingError
 
     with pytest.raises(BindingError, match="serves the unified model only"):
         AB.find_host(object())

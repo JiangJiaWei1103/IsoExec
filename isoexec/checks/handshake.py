@@ -6,15 +6,16 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Mapping
 
-from . import Refusal
-from .toolchain import check_toolchain
-from .topology import Topology
-from .weights import is_newer
+from isoexec.checks import Refusal
+from isoexec.checks.toolchain import check_toolchain
+from isoexec.checks.topology import Topology
+from isoexec.checks.weights import is_newer
 
-SCHEMA_VERSION = "4"
+# Version 7 compares site-specific, versioned bindings and complete pipeline coverage.
+SCHEMA_VERSION = "7"
 
-#: The attribute :func:`attach` writes. One name, so a host that forgot to attach fails loudly at
-#: the handshake rather than handshaking with defaults.
+# The attribute :func:`attach` writes. One name, so a host that forgot to attach fails loudly at
+# the handshake rather than handshaking with defaults.
 STATE_ATTR = "_isoexec_checks"
 
 
@@ -32,20 +33,23 @@ class CheckState:
     precision: dict = field(default_factory=dict)
     weights: str | None = None
     weight_version: str = "0"
-    #: Record install-time counters so probes cannot count as real model engagement.
+    # Record install-time counters so probes cannot count as real model engagement.
     engagement_floor: dict = field(default_factory=dict)
-    #: The receipt of the last engagement check, so a gate can print what it judged.
+    # The receipt of the last engagement check, so a gate can print what it judged.
     engagement: dict = field(default_factory=dict)
-    #: ``{op_id: 12 hex}`` of the execution view, so a digest mismatch can NAME its ops.
+    # Whole-model numerical and precision breakdowns, including every PP stage.
     per_op: dict = field(default_factory=dict)
-    #: Check engagement only for operators this model configuration can actually reach.
+    per_op_precision: dict = field(default_factory=dict)
+    per_site: dict = field(default_factory=dict)
+    # Check engagement only for operators this model configuration can actually reach.
     reached: frozenset = frozenset()
-    #: Host-owned live capture census, read only when a receipt is requested.
+    # Host-owned live capture census, read only when a receipt is requested.
     capture_facts: Callable[[], dict] | None = None
     peer_handshake: dict = field(default_factory=dict)
+    coverage: dict = field(default_factory=dict)
 
 
-#: Keep the installed model accessible to receiver callbacks in the same worker.
+# Keep the installed model accessible to receiver callbacks in the same worker.
 _PROCESS_MODEL: list = []
 
 
@@ -62,13 +66,74 @@ def process_model() -> Any:
     return _PROCESS_MODEL[0] if _PROCESS_MODEL else None
 
 
+def _complete_execution(model, config, records, precision, placement, topology):
+    """Collect every PP stage before producing a whole-model execution digest.
+
+    Only records (plain data) cross the communicator. Local engagement remains
+    local; a remote stage's counters cannot witness this rank's execution.
+    """
+    from isoexec.checks.execution import _digest
+    from isoexec.nn.inspect import verify_placed
+
+    local = {
+        "rank": 0,
+        "config": config.digest,
+        "sites": sorted(verify_placed(model)),
+        "records": records,
+        "precision": dict(precision),
+    }
+    parts = [local]
+    if topology.pp > 1:
+        import torch.distributed as dist
+
+        axis = getattr(placement, "pp", None)
+        if axis is None or axis.group is None or axis.size != topology.pp:
+            raise Refusal("digests.execution.coverage: pipeline execution requires the live PP process group")
+        if (
+            not dist.is_initialized()
+            or dist.get_world_size(axis.group) != axis.size
+            or dist.get_rank(axis.group) != axis.rank
+        ):
+            raise Refusal("digests.execution.coverage: PP process-group size/rank disagrees with placement")
+        local["rank"] = axis.rank
+        parts = [None] * axis.size
+        dist.all_gather_object(parts, local, group=axis.group)
+        if sorted(part["rank"] for part in parts) != list(range(axis.size)):
+            raise Refusal("digests.execution.coverage: pipeline census did not include every stage exactly once")
+    sites = set()
+    complete_records = []
+    complete_precision = {}
+    for part in parts:
+        if part["config"] != config.digest:
+            raise Refusal("digests.execution.coverage: pipeline stages describe different model configurations")
+        repeated = sites.intersection(part["sites"])
+        if repeated:
+            raise Refusal(
+                f"digests.execution.coverage: component sites occur on multiple pipeline stages: {sorted(repeated)}"
+            )
+        sites.update(part["sites"])
+        complete_records.extend(part["records"])
+        for op, value in part["precision"].items():
+            if op in complete_precision and complete_precision[op] != value:
+                raise Refusal(f"digests.execution.coverage: pipeline stages disagree about precision for {op}")
+            complete_precision[op] = value
+    expected = set(config.execution_sites)
+    if sites != expected:
+        raise Refusal(
+            f"digests.execution.coverage: component sites differ from the pre-placement model "
+            f"(missing={sorted(expected - sites)}, unexpected={sorted(sites - expected)})"
+        )
+    coverage = {"complete": True, "stages": topology.pp, "sites": len(sites), "digest": _digest(sorted(sites))}
+    return complete_records, complete_precision, coverage
+
+
 def state_for(
     *,
     host: str,
-    cfg: Any,
-    table: Any,
     precision: Mapping[str, Any],
     scoring: str,
+    model: Any = None,
+    config: Any = None,
     score_temperature: float = 1.0,
     registry: Any = None,
     placement: Any = None,
@@ -81,17 +146,32 @@ def state_for(
     qualifying_topology: bool = False,
     reached: "Collection[str] | None" = None,
 ) -> CheckState:
-    """Describe the process after validating its local execution settings."""
-    from ..core.registry_build import build_registry
-    from .config import config_digest
-    from .execution import check_pins, execution_digest, per_op_digests
-    from .toolchain import toolchain_fingerprint
-    from .topology import check_topology, resolved_topology
+    """Validate actual bindings and record complete model execution before admission."""
+    from isoexec.core.registry_build import build_registry
+    from isoexec.checks.execution import (
+        check_inputs,
+        execution_digest,
+        per_op_digests,
+        per_op_precision_digests,
+        per_site_digests,
+    )
+    from isoexec.checks.toolchain import toolchain_fingerprint
+    from isoexec.checks.topology import check_topology, execution_topology
 
     registry = build_registry() if registry is None else registry
-    check_pins(table, registry)
+    from isoexec.checks.config import ConfigSnapshot
+    from isoexec.checks.execution import records_from_tree
+    from isoexec.checks.toolchain import require_native_rmsnorm_toolchain
+
+    if model is None:
+        raise Refusal("state_for.model: a placed model is required")
+    if not isinstance(config, ConfigSnapshot):
+        raise Refusal("state_for.config: supply the ConfigSnapshot taken before placement")
+    records = records_from_tree(model)
+    check_inputs(records, registry)
+    require_native_rmsnorm_toolchain(records)
     topology = check_topology(
-        resolved_topology(
+        execution_topology(
             host,
             arch=arch,
             placement=placement,
@@ -101,13 +181,15 @@ def state_for(
         ),
         qualifying=qualifying_topology,
     )
-    from ..schema import region_ids_used
-    from .engagement import baseline
+    complete_records, complete_precision, coverage = _complete_execution(
+        model, config, records, precision, placement, topology
+    )
+    from isoexec.checks.engagement import baseline
 
-    return CheckState(
+    state = CheckState(
         host=host,
-        config=config_digest(cfg),
-        execution=execution_digest(table, precision, registry),
+        config=config.digest,
+        execution=execution_digest(complete_records, complete_precision, registry),
         toolchain=toolchain_fingerprint(host=host, server_args=server_args, nccl_channels=nccl_channels),
         topology=topology,
         scoring=scoring,
@@ -116,11 +198,21 @@ def state_for(
             "variant": precision_variant,
             "gemm_impl": sorted({fp.gemm_impl for fp in precision.values()}),
         },
-        per_op=per_op_digests(table, registry),
-        engagement_floor=baseline(table),
+        per_op=per_op_digests(complete_records, registry),
+        per_op_precision=per_op_precision_digests(complete_precision),
+        per_site=per_site_digests(complete_records, registry),
+        engagement_floor=baseline(records),
         # Check only the operators reachable from this pipeline stage.
-        reached=frozenset(region_ids_used(cfg)) if reached is None else frozenset(reached),
+        reached=frozenset(record.op for record in records) if reached is None else frozenset(reached),
+        coverage=coverage,
     )
+    from isoexec.nn.component import Component
+    from isoexec.nn.inspect import executed_modules
+
+    for _, component in executed_modules(model):
+        if isinstance(component, Component):
+            component.slots.freeze()
+    return state
 
 
 def state_of(model: Any) -> CheckState:
@@ -134,9 +226,12 @@ def state_of(model: Any) -> CheckState:
     return state
 
 
-def check_engagement(model: Any, table: Any, *, side: str, scores_requested: bool = True) -> dict:
-    """Verify kernel engagement after the first real forward and retain the result."""
-    from .engagement import check_engagement as _check
+def check_engagement(model: Any, source: Any, *, side: str, scores_requested: bool = True) -> dict:
+    """Verify kernel engagement after the first real forward and retain the result.
+
+    ``source`` is the local record list read from the placed component tree.
+    """
+    from isoexec.checks.engagement import check_engagement as _check
 
     state = state_of(model)
     reached = state.reached
@@ -145,7 +240,7 @@ def check_engagement(model: Any, table: Any, *, side: str, scores_requested: boo
         # Its first scored request must run this check again with the full set.
         reached = set(reached) - {"logprobs.log_softmax"}
     state.engagement = _check(
-        table,
+        source,
         side=side,
         since=state.engagement_floor,
         degrees={k: v for k, v in state.topology.as_dict().items() if isinstance(v, int)},
@@ -173,11 +268,17 @@ def handshake(model: Any) -> dict:
     state = state_of(model)
     if not math.isfinite(state.score_temperature) or state.score_temperature <= 0:
         raise Refusal("score_temperature: must be finite and positive")
-    scoring_digest = hashlib.sha256(json.dumps(
-        {"owner": state.scoring, "temperature": float(state.score_temperature),
-         "temperature_policy": TEMPERATURE_FUSION_POLICY},
-        sort_keys=True, separators=(",", ":"),
-    ).encode()).hexdigest()
+    scoring_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "owner": state.scoring,
+                "temperature": float(state.score_temperature),
+                "temperature_policy": TEMPERATURE_FUSION_POLICY,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
     message = {
         "schema_version": SCHEMA_VERSION,
         "digests": {
@@ -187,6 +288,9 @@ def handshake(model: Any) -> dict:
             "weights": state.weights,
         },
         "per_op": dict(state.per_op),
+        "per_op_precision": dict(state.per_op_precision),
+        "per_site": dict(state.per_site),
+        "coverage": dict(state.coverage),
         "toolchain": dict(state.toolchain),
         "topology": state.topology.as_dict(),
         "scoring": state.scoring,
@@ -210,6 +314,41 @@ def _peer_field(peer: Mapping[str, Any], *path: str) -> Any:
     return node
 
 
+def _execution_detail(ours: Mapping[str, Any], peer: Mapping[str, Any]) -> str:
+    """The two-sentence diagnosis that rides beside every execution refusal: which ops, and where."""
+    from isoexec.checks.execution import diff_per_op, diff_per_site
+
+    return "; ".join(
+        (
+            diff_per_op(dict(ours.get("per_op") or {}), dict(peer.get("per_op") or {})),
+            diff_per_site(dict(ours.get("per_site") or {}), dict(peer.get("per_site") or {})),
+        )
+    )
+
+
+def _check_execution(ours: Mapping[str, Any], peer: Mapping[str, Any]) -> dict:
+    """Compare complete execution; a missing op never selects a weaker rule."""
+    detail = _execution_detail(ours, peer)
+    for message in (ours, peer):
+        pp = _peer_field(message, "topology", "pp")
+        if pp > 1:
+            coverage = _peer_field(message, "coverage")
+            if coverage.get("complete") is not True or coverage.get("stages") != pp:
+                raise Refusal("digests.execution.coverage: pipeline message lacks a complete stage census")
+    for key in ("per_op", "per_op_precision", "per_site"):
+        mine, theirs = dict(ours[key]), dict(_peer_field(peer, key) or {})
+        if mine != theirs:
+            raise Refusal(f"digests.execution.{key}: complete model coverage or numerical identity differs -- {detail}")
+    mine, theirs = ours["digests"]["execution"], _peer_field(peer, "digests", "execution")
+    if mine != theirs:
+        raise Refusal(f"digests.execution: local={mine} peer={theirs} -- {detail}")
+    return {
+        "rule": "whole",
+        "per_op": {"compared": len(ours["per_op"]), "here_only": [], "peer_only": []},
+        "precision": {"compared": len(ours["per_op_precision"]), "here_only": [], "peer_only": []},
+    }
+
+
 def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
     """Verify a peer record and raise Refusal on the first mismatch."""
     if peer is None:
@@ -222,17 +361,12 @@ def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
     peer_schema = _peer_field(peer, "schema_version")
     if peer_schema != ours["schema_version"]:
         raise Refusal(f"schema_version: local={ours['schema_version']!r} peer={peer_schema!r}")
-    for name in ("config", "execution"):
-        theirs = _peer_field(peer, "digests", name)
-        mine = ours["digests"][name]
-        if mine == theirs:
-            continue
-        detail = ""
-        if name == "execution":
-            from .execution import diff_per_op
-
-            detail = " -- " + diff_per_op(ours.get("per_op") or {}, dict(peer.get("per_op") or {}))
-        raise Refusal(f"digests.{name}: local={mine} peer={theirs}{detail}")
+    peer_config = _peer_field(peer, "digests", "config")
+    if ours["digests"]["config"] != peer_config:
+        # Never an intersection: a pipeline stage holds a subset of the ROWS and the whole of the
+        # model's identity, because the config document is snapshotted before any slicing.
+        raise Refusal(f"digests.config: local={ours['digests']['config']} peer={peer_config}")
+    execution = _check_execution(ours, peer)
     check_toolchain(ours["toolchain"], _peer_field(peer, "toolchain"))
     peer_scoring = _peer_field(peer, "scoring")
     if peer_scoring != ours["scoring"]:
@@ -252,6 +386,7 @@ def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
     return {
         "peer_topology": _peer_field(peer, "topology"),
         "digests": dict(ours["digests"]),
+        "execution": execution,
         "scoring": ours["scoring"],
         "weight_version": mine_version,
     }
@@ -260,12 +395,14 @@ def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
 def compare(local: Any, peer: Any) -> dict:
     """Compare both models in both directions, including their weight versions."""
     local_msg, peer_msg = handshake(local), handshake(peer)
-    check(local, peer_msg)
-    check(peer, local_msg)
+    here = check(local, peer_msg)
+    there = check(peer, local_msg)
     local_state, peer_state = state_of(local), state_of(peer)
     return {
         "PASS": True,
         "hosts": [local_state.host, peer_state.host],
+        # Record the comparison rule and uncovered operations for each direction.
+        "execution": [here["execution"], there["execution"]],
         "digests": {
             "config": local_msg["digests"]["config"],
             "execution": local_msg["digests"]["execution"],

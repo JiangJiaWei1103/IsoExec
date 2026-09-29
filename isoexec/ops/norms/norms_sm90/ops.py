@@ -1,24 +1,14 @@
-"""SM90 norm family, recipe version 1 (README.md "Numerical contract").
-
-Each function is one call into the C++ extension: argument normalization, allocation and (when a
-gradient is required) the C++ ``torch::autograd::Function`` all live there, so eager host overhead is
-one pybind frame. Nothing synchronizes with the device; every entry point is CUDA-graph capturable.
-
-* ``rms_norm(x, w, eps, zero_centered)``          ``y = x * rstd * g``, ``g = w`` or ``1 + w``.
-* ``add_rms_norm(x, residual, w, eps, zc)``       ``h = rnd_bf16(x + residual)``; returns ``(norm(h), h)``.
-* ``gated_rms_norm(x, z, w, eps, zc)``            GatedDeltaNet output norm, ``x, z: [T, hv, N]`` ->
-                                                  ``[T, hv*N]``; ``w=None`` drops the weight.
-
-Operands are bfloat16 CUDA tensors with a unit stride on the normalized dimension (other strides are
-free; misaligned or strided rows are copied); weights are bfloat16 or float32. Supported widths
-(recipe v1): ``N % 256 == 0``, ``N == 128`` and ``N == 384``.
-"""
+"""SM90 norm APIs backed by graph-capturable C++ forward/autograd entry points without device synchronization.
+Operands are bf16 with unit normalized stride, weights bf16/fp32, and supported widths are multiples of 256, 128 or 384.
+Residual-add norm first rounds x+residual to bf16; gated norm accepts [T,hv,N] and returns [T,hv*N]."""
 
 from __future__ import annotations
 
-from ._extension import extension
-
-RECIPE_VERSION = 1
+# The recipe version is DECLARED in spec.py and imported here, never restated. The import runs in
+# this direction because spec.py must stay import-light -- reading op metadata may not load a
+# kernel -- so it cannot import this module, while this module already depends on the package.
+from isoexec.ops.norms.norms_sm90._extension import extension
+from isoexec.ops.norms.norms_sm90.spec import RECIPE_VERSION
 
 
 def supported_width(n: int) -> bool:

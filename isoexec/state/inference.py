@@ -1,8 +1,8 @@
 """Map op IDs to op-owned state inference, pending registry integration."""
 
 from isoexec.ops.attention.state import infer_attention_state_specs, infer_mla_state_specs
-from isoexec.ops.conv.state import infer_conv_state_specs
-from isoexec.ops.gdn.gdn_sm90.state import infer_gdn_state_specs
+from isoexec.ops.gdn.conv_state import infer_conv_state_specs
+from isoexec.ops.gdn.state import infer_gdn_state_specs
 
 # Op registration will supply this mapping when its inference interface is ready.
 STATE_SPECS_BY_OP = {

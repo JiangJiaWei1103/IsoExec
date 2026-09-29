@@ -196,7 +196,6 @@ def gate_routing():
     snap = _snapshot(V)
     stock = V.matmul_persistent
     MC._LOG_ONCE = True  # silence duplicate install banner
-    MC._DISABLED = False
     # install cuBLASLt over pristine stock
     ok = MC.install_mm_cublaslt()
     wrapped = V.matmul_persistent
@@ -290,7 +289,6 @@ def gate_composition():
         _restore(V, snap)
         MT._TILE_LOG_ONCE = True
         MC._LOG_ONCE = True
-        MC._DISABLED = False
         MC._WRAPPER = None
 
     Kg, Ng = 2048, 1  # gate scalar: mm_tiles yes, cublaslt no

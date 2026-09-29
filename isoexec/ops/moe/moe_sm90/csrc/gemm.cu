@@ -542,33 +542,6 @@ void gemm_cuda(const at::Tensor &x, const at::Tensor &w,
   }
 }
 
-// Benchmark-only native baseline: uniform expert populations, direct FP32 C.
-void native_bmm_cuda(const at::Tensor &x, const at::Tensor &w, at::Tensor out) {
-  TORCH_CHECK(x.is_cuda() && w.device() == x.device() &&
-              out.device() == x.device());
-  TORCH_CHECK(x.is_contiguous() && w.is_contiguous() && out.is_contiguous());
-  TORCH_CHECK(x.dim() == 2 && w.dim() == 3 && out.dim() == 2 && w.size(0) > 0);
-  TORCH_CHECK(
-      x.scalar_type() == w.scalar_type() &&
-      (x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16));
-  TORCH_CHECK(out.scalar_type() == at::kFloat && x.size(1) == w.size(2) &&
-              x.size(0) % w.size(0) == 0);
-  TORCH_CHECK(out.size(0) == x.size(0) && out.size(1) == w.size(1));
-  const c10::cuda::CUDAGuard guard(x.device());
-  int e = w.size(0), m = x.size(0) / e, n = w.size(1), k = x.size(1);
-  if (!m || !n)
-    return;
-  float alpha = 1.f, beta = 0.f;
-  auto dtype = x.scalar_type() == at::kHalf ? CUDA_R_16F : CUDA_R_16BF;
-  auto status = cublasGemmStridedBatchedEx(
-      at::cuda::getCurrentCUDABlasHandle(), CUBLAS_OP_T, CUBLAS_OP_N, n, m, k,
-      &alpha, w.data_ptr(), dtype, k, int64_t(n) * k, x.data_ptr(), dtype, k,
-      int64_t(m) * k, &beta, out.data_ptr(), CUDA_R_32F, n, int64_t(m) * n, e,
-      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-  TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS,
-              "cuBLAS baseline failed: ", int(status));
-}
-
 void gathered_fc1_cuda(const at::Tensor &x, const at::Tensor &w,
                        const at::Tensor &tiles, const at::Tensor &total,
                        const at::Tensor &sorted, const at::Tensor &ids,

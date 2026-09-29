@@ -6,7 +6,7 @@ from isoexec.runtimes.sglang.bindings import step_facts
 
 
 def test_native_latent_pool_is_zeroed_once_and_preserves_previous_tokens(monkeypatch):
-    from isoexec.ops.mla import absorbed
+    from isoexec.ops.attention import mla_absorbed as absorbed
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
     monkeypatch.setattr(absorbed, 'absorb_query', lambda q, w: q)
     monkeypatch.setattr(absorbed, 'unabsorb_output', lambda o, w: o)
@@ -51,7 +51,7 @@ def test_native_latent_pool_is_zeroed_once_and_preserves_previous_tokens(monkeyp
     assert binding.calls == 2
     pool.buffer = pool.buffer.clone()
     import pytest
-    from isoexec.runtimes.sglang.bindings import BindingError
+    from isoexec.runtimes.engine_ops import BindingError
     with pytest.raises(BindingError, match='initialized before capture'):
         binding.run_mla(q, rope[:,None], c, rope, None, None, None, 1., layer_ref='lm.layers.0')
 
@@ -60,7 +60,7 @@ def test_native_model_config_allocates_latent_pool_for_wrapper(tmp_path):
     import json
     import pytest
     native = pytest.importorskip('sglang.srt.configs.model_config')
-    from isoexec.models.tests.test_glm4_7_flash import HF
+    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
     from isoexec.models.glm4_7_flash import config_from_hf
     from isoexec.runtimes.sglang.entry import json_model_override_args, _engine_kwargs_for_model
     (tmp_path / 'config.json').write_text(json.dumps(HF))

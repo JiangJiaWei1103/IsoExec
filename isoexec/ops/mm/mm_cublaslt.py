@@ -1,34 +1,7 @@
-"""Pinned-cuBLASLt dense-GEMM provider for the batch-invariant matmul seam.
-
-A signature-moving replacement for the vendored Triton ``matmul_persistent``
-(``ops/mm/mm_batch_invariant.py``, a byte-for-byte copy of vLLM's) on the bf16 dense GEMM shapes
-where a pinned, non-split-K cuBLASLt kernel is both faster and legal. Unlike ``mm_tiles``, which
-re-tiles the same Triton kernel, this is a different kernel and carries no general promise of
-bit-equality -- so the shapes derived from the model census are admitted only after measuring
-bit-equality against Triton per shape, which makes census extension bitwise-neutral. The five
-grandfathered legacy shapes predate that gate and are admitted on the soundness gates alone.
-
-The provider's own contract: M-invariant (the key excludes M), cross-bucket identical, deterministic
-(pinned algo, no split-K), graph-safe (workspace allocated at init), installed in BOTH runtimes or
-not at all. Ineligible calls retain Triton routing; admitted-call errors propagate. The fp32 router
-and the N=1 gate scalar are excluded structurally: legal cuBLASLt is far slower there, and the fp32 router's
-non-invariance under stock cuBLAS is the reason the batch-invariant override exists at all.
-
-Flag: ``ISOEXEC_MM_CUBLASLT=1`` (default off, ``("both",)`` scope). Composes with
-``ISOEXEC_MM_TILES`` in either install order; both wrap the vendored ``matmul_persistent``.
-``install_mm_cublaslt`` installs ``mm_tiles`` first, so the composition is always the one the
-battery certifies as correct (cuBLASLt outermost) rather than the one that silently shadows it.
-
-Rounding schedules recorded on this module's ops (moved verbatim from ``ImplSpec.rounding.documentary``, which
-M6.4 deleted; the registry keeps only the pins a host must set):
-
-``mm:cublaslt_pinned``
-    Holds M-invariance and cross-bucket bit-identity (pin@512 == pin@8192), run-to-run determinism, graph
-    capture == eager, and the same result under every fallthrough routing and either mm_tiles composition order.
-    An init-time self-check per process (M-invariance / cross-bucket / determinism / split-K probe) permanently
-    disables the provider on any failure, so cuBLAS-version drift degrades to no-perf-win, never to a broken
-    gate. Installed via enable_moe_deterministic_ops (the one site both runtimes call).
-"""
+"""Optional pinned, non-split-K cuBLASLt provider for bf16 batch-invariant GEMM, installed on both runtimes.
+Shape admission checks M-invariance, cross-bucket equality, determinism and capture; census-derived shapes
+also require Triton bit equality, while five legacy shapes retain their exemption.
+Workspace is allocated before capture, unsupported calls use the existing provider, and admitted-call errors propagate."""
 
 from __future__ import annotations
 
@@ -41,27 +14,18 @@ import tempfile
 
 import torch
 
-from . import mm_batch_invariant as V
-from . import mm_runtime_seam as seam
+from isoexec.ops.mm import mm_batch_invariant as V
+from isoexec.ops.mm import mm_runtime_seam as seam
 
 _HERE = pathlib.Path(__file__).parent
 _LOG_ONCE = False
-_DISABLED = False  # set permanently True if the init-time self-check fails -> pure fallthrough.
 _WRAPPER = None  # stable identity of OUR installed wrapper (for true idempotency).
 
-# The engagement census (`checks/engagement.py`, check 6). This provider is SELECTED by the op
-# table's `mm` binding and DECLINES ineligible calls: an unadmitted shape or a non-production layout
-# falls through to Triton, which is a different kernel with different bits. Admitted driver errors
-# propagate. The impl id in the table proves the binding and never the execution; `served > 0` is the only
-# evidence the pinned cuBLASLt kernel actually ran, and a one-sided serve is precisely the
-# split-brain composition behind a matching handshake.
+# An implementation ID proves binding, while served > 0 proves execution.
+# Ineligible shapes fall through to Triton; errors from admitted calls propagate.
 _STATS = {"served": 0, "declined": 0}
 
-# The legacy (grandfathered) table: five distinct (K, N) keys from Qwen3-Next, where (512, 2048)
-# covers two sites. This is NOT a census -- several keys are dead on the models actually run (some
-# widths omit a gate; the row-parallel ones never reach aten::mm when pik is installed) -- and a dead
-# key costs one dict miss that never happens, so they stay. These five are admitted on the three
-# soundness gates alone; every other shape must additionally prove bit-equality against Triton.
+# Five legacy (K,N) keys require soundness checks only; derived shapes also require Triton bit equality.
 _LEGACY_CUBLASLT_SHAPES: set[tuple[int, int]] = {
     (2048, 1032),  # GDN in_proj_qkvzba   (N=1032)
     (512, 2048),  # GDN out_proj + attn o_proj  (two sites, one shape)
@@ -76,55 +40,19 @@ _LEGACY_CUBLASLT_SHAPES: set[tuple[int, int]] = {
 _CENSUS_TPS = (1, 2, 4, 8)
 _CENSUS_ETPS = (1, 2, 4, 8)
 
-# Bring-up memory budget for one shape's self-check probe, applied per (K, N) so a shape over budget
-# is dropped with its own measured size in the reason.
-#
-# The budget has to cover the widest shape the censused models issue, because that shape is the
-# `lm_head` -- the ONE site the coverage banner reports UNCOVERED on the 9B, and the one worth
-# +3.97 ms per forward there. Its probe is dominated by the WEIGHT, not by M: at (4096, 248320) the
-# [N, K] operand alone is 1940 MiB, and M cannot be lowered because 1024 is the trainer M-bucket
-# floor and the provider pins a different algo per bucket. `_probe_bytes` at that shape: 3161 MiB
-# modelled, 3951 MiB after `_PROBE_SLACK`, against a measured peak of 3163 MiB -- so the widest
-# census shape sits at 96.5% of this budget. A wider vocabulary or hidden size at TP=1 would need
-# the budget raised with it; `tests/test_mm_cublaslt_budget_cpu.py` is what says so, per shape.
-# 4 GiB admits every census shape of both models at every parallelism in `_CENSUS_TPS` and still
-# refuses one an order of magnitude larger. None of it survives bring-up: the probe frees each stage
-# before the next and `install_mm_cublaslt` returns the blocks to the driver with `empty_cache()`.
-#
-# Deliberately NOT an environment variable: an unregistered ISOEXEC_* read is not forwarded to
-# the Ray actors, so a launcher setting it would move the budget in the driver only -- and a budget
-# that differed between processes would give the two runtimes different shape tables, which is
-# exactly the split-brain the provider's own install guard exists to prevent.
+# Per-shape bring-up budget includes the vocabulary weight and trainer-bucket floor M=1024.
+# The 4 GiB limit covers current censuses; probes release temporary stages before the next.
+# Keep the budget common to both runtimes so admission cannot split by process.
 _PROBE_BUDGET_BYTES = 4 * (1 << 30)
 
-# `_probe_bytes` counts the tensors the probe names; the GEMM providers allocate scratch it cannot
-# see. Measured on H100 over both models' census shapes, the named tensors account for the peak to
-# within 0.1% (3161 MiB modelled vs 3163 measured at the widest, (4096, 248320)), so this is margin
-# for an unnamed allocation rather than a fudge factor covering a wrong model. Verified per shape by
-# `tests/mm_cublaslt_battery_gpu.py`, which fails if a probe's measured peak exceeds the bound.
+# Margin for provider scratch beyond the tensors counted by _probe_bytes; GPU tests check the bound.
 _PROBE_SLACK = 1.25
 
 
 def _probe_bytes(K: int, N: int) -> int:
-    """Peak bytes one self-check probe allocates for ``(K, N)``, in the order the probe runs them.
-
-    Two stages, and ``_self_check_shape`` frees the first before starting the second, so the peak is
-    the larger rather than the sum:
-
-      soundness     [N, K] weight, the decode-bucket output [320, N] plus the determinism check's
-                    two more, the trainer-bucket input and output [m_tr, K] / [m_tr, N], the small
-                    M-invariance inputs, and one int8 comparison mask over [320, N];
-      bit-equality  [N, K] weight, one [m_tr, K] input, the reference and provider outputs
-                    [m_tr, N] each, and one int8 comparison mask over [m_tr, N].
-
-    Operands are bf16 at 2 B/element; ``_bitcmp``'s ``!=`` mask is 1 B/element. `_PROBE_SLACK`
-    covers what a bound written against the source cannot see -- the GEMM providers' own scratch.
-    A pure function of the shape, so it is a CPU test
-    (``tests/test_mm_cublaslt_budget_cpu.py``) rather than a surprise -- and it has to stay honest:
-    an earlier version counted outputs only, omitting the [N, K] weight that dominates a
-    vocabulary-wide head, and so priced (4096, 248320) at 645 MiB against a measured peak of
-    3163 MiB -- a 4.9x under-count of the one shape it most needed to price.
-    """
+    """Bound peak self-check bytes for (K,N), taking the maximum of sequential soundness and bit-equality stages.
+    Include bf16 weights, inputs and live outputs, int8 comparison masks and provider scratch slack;
+    the [N,K] weight dominates wide vocabulary probes."""
     m_tr = _trainer_probe_m(N)
     bf16 = 2
     weight = bf16 * N * K
@@ -216,15 +144,8 @@ def mm_cublaslt_enabled() -> bool:
 
 
 def _bitcmp(a: torch.Tensor, b: torch.Tensor) -> int:
-    """Bit-pattern mismatch count. Compared as integers because ``torch.equal`` on FLOATS is blind
-    to signed zero -- on the integer views it is the exact same question as counting mismatches.
-
-    The count is materialized only when the two actually DIFFER: summing a boolean mask over a
-    vocabulary-wide output promotes it to int64 and costs 2183 MiB at [1024, 248320], where the
-    integer ``torch.equal`` that answers the passing case costs 243 MiB. The passing case is the one
-    that has to fit the probe budget; a mismatch is a bring-up abort where memory is not the
-    constraint.
-    """
+    """Count raw-bit mismatches, distinguishing signed zero.
+    Use integer torch.equal first to avoid allocating an int64-promoted count mask on the passing path."""
     va = a.view(torch.int16) if a.dtype == torch.bfloat16 else a.view(torch.int32)
     vb = b.view(torch.int16) if b.dtype == torch.bfloat16 else b.view(torch.int32)
     if torch.equal(va, vb):
@@ -242,18 +163,8 @@ def _trainer_probe_m(N: int) -> int:
 
 
 def _biteq_vs_triton(K: int, N: int) -> tuple[bool, int]:
-    """Is the pinned cuBLASLt provider bit-equal to the Triton kernel it is displacing?
-
-    The admission gate for every derived (census) shape, measured per shape on the machine that will
-    run it: where the two kernels happen to agree bit for bit, swapping one in cannot move the gate.
-    Two populations, both buckets. Returns ``(bit_equal, mismatching_elements)``.
-
-    "Triton" here is the VENDORED kernel, which is what this provider displaces and what every
-    unadmitted shape falls through to. Before vendoring it was vLLM's; the two are bit-for-bit the
-    same function (``tests/mm_vendor_biteq_gpu.py``), so the meaning of this admission gate is
-    unchanged -- but its reference no longer moves when upstream ships a patch release, which is the
-    whole reason the copy exists.
-    """
+    """Compare the admitted provider with vendored Triton on two populations in both M buckets.
+    Return (bit_equal, mismatching_elements); every census-derived shape requires this gate."""
     stock = getattr(V, "_isoexec_stock_matmul_persistent", None) or V.matmul_persistent
     dev = "cuda"
     bad = 0
@@ -349,7 +260,7 @@ def _admit_shapes(ext) -> tuple[set, dict, list]:
     Returns ``(admitted, census_site_names, dropped_reasons)``. Never raises: a census that cannot be
     resolved yields the legacy table plus a banner saying so.
     """
-    from . import mm_shapes
+    from isoexec.ops.mm import mm_shapes
 
     torch.manual_seed(0)
     admitted: set = set()
@@ -415,37 +326,17 @@ def _call(ext, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def install_mm_cublaslt() -> bool:
-    """Point the vendored ``matmul_persistent`` at the pinned-cuBLASLt provider for the admitted shapes.
+    """Install pinned cuBLASLt around the current vendored matmul provider; idempotent and default off.
+    Enabled installation failures refuse. Both runtimes must install the same composition because admitted legacy shapes need not match Triton."""
+    global _LOG_ONCE, _WRAPPER, _EXT, _ADMITTED, _CENSUS_SITES, _DROPPED
 
-    Wraps whatever the VENDORED module's ``matmul_persistent`` currently is as the fallthrough, so
-    it composes with ``install_mm_tiles`` in either order and is idempotent. Off by default.
-
-    Split-brain guard: this provider is not bit-equal to the Triton kernel, so an engine running cuBLASLt on a
-    shape the trainer runs on Triton would break the gate. One registered ``("both",)``-scope flag is
-    forwarded to every actor, both runtimes call this under it, and the cross-process op manifest
-    catches a one-sided install as a loud mismatch.
-    """
-    global _LOG_ONCE, _DISABLED, _WRAPPER, _EXT, _ADMITTED, _CENSUS_SITES, _DROPPED
-
-    # THE ORDERED PAIR, restored. `install_mm_tiles` must run BEFORE this provider so cuBLASLt ends
-    # up outermost and wins the shapes it is admitted for; the battery's composition gate proves the
-    # reverse order silently shadows cuBLASLt. That pair used to be expressed in the bridge's
-    # vllm_plugin (`d6de313^:runtimes/vllm/vllm_plugin.py:113-119`) and was lost with the bridge, so
-    # since then `install_mm_tiles` has had NO non-test caller while ISOEXEC_MM_TILES=1 sat in
-    # TRAINER_ENV and in all three production launchers, and while `_register.py` declared
-    # `output_tiles_shape_keyed: True` for this op -- a contract clause the code did not honour.
-    # Expressing the constraint HERE makes it structural rather than a comment somebody has to obey:
-    # this is the one function both runtimes call for the mm provider stack, and the two modules it
-    # orders are the same op's composition. Deliberately BEFORE the flag check below, because the
-    # ordering is between mm_tiles and cuBLASLt and does not depend on whether cuBLASLt is enabled;
-    # `install_mm_tiles` is itself flag-gated and idempotent, so this is a no-op under MM_TILES=0.
-    from .mm_tiles import install_mm_tiles
+    # Install mm_tiles first so cuBLASLt is the outer provider.
+    # Do this before the cuBLASLt flag check: mm_tiles has its own independent, idempotent enablement.
+    from isoexec.ops.mm.mm_tiles import install_mm_tiles
 
     install_mm_tiles()
 
     if not mm_cublaslt_enabled():
-        return False
-    if _DISABLED:
         return False
 
     # Idempotency by stable identity: a no-op when our exact wrapper is already the outermost
@@ -459,20 +350,17 @@ def install_mm_cublaslt() -> bool:
         ext = _ext()
         ext.init()
     except Exception as e:  # noqa: BLE001
-        print(f"[ISOEXEC-MM-CUBLASLT] build/init failed ({type(e).__name__}: {e}) -- Triton fallthrough.", flush=True)
-        _DISABLED = True
-        return False
+        raise RuntimeError("enabled IsoExec cuBLASLt provider build/init failed") from e
 
     _EXT = ext
 
     # Init-time self-check, per shape. Pins both buckets for every candidate so no pinning happens
     # during graph capture later. A shape that fails any gate falls through to Triton; only an empty
-    # result disables the provider.
+    # result refuses installation.
     try:
         admitted, sites, dropped = _admit_shapes(ext)
     except Exception as e:  # noqa: BLE001
-        print(f"[ISOEXEC-MM-CUBLASLT] self-check raised ({type(e).__name__}: {e}) -- Triton fallthrough.", flush=True)
-        admitted, sites, dropped = set(), {}, [f"self-check raised {type(e).__name__}: {e}"]
+        raise RuntimeError("enabled IsoExec cuBLASLt provider self-check failed") from e
     finally:
         # The probes are the largest transient allocation this process makes before the model loads
         # (GiB, for a vocabulary-wide head). Hand the blocks back to the driver rather than leaving
@@ -481,12 +369,8 @@ def install_mm_cublaslt() -> bool:
     for reason in dropped:
         print(f"[ISOEXEC-MM-CUBLASLT] SHAPE DROPPED (fail-closed, Triton fallthrough) {reason}", flush=True)
     if not admitted:
-        print(
-            "[ISOEXEC-MM-CUBLASLT] no shape passed the self-check -- provider disabled " "(pure Triton fallthrough).",
-            flush=True,
-        )
-        _DISABLED = True
-        return False
+        raise RuntimeError("enabled IsoExec cuBLASLt provider has no admitted shapes; "
+                           "no shape passed the self-check")
     _ADMITTED, _CENSUS_SITES, _DROPPED = admitted, sites, dropped
 
     # The fallthrough is whatever matmul_persistent is right now (the vendored kernel, or
@@ -494,7 +378,7 @@ def install_mm_cublaslt() -> bool:
     stock = getattr(V, "_isoexec_stock_matmul_persistent", V.matmul_persistent)
     prev = V.matmul_persistent  # <- the fallthrough (order-independent w.r.t. install_mm_tiles)
 
-    from . import mm_shapes
+    from isoexec.ops.mm import mm_shapes
 
     admitted_local = _ADMITTED  # bind once: the closure must not re-read a module global per call
 
@@ -522,10 +406,7 @@ def install_mm_cublaslt() -> bool:
     V._isoexec_stock_matmul_persistent = stock
     V.matmul_persistent = matmul_persistent_cublaslt
     _WRAPPER = matmul_persistent_cublaslt
-    # Re-point the engine's own entry points at the chain we just extended. Without this the
-    # provider would only be reached through registrations that WE made, and vLLM's own
-    # `mm_batch_invariant` -- the unscoped fallback in ops/moe/moe_sm90/moe_batch_invariant.py -- would keep
-    # resolving upstream's kernel.
+    # Rebind engine entry points to the installed chain so unscoped calls do not retain upstream routing.
     seam.install_vendored_mm()
 
     if not _LOG_ONCE:
