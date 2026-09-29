@@ -14,8 +14,9 @@ from torch import nn
 
 from isoexec.core.bindings import BoundOp
 from isoexec.core.rope import RotaryTables, rotary_freqs
-from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from isoexec.nn.component import Component, PlacementError
+from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
+from isoexec.schema.op_metadata import MLAMetadata
 
 #: Family policy, not an argument: every projection and latent gamma of this kind is held bf16.
 HELD_DTYPE = "bf16"
@@ -57,6 +58,7 @@ class LatentAttention(Component):
             "tp_copy": "collectives.tp_copy",
         }
     )
+    stateful_op_id = SLOT_OPS["core"]
     SLOTS = tuple(SLOT_OPS)
 
     # Only the GQA context-parallel gather is qualified; MLA has no supported CP form.
@@ -94,9 +96,19 @@ class LatentAttention(Component):
         self.v_head_dim = v_head_dim
         self.rope_theta, self.rope_style = float(rope_theta), rope_style
         self.norm_convention, self.eps = norm_convention, float(eps)
-        # The softmax scale is over the whole query width -- the un-rotated half plus the rotated
-        # half -- because the absorbed core scores both halves against the one latent stream.
-        self.scale = 1.0 / math.sqrt(self.head_dim)
+        # WHY: scale is portable semantics of this authored invocation. Materialize its final value
+        # once so forward and ModelContract read the exact same float; preserve the existing expression.
+        self.spec = MLAMetadata(
+            num_q_heads=heads,
+            q_lora_rank=q_lora_rank,
+            kv_lora_rank=kv_lora_rank,
+            qk_nope_head_dim=qk_nope_head_dim,
+            qk_rope_head_dim=qk_rope_head_dim,
+            v_head_dim=v_head_dim,
+            rope_theta=self.rope_theta,
+            rope_style=rope_style,
+            scale=1.0 / math.sqrt(self.head_dim),
+        )
         #: Local activation head count; the global one until apply_placement narrows it.
         self.heads_local = heads
 
@@ -126,6 +138,11 @@ class LatentAttention(Component):
     def head_dim(self) -> int:
         """The query/key width one head carries: the un-rotated half plus the rotated half."""
         return self.qk_nope_head_dim + self.qk_rope_head_dim
+
+    @property
+    def scale(self) -> float:
+        """The final authored scale stored in canonical op metadata."""
+        return self.spec.scale
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:
         """Replicate down projections and latent gammas; shard up projections by head. Latent gamma

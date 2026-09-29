@@ -16,9 +16,10 @@ from torch import nn
 from isoexec.core.bindings import BoundOp
 from isoexec.core.linear import split_columns
 from isoexec.core.rope import resolve_rope
-from isoexec.schema import Attn, Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from isoexec.nn import _seams
 from isoexec.nn.component import Component, PlacementError
+from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
+from isoexec.schema.op_metadata import GQAMetadata
 
 #: Family policy, not an argument: every projection and gamma of this kind is held bf16.
 HELD_DTYPE = "bf16"
@@ -57,6 +58,7 @@ class Attention(Component):
             "cp_gather": "collectives.cp_gather",
         }
     )
+    stateful_op_id = SLOT_OPS["core"]
     SLOTS = tuple(SLOT_OPS)
 
     # CP gathers global packed tokens for the core, then returns local rows.
@@ -104,7 +106,23 @@ class Attention(Component):
         self.rope_theta, self.rotary_fraction, self.rope_style = float(rope_theta), float(rotary_fraction), rope_style
         self.mrope_section, self.mrope_interleaved = mrope_section, bool(mrope_interleaved)
         self.qkv_bias, self.qk_norm, self.out_gate = bool(qkv_bias), qk_norm, out_gate
-        self.eps, self.scale = float(eps), 1.0 / math.sqrt(head_dim)
+        self.eps = float(eps)
+        # WHY: scale is portable semantics of this authored invocation. Materialize its final value
+        # once so forward and ModelContract read the exact same float; preserve the existing expression.
+        self.spec = GQAMetadata(
+            num_q_heads=heads,
+            num_kv_heads=kv_heads,
+            head_dim=head_dim,
+            rope_theta=self.rope_theta,
+            partial_rotary=self.rotary_fraction,
+            rope_style=rope_style,
+            mrope_section=mrope_section,
+            mrope_interleaved=self.mrope_interleaved,
+            qk_norm=qk_norm,
+            qkv_bias=self.qkv_bias,
+            out_gate=out_gate,
+            scale=1.0 / math.sqrt(head_dim),
+        )
         # Local activation geometry; the globals until apply_placement narrows them.
         self.heads_local, self.kv_heads_local = heads, kv_heads
 
@@ -129,24 +147,15 @@ class Attention(Component):
             self.q_norm = self.k_norm = None
 
         # Build MRoPE angles through the shared resolver from this component's fields.
-        self._rotary = resolve_rope(
-            Attn(
-                num_q_heads=heads,
-                num_kv_heads=kv_heads,
-                head_dim=head_dim,
-                rope_theta=self.rope_theta,
-                partial_rotary=self.rotary_fraction,
-                rope_style=rope_style,
-                mrope_section=mrope_section,
-                mrope_interleaved=self.mrope_interleaved,
-                qk_norm=qk_norm,
-                qkv_bias=self.qkv_bias,
-                out_gate=out_gate,
-            )
-        )
+        self._rotary = resolve_rope(self.spec)
         #: The free-alias hook for the fused q|k|v|gate operand. ``None`` until a build path calls
         #: ``ops/mm/packed_proj.attach``; ``None`` from the hook means "four separate GEMMs".
         self.packed_proj: Callable[[], torch.Tensor | None] | None = None
+
+    @property
+    def scale(self) -> float:
+        """The final authored scale stored in canonical op metadata."""
+        return self.spec.scale
 
 
     def tensor_axes(self) -> Mapping[str, ShardAxis]:

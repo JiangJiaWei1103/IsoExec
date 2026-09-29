@@ -1,30 +1,22 @@
 """Collection of immutable op facts in a ModelContract."""
 
-from dataclasses import FrozenInstanceError, dataclass
+from dataclasses import FrozenInstanceError
 
 import pytest
 from torch import nn
 
 from isoexec.model.inference import OP_FACTS_BY_OP, OpFactsRule
 from isoexec.model.sema import build_model_contract
+from isoexec.nn import Attention, LatentAttention
 from isoexec.ops.attention.facts import GQAOpFacts, MLAOpFacts, validate_gqa_op_facts
 from isoexec.ops.attention.state import infer_attention_state_specs, infer_mla_state_specs
 from isoexec.schema import MLA, Attn, replicated
+from isoexec.schema.op_metadata import GQAMetadata, MLAMetadata
 from isoexec.state.contract import StateSpec
 from isoexec.state.validation import ContractError
 
 GQA_OP_ID = "attention.core.gqa"
 MLA_OP_ID = "attention.core.mla"
-
-
-@dataclass(frozen=True, kw_only=True)
-class GQAMetadata(Attn):
-    scale: float
-
-
-@dataclass(frozen=True, kw_only=True)
-class MLAMetadata(MLA):
-    scale: float
 
 
 def gqa_metadata(*, num_q_heads=8, scale=0.37):
@@ -92,6 +84,27 @@ def test_contract_keeps_facts_for_each_attention_invocation():
         "gqa_a": ((2, 4), (2, 4)),
         "gqa_b": ((2, 4), (2, 4)),
         "mla": ((40,),),
+    }
+
+
+def test_production_attention_components_author_the_same_scale_execution_and_contract_use():
+    gqa = Attention(hidden=16, heads=4, kv_heads=2, head_dim=4, rope_theta=10000.0)
+    mla = LatentAttention(
+        hidden=16,
+        heads=4,
+        q_lora_rank=8,
+        kv_lora_rank=8,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=4,
+        v_head_dim=4,
+        rope_theta=10000.0,
+    )
+
+    contract = build(nn.ModuleDict({"gqa": gqa, "mla": mla}))
+
+    assert contract.op_facts == {
+        "gqa": GQAOpFacts(4, 2, 4, 4, gqa.scale),
+        "mla": MLAOpFacts(4, 8, 4, mla.scale),
     }
 
 

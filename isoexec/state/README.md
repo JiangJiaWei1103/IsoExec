@@ -34,10 +34,10 @@ GQA and MLA `op_facts` inference lives in
 `isoexec/ops/attention/facts.py`. Values are keyed by `StateRef.module_path`, so
 two invocations of the same `op_id` retain their own geometry and final `scale`.
 The mapping and its typed values are immutable. Omitting `op_facts_registry`
-preserves the existing state-only inputs and behavior. Until the authoring schema
-defines final `scale`, facts-enabled GQA/MLA metadata extends the existing
-`Attn`/`MLA` metadata with that field. A later schema migration can move `scale`
-into the shared types before state inference starts requiring it.
+preserves the existing state-only inputs and behavior. Production GQA/MLA
+components construct frozen `GQAMetadata`/`MLAMetadata` values extending the
+legacy `Attn`/`MLA` inputs with final `scale`. Their execution and ModelContract
+inference read that same stored value.
 
 `isoexec.runtimes.vllm.projection` and
 `isoexec.runtimes.sglang.projection` convert GQA/MLA facts into each host's
@@ -130,10 +130,9 @@ after possible state mutation are outside this builder.
 - Op registration supplies the registered `op_ids` and the inference callable
   for each supported stateful op. The current mapping can be replaced by another
   `Mapping` without changing Sema or the op-owned inference functions.
-- Component construction supplies `stateful_op_id` and canonical `spec`.
+- GQA/MLA component construction supplies `stateful_op_id` and canonical `spec`.
   Model authors using those components do not provide `StateSpec` or perform
-  inference registration. Each managed stateful invocation needs a registered
-  module path; the GDN component supplies separate `conv` and `core` children.
+  inference registration. GDN authoring integration remains separate work.
 - State inference owns state requirements and reference validation. Model Sema
   owns assembly of the model-owned contract. Parameters, aliases, other model
   fields, and execution identity remain separate integration work.
@@ -142,8 +141,9 @@ after possible state mutation are outside this builder.
   realization and binding, KV sharing, and repeated/skipped invocation
   enforcement are follow-ups.
 
-State declarations are not yet integrated into `isoexec.nn` or `OpTable`.
-The CPU fixtures exercise the proposed stateful module interface.
+GQA/MLA authoring metadata is integrated into `isoexec.nn`; runtime binding and
+GDN authoring remain separate work. The CPU fixtures continue to cover generic
+stateful modules independently of the production attention components.
 `kv_sharing_target_layer_name`, target resolution, multiple `StateRef` objects
 for one `StateDecl`, and KV-sharing execution remain outside this implementation.
 
