@@ -5,6 +5,7 @@ from types import MappingProxyType
 
 from torch import nn
 
+from isoexec.nn.inspect import executed_modules
 from isoexec.state.contract import StateRef, StateSpec
 from isoexec.state.sema import _infer_state_decls_and_refs
 from isoexec.state.validation import ContractError
@@ -21,7 +22,7 @@ def build_model_contract(
     inference_registry: Mapping[str, Callable[..., tuple[StateSpec, ...]]],
     op_facts_registry: Mapping[str, OpFactsRule] | None = None,
 ) -> ModelContract:
-    """Infer, validate, and materialize the model's currently supported fields.
+    """Infer, validate, and materialize fields from the model's executed modules.
 
     ``op_ids`` comes from op registration; ``inference_registry`` maps stateful
     op IDs to state inference functions. ``op_facts_registry=None`` preserves
@@ -33,6 +34,7 @@ def build_model_contract(
 
     state_decls, state_refs = _infer_state_decls_and_refs(
         model,
+        modules=executed_modules(model, remove_duplicate=False),
         op_ids=op_ids,
         inference_registry=inference_registry,
     )

@@ -10,7 +10,7 @@ rejects multiple registered paths for one instance, but cannot detect repeated
 or skipped calls inside ``forward()``; those require runtime enforcement.
 """
 
-from collections.abc import Callable, Container, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping
 from typing import TYPE_CHECKING
 
 from torch import nn
@@ -27,6 +27,7 @@ _ROOT_STATE_ID = "<root>"
 def _infer_state_decls_and_refs(
     model: nn.Module,
     *,
+    modules: Iterable[tuple[str, nn.Module]],
     op_ids: Container[str],
     inference_registry: Mapping[str, Callable[..., tuple[StateSpec, ...]]],
 ) -> tuple[tuple[StateDecl, ...], tuple[StateRef, ...]]:
@@ -34,14 +35,15 @@ def _infer_state_decls_and_refs(
 
     ``op_ids`` comes from op registration; ``inference_registry`` maps stateful
     op IDs to inference functions. Each stateful module's ``spec`` is passed
-    unchanged to its op's function once per build. Model contract assembly
-    validates the returned declarations and references.
+    unchanged to its op's function once per build. ``modules`` is the model
+    layer's execution-aware walk. Model contract assembly validates the returned
+    declarations and references.
     """
     decls: dict[str, StateDecl] = {}
     refs: dict[str, StateRef] = {}
     module_path_by_object: dict[int, str] = {}
 
-    for module_path, module in model.named_modules(remove_duplicate=False):
+    for module_path, module in modules:
         if hasattr(module, "state_id"):
             raise ContractError(
                 f"module {module_path!r}: explicit state_id is unsupported; state_id is derived from module_path"

@@ -136,22 +136,22 @@ def test_production_gdn_authors_one_aggregate_stateful_op():
     }
 
 
-def test_production_qwen_decoder_collects_mixed_gdn_and_gqa_contracts():
+def test_production_qwen_root_skips_unexecuted_mtp_contracts():
     model = Qwen35Model(model_config_from_hf(TINY_MOE_HF), device="meta")
 
-    contract = build(model.lm)
+    contract = build(model)
 
     assert [(ref.module_path, ref.op_id) for ref in contract.state_refs] == [
-        ("layers.0.mixer", GDN_OP_ID),
-        ("layers.1.mixer", GDN_OP_ID),
-        ("layers.2.mixer", GDN_OP_ID),
-        ("layers.3.mixer", GQA_OP_ID),
+        ("lm.layers.0.mixer", GDN_OP_ID),
+        ("lm.layers.1.mixer", GDN_OP_ID),
+        ("lm.layers.2.mixer", GDN_OP_ID),
+        ("lm.layers.3.mixer", GQA_OP_ID),
     ]
     assert {decl.state_id: tuple(spec.name for spec in decl.specs) for decl in contract.state_decls} == {
-        "layers.0.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
-        "layers.1.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
-        "layers.2.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
-        "layers.3.mixer": ("k", "v"),
+        "lm.layers.0.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "lm.layers.1.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "lm.layers.2.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "lm.layers.3.mixer": ("k", "v"),
     }
 
 

@@ -90,6 +90,8 @@ Components declare state with one `stateful_op_id` and canonical metadata in
 attribute does not declare state. Metadata is passed unchanged to inference.
 Sema derives `state_id` from the module path; the root uses `"<root>"`.
 Components do not provide `state_id`, and an explicit value is rejected.
+The model layer supplies the established execution-aware module walk, so a
+held-but-unexecuted subtree and all its descendants produce no `StateRef`.
 
 `op_ids` comes from the op registry and includes both stateless and stateful ops.
 `inference_registry` supplies state inference functions; adding an entry there
@@ -116,6 +118,8 @@ A consumer must not require a field before the PR supplying it has landed.
 - Every generated `module_path` must resolve through `model.get_submodule()`
   to the same module instance visited by Sema.
 - Module/declaration order is not a binding key.
+- Unexecuted subtree roots and descendants produce no state declarations or
+  references; duplicate executed paths remain visible for alias refusal.
 - A parent may contain multiple stateful children and stateless work. Each
   stateful child has its own module path and reference. Multiple registered
   paths to the same stateful instance, including through an aliased parent,
@@ -163,9 +167,13 @@ case adds a registered test-only op with opaque metadata through a read-only
 inference mapping and verifies that the existing declarations/references stay
 unchanged.
 
-These checks establish contract collection and validation; they do not establish
-production authoring integration, host projection, native runtime support, GPU
-parity, or state round-trip equality.
+`model/tests/test_op_facts_cpu.py` builds a contract from the complete shipped
+Qwen test model and verifies that decoder GDN/GQA rows are present while its
+held MTP subtree is absent.
+
+These checks establish production authoring, contract collection, and pure CPU
+projection. They do not establish production wrapper integration, native runtime
+execution, GPU parity, or state round-trip equality.
 
 Run from the repository root:
 

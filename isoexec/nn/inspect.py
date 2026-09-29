@@ -12,9 +12,9 @@ import torch
 from torch import nn
 
 from isoexec.core.bindings import BoundOp
-from isoexec.schema import TORCH_DTYPES, LogicalTensor, Placement, ShardAxis, TieDecl
 from isoexec.nn.component import Component, PlacementError
 from isoexec.nn.unexecuted import is_unexecuted_subtree
+from isoexec.schema import TORCH_DTYPES, LogicalTensor, Placement, ShardAxis, TieDecl
 
 #: ``torch.dtype -> held dtype name``, inverted from the vocabulary's one table.
 HELD_DTYPES = {getattr(torch, name): held for held, name in TORCH_DTYPES.items()}
@@ -46,12 +46,17 @@ class Inventory(Mapping[str, LogicalTensor]):
         return len(self.tensors)
 
 
-def _split_walk(model: nn.Module, *, prefix: str = "") -> Iterator[tuple[str, nn.Module, bool]]:
+def _split_walk(
+    model: nn.Module,
+    *,
+    prefix: str = "",
+    remove_duplicate: bool = True,
+) -> Iterator[tuple[str, nn.Module, bool]]:
     """Yield the live module walk with execution status, omitting descendants of unexecuted roots.
     Keep it lazy so placement can prune a component's own subtree before descent.
     """
     skip: list[str] = []
-    for path, module in model.named_modules(prefix=prefix):
+    for path, module in model.named_modules(prefix=prefix, remove_duplicate=remove_duplicate):
         if any(path == root or path.startswith(f"{root}.") for root in skip):
             continue
         if is_unexecuted_subtree(module):
@@ -61,11 +66,17 @@ def _split_walk(model: nn.Module, *, prefix: str = "") -> Iterator[tuple[str, nn
         yield path, module, True
 
 
-def executed_modules(model: nn.Module, *, prefix: str = "") -> Iterator[tuple[str, nn.Module]]:
+def executed_modules(
+    model: nn.Module,
+    *,
+    prefix: str = "",
+    remove_duplicate: bool = True,
+) -> Iterator[tuple[str, nn.Module]]:
     """Yield modules outside unexecuted subtrees, lazily. Weight inventory and held-tensor
-    narrowing use the complete tree.
+    narrowing use the complete tree. Set ``remove_duplicate=False`` when every registered path
+    must remain visible for alias validation.
     """
-    for path, module, executed in _split_walk(model, prefix=prefix):
+    for path, module, executed in _split_walk(model, prefix=prefix, remove_duplicate=remove_duplicate):
         if executed:
             yield path, module
 
