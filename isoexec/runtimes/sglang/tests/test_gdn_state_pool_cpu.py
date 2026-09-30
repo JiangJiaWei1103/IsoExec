@@ -47,7 +47,6 @@ def _live() -> GdnLive:
         value_heads=2,
         key_head_dim=4,
         value_head_dim=4,
-        chunk_size=CHUNK,
     )
 
 
@@ -81,7 +80,13 @@ class _Layer(SGLangGDNStateLayer):
 
 
 def _layer(capacity: int = 4) -> _Layer:
-    return _Layer(prefix="lm.layers.0.mixer.state", live=_live(), projection=None, capacity=capacity)
+    return _Layer(
+        prefix="lm.layers.0.mixer.state",
+        live=_live(),
+        projection=None,
+        chunk_size=CHUNK,
+        capacity=capacity,
+    )
 
 
 # allocation happens in __init__, and every allocated tensor is a buffer at that moment
@@ -132,7 +137,13 @@ def test_republication_reregisters_instead_of_leaving_a_stale_buffer():
 def test_the_row_is_held_through_the_view_and_never_registered_as_a_submodule():
     """The live view reads current mixer weights without registering a second parameter subtree."""
     live = _live()
-    st = _Layer(prefix="lm.layers.0.mixer.state", live=live, projection=None, capacity=4)
+    st = _Layer(
+        prefix="lm.layers.0.mixer.state",
+        live=live,
+        projection=None,
+        chunk_size=CHUNK,
+        capacity=4,
+    )
     assert list(st.named_parameters()) == [], "the row's parameters were re-registered on the state layer"
     assert st._live[0] is live
     fresh = torch.ones(24, 1, 4)
@@ -250,9 +261,15 @@ def test_pool_factory_uses_family_provider(monkeypatch):
     mixer = _StubMixer()
     mixer.conv_w = nn.Parameter(torch.zeros(512, 1, 4, dtype=torch.bfloat16), requires_grad=False)
     live = GdnLive(
-        mixer=mixer, key_heads=2, value_heads=2, key_head_dim=128, value_head_dim=128, chunk_size=CHUNK
+        mixer=mixer, key_heads=2, value_heads=2, key_head_dim=128, value_head_dim=128
     )
-    layer = SGLangGDNStateLayer(prefix="test.state", live=live, projection=None, capacity=4)
+    layer = SGLangGDNStateLayer(
+        prefix="test.state",
+        live=live,
+        projection=None,
+        chunk_size=CHUNK,
+        capacity=4,
+    )
     assert len(calls) == 1
     kw = calls[0]
     assert kw["slot_map_hint"] == kw["max_num_seqs"] == 4

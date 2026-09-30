@@ -41,7 +41,7 @@ def composition(model) -> dict[str, tuple[str, tuple]]:
 
 
 def model_contract_before_engine_placement(case: str):
-    """Build a GQA or MLA contract before placing its model on the engine side."""
+    """Build a GQA, MLA, or GDN contract before placing its model on the engine side."""
     from isoexec.core.registry_build import build_registry
     from isoexec.model.inference import OP_FACTS_BY_OP
     from isoexec.model.sema import build_model_contract
@@ -50,7 +50,7 @@ def model_contract_before_engine_placement(case: str):
     from isoexec.runtimes.engine_surface import engine_surface
     from isoexec.state.inference import STATE_SPECS_BY_OP
 
-    if case == "gqa":
+    if case in ("gqa", "gdn"):
         import copy
 
         from isoexec.models.qwen3_5_35b_a3b import Model
@@ -60,7 +60,7 @@ def model_contract_before_engine_placement(case: str):
 
         hf = copy.deepcopy(TINY_DENSE_HF)
         hf["text_config"].update(
-            full_attention_interval=1,
+            full_attention_interval=1 if case == "gqa" else 4,
             num_hidden_layers=1,
             mtp_num_hidden_layers=0,
         )
@@ -72,7 +72,7 @@ def model_contract_before_engine_placement(case: str):
 
         hf = HF
     else:
-        raise ValueError(f"expected 'gqa' or 'mla', got {case!r}")
+        raise ValueError(f"expected 'gqa', 'mla', or 'gdn', got {case!r}")
 
     cfg = import_schema(hf)
     model = Model(import_component(hf))

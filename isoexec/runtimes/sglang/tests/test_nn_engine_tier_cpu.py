@@ -91,7 +91,7 @@ def arms(cfg):
     return trainer, engine
 
 
-@pytest.mark.parametrize("case", ("gqa", "mla"))
+@pytest.mark.parametrize("case", ("gqa", "mla", "gdn"))
 def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case, monkeypatch):
     """Exercise the wrapper loop with native attention construction and post-bind checks stood in."""
     import sys
@@ -113,19 +113,39 @@ def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case,
             self.kwargs = kwargs
             native_layers.append(self)
 
+    class NativeState(nn.Module):
+        def core(self, *_args, **_kwargs):
+            return None
+
+        def pool_bytes(self):
+            return 0
+
     for module_name in ("sglang", "sglang.srt", "sglang.srt.layers"):
         monkeypatch.setitem(sys.modules, module_name, types.ModuleType(module_name))
     attention_module = types.ModuleType("sglang.srt.layers.radix_attention")
     attention_module.RadixAttention = NativeAttention
     monkeypatch.setitem(sys.modules, attention_module.__name__, attention_module)
 
-    projection_name = f"{case}_constructor_kwargs"
+    realization_calls = []
+    if case == "gdn":
+        import isoexec.ops.gdn as gdn_module
+
+        monkeypatch.setitem(gdn_module.__dict__, "pin_fla_autotune_configs", lambda: None)
+        monkeypatch.setitem(gdn_module.__dict__, "pin_gdn_rmsnorm_rows_per_block", lambda: None)
+
+        def record_realization(**kwargs):
+            realization_calls.append(kwargs)
+            return NativeState()
+
+        monkeypatch.setattr(wrapper_module, "realize_gdn_state", record_realization)
+
+    projection_name = "project_gdn_state" if case == "gdn" else f"{case}_constructor_kwargs"
     project = getattr(wrapper_module, projection_name)
     projection_calls = []
 
-    def record_projection(model_contract, module_path, *, tp):
-        projection_calls.append((model_contract, module_path, tp))
-        return project(model_contract, module_path, tp=tp)
+    def record_projection(model_contract, module_path, **kwargs):
+        projection_calls.append((model_contract, module_path, kwargs))
+        return project(model_contract, module_path, **kwargs)
 
     monkeypatch.setattr(wrapper_module, projection_name, record_projection)
     bind = wrapper_module.bind_stateful_op
@@ -159,30 +179,39 @@ def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case,
     host._bind()
 
     refs = list(contract.state_refs)
-    assert projection_calls == [(contract, ref.module_path, 1) for ref in refs]
+    assert projection_calls == [(contract, ref.module_path, {"tp": 1}) for ref in refs]
     assert [(target, ref) for target, ref, _bound_op, _kwargs in binding_calls] == [
         (model, ref) for ref in refs
     ]
-    assert len(native_layers) == len(refs)
+    assert len(native_layers) == (0 if case == "gdn" else len(refs))
     native_by_prefix = {layer.kwargs["prefix"]: layer for layer in native_layers}
     row_by_path = {
         ref_by_module_id[id(row.block.mixer)].module_path: row for row in surface.rows
     }
     for ref, (_target, _called_ref, bound_op, kwargs) in zip(refs, binding_calls):
         assert kwargs == {}
-        native = native_by_prefix[f"{ref.module_path}.core"]
-        expected_kwargs = project(contract, ref.module_path, tp=1)
-        expected_kwargs.update(
-            layer_id=row_by_path[ref.module_path].index,
-            prefix=f"{ref.module_path}.core",
-        )
-        assert native.kwargs == expected_kwargs
-        assert host.attention_binding.layer(ref.module_path.rsplit(".", 1)[0]) is native
+        if case == "gdn":
+            realized = realization_calls[refs.index(ref)]
+            assert realized["projection"] == project(contract, ref.module_path, tp=1)
+            assert realized["live"].mixer is model.get_submodule(ref.module_path)
+            assert realized["prefix"] == f"{ref.module_path}.state"
+            assert realized["capacity"] == 4
+            assert realized["lazy_resync"] is False
+            assert host.state_binding.layer(ref.module_path.rsplit(".", 1)[0]) is host.state_layers[refs.index(ref)]
+        else:
+            native = native_by_prefix[f"{ref.module_path}.core"]
+            expected_kwargs = project(contract, ref.module_path, tp=1)
+            expected_kwargs.update(
+                layer_id=row_by_path[ref.module_path].index,
+                prefix=f"{ref.module_path}.core",
+            )
+            assert native.kwargs == expected_kwargs
+            assert host.attention_binding.layer(ref.module_path.rsplit(".", 1)[0]) is native
         assert model.get_submodule(ref.module_path).slots.resolved()["core"] is bound_op
         assert bound_op.op == ref.op_id
 
-    assert host.bound["attention_layers"] == len(refs)
-    assert host.bound["gdn_layers"] == 0
+    assert host.bound["attention_layers"] == (0 if case == "gdn" else len(refs))
+    assert host.bound["gdn_layers"] == (len(refs) if case == "gdn" else 0)
 
 
 

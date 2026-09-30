@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 import torch
 
@@ -17,7 +17,6 @@ from isoexec.schema import (
     ModelConfig,
     SequenceContext,
     ShardAxis,
-    StateSpec,
     col,
     decoder_rows,
     layer_ns,
@@ -27,6 +26,7 @@ from isoexec.schema import (
 # host's package: ``sglang/bindings.py`` used to take it out of this module, which made one host
 # the home of the other host's refusal class.
 from isoexec.runtimes.engine_ops import BindingError
+from isoexec.runtimes.projection import ProjectedGDNState
 
 # The engine cases this host serves (design 04 section 2 item 5).
 ENGINE_CASES: tuple[str, str] = ("engine_prefill", "engine_decode")
@@ -47,23 +47,6 @@ def divide_sharded(n: int, tp: int, shard: ShardAxis) -> int:
         return ranges_extent(colwise_ranges(n, tp, 0, stride=shard.stride, units=shard.units, below_units="replicate"))
     except ShardError as e:
         raise BindingError(str(e)) from e
-
-
-@dataclass(frozen=True)
-class ProjectedGDNState:
-    """Describe GDN state using the recurrent pool and vLLM allocator layouts."""
-
-    layer_ref: str
-    conv_shape: tuple[int, int]
-    ssm_shape: tuple[int, int, int]
-    conv_dtype: str
-    ssm_dtype: str
-    conv_channels: int
-    taps: int
-    conv_layout: str
-    ssm_axes: tuple[str, str, str]
-    local: Mapping[str, int]  # this rank's head counts and head dims
-    specs: tuple[StateSpec, ...]
 
 
 def project_gdn_state(

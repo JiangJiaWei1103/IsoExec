@@ -31,12 +31,8 @@ from isoexec.runtimes.vllm.bindings import (
     BindingError,
     CprStatePoolBinding,
     PagedAttentionBinding,
-    ProjectedGDNState,
-    attention_rows,
     engine_sequence_context,
-    gdn_rows,
     metadata_facts,
-    project_gdn_state,
     vllm_mamba_state_dtypes,
     vllm_mamba_state_shapes,
 )
@@ -52,11 +48,12 @@ from isoexec.runtimes.engine_surface import (
     ATTN,
     GDN_KIND,
     MLA_KIND,
-    GdnLive,
     engine_surface,
 )
+from isoexec.runtimes.projection import project_gdn_state
 from isoexec.runtimes.vllm.loader import LOAD_FORMAT
 from isoexec.runtimes.vllm.projection import gqa_constructor_kwargs, mla_constructor_kwargs
+from isoexec.runtimes.vllm.realization import realize_gdn_state, state_layer_cls
 from isoexec.runtimes.vllm.registration import component_model_folder
 from isoexec.state.inference import STATE_SPECS_BY_OP
 
@@ -495,170 +492,6 @@ def mla_core_resolution(site: str, fn, *, table):
     return _mla_core_resolution(site, fn, table=table, provider=ENGINE_PROVIDER)
 
 
-# GDN state ownership and engine cache metadata.
-
-
-def _state_layer_base():
-    """``(nn.Module, MambaBase)`` -- MambaBase is imported lazily so this module imports without vLLM."""
-    from vllm.model_executor.layers.mamba.abstract import MambaBase
-
-    return MambaBase
-
-
-_STATE_CLS = None
-
-
-def state_layer_cls():
-    """Build ``GDNStateLayer`` on first use. It must genuinely subclass ``MambaBase``: vLLM
-    enumerates KV-cache layers by ``isinstance`` (``get_kv_cache_spec``)."""
-    global _STATE_CLS
-    if _STATE_CLS is not None:
-        return _STATE_CLS
-    MambaBase = _state_layer_base()
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-
-    class GDNStateLayer(nn.Module, MambaBase):
-        """Own one recurrent pool and vLLM cache-slot mapping. Size it from the live mixer's local
-        geometry and the kernel-owned chunk length.
-        """
-
-        def __init__(self, *, vllm_config, prefix: str, live: GdnLive, projection: ProjectedGDNState, min_pages: bool):
-            super().__init__()
-            self.prefix = prefix
-            # a list, not a submodule: the mixer's params must not be double-registered
-            self._live = [live]
-            self.projection = projection
-            self.min_pages = bool(min_pages)
-            self.chunk_size = int(live.chunk_size)
-            self.max_num_seqs = int(vllm_config.scheduler_config.max_num_seqs)
-            self.kv_cache = (torch.tensor([]), torch.tensor([]))
-            ctx = vllm_config.compilation_config.static_forward_context
-            if prefix in ctx:
-                raise ValueError(f"duplicate layer name {prefix!r} in vLLM's static forward context")
-            ctx[prefix] = self
-            # name on the pool -> name of the buffer registered for it, filled by `_register_pool_tensor`
-            # while the pool constructor runs (see `_build_pool`).
-            self._pool_buffers: dict[str, str] = {}
-            self._cc = self._build_pool()
-
-        @property
-        def mamba_type(self):
-            return MambaAttentionBackendEnum.GDN_ATTN
-
-        def get_state_shape(self):
-            if self.min_pages:
-                from isoexec.ops.gdn import GDN_CPR_MIN_STATE_SHAPES
-
-                return GDN_CPR_MIN_STATE_SHAPES
-            return (self.projection.conv_shape, self.projection.ssm_shape)
-
-        def get_state_dtype(self):
-            from isoexec.schema import torch_dtype
-
-            return (torch_dtype(self.projection.conv_dtype), torch_dtype(self.projection.ssm_dtype))
-
-        def pool(self):
-            return self._cc
-
-        def _build_pool(self):
-            """Allocate the layer's recurrent pool from live shard dimensions and sequence capacity."""
-            from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
-
-            from isoexec.ops.gdn import build_state_pool as build_pool
-
-            if int(FLA_CHUNK_SIZE) != self.chunk_size:
-                raise BindingError(
-                    f"{self.prefix}: GDN.chunk_size {self.chunk_size} != the cpr kernel's pinned chunk {FLA_CHUNK_SIZE}"
-                )
-            live = self._live[0]
-            conv_weight = live.conv_weight()  # [D, W]
-            if conv_weight.is_meta:
-                raise BindingError(
-                    f"{self.prefix}: the pool is allocated in __init__ and sized off the LIVE parameters, "
-                    "so the state layer must be constructed after shard() (bind(), not build)"
-                )
-            dk, dv = live.key_head_dim, live.value_head_dim
-            hk_local, hv_local = live.key_heads, live.value_heads
-            cc = build_pool(
-                max_num_seqs=self.max_num_seqs,
-                chunk_size=self.chunk_size,
-                on_alloc=self._register_pool_tensor,
-                conv_weight=conv_weight,
-                conv_bias=None,
-                A_log=live.a_log(),
-                dt_bias=live.dt_bias(),
-                num_k_heads=hk_local,
-                head_k_dim=dk,
-                num_v_heads=hv_local,
-                head_v_dim=dv,
-                activation="silu",
-                dtype=conv_weight.dtype,
-                device=conv_weight.device,
-            )
-            # Decode stays pure device work; boundaries are serviced pre-forward by the lazy driver
-            # (``install_cpr_lazy_driver``), which the wrapper installs at bind.
-            cc.lazy_resync = True
-            logger.info(
-                "[isoexec-vllm] %s: %s pool built in __init__ (C=%d, capacity=%d, slot_map=%d)",
-                self.prefix,
-                type(cc).__name__,
-                self.chunk_size,
-                self.max_num_seqs,
-                int(cc.slot2row.numel()),
-            )
-            return cc
-
-        def _register_pool_tensor(self, name: str, tensor: torch.Tensor) -> None:
-            """Register each newly allocated recurrent-state tensor as a module buffer."""
-            buf = "cpr_" + name.lstrip("_")
-            self.register_buffer(buf, tensor, persistent=False)
-            self._pool_buffers[name] = buf
-
-        def assert_pool_buffers_current(self) -> None:
-            """Verify that registered buffers still reference the recurrent pool's current tensors."""
-            for name, buf in self._pool_buffers.items():
-                if getattr(self._cc, name) is not self._buffers[buf]:
-                    raise BindingError(
-                        f"{self.prefix}: the cpr pool's {name!r} is no longer the tensor registered as "
-                        f"buffer {buf!r}. Something assigned it without going through "
-                        "RecurrentGDN._publish, so sleep/wake would export and restore the wrong tensor"
-                    )
-
-        def pool_bytes(self) -> int:
-            """Device bytes this layer's pool holds -- what the weight-memory delta now includes."""
-            seen, total = set(), 0
-            for name in self._pool_buffers:
-                t = getattr(self._cc, name)
-                key = (t.untyped_storage().data_ptr(), t.untyped_storage().nbytes())
-                if key in seen:
-                    continue
-                seen.add(key)
-                total += t.numel() * t.element_size()
-            return total
-
-        def _state(self):
-            """Return recurrent state with current weights rebound after synchronization."""
-            self.assert_pool_buffers_current()
-            live = self._live[0]
-            self._cc.conv_weight, self._cc.conv_bias = live.conv_weight(), None
-            self._cc.A_log, self._cc.dt_bias = live.a_log(), live.dt_bias()
-            return self._cc
-
-        @torch.no_grad()
-        def core(self, mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor):
-            """``mixed_qkv [T, D]`` PRE-conv (q|k|v), ``a``/``b`` ``[T, HV]`` -> ``o [T_actual, HV, DV]`` or
-            ``None`` during vLLM's metadata-less dummy run."""
-            from isoexec.runtimes.vllm.gdn_engine_patch import gdn_layer_core, gdn_metadata
-
-            md = gdn_metadata(self.prefix)
-            if md is None:
-                return None
-            return gdn_layer_core(self._state(), md, mixed_qkv, a, b)
-
-    _STATE_CLS = GDNStateLayer
-    return _STATE_CLS
-
-
 # Per-layer engine core bindings.
 
 
@@ -771,11 +604,6 @@ def _check_vllm_surface() -> None:
     from isoexec.runtimes.vllm.compat import check_vllm_compat
 
     check_vllm_compat()
-
-
-def _row_indices(rows) -> list[int]:
-    """The decoder-row indices of a ``(index, spec)`` row table (``attention_rows`` / ``gdn_rows``)."""
-    return [int(index) for index, _ in rows]
 
 
 def _min_pages() -> bool:
@@ -1047,8 +875,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
         """
         vc: VllmConfig = self.vllm_config
         cache_config = vc.cache_config
-        gdn = gdn_rows(self.cfg)
-        if gdn:
+        has_gdn = any(ref.op_id == "gdn.core" for ref in self.model_contract.state_refs)
+        expected_gdn = sum(row.kind == GDN_KIND for row in self.surface.rows)
+        if has_gdn:
             from isoexec.ops.gdn import (
                 pin_fla_autotune_configs,
                 pin_gdn_rmsnorm_rows_per_block,
@@ -1065,13 +894,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
         # vLLM's paged-attention layer, aliased: ``Attention`` is the unified model's mixer class.
         from vllm.model_executor.layers.attention import Attention as PagedAttention
 
-        StateLayer = state_layer_cls() if gdn else None
-        min_pages = _min_pages() if gdn else False
+        min_pages = _min_pages() if has_gdn else False
         layout = _conv_layout()
         n_attn = n_gdn = n_mla = 0
-        # GDN allocation and the transitional state-declaration check still consume the carrier
-        # config. Attention constructor semantics come from ModelContract below.
-        records = decoder_rows(self.cfg)
         for row in self.surface.rows:
             ns, index = row.ns, row.index
             ref = self._state_ref_by_module_id.get(id(row.block.mixer))
@@ -1122,25 +947,37 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 bind_stateful_op(self.core_model, ref, bound_op)
                 n_attn += 1
             elif row.kind == GDN_KIND:
-                proj = project_gdn_state(self.cfg, index, records[index][0], tp=self.tp_size, conv_layout=layout)
-                self._check_state_declarations(row, proj.layer_ref, index)
+                proj = project_gdn_state(
+                    self.model_contract,
+                    ref.module_path,
+                    tp=self.tp_size,
+                    conv_layout=layout,
+                )
                 if row.local_units != (proj.local["num_key_heads"], proj.local["num_value_heads"]):
                     raise BindingError(f"{ns}: shard() local heads {row.local_units} != projection {proj.local}")
-                st = StateLayer(
-                    vllm_config=vc, prefix=f"{ns}.mixer.state", live=row.gdn, projection=proj, min_pages=min_pages
+                st = realize_gdn_state(
+                    vllm_config=vc,
+                    prefix=f"{ns}.mixer.state",
+                    live=row.gdn,
+                    projection=proj,
+                    min_pages=min_pages,
                 )
                 self.state_layers.append(st)
                 self.state_binding.bind(ns, st)
-                row.attach_core(gdn_core_resolution(f"{ns}.mixer", _gdn_core_stage_fn(st), table=row.block.mixer._op_table))
+                bound_op = gdn_core_resolution(
+                    f"{ns}.mixer",
+                    _gdn_core_stage_fn(st),
+                    table=row.block.mixer._op_table,
+                )
+                bind_stateful_op(self.core_model, ref, bound_op)
                 n_gdn += 1
         self._bind_head_stages()
-        held = self.stage_rows.rows if self.stage_rows is not None else range(n_decoder(self.cfg))
-        want_attn = sum(1 for index in _row_indices(attention_rows(self.cfg)) if index in held)
-        want_gdn = sum(1 for index in _row_indices(gdn) if index in held)
-        if n_attn != want_attn or n_gdn != want_gdn:
+        expected_attn = sum(row.kind == ATTN for row in self.surface.rows)
+        expected_mla = sum(row.kind == MLA_KIND for row in self.surface.rows)
+        if (n_attn, n_mla, n_gdn) != (expected_attn, expected_mla, expected_gdn):
             raise BindingError(
-                f"bound {n_attn} attention / {n_gdn} GDN layers; rows [{held.start}, {held.stop}) of the table "
-                f"have {want_attn} / {want_gdn}"
+                f"bound {n_attn} GQA / {n_mla} MLA / {n_gdn} GDN layers; the placed tree has "
+                f"{expected_attn} / {expected_mla} / {expected_gdn}"
             )
         self.bound = {"attention_layers": n_attn, "mla_layers": n_mla, "gdn_layers": n_gdn, "min_pages": min_pages, "conv_layout": layout}
         self._attach_checks()

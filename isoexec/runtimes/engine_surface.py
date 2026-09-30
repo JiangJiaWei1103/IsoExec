@@ -41,7 +41,6 @@ class GdnLive:
     value_heads: int
     key_head_dim: int
     value_head_dim: int
-    chunk_size: int
 
     def conv_weight(self) -> torch.Tensor:
         """``[D, W]``: the depthwise filters, squeezed out of the ``[D, 1, W]`` held layout."""
@@ -220,7 +219,6 @@ def _decoder_rows(model: nn.Module) -> tuple[EngineRow, ...]:
                 mixer.value_heads_local,
                 mixer.key_head_dim,
                 mixer.value_head_dim,
-                _fla_chunk_size(),
             )
         else:
             raise BindingError(
@@ -256,17 +254,6 @@ def _declared_kind(mixer: nn.Module, ns: str) -> str:
             f"``Component.facts`` is abstract for"
         )
     return kind
-
-
-def _fla_chunk_size() -> int:
-    """Read the CPR chunk length from the selected IsoExec kernel. State-pool construction
-    independently checks it against the engine's constant.
-    """
-    from isoexec.ops.gdn import fla_chunk_size
-
-    return int(fla_chunk_size())
-
-
 
 
 def _tree_records(model: nn.Module) -> Sequence[Any]:

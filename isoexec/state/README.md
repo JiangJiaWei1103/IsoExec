@@ -46,21 +46,31 @@ stored in `ModelContract`.
 `isoexec.runtimes.vllm.projection` and
 `isoexec.runtimes.sglang.projection` convert GQA/MLA facts into each host's
 TP-local semantic constructor kwargs. They accept no live model or module
-metadata. Both production wrappers now consume these projections for GQA/MLA;
-GDN projection remains on the legacy config path.
+metadata. Shared `isoexec.runtimes.projection.project_gdn_state()` validates one
+GDN `StateRef`, its `GDNOpFacts`, and its `StateDecl`, then produces the existing
+TP-local pool geometry. Both production wrappers consume these projections.
+
+`isoexec.runtimes.vllm.realization.realize_gdn_state()` and its SGLang peer are
+the only wrapper-facing GDN allocation seam. The selected CPR implementation
+supplies `chunk_size` there; it is neither authored metadata nor a
+`ModelContract` field. The current private continuation buffers remain owned by
+the existing pool implementation behind this seam. vLLM's `min_pages` carrier
+shape, registered-buffer memory accounting, sleep/wake, and capture behavior
+still belong to those concrete runtime layers. They are not a final
+`StateHandle` interface.
 
 `isoexec.model.binding.bind_stateful_op()` resolves either the exact
 `StateRef.module_path` or an explicit lowering-provided native path, verifies
 the live module's `stateful_op_id`, and calls its
-`bind_stateful_op(op_id, binding)` method. Production GQA/MLA components retain
+`bind_stateful_op(op_id, binding)` method. Production GQA/MLA/GDN components retain
 the complete `BoundOp` and delegate installation to their existing
 `attach_core()` method; generic callable bindings remain supported for
 compatibility. Mapping validation requires the intact
 native model and exactly one authored/native correspondence per `StateRef`,
 resolving every target before slicing, sharding, or realization. It
-does not inspect `spec`, infer facts, or derive native paths. Production GQA/MLA
-wrappers use direct same-tree binding; the lowering mapping producer remains a
-later migration. GDN still calls `attach_core()` directly.
+does not inspect `spec`, infer facts, or derive native paths. Production
+GQA/MLA/GDN wrappers use direct same-tree binding; the lowering mapping producer
+remains a later migration.
 
 GQA and MLA inference live in `isoexec/ops/attention/state.py`. GQA produces
 separate `k` and `v` entries with shape `(num_kv_heads, head_dim)` and `col(dim=0)`.
@@ -149,13 +159,17 @@ after possible state mutation are outside this builder.
   owns assembly of the model-owned contract. Parameters, aliases, other model
   fields, and execution identity remain separate integration work.
 - Host integration consumes the validated contract, selected implementation
-  requirements, and host config. GDN projection/allocation migration, KV
-  sharing, and repeated/skipped invocation enforcement are follow-ups.
+  requirements, and host config. The final `StateHandle`, KV sharing, and
+  repeated/skipped invocation enforcement are follow-ups. vLLM's pre-instance
+  Mamba shape/dtype queries and SGLang's pre-construction install checks still
+  use the legacy config because no model instance or `ModelContract` exists at
+  those call points.
 
 GQA/MLA/GDN authoring metadata and component-level BoundOp installation are
-integrated into `isoexec.nn`; vLLM and SGLang use ModelContract projection and
-shared binding for GQA/MLA. The CPU fixtures continue to cover the legacy
-two-child GDN representation during the rolling migration.
+integrated into `isoexec.nn`; vLLM and SGLang use ModelContract projection,
+runtime realization, and shared binding for all three stateful cores. The CPU
+fixtures continue to cover the legacy two-child GDN representation during the
+rolling migration.
 `kv_sharing_target_layer_name`, target resolution, multiple `StateRef` objects
 for one `StateDecl`, and KV-sharing execution remain outside this implementation.
 
@@ -172,12 +186,12 @@ unchanged.
 Qwen test model and verifies that decoder GDN/GQA rows are present while its
 held MTP subtree is absent.
 
-The vLLM and SGLang `test_nn_engine_tier_cpu.py` suites build GQA and MLA
+The vLLM and SGLang `test_nn_engine_tier_cpu.py` suites build GQA, MLA, and GDN
 contracts before placement, call each production wrapper's `_bind()` loop, and
 verify that every per-ref projection reaches the native constructor boundary
 and that the resulting `BoundOp` is installed through `bind_stateful_op()`.
-The unavailable native attention objects and unrelated post-bind checks are
-stood in; native runtime execution remains outside these CPU tests.
+The unavailable native attention/state objects and unrelated post-bind checks
+are stood in; native runtime execution remains outside these CPU tests.
 
 These checks establish production authoring, contract collection, projection,
 and wrapper wiring. They do not establish native runtime execution, GPU parity,
@@ -191,6 +205,7 @@ pytest isoexec/model/tests isoexec/state/tests \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_state_inference_cpu.py \
+  isoexec/runtimes/tests/test_gdn_projection_cpu.py \
   isoexec/runtimes/vllm/tests/test_projection_cpu.py \
   isoexec/runtimes/sglang/tests/test_projection_cpu.py -q
 pytest isoexec/runtimes/vllm/tests/test_nn_engine_tier_cpu.py \
@@ -226,7 +241,8 @@ uv run --no-project --python 3.12 \
   isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
-  isoexec/ops/gdn/tests/test_state_inference_cpu.py -q
+  isoexec/ops/gdn/tests/test_state_inference_cpu.py \
+  isoexec/runtimes/tests/test_gdn_projection_cpu.py -q
 uv run --no-project --python 3.12 \
   --with torch==2.11.0 --with pytest --with numpy \
   python -m pytest isoexec/runtimes/vllm/tests/test_nn_engine_tier_cpu.py \

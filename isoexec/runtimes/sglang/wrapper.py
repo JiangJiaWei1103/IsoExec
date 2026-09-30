@@ -38,15 +38,13 @@ from isoexec.runtimes.sglang.bindings import (
     ENGINE_CASES,
     BindingError,
     CprStatePoolBinding,
-    SGLangGDNStateLayer,
     StepFacts,
     TorchVarlenOverSGLangKV,
-    attention_rows,
-    gdn_rows,
-    project_gdn_state,
     sequence_context,
 )
+from isoexec.runtimes.projection import project_gdn_state
 from isoexec.runtimes.sglang.projection import gqa_constructor_kwargs, mla_constructor_kwargs
+from isoexec.runtimes.sglang.realization import realize_gdn_state
 from isoexec.state.inference import STATE_SPECS_BY_OP
 
 logger = logging.getLogger(__name__)
@@ -189,7 +187,7 @@ def _attention_stage_fn(attn, facts_of):
     return core
 
 
-def _gdn_core_stage_fn(state_layer: SGLangGDNStateLayer, facts_of):
+def _gdn_core_stage_fn(state_layer, facts_of):
     """Adapt pre-convolution q/k/v projections to the recurrent pool's concatenated channel input.
     The optional legacy chunk_size argument is ignored because the pool uses the kernel pin.
     """
@@ -398,8 +396,9 @@ class UnifiedModelSGLangWrapper(nn.Module):
         """Attach a cache-bearing core to each held row by its declared kind, preserving provenance
         and fused-operation ownership. Attach the engine head stages separately.
         """
-        gdn = gdn_rows(self.cfg)
-        if gdn:
+        has_gdn = any(ref.op_id == "gdn.core" for ref in self.model_contract.state_refs)
+        expected_gdn = sum(row.kind == GDN_KIND for row in self.surface.rows)
+        if has_gdn:
             from isoexec.ops.gdn import (
                 pin_fla_autotune_configs,
                 pin_gdn_rmsnorm_rows_per_block,
@@ -417,9 +416,6 @@ class UnifiedModelSGLangWrapper(nn.Module):
         lazy_resync = self.run_config.capture_regime != "none"
         from isoexec.runtimes.sglang.mla import core_for
         n_attn = n_gdn = 0
-        # GDN allocation and the transitional state-declaration check still consume the carrier
-        # config. Attention constructor semantics come from ModelContract below.
-        records = decoder_rows(self.cfg)
         for row in self.surface.rows:
             ns, index = row.ns, row.index
             ref = self._state_ref_by_module_id.get(id(row.block.mixer))
@@ -467,11 +463,14 @@ class UnifiedModelSGLangWrapper(nn.Module):
                 bind_stateful_op(self.core_model, ref, bound_op)
                 n_attn += 1
             elif row.kind == GDN_KIND:
-                proj = project_gdn_state(self.cfg, index, records[index][0], tp=self.tp_size)
-                self._check_state_declarations(row, proj.layer_ref, index)
+                proj = project_gdn_state(
+                    self.model_contract,
+                    ref.module_path,
+                    tp=self.tp_size,
+                )
                 if row.local_units != (proj.local["num_key_heads"], proj.local["num_value_heads"]):
                     raise BindingError(f"{ns}: shard() local heads {row.local_units} != projection {proj.local}")
-                st = SGLangGDNStateLayer(
+                st = realize_gdn_state(
                     prefix=f"{ns}.mixer.state",
                     live=row.gdn,
                     projection=proj,
@@ -480,16 +479,19 @@ class UnifiedModelSGLangWrapper(nn.Module):
                 )
                 self.state_layers.append(st)
                 self.state_binding.bind(ns, st)
-                row.attach_core(
-                    gdn_core_resolution(f"{ns}.mixer", _gdn_core_stage_fn(st, lambda: self._require_facts()), table=row.block.mixer._op_table)
+                bound_op = gdn_core_resolution(
+                    f"{ns}.mixer",
+                    _gdn_core_stage_fn(st, lambda: self._require_facts()),
+                    table=row.block.mixer._op_table,
                 )
+                bind_stateful_op(self.core_model, ref, bound_op)
                 n_gdn += 1
         self._bind_head_stages()
-        from isoexec.schema import MLA
-        expected_attn = len(attention_rows(self.cfg)) + sum(isinstance(m, MLA) for m, _ in records)
-        if n_attn != expected_attn or n_gdn != len(gdn):
+        expected_attn = sum(row.kind in (ATTN, MLA_KIND) for row in self.surface.rows)
+        if n_attn != expected_attn or n_gdn != expected_gdn:
             raise BindingError(
-                f"bound {n_attn} attention / {n_gdn} GDN layers; the table has {expected_attn} / {len(gdn)}"
+                f"bound {n_attn} attention / {n_gdn} GDN layers; the placed tree has "
+                f"{expected_attn} / {expected_gdn}"
             )
         if lazy_resync and self.state_layers:
             from isoexec.runtimes.sglang.gdn_driver import CprBoundaryDriver
@@ -607,7 +609,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
         """Allow cached-prefix extension only when the model has no GDN rows. Attention reads
         cached KV; CPR cannot resume an unscanned prefix.
         """
-        return not gdn_rows(self.cfg)
+        return not any(ref.op_id == "gdn.core" for ref in self.model_contract.state_refs)
 
     def attach_attention_backend(self, backend) -> None:
         """Attach the backend after model load and KV configuration, when the runner constructs

@@ -143,7 +143,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "vllm.model_executor.layers.mamba.abstract",
         "MambaBase",
         VENDOR,
-        used_by="wrapper.GDNStateLayer (isinstance-visible KV-cache layer)",
+        used_by="realization.GDNStateLayer (isinstance-visible KV-cache layer)",
         note="subclassed so vLLM's get_layers_from_vllm_config isinstance filter sees the layer",
     ),
     # Derive Mamba state shapes from declarations rather than a separate calculator.
@@ -151,7 +151,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "vllm.v1.attention.backends.registry",
         "MambaAttentionBackendEnum",
         READ,
-        used_by="wrapper.GDNStateLayer.mamba_type",
+        used_by="realization.GDNStateLayer.mamba_type",
     ),
     VLLMSymbol(
         "vllm.model_executor.models.registry",
@@ -179,7 +179,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "vllm.config",
         "get_current_vllm_config",
         READ,
-        used_by="wrapper.GDNStateLayer (capture max_num_seqs at build time)",
+        used_by="realization.GDNStateLayer (capture max_num_seqs at build time)",
     ),
     VLLMSymbol(
         "vllm.model_executor.layers.attention",

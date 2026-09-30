@@ -16,11 +16,11 @@ from isoexec.ops.attention.spec import KV_DTYPE, NUM_SPLITS
 from isoexec.schema import SequenceContext
 from isoexec.runtimes.engine_surface import GdnLive
 from isoexec.runtimes.engine_ops import BindingError
+from isoexec.runtimes.projection import ProjectedGDNState
 from isoexec.runtimes.vllm.bindings import (
     ENGINE_CASES,
     CprStatePoolBinding,
     ProjectedAttentionKV,
-    ProjectedGDNState,
     attention_rows,
     cpr_chunk_size,
     divide_sharded,
@@ -558,6 +558,7 @@ class SGLangGDNStateLayer(nn.Module):
         prefix: str,
         live: GdnLive,
         projection: ProjectedGDNState,
+        chunk_size: int,
         capacity: int,
         lazy_resync: bool = False,
     ):
@@ -566,7 +567,7 @@ class SGLangGDNStateLayer(nn.Module):
         # a list, not a submodule: the mixer's params must not be double-registered
         self._live = [live]
         self.projection = projection
-        self.chunk_size = int(live.chunk_size)
+        self.chunk_size = int(chunk_size)
         self.capacity = int(capacity)
         self.lazy_resync = bool(lazy_resync)
         self.calls = {"prefill": 0, "decode": 0}
@@ -588,7 +589,8 @@ class SGLangGDNStateLayer(nn.Module):
 
         if int(FLA_CHUNK_SIZE) != self.chunk_size:
             raise BindingError(
-                f"{self.prefix}: GDN.chunk_size {self.chunk_size} != the cpr kernel's pinned chunk {FLA_CHUNK_SIZE}"
+                f"{self.prefix}: selected gdn.core chunk_size {self.chunk_size} "
+                f"!= SGLang's pinned chunk {FLA_CHUNK_SIZE}"
             )
         live = self._live[0]
         conv_weight = live.conv_weight()  # [D, W]
