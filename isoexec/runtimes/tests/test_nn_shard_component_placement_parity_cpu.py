@@ -4,6 +4,7 @@ unexecuted MTP rows.
 """
 
 from __future__ import annotations
+
 from isoexec.ops.table import OpTable as ImplementationTable
 
 import pytest
@@ -186,6 +187,24 @@ def test_the_two_transforms_load_the_same_bytes(cfg, family_cfg):
     for key in ("loaded", "ep_filtered", "value_transforms", "dialect", "unloaded_mtp_zero_filled"):
         assert incumbent.shard_report[key] == component.shard_report[key], key
     assert component.shard_report["value_transforms"], "the gated GDN out-norm transform did not run"
+
+
+def test_sharding_preserves_tied_parameter_identity_while_loading_the_owner_once():
+    hf = {
+        **TINY_MOE_HF,
+        "tie_word_embeddings": True,
+        "text_config": {**TINY_MOE_HF["text_config"], "mtp_num_hidden_layers": 0},
+    }
+    cfg = incumbent_import(hf)
+    model = P.shard_component(
+        Model(import_hf(hf)),
+        placement(),
+        device="cpu",
+        weights=_hf_weights(cfg, seed=5),
+        op_table=ImplementationTable(mode="reference"),
+    )
+
+    assert model.lm.embed.weight is model.lm.head.weight
 
 
 def test_both_transforms_attach_the_expert_packing_hook(cfg, family_cfg):

@@ -545,9 +545,17 @@ def _param_owner(model: nn.Module, name: str) -> tuple[nn.Module, str]:
     return (model.get_submodule(mod_path) if mod_path else model), attr
 
 
-def _localize_parameters(model: nn.Module, plan: Mapping[str, LocalSpec]) -> None:
-    """Re-create every parameter on the meta device at its local shape, keeping names and order."""
+def _localize_parameters(model: nn.Module, plan: Mapping[str, LocalSpec]) -> dict[str, str]:
+    """Create owner parameters once and detach aliases before ``to_empty``.
+
+    ``to_empty`` materializes parameters independently, which would make
+    owner-only checkpoints incorrectly require shared parameters.
+    """
     params = dict(model.named_parameters())
+    paths_by_parameter_id: dict[int, list[str]] = {}
+    for path, parameter in model.named_parameters(remove_duplicate=False):
+        paths_by_parameter_id.setdefault(id(parameter), []).append(path)
+    aliases: dict[str, str] = {}
     unknown = sorted(set(params) - set(plan))
     if unknown:
         raise ShardError(f"parameters without a ShardAxis in the plan: {unknown[:5]}")
@@ -559,10 +567,18 @@ def _localize_parameters(model: nn.Module, plan: Mapping[str, LocalSpec]) -> Non
             )
         if p.device.type != "meta":
             raise ShardError(f"{name}: shard() takes a META-constructed model, got device {p.device}")
-        owner, attr = _param_owner(model, name)
-        owner._parameters[attr] = nn.Parameter(
+        local = nn.Parameter(
             torch.empty(spec.local_shape, dtype=p.dtype, device="meta"), requires_grad=p.requires_grad
         )
+        owner, attr = _param_owner(model, name)
+        owner._parameters[attr] = local
+        for path in paths_by_parameter_id[id(p)]:
+            if path == name:
+                continue
+            alias_owner, alias_attr = _param_owner(model, path)
+            alias_owner._parameters[alias_attr] = None
+            aliases[path] = name
+    return aliases
 
 
 # Read checkpoint slices using the declared packing and shard layout.
@@ -1322,7 +1338,7 @@ def shard_component(
             f"logical tensor this rank holds). In the plan but not on the tree: {missing[:4]}; on the "
             f"tree but not in the plan: {extra[:4]}" + ("" if stage_rows is None else f" (stage_rows={stage_rows})")
         )
-    _localize_parameters(model, held)
+    parameter_aliases = _localize_parameters(model, held)
     if placement.side == "trainer":
         replicated = sorted(n for n, s in plan.items() if s.policy == "replicate")
         if replicated:
@@ -1333,6 +1349,10 @@ def shard_component(
                 "Decision 1 splits instead; this is unreachable by construction and is asserted so."
             )
     model.to_empty(device=device)
+    for alias, owner in parameter_aliases.items():
+        owner_module, owner_attr = _param_owner(model, owner)
+        alias_module, alias_attr = _param_owner(model, alias)
+        alias_module._parameters[alias_attr] = owner_module._parameters[owner_attr]
 
     report: dict[str, Any] = {
         "placement": {
