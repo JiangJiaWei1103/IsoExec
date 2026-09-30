@@ -15,6 +15,7 @@ from isoexec.runtimes.tests._engine_tier import (
     assert_the_arms_run_the_same_ops,
     assert_the_core_settles_the_convolution,
     composition as _composition,
+    model_contract_before_engine_placement,
 )
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
@@ -58,12 +59,10 @@ def _place(side: str):
 
 
 def _install_sglang_seams(model) -> dict:
-    """Everything ``UnifiedModelSGLangWrapper._bind`` installs, with the kernels stood in for.
+    """Install stand-in cores for the trainer/engine composition comparison below.
 
-    The resolutions are built by the wrapper's own helpers, so what this file proves about the
-    composition is a fact about the composition the wrapper installs and not about a second one
-    assembled to look like it. The loop is the wrapper's loop: it reads ``surface.rows`` and asks no
-    row which tier it came from.
+    This helper deliberately does not claim to execute the production wrapper. The integration
+    test below calls ``UnifiedModelSGLangWrapper._bind`` itself.
     """
     surface = engine_surface(model, inventory=inventory(model), snapshot=None)
     kinds: dict[str, int] = {}
@@ -90,6 +89,100 @@ def arms(cfg):
     kinds = _install_sglang_seams(engine)
     assert kinds.get(ATTN, 0) > 0 and kinds.get(GDN_KIND, 0) > 0, f"the fixture is not hybrid: {kinds}"
     return trainer, engine
+
+
+@pytest.mark.parametrize("case", ("gqa", "mla"))
+def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case, monkeypatch):
+    """Exercise the wrapper loop with native attention construction and post-bind checks stood in."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from isoexec.runtimes.sglang import wrapper as wrapper_module
+    from isoexec.runtimes.sglang.mla import LatentSGLangBinding
+    from isoexec.runtimes.vllm.bindings import CprStatePoolBinding
+
+    cfg, model, contract, ref_by_module_id, placement, surface = model_contract_before_engine_placement(case)
+    native_layers = []
+
+    class NativeAttention(nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.kwargs = kwargs
+            native_layers.append(self)
+
+    for module_name in ("sglang", "sglang.srt", "sglang.srt.layers"):
+        monkeypatch.setitem(sys.modules, module_name, types.ModuleType(module_name))
+    attention_module = types.ModuleType("sglang.srt.layers.radix_attention")
+    attention_module.RadixAttention = NativeAttention
+    monkeypatch.setitem(sys.modules, attention_module.__name__, attention_module)
+
+    projection_name = f"{case}_constructor_kwargs"
+    project = getattr(wrapper_module, projection_name)
+    projection_calls = []
+
+    def record_projection(model_contract, module_path, *, tp):
+        projection_calls.append((model_contract, module_path, tp))
+        return project(model_contract, module_path, tp=tp)
+
+    monkeypatch.setattr(wrapper_module, projection_name, record_projection)
+    bind = wrapper_module.bind_stateful_op
+    binding_calls = []
+
+    def record_binding(target, ref, bound_op, **kwargs):
+        binding_calls.append((target, ref, bound_op, kwargs))
+        return bind(target, ref, bound_op, **kwargs)
+
+    monkeypatch.setattr(wrapper_module, "bind_stateful_op", record_binding)
+
+    host = wrapper_module.UnifiedModelSGLangWrapper.__new__(wrapper_module.UnifiedModelSGLangWrapper)
+    nn.Module.__init__(host)
+    host.cfg = cfg
+    host.core_model = model
+    host.model_contract = contract
+    host._state_ref_by_module_id = ref_by_module_id
+    host.surface = surface
+    host.tp_size = 1
+    host.attention_binding = LatentSGLangBinding() if case == "mla" else TorchVarlenOverSGLangKV()
+    host.state_binding = CprStatePoolBinding()
+    host.attn_layers = nn.ModuleList()
+    host.state_layers = nn.ModuleList()
+    host.placement = placement
+    host.server_args = SimpleNamespace(max_running_requests=4)
+    host.run_config = SimpleNamespace(capture_regime="none")
+    host.cpr_driver = None
+    host._bind_head_stages = lambda: None
+    host._attach_checks = lambda: None
+
+    host._bind()
+
+    refs = list(contract.state_refs)
+    assert projection_calls == [(contract, ref.module_path, 1) for ref in refs]
+    assert [(target, ref) for target, ref, _bound_op, _kwargs in binding_calls] == [
+        (model, ref) for ref in refs
+    ]
+    assert len(native_layers) == len(refs)
+    native_by_prefix = {layer.kwargs["prefix"]: layer for layer in native_layers}
+    row_by_path = {
+        ref_by_module_id[id(row.block.mixer)].module_path: row for row in surface.rows
+    }
+    for ref, (_target, _called_ref, bound_op, kwargs) in zip(refs, binding_calls):
+        assert kwargs == {}
+        native = native_by_prefix[f"{ref.module_path}.core"]
+        expected_kwargs = project(contract, ref.module_path, tp=1)
+        expected_kwargs.update(
+            layer_id=row_by_path[ref.module_path].index,
+            prefix=f"{ref.module_path}.core",
+        )
+        assert native.kwargs == expected_kwargs
+        assert host.attention_binding.layer(ref.module_path.rsplit(".", 1)[0]) is native
+        assert model.get_submodule(ref.module_path).slots.resolved()["core"] is bound_op
+        assert bound_op.op == ref.op_id
+
+    assert host.bound["attention_layers"] == len(refs)
+    assert host.bound["gdn_layers"] == 0
 
 
 

@@ -46,7 +46,8 @@ stored in `ModelContract`.
 `isoexec.runtimes.vllm.projection` and
 `isoexec.runtimes.sglang.projection` convert GQA/MLA facts into each host's
 TP-local semantic constructor kwargs. They accept no live model or module
-metadata and are not wired into existing wrappers in this PR.
+metadata. Both production wrappers now consume these projections for GQA/MLA;
+GDN projection remains on the legacy config path.
 
 `isoexec.model.binding.bind_stateful_op()` resolves either the exact
 `StateRef.module_path` or an explicit lowering-provided native path, verifies
@@ -57,8 +58,9 @@ the complete `BoundOp` and delegate installation to their existing
 compatibility. Mapping validation requires the intact
 native model and exactly one authored/native correspondence per `StateRef`,
 resolving every target before slicing, sharding, or realization. It
-does not inspect `spec`, infer facts, or derive native paths. Existing wrappers
-do not call it yet; the lowering producer remains a later migration.
+does not inspect `spec`, infer facts, or derive native paths. Production GQA/MLA
+wrappers use direct same-tree binding; the lowering mapping producer remains a
+later migration. GDN still calls `attach_core()` directly.
 
 GQA and MLA inference live in `isoexec/ops/attention/state.py`. GQA produces
 separate `k` and `v` entries with shape `(num_kv_heads, head_dim)` and `col(dim=0)`.
@@ -147,14 +149,13 @@ after possible state mutation are outside this builder.
   owns assembly of the model-owned contract. Parameters, aliases, other model
   fields, and execution identity remain separate integration work.
 - Host integration consumes the validated contract, selected implementation
-  requirements, and host config. Production wrapper migration, runtime
-  realization and binding, KV sharing, and repeated/skipped invocation
-  enforcement are follow-ups.
+  requirements, and host config. GDN projection/allocation migration, KV
+  sharing, and repeated/skipped invocation enforcement are follow-ups.
 
 GQA/MLA/GDN authoring metadata and component-level BoundOp installation are
-integrated into `isoexec.nn`; wrapper migration remains separate work. The CPU
-fixtures continue to cover the legacy two-child GDN representation during the
-rolling migration.
+integrated into `isoexec.nn`; vLLM and SGLang use ModelContract projection and
+shared binding for GQA/MLA. The CPU fixtures continue to cover the legacy
+two-child GDN representation during the rolling migration.
 `kv_sharing_target_layer_name`, target resolution, multiple `StateRef` objects
 for one `StateDecl`, and KV-sharing execution remain outside this implementation.
 
@@ -171,9 +172,16 @@ unchanged.
 Qwen test model and verifies that decoder GDN/GQA rows are present while its
 held MTP subtree is absent.
 
-These checks establish production authoring, contract collection, and pure CPU
-projection. They do not establish production wrapper integration, native runtime
-execution, GPU parity, or state round-trip equality.
+The vLLM and SGLang `test_nn_engine_tier_cpu.py` suites build GQA and MLA
+contracts before placement, call each production wrapper's `_bind()` loop, and
+verify that every per-ref projection reaches the native constructor boundary
+and that the resulting `BoundOp` is installed through `bind_stateful_op()`.
+The unavailable native attention objects and unrelated post-bind checks are
+stood in; native runtime execution remains outside these CPU tests.
+
+These checks establish production authoring, contract collection, projection,
+and wrapper wiring. They do not establish native runtime execution, GPU parity,
+or state round-trip equality.
 
 Run from the repository root:
 
@@ -185,6 +193,9 @@ pytest isoexec/model/tests isoexec/state/tests \
   isoexec/ops/gdn/tests/test_state_inference_cpu.py \
   isoexec/runtimes/vllm/tests/test_projection_cpu.py \
   isoexec/runtimes/sglang/tests/test_projection_cpu.py -q
+pytest isoexec/runtimes/vllm/tests/test_nn_engine_tier_cpu.py \
+  isoexec/runtimes/sglang/tests/test_nn_engine_tier_cpu.py \
+  -k production_bind -q
 ruff check isoexec/model isoexec/state \
   isoexec/ops/attention/facts.py \
   isoexec/ops/attention/tests/test_op_facts_cpu.py \
@@ -216,4 +227,9 @@ uv run --no-project --python 3.12 \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_state_inference_cpu.py -q
+uv run --no-project --python 3.12 \
+  --with torch==2.11.0 --with pytest --with numpy \
+  python -m pytest isoexec/runtimes/vllm/tests/test_nn_engine_tier_cpu.py \
+  isoexec/runtimes/sglang/tests/test_nn_engine_tier_cpu.py \
+  -k production_bind -q
 ```

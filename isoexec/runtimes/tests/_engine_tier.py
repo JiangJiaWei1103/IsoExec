@@ -40,6 +40,70 @@ def composition(model) -> dict[str, tuple[str, tuple]]:
     return out
 
 
+def model_contract_before_engine_placement(case: str):
+    """Build a GQA or MLA contract before placing its model on the engine side."""
+    from isoexec.core.registry_build import build_registry
+    from isoexec.model.inference import OP_FACTS_BY_OP
+    from isoexec.model.sema import build_model_contract
+    from isoexec.ops.table import OpTable
+    from isoexec.runtimes import parallel
+    from isoexec.runtimes.engine_surface import engine_surface
+    from isoexec.state.inference import STATE_SPECS_BY_OP
+
+    if case == "gqa":
+        import copy
+
+        from isoexec.models.qwen3_5_35b_a3b import Model
+        from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf as import_component
+        from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF
+        from isoexec.models.qwen3_5_35b_a3b.config import import_hf as import_schema
+
+        hf = copy.deepcopy(TINY_DENSE_HF)
+        hf["text_config"].update(
+            full_attention_interval=1,
+            num_hidden_layers=1,
+            mtp_num_hidden_layers=0,
+        )
+    elif case == "mla":
+        from isoexec.models.glm4_7_flash import Model
+        from isoexec.models.glm4_7_flash.component_config import import_hf as import_component
+        from isoexec.models.glm4_7_flash.config import config_from_hf as import_schema
+        from isoexec.models.tests.test_glm4_7_flash_cpu import HF
+
+        hf = HF
+    else:
+        raise ValueError(f"expected 'gqa' or 'mla', got {case!r}")
+
+    cfg = import_schema(hf)
+    model = Model(import_component(hf))
+    whole = inventory(model)
+    contract = build_model_contract(
+        model,
+        op_ids=build_registry().ops,
+        inference_registry=STATE_SPECS_BY_OP,
+        op_facts_registry=OP_FACTS_BY_OP,
+    )
+    ref_by_module_id = {
+        id(model.get_submodule(ref.module_path)): ref for ref in contract.state_refs
+    }
+    placement = parallel.trivial_placement(side="engine")
+    parallel.shard_component(
+        model,
+        placement,
+        device="cpu",
+        weights=None,
+        op_table=OpTable(mode="reference"),
+    )
+    return (
+        cfg,
+        model,
+        contract,
+        ref_by_module_id,
+        placement,
+        engine_surface(model, inventory=whole, snapshot=None),
+    )
+
+
 def assert_no_slot_is_waiting(engine) -> None:
     """Require every engine-dependent slot to be attached and all remaining unfilled slots to be
     explicitly unnecessary.

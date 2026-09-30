@@ -13,6 +13,10 @@ from typing import Any
 import torch
 from torch import nn
 
+from isoexec.core.registry_build import build_registry
+from isoexec.model.binding import bind_stateful_op
+from isoexec.model.inference import OP_FACTS_BY_OP
+from isoexec.model.sema import build_model_contract
 from isoexec.models import build_component_model
 from isoexec.schema import Axis, ModelConfig, RunConfig, decoder_rows
 from isoexec.runtimes.engine_ops import (
@@ -39,10 +43,11 @@ from isoexec.runtimes.sglang.bindings import (
     TorchVarlenOverSGLangKV,
     attention_rows,
     gdn_rows,
-    project_attention_kv,
     project_gdn_state,
     sequence_context,
 )
+from isoexec.runtimes.sglang.projection import gqa_constructor_kwargs, mla_constructor_kwargs
+from isoexec.state.inference import STATE_SPECS_BY_OP
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +324,15 @@ class UnifiedModelSGLangWrapper(nn.Module):
         from isoexec.checks.config import config_snapshot
 
         self.core_model = build_component_model(self.component_model, read_hf_config_dict(self.model_path))
+        self.model_contract = build_model_contract(
+            self.core_model,
+            op_ids=build_registry().ops,
+            inference_registry=STATE_SPECS_BY_OP,
+            op_facts_registry=OP_FACTS_BY_OP,
+        )
+        self._state_ref_by_module_id = {
+            id(self.core_model.get_submodule(ref.module_path)): ref for ref in self.model_contract.state_refs
+        }
         # The config half of the tree form, taken of the whole meta tree before it is placed.
         # ``state_for`` takes it by type and says why: a snapshot is the statement that it was read
         # before ``nn.place`` could prune the mixture's experts, and a bare digest cannot say that
@@ -403,52 +417,54 @@ class UnifiedModelSGLangWrapper(nn.Module):
         lazy_resync = self.run_config.capture_regime != "none"
         from isoexec.runtimes.sglang.mla import core_for
         n_attn = n_gdn = 0
-        # The mixer records, by decoder-row index: what the cache projections read. They come from
-        # the carrier config, because SGLang's KV configurator sizes its pools from that same config
-        # before any model exists; ``_check_state_declarations`` is where the component's own
-        # declaration of the same cache is compared against this one.
+        # GDN allocation and the transitional state-declaration check still consume the carrier
+        # config. Attention constructor semantics come from ModelContract below.
         records = decoder_rows(self.cfg)
         for row in self.surface.rows:
             ns, index = row.ns, row.index
+            ref = self._state_ref_by_module_id.get(id(row.block.mixer))
+            if ref is None:
+                raise BindingError(f"{ns}.mixer: local execution module has no StateRef in the authored contract")
             if row.kind == MLA_KIND:
                 self._check_state_declarations(row, ns, index)
-                latent = row.latent
-                attn = RadixAttention(num_heads=row.local_units[0],
-                    head_dim=latent.kv_lora_rank + latent.qk_rope_head_dim,
-                    scaling=row.scale, num_kv_heads=1, layer_id=index,
-                    v_head_dim=latent.kv_lora_rank, prefix=f"{ns}.mixer.core")
+                projected = mla_constructor_kwargs(self.model_contract, ref.module_path, tp=self.tp_size)
+                if row.local_units[0] != projected["num_heads"]:
+                    raise BindingError(
+                        f"{ns}: shard() left {row.local_units[0]} local query heads but "
+                        f"ModelContract projection says {projected['num_heads']}"
+                    )
+                attn = RadixAttention(**projected, layer_id=index, prefix=f"{ns}.mixer.core")
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                row.attach_core(mla_core_resolution(f"{ns}.mixer", core_for(self.attention_binding, ns)))
+                bound_op = mla_core_resolution(
+                    f"{ns}.mixer", core_for(self.attention_binding, ns), table=row.block.mixer._op_table
+                )
+                bind_stateful_op(self.core_model, ref, bound_op)
                 n_attn += 1
             elif row.kind == ATTN:
-                pk = project_attention_kv(self.cfg, index, records[index][0], tp=self.tp_size)
-                self._check_state_declarations(row, pk.layer_ref, index)
-                if row.local_units != (pk.num_q_heads_local, pk.num_kv_heads_local):
+                self._check_state_declarations(row, ns, index)
+                projected = gqa_constructor_kwargs(self.model_contract, ref.module_path, tp=self.tp_size)
+                projected_units = (projected["num_heads"], projected["num_kv_heads"])
+                if row.local_units != projected_units:
                     raise BindingError(
                         f"{ns}: shard() left {row.local_units} local heads but the projection says "
-                        f"({pk.num_q_heads_local}, {pk.num_kv_heads_local})"
+                        f"{projected_units}"
                     )
                 attn = RadixAttention(
-                    num_heads=pk.num_q_heads_local,
-                    head_dim=pk.head_dim,
-                    scaling=row.scale,
-                    num_kv_heads=pk.num_kv_heads_local,
+                    **projected,
                     layer_id=index,  # the global decoder index: what the hybrid KV pool maps
-                    v_head_dim=pk.v_head_dim,
                     prefix=f"{ns}.mixer.core",
                 )
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
                 # The paged binding names its own qualified recipe; kernel-fixed properties
                 # are reported by describe() rather than duplicated as inputs.
-                row.attach_core(
-                    engine_resolution(
-                        "attention.core.gqa",
-                        TorchVarlenOverSGLangKV.impl_id,
-                        _attention_stage_fn(attn, lambda: self._require_facts()),
-                    )
+                bound_op = engine_resolution(
+                    "attention.core.gqa",
+                    TorchVarlenOverSGLangKV.impl_id,
+                    _attention_stage_fn(attn, lambda: self._require_facts()),
                 )
+                bind_stateful_op(self.core_model, ref, bound_op)
                 n_attn += 1
             elif row.kind == GDN_KIND:
                 proj = project_gdn_state(self.cfg, index, records[index][0], tp=self.tp_size)

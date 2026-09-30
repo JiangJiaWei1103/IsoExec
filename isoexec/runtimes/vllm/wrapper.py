@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from isoexec.core.registry_build import build_registry
+from isoexec.model.binding import bind_stateful_op
+from isoexec.model.inference import OP_FACTS_BY_OP
+from isoexec.model.sema import build_model_contract
 from isoexec.ops.collectives.pik_tp_invariant import (
     pik_transport_status as _pik_transport_status,
 )
@@ -32,7 +36,6 @@ from isoexec.runtimes.vllm.bindings import (
     engine_sequence_context,
     gdn_rows,
     metadata_facts,
-    project_attention_kv,
     project_gdn_state,
     vllm_mamba_state_dtypes,
     vllm_mamba_state_shapes,
@@ -53,7 +56,9 @@ from isoexec.runtimes.engine_surface import (
     engine_surface,
 )
 from isoexec.runtimes.vllm.loader import LOAD_FORMAT
+from isoexec.runtimes.vllm.projection import gqa_constructor_kwargs, mla_constructor_kwargs
 from isoexec.runtimes.vllm.registration import component_model_folder
+from isoexec.state.inference import STATE_SPECS_BY_OP
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -883,6 +888,15 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self.attention_binding = PagedAttentionBinding()
         self.state_binding = CprStatePoolBinding()
         self.core_model = build_component_model(self.component_model, read_hf_config_dict(self.model_path))
+        self.model_contract = build_model_contract(
+            self.core_model,
+            op_ids=build_registry().ops,
+            inference_registry=STATE_SPECS_BY_OP,
+            op_facts_registry=OP_FACTS_BY_OP,
+        )
+        self._state_ref_by_module_id = {
+            id(self.core_model.get_submodule(ref.module_path)): ref for ref in self.model_contract.state_refs
+        }
         # Snapshot the global meta tree before expert pruning or pipeline slicing.
         self._config_snapshot = config_snapshot(self.core_model)
         self.attn_layers = nn.ModuleList()
@@ -1055,56 +1069,57 @@ class UnifiedModelVLLMWrapper(nn.Module):
         min_pages = _min_pages() if gdn else False
         layout = _conv_layout()
         n_attn = n_gdn = n_mla = 0
-        # The mixer records, by decoder-row index: what the cache projections read. They come from
-        # the carrier config, because vLLM sized its pages from that same config before any model
-        # existed; ``_check_state_declarations`` is where the component's own declaration of the
-        # same cache is compared against this one.
+        # GDN allocation and the transitional state-declaration check still consume the carrier
+        # config. Attention constructor semantics come from ModelContract below.
         records = decoder_rows(self.cfg)
         for row in self.surface.rows:
             ns, index = row.ns, row.index
+            ref = self._state_ref_by_module_id.get(id(row.block.mixer))
+            if ref is None:
+                raise BindingError(f"{ns}.mixer: local execution module has no StateRef in the authored contract")
             if row.kind == MLA_KIND:
                 from isoexec.runtimes.vllm.mla import make_attention, stage, install_kv_wake_reset
                 if vc.model_config.enable_sleep_mode:
                     install_kv_wake_reset()
                 self._check_state_declarations(row, ns, index)
-                latent = row.latent
-                attn = make_attention(num_heads=row.local_units[0], kv_lora_rank=latent.kv_lora_rank,
-                    qk_rope_head_dim=latent.qk_rope_head_dim, scale=row.scale, cache_config=cache_config,
-                    prefix=f'{ns}.mixer.core')
+                projected = mla_constructor_kwargs(self.model_contract, ref.module_path, tp=self.tp_size)
+                if row.local_units[0] != projected["num_heads"]:
+                    raise BindingError(
+                        f"{ns}: shard() left {row.local_units[0]} local query heads but "
+                        f"ModelContract projection says {projected['num_heads']}"
+                    )
+                attn = make_attention(**projected, cache_config=cache_config, prefix=f"{ns}.mixer.core")
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                row.attach_core(mla_core_resolution(f"{ns}.mixer", stage(attn), table=row.block.mixer._op_table))
+                bound_op = mla_core_resolution(f"{ns}.mixer", stage(attn), table=row.block.mixer._op_table)
+                bind_stateful_op(self.core_model, ref, bound_op)
                 n_mla += 1
             elif row.kind == ATTN:
-                pk = project_attention_kv(self.cfg, index, records[index][0], tp=self.tp_size)
-                self._check_state_declarations(row, pk.layer_ref, index)
-                if row.local_units != (pk.num_q_heads_local, pk.num_kv_heads_local):
+                self._check_state_declarations(row, ns, index)
+                projected = gqa_constructor_kwargs(self.model_contract, ref.module_path, tp=self.tp_size)
+                projected_units = (projected["num_heads"], projected["num_kv_heads"])
+                if row.local_units != projected_units:
                     raise BindingError(
                         f"{ns}: shard() left {row.local_units} local heads but the projection says "
-                        f"({pk.num_q_heads_local}, {pk.num_kv_heads_local})"
+                        f"{projected_units}"
                     )
                 attn = PagedAttention(
-                    num_heads=pk.num_q_heads_local,
-                    head_size=pk.head_dim,
-                    scale=row.scale,
-                    num_kv_heads=pk.num_kv_heads_local,
+                    **projected,
                     cache_config=cache_config,
                     quant_config=None,
                     prefix=f"{ns}.mixer.core",
-                    **({"head_size_v": pk.v_head_dim} if pk.v_head_dim != pk.head_dim else {}),
                 )
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
                 # No inputs, for the reason ``gdn_core_resolution`` gives at length: the kernel, the
                 # backend and the causal window are implied by ``(impl, version)`` and are reported
                 # by ``attention_binding.describe()``, which the receipt already carries.
-                row.attach_core(
-                    engine_resolution(
-                        "attention.core.gqa",
-                        PagedAttentionBinding.impl_id,
-                        _attention_stage_fn(self.attention_binding, ns),
-                    )
+                bound_op = engine_resolution(
+                    "attention.core.gqa",
+                    PagedAttentionBinding.impl_id,
+                    _attention_stage_fn(self.attention_binding, ns),
                 )
+                bind_stateful_op(self.core_model, ref, bound_op)
                 n_attn += 1
             elif row.kind == GDN_KIND:
                 proj = project_gdn_state(self.cfg, index, records[index][0], tp=self.tp_size, conv_layout=layout)

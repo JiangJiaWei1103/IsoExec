@@ -14,6 +14,7 @@ from isoexec.runtimes.tests._engine_tier import (
     assert_only_the_adapter_ops_differ,
     assert_the_arms_run_the_same_ops,
     assert_the_core_settles_the_convolution,
+    model_contract_before_engine_placement,
 )
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as incumbent_import
@@ -57,11 +58,10 @@ def _place(side: str):
 
 
 def _install_engine_seams(model) -> dict:
-    """Everything ``UnifiedModelVLLMWrapper._bind`` installs, with the kernels stood in for.
+    """Install stand-in cores for the trainer/engine composition comparison below.
 
-    The resolutions are built by the wrapper's own helpers, so what this file proves about the
-    composition is a fact about the composition the wrapper installs and not about a second one
-    assembled to look like it.
+    This helper deliberately does not claim to execute the production wrapper. The integration
+    test below calls ``UnifiedModelVLLMWrapper._bind`` itself.
     """
     surface = engine_surface(model, inventory=inventory(model), snapshot=None)
     kinds: dict[str, int] = {}
@@ -89,6 +89,107 @@ def arms(cfg):
     kinds = _install_engine_seams(engine)
     assert kinds.get(ATTN, 0) > 0 and kinds.get(GDN_KIND, 0) > 0, f"the fixture is not hybrid: {kinds}"
     return trainer, engine
+
+
+@pytest.mark.parametrize("case", ("gqa", "mla"))
+def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case, monkeypatch):
+    """Exercise the wrapper loop with native attention construction and post-bind checks stood in."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from isoexec.runtimes.vllm import wrapper as wrapper_module
+    from isoexec.runtimes.vllm.bindings import CprStatePoolBinding
+
+    cfg, model, contract, ref_by_module_id, placement, surface = model_contract_before_engine_placement(case)
+    native_layers = []
+
+    class NativeAttention(nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.kwargs = kwargs
+            native_layers.append(self)
+
+    for module_name in ("vllm", "vllm.model_executor", "vllm.model_executor.layers"):
+        monkeypatch.setitem(sys.modules, module_name, types.ModuleType(module_name))
+    attention_module = types.ModuleType("vllm.model_executor.layers.attention")
+    attention_module.Attention = NativeAttention
+    monkeypatch.setitem(sys.modules, attention_module.__name__, attention_module)
+
+    if case == "mla":
+        mla_module = types.ModuleType("isoexec.runtimes.vllm.mla")
+        mla_module.make_attention = lambda **kwargs: NativeAttention(**kwargs)
+        mla_module.stage = lambda _attention: _refuse
+        mla_module.install_kv_wake_reset = lambda: None
+        monkeypatch.setitem(sys.modules, mla_module.__name__, mla_module)
+
+    projection_name = f"{case}_constructor_kwargs"
+    project = getattr(wrapper_module, projection_name)
+    projection_calls = []
+
+    def record_projection(model_contract, module_path, *, tp):
+        projection_calls.append((model_contract, module_path, tp))
+        return project(model_contract, module_path, tp=tp)
+
+    monkeypatch.setattr(wrapper_module, projection_name, record_projection)
+    bind = wrapper_module.bind_stateful_op
+    binding_calls = []
+
+    def record_binding(target, ref, bound_op, **kwargs):
+        binding_calls.append((target, ref, bound_op, kwargs))
+        return bind(target, ref, bound_op, **kwargs)
+
+    monkeypatch.setattr(wrapper_module, "bind_stateful_op", record_binding)
+
+    host = wrapper_module.UnifiedModelVLLMWrapper.__new__(wrapper_module.UnifiedModelVLLMWrapper)
+    nn.Module.__init__(host)
+    cache_config = object()
+    host.cfg = cfg
+    host.core_model = model
+    host.model_contract = contract
+    host._state_ref_by_module_id = ref_by_module_id
+    host.surface = surface
+    host.tp_size = 1
+    host.vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+    )
+    host.attention_binding = PagedAttentionBinding()
+    host.state_binding = CprStatePoolBinding()
+    host.attn_layers = nn.ModuleList()
+    host.state_layers = nn.ModuleList()
+    host.stage_rows = None
+    host.placement = placement
+    host._bind_head_stages = lambda: None
+    host._attach_checks = lambda: None
+
+    host._bind()
+
+    refs = list(contract.state_refs)
+    assert projection_calls == [(contract, ref.module_path, 1) for ref in refs]
+    assert [(target, ref) for target, ref, _bound_op, _kwargs in binding_calls] == [
+        (model, ref) for ref in refs
+    ]
+    assert len(native_layers) == len(refs)
+    native_by_prefix = {layer.kwargs["prefix"]: layer for layer in native_layers}
+    for ref, (_target, _called_ref, bound_op, kwargs) in zip(refs, binding_calls):
+        assert kwargs == {}
+        native = native_by_prefix[f"{ref.module_path}.core"]
+        expected_kwargs = project(contract, ref.module_path, tp=1)
+        expected_kwargs.update(cache_config=cache_config, prefix=f"{ref.module_path}.core")
+        if case == "gqa":
+            expected_kwargs["quant_config"] = None
+        assert native.kwargs == expected_kwargs
+        assert host.attention_binding.layer(ref.module_path.rsplit(".", 1)[0]) is native
+        assert model.get_submodule(ref.module_path).slots.resolved()["core"] is bound_op
+        assert bound_op.op == ref.op_id
+
+    expected_gqa = len(refs) if case == "gqa" else 0
+    expected_mla = len(refs) if case == "mla" else 0
+    assert host.bound["attention_layers"] == expected_gqa
+    assert host.bound["mla_layers"] == expected_mla
 
 
 
