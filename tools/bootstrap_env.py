@@ -29,6 +29,7 @@ PINS = [
     "flashinfer-python==0.6.12",
     "flashinfer-cubin==0.6.12",
     "apache-tvm-ffi==0.1.9",
+    "xgrammar==0.2.1",
     "quack-kernels==0.5.0",
     "nvidia-nccl-cu13==2.30.7",
     "nvidia-cudnn-cu13==9.23.1.3",
@@ -330,10 +331,12 @@ def main() -> None:
     run(
         str(py),
         "-c",
-        "import torch,triton,transformers,flash_attn_interface,isoexec,vllm; "
+        "import torch,triton,transformers,flash_attn_interface,isoexec,tilelang,vllm,xgrammar; "
         "import megatron.core.tensor_parallel.random; "
         "import importlib.metadata as m,json; "
-        "print(json.dumps({n:m.version(n) for n in ['torch','triton','vllm','transformers','nvidia-cutlass-dsl','ray']},indent=2))",
+        "print(json.dumps({n:m.version(n) for n in "
+        "['torch','triton','vllm','transformers','nvidia-cutlass-dsl','ray',"
+        "'apache-tvm-ffi','tilelang','xgrammar']},indent=2))",
         env=env,
     )
     if args.verl_source:
