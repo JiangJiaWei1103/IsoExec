@@ -194,13 +194,14 @@ def hf_dialect_map(cfg: ModelConfig) -> DialectMap:
         r, p = _row_rows(cfg, n, cfg.layers[n])
         renames += r
         recipes += p
-    return DialectMap(name=HF_DIALECT_NAME, renames=tuple(renames), recipes=tuple(recipes))
+    ignored = IGNORED_HF_PREFIXES + (("mtp.",) if cfg.mtp is None else ())
+    return DialectMap(name=HF_DIALECT_NAME, renames=tuple(renames), recipes=tuple(recipes), ignored_prefixes=ignored)
 
 
 def hf_key_to_logical(hf_key: str, dmap: DialectMap) -> tuple[str, ...] | None:
     """The logical tensor(s) an HF key feeds: a 1-tuple for a plain rename, the recipe members for a
-    fused tensor, ``None`` for a known-and-ignored key (vision tower). Unknown keys refuse."""
-    if any(hf_key.startswith(p) for p in IGNORED_HF_PREFIXES):
+    fused tensor, ``None`` for an owner-declared excluded namespace. Unknown keys refuse."""
+    if any(hf_key.startswith(p) for p in (*IGNORED_HF_PREFIXES, *dmap.ignored_prefixes)):
         return None
     by_hf = {hf: name for name, hf in dmap.renames}
     if hf_key not in by_hf:

@@ -80,6 +80,7 @@ def enabled() -> bool:
 # Every layer with live packed buffers, so a sync boundary can refresh them all. WeakSet, so a torn
 # down layer drops out with no bookkeeping.
 _PACKED_LAYERS: "weakref.WeakSet" = weakref.WeakSet()
+_ATTACHED: "weakref.WeakSet" = weakref.WeakSet()
 
 VIOLATION_COUNT = 0
 ALLOC_COUNT = 0
@@ -118,7 +119,8 @@ class _PackedView(torch.autograd.Function):
         return buf.view(buf.shape)
 
     @staticmethod
-    def backward(ctx, grad_out):  # noqa: D102
+    def backward(ctx, *grad_outputs):  # noqa: D102
+        (grad_out,) = grad_outputs
         if ctx.per_slot == 1:
             return (None, None, *grad_out.unbind(0))
         half = grad_out.shape[1] // 2
@@ -136,6 +138,7 @@ class _PackBuffer:
         "role",
         "layer",
         "buffer_name",
+        "buf_obj",
         "params",
         "owners",
         "per_slot",
@@ -154,6 +157,7 @@ class _PackBuffer:
         self.layer = weakref.ref(layer)
         self.buffer_name = f"_isoexec_packed_{role}"
         layer.register_buffer(self.buffer_name, buf, persistent=False)
+        self.buf_obj = buf
         self.params = params  # flat list[nn.Parameter], slot-major then within-slot order
         self.owners = owners  # flat list[(module, attr)]
         self.per_slot = per_slot
@@ -598,9 +602,8 @@ def repack_if_synced(layer) -> dict[str, torch.Tensor] | None:
     return pack_layer(layer, force=True)
 
 
-@_ps.on_sync_boundary
-def refresh_all_packed() -> int:
-    """Eagerly re-point every packed layer's params into its fixed-address buffers, at a sync boundary.
+def _refresh_packed_layers(layers) -> int:
+    """Refresh the selected packed layer objects without changing buffer addresses.
 
     The unified model's weight sync writes THROUGH the parameters (``dest.copy_``), so the buffers
     already hold the fresh bytes and this is a no-op verification. It exists for a sync that replaces
@@ -609,12 +612,22 @@ def refresh_all_packed() -> int:
     buffer raises rather than swapping the pointer under a live graph.
     """
     n = 0
-    for layer in list(_PACKED_LAYERS):
+    for layer in layers:
         state = _state(layer)
         if state is None:
             continue
-        pre = {role: state[role].buf.data_ptr() for role, _, _ in _ROLES}
-        pre_alloc = ALLOC_COUNT
+        layer.__dict__["_ix_packed_at"] = _ps.SYNC_EPOCH
+        previous = {role: state[role].buf for role, _, _ in _ROLES}
+        for role, buf in previous.items():
+            recorded = state[role]
+            if (buf is not recorded.buf_obj or buf.data_ptr() != recorded.buf_ptr
+                    or buf.untyped_storage().nbytes() != recorded.buf_bytes
+                    or buf.dtype is not recorded.dtype or not buf.is_contiguous()):
+                raise RuntimeError(f"[isoexec-moe-pack] GRAPH-UNSAFE eager refresh: captured buffer "
+                                   f"role={role} was replaced or changed on {getattr(layer, 'ns', '?')}")
+        # Keep each old Tensor and allocation alive until this owner's comparison.
+        previous_storage = {role: buf.untyped_storage() for role, buf in previous.items()}
+        pre = {role: _ps.buffer_signature(buf) for role, buf in previous.items()}
         out = pack_layer(layer, force=True)
         if out is None:
             raise RuntimeError(
@@ -622,20 +635,28 @@ def refresh_all_packed() -> int:
                 "boundary; captured decode cannot read stale expert weights"
             )
         for role, buf in out.items():
-            if buf.data_ptr() != pre.get(role):
+            if (buf is not previous.get(role) or _ps.buffer_signature(buf) != pre.get(role)
+                    or buf.untyped_storage() is not previous_storage.get(role)):
                 raise RuntimeError(
-                    f"[isoexec-moe-pack] GRAPH-UNSAFE eager refresh: packed buffer role={role} MOVED "
-                    f"({pre.get(role)} -> {buf.data_ptr()}) on {getattr(layer, 'ns', '?')}. A captured "
-                    f"decode graph bakes this address; reallocating it under replay reads foreign memory."
+                    f"[isoexec-moe-pack] GRAPH-UNSAFE eager refresh: packed buffer role={role} was "
+                    f"REALLOCATED or its address / layout changed on {getattr(layer, 'ns', '?')}. "
+                    "A captured decode graph requires the original buffer object, storage, shape, "
+                    "dtype, device and strides."
                 )
-        if ALLOC_COUNT != pre_alloc:
-            raise RuntimeError(
-                f"[isoexec-moe-pack] GRAPH-UNSAFE eager refresh: a packed buffer was REALLOCATED "
-                f"(ALLOC_COUNT {pre_alloc} -> {ALLOC_COUNT}) on {getattr(layer, 'ns', '?')} -- expert "
-                f"shape/dtype/device drifted across a sync."
-            )
         n += 1
     return n
+
+
+@_ps.on_sync_boundary
+def refresh_all_packed() -> int:
+    """Refresh every live packed layer for legacy process-wide sync boundaries."""
+    return _refresh_packed_layers(list(_PACKED_LAYERS))
+
+
+@_ps.on_scoped_sync_boundary
+def refresh_packed_for(root: torch.nn.Module) -> int:
+    """Refresh packed layers owned by ``root`` and leave other models untouched."""
+    return _refresh_packed_layers(layer for layer in root.modules() if layer in _PACKED_LAYERS)
 
 
 def check_layer(layer) -> tuple[bool, str]:
@@ -713,12 +734,41 @@ def _views_for(layer) -> tuple[torch.Tensor, torch.Tensor] | None:
     return w
 
 
+@_ps.on_packing_prepare
+def prepare_packed_for(root: torch.nn.Module) -> None:
+    """Initialize attached owned layers before a native storage snapshot."""
+    if not enabled():
+        return
+    with torch.no_grad():
+        for layer in root.modules():
+            if layer not in _ATTACHED or layer.expert_views is None:
+                continue
+            parameter = next(layer.parameters(), None)
+            if parameter is not None and _capturing(parameter.device):
+                raise RuntimeError("Expert packing preparation must run outside CUDA graph capture")
+            if _views_for(layer) is None and _state(layer) is not None:
+                layer.__dict__["_ix_packed_at"] = _ps.SYNC_EPOCH
+                if pack_layer(layer, force=True) is None:
+                    # DDP already owns these parameters. Dropping unused packing
+                    # must not clone/rebind them through unpack_layer().
+                    state = _state(layer)
+                    assert state is not None
+                    for role, _, _ in _ROLES:
+                        packed = state.get(role)
+                        if packed is not None:
+                            layer._buffers.pop(packed.buffer_name, None)
+                    delattr(layer, _STATE_ATTR)
+                    _PACKED_LAYERS.discard(layer)
+                    layer.__dict__[_GIVEUP_ATTR] = True
+
+
 def release_to_storage_owner(model) -> None:
     """Retire expert aliases before a sharding host owns their parameter storage."""
     for mod in model.modules():
         if hasattr(mod, "expert_views") and hasattr(mod, "held_experts"):
             unpack_layer(mod)
             mod.expert_views = None
+            _ATTACHED.discard(mod)
 
 
 def attach(model) -> int:
@@ -737,6 +787,7 @@ def attach(model) -> int:
     for mod in model.modules():
         if hasattr(mod, "expert_views") and hasattr(mod, "held_experts"):
             mod.expert_views = lambda layer=mod: _views_for(layer)
+            _ATTACHED.add(mod)
             n += 1
     return n
 
@@ -750,6 +801,8 @@ __all__ = [
     "packed_expert_weights",
     "repack_if_synced",
     "refresh_all_packed",
+    "refresh_packed_for",
+    "prepare_packed_for",
     "check_layer",
     "unpack_layer",
     "stats",

@@ -67,3 +67,28 @@ def test_a_stage_forward_without_a_model_refuses(monkeypatch):
     forward = engagement.after_stage_forward(lambda runner: _StageOutput(), _StageOutput)
     with pytest.raises(Refusal, match="pipeline stage forward has no attached IsoExec model"):
         forward(SimpleNamespace(get_model=lambda: None))
+
+
+def test_execution_readiness_is_checked_before_every_native_replay():
+    calls = []
+    ready = False
+
+    def require_ready():
+        calls.append("gate")
+        if not ready:
+            raise Refusal("weight_sync: native execution is blocked")
+
+    model = SimpleNamespace(require_execution_ready=require_ready, _engagement_checked=True)
+    runner = SimpleNamespace(get_model=lambda: model)
+    forward = engagement.after_stage_forward(lambda _: calls.append("native replay"), _StageOutput)
+    with pytest.raises(Refusal, match="native execution is blocked"):
+        forward(runner)
+    assert calls == ["gate"]
+    ready = True
+    forward(runner)
+    forward(runner)
+    assert calls == ["gate", "gate", "native replay", "gate", "native replay"]
+    ready = False
+    with pytest.raises(Refusal, match="native execution is blocked"):
+        forward(runner)
+    assert calls[-1] == "gate"

@@ -55,6 +55,8 @@ def mrope_masks(rotary_dim: int, sections, interleaved: bool) -> tuple[int, int]
                 col += 1
     m1 = sum(1 << j for j, a in enumerate(axis) if a == 1)
     m2 = sum(1 << j for j, a in enumerate(axis) if a == 2)
+    if half > 64 and (m1 or m2):
+        raise ValueError("SM90 MRoPE uses 64-bit column masks; rotary_dim must be <=128")
     return m1, m2
 
 
@@ -125,6 +127,8 @@ def qk_norm_rope_recipe(x, w, positions, table, eps, m1=0, m2=0, *, rot=None, ze
         g = 1.0 + g
     n = (xf * inv[..., None]) * g
     if rot:
+        if table is None:
+            raise ValueError("A positive rotary_dim requires a RoPE table")
         cos, sin = gather_cos_sin(table, positions, m1, m2)
         c, s = cos[:, None, :], sin[:, None, :]
         n1, n2 = n[..., : rot // 2], n[..., rot // 2 : rot]

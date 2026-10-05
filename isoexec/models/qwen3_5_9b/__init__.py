@@ -10,5 +10,6 @@ __all__ = ["MODEL_ID", "HF_9B", "config", "config_from_hf"]
 # Construction uses family-native configuration; schema metadata remains available above.
 from isoexec.models.qwen3_5_35b_a3b.model import Model
 from isoexec.models.qwen3_5_9b.component_config import import_hf as model_config_from_hf
+from isoexec.models.common.qwen3_5_profile import execution_config_from_hf
 
-__all__ += ["Model", "model_config_from_hf"]
+__all__ += ["Model", "model_config_from_hf", "execution_config_from_hf"]

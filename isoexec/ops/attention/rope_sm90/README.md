@@ -10,9 +10,10 @@ Hand-written CUDA C++ (PTX) kernels for H100/SM90, one extension call per op:
 * `build_table(theta, rotary_dim, max_positions, device, mrope_section=, mrope_interleaved=)` -- the
   per-model cos/sin table.
 
-Forward is batch invariant by construction and bit-tested; backward kernels (q, k and both norm
-weights) are exact fp32 calculus without an invariance claim. Everything is CUDA-graph capturable, has
-no host synchronization, and handles strided views.
+Forward is batch invariant by construction and bit-tested. Fused q/k backward version 2 fixes
+weight-gradient reduction order for repeated identical local operands. It does not claim invariance
+across different batch partitions or TP reductions. Forward and dInput arithmetic are unchanged.
+Everything is CUDA-graph capturable, has no host synchronization, and handles strided views.
 
 The Qwen output gate is not fused: in IsoExec the gate is already a column view of the packed q|k|v|gate
 GEMM, so vLLM's gate copy (needed there because its projection interleaves q and gate per head) has no
@@ -41,6 +42,9 @@ the same row. The table is fp32 (a bf16 table, as vLLM stores, would round cos/s
 `positions[axis(j), t]`; `axis(j)` is 0 for 1-D positions, and for MRoPE `[3, T]` positions it follows the
 checkpoint's sections (Qwen3.5 interleaved layout: T base, H/W on columns `1 + 3i` / `2 + 3i`, identical
 to `common/rope.py`). Text-only `[3, T]` rows with equal axes produce the `[T]` bits. No per-forward table.
+Nonzero MRoPE masks require `rotary_dim <=128`: the native axis lookup uses 64-bit column masks.
+Wider requests refuse before table allocation and at each native rotation/normalization entrypoint.
+One-dimensional positions and zero masks retain full rotary support through head dimension 256.
 
 **Rotation** (pair `(x1, x2)` = `(x_j, x_{j+h})` for neox, `(x_{2j}, x_{2j+1})` for interleaved):
 `y1 = rn(x1*c) - rn(x2*s)`, `y2 = rn(x2*c) + rn(x1*s)` (two RN products, one RN add/sub), then one RN
@@ -57,8 +61,26 @@ narrowing to the operand dtype. Lanes `>= rotary_dim` are bit copies.
 5. Lanes `< rotary_dim`: rotation above applied to the unrounded fp32 `n`; one RN narrowing. Other lanes:
    RN narrowing of `n_i`. There is no intermediate narrowing between norm and rope.
 
-Declined shapes (`rotary_dim % 4 != 0`, q/k `d` outside {64,128,256}) run `reference.py`, a torch fp32
-transcription of the same recipe: same bits, slower.
+Declined shapes (`rotary_dim % 4 != 0`, q/k `d` outside {64,128,256}) refuse in the production path.
+The `reference.py` transcription is available through explicit reference calls.
+
+### Fused q/k backward version 2
+
+For each 16-token group, head and feature, one writer accumulates `dn * (x * inv)` in ascending
+token order using explicit FP32 RN multiply/add. A second kernel folds those partials in ascending
+group order and then ascending head order. Each returned weight gradient is narrowed once to the
+original weight dtype. Native optimizer accumulation remains unchanged.
+
+There are no floating-point atomics in this reduction. The temporary storage is
+`4 * ceil(T / 16) * (Hq + Hk) * D` bytes, not a full `T * heads * D` FP32 tensor. The separate
+dWeight kernel rereads saved operands; its throughput requires measurement. `want_w=false` skips
+both weight-gradient kernels and their temporary allocations. Empty input returns zero weight
+gradients. The native 14-argument backward ABI is retained, with `gshift` required to equal 4;
+changing that grouping would change the numerical recipe and is refused.
+
+The registered fused implementation is `sm90_qk_norm_rope_v2`, version 2, on both `norms.qk` and
+its owned `rope.apply`. Standalone `sm90_table_v1` remains version 1. The new weight-gradient
+recipe has no bitwise-equivalence claim against the previous atomic reduction.
 
 ## Execution plan (free; never changes a bit)
 
@@ -71,7 +93,7 @@ transcription of the same recipe: same bits, slower.
 * Out-of-place partial rotary copies pass-through lanes inside the kernel below 4M operand elements and
   clones the operand in bulk (then rotates the clone in place) above; `inplace=True` rotates the caller's
   tensor. The engine binding rotates its own projection views in place whenever autograd is off.
-* Backward accumulates weight-gradient partials over 16 tokens with atomic float2 adds, then sums.
+* Fused backward's 16-token group and fold order are numerical constants, not free tuning choices.
 
 ## Building
 
@@ -86,7 +108,7 @@ Selected by `ops/_dispatch` on the arch whose `FAMILIES["rope"]` row names this 
 once. `integration.bind` rebinds the host tables
 (`runtimes/eager/host.trainer_op_table`, `runtimes/vllm/wrapper.engine_op_table`):
 
-* models with q/k norm: `norms.qk -> sm90_qk_norm_rope_v1`, subsuming `rope.apply`;
+* models with q/k norm: `norms.qk -> sm90_qk_norm_rope_v2`, subsuming `rope.apply`;
   `common/attention.py` calls the fused kernel once per layer and computes no angle table.
 * otherwise: `rope.apply -> sm90_table_v1` (positions only); `common/mla.py` hands it the raw interleaved
   MLA views.

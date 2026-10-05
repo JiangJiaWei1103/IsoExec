@@ -11,10 +11,10 @@ from typing import Any
 
 import torch
 
+from isoexec.ops.attention.rope_sm90.spec import QK_IMPL, ROPE_IMPL
+
 
 MAX_POSITIONS_FLAG = "ISOEXEC_ROPE_SM90_MAX_POSITIONS"
-ROPE_IMPL = "sm90_table_v1"
-QK_IMPL = "sm90_qk_norm_rope_v1"
 
 
 def max_positions() -> int:
@@ -72,7 +72,7 @@ def rope_apply_for(constants):
 
     tables = _TableSet()
 
-    def apply(q, k, freqs=None, *, style: str, rotary_dim: int, seq=None, rotary=None, input_pairs: str | None = None):
+    def apply(q, k, freqs=None, *, style: str, rotary_dim: int, seq: Any = None, rotary=None, input_pairs: str | None = None):
         if style != "neox":
             raise ValueError(f"rope_sm90 rope.apply binds rotate-half rows only, got style={style!r}")
         if constants is None or rotary_dim != constants[1]:
@@ -89,7 +89,7 @@ def rope_apply_for(constants):
                 pass
         return rope(q, k, seq.positions, tab, style=pairs, out_style="neox")
 
-    apply.resident_tensors = tables.resident_tensors
+    setattr(apply, "resident_tensors", tables.resident_tensors)
     return apply
 
 
@@ -108,8 +108,8 @@ def qk_norm_rope(cfg=None):
         tab = tables.get(q.device, rotary.theta, rotary.rotary_dim, spec.mrope_section, spec.mrope_interleaved)
         return op(q, k, wq, wk, seq.positions, tab, eps, zero_centered=zero_centered)
 
-    fused.resident_tensors = tables.resident_tensors
-    fused.fused_qk_norm_rope = True
+    setattr(fused, "resident_tensors", tables.resident_tensors)
+    setattr(fused, "fused_qk_norm_rope", True)
     return fused
 
 

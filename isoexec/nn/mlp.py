@@ -12,6 +12,7 @@ import torch
 from torch import nn
 
 from isoexec.schema import Placement, SequenceContext, ShardAxis, col, row, torch_dtype
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component
 
 #: Family policy, not an argument: both fc1 projections and the fc2 are held bf16.
@@ -37,6 +38,7 @@ class MLP(Component):
         }
     )
     SLOTS = tuple(SLOT_OPS)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER)
 
     # Every stage operates per token, including the fixed-tree contraction, so CP needs no seam.
     CONTEXT_PARALLEL = "per token: every stage is a function of one row, so a CP cut moves no arithmetic"

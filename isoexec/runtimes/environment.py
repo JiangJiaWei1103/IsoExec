@@ -24,6 +24,9 @@ def resolved_environment(model_path: str) -> dict[str, str]:
     env.update(
         ISOEXEC_MODEL_PATH=model_path,
         VLLM_PLUGINS="isoexec",
+        # The fresh actor/child process has not called the driver's register().
+        # Carry the explicit opt-in required by the installed plugin entrypoint.
+        VLLM_ISOEXEC_REGISTERED="1",
         VLLM_USE_AOT_COMPILE="0",
         # The engine actor builds its VllmConfig before any in-process pin can run.
         VLLM_USE_V2_MODEL_RUNNER="0",

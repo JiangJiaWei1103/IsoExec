@@ -39,6 +39,16 @@ class ShardAxis:
     reduce: Literal["none", "sum_over_tp"] = "none"
 
 
+@dataclass(frozen=True)
+class TensorPlanMetadata:
+    """Owner-declared facts needed to plan a tensor without interpreting its path."""
+
+    kind: str = "other"
+    expert_id: int | None = None
+    num_experts: int | None = None
+    expert_axis: ShardAxis | None = None
+
+
 def col(
     *,
     dim: int = 0,
@@ -109,6 +119,9 @@ class DialectMap:
     name: str  # "hf_qwen3_5", ...
     renames: tuple[tuple[str, str], ...]
     recipes: tuple[PackingRecipe, ...]
+    #: Model-owned checkpoint namespaces excluded by this effective execution
+    #: contract. Empty preserves the original rename/recipe-only dialect API.
+    ignored_prefixes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,6 +140,7 @@ __all__ = [
     "HeldDtypeError",
     "LogicalTensor",
     "ShardAxis",
+    "TensorPlanMetadata",
     "col",
     "row",
     "replicated",

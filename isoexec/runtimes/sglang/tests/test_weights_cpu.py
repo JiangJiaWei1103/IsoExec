@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from isoexec import api
+from isoexec.sync.receiver import WeightUpdate
 from isoexec.runtimes.sglang.weights import (
     SENTINEL_SHA,
     SENTINEL_VERSION,
@@ -20,14 +21,24 @@ from isoexec.runtimes.sglang.weights import (
 )
 
 
+class _Core(nn.Module):
+    a: nn.Parameter
+    b: nn.Parameter
+    shard_plan: dict[str, SimpleNamespace]
+    cfg: SimpleNamespace
+
+
 class _Model(nn.Module):
     """Wrapper-shaped loader fixture with a shard plan, canonical parameters and tie metadata. All
     held tensors are EP-local at TP=1/EP=1.
     """
 
+    _isoexec_applied_weights: dict[str, object]
+    _isoexec_stream_update: WeightUpdate
+
     def __init__(self):
         super().__init__()
-        self.core_model = nn.Module()
+        self.core_model = _Core()
         self.core_model.a = nn.Parameter(torch.zeros(2, 3, dtype=torch.bfloat16))
         self.core_model.b = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
         self.core_model.shard_plan = {n: SimpleNamespace(ep_local=True) for n in ("a", "b")}
@@ -304,11 +315,11 @@ def _stream_send(model, phase, payload=(), version="run:1", expected=None):
 
 
 def test_stream_verifies_all_buckets_and_refreshes_once_at_end(monkeypatch):
-    from isoexec.ops.moe import param_storage
+    from isoexec.ops import moe
 
     model = _stream_model()
     refreshes = []
-    monkeypatch.setattr(param_storage, "bump_sync_epoch", lambda: refreshes.append(1))
+    monkeypatch.setattr(moe, "bump_sync_epoch", lambda: refreshes.append(1))
     _stream_send(model, "begin")
     _stream_send(model, "chunk", _payload()[:1])
     _stream_send(model, "chunk", _payload()[1:])
@@ -321,11 +332,11 @@ def test_stream_verifies_all_buckets_and_refreshes_once_at_end(monkeypatch):
 
 @pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong_digest", "wrong_dtype"])
 def test_failed_stream_cannot_publish_or_refresh(monkeypatch, fault):
-    from isoexec.ops.moe import param_storage
+    from isoexec.ops import moe
 
     model = _stream_model()
     refreshes = []
-    monkeypatch.setattr(param_storage, "bump_sync_epoch", lambda: refreshes.append(1))
+    monkeypatch.setattr(moe, "bump_sync_epoch", lambda: refreshes.append(1))
     _stream_send(model, "begin")
     _stream_send(model, "chunk", _payload()[:1])
     with pytest.raises(WeightUpdateRefused):

@@ -59,13 +59,14 @@ def test_config_json_round_trips(name):
 def test_geometry_of_each_shipped_config():
     cfgs = all_configs()
     c35, c9, c27 = cfgs["qwen3_5_35b_a3b"], cfgs["qwen3_5_9b"], cfgs["qwen3_6_27b"]
+    assert c35.mtp is not None and c9.mtp is not None and c27.mtp is not None
     assert (c35.hidden, len(c35.layers), c35.mtp.depth) == (2048, 41, 1)
     assert (c9.hidden, len(c9.layers), c9.mtp.depth) == (4096, 33, 1)
     assert (c27.hidden, len(c27.layers), c27.mtp.depth) == (5120, 65, 1)
-    # the 27B's two numerics deltas vs the 9B: a swish output gate and 48 GDN value heads
+    # Full attention retains sigmoid; GDN value-head geometry differs between the checkpoints.
     attn27 = next(m for m, _ in c27.layers if isinstance(m, Attn))
     attn9 = next(m for m, _ in c9.layers if isinstance(m, Attn))
-    assert (attn27.out_gate, attn9.out_gate) == ("swish", "sigmoid")
+    assert (attn27.out_gate, attn9.out_gate) == ("sigmoid", "sigmoid")
     gdn27 = next(m for m, _ in c27.layers if isinstance(m, GDN))
     gdn9 = next(m for m, _ in c9.layers if isinstance(m, GDN))
     assert (gdn27.num_value_heads, gdn9.num_value_heads) == (48, 32)

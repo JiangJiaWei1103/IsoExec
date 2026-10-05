@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Any, Callable
 
 import pytest
 import torch
@@ -8,8 +9,19 @@ from isoexec.checks.weights import WeightDigest
 from isoexec.sync.receiver import WeightUpdate
 
 
+class ReceiverFixture(torch.nn.Module):
+    """Explicit metadata carried by these intentionally small V1 fixtures."""
+
+    cfg: Any
+    shard_plan: dict[str, Any]
+    shard_report: dict[str, Any]
+    a: torch.Tensor
+    b: torch.Tensor
+    emitted_parameter_names: Callable[[], tuple[str, ...]]
+
+
 def _model():
-    model = torch.nn.Module()
+    model = ReceiverFixture()
     model.a = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.bfloat16, device="cpu"))
     model.cfg = SimpleNamespace(tied_head=False)
     model.shard_plan = {
@@ -32,10 +44,10 @@ def _digest(payload):
 
 
 def test_full_broadcast_verifies_the_local_applied_shard(monkeypatch):
-    from isoexec.ops.moe.moe_sm90 import param_storage
+    from isoexec.ops import moe
 
     refreshes = []
-    monkeypatch.setattr(param_storage, "bump_sync_epoch", lambda: refreshes.append(1))
+    monkeypatch.setattr(moe, "bump_sync_epoch", lambda: refreshes.append(1))
     model = _model()
     full = torch.arange(8, dtype=torch.bfloat16, device="cpu").reshape(2, 4)
     payload = [("a", full)]
@@ -196,7 +208,7 @@ def _stage_model(rows=(0, 2), pre=True, post=False, n_rows=4):
     from isoexec.schema import Attn, Mlp, ModelConfig
 
     row = (Attn(num_q_heads=4, num_kv_heads=2, head_dim=8, rope_theta=10000.0), Mlp(intermediate_size=16))
-    model = torch.nn.Module()
+    model = ReceiverFixture()
     model.lm = torch.nn.Module()
     model.lm.layers = torch.nn.ModuleDict()
     for index in range(*rows):

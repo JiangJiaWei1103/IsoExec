@@ -197,11 +197,12 @@ def hf_dialect_map(model: Model) -> DialectMap:
             (f"mtp.{d}.final_norm.weight", f"{MTP_PREFIX}norm.weight"),
         ]
         r, p = _block_rows(
-            row.layers, ns=f"mtp.{d}.layers", hf=f"{MTP_PREFIX}layers.{d}.", stacked=False
+            row.get_submodule("layers"), ns=f"mtp.{d}.layers", hf=f"{MTP_PREFIX}layers.{d}.", stacked=False
         )
         renames += r
         recipes += p
-    return DialectMap(name=HF_DIALECT_NAME, renames=tuple(renames), recipes=tuple(recipes))
+    ignored = IGNORED_HF_PREFIXES + ((MTP_PREFIX,) if not model.mtp else ())
+    return DialectMap(name=HF_DIALECT_NAME, renames=tuple(renames), recipes=tuple(recipes), ignored_prefixes=ignored)
 
 
 def hf_value_transforms(model: Model) -> dict[str, str]:
@@ -210,7 +211,7 @@ def hf_value_transforms(model: Model) -> dict[str, str]:
     """
     out: dict[str, str] = {}
     for ns, block in _rows(model):
-        mixer = block.mixer
+        mixer = getattr(block, "mixer")
         if isinstance(mixer, GDN) and mixer.out_norm_convention == "gated_rms_zero_centered":
             out[f"{ns}.mixer.out_norm"] = ONES_TO_ZERO_CENTERED
     return out
@@ -221,13 +222,13 @@ def _rows(model: Model):
     for i, block in enumerate(model.lm.layers):
         yield f"lm.layers.{i}", block
     for d, row in enumerate(model.mtp):
-        yield f"mtp.{d}.layers", row.layers
+        yield f"mtp.{d}.layers", row.get_submodule("layers")
 
 
 def hf_key_to_logical(hf_key: str, dmap: DialectMap) -> tuple[str, ...] | None:
     """The logical tensor(s) an HF key feeds: a 1-tuple for a plain rename, the recipe members for a
-    packed tensor, ``None`` for a known-and-ignored key (the vision tower). Unknown keys refuse."""
-    if any(hf_key.startswith(p) for p in IGNORED_HF_PREFIXES):
+    packed tensor, ``None`` for an owner-declared excluded namespace. Unknown keys refuse."""
+    if any(hf_key.startswith(p) for p in (*IGNORED_HF_PREFIXES, *dmap.ignored_prefixes)):
         return None
     by_hf = {hf: name for name, hf in dmap.renames}
     if hf_key not in by_hf:

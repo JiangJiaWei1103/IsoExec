@@ -7,9 +7,14 @@ sensitivity (name, dtype and shape are part of the leaf), and a version that mus
 
 from __future__ import annotations
 
+import hashlib
+import json
+import sys
+
 import pytest
 import torch
 
+from isoexec.checks import weights as W
 from isoexec.checks import Refusal
 from isoexec.checks.weights import (
     SENTINEL_DIGEST,
@@ -24,6 +29,69 @@ from isoexec.checks.weights import (
     tensor_digest,
     verify,
 )
+
+
+def _sha256_oracle(tensor: torch.Tensor, name: str) -> bytes:
+    """Independent, deliberately unbounded oracle for these small CPU inputs."""
+    metadata = json.dumps({"name": name, "dtype": str(tensor.dtype), "shape": list(tensor.shape),
+                           "nbytes": tensor.numel() * tensor.element_size(), "order": "C",
+                           "byteorder": sys.byteorder}, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":")).encode()
+    raw = tensor.detach().resolve_conj().resolve_neg().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+    return hashlib.sha256(b"isoexec/tensor-bytes/2\0" + len(metadata).to_bytes(8, "big") + metadata + raw).digest()
+
+
+@pytest.mark.parametrize("dtype,indices", [(torch.bfloat16, (3, 11)), (torch.float32, (1, 5))])
+def test_two_sign_bit_changes_cannot_collide_with_the_original_weight(dtype: torch.dtype,
+                                                                   indices: tuple[int, int]) -> None:
+    original = torch.arange(1, 17, dtype=dtype)
+    changed = original.clone()
+    changed[list(indices)] *= -1
+    assert not torch.equal(original, changed)
+    assert tensor_digest(original, "w") == _sha256_oracle(original, "w")
+    assert tensor_digest(changed, "w") == _sha256_oracle(changed, "w")
+    assert tensor_digest(original, "w") != tensor_digest(changed, "w")
+    assert digest_of([("w", original)]) != digest_of([("w", changed)])
+
+
+def test_hashing_noncontiguous_views_is_bounded_and_chunk_independent(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = torch.arange(17 * 23 * 5, dtype=torch.float32).reshape(17, 23, 5)
+    value = original[1::2, :, 1::2]
+    name = "weight|雪\n"
+    expected = _sha256_oracle(value, name)
+    assert tensor_digest(value, name) == expected
+    monkeypatch.setattr(W, "_HASH_BLOCK_BYTES", 97)
+    contiguous, cpu = torch.Tensor.contiguous, torch.Tensor.cpu
+    copied = []
+
+    def bounded_contiguous(tensor: torch.Tensor, *args, **kwargs):
+        assert tensor.numel() * tensor.element_size() <= 97
+        return contiguous(tensor, *args, **kwargs)
+
+    def bounded_cpu(tensor: torch.Tensor, *args, **kwargs):
+        copied.append(tensor.numel() * tensor.element_size())
+        assert copied[-1] <= 97
+        return cpu(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", bounded_contiguous)
+    monkeypatch.setattr(torch.Tensor, "cpu", bounded_cpu)
+    assert tensor_digest(value, name) == expected
+    assert len(copied) > 1 and sum(copied) == value.numel() * value.element_size()
+
+
+def test_direct_copy_attestation_compares_bits_and_old_checksum_schema_refuses() -> None:
+    value = torch.tensor([0, 0x7FC00001], dtype=torch.int32).view(torch.float32)
+    W.require_tensor_bytes_equal(value, value.clone(), name="w")  # Same NaN bits are valid.
+    changed = value.clone()
+    changed.view(torch.int32)[0] = -(2**31)  # +0 -> -0; numerical equality cannot attest it.
+    with pytest.raises(WeightDigestMismatch, match="copied tensor"):
+        W.require_tensor_bytes_equal(value, changed, name="w")
+    assert tensor_digest(value, "w") != tensor_digest(changed, "w")
+    received = WeightDigest()
+    received.update("w", torch.arange(1, 17, dtype=torch.bfloat16))
+    legacy = "557f45d02354cdcb9faf35c52ba04d6c7b79d7bd5d15edc52fffd0db03527f65"
+    with pytest.raises(WeightDigestMismatch, match="required isoexec/weights/2"):
+        verify(received, digest=legacy, version="r:1", last_version=None)
 
 
 def _payload():
@@ -62,6 +130,49 @@ def test_name_dtype_and_shape_are_part_of_the_leaf():
 
 def test_an_empty_tensor_still_hashes_by_name():
     assert tensor_digest(torch.empty(0), "a") != tensor_digest(torch.empty(0), "b")
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", ["stride2", "expanded", "empty", "one_row_column"])
+def test_singleton_and_empty_strides_preserve_logical_bytes(dtype, layout):
+    from isoexec.sync.optimizer_binding import same_model_image
+
+    value = {
+        "stride2": lambda: torch.arange(4, dtype=dtype)[::2][1:],
+        "expanded": lambda: torch.tensor(0.5, dtype=dtype).expand(1),
+        "empty": lambda: torch.empty_strided((0,), (2,), dtype=dtype),
+        "one_row_column": lambda: torch.arange(4, dtype=dtype).reshape(1, 4)[:, 1:2],
+    }[layout]()
+    dense = value.clone(memory_format=torch.contiguous_format)
+    assert tensor_digest(value, "w") == tensor_digest(dense, "w")
+    W.require_tensor_bytes_equal(value, dense, name="w")
+    assert same_model_image(value, dense)
+    if value.numel():
+        changed = dense.clone()
+        changed.reshape(-1)[0] += 1
+        assert not same_model_image(value, changed)
+        with pytest.raises(WeightDigestMismatch, match="differs from source bytes"):
+            W.require_tensor_bytes_equal(value, changed, name="w")
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_default_four_mib_strided_singleton_tail_remains_bounded(dtype, monkeypatch):
+    limit = W._HASH_BLOCK_BYTES // torch.empty((), dtype=dtype).element_size()
+    value = torch.arange((limit + 1) * 2, dtype=torch.float32).to(dtype)[::2]
+    dense = value.clone(memory_format=torch.contiguous_format)
+    expected = tensor_digest(dense, "w")
+    original = torch.Tensor.clone
+    copied = []
+
+    def bounded_clone(tensor, *args, **kwargs):
+        copied.append(tensor.numel() * tensor.element_size())
+        assert copied[-1] <= W._HASH_BLOCK_BYTES
+        return original(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", bounded_clone)
+    assert tensor_digest(value, "w") == expected
+    W.require_tensor_bytes_equal(value, dense, name="w")
+    assert copied and min(copied) == value.element_size()
 
 
 def test_a_repeated_name_refuses():

@@ -17,6 +17,7 @@ from isoexec.core.bindings import BoundOp
 from isoexec.core.linear import split_columns
 from isoexec.core.rope import resolve_rope
 from isoexec.nn import _seams
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component, PlacementError
 from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from isoexec.schema.op_metadata import GQAMetadata
@@ -44,6 +45,19 @@ class Attention(Component):
     output gate.
     """
 
+    TENSOR_PLAN_KIND = "attn"
+
+    q: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    o: torch.Tensor
+    gate: torch.Tensor | None
+    q_bias: torch.Tensor
+    k_bias: torch.Tensor
+    v_bias: torch.Tensor
+    q_norm: torch.Tensor | None
+    k_norm: torch.Tensor | None
+
     # The q/k norm slot stays unfilled when one binding owns normalization and rotation.
     SLOT_OPS = MappingProxyType(
         {
@@ -60,6 +74,7 @@ class Attention(Component):
     )
     stateful_op_id = SLOT_OPS["core"]
     SLOTS = tuple(SLOT_OPS)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER)
 
     # CP gathers global packed tokens for the core, then returns local rows.
     # SequenceContext carries global cu_seqlens and per-sequence positions for local tokens.
@@ -210,7 +225,7 @@ class Attention(Component):
 
 
     def _place(self, placement: Placement) -> None:
-        site = self.site
+        site = self.require_placed("_place")
         self._set_local_dims(placement)
 
         # Placement movement, from the Placement this component receives once.

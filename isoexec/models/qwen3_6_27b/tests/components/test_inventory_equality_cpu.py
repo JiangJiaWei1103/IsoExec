@@ -41,25 +41,24 @@ def test_the_real_geometry_is_the_one_the_checkpoint_declares():
     assert not cfg.is_moe
     assert (cfg.intermediate, cfg.num_experts, cfg.top_k, cfg.shared_intermediate) == (17408, 0, 0, 0)
     # the delta, read from the checkpoint and carried on the config it produced.
-    assert cfg.out_gate == "swish"
+    assert (cfg.out_gate, cfg.gdn_out_gate) == ("sigmoid", "silu")
     # 48 GDN mixers x 11 + 16 attention mixers x 7 + 64 rows x (2 norms + 3 dense mlp), plus the
     # MTP row (4 glue + a mirrored ATTENTION mixer's 7 + its own 5), plus embed/final_norm/head.
     assert len(inventory(Model(cfg))) == 48 * 11 + 16 * 7 + 64 * 5 + (4 + 7 + 5) + 3 == 979
 
 
-def test_the_swish_gate_is_invisible_to_the_inventory_and_that_is_the_finding():
-    """Changing sigmoid to swish changes execution semantics while leaving the tensor inventory
-    unchanged.
-    """
+def test_swish_alias_matches_default_gdn_semantics_and_inventory():
+    """Explicit swish and omitted SiLU select the same GDN gate and tensor inventory."""
     from isoexec.models.qwen3_5_9b.tests.components import _fixtures as NineB
 
     swish_cfg, _ = F.configs(F.tiny_hf())
     sigmoid_cfg, _ = NineB.configs(NineB.tiny_hf())
-    assert (swish_cfg.out_gate, sigmoid_cfg.out_gate) == ("swish", "sigmoid")
+    assert (swish_cfg.out_gate, sigmoid_cfg.out_gate) == ("sigmoid", "sigmoid")
+    assert swish_cfg.gdn_out_gate == sigmoid_cfg.gdn_out_gate == "silu"
     swish_inv, sigmoid_inv = inventory(Model(swish_cfg)), inventory(Model(sigmoid_cfg))
     assert list(swish_inv.values()) == list(sigmoid_inv.values())
     assert swish_inv["lm.layers.3.mixer.gate"] == sigmoid_inv["lm.layers.3.mixer.gate"]
-    # The two configs are otherwise the same checkpoint, so the only field that differs is the gate.
+    # Alias normalization leaves identical execution configurations.
     import dataclasses
 
     delta = {
@@ -67,7 +66,7 @@ def test_the_swish_gate_is_invisible_to_the_inventory_and_that_is_the_finding():
         for field in dataclasses.fields(swish_cfg)
         if getattr(swish_cfg, field.name) != getattr(sigmoid_cfg, field.name)
     }
-    assert delta == {"out_gate"}
+    assert delta == set()
 
 
 def test_the_axes_that_are_easy_to_get_silently_wrong():

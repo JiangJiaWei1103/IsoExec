@@ -23,10 +23,20 @@ This module imports nothing from mcore at import time (A20); ``resolve_inventory
 from __future__ import annotations
 
 import dataclasses
+import base64
+import hashlib
 import importlib
+from importlib import metadata
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TypedDict
 
-MCORE_VERSION_VERIFIED = "0.19.0"  # the installed megatron-core every fact in this inventory was read from
+from packaging.version import Version
+
+# The source's public API release and installed artifact build are distinct.
+# package_info adds a local Git version only inside a checkout, not a wheel.
+MCORE_VERSION_VERIFIED = "0.20.0"
+MCORE_DISTRIBUTION_VERIFIED = "0.20.0+b3393bbb0"
 A26_CEILING = 15
 
 
@@ -186,6 +196,60 @@ def installed_mcore_version() -> str:
     return str(getattr(mod, "__version__", "?"))
 
 
+class _ModuleArtifact(TypedDict):
+    path: str
+    sha256: str
+
+
+class _McoreProvenance(TypedDict):
+    module_version: str
+    distribution_version: str
+    modules: dict[str, _ModuleArtifact]
+
+
+def installed_mcore_provenance() -> _McoreProvenance:
+    """Bind loaded inventory sources to their installed wheel, not a version label.
+
+    This explicit qualification query requires a hash-bearing wheel RECORD.
+    Source-only/editable installations need their own source artifact proof.
+    Ordinary runtime inventory resolution remains unchanged.
+    """
+    distribution = metadata.distribution("megatron-core")
+    module_version = installed_mcore_version()
+    release, build = Version(module_version), Version(distribution.version)
+    if Version(release.public) != Version(build.public) or (release.local is not None and release.local != build.local):
+        raise ImportError("Loaded Megatron API version differs from its installed distribution build")
+    files = distribution.files
+    if files is None:
+        raise ImportError("Megatron source qualification requires an installed distribution RECORD")
+    owned = {Path(str(distribution.locate_file(entry))).resolve(): entry for entry in files}
+    names = {"megatron.core", *(symbol.module for symbol in INVENTORY)}
+    for symbol in INVENTORY:
+        facade = importlib.import_module(symbol.module)
+        value = getattr(facade, symbol.name)
+        definition = getattr(value, "__module__", None)
+        if not isinstance(definition, str) or not (definition == "megatron.core" or definition.startswith("megatron.core.")):
+            raise ImportError(f"{symbol.module}.{symbol.name}: inventory symbol has no native definition owner")
+        names.add(definition)
+    modules = {}
+    for name in sorted(names):
+        module = importlib.import_module(name)
+        filename, spec = getattr(module, "__file__", None), getattr(module, "__spec__", None)
+        origin = getattr(spec, "origin", None)
+        if not isinstance(filename, str) or not isinstance(origin, str) or Path(filename).resolve() != Path(origin).resolve():
+            raise ImportError(f"{name}: loaded module has no consistent source origin")
+        source = Path(filename).resolve()
+        entry = owned.get(source)
+        record_hash = None if entry is None else entry.hash
+        if record_hash is None or record_hash.mode != "sha256":
+            raise ImportError(f"{name}: loaded source is not hash-owned by the installed Megatron distribution")
+        digest = hashlib.sha256(source.read_bytes()).digest()
+        if base64.urlsafe_b64encode(digest).decode().rstrip("=") != record_hash.value:
+            raise ImportError(f"{name}: loaded source bytes differ from the installed distribution RECORD")
+        modules[name] = {"path": str(source), "sha256": digest.hex()}
+    return {"module_version": module_version, "distribution_version": distribution.version, "modules": modules}
+
+
 def resolve_inventory() -> dict[str, object]:
     """Import every inventory symbol from the installed mcore; a missing one raises ImportError with
     the symbol named (the compat check IS this import)."""
@@ -211,6 +275,7 @@ def inventory_report() -> dict:
     return {
         "mcore_version_verified": MCORE_VERSION_VERIFIED,
         "mcore_version_installed": installed_mcore_version(),
+        "mcore_distribution_verified": MCORE_DISTRIBUTION_VERIFIED,
         "a26_ceiling": A26_CEILING,
         "counted_symbols": count_symbols(),
         "symbols": [dataclasses.asdict(s) for s in INVENTORY],
@@ -223,6 +288,7 @@ def inventory_report() -> dict:
 
 __all__ = [
     "MCORE_VERSION_VERIFIED",
+    "MCORE_DISTRIBUTION_VERIFIED",
     "A26_CEILING",
     "CompatSymbol",
     "INVENTORY",
@@ -232,6 +298,7 @@ __all__ = [
     "ABI_ATTRIBUTES",
     "count_symbols",
     "installed_mcore_version",
+    "installed_mcore_provenance",
     "resolve_inventory",
     "missing_pinned_fields",
     "inventory_report",

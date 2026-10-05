@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence, cast
 
 import torch
 
-from ..runtimes.parallel import ShardError, placement_spec_of
+from ..runtimes.parallel import LocalSpec, ShardError, placement_spec_of
 from .weights import destination_plan
 
 Meta = tuple[str, str, list[int]]
@@ -95,14 +95,16 @@ def pipeline_gathered_weights(
     import torch.distributed as dist
 
     from .. import api
+    from ..runtimes.host_protocol import canonical_weight_host
 
-    placement = getattr(model, "placement", None)
+    canonical = canonical_weight_host(model)
+    transfer = None if canonical is None else canonical.canonical_weight_transfer
+    placement = getattr(model, "placement", None) if transfer is None else transfer.placement
     if placement is None:
         raise ShardError("pipeline_gathered_weights needs a model that went through shard()")
     pp = placement.pp
-    kwargs = {} if synced_buffers is None else {"synced_buffers": synced_buffers}
     if int(pp.size) == 1:
-        yield from api.weights(model, dst=dst, **kwargs)
+        yield from api.weights(model, dst=dst, synced_buffers=synced_buffers)
         return
     if pp.group is None or not dist.is_initialized():
         raise ShardError("pipeline_gathered_weights at pp>1 needs the live pipeline process group")
@@ -112,26 +114,32 @@ def pipeline_gathered_weights(
     dist.all_gather_object(identities, destination_identity(dst), group=pp.group)
     recut = _needs_recut(placement, dst, identities)
     source_dst = dst
+    dst_plan: Mapping[str, LocalSpec] = {}
     if recut:
-        dst_plan = destination_plan(model, placement_spec_of(dst), dst_rank=dst.tp.rank, dst_ep_rank=dst.ep.rank)
+        dst_plan = (destination_plan(model, placement_spec_of(dst), dst_rank=dst.tp.rank, dst_ep_rank=dst.ep.rank)
+                    if transfer is None else transfer.destination_specs(dst))
         source_dst = api.destination(replace(placement_spec_of(dst), tp=1, ep=1, dp=1, etp=1))
     else:
         agreed_destination(identities)
-    local = [(name, dtype, list(shape)) for name, dtype, shape in api.weights_metadata(model, dst=source_dst)]
-    if synced_buffers is not None:
+    metadata = (api.weights_metadata(model, dst=source_dst) if transfer is None
+                else transfer.weight_metadata(dst=source_dst, synced_buffers=synced_buffers))
+    local = [(name, dtype, list(shape)) for name, dtype, shape in metadata]
+    if synced_buffers is not None and transfer is None:
         wanted = set(synced_buffers)
         held = {n for n, _ in model.named_buffers()}
         local = [m for m in local if m[0] not in held or m[0] in wanted]
     gathered: list[Any] = [None] * int(pp.size)
     dist.all_gather_object(gathered, (destination_identity(dst), local), group=pp.group)
     schedule = stage_schedule([metas for _, metas in gathered])
-    group_ranks = dist.get_process_group_ranks(pp.group)
+    group = cast(dist.ProcessGroup, pp.group)
+    group_ranks = dist.get_process_group_ranks(group)
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else "cpu"
-    mine = iter(api.weights(model, dst=source_dst, **kwargs))
+    mine = iter(api.weights(model, dst=source_dst, synced_buffers=synced_buffers))
     per_stage = [0] * int(pp.size)
     per_stage_bytes = [0] * int(pp.size)
     for stage, name, dtype, shape in schedule:
+        tensor = None
         if stage == int(pp.rank):
             try:
                 got_name, tensor = next(mine)
@@ -146,7 +154,7 @@ def pipeline_gathered_weights(
                 )
         else:
             buf = torch.empty(shape, dtype=_torch_dtype(dtype), device=device)
-        dist.broadcast(buf, src=group_ranks[stage], group=pp.group)
+        dist.broadcast(buf, src=group_ranks[stage], group=group)
         per_stage[stage] += 1
         per_stage_bytes[stage] += buf.numel() * buf.element_size()
         if recut:
@@ -154,7 +162,7 @@ def pipeline_gathered_weights(
                 # A contiguous column slice may still alias the full tensor. Clone so a transport
                 # bucket cannot pin full weights; LocalSpec owns all stride/segment/unit arithmetic.
                 buf = dst_plan[name].slice(buf).clone(memory_format=torch.contiguous_format)
-            if stage == int(pp.rank):
+            if tensor is not None:
                 del tensor
         yield name, buf
         if recut:

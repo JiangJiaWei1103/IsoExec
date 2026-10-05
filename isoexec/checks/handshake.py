@@ -13,6 +13,8 @@ from isoexec.checks.weights import is_newer
 
 # Version 7 compares site-specific, versioned bindings and complete pipeline coverage.
 SCHEMA_VERSION = "7"
+# A complete initial checkpoint has not committed a producer-run weight epoch.
+INITIAL_WEIGHT_VERSION = "0"
 
 # The attribute :func:`attach` writes. One name, so a host that forgot to attach fails loudly at
 # the handshake rather than handshaking with defaults.
@@ -32,7 +34,7 @@ class CheckState:
     score_temperature: float = 1.0
     precision: dict = field(default_factory=dict)
     weights: str | None = None
-    weight_version: str = "0"
+    weight_version: str = INITIAL_WEIGHT_VERSION
     # Record install-time counters so probes cannot count as real model engagement.
     engagement_floor: dict = field(default_factory=dict)
     # The receipt of the last engagement check, so a gate can print what it judged.
@@ -47,6 +49,10 @@ class CheckState:
     capture_facts: Callable[[], dict] | None = None
     peer_handshake: dict = field(default_factory=dict)
     coverage: dict = field(default_factory=dict)
+    # V2 attests author source/dataflow independently of component declarations.
+    source_identity: str | None = None
+    initial_checkpoint_identity: str | None = None
+    definition_identity: dict | None = None
 
 
 # Keep the installed model accessible to receiver callbacks in the same worker.
@@ -66,7 +72,7 @@ def process_model() -> Any:
     return _PROCESS_MODEL[0] if _PROCESS_MODEL else None
 
 
-def _complete_execution(model, config, records, precision, placement, topology):
+def _complete_execution(model, config, records, precision, placement, topology, *, execution_sites=None):
     """Collect every PP stage before producing a whole-model execution digest.
 
     Only records (plain data) cross the communicator. Local engagement remains
@@ -78,7 +84,7 @@ def _complete_execution(model, config, records, precision, placement, topology):
     local = {
         "rank": 0,
         "config": config.digest,
-        "sites": sorted(verify_placed(model)),
+        "sites": sorted(verify_placed(model) if execution_sites is None else execution_sites),
         "records": records,
         "precision": dict(precision),
     }
@@ -299,6 +305,12 @@ def handshake(model: Any) -> dict:
     }
     if state.capture_facts is not None:
         message["capture"] = state.capture_facts()
+    if state.source_identity is not None:
+        message["model_api_version"] = 2
+        message["source_identity"] = state.source_identity
+        message["initial_checkpoint_identity"] = state.initial_checkpoint_identity
+        if state.definition_identity is not None:
+            message["definition_identity"] = copy.deepcopy(state.definition_identity)
     return message
 
 
@@ -361,6 +373,14 @@ def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
     peer_schema = _peer_field(peer, "schema_version")
     if peer_schema != ours["schema_version"]:
         raise Refusal(f"schema_version: local={ours['schema_version']!r} peer={peer_schema!r}")
+    if ours.get("model_api_version") == 2 or peer.get("model_api_version") == 2:
+        if (ours.get("model_api_version") != 2 or peer.get("model_api_version") != 2
+                or ours.get("source_identity") != _peer_field(peer, "source_identity")):
+            raise Refusal("source_identity: V2 authored source/dataflow identity differs or is missing")
+        if ours.get("initial_checkpoint_identity") != _peer_field(peer, "initial_checkpoint_identity"):
+            raise Refusal("initial_checkpoint_identity: V2 initial checkpoint artifacts differ")
+        if ours.get("definition_identity") != peer.get("definition_identity"):
+            raise Refusal("definition_identity: V2 package/graph/component/dependency provenance differs")
     peer_config = _peer_field(peer, "digests", "config")
     if ours["digests"]["config"] != peer_config:
         # Never an intersection: a pipeline stage holds a subset of the ROWS and the whole of the
@@ -378,7 +398,8 @@ def check(model: Any, peer: Mapping[str, Any] | None) -> dict:
         raise Refusal("digests.scoring: peer scoring declaration differs")
     peer_version = str(_peer_field(peer, "weight_version"))
     mine_version = str(ours["weight_version"])
-    if peer_version != mine_version and is_newer(mine_version, peer_version):
+    if (mine_version != INITIAL_WEIGHT_VERSION and peer_version != mine_version
+            and is_newer(mine_version, peer_version)):
         raise Refusal(
             f"weight_version: local={mine_version!r} peer={peer_version!r}; the peer is behind, so it is "
             f"scoring with weights this process has already moved past"

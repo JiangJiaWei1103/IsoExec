@@ -39,7 +39,7 @@ def _supported_width(package: str, width: int, *, op: str, site: str, recipe: st
         )
 
 
-def _fused_qk(site: str, *, convention: str) -> BoundOp | None:
+def _fused_qk(site: str, *, convention: str | None) -> BoundOp | None:
     """The rope seam's fused q/k-norm-plus-rope kernel, or ``None`` if this arch's seam has none."""
     from isoexec.ops._dispatch import selected
 
@@ -75,7 +75,8 @@ def _fused_qk(site: str, *, convention: str) -> BoundOp | None:
     )
 
 
-def resolve(op: str, *, site: str, convention: str | None = None, width: int | None = None, **unused: Any):
+def resolve(op: str, *, site: str, convention: str | None = None, width: int | None = None,
+            activation: str = "silu", **unused: Any):
     """The norm kernel serving ``op`` at ``convention`` and ``width`` on the live arch."""
     if unused:
         raise refuse(op, site=site, asked=unused, on_offer=("convention", "width"),
@@ -106,6 +107,9 @@ def resolve(op: str, *, site: str, convention: str | None = None, width: int | N
         )
 
     if op == "norms.gated_out":
+        if activation != "silu":
+            raise refuse(op, site=site, asked={"activation": activation}, on_offer=("silu",),
+                         why="the selected fused gated RMSNorm implements SiLU only; no silent gate substitution")
         if convention not in GATED_CONVENTIONS:
             raise refuse(op, site=site, asked={"convention": convention}, on_offer=GATED_CONVENTIONS)
         if width is None:
@@ -113,7 +117,8 @@ def resolve(op: str, *, site: str, convention: str | None = None, width: int | N
                          why="recipe v1 admits a closed set of widths, so it cannot be selected without one.")
         _supported_width(package, width, op=op, site=site, recipe=f"ops/{package} gated recipe v1")
         return resolution(
-            op, integ.GATED_IMPL, integ.gated(True), provider=provider_of(package), site=site
+            op, integ.GATED_IMPL, integ.gated(True), provider=provider_of(package), site=site,
+            inputs={"activation": activation},
         )
 
     raise refuse(op, site=site, asked={}, on_offer=(*RMS_STAGES, "norms.qk", "norms.mla", "norms.gated_out"),

@@ -10,15 +10,11 @@ import pytest
 import torch
 
 from isoexec import api
-from isoexec.checks import Refusal
 from isoexec.checks.weights import SENTINEL_HANDSHAKE, SENTINEL_PREFIX, decode_json
 from isoexec.integrations.skyrl.tests.test_applied_weight_receiver_cpu import Wrapper
-from isoexec.integrations.skyrl.tests.test_colocated_destination_cpu import reports
 from isoexec.integrations.skyrl.tests.test_colocated_ipc_cpu import skyrl_checkout
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
-from isoexec.runtimes import parallel as P
 from isoexec.runtimes.tests.test_shard_names_cpu import _meta, _placement
-from isoexec.sync.weights import local_weights
 from isoexec.tests.incumbent import shard as incumbent_shard
 
 
@@ -31,17 +27,18 @@ def extractor_module(monkeypatch):
         package = ModuleType(name)
         package.__path__ = [str(root.joinpath(*suffix.strip(".").split(".")))] if suffix else [str(root)]
         monkeypatch.setitem(sys.modules, name, package)
-    package.get_transfer_strategy = lambda backend, colocate: "ipc" if colocate else "nccl"
+    setattr(package, "get_transfer_strategy", lambda backend, colocate: "ipc" if colocate else "nccl")
 
     def load(name, path):
         spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, module)
         spec.loader.exec_module(module)
         return module
 
     base = load("skyrl.backends.skyrl_train.weight_sync.base", root / "backends/skyrl_train/weight_sync/base.py")
-    package.WeightChunk = base.WeightChunk
+    setattr(package, "WeightChunk", base.WeightChunk)
     load(
         "skyrl.backends.skyrl_train.weight_sync.weight_extractor",
         root / "backends/skyrl_train/weight_sync/weight_extractor.py",
@@ -68,12 +65,13 @@ def _extractor(module, monkeypatch, *, colocated=True):
         weight_sync_backend="nccl",
         weight_transfer_threshold_cuda_ipc_GB=0.00001,
     )
-    worker = NS(actor_module=stage, cfg=NS(placement=NS(colocate_all=colocated)))
+    worker = NS(actor_module=stage, cfg=NS(placement=NS(colocate_all=colocated)),
+                get_mesh_rank=lambda: NS(dp=0, sp=0, tp=0, pp=0, world_size=1, dp_size=1, pp_size=1))
     extractor = module.LogicalWeightExtractor(worker, engine)
     return extractor, source
 
 
-def test_local_extractor_binds_live_ep_and_stamps_the_stream(extractor_module, monkeypatch, capsys):
+def test_colocated_expert_extractor_uses_uniform_full_fallback_and_stamps_the_stream(extractor_module, monkeypatch, capsys):
     module = extractor_module
     extractor, source = _extractor(module, monkeypatch)
     assert (
@@ -81,54 +79,40 @@ def test_local_extractor_binds_live_ep_and_stamps_the_stream(extractor_module, m
         extractor.destination_spec.ep,
         extractor.destination_spec.dp,
         extractor.destination_spec.etp,
-    ) == (2, 4, 2, 1)
-    with pytest.raises(Refusal, match="weight_sync.destination.*not been validated"):
-        extractor._header("cpu")
-
-    # Trainer rank 0 actually shares the GPU with TP1/EP3, not arithmetic TP0/EP0.
-    uuids = ["gpu-b", "gpu-a", "gpu-c", "gpu-d"]
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    dist = NS(
-        is_initialized=lambda: True,
-        get_world_size=lambda: 4,
-        all_gather_object=lambda result, value: result.__setitem__(slice(None), uuids),
-        broadcast_object_list=lambda result, src: None,
-    )
+    ) == (1, 1, 1, 1)
+    assert extractor.transfer_plan.strategy == "logical_full_fallback" and extractor.layout == "full"
     monkeypatch.setattr(
         module,
         "torch",
         NS(
-            distributed=dist,
+            distributed=NS(is_initialized=lambda: False),
             device=lambda *args: torch.device("cpu"),
             cuda=NS(set_device=lambda device: None, current_device=lambda: 0,
                     get_device_properties=lambda _: NS(uuid=b"gpu-b")),
         ),
     )
 
-    async def live_reports(method):
-        assert method == "isoexec_weight_sync_destination"
-        return {url: {"body": {"results": workers}} for url, workers in reports().items()}
-
-    asyncio.run(extractor.validate_placement(NS(server_urls=list(reports()), collective_rpc=live_reports)))
+    # The engine still has EP4. Uniform full transport neither pairs per-rank
+    # expert names nor changes the receiver's declared expert placement.
+    asyncio.run(extractor.validate_placement(None))
     chunks = list(extractor.extract_weights(torch.bfloat16))
     assert chunks[0].names == [SENTINEL_HANDSHAKE]
     header = decode_json(chunks[0].tensors[0])
-    assert header["destination"] == {"tp": [1, 2], "ep": [3, 4]}
-    assert header["layout"] == "local"
+    assert header["destination"] == {"tp": [0, 1], "ep": [0, 1]}
+    assert header["layout"] == "full"
     sent = {
         name: t
         for chunk in chunks
         for name, t in zip(chunk.names, chunk.tensors)
         if not name.startswith(SENTINEL_PREFIX)
     }
-    target = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(source.cfg), _placement(2, 1, ep=4, ep_rank=3, dp=2)), "cpu")
-    expected = dict(local_weights(target, api.weights(source, dst=source.placement)))
+    expected = dict(api.weights(source, dst=api.destination(extractor.destination_spec)))
     assert sent.keys() == expected.keys()
     for name in sent:
         assert torch.equal(sent[name].contiguous().view(torch.uint8), expected[name].contiguous().view(torch.uint8)), (
             name
         )
-    assert "dst_tp=1/2 dst_ep=3/4" in capsys.readouterr().out
+    assert "dst_tp=0/1 dst_ep=0/1" in capsys.readouterr().out
 
 
 def test_full_extractor_keeps_one_unsharded_stream_without_gpu_pairing(extractor_module, monkeypatch):
@@ -146,3 +130,33 @@ def test_extractor_owns_broadcast_channel_preparation(extractor_module, monkeypa
     extractor = extractor_module.LogicalWeightExtractor.__new__(extractor_module.LogicalWeightExtractor)
     extractor.prepare_broadcast()
     assert calls == ["install"]
+
+
+def test_reserved_authority_version_survives_partial_stream_and_ignores_nonowner_drift(extractor_module, monkeypatch):
+    extractor, _ = _extractor(extractor_module, monkeypatch, colocated=False)
+    monkeypatch.setattr(extractor_module, "torch", NS(
+        distributed=NS(is_initialized=lambda: False), device=lambda *args: torch.device("cpu"),
+        cuda=NS(current_device=lambda: 0, get_device_properties=lambda _: NS(uuid=b"source-gpu")),
+    ))
+    partial = extractor.extract_weights(torch.bfloat16)
+    first = next(partial)
+    version = decode_json(first.tensors[0])["weight_version"]
+    partial.close()  # Failure before completion must still consume the reserved attempt.
+    assert extractor.completion_receipt() is None and extractor.version == 1
+    list(extractor.extract_weights(torch.bfloat16))
+    retry = extractor.completion_receipt()
+    assert retry["weight_version"] != version and retry["weight_version"].endswith(":00000000000000000002")
+    assert retry["count"] == len(retry["source_names"]) and retry["count"] > 0
+    # Only rank zero allocates. This nonowner's previous local completion is
+    # irrelevant to the actual broadcast authority for the next attempt.
+    extractor.rank, extractor.version = 1, 99
+    requests = []
+
+    def authoritative(message, src):
+        assert src == 0 and message == [None]
+        requests.append(True)
+        message[0] = (extractor.run_id, 3)
+
+    extractor_module.torch.distributed = NS(is_initialized=lambda: True, broadcast_object_list=authoritative)
+    assert extractor._reserve_version().endswith(":00000000000000000003")
+    assert extractor.version == 3 and requests == [True]

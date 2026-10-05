@@ -2,12 +2,20 @@
 
 from isoexec.checks import dependencies
 from isoexec.config import IsoExecConfig
+from .model_folder import configuration_path, placement_policy, prepare_checkpoints, source_config
 
 
 def preserve_weights_on_sleep(cfg):
     """MLA needs level-1 sleep to retain its absorbed projection state."""
     if not cfg.trainer.enable_isoexec:
         return False
+    prepare_checkpoints(cfg.trainer)
+    selected = source_config(cfg.trainer, cfg.trainer.policy.model.path)
+    if selected is not None:
+        from isoexec.runtimes.vllm.preinstance import preinstance_facts
+
+        facts = preinstance_facts(*selected, max_tokens=4096)
+        return any(ref.op_id == "attention.core.mla" for ref in facts.contract.state_refs)
     from isoexec.models import config_for
     from isoexec.schema import MLA
 
@@ -92,15 +100,28 @@ def resolve(cfg):
         raise ValueError("generator.inference_engine.model_dtype must be bfloat16 for IsoExec")
     if engine.engine_init_kwargs.get("logprobs_mode", "raw_logprobs") != "raw_logprobs":
         raise ValueError("generator.inference_engine.engine_init_kwargs.logprobs_mode must be raw_logprobs for IsoExec")
-    from isoexec.models import config_for
+    prepare_checkpoints(trainer)
+    selected = source_config(trainer, trainer.policy.model.path)
+    trainer_capture_max_tokens = 0
+    if selected is not None:
+        from .trainer_profile import v2_trainer_capture_bound
 
-    model_config = config_for(trainer.policy.model.path)
+        trainer_capture_max_tokens = v2_trainer_capture_bound(cfg)
+    if selected is None:
+        from isoexec.models import config_for
+        from isoexec.runtimes.vllm.registration import capabilities_for_config
+
+        from .model_folder import execution_profile
+        hybrid = capabilities_for_config(config_for(trainer.policy.model.path,
+                    execution_profile=execution_profile(trainer, trainer.policy.model.path))).is_hybrid
+    else:
+        from isoexec.runtimes.vllm.preinstance import preinstance_facts
+
+        hybrid = preinstance_facts(*selected, max_tokens=int(engine.max_num_batched_tokens or 4096)).has_gdn
     prefix_caching = engine.enable_prefix_caching
     feature_resolution = {}
     if prefix_caching:
-        from isoexec.runtimes.vllm.registration import capabilities_for_config
-
-        if capabilities_for_config(model_config).is_hybrid:
+        if hybrid:
             from loguru import logger
 
             prefix_caching = False
@@ -128,7 +149,7 @@ def resolve(cfg):
     engine_sp = passes.get("enable_sp", False)
     if not isinstance(engine_sp, bool):
         raise ValueError("generator.inference_engine.engine_init_kwargs.compilation_config.pass_config.enable_sp must be a bool")
-    if engine_sp and engine.num_engines != 1:
+    if selected is None and engine_sp and engine.num_engines != 1:
         raise ValueError("engine SP initially requires generator.inference_engine.num_engines=1")
     options = IsoExecConfig(
         scoring="contracted",
@@ -148,6 +169,8 @@ def resolve(cfg):
         cudagraph_mode=mode,
         max_model_len=overrides.get("max_model_len", 0),
         max_num_batched_tokens=engine.max_num_batched_tokens or 0,
+        trainer_capture_max_tokens=trainer_capture_max_tokens,
+        tokenizer_path=configuration_path(trainer.policy.model.path) if selected is not None else None,
     )
     trainer._isoexec_config = options
     return options
@@ -160,6 +183,7 @@ def engine_args(cfg, args):
     from isoexec.runtimes.vllm.vllm_patches import apply_vllm_isoexec_env, neutralize_vllm_nccl_channel_pin
     import os
 
+    original_checkpoint = cfg.trainer.policy.model.path
     options = resolve(cfg)
     if options is None:
         return
@@ -171,7 +195,49 @@ def engine_args(cfg, args):
         os.environ["ISOEXEC_ENGINE_DENSE_DP"] = "1"
     apply_vllm_isoexec_env()
     neutralize_vllm_nccl_channel_pin()
-    changes = api.register("vllm", model=args.model, engine_kwargs=vars(args), isoexec_config=options)
+    selected = source_config(cfg.trainer, cfg.trainer.policy.model.path)
+    if selected is None:
+        from dataclasses import asdict
+        from isoexec.models import config_for
+        from .model_folder import execution_profile
+        profile = execution_profile(cfg.trainer, args.model)
+        additional = dict(getattr(args, "additional_config", None) or {})
+        settings = dict(additional.get("isoexec") or {})
+        if profile is not None:
+            settings["execution_profile"] = asdict(profile)
+        additional["isoexec"] = settings
+        args.additional_config = additional
+        changes = api.register("vllm", model=args.model, cfg=config_for(args.model, execution_profile=profile),
+                               engine_kwargs=vars(args), isoexec_config=options)
+    else:
+        source, raw = selected
+        checkpoint = cfg.trainer.policy.model.path
+        artifact = getattr(cfg.trainer, "_isoexec_checkpoint_artifacts", {}).get("policy")
+        origin = artifact["repo_id"] if artifact is not None else original_checkpoint
+        if args.model not in (original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
+            raise ValueError("V2 engine model must use the resolved policy checkpoint artifact")
+        args.model = configuration_path(checkpoint)
+        tokenizer = getattr(args, "tokenizer", None)
+        if tokenizer not in (None, original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
+            raise ValueError("V2 tokenizer must use the same resolved policy artifact")
+        args.tokenizer = configuration_path(checkpoint)
+        if artifact is not None:
+            args.revision = args.tokenizer_revision = args.code_revision = artifact["revision"]
+        policy = {"leaves": 8, "leaf_dtype": "bf16", **placement_policy(cfg.trainer, "inference")}
+        additional = dict(getattr(args, "additional_config", None) or {})
+        settings = dict(additional.get("isoexec") or {})
+        settings.update(placement_policy=policy, engine_ep=options.engine_ep)
+        if artifact is not None:
+            settings["checkpoint_artifact"] = artifact
+        else:
+            settings.pop("checkpoint_artifact", None)
+        additional["isoexec"] = settings
+        args.additional_config = additional
+        changes = api.register("vllm", model=source, raw_config=raw, checkpoint=checkpoint,
+                               engine_kwargs=vars(args), score_temperature=options.score_temperature,
+                               enable_prefix_caching=options.enable_prefix_caching,
+                               enable_chunked_prefill=options.enable_chunked_prefill,
+                               cudagraph_mode=options.cudagraph_mode, engine_sp=options.engine_sp)
     for name, value in changes.items():
         setattr(args, name, value)
     args.worker_extension_cls = "isoexec.integrations.skyrl.vllm.WorkerExtension"

@@ -45,12 +45,12 @@ class _FakeRmsnormImpl(types.SimpleNamespace):
 def fake(monkeypatch):
     impl = _FakeRmsnormImpl()
     mod = types.ModuleType("torch._native.ops.norm.rmsnorm_impl")
-    mod._is_supported = impl._is_supported
-    mod._smem_budget_bytes = impl._smem_budget_bytes
+    vars(mod)["_is_supported"] = impl._is_supported
+    vars(mod)["_smem_budget_bytes"] = impl._smem_budget_bytes
     monkeypatch.setitem(sys.modules, "torch._native.ops.norm.rmsnorm_impl", mod)
     # make `from torch._native.ops.norm import rmsnorm_impl` resolve to it
     pkg = types.ModuleType("torch._native.ops.norm")
-    pkg.rmsnorm_impl = mod
+    vars(pkg)["rmsnorm_impl"] = mod
     monkeypatch.setitem(sys.modules, "torch._native.ops.norm", pkg)
     monkeypatch.setitem(sys.modules, "torch._native.ops", types.ModuleType("torch._native.ops"))
     monkeypatch.setitem(sys.modules, "torch._native", types.ModuleType("torch._native"))
@@ -137,7 +137,7 @@ def test_missing_torch_surface_is_fail_soft(monkeypatch):
     monkeypatch.setenv("ISOEXEC_NATIVE_NORM_MEMO", "1")
     NM.revert_native_rmsnorm_memo()
     pkg = types.ModuleType("torch._native.ops.norm")
-    pkg.rmsnorm_impl = types.ModuleType("torch._native.ops.norm.rmsnorm_impl")  # no helpers at all
+    vars(pkg)["rmsnorm_impl"] = types.ModuleType("torch._native.ops.norm.rmsnorm_impl")  # no helpers at all
     monkeypatch.setitem(sys.modules, "torch._native.ops.norm", pkg)
     monkeypatch.setitem(sys.modules, "torch._native.ops.norm.rmsnorm_impl", pkg.rmsnorm_impl)
     assert NM.install_native_rmsnorm_memo() is False
@@ -168,8 +168,13 @@ def test_installer_wired_into_process_wide_install():
     from isoexec.runtimes import trainer_installs as host
 
     src = inspect.getsource(host.install_trainer_kernels)
-    calls = {
-        n.func.id for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-    }
+    def called_name(value):
+        if isinstance(value, ast.Name):
+            return value.id
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "cast"
+                and len(value.args) == 2):
+            return called_name(value.args[1])
+        return None
+    calls = {called_name(node.func) for node in ast.walk(ast.parse(src)) if isinstance(node, ast.Call)}
     assert "install_native_rmsnorm_memo" in calls
     assert host.TRAINER_ENV.get("ISOEXEC_NATIVE_NORM_MEMO") == "1"

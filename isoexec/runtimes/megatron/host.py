@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence, TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -34,6 +34,9 @@ from isoexec.runtimes.megatron.checkpoint import (
     tie_roles,
 )
 from isoexec.runtimes.megatron.compat import PINNED_CONFIG_FIELDS
+
+if TYPE_CHECKING:
+    from isoexec.sync.parameter_sync import ParameterSync
 
 logger = logging.getLogger(__name__)
 
@@ -67,13 +70,16 @@ def _mlp_dims(cfg: ModelConfig) -> tuple[int, int | None, int | None]:
 
 
 def make_transformer_config(
-    cfg: ModelConfig, topo: HostTopology, *, carrier_dtype: torch.dtype = torch.bfloat16
+    cfg: ModelConfig, topo: HostTopology, *, carrier_dtype: torch.dtype = torch.bfloat16,
+    deterministic_mode: bool = False,
 ) -> TransformerConfig:
     """A real, mutable ``TransformerConfig`` carrying the pin table (``compat.PINNED_CONFIG_FIELDS``)
     and the record-table facts the slicing free functions and PP shapes compute from. The loop writes
     its callbacks into it; nothing of mcore's layer code ever reads it."""
     if carrier_dtype not in (torch.bfloat16, torch.float32):
         raise HostInstallError(f"carrier dtype {carrier_dtype} is not bf16/fp32")
+    if type(deterministic_mode) is not bool:
+        raise HostInstallError("native deterministic_mode must be a bool")
     attn = _attention_row(cfg)
     if attn is not None:
         heads, groups, kv_channels = attn.num_q_heads, attn.num_kv_heads, attn.head_dim
@@ -135,6 +141,7 @@ def make_transformer_config(
         # init policy is ours
         perform_initialization=False,
         use_cpu_initialization=False,
+        deterministic_mode=deterministic_mode,
     )
     check_pins(tcfg, carrier_dtype=carrier_dtype)
     return tcfg
@@ -194,6 +201,7 @@ PG_COLLECTION_FIELDS: dict[str, str] = {
     "dp": "setup_process_groups_for_{ddp,optimizer} -- required, raises when absent",
     "mp": "optimizer/__init__.py:871 (the clip-grad norm's model-parallel group for dense params)",
     "ep": "setup_process_groups_for_ddp:565-578 (the expert grad buffers)",
+    "expt_tp": "optimizer/__init__.py:700 (expert gradient-statistics duplicate filtering uses native ETP)",
     "expt_dp": "setup_process_groups_for_optimizer:361-367 -- required; also the dist-ckpt expert replica axis",
     "tp_ep_pp": "optimizer/__init__.py:871 (the clip-grad norm's model-parallel group for EXPERT params)",
     "intra_dist_opt": "setup_process_groups_for_optimizer:398-404 -- required under use_distributed_optimizer",
@@ -300,14 +308,15 @@ def stage_surface(model: nn.Module, *, cfg: ModelConfig, inventory) -> StageSurf
     slicing. Expose the raw head stage so the host controls fp32 conversion and vocabulary
     trimming.
     """
+    tree = cast(Any, model)  # V1's structural component-model boundary.
     return StageSurface(
         cfg=cfg,
         table=dict(inventory.tensors),
         ties=tuple(inventory.ties),
-        embed_input_ids=model.embed_input_ids,
-        final_norm=model.final_norm,
-        head_output=model.lm.head.head_output if model.lm.head is not None else _no_head(model),
-        log_probs=model.log_probs,
+        embed_input_ids=tree.embed_input_ids,
+        final_norm=tree.final_norm,
+        head_output=tree.lm.head.head_output if tree.lm.head is not None else _no_head(model),
+        log_probs=tree.log_probs,
     )
 
 
@@ -325,6 +334,13 @@ def _no_head(model: nn.Module) -> Callable[[torch.Tensor], torch.Tensor]:
 
 class IsoExecModel(MegatronModule):
     """One pipeline stage of the unified model, speaking the mcore stage-module ABI."""
+
+    model_api_version = 1
+    lm: Any
+    parameter_sync: ParameterSync | None
+    param_attributes: dict[str, dict[str, object]]
+    load_report: dict[str, Any]
+    stage: dict[str, Any]
 
     @property
     def logical_model(self):
@@ -391,11 +407,12 @@ class IsoExecModel(MegatronModule):
         # A40 -- tied embedding / head from the TieDecls
         roles = tie_roles(self.surface.ties)
         self.share_embeddings_and_output_weights = "lm.embed.weight" in roles and "lm.head.weight" in roles
-        if self.share_embeddings_and_output_weights and (self.pre_process != self.post_process):
-            raise HostInstallError(
-                "A40: a tied embedding/head across PP stages needs a replica allocation on the head stage "
-                "(the mcore MTP+tied+PP>1 duplicate-allocation class) -- refused in v1"
-            )
+        self.parameter_sync = None
+        self._requires_parameter_sync = self.share_embeddings_and_output_weights and topo.pp_size > 1
+        self._native_storage_authority = None
+        self._native_training_resident = True
+        self._native_model_resident = True
+        self._parked_native_gradients = ()
         lint_parameter_names(n for n, _ in self.named_parameters())
 
 
@@ -441,6 +458,7 @@ class IsoExecModel(MegatronModule):
         if tp_size == 1:
             rows, temperature_fp32 = self.compute_full_logprobs_for_check(logits_fp32, temperature)
             return rows, temperature_fp32, (0, shard_vocab)
+        assert placement is not None
         tp_rank = int(placement.tp.rank)
         start, end = tp_rank * shard_vocab, (tp_rank + 1) * shard_vocab
         from isoexec.runtimes.trainer_installs import compute_full_logprobs_for_check_shard
@@ -452,13 +470,30 @@ class IsoExecModel(MegatronModule):
 
     def shared_embedding_or_output_weight(self) -> torch.Tensor | None:
         """Return the weight synchronized by the pipeline embedding group."""
+        if self.parameter_sync is not None and self.parameter_sync.ready:
+            # The installed canonical PP binding owns this reduction. Native
+            # finalization must not perform a second embedding-group SUM.
+            return None
         if self.mtp_embed_replica is not None:
             return self.lm.embed.weight  # the zero-init MTP replica on the head stage (M7-M-8)
         if not self.share_embeddings_and_output_weights:
             return None
         if self.pre_process:
             return self.lm.embed.weight
-        return self.lm.head.weight  # the (refused-in-v1) replica on a head-only stage
+        return self.lm.head.weight if self.post_process else None
+
+    def require_weight_ready(self) -> None:
+        if self._requires_parameter_sync and self.parameter_sync is None:
+            raise HostInstallError("Tied PP execution requires installed canonical parameter synchronization")
+        if self.parameter_sync is not None:
+            self.parameter_sync.require_installed()
+            if not self._native_model_resident or self._native_storage_authority is not None:
+                raise HostInstallError("V1 tied model weights are not resident outside a native transfer")
+
+    def require_execution_ready(self) -> None:
+        self.require_weight_ready()
+        if self.parameter_sync is not None and self.training:
+            self.parameter_sync.require_ready()
 
     def sharded_state_dict(self, prefix: str = "", sharded_offsets=(), metadata=None) -> dict:
         """Build declaration-based checkpoint entries referencing each live local parameter."""
@@ -557,16 +592,18 @@ class IsoExecModel(MegatronModule):
         router aux into ``aux``; the backward's re-forward gets a fresh dict, so it launches the
         identical kernels (``want`` stays True) and nothing is added twice."""
         calls = 0
+        shared_aux: dict[str, torch.Tensor] | None = aux
 
         def run(h: torch.Tensor) -> torch.Tensor:
-            nonlocal calls, aux
+            nonlocal calls, shared_aux
             calls += 1
             if not is_checkpointing():
                 raise RuntimeError("layer span entered outside tensor_parallel.checkpoint while recompute is on")
-            span_aux = aux if calls == 1 else {}
+            span_aux = shared_aux if calls == 1 else {}
             # CheckpointFunction keeps this closure after backward when a caller
             # retains its outputs. Only the first call needs the shared aux dict.
-            aux = None
+            shared_aux = None
+            assert span_aux is not None
             for layer in layers:
                 h = layer(h, seq, span_aux)
             return h
@@ -602,6 +639,7 @@ class IsoExecModel(MegatronModule):
         fp32_output: bool | None = None,
     ) -> torch.Tensor:
         """Run the pipeline stage on packed tokens or the previous stage's residual stream."""
+        self.require_execution_ready()
         if labels is not None or loss_mask is not None:
             raise NotImplementedError(
                 "A39: the loss is composed by the trainer loop from logits / aux, never inside the stage module"
@@ -625,6 +663,7 @@ class IsoExecModel(MegatronModule):
         sp = bool(getattr(placement, "sp", False))
         T_stream = T
         if sp:
+            assert placement is not None
             tp = int(placement.tp.size)
             if T % tp != 0:
                 raise ValueError(
@@ -637,6 +676,8 @@ class IsoExecModel(MegatronModule):
             if decoder_input is not None:
                 h = decoder_input.reshape(T, H)  # full length by definition, also under SP
             else:
+                if seq.input_ids is None:
+                    raise HostInstallError("The first pipeline stage requires token IDs")
                 h = self.surface.embed_input_ids(seq.input_ids)
             if sp:
                 # Scatter the first-stage residual stream exactly once, regardless of its input source.
@@ -711,7 +752,7 @@ def needs_mtp_embedding_replica(cfg: ModelConfig, *, pp_size: int, pre_process: 
 
 
 def install_mtp_embedding_replica(
-    model: nn.Module, placement, device, *, trainable: bool, table: Mapping[str, LogicalTensor]
+    model: Any, placement, device, *, trainable: bool, table: Mapping[str, LogicalTensor]
 ) -> torch.Tensor:
     """Allocate the head-stage MTP embedding replica as held, unexecuted storage. It participates
     in embedding-group synchronization and checkpoint replica handling without adding an
@@ -760,6 +801,7 @@ def _build_megatron_host_model(
     pg_collection: Any = None,
     vp_stage: int | None = None,
     carrier_dtype: torch.dtype = torch.bfloat16,
+    deterministic_mode: bool = False,
     freeze_mtp: bool = True,
     placement=None,
     precision_variant: str = DEFAULT_VARIANT,
@@ -824,7 +866,7 @@ def _build_megatron_host_model(
         )
     pre = topo.pp_rank == 0 if pre_process is None else bool(pre_process)
     post = topo.pp_rank == topo.pp_size - 1 if post_process is None else bool(post_process)
-    tcfg = make_transformer_config(cfg, topo, carrier_dtype=carrier_dtype)
+    tcfg = make_transformer_config(cfg, topo, carrier_dtype=carrier_dtype, deterministic_mode=deterministic_mode)
     offset, count = stage_rows(tcfg, topo)
 
     from isoexec.runtimes.parallel import ShardError, StageRows, shard_component, trivial_placement
@@ -838,8 +880,11 @@ def _build_megatron_host_model(
     # afterwards would describe this rank's model rather than the model.
     config_snapshot = _snapshot(component_model)
     whole = _inventory(component_model)
+    from dataclasses import replace
+    from isoexec.runtimes.parallel import component_alias_table
+    whole = replace(whole, tensors=component_alias_table(component_model, whole))
     try:
-        unified = shard_component(component_model, live, device=device, weights=weights, stage_rows=rows, op_table=op_table)
+        unified: Any = shard_component(component_model, live, device=device, weights=weights, stage_rows=rows, op_table=op_table)
     except ShardError as exc:
         raise HostInstallError(str(exc)) from exc
     surface = stage_surface(unified, cfg=cfg, inventory=whole)
@@ -893,6 +938,9 @@ def _build_megatron_host_model(
     )
     model.load_report = unified.load_report
     model.stage = {"offset": offset, "count": count, "pre_process": pre, "post_process": post}
+    if model.share_embeddings_and_output_weights and topo.pp_size > 1:
+        from .v1_parameter_sync import prepare
+        model.parameter_sync = prepare(model)
     # Attach checks after placement: `nn.place` has resolved every slot on the tree by now.
     if checks:
         # Compare bindings retained by the placed tree with the pre-placement model snapshot.
@@ -938,7 +986,7 @@ def default_ddp_config(*, ep_size: int = 1, **overrides):
 
     if ep_size < 1:
         raise ValueError(f"ep_size={ep_size}")
-    kw = dict(
+    kw: dict[str, Any] = dict(
         use_distributed_optimizer=True,
         overlap_grad_reduce=ep_size == 1,
         overlap_param_gather=False,
@@ -952,7 +1000,7 @@ def default_ddp_config(*, ep_size: int = 1, **overrides):
 def default_optimizer_config(*, carrier_dtype: torch.dtype = torch.bfloat16, **overrides):
     from megatron.core.optimizer import OptimizerConfig
 
-    kw = dict(
+    kw: dict[str, Any] = dict(
         optimizer="adam",
         lr=1e-5,
         min_lr=0.0,
@@ -970,11 +1018,13 @@ def dtype_uniform_param_group_overrides(optimizer_config: "OptimizerConfig") -> 
     """Keep FP32 parameters in separate optimizer groups without changing hyperparameters."""
     from megatron.core.optimizer import get_standard_config_overrides
     from megatron.core.optimizer.optimizer_config import ParamKey, ParamPredicate
-    from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 
-    overrides = dict(get_standard_config_overrides(optimizer_config))
+    overrides: dict[Any, Any] = dict(get_standard_config_overrides(optimizer_config))
     fp32_key = ParamKey(predicate=ParamPredicate(name="fp32_held", fn=lambda p: p.dtype == torch.float32))
-    overrides[fp32_key] = ParamGroupOverride(lr_mult=1.0)
+    # Pinned MCore retains lr_mult as a backwards-compatible group key while
+    # its TypedDict describes only newer scheduler fields. Preserve the exact
+    # grouping/value behavior through the native mapping interface.
+    overrides[fp32_key] = {"lr_mult": 1.0}
     return overrides
 
 
@@ -987,7 +1037,8 @@ def leaf_fp32_optimizer_shards(enabled: bool):
     from megatron.core import tensor_parallel
     from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 
-    original = DistributedOptimizer.__dict__["_build_model_and_main_param_groups"]
+    native: Any = DistributedOptimizer
+    original = native.__dict__["_build_model_and_main_param_groups"]
     repaired: list[tuple[int, ...]] = []
 
     def patched(cls, gbuf_ranges, param_gbuf_map, opt_group_ranges, config):
@@ -1013,11 +1064,11 @@ def leaf_fp32_optimizer_shards(enabled: bool):
                     params[i] = hit[1]
         return out
 
-    DistributedOptimizer._build_model_and_main_param_groups = classmethod(patched)
+    native._build_model_and_main_param_groups = classmethod(patched)
     try:
         yield repaired
     finally:
-        DistributedOptimizer._build_model_and_main_param_groups = original
+        native._build_model_and_main_param_groups = original
 
 
 def check_optimizer_config(optimizer_config: "OptimizerConfig", *, checkpoint: bool = False) -> None:
@@ -1062,22 +1113,29 @@ def wrap_ddp_and_optimizer(
     ddp = DistributedDataParallel(model.config, ddp_config, model, pg_collection=pg_collection)
     # CPU optimizer offload reconstructs shard groups and therefore checks FP32 leaf tensors.
     with leaf_fp32_optimizer_shards(opt_cfg.optimizer_cpu_offload) as repaired:
-        optimizer = get_megatron_optimizer(
+        optimizer = cast(Callable[..., Any], get_megatron_optimizer)(
             opt_cfg,
             [ddp],
             config_overrides=dtype_uniform_param_group_overrides(opt_cfg),
             use_gloo_process_groups=use_gloo_process_groups,
             pg_collection=pg_collection,
         )
-    optimizer.isoexec_leaf_repaired_fp32_shards = list(repaired)
-    cfg = model.config
+    cast(Any, optimizer).isoexec_leaf_repaired_fp32_shards = list(repaired)
+    if model.parameter_sync is not None:
+        from .shared_parameter_sync import install_parameter_sync
+
+        install_parameter_sync(model.parameter_sync, model, ddp, optimizer)
+    cfg = cast(Any, model.config)
     # Preserve the host gradient-finalization callback when SkyRL wraps the model.
     cfg.isoexec_enabled = True
     cfg.grad_scale_func = optimizer.scale_loss
     cfg.no_sync_func = ddp.no_sync
     cfg.grad_sync_func = None
     cfg.param_sync_func = None
-    cfg.finalize_model_grads_func = make_finalize_model_grads(model)
+    finalize = make_finalize_model_grads(model)
+    # Both V1 and V2 enter this factory. It owns the complete finalizer chain:
+    # native DP/SP finalization followed by exactly one canonical PP SUM.
+    cfg.finalize_model_grads_func = (finalize if model.parameter_sync is None else model.parameter_sync.finalizer(finalize))
     cfg.timers = None
     return ddp, optimizer
 
@@ -1121,6 +1179,7 @@ def make_finalize_model_grads(model: IsoExecModel):
 
     def _embd_sum() -> None:
         # Reduce the existing gradient buffer in place; do not detach it from DDP storage.
+        assert replica is not None
         g = getattr(replica, "main_grad", None)
         if g is None:
             g = replica.grad
@@ -1135,8 +1194,8 @@ def make_finalize_model_grads(model: IsoExecModel):
             _tp_sum()
         return out
 
-    finalize.reduce_grad_over_tp_params = len(params)
-    finalize.mtp_embed_replica_reduced = replica_grad_group is not None
+    setattr(finalize, "reduce_grad_over_tp_params", len(params))
+    setattr(finalize, "mtp_embed_replica_reduced", replica_grad_group is not None)
     return finalize
 
 
@@ -1182,7 +1241,8 @@ def rng_tracker_initialized() -> bool:
     from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 
     try:
-        return bool(get_cuda_rng_tracker().get_states())
+        tracker = get_cuda_rng_tracker()
+        return tracker is not None and bool(tracker.get_states())
     except Exception:  # noqa: BLE001 -- "not initialized" surfaces as an exception in some versions
         return False
 

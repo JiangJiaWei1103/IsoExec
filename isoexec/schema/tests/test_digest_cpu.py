@@ -4,6 +4,8 @@ defaults.
 
 import hashlib
 import json
+from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -25,8 +27,8 @@ DENSE = Mlp(intermediate_size=512)
 MOE = Mlp(intermediate_size=128, num_experts=8, top_k=2, shared_intermediate=128)
 
 
-def small(**over) -> ModelConfig:
-    base = dict(
+def small(**over: Any) -> ModelConfig:
+    base: dict[str, Any] = dict(
         model_id="t/2x256",
         hidden=256,
         vocab=2048,
@@ -52,6 +54,19 @@ def test_digest_is_the_sha256_of_exactly_that_text():
     assert len(config_digest(cfg)) == 64
 
 
+def test_legacy_gdn_defaults_to_silu_but_nondefault_activation_is_hashed():
+    cfg = small()
+    document = json.loads(config_json(cfg))
+    assert "output_activation" not in document["layers"][0][0]
+    assert config_from_json(json.dumps(document)) == cfg
+    explicit = json.loads(config_json(cfg))
+    explicit["layers"][0][0]["output_activation"] = "silu"
+    assert config_from_json(json.dumps(explicit)) == cfg
+    changed = replace(cfg, layers=((replace(GDN_ROW, output_activation="sigmoid"), MOE), (ATTN, MOE)))
+    assert config_from_json(config_json(changed)) == changed
+    assert config_digest(changed) != config_digest(cfg)
+
+
 def test_round_trip_restores_tuples_and_the_union():
     cfg = small(mtp=Mtp(depth=1), layers=((GDN_ROW, DENSE), (ATTN, DENSE), (ATTN, DENSE)))
     back = config_from_json(config_json(cfg))
@@ -72,6 +87,7 @@ def test_mrope_section_round_trips_as_a_tuple():
     )
     cfg = small(layers=((a, DENSE),))
     back = config_from_json(config_json(cfg))
+    assert isinstance(back.layers[0][0], Attn)
     assert back.layers[0][0].mrope_section == (3, 3, 2)
     assert config_digest(back) == config_digest(cfg)
 
@@ -113,6 +129,7 @@ def test_legacy_extensions_preserve_original_wire_document():
     original = dataclasses.asdict(cfg)
     for mixer, mlp in original['layers']:
         mixer.pop('qkv_bias', None)
+        mixer.pop('output_activation', None)
         mlp.pop('routed_scale')
         mlp.pop('shared_expert_gate')
     text = json.dumps(original, sort_keys=True)

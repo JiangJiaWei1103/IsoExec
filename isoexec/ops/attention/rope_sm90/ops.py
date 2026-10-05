@@ -5,18 +5,19 @@ Unsupported forward and backward requests refuse; reference recipes require expl
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any, cast
 
 import torch
 
 # Read the recipe identity from import-light metadata.
 from isoexec.ops.attention.rope_sm90 import reference as _ref
 from isoexec.ops.attention.rope_sm90._extension import extension
-from isoexec.ops.attention.rope_sm90.spec import RECIPE_VERSION
+from isoexec.ops.attention.rope_sm90.spec import QK_GRAD_SHIFT, RECIPE_VERSION
 
 __all__ = ["RECIPE_VERSION", "RopeTable", "build_table", "qk_norm_rope", "rope"]
 
-# Backward weight-gradient partials use atomic adds over 2**_GRAD_SHIFT tokens, then sum.
-_GRAD_SHIFT = 4
+# Fixed 16-token per-head partials, followed by group-major/head-major FP32 fold.
+_GRAD_SHIFT = QK_GRAD_SHIFT
 
 
 @dataclass(frozen=True, eq=False)
@@ -37,16 +38,16 @@ class RopeTable:
 def build_table(theta: float, rotary_dim: int, max_positions: int, device, *, mrope_section=None,
                 mrope_interleaved: bool = False) -> RopeTable:
     """Build the table for positions ``[0, max_positions)``. Positions outside it are a device assert."""
+    m1, m2 = _ref.mrope_masks(rotary_dim, mrope_section, bool(mrope_interleaved))
     inv = torch.tensor(_ref.inv_freq_double(theta, rotary_dim), dtype=torch.float64, device=device)
     table = torch.empty((int(max_positions), rotary_dim), dtype=torch.float32, device=device)
-    extension().table(inv, table, 0)
-    m1, m2 = _ref.mrope_masks(rotary_dim, mrope_section, bool(mrope_interleaved))
+    cast(Any, extension()).table(inv, table, 0)
     return RopeTable(table, rotary_dim, float(theta), m1, m2)
 
 
 # rope
 def _rope_raw(q, k, positions, tab: RopeTable, in_i: bool, out_i: bool, transpose: bool):
-    out = extension().rope(q, k, positions, tab.table, tab.m1, tab.m2, in_i, out_i, transpose, False)
+    out = cast(Any, extension()).rope(q, k, positions, tab.table, tab.m1, tab.m2, in_i, out_i, transpose, False)
     if out:
         return out[0], out[1]
     raise ValueError("SM90 rope declined the operands: requires CUDA [T,H,D] bf16/fp16/fp32 tensors, "
@@ -61,7 +62,8 @@ class _RopeFn(torch.autograd.Function):
         return _rope_raw(q, k, positions, tab, in_i, out_i, False)
 
     @staticmethod
-    def backward(ctx, dq, dk):
+    def backward(ctx, *grad_outputs):
+        dq, dk = grad_outputs
         positions, tab, in_i, out_i, qs, ks, dtype, device = ctx.meta
         if dq is None:
             dq = torch.zeros(qs, dtype=dtype, device=device)
@@ -89,7 +91,7 @@ def rope(q: torch.Tensor, k: torch.Tensor | None, positions: torch.Tensor, table
     if inplace:
         if torch.is_grad_enabled() and (q.requires_grad or (k is not None and k.requires_grad)):
             raise ValueError("rope(inplace=True) records no autograd node")
-        out = extension().rope(q, k, positions, table.table, table.m1, table.m2, in_i, out_i, False, True)
+        out = cast(Any, extension()).rope(q, k, positions, table.table, table.m1, table.m2, in_i, out_i, False, True)
         if not out:
             raise ValueError("rope(inplace=True) needs equal in/out layouts, rotary_dim % 4 == 0 and operands "
                              "on even element offsets of 4-byte aligned storage")
@@ -103,7 +105,7 @@ def rope(q: torch.Tensor, k: torch.Tensor | None, positions: torch.Tensor, table
 def _qk_fwd_raw(q, k, wq, wk, positions, tab, eps, zc, want_inv):
     table = None if tab is None else tab.table
     m1, m2 = (0, 0) if tab is None else (tab.m1, tab.m2)
-    out = extension().qknorm_rope_forward(q, k, wq, wk, positions if tab is not None else None, table, m1, m2,
+    out = cast(Any, extension()).qknorm_rope_forward(q, k, wq, wk, positions if tab is not None else None, table, m1, m2,
                                           float(eps), zc, want_inv)
     if out:
         return out[0], out[1], out[2]
@@ -121,7 +123,8 @@ class _QKNormRopeFn(torch.autograd.Function):
         return yq, yk
 
     @staticmethod
-    def backward(ctx, dyq, dyk):
+    def backward(ctx, *grad_outputs):
+        dyq, dyk = grad_outputs
         q, k, wq, wk, inv = ctx.saved_tensors
         positions, tab, eps, zc = ctx.meta
         if dyq is None:
@@ -132,7 +135,7 @@ class _QKNormRopeFn(torch.autograd.Function):
         want_w = needs[2] or needs[3]
         table = None if tab is None else tab.table
         m1, m2 = (0, 0) if tab is None else (tab.m1, tab.m2)
-        out = extension().qknorm_rope_backward(dyq, dyk, q, k, wq, wk, inv, positions if tab is not None else None,
+        out = cast(Any, extension()).qknorm_rope_backward(dyq, dyk, q, k, wq, wk, inv, positions if tab is not None else None,
                                                table, m1, m2, zc, want_w, _GRAD_SHIFT)
         if not out:
             raise ValueError("SM90 qk_norm_rope backward declined the operands or saved inverse norms")

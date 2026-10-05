@@ -6,7 +6,7 @@ from __future__ import annotations
 import torch
 
 
-def temperature_divide(logits_fp32: torch.Tensor, temperature: float) -> torch.Tensor:
+def temperature_divide(logits_fp32: torch.Tensor, temperature: float | torch.Tensor) -> torch.Tensor:
     """Divide by an FP32 tensor temperature; scalar reciprocal multiplication changes bits."""
     if temperature == 1.0:
         return logits_fp32

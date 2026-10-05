@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pytest
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 from isoexec.checks import Refusal
 from isoexec.checks import engagement as eng
@@ -100,3 +103,57 @@ def test_the_cublaslt_provider_now_has_a_counter():
     from isoexec.ops.mm.mm_cublaslt import cublaslt_census
 
     assert set(cublaslt_census()) == {"served", "declined"}
+
+
+def test_generated_placed_stage_engagement_uses_actual_bindings_and_required_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+    from isoexec.checks.execution import UnfilledSlot, records_from_tree
+    from isoexec.model.v2.prepare import materialize_stage
+    from isoexec.model.v2.runtime import RuntimeStage
+    from isoexec.model.v2.tests.test_capture_cpu import example_inputs
+    from isoexec.model.v2.tests.test_prepare_cpu import _fixture
+    from isoexec.nn import Component
+    from isoexec.ops import table as operations
+    from isoexec.runtimes.parallel import trivial_placement
+
+    counts = {"served": 0}
+    reference = operations.reference_binding
+
+    def counted_reference(op: str, **kwargs: Any):
+        binding = reference(op, **kwargs)
+        if op != "mm":
+            return binding
+
+        def counted(*args: Any, **kwargs: Any):
+            result = binding.fn(*args, **kwargs)
+            counts["served"] += 1  # Count completed calls to the actual reference.
+            return result
+
+        return replace(binding, fn=counted)
+
+    monkeypatch.setattr(operations, "reference_binding", counted_reference)
+    _, preparation, (stage,), checkpoint, _ = _fixture(tmp_path, ((0, 2),))
+    prepared = materialize_stage(stage, preparation, trivial_placement(), device="cpu",
+                                 checkpoint=checkpoint, op_table=operations.OpTable(mode="reference"))
+    runtime = RuntimeStage(prepared).admit()
+    records = records_from_tree(runtime.module)
+    key, = {(record.op, record.impl) for record in records if record.op == "mm" and not record.owned}
+    monkeypatch.setitem(eng.CENSUS, key, lambda: dict(counts))
+    floor = eng.baseline(runtime.module)
+    with pytest.raises(Refusal, match="served 0 calls since install"):
+        eng.check_engagement(runtime.module, side="engine", since=floor)
+    ids, seq = example_inputs()
+    assert torch.isfinite(runtime.run({"input_ids": ids, "seq": seq})).all()
+    assert counts["served"] > 0
+    measured = eng.check_engagement(runtime.module, side="engine", since=floor)
+    assert measured == eng.check_engagement(records, side="engine", since=floor)
+    with pytest.raises(Refusal, match="served 0 calls since install"):
+        eng.check_engagement(runtime.module, side="engine", since=eng.baseline(runtime.module))
+
+    component = next(module for module in runtime.module.modules()
+                     if isinstance(module, Component) and "mm" in module.slots)
+    component.slots.declare_unbound("mm", "attach the required test operation")
+    with pytest.raises(UnfilledSlot, match="still unbound"):
+        eng.check_engagement(runtime.module, side="engine", since=floor)

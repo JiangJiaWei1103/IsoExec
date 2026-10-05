@@ -2,6 +2,7 @@
 
 import dataclasses
 import types
+from typing import Any, cast
 
 import pytest
 
@@ -36,9 +37,9 @@ def _impl(impl_id, **kw):
 
 def test_the_identity_fields_are_required():
     with pytest.raises(TypeError):
-        ImplSpec("x")
+        cast(Any, ImplSpec)("x")
     with pytest.raises(TypeError):
-        ImplSpec("x", 1, SM90)
+        cast(Any, ImplSpec)("x", 1, SM90)
     with pytest.raises(RegistryError, match="at least one supported arch"):
         ImplSpec("x", 1, frozenset(), op="mm")
 
@@ -94,9 +95,9 @@ def test_declare_into_adds_a_modules_flat_declarations():
     """One shape, and modules accumulate into one registry -- which is what makes family order in
     ``registry_build._FAMILIES`` a presentation choice rather than a correctness one."""
     first = types.ModuleType("first.spec")
-    first.IMPLS = (_impl("a", op="mm"),)
+    setattr(first, "IMPLS", (_impl("a", op="mm"),))
     second = types.ModuleType("second.spec")
-    second.IMPLS = (_impl("b", op="mm"),)
+    setattr(second, "IMPLS", (_impl("b", op="mm"),))
     reg = Registry()
     declare_into(reg, first)
     declare_into(reg, second)
@@ -119,7 +120,7 @@ def test_regions_are_registered_with_their_production_implementations():
     for rid, impl in (
         ("logprobs.head", "eager"),
         ("embed.lookup", "eager"),
-        ("norms.qk", "sm90_qk_norm_rope_v1"),
+        ("norms.qk", "sm90_qk_norm_rope_v2"),
         ("attention.gate", "eager_swish"),
         ("residual.add.attn", "eager"),
         ("residual.add.mlp", "eager"),

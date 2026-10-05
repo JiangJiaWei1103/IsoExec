@@ -1,10 +1,14 @@
 """Deterministic CPR forward with FLA's chunked backward and fused Q/K gradient reduction.
 
 Backward recomputes chunk states by default; ``save_states=True`` retains them instead.
-Gradient correctness is tolerance-based; backward determinism is not required.
+The scalar reverse gate scan uses the backend's explicit native recipe. Other
+FLA stages retain their native implementations; complete backward numerical
+qualification is separate from the shared deterministic forward recipe.
 """
 
 from __future__ import annotations
+
+from typing import Any, cast
 
 import torch
 
@@ -43,10 +47,10 @@ def _fla_grads(saved, a, b, A_log, dt_bias, cu_seqlens, do, cu_seqlens_cpu=None)
     dq_hv, dk_hv, dw, dg = fla_backward.dqkwg(F, qn, kn, v_new, w, g, h, dv, do4, dh, scale, cu, chunks)
     dk2_hv, dv, db, dg2 = fla_backward.wy_bwd(F, kn, v, beta, A, dw, dv, g, cu, chunks)
     dg.add_(dg2)
-    dg = F.chunk_local_cumsum(dg, chunk_size=C, reverse=True, cu_seqlens=cu, chunk_indices=chunks)
+    dg = fla_backward.reverse_cumsum(F, dg, cu, chunks)
     dg, dA_log, ddt_bias = F.gdn_gate_bwd(g=a4, A_log=A_log, dt_bias=dt_bias, dyg=dg)
     # group sums over each key head's value heads and the l2norm backward, one pass (csrc/backward.cu)
-    dq, dk = ops.extension().bwd_qk_finish(dq_hv[0], dk_hv[0], dk2_hv[0], saved["qn"], saved["kn"], saved["q_rstd"],
+    dq, dk = cast(Any, ops.extension()).bwd_qk_finish(dq_hv[0], dk_hv[0], dk2_hv[0], saved["qn"], saved["kn"], saved["q_rstd"],
                                            saved["k_rstd"])
     db = F.fused_beta_sigmoid_bwd(b4, db, scale=1.0)
     return dq, dk, dv[0], dg[0], db[0], dA_log, ddt_bias
@@ -65,8 +69,9 @@ class _Core(torch.autograd.Function):
         return o
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, do):
+    @cast(Any, torch.autograd.function.once_differentiable)
+    def backward(ctx: Any, *grad_outputs: torch.Tensor):
+        (do,) = grad_outputs
         a, b, A_log, dt_bias, cu_seqlens, *rest = ctx.saved_tensors
         g = _fla_grads(dict(zip(ctx.names, rest)), a, b, A_log, dt_bias, cu_seqlens, do.to(torch.bfloat16),
                        ctx.cu_seqlens_cpu)

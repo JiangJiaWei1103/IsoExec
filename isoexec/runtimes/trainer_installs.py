@@ -5,12 +5,18 @@ plan kernels actually use.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
-from typing import Any
+from typing import Any, Protocol, cast
 
 import torch
 
 from isoexec.ops.logprobs.temperature import temperature_divide
+
+
+class _FullLogprobsShard(Protocol):
+    def __call__(self, logits: torch.Tensor, *, vocab_start_index: int, vocab_end_index: int,
+                 group: Any) -> torch.Tensor: ...
 
 TRAINER_ENV: dict[str, str] = {
     # ATen caches these on first native GEMM, including the installer's self-check.
@@ -69,9 +75,25 @@ def apply_trainer_env(model_path: str | None) -> dict[str, str]:
     return applied
 
 
-def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
+def install_trainer_kernels(model_path: str | None = None, *, deterministic_attention_backward: bool = False) -> dict[str, Any]:
     """Perform the trainer's process-wide kernel installs once and return what was installed."""
+    if type(deterministic_attention_backward) is not bool:
+        raise TypeError("deterministic_attention_backward must be a bool")
+    if _INSTALLED and _INSTALLED.get("deterministic_attention_backward", False) != deterministic_attention_backward:
+        raise RuntimeError("One trainer worker cannot mix native attention backward profiles")
+    from isoexec.runtimes.precision import pin_fp32_ieee
+
+    # Another native owner may reset process flags after the kernel install.
+    pin_fp32_ieee()
     if _INSTALLED:
+        if deterministic_attention_backward:
+            from isoexec.ops.attention.fa3_fa2_backend_v213 import activate
+
+            _INSTALLED["attention_recipe"] = activate()
+        else:
+            _INSTALLED["attention_recipe"] = {**_INSTALLED["attention_recipe"],
+                                            "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+                                            "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
         return dict(_INSTALLED)
     if not torch.cuda.is_available():
         raise RuntimeError("the eager host binds CUDA kernels; no CUDA device is available")
@@ -87,7 +109,7 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     # Memoize only the device-derived part of normalization admission; preserve kernel selection.
     from isoexec.ops.norms import install_native_rmsnorm_memo
 
-    rec["native_norm_memo"] = bool(install_native_rmsnorm_memo())
+    rec["native_norm_memo"] = bool(cast(Callable[[], bool], install_native_rmsnorm_memo)())
     from isoexec.ops.moe import moe_batch_invariant as _mbi
 
     _mbi._install_moe_matmul_invariance()  # aten::mm / aten::addmm -> mm_fwd_scope (returns None)
@@ -96,7 +118,17 @@ def install_trainer_kernels(model_path: str | None = None) -> dict[str, Any]:
     if model_path is not None:
         mm_shapes.set_live_context(model_path=model_path, tp=1, etp=1, side="TRAINER")
     rec["mm_cublaslt"] = bool(install_mm_cublaslt())
-    rec["fa3"] = activate_trainer_flash_attention_impl()
+    if deterministic_attention_backward:
+        from isoexec.ops.attention.fa3_fa2_backend_v213 import activate
+
+        rec["attention_recipe"] = activate()
+        rec["fa3"] = rec["attention_recipe"]["recipe"]
+    else:
+        rec["fa3"] = activate_trainer_flash_attention_impl()
+        rec["attention_recipe"] = {"recipe": rec["fa3"], "forward": "FA3", "backward": "FA3",
+                                   "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+                                   "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
+    rec["deterministic_attention_backward"] = deterministic_attention_backward
     ensure_pik()
     rec["pik"] = True
     # Install architecture-specific families that bind through module attributes.
@@ -120,7 +152,7 @@ def compute_full_logprobs_for_check(
 
     from isoexec.ops.logprobs import full_logprobs_for_check
 
-    return full_logprobs_for_check(tempered), temperature_fp32
+    return cast(Callable[[torch.Tensor], torch.Tensor], full_logprobs_for_check)(tempered), temperature_fp32
 
 
 def compute_full_logprobs_for_check_shard(
@@ -140,7 +172,7 @@ def compute_full_logprobs_for_check_shard(
     tempered = temperature_divide(logits_fp32, temperature_fp32).contiguous()
     from isoexec.ops.logprobs import full_logprobs_for_check_sharded
 
-    rows = full_logprobs_for_check_sharded(
+    rows = cast(_FullLogprobsShard, full_logprobs_for_check_sharded)(
         tempered, vocab_start_index=vocab_start_index, vocab_end_index=vocab_end_index, group=group
     )
     return rows, temperature_fp32

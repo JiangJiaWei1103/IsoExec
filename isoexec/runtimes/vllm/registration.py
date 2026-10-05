@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+from importlib import import_module
+from typing import Any
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 
@@ -38,6 +40,18 @@ _CLASS_BY_CAPS = {
 
 # Optional additional_config model-folder override; raw checkpoint routing is authoritative.
 COMPONENT_MODEL_KEY = "component_model"
+
+
+def execution_profile(vllm_config):
+    """Read an explicit generic model execution profile from native options."""
+    from isoexec.models.execution_profile import ExecutionProfile
+    settings = (getattr(vllm_config, "additional_config", None) or {}).get("isoexec") or {}
+    value = settings.get("execution_profile")
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != {"text_only", "mtp"}:
+        raise ValueError("additional_config.isoexec.execution_profile requires text_only and mtp")
+    return ExecutionProfile(text_only=value["text_only"], mtp=value["mtp"])
 
 
 def component_model_folder(vllm_config, model_path: str) -> str:
@@ -94,19 +108,16 @@ def _hf_overrides_for(caps: ModelCapabilities, existing: dict | None = None) -> 
 
 def _register_model_to_vllm() -> tuple[str, ...]:
     """Register supported wrapper classes and vLLM's hybrid attention/Mamba configuration."""
-    from vllm.model_executor.models.registry import ModelRegistry
+    registry: Any = import_module("vllm.model_executor.models.registry")
+    ModelRegistry = registry.ModelRegistry
 
     names = []
     for caps, (name, _attr) in _CLASS_BY_CAPS.items():
         ModelRegistry.register_model(name, wrapper_class_for(caps))
         names.append(name)
         if caps.is_hybrid:
-            from vllm.model_executor.models.config import (
-                MODELS_CONFIG_MAP,
-                HybridAttentionMambaModelConfig,
-            )
-
-            MODELS_CONFIG_MAP.setdefault(name, HybridAttentionMambaModelConfig)
+            configs: Any = import_module("vllm.model_executor.models.config")
+            configs.MODELS_CONFIG_MAP.setdefault(name, configs.HybridAttentionMambaModelConfig)
     logger.info("[isoexec-vllm] registered %s into vLLM ModelRegistry (class objects)", names)
     return tuple(names)
 
@@ -139,6 +150,22 @@ def _drop_unset(config):
     return out
 
 
+def compilation_config_values(config):
+    """Preserve the native CLI's dataclass or JSON configuration as plain kwargs."""
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except json.JSONDecodeError as error:
+            raise ValueError("compilation_config: expected a JSON object") from error
+    if config is None:
+        config = {}
+    if is_dataclass(config) and not isinstance(config, type):
+        config = _drop_unset(config)
+    if not isinstance(config, Mapping):
+        raise ValueError("compilation_config: expected a mapping, dataclass, or JSON object")
+    return dict(config)
+
+
 def _engine_kwargs_for_model(
     kwargs: dict,
     cfg: ModelConfig,
@@ -158,19 +185,7 @@ def _engine_kwargs_for_model(
     kwargs["logprobs_mode"] = "raw_logprobs"
     kwargs["enable_prefix_caching"] = bool(enable_prefix_caching)
     kwargs["enable_chunked_prefill"] = bool(enable_chunked_prefill)
-    compilation = kwargs.get("compilation_config")
-    if isinstance(compilation, str):
-        try:
-            compilation = json.loads(compilation)
-        except json.JSONDecodeError as error:
-            raise ValueError("compilation_config: expected a JSON object") from error
-    if compilation is None:
-        compilation = {}
-    if is_dataclass(compilation) and not isinstance(compilation, type):
-        compilation = _drop_unset(compilation)
-    if not isinstance(compilation, Mapping):
-        raise ValueError("compilation_config: expected a mapping, dataclass, or JSON object")
-    compilation = dict(compilation)
+    compilation = compilation_config_values(kwargs.get("compilation_config"))
     compilation["mode"] = 0  # CompilationMode.none
     compilation["cudagraph_mode"] = cudagraph_mode
     # Admission probes must execute before capture freezes the selected kernel.
@@ -196,9 +211,14 @@ def register_plugin() -> None:
     os.environ['VLLM_ISOEXEC_REGISTERED'] = '1'
     if _PLUGIN_INSTALLED:
         return
-    _PLUGIN_INSTALLED = True
     # Defer compatibility imports until worker device setup; plugin import must not initialize CUDA.
     _register_model_to_vllm()
+    from isoexec.runtimes.vllm.v2 import register_v2_classes
+
+    register_v2_classes()
+    from isoexec.runtimes.vllm.lifecycle import install as install_lifecycle
+
+    install_lifecycle()
     # The `isoexec` load format: `get_model_loader` resolves it worker-side, so the registration has
     # to exist in the worker, not only where the kwargs were built.
     from isoexec.runtimes.vllm.loader import install_loader
@@ -224,6 +244,8 @@ def register_plugin() -> None:
 
         lift_gdn_batch_invariance_veto()
 
+    # Publish readiness only after every installer succeeds; failed attempts retry.
+    _PLUGIN_INSTALLED = True
     print("[ISOEXEC-PLUGIN] unified-model host registered (CUSTOM varlen backend, sampler pins)", flush=True)
 
 

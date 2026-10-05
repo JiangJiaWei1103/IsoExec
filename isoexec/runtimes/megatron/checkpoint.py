@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, Mapping
+from typing import TYPE_CHECKING, Iterable, Mapping, Any, cast
 
 from isoexec.schema import LogicalTensor
 from isoexec.schema import ShardAxis, TieDecl
 
 if TYPE_CHECKING:  # ``runtimes.parallel`` imports torch at module scope; this module does not (A20)
+    import torch
     from isoexec.runtimes.parallel import LocalSpec
 
 TP_KINDS = ("col", "row")
@@ -133,7 +134,7 @@ def param_attributes(
         raise ValueError(f"{lt.name}: {axis.kind} ShardAxis needs a dim")
     attrs: dict[str, object] = {
         "tensor_model_parallel": tp_kind,
-        "partition_dim": int(axis.dim) if tp_kind else -1,
+        "partition_dim": int(axis.dim) if tp_kind and axis.dim is not None else -1,
         "partition_stride": int(axis.stride) if tp_kind else 1,
         "allreduce": not (axis.kind == "expert" and topo.ep_size > 1),
         "shared": tie_role == "replica",
@@ -153,7 +154,7 @@ def param_attributes(
 
 
 def stamp_param_attributes(
-    named_params: Mapping[str, object],
+    named_params: Mapping[str, Any],
     table: Mapping[str, LogicalTensor],
     topo: HostTopology,
     *,
@@ -234,6 +235,8 @@ def tp_rank_offsets(
     """Return checkpoint offsets for a tensor-parallel shard."""
     if axis.kind not in TP_KINDS:
         return ()
+    if axis.dim is None:
+        raise ValueError("A tensor-parallel checkpoint axis must declare its dimension")
     if axis.units is not None and topo.tp_size > axis.units and policy != "split":
         raise NotImplementedError(
             f"units={axis.units} < tp_size={topo.tp_size} under below-units policy {policy!r}: a replicated "
@@ -275,7 +278,7 @@ def expert_rank_offsets(
 
 def segment_sharded_factory(
     key: str,
-    param: object,
+    param: torch.Tensor,
     axis: ShardAxis,
     topo: HostTopology,
     *,
@@ -331,7 +334,9 @@ def segment_sharded_factory(
             raise ValueError(f"{k}: segments cover {off} of {t.shape[0]} rows")
         return out
 
-    return ShardedTensorFactory(key, param, build_fn, cat_with_oom_fallback, replica)
+    # The pinned factory implementation accepts nested lists; its public
+    # FactoryBuildFn annotation describes only dictionaries.
+    return cast(Any, ShardedTensorFactory)(key, param, build_fn, cat_with_oom_fallback, replica)
 
 
 def plan_needs(axis: ShardAxis, topo: HostTopology) -> str | None:
@@ -363,7 +368,7 @@ def plan_entry(
 
 
 def build_sharded_state_dict(
-    named_params: Mapping[str, object],
+    named_params: Mapping[str, torch.Tensor],
     table: Mapping[str, LogicalTensor],
     topo: HostTopology,
     *,
@@ -376,7 +381,12 @@ def build_sharded_state_dict(
     """Build sharded checkpoint entries that reference the live local parameters."""
     from megatron.core.dist_checkpointing.mapping import ShardedTensor
 
-    roles = replica_roles(ties, extra_replicas)
+    declared_ties = tuple(ties)
+    roles = replica_roles(declared_ties, extra_replicas)
+    keys = {}
+    for tie in declared_ties:
+        owner = tie.logical if tie.owner == "first" else tie.owner
+        keys.update({name: owner for name in (tie.logical, *tie.aliases)})
     prepend = len(sharded_offsets)
     counts = expert_counts(table)
     out: dict = {}
@@ -389,6 +399,7 @@ def build_sharded_state_dict(
         role = roles.get(name)
         spec = plan_entry(name, lt.shard, topo, shard_plan)
         dict_key = f"{prefix}{name}"
+        storage_key = f"{prefix}{keys.get(name, name)}"
         if lt.shard.kind == "expert":
             parsed = expert_checkpoint_key(name)
             assert parsed is not None  # expert_counts already refused a nameless expert
@@ -409,7 +420,7 @@ def build_sharded_state_dict(
             )
         elif lt.shard.segments is not None:
             out[dict_key] = segment_sharded_factory(
-                dict_key,
+                storage_key,
                 p,
                 lt.shard,
                 topo,
@@ -425,7 +436,7 @@ def build_sharded_state_dict(
                 policy=None if spec is None else spec.policy,
             )
             out[dict_key] = ShardedTensor.from_rank_offsets(
-                dict_key,
+                storage_key,
                 p,
                 *offsets,
                 replica_id=replica_id(lt.shard, topo, tie_role=role),

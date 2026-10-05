@@ -29,6 +29,8 @@ which runs in the driver and in every worker.
 from __future__ import annotations
 
 import logging
+from importlib import import_module
+from typing import Any
 
 from torch import nn
 
@@ -40,13 +42,13 @@ LOAD_FORMAT = "isoexec"
 
 def _loader_base():
     """vLLM's ``BaseModelLoader``, imported at call time so this module has no vLLM import cost."""
-    from vllm.model_executor.model_loader.base_loader import BaseModelLoader
-
-    return BaseModelLoader
+    module: Any = import_module("vllm.model_executor.model_loader.base_loader")
+    return module.BaseModelLoader
 
 
 def _build_loader_cls() -> type:
-    from vllm.model_executor.model_loader import register_model_loader
+    module: Any = import_module("vllm.model_executor.model_loader")
+    register_model_loader = module.register_model_loader
 
     BaseModelLoader = _loader_base()
 
@@ -75,8 +77,9 @@ def _build_loader_cls() -> type:
             the load format costs no wrapper import.
             """
             from .wrapper import UnifiedModelVLLMWrapper
+            from .v2 import V2VLLMWrapper
 
-            if not isinstance(model, UnifiedModelVLLMWrapper):
+            if not isinstance(model, (UnifiedModelVLLMWrapper, V2VLLMWrapper)):
                 raise RuntimeError(
                     f"[isoexec-vllm] load_format={LOAD_FORMAT!r} selected the IsoExec loader, which loads "
                     f"nothing because the unified-model wrapper loads itself in __init__ -- but "

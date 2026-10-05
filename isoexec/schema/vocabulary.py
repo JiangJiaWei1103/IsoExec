@@ -4,12 +4,23 @@ Preserve held dtypes and normalization conventions required by checkpoint conver
 
 from __future__ import annotations
 
+from typing import Protocol
+
 from isoexec.schema.model import GDN, MLA, Attn, Mlp, ModelConfig, Row, decoder_rows, layer_ns, mtp_depths, mtp_rows
 from isoexec.schema.params import LogicalTensor, TieDecl, col, expert, replicated, row
 
 
 class VocabularyError(ValueError):
     """A spec the vocabulary cannot express (unknown projection topology, etc.)."""
+
+
+class TiedHeadConfig(Protocol):
+    """The config fact shared by schema configs and authored model configs."""
+
+    @property
+    def tied_head(self) -> bool:
+        """Whether the output head aliases the input embedding."""
+        ...
 
 
 # Per-head norms use SUM_OVER_TP because each rank contributes gradients for its own heads.
@@ -173,7 +184,7 @@ def sub_tensor_table(cfg: ModelConfig) -> dict[str, LogicalTensor]:
     return out
 
 
-def ties_for(cfg: ModelConfig) -> tuple[TieDecl, ...]:
+def ties_for(cfg: TiedHeadConfig) -> tuple[TieDecl, ...]:
     """The tied-tensor declarations of a config. ``tied_head`` is the only tie any shipped model
     declares, and it is a bool on the config rather than a name table because there is exactly one
     pair it could name: the embedding and the output head."""

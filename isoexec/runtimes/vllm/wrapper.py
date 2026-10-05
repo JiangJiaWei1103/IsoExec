@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, NotRequired, TypedDict, cast
 
 import torch
 from torch import nn
@@ -55,10 +55,22 @@ from isoexec.runtimes.vllm.loader import LOAD_FORMAT
 from isoexec.runtimes.vllm.projection import gqa_constructor_kwargs, mla_constructor_kwargs
 from isoexec.runtimes.vllm.realization import realize_gdn_state, state_layer_cls
 from isoexec.runtimes.vllm.registration import component_model_folder
+from isoexec.runtimes.vllm.registration import execution_profile as native_execution_profile
+from isoexec.models.execution_profile import ExecutionProfile, execution_config
+from isoexec.nn.component import Component
 from isoexec.state.inference import STATE_SPECS_BY_OP
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.sequence import IntermediateTensors
+
+
+class _GQAConstructorKwargs(TypedDict):
+    num_heads: int
+    num_kv_heads: int
+    head_size: int
+    scale: float
+    head_size_v: NotRequired[int]
 
 
 logger = logging.getLogger(__name__)
@@ -69,7 +81,7 @@ def _install_sleepable_moe_allocator():
     from isoexec.ops.moe import set_buffer_allocator
     from isoexec.runtimes.vllm.vllm_plugin import alloc_sleepable
 
-    set_buffer_allocator(alloc_sleepable)
+    cast(Callable[[Callable[..., torch.Tensor]], None], set_buffer_allocator)(alloc_sleepable)
 
 ARCH_DENSE = "IsoExecUnifiedModelForCausalLM"
 ARCH_HYBRID = "IsoExecUnifiedModelHybridForCausalLM"
@@ -79,7 +91,7 @@ PIK_LEAVES_DEFAULT = 8
 #: The one contracted GDN algorithm (schema section 3) -- the profile variant the generic builder accepts.
 PROFILE_VARIANT = "cpr"
 _RUN_CONFIG_OVERRIDE: RunConfig | None = None
-_CFG_CACHE: dict[str, ModelConfig] = {}
+_CFG_CACHE: dict[str | tuple[str, ExecutionProfile], ModelConfig] = {}
 
 
 def configure(run_config: RunConfig | None) -> None:
@@ -163,20 +175,23 @@ def read_hf_config_dict(model_path: str) -> dict:
     from transformers.utils.hub import cached_file
 
     path = cached_file(model_path, "config.json")
+    if path is None:
+        raise FileNotFoundError(f"Checkpoint {model_path!r} has no config.json")
     with open(path) as fh:
         return json.load(fh)
 
 
-def model_config_for(model_path: str) -> ModelConfig:
-    cfg = _CFG_CACHE.get(model_path)
+def model_config_for(model_path: str, *, execution_profile: ExecutionProfile | None = None) -> ModelConfig:
+    key = model_path if execution_profile is None else (model_path, execution_profile)
+    cfg = _CFG_CACHE.get(key)
     if cfg is None:
         import importlib
         from isoexec.models import _folder_for
 
         raw = read_hf_config_dict(model_path)
         importer = importlib.import_module(f"isoexec.models.{_folder_for(raw)}")
-        cfg = importer.config_from_hf(raw)
-        _CFG_CACHE[model_path] = cfg
+        cfg = importer.config_from_hf(execution_config(importer.__name__, raw, execution_profile))
+        _CFG_CACHE[key] = cfg
     return cfg
 
 
@@ -296,12 +311,6 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 "rows, and the canonical config is unknown here, which refuses"
             )
         else:
-            if cfg.tied_head:
-                out.append(
-                    f"A40: a tied embedding/head across engine pipeline stages (pipeline_parallel_size={pp}) needs "
-                    "a head-stage replica of the embedding and a weight sync that writes both; refused, as on the "
-                    "trainer"
-                )
             if pp > n_decoder(cfg):
                 out.append(
                     f"A8: engine pipeline parallel (pipeline_parallel_size={pp}) exceeds the model's "
@@ -409,7 +418,9 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             f"RunConfig.placement.tp={run_config.placement.tp} disagrees with the engine tensor_parallel_size={tp}"
         )
     if owned_ep != 1:
-        # Admit engine EP only within the qualified eager, single-stage topology.
+        # Expert groups are independent within each native PP stage. Uniform
+        # full weight streams reconstruct experts before the PP broadcast;
+        # variable-split dispatch remains eager on every stage.
         if has_moe is not True:
             out.append(f"engine expert parallelism (ep={owned_ep}) needs a model with MoE rows; this one has none")
         if owned_ep != dp * tp:
@@ -417,8 +428,6 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
                 f"engine expert parallelism: ep={owned_ep} must equal data_parallel_size x tensor_parallel_size = "
                 f"{dp} x {tp} (the EP group vLLM builds is its DP x TP ranks)"
             )
-        if pp != 1:
-            out.append(f"engine expert parallelism under pipeline stages (pipeline_parallel_size={pp}) has no gate")
         if speculative_config is not None:
             out.append("engine expert parallelism with speculative decoding has no gate")
         if capture_regime_from_vllm(vllm_config) != "none":
@@ -609,7 +618,7 @@ def _check_vllm_surface() -> None:
 def _min_pages() -> bool:
     from isoexec.ops.gdn import gdn_cpr_min_pages
 
-    return bool(gdn_cpr_min_pages())
+    return bool(cast(Callable[[], bool], gdn_cpr_min_pages)())
 
 
 class UnifiedModelVLLMWrapper(nn.Module):
@@ -627,7 +636,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
             from isoexec.ops.gdn import GDN_CPR_MIN_STATE_SHAPES
 
             return GDN_CPR_MIN_STATE_SHAPES
-        cfg = model_config_for(vllm_config.model_config.model)
+        cfg = model_config_for(vllm_config.model_config.model, execution_profile=native_execution_profile(vllm_config))
         tp = int(vllm_config.parallel_config.tensor_parallel_size)
         shapes = vllm_mamba_state_shapes(cfg, tp=tp, conv_layout=_conv_layout())
         if shapes is None:
@@ -636,7 +645,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config):
-        cfg = model_config_for(vllm_config.model_config.model)
+        cfg = model_config_for(vllm_config.model_config.model, execution_profile=native_execution_profile(vllm_config))
         dts = vllm_mamba_state_dtypes(cfg)
         if dts is None:
             raise BindingError("get_mamba_state_dtype_from_config on a model with no GDN records")
@@ -659,7 +668,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self.run_config = run_config or _RUN_CONFIG_OVERRIDE or run_config_from_vllm(vllm_config)
         # The canonical config comes first: the refusals that depend on which rows the model has
         # (spec decode over GDN state, engine DP over a fixed-order expert combine) refuse without it.
-        self.cfg = model_config_for(self.model_path)
+        self.execution_profile = native_execution_profile(vllm_config)
+        self.cfg = model_config_for(self.model_path, execution_profile=self.execution_profile)
         from isoexec.runtimes.vllm.sequence_parallel import requested as engine_sp_requested
 
         self.engine_sp = engine_sp_requested(vllm_config)
@@ -715,7 +725,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
 
         self.attention_binding = PagedAttentionBinding()
         self.state_binding = CprStatePoolBinding()
-        self.core_model = build_component_model(self.component_model, read_hf_config_dict(self.model_path))
+        self.core_model = build_component_model(self.component_model,
+            execution_config(self.component_model, read_hf_config_dict(self.model_path), self.execution_profile))
         self.model_contract = build_model_contract(
             self.core_model,
             op_ids=build_registry().ops,
@@ -782,7 +793,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
             flush=True,
         )
         return placement_from_spec(
-            spec, tp=t, ep=e, dp=Axis(dp, dp_rank, None), pp=pp, etp=one, cp=one,
+            spec, tp=t, ep=e, dp=Axis(dp, dp_rank, dp_group.device_group), pp=pp, etp=one, cp=one,
             host_groups=tp_group if tp > 1 else None,
         )
 
@@ -887,8 +898,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 lift_gdn_batch_invariance_veto,
             )
 
-            pin_fla_autotune_configs()
-            pin_gdn_rmsnorm_rows_per_block()
+            cast(Callable[[], object], pin_fla_autotune_configs)()
+            cast(Callable[[], object], pin_gdn_rmsnorm_rows_per_block)()
             lift_gdn_batch_invariance_veto()
             install_cpr_lazy_driver()
         # vLLM's paged-attention layer, aliased: ``Attention`` is the unified model's mixer class.
@@ -916,12 +927,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 attn = make_attention(**projected, cache_config=cache_config, prefix=f"{ns}.mixer.core")
                 self.attn_layers.append(attn)
                 self.attention_binding.bind(ns, attn)
-                bound_op = mla_core_resolution(f"{ns}.mixer", stage(attn), table=row.block.mixer._op_table)
+                bound_op = mla_core_resolution(f"{ns}.mixer", stage(attn), table=cast(Component, row.block.mixer)._op_table)
                 bind_stateful_op(self.core_model, ref, bound_op)
                 n_mla += 1
             elif row.kind == ATTN:
                 self._check_state_declarations(row, ns, index)
-                projected = gqa_constructor_kwargs(self.model_contract, ref.module_path, tp=self.tp_size)
+                projected = cast(_GQAConstructorKwargs,
+                                 gqa_constructor_kwargs(self.model_contract, ref.module_path, tp=self.tp_size))
                 projected_units = (projected["num_heads"], projected["num_kv_heads"])
                 if row.local_units != projected_units:
                     raise BindingError(
@@ -947,6 +959,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 bind_stateful_op(self.core_model, ref, bound_op)
                 n_attn += 1
             elif row.kind == GDN_KIND:
+                if row.gdn is None:
+                    raise BindingError(f"{ns}: GDN execution row has no live state operands")
                 proj = project_gdn_state(
                     self.model_contract,
                     ref.module_path,
@@ -967,7 +981,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
                 bound_op = gdn_core_resolution(
                     f"{ns}.mixer",
                     _gdn_core_stage_fn(st),
-                    table=row.block.mixer._op_table,
+                    table=cast(Component, row.block.mixer)._op_table,
                 )
                 bind_stateful_op(self.core_model, ref, bound_op)
                 n_gdn += 1
@@ -1107,6 +1121,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         if self._pp_forwards_noted >= 3 or torch.cuda.is_current_stream_capturing():
             return
         self._pp_forwards_noted += 1
+        assert self.stage_rows is not None
         rows = self.stage_rows.rows
         print(
             f"[ISOEXEC-ENGINE-PP] FORWARD#{self._pp_forwards_noted} pid={os.getpid()} pp_rank={self.placement.pp.rank} "
@@ -1115,7 +1130,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
             flush=True,
         )
 
-    def forward(self, input_ids=None, positions=None, intermediate_tensors=None, inputs_embeds=None, **kwargs):
+    def forward(self, input_ids: torch.Tensor | None = None, positions: torch.Tensor | None = None,
+                intermediate_tensors: IntermediateTensors | None = None,
+                inputs_embeds: torch.Tensor | None = None, **kwargs):
         staged = self.stage_rows is not None
         if intermediate_tensors is not None and (not staged or self.is_first_stage):
             raise BindingError(
@@ -1128,8 +1145,14 @@ class UnifiedModelVLLMWrapper(nn.Module):
             T = int(input_ids.shape[0])
         elif inputs_embeds is not None:
             T = int(inputs_embeds.shape[0])
+        elif intermediate_tensors is not None:
+            # Native IntermediateTensors returns Tensor for a string key;
+            # its shared annotation also includes the slice-return container.
+            T = int(cast(torch.Tensor, intermediate_tensors["hidden_states"]).shape[0])
         else:
-            T = int(intermediate_tensors["hidden_states"].shape[0])
+            raise BindingError("engine forward requires token IDs, embeddings or the previous stage's stream")
+        if positions is None:
+            raise BindingError("engine forward requires native token positions")
         # Reuse host-computed sequence lengths to avoid per-layer GPU synchronization.
         md = self._step_metadata()
         qsl, max_q, max_kv, _n_actual = metadata_facts(md)
@@ -1143,7 +1166,9 @@ class UnifiedModelVLLMWrapper(nn.Module):
             check_mrope=not torch.cuda.is_current_stream_capturing(),
         )
         if not staged:
-            h = inputs_embeds if inputs_embeds is not None else self.surface.embed_input_ids(input_ids)
+            if inputs_embeds is None and input_ids is None:
+                raise BindingError("embedding stage requires token IDs or input embeddings")
+            h = inputs_embeds if inputs_embeds is not None else self.surface.embed_input_ids(cast(torch.Tensor, input_ids))
             if getattr(self, "engine_sp", False):
                 from isoexec.checks.handshake import state_of
 
@@ -1157,10 +1182,13 @@ class UnifiedModelVLLMWrapper(nn.Module):
             return self.surface.final_norm(self.surface.run_rows(h, seq))
         # Embed on the first stage, run local decoder rows, and normalize only on the final stage.
         if self.is_first_stage:
-            h = inputs_embeds if inputs_embeds is not None else self.surface.embed_input_ids(input_ids)
+            if inputs_embeds is None and input_ids is None:
+                raise BindingError("embedding stage requires token IDs or input embeddings")
+            h = inputs_embeds if inputs_embeds is not None else self.surface.embed_input_ids(cast(torch.Tensor, input_ids))
             source = "embed"
         else:
-            h = intermediate_tensors["hidden_states"]
+            assert intermediate_tensors is not None
+            h = cast(torch.Tensor, intermediate_tensors["hidden_states"])
             source = "previous_stage"
             if h.dtype != self._stream_dtype() or h.dim() != 2 or int(h.shape[1]) != int(self.cfg.hidden):
                 raise BindingError(
@@ -1197,6 +1225,8 @@ class UnifiedModelVLLMWrapper(nn.Module):
             self._param_cache = (params, {"core_model." + n for n in params})
             # Include declared synchronized buffers and reject unknown weight names.
             self._sync_names = set(params) | {n for n, b in self.core_model.named_buffers() if b is not None}
+            from isoexec.sync.weights import canonical_parameters
+            self._sync_names.update(canonical_parameters(self.core_model))
         return self._param_cache
 
     def _param_names(self) -> set[str]:

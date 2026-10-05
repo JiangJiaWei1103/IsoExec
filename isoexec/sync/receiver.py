@@ -9,7 +9,7 @@ import torch
 from isoexec.checks import Refusal
 from isoexec.checks.weights import WeightDigest
 from isoexec.sync.native_weight_sync import is_synced_buffer
-from isoexec.sync.weights import DECLARED_SYNCED_BUFFERS, local_weights
+from isoexec.sync.weights import DECLARED_SYNCED_BUFFERS, canonical_parameters, canonical_local_plan, local_weights
 
 
 def destination_identity(placement) -> dict:
@@ -53,7 +53,7 @@ class WeightUpdate:
     def __init__(self, model, *, version: str, layout: str = "local", destination=_IN_PROCESS):
         from isoexec.api import names
         from isoexec.schema import ties_for
-        from isoexec.sync.native_weight_sync import emits_under_ties
+        from isoexec.sync.native_weight_sync import tie_owner
 
         if layout not in ("local", "full"):
             raise Refusal(f"weight_sync.layout: unsupported {layout!r}")
@@ -62,7 +62,8 @@ class WeightUpdate:
         self.model = model
         self.version = version
         self.layout = layout
-        parameters = dict(model.named_parameters())
+        physical_parameters = dict(model.named_parameters())
+        parameters = canonical_parameters(model, parameters=physical_parameters.items())
         self._buffers = {
             n: b
             for n, b in model.named_buffers()
@@ -71,10 +72,16 @@ class WeightUpdate:
         self._held = parameters | self._buffers
         self._destinations = {n: (id(t), t.data_ptr()) for n, t in self._held.items()}
         self.required = set(names(model))
+        # Canonical emission and actual local receipt are different roles: a
+        # terminal PP alias must receive its owner's tensor even though it is
+        # never a second emitter. Preserve explicit emitter filtering elsewhere.
+        ties = ties_for(model.cfg)
+        self.required.update(owner for name in physical_parameters
+                             if (owner := tie_owner(name, ties)) is not None and owner != name)
         self.required.update(self._buffers)
         self.required_source = (
             (
-                set(n for n in model.shard_plan if emits_under_ties(n, ties_for(model.cfg)))
+                set(canonical_local_plan(model))
                 | (self.required - set(parameters))
             )
             if layout == "full"
@@ -106,8 +113,8 @@ class WeightUpdate:
             names = [n for n, _ in received]
             if len(names) != len(set(names)) or self.seen.intersection(names):
                 raise Refusal("digests.weights: duplicate canonical parameter across update buckets")
-            elsewhere = [(n, t) for n, t in received if self._other_stage and n.startswith(self._other_stage)]
-            payload = [(n, t) for n, t in received if not (self._other_stage and n.startswith(self._other_stage))]
+            elsewhere = [(n, t) for n, t in received if n not in self.required and self._other_stage and n.startswith(self._other_stage)]
+            payload = [(n, t) for n, t in received if not (n not in self.required and self._other_stage and n.startswith(self._other_stage))]
             unexpected = sorted({n for n, _ in payload} - self.required_source)
             if unexpected:
                 raise Refusal(f"digests.weights: names no parameter or declared synced buffer: {unexpected[:3]}")
@@ -179,7 +186,7 @@ class WeightUpdate:
         self._buffers.clear()
 
     def _check_destinations(self):
-        current = dict(self.model.named_parameters()) | dict(self.model.named_buffers())
+        current = canonical_parameters(self.model) | dict(self.model.named_buffers())
         for name, expected in self._destinations.items():
             tensor = current.get(name)
             if tensor is None or (id(tensor), tensor.data_ptr()) != expected:
@@ -207,7 +214,8 @@ class WeightUpdate:
             raise
 
     def _refresh(self):
-        from isoexec.ops.moe import bump_sync_epoch
+        from importlib import import_module
+        bump_sync_epoch = getattr(import_module("isoexec.ops.moe"), "bump_sync_epoch")
 
         if not self.refreshed:
             bump_sync_epoch()
@@ -217,7 +225,7 @@ class WeightUpdate:
         """Check eight fixed applied-weight witnesses, then refresh once after wake."""
         if not self.complete or self.failed:
             raise Refusal("weight_sync.session: post-wake verification requires a completed update")
-        held = dict(self.model.named_parameters()) | dict(self.model.named_buffers())
+        held = canonical_parameters(self.model) | dict(self.model.named_buffers())
         ordered = sorted(self.applied_names)
         count = min(8, len(ordered))
         indices = {i * (len(ordered) - 1) // max(1, count - 1) for i in range(count)}

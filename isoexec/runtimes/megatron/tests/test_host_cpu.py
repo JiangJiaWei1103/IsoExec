@@ -4,6 +4,10 @@ from __future__ import annotations
 from isoexec.ops.table import OpTable as ImplementationTable
 
 import inspect
+from typing import Any, Literal, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from isoexec.runtimes.megatron.host import IsoExecModel
 
 import pytest
 import torch
@@ -81,7 +85,7 @@ def _stage(cfg, unified, *, topo=HostTopology(), whole=None, **kw):
     return H.IsoExecModel(H.make_transformer_config(cfg, topo), unified, surface=surface, topo=topo, **kw)
 
 
-def _meta_host(cfg, topo=HostTopology(), **kw):
+def _meta_host(cfg, topo=HostTopology(), **kw) -> IsoExecModel:
     return _stage(cfg, _tree(cfg), topo=topo, pre_process=True, post_process=True, **kw)
 
 
@@ -200,7 +204,7 @@ def test_unified_model_names_pass_the_lint(tiny):
 
 
 
-def _lt(name, kind, dim=None, units=None, stride=1, reduce="none"):
+def _lt(name, kind, dim=None, units=None, stride=1, reduce: Literal["none", "sum_over_tp"] = "none"):
     return LogicalTensor(name, (8, 4), "bf16", ShardAxis(kind, dim=dim, stride=stride, units=units, reduce=reduce))
 
 
@@ -327,11 +331,12 @@ def test_stamping_covers_every_parameter_and_refuses_unknown_names(tiny):
     attrs = stamp_param_attributes(params, m.table, HostTopology(), ties=ties_for(cfg))
     assert set(attrs) == set(params)
     p = params["lm.layers.0.mixer.q"]
-    assert p.tensor_model_parallel is True and p.partition_dim == 0 and p.allreduce is True and p.shared is False
-    assert params["lm.embed.weight"].is_embedding_or_output_parameter is True
-    assert params["lm.head.weight"].is_embedding_or_output_parameter is True
-    assert params["lm.layers.0.mlp.router.weight"].tensor_model_parallel is False
-    assert params["lm.layers.0.mixer.o"].partition_dim == 1
+    assert getattr(p, "tensor_model_parallel") is True and getattr(p, "partition_dim") == 0
+    assert getattr(p, "allreduce") is True and getattr(p, "shared") is False
+    assert getattr(params["lm.embed.weight"], "is_embedding_or_output_parameter") is True
+    assert getattr(params["lm.head.weight"], "is_embedding_or_output_parameter") is True
+    assert getattr(params["lm.layers.0.mlp.router.weight"], "tensor_model_parallel") is False
+    assert getattr(params["lm.layers.0.mixer.o"], "partition_dim") == 1
     with pytest.raises(KeyError):
         stamp_param_attributes({"not.a.name": torch.nn.Parameter(torch.empty(1))}, m.table, HostTopology())
 
@@ -381,11 +386,12 @@ def test_stage_rows_pp2_meta_plan(tiny):
                 assert any(n.startswith("mtp.") for n in names)
             # every held parameter at its TP-local shape, per the plan the stage built
             for n, p in u.named_parameters():
-                assert tuple(p.shape) == u.shard_plan[n].local_shape, n
-            assert u.shard_report["stage_rows"] == {"rows": [offset, offset + count], "pre": pre, "post": post}
-            assert u.shard_report["placement"]["pp"] == 2
-            assert u.shard_report["placement"]["tp"] == tp
-            union |= set(u.shard_plan)
+                assert tuple(p.shape) == getattr(u, "shard_plan")[n].local_shape, n
+            report = getattr(u, "shard_report")
+            assert report["stage_rows"] == {"rows": [offset, offset + count], "pre": pre, "post": post}
+            assert report["placement"]["pp"] == 2
+            assert report["placement"]["tp"] == tp
+            union |= set(getattr(u, "shard_plan"))
             # the stage module still constructs (the tied-head refusal is a separate rule)
             m = _stage(cfg, u, topo=topo, whole=whole, pre_process=pre, post_process=post)
             assert isinstance(m.lm.layers, nn.ModuleList)
@@ -525,7 +531,7 @@ def test_refusals(tiny):
         m(torch.zeros(2, 4, dtype=torch.long), packed_seq_params=object())
 
 
-def test_tied_head_across_stages_is_refused():
+def test_tied_head_requires_canonical_native_ownership_before_execution():
     """A tie is a checkpoint fact, so the variant is a checkpoint variant: both halves of the model
     are imported from it, exactly as they are in production."""
     # ``mtp_num_hidden_layers=0`` beside the tie: a tied head beside MTP rows is refused by the
@@ -546,8 +552,24 @@ def test_tied_head_across_stages_is_refused():
     m = _stage(tied, unified, pre_process=True, post_process=True)
     assert m.share_embeddings_and_output_weights and m.shared_embedding_or_output_weight() is unified.lm.embed.weight
     topo2 = HostTopology(pp_rank=1, pp_size=2)
-    with pytest.raises(H.HostInstallError, match="A40"):
-        _stage(tied, _tree(raw=raw), topo=topo2, pre_process=False, post_process=True)
+    from dataclasses import replace
+    from isoexec.runtimes.parallel import component_alias_table
+    local = _tree(raw=raw)
+    whole = inventory(local)
+    whole = replace(whole, tensors=component_alias_table(local, whole))
+    slice_component_stage(local, StageRows(range(2, 4), False, True))
+    terminal = _stage(tied, local, whole=whole, topo=topo2, pre_process=False, post_process=True)
+    assert terminal.share_embeddings_and_output_weights
+    assert terminal.lm.embed is None
+    assert terminal.shared_embedding_or_output_weight() is terminal.lm.head.weight
+    checkpoint = terminal.sharded_state_dict()['lm.head.weight']
+    assert checkpoint.key == 'lm.embed.weight' and checkpoint.replica_id == (1, 0, 0)
+    assert checkpoint.data is terminal.lm.head.weight
+    # This is the genuine native finalizer's role accessor, before admission.
+    from megatron.core.distributed.finalize_model_grads import _get_shared_word_embedding_weight
+    assert _get_shared_word_embedding_weight(terminal, terminal.config) is terminal.lm.head.weight
+    with pytest.raises(H.HostInstallError, match="installed canonical parameter synchronization"):
+        terminal.require_execution_ready()
 
 
 
@@ -619,9 +641,9 @@ def test_context_parallel_sequence_context_keeps_global_boundaries_and_local_pos
     psp = types.SimpleNamespace(qkv_format="thd", cu_seqlens_q_padded=cu, cu_seqlens_q=cu)
     for rank in (0, 1):
         stage = _meta_host(cfg)
-        stage.unified.placement = types.SimpleNamespace(
+        setattr(stage.unified, "placement", types.SimpleNamespace(
             cp=types.SimpleNamespace(size=2, rank=rank, group=object()), sp=False, tp=types.SimpleNamespace(size=1, rank=0)
-        )
+        ))
         seq, T = stage._sequence_context(torch.zeros((1, 10), dtype=torch.long), psp)
         assert T == 10 and seq.cu_seqlens is cu and seq.max_q == 12
         assert seq.positions.tolist() == local_positions([0, 8, 20], 2, rank)
@@ -665,7 +687,14 @@ def test_compat_inventory_count_within_a26_ceiling():
 def test_compat_inventory_resolves_on_installed_mcore():
     resolved = compat.resolve_inventory()
     assert set(resolved) == {s.name for s in compat.INVENTORY}
-    assert compat.installed_mcore_version() == compat.MCORE_VERSION_VERIFIED
+    provenance = compat.installed_mcore_provenance()
+    assert provenance["distribution_version"] == compat.MCORE_DISTRIBUTION_VERIFIED
+    # A wheel has no runtime checkout suffix. A checkout may report the exact
+    # local build; the query verified its source ownership/bytes in both cases.
+    assert provenance["module_version"] in (compat.MCORE_VERSION_VERIFIED, compat.MCORE_DISTRIBUTION_VERIFIED)
+    expected_modules = {"megatron.core", *(symbol.module for symbol in compat.INVENTORY),
+                        *(getattr(resolved[symbol.name], "__module__") for symbol in compat.INVENTORY)}
+    assert set(provenance["modules"]) == expected_modules
 
 
 
@@ -789,7 +818,7 @@ def test_expert_key_and_offsets_follow_mcores_own_expert_idiom(tiny):
     # EP=1, ETP=TP: the expert is also split along the role's axis -- M4 R11's missing offset. With
     # it the TP slot is 0, because the offsets now carry the split.
     topo = HostTopology(tp_rank=1, tp_size=2, expt_tp_rank=1, expt_tp_size=2, dp_rank=3, dp_size=4, expt_dp_rank=3)
-    spec = type("S", (), {"dim": 0})()
+    spec: Any = type("S", (), {"dim": 0})()  # This layout probe reads only the selected axis.
     key, offs, prep, split = expert_rank_offsets(
         "lm.layers.0.mlp.experts.5.gate", topo, num_global_experts=8, prepend_axis_num=0, spec=spec
     )
@@ -834,10 +863,12 @@ def test_conv_w_segment_factory_round_trips_through_mcores_merge(tiny):
         )
         fac = sd[name]
         assert isinstance(fac, ShardedTensorFactory) and fac.data is sd[name].data
-        built = fac.build_fn(fac.key, fac.data, fac.replica_id, None)
+        build: Any = fac.build_fn  # Pinned native ABI accepts list factory payloads.
+        merge: Any = fac.merge_fn
+        built = build(fac.key, fac.data, fac.replica_id, None)
         assert [st.key for st in built] == [f"{name}_seg{i}" for i in range(3)]
         # the merge is the inverse of the split, on this rank's own bytes
-        assert torch.equal(fac.merge_fn([st.data for st in built]), local)
+        assert torch.equal(merge([st.data for st in built]), local)
         pieces[(tp, rank)] = built
     # the TP=2 halves of each segment reassemble into the TP=1 whole -- the reshard the keys promise
     for i in range(3):
@@ -880,7 +911,7 @@ def test_pg_collection_names_all_exist_on_the_installed_mcore_dataclass():
 
     fields = {f.name for f in dataclasses.fields(ProcessGroupCollection)}
     assert set(H.PG_COLLECTION_FIELDS) <= fields, sorted(set(H.PG_COLLECTION_FIELDS) - fields)
-    assert len(H.PG_COLLECTION_FIELDS) == 12
+    assert len(H.PG_COLLECTION_FIELDS) == 13
     # the audit-A2 set (the schedule + finalize) and the DDP/optimizer set, spelled out so a silent
     # deletion is a test failure and not a missing all-reduce
     assert set(H.PG_COLLECTION_FIELDS) == {
@@ -893,12 +924,34 @@ def test_pg_collection_names_all_exist_on_the_installed_mcore_dataclass():
         "dp",
         "mp",
         "ep",
+        "expt_tp",
         "expt_dp",
         "tp_ep_pp",
         "intra_dist_opt",
     }
     # every field mcore's own `use_mpu_process_groups` can build (it asserts on an unknown name)
     assert set(H.PG_COLLECTION_FIELDS) <= fields
+
+
+def test_actual_mcore_expert_gradient_filter_receives_native_etp_group(monkeypatch: pytest.MonkeyPatch):
+    """Native metadata/filter ABI only; no real group or norm kernel runs."""
+    from types import SimpleNamespace
+    from megatron.core import parallel_state
+    from megatron.core.tensor_parallel.layers import param_is_not_tensor_parallel_duplicate
+
+    dense = SimpleNamespace(rank=lambda: 1)
+    expert = SimpleNamespace(rank=lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_group", lambda **_kwargs: dense)
+    monkeypatch.setattr(parallel_state, "get_expert_tensor_parallel_group", lambda **_kwargs: expert)
+    assert "expt_tp" in H.PG_COLLECTION_FIELDS
+    groups = H.mpu_process_groups(required=("tp", "expt_tp"))
+    assert groups.tp is dense and groups.expt_tp is expert
+    parameter = torch.nn.Parameter(torch.ones(2))
+    setattr(parameter, "allreduce", False)
+    setattr(parameter, "tensor_model_parallel", False)
+    assert param_is_not_tensor_parallel_duplicate(parameter, tp_group=groups.tp, expert_tp_group=groups.expt_tp)
+    # The former dense-TP fallback dropped this real expert shard from norm.
+    assert not param_is_not_tensor_parallel_duplicate(parameter, tp_group=groups.tp, expert_tp_group=groups.tp)
 
 
 def test_pg_collection_report_is_present_or_none_for_every_field():
@@ -1014,7 +1067,7 @@ def _pp2_head_stage_with_replica(cfg, *, tp: int = 1, tp_rank: int = 0, trainabl
     u, whole = _cut(cfg, offset, count, False, True, placement=pl)
     surface = H.stage_surface(u, cfg=cfg, inventory=whole)
     w = H.install_mtp_embedding_replica(u, pl, "meta", trainable=trainable, table=surface.table)
-    u.mtp_embed_replica = {"installed": True, "trainable": trainable, "init_all_reduced": False}
+    setattr(u, "mtp_embed_replica", {"installed": True, "trainable": trainable, "init_all_reduced": False})
     return topo, tcfg, u, w, surface
 
 
@@ -1137,9 +1190,12 @@ def test_the_shard_plan_entry_is_required_where_the_shape_depends_on_it(tiny):
     assert plan_needs(expert_axis(), HostTopology()) is None
     assert plan_needs(replicated(), HostTopology(tp_size=4, tp_rank=3)) is None
     # ...and needed exactly where the shape stops being a function of the declaration
-    assert "expert-TP" in plan_needs(expert_axis(), HostTopology(expt_tp_size=2, expt_tp_rank=1))
-    assert "below-units" in plan_needs(col(units=2), HostTopology(tp_size=4, tp_rank=0))
-    assert "segment" in plan_needs(conv, HostTopology(tp_size=8, tp_rank=0))
+    problem = plan_needs(expert_axis(), HostTopology(expt_tp_size=2, expt_tp_rank=1))
+    assert problem is not None and "expert-TP" in problem
+    problem = plan_needs(col(units=2), HostTopology(tp_size=4, tp_rank=0))
+    assert problem is not None and "below-units" in problem
+    problem = plan_needs(conv, HostTopology(tp_size=8, tp_rank=0))
+    assert problem is not None and "segment" in problem
 
     topo = HostTopology(tp_size=4, tp_rank=0)
     assert plan_entry("x", col(), topo, None) is None  # no plan, none needed

@@ -19,11 +19,13 @@ from isoexec.models.qwen3_5_35b_a3b.tests.components import _fixtures as F
 def test_the_real_import_records_what_it_assumed_and_what_it_ignored():
     cfg, assumed = import_hf_report(F.real_hf())
     assert cfg.num_layers == 40
+    vision, capacity, mtp = (assumed[key] for key in ("vision_config", "text_config.max_position_embeddings", "mtp.row"))
+    assert isinstance(vision, str) and isinstance(capacity, str) and isinstance(mtp, str)
     # The provenance is import history, not model definition, so it is returned and not carried.
-    assert assumed["vision_config"].startswith("ignored: vision tower")
-    assert "ignored: capacity fact" in assumed["text_config.max_position_embeddings"]
-    assert assumed["text_config.output_gate_type"] == "sigmoid"
-    assert "mcore clone-of-last" in assumed["mtp.row"]
+    assert vision.startswith("ignored: vision tower")
+    assert "ignored: capacity fact" in capacity
+    assert assumed["text_config.output_gate_type"] == "silu"
+    assert "mcore clone-of-last" in mtp
     assert not hasattr(cfg, "assumed_defaults")
 
 
@@ -79,7 +81,7 @@ def test_the_output_gate_function_is_read_and_never_inferred():
     """Read the explicit gate function and record an importer default only when the key is absent."""
     hf = copy.deepcopy(F.tiny_hf())
     hf["text_config"]["output_gate_type"] = "swish"
-    assert import_hf(hf).out_gate == "swish"
+    assert (import_hf(hf).out_gate, import_hf(hf).gdn_out_gate) == ("sigmoid", "silu")
     hf["text_config"]["output_gate_type"] = "gelu"
     with pytest.raises(DialectError, match="not representable"):
         import_hf(hf)

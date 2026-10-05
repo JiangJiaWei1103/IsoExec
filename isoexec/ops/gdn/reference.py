@@ -43,7 +43,8 @@ def ref_gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens,
     hv, dv = v.shape[1], v.shape[2]
     rep = hv // hk
     qn, kn = ref_gdn_l2norm(q.to(torch.float32), k.to(torch.float32))
-    qn = qn.repeat_interleave(rep, dim=1)
+    # The native fused core applies the default attention scale after L2 normalization.
+    qn = qn.repeat_interleave(rep, dim=1) * (dk ** -0.5)
     kn = kn.repeat_interleave(rep, dim=1)
     g = -torch.exp(A_log.to(torch.float32)) * F.softplus(alpha.to(torch.float32) + dt_bias.to(torch.float32))  # [T, hv]
     b = torch.sigmoid(beta.to(torch.float32))

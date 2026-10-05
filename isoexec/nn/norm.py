@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from isoexec.schema import Placement, ShardAxis, replicated, torch_dtype
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component
 
 #: The three sites the contract types ``norms.rms`` by.
@@ -33,6 +34,8 @@ class RMSNorm(Component):
     """
 
     SLOTS = ("norm",)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.PRESERVE)
+    SEQUENCE_GRADIENT_REDUCTION = True
 
     # Normalization reduces over one token's hidden width; CP needs no seam.
     CONTEXT_PARALLEL = "per token: the reduction is over one row's hidden width, never across tokens"

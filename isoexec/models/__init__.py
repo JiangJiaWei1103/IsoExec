@@ -6,6 +6,17 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
+from types import ModuleType
+from typing import TYPE_CHECKING
+from .execution_profile import ExecutionProfile, execution_config
+
+if TYPE_CHECKING:
+    from torch import nn
+
+    from isoexec.model.v2 import ModelSource
+    from isoexec.models.precision import ForwardPrecision
+    from isoexec.schema import ModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +52,7 @@ def _folder_for(raw) -> str:
     )
 
 
-def raw_config_for(model_path: str) -> dict:
+def raw_config_for(model_path: str) -> dict[str, object]:
     """Read the checkpoint's raw ``config.json`` once. Avoid ``AutoConfig`` defaults, which would
     change the fields seen by strict importers.
     """
@@ -58,18 +69,18 @@ def raw_config_for(model_path: str) -> dict:
         return json.load(fh)
 
 
-def config_for(model_path: str):
+def config_for(model_path: str, *, execution_profile: ExecutionProfile | None = None) -> ModelConfig:
     """The canonical `ModelConfig` for a checkpoint directory, through its own folder's importer."""
     import importlib
 
     raw = raw_config_for(model_path)
     mod = importlib.import_module(f"{__name__}.{_folder_for(raw)}")
-    return mod.config_from_hf(raw)
+    return mod.config_from_hf(execution_config(mod.__name__, raw, execution_profile))
 
 
 #: The published precision variants, per model family. A family with no entry has no published
 #: variant and cannot be run: precision is a variant a model folder ships, never one a caller invents.
-def _precision_variants(config) -> dict:
+def _precision_variants(config: ModelConfig) -> dict[str, dict[str, ForwardPrecision]]:
     """The ``{variant name: {region -> ForwardPrecision}}`` table the config's family publishes."""
     import importlib
 
@@ -81,7 +92,7 @@ def _precision_variants(config) -> dict:
     return variants
 
 
-def precision_for(config, variant: str) -> dict:
+def precision_for(config: ModelConfig, variant: str) -> dict[str, ForwardPrecision]:
     """Materialize a published precision variant over the model census. Precision changes execution
     identity without changing model configuration identity.
     """
@@ -96,7 +107,7 @@ def precision_for(config, variant: str) -> dict:
     return expand_precision(variants[variant], config)
 
 
-def _folder_for_config(config) -> str:
+def _folder_for_config(config: ModelConfig) -> str:
     """Return the family package publishing metadata for this resolved config. Several
     checkpoint-specific importers may share one publishing family.
     """
@@ -113,14 +124,14 @@ def _folder_for_config(config) -> str:
     )
 
 
-def weight_dialect_for(config):
+def weight_dialect_for(config: ModelConfig) -> ModuleType:
     """The model family's checkpoint I/O vocabulary, shared by every host."""
     import importlib
 
     return importlib.import_module(f"{__name__}.{_folder_for_config(config)}.weights")
 
 
-def gemm_census_for(config, *, tp: int, etp: int) -> tuple:
+def gemm_census_for(config: ModelConfig, *, tp: int, etp: int) -> tuple[object, ...]:
     """Return the family's published dense GEMM census at the requested parallelism. Refuse when
     the package has no census, since an empty census would falsely claim no GEMMs.
     """
@@ -151,23 +162,42 @@ def gemm_census_for(config, *, tp: int, etp: int) -> tuple:
 FOLDER_SURFACE = ("Model", "model_config_from_hf")
 
 
-def component_folder_for(raw) -> str:
+def component_folder_for(raw: Mapping[str, object]) -> str:
     """The canonical model package selected by a checkpoint's architecture facts."""
     return f"{__name__}.{_folder_for(raw)}"
 
 
-def component_model_for(model_path: str):
+def component_model_for(model_path: str, *, execution_profile: ExecutionProfile | None = None) -> nn.Module:
     """Read a checkpoint directory once and construct its unplaced model on meta."""
     raw = raw_config_for(model_path)
-    return build_component_model(component_folder_for(raw), raw)
+    folder = component_folder_for(raw)
+    return build_component_model(folder, execution_config(folder, raw, execution_profile))
 
 
-def build_component_model(folder: str, hf_config):
-    """Construct a canonical model from a parsed checkpoint through its family importer.
-    ``config_for`` supplies schema metadata for precision and coverage.
+def build_component_model(folder: str | ModelSource, hf_config: Mapping[str, object]) -> nn.Module:
+    """Construct an unplaced model from a V1 folder or an explicit V2 source.
+
+    String folders keep the V1 exports and importer. A V2 source uses its own
+    config.py and model.py without requiring V1 schema metadata or family routing.
+    This preparation step does not install a runtime or admit distributed execution.
     """
+    from isoexec.model.v2 import ModelSource
+
+    if isinstance(folder, ModelSource):
+        return folder.build_meta(hf_config)
+
+    return _build_v1_component_model(folder, hf_config)
+
+
+def _build_v1_component_model(folder: object, hf_config: Mapping[str, object]) -> nn.Module:
+    """Keep V1 construction beside its original discovery and error contract."""
     import importlib
 
+    if not isinstance(folder, str):
+        raise ResolutionError(
+            "V1 construction requires a package string; use isoexec.models.build_component_model "
+            "for an explicit V2 ModelSource"
+        )
     try:
         module = importlib.import_module(folder)
     except ImportError as exc:

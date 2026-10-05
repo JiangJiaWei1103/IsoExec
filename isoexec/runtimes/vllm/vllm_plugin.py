@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 import os
+from importlib import import_module
+from typing import Any, Callable, cast
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +31,7 @@ def alloc_sleepable(shape, dtype, device):
     import torch
 
     try:
-        from vllm.device_allocator.cumem import CuMemAllocator
+        CuMemAllocator = import_module("vllm.device_allocator.cumem").CuMemAllocator
 
         alloc = CuMemAllocator.instance
         if alloc is not None:
@@ -54,8 +56,6 @@ def register() -> None:
         return
     if os.environ.get("ISOEXEC") != "1" and os.environ.get("VLLM_ISOEXEC_REGISTERED") != "1":
         return
-    _installed = True
-
     # Aliased expert-weight buffers (ops/moe/moe_sm90/packed_experts.py)
     # must come from vLLM's sleepable CuMem pool: a plain torch.empty lands outside it, so level-1
     # sleep cannot offload the expert weights and they stay resident through the whole training
@@ -64,7 +64,7 @@ def register() -> None:
     # a layer packs on its first forward.
     from ...ops.moe import set_buffer_allocator
 
-    set_buffer_allocator(alloc_sleepable)
+    cast(Callable[[Any], None], set_buffer_allocator)(alloc_sleepable)
 
     # vLLM re-pins NCCL_MIN/MAX_NCHANNELS=1 inside each worker before its communicator exists.
     # Default ON where Placement owns the row-parallel reduce (ISOEXEC_PIK=1);
@@ -77,4 +77,6 @@ def register() -> None:
     from .registration import register_plugin
 
     register_plugin()
+    # A failed nested installation must not poison this worker's retry path.
+    _installed = True
     print(f"[ISOEXEC-PLUGIN] unified-model host registered in pid {os.getpid()}", flush=True)

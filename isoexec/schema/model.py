@@ -102,6 +102,7 @@ class GDN:
     conv_kernel: int
     chunk_size: int = 64
     out_norm: Literal["gated_rms_zero_centered"] = "gated_rms_zero_centered"
+    output_activation: Literal["silu", "sigmoid"] = "silu"
 
     def __post_init__(self) -> None:
         _validate_literals(self)

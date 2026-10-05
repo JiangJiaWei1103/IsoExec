@@ -15,6 +15,7 @@ from torch import nn
 from isoexec.core.bindings import BoundOp
 from isoexec.core.linear import packed_view, split_columns
 from isoexec.nn._slots import Unbound
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component, PlacementError
 from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from isoexec.schema.op_metadata import GDNMetadata
@@ -41,6 +42,8 @@ class GDN(Component):
     length.
     """
 
+    TENSOR_PLAN_KIND = "gdn"
+
     # Convolution is a separate slot only when the bound core does not own it.
     SLOT_OPS = MappingProxyType(
         {
@@ -54,6 +57,7 @@ class GDN(Component):
     )
     stateful_op_id = SLOT_OPS["core"]
     SLOTS = tuple(SLOT_OPS)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER)
 
     # CP cannot cross the recurrent state or convolution halo without communication.
     NO_CONTEXT_PARALLEL = "the recurrent state and the conv halo cross the CP cut and nothing communicates them"
@@ -71,6 +75,7 @@ class GDN(Component):
         value_head_dim: int,
         conv_kernel: int,
         out_norm: str = "gated_rms_zero_centered",
+        output_activation: str = "silu",
         eps: float = 1e-6,
         device: torch.device | str = "meta",
     ) -> None:
@@ -83,6 +88,8 @@ class GDN(Component):
             raise ValueError(f"GDN: {value_heads} value heads is not a whole multiple of {key_heads} key heads")
         if out_norm not in OUT_NORMS:
             raise ValueError(f"GDN: out_norm must be one of {OUT_NORMS}, got {out_norm!r}")
+        if output_activation not in ("silu", "sigmoid"):
+            raise ValueError(f"GDN: output_activation must be silu or sigmoid, got {output_activation!r}")
         super().__init__()
         self.hidden, self.key_heads, self.value_heads = hidden, key_heads, value_heads
         self.key_head_dim, self.value_head_dim, self.conv_kernel = key_head_dim, value_head_dim, conv_kernel
@@ -90,6 +97,7 @@ class GDN(Component):
         # The convention cannot be `self.out_norm`: that name belongs to the gamma parameter, which
         # is what the forward hands the kernel. The suffix says which of the two a reader has.
         self.out_norm_convention = out_norm
+        self.output_activation = output_activation
         self.spec = GDNMetadata(
             num_key_heads=key_heads,
             num_value_heads=value_heads,
@@ -185,13 +193,14 @@ class GDN(Component):
             "value_dim": self.value_dim,
             "conv_kernel": self.conv_kernel,
             "out_norm": self.out_norm_convention,
+            "output_activation": self.output_activation,
             "eps": self.eps,
             "held_dtype": HELD_DTYPE,
         }
 
 
     def _place(self, placement: Placement) -> None:
-        site = self.site
+        site = self.require_placed("_place")
         self._set_local_dims(placement)
 
         # Placement movement, from the Placement this component receives once. There is no gather
@@ -210,7 +219,7 @@ class GDN(Component):
             # The out-norm normalizes over one value head, so the width the norm family has to
             # admit is the value head's, not the row's output width. It is a fact and not an
             # input: see ``isoexec.ops.table.OpTable.bind``.
-            facts={"width": self.value_head_dim},
+            facts={"width": self.value_head_dim, "activation": self.output_activation},
         )
 
         # The engine adapter supplies the state-bearing core and settles convolution ownership.
@@ -294,7 +303,7 @@ class GDN(Component):
         """Attach a state-bearing ``gdn.core`` binding with provenance, refusing an existing core.
         Use the attached ownership metadata to settle the convolution slot.
         """
-        self.require_placed("attach_core")
+        site = self.require_placed("attach_core")
         if "core" not in self.slots.unfilled():
             raise PlacementError(
                 f"{self.site}.core is already filled by {self.slots.resolved()['core'].provider}; "
@@ -303,7 +312,7 @@ class GDN(Component):
         owns = dict(resolved.owns)
         self._refuse_unowned_stages(owns)
         self.slots.core = resolved
-        self._settle_conv(self.site, owns)
+        self._settle_conv(site, owns)
 
     def bind_stateful_op(self, op_id: str, binding: BoundOp) -> None:
         """Validate op_id and the BoundOp, then delegate installation to attach_core()."""
@@ -316,9 +325,6 @@ class GDN(Component):
 
     def forward(self, x: torch.Tensor, seq: SequenceContext) -> torch.Tensor:
         xc = self.slots.tp_copy(x)
-        # The token count the mixer works on is the seam's output: under sequence parallelism the
-        # input is this rank's chunk and tp_copy is the sequence all-gather.
-        T = xc.shape[0]
         hk, hv = self.key_heads_local, self.value_heads_local
         dk, dv = self.key_head_dim, self.value_head_dim
         kd, vd = self.key_dim_local, self.value_dim_local
@@ -333,14 +339,14 @@ class GDN(Component):
         # which _settle_conv established from the resolution rather than from the side.
         if not isinstance(conv, Unbound):
             qkv = conv(torch.cat([q, k, v], dim=-1), self.conv_w, seq.cu_seqlens)
-            q = qkv[:, :kd].reshape(T, hk, dk)
-            k = qkv[:, kd : 2 * kd].reshape(T, hk, dk)
-            v = qkv[:, 2 * kd : 2 * kd + vd].reshape(T, hv, dv)
+            q = qkv[:, :kd].unflatten(-1, (hk, dk))
+            k = qkv[:, kd : 2 * kd].unflatten(-1, (hk, dk))
+            v = qkv[:, 2 * kd : 2 * kd + vd].unflatten(-1, (hv, dv))
         else:  # the core owns the conv: q/k/v stay the adjacent column views of the one GEMM
-            q, k, v = q.reshape(T, hk, dk), k.reshape(T, hk, dk), v.reshape(T, hv, dv)
+            q, k, v = q.unflatten(-1, (hk, dk)), k.unflatten(-1, (hk, dk)), v.unflatten(-1, (hv, dv))
         metadata = {} if seq.cu_seqlens_cpu is None else {"cu_seqlens_cpu": seq.cu_seqlens_cpu}
         o = self.slots.core(q, k, v, alpha, beta, self.A_log, self.dt_bias, seq.cu_seqlens, **metadata)
-        y = self.slots.out_norm(o, z.reshape(T, hv, dv), self.out_norm, self.eps)
+        y = self.slots.out_norm(o, z.unflatten(-1, (hv, dv)), self.out_norm, self.eps)
         return self.slots.row_parallel(y, self.o)
 
 

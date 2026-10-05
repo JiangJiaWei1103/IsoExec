@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Protocol, cast
 
 from isoexec.checks.handshake import (  # noqa: F401 -- public re-exports
     check,
@@ -12,6 +12,19 @@ from isoexec.checks.handshake import (  # noqa: F401 -- public re-exports
 )
 from isoexec.models.precision import DEFAULT_VARIANT
 from isoexec.schema import Axis, ModelConfig, Placement, PlacementSpec
+
+if TYPE_CHECKING:
+    from torch import nn
+
+    from isoexec.model.v2 import ModelSource
+    from isoexec.model.v2.text import CaptureInputs
+    from isoexec.schema.vocabulary import TiedHeadConfig
+
+    class _NamedParameterModel(Protocol):
+        @property
+        def cfg(self) -> TiedHeadConfig: ...
+
+        def named_parameters(self) -> Iterator[tuple[str, nn.Parameter]]: ...
 
 # Engine hosts use registration; trainer hosts construct models directly.
 HOSTS = ("eager", "megatron", "fsdp", "fsdp2", "vllm", "sglang")
@@ -43,6 +56,7 @@ BUILD_OPTS: dict[str, tuple[str, ...]] = {
         "precision_variant",
         "scoring",
         "checks",
+        "deterministic_mode",
     ),
     "fsdp2": (
         "component_model",
@@ -98,7 +112,20 @@ def _config_of(model: "str | ModelConfig") -> "ModelConfig":
     return config_for(model)
 
 
-def _model_path(model: "str | ModelConfig") -> str | None:
+def _require_runtime_source[T](model: T | ModelSource, *, host: str, operation: str) -> T:
+    """Refuse V2 execution before the V1 config and runtime installers are entered."""
+    from isoexec.model.v2 import ModelSource
+
+    if isinstance(model, ModelSource):
+        raise ApiError(
+            f"api.{operation}(host={host!r}): V2 source {model.package!r} cannot execute yet; "
+            "Stage preparation and the V2 runtime adapter are not connected. "
+            "Use source.build_meta(raw_config) for unplaced meta construction only."
+        )
+    return model
+
+
+def _model_path(model: "str | ModelConfig | None") -> str | None:
     """The checkpoint directory when ``model`` names one -- what the cuBLASLt shape census and the
     trainer env stamp key on. ``None`` when the caller handed in a config object, in which case the
     installs must already have run (``install_trainer_kernels`` refuses to guess a path)."""
@@ -143,7 +170,7 @@ def destination(spec: PlacementSpec, *, rank: int = 0, ep_rank: int = 0) -> Plac
     )
 
 
-def _require_component_model(host: str, component_model) -> None:
+def _require_component_model(host: str, component_model: nn.Module | None) -> nn.Module:
     """Require an unplaced component model built from the checkpoint config."""
     if component_model is None:
         raise ApiError(
@@ -154,10 +181,11 @@ def _require_component_model(host: str, component_model) -> None:
             "published precision variant, the vocabulary a scoring caller reads), not a second "
             "statement of what the model is."
         )
+    return component_model
 
 
 def build(
-    model: "str | ModelConfig",
+    model: "str | ModelConfig | ModelSource",
     *,
     host: str,
     placement: Placement,
@@ -165,6 +193,8 @@ def build(
     checkpoint: "str | Mapping[str, Any] | None" = None,
     device=None,
     score_temperature: float = 1.0,
+    raw_config: Mapping[str, object] | None = None,
+    capture_inputs: CaptureInputs | None = None,
     **host_opts,
 ) -> object:
     """Build and return the framework-native model at the requested placement."""
@@ -180,6 +210,26 @@ def build(
 
     if not math.isfinite(score_temperature) or score_temperature <= 0:
         raise ApiError("score_temperature must be finite and positive")
+    from isoexec.model.v2 import ModelSource
+
+    if isinstance(model, ModelSource):
+        if host not in ("eager", "megatron"):
+            raise ApiError(f"V2 build is implemented for eager/Megatron; host={host!r} needs its own V2 adapter")
+        if raw_config is None or not isinstance(checkpoint, str):
+            raise ApiError(f"V2 source {model.package!r} build requires raw_config= and checkpoint=; config.py parses the raw model data")
+        from isoexec.model.v2.build import build_source
+        import torch
+
+        selected = _device(device)
+        selected = torch.device("cuda", selected) if isinstance(selected, int) else torch.device(selected)
+        result = build_source(model, raw_config=raw_config, checkpoint=checkpoint, host=host,
+                              placement=placement, device=selected, carrier_dtype=_carrier(precision),
+                              examples=capture_inputs, score_temperature=score_temperature, **host_opts)
+        setattr(result, "score_temperature", score_temperature)
+        return result
+    if raw_config is not None or capture_inputs is not None:
+        raise ApiError("raw_config/capture_inputs select the explicit V2 ModelSource construction path")
+    model = _require_runtime_source(model, host=host, operation="build")
     opts = _check_opts(host, host_opts)
     carrier = _carrier(precision)
     cfg = _config_of(model)
@@ -220,13 +270,13 @@ def _build_eager(
     precision_variant: str = DEFAULT_VARIANT,
     scoring: str = "contracted",
     checks: bool = True,
-    component_model=None,
+    component_model: nn.Module | None = None,
 ):
     """Build the eager reference model with the trainer operators and shared sharding rules."""
     from isoexec.runtimes.eager.host import _build_eager_model
     from isoexec.runtimes.trainer_installs import pik_leaves
 
-    _require_component_model("eager", component_model)
+    component_model = _require_component_model("eager", component_model)
 
     if placement.pp.size != 1:
         raise ApiError(
@@ -272,12 +322,13 @@ def _build_megatron(
     precision_variant: str = DEFAULT_VARIANT,
     scoring: str = "contracted",
     checks: bool = True,
-    component_model=None,
+    component_model: nn.Module | None = None,
+    deterministic_mode: bool = False,
 ):
     """The mcore stage module. ``topo`` defaults to ``HostTopology.from_placement(placement)`` and
     ``pg_collection`` to ``placement.host_groups`` -- the two inputs the sixteen-parameter
     constructor made the caller derive twice, once for the Placement and once for the host."""
-    _require_component_model("megatron", component_model)
+    component_model = _require_component_model("megatron", component_model)
     from isoexec.runtimes.megatron.host import _build_megatron_host_model
     if pg_collection is None:
         pg_collection = placement.host_groups
@@ -300,6 +351,7 @@ def _build_megatron(
         scoring=scoring,
         checks=checks,
         component_model=component_model,
+        deterministic_mode=deterministic_mode,
     )
 
 
@@ -316,12 +368,12 @@ def _build_fsdp2(
     reshard_after_forward: bool = True,
     mp_policy=None,
     freeze_mtp: bool = True,
-    component_model=None,
+    component_model: nn.Module | None = None,
 ):
     """Build the FSDP2 host using the placement derived from its device mesh."""
     from isoexec.runtimes.fsdp2.host import _build_fsdp2_model
 
-    _require_component_model("fsdp2", component_model)
+    component_model = _require_component_model("fsdp2", component_model)
 
     mesh = device_mesh if device_mesh is not None else placement.host_groups
     if mesh is None:
@@ -350,6 +402,26 @@ def _build_fsdp2(
 def register(host: str, **build_kwargs) -> dict[str, Any]:
     """Register this process and return the required engine settings."""
     _check_host(host)
+    from isoexec.model.v2 import ModelSource
+
+    source = build_kwargs.get("model")
+    if isinstance(source, ModelSource):
+        if host != "vllm":
+            raise ApiError(f"V2 register is implemented for vLLM; host={host!r} needs its own V2 registration")
+        raw = build_kwargs.pop("raw_config", None)
+        checkpoint = build_kwargs.pop("checkpoint", None)
+        build_kwargs.pop("model")
+        if raw is None or not isinstance(raw, Mapping) or not isinstance(checkpoint, str):
+            raise ApiError(f"V2 source {source.package!r} registration requires raw_config= and checkpoint=")
+        from isoexec.runtimes.vllm.v2 import register_v2
+        from inspect import signature
+
+        try:
+            signature(register_v2).bind(source, raw, checkpoint=checkpoint, **build_kwargs)
+        except TypeError as exc:
+            raise ApiError(f"api.register('vllm') V2 arguments: {exc}") from exc
+        return register_v2(source, raw, checkpoint=checkpoint, **build_kwargs)
+    _require_runtime_source(build_kwargs.get("model"), host=host, operation="register")
     if host in ("vllm", "sglang"):
         from inspect import signature
 
@@ -503,7 +575,13 @@ def weights(
             "the torchtitan direction (design section 2.3) and no gate has run it; a dialect argument "
             "that silently fell back to logical names would make the caller believe otherwise."
         )
-    from isoexec.runtimes.host_protocol import StorageWeightHost
+    from isoexec.runtimes.host_protocol import StorageWeightHost, canonical_weight_host
+
+    canonical = canonical_weight_host(model)
+    if canonical is not None:
+        return canonical.canonical_weight_transfer.stream_weights(
+            dst=dst, synced_buffers=synced_buffers, full_provider=full_provider,
+        )
     if isinstance(model, StorageWeightHost):
         return model.stream_weights(
             dst=dst,
@@ -525,6 +603,11 @@ def weights_metadata(model, *, dst: Placement) -> Iterator[tuple[str, str, list[
     """``(name, dtype name, LOCAL shape)`` of exactly what :func:`weights` will send -- analytic, no
     collective, safe on a rank-0-only call. The sender advertises the stream before it opens it
     (``megatron_worker.get_weight_metadata``), and "before" here means "without the group"."""
+    from isoexec.runtimes.host_protocol import canonical_weight_host
+
+    canonical = canonical_weight_host(model)
+    if canonical is not None:
+        return canonical.canonical_weight_transfer.weight_metadata(dst=dst)
     from isoexec.runtimes.parallel import placement_spec_of
     from isoexec.sync.weights import resharded_metadata
 
@@ -536,6 +619,11 @@ def weights_metadata(model, *, dst: Placement) -> Iterator[tuple[str, str, list[
 
 def load(model, weights: "Iterable[tuple[str, Any]]", *, strict: bool = True, layout: str = "local") -> int:
     """Copy matching shard bytes in place; reject shape or dtype changes."""
+    from isoexec.runtimes.host_protocol import canonical_weight_host
+
+    canonical = canonical_weight_host(model)
+    if canonical is not None:
+        return canonical.canonical_weight_transfer.load_weights(weights, strict=strict, layout=layout)
     from isoexec.sync.weights import load_weights, local_weights
     from isoexec.runtimes.host_protocol import StorageWeightHost, logical_model
 
@@ -550,15 +638,20 @@ def load(model, weights: "Iterable[tuple[str, Any]]", *, strict: bool = True, la
     return len(load_weights(model, weights, strict=strict))
 
 
-def names(model) -> tuple[str, ...]:
-    """Return sorted logical parameter names, excluding tied aliases."""
+def names(model: object) -> tuple[str, ...]:
+    """Return canonical parameter names this host owns for emission."""
+    from isoexec.runtimes.host_protocol import logical_model, weight_emission_host
+
+    emitter = weight_emission_host(model)
+    if emitter is not None:
+        return emitter.emitted_parameter_names()
     from isoexec.schema import ties_for
     from isoexec.sync.native_weight_sync import emits_under_ties
 
-    from isoexec.runtimes.host_protocol import logical_model
-    model = logical_model(model)
-    ties = ties_for(model.cfg)
-    out = {n for n, _ in model.named_parameters() if emits_under_ties(n, ties)}
+    # Preserve the existing V1 configuration and tie-emission contract.
+    owner = cast("_NamedParameterModel", logical_model(model))
+    ties = ties_for(owner.cfg)
+    out = {n for n, _ in owner.named_parameters() if emits_under_ties(n, ties)}
     return tuple(sorted(out))
 
 

@@ -4,29 +4,32 @@ Counter accessors are imported lazily so inspection remains CPU-safe.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Sequence, cast
 
 from isoexec.checks import Refusal
+
+if TYPE_CHECKING:
+    from torch import nn
 
 
 def _logprobs_sm90() -> dict:
     """Read adapter-level serve and decline counters for full-row and sampled logprob paths."""
     from isoexec.ops.logprobs import stats
 
-    counts = stats()
+    counts = cast(Callable[[], dict[str, int]], stats)()
     return {"served": counts["full_calls"] + counts["sampled_calls"], **counts}
 
 
 def _router_o2() -> dict:
     from isoexec.ops.moe import engine_router_o2_counts
 
-    return engine_router_o2_counts()
+    return cast(Callable[[], dict[str, int]], engine_router_o2_counts)()
 
 
 def _sm90_experts() -> dict:
     from isoexec.ops.moe import stats
 
-    counts = stats()
+    counts = cast(Callable[[], dict[str, int]], stats)()
     return {"served": counts["forward"], **counts}
 
 
@@ -81,12 +84,17 @@ def owes_engagement(
     return reached is None or op_id in reached
 
 
-def bound_impls(source: Sequence[Any]) -> list[tuple[str, str]]:
-    """Read local callable identities; fused sub-ops are witnessed by their owner."""
-    return [(record.op, record.impl) for record in source if not record.owned]
+def bound_impls(source: Sequence[Any] | nn.Module) -> list[tuple[str, str]]:
+    """Read records or placed component bindings; fused sub-ops use their owner."""
+    from torch import nn
+
+    from isoexec.checks.execution import records_from_tree
+
+    records = records_from_tree(source) if isinstance(source, nn.Module) else source
+    return [(record.op, record.impl) for record in records if not record.owned]
 
 
-def engagement(source: Sequence[Any]) -> dict[str, dict]:
+def engagement(source: Sequence[Any] | nn.Module) -> dict[str, dict]:
     """``{"op:impl": counts}`` for every bound impl this composition has a census for."""
     out: dict[str, dict] = {}
     for op_id, impl_id in bound_impls(source):
@@ -96,7 +104,7 @@ def engagement(source: Sequence[Any]) -> dict[str, dict]:
     return out
 
 
-def baseline(source: Sequence[Any]) -> dict[str, int]:
+def baseline(source: Sequence[Any] | nn.Module) -> dict[str, int]:
     """Capture install-time counters so installation probes cannot satisfy the first-forward
     engagement check.
     """
@@ -104,7 +112,7 @@ def baseline(source: Sequence[Any]) -> dict[str, int]:
 
 
 def check_engagement(
-    source: Sequence[Any],
+    source: Sequence[Any] | nn.Module,
     *,
     side: str,
     since: Mapping[str, int] | None = None,

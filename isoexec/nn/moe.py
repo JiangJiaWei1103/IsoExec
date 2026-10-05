@@ -7,14 +7,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal, cast
 
 import torch
 from torch import nn
 
 from isoexec.core.bindings import BoundOp
-from isoexec.schema import Mlp, Placement, SequenceContext, ShardAxis, col, expert, replicated, row, torch_dtype
+from isoexec.schema import (
+    Mlp, Placement, SequenceContext, ShardAxis, ShardError, TensorPlanMetadata,
+    col, expert, replicated, row, torch_dtype,
+)
 from isoexec.nn import _seams
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component, PlacementError
 
 #: Family policy, not an argument: every expert and shared-expert projection is held bf16.
@@ -77,8 +81,11 @@ class _Router(nn.Module):
 class _Expert(nn.Module):
     """One routed expert's SwiGLU pair. Whole on its owner; split by role only at ETP > 1."""
 
-    def __init__(self, inter: int, hidden: int, device: torch.device | str) -> None:
+    def __init__(self, inter: int, hidden: int, device: torch.device | str,
+                 *, expert_id: int, num_experts: int) -> None:
         super().__init__()
+        self.expert_id = expert_id
+        self.num_experts = num_experts
         dtype = torch_dtype(HELD_DTYPE)
         self.gate = nn.Parameter(torch.empty(inter, hidden, dtype=dtype, device=device))
         self.up = nn.Parameter(torch.empty(inter, hidden, dtype=dtype, device=device))
@@ -89,6 +96,14 @@ class _Expert(nn.Module):
         gate/up output rows and the down contraction dimension according to parameter role.
         """
         return {"gate": expert(), "up": expert(), "down": expert()}
+
+    def tensor_plan_metadata(self) -> Mapping[str, TensorPlanMetadata]:
+        """The global owner and ETP split belong to this parameter holder."""
+        return {
+            "gate": TensorPlanMetadata(expert_id=self.expert_id, num_experts=self.num_experts, expert_axis=col()),
+            "up": TensorPlanMetadata(expert_id=self.expert_id, num_experts=self.num_experts, expert_axis=col()),
+            "down": TensorPlanMetadata(expert_id=self.expert_id, num_experts=self.num_experts, expert_axis=row()),
+        }
 
 
 class _Shared(nn.Module):
@@ -149,6 +164,7 @@ class MoE(Component):
         }
     )
     SLOTS = tuple(SLOT_OPS)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER)
 
     # CP is unsupported: expert dispatch and combine have no qualified cross-cut layout.
     NO_CONTEXT_PARALLEL = "expert dispatch under a CP-cut token set is unqualified and routing is per token"
@@ -183,9 +199,14 @@ class MoE(Component):
         self.shared_intermediate = shared_intermediate
         self.shared_expert_gate = bool(shared_expert_gate) and bool(shared_intermediate)
         self.routed_scale = float(routed_scale)
+        # None preserves the legacy binding result until graph preparation selects a boundary.
+        self.output_dtype_policy: Literal["input"] | None = None
 
         self.router = _Router(num_experts, hidden, bias=routing == BIAS_ROUTING, device=device)
-        self.experts = nn.ModuleList(_Expert(intermediate, hidden, device) for _ in range(num_experts))
+        self.experts = nn.ModuleList(
+            _Expert(intermediate, hidden, device, expert_id=index, num_experts=num_experts)
+            for index in range(num_experts)
+        )
         self.shared = (
             _Shared(shared_intermediate, hidden, gated=self.shared_expert_gate, device=device)
             if shared_intermediate
@@ -214,8 +235,20 @@ class MoE(Component):
     # ``tensor_axes`` is the base class's ``{}``: the mixture holds no parameters directly, and the
     # router, the experts and the shared expert each declare their own.
 
+    def validate_tensor_plan(self) -> None:
+        """Require all global experts before the placement walk prunes remote owners."""
+        if set(self.experts._modules) != {str(index) for index in range(self.num_experts)}:
+            raise ShardError(f"MoE: collect global expert facts before pruning ({self.num_experts} expected)")
+        seen: set[int] = set()
+        for key, module in self.experts._modules.items():
+            if not isinstance(module, _Expert):
+                raise ShardError(f"MoE: expert {key} is absent or has an unknown parameter holder")
+            if id(module) in seen or module.expert_id != int(key) or module.num_experts != self.num_experts:
+                raise ShardError(f"MoE: expert {key} has conflicting global ownership")
+            seen.add(id(module))
+
     def facts(self) -> Mapping[str, Any]:
-        return {
+        facts = {
             "kind": "moe",
             "hidden": self.hidden,
             "num_experts": self.num_experts,
@@ -229,10 +262,24 @@ class MoE(Component):
             "router_dtype": ROUTER_DTYPE,
             "held_dtype": HELD_DTYPE,
         }
+        if self.output_dtype_policy is not None:
+            facts["boundary_out_dtype"] = self.output_dtype_policy
+        return facts
 
+    def prepare_output_contract(self) -> None:
+        """Return graph-facing results in the input dtype; legacy builds skip this."""
+        if self.placed:
+            raise PlacementError("MoE output precision must be selected before placement")
+        # TODO: Confirm the output boundary and native fusion rules with Alex.
+        # V2 rounds the complete combine to the original input dtype. A kernel
+        # that already rounded to BF16 cannot recover wider precision by upcasting.
+        self.output_dtype_policy = "input"
+
+    def _output(self, value: torch.Tensor, input_dtype: torch.dtype) -> torch.Tensor:
+        return value if self.output_dtype_policy is None else value.to(input_dtype)
 
     def _place(self, placement: Placement) -> None:
-        site = self.site
+        site = self.require_placed("_place")
         ep, ep_rank = placement.ep.size, placement.ep.rank
         etp = placement.etp.size
         # Prune held experts before resolving bindings against the local set.
@@ -300,7 +347,10 @@ class MoE(Component):
             return False
         combine = self.slots.resolved()["combine"]
         owner = _seams.accepts_kw(combine.fn, SEAM_OWNER_GROUP)
-        if self._op_table.mode == "production" and self.placement.side == "engine" and not owner:
+        placement = self.placement
+        if placement is None:
+            raise PlacementError("MoE combine ownership requires placement")
+        if self._op_table.mode == "production" and placement.side == "engine" and not owner:
             raise PlacementError(
                 f"{self.site}: production engine ETP requires moe.combine ({combine.impl!r}) "
                 f"to expose the {SEAM_OWNER_GROUP!r} seam for its deferred fc2 reductions"
@@ -455,9 +505,9 @@ class MoE(Component):
             )
 
 
-    def held_experts(self) -> list[nn.Module]:
+    def held_experts(self) -> list[_Expert]:
         """This rank's experts in ascending global expert order -- the combine's fold order."""
-        return list(self.experts)
+        return [cast(_Expert, expert) for expert in self.experts]
 
     def expert_weight_views(self) -> tuple[torch.Tensor, torch.Tensor]:
         """``(gate_up[E, 2I, H], down[E, H, I])`` over the held experts. One call, one alias check."""
@@ -481,6 +531,7 @@ class MoE(Component):
         self, x: torch.Tensor, seq: SequenceContext, aux: dict[str, torch.Tensor] | None = None
     ) -> torch.Tensor:
         del seq  # a mixture reads no sequence geometry: every stage is per token
+        input_dtype = x.dtype
         # Gather the replicated router/shared inputs; scatter outputs with matching gradient ownership.
         x = self.slots.sp_gather(x)
         scores = self.slots.route_score(x, self.router.weight)
@@ -507,8 +558,9 @@ class MoE(Component):
             combined = self.slots.combine(routed, local_shared)
             # Return caller-owned storage: the residual join writes in place, so an EP result
             # aliasing the dispatcher's autograd input must be copied.
-            return combined.clone() if shared is None else combined
-        return self.slots.sp_scatter(self.slots.combine(routed, shared))
+            owned = combined.clone() if shared is None else combined
+            return self._output(owned, input_dtype)
+        return self._output(self.slots.sp_scatter(self.slots.combine(routed, shared)), input_dtype)
 
     def extra_repr(self) -> str:
         return (

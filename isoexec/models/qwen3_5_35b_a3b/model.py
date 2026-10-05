@@ -9,7 +9,7 @@ from torch import nn
 
 from isoexec.nn import GDN, MLP, Attention, DecoderBlock, Embedding, LMHead, MoE, RMSNorm, Unexecuted
 from isoexec.schema import SequenceContext, col, replicated
-from isoexec.models.qwen3_5_35b_a3b.component_config import FULL, GDN_OUT_NORM, LINEAR, NORM, ROUTING, Qwen35Config
+from isoexec.models.common.qwen3_5_config import FULL, GDN_OUT_NORM, LINEAR, NORM, ROUTING, Qwen35Config
 
 
 def build_mixer(cfg: Qwen35Config, layer_type: str, *, device: torch.device | str) -> nn.Module:
@@ -23,6 +23,7 @@ def build_mixer(cfg: Qwen35Config, layer_type: str, *, device: torch.device | st
             value_head_dim=cfg.value_head_dim,
             conv_kernel=cfg.conv_kernel,
             out_norm=GDN_OUT_NORM,
+            output_activation=cfg.gdn_out_gate,
             eps=cfg.rms_eps,
             device=device,
         )

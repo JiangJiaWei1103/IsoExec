@@ -164,16 +164,14 @@ def import_hf_report(
         True,
         why="HF 5.8 Qwen3.5 attention gates its output unconditionally",
     )
-    # The GATE FUNCTION is architecture, not a default: Qwen3.5 (35B-A3B, 9B) applies sigmoid, while
-    # Qwen3.6-27B declares `output_gate_type: "swish"`. Reading it explicitly is the point of lint L3 --
-    # inferring "sigmoid" because the older checkpoints used it would execute the wrong function on
-    # 3.6 and every logprob would be wrong while every gate still looked green.
-    out_gate = text.take_pinned(
+    # HF output_gate_type belongs to the GDN output norm; full attention always uses sigmoid.
+    gdn_out_gate = text.take_pinned(
         "output_gate_type",
-        ("sigmoid", "swish"),
-        "sigmoid",
-        why="absent on Qwen3.5 checkpoints, whose gate is sigmoid; Qwen3.6 states it",
+        ("silu", "swish"),
+        "silu",
+        why="the HF/native profile uses SiLU GDN; swish is its alias, not an attention gate",
     )
+    gdn_out_gate = "silu" if gdn_out_gate == "swish" else gdn_out_gate
     text.take_pinned(
         "mamba_ssm_dtype",
         ("float32",),
@@ -247,7 +245,7 @@ def import_hf_report(
         num_kv_heads=num_kv,
         head_dim=head_dim,
         qk_norm="rms_zero_centered",
-        out_gate=out_gate,
+        out_gate="sigmoid",
         **rope_fields,
     )
     gdn = GDN(
@@ -258,6 +256,7 @@ def import_hf_report(
         conv_kernel=lin_conv,
         chunk_size=CPR_CHUNK_SIZE,
         out_norm="gated_rms_zero_centered",  # sharp edge 2: held as gamma-1 (bf16), executed (1+w)
+        output_activation=gdn_out_gate,
     )
     assumed["linear_attn.chunk_size"] = CPR_CHUNK_SIZE
     assumed["linear_attn.out_norm"] = (

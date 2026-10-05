@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from isoexec.core.registry import Registry
+from isoexec.core.registry import OneOf, Registry
 from isoexec.ops.attention.rope_sm90 import reference as R
 from isoexec.ops.attention.rope_sm90 import spec
 
@@ -19,12 +19,13 @@ def test_registers_impls_on_existing_ops():
         reg = Registry.from_impls((*first, *second))
         rope = reg.get_op("rope.apply").impls[spec.ROPE_IMPL]
         qk = reg.get_op("norms.qk").impls[spec.QK_IMPL]
-        assert rope.version == qk.version == 1 and rope.supported_archs == frozenset({"sm90"})
+        assert rope.version == 1 and qk.version == 2 and rope.supported_archs == frozenset({"sm90"})
         assert not rope.twin_class and not qk.twin_class, "a new recipe: no twin claim against eager/fused"
         # The fused kernel is declared on BOTH ops it computes, under its own impl id.
         fused_rope = reg.get_op("rope.apply").impls[spec.QK_IMPL]
-        assert fused_rope.version == 1 and not fused_rope.twin_class and not fused_rope.inputs
-        assert set(qk.inputs) == {"convention"} and "rms_zero_centered" in qk.inputs["convention"]
+        assert fused_rope.version == 2 and not fused_rope.twin_class and not fused_rope.inputs
+        domain = qk.inputs["convention"]
+        assert set(qk.inputs) == {"convention"} and isinstance(domain, OneOf) and "rms_zero_centered" in domain
         assert not rope.inputs
         # Fused q/k normalization is declared by the rope package alone.
         assert set(reg.get_op("norms.qk").impls) == {spec.QK_IMPL}
@@ -88,3 +89,17 @@ def test_mrope_masks_follow_the_qwen35_column_layout():
 def test_inv_freq_is_host_double():
     inv = R.inv_freq_double(1e7, 64)
     assert inv[0] == 1.0 and inv[1] == 1.0 / (1e7 ** (2 / 64)) and len(inv) == 32
+
+
+def test_mrope_refuses_columns_beyond_native_mask_width_before_cuda(monkeypatch):
+    from isoexec.ops.attention.rope_sm90 import ops
+
+    def unexpected_extension():
+        pytest.fail("Invalid MRoPE must refuse before compiling or allocating CUDA")
+
+    monkeypatch.setattr(ops, "extension", unexpected_extension)
+    # These small masks fit uint64; the later columns would still shift by >=64.
+    with pytest.raises(ValueError, match="64-bit column masks"):
+        ops.build_table(1e7, 256, 4, "cpu", mrope_section=(100, 14, 14), mrope_interleaved=True)
+    assert R.mrope_masks(256, None, False) == (0, 0)
+    assert R.mrope_masks(256, (128, 0, 0), False) == (0, 0)

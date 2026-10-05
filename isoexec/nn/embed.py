@@ -13,6 +13,7 @@ from torch import nn
 
 from isoexec.core.bindings import BoundOp
 from isoexec.schema import Placement, ShardAxis, col, torch_dtype
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component, PlacementError
 
 #: Family policy, not an argument: the embedding table is held bf16 on both sides.
@@ -29,6 +30,7 @@ class Embedding(Component):
 
     SLOT_OPS = MappingProxyType({"lookup": "embed.lookup"})
     SLOTS = tuple(SLOT_OPS)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.EMBEDDING)
 
     # Lookup operates per token, so CP only changes which token IDs this rank receives.
     CONTEXT_PARALLEL = "per token: a lookup of one id, folded over vocab shards and never across tokens"

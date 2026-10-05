@@ -4,6 +4,9 @@ These CPU checks establish reachability, not numerical equivalence.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from typing import cast
+
 import pytest
 
 from isoexec.core.registry_build import build_registry
@@ -48,7 +51,8 @@ def _census(model: str, **placement_kwargs) -> dict[str, tuple[str, ...]]:
 
 def _expected(written: dict[str, object]) -> dict[str, tuple[str, ...]]:
     """A written-out map, normalized: a bare string is the one-implementation case."""
-    return {op: (value,) if isinstance(value, str) else tuple(sorted(value)) for op, value in written.items()}
+    return {op: (value,) if isinstance(value, str) else tuple(sorted(cast(Iterable[str], value)))
+            for op, value in written.items()}
 
 
 # claim 1: the per-model map
@@ -81,13 +85,13 @@ TRAINER_TP1: dict[str, dict[str, object]] = {
         "moe.route_score": "deterministic_fp32_gemm",
         "moe.shared_expert": "eager",
         "norms.gated_out": "sm90_gated_v1",
-        "norms.qk": "sm90_qk_norm_rope_v1",
+        "norms.qk": "sm90_qk_norm_rope_v2",
         "norms.rms.final": "sm90_rms_v1",
         "norms.rms.pre_attn": "sm90_rms_v1",
         "norms.rms.pre_mlp": "sm90_rms_v1",
         "residual.add.attn": "eager",
         "residual.add.mlp": "eager",
-        "rope.apply": "sm90_qk_norm_rope_v1",
+        "rope.apply": "sm90_qk_norm_rope_v2",
     },
     # The same hybrid, DENSE: `mlp.act` appears and the five `moe.*` do not.
     "qwen3_5_9b": {
@@ -108,19 +112,18 @@ TRAINER_TP1: dict[str, dict[str, object]] = {
         "mlp.act": "eager",
         "mm": "triton_batch_invariant",
         "norms.gated_out": "sm90_gated_v1",
-        "norms.qk": "sm90_qk_norm_rope_v1",
+        "norms.qk": "sm90_qk_norm_rope_v2",
         "norms.rms.final": "sm90_rms_v1",
         "norms.rms.pre_attn": "sm90_rms_v1",
         "norms.rms.pre_mlp": "sm90_rms_v1",
         "residual.add.attn": "eager",
         "residual.add.mlp": "eager",
-        "rope.apply": "sm90_qk_norm_rope_v1",
+        "rope.apply": "sm90_qk_norm_rope_v2",
     },
-    # The 9B's geometry with ONE key changed -- `output_gate_type: "swish"` -- and this map is where
-    # that key becomes a different kernel. It is the ONLY row in the fleet that selects `eager_swish`.
+    # The swish field names the GDN SiLU gate; full attention still uses sigmoid.
     "qwen3_6_27b": {
         "attention.core.gqa": "varlen_custom",
-        "attention.gate": "eager_swish",
+        "attention.gate": "compiled_sigmoid_gate_fp32",
         "collectives.all_gather": "none",
         "collectives.cp_gather": "none",
         "collectives.row_parallel": "pik_tree",
@@ -136,13 +139,13 @@ TRAINER_TP1: dict[str, dict[str, object]] = {
         "mlp.act": "eager",
         "mm": "triton_batch_invariant",
         "norms.gated_out": "sm90_gated_v1",
-        "norms.qk": "sm90_qk_norm_rope_v1",
+        "norms.qk": "sm90_qk_norm_rope_v2",
         "norms.rms.final": "sm90_rms_v1",
         "norms.rms.pre_attn": "sm90_rms_v1",
         "norms.rms.pre_mlp": "sm90_rms_v1",
         "residual.add.attn": "eager",
         "residual.add.mlp": "eager",
-        "rope.apply": "sm90_qk_norm_rope_v1",
+        "rope.apply": "sm90_qk_norm_rope_v2",
     },
     # Dense softmax attention, no q/k gamma, no gate, no mixture: the smallest map in the fleet, and
     # the only one whose rotation has a standalone binding at every row (`sm90_table_v1`).
@@ -236,6 +239,10 @@ INSTALL_DEPENDENT: frozenset[str] = frozenset({"mm:cublaslt_pinned", "mm:triton_
 # Exact declarations unreachable by placement. Engine bindings and alternative adapters attach
 # outside the model placement survey; the combine counterpart supports runtime EP admission.
 ORPHANS: dict[str, str] = {
+    "attention.gate:eager_swish": (
+        "ALTERNATIVE: generic Attention specs may request a swish output gate; "
+        "the Qwen profiles keep sigmoid attention and use swish only as a GDN SiLU alias"
+    ),
     "attention.core.gqa:torch_varlen_fa3_ns1_paged": (
         "ENGINE: runtimes/vllm/bindings.py::PagedAttentionBinding and "
         "runtimes/sglang/bindings.py::TorchVarlenOverSGLangKV attach the paged core at runtime"

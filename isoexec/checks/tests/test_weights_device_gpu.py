@@ -2,8 +2,8 @@
 
 The sender hashes what it emits on the trainer's GPU; the receiver hashes what arrives, which may be
 a CUDA IPC view, a CPU tensor in SGLang's loader, or a non-contiguous slice of a shard. The digest
-is only a check if all of those agree, so the integer fold must be device-independent, reduction-
-block independent (which is what "integer addition is associative" buys), and blind to layout.
+is only a check if all of those agree. SHA-256 over actual C-order bytes must be
+device-independent, chunk-size-independent and blind to storage layout.
 
 Skips without CUDA; on a CUDA node it runs, and a skip here is a gap in check 4, not a pass.
 """
@@ -32,11 +32,11 @@ def test_the_leaf_is_the_same_on_cpu_and_cuda(make):
     assert W.tensor_digest(t, "w") == W.tensor_digest(t.cuda(), "w")
 
 
-def test_the_leaf_does_not_depend_on_the_reduction_block(monkeypatch):
+def test_the_leaf_does_not_depend_on_the_byte_chunk(monkeypatch):
     """Blocking bounds the temporary; it must not touch the bits, on either device."""
     t = torch.randn(4096, 97, dtype=torch.float32)
     reference = W.tensor_digest(t, "w")
-    monkeypatch.setattr(W, "_BLOCK", 97)
+    monkeypatch.setattr(W, "_HASH_BLOCK_BYTES", 97)
     assert W.tensor_digest(t, "w") == reference
     assert W.tensor_digest(t.cuda(), "w") == reference
 

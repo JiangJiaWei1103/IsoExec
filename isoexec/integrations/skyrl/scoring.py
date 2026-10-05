@@ -1,22 +1,33 @@
 """Packed sample indexing using the model-owned logprob operation."""
 
+import importlib
 from typing import Optional
 import torch
 
 
 def _find_isoexec_stage(actor_module):
-    from isoexec.runtimes.megatron.host import IsoExecModel
+    from isoexec.runtimes.megatron.v2 import V2MegatronModel
 
     chunks = actor_module if isinstance(actor_module, (list, tuple)) else [actor_module]
+    # V2 detection is native-import-free; V1 retains its original native class.
+    candidates = []
     for chunk in chunks:
         inner = chunk
-        for _ in range(4):
-            if isinstance(inner, IsoExecModel):
+        seen = set()
+        while id(inner) not in seen:
+            seen.add(id(inner))
+            if isinstance(inner, V2MegatronModel):
                 return inner
+            candidates.append(inner)
             if hasattr(inner, "module"):
                 inner = inner.module
             else:
                 break
+    from isoexec.runtimes.megatron.host import IsoExecModel
+
+    for inner in candidates:
+        if isinstance(inner, IsoExecModel):
+            return inner
     return None
 
 
@@ -32,31 +43,25 @@ def _isoexec_logprobs_packed_sequences(
     attention_mask: Optional[torch.Tensor] = None,
     sub_seq_lengths: Optional[list[list[int]]] = None,
 ) -> torch.Tensor:
-    from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
-        _packed_sequence_indices,
-        _packed_subseq_row_indices_offsets_and_lens,
-    )
+    # Framework utilities are resolved only when the native packed-scoring
+    # boundary runs; importing the adapter itself needs no SkyRL installation.
+    model_utils = importlib.import_module("skyrl.backends.skyrl_train.distributed.megatron.model_utils")
 
     # Select this CP rank's targets while retaining global sequence boundaries.
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
     cp_rank = 0 if cp_group is None else torch.distributed.get_rank(cp_group)
-    if cp_size > 1:
-        from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
-            _packed_cp_rank_and_local_indices,
-            allgather_cp_sharded_packed_tensor,
-        )
     vocab_parallel_logits = vocab_parallel_logits.squeeze(0)
     target = target.squeeze(0)
     batch_size = len(sub_seq_lengths) if sub_seq_lengths is not None else cu_seqlens_padded.shape[0] - 1
     if attention_mask is not None:
         attention_mask = attention_mask.to(device=target.device, dtype=torch.bool)
-    cu_seqlens_padded, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
+    cu_seqlens_padded, _, seq_indices, seq_offsets, seq_lens_padded = model_utils._packed_sequence_indices(
         cu_seqlens_padded, target.shape[0], target.device
     )
     next_offsets = torch.remainder(seq_offsets + 1, seq_lens_padded[seq_indices])
     rolled_targets = target[cu_seqlens_padded[seq_indices] + next_offsets]
     if cp_size > 1:
-        owner, local_index = _packed_cp_rank_and_local_indices(
+        owner, local_index = model_utils._packed_cp_rank_and_local_indices(
             cu_seqlens_padded, seq_indices, seq_offsets, seq_lens_padded, cp_size
         )
         if int(vocab_parallel_logits.shape[0]) * cp_size != int(target.shape[0]):
@@ -69,8 +74,7 @@ def _isoexec_logprobs_packed_sequences(
         local_targets[local_index[mine]] = rolled_targets[mine]
         rolled_targets = local_targets
     seq_len_local = int(vocab_parallel_logits.shape[0])
-    use_chunked = chunk_size is not None and int(chunk_size) < seq_len_local
-    step = seq_len_local if not use_chunked else int(chunk_size)
+    step = int(chunk_size) if chunk_size is not None and int(chunk_size) < seq_len_local else seq_len_local
     parts = []
     for lg, tg in zip(torch.split(vocab_parallel_logits, step, dim=0), torch.split(rolled_targets, step, dim=0)):
         parts.append(stage.compute_logprobs(lg.float().contiguous(), tg, 1.0))
@@ -78,13 +82,13 @@ def _isoexec_logprobs_packed_sequences(
     if probs.dim() != 1:
         raise ValueError(f"expected 1D per-token logprobs from the unified chain, got shape {tuple(probs.shape)}")
     if cp_size > 1:
-        probs = allgather_cp_sharded_packed_tensor(probs, cu_seqlens_padded, cp_group)
+        probs = model_utils.allgather_cp_sharded_packed_tensor(probs, cu_seqlens_padded, cp_group)
     out_logprobs = torch.zeros((batch_size, unpacked_seqlen - 1), dtype=probs.dtype, device=probs.device)
-    _, _, seq_indices, seq_offsets, seq_lens_padded = _packed_sequence_indices(
+    _, _, seq_indices, seq_offsets, seq_lens_padded = model_utils._packed_sequence_indices(
         cu_seqlens_padded, probs.shape[0], probs.device
     )
     if sub_seq_lengths is not None:
-        row_indices, row_offsets, seq_lens = _packed_subseq_row_indices_offsets_and_lens(
+        row_indices, row_offsets, seq_lens = model_utils._packed_subseq_row_indices_offsets_and_lens(
             cu_seqlens_padded, sub_seq_lengths, probs.device
         )
         valid_counts = torch.clamp(seq_lens - 1, min=0)

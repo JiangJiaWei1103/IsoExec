@@ -35,11 +35,17 @@ from __future__ import annotations
 
 import gc
 import logging
-from typing import Callable
+from types import GetSetDescriptorType
+from typing import Callable, cast
 
 import torch
+from isoexec.storage.parameter import _register_inplace_copy_wrapper
 
 logger = logging.getLogger(__name__)
+
+# PyTorch's stub describes this as a Tensor, but class access returns the
+# descriptor. DataWatch is mixed into Tensor subclasses at runtime.
+_TENSOR_DATA = cast(GetSetDescriptorType, torch.Tensor.data)
 
 # ---------------------------------------------------------------------------------------------
 # mutation epoch
@@ -114,24 +120,24 @@ class DataWatch:
 
     @property
     def data(self):  # noqa: D102
-        return torch.Tensor.data.__get__(self)
+        return _TENSOR_DATA.__get__(self)
 
     @data.setter
     def data(self, value):
         bump_epoch()
-        torch.Tensor.data.__set__(self, value)
+        _TENSOR_DATA.__set__(self, value)
 
     def set_(self, *a, **kw):  # noqa: D102
         bump_epoch()
-        return torch.Tensor.set_(self, *a, **kw)
+        return cast(Callable[..., torch.Tensor], torch.Tensor.set_)(cast(torch.Tensor, self), *a, **kw)
 
     def resize_(self, *a, **kw):  # noqa: D102
         bump_epoch()
-        return torch.Tensor.resize_(self, *a, **kw)
+        return cast(Callable[..., torch.Tensor], torch.Tensor.resize_)(cast(torch.Tensor, self), *a, **kw)
 
     def detach_(self, *a, **kw):  # noqa: D102
         bump_epoch()
-        return torch.Tensor.detach_(self, *a, **kw)
+        return cast(Callable[..., torch.Tensor], torch.Tensor.detach_)(cast(torch.Tensor, self), *a, **kw)
 
 
 # Built per concrete parameter class: Megatron and vLLM put Parameter SUBCLASSES on expert weights, and
@@ -145,6 +151,7 @@ def watched_class(cls: type) -> type:
     w = _WATCHED_CLASSES.get(cls)
     if w is None:
         w = type(f"_DataWatched{cls.__name__}", (DataWatch, cls), {"_ix_unwatched": cls})
+        _register_inplace_copy_wrapper(w, cls)
         _WATCHED_CLASSES[cls] = w
     return w
 
@@ -180,6 +187,15 @@ def alloc_param_buffer(shape, dtype, device) -> torch.Tensor:
     return torch.empty(shape, dtype=dtype, device=device)
 
 
+def buffer_signature(buf: torch.Tensor) -> tuple[
+    int, int, int, tuple[int, ...], tuple[int, ...], torch.dtype, torch.device, torch.layout,
+]:
+    """Owner-local address and layout facts; allocation counters are statistics only."""
+    storage = buf.untyped_storage()
+    return (buf.data_ptr(), storage.data_ptr(), storage.nbytes(), tuple(buf.shape), tuple(buf.stride()),
+            buf.dtype, buf.device, buf.layout)
+
+
 def release_stranded_segments(force: bool = False) -> float:
     """Give the driver back the memory the first fuse/pack stranded in the caching allocator.
 
@@ -209,10 +225,12 @@ def release_stranded_segments(force: bool = False) -> float:
 # would turn every forward into a full re-copy, which is slower than the stack it replaces.
 SYNC_EPOCH = 0
 
-_SYNC_HOOKS: list[Callable[[], None]] = []
+_SYNC_HOOKS: list[Callable[[], object]] = []
+_SCOPED_SYNC_HOOKS: list[Callable[[torch.nn.Module], object]] = []
+_SCOPED_PREPARE_HOOKS: list[Callable[[torch.nn.Module], object]] = []
 
 
-def on_sync_boundary(fn: Callable[[], None]) -> Callable[[], None]:
+def on_sync_boundary(fn: Callable[[], object]) -> Callable[[], object]:
     """Register ``fn`` to run inside every :func:`bump_sync_epoch`. Idempotent; returns ``fn``.
 
     Called at module import by each consumer, so a process that never imported (and therefore never
@@ -222,6 +240,34 @@ def on_sync_boundary(fn: Callable[[], None]) -> Callable[[], None]:
     if fn not in _SYNC_HOOKS:
         _SYNC_HOOKS.append(fn)
     return fn
+
+
+def on_scoped_sync_boundary(
+    fn: Callable[[torch.nn.Module], object],
+) -> Callable[[torch.nn.Module], object]:
+    """Register a refresher that visits only modules owned by the given root.
+
+    A V2 stage can share a process with unrelated models. Refreshers receive the
+    actual module tree, so ownership is determined by object identity rather than
+    a name or by the process-wide packed-module registries.
+    """
+    if fn not in _SCOPED_SYNC_HOOKS:
+        _SCOPED_SYNC_HOOKS.append(fn)
+    return fn
+
+
+def on_packing_prepare(fn: Callable[[torch.nn.Module], object]) -> Callable[[torch.nn.Module], object]:
+    """Register provider-owned preparation before this owner's native admission."""
+    if fn not in _SCOPED_PREPARE_HOOKS:
+        _SCOPED_PREPARE_HOOKS.append(fn)
+    return fn
+
+
+def prepare_packed_for(root: torch.nn.Module) -> None:
+    """Initialize owned packing at a quiescent boundary, without a global sync."""
+    for fn in _SCOPED_PREPARE_HOOKS:
+        fn(root)
+    release_stranded_segments()
 
 
 def bump_sync_epoch() -> int:
@@ -240,14 +286,32 @@ def bump_sync_epoch() -> int:
     return SYNC_EPOCH
 
 
+def refresh_packed_for(root: torch.nn.Module) -> None:
+    """Refresh only this owner's packed sites at its weight-update boundary.
+
+    This does not advance ``SYNC_EPOCH``: doing so would license an unrelated
+    model's next-forward repack. Scoped hooks explicitly refresh owned sites and
+    record their attempts at the current epoch. The shared mutation epoch still
+    detects storage replacement across both scoped and legacy consumers.
+    """
+    for fn in _SCOPED_SYNC_HOOKS:
+        fn(root)
+    release_stranded_segments()
+
+
 __all__ = [
     "EPOCH",
     "SYNC_EPOCH",
     "DataWatch",
     "WatchedParamDict",
     "alloc_param_buffer",
+    "buffer_signature",
     "bump_epoch",
     "bump_sync_epoch",
+    "refresh_packed_for",
+    "prepare_packed_for",
+    "on_packing_prepare",
+    "on_scoped_sync_boundary",
     "on_sync_boundary",
     "release_stranded_segments",
     "set_buffer_allocator",

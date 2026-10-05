@@ -1,0 +1,174 @@
+"""Importable V2 author packages and worker-local meta construction.
+
+The descriptor contains no live model, callable, checkpoint bytes, or framework
+configuration. Workers receive it alongside the raw model configuration.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass, field
+from importlib import import_module
+import json
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+if TYPE_CHECKING:
+    from torch import nn
+
+
+class ModelSourceError(ValueError):
+    """An author package does not satisfy the V2 construction contract."""
+
+
+@dataclass(frozen=True)
+class ModelSource:
+    """Identify a three-file author package without importing it.
+
+    ``config.py`` exports ``build_config(raw_config)`` and may provide
+    ``apply_overrides(base, patch)`` for model-owned override semantics. ``model.py`` exports
+    ``Model(config)``, a callable returning an authored ``nn.Module``. The
+    ``weight.py`` module is resolved separately when checkpoint loading needs it.
+    The package must be importable in each worker; this class does not deploy it.
+    """
+
+    package: str
+    api_version: Literal[2] = field(default=2, init=False)
+
+    def __post_init__(self) -> None:
+        _ = _package_name(self.package)
+
+    def to_dict(self) -> dict[str, str | int]:
+        """Return the explicit JSON-compatible source fields for worker transport."""
+        return {"api_version": self.api_version, "package": self.package}
+
+    @classmethod
+    def from_dict(cls, data: object) -> ModelSource:
+        """Validate source fields without importing or reconstructing author code."""
+        if not isinstance(data, Mapping):
+            raise ModelSourceError("source data must contain exactly 'api_version' and 'package'")
+        fields = cast(Mapping[object, object], data)
+        if set(fields) != {"api_version", "package"}:
+            raise ModelSourceError("source data must contain exactly 'api_version' and 'package'")
+        version = fields["api_version"]
+        if type(version) is not int or version != 2:
+            raise ModelSourceError(f"source api_version must be integer 2, got {version!r}")
+        return cls(package=_package_name(fields["package"]))
+
+    def _module(self, role: str) -> ModuleType:
+        name = f"{self.package}.{role}"
+        try:
+            return import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name and (name == exc.name or name.startswith(exc.name + ".")):
+                raise ModelSourceError(
+                    f"cannot import {name!r}; V2 packages provide config.py, model.py "
+                    + "and weight.py and must be available on the worker's Python path"
+                ) from exc
+            raise  # Preserve a missing dependency inside an existing author module.
+
+    def build_meta(self, raw_config: Mapping[str, object]) -> nn.Module:
+        """Reconstruct the author's module with registered tensors on meta.
+
+        Config parsing receives a private copy. Placement, checkpoint loading,
+        graph validation and runtime installation belong to subsequent stages.
+        """
+        config_data = _raw_config_mapping(raw_config)
+        config_factory = _callable(self._module("config"), "build_config")
+        model_factory = _callable(self._module("model"), "Model")
+        import torch
+        from torch import nn
+        from .capture_context import capture_defaults
+
+        with capture_defaults():
+            config = config_factory(deepcopy(dict(config_data)))
+            with torch.device("meta"):
+                model = model_factory(config)
+        if not isinstance(model, nn.Module):
+            raise ModelSourceError(f"{self.package}.model.Model(config) must return an nn.Module")
+        for kind, tensors in (("parameter", model.named_parameters()), ("buffer", model.named_buffers())):
+            for name, tensor in tensors:
+                if not tensor.is_meta:
+                    raise ModelSourceError(
+                        f"{self.package}.model: {kind} {name!r} is on {tensor.device}; "
+                        + "V2 construction requires meta tensors before placement/loading"
+                    )
+        return model
+
+    def apply_overrides(self, base: Mapping[str, object], patch: Mapping[str, object]) -> dict[str, Any]:
+        """Resolve effective JSON before worker transport, without constructing a model.
+
+        The optional config hook owns nested semantics. Without it, a patch key
+        replaces the entire top-level value, including any nested subtree.
+        Both inputs are private JSON copies; build_meta receives the result.
+        """
+        if not isinstance(base, Mapping) or not isinstance(patch, Mapping):
+            raise ModelSourceError("Model configuration overrides require JSON mappings")
+        base_data, patch_data = _json_config(dict(base)), _json_config(dict(patch))
+        module = self._module("config")
+        hook: object = getattr(module, "apply_overrides", None)
+        if hook is None:
+            result = {**base_data, **patch_data}
+        elif callable(hook):
+            result = hook(base_data, patch_data)
+        else:
+            raise ModelSourceError(f"{module.__name__}.apply_overrides must be callable when provided")
+        return _json_config(result)
+
+    def weight_module(self) -> ModuleType:
+        """Resolve weight.py without imposing a checkpoint-loading API here."""
+        return self._module("weight")
+
+
+def _callable(module: ModuleType, name: str) -> Callable[[object], object]:
+    value: object = getattr(module, name, None)
+    if not callable(value):
+        raise ModelSourceError(f"{module.__name__} must define callable {name}()")
+    return value
+
+
+def _package_name(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not all(part.isidentifier() for part in value.split("."))
+        or value.split(".")[0] == "__main__"
+    ):
+        raise ModelSourceError(
+            "V2 package must be an importable dotted Python package, not a "
+            + "checkpoint path or __main__; e.g. 'my_models.decoder'"
+        )
+    return value
+
+
+def _raw_config_mapping(raw_config: object) -> Mapping[object, object]:
+    if not isinstance(raw_config, Mapping):
+        raise ModelSourceError("build_meta() requires a mapping of raw model configuration")
+    return cast(Mapping[object, object], raw_config)
+
+
+def _json_config(value: object) -> dict[str, Any]:
+    """Copy ordinary JSON without coercing key collisions or custom Python values."""
+    def validate(item: object) -> None:
+        if type(item) is dict:
+            if any(type(key) is not str for key in item):
+                raise ModelSourceError("Model configuration overrides require string keys at every JSON mapping")
+            for child in item.values():
+                validate(child)
+        elif type(item) is list:
+            for child in item:
+                validate(child)
+        elif type(item) not in (str, int, float, bool, type(None)):
+            raise ModelSourceError("Model configuration overrides require ordinary JSON-compatible values")
+
+    if type(value) is not dict:
+        raise ModelSourceError("Model configuration overrides require an ordinary JSON mapping")
+    try:
+        encoded = json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ModelSourceError("Model configuration overrides require finite JSON-compatible values") from exc
+    try:
+        validate(value)  # Reject key coercion/custom types before consuming encoded data.
+    except RecursionError as exc:
+        raise ModelSourceError("Model configuration overrides require finite JSON-compatible values") from exc
+    return cast(dict[str, Any], json.loads(encoded))

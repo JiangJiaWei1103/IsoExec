@@ -1,5 +1,5 @@
 """CPU checks of resolved operation ownership and deferred engine slots for Qwen3.6-27B. The shared
-family importer retains the checkpoint's swish output gate.
+family importer assigns the raw swish field to GDN, with sigmoid attention.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ from isoexec.models.tests._ported_resolution import (  # noqa: F401  (the cases 
     test_the_ops_the_walk_adds_are_the_placement_seams,
 )
 from isoexec.nn import resolved_ops
+from isoexec.tests.incumbent.attention import Attention as IncumbentAttention
+from isoexec.tests.incumbent.block import Block as IncumbentBlock
 
 from isoexec.models.qwen3_6_27b.tests.components import _fixtures as F
 
@@ -46,17 +48,17 @@ def test_the_declared_gate_function_reaches_the_component_and_its_record():
     assert set(gates) == {"lm.layers.3.mixer"}  # one attention row in the tiny hybrid
     (resolved,) = gates.values()
     assert resolved.op == "attention.gate"
-    assert resolved.inputs == {"gate": "swish"}
+    assert resolved.inputs == {"gate": "sigmoid"}
     # Two attention mixers carry it: the one decoder row, and the MTP row's mirrored copy --
     # which is held and not executed, so it has no resolution and only the first is above.
-    assert [m.out_gate for m in model.modules() if hasattr(m, "out_gate")] == ["swish", "swish"]
+    assert [m.out_gate for m in model.modules() if hasattr(m, "out_gate")] == ["sigmoid", "sigmoid"]
 
 
 def test_the_accelerator_family_states_two_gate_implementations_and_selects_on_the_key():
     """The production family's domain and registry declaration.
 
-    Read from ``ops/attention``'s own tables rather than restated, so this case fails if the
-    family ever stops serving swish -- which would make the 27B unrunnable on the arch it ships on.
+    Read the generic attention family domain; its swish implementation remains available
+    for other authored models without changing Qwen attention semantics.
     """
     from isoexec.ops._resolve import registry
     from isoexec.ops.attention.resolve import GATES
@@ -66,22 +68,24 @@ def test_the_accelerator_family_states_two_gate_implementations_and_selects_on_t
     assert set(declared) == {"eager_swish", "compiled_sigmoid_gate_fp32"}
 
 
-def test_the_reference_tier_selects_swish_and_records_the_actual_variant():
+def test_the_reference_tier_selects_sigmoid_attention_and_records_the_actual_variant():
     from isoexec.ops.attention.reference import GATE_BINDINGS
 
     assert set(GATE_BINDINGS) == {"sigmoid", "swish"}
     model = F.component(F.tiny_hf())
     resolved = resolved_ops(model)["lm.layers.3.mixer"]["gate"]
-    assert resolved.inputs == {"gate": "swish"}
-    assert resolved.impl == "ref.swish_gate"
-    assert resolved.fn is GATE_BINDINGS["swish"].fn
+    assert resolved.inputs == {"gate": "sigmoid"}
+    assert resolved.impl == "ref.sigmoid_gate"
+    assert resolved.fn is GATE_BINDINGS["sigmoid"].fn
 
 
 def test_the_incumbent_oracle_explicitly_selects_the_checkpoint_gate():
     incumbent = F.incumbent(F.tiny_hf(), device="meta")
-    assert incumbent.lm.layers[3].mixer.ops["attention.gate"].impl_id == "ref.swish_gate"
+    block = incumbent.lm.layers[3]
+    assert isinstance(block, IncumbentBlock) and isinstance(block.mixer, IncumbentAttention)
+    assert block.mixer.ops["attention.gate"].impl_id == "ref.sigmoid_gate"
     component = F.component(F.tiny_hf(), device="meta")
-    assert resolved_ops(component)["lm.layers.3.mixer"]["gate"].impl == "ref.swish_gate"
+    assert resolved_ops(component)["lm.layers.3.mixer"]["gate"].impl == "ref.sigmoid_gate"
 
 
 

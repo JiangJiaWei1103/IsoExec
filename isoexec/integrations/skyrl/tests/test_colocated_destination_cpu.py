@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from types import SimpleNamespace as NS
+from typing import cast
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ from isoexec.checks import Refusal
 from isoexec.checks.weights import SENTINEL_HANDSHAKE, encode_json
 from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver
 from isoexec.integrations.skyrl.tests.test_applied_weight_receiver_cpu import Wrapper, payload
+from isoexec.schema import Placement
 
 
 def identity(tp_rank=0, tp=2, ep_rank=0, ep=4):
@@ -95,7 +97,7 @@ def _worker(destination):
         ep=NS(rank=destination["ep"][0], size=destination["ep"][1]),
         pp=NS(rank=0, size=1),
     )
-    wrapper.placement = wrapper.core_model.placement = placement
+    wrapper.placement = wrapper.core_model.placement = cast(Placement, placement)
     worker = AppliedWeightReceiver()
     worker.model_runner = NS(model=wrapper)
     worker.skyrl_start_weight_update(False)
@@ -129,14 +131,18 @@ def test_malformed_destination_refuses_by_name(bad):
         worker._skyrl_load_kernel_weights([_header(worker, bad)])
 
 
-def test_correct_local_header_and_live_worker_report():
+def test_correct_local_header_and_live_worker_report(monkeypatch):
     worker = _worker(identity(1, 2, 3, 4))
     worker.skyrl_get_gpu_uuid = lambda: "physical-gpu"
-    assert worker.isoexec_weight_sync_destination() == {
-        "gpu_uuid": "physical-gpu",
-        "destination": identity(1, 2, 3, 4),
-        "pp": [0, 1],
-    }
+    vars(worker)["vllm_config"] = NS(parallel_config=NS(world_size=2, data_parallel_size=2, data_parallel_index=1))
+    # This test owns destination/payload validation. Separate participant tests
+    # execute the native group projection; supply that port's explicit result.
+    monkeypatch.setattr("isoexec.integrations.skyrl.receiver.worker_identity", lambda *_args:
+                        dict(process_id="cpu-fixture", slot_id="dp:1/rpc:1", rpc_core="1"))
+    report = worker.isoexec_weight_sync_destination()
+    assert report["gpu_uuid"] == "physical-gpu" and report["destination"] == identity(1, 2, 3, 4)
+    assert report["pp"] == [0, 1] and report["model_api_version"] == 1
+    assert report["expected_rpc_slots"] == ["dp:1/rpc:0", "dp:1/rpc:1"]
     worker._skyrl_load_kernel_weights([_header(worker, identity(1, 2, 3, 4)), *payload()])
     assert worker._ix_update is not None
 

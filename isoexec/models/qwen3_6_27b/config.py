@@ -1,8 +1,7 @@
 """The canonical `ModelConfig` for Qwen/Qwen3.6-27B, as a derivative of Qwen3.5-9B.
 
-`config()` is `dataclasses.replace` over the base (R4: no delta DSL — a derivative is typed Python,
-and every field named here is a field that exists). `config_from_hf` runs the family importer on a
-real checkpoint, which is what a load uses; the two must agree, and the folder's test asserts it.
+Both entry points use the shared family importer. The explicit swish field selects GDN SiLU;
+full attention retains its sigmoid gate.
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ HF_27B: dict[str, Any] = {
         "model_type": "qwen3_5_text",
         "attention_bias": False,
         "attn_output_gate": True,
-        "output_gate_type": "swish",  # the one numerics delta vs Qwen3.5
+        "output_gate_type": "swish",  # explicit spelling of the GDN SiLU output gate
         "full_attention_interval": 4,
         "head_dim": 256,
         "hidden_act": "silu",

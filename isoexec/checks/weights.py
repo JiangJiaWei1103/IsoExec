@@ -8,20 +8,18 @@ two sides resolved the same composition; nothing proved they held the same numbe
 already yields exactly the bytes the destination rank receives. Hashing the logical full tensor
 instead would need an all-gather over the engine's TP group per tensor on the receiver and a full
 materialization on the sender that ``CrossEPGather`` deliberately avoids -- and it would not
-localize a corrupt shard. Per-shard costs zero extra movement, and a receiver-side reshard or a
-silent cast then SHOWS UP as a mismatch, which is the point.
+localize a corrupt shard. Per-shard auditing avoids extra distributed reconstruction collectives;
+the SHA-256 implementation still transfers audited device bytes to the CPU. A receiver-side
+reshard or silent cast then SHOWS UP as a mismatch, which is the point.
 
-**Order-independent.** ``yield_dtype_bucketed_chunks`` reorders tensors by dtype bucket, so emission
-order is not arrival order. The digest is therefore a per-tensor leaf plus a sha256 root over the
-leaves sorted by name: two integer sums in any order give the same bits, and the root sees a
-canonical sequence whatever the wire did.
+**Order-independent arrival, ordered bytes.** Tensor leaves are SHA-256 over framed metadata
+and the actual bytes in logical C order. The root folds leaves sorted by name, so bucketing cannot
+change it. Reordering bytes within one tensor does change its leaf.
 
-**Integer arithmetic on the tensor's own device.** The leaf is two independent 64-bit lanes of
-``(u64_lanes * ODD_k + seed(name) + index * STRIDE_k).sum()`` evaluated in ``int64``. Integer
-addition is associative, so any reduction order -- any block size, any GPU -- gives identical bits,
-and the whole thing is memory-bound: about 5 ms for the ~9 GB a trainer rank emits at 35B. A CPU
-sha256 over the same bytes (which is what SGLang's loader used to do, via ``.cpu()``) is 5-6
-seconds per rank per sync.
+**Bounded CPU hashing.** Device tensors and non-contiguous views are read in at most 4 MiB pieces;
+there is no full-tensor CPU copy or non-contiguous flatten. This transfers every audited byte to
+the CPU and costs CPU hashing and device synchronization. CUDA throughput is not inferred from
+the former integer checksum. Schema 2 replaces that checksum; mixed-schema peers fail closed.
 
 The payload carries two uint8 sentinel tensors LAST, in their own tiny dtype bucket: our
 ``weight_version`` (``f"{run_id}:{global_step}"``) and the 32-byte root. The receiver verifies the
@@ -32,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from typing import Iterable, Iterator, Mapping, Sequence
 
 import torch
@@ -49,74 +48,68 @@ SENTINEL_HANDSHAKE = SENTINEL_PREFIX + "handshake"
 #: Every ``__isoexec__/`` name a receiver may see. One elsewhere is a sender this build does not know.
 KNOWN_SENTINELS = (SENTINEL_VERSION, SENTINEL_DIGEST, SENTINEL_HANDSHAKE)
 
-#: Two odd 64-bit multipliers (MMIX and PCG's, both odd, so multiplication is a bijection on the
-#: 64-bit ring and no lane collapses). Two independent lanes give a 128-bit leaf.
-_K1 = 0x2545F4914F6CDD1D
-_K2 = 0x5851F42D4C957F2D
-#: Position strides, also odd. They enter MULTIPLICATIVELY (lane 1) and through an XOR (lane 2):
-#: an additive position term would cancel out of the sum and a permutation of a tensor's own words
-#: would hash equal, which is exactly the corruption a shard-wise transport can produce.
-_S1 = 0x9E3779B97F4A7C1 * 2 + 1
-_S2 = 0xBF58476D1CE4E5B * 2 + 1
-_C2 = 0x1D8E4E27C47D124
-_I64_MIN, _I64_MAX = -(2**63), 2**63 - 1
-#: Lanes per reduction block. Bounds the temporary at 128 MiB whatever the tensor's size, which
-#: matters during a weight sync; integer sums are associative, so blocking cannot change the bits.
-_BLOCK = 1 << 24
+WEIGHTS_DIGEST_SCHEMA = "isoexec/weights/2"
+_HASH_BLOCK_BYTES = 4 << 20
 
 
 class WeightDigestMismatch(Refusal):
     """The bytes that arrived are not the bytes that were sent."""
 
 
-def _wrap64(value: int) -> int:
-    """A Python int as the int64 torch would hold, two's complement."""
-    value &= (1 << 64) - 1
-    return value - (1 << 64) if value > _I64_MAX else value
+def _byte_chunks(tensor: torch.Tensor, *, host: bool = True) -> Iterator[torch.Tensor]:
+    """Materialize bounded C-order pieces, with identical cuts for equal shapes."""
+    if tensor.is_meta or tensor.layout != torch.strided or tensor.is_quantized:
+        raise WeightDigestMismatch("digests.weights: byte auditing requires a real, strided, unquantized tensor")
+    value = tensor.detach()
+    limit = max(1, _HASH_BLOCK_BYTES // value.element_size())
+    if value.numel() <= limit:
+        flat = value.resolve_conj().resolve_neg().contiguous().reshape(-1)
+        # Singleton/empty views can be contiguous while retaining stride 0/2.
+        # A dtype-changing view still requires unit stride, even for one word.
+        if flat.stride(0) != 1:
+            flat = flat.clone(memory_format=torch.contiguous_format)
+        raw = flat.view(torch.uint8)
+        yield raw.cpu() if host else raw
+        return
+    # Split the first non-singleton dimension, preserving C-order. In
+    # particular, a column slice is copied in tiles rather than flattened into
+    # an allocation as large as its complete logical tensor.
+    dim = next(index for index, size in enumerate(value.shape) if size > 1)
+    width = max(1, limit // (value.numel() // value.shape[dim]))
+    for start in range(0, value.shape[dim], width):
+        yield from _byte_chunks(value.narrow(dim, start, min(width, value.shape[dim] - start)), host=host)
 
 
-def _seed(name: str) -> int:
-    """A per-name 64-bit constant, so two identically valued tensors do not hash the same."""
-    return _wrap64(int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:8], "big"))
-
-
-def _int64_lanes(t: torch.Tensor) -> torch.Tensor:
-    """``t``'s bytes as int64 lanes, zero-padded to a multiple of 8. No dtype semantics survive."""
-    flat = t.detach().reshape(-1)
-    if not flat.is_contiguous():
-        flat = flat.contiguous()
-    raw = flat.view(torch.uint8)
-    remainder = (-raw.numel()) % 8
-    if remainder:
-        raw = torch.cat([raw, torch.zeros(remainder, dtype=torch.uint8, device=raw.device)])
-    try:
-        return raw.view(torch.int64)
-    except RuntimeError:
-        # A shard whose storage offset is not 8-byte aligned; one copy, then the same view.
-        return raw.clone().view(torch.int64)
+def _tensor_header(tensor: torch.Tensor, name: str) -> bytes:
+    metadata = json.dumps({"name": name, "dtype": str(tensor.dtype), "shape": list(tensor.shape),
+                           "nbytes": tensor.numel() * tensor.element_size(), "order": "C",
+                           "byteorder": sys.byteorder}, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+    return b"isoexec/tensor-bytes/2\0" + len(metadata).to_bytes(8, "big") + metadata
 
 
 def tensor_digest(t: torch.Tensor, name: str) -> bytes:
-    """A 16-byte leaf over ``t``'s bytes: two int64 lanes, order-independent, computed on ``t``'s device.
+    """A 32-byte SHA-256 leaf over metadata and actual C-order tensor bytes.
 
-    Empty tensors are legal and hash to the name's own seed pair, so an emitted-but-empty shard is
-    still distinguishable from an absent one.
+    Shape, dtype, name, byte count and host byte order are explicit. Strides,
+    storage offsets and chunk size do not affect the logical byte sequence.
+    Empty tensors retain their complete metadata identity.
     """
-    lanes = _int64_lanes(t)
-    seed = _seed(name)
-    acc1 = torch.zeros((), dtype=torch.int64, device=lanes.device)
-    acc2 = torch.zeros((), dtype=torch.int64, device=lanes.device)
-    total = lanes.numel()
-    for start in range(0, max(total, 1), _BLOCK):
-        block = lanes[start : start + _BLOCK]
-        if block.numel() == 0:
-            break
-        index = torch.arange(start, start + block.numel(), dtype=torch.int64, device=lanes.device)
-        acc1 += (block * (_K1 + index * _S1)).sum()
-        acc2 += ((block ^ (index * _S2 + _C2)) * _K2).sum()
-    h1 = _wrap64(int(acc1.item()) + seed)
-    h2 = _wrap64(int(acc2.item()) + _wrap64(seed * _K2))
-    return (h1 & ((1 << 64) - 1)).to_bytes(8, "big") + (h2 & ((1 << 64) - 1)).to_bytes(8, "big")
+    digest = hashlib.sha256(_tensor_header(t, name))
+    for chunk in _byte_chunks(t):
+        digest.update(memoryview(chunk.numpy()))
+    return digest.digest()
+
+
+def require_tensor_bytes_equal(expected: torch.Tensor, actual: torch.Tensor, *, name: str) -> None:
+    """Attest a local copy directly, including signed zero and NaN payload bits."""
+    if expected.dtype != actual.dtype or tuple(expected.shape) != tuple(actual.shape):
+        raise WeightDigestMismatch(f"digests.weights: copied tensor {name!r} has different shape/dtype")
+    for source, destination in zip(_byte_chunks(expected, host=False), _byte_chunks(actual, host=False), strict=True):
+        if source.device != destination.device:
+            source, destination = source.cpu(), destination.cpu()
+        if not torch.equal(source, destination):
+            raise WeightDigestMismatch(f"digests.weights: copied tensor {name!r} differs from source bytes")
 
 
 class WeightDigest:
@@ -138,11 +131,11 @@ class WeightDigest:
             raise WeightDigestMismatch(
                 f"digests.weights: {name!r} appeared twice in one weight sync; each tensor is emitted once"
             )
-        self._leaves[name] = _leaf_line(name, t) + tensor_digest(t, name)
+        self._leaves[name] = tensor_digest(t, name)
 
     def check_tensor(self, name: str, tensor: torch.Tensor) -> None:
         """Refuse if a live tensor differs from its recorded applied-state leaf."""
-        leaf = _leaf_line(name, tensor) + tensor_digest(tensor, name)
+        leaf = tensor_digest(tensor, name)
         if self._leaves.get(name) != leaf:
             raise WeightDigestMismatch(
                 f"digests.weights: applied tensor {name!r} changed after sync"
@@ -163,15 +156,10 @@ class WeightDigest:
     def hexdigest(self) -> str:
         """sha256 over the leaves in name order, with the count folded in."""
         root = hashlib.sha256()
-        root.update(f"isoexec/weights/1|{len(self._leaves)}\n".encode("utf-8"))
+        root.update(WEIGHTS_DIGEST_SCHEMA.encode("ascii") + b"\0" + len(self._leaves).to_bytes(8, "big"))
         for name in sorted(self._leaves):
             root.update(self._leaves[name])
         return root.hexdigest()
-
-
-def _leaf_line(name: str, t: torch.Tensor) -> bytes:
-    """The identity half of a leaf: name, dtype and shape, so a mis-shaped shard cannot hash equal."""
-    return f"{name}|{t.dtype}|{tuple(t.shape)}|".encode("utf-8")
 
 
 def digest_of(items: Iterable[tuple[str, torch.Tensor]]) -> str:
@@ -321,7 +309,8 @@ def verify(
     if ours != digest:
         raise WeightDigestMismatch(
             f"digests.weights: local={ours[:16]}... peer={digest[:16]}... over {received.count} tensors; "
-            f"the bytes that arrived are not the bytes that were sent"
+            f"the bytes that arrived are not the bytes that were sent, or the peer uses a different "
+            f"digest schema (required {WEIGHTS_DIGEST_SCHEMA})"
         )
     if last_version is not None and not is_newer(version, last_version):
         raise Refusal(
@@ -348,12 +337,14 @@ __all__ = [
     "SENTINEL_VERSION",
     "WeightDigest",
     "WeightDigestMismatch",
+    "WEIGHTS_DIGEST_SCHEMA",
     "decode_json",
     "digest_of",
     "encode_json",
     "digest_received",
     "digest_stream",
     "is_newer",
+    "require_tensor_bytes_equal",
     "sentinels",
     "split_payload",
     "tensor_digest",

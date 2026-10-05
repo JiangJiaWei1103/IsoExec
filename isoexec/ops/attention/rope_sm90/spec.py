@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from isoexec.core.registry import ImplSpec, OneOf
 
-#: Bump when the numerical recipe changes; ops.py imports this identity.
+#: Standalone RoPE and the fused forward retain their original arithmetic.
 RECIPE_VERSION = 1
+QK_RECIPE_VERSION = 2
+QK_GRAD_SHIFT = 4
 ROPE_IMPL = "sm90_table_v1"
-QK_IMPL = "sm90_qk_norm_rope_v1"
+QK_IMPL = "sm90_qk_norm_rope_v2"
 _SM90 = frozenset({"sm90"})
 
 HAZARDS = (
@@ -35,14 +37,14 @@ IMPLS: tuple[ImplSpec, ...] = (
     ImplSpec(
         op="norms.qk",
         impl_id=QK_IMPL,
-        version=RECIPE_VERSION,
+        version=QK_RECIPE_VERSION,
         supported_archs=_SM90,
         inputs={"convention": OneOf("rms_zero_centered")},
     ),
     ImplSpec(
         op="rope.apply",
         impl_id=QK_IMPL,
-        version=RECIPE_VERSION,
+        version=QK_RECIPE_VERSION,
         supported_archs=_SM90,
     ),
 )

@@ -1,8 +1,8 @@
 """Canonical model JSON and its SHA256, including a narrow legacy-schema extension.
 
-The original fields remain mandatory and serialize exactly as before. Three later
+The original fields remain mandatory and serialize exactly as before. Later
 fields have explicit legacy defaults: Attn.qkv_bias=False, Mlp.routed_scale=1.0,
-and Mlp.shared_expert_gate=True. Their default spelling is omission so existing
+Mlp.shared_expert_gate=True, and GDN.output_activation="silu". Their default spelling is omission so existing
 Qwen receipts retain their fingerprints. Nondefault values always serialize and
 hash. The decoder accepts both omitted defaults and explicit values; unknown or
 missing original fields still refuse. No numerical field is excluded from the
@@ -26,6 +26,7 @@ class ConfigFormatError(ValueError):
 _LEGACY_EXTENSION_DEFAULTS = {
     Attn: {"qkv_bias": False},
     Mlp: {"routed_scale": 1.0, "shared_expert_gate": True},
+    GDN: {"output_activation": "silu"},
 }
 
 

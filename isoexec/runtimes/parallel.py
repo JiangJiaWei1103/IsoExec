@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-import os
-from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -37,18 +36,30 @@ from isoexec.schema import (
     Axis,
     DialectMap,
     ModelConfig,
+    MLA,
+    Mlp,
     PackingRecipe,
     Placement,
     PlacementSpec,
     ShardAxis,
     ShardError,
     StateSpec,
+    TensorPlanMetadata,
+    TieDecl,
+    ties_for,
     col,
     layer_ns,
     n_decoder,
     row,
 )
 from isoexec.schema.run import LEAF_DTYPES
+from isoexec.storage import (
+    CheckpointStore as _Store,
+    attach_packed_experts as _attach_packed_experts,
+    attach_packed_proj as _attach_packed_proj,
+    localize_parameters as _localize_parameters,
+    parameter_owner as _param_owner,
+)
 
 # Keyword-only seams a host binding exposes so shard() can hand it a collective. A binding that
 # lacks the seam at TP>1 is refused by name (never silently run at TP=1 numerics).
@@ -153,6 +164,7 @@ def replica_ranks(tp: int, units: int | None, policy: str = "replicate") -> tupl
     """One representative rank per distinct shard (all ranks unless units replicate)."""
     if not units_replicate(tp, units, policy):
         return tuple(range(tp))
+    assert units is not None
     step = tp // units
     return tuple(u * step for u in range(units))
 
@@ -270,7 +282,7 @@ class LocalSpec:
     def ranges_for(self, rank: int, tp: int | None = None) -> Ranges:
         tp = self.tp if tp is None else tp
         if self.dim is None:
-            return ((0, self.full_shape[0]),)
+            return ((0, self.full_shape[0] if self.full_shape else 1),)
         if self.segments is not None:
             return segmented_ranges(self.segments, tp, rank, below_units=self.policy or "refuse")
         return colwise_ranges(
@@ -325,7 +337,7 @@ def _expert_id(name: str) -> tuple[int, str] | None:
     return None
 
 
-def _rows_by_ns(cfg: ModelConfig) -> dict[str, tuple[Attn | GdnSpec, object]]:
+def _rows_by_ns(cfg: ModelConfig) -> dict[str, tuple[Attn | GdnSpec | MLA, Mlp]]:
     """``{layer namespace: (mixer, mlp)}`` -- the row a logical parameter name belongs to."""
     return {layer_ns(cfg, i): layer for i, layer in enumerate(cfg.layers)}
 
@@ -348,6 +360,14 @@ def _row_kind(row_kinds: Mapping[str, str], name: str) -> str:
     return row_kinds.get(head, "attn")
 
 
+class _LocalSpecBase(TypedDict):
+    name: str
+    full_shape: tuple[int, ...]
+    axis: ShardAxis
+    dtype: str
+    tp: int
+
+
 @dataclass(frozen=True)
 class PlanFacts:
     """Logical tensor inventory, row kinds and expert counts used to plan a model at source and
@@ -363,6 +383,7 @@ class PlanFacts:
     row_kinds: Mapping[str, str]
     #: ``{layer namespace: GLOBAL routed-expert count}`` for the mixture rows and no other.
     expert_counts: Mapping[str, int]
+    tensor_metadata: Mapping[str, TensorPlanMetadata] = field(default_factory=dict)
 
     @classmethod
     def of_config(cls, cfg: ModelConfig, table: Mapping[str, LogicalTensor] | None = None) -> "PlanFacts":
@@ -384,7 +405,8 @@ class PlanFacts:
 
     def plan(self, placement: Placement) -> dict[str, LocalSpec]:
         """``logical FQN -> LocalSpec`` at ``placement``. Pure: no tensors, no groups."""
-        return plan_tensors(self.table, placement, row_kinds=self.row_kinds, expert_counts=self.expert_counts)
+        return plan_tensors(self.table, placement, row_kinds=self.row_kinds, expert_counts=self.expert_counts,
+                            tensor_metadata=self.tensor_metadata)
 
 
 def shard_plan(
@@ -400,27 +422,33 @@ def plan_tensors(
     *,
     row_kinds: Mapping[str, str],
     expert_counts: Mapping[str, int],
+    tensor_metadata: Mapping[str, TensorPlanMetadata] | None = None,
 ) -> dict[str, LocalSpec]:
     """Plan local shards from global logical tensors and row facts.
 
     ``row_kinds`` maps row namespaces to mixer kind, defaulting to attention outside declared
     rows. ``expert_counts`` maps mixture namespaces to global routed-expert counts; an expert
-    tensor without a count is rejected.
+    tensor without a count is rejected. Explicit ``tensor_metadata`` replaces path-based
+    inference for each supplied tensor; omitted entries retain the V1 naming rules.
     """
     tp, rank = placement.tp.size, placement.tp.rank
     xp = expert_parallel(placement)
     out: dict[str, LocalSpec] = {}
     for name, t in table.items():
         ax = t.shard
+        metadata = None if tensor_metadata is None else tensor_metadata.get(name)
+        kind = _row_kind(row_kinds, name) if metadata is None else metadata.kind
+        if kind not in BELOW_UNITS_ROW_KINDS:
+            raise ShardError(f"{name}: unknown tensor kind {kind!r}")
         # Split attention KV units only when the matching gather exists; reject unsupported GDN splits.
         pol = (
-            below_units_policy(placement.side, _row_kind(row_kinds, name))
+            below_units_policy(placement.side, kind)
             if (ax.units is not None and ax.units < tp)
             else None
         )
-        base = dict(name=name, full_shape=tuple(t.shape), axis=ax, dtype=t.dtype, tp=tp)
+        base: _LocalSpecBase = {"name": name, "full_shape": tuple(t.shape), "axis": ax, "dtype": t.dtype, "tp": tp}
         if ax.kind == "replicated":
-            out[name] = LocalSpec(dim=None, ranges=((0, t.shape[0]),), **base)
+            out[name] = LocalSpec(dim=None, ranges=((0, t.shape[0] if t.shape else 1),), **base)
         elif ax.kind in ("col", "row"):
             if ax.dim is None:
                 raise ShardError(f"{name}: ShardAxis({ax.kind}) needs a dim")
@@ -431,7 +459,7 @@ def plan_tensors(
                     raise ShardError(f"{name}: declared segments {ax.segments} do not sum to dim {ax.dim} of {t.shape}")
                 # Shard GDN convolution segments by their own head counts; no partial-head gather is available.
                 below = any(u is not None and u < tp for _, u in ax.segments)
-                seg_pol = below_units_policy(placement.side, _row_kind(row_kinds, name)) if below else None
+                seg_pol = below_units_policy(placement.side, kind) if below else None
                 out[name] = LocalSpec(
                     dim=ax.dim,
                     ranges=segmented_ranges(ax.segments, tp, rank, below_units=seg_pol or "refuse"),
@@ -456,30 +484,43 @@ def plan_tensors(
                     **base,
                 )
         elif ax.kind == "expert":
-            eid = _expert_id(name)
-            if eid is None:
-                raise ShardError(f"{name}: ShardAxis('expert') on a tensor without an .experts.{{e}}. segment")
-            e, role = eid
-            ns = name.split(".mlp.experts.")[0]
-            num_experts = expert_counts.get(ns)
-            if num_experts is None:
-                raise ShardError(f"{name}: expert tensor outside a mixture row")
+            if metadata is None:
+                eid = _expert_id(name)
+                if eid is None:
+                    raise ShardError(f"{name}: ShardAxis('expert') on a tensor without an .experts.{{e}}. segment")
+                e, role = eid
+                ns = name.split(".mlp.experts.")[0]
+                num_experts = expert_counts.get(ns)
+                if num_experts is None:
+                    raise ShardError(f"{name}: expert tensor outside a mixture row")
+                tp_axis = _EXPERT_ROLE_AXIS.get(role)
+                if tp_axis is None:
+                    raise ShardError(f"{name}: unknown expert role {role!r} (fc1 col / fc2 row are the ETP axes)")
+            else:
+                e, num_experts, tp_axis = metadata.expert_id, metadata.num_experts, metadata.expert_axis
+                if e is None or num_experts is None or tp_axis is None:
+                    raise ShardError(f"{name}: expert metadata requires expert_id, num_experts and expert_axis")
+                if num_experts < 1 or not 0 <= e < num_experts:
+                    raise ShardError(f"{name}: expert id {e} outside {num_experts} experts")
+                if (tp_axis.kind not in ("col", "row") or tp_axis.units is not None
+                        or tp_axis.segments is not None or tp_axis.stride != 1):
+                    raise ShardError(f"{name}: expert_axis must be an unsegmented col or row axis with stride 1")
+            if tp_axis.dim is None or not 0 <= tp_axis.dim < len(t.shape):
+                raise ShardError(f"{name}: expert_axis needs a dimension within tensor shape {t.shape}")
             lo, hi = expert_range(num_experts, xp.ep, xp.ep_rank)
-            tp_axis = _EXPERT_ROLE_AXIS.get(role)
-            if tp_axis is None:
-                raise ShardError(f"{name}: unknown expert role {role!r} (fc1 col / fc2 row are the ETP axes)")
             ranges = colwise_ranges(t.shape[tp_axis.dim], xp.etp, xp.etp_rank)
             held = lo <= e < hi
+            expert_base: _LocalSpecBase = {**base, "tp": xp.etp}
             if not held:
                 # Remove unowned expert storage rather than merely skipping its checkpoint load.
-                out[name] = LocalSpec(dim=0, ranges=(), expert_id=e, ep_local=False, **{**base, "tp": xp.etp})
+                out[name] = LocalSpec(dim=0, ranges=(), expert_id=e, ep_local=False, **expert_base)
             else:
                 out[name] = LocalSpec(
                     dim=tp_axis.dim if xp.etp > 1 else None,
                     ranges=ranges if xp.etp > 1 else ((0, t.shape[0]),),
                     expert_id=e,
                     ep_local=True,
-                    **{**base, "tp": xp.etp},
+                    **expert_base,
                 )
         else:
             raise ShardError(f"{name}: unknown ShardAxis.kind {ax.kind!r}")
@@ -540,96 +581,7 @@ def _validate_leaf_plan(placement: Placement, *, fc2_leaves: int | None = None) 
 # Apply local parameter shapes and module dimensions.
 
 
-def _param_owner(model: nn.Module, name: str) -> tuple[nn.Module, str]:
-    mod_path, _, attr = name.rpartition(".")
-    return (model.get_submodule(mod_path) if mod_path else model), attr
-
-
-def _localize_parameters(model: nn.Module, plan: Mapping[str, LocalSpec]) -> dict[str, str]:
-    """Create owner parameters once and detach aliases before ``to_empty``.
-
-    ``to_empty`` materializes parameters independently, which would make
-    owner-only checkpoints incorrectly require shared parameters.
-    """
-    params = dict(model.named_parameters())
-    paths_by_parameter_id: dict[int, list[str]] = {}
-    for path, parameter in model.named_parameters(remove_duplicate=False):
-        paths_by_parameter_id.setdefault(id(parameter), []).append(path)
-    aliases: dict[str, str] = {}
-    unknown = sorted(set(params) - set(plan))
-    if unknown:
-        raise ShardError(f"parameters without a ShardAxis in the plan: {unknown[:5]}")
-    for name, p in params.items():
-        spec = plan[name]
-        if tuple(p.shape) != spec.full_shape:
-            raise ShardError(
-                f"{name}: parameter shape {tuple(p.shape)} != logical {spec.full_shape} (already sharded?)"
-            )
-        if p.device.type != "meta":
-            raise ShardError(f"{name}: shard() takes a META-constructed model, got device {p.device}")
-        local = nn.Parameter(
-            torch.empty(spec.local_shape, dtype=p.dtype, device="meta"), requires_grad=p.requires_grad
-        )
-        owner, attr = _param_owner(model, name)
-        owner._parameters[attr] = local
-        for path in paths_by_parameter_id[id(p)]:
-            if path == name:
-                continue
-            alias_owner, alias_attr = _param_owner(model, path)
-            alias_owner._parameters[alias_attr] = None
-            aliases[path] = name
-    return aliases
-
-
 # Read checkpoint slices using the declared packing and shard layout.
-
-
-class _Store:
-    """Uniform read access to HF-keyed weights: a safetensors file/dir (memory-mapped, ``get_slice``
-    reads only the requested slices) or an in-memory mapping of tensors (tests)."""
-
-    def __init__(self, weights: str | Mapping[str, torch.Tensor]) -> None:
-        self._handles: list = []
-        self._by_key: dict[str, Any] = {}
-        self._tensors: Mapping[str, torch.Tensor] | None = None
-        if isinstance(weights, str):
-            from safetensors import safe_open
-
-            files = (
-                sorted(os.path.join(weights, f) for f in os.listdir(weights) if f.endswith(".safetensors"))
-                if os.path.isdir(weights)
-                else [weights]
-            )
-            if not files:
-                raise FileNotFoundError(f"no .safetensors under {weights}")
-            for path in files:
-                h = safe_open(path, "pt", device="cpu")
-                h.__enter__()
-                self._handles.append(h)
-                for k in h.keys():
-                    if k in self._by_key:
-                        raise ShardError(f"HF key {k!r} present in two safetensors files")
-                    self._by_key[k] = h
-        else:
-            self._tensors = weights
-
-    def keys(self) -> list[str]:
-        return sorted(self._by_key) if self._tensors is None else sorted(self._tensors)
-
-    def shape(self, key: str) -> tuple[int, ...]:
-        if self._tensors is not None:
-            return tuple(self._tensors[key].shape)
-        return tuple(self._by_key[key].get_slice(key).get_shape())
-
-    def reader(self, key: str):
-        if self._tensors is not None:
-            return self._tensors[key]
-        return self._by_key[key].get_slice(key)
-
-    def close(self) -> None:
-        for h in self._handles:
-            h.__exit__(None, None, None)
-        self._handles = []
 
 
 class _Offset:
@@ -767,6 +719,7 @@ class LoadVocabulary:
     table: Mapping[str, LogicalTensor]
     #: ``{recipe physical name: q-head group count}`` for the ``gqa_grouped`` recipes and no others.
     gqa_groups: Mapping[str, int]
+    ties: tuple[TieDecl, ...] = ()
 
 
 def _gqa_groups_of(dialect: DialectMap, heads_at: Callable[[str], int | None]) -> dict[str, int]:
@@ -804,6 +757,7 @@ def config_load_vocabulary(
         transforms=model_dialect.hf_value_transforms(cfg) if value_transforms is None else dict(value_transforms),
         table=sub_tensor_table(cfg),
         gqa_groups=_gqa_groups_of(dmap, heads_at),
+        ties=tuple(ties_for(cfg)),
     )
 
 
@@ -852,11 +806,25 @@ def load_weights(
         # Read checkpoint data on CPU; allocate only the destination shard on GPU.
         with torch.no_grad(), torch.device("cpu"):
             for hf_key in all_keys:
+                if any(hf_key.startswith(prefix) for prefix in dialect.ignored_prefixes):
+                    ignored.append(hf_key)
+                    continue
                 targets = key_to_logical(hf_key, dialect)
                 if targets is None:
                     ignored.append(hf_key)
                     continue
                 name = by_hf[hf_key]
+                # A pipeline stage may hold only a declared alias of the
+                # checkpoint owner. Resolve that real local storage before
+                # stage filtering; do not invent another checkpoint key.
+                local_aliases = [alias for tie in vocabulary.ties
+                                 if (tie.logical if tie.owner == "first" else tie.owner) == name
+                                 for alias in (tie.logical, *tie.aliases) if alias in plan]
+                alias = local_aliases[0] if name not in plan and len(local_aliases) == 1 else name
+                if alias != name:
+                    if name in recipes or len(targets) != 1:
+                        raise ShardError(f"{hf_key}: packed cross-stage tied aliases require an explicit load recipe")
+                    targets = (alias,)
                 # Skip checkpoint keys whose logical targets belong to another pipeline stage.
                 targets_here = [n for n in targets if n in plan]
                 if not targets_here:
@@ -876,17 +844,17 @@ def load_weights(
                             skipped_ep.append(m)
                             loaded[m] = hf_key
                 else:
-                    spec = plan[name]
+                    spec = plan[alias]
                     if not spec.ep_local:
-                        skipped_ep.append(name)
-                        loaded[name] = hf_key
+                        skipped_ep.append(alias)
+                        loaded[alias] = hf_key
                         continue
-                    pieces = {name: _read_plain(spec, reader, src_shape)}
+                    pieces = {alias: _read_plain(spec, reader, src_shape)}
                 for lname, t in pieces.items():
                     p = params[lname]
                     if tuple(t.shape) != tuple(p.shape):
                         raise ShardError(f"{lname}: HF {hf_key} slice {tuple(t.shape)} != local {tuple(p.shape)}")
-                    tr = transforms.get(lname)
+                    tr = transforms.get(name if lname == alias else lname)
                     if tr == ONES_TO_ZERO_CENTERED:
                         t = t.to(torch.float32) - 1.0
                         applied[lname] = tr
@@ -1120,21 +1088,6 @@ def stage_reached_ops(cfg: ModelConfig, stage_rows: StageRows) -> frozenset[str]
     return frozenset(out)
 
 
-def _attach_packed_experts(model: nn.Module) -> Any:
-    from isoexec.ops.moe import attach
-
-    return attach(model)
-
-
-def _attach_packed_proj(model: nn.Module) -> Any:
-    """The same inversion for the column-parallel projections (GDN in_proj, attention q|k|v|gate,
-    dense fc1): ``ops/`` installs the hook, because a component may not import a kernel outside
-    ``apply_placement`` and the hook has to be there before the first forward."""
-    from isoexec.ops.mm.packed_proj import attach
-
-    return attach(model)
-
-
 # Component transforms share plan and load arithmetic; components own placement
 # geometry, communication seams and expert pruning.
 
@@ -1201,6 +1154,7 @@ def component_load_vocabulary(model: nn.Module, *, weights_module=None) -> LoadV
     from isoexec.nn import inventory
 
     module = component_weights_module(model) if weights_module is None else weights_module
+    whole = inventory(model)
     dmap = module.hf_dialect_map(model)
     rows = component_rows(model)
 
@@ -1212,28 +1166,42 @@ def component_load_vocabulary(model: nn.Module, *, weights_module=None) -> LoadV
         dialect=dmap,
         key_to_logical=module.hf_key_to_logical,
         transforms=module.hf_value_transforms(model),
-        table=dict(inventory(model).tensors),
+        table=component_alias_table(model, whole),
         gqa_groups=_gqa_groups_of(dmap, heads_at),
+        ties=whole.ties,
     )
+
+
+def component_alias_table(model: nn.Module, whole) -> dict[str, LogicalTensor]:
+    """Include declared alias geometry for independently allocated PP holders."""
+    from isoexec.nn.inspect import declared_axes
+    axes = declared_axes(model)
+    table = dict(whole.tensors)
+    for tie in whole.ties:
+        owner = table[tie.logical]
+        for alias in tie.aliases:
+            table[alias] = dataclasses.replace(owner, name=alias, shard=axes[alias])
+    return table
 
 
 def slice_component_stage(model: nn.Module, stage_rows: StageRows) -> None:
     """Keep one pipeline stage while preserving original ModuleList row keys and logical tensor
     names.
     """
-    layers = list(model.lm.layers)
+    lm = model.get_submodule("lm")
+    layers = list(cast(nn.ModuleList, lm.get_submodule("layers")))
     rows = stage_rows.rows
     if rows.step != 1 or rows.start < 0 or rows.stop > len(layers) or rows.start > rows.stop:
         raise ShardError(f"stage rows [{rows.start}, {rows.stop}) exceed the tree ({len(layers)} rows)")
     local = nn.ModuleList()
     for index in rows:
         local._modules[str(index)] = layers[index]
-    model.lm.layers = local
+    setattr(lm, "layers", local)
     if not stage_rows.pre:
-        model.lm.embed = None
+        setattr(lm, "embed", None)
     if not stage_rows.post:
-        model.lm.final_norm = None
-        model.lm.head = None
+        setattr(lm, "final_norm", None)
+        setattr(lm, "head", None)
         model.mtp = nn.ModuleList()
 
 
@@ -1374,12 +1342,12 @@ def shard_component(
             "pre": stage_rows.pre,
             "post": stage_rows.post,
         }
-    model.placement = placement
-    model.shard_plan = plan
+    setattr(model, "placement", placement)
+    setattr(model, "shard_plan", plan)
     # This tier's answer to `PlanFacts`, beside the two other facts a sharded model carries about
     # itself. A `Stack` needs no such attribute: its `cfg` is a `ModelConfig`.
-    model.plan_facts = plan_facts
-    model.shard_report = report
+    setattr(model, "plan_facts", plan_facts)
+    setattr(model, "shard_report", report)
     if weights is not None:
         report.update(load_weights(model, plan, weights, vocabulary=vocabulary))
     else:
@@ -1465,6 +1433,7 @@ __all__ = [
     "slice_ranges",
     "assemble_full",
     "PlanFacts",
+    "TensorPlanMetadata",
     "shard_plan",
     "plan_tensors",
     "row_kinds_of",

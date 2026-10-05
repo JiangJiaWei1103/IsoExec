@@ -3,34 +3,55 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, Protocol
+from importlib import import_module
 
 import torch
 from torch import nn
 
 from isoexec.runtimes.engine_ops import BindingError
-from isoexec.runtimes.engine_surface import GdnLive
 from isoexec.runtimes.projection import ProjectedGDNState
 
 logger = logging.getLogger(__name__)
 
 
+class LiveGDN(Protocol):
+    """Live storage and local geometry supplied by either authored model API."""
+
+    @property
+    def key_heads(self) -> int: ...
+
+    @property
+    def value_heads(self) -> int: ...
+
+    @property
+    def key_head_dim(self) -> int: ...
+
+    @property
+    def value_head_dim(self) -> int: ...
+
+    def conv_weight(self) -> torch.Tensor: ...
+    def a_log(self) -> torch.Tensor: ...
+    def dt_bias(self) -> torch.Tensor: ...
+
+
 def _state_layer_base():
     """``(nn.Module, MambaBase)`` imported only after vLLM selects the worker device."""
-    from vllm.model_executor.layers.mamba.abstract import MambaBase
-
-    return MambaBase
-
-
-_STATE_CLS = None
+    module: Any = import_module("vllm.model_executor.layers.mamba.abstract")
+    return module.MambaBase
 
 
-def state_layer_cls():
+_STATE_CLS: type[Any] | None = None
+
+
+def state_layer_cls() -> type[Any]:
     """Build the concrete MambaBase subclass once without importing vLLM at module import time."""
     global _STATE_CLS
     if _STATE_CLS is not None:
         return _STATE_CLS
     MambaBase = _state_layer_base()
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    backend: Any = import_module("vllm.v1.attention.backends.registry")
+    MambaAttentionBackendEnum = backend.MambaAttentionBackendEnum
 
     class GDNStateLayer(nn.Module, MambaBase):
         """Own one recurrent pool and vLLM cache-slot mapping."""
@@ -40,7 +61,7 @@ def state_layer_cls():
             *,
             vllm_config,
             prefix: str,
-            live: GdnLive,
+            live: LiveGDN,
             projection: ProjectedGDNState,
             chunk_size: int,
             min_pages: bool,
@@ -82,9 +103,10 @@ def state_layer_cls():
 
         def _build_pool(self):
             """Allocate the layer's recurrent pool from live shard dimensions and sequence capacity."""
-            from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
-
-            from isoexec.ops.gdn import build_state_pool as build_pool
+            utils: Any = import_module("vllm.model_executor.layers.fla.ops.utils")
+            FLA_CHUNK_SIZE = utils.FLA_CHUNK_SIZE
+            gdn: Any = import_module("isoexec.ops.gdn")
+            build_pool = gdn.build_state_pool
 
             if int(FLA_CHUNK_SIZE) != self.chunk_size:
                 raise BindingError(
@@ -123,7 +145,7 @@ def state_layer_cls():
                 type(cc).__name__,
                 self.chunk_size,
                 self.max_num_seqs,
-                int(cc.slot2row.numel()),
+                int(getattr(cc, "slot2row").numel()),
             )
             return cc
 
@@ -180,13 +202,13 @@ def realize_gdn_state(
     *,
     vllm_config,
     prefix: str,
-    live: GdnLive,
+    live: LiveGDN,
     projection: ProjectedGDNState,
     min_pages: bool,
 ):
     """Validate selected-implementation requirements and allocate one vLLM GDN state layer."""
-    from isoexec.ops.gdn import fla_chunk_size
     from isoexec.schema import torch_dtype
+    gdn: Any = import_module("isoexec.ops.gdn")
 
     local = projection.local
     live_geometry = {
@@ -211,7 +233,7 @@ def realize_gdn_state(
         prefix=prefix,
         live=live,
         projection=projection,
-        chunk_size=int(fla_chunk_size()),
+        chunk_size=int(gdn.fla_chunk_size()),
         min_pages=min_pages,
     )
 

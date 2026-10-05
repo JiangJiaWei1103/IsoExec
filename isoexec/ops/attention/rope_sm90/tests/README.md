@@ -23,13 +23,15 @@ Every equality claim compares integer bit views (`ops._testing.bitwise_equal`), 
 | Degenerate shapes | `::test_empty_and_declined_shapes` | T=0; declined shapes (rot % 4 == 2, qk d=100) run the recipe transcription |
 | Backward: rope grads | `test_backward_gpu.py::test_rope_grads_match_float64` | float64 autograd, 4 layouts, MRoPE on/off, bf16 / fp16 / fp32 |
 | Backward: qk grads for q, k, wq, wk | `::test_qk_norm_rope_grads_match_float64` | float64 autograd, zc/plain, bf16/fp32 weights, rot 0/partial/full |
+| Fused backward v2 repeatability | `test_dweight_determinism_gpu.py` | fixed operands/upstream, exact repeated output/gradient bits, strided views, empty/singleton/tail groups, dtype preservation, CUDA graph replay |
 | Backward connectivity | `::test_partial_requires_grad_and_unused_outputs`, `::test_grad_connectivity_through_views` | partial `requires_grad`, unused outputs, grads land only on the rotated view lanes |
 | fwd+bwd CUDA-graph capturable | `::test_fwd_bwd_capturable_in_cuda_graph` | captured autograd step replays with new inputs |
 | Loose agreement with TE fused rope | `::test_loose_agreement_with_transformer_engine_rope` | outputs and grads within 1e-2 relative, neox and interleaved |
 | Registry / flags / host tables | `test_contract_cpu.py` | impls on `rope.apply` / `norms.qk` (the fused kernel declared on both), flags classified, trainer and engine execution views equal with the flag on |
 | Model modules call the kernels | `test_integration_gpu.py` | `Attention` fused path == `qk_norm_rope` on its projections and is pack invariant; `LatentAttention` hands raw interleaved views; flag off keeps `eager` bindings |
 
-Backward makes no invariance claim; its tests are accuracy and connectivity only.
+Backward v2 fixes repeated local dWeight reduction; it makes no cross-batch-partition or TP-degree
+invariance claim. The separate float64 accuracy and connectivity gates remain in force.
 # rope/tests
 
 Claim -> test:

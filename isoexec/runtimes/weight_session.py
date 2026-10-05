@@ -1,0 +1,13 @@
+"""Native-owned weight lifecycle beneath canonical byte verification."""
+
+from typing import Protocol
+
+
+class NativeWeightUpdateSession(Protocol):
+    def validate(self, *, is_checkpoint_format: bool) -> None: ...
+    def start(self, *, is_checkpoint_format: bool) -> None: ...
+    def finish(self) -> None: ...
+    def abort(self) -> None: ...
+
+
+__all__ = ["NativeWeightUpdateSession"]

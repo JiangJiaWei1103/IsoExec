@@ -10,6 +10,7 @@ import dataclasses
 import pytest
 
 from isoexec.models.dialect import DialectError, UnknownHFKeyError
+from isoexec.schema import Attn, GDN
 from isoexec.models.qwen3_5_35b_a3b.component_config import Qwen35Config
 from isoexec.models.qwen3_6_27b.component_config import config
 from isoexec.models.qwen3_6_27b.component_config import config_from_hf
@@ -31,7 +32,8 @@ def test_this_folder_shares_the_family_importer_rather_than_agreeing_with_it():
 
 def test_the_named_gate_constant_is_a_signpost_and_not_a_second_source_of_truth():
     """The checkpoint importer remains authoritative for the output-gate function."""
-    assert OUT_GATE == HF_27B["text_config"]["output_gate_type"] == config().out_gate == "swish"
+    assert OUT_GATE == HF_27B["text_config"]["output_gate_type"] == "swish"
+    assert (config().out_gate, config().gdn_out_gate) == ("sigmoid", "silu")
 
 
 def test_the_committed_checkpoint_imports_to_the_geometry_the_incumbent_reads():
@@ -39,6 +41,7 @@ def test_the_committed_checkpoint_imports_to_the_geometry_the_incumbent_reads():
     cfg, incumbent_cfg = F.configs(F.real_hf())
     gdn_spec, mlp = incumbent_cfg.layers[0]
     attn_spec, _ = incumbent_cfg.layers[3]
+    assert isinstance(gdn_spec, GDN) and isinstance(attn_spec, Attn)
     assert cfg.model_id == incumbent_cfg.model_id == "qwen3_5/64x5120"
     assert cfg.hidden == incumbent_cfg.hidden
     assert (cfg.vocab, cfg.padded_vocab) == (incumbent_cfg.vocab, incumbent_cfg.padded_vocab)
@@ -50,7 +53,8 @@ def test_the_committed_checkpoint_imports_to_the_geometry_the_incumbent_reads():
         attn_spec.head_dim,
     )
     # the delta, read on both sides from the same bytes.
-    assert cfg.out_gate == attn_spec.out_gate == "swish"
+    assert cfg.out_gate == attn_spec.out_gate == "sigmoid"
+    assert cfg.gdn_out_gate == gdn_spec.output_activation == "silu"
     assert (cfg.rope_theta, cfg.partial_rotary) == (attn_spec.rope_theta, attn_spec.partial_rotary)
     assert (cfg.mrope_section, cfg.mrope_interleaved) == (attn_spec.mrope_section, attn_spec.mrope_interleaved)
     assert (cfg.key_heads, cfg.value_heads) == (gdn_spec.num_key_heads, gdn_spec.num_value_heads)
@@ -78,9 +82,9 @@ def test_the_27b_and_the_9b_differ_in_exactly_the_fields_a_reader_would_name():
         "heads",
         "value_heads",
         "layer_types",  # 64 rows against 32 -- the same 3:1 pattern, repeated longer
-        "out_gate",
     }
-    assert (small.out_gate, big.out_gate) == ("sigmoid", "swish")
+    assert (small.out_gate, big.out_gate) == ("sigmoid", "sigmoid")
+    assert small.gdn_out_gate == big.gdn_out_gate == "silu"
     assert small.layer_types[:4] == big.layer_types[:4]
 
 
@@ -88,25 +92,27 @@ def test_the_report_records_what_it_assumed_and_what_it_ignored():
     cfg, report = import_hf_report(F.real_hf())
     assert cfg.num_layers == 64
     assert report["architectures"] == ["Qwen3_5ForConditionalGeneration"]
-    assert report["padded_vocab"].startswith("round_up(vocab_size, 128)")
-    assert "mcore clone-of-last" in report["mtp.row"]
-    assert "ignored: capacity fact" in report["text_config.max_position_embeddings"]
+    padded, mtp, capacity = (report[key] for key in ("padded_vocab", "mtp.row", "text_config.max_position_embeddings"))
+    assert isinstance(padded, str) and isinstance(mtp, str) and isinstance(capacity, str)
+    assert padded.startswith("round_up(vocab_size, 128)")
+    assert "mcore clone-of-last" in mtp
+    assert "ignored: capacity fact" in capacity
     # Swish is explicit in this checkpoint, so the importer records no gate default.
-    # The 9B checkpoint instead records its omitted sigmoid gate as an assumed default.
+    # The 9B checkpoint records omitted GDN activation as the SiLU default.
     from isoexec.models.qwen3_5_9b.component_config import config as nine_b_config
     from isoexec.models.qwen3_5_9b.component_config import HF_9B
 
     assert "output_gate_type" not in report
     assert "text_config.output_gate_type" not in report
     _, nine_b_report = import_hf_report(HF_9B)
-    assert nine_b_report["text_config.output_gate_type"] == "sigmoid" == nine_b_config().out_gate
+    assert nine_b_report["text_config.output_gate_type"] == "silu" == nine_b_config().gdn_out_gate
 
 
 def test_the_output_gate_function_is_read_and_never_inferred():
     """Read the explicit gate function and record an importer default only when the key is absent."""
     without = copy.deepcopy(HF_27B)
     del without["text_config"]["output_gate_type"]
-    assert import_hf(without).out_gate == "sigmoid" != config().out_gate
+    assert import_hf(without).gdn_out_gate == config().gdn_out_gate == "silu"
     gelu = copy.deepcopy(HF_27B)
     gelu["text_config"]["output_gate_type"] = "gelu"
     with pytest.raises(DialectError, match="not representable"):

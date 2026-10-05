@@ -129,6 +129,7 @@ _GIVEUP_ATTR = "_ix_projpack_giveup"
 # Every module with a live packed buffer, so a sync boundary can refresh them all. WeakSet, so a
 # torn-down module drops out with no bookkeeping.
 _PACKED: "weakref.WeakSet" = weakref.WeakSet()
+_ATTACHED: "weakref.WeakSet" = weakref.WeakSet()
 
 VIOLATION_COUNT = 0
 ALLOC_COUNT = 0
@@ -167,7 +168,8 @@ class _PackedProj(torch.autograd.Function):
         return buf.view(buf.shape)
 
     @staticmethod
-    def backward(ctx, grad_out):  # noqa: D102
+    def backward(ctx, *grad_outputs):  # noqa: D102
+        (grad_out,) = grad_outputs
         off = ctx.offsets
         return (None, None, *(grad_out[off[i] : off[i + 1]] for i in range(len(off) - 1)))
 
@@ -422,7 +424,8 @@ def pack_site(mod, *, force: bool = False) -> torch.Tensor | None:
     prev = old.buf if old is not None else None
     buf = None
     if (
-        prev is not None
+        old is not None
+        and prev is not None
         and prev.shape == shape
         and prev.dtype is ref.dtype
         and prev.device == ref.device
@@ -540,9 +543,8 @@ def repack_if_synced(mod) -> torch.Tensor | None:
     return pack_site(mod, force=True)
 
 
-@_ps.on_sync_boundary
-def refresh_all_packed() -> int:
-    """Re-point every packed site's params into its fixed-address buffer, at a sync boundary.
+def _refresh_packed_sites(sites) -> int:
+    """Refresh the selected packed module objects without changing buffer addresses.
 
     The model's weight sync writes THROUGH the parameters (``dest.copy_``), so the buffer already
     holds the fresh bytes and this is a no-op verification. It exists for a sync that REPLACES a
@@ -551,31 +553,48 @@ def refresh_all_packed() -> int:
     buffer raises rather than swapping the pointer under a live graph.
     """
     n = 0
-    for mod in list(_PACKED):
+    for mod in sites:
         pk = _state(mod)
         if pk is None:
             continue
-        pre, pre_alloc = pk.buf.data_ptr(), ALLOC_COUNT
+        mod.__dict__["_ix_projpacked_at"] = _ps.SYNC_EPOCH
+        previous = pk.buf
+        if (previous is not pk.buf_obj or previous.data_ptr() != pk.buf_ptr
+                or previous.untyped_storage().nbytes() != pk.buf_bytes
+                or previous.dtype is not pk.dtype or not previous.is_contiguous()):
+            raise RuntimeError(f"[isoexec-proj-pack] GRAPH-UNSAFE eager refresh: the captured buffer "
+                               f"was replaced or changed on {pk.site}")
+        # Retain both objects across refresh so an address cannot be freed and
+        # reused by an unrelated allocation while we compare this owner's buffer.
+        previous_storage = previous.untyped_storage()
+        pre = _ps.buffer_signature(previous)
         buf = pack_site(mod, force=True)
         if buf is None:
             raise RuntimeError(
                 f"[isoexec-proj-pack] refresh refused for {pk.site}: projection parameters cannot "
                 "be rebound to the captured buffer at the weight-sync boundary"
             )
-        if buf.data_ptr() != pre:
-            raise RuntimeError(
-                f"[isoexec-proj-pack] GRAPH-UNSAFE eager refresh: the packed buffer MOVED "
-                f"({pre} -> {buf.data_ptr()}) on {pk.site}. A captured decode graph bakes this "
-                f"address; reallocating it under replay reads foreign memory."
-            )
-        if ALLOC_COUNT != pre_alloc:
+        if (buf is not previous or _ps.buffer_signature(buf) != pre
+                or buf.untyped_storage() is not previous_storage):
             raise RuntimeError(
                 f"[isoexec-proj-pack] GRAPH-UNSAFE eager refresh: the packed buffer was REALLOCATED "
-                f"(ALLOC_COUNT {pre_alloc} -> {ALLOC_COUNT}) on {pk.site} -- a member's shape / dtype "
-                f"/ device drifted across a sync."
+                f"or its address / layout changed on {pk.site}. A captured decode graph requires "
+                "the original buffer object, storage, shape, dtype, device and strides."
             )
         n += 1
     return n
+
+
+@_ps.on_sync_boundary
+def refresh_all_packed() -> int:
+    """Refresh every live packed site for legacy process-wide sync boundaries."""
+    return _refresh_packed_sites(list(_PACKED))
+
+
+@_ps.on_scoped_sync_boundary
+def refresh_packed_for(root: torch.nn.Module) -> int:
+    """Refresh packed sites owned by ``root`` and leave other models untouched."""
+    return _refresh_packed_sites(mod for mod in root.modules() if mod in _PACKED)
 
 
 def check_module(mod) -> tuple[bool, str]:
@@ -681,6 +700,26 @@ def _device_of(mod):
     return torch.device("cpu")
 
 
+@_ps.on_packing_prepare
+def prepare_packed_for(root: torch.nn.Module) -> None:
+    """Initialize only this owner's attached sites before native admission.
+
+    A host may have rebound previously packed parameters into DDP storage. Retire
+    our stale buffer without moving that host's parameters, retaining the normal
+    unfused fallback. Legacy first-forward packing remains lazy.
+    """
+    with torch.no_grad():
+        for mod in root.modules():
+            if mod not in _ATTACHED or mod.packed_proj is None:
+                continue
+            if _capturing(_device_of(mod)):
+                raise RuntimeError("Projection packing preparation must run outside CUDA graph capture")
+            if _weight_for(mod) is None and _state(mod) is not None:
+                mod.__dict__["_ix_projpacked_at"] = _ps.SYNC_EPOCH
+                if pack_site(mod, force=True) is None:
+                    _giveup(mod, "native admission found foreign or unsupported projection storage")
+
+
 def release_to_storage_owner(model) -> None:
     """Retire aliases before a sharding host takes exclusive parameter storage ownership.
 
@@ -692,6 +731,7 @@ def release_to_storage_owner(model) -> None:
         if hasattr(mod, "packed_proj") and hasattr(mod, "packed_proj_roles"):
             unpack(mod)
             mod.packed_proj = None
+            _ATTACHED.discard(mod)
 
 
 def attach(model) -> int:
@@ -722,6 +762,7 @@ def attach(model) -> int:
         if len(_roles(mod)) < 2:
             continue
         mod.packed_proj = lambda m=mod: _weight_for(m)
+        _ATTACHED.add(mod)
         mod.__dict__.pop(_GIVEUP_ATTR, None)
         n += 1
     return n
@@ -735,6 +776,8 @@ __all__ = [
     "packed_weight",
     "repack_if_synced",
     "refresh_all_packed",
+    "refresh_packed_for",
+    "prepare_packed_for",
     "stats",
     "unpack",
 ]

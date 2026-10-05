@@ -14,6 +14,7 @@ from torch import nn
 
 from isoexec.schema import Placement, ShardAxis, col, torch_dtype
 from isoexec.nn import _seams
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component, PlacementError
 
 #: Family policy, not an argument: the head is held bf16, tied or not.
@@ -43,6 +44,7 @@ class LMHead(Component):
         }
     )
     SLOTS = tuple(SLOT_OPS)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.HEAD)
 
     # All stages score individual tokens; the host reassembles CP results.
     CONTEXT_PARALLEL = "per token: every stage scores one row, and the cross-rank reassembly is the host's"
@@ -140,7 +142,15 @@ class LMHead(Component):
         return self.slots.head(hidden if replicated_tokens else self.slots.tp_copy(hidden), self.weight)
 
     def trim_to_vocab(self, logits: torch.Tensor) -> torch.Tensor:
-        """Drop the head's padding columns: a caller sees ``vocab`` columns, never ``padded_vocab``."""
+        """Trim global logits; preserve equal TP shards with padding masked to -inf."""
+        if self.placement is not None and self.placement.tp.size > 1 and logits.shape[-1] != self.padded_vocab:
+            # A trainer retains equally sized physical vocabulary shards. Padding
+            # must contribute neither probability mass nor parameter gradients.
+            width = self.padded_vocab // self.placement.tp.size
+            if logits.shape[-1] != width:
+                raise RuntimeError(f"{self.site}: head output is neither the global vocabulary nor its local shard")
+            columns = torch.arange(width, device=logits.device) + self.placement.tp.rank * width
+            return logits.masked_fill(columns >= self.vocab, float("-inf"))
         return logits if logits.shape[-1] == self.vocab else logits[..., : self.vocab]
 
     def forward(self, hidden: torch.Tensor, *, replicated_tokens: bool = False) -> torch.Tensor:

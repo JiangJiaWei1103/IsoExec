@@ -24,3 +24,50 @@ def test_worker_plugin_accepts_explicit_or_legacy_marker(monkeypatch, legacy, ex
     monkeypatch.setattr(vllm_patches, 'neutralize_vllm_nccl_channel_pin', lambda: None)
     vllm_plugin.register()
     assert calls == (['allocator', 'registered'] if expected else [])
+
+
+def test_worker_plugin_retries_failed_installation_without_publishing_readiness(monkeypatch):
+    from isoexec.ops.moe import param_storage
+    from isoexec.runtimes.vllm import vllm_patches
+
+    monkeypatch.setenv('ISOEXEC', '0')
+    monkeypatch.setenv('VLLM_ISOEXEC_REGISTERED', '1')
+    monkeypatch.setattr(vllm_plugin, '_installed', False)
+    monkeypatch.setattr(param_storage, 'set_buffer_allocator', lambda fn: None)
+    monkeypatch.setattr(vllm_patches, 'neutralize_vllm_nccl_channel_pin', lambda: None)
+    attempts = []
+
+    def install():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError('worker installation failed')
+
+    monkeypatch.setattr(registration, 'register_plugin', install)
+    with pytest.raises(RuntimeError, match='worker installation failed'):
+        vllm_plugin.register()
+    assert not vllm_plugin._installed
+    vllm_plugin.register()
+    assert vllm_plugin._installed and attempts == [1, 1]
+    vllm_plugin.register()
+    assert attempts == [1, 1]
+
+
+def test_fresh_worker_plugin_uses_resolved_environment_without_driver_or_legacy_registration(monkeypatch):
+    from isoexec.ops.moe import param_storage
+    from isoexec.runtimes.environment import resolved_environment
+    from isoexec.runtimes.vllm import vllm_patches
+
+    monkeypatch.setenv('ISOEXEC', '0')
+    monkeypatch.delenv('VLLM_ISOEXEC_REGISTERED', raising=False)
+    environment = resolved_environment('mounted/checkpoint')
+    assert environment['VLLM_PLUGINS'] == 'isoexec'
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv('ISOEXEC', '0')
+    calls = []
+    monkeypatch.setattr(vllm_plugin, '_installed', False)
+    monkeypatch.setattr(registration, 'register_plugin', lambda: calls.append('registered'))
+    monkeypatch.setattr(param_storage, 'set_buffer_allocator', lambda fn: calls.append('allocator'))
+    monkeypatch.setattr(vllm_patches, 'neutralize_vllm_nccl_channel_pin', lambda: None)
+    vllm_plugin.register()
+    assert calls == ['allocator', 'registered'] and vllm_plugin._installed

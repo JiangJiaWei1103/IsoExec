@@ -163,7 +163,8 @@ std::vector<at::Tensor> rope_apply(const at::Tensor &q_in,
   };
   if (!ok(q_in) || (has_k && !ok(*k_in)) || !table_ok(table, q_in) ||
       !positions_ok(positions, q_in) || rot <= 0 || rot % 4 ||
-      rot > q_in.size(2) || q_in.size(0) >= (int64_t(1) << 31))
+      rot > q_in.size(2) || q_in.size(0) >= (int64_t(1) << 31) ||
+      !mrope_mask_extent_ok(rot, m1, m2, positions.dim()))
     return {};
   if (inplace && (in_interleaved != out_interleaved || !pair_aligned(q_in) ||
                   (has_k && !pair_aligned(*k_in))))

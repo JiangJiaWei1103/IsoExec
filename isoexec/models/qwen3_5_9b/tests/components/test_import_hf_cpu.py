@@ -9,6 +9,7 @@ import copy
 import pytest
 
 from isoexec.models.dialect import DialectError, UnknownHFKeyError
+from isoexec.schema import Attn, GDN
 from isoexec.models.qwen3_5_35b_a3b.component_config import Qwen35Config
 from isoexec.models.qwen3_5_9b.component_config import config
 from isoexec.models.qwen3_5_9b.component_config import config_from_hf
@@ -34,6 +35,7 @@ def test_the_committed_checkpoint_imports_to_the_geometry_the_incumbent_reads():
     cfg, incumbent_cfg = F.configs(F.real_hf())
     gdn_spec, mlp = incumbent_cfg.layers[0]
     attn_spec, _ = incumbent_cfg.layers[3]
+    assert isinstance(gdn_spec, GDN) and isinstance(attn_spec, Attn)
     assert cfg.model_id == incumbent_cfg.model_id == "qwen3_5/32x4096"
     assert cfg.hidden == incumbent_cfg.hidden
     assert (cfg.vocab, cfg.padded_vocab) == (incumbent_cfg.vocab, incumbent_cfg.padded_vocab)
@@ -68,9 +70,11 @@ def test_the_dense_arm_is_reached_because_the_checkpoint_says_dense():
     cfg, report = import_hf_report(F.real_hf())
     assert cfg.model_id.startswith("qwen3_5/")
     assert report["architectures"] == ["Qwen3_5ForConditionalGeneration"]
-    assert report["padded_vocab"].startswith("round_up(vocab_size, 128)")
-    assert "mcore clone-of-last" in report["mtp.row"]
-    assert report["text_config.output_gate_type"] == "sigmoid"
+    padded, mtp = report["padded_vocab"], report["mtp.row"]
+    assert isinstance(padded, str) and isinstance(mtp, str)
+    assert padded.startswith("round_up(vocab_size, 128)")
+    assert "mcore clone-of-last" in mtp
+    assert report["text_config.output_gate_type"] == "silu"
 
     claims_mixture = copy.deepcopy(HF_9B)
     claims_mixture["model_type"] = claims_mixture["text_config"]["model_type"] = "qwen3_5_moe"
@@ -85,7 +89,7 @@ def test_the_output_gate_function_is_read_and_never_inferred():
     assert import_hf(HF_9B).out_gate == "sigmoid"
     swish = copy.deepcopy(HF_9B)
     swish["text_config"]["output_gate_type"] = "swish"
-    assert import_hf(swish).out_gate == "swish"
+    assert (import_hf(swish).out_gate, import_hf(swish).gdn_out_gate) == ("sigmoid", "silu")
     gelu = copy.deepcopy(HF_9B)
     gelu["text_config"]["output_gate_type"] = "gelu"
     with pytest.raises(DialectError, match="not representable"):

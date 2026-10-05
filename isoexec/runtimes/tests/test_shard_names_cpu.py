@@ -4,11 +4,13 @@ with itself.
 """
 
 import dataclasses
+from typing import TypedDict, cast
 
 import pytest
 import torch
 
 from isoexec.tests.incumbent import build_unified_model
+from isoexec.tests.incumbent import Attention, Block, GDN, MoE, Stack
 from isoexec.tests.incumbent.bindings import (
     OpBinding,
     OpTable,
@@ -38,6 +40,50 @@ from isoexec.sync import weights as S
 from isoexec.tests.incumbent import shard as incumbent_shard
 
 GROUP = object()  # a handle sentinel: shard() never creates groups and the CPU tests never run a collective
+
+
+class _ShardReport(TypedDict):
+    rebound: bool
+    unloaded_mtp_zero_filled: int
+    kv_gather_rows: list[str]
+    expert_ranges: dict[str, list[int]]
+    placement: dict[str, int]
+
+
+def _report(model: Stack) -> _ShardReport:
+    value = getattr(model, "shard_report")
+    assert isinstance(value, dict)
+    return cast(_ShardReport, value)
+
+
+def _plan(model: Stack) -> dict[str, P.LocalSpec]:
+    value = getattr(model, "shard_plan")
+    assert isinstance(value, dict) and all(isinstance(spec, P.LocalSpec) for spec in value.values())
+    return cast(dict[str, P.LocalSpec], value)
+
+
+def _layers(model: Stack) -> list[Block]:
+    values = list(model.lm.layers)
+    assert all(isinstance(value, Block) for value in values)
+    return cast(list[Block], values)
+
+
+def _attention(model: Stack, index: int) -> Attention:
+    value = _layers(model)[index].mixer
+    assert isinstance(value, Attention)
+    return value
+
+
+def _gdn(model: Stack, index: int) -> GDN:
+    value = _layers(model)[index].mixer
+    assert isinstance(value, GDN)
+    return value
+
+
+def _moe(model: Stack, index: int) -> MoE:
+    value = _layers(model)[index].mlp
+    assert isinstance(value, MoE)
+    return value
 
 
 def _table() -> OpTable:
@@ -213,9 +259,9 @@ def test_tp1_shard_is_a_plain_whole_tensor_load_bitwise(tiny):
             a[n].view(torch.int16 if a[n].dtype == torch.bfloat16 else torch.int32),
             b[n].view(torch.int16 if b[n].dtype == torch.bfloat16 else torch.int32),
         ), n
-    assert m.shard_report["rebound"] is False and m.shard_report["unloaded_mtp_zero_filled"] > 0
+    assert _report(m)["rebound"] is False and _report(m)["unloaded_mtp_zero_filled"] > 0
     # the reference table binds the row-parallel region too, and the TP=1 model runs it
-    assert m.lm.layers[3].mixer.row_parallel is m.ops[ROW_PARALLEL].fn
+    assert _attention(m, 3).row_parallel is m.ops[ROW_PARALLEL].fn
 
 
 @pytest.mark.parametrize("tp", [2, 4])
@@ -227,25 +273,28 @@ def test_tp_shards_keep_names_divide_shapes_and_assemble_bitwise(tiny, tp):
     shards = {n: [dict(m.named_parameters())[n].detach() for m in models] for n in table}
     for m in models:
         assert set(dict(m.named_parameters())) == set(table)
-        assert m.shard_report["rebound"] is True
+        assert _report(m)["rebound"] is True
     m0 = models[0]
-    plan = m0.shard_plan
+    plan = _plan(m0)
     # attention (layer 3): 4 q heads, 2 kv heads (replicate at tp=4); GDN (layer 0): hk=4, hv=8
-    attn, gdn = m0.lm.layers[3].mixer, m0.lm.layers[0].mixer
+    attn, gdn = _attention(m0, 3), _gdn(m0, 0)
     assert (attn.num_q_heads, attn.num_kv_heads) == (4 // tp, max(1, 2 // tp))
     assert (gdn.hk, gdn.hv, gdn.key_dim, gdn.value_dim) == (4 // tp, 8 // tp, 4 // tp * 32, 8 // tp * 32)
-    assert tuple(attn.k.shape) == (max(1, 2 // tp) * 64, 256) and tuple(attn.q.shape) == (4 // tp * 64, 256)
-    assert tuple(attn.o.shape) == (256, 4 // tp * 64) and plan["lm.layers.3.mixer.o"].dim == 1
+    assert tuple(attn.get_parameter("k").shape) == (max(1, 2 // tp) * 64, 256) and tuple(attn.get_parameter("q").shape) == (4 // tp * 64, 256)
+    assert tuple(attn.get_parameter("o").shape) == (256, 4 // tp * 64) and plan["lm.layers.3.mixer.o"].dim == 1
     assert (
-        tuple(gdn.conv_w.shape) == ((2 * 128 + 256) // tp, 1, 4)
+        tuple(gdn.get_parameter("conv_w").shape) == ((2 * 128 + 256) // tp, 1, 4)
         and plan["lm.layers.0.mixer.conv_w"].segments is not None
     )
-    assert tuple(gdn.A_log.shape) == (8 // tp,)
+    assert tuple(gdn.get_parameter("A_log").shape) == (8 // tp,)
+    assert m0.lm.head is not None
     assert tuple(m0.lm.embed.weight.shape) == (2048 // tp, 256) and tuple(m0.lm.head.weight.shape) == (2048 // tp, 256)
-    assert tuple(m0.lm.layers[0].mlp.router.weight.shape) == (8, 256)  # replicated
-    assert tuple(m0.lm.layers[0].mlp.experts[0].gate.shape) == (128 // tp, 256)  # ETP == TP: fc1 colwise
-    assert tuple(m0.lm.layers[0].mlp.experts[0].down.shape) == (256, 128 // tp)  # fc2 rowwise
-    assert tuple(m0.lm.layers[0].mlp.shared.down.shape) == (256, 128 // tp)
+    moe = _moe(m0, 0)
+    assert moe.shared is not None
+    assert tuple(moe.router.weight.shape) == (8, 256)  # replicated
+    assert tuple(moe.experts[0].get_parameter("gate").shape) == (128 // tp, 256)  # ETP == TP: fc1 colwise
+    assert tuple(moe.experts[0].get_parameter("down").shape) == (256, 128 // tp)  # fc2 rowwise
+    assert tuple(moe.shared.down.shape) == (256, 128 // tp)
     # collectives installed
     assert attn.row_parallel is m0.ops[ROW_PARALLEL].fn and gdn.row_parallel is m0.ops[ROW_PARALLEL].fn
     assert attn.mm is m0.ops[MM].fn and m0.ops[ROW_PARALLEL].impl_id == "pik_tree"
@@ -280,17 +329,17 @@ def test_trainer_splits_below_units_instead_of_replicating(tiny, tp):
     """
     cfg, hf, host = tiny
     models = [incumbent_shard.shard(_meta(cfg), _placement(tp, r, side="trainer"), device="cpu", weights=hf) for r in range(tp)]
-    plan = models[0].shard_plan
+    plan = _plan(models[0])
     ref = _params(host)
     k = "lm.layers.3.mixer.k"
     spec = plan[k]
     assert spec.policy == ("split" if tp > 2 else None)
     # the k/v parameter is the ordinary grid: 128 rows over tp ranks, disjoint on every rank
-    assert tuple(models[0].lm.layers[3].mixer.k.shape) == (128 // tp, 256)
+    assert tuple(_attention(models[0], 3).get_parameter("k").shape) == (128 // tp, 256)
     for r in range(1, tp):
         assert not torch.equal(dict(models[r].named_parameters())[k], dict(models[0].named_parameters())[k])
     # the activation count is still whole heads
-    assert models[0].lm.layers[3].mixer.num_kv_heads == max(1, 2 // tp)
+    assert _attention(models[0], 3).num_kv_heads == max(1, 2 // tp)
     # the blocks the ranks sharing head 0 hold concatenate to the head's rows of the full tensor
     step = max(1, tp // 2)
     got = torch.cat([dict(models[r].named_parameters())[k] for r in range(step)], dim=0)
@@ -298,10 +347,11 @@ def test_trainer_splits_below_units_instead_of_replicating(tiny, tp):
     # and no parameter anywhere is planned as REPLICATE on a trainer -- shard_meta asserts it too
     assert not [n for n, s in plan.items() if s.policy == "replicate"]
     # kv_gather is installed exactly on the rows that need it
-    rows = models[0].shard_report.get("kv_gather_rows", [])
+    rows = _report(models[0]).get("kv_gather_rows", [])
     assert bool(rows) == (tp > 2)
-    for layer in models[0].lm.layers:
+    for layer in _layers(models[0]):
         if hasattr(layer.mixer, "kv_gather"):
+            assert isinstance(layer.mixer, Attention)
             has = layer.mixer.kv_gather is not identity
             assert has == (layer.ns in rows)
 
@@ -390,6 +440,8 @@ def test_tiedecl_owner_emits_once_and_aliases_refuse(tiny):
     cfg, hf, host = tiny
     m = incumbent_shard.shard(_meta(cfg), _trivial(), device="cpu", weights=hf)
     m.cfg = dataclasses.replace(cfg, tied_head=True)
+    assert m.lm.head is not None
+    m.lm.head.weight = m.lm.embed.weight  # The declaration must describe actual tied storage.
     names = [n for n, _ in S.extract_weights(m, dst_placement_spec=PlacementSpec(1, 1, 1, 8, side="engine", etp=1))]
     assert "lm.embed.weight" in names and "lm.head.weight" not in names and len(names) == len(set(names))
     with pytest.raises(P.ShardError, match="tied alias"):
@@ -397,6 +449,9 @@ def test_tiedecl_owner_emits_once_and_aliases_refuse(tiny):
     # strict load does not demand the alias
     stream = [(n, t) for n, t in m.named_parameters() if n != "lm.head.weight"]
     assert "lm.head.weight" not in S.load_weights(m, [(n, t.detach()) for n, t in stream])
+    m.lm.head.weight = torch.nn.Parameter(m.lm.embed.weight.detach().clone())
+    with pytest.raises(P.ShardError, match="local tied aliases do not share"):
+        S.load_weights(m, [(n, t.detach()) for n, t in stream])
 
 
 def test_refusals(tiny):
@@ -443,14 +498,14 @@ def test_expert_parallel_plan_and_weights(tiny):
         for r in range(ep):
             m = incumbent_shard.shard(_meta(cfg), _placement(1, 0, ep=ep, dp=ep, ep_rank=r), device="cpu", weights=hf)
             lo, hi = n_exp * r // ep, n_exp * (r + 1) // ep
-            assert m.shard_report["expert_ranges"][ns0] == [lo, hi]
-            for layer in m.lm.layers:
-                if hasattr(layer.mlp, "ep_range") and layer.mlp.ep_range is not None:
+            assert _report(m)["expert_ranges"][ns0] == [lo, hi]
+            for layer in _layers(m):
+                if isinstance(layer.mlp, MoE) and layer.mlp.ep_range is not None:
                     assert layer.mlp.ep_range == (lo, hi)
                     assert layer.mlp.gate_up_view().shape[0] == hi - lo
                     assert layer.mlp.down_view().shape[0] == hi - lo
             live = dict(m.named_parameters())
-            for name, spec in m.shard_plan.items():
+            for name, spec in _plan(m).items():
                 eid = P._expert_id(name)
                 if eid is None:
                     assert name in live, name
@@ -464,7 +519,7 @@ def test_expert_parallel_plan_and_weights(tiny):
                     # the plan still carries the row (the sync reads it); the module does not
                     assert not spec.ep_local, name
                     assert name not in live, f"{name} is still registered at ep={ep} rank={r}"
-            assert m.shard_report["placement"]["ep"] == ep
+            assert _report(m)["placement"]["ep"] == ep
             assert m.ops["moe.expert_mlp"].pins["ep"] == ep
             assert m.ops["moe.expert_mlp"].pins["combine_wire_dtype"] == "fp32"
     assert held_seen == set(range(n_exp))  # the EP=2 ranks partition the experts exactly
@@ -481,7 +536,7 @@ def test_expert_parallel_sync_is_ep_local(tiny):
     loaded = S.load_weights(dst, sent.items())
     assert loaded == set(sent)
     for n, p in dst.named_parameters():
-        if dst.shard_plan[n].ep_local:
+        if _plan(dst)[n].ep_local:
             assert torch.equal(p, dict(src.named_parameters())[n]), n
 
 

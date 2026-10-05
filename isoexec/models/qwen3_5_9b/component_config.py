@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from isoexec.models.qwen3_5_35b_a3b.component_config import Qwen35Config, import_hf
+from isoexec.models.common.qwen3_5_config import Qwen35Config, import_hf
 
 #: The model id this folder publishes. ``import_hf`` builds the config's own id from the
 #: checkpoint's ``model_type`` and geometry (``qwen3_5/32x4096``), which is what the fleet's

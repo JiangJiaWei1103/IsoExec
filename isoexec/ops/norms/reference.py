@@ -4,6 +4,8 @@ RMS reads gamma directly and zero-centered RMS reads gamma-1 then applies 1+w; u
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,17 +35,27 @@ def ref_qk_norm_zero_centered(x: torch.Tensor, w: torch.Tensor, eps: float) -> t
     return ref_rms_zero_centered(x, w, eps)
 
 
-def ref_gated_out_zero_centered(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+def ref_gated_out_zero_centered(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float,
+                              *, activation: str = "silu") -> torch.Tensor:
     """``rms(x) * (1 + w) * silu(z)`` per value head -> [T, hv*dv] in x's dtype."""
     y = _rms(x, eps) * (1.0 + w.to(torch.float32))
-    y = y * F.silu(z.to(torch.float32))
+    y = y * _gate(z, activation)
     return y.to(x.dtype).reshape(x.shape[0], -1)
 
 
-def ref_gated_out(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+def ref_gated_out(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float,
+                  *, activation: str = "silu") -> torch.Tensor:
     y = _rms(x, eps) * w.to(torch.float32)
-    y = y * F.silu(z.to(torch.float32))
+    y = y * _gate(z, activation)
     return y.to(x.dtype).reshape(x.shape[0], -1)
+
+
+def _gate(z: torch.Tensor, activation: str) -> torch.Tensor:
+    if activation == "silu":
+        return F.silu(z.to(torch.float32))
+    if activation == "sigmoid":
+        return torch.sigmoid(z.to(torch.float32))
+    raise ValueError(f"norms.gated_out: unsupported activation {activation!r}")
 
 
 # One plain-gamma RMS callable and identity shared across its operation sites.
@@ -148,7 +160,17 @@ def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
                 f"{convention!r} (on offer: {tuple(variants)})"
             )
         chosen[op] = convention
-    return {op: NORM_CONVENTIONS[op][convention] for op, convention in chosen.items()}
+    result = {op: NORM_CONVENTIONS[op][convention] for op, convention in chosen.items()}
+    activation = (plan.selectors or {}).get("norms.gated_out", {}).get("activation", "silu")
+    if activation not in ("silu", "sigmoid"):
+        raise ValueError(f"norms.gated_out: unsupported activation {activation!r}")
+    if activation != "silu":
+        bound = result["norms.gated_out"]
+        result["norms.gated_out"] = replace(
+            bound, impl=f"{bound.impl}_{activation}", fn=partial(bound.fn, activation=activation),
+            inputs={**bound.inputs, "activation": activation},
+        )
+    return result
 
 
 __all__ = [

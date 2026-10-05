@@ -45,6 +45,7 @@ from isoexec.schema.params import (
     LogicalTensor,
     PackingRecipe,
     ShardAxis,
+    TensorPlanMetadata,
     StateSpec,
     TieDecl,
     col,
@@ -98,6 +99,7 @@ __all__ = [
     # params
     "SHARD_KINDS",
     "ShardAxis",
+    "TensorPlanMetadata",
     "col",
     "row",
     "replicated",

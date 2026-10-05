@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Callable, Iterable, Iterator
+from dataclasses import replace
 
 import torch
 
@@ -28,6 +29,31 @@ from isoexec.sync.native_weight_sync import (
     tie_owner,
 )
 
+
+def canonical_parameters(model, *, parameters: Iterable[tuple[str, torch.Tensor]] | None = None) -> dict[str, torch.Tensor]:
+    """Live held storage keyed by declared owners, including local PP replicas."""
+    ties = ties_for(model.cfg)
+    result = {}
+    for name, parameter in model.named_parameters() if parameters is None else parameters:
+        owner = tie_owner(name, ties) or name
+        if owner in result and result[owner] is not parameter:
+            raise ShardError(f"{owner}: local tied aliases do not share one Parameter")
+        result[owner] = parameter
+    return result
+
+
+def canonical_local_plan(model) -> dict[str, LocalSpec]:
+    ties = ties_for(model.cfg)
+    result = {}
+    for name, spec in model.shard_plan.items():
+        owner = tie_owner(name, ties) or name
+        if owner != name:
+            spec = replace(spec, name=owner)
+        if owner in result and result[owner] != spec:
+            raise ShardError(f"{owner}: tied local aliases have different shard geometry")
+        result[owner] = spec
+    return result
+
 # Include only declared synchronization buffers, such as router expert bias.
 DECLARED_SYNCED_BUFFERS: tuple[str, ...] = ("mlp.router.expert_bias",)
 
@@ -47,6 +73,7 @@ def gather_full(local: torch.Tensor, spec: LocalSpec, group) -> torch.Tensor:
         raise ShardError(f"{spec.name}: group world {world} != the shard's tp {spec.tp}")
     local = local.contiguous()
     if spec.segments is None and not units_replicate(spec.tp, spec.units, spec.policy or "replicate"):
+        assert spec.dim is not None
         return _gather_tp_to_full(local, spec.dim, spec.stride, group)
     shards = [torch.empty_like(local) for _ in range(world)]
     dist.all_gather(shards, local, group=group)
@@ -100,7 +127,9 @@ class CrossEPGather:
             # Exchange destination shard requirements once across the EP group.
             peers: list[object] = [None] * self.ep
             dist.all_gather_object(peers, int(dst_rank), group=self.group)
-            self._peer_dst_ranks = [int(r) for r in peers]
+            if any(type(rank) is not int for rank in peers):
+                raise ShardError("Expert destination requirements must be integer ranks")
+            self._peer_dst_ranks = [rank for rank in peers if isinstance(rank, int)]
 
     # the two entry points
 
@@ -320,9 +349,14 @@ def extract_weights(
             if not emits_under_ties(name, ties):
                 continue
             s, d = plan[name], dst_plan[name]
-            p = parameter_provider(name) if parameter_provider is not None else params.get(name)
+            if parameter_provider is not None:
+                p = parameter_provider(name)
+            else:
+                assert params is not None
+                p = params.get(name)
             group = _expert_group(name) if ep_gather is not None else None
             if group is not None:
+                assert ep_gather is not None
                 # Every peer participates, including owners that discard this expert. Retirement
                 # follows the global expert id; no owner can advance to IPC halfway through a role.
                 shard = ep_gather.emit(*group, d)
@@ -398,7 +432,7 @@ def local_weights(
     model, weights: Iterable[tuple[str, torch.Tensor]], *, buffers=None
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Slice a full logical stream for this rank, without a gather or full-model copy."""
-    plan = model.shard_plan
+    plan = canonical_local_plan(model)
     ties = ties_for(model.cfg)
     buffers = dict(model.named_buffers()) if buffers is None else buffers
     seen = set()
@@ -432,7 +466,7 @@ def load_weights(model, weights: Iterable[tuple[str, torch.Tensor]], *, strict: 
     plan = getattr(model, "shard_plan", None)
     if plan is None:
         raise ShardError("load_weights needs a model that went through shard()")
-    params = dict(model.named_parameters())
+    params = canonical_parameters(model)
     buffers = {n: b for n, b in model.named_buffers() if b is not None}
     ties = ties_for(model.cfg)
     loaded: set[str] = set()
@@ -453,7 +487,7 @@ def load_weights(model, weights: Iterable[tuple[str, torch.Tensor]], *, strict: 
                 )
             dest.copy_(t)
             loaded.add(name)
-    held = {n for n, s in plan.items() if s.ep_local and emits_under_ties(n, ties)}
+    held = {n for n, s in canonical_local_plan(model).items() if s.ep_local}
     missing = sorted(held - loaded)
     if strict and missing:
         raise ShardError(f"[isoexec-sync] {len(missing)} held parameters not synced, e.g. {missing[:3]}")
@@ -470,4 +504,6 @@ __all__ = [
     "resharded_metadata",
     "local_weights",
     "load_weights",
+    "canonical_parameters",
+    "canonical_local_plan",
 ]

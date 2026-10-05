@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from isoexec.schema import Placement, SequenceContext
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component
 from isoexec.nn.norm import RMSNorm
 
@@ -29,6 +30,7 @@ class DecoderBlock(Component):
         {"residual_attn": "residual.add.attn", "residual_mlp": "residual.add.mlp"}
     )
     SLOTS = tuple(SLOT_OPS)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER)
 
     # Residual joins operate per token; each child independently declares its CP support.
     CONTEXT_PARALLEL = "per token: the residual joins are pointwise; each child states its own form"

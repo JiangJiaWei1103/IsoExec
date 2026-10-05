@@ -1,9 +1,11 @@
-"""Check the first completed live step, outside graph capture and profiling."""
+"""Gate every native execution and check the first completed live step."""
 
 from functools import wraps
+from importlib import import_module
 
 from isoexec.checks import Refusal
 from isoexec.checks.handshake import check_engagement
+from isoexec.runtimes.host_protocol import ExecutionReadyHost
 
 
 def _check_once(runner, boundary: str) -> None:
@@ -26,7 +28,7 @@ def after_sampling(sample_tokens):
             _check_once(runner, "sampling")
         return result
 
-    checked._isoexec_engagement = True
+    setattr(checked, "_isoexec_engagement", True)
     return checked
 
 
@@ -35,18 +37,24 @@ def after_stage_forward(execute_model, stage_output):
 
     @wraps(execute_model)
     def checked(runner, *args, **kwargs):
+        # CUDA graph replay bypasses Python stage entrypoints. The native runner
+        # must therefore check its owner before entering either replay or eager
+        # execution, including models whose engagement check already succeeded.
+        model = runner.get_model()
+        if isinstance(model, ExecutionReadyHost):
+            model.require_execution_ready()
         result = execute_model(runner, *args, **kwargs)
         if isinstance(result, stage_output):
             _check_once(runner, "pipeline stage forward")
         return result
 
-    checked._isoexec_engagement = True
+    setattr(checked, "_isoexec_engagement", True)
     return checked
 
 
 def install() -> None:
-    from vllm.sequence import IntermediateTensors
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    IntermediateTensors = import_module("vllm.sequence").IntermediateTensors
+    GPUModelRunner = import_module("vllm.v1.worker.gpu_model_runner").GPUModelRunner
 
     original = GPUModelRunner.sample_tokens
     if not getattr(original, "_isoexec_engagement", False):

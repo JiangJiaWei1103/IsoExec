@@ -1,6 +1,7 @@
 """Resolved deployment configuration shared by framework adapters."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 @dataclass
 class IsoExecConfig:
@@ -42,6 +43,8 @@ class IsoExecConfig:
     """Engine context limit; zero preserves the inference engine's configured limit."""
     max_num_batched_tokens: int = 0
     """Engine token budget; zero preserves the inference engine's configured budget."""
+    trainer_capture_max_tokens: int = 0
+    """Resolved upper bound on padded packed trainer tokens; V2 native builds require a positive bound."""
 
     model_revision: str | None = None
     """Checkpoint revision the TOKENIZER is loaded at (``skyrl/train/entrypoints/main_base.py``
@@ -59,14 +62,21 @@ class IsoExecConfig:
     not text. The field exists because the integration reads it; answering ``None`` explicitly is
     what makes the decline visible instead of an ``AttributeError``."""
 
+    tokenizer_path: str | None = None
+    """V2 configuration/tokenizer directory when weights select a local file."""
+
     precision: str = "bf16_cublaslt"
     """Published precision variant; compared across hosts in the execution digest."""
 
-    def resolved_scoring(self, enable_isoexec: bool) -> str:
+    def resolved_scoring(self, enable_isoexec: bool) -> Literal["contracted", "framework_owned"]:
         """``scoring`` with ``auto`` resolved against which model was actually built."""
         if self.scoring == "auto":
             return "contracted" if enable_isoexec else "framework_owned"
-        return self.scoring
+        if self.scoring == "contracted":
+            return "contracted"
+        if self.scoring == "framework_owned":
+            return "framework_owned"
+        raise ValueError(f"Unsupported scoring owner: {self.scoring!r}")
 
     def policy(self, enable_isoexec: bool):
         """The :class:`~isoexec.checks.logprob.LogprobPolicy` this deployment declares."""

@@ -1,6 +1,7 @@
 """CPU tests for vLLM configuration compatibility and execution-mode resolution."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -50,7 +51,7 @@ CFG_ATTENTION_ONLY = _cfg(gdn=False, moe=False)
 CFG_HYBRID_MOE = _cfg(gdn=True, moe=True)
 
 
-def _vc(cudagraph_mode="NONE", **over):
+def _vc(cudagraph_mode: Any = "NONE", **over: Any):
     model_config = SimpleNamespace(
         model="/nonexistent/tiny",
         dtype=torch.bfloat16,
@@ -100,7 +101,9 @@ def _spec(method="eagle", num_speculative_tokens=3):
 
 
 def _rc(**over):
-    base = dict(
+    # Controlled heterogeneous constructor patches, including invalid values
+    # used by the refusal tests; the actual RunConfig result stays typed.
+    base: dict[str, Any] = dict(
         profile_variant=PROFILE_VARIANT,
         precision_variant="bf16_cublaslt",
         host=HOST,
@@ -296,7 +299,7 @@ def _cfg_rows(n: int, *, tied: bool = False) -> ModelConfig:
     return ModelConfig(model_id="tiny", hidden=32, vocab=128, padded_vocab=128, tied_head=tied, layers=(row,) * n)
 
 
-def _pp(pp: int, *, tp: int = 1, world: int | None = None, **over):
+def _pp(pp: int, *, tp: Any = 1, world: Any = None, **over: Any):
     return _vc(
         **{
             "parallel_config.pipeline_parallel_size": pp,
@@ -314,7 +317,10 @@ def test_engine_pipeline_parallel_is_admitted_as_a_stage_partition():
 
 def test_engine_pipeline_parallel_refuses_what_a_stage_cut_cannot_express():
     tied = install_refusals(_pp(2), _rc(), _cfg_rows(4, tied=True))
-    assert any("A40" in r and "tied" in r for r in tied), tied
+    # A declared tie is now admitted: the real component checkpoint loader and
+    # canonical receiver allocate/load/write the terminal alias (separate CPU
+    # data-path proof lives in test_execution_profile_cpu.py).
+    assert tied == []
     too_many = install_refusals(_pp(3), _rc(), _cfg_rows(2))
     assert any("exceeds the model's 2 decoder rows" in r for r in too_many), too_many
     unknown_rows = install_refusals(_pp(2), _rc())  # cfg omitted: the stages cannot be planned
@@ -536,7 +542,6 @@ def test_data_parallel_over_moe_is_admitted_only_with_this_hosts_expert_parallel
     "over, rc, needle",
     [
         ({"parallel_config.data_parallel_size": 1}, (2, 1, 1), "must equal data_parallel_size x tensor_parallel_size"),
-        ({"parallel_config.pipeline_parallel_size": 2, "parallel_config.world_size": 2}, (2, 2, 1), "under pipeline stages"),
         ({"vc.speculative_config": SimpleNamespace(method="eagle", num_speculative_tokens=3)}, (2, 2, 1), "speculative decoding has no gate"),
         ({"cache_config.enable_prefix_caching": True}, (2, 2, 1), "qualified without prefix caching"),
     ],
@@ -544,6 +549,21 @@ def test_data_parallel_over_moe_is_admitted_only_with_this_hosts_expert_parallel
 def test_owned_engine_expert_parallelism_refuses_what_it_has_no_gate_for(over, rc, needle):
     reasons = install_refusals(_ep_vc(**over), _ep_rc(*rc), _moe_only_cfg())
     assert any(needle in r for r in reasons), (needle, reasons)
+
+
+def test_owned_engine_expert_parallelism_allows_independent_pipeline_stages_in_eager():
+    from dataclasses import replace
+
+    cfg = _moe_only_cfg()
+    assert cfg.layers is not None
+    cfg = replace(cfg, layers=cfg.layers * 2)
+    engine = _ep_vc(**{"parallel_config.tensor_parallel_size": 2,
+                       "parallel_config.pipeline_parallel_size": 2,
+                       "parallel_config.world_size": 4,
+                       "vc.additional_config": {"isoexec": {"engine_ep": 4}}})
+    # Configuration admission only; real CPU collectives/adjoints are covered
+    # separately and actual GPU kernel qualification remains required.
+    assert install_refusals(engine, _ep_rc(4, 2, 2), cfg) == []
 
 
 def test_owned_engine_expert_parallelism_admits_vllms_default_chunked_prefill():
@@ -562,10 +582,13 @@ def test_the_live_ep_group_must_be_dp_major_tp_minor():
     check = wrapper_module.engine_ep_rank_refusal
     assert check(2, 2, 1, dp_rank=1, tp_rank=0, ep_world=2, ep_rank=1) is None
     assert check(4, 2, 2, dp_rank=1, tp_rank=1, ep_world=4, ep_rank=3) is None
-    assert "must equal" in check(2, 1, 1, dp_rank=0, tp_rank=0, ep_world=1, ep_rank=0)
-    assert "live EP group has world 4" in check(2, 2, 1, dp_rank=0, tp_rank=0, ep_world=4, ep_rank=0)
+    reason = check(2, 1, 1, dp_rank=0, tp_rank=0, ep_world=1, ep_rank=0)
+    assert reason is not None and "must equal" in reason
+    reason = check(2, 2, 1, dp_rank=0, tp_rank=0, ep_world=4, ep_rank=0)
+    assert reason is not None and "live EP group has world 4" in reason
     # a TP-major group would give DP rank 1 / TP rank 0 the EP rank 1 instead of 2
-    assert "DP-major, TP-minor" in check(4, 2, 2, dp_rank=1, tp_rank=0, ep_world=4, ep_rank=1)
+    reason = check(4, 2, 2, dp_rank=1, tp_rank=0, ep_world=4, ep_rank=1)
+    assert reason is not None and "DP-major, TP-minor" in reason
 
 
 def _fake_vllm_groups(monkeypatch, *, tp=(1, 0), dp=(2, 1), ep=(2, 1)):
@@ -577,9 +600,14 @@ def _fake_vllm_groups(monkeypatch, *, tp=(1, 0), dp=(2, 1), ep=(2, 1)):
         return SimpleNamespace(world_size=world, rank_in_group=rank, device_group=object(), ranks=list(range(world)))
 
     fake = types.ModuleType("vllm.distributed")
-    fake.get_tp_group = lambda: group(*tp)
-    fake.get_dp_group = lambda: group(*dp)
-    fake.get_ep_group = lambda: group(*ep)
+    tp_group, dp_group, ep_group = group(*tp), group(*dp), group(*ep)
+    setattr(fake, "get_tp_group", lambda: tp_group)
+    setattr(fake, "get_dp_group", lambda: dp_group)
+    setattr(fake, "get_ep_group", lambda: ep_group)
+    context = group(1, 0)
+    setattr(fake, "get_pcp_group", lambda: context)
+    setattr(fake, "get_dcp_group", lambda: context)
+    setattr(fake, "get_world_group", lambda: SimpleNamespace(world_size=ep[0], rank=ep[1], ranks=list(range(ep[0]))))
     parent = sys.modules.get("vllm") or types.ModuleType("vllm")
     monkeypatch.setitem(sys.modules, "vllm", parent)
     monkeypatch.setitem(sys.modules, "vllm.distributed", fake)
@@ -605,6 +633,14 @@ def test_the_live_expert_parallel_placement_is_vllms_ep_group(monkeypatch, capsy
     placement = cls._expert_parallel_placement(host, spec, Axis(1, 0, None))
     assert (placement.ep.size, placement.ep.rank, placement.dp.size, placement.dp.rank) == (2, 1, 2, 1)
     assert placement.tp.size == 1 and placement.etp.size == 1 and placement.ep.group is not None
+    assert placement.dp.group is not None  # Destination census validates the actual native DP group.
+    from isoexec.runtimes.vllm.participants import worker_identity
+    worker = SimpleNamespace(rank=0, distributed_init_method="tcp://fixture:1",
+                             vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(
+                                 world_size=1, nnodes=1, data_parallel_size=2, data_parallel_index=1,
+                                 data_parallel_master_ip="fixture", data_parallel_master_port=1,
+                                 enable_elastic_ep=False, distributed_executor_backend="mp")))
+    assert worker_identity(worker, placement)["participant"]["dp"] == [1, 2]
     line = capsys.readouterr().out
     assert "[ISOEXEC-ENGINE-EP] OWNER" in line and "ep_rank=1 ep=2 dp_rank=1 dp=2" in line and "experts=[2,4) of=4" in line
 

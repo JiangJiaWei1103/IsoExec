@@ -12,9 +12,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from isoexec.ops.table import OpTable
 
-from torch import nn
+from torch import Tensor, nn
 
-from isoexec.schema import Placement, ShardAxis, StateSpec
+from isoexec.schema import Placement, ShardAxis, StateSpec, TensorPlanMetadata
+from isoexec.schema.token_layout import TokenLayoutContract
 from isoexec.nn._seams import Seams
 from isoexec.nn._slots import OpSlots
 
@@ -40,6 +41,13 @@ class Component(nn.Module):
     # The default refuses CP > 1; only degree 2 is qualified.
     CONTEXT_PARALLEL: str | None = None
 
+    # The planner uses this only for tensors this component directly owns. Subclasses
+    # with a different below-units rule state their kind here.
+    TENSOR_PLAN_KIND = "other"
+    # Native adapters require an explicit token-layout rule under SP.
+    NATIVE_LAYOUT: TokenLayoutContract | None = None
+    SEQUENCE_GRADIENT_REDUCTION = False
+
     # Optional arithmetic-specific reason appended to the CP refusal.
     NO_CONTEXT_PARALLEL: str = ""
 
@@ -56,6 +64,27 @@ class Component(nn.Module):
         mapping; inspection rejects missing or extra declarations.
         """
         return {}
+
+    def tensor_plan_metadata(self) -> Mapping[str, TensorPlanMetadata]:
+        """State planning facts for direct parameters and synchronized buffers.
+
+        A composed model needs no declaration: its parameter-owning components
+        provide these facts. Specialized holders may override per-tensor facts.
+        """
+        roles = (*self.tensor_axes(), *self.synced_buffers())
+        return {role: TensorPlanMetadata(kind=self.TENSOR_PLAN_KIND) for role in roles}
+
+    def validate_tensor_plan(self) -> None:
+        """Validate owner-specific global structure before PP cutting or EP pruning."""
+
+    def prepare_output_contract(self) -> None:
+        """Resolve optional output policy before capture; the default leaves configuration intact."""
+
+    def abstract_output(self, *args: Any, **kwargs: Any) -> Tensor:
+        """Infer output metadata on an isolated FakeTensor copy, leaving this component unplaced."""
+        from isoexec.nn.abstract import abstract_output
+
+        return abstract_output(self, args, kwargs)
 
     def state_specs(self) -> tuple[StateSpec, ...]:
         """The engine-side caches this kind declares; ``()`` for a stateless kind."""

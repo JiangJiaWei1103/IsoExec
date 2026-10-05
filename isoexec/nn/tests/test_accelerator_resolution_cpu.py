@@ -99,8 +99,8 @@ def test_a_whole_component_resolves_at_apply_placement(on_accelerator):
     # The fused q/k-norm-plus-rope kernel owns both op ids, so the q/k norm has no slot of its own
     # and the stage says so -- the same shape `rope_sm90/integration.bind` gives a host table.
     stage = resolved["qk_rope"]
-    assert stage.op == "norms.qk" and stage.impl == "sm90_qk_norm_rope_v1"
-    assert stage.owns == {"norms.qk": "sm90_qk_norm_rope_v1", "rope.apply": "sm90_qk_norm_rope_v1"}
+    assert stage.op == "norms.qk" and stage.impl == "sm90_qk_norm_rope_v2"
+    assert stage.owns == {"norms.qk": "sm90_qk_norm_rope_v2", "rope.apply": "sm90_qk_norm_rope_v2"}
     assert attn.slots.unfilled()["qk_norm"].fill_verb.startswith("nothing does:")
 
 

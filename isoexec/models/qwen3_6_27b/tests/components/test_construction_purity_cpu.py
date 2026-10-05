@@ -24,7 +24,7 @@ model = Model(cfg)                                   # device="meta" by default
 
 assert cfg.num_layers == 64 and cfg.hidden == 5120 and not cfg.is_moe, cfg
 assert cfg.intermediate == 17408 and cfg.mtp_depth == 1, cfg
-assert cfg.out_gate == "swish", cfg              # the delta, read from the committed config.json
+assert (cfg.out_gate, cfg.gdn_out_gate) == ("sigmoid", "silu"), cfg
 assert sum(1 for _ in model.parameters()) == 979, sum(1 for _ in model.parameters())
 """
 )

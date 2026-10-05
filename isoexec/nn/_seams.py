@@ -239,6 +239,8 @@ class Seams:
         from isoexec.ops.table import REFERENCE_PROVIDER, OpTable, reference_binding
 
         table = self.op_table if self.op_table is not None else OpTable()
+        if table.mode == "abstract":
+            return table.bind(op, site=f"{site}.row_parallel", inputs=inputs)
         if table.mode == "reference":
             if deferred_root:
                 raise SeamError(

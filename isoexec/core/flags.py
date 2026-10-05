@@ -1265,6 +1265,7 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_MLA_SM90_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
     "PATH": "build executable discovery tail after the explicitly selected CUDA toolkit bin directory",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
+    "VLLM_USE_V2_MODEL_RUNNER": "engine-only native runner admission; V2 requires runner V1 and rejects other values, while trainers use their own execution owner",
     "ISOEXEC_TOPOLOGY_QUALIFYING": (
         "admission only: lets a qualification harness run a shape listed in checks/topology.QUALIFYING; it selects no "
         "kernel and no reduction order, and each host judges its own side's topology"

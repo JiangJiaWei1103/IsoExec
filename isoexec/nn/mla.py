@@ -14,6 +14,7 @@ from torch import nn
 
 from isoexec.core.bindings import BoundOp
 from isoexec.core.rope import RotaryTables, rotary_freqs
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component, PlacementError
 from isoexec.schema import Placement, SequenceContext, ShardAxis, StateSpec, col, replicated, row, torch_dtype
 from isoexec.schema.op_metadata import MLAMetadata
@@ -45,6 +46,10 @@ class LatentAttention(Component):
     ``device`` defaults to meta.
     """
 
+    TENSOR_PLAN_KIND = "attn"
+
+    kv_up: torch.Tensor
+
     # Latents are replicated, so no KV gather is needed. Resolve the two latent
     # norms separately because their widths can select different implementations.
     SLOT_OPS = MappingProxyType(
@@ -60,6 +65,7 @@ class LatentAttention(Component):
     )
     stateful_op_id = SLOT_OPS["core"]
     SLOTS = tuple(SLOT_OPS)
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER)
 
     # Only the GQA context-parallel gather is qualified; MLA has no supported CP form.
     NO_CONTEXT_PARALLEL = "only attention.core.gqa has a qualified cp_gather; the absorbed latent core has none"

@@ -5,7 +5,7 @@ registration remain explicit to preserve import purity.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:  # type-level only; importing this module never touches torch
     from torch import Tensor
@@ -99,8 +99,17 @@ def register_pytrees() -> None:
     def _unflatten(values, context):
         return SequenceContext(**dict(zip(context, values)))
 
+    def _flatten_with_keys(ctx: SequenceContext) -> tuple[list[tuple[pytree.KeyEntry, Any]], tuple[str, ...]]:
+        # PyTorch GetAttrKey implements KeyEntry; its get() parameter is named obj, not parent.
+        pairs = [(cast(pytree.KeyEntry, pytree.GetAttrKey(n)), getattr(ctx, n)) for n in names]
+        return pairs, names
+
     if SequenceContext not in getattr(pytree, "SUPPORTED_NODES", {}):
-        pytree.register_pytree_node(SequenceContext, _flatten, _unflatten)
+        pytree.register_pytree_node(
+            SequenceContext, _flatten, _unflatten,
+            flatten_with_keys_fn=_flatten_with_keys,
+            serialized_type_name="isoexec.schema.sequence.SequenceContext",
+        )
     _PYTREES_REGISTERED = True
 
 

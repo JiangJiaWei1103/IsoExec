@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from isoexec.ops._testing import bitwise_equal
+from isoexec.schema import Attn, MLA
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="requires SM90"
@@ -67,10 +68,12 @@ def test_qwen_attention_uses_fused_qk_norm_rope():
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
     cfg = tiny_configs()["tiny_dense"]
     table = trainer_op_table(cfg)
-    assert "rope.apply" not in table and table["norms.qk"].impl_id == "sm90_qk_norm_rope_v1"
+    assert "rope.apply" not in table and table["norms.qk"].impl_id == "sm90_qk_norm_rope_v2"
     idx, spec = next((i, m) for i, (m, _) in enumerate(cfg.layers) if type(m).__name__ == "Attn")
+    assert isinstance(spec, Attn)
     attn = Attention(cfg, spec, f"layers.{idx}", table, DEV)
-    assert attn.qk_rope.op_ids == ("norms.qk",) and "rope.apply" not in attn.describe()
+    assert getattr(attn.qk_rope, "op_ids") == ("norms.qk",) and "rope.apply" not in attn.describe()
+    assert isinstance(attn.q_norm, torch.Tensor) and isinstance(attn.k_norm, torch.Tensor)
     _init(attn, 1)
     captured = []
     _stub(attn, captured)
@@ -124,6 +127,7 @@ def test_mla_rope_reads_raw_interleaved_lanes():
     table = trainer_op_table(cfg)
     assert table["rope.apply"].impl_id == "sm90_table_v1"
     idx, spec = next((i, m) for i, (m, _) in enumerate(cfg.layers) if type(m).__name__ == "MLA")
+    assert isinstance(spec, MLA)
     mla = LatentAttention(cfg, spec, f"layers.{idx}", table, DEV)
     _init(mla, 2)
     captured = []
@@ -142,6 +146,7 @@ def test_mla_rope_reads_raw_interleaved_lanes():
     tab = build_table(s.rope_theta, s.rotary_dim, 4096, DEV)
     rq, rk = rope(qf[..., s.qk_nope_head_dim:], kv[:, s.kv_lora_rank:].unsqueeze(1), pos, tab, style="interleaved",
                   out_style="neox")
+    assert rk is not None
     assert bitwise_equal(q_pe, rq) and bitwise_equal(k_pe, rk.squeeze(1))
     # rotate-half order, as the gather path produces: undoing the gather gives interleaved rope values
     gather = lambda t: t.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)  # noqa: E731

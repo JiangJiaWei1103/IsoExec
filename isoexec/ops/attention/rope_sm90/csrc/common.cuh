@@ -100,6 +100,12 @@ struct Positions {
   int gshift; // backward only: tokens per weight-gradient partial = 1 << gshift
 };
 
+inline bool mrope_mask_extent_ok(int64_t rot, int64_t m1, int64_t m2,
+                                int64_t position_dims) {
+  // Nonzero 2-D masks select columns by uint64 shifts; j >= 64 is undefined.
+  return position_dims != 2 || (m1 | m2) == 0 || rot <= 128;
+}
+
 template <bool MROPE>
 __device__ __forceinline__ const float *table_row(const Positions &P, int64_t t,
                                                   int j, int rot) {
