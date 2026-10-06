@@ -238,6 +238,38 @@ def test_protocol_checks_both_directions_and_records_each_update():
         assert engine.calls[-4:] == ["pause", "update", "flush", "resume"]
 
 
+def test_bucketed_protocol_starts_the_receiver_before_consuming_the_weight_stream():
+    from isoexec.runtimes.sglang.weights import run_update_protocol, streaming_full_loader
+
+    sender, receiver = _stream_model(), _stream_model()
+
+    class StreamingEngine(_Engine):
+        def update_weights_from_tensor(self, named_tensors, load_format, flush_cache):
+            assert self.paused and not flush_cache
+            result = streaming_full_loader(self.model, named_tensors)
+            self.calls.append(result["phase"])
+            return True, "ok"
+
+    engine = StreamingEngine(receiver)
+
+    def weights():
+        # Capture unintentional materialization of weight Iterable in streaming mode.
+        assert engine.calls == ["pause", "begin"]
+        yield from _payload()
+
+    report = run_update_protocol(
+        engine,
+        weights(),
+        "run:1",
+        sender=sender,
+        layout="full",
+        bucket_bytes=1,
+    )
+
+    assert report["n_tensors"] == 2
+    assert engine.calls == ["pause", "begin", "chunk", "chunk", "end", "flush", "resume"]
+
+
 def test_protocol_failed_flush_keeps_generation_paused():
     from isoexec.runtimes.sglang.weights import (
         run_update_protocol,

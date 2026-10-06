@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Iterable
+from collections.abc import Iterable
 
 import torch
 
@@ -261,13 +261,14 @@ def read_handshake(engine) -> dict:
 
 def run_update_protocol(
     engine,
-    named_tensors: list[tuple[str, torch.Tensor]],
+    named_tensors: Iterable[tuple[str, torch.Tensor]],
     weight_version: str,
     *,
     sender,
     loader_path: str | None = None,
     layout: str = "local",
     bucket_bytes: int | None = None,
+    device: torch.device | None = None,
 ) -> dict:
     """Pause, check both peers, update, verify the receipt, flush, then resume.
 
@@ -289,26 +290,30 @@ def run_update_protocol(
     pause()
     try:
         api.check(sender, read_handshake(engine))
-        stamped = stamp(named_tensors, weight_version, handshake=api.handshake(sender))
+        sender_message = api.handshake(sender)
+        if bucket_bytes is None:
+            # Non-streaming path requires complete payload and digest.
+            named_tensors = list(named_tensors)
+            stamped = stamp(named_tensors, weight_version, device=device, handshake=sender_message)
+            digest = next(bytes(t.cpu().tolist()).hex() for name, t in stamped if name == SENTINEL_SHA)
+            tensor_count = len(named_tensors)
     except Exception:
         # No update was attempted; the old model and cache are still intact.
         resume()
         raise
-    digest = next(bytes(t.cpu().tolist()).hex() for name, t in stamped if name == SENTINEL_SHA)
     if bucket_bytes is None:
         ok, msg = engine.update_weights_from_tensor(named_tensors=stamped, load_format=loader_path, flush_cache=False)
         if not ok:
             raise WeightUpdateRefused(f"weight_sync.update: engine refused the update: {msg}")
     else:
-        sender_message = api.handshake(sender)
-
-        def send_bucket(payload, phase):
+        def send_bucket(payload, phase, expected_digest=None):
             envelope = stamp_update_chunk(
                 payload,
                 weight_version,
                 phase=phase,
                 handshake=sender_message,
-                expected_digest=digest if phase == "end" else None,
+                expected_digest=expected_digest,
+                device=device,
             )
             accepted, detail = engine.update_weights_from_tensor(
                 named_tensors=envelope,
@@ -319,8 +324,12 @@ def run_update_protocol(
                 raise WeightUpdateRefused(f"weight_sync.{phase}: engine refused: {detail}")
 
         send_bucket([], "begin")
+        weight_digest = WeightDigest()
+        tensor_count = 0
         bucket, size = [], 0
         for name, tensor in named_tensors:
+            weight_digest.update(logical_name(name), tensor)
+            tensor_count += 1
             nbytes = tensor.numel() * tensor.element_size()
             if bucket and size + nbytes > bucket_bytes:
                 send_bucket(bucket, "chunk")
@@ -329,7 +338,8 @@ def run_update_protocol(
             size += nbytes
         if bucket:
             send_bucket(bucket, "chunk")
-        send_bucket([], "end")
+        digest = weight_digest.hexdigest()
+        send_bucket([], "end", expected_digest=digest)
         msg = "stream complete"
     peer = read_handshake(engine)
     if peer.get("weight_version") != weight_version or peer.get("digests", {}).get("weights") != digest:
@@ -340,7 +350,7 @@ def run_update_protocol(
         if len(receipts) != tp or any(
             row["source_sha256"] != digest
             or row["weight_version"] != weight_version
-            or row["updated"] != len(named_tensors)
+            or row["updated"] != tensor_count
             for row in receipts
         ):
             raise WeightUpdateRefused("weight_sync.receipt: an engine TP rank did not apply the complete stream")
@@ -352,7 +362,7 @@ def run_update_protocol(
     resume()
     return {
         "weight_version": weight_version,
-        "n_tensors": len(named_tensors),
+        "n_tensors": tensor_count,
         "handshake_sent": True,
         "handshake_received": True,
         "applied_ranks": receipts,
