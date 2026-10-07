@@ -8,6 +8,16 @@ from isoexec.checks import Refusal
 from isoexec.runtimes.vllm import engagement
 
 
+def _runner(model, max_num_logprobs=1, execute_model_state=None):
+    return SimpleNamespace(
+        execute_model_state=execute_model_state,
+        input_batch=SimpleNamespace(
+            sampling_metadata=SimpleNamespace(max_num_logprobs=max_num_logprobs)
+        ),
+        get_model=lambda: model,
+    )
+
+
 def test_empty_state_skips_and_first_live_sample_checks_once(monkeypatch):
     model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
     calls = []
@@ -19,7 +29,7 @@ def test_empty_state_skips_and_first_live_sample_checks_once(monkeypatch):
         runner.execute_model_state = None
         return "output"
 
-    runner = SimpleNamespace(execute_model_state=None, get_model=lambda: model)
+    runner = _runner(model)
     assert sample(runner) == "output"
     assert calls == ["sample"] and not model._engagement_checked
     runner.execute_model_state = object()
@@ -39,8 +49,55 @@ def test_failed_check_does_not_latch(monkeypatch):
     monkeypatch.setattr(engagement, "check_engagement", refuse)
     sample = engagement.after_sampling(lambda runner: "output")
     with pytest.raises(Refusal, match="engagement"):
-        sample(SimpleNamespace(execute_model_state=object(), get_model=lambda: model))
+        sample(_runner(model, execute_model_state=object()))
     assert not model._engagement_checked
+    with pytest.raises(Refusal, match="engagement"):
+        sample(_runner(model, None, object()))
+    assert not model._engagement_checked
+    assert not getattr(model, "_checked_without_logprobs", False)
+
+
+@pytest.mark.parametrize("max_num_logprobs", [0, 1, -1])
+def test_a_step_without_logprobs_does_not_skip_the_later_logprobs_check(monkeypatch, max_num_logprobs):
+    model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
+    checked = []
+    logprobs_served = False
+
+    def verify(*args, logprobs_requested=True, **kwargs):
+        checked.append(logprobs_requested)
+        if logprobs_requested and not logprobs_served:
+            raise Refusal("engagement.logprobs: kernel did not run")
+
+    monkeypatch.setattr(engagement, "check_engagement", verify)
+    sample = engagement.after_sampling(lambda runner: "output")
+    runner = _runner(model, None, object())
+    sample(runner)
+    sample(runner)
+    assert checked == [False] and not model._engagement_checked
+    runner.input_batch.sampling_metadata.max_num_logprobs = max_num_logprobs
+    with pytest.raises(Refusal, match="kernel did not run"):
+        sample(runner)
+    assert not model._engagement_checked
+    logprobs_served = True
+    sample(runner)
+    assert model._engagement_checked and checked == [False, True, True]
+
+
+def test_logprobs_requested_is_read_before_sample_tokens(monkeypatch):
+    model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
+    checked = []
+    monkeypatch.setattr(
+        engagement, "check_engagement", lambda *args, **kw: checked.append(kw["logprobs_requested"])
+    )
+
+    def native_sample(runner):
+        runner.execute_model_state = None
+        runner.input_batch.sampling_metadata.max_num_logprobs = None
+        return "output"
+
+    sample = engagement.after_sampling(native_sample)
+    sample(_runner(model, 1, object()))
+    assert checked == [True] and model._engagement_checked
 
 
 class _StageOutput:

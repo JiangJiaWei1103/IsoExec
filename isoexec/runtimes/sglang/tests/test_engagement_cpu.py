@@ -34,13 +34,13 @@ def test_refused_sampling_never_latches(monkeypatch):
     assert not model._engagement_checked
 
 
-def test_unscored_warmup_defers_only_score_check_and_later_score_still_refuses(monkeypatch):
+def test_a_step_without_logprobs_does_not_skip_the_later_logprobs_check(monkeypatch):
     model = SimpleNamespace(_engagement_checked=False, engagement_source=object())
     checked = []
 
     def verify(*args, **kwargs):
-        checked.append(kwargs["scores_requested"])
-        if kwargs["scores_requested"]:
+        checked.append(kwargs["logprobs_requested"])
+        if kwargs["logprobs_requested"]:
             raise Refusal("engagement.logprobs.log_softmax: did not run")
 
     monkeypatch.setattr(engagement, "check_engagement", verify)

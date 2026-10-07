@@ -683,6 +683,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self._materialized = False
         # Check 6's two latches (see ``forward``): the engine's first real batch, then the check.
         self._engagement_checked = False
+        self._checked_without_logprobs = False
         self.load_report: dict | None = None
         # The weight-sync name map (see `_named_parameters` / `_param_names`), rebuilt only when
         # `_materialize` replaces the parameters.

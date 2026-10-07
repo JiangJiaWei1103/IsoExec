@@ -431,6 +431,7 @@ class V2VLLMWrapper(nn.Module):
         self._materialized = self.runtime.prepared.receipt is not None
         self.load_report = self.runtime.prepared.receipt
         self._engagement_checked = False
+        self._checked_without_logprobs = False
         self._weight_session: V2WeightUpdate | None = None
         self._weight_authority: UpdateAuthority | None = None
         self._weight_context: AbstractContextManager[LocalStoragePreparation] | None = None

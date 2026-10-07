@@ -258,7 +258,7 @@ def test_invalid_score_temperature_refuses(temperature):
         handshake(model)
 
 
-def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
+def test_without_logprobs_still_requires_other_kernels(monkeypatch):
     from isoexec.checks import engagement as eng
     from isoexec.checks.handshake import check_engagement
     from isoexec.tests.incumbent.bindings import OpBinding, OpTable
@@ -275,15 +275,15 @@ def test_unscored_generation_still_requires_forward_kernels(monkeypatch):
     model = _model(reached=frozenset(calls))
     from isoexec.tests.incumbent.checks import records_from_table
     table = records_from_table(table)
-    result = check_engagement(model, table, side="engine", scores_requested=False)
+    result = check_engagement(model, table, side="engine", logprobs_requested=False)
     assert result["logprobs.log_softmax:sm90_online_leaf8_v1"]["owed"] is False
     with pytest.raises(Refusal, match="logprobs.log_softmax"):
-        check_engagement(model, table, side="engine", scores_requested=True)
+        check_engagement(model, table, side="engine", logprobs_requested=True)
     calls["logprobs.log_softmax"] = 1
-    check_engagement(model, table, side="engine", scores_requested=True)
+    check_engagement(model, table, side="engine", logprobs_requested=True)
     calls["mm"] = 0
     with pytest.raises(Refusal, match="engagement.mm"):
-        check_engagement(model, table, side="engine", scores_requested=False)
+        check_engagement(model, table, side="engine", logprobs_requested=False)
 
 
 def test_peer_execution_receipt_survives_message_reuse():

@@ -232,7 +232,7 @@ def state_of(model: Any) -> CheckState:
     return state
 
 
-def check_engagement(model: Any, source: Any, *, side: str, scores_requested: bool = True) -> dict:
+def check_engagement(model: Any, source: Any, *, side: str, logprobs_requested: bool = True) -> dict:
     """Verify kernel engagement after the first real forward and retain the result.
 
     ``source`` is the local record list read from the placed component tree.
@@ -241,9 +241,9 @@ def check_engagement(model: Any, source: Any, *, side: str, scores_requested: bo
 
     state = state_of(model)
     reached = state.reached
-    if not scores_requested:
-        # Generation without returned scores never enters the log-softmax path.
-        # Its first scored request must run this check again with the full set.
+    if not logprobs_requested:
+        # Generation without returned logprobs never enters the log-softmax path.
+        # Its first logprobs request must run this check again with the full set.
         reached = set(reached) - {"logprobs.log_softmax"}
     state.engagement = _check(
         source,

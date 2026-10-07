@@ -8,24 +8,37 @@ from isoexec.checks.handshake import check_engagement
 from isoexec.runtimes.host_protocol import ExecutionReadyHost
 
 
-def _check_once(runner, boundary: str) -> None:
+def _check_once(runner, boundary: str, *, logprobs_requested: bool = True) -> None:
     model = runner.get_model()
     if model is None:
         raise Refusal(f"engagement: vLLM {boundary} has no attached IsoExec model")
-    if not model._engagement_checked:
-        # The composition this process installed: the records walked off the placed tree. The
-        # census reads the ``(op, impl)`` pairs out of it.
-        check_engagement(model, model.engagement_source, side="engine")
+    if model._engagement_checked or (
+        not logprobs_requested and getattr(model, "_checked_without_logprobs", False)
+    ):
+        return
+    check_engagement(
+        model, model.engagement_source, side="engine", logprobs_requested=logprobs_requested
+    )
+    if logprobs_requested:
         model._engagement_checked = True
+    else:
+        # Do not set _engagement_checked: logprobs.log_softmax hasn't been checked yet.
+        model._checked_without_logprobs = True
 
 
 def after_sampling(sample_tokens):
     @wraps(sample_tokens)
     def checked(runner, *args, **kwargs):
         real_step = runner.execute_model_state is not None
+        # sample_tokens clears execute_model_state and may rewrite the batch,
+        # so read max_num_logprobs first. None = no logprobs asked; 0 still asks.
+        logprobs_requested = (
+            runner.input_batch.sampling_metadata.max_num_logprobs is not None
+            if real_step else False
+        )
         result = sample_tokens(runner, *args, **kwargs)
         if real_step:
-            _check_once(runner, "sampling")
+            _check_once(runner, "sampling", logprobs_requested=logprobs_requested)
         return result
 
     setattr(checked, "_isoexec_engagement", True)
