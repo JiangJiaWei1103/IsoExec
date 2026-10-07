@@ -30,15 +30,46 @@ def after_sampling(sample_tokens):
     @wraps(sample_tokens)
     def checked(runner, *args, **kwargs):
         real_step = runner.execute_model_state is not None
-        # sample_tokens clears execute_model_state and may rewrite the batch,
-        # so read max_num_logprobs first. None = no logprobs asked; 0 still asks.
-        logprobs_requested = (
-            runner.input_batch.sampling_metadata.max_num_logprobs is not None
-            if real_step else False
-        )
+        # sample_tokens clears execute_model_state and may rewrite the batch, so read the
+        # request first. None = no logprobs asked; 0 or explicit token IDs still asks.
+        logprobs_requested = False
+        if real_step:
+            metadata = runner.input_batch.sampling_metadata
+            logprobs_requested = (
+                metadata.max_num_logprobs is not None
+                or bool(metadata.logprob_token_ids)
+            )
         result = sample_tokens(runner, *args, **kwargs)
         if real_step:
             _check_once(runner, "sampling", logprobs_requested=logprobs_requested)
+        return result
+
+    setattr(checked, "_isoexec_engagement", True)
+    return checked
+
+
+def after_prompt_logprobs(get_prompt_logprobs):
+    """Check prompt scoring, which calls the logprob kernel without sampling logprobs."""
+
+    @wraps(get_prompt_logprobs)
+    def checked(runner, hidden_states, num_scheduled_tokens):
+        logprobs_requested = False
+        for req_id in runner.num_prompt_logprobs:
+            num_tokens = num_scheduled_tokens.get(req_id)
+            if num_tokens is None or num_tokens <= 0:
+                continue
+
+            # Score only when tokens are scheduled and there remain prompt rows.
+            request = runner.requests[req_id]
+            prompt_token_ids = request.prompt_token_ids
+            if prompt_token_ids is not None and (
+                len(prompt_token_ids) - request.num_computed_tokens - 1 > 0
+            ):
+                logprobs_requested = True
+                break
+        result = get_prompt_logprobs(runner, hidden_states, num_scheduled_tokens)
+        if logprobs_requested:
+            _check_once(runner, "prompt logprobs", logprobs_requested=True)
         return result
 
     setattr(checked, "_isoexec_engagement", True)
@@ -75,3 +106,6 @@ def install() -> None:
     forward = GPUModelRunner.execute_model
     if not getattr(forward, "_isoexec_engagement", False):
         GPUModelRunner.execute_model = after_stage_forward(forward, IntermediateTensors)
+    prompt_logprobs = GPUModelRunner._get_prompt_logprobs_dict
+    if not getattr(prompt_logprobs, "_isoexec_engagement", False):
+        GPUModelRunner._get_prompt_logprobs_dict = after_prompt_logprobs(prompt_logprobs)

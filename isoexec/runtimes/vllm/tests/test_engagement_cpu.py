@@ -12,7 +12,10 @@ def _runner(model, max_num_logprobs=1, execute_model_state=None):
     return SimpleNamespace(
         execute_model_state=execute_model_state,
         input_batch=SimpleNamespace(
-            sampling_metadata=SimpleNamespace(max_num_logprobs=max_num_logprobs)
+            sampling_metadata=SimpleNamespace(
+                max_num_logprobs=max_num_logprobs,
+                logprob_token_ids=None,
+            )
         ),
         get_model=lambda: model,
     )
@@ -149,3 +152,82 @@ def test_execution_readiness_is_checked_before_every_native_replay():
     with pytest.raises(Refusal, match="native execution is blocked"):
         forward(runner)
     assert calls[-1] == "gate"
+
+
+def _score_model(monkeypatch):
+    from isoexec.checks import engagement as census
+
+    op, impl = "logprobs.log_softmax", "sm90_online_leaf8_v1"
+    key = f"{op}:{impl}"
+    counts = {"served": 0}
+    monkeypatch.setitem(census.CENSUS, (op, impl), lambda: dict(counts))
+    model = SimpleNamespace(
+        _engagement_checked=False,
+        _checked_without_logprobs=False,
+        engagement_source=[SimpleNamespace(op=op, impl=impl, owned=False)],
+        _isoexec_checks=SimpleNamespace(
+            reached=frozenset({op}),
+            engagement_floor={key: 0},
+            engagement={},
+            topology=SimpleNamespace(as_dict=dict),
+        ),
+    )
+    return model, counts
+
+
+def test_token_ids_only_requires_logprob_engagement(monkeypatch):
+    model, counts = _score_model(monkeypatch)
+    runner = _runner(model, None, object())
+    runner.input_batch.sampling_metadata.logprob_token_ids = {0: [7]}
+    sample = engagement.after_sampling(lambda runner: "output")
+
+    with pytest.raises(Refusal, match="served 0 calls since install"):
+        sample(runner)
+    assert not model._engagement_checked
+    assert not model._checked_without_logprobs
+
+    counts["served"] = 1
+    assert sample(runner) == "output"
+    assert model._engagement_checked
+
+
+@pytest.mark.parametrize(
+    ("token_ids", "computed", "scheduled", "requires_logprobs"),
+    [
+        ([7, 8], 0, {"r": 2}, True),  # prompt rows remain and are scheduled
+        ([7], 0, {"r": 1}, False),  # a one-token prompt has no scored row
+        ([7, 8], 1, {"r": 1}, False),  # rows already computed
+        ([7, 8], 0, {}, False),  # not scheduled this step
+    ],
+)
+def test_prompt_logprobs_requires_only_positive_rows(
+    monkeypatch, token_ids, computed, scheduled, requires_logprobs
+):
+    model, counts = _score_model(monkeypatch)
+    runner = SimpleNamespace(
+        get_model=lambda: model,
+        num_prompt_logprobs={"r": 0},
+        requests={
+            "r": SimpleNamespace(
+                prompt_token_ids=token_ids,
+                num_computed_tokens=computed,
+            )
+        },
+    )
+
+    def native_prompt(runner, hidden_states, num_scheduled_tokens):
+        runner.num_prompt_logprobs.clear()
+        return "output"
+
+    prompt = engagement.after_prompt_logprobs(native_prompt)
+    if requires_logprobs:
+        with pytest.raises(Refusal, match="served 0 calls since install"):
+            prompt(runner, object(), scheduled)
+        assert not model._engagement_checked
+        assert not model._checked_without_logprobs
+
+        runner.num_prompt_logprobs = {"r": 0}
+        counts["served"] = 1
+
+    assert prompt(runner, object(), scheduled) == "output"
+    assert model._engagement_checked is requires_logprobs
