@@ -135,7 +135,7 @@ def test_compact_row_reports_the_sampled_rank_the_engine_container_ends_with():
         (np.array([0, 1, 1, 2], np.int32), np.array([-1, -2, -2, -3], np.float32), "exactly once"),
         (np.array([0, 0, 1, 3], np.int32), np.array([-1, -1, -2, -3], np.float32), "outside its vocabulary"),
         (np.array([3, 0, 1, 2], np.int32), np.array([-1, -1, -2, -3], np.float32), "samples a token outside"),
-        (np.array([0, 0, 1, 2], np.int32), np.array([-9, -1, -2, -3], np.float32), "disagrees"),
+        (np.array([0, 0, 1, 2], np.int32), np.array([-9, -1, -2, -3], np.float32), "bits differ"),
         (np.array([0.0, 0.0, 1.0, 2.0]), np.array([-1, -1, -2, -3], np.float32), "integer token IDs"),
         (np.array([0, 0, 1], np.int32), np.array([-1, -1, -2, -3], np.float32), "one entry per vocabulary token"),
     ],
