@@ -229,11 +229,15 @@ def register_plugin() -> None:
     )
     from isoexec.runtimes.vllm.vllm_patches import (
         patch_vllm_cumem_sleep,
+        patch_vllm_full_vocabulary_logprobs,
         patch_vllm_sampler_logprobs_rowinv,
         patch_vllm_sampler_temperature,
     )
 
     patch_vllm_sampler_logprobs_rowinv()
+    # LogprobsProcessor lives in the API server and holds each logprobs=-1 row until the
+    # response finishes, so this hook has to be installed there, not only in the workers.
+    patch_vllm_full_vocabulary_logprobs()
     patch_vllm_sampler_temperature()
     # In every worker process, before any engine sleeps: see the patch for the vLLM 0.28 double unmap.
     patch_vllm_cumem_sleep()

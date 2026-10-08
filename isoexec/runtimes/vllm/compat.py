@@ -97,6 +97,15 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         note="the residual stream a pipeline stage hands to the next one",
     ),
     VLLMSymbol(
+        "vllm.v1.engine.logprobs",
+        "LogprobsProcessor._update_sample_logprobs",
+        PATCH,
+        accepts=("logprobs_lists",),
+        used_by="vllm_patches.patch_vllm_full_vocabulary_logprobs",
+        note="keep logprobs=-1 rows as float32 arrays instead of one Logprob object per vocabulary entry; "
+        "num_logprobs, tokenizer, logprobs and cumulative_logprob are processor instance fields",
+    ),
+    VLLMSymbol(
         "vllm.model_executor.layers.batch_invariant",
         "override_envs_for_invariance",
         PATCH,

@@ -79,3 +79,76 @@ def test_empty_response_rows_keep_the_declared_vocabulary(monkeypatch, stdlib):
     payload = pack_full_logprobs([], [], vocab_size=3)
     assert payload == {"data": "", "shape": [0, 3], "dtype": "float32"}
     assert decode_packed_full_logprobs(payload).shape == (0, 3)
+
+
+def _engine_row(values, sampled):
+    """The engine's layout: the sampled token first, then every token in descending logprob order."""
+    order = np.argsort(-values, kind="stable")
+    token_ids = np.concatenate(([sampled], order)).astype(np.int32)
+    return token_ids, np.concatenate((values[sampled : sampled + 1], values[order])).astype(np.float32)
+
+
+def test_compact_rows_pack_to_the_same_bytes_as_per_token_objects():
+    rng = np.random.default_rng(7)
+    values = rng.standard_normal((3, 11)).astype(np.float32)
+    # Negative zero, a denormal and a one-ULP neighbour must survive the reorder untouched.
+    values[1, :4] = np.array([0x80000000, 1, 0xBF800001, 0xBF800000], dtype=np.uint32).view(np.float32)
+    sampled = [4, 0, 10]
+    compact = [wire.full_vocabulary_row(*_engine_row(row, tid)) for row, tid in zip(values, sampled)]
+    objects = [{tid: _Logprob(float(value)) for tid, value in enumerate(row)} for row in values]
+
+    payload = pack_full_logprobs(sampled, compact, vocab_size=11)
+
+    assert payload == pack_full_logprobs(sampled, objects, vocab_size=11)
+    np.testing.assert_array_equal(decode_packed_full_logprobs(payload).view(np.uint32), values.view(np.uint32))
+    # Rows of both kinds may meet in one response.
+    assert pack_full_logprobs(sampled, [compact[0], objects[1], compact[2]], vocab_size=11) == payload
+
+
+def test_compact_row_serves_the_mapping_reads_the_wire_builders_use():
+    values = np.array([-3.0, -0.5, -2.0], dtype=np.float32)
+    row = wire.full_vocabulary_row(*_engine_row(values, 2))
+
+    # Like the engine's own container, iteration starts at the sampled token.
+    assert row and len(row) == 3 and list(row) == [2, 0, 1]
+    assert row.sampled_token_id == 2 and row.sampled_logprob == -2.0
+    assert row.get(1).logprob == -0.5 and row[np.int64(0)].logprob == -3.0
+    assert row[2].rank == 2 and row[1].rank is None
+    assert [entry.logprob for entry in row.values()] == [-2.0, -3.0, -0.5]
+    assert row.get(3) is None and 3 not in row and True not in row
+    assert row.__contains__(np.int64(0)) is True
+    with pytest.raises(KeyError):
+        row[-1]
+
+
+def test_compact_row_reports_the_sampled_rank_the_engine_container_ends_with():
+    # All entries tie: the count-greater rank of every token is 1, but the engine's container keeps
+    # the sampled token's position in rank order, here the second.
+    tied = np.full(4, -1.5, dtype=np.float32)
+    row = wire.full_vocabulary_row(np.array([1, 0, 1, 2, 3], np.int32), np.concatenate((tied[:1], tied)))
+    assert row[1].rank == 2 and row.sampled_logprob == -1.5
+
+
+@pytest.mark.parametrize(
+    ("token_ids", "logprobs", "reason"),
+    [
+        (np.array([0, 1, 1, 2], np.int32), np.array([-1, -2, -2, -3], np.float32), "exactly once"),
+        (np.array([0, 0, 1, 3], np.int32), np.array([-1, -1, -2, -3], np.float32), "outside its vocabulary"),
+        (np.array([3, 0, 1, 2], np.int32), np.array([-1, -1, -2, -3], np.float32), "samples a token outside"),
+        (np.array([0, 0, 1, 2], np.int32), np.array([-9, -1, -2, -3], np.float32), "disagrees"),
+        (np.array([0.0, 0.0, 1.0, 2.0]), np.array([-1, -1, -2, -3], np.float32), "integer token IDs"),
+        (np.array([0, 0, 1], np.int32), np.array([-1, -1, -2, -3], np.float32), "one entry per vocabulary token"),
+    ],
+)
+def test_compact_row_refuses_anything_but_a_complete_sampled_first_row(token_ids, logprobs, reason):
+    with pytest.raises(ValueError, match=reason):
+        wire.full_vocabulary_row(token_ids, logprobs)
+
+
+def test_pack_still_refuses_a_compact_row_of_the_wrong_vocabulary_or_a_nonfinite_one():
+    row = wire.full_vocabulary_row(*_engine_row(np.array([-1.0, -2.0, -3.0], np.float32), 0))
+    with pytest.raises(ValueError, match="every vocabulary token"):
+        pack_full_logprobs([0], [row], vocab_size=4)
+    bad = wire.full_vocabulary_row(*_engine_row(np.array([-1.0, -np.inf, -3.0], np.float32), 0))
+    with pytest.raises(ValueError, match="finite"):
+        pack_full_logprobs([0], [bad], vocab_size=3)

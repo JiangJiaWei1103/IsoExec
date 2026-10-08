@@ -340,6 +340,95 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
     return True
 
 
+_FULL_ROW_STATE = {"calls": 0, "rows": 0, "fallback": 0, "reported": 0}
+
+
+def full_vocabulary_rows_census() -> dict:
+    return dict(_FULL_ROW_STATE)
+
+
+def _full_row_report() -> None:
+    n = _FULL_ROW_STATE["rows"] + _FULL_ROW_STATE["fallback"]
+    if n < 1 or (n & (n - 1)) != 0 or n == _FULL_ROW_STATE["reported"]:
+        return
+    _FULL_ROW_STATE["reported"] = n
+    print(
+        f"[ISOEXEC-FULL-ROWS] pid={os.getpid()} complete-vocabulary rows kept as float32 arrays: "
+        f"rows={_FULL_ROW_STATE['rows']} fallback={_FULL_ROW_STATE['fallback']}",
+        flush=True,
+    )
+
+
+def _make_full_vocabulary_logprobs_update(original, make_row):
+    """Build the output-processor wrapper from injected, vLLM-free callables."""
+
+    from functools import wraps
+
+    @wraps(original, updated=())
+    def wrapped(self, logprobs_lists):
+        # Only a complete-vocabulary request without detokenization has a compact form. Every other
+        # request, including one that asks for decoded tokens or flat containers, keeps vLLM's own.
+        if self.num_logprobs != -1 or self.tokenizer is not None or type(self.logprobs) is not list:
+            return original(self, logprobs_lists)
+        _FULL_ROW_STATE["calls"] += 1
+        token_ids_lst, logprobs_lst, ranks_lst, _ = logprobs_lists
+        try:
+            # Zip over the ranks too, as vLLM does, so both forms take the same number of positions.
+            rows = [
+                make_row(token_ids_np, logprobs_np)
+                for _, logprobs_np, token_ids_np in zip(ranks_lst, logprobs_lst, token_ids_lst)
+            ]
+        except ValueError as e:
+            # Not a sampled-first complete row: vLLM's containers keep whatever was sent, and the
+            # packer refuses an incomplete row exactly as it did before this hook existed.
+            _FULL_ROW_STATE["fallback"] += 1
+            logger.warning("[isoexec] complete-vocabulary row kept in vLLM's own container: %s", e)
+            _full_row_report()
+            return original(self, logprobs_lists)
+        for row in rows:
+            # The sampled entry is what vLLM itself accumulates (its first column).
+            self.cumulative_logprob += row.sampled_logprob
+            self.logprobs.append(row)
+        _FULL_ROW_STATE["rows"] += len(rows)
+        _full_row_report()
+
+    wrapped._isoexec_full_vocabulary_rows = True
+    wrapped._isoexec_orig = original
+    return wrapped
+
+
+def _install_full_vocabulary_logprobs_update(processor_cls, make_row) -> bool:
+    """Install the injected wrapper once on the output processor's sample-logprob update."""
+
+    raw = processor_cls.__dict__.get("_update_sample_logprobs")
+    if raw is None:
+        return False
+    if getattr(raw, "_isoexec_full_vocabulary_rows", False):
+        return True
+    processor_cls._update_sample_logprobs = _make_full_vocabulary_logprobs_update(raw, make_row)
+    return True
+
+
+def patch_vllm_full_vocabulary_logprobs() -> bool:
+    """Keep ``logprobs=-1`` rows as float32 arrays in vLLM's output processor.
+
+    The stock processor creates one ``Logprob`` object per vocabulary entry and keeps those
+    objects until the response finishes. Compact rows retain the float32 values, and the
+    packer writes the same token-ID-ordered payload without creating one object per entry.
+    """
+    try:
+        from vllm.v1.engine.logprobs import LogprobsProcessor
+    except Exception as e:
+        logger.warning("[isoexec] cannot hook LogprobsProcessor._update_sample_logprobs: %s", e)
+        return False
+    from isoexec.integrations.full_distribution import full_vocabulary_row
+
+    if not _install_full_vocabulary_logprobs_update(LogprobsProcessor, full_vocabulary_row):
+        logger.warning("[isoexec] LogprobsProcessor has no _update_sample_logprobs; hook not installed")
+        return False
+    return True
+
+
 def patch_vllm_cumem_sleep() -> bool:
     """Release cached pool blocks before vLLM sleep unmaps their memory."""
     try:
