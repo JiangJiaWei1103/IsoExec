@@ -38,6 +38,23 @@ def _reference(module: nn.Module, path: str, *, child: bool) -> Any:
     return getattr(module.get_submodule(owner), name)
 
 
+@dataclass(frozen=True)
+class _AdmissionGrant:
+    snapshot: StorageSnapshot
+    generation: int
+    receipt: object | None
+    module: StageModule
+    training: bool
+    synchronization: StageSynchronization | None
+
+
+@dataclass
+class _ExecutionScope:
+    """Keep scope ownership after revocation so re-entry won't be mistaken for new execution."""
+
+    grant: _AdmissionGrant | None = None
+
+
 @dataclass
 class RuntimeStage:
     """A lowered program sharing the prepared owner's live storage and validity."""
@@ -57,6 +74,7 @@ class RuntimeStage:
     _op_bindings: tuple[tuple[str, str, int], ...] = field(default=(), init=False, repr=False)
     _source_stage: StageModule = field(init=False, repr=False)
     _profiles: dict[bool, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
+    _execution_scope: _ExecutionScope | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._source_stage = self.prepared.module
@@ -112,6 +130,7 @@ class RuntimeStage:
 
     def add_profile(self, template: StageModule, *, training: bool) -> None:
         """Compile a separately captured mode over the already placed owner."""
+        self._revoke_execution_grant()
         if training in self._profiles:
             raise ShardError("V2 mode profile is already installed")
         from .profiles import borrow_profile
@@ -141,6 +160,7 @@ class RuntimeStage:
 
     def activate_mode(self, training: bool) -> None:
         """Select capture semantics without accepting a new storage generation."""
+        self._revoke_execution_grant()
         if training not in self._profiles:
             raise ShardError("V2 requested training mode has no independently captured profile")
         for name, value in self._profiles[training].items():
@@ -204,10 +224,62 @@ class RuntimeStage:
             raise ShardError("V2 executable mode profile is inactive")
         self.require_admission()
 
-    def require_admission(self) -> None:
+    def _revoke_execution_grant(self) -> None:
+        if self._execution_scope is not None:
+            self._execution_scope.grant = None
+
+    def _can_reuse_admission(self, grant: _AdmissionGrant) -> bool:
+        snapshot = self._snapshot
+        return (
+            snapshot is grant.snapshot
+            and snapshot is not None
+            and snapshot.owner is self.prepared.module
+            and self.prepared.generation == grant.generation
+            and grant.receipt is not None
+            and self.prepared.receipt is grant.receipt
+            and self.module is grant.module
+            and self.module.training == grant.training
+            and self.prepared.synchronization is grant.synchronization
+        )
+
+    def require_full_admission(self) -> None:
+        """Run every admission check even when an execution scope is already active."""
         if self.prepared.synchronization is not None:
             self.prepared.synchronization.require_local_admission()
         self._require_live_storage()
+
+    def require_admission(self) -> None:
+        scope = self._execution_scope
+        if scope is not None and scope.grant is not None:
+            if self._can_reuse_admission(scope.grant):
+                if self.prepared.synchronization is not None:
+                    self.prepared.synchronization.require_local_admission()
+                return
+            scope.grant = None
+        self.require_full_admission()
+
+    @contextmanager
+    def admitted_execution(self) -> Iterator[None]:
+        """Avoid repeating an unchanged admission within one synchronous runner call."""
+        if self._execution_scope is not None:
+            raise ShardError("V2 execution scope is already active")
+        scope = _ExecutionScope()
+        self._execution_scope = scope
+        try:
+            # Must do full admission for every new execution scope.
+            self.require_full_admission()
+            scope.grant = _AdmissionGrant(
+                snapshot=cast(StorageSnapshot, self._snapshot),
+                generation=self.prepared.generation,
+                receipt=self.prepared.receipt,
+                module=self.module,
+                training=self.module.training,
+                synchronization=self.prepared.synchronization,
+            )
+            yield
+        finally:
+            if self._execution_scope is scope:
+                self._execution_scope = None
 
     def require_source_ready(self) -> None:
         """Validate readable model bytes without requiring resident gradient buffers."""
@@ -237,7 +309,7 @@ class RuntimeStage:
     def require_execution_ready(self) -> None:
         if self.prepared.synchronization is not None:
             self.prepared.synchronization.require_ready()
-        self.require_admission()
+        self.require_full_admission()
 
     def _binding_ids(self, module: nn.Module | None = None) -> tuple[tuple[str, str, int], ...]:
         return tuple(sorted((path, slot, id(binding)) for path, slots in resolved_ops(self.module if module is None else module).items()
@@ -262,6 +334,7 @@ class RuntimeStage:
         return tuple(sorted(modes.items()))
 
     def admit(self) -> RuntimeStage:
+        self._revoke_execution_grant()
         self._snapshot = None
         self._validate_admission(require_receipt=True)
         self._snapshot = self.prepared.storage_snapshot()
@@ -355,6 +428,7 @@ class RuntimeStage:
         The caller must quiesce in-flight work before mutation. Shared checkpoint
         updates additionally revoke every view through PreparedStage.load().
         """
+        self._revoke_execution_grant()
         self._snapshot = None
 
     @contextmanager

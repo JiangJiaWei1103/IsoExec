@@ -130,6 +130,47 @@ def test_runtime_admission_preserves_stage_dataflow_and_blocks_invalid_storage(t
         runtime.revalidate()
 
 
+def test_admitted_execution_exits_after_return_entry_failure_and_exception(tmp_path: Path):
+    _, preparation, stages, checkpoint, _ = _fixture(tmp_path, ((0, 2),))
+    (prepared,) = _materialize(stages, preparation, checkpoint)
+    runtime = RuntimeStage(prepared).admit()
+    ids, seq = example_inputs()
+    roots = {"input_ids": ids, "seq": seq}
+    expected = _run((prepared,))
+
+    def execute() -> None:
+        assert torch.equal(runtime.compute_logits(*runtime.forward_body(roots)), expected)
+
+    with runtime.admitted_execution():
+        execute()
+
+    prepared.load(checkpoint)
+    with pytest.raises(ShardError, match="stale"):
+        with runtime.admitted_execution():
+            execute()
+
+    runtime.revalidate()
+    with pytest.raises(RuntimeError, match="runner failed"):
+        with runtime.admitted_execution():
+            execute()
+            raise RuntimeError("runner failed")
+
+    with runtime.admitted_execution():
+        execute()
+
+
+def test_revalidate_revokes_grant_without_ending_execution_scope(tmp_path: Path):
+    _, preparation, stages, checkpoint, _ = _fixture(tmp_path, ((0, 2),))
+    (prepared,) = _materialize(stages, preparation, checkpoint)
+    runtime = RuntimeStage(prepared).admit()
+
+    with runtime.admitted_execution():
+        runtime.revalidate()
+        with pytest.raises(ShardError, match="execution scope is already active"):
+            with runtime.admitted_execution():
+                pytest.fail("nested execution scope entered after grant revocation")
+
+
 class LayoutModel(ShapeModel):
     def __init__(self, *, sharded_bias=False, mix_tokens=False, shape_data=True):
         super().__init__()

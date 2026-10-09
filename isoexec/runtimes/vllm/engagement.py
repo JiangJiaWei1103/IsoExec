@@ -86,8 +86,16 @@ def after_stage_forward(execute_model, stage_output):
         # execution, including models whose engagement check already succeeded.
         model = runner.get_model()
         if isinstance(model, ExecutionReadyHost):
-            model.require_execution_ready()
-        result = execute_model(runner, *args, **kwargs)
+            admitted_execution = getattr(model, "admitted_execution", None)
+            if admitted_execution is not None:
+                with admitted_execution():
+                    result = execute_model(runner, *args, **kwargs)
+            else:
+                # One-time full admission for backward compatibility; no execution-scoped grant.
+                model.require_execution_ready()
+                result = execute_model(runner, *args, **kwargs)
+        else:
+            result = execute_model(runner, *args, **kwargs)
         if isinstance(result, stage_output):
             _check_once(runner, "pipeline stage forward")
         return result

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -21,7 +22,7 @@ from isoexec.model.v2.weights import WeightMap
 from isoexec.nn import Attention, GDN, place
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
-from isoexec.runtimes.vllm import v2
+from isoexec.runtimes.vllm import engagement, v2
 from isoexec.schema import Axis, ShardError
 
 
@@ -400,6 +401,80 @@ def test_v2_pp_payload_and_sampled_head_run_original_program_once(tmp_path: Path
             handle.remove()
         for wrapper in wrappers:
             wrapper.close()
+
+
+def test_execute_model_scope_covers_replay_eager_and_exception_lifecycle(tmp_path: Path):
+    from isoexec.runtimes.vllm.bindings import engine_sequence_context
+
+    _source, _checkpoint, runtimes = _prepare(tmp_path)
+    ids = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    positions = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    seq = engine_sequence_context(ids, positions, query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+                                  max_query_len=4, max_seq_len=4, num_tokens=4)
+    roots = text_roots(ids, seq)
+    first, last = runtimes
+    first.admit()
+    payload = first.run(roots)
+    activations = {value.name: tensor for value, tensor in zip(first.activation_outputs, payload, strict=True)}
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        cache_config=SimpleNamespace(),
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        parallel_config=SimpleNamespace(use_ubatching=False, distributed_executor_backend="uni"),
+    )
+    v2.attach_engine_head(last.prepared)
+    host = v2.V2VLLMWrapper(vllm_config=config, runtime=last, resources=v2.VLLMResources(config))
+    runner = SimpleNamespace(get_model=lambda: host)
+    replay_calls = []
+    replay = engagement.after_stage_forward(lambda _runner: replay_calls.append("replay"), IntermediateTensors)
+
+    try:
+        host.runtime.invalidate()
+        with pytest.raises(ShardError, match="not been admitted"):
+            replay(runner)
+        assert replay_calls == []
+
+        host.runtime.revalidate()
+        replay(runner)
+        assert replay_calls == ["replay"]
+
+        eager_calls = []
+
+        def eager(_runner):
+            eager_calls.append("eager")
+            hidden = host.runtime.forward_body(roots, activations)
+            return host.runtime.compute_logits(*hidden)
+
+        execute = engagement.after_stage_forward(eager, IntermediateTensors)
+        with (
+            patch.object(host.runtime, "require_full_admission",
+                         wraps=host.runtime.require_full_admission) as full_admission,
+            patch.object(host.runtime, "require_admission",
+                         wraps=host.runtime.require_admission) as admission,
+        ):
+            expected = execute(runner)
+            assert full_admission.call_count == 1
+            assert admission.call_count == 4
+            assert torch.equal(execute(runner), expected)
+            assert full_admission.call_count == 2
+            assert admission.call_count == 8
+
+            def fail(current):
+                eager(current)
+                raise RuntimeError("runner failed")
+
+            with pytest.raises(RuntimeError, match="runner failed"):
+                engagement.after_stage_forward(fail, IntermediateTensors)(runner)
+            assert torch.equal(execute(runner), expected)
+
+            before_full, before_admission = full_admission.call_count, admission.call_count
+            config.parallel_config.use_ubatching = True
+            assert torch.equal(execute(runner), expected)
+            assert full_admission.call_count - before_full == 5
+            assert admission.call_count - before_admission == 4
+        assert eager_calls == ["eager"] * 5
+    finally:
+        host.close()
 
 
 def test_global_cache_queries_use_state_refs_with_arbitrary_component_paths():

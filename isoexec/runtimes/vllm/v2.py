@@ -7,8 +7,8 @@ or model schema is reconstructed here.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from importlib import import_module
 from typing import Any, TYPE_CHECKING
@@ -501,8 +501,7 @@ class V2VLLMWrapper(nn.Module):
     def weight_sync_identity(self) -> str:
         return self._synchronization().identity
 
-    def require_execution_ready(self) -> None:
-        """Gate the native runner before replay, as well as ordinary stage calls."""
+    def _require_resources_and_sync_ready(self) -> None:
         if self.resources.closed:
             raise BindingError("vLLM V2 native resources have been closed")
         binding = getattr(self.runtime.prepared, "synchronization", None)
@@ -510,7 +509,31 @@ class V2VLLMWrapper(nn.Module):
             # A controlled local audit may bypass the stage admission gate.
             # External native execution never inherits that permission.
             binding.require_ready()
-        self.runtime.require_admission()
+
+    def require_execution_ready(self) -> None:
+        """Gate the native runner before replay, as well as ordinary stage calls."""
+        self._require_resources_and_sync_ready()
+        self.runtime.require_full_admission()
+
+    @contextmanager
+    def admitted_execution(self) -> Iterator[None]:
+        """Avoid repeating storage proof while retaining a fresh gate for every runner call."""
+        self._require_resources_and_sync_ready()
+        parallel = getattr(self.vllm_config, "parallel_config", None)
+        reviewed_dispatch = False
+        if parallel is not None:
+            backend = parallel.distributed_executor_backend
+            reviewed_dispatch = backend in ("uni", "mp")
+            if backend == "ray":
+                reviewed_dispatch = bool(_native("vllm.envs").VLLM_USE_RAY_V2_EXECUTOR_BACKEND)
+        if parallel is None or parallel.use_ubatching or not reviewed_dispatch:
+            # Concurrent or unreviewed dispatch could otherwise borrow one instance-local grant.
+            self.runtime.require_full_admission()
+            yield
+        else:
+            # For supported configs, build execution-scoped grant and enable admission fast paths.
+            with self.runtime.admitted_execution():
+                yield
 
     def _pointer_layout(self) -> tuple[tuple[Any, ...], ...]:
         module = self.runtime.prepared.module
