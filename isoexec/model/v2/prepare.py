@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, Literal, NamedTuple
 
 import torch
 from torch import nn
@@ -34,6 +34,21 @@ if TYPE_CHECKING:
     from .sync_state import StageSynchronization
 
 
+class _TensorIdentity(NamedTuple):
+    kind: Literal["parameter", "buffer"]
+    name: str
+    object_id: int
+    data_ptr: int
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    device: torch.device
+    stride: tuple[int, ...]
+
+    @classmethod
+    def of(cls, kind: Literal["parameter", "buffer"], name: str, t: torch.Tensor) -> "_TensorIdentity":
+        return cls(kind, name, id(t), t.data_ptr(), tuple(t.shape), t.dtype, t.device, t.stride())
+
+
 @dataclass(frozen=True)
 class StorageSnapshot:
     """Worker-local storage identity for a future native adapter's admission.
@@ -44,11 +59,25 @@ class StorageSnapshot:
 
     owner: nn.Module = field(repr=False, compare=False)
     generation: int
-    tensors: tuple[tuple[str, str, int, int, tuple[int, ...], torch.dtype, torch.device, tuple[int, ...]], ...]
+    tensors: tuple[_TensorIdentity, ...]
     ops: tuple[tuple[str, str, int], ...]
     # Keep identity-bearing objects and allocations alive until the adapter
     # releases its snapshot, so IDs/addresses cannot be recycled into a match.
     _keepalive: tuple[object, ...] = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class _LiveStorage:
+    """Authoritative owner objects for a single full admission."""
+
+    modules: Mapping[str, nn.Module]
+    parameters: Mapping[str, torch.Tensor]
+    buffers: Mapping[str, torch.Tensor]
+    bindings: tuple[tuple[str, str, BoundOp], ...]
+
+    @property
+    def num_tensors(self) -> int:
+        return len(self.parameters) + len(self.buffers)
 
 
 @dataclass
@@ -76,25 +105,45 @@ class LocalStoragePreparation:
         self._done = True
 
 
-def _storage_identity(module: StageModule) -> tuple[
-    tuple[tuple[str, str, int, int, tuple[int, ...], torch.dtype, torch.device, tuple[int, ...]], ...],
-    tuple[tuple[str, str, int], ...],
-    tuple[object, ...],
-]:
-    held = tuple((kind, name, value)
-                 for kind, values in (("parameter", module.named_parameters(remove_duplicate=False)),
-                                      ("buffer", module.named_buffers(remove_duplicate=False)))
-                 for name, value in values)
-    tensors = tuple(
-        (kind, name, id(value), value.data_ptr(), tuple(value.shape), value.dtype, value.device,
-         tuple(value.stride()))
-        for kind, name, value in held
-    )
+def _live_storage(module: StageModule) -> _LiveStorage:
+    modules = dict(module.named_modules(remove_duplicate=False))
+    parameters: dict[str, torch.Tensor] = {}
+    buffers: dict[str, torch.Tensor] = {}
+    for path, child in modules.items():
+        prefix = f"{path}." if path else ""
+        parameters.update((prefix + name, value) for name, value in child._parameters.items() if value is not None)
+        buffers.update((prefix + name, value) for name, value in child._buffers.items() if value is not None)
     bindings = tuple((site, slot, bound) for site, slots in resolved_ops(module).items()
                      for slot, bound in slots.items())
-    ops = tuple(sorted((site, slot, id(bound)) for site, slot, bound in bindings))
-    keepalive = tuple(value for _, _, value in held) + tuple(value.untyped_storage() for _, _, value in held)
-    return tensors, ops, (*keepalive, *(bound for _, _, bound in bindings))
+    return _LiveStorage(modules, parameters, buffers, bindings)
+
+
+def _tensor_identity(live: _LiveStorage) -> tuple[_TensorIdentity, ...]:
+    params = (_TensorIdentity.of("parameter", n, t) for n, t in live.parameters.items())
+    buffers = (_TensorIdentity.of("buffer", n, t) for n, t in live.buffers.items())
+    return (*params, *buffers)
+
+
+def _op_identity(live: _LiveStorage) -> tuple[tuple[str, str, int], ...]:
+    return tuple(sorted((site, slot, id(bound)) for site, slot, bound in live.bindings))
+
+
+def _matches_snapshot(live: _LiveStorage, snapshot: StorageSnapshot) -> bool:
+    if live.num_tensors != len(snapshot.tensors):
+        return False
+    index = 0
+    for kind, named_tensors in (("parameter", live.parameters.items()), ("buffer", live.buffers.items())):
+        for name, tensor in named_tensors:
+            expected = snapshot.tensors[index]
+            if (kind != expected.kind or name != expected.name or id(tensor) != expected.object_id
+                    or tensor.data_ptr() != expected.data_ptr or tuple(tensor.shape) != expected.shape
+                    or tensor.dtype != expected.dtype or tensor.device != expected.device
+                    or tuple(tensor.stride()) != expected.stride):
+                return False
+            index += 1
+    if _op_identity(live) != snapshot.ops:
+        return False
+    return True
 
 
 @dataclass
@@ -155,18 +204,22 @@ class PreparedStage:
         """Issue a candidate admission token only after a complete local load."""
         if self.receipt is None:
             raise ShardError("V2 stage storage is not ready: checkpoint load or refresh is incomplete")
-        tensors, ops, keepalive = _storage_identity(self.module)
-        return StorageSnapshot(self.module, self.generation, tensors, ops, keepalive)
+        live = _live_storage(self.module)
+        tensors = (*live.parameters.values(), *live.buffers.values())
+        storages = tuple(t.untyped_storage() for t in tensors)
+        keepalive = (*tensors, *storages, *(bound for _, _, bound in live.bindings))
+        return StorageSnapshot(self.module, self.generation, _tensor_identity(live), _op_identity(live), keepalive)
 
-    def require_storage_snapshot(self, snapshot: StorageSnapshot) -> None:
+    def require_storage_snapshot(self, snapshot: StorageSnapshot) -> _LiveStorage:
         """Reject stale native storage assumptions, including external replacements."""
         if snapshot.owner is not self.module:
             raise ShardError("V2 stage storage admission belongs to a different stage")
         if self.receipt is None or snapshot.generation != self.generation:
             raise ShardError("V2 stage storage admission is stale: load or refresh is incomplete or changed")
-        tensors, ops, _ = _storage_identity(self.module)
-        if (tensors, ops) != (snapshot.tensors, snapshot.ops):
+        live = _live_storage(self.module)
+        if not _matches_snapshot(live, snapshot):
             raise ShardError("V2 stage storage admission is stale: tensor storage or OP bindings changed")
+        return live
 
     @property
     def bound_ops(self) -> Mapping[str, Mapping[str, BoundOp]]:

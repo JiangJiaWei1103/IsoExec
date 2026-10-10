@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-import operator
 from types import MappingProxyType
 from typing import Any, cast, TYPE_CHECKING
 
@@ -38,6 +37,14 @@ def _reference(module: nn.Module, path: str, *, child: bool) -> Any:
     return getattr(module.get_submodule(owner), name)
 
 
+def _resolve_from_module_map(modules: Mapping[str, nn.Module], path: str, *, child: bool) -> Any:
+    """Resolve path from traversed module map to avoid calling get_submodule()."""
+    if child:
+        return modules[path]
+    owner, _, name = path.rpartition(".")
+    return getattr(modules[owner], name)
+
+
 @dataclass(frozen=True)
 class _AdmissionGrant:
     snapshot: StorageSnapshot
@@ -68,6 +75,7 @@ class RuntimeStage:
     _lowered_names: Mapping[str, str] = field(default_factory=dict, init=False, repr=False)
     _modes: tuple[tuple[int, bool], ...] = field(default=(), init=False, repr=False)
     _trainability: tuple[tuple[str, bool], ...] = field(default=(), init=False, repr=False)
+    _param_aliases: tuple[tuple[str, tuple[str, ...]], ...] = field(default=(), init=False, repr=False)
     _references: tuple[tuple[nn.Module, str, bool], ...] = field(default=(), init=False, repr=False)
     _profile_references: tuple[tuple[nn.Module, str, bool, object], ...] = field(default=(), init=False, repr=False)
     _extra_roots: tuple[str, ...] = field(default=(), init=False, repr=False)
@@ -78,6 +86,11 @@ class RuntimeStage:
 
     def __post_init__(self) -> None:
         self._source_stage = self.prepared.module
+        param_names: dict[str, list[str]] = {}
+        for binding in self.prepared.bindings:
+            if binding.kind == "parameter":
+                param_names.setdefault(binding.canonical_name, []).append(binding.local_name)
+        self._param_aliases = tuple((canonical, tuple(param_names[canonical])) for canonical in sorted(param_names))
         self._compile(self.prepared)
         self._profiles[self.module.training] = self._profile_state()
 
@@ -96,7 +109,8 @@ class RuntimeStage:
             self._sequence_layout(name, lowered=True)
         self._extra_roots = lowering.extra_roots
         self._modes = self._training_modes()
-        self._trainability = self._parameter_modes()
+        self._trainability = self._parameter_trainability(
+            dict(self.prepared.module.named_parameters(remove_duplicate=False)))
         programs: list[fx.GraphModule] = [self.module]
         if self.module.head_inputs:
             programs.extend((self.module.body_program, self.module.head_program))
@@ -290,11 +304,11 @@ class RuntimeStage:
     def _require_live_storage(self) -> None:
         if self._snapshot is None:
             raise ShardError("V2 runtime stage has not been admitted; attach native resources and call admit()")
-        self.prepared.require_storage_snapshot(self._snapshot)
-        self._check_program_references()
+        live = self.prepared.require_storage_snapshot(self._snapshot)
+        self._check_program_references(authoritative_modules=live.modules)
         if self._training_modes() != self._modes:
             raise ShardError("V2 stage training mode changed; capture and admit the requested mode again")
-        if self._parameter_modes() != self._trainability:
+        if self._parameter_trainability(live.parameters) != self._trainability:
             raise ShardError("V2 stage parameter trainability changed; rebuild and recapture the gradient contract")
         if self._binding_ids() != self._op_bindings:
             raise ShardError("V2 native operation bindings changed; revalidate the runtime stage")
@@ -319,19 +333,16 @@ class RuntimeStage:
         return tuple((id(module), module.training) for module in self.module.modules()
                      if module is self.module or isinstance(module, Component))
 
-    def _parameter_modes(self) -> tuple[tuple[str, bool], ...]:
+    def _parameter_trainability(self, parameters: Mapping[str, torch.Tensor]) -> tuple[tuple[str, bool], ...]:
         """Track trainability once per canonical tensor, preserving tied identity."""
-        modes: dict[str, bool] = {}
-        identities: dict[str, int] = {}
-        for binding in self.prepared.bindings:
-            if binding.kind != "parameter":
-                continue
-            parameter = self.prepared.module.get_parameter(binding.local_name)
-            canonical = binding.canonical_name
-            if identities.setdefault(canonical, id(parameter)) != id(parameter):
-                raise ShardError(f"{binding.local_name}: local aliases for {canonical} no longer share one Tensor")
-            modes[canonical] = bool(parameter.requires_grad)
-        return tuple(sorted(modes.items()))
+        trainability = []
+        for canonical, aliases in self._param_aliases:
+            parameter = parameters[aliases[0]]
+            for alias in aliases[1:]:
+                if parameters[alias] is not parameter:
+                    raise ShardError(f"{alias}: local aliases for {canonical} no longer share one Tensor")
+            trainability.append((canonical, bool(parameter.requires_grad)))
+        return tuple(trainability)
 
     def admit(self) -> RuntimeStage:
         self._revoke_execution_grant()
@@ -356,7 +367,8 @@ class RuntimeStage:
         self._check_program_references()
         if self._training_modes() != self._modes:
             raise ShardError("V2 captured training mode changed; rebuild the capture for this mode")
-        if self._parameter_modes() != self._trainability:
+        parameters = dict(self.prepared.module.named_parameters(remove_duplicate=False))
+        if self._parameter_trainability(parameters) != self._trainability:
             raise ShardError("V2 stage parameter trainability changed; rebuild and recapture the gradient contract")
         if require_receipt and self.prepared.receipt is None:
             raise ShardError("V2 native admission requires a complete checkpoint load")
@@ -377,23 +389,36 @@ class RuntimeStage:
         if any(value.source == "activation" and value.kind != "tensor" and value.recipe is None for value in self.plan.inputs):
             raise ShardError("V2 pipeline has a non-tensor activation without a root metadata recipe")
 
-    def _check_program_references(self, references: tuple[tuple[nn.Module, str, bool], ...] | None = None,
-                                  local: tuple[tuple[nn.Module, str, bool, object], ...] | None = None) -> None:
+    def _check_program_references(
+        self,
+        references: tuple[tuple[nn.Module, str, bool], ...] | None = None,
+        local: tuple[tuple[nn.Module, str, bool, object], ...] | None = None,
+        *,
+        authoritative_modules: Mapping[str, nn.Module] | None = None,
+    ) -> None:
         """Cached executable views borrow the authoritative owner's exact objects."""
-        for program, path, child, expected in self._profile_references if local is None else local:
+        checked_local = self._profile_references if local is None else local
+        checked_references = self._references if references is None else references
+        programs = {id(self.module): self.module}
+        for entries in (checked_local, checked_references):
+            programs.update((id(program), program) for program, *_ in entries)
+        modules = {key: dict(program.named_modules(remove_duplicate=False)) for key, program in programs.items()}
+        authoritative = (dict(self.prepared.module.named_modules(remove_duplicate=False))
+                         if authoritative_modules is None else authoritative_modules)
+        for program, path, child, expected in checked_local:
             try:
-                actual = _reference(program, path, child=child)
-            except AttributeError as exc:
+                actual = _resolve_from_module_map(modules[id(program)], path, child=child)
+            except (AttributeError, KeyError) as exc:
                 raise ShardError(f"{path}: executable V2 reference is missing from its captured profile") from exc
             if actual is not expected:
                 raise ShardError(f"{path}: executable V2 reference does not match its captured profile")
-        for program, path, child in self._references if references is None else references:
+        for program, path, child in checked_references:
             try:
-                executable = _reference(program, path, child=child)
-                authoritative = _reference(self.prepared.module, path, child=child)
-            except AttributeError as exc:
+                executable = _resolve_from_module_map(modules[id(program)], path, child=child)
+                owner = _resolve_from_module_map(authoritative, path, child=child)
+            except (AttributeError, KeyError) as exc:
                 raise ShardError(f"{path}: executable V2 reference is missing; rebuild the runtime/capture") from exc
-            if executable is not authoritative:
+            if executable is not owner:
                 raise ShardError(f"{path}: executable V2 reference does not match the prepared owner; "
                                  "rebuild the runtime/capture before execution")
 
