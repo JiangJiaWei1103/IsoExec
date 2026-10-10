@@ -55,6 +55,15 @@ class _AdmissionGrant:
     synchronization: StageSynchronization | None
 
 
+@dataclass(frozen=True)
+class _ProgramReference:
+    program: nn.Module
+    path: str
+    child: bool
+    captured: object
+    shared_with_prepared: bool
+
+
 @dataclass
 class _ExecutionScope:
     """Keep scope ownership after revocation so re-entry won't be mistaken for new execution."""
@@ -76,8 +85,7 @@ class RuntimeStage:
     _modes: tuple[tuple[int, bool], ...] = field(default=(), init=False, repr=False)
     _trainability: tuple[tuple[str, bool], ...] = field(default=(), init=False, repr=False)
     _param_aliases: tuple[tuple[str, tuple[str, ...]], ...] = field(default=(), init=False, repr=False)
-    _references: tuple[tuple[nn.Module, str, bool], ...] = field(default=(), init=False, repr=False)
-    _profile_references: tuple[tuple[nn.Module, str, bool, object], ...] = field(default=(), init=False, repr=False)
+    _program_references: tuple[_ProgramReference, ...] = field(default=(), init=False, repr=False)
     _extra_roots: tuple[str, ...] = field(default=(), init=False, repr=False)
     _op_bindings: tuple[tuple[str, str, int], ...] = field(default=(), init=False, repr=False)
     _source_stage: StageModule = field(init=False, repr=False)
@@ -114,24 +122,29 @@ class RuntimeStage:
         programs: list[fx.GraphModule] = [self.module]
         if self.module.head_inputs:
             programs.extend((self.module.body_program, self.module.head_program))
-        references, local_references = [], []
+        references = []
         for program in programs:
             for node in program.graph.nodes:
                 if node.op not in ("get_attr", "call_module"):
                     continue
                 path, child = str(node.target), node.op == "call_module"
-                local_references.append((program, path, child, _reference(program, path, child=child)))
+                captured = _reference(program, path, child=child)
+                shared_with_prepared = False
                 try:
-                    authoritative = _reference(self.prepared.module, path, child=child)
+                    owner = _reference(self.prepared.module, path, child=child)
                 except AttributeError:
-                    continue  # Native metadata/movement modules have their own owner.
-                binding = next((binding for binding in self.prepared.bindings if binding.local_name == path), None)
-                if ((self._source_stage is self.prepared.module and (child or isinstance(authoritative, torch.Tensor)))
-                        or (child and isinstance(authoritative, Component))
-                        or (not child and binding is not None and (binding.kind == "parameter" or binding.synced))):
-                    references.append((program, path, child))
-        self._references = tuple(references)
-        self._profile_references = tuple(local_references)
+                    pass  # Native metadata/movement modules have their own owner.
+                else:
+                    binding = next((binding for binding in self.prepared.bindings
+                                    if binding.local_name == path), None)
+                    shared_with_prepared = (
+                        (self._source_stage is self.prepared.module and (child or isinstance(owner, torch.Tensor)))
+                        or (child and isinstance(owner, Component))
+                        or (not child and binding is not None and (binding.kind == "parameter" or binding.synced))
+                    )
+                references.append(
+                    _ProgramReference(program, path, child, captured, shared_with_prepared))
+        self._program_references = tuple(references)
         self.module.register_forward_pre_hook(self._guard)
         if self.module.head_inputs:
             self.module.body_program.register_forward_pre_hook(self._guard)
@@ -139,8 +152,8 @@ class RuntimeStage:
 
     def _profile_state(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in ("module", "sequence_sharded_parameters", "tp_gradient_parameters", "_stream", "_lowered_names", "_modes",
-                                                     "_trainability", "_references", "_extra_roots", "_source_stage",
-                                                     "_op_bindings", "_profile_references")}
+                                                     "_trainability", "_program_references", "_extra_roots",
+                                                     "_source_stage", "_op_bindings")}
 
     def add_profile(self, template: StageModule, *, training: bool) -> None:
         """Compile a separately captured mode over the already placed owner."""
@@ -168,7 +181,7 @@ class RuntimeStage:
         if self.module.training != training:
             self.require_source_ready()
             profile = self._profiles[training]
-            self._check_program_references(profile["_references"], profile["_profile_references"])
+            self._check_program_references(profile["_program_references"])
             if self._binding_ids(profile["module"]) != profile["_op_bindings"]:
                 raise ShardError("V2 native operation bindings changed; revalidate the runtime stage")
 
@@ -391,36 +404,39 @@ class RuntimeStage:
 
     def _check_program_references(
         self,
-        references: tuple[tuple[nn.Module, str, bool], ...] | None = None,
-        local: tuple[tuple[nn.Module, str, bool, object], ...] | None = None,
+        references: tuple[_ProgramReference, ...] | None = None,
         *,
         authoritative_modules: Mapping[str, nn.Module] | None = None,
     ) -> None:
         """Cached executable views borrow the authoritative owner's exact objects."""
-        checked_local = self._profile_references if local is None else local
-        checked_references = self._references if references is None else references
+        refs = self._program_references if references is None else references
         programs = {id(self.module): self.module}
-        for entries in (checked_local, checked_references):
-            programs.update((id(program), program) for program, *_ in entries)
+        programs.update((id(ref.program), ref.program) for ref in refs)
         modules = {key: dict(program.named_modules(remove_duplicate=False)) for key, program in programs.items()}
         authoritative = (dict(self.prepared.module.named_modules(remove_duplicate=False))
                          if authoritative_modules is None else authoritative_modules)
-        for program, path, child, expected in checked_local:
+        for ref in refs:
             try:
-                actual = _resolve_from_module_map(modules[id(program)], path, child=child)
+                actual = _resolve_from_module_map(
+                    modules[id(ref.program)], ref.path, child=ref.child)
             except (AttributeError, KeyError) as exc:
-                raise ShardError(f"{path}: executable V2 reference is missing from its captured profile") from exc
-            if actual is not expected:
-                raise ShardError(f"{path}: executable V2 reference does not match its captured profile")
-        for program, path, child in checked_references:
+                raise ShardError(
+                    f"{ref.path}: executable V2 reference is missing from its captured profile") from exc
+            if actual is not ref.captured:
+                raise ShardError(
+                    f"{ref.path}: executable V2 reference does not match its captured profile")
+            if not ref.shared_with_prepared:
+                continue
             try:
-                executable = _resolve_from_module_map(modules[id(program)], path, child=child)
-                owner = _resolve_from_module_map(authoritative, path, child=child)
+                owner = _resolve_from_module_map(
+                    authoritative, ref.path, child=ref.child)
             except (AttributeError, KeyError) as exc:
-                raise ShardError(f"{path}: executable V2 reference is missing; rebuild the runtime/capture") from exc
-            if executable is not owner:
-                raise ShardError(f"{path}: executable V2 reference does not match the prepared owner; "
-                                 "rebuild the runtime/capture before execution")
+                raise ShardError(
+                    f"{ref.path}: executable V2 reference is missing; rebuild the runtime/capture") from exc
+            if actual is not owner:
+                raise ShardError(
+                    f"{ref.path}: executable V2 reference does not match the prepared owner; "
+                    "rebuild the runtime/capture before execution")
 
     def _check_local_storage(self) -> None:
         aliases: dict[str, torch.Tensor] = {}
