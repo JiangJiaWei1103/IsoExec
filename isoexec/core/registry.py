@@ -1,21 +1,15 @@
-"""Declare operation implementations, recipe versions, input domains, and numerical equivalence.
-Families contribute flat ImplSpec records; BoundOp records site-specific callables and fused
-ownership.
-"""
+"""Declare operation implementations, recipe versions, input domains, and numerical equivalence."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List
 
-# Each equivalence class covers implementations of one operation. Local paths name runnable
-# batteries; archived permalinks preserve external evidence.
 DEBUG_PROOF_REVISION = "d2c49d5cfcbed55c0d4a3b4e6875ddab0e4f35e6"
 DEBUG_PROOF_ROOT = f"https://github.com/zanderjiang/IsoExec/blob/{DEBUG_PROOF_REVISION}/"
 TWIN_PROOFS: Dict[str, tuple] = {
-    # Compare trainer packed attention with paged engine attention. The native SGLang variant
-    # has a restricted admission domain; its battery retains the head-dim-64 divergence as a
-    # negative control.
+    "mm.dense.segtree": ("isoexec/ops/mm/mm_sm100/tests/mm_sm100_battery_gpu.py",),
+    "moe.expert_mlp.segment_tree_glu": ("isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",),
     "attention.varlen_ns1": (
         "isoexec/ops/attention/tests/varlen_paged_seam_biteq_gpu.py",
         "isoexec/ops/attention/tests/varlen_vllm_flash_ns1_gpu.py",
@@ -23,14 +17,16 @@ TWIN_PROOFS: Dict[str, tuple] = {
         DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_attention.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_sglang_attention.py",
     ),
-    # The fused GDN core includes convolution, Q/K normalization, and gating.
     "gdn.cpr": (
+        "isoexec/ops/gdn/gdn_cpr_sm100/tests/test_identity_gpu.py",
+        "isoexec/ops/gdn/gdn_cpr_sm100/tests/test_splits_and_slots_gpu.py",
+        "isoexec/ops/gdn/gdn_cpr_sm100/tests/test_composition_gpu.py",
+        "isoexec/ops/gdn/gdn_cpr_sm100/tests/test_mma_facts_gpu.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_gdn.py",
         "isoexec/ops/gdn/shared/tests/gdn_native_kernel_parity_test_gpu.py",
     ),
-    # Sorted top-k with the (score desc, index asc) tie rule: the fused O2 router produces the same
-    # selection and the same probs as the dense reference.
     "moe.route.sorted_topk": (
+        "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
         "isoexec/ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
     ),
     "moe.expert_mlp.sm90_wgmma_v1": (
@@ -38,19 +34,16 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/moe/moe_sm90/tests/test_integration.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_ep.py",
     ),
-    # All-reduce returns the full fixed-tree root; SP reduce-scatter retains the rank-owned slice.
     "collectives.row_parallel.pik_tree": (
         "isoexec/ops/collectives/tests/test_tree_reduce_scatter_cpu.py",
         "isoexec/ops/collectives/tests/test_seq_parallel_cpu.py",
     ),
-    # k-order fp32 combine over global expert ids, with or without the EP owner fold.
     "moe.combine.korder_fp32": (
+        "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_ep.py",
         "isoexec/ops/moe/moe_sm90/tests/test_combine_fold_cpu.py",
         "isoexec/ops/moe/moe_sm90/tests/test_owner_combine_unified_cpu.py",
     ),
-    # Row selection must commute with staging: sampled_rows(H[idx]) == identity(H)[idx].
-    # Batteries cover byte preservation and GEMM row invariance, including negative controls.
     "logprobs.row_select": (
         "isoexec/ops/logprobs/tests/test_row_select_biteq_cpu.py",
         "isoexec/ops/logprobs/tests/logprobs_head_biteq_gpu.py",
@@ -114,12 +107,8 @@ class ImplSpec:
     # Bump the version whenever the arithmetic or rounding schedule changes.
     version: int
     supported_archs: frozenset
-    # Caller inputs require ANY or OneOf domains; kernel constants are versioned with the
-    # implementation.
     inputs: Dict[str, object] = field(default_factory=dict)
     op: str = field(kw_only=True)
-    # The impls OF THIS OP proven bitwise-equal to this one; empty is a class of one (design 00
-    # section 2.8). ``Registry.lint`` enforces the single op id.
     twin_class: str = field(default="", kw_only=True)
 
     def __post_init__(self) -> None:
@@ -161,9 +150,6 @@ class Registry:
         self._ops: Dict[str, OpSpec] = {}
 
     def add(self, *impls: ImplSpec) -> "Registry":
-        """Merge flat declarations by operation, rejecting duplicate operation/implementation
-        pairs.
-        """
         for impl in impls:
             if not impl.op:
                 raise RegistryError(

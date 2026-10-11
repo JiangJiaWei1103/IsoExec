@@ -1,7 +1,4 @@
-"""Index isolated GPU batteries and check manifest completeness in the CPU lane. Script batteries
-run in subprocesses because imports may install global kernels, require distributed ranks, or
-exit.
-"""
+"""Index isolated GPU batteries and check manifest completeness in the CPU lane."""
 
 from __future__ import annotations
 
@@ -15,7 +12,6 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
-# Set this in a GPU CI lane: every skip below becomes a failure.
 REQUIRE_ENV = "ISOEXEC_GPU_BATTERIES"
 
 
@@ -24,16 +20,10 @@ class Battery:
     """One battery, the way its own docstring says to run it."""
 
     path: str
-    # What it proves, in one line. This is the text a reader sees when it is SKIPPED, so it says
-    # what is going unwitnessed rather than naming the file again.
     claim: str
-    # "script" -> ``python <path>``; "pytest" -> ``python -m pytest <path>`` (for the batteries
-    # that are already pytest-shaped but whose filename kept them out of collection).
     mode: str = "script"
     argv: tuple[str, ...] = ()
     timeout_s: int = 900
-    # Batteries that must not share a device with each other are not marked here; they are
-    # separate processes and the runner is serial.
     extra_env: dict = field(default_factory=dict)
 
     def command(self) -> list[str]:
@@ -44,7 +34,14 @@ class Battery:
 
 
 BATTERIES: tuple[Battery, ...] = (
-    # attention
+    Battery(
+        "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
+        "SM100 router selection, canonical combine order, expert segment-tree invariance, and float64 accuracy.",
+    ),
+    Battery(
+        "isoexec/ops/mm/mm_sm100/tests/mm_sm100_battery_gpu.py",
+        "SM100 fixed-segment GEMM accuracy and bitwise invariance across execution plans and batch composition.",
+    ),
     Battery(
         "isoexec/ops/attention/tests/varlen_paged_seam_biteq_gpu.py",
         "THE SEAM: the trainer's attention.core.gqa:varlen_custom is bitwise-equal to the engines' "
@@ -79,7 +76,6 @@ BATTERIES: tuple[Battery, ...] = (
         "isoexec/ops/attention/rope_sm90/tests/rope_vendor_biteq_gpu.py",
         "the vendored rope kernel is bitwise-equal to the upstream it was copied from.",
     ),
-    # mm
     Battery(
         "isoexec/ops/mm/tests/mm_cublaslt_battery_gpu.py",
         "mm:cublaslt_pinned -- the provider production actually installs -- is M-invariant, "
@@ -114,7 +110,6 @@ BATTERIES: tuple[Battery, ...] = (
         "one reported.",
         mode="pytest",
     ),
-    # moe
     Battery(
         "isoexec/ops/moe/tests/shared_expert_biteq_gpu.py",
         "moe.shared_expert:eager is row/batch invariant -- a token's output is bit-identical alone, "
@@ -128,7 +123,6 @@ BATTERIES: tuple[Battery, ...] = (
         "and the same probs as the dense reference, under the (score desc, index asc) tie rule.",
         timeout_s=1800,
     ),
-    # logprobs
     Battery(
         "isoexec/ops/logprobs/tests/logprobs_head_biteq_gpu.py",
         "logprobs.head:eager is ROW-INVARIANT -- a row's logits are the same bits scored alone as "
@@ -138,7 +132,6 @@ BATTERIES: tuple[Battery, ...] = (
         argv=("--negative-controls", "--vendor"),
         timeout_s=1800,
     ),
-    # gdn
     Battery(
         "isoexec/ops/gdn/shared/tests/gdn_native_kernel_parity_test_gpu.py",
         "half of TWIN_PROOFS['gdn.cpr']: the fused GDN core matches the unfused chain.",
@@ -154,7 +147,6 @@ BATTERIES: tuple[Battery, ...] = (
         "the GDN conv VJP is bitwise-equal to the reference backward.",
         timeout_s=1800,
     ),
-    # collectives
     Battery(
         "isoexec/ops/collectives/tests/pik_narrow_leaf_battery_gpu.py",
         "the fixed-tree reduction holds at narrow leaf counts, including the shared expert's fc2.",
@@ -162,12 +154,9 @@ BATTERIES: tuple[Battery, ...] = (
     Battery(
         "isoexec/ops/collectives/tests/pik_autotune_reuse_gpu.py",
         "autotuning does not change the reduction the fixed tree performs.",
-        # It requires --out and argparse exits 2 on a missing one, which collides with the
-        # "INCOMPLETE" tri-state -- so the path is supplied rather than left to be guessed.
         argv=("--out", os.path.join(tempfile.gettempdir(), "isoexec_pik_autotune_reuse.json")),
         timeout_s=1800,
     ),
-    # whole-resolution
     Battery(
         "isoexec/checks/tests/resolver_biteq_gpu.py",
         "what the component tier RESOLVES is bit-identical to what the incumbent table BINDS "
@@ -176,7 +165,6 @@ BATTERIES: tuple[Battery, ...] = (
     ),
 )
 
-# Batteries excluded from this runner still require an explicit reason.
 NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/moe/moe_sm90/tests/owner_graph_tp8_gpu.py": (
         "8-rank NCCL owner-combine graph and saved-reference check; needs torchrun"
@@ -204,11 +192,7 @@ NOT_RUN_HERE: dict[str, str] = {
 
 
 def _uncollected_battery_files() -> list[str]:
-    """Every ``*_gpu.py`` a default ``pytest`` would NOT collect, repo-relative and sorted.
-
-    ``test_*_gpu.py`` files are already collected by the default ``python_files`` and are pytest
-    modules in good standing; they are not this file's business.
-    """
+    """Every ``*_gpu.py`` a default ``pytest`` would NOT collect, repo-relative and sorted."""
     found = []
     for path in sorted((_REPO_ROOT / "isoexec").rglob("*_gpu.py")):
         if "__pycache__" in path.parts or path.name.startswith("test_"):

@@ -1,6 +1,4 @@
-"""Resolve MoE implementations from routing kind, execution side and the selected expert package.
-Engine-only router/owner kernels require their twin proofs or live admission; trainer bindings retain autograd.
-The expert activation comes from the package, while callers provide the placement's leaf plan and collective operations."""
+"""Resolve MoE implementations from routing kind, execution side and the selected expert package."""
 
 from __future__ import annotations
 
@@ -36,6 +34,10 @@ def resolve(op: str, *, site: str, routing: str | None = None, side: str | None 
     if unused:
         raise refuse(op, site=site, asked=unused, on_offer=("routing", "side"),
                      why="the mixture selects on the router mechanics and on the side, and on nothing else.")
+    from isoexec.ops._dispatch import current_arch
+    if current_arch() == "sm100":
+        from isoexec.ops.moe.sm100 import resolve_sm100
+        return resolve_sm100(op, site=site, routing=routing, side=side)
     engine = side == ENGINE
 
     if op == "moe.route_score":

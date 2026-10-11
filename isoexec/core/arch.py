@@ -1,27 +1,15 @@
-"""Detect the current accelerator architecture without creating a CUDA context when NVML is
-available. Peer architecture agreement is checked by the toolchain handshake.
-"""
-
 from __future__ import annotations
 
-# Reserved arch tag for hosts where no accelerator was detected. It never collides with a real
-# accelerator key, so a caller that must have a real one rejects it rather than keying on it.
 NON_ACCELERATOR_ARCH: str = "cpu"
 
 
 def is_accelerator_arch(arch: str) -> bool:
-    """True iff ``arch`` names a real accelerator, i.e. non-empty and not the sentinel.
-
-    Arch-scoped lookup requires this: keying a bitwise gate table on the non-accelerator sentinel
-    is a silent mis-key away from the real table.
-    """
+    """True iff ``arch`` names a real accelerator, i.e. non-empty and not the sentinel."""
     return bool(arch) and arch != NON_ACCELERATOR_ARCH
 
 
 def _capability_over_nvml_ctypes(index: int) -> tuple[int, int] | None:
-    """Query compute capability through the driver library when pynvml is unavailable. Return None
-    if NVML cannot provide a checked result.
-    """
+    """Query compute capability through the driver library when pynvml is unavailable."""
     import ctypes
 
     try:
@@ -43,9 +31,7 @@ def _capability_over_nvml_ctypes(index: int) -> tuple[int, int] | None:
 
 
 def _capability_without_cuda_init(torch) -> tuple[int, int] | None:
-    """Read compute capability through NVML without creating a CUDA context. Resolve the physical
-    device through torch to honor CUDA_VISIBLE_DEVICES.
-    """
+    """Read compute capability through NVML without creating a CUDA context."""
     try:
         from torch.cuda import _get_nvml_device_index
     except Exception:
@@ -76,10 +62,6 @@ def _arch_tag(major: int, minor: int) -> str:
 
 
 def detect_arch() -> str:
-    """Return sm90, sm100, or the device capability tag; return NON_ACCELERATOR_ARCH when no CUDA
-    device is available. Prefer NVML, falling back to torch capability detection, which may
-    initialize CUDA.
-    """
     try:
         import torch  # deferred: core stays importable in an environment without torch
     except Exception:
@@ -93,10 +75,19 @@ def detect_arch() -> str:
     cc = _capability_without_cuda_init(torch)
     if cc is not None:
         return _arch_tag(*cc)
-    # CUDA is available, so a capability-read failure is a detection bug: surface it, do not mis-key.
     return _arch_tag(*torch.cuda.get_device_capability())
 
 
-# Capture architecture for dispatch; toolchain checks compare it between peers.
+def live_device_arch() -> str:
+    """The arch tag of the CUDA device this process would use right now, or the sentinel."""
+    try:
+        import torch
+    except Exception:
+        return NON_ACCELERATOR_ARCH
+    if not torch.cuda.is_available():
+        return NON_ACCELERATOR_ARCH
+    return _arch_tag(*torch.cuda.get_device_capability())
+
+
 ARCH: str = detect_arch()
 

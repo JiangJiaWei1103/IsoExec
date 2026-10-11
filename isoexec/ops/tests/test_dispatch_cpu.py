@@ -1,5 +1,4 @@
-"""Check architecture selection, declaration proof coverage and refusal of unsupported accelerators.
-Hosts without accelerators use reference implementations."""
+"""Check architecture selection, declaration proof coverage and refusal of unsupported accelerators."""
 
 from __future__ import annotations
 
@@ -8,7 +7,6 @@ import pytest
 from isoexec.core.arch import NON_ACCELERATOR_ARCH
 from isoexec.ops import _dispatch
 
-# SM90 package per dispatch entry; attention owns rope and GDN owns conv.
 SM90_PACKAGES = {
     "conv": "gdn.conv_sm90",
     "gdn": "gdn.gdn_cpr_sm90",
@@ -17,22 +15,22 @@ SM90_PACKAGES = {
     "norms": "norms.norms_sm90",
     "rope": "attention.rope_sm90",
 }
+SM100_PACKAGES = {name: package.replace("sm90", "sm100") for name, package in SM90_PACKAGES.items()}
 
 
-def test_every_seam_has_a_cpu_row_and_an_sm90_package():
+def test_every_seam_has_a_cpu_row_and_both_proven_packages():
     assert set(_dispatch.FAMILIES) == set(SM90_PACKAGES)
     for name, fam in _dispatch.FAMILIES.items():
         assert fam.archs[NON_ACCELERATOR_ARCH] is None, name
         assert fam.archs["sm90"] == SM90_PACKAGES[name], name
+        assert fam.archs["sm100"] == SM100_PACKAGES[name], name
         reference = SM90_PACKAGES[name]
         assert fam.reference_package == reference, name
         assert set(fam.verbs) <= {"bind", "install"}, name
 
 
 def test_a_seam_row_is_not_a_registry_family():
-    """The two sets used to coincide and no longer do. `rope` and `conv` have no
-    `ops/<name>/spec.py`: their ops are declared by attention and gdn, whose specs union the arch
-    packages each family ships."""
+    """The two sets used to coincide and no longer do."""
     from isoexec.core.registry_build import _FAMILIES
 
     assert {"rope", "conv"} & set(_FAMILIES) == set()
@@ -44,12 +42,17 @@ def test_sm90_selects_every_package(monkeypatch):
     assert _dispatch.resolved() == SM90_PACKAGES
 
 
+def test_sm100_selects_every_package(monkeypatch):
+    monkeypatch.setattr(_dispatch, "ARCH", "sm100")
+    assert _dispatch.resolved() == SM100_PACKAGES
+
+
 def test_no_accelerator_selects_the_reference_impls(monkeypatch):
     monkeypatch.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
     assert _dispatch.resolved() == {name: "legacy" for name in _dispatch.FAMILIES}
 
 
-@pytest.mark.parametrize("arch", ["sm100", "sm80", "sm120"])
+@pytest.mark.parametrize("arch", ["sm80", "sm120"])
 def test_an_arch_with_no_row_refuses_and_names_itself(monkeypatch, arch):
     monkeypatch.setattr(_dispatch, "ARCH", arch)
     for name in _dispatch.FAMILIES:
@@ -59,10 +62,6 @@ def test_an_arch_with_no_row_refuses_and_names_itself(monkeypatch, arch):
 
 
 def test_a_package_that_declares_nothing_cannot_pass_the_arch_proof(monkeypatch):
-    """`_assert_proven` scans a package's own declarations for the live arch, so a package with an
-    empty `IMPLS` would pass vacuously and run anywhere. That is what the arch-bearing
-    `conv_sm90.short` was really for; the guard replaces it, and `conv_sm90` now declares the op its
-    kernel actually serves."""
     import types
 
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
@@ -84,8 +83,6 @@ def test_a_package_that_declares_nothing_cannot_pass_the_arch_proof(monkeypatch)
 
 
 def test_a_row_without_the_declarations_to_back_it_still_refuses(monkeypatch):
-    """`supported_archs` is enforced BY THE SELECTOR, so adding a row is not enough to run sm90 bits
-    on sm100 -- the battery has to be rerun and the declaration widened."""
     monkeypatch.setattr(_dispatch, "ARCH", "sm100")
     monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, "sm100", "norms.norms_sm90")
     with pytest.raises(_dispatch.ArchSelectionError) as e:

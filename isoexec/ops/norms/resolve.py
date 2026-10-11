@@ -1,5 +1,4 @@
-"""Resolve norms by gamma convention and supported width without eager fallback on unsupported accelerator shapes.
-SM90 q/k normalization owns the fused RoPE operation, recorded on BoundOp.owns; kernels import lazily."""
+"""Resolve norms by gamma convention and supported width without eager fallback on unsupported accelerator shapes."""
 
 from __future__ import annotations
 
@@ -8,22 +7,16 @@ from typing import Any
 from isoexec.core.bindings import BoundOp
 from isoexec.ops._resolve import integration, kernel_package, package_module, provider_of, refuse, resolution
 
-# Accelerator gamma domains: RMS stages admit both conventions; MLA latent norm admits plain gamma only.
 RMS_STAGES: tuple[str, ...] = ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final")
 RMS_CONVENTIONS: tuple[str, ...] = ("rms", "rms_zero_centered")
 MLA_CONVENTIONS: tuple[str, ...] = ("rms",)
 GATED_CONVENTIONS: tuple[str, ...] = ("gated_rms_zero_centered",)
 
-# The selected fused q/k norm supports zero-centered gamma only.
 QK_CONVENTIONS: tuple[str, ...] = ("rms_zero_centered",)
 
 
 def _supported_width(package: str, width: int, *, op: str, site: str, recipe: str) -> None:
-    """Refuse a width recipe v1 has no forward for, naming the op, the width and the recipe.
-
-    ``supported_width`` mirrors ``csrc/plan.h::fwd_supported`` without building anything, so asking
-    it costs an import of the package's ``ops`` module and no kernel.
-    """
+    """Refuse a width recipe v1 has no forward for, naming the op, the width and the recipe."""
     ops = package_module(package, "ops")
     if not ops.supported_width(int(width)):
         raise refuse(
@@ -69,8 +62,6 @@ def _fused_qk(site: str, *, convention: str | None) -> BoundOp | None:
         build(),
         provider=provider_of(package),
         site=site,
-        # ONE kernel, TWO op ids. The rotation has no standalone binding on this arch and the
-        # component leaves the separate rotation slot optional because this binding owns it.
         owns={"norms.qk": impl, "rope.apply": impl},
     )
 
@@ -102,7 +93,9 @@ def resolve(op: str, *, site: str, convention: str | None = None, width: int | N
                          why="recipe v1 admits a closed set of widths, so it cannot be selected without one.")
         _supported_width(package, width, op=op, site=site, recipe=f"ops/{package} RMS recipe v1")
         return resolution(
-            op, integ.RMS_IMPL, integ.rms(convention == "rms_zero_centered"),
+            op, integ.rms_impl(width) if hasattr(integ, "rms_impl") else integ.RMS_IMPL,
+            (integ.rms(convention == "rms_zero_centered", width=width) if hasattr(integ, "rms_impl")
+             else integ.rms(convention == "rms_zero_centered")),
             provider=provider_of(package), site=site,
         )
 

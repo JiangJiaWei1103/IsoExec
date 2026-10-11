@@ -1,5 +1,4 @@
-"""Resolve the supported silu_mul activation, refusing reserved activation kinds.
-The implementation identity determines the activation; it is not a separate input."""
+"""Resolve the supported silu_mul activation, refusing reserved activation kinds."""
 
 from __future__ import annotations
 
@@ -7,8 +6,6 @@ from typing import Any
 
 from isoexec.ops._resolve import refuse, resolution
 
-#: The activations this family implements, as ``name -> impl id``. The names are the ones
-#: ``nn/mlp.py::ACTIVATIONS`` and ``schema``'s ``Mlp.activation`` use.
 ACTIVATIONS: dict[str, str] = {"silu_mul": "eager"}
 
 
@@ -22,6 +19,10 @@ def resolve(op: str, *, site: str, activation: str = "silu_mul", **unused: Any):
     if impl is None:
         raise refuse(op, site=site, asked={"activation": activation}, on_offer=tuple(ACTIVATIONS),
                      why="an activation with no registered impl refuses the build rather than guessing.")
+    from isoexec.ops._dispatch import current_arch
+    if current_arch() == "sm100":
+        from isoexec.ops.mlp.mlp_sm100.ops import silu_mul_fused
+        return resolution(op, "sm100_fused_v1", silu_mul_fused, provider="ops.mlp.mlp_sm100", site=site)
     from isoexec.ops.mlp.eager import silu_mul_megatron
 
     return resolution(op, impl, silu_mul_megatron, provider="ops.mlp", site=site)

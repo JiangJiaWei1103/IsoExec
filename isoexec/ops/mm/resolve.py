@@ -15,6 +15,13 @@ def resolve(op: str, *, site: str, **unused: Any):
                      why="which provider serves mm is not something a caller supplies; it IS the op.")
     if op != "mm":
         raise refuse(op, site=site, asked={}, on_offer=("mm",), why="the mm family states one op id.")
+    from isoexec.ops._dispatch import current_arch
+    if current_arch() == "sm100":
+        from isoexec.ops.mm.mm_sm100 import segments
+        from isoexec.ops.mm.sm100 import mm_linear
+        return resolution(op, "sm100_tcgen05_segtree", mm_linear, provider="ops.mm.mm_sm100", site=site,
+                          inputs={"segment_table_digest": segments.table_digest(),
+                                  "segment_policy_version": segments.POLICY_VERSION})
     from isoexec.ops.mm.trainer import mm_trainer, pin_recorded_impl
 
     return resolution(op, pin_recorded_impl(), mm_trainer, provider="ops.mm", site=site)

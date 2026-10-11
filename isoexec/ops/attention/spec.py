@@ -1,6 +1,4 @@
-"""Attention declarations: four seam-proven FA3 GQA implementations share fixed single-split and cache-dtype pins.
-MLA offers distinct FA3 and segmented-tree recipes; gate variants likewise have separate identities.
-RoPE declarations are loaded lazily from the selected package, and reading metadata imports no kernel."""
+"""Attention declarations: four seam-proven FA3 GQA implementations share fixed single-split and cache-dtype pins."""
 
 from __future__ import annotations
 
@@ -25,6 +23,7 @@ FA_VERSION = 3
 KV_DTYPE = "bf16"
 
 _SM90 = frozenset({"sm90"})
+_SM100 = frozenset({"sm100"})
 _TWIN = "attention.varlen_ns1"
 
 #: The family's own declarations, written here. The rope seam's are appended by ``__getattr__``.
@@ -39,6 +38,8 @@ _CORE: tuple[ImplSpec, ...] = (
         supported_archs=_SM90,
         inputs={"seg_tokens": ANY},
     ),
+    ImplSpec(op="attention.core.mla", impl_id="sm100_absorbed_segtree", version=1,
+             supported_archs=_SM100, inputs={"seg_tokens": ANY}),
     ImplSpec(
         op="attention.core.gqa",
         impl_id="varlen_custom",
@@ -69,8 +70,8 @@ _CORE: tuple[ImplSpec, ...] = (
         twin_class=_TWIN,
     ),
     # Sigmoid and SiLU gates have distinct numerical identities.
-    ImplSpec(op="attention.gate", impl_id="compiled_sigmoid_gate_fp32", version=1, supported_archs=_SM90),
-    ImplSpec(op="attention.gate", impl_id="eager_swish", version=1, supported_archs=_SM90),
+    ImplSpec(op="attention.gate", impl_id="compiled_sigmoid_gate_fp32", version=1, supported_archs=_SM90 | _SM100),
+    ImplSpec(op="attention.gate", impl_id="eager_swish", version=1, supported_archs=_SM90 | _SM100),
 )
 
 __all__ = ("FA_VERSION", "FLASH_IMPL", "IMPLS", "KV_DTYPE", "NUM_SPLITS")

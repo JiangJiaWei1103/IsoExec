@@ -41,10 +41,15 @@ def mm_trainer(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return _mm().matmul_persistent(x, w.t())
 
 
+def _live_impl_id(provider) -> str:
+    if getattr(provider, "_isoexec_sm100", False):
+        return "sm100_tcgen05_segtree"
+    return "cublaslt_pinned" if getattr(provider, "_isoexec_cublaslt", False) else "triton_batch_invariant"
+
+
 def mm_impl_id() -> str:
-    """The REGISTERED `mm` impl this process actually resolved, read off the installed object."""
-    installed = getattr(_mm().matmul_persistent, "_isoexec_cublaslt", False)
-    return "cublaslt_pinned" if installed else "triton_batch_invariant"
+    """Return the identity of the installed provider object."""
+    return _live_impl_id(_mm().matmul_persistent)
 
 
 # The latest recorded (provider object, impl ID); later placement supersedes earlier plan-only resolution.
@@ -61,16 +66,10 @@ def pin_recorded_impl() -> str:
 
 
 def _refuse_stale_record(provider) -> None:
-    """Refuse a GEMM whose provider is not the one the last record named.
-
-    The fast path is one list index and one ``is``: after the ordinary
-    install-then-``apply_placement`` order the object is the very one the record was taken off, and
-    a re-wrap that leaves the provider KIND unchanged (``install_mm_cublaslt`` re-asserts on top of
-    anything that wrapped over it) is not a divergence and is not refused.
-    """
+    """Refuse a GEMM whose provider is not the one the last record named."""
     if not _RECORDED or _RECORDED[0][0] is provider:
         return
-    live = "cublaslt_pinned" if getattr(provider, "_isoexec_cublaslt", False) else "triton_batch_invariant"
+    live = _live_impl_id(provider)
     if live == _RECORDED[0][1]:
         return
     raise RuntimeError(

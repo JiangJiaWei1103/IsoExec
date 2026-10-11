@@ -13,3 +13,8 @@ IMPLS: tuple[ImplSpec, ...] = (
     # The pinned non-split-K cuBLASLt driver, admitted per shape (ops/mm/mm_cublaslt.py).
     ImplSpec(op="mm", impl_id="cublaslt_pinned", version=1, supported_archs=_SM90),
 )
+
+
+from isoexec.ops.mm.mm_sm100.spec import IMPLS as _SM100_IMPLS
+
+IMPLS += _SM100_IMPLS

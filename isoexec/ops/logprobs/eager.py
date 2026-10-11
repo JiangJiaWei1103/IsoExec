@@ -1,5 +1,4 @@
-"""Trainer scoring stages: vocabulary GEMM widened to fp32, identity row selection and log-softmax.
-The selected log-softmax provider must serve the request; a decline refuses."""
+"""Trainer scoring stages: vocabulary GEMM widened to fp32, identity row selection and log-softmax."""
 
 from __future__ import annotations
 
@@ -14,13 +13,15 @@ def head_bf16(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return mm_trainer(h, w)
 
 
-def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float, *, group=None):
+def log_softmax_rowinv(logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float, *, group=None, _sampled_logprobs=None):
     """Compute sampled-token logprobs using the trainer's fixed log-softmax recipe."""
-    from isoexec.ops.logprobs import sampled_logprobs
+    if _sampled_logprobs is None:
+        from isoexec.ops.logprobs import sampled_logprobs
+    else:
+        sampled_logprobs = _sampled_logprobs
 
     if targets is None:
         raise NotImplementedError("the trainer chain is sampled-only; full-vocab logprobs are not bound")
-    # The divide is the engines' divide, by a float32 tensor -- see common.stack.temperature_divide.
     logits_fp32 = temperature_divide(logits_fp32, temperature)
     lg = logits_fp32.unsqueeze(0).contiguous()
     tg = targets.unsqueeze(0).contiguous()

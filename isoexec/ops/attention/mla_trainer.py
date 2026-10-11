@@ -24,9 +24,18 @@ def mla_core_absorbed(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
                         flash_attn=flash_attn_paged, varlen_attn=varlen.varlen_attn)
 
 
-def mla_core_segtree(seg_tokens: int):
+def mla_core_segtree(seg_tokens: int, *, arch: str = "sm90"):
     """Bind the SM90 absorbed kernel with seg_tokens fixed at resolution.
     Its call signature matches mla_core_absorbed, but its rounding schedule differs."""
+    if arch == "sm100":
+        def core(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
+            from isoexec.ops.attention.mla_sm100.ops import mla_sm100_attention
+            return mla_sm100_attention(q_nope, q_pe, c, k_pe, uk, uv,
+                                       seq_lens=_packed_lens(seq), scale=scale, seg_tokens=seg_tokens)
+        core.seg_tokens = seg_tokens
+        return core
+    if arch != "sm90":
+        raise ValueError(f"absorbed MLA is not available on {arch!r}")
     def core(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
         from isoexec.ops.attention.mla_sm90.ops import mla_sm90_attention
 

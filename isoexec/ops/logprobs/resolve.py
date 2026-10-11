@@ -1,5 +1,4 @@
-"""Resolve the head, row-selection and log-softmax stages, with architecture selection only for log-softmax.
-The head widens bf16 GEMM output to fp32; the trainer row stage is identity and vocabulary groups arrive as host handles."""
+"""Resolve the head, row-selection and log-softmax stages, with architecture selection only for log-softmax."""
 
 from __future__ import annotations
 
@@ -7,7 +6,6 @@ from typing import Any
 
 from isoexec.ops._resolve import integration, kernel_package, provider_of, refuse, resolution
 
-#: The two stages this family states with no arch seam behind them, and their declared impl ids.
 HEAD_IMPL = "eager"
 SLICE_IMPL = "identity"
 
@@ -19,6 +17,14 @@ def resolve(op: str, *, site: str, **unused: Any):
                      why="the scoring stages take no caller-supplied fact; the TP group is a seam, not an input.")
 
     if op == "logprobs.head":
+        from isoexec.ops._dispatch import current_arch
+        if current_arch() == "sm100":
+            from isoexec.ops.mm.resolve import resolve as resolve_mm
+            mm = resolve_mm("mm", site=site)
+            def head(x, weight):
+                return mm.fn(x, weight)
+            return resolution(op, HEAD_IMPL, head, provider="ops.logprobs", site=site,
+                              owns={"mm": mm.impl}, inputs=mm.inputs)
         from isoexec.ops.logprobs.eager import head_bf16
 
         return resolution(op, HEAD_IMPL, head_bf16, provider="ops.logprobs", site=site)
@@ -33,7 +39,12 @@ def resolve(op: str, *, site: str, **unused: Any):
         integ = integration(package)
         from isoexec.ops.logprobs.eager import log_softmax_rowinv
 
-        return resolution(op, integ.IMPL, log_softmax_rowinv, provider=provider_of(package), site=site)
+        impl = integ.IMPL
+        def log_softmax(*args, **kwargs):
+            if integ.IMPL != impl:
+                raise RuntimeError("logprobs recipe changed after placement; rebuild the bound operation")
+            return log_softmax_rowinv(*args, **kwargs, _sampled_logprobs=integ.sampled_logprobs)
+        return resolution(op, impl, log_softmax, provider=provider_of(package), site=site)
 
     raise refuse(op, site=site, asked={},
                  on_offer=("logprobs.head", "logprobs.lm_head_slice", "logprobs.log_softmax"),

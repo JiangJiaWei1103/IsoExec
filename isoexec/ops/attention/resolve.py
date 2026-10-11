@@ -1,6 +1,4 @@
-"""Resolve attention and RoPE implementations without loading kernels at module import.
-GQA uses fixed FA3/single-split/cache-dtype constants, while MLA's seg_tokens selects and identifies its recipe.
-Rows with q/k normalization resolve the fused norms.qk owner instead of a standalone rotation."""
+"""Resolve attention and RoPE implementations without loading kernels at module import."""
 
 from __future__ import annotations
 
@@ -25,6 +23,13 @@ CORE_MLA_SEGTREE_IMPL = "sm90_absorbed_segtree"
 def core_mla_impl(seg_tokens: int | None) -> str:
     """Select the shared trainer/engine MLA recipe from the model's seg_tokens.
     None selects FA3; a segment span selects the tree recipe and changes its rounding schedule."""
+    from isoexec.ops._dispatch import current_arch
+    if current_arch() == "sm100":
+        if seg_tokens is None:
+            raise refuse("attention.core.mla", site="core_mla_impl", asked={"seg_tokens": None},
+                         on_offer="an explicit positive segment span",
+                         why="FA3 absorbed MLA is SM90-only; SM100 uses its own SEG-tree recipe.")
+        return "sm100_absorbed_segtree"
     return CORE_MLA_FA3_IMPL if seg_tokens is None else CORE_MLA_SEGTREE_IMPL
 
 
@@ -92,8 +97,9 @@ def resolve(
                          on_offer="a positive multiple of 128",
                          why="seg_tokens is the span the SEG-tree merges over, not a capacity knob.")
         from isoexec.ops.attention.mla_trainer import mla_core_segtree
+        from isoexec.ops._dispatch import current_arch
 
-        return resolution(op, impl, mla_core_segtree(seg_tokens), provider="ops.attention", site=site,
+        return resolution(op, impl, mla_core_segtree(seg_tokens, arch=current_arch()), provider="ops.attention", site=site,
                           inputs={"seg_tokens": int(seg_tokens)})
 
     if op == "attention.gate":
