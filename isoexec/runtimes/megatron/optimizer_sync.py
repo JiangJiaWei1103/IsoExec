@@ -291,7 +291,11 @@ def _residency_digest(modules: Sequence[Any], optimizer: Any) -> dict[str, bytes
 @contextmanager
 def native_residency(modules: Sequence[Any], optimizer: Any, *, loading: bool,
                      move_model: bool, move_optimizer: bool) -> Iterator[None]:
-    """Fence an existing strategy's transfer, preserving bytes and pending grads."""
+    """Fence a trusted native transfer and preserve pending gradients.
+
+    V2 relies on the native owner to preserve model and optimizer values;
+    residency does not audit their contents before and after each transfer.
+    """
     stages = _stages(modules)
     if not stages:
         with _v1_native_residency(modules, optimizer, loading=loading, move_model=move_model,
@@ -323,9 +327,8 @@ def native_residency(modules: Sequence[Any], optimizer: Any, *, loading: bool,
             authority = transfers.enter_context(sync.native_residency(resident=target))
             authorities.append(authority)
             preparations.append(lambda sync=sync, authority=authority: sync.prepare_local_commit(authority))
-        before, preparation_errors = None, []
+        preparation_errors = []
         try:
-            before = _residency_digest(modules, optimizer)
             if not loading and move_optimizer:
                 for module in modules:
                     stage = _v2_stage(module)
@@ -335,7 +338,7 @@ def native_residency(modules: Sequence[Any], optimizer: Any, *, loading: bool,
                             (buffer.grad_data, buffer.grad_data.detach().to("cpu", copy=True))
                             for buffer in _native_buffers(module) if buffer.grad_data.untyped_storage().nbytes())
         except Exception as exc:
-            preparation_errors.append(f"Native residency image preparation: {type(exc).__name__}: {exc}")
+            preparation_errors.append(f"Native gradient preparation: {type(exc).__name__}: {exc}")
         _require_stage_agreement(preparation_errors, stages, owner_groups=owner_groups)
         transfer_errors = []
         try:
@@ -344,11 +347,6 @@ def native_residency(modules: Sequence[Any], optimizer: Any, *, loading: bool,
             transfer_errors.append(f"Native residency transfer: {type(exc).__name__}: {exc}")
         _require_stage_agreement(transfer_errors, stages, owner_groups=owner_groups)
         errors = []
-        try:
-            if _residency_digest(modules, optimizer) != before:
-                errors.append("Native residency transfer changed canonical model/optimizer bytes")
-        except Exception as exc:
-            errors.append(f"Native residency image: {type(exc).__name__}: {exc}")
         for stage in stages:
             try:
                 if stage.parameter_sync is not None:

@@ -1900,10 +1900,14 @@ TP peers ready to write or waiting at the following execution collective.
 The SkyRL optimizer entrypoint fences **before** `strategy.optimizer_step()`.
 It drains native copy/gather completion and verifies replicas before source
 execution/export becomes ready. A post-step callback alone is insufficient.
-Trusted trainer offload/onload uses a separate residency transaction, preserving
-local bytes and pending gradient accumulation. An offloaded owner cannot execute
-or export. Rebinding native gradient storage requires the installed owner
-authority; arbitrary replacement followed by `admit()` remains invalid.
+Trusted trainer offload/onload uses a separate residency transaction. The native
+owner is responsible for preserving model and optimizer values; V2 does not hash
+their contents before and after every transfer. Residency retains execution
+blocking, pending gradient preservation, binding/admission validation and
+distributed failure agreement. An offloaded owner cannot execute or export.
+Rebinding native gradient storage requires the installed owner authority;
+arbitrary replacement followed by `admit()` remains invalid. This does not change
+V1 residency auditing or the sender/receiver weight-transfer digest checks.
 
 Trainer weight reload after optimizer construction is explicitly refused until
 an optimizer-master-aware reload contract exists. Eager PP1 supports complete,

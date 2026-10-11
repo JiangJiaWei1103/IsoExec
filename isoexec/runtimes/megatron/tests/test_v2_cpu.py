@@ -348,10 +348,11 @@ def test_native_storage_wrap_and_optimizer_completion_are_owner_scoped(tmp_path:
         borrowed.require_admission()
 
 
-def test_native_residency_preserves_pending_grads_and_optimizer_only_weight_export(tmp_path: Path,
-                                                                                  monkeypatch: pytest.MonkeyPatch):
+def test_v2_native_residency_preserves_pending_grads_without_tensor_byte_digests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     from isoexec.model.v2.sync_state import StageSynchronization
-    from isoexec.runtimes.megatron.optimizer_sync import native_residency
+    from isoexec.runtimes.megatron import optimizer_sync
 
     (host,), inputs = _fixture(tmp_path, monkeypatch, pp=1)
     sync = StageSynchronization(host.runtime, "native-free-residency",
@@ -363,7 +364,17 @@ def test_native_residency_preserves_pending_grads_and_optimizer_only_weight_expo
     ddp = SimpleNamespace(module=host, buffers=[buffer], expert_parallel_buffers=[])
     optimizer = SimpleNamespace(optimizer=None)
 
-    with native_residency([ddp], optimizer, loading=False, move_model=False, move_optimizer=True):
+    def unexpected_digest(*_args: Any, **_kwargs: Any) -> bytes:
+        pytest.fail("V2 native residency must not hash model or optimizer tensor bytes")
+
+    # Patch the byte-reading primitive only after fixture construction and the
+    # baseline forward. The residency lifecycle below must still exercise real
+    # owner invalidation, CPU images, pending gradients and storage refresh.
+    monkeypatch.setattr(optimizer_sync, "tensor_digest", unexpected_digest)
+
+    with optimizer_sync.native_residency(
+        [ddp], optimizer, loading=False, move_model=False, move_optimizer=True,
+    ):
         gradient.untyped_storage().resize_(0)  # Native DDP releases this storage.
     assert sync.resident is True
     host.require_weight_ready()
@@ -373,28 +384,27 @@ def test_native_residency_preserves_pending_grads_and_optimizer_only_weight_expo
     with pytest.raises(ShardError, match="gradients/optimizer are offloaded"):
         host.runtime.run({"input_ids": ids, "seq": seq})
 
-    with native_residency([ddp], optimizer, loading=False, move_model=True, move_optimizer=False):
+    with optimizer_sync.native_residency(
+        [ddp], optimizer, loading=False, move_model=True, move_optimizer=False,
+    ):
         for parameter in host.parameters():
             setattr(parameter, "_offload_cpu_data", parameter.detach().clone())
             parameter.data = torch.empty(0, dtype=parameter.dtype)
     assert sync.resident is False
-    with native_residency([ddp], optimizer, loading=True, move_model=False, move_optimizer=True):
+    with optimizer_sync.native_residency(
+        [ddp], optimizer, loading=True, move_model=False, move_optimizer=True,
+    ):
         gradient.untyped_storage().resize_(8 * gradient.element_size())
         gradient.zero_()  # Native restore is zero-initialized; the owner restores pending data.
     assert sync.resident is False
     assert torch.equal(gradient, torch.arange(8.0))
-    with native_residency([ddp], optimizer, loading=True, move_model=True, move_optimizer=False):
+    with optimizer_sync.native_residency(
+        [ddp], optimizer, loading=True, move_model=True, move_optimizer=False,
+    ):
         for parameter in host.parameters():
             parameter.data = getattr(parameter, "_offload_cpu_data").clone()
     assert sync.resident is True
     assert torch.equal(_run((host,), inputs), expected)
-
-    with pytest.raises(ShardError, match="changed canonical model/optimizer bytes"):
-        with native_residency([ddp], optimizer, loading=False, move_model=False, move_optimizer=True):
-            with torch.no_grad():
-                next(host.parameters()).add_(1)
-    with pytest.raises(RuntimeError, match="FAILED"):
-        host.require_weight_ready()
 
 
 def test_nonshared_optimizer_copyback_is_attested_and_unqualified_modes_refuse_before_writes(
