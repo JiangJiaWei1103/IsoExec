@@ -361,7 +361,7 @@ def materialize_stage(
         reason = f"runtime adapter must attach required operation slots: {missing}"
     guard = _ExecutionGuard()
     local.register_forward_pre_hook(guard)
-    if local.head_inputs:
+    if local.has_head_programs:
         local.body_program.register_forward_pre_hook(guard)
         local.head_program.register_forward_pre_hook(guard)
     result = PreparedStage(local, placement, preparation, held, bindings, guard, reason)

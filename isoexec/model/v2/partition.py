@@ -96,6 +96,15 @@ class StageModule(fx.GraphModule):
     def head_inputs(self) -> tuple[str, ...]:
         return () if self._head_programs is None else self._head_programs.inputs
 
+    @property
+    def has_head_programs(self) -> bool:
+        return self._head_programs is not None
+
+    def _owns_program(self, program: nn.Module) -> bool:
+        programs = self._head_programs
+        return (program is self
+                or (programs is not None and (program is programs.body or program is programs.head)))
+
     def _refresh_view(self, program: fx.GraphModule) -> fx.GraphModule:
         # Buffers and assign=True loads can replace held Tensor objects after extraction.
         for node in program.graph.nodes:
@@ -331,7 +340,8 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
         inputs = tuple(node for node in roots if node in direct_roots) + incoming
         graph = _extract(selected, inputs, outgoing, final=index == count - 1)
         graph.lint()
-        reserved = {"plan", "head_inputs", "body_program", "head_program", "forward_body", "compute_logits", "_head_programs", "_refresh_view"}
+        reserved = {"plan", "head_inputs", "has_head_programs", "body_program", "head_program", "forward_body",
+                    "compute_logits", "_head_programs", "_owns_program", "_refresh_view"}
         collisions = {str(node.target).split(".", 1)[0] for node in graph.nodes
                       if node.op in ("call_module", "get_attr")} & reserved
         if collisions:

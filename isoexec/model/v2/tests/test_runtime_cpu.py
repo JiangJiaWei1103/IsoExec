@@ -1,5 +1,6 @@
 """Runtime admission and layout lowering with explicit CPU evidence boundaries."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from copy import copy
 from pathlib import Path
@@ -16,7 +17,7 @@ from isoexec.nn import Attention, DecoderBlock, MLP, RMSNorm
 from isoexec.model.v2.capture import capture
 from isoexec.nn.head import LMHead
 from isoexec.model.v2.metadata import prepare_metadata
-from isoexec.model.v2.partition import partition
+from isoexec.model.v2.partition import StageModule, partition
 from isoexec.model.v2.prepare import ModelPreparation, materialize_stage
 from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.analysis import analyze_stage
@@ -33,6 +34,50 @@ from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import Axis, ShardError, col, replicated, torch_dtype
 from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
+
+
+def test_refresh_view_counts_supported_execution_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    original = StageModule._refresh_view
+    refreshes = 0
+
+    def counted(module: StageModule, program: torch.fx.GraphModule) -> torch.fx.GraphModule:
+        nonlocal refreshes
+        refreshes += 1
+        return original(module, program)
+
+    def measure(call: Callable[[], object]) -> int:
+        nonlocal refreshes
+        refreshes = 0
+        call()
+        return refreshes
+
+    monkeypatch.setattr(StageModule, "_refresh_view", counted)
+    _, preparation, stages, checkpoint, _ = _fixture(tmp_path, ((0, 2),))
+    (prepared,) = _materialize(stages, preparation, checkpoint)
+    runtime = RuntimeStage(prepared).admit()
+    ids, seq = example_inputs()
+    roots = {"input_ids": ids, "seq": seq}
+
+    def body_and_head() -> None:
+        with runtime.admitted_execution():
+            runtime.compute_logits(*runtime.forward_body(roots))
+
+    def final_run() -> None:
+        with runtime.admitted_execution():
+            runtime.run(roots)
+
+    assert measure(body_and_head) == 2
+    assert measure(final_run) == 0
+
+    _, preparation, stages, checkpoint, _ = _fixture(tmp_path, ((0, 1), (1, 2)))
+    first, _ = _materialize(stages, preparation, checkpoint)
+    nonfinal = RuntimeStage(first).admit()
+
+    def nonfinal_run() -> None:
+        with nonfinal.admitted_execution():
+            nonfinal.run(roots)
+
+    assert measure(nonfinal_run) == 0
 
 
 def test_runtime_admission_preserves_stage_dataflow_and_blocks_invalid_storage(tmp_path: Path):

@@ -120,7 +120,7 @@ class RuntimeStage:
         self._trainability = self._parameter_trainability(
             dict(self.prepared.module.named_parameters(remove_duplicate=False)))
         programs: list[fx.GraphModule] = [self.module]
-        if self.module.head_inputs:
+        if self.module.has_head_programs:
             programs.extend((self.module.body_program, self.module.head_program))
         references = []
         for program in programs:
@@ -146,7 +146,7 @@ class RuntimeStage:
                     _ProgramReference(program, path, child, captured, shared_with_prepared))
         self._program_references = tuple(references)
         self.module.register_forward_pre_hook(self._guard)
-        if self.module.head_inputs:
+        if self.module.has_head_programs:
             self.module.body_program.register_forward_pre_hook(self._guard)
             self.module.head_program.register_forward_pre_hook(self._guard)
 
@@ -246,8 +246,7 @@ class RuntimeStage:
         return self._wire_sequence(self.activation_outputs)
 
     def _guard(self, module: nn.Module, args: tuple[Any, ...]) -> None:
-        active = (self.module,) if not self.module.head_inputs else (self.module, self.module.body_program, self.module.head_program)
-        if not any(module is program for program in active):
+        if not self.module._owns_program(module):
             raise ShardError("V2 executable mode profile is inactive")
         self.require_admission()
 
@@ -577,7 +576,7 @@ class RuntimeStage:
     def run(self, root_values: Mapping[str, Any], activation_values: Mapping[str, torch.Tensor] | None = None) -> Any:
         self.require_admission()
         result = self.module(*self._arguments(root_values, activation_values))
-        if self.head_path is not None or not self.plan.outputs:
+        if self.module.has_head_programs or not self.plan.outputs:
             return result
         values = result if isinstance(result, tuple) else (result,)
         selected = tuple(value for spec, value in zip(self.plan.outputs, values, strict=True) if spec.kind == "tensor")
