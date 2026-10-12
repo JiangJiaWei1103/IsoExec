@@ -142,19 +142,24 @@ class StageSynchronization:
         return {**self._receipt, "phase": self.phase.value}
 
     def verify_after_wake(self, receipt: Mapping[str, Any]) -> dict[str, Any]:
+        """Bind the post-wake receipt to this owner's applied or committed update.
+
+        The receipt carries the digest retained from apply; live bytes are not
+        read back after wake.
+        """
         if self.phase is SyncPhase.READY and self._receipt is not None:
             if (receipt.get("weight_version") == self.version
                     and receipt.get("applied_sha256") == self._receipt.get("applied_sha256")):
                 self.require_ready()
                 return {**dict(receipt), "phase": self.phase.value}
-            self.fail("committed post-wake bytes/version differ")
+            self.fail("committed post-wake receipt digest/version differ")
             raise Refusal("V2 post-wake verification differs from the committed update")
         if self.phase not in (SyncPhase.APPLIED, SyncPhase.VERIFIED) or self._receipt is None:
             raise Refusal("V2 post-wake verification requires a completed applied update")
         if (receipt.get("weight_version") != self._receipt.get("weight_version")
                 or receipt.get("applied_sha256") != self._receipt.get("applied_sha256")):
-            self.fail("post-wake bytes/version differ")
-            raise Refusal("V2 post-wake verification changed applied bytes/version")
+            self.fail("post-wake receipt digest/version differ")
+            raise Refusal("V2 post-wake receipt differs from the applied digest/version")
         self.phase = SyncPhase.VERIFIED
         self._receipt = {**dict(receipt), "phase": self.phase.value}
         return dict(self._receipt)
@@ -164,7 +169,7 @@ class StageSynchronization:
                native_participant: Mapping[str, Any] | None = None,
                publish: Callable[[], None] | None = None) -> dict[str, Any]:
         if self.phase is not SyncPhase.VERIFIED or self._receipt is None:
-            raise Refusal("V2 fleet commit requires post-wake verified local bytes")
+            raise Refusal("V2 fleet commit requires post-wake verification of the applied update")
         if (version != self._receipt.get("weight_version") or permit.get("weight_version") != version
                 or permit.get("source_identity") != self.identity or permit.get("complete") is not True):
             raise Refusal("V2 fleet commit permit does not identify a complete matching update")

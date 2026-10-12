@@ -75,6 +75,10 @@ def test_v2_native_rpc_requires_post_wake_fleet_commit_and_blocks_failed_or_unsa
     native_calls = []
     replay = after_stage_forward(lambda runner: native_calls.append("replay"), IntermediateTensors)
     verified = []
+
+    def unexpected_digest(*_args: object, **_kwargs: object) -> bytes:
+        pytest.fail("Post-wake verification must not hash weight tensor bytes")
+
     try:
         for worker, host, controller in zip(workers, hosts, controllers, strict=True):
             runner = SimpleNamespace(get_model=lambda host=host: host)
@@ -104,7 +108,11 @@ def test_v2_native_rpc_requires_post_wake_fleet_commit_and_blocks_failed_or_unsa
             # Even a controller audit scope cannot authorize an external replay.
             with controller.audit_scope(), pytest.raises(Refusal, match="APPLIED"):
                 replay(runner)
-            verified.append(worker.isoexec_verify_after_wake())
+            with monkeypatch.context() as post_wake:
+                # The production post-wake seam binds the applied receipt without reading weight bytes.
+                post_wake.setattr("isoexec.checks.weights.tensor_digest", unexpected_digest)
+                verified.append(worker.isoexec_verify_after_wake())
+            assert verified[-1]["phase"] == "VERIFIED" and verified[-1]["applied_sha256"] == applied["applied_sha256"]
             readback = worker.isoexec_applied_weight_update()
             readback["phase"] = "READY"
             assert worker.isoexec_applied_weight_update()["phase"] == "APPLIED"
@@ -140,7 +148,9 @@ def test_v2_native_rpc_requires_post_wake_fleet_commit_and_blocks_failed_or_unsa
             assert worker.isoexec_commit_weight_update(version, permit)["phase"] == "READY"
             assert controller.phase is SyncPhase.READY and state_of(host).weight_version == version
             replay(SimpleNamespace(get_model=lambda host=host: host))
-            assert worker.isoexec_verify_after_wake()["phase"] == "READY"
+            with monkeypatch.context() as post_wake:
+                post_wake.setattr("isoexec.checks.weights.tensor_digest", unexpected_digest)
+                assert worker.isoexec_verify_after_wake()["phase"] == "READY"
         assert native_calls == ["replay", "replay"]
 
         worker, host, controller = workers[0], hosts[0], controllers[0]

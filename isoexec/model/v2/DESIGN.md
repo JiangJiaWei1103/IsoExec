@@ -1995,7 +1995,16 @@ mismatch with no legacy-checksum fallback; all participating processes must
 be rebuilt together. Cross-endian peers also disagree explicitly. V2 local
 copy attestation directly compares byte views while source data is available,
 and retains a pre-copy cryptographic witness even if the incoming view aliases
-destination storage. Finish and post-wake audits use the retained SHA-256 leaves.
+destination storage. Finish audits use the retained SHA-256 leaves.
+
+V2 post-wake verification does not rehash weights. A stale sleep backup
+overwriting newly synchronized bytes is a sleep/wake ordering hazard, and the
+framework owns that order: `wake(weights) -> weight sync -> wake(kv_cache)`.
+After wake the receiver checks held tensor/alias identity and the native pointer
+layout, then returns the receipt whose digest was verified at apply. This
+intentionally drops a byte-level read-back; regression and qualification tests
+cover the transfer and runtime behavior instead. This does not change the V1
+post-wake witness check or the sender/receiver weight-transfer digest checks.
 
 Hashing reads every audited device byte to the CPU in at most 4 MiB pieces,
 including non-contiguous column slices; it never flattens/copies a full large
@@ -2028,7 +2037,8 @@ The production order is:
    Use the native Executor to sleep before trainer onload, then wake weights.
 2. Run the existing sender and collect every physical APPLIED receipt.
 3. Restore KV memory without resuming scheduling.
-4. Await prefix-cache reset on every server; verify live held bytes.
+4. Await prefix-cache reset on every server; check held tensor/alias identity
+   without rehashing weights.
 5. Require every physical replica VERIFIED; issue a matching commit permit.
 6. Require every physical replica READY; resume and advance the cache salt.
 

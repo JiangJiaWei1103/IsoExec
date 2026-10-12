@@ -89,7 +89,7 @@ class FleetUpdate:
                         "applied_held",
                     ):
                         if receipt.get(field_name) != baseline.get(field_name):
-                            raise Refusal("weight_sync.fleet: post-wake bytes/coverage changed after apply")
+                            raise Refusal("weight_sync.fleet: post-wake receipt digest/coverage differs from apply")
                 if phase == "READY" and key not in self.verified:
                     raise Refusal("weight_sync.fleet: READY requires fleet verification before commit")
                 accepted[key] = deepcopy(dict(receipt))

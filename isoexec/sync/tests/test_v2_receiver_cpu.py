@@ -17,7 +17,7 @@ from isoexec.schema import Axis
 from isoexec.sync.v2_receiver import V2WeightUpdate
 
 
-@pytest.mark.parametrize("phase", ["payload", "copy", "post_wake"])
+@pytest.mark.parametrize("phase", ["payload", "copy"])
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_two_sign_bit_corruption_refuses_at_each_receiver_boundary(tmp_path: Path,
                                                                  monkeypatch: pytest.MonkeyPatch,
@@ -48,12 +48,10 @@ def test_two_sign_bit_corruption_refuses_at_each_receiver_boundary(tmp_path: Pat
     def complete() -> dict:
         update.apply(incoming)
         update.finish(expected_digest)
-        if corrupt and phase == "post_wake":
-            damage()
         return update.verify_after_wake()
 
     if corrupt:
-        message = {"payload": "completed V2 stream differs", "copy": "copied tensor", "post_wake": "changed after sync"}[phase]
+        message = {"payload": "completed V2 stream differs", "copy": "copied tensor"}[phase]
         with pytest.raises(Refusal, match=message):
             complete()
         assert update.failed and not update.verified
@@ -93,10 +91,39 @@ def test_full_stream_installs_pp_aliases_and_synced_buffers_without_changing_poi
         receipts.append(receipt)
     assert "readout.weight" in receipts[-1]["required_held"]
     assert "readout.weight" not in receipts[-1]["required_source"]
-    # Every held byte is audited, including a shared root buffer.
+    # The applied-storage audit covers every held byte, including a shared root buffer.
     prepared[-1].module.get_buffer("offset").add_(0.125)
     with pytest.raises(Refusal, match="changed after sync"):
-        updates[-1].verify_after_wake()
+        updates[-1].check_applied_storage()
+
+
+@pytest.mark.parametrize("replacement", ["alias", "storage"])
+def test_post_wake_checks_identity_without_rehashing_held_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                              replacement: str) -> None:
+    from isoexec.checks import weights
+
+    _, preparation, stages, checkpoint, tensors = _fixture(tmp_path, ((0, 2),))
+    (stage,) = _materialize(stages, preparation, checkpoint)
+    payload = [(name, value + 0.125) for name, value in tensors.items()]
+    update = V2WeightUpdate(stage, version="v2:1", source_identity="authored", layout="full")
+    update.apply(payload)
+    applied = update.finish(digest_of(payload))
+
+    def unexpected_digest(*_args: object, **_kwargs: object) -> bytes:
+        pytest.fail("Post-wake verification must not hash weight tensor bytes")
+
+    # Patch the byte-reading primitive only after the apply/finish digests exist.
+    monkeypatch.setattr(weights, "tensor_digest", unexpected_digest)
+    assert update.verify_after_wake() == {**applied, "phase": "VERIFIED"}
+    # Replaced tensors or storage are still refused from identity alone.
+    parameter = stage.module.get_parameter("readout.weight")
+    if replacement == "alias":
+        stage.module.get_submodule("readout").weight = nn.Parameter(parameter.detach().clone())
+    else:
+        parameter.data = parameter.data.clone()
+    with pytest.raises(Refusal, match="tensor or storage changed"):
+        update.verify_after_wake()
+    assert update.failed
 
 
 def test_receiver_validates_whole_bucket_and_global_completion_and_alias_identity(tmp_path: Path):

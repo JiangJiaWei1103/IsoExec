@@ -194,11 +194,16 @@ class V2WeightUpdate:
             raise
 
     def verify_after_wake(self) -> dict[str, Any]:
-        """Audit every held tensor and alias after the native allocator wakes."""
+        """Check held tensor and alias identity after the native allocator wakes.
+
+        Applied bytes are not rehashed: the framework's wake(weights) -> sync ->
+        wake(kv_cache) order keeps a stale sleep backup from overwriting this
+        update. The receipt retains the digest verified at apply time.
+        """
         if not self.complete or self.failed:
             raise Refusal("weight_sync.session: post-wake verification requires a completed V2 update")
         try:
-            self.check_applied_storage()
+            self._check_destinations()
             self.verified = True
             return self.receipt()
         except BaseException:
