@@ -133,7 +133,7 @@ def _prestep_worker(rank: int, rendezvous: str, directory: str, version: int, mi
         if mismatch and rank == 0 and operation == 'prestep':
             cpu.param_groups[0]['lr'] = 0.25  # Real live options differ in one PP subgroup only.
         before = [master.detach().clone() for master in masters]
-        entered, error = False, None
+        entered, error, after_step_calls = False, None, 0
         try:
             if operation == 'prestep':
                 with optimizer_sync.optimizer_update(native, (ddp,)):
@@ -153,6 +153,34 @@ def _prestep_worker(rank: int, rendezvous: str, directory: str, version: int, mi
                             master.add_(0.125)
                             parameter.copy_(master.to(parameter.dtype))  # Local copy attests; PP replicas disagree.
                 optimizer_sync.finish_optimizer_step(native, (ddp,))
+            elif operation == 'update':
+                original_import = optimizer_sync.importlib.import_module
+                patch.setattr(optimizer_sync.importlib, 'import_module', lambda name:
+                              SimpleNamespace(ChainedOptimizer=type('UnusedCPUChain', (), {}))
+                              if name == 'megatron.core.optimizer' else original_import(name))
+                patch.setattr(optimizer_sync, '_finish_copies', lambda *_args: None)
+                patch.setattr(optimizer_sync, 'copyback_errors',
+                              lambda *_args, **_kwargs: pytest.fail('V2 must trust native copyback'))
+                original_after_step = binding.after_step
+
+                def traced_after_step() -> None:
+                    nonlocal after_step_calls
+                    after_step_calls += 1
+                    original_after_step()
+
+                patch.setattr(binding, 'after_step', traced_after_step)
+                with optimizer_sync.optimizer_update(native, (ddp,)):
+                    entered = True
+                    for master in masters:
+                        master.grad = torch.ones_like(master)
+                    cpu.step()
+                    with torch.no_grad():
+                        for parameter, master in zip(parameters, masters, strict=True):
+                            parameter.copy_(master.to(parameter.dtype))
+                        if mismatch and rank == 0:
+                            held = binding._held()
+                            assert held
+                            held[0][1].add_(1)  # Retained ParameterSync must reject this stale shared value.
             else:
                 assert isinstance(host, _LegacyOwner)
                 host._native_training_resident = operation != 'refresh_values'
@@ -164,7 +192,7 @@ def _prestep_worker(rank: int, rendezvous: str, directory: str, version: int, mi
         report = dict(rank=rank, version=version, operation=operation, mismatch=mismatch, entered=entered,
                       master_changed=any(not torch.equal(old, new)
                       for old, new in zip(before, masters, strict=True)), error=error,
-                      binding_ready=binding.ready, phase=sync.phase.value)
+                      binding_ready=binding.ready, phase=sync.phase.value, after_step_calls=after_step_calls)
         (root / f'report-{rank}.json').write_text(json.dumps(report))
         # Keep refused processes alive for the counterexample. This filesystem
         # wait is not a collective and does not decide whether a step may start.
@@ -207,3 +235,22 @@ def test_v1_canonical_tail_refusal_reaches_every_tp_peer(tmp_path: Path, operati
         assert all(expected in report['error'] for report in reports), reports
     else:
         assert all(report['error'] is None and report['binding_ready'] is True for report in reports), reports
+
+
+@pytest.mark.parametrize('mismatch', [False, True])
+def test_v2_parameter_sync_skips_global_copyback_and_keeps_after_step(
+    tmp_path: Path, mismatch: bool,
+) -> None:
+    spawn(_prestep_worker, args=((tmp_path / 'copyback-rendezvous').as_uri(), str(tmp_path), 2, mismatch, 'update'),
+          nprocs=4, join=True)
+    reports = [json.loads((tmp_path / f'report-{rank}.json').read_text()) for rank in range(4)]
+    assert all(report['after_step_calls'] == 1 for report in reports), reports
+    if mismatch:
+        assert all(report['entered'] and 'Canonical optimizer post-step validation' in report['error']
+                   for report in reports), reports
+        assert all(report['binding_ready'] is False and report['phase'] == SyncPhase.FAILED.value
+                   for report in reports), reports
+    else:
+        assert all(report['error'] is None and report['entered'] for report in reports), reports
+        assert all(report['binding_ready'] is True and report['phase'] == SyncPhase.READY.value
+                   for report in reports), reports

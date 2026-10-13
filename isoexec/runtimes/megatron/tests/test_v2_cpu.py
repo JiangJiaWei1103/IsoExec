@@ -407,7 +407,7 @@ def test_v2_native_residency_preserves_pending_grads_without_tensor_byte_digests
     assert torch.equal(_run((host,), inputs), expected)
 
 
-def test_nonshared_optimizer_copyback_is_attested_and_unqualified_modes_refuse_before_writes(
+def test_nonshared_optimizer_trusts_native_copyback_and_unqualified_modes_refuse_before_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     from isoexec.runtimes.megatron import optimizer_sync
@@ -434,14 +434,17 @@ def test_nonshared_optimizer_copyback_is_attested_and_unqualified_modes_refuse_b
         host.require_execution_ready()
 
     before = tuple(parameter.detach().clone() for parameter in parameters)
-    with pytest.raises(ShardError, match="master was not copied back"):
-        with optimizer_sync.optimizer_update(optimizer, [host]):
-            with torch.no_grad():
-                for master in masters:
-                    master.add_(0.125)  # W1 masters, intentionally stale W0 model storage.
+    monkeypatch.setattr(
+        optimizer_sync,
+        "copyback_errors",
+        lambda *_args, **_kwargs: pytest.fail("V2 must not call global copyback_errors"),
+    )
+    with optimizer_sync.optimizer_update(optimizer, [host]):
+        with torch.no_grad():
+            for master in masters:
+                master.add_(0.125)  # W1 masters, intentionally stale W0 model storage.
     assert all(torch.equal(parameter, old) for parameter, old in zip(parameters, before, strict=True))
-    with pytest.raises(ShardError, match="not been admitted"):
-        host.require_execution_ready()
+    host.require_execution_ready()
 
 
 class SharedAcrossStages(Model):

@@ -98,6 +98,9 @@ def _update_worker(rank: int, rendezvous: str, directory: str, missed_copy: bool
                       SimpleNamespace(ChainedOptimizer=type('UnusedCPUChain', (), {}))
                       if name == 'megatron.core.optimizer' else original_import(name))
         patch.setattr(optimizer_sync, '_finish_copies', lambda *_args: None)
+        patch.setattr(optimizer_sync, 'copyback_errors',
+                      lambda *_args, **_kwargs: pytest.fail('V2 must not call global copyback_errors'))
+
         def step() -> None:
             with optimizer_sync.optimizer_update(native, (ddp,)) as owned:
                 assert owned and sync.phase is SyncPhase.UPDATING
@@ -106,20 +109,20 @@ def _update_worker(rank: int, rendezvous: str, directory: str, missed_copy: bool
                     with torch.no_grad():
                         for parameter, master in pairs:
                             parameter.copy_(master.to(parameter.dtype))
-        if missed_copy:
-            with pytest.raises(ShardError, match='master was not copied back'):
-                step()
-            assert sync.phase is SyncPhase.FAILED
-        else:
-            step()
-            assert sync.phase is SyncPhase.READY
-            assert all(torch.equal(parameter, master.to(parameter.dtype)) for parameter, master in pairs)
+        step()
+        assert sync.phase is SyncPhase.READY
+        assert all(
+            torch.equal(parameter, master.to(parameter.dtype)) == (not missed_copy or rank != 0)
+            for parameter, master in pairs
+        )
     finally:
         patch.undo()
         torch.distributed.destroy_process_group()
 
 
 @pytest.mark.parametrize('missed_copy', [False, True])
-def test_non_distributed_sgd_failure_reaches_all_real_data_parallel_owners(tmp_path: Path, missed_copy: bool) -> None:
+def test_nonshared_v2_update_trusts_native_copyback_on_every_data_parallel_owner(
+    tmp_path: Path, missed_copy: bool,
+) -> None:
     spawn(_update_worker, args=((tmp_path / 'update-rendezvous').as_uri(), str(tmp_path), missed_copy),
           nprocs=2, join=True)

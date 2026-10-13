@@ -144,15 +144,15 @@ def test_real_worker_uses_real_v2_owner_before_writes(framework, monkeypatch, tm
 
     @contextmanager
     def transition():
-        with original_transition():
+        with original_transition() as authority:
             events.append("before")
             assert sync.phase is SyncPhase.UPDATING
             with pytest.raises(RuntimeError):
                 host.runtime.require_admission()
-            yield
+            yield authority
 
     monkeypatch.setattr(sync, "local_update", transition)
-    entry, drain, check = integration.optimizer_step, optimizer_sync._finish_copies, optimizer_sync.copyback_errors
+    entry, drain = integration.optimizer_step, optimizer_sync._finish_copies
 
     def traced_entry(worker):
         events.append("isoexec_step")
@@ -161,10 +161,6 @@ def test_real_worker_uses_real_v2_owner_before_writes(framework, monkeypatch, tm
     def traced_drain(*args):
         events.append("drain")
         return drain(*args)
-
-    def traced_check(*args):
-        events.append("after")
-        return check(*args)
 
     def native_step(*args, **kwargs):
         events.append("native_step")
@@ -175,7 +171,11 @@ def test_real_worker_uses_real_v2_owner_before_writes(framework, monkeypatch, tm
 
     monkeypatch.setattr(integration, "optimizer_step", traced_entry)
     monkeypatch.setattr(optimizer_sync, "_finish_copies", traced_drain)
-    monkeypatch.setattr(optimizer_sync, "copyback_errors", traced_check)
+    monkeypatch.setattr(
+        optimizer_sync,
+        "copyback_errors",
+        lambda *_args, **_kwargs: pytest.fail("V2 must not call global copyback_errors"),
+    )
     if blocked:
         def refuse():
             raise ShardError("blocked owner")
@@ -193,7 +193,7 @@ def test_real_worker_uses_real_v2_owner_before_writes(framework, monkeypatch, tm
         assert events == ["finalize", "isoexec_step"] and worker._micro_batches_accumulated == 4
     else:
         assert worker_module.MegatronPolicyWorkerBase.optim_step(worker) is None
-        assert events == ["finalize", "isoexec_step", "before", "native_step", "drain", "after", "clear"]
+        assert events == ["finalize", "isoexec_step", "before", "native_step", "drain", "clear"]
         assert worker._micro_batches_accumulated == 0
         assert sync.phase is SyncPhase.READY
 

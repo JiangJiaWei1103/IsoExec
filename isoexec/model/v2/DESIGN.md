@@ -1855,15 +1855,17 @@ a divergent optimizer master. Multiple distributed optimizer instances are
 refused for cross-PP sharing because their native inter-instance reduction does
 not supply the required complete gradients.
 
-Replica equality is insufficient: after native copy/gather completion, the live
-model must also equal the expected image of its authoritative FP32 master under
-the supported deterministic BF16/FP16/FP32 cast policy. This applies to shared
-and ordinary V2 parameters. DP reconstruction includes peers with no owned
-master slice, and checks the complete model image on every replica, so a missing
-all-gather cannot pass just because each owned slice is correct. Unsupported
-precision-aware, quantized or stochastic-copy policies refuse before writes.
-Native copies remain the optimizer's responsibility; attestation never repairs
-stale model weights silently.
+After native copy/gather completion, `parameter_sync.after_step()` verifies the
+model values, replicas and FP32 masters that belong to its cross-stage ownership
+records. The V2 optimizer path otherwise trusts native optimizer copyback and does
+not run the global `copyback_errors()` check after every update. IsoExec therefore
+does not guarantee per-step detection when an ordinary parameter's authoritative
+FP32 master changes but its live model storage stays stale. A configuration with
+no installed `ParameterSync` has no post-step master-to-model attestation.
+Unsupported precision-aware, quantized or stochastic-copy policies still refuse
+before writes. Native copyback and parameter gather completion remain the
+optimizer's responsibility; the retained cross-stage checks never repair stale
+model weights silently.
 
 Storage transition preparation and readiness publication are separate. While
 every owner remains `UPDATING`, once-only local preparation finishes packing,

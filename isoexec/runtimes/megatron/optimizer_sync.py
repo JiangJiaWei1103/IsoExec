@@ -187,8 +187,6 @@ def optimizer_update(optimizer: Any, modules: Sequence[Any]) -> Iterator[bool]:
         except Exception as exc:
             copy_errors.append(f"Native optimizer copy completion: {type(exc).__name__}: {exc}")
         _require_stage_agreement(copy_errors, stages)
-        require_copy_agreement([error for stage in stages for error in copyback_errors(
-            optimizer, stage.stage.named_parameters())], owner_groups=owner_groups)
         replica_errors = []
         for stage in stages:
             if stage.parameter_sync is not None:
