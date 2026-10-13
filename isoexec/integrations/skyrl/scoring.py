@@ -2,7 +2,10 @@
 
 import importlib
 from typing import Optional
+
 import torch
+
+from isoexec.checks import Refusal
 
 
 def _find_isoexec_stage(actor_module):
@@ -178,7 +181,6 @@ def _evidence_context(data) -> dict:
 @torch.no_grad()
 def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
     """Compare trainable response rows using IsoExec's trainer producer and comparator."""
-    from isoexec.checks import Refusal
     from isoexec.integrations.skyrl.evidence import FullDistributionEvidence
 
     evidence = FullDistributionEvidence.from_env()
@@ -191,7 +193,6 @@ def verify_full_distribution(wrapper, logits, data, packed_seq_params) -> int:
 
 
 def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence) -> int:
-    from isoexec.checks import Refusal
     from isoexec.checks.full_distribution import compare_full_distribution
 
     stage = _find_isoexec_stage(wrapper.actor_module)
@@ -289,14 +290,40 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
             f"engine rows {tuple(selected_engine_rows.shape)} for vocabulary slice [{vocab_start}, {vocab_end})"
         )
 
-    trainer_cpu = trainer_rows.detach().to(device="cpu", copy=True).contiguous()
-    engine_cpu = selected_engine_rows.detach().to(device="cpu", copy=True).contiguous()
+    if trainer_rows.device != selected_engine_rows.device:
+        raise Refusal(
+            f"full_distribution: trainer rows are on {trainer_rows.device} but engine rows are on "
+            f"{selected_engine_rows.device}; comparison requires one device"
+        )
+    device_type = trainer_rows.device.type
+    if device_type not in ("cpu", "cuda"):
+        raise Refusal(f"full_distribution: comparison requires CPU or CUDA rows, got {trainer_rows.device}")
+
+    cuda_bad_row = None
+    if device_type == "cuda" and evidence is None:
+        cuda_bad_row = _compare_full_distribution_cuda(trainer_rows, selected_engine_rows)
+    use_cuda_comparison = cuda_bad_row is not None
+
+    selected_count = int(trainer_rows.shape[0])
     first_mismatch = None
-    for selected_index, (trainer_row, engine_row) in enumerate(zip(trainer_cpu, engine_cpu, strict=True)):
-        mismatch = compare_full_distribution(trainer_row, engine_row)
-        if mismatch is not None:
-            first_mismatch = (selected_index, mismatch)
-            break
+    trainer_cpu = None
+    engine_cpu = None
+    if use_cuda_comparison:
+        if cuda_bad_row != selected_count:
+            trainer_row = trainer_rows[cuda_bad_row].detach().to(device="cpu", copy=True).contiguous()
+            engine_row = selected_engine_rows[cuda_bad_row].detach().to(device="cpu", copy=True).contiguous()
+            mismatch = compare_full_distribution(trainer_row, engine_row)
+            if mismatch is None:
+                raise Refusal(f"full_distribution: CUDA selected row={cuda_bad_row} but the CPU comparator passed it")
+            first_mismatch = (cuda_bad_row, mismatch)
+    else:
+        trainer_cpu = trainer_rows.detach().to(device="cpu", copy=True).contiguous()
+        engine_cpu = selected_engine_rows.detach().to(device="cpu", copy=True).contiguous()
+        for selected_index, (trainer_row, engine_row) in enumerate(zip(trainer_cpu, engine_cpu, strict=True)):
+            mismatch = compare_full_distribution(trainer_row, engine_row)
+            if mismatch is not None:
+                first_mismatch = (selected_index, mismatch)
+                break
     if evidence is not None:
         from isoexec.integrations.skyrl.evidence import build_row_keys
 
@@ -341,3 +368,13 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
         vocab_end=vocab_end,
     )
     return int(coordinates.shape[0])
+
+
+def _compare_full_distribution_cuda(trainer_rows: torch.Tensor, engine_rows: torch.Tensor) -> int:
+    from isoexec.checks.full_distribution import compare_full_distribution_cuda
+
+    selected_count = int(trainer_rows.shape[0])
+    cuda_bad_row = int(compare_full_distribution_cuda(trainer_rows, engine_rows).item())
+    if not 0 <= cuda_bad_row <= selected_count:
+        raise Refusal(f"full_distribution: CUDA comparator returned row={cuda_bad_row}; expected 0..{selected_count}")
+    return cuda_bad_row

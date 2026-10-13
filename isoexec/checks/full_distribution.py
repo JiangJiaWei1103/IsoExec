@@ -10,6 +10,7 @@ from . import Refusal
 
 _U32_MASK = (1 << 32) - 1
 _U32_SIGN = 1 << 31
+_DEFAULT_CUDA_CHUNK_ROWS = 64
 
 
 class FullDistributionRefusal(Refusal):
@@ -88,8 +89,74 @@ def compare_full_distribution(
     )
 
 
+def _validate_cuda_rows(rows: torch.Tensor, *, field: str) -> None:
+    if not isinstance(rows, torch.Tensor):
+        raise FullDistributionRefusal(f"{field}.type={type(rows).__name__}; expected torch.Tensor")
+    if rows.dtype is not torch.float32:
+        raise FullDistributionRefusal(f"{field}.dtype={rows.dtype}; expected torch.float32 with no conversion")
+    if rows.ndim != 2 or rows.shape[0] == 0 or rows.shape[1] == 0:
+        raise FullDistributionRefusal(f"{field}.shape={tuple(rows.shape)}; expected non-empty [N, V] rows")
+    if not rows.is_contiguous():
+        raise FullDistributionRefusal(f"{field}.contiguous=False; the producer must supply contiguous [N, V] rows")
+    if rows.device.type != "cuda":
+        raise FullDistributionRefusal(f"{field}.device={rows.device}; batched comparison requires CUDA rows")
+
+
+@torch.no_grad()
+def compare_full_distribution_cuda(
+    trainer: torch.Tensor,
+    engine: torch.Tensor,
+    *,
+    chunk_rows: int = _DEFAULT_CUDA_CHUNK_ROWS,
+) -> torch.Tensor:
+    """Find the first non-finite or bit-unequal full-logprob row on CUDA.
+
+    Inputs are read-only contiguous float32 ``[N, V_local]`` tensors on the
+    same CUDA device. Rows are processed in chunks without host reads.
+
+    Args:
+        trainer: Trainer full-logprob rows.
+        engine: Matching rollout-engine full-logprob rows.
+        chunk_rows: Maximum rows processed by one chunk.
+
+    Returns:
+        A 0-D int64 CUDA tensor on the input device. ``N`` means every row
+        passes; otherwise the value is the first bad row index.
+    """
+
+    _validate_cuda_rows(trainer, field="full_distribution.trainer")
+    _validate_cuda_rows(engine, field="full_distribution.engine")
+    if trainer.shape != engine.shape:
+        raise FullDistributionRefusal(
+            f"full_distribution.shape: trainer={tuple(trainer.shape)} engine={tuple(engine.shape)}; "
+            "both must be the same [N, V]"
+        )
+    if trainer.device != engine.device:
+        raise FullDistributionRefusal(
+            f"full_distribution.device: trainer={trainer.device} engine={engine.device}; "
+            "both must be on the same CUDA device"
+        )
+    if type(chunk_rows) is not int or chunk_rows <= 0:
+        raise FullDistributionRefusal(f"full_distribution.chunk_rows={chunk_rows!r}; expected a positive integer")
+
+    n = trainer.shape[0]  # number of selected rows ``N``
+    sentinel = torch.tensor(n, dtype=torch.int64, device=trainer.device)
+    chunk_first_bad = []
+    for start in range(0, n, chunk_rows):
+        stop = min(start + chunk_rows, n)
+        trainer_chunk = trainer[start:stop]
+        engine_chunk = engine[start:stop]
+        is_finite = torch.isfinite(trainer_chunk).all(dim=-1) & torch.isfinite(engine_chunk).all(dim=-1)
+        equal_bits = (trainer_chunk.view(torch.int32) == engine_chunk.view(torch.int32)).all(dim=-1)
+        row_ok = is_finite & equal_bits
+        row_indices = torch.arange(start, stop, dtype=torch.int64, device=trainer.device)
+        chunk_first_bad.append(torch.where(row_ok, sentinel, row_indices).amin())
+    return torch.stack(chunk_first_bad).amin()
+
+
 __all__ = [
     "FullDistributionMismatch",
     "FullDistributionRefusal",
     "compare_full_distribution",
+    "compare_full_distribution_cuda",
 ]
