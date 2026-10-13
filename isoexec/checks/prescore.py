@@ -150,8 +150,9 @@ def verify_prescore(plan: PrescorePlan, reports: list[PrescoreReport]) -> dict:
         dp, pp, cp, tp = report.coordinate
         if pp != shape[1] - 1 and report.shards:
             refuse(f"non-last pipeline stage {member} claimed logprob comparisons")
+        input_rows = set(report.input_rows)
         for shard in report.shards:
-            if not isinstance(shard, ComparedShard) or shard.row not in report.input_rows:
+            if not isinstance(shard, ComparedShard) or shard.row not in input_rows:
                 refuse(f"participant {member} compared a foreign row/prefix/token")
             if (any(type(n) is not int for n in (shard.start, shard.stop, shard.checked_elements))
                     or not 0 <= shard.start < shard.stop <= plan.vocab

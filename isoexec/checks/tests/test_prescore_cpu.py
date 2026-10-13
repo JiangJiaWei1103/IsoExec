@@ -39,7 +39,7 @@ def test_complete_mesh_with_multiple_calls_and_empty_cp_owner(shape):
 
 
 @pytest.mark.parametrize("damage", ["missing", "duplicate", "stale_version", "wrong_batch", "wrong_step",
-                                     "wrong_call", "incomplete", "error", "wrong_input", "unknown_rank",
+                                     "wrong_call", "incomplete", "error", "wrong_input", "duplicate_input", "unknown_rank",
                                      "gap", "overlap", "short_compare", "dropped_row", "wrong_prefix",
                                      "wrong_token", "wrong_dp", "pp_claims_rows", "split_cp"])
 def test_invalid_reports_are_never_success(damage):
@@ -65,6 +65,8 @@ def test_invalid_reports_are_never_success(damage):
         reports[index] = replace(report, errors=("full_distribution.bits",))
     elif damage == "wrong_input":
         reports[index] = replace(report, input_rows=())
+    elif damage == "duplicate_input":
+        reports[index] = replace(report, input_rows=report.input_rows * 2)
     elif damage == "unknown_rank":
         reports[index] = replace(report, coordinate=(9, 9, 9, 9))
     elif damage in ("gap", "overlap", "short_compare"):
