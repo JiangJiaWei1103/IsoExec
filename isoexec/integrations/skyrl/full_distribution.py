@@ -5,29 +5,44 @@ import torch
 
 
 def attach_rollout_rows(training_input, generator_output, response_ids, response_width):
-    """Copy response-aligned rows into the training batch's left-padded layout."""
-    full_rows = generator_output.get("rollout_full_logprobs")
-    if full_rows is None or len(full_rows) != len(response_ids):
+    """Pack per-sample rollout full logprobs into training inputs.
+
+    Left padding turns per-sample ``[response_len, vocab_size]`` arrays into
+    ``[batch_size, response_width, vocab_size]`` aligned layout.
+    """
+    full_logprobs = generator_output.get("rollout_full_logprobs")
+    if full_logprobs is None or len(full_logprobs) != len(response_ids):
         raise ValueError("Missing rollout full logprobs")
     if any(
-        not isinstance(rows, np.ndarray)
-        or rows.dtype != np.float32
-        or rows.ndim != 2
-        or len(rows) != len(ids)
-        or rows.shape[1] == 0
-        or not np.isfinite(rows).all()
-        for rows, ids in zip(full_rows, response_ids, strict=True)
+        not isinstance(sample_full_logprobs, np.ndarray)
+        or sample_full_logprobs.dtype != np.float32
+        or sample_full_logprobs.ndim != 2
+        or sample_full_logprobs.shape[0] != len(sample_response_ids)
+        or sample_full_logprobs.shape[1] == 0
+        or not np.isfinite(sample_full_logprobs).all()
+        for sample_full_logprobs, sample_response_ids in zip(full_logprobs, response_ids, strict=True)
     ):
         raise ValueError("Full logprobs must be finite float32 rows aligned with response tokens")
-    vocab_size = full_rows[0].shape[1]
-    if any(rows.shape[1] != vocab_size for rows in full_rows):
+
+    batch_size = len(full_logprobs)
+    vocab_size = full_logprobs[0].shape[1]
+    if any(sample_full_logprobs.shape[1] != vocab_size for sample_full_logprobs in full_logprobs):
         raise ValueError("Full logprob rows must use one vocabulary size")
-    training_input["rollout_full_logprobs"] = torch.stack(
-        [
-            torch.nn.functional.pad(torch.from_numpy(rows.copy()), (0, 0, response_width - len(rows), 0))
-            for rows in full_rows
-        ]
-    )
+    if any(sample_full_logprobs.shape[0] > response_width for sample_full_logprobs in full_logprobs):
+        raise ValueError(
+            f"Full logprob rows exceed response_width={response_width}; refusing to drop response-token evidence"
+        )
+    aligned_full_logprobs = torch.zeros((batch_size, response_width, vocab_size), dtype=torch.float32, device="cpu")
+    for sample_index, sample_full_logprobs in enumerate(full_logprobs):
+        response_len = sample_full_logprobs.shape[0]
+        if response_len:
+            source_rows = sample_full_logprobs
+            # Normal rollout arrays stay zero-copy; preserve per-sample copy for reversed views.
+            if any(stride < 0 for stride in source_rows.strides):
+                source_rows = source_rows.copy()
+            padded_len = response_width - response_len
+            aligned_full_logprobs[sample_index, padded_len:].copy_(torch.from_numpy(source_rows))
+    training_input["rollout_full_logprobs"] = aligned_full_logprobs
     generator_output.pop("rollout_full_logprobs")
     training_input["sample_indices"] = torch.arange(len(response_ids), dtype=torch.long)
 
