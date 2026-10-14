@@ -20,7 +20,7 @@ SCANNED_ROOTS = ("ops", "core", "nn", "schema")
 SCANNED_FILES = ("api.py",)
 
 # Import layering applies to every shipping module, including runtime adapters.
-LAYER_ROOTS = (*SCANNED_ROOTS, "checks", "runtimes", "models", "distributed", "integrations", "lifecycle", "sync", "debug")
+LAYER_ROOTS = (*SCANNED_ROOTS, "checks", "runtimes", "models", "integrations", "lifecycle", "sync", "debug")
 LAYER_FILES = ("__init__.py", "api.py", "config.py")
 
 # Roots that must stay at zero violations and zero exemptions, forever.

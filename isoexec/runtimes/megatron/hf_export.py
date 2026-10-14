@@ -125,25 +125,14 @@ class HFRepacker:
             )
 
 
-def _vote_error(tag, error):
+def _vote_error(error):
+    # Only the rank-0 writer can fail; broadcast its error so every rank raises together.
     if dist.is_initialized():
-        from isoexec.distributed.store import (
-            store_all_gather,
-        )
-
-        errors = store_all_gather(
-            dist.distributed_c10d._get_default_store(),
-            dist.get_rank(),
-            dist.get_world_size(),
-            tag,
-            error,
-            600,
-        )
-    else:
-        errors = [error]
-    failures = [value for value in errors if value]
-    if failures:
-        raise RuntimeError(f"hf_export: {failures[0]}")
+        box = [error]
+        dist.broadcast_object_list(box, src=0)
+        error = box[0]
+    if error:
+        raise RuntimeError(f"hf_export: {error}")
 
 
 def save_hf_weights(model, output_dir, source_checkpoint, *, cfg: ModelConfig, shard_bytes=1024**3):
@@ -185,7 +174,7 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, cfg: ModelConfig, s
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     try:
-        _vote_error(f"hf-export-{output}-prepare", error)
+        _vote_error(error)
         shard, weight_map, total_bytes = {}, {}, 0
         buffered_bytes, shard_number = 0, 0
 
@@ -244,7 +233,7 @@ def save_hf_weights(model, output_dir, source_checkpoint, *, cfg: ModelConfig, s
                 os.replace(index_path, output / index_path.name)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
-        _vote_error(f"hf-export-{output}-finish", error)
+        _vote_error(error)
     finally:
         if temp is not None:
             temp.cleanup()
