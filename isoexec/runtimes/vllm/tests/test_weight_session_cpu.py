@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from isoexec.checks import Refusal
+from isoexec.runtimes.vllm.rpc_v028 import RPC_REPLY_FLAG
 from isoexec.runtimes.vllm.weight_session_v028 import VLLM028WeightSession
 from isoexec.runtimes.vllm.residency_v028 import owner_collective_rpc
 
@@ -108,7 +109,7 @@ def test_unsupported_native_profiles_refuse_before_any_flag_or_pointer_write(fea
 
 
 @pytest.mark.parametrize('dp,index', [(1, 0), (2, 1)])
-def test_core_version_publisher_requires_all_committed_workers_and_actual_readback(dp: int, index: int):
+def test_post_wake_completion_records_core_version_after_all_workers_are_ready(dp: int, index: int):
     prefix = '' if dp == 1 else f'dp:{index}/rpc:'
     rows = [dict(slot_id=f'{prefix}{rank}', gpu_uuid=f"gpu{rank}", model_api_version=2, status="ok", phase="READY",
                  source_identity="source", weight_version="producer:1") for rank in range(2)]
@@ -118,16 +119,85 @@ def test_core_version_publisher_requires_all_committed_workers_and_actual_readba
               model_executor=NS(collective_rpc=lambda *_args, **_kwargs: rows), version="0")
     core.set_weight_version = lambda version: setattr(core, "version", version)
     core.get_weight_version = lambda: core.version
-    rpc = owner_collective_rpc(lambda *_args, **_kwargs: pytest.fail("must use native version owner"), version="0.28.0")
-    result = rpc(core, "isoexec_publish_weight_version", kwargs={"version": "producer:1", "source_identity": "source"})
-    assert result[0]["weight_version"] == core.version == "producer:1"
-    assert result[0]['rpc_core'] == str(index)
+    rpc = owner_collective_rpc(lambda *_args, **_kwargs: rows, version="0.28.0")
+    result = rpc(core, "isoexec_verify_after_wake", kwargs={"complete": True})
+    assert result == rows and core.version == "producer:1"
     core.get_weight_version = lambda: "stale"
     with pytest.raises(Refusal, match="readback"):
-        rpc(core, "isoexec_publish_weight_version", kwargs={"version": "producer:1", "source_identity": "source"})
+        rpc(core, "isoexec_verify_after_wake", kwargs={"complete": True})
     rows.pop()
-    with pytest.raises(Refusal, match="every committed"):
-        rpc(core, "isoexec_publish_weight_version", kwargs={"version": "producer:1", "source_identity": "source"})
+    with pytest.raises(Refusal, match="every native worker READY"):
+        rpc(core, "isoexec_verify_after_wake", kwargs={"complete": True})
+
+
+def test_completion_requires_paused_core_before_worker_dispatch():
+    calls = []
+    core = NS(
+        vllm_config=NS(
+            additional_config={"isoexec": {"model_source": {"api_version": 2}}},
+            parallel_config=NS(world_size=1, data_parallel_size=1),
+        ),
+        is_scheduler_paused=lambda: False,
+        model_executor=NS(),
+    )
+
+    def original(*_args, **_kwargs):
+        calls.append("worker")
+        return []
+
+    rpc = owner_collective_rpc(original, version="0.28.0")
+    with pytest.raises(Refusal, match="paused scheduler"):
+        rpc(core, "isoexec_verify_after_wake", kwargs={"complete": True})
+    assert calls == []
+
+
+def test_completion_rejects_positional_flag_before_worker_dispatch():
+    calls = []
+    core = NS(
+        vllm_config=NS(
+            additional_config={"isoexec": {"model_source": {"api_version": 2}}},
+            parallel_config=NS(world_size=1, data_parallel_size=1),
+        ),
+        is_scheduler_paused=lambda: True,
+        model_executor=NS(),
+    )
+
+    def original(*_args, **_kwargs):
+        calls.append("worker")
+        return []
+
+    rpc = owner_collective_rpc(original, version="0.28.0")
+    with pytest.raises(Refusal, match="named arguments only"):
+        rpc(core, "isoexec_verify_after_wake", args=(True,))
+    assert calls == []
+
+
+def test_v1_and_noncompletion_verify_calls_never_record_a_core_version():
+    calls = []
+
+    def original(_core, method, **kwargs):
+        calls.append((method, kwargs["kwargs"]))
+        return [{"phase": "VERIFIED"}]
+
+    v1 = NS(
+        vllm_config=NS(
+            additional_config={"isoexec": {"model_source": {"api_version": 1}}},
+            parallel_config=NS(world_size=1, data_parallel_size=1),
+        )
+    )
+    rpc = owner_collective_rpc(original, version="0.28.0")
+    assert rpc(v1, "isoexec_verify_after_wake", kwargs={"complete": True}) == [{"phase": "VERIFIED"}]
+    assert calls.pop() == ("isoexec_verify_after_wake", {"complete": True})
+
+    v2 = NS(
+        vllm_config=NS(
+            additional_config={"isoexec": {"model_source": {"api_version": 2}}},
+            parallel_config=NS(world_size=1, data_parallel_size=1),
+        )
+    )
+    assert rpc(v2, "isoexec_verify_after_wake") == [{"phase": "VERIFIED"}]
+    method, kwargs = calls.pop()
+    assert method == "isoexec_verify_after_wake" and kwargs == {RPC_REPLY_FLAG: True}
 
 
 def test_raw_storage_refusal_identifies_parameter_metadata_before_native_mutation():

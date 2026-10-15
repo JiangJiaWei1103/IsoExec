@@ -42,7 +42,6 @@ class V1Client:
         self.server_urls = list(discovery())
         self.events: list[Any] = []
         self.version = 0
-        self._isoexec_fleet_update = None
         self.discovery = discovery()
         source = {row["gpu_uuid"]: row for row in producers(layout=layout)}
         self.verified = {server: [dict(row, audited=True, status="ok", phase="VERIFIED",

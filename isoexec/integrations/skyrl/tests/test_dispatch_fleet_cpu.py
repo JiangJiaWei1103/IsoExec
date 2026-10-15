@@ -58,11 +58,11 @@ def _owner(client, monkeypatch, *, v2=True):
 
 
 @pytest.mark.parametrize("incomplete_ready", [False, True])
-def test_actual_dispatcher_enters_v2_fleet_and_preserves_every_actor_receipt(monkeypatch, incomplete_ready):
+def test_actual_dispatcher_waits_for_v2_local_completion_and_preserves_every_actor_receipt(monkeypatch, incomplete_ready):
     client = Client(bad_ready=incomplete_ready)
     owner, producer, calls, resolved = _owner(client, monkeypatch)
     if incomplete_ready:
-        with pytest.raises(Refusal, match="missing physical replica"):
+        with pytest.raises(Refusal, match="missed a physical replica"):
             asyncio.run(owner.save_weights_for_sampler())
         assert "resume" not in client.events and client.version == 0
         assert client.events[-2:] == ["pause", "isoexec_abort_weight_update"]
@@ -74,9 +74,9 @@ def test_actual_dispatcher_enters_v2_fleet_and_preserves_every_actor_receipt(mon
     assert len(calls) == len(producer) and all(len(args) == 2 and args[0] is None
                                   and args[1] is owner.cfg.generator.inference_engine
                                   and kwargs == {"model_id": None} for args, kwargs in calls)
-    assert "isoexec_prepare_weight_update" in client.events and "isoexec_commit_weight_update" in client.events
+    assert "isoexec_prepare_weight_update" in client.events and "isoexec_verify_after_wake" in client.events
+    assert "isoexec_commit_weight_update" not in client.events
     assert client.events.count("prepare") == client.events.count("broadcast") == client.events.count("finish") == 1
-    assert client._isoexec_fleet_update is None
 
 
 @pytest.mark.parametrize("missing_ack", [False, True])
@@ -96,4 +96,3 @@ def test_actual_dispatcher_keeps_v1_runtime_and_requires_readback_before_salt(mo
     assert resolved == [producer] and len(calls) == 4
     assert client.events[:6] == ["isoexec_weight_sync_destination", "prepare", "pause", "broadcast", "finish", "resume"]
     assert client.events[6:8] == ["isoexec_weight_sync_destination", "isoexec_verify_after_wake"]
-    assert client._isoexec_fleet_update is None

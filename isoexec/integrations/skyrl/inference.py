@@ -32,8 +32,6 @@ async def verify_after_wake(client, tags):
     """Wait for an applied-weight check once both weights and usable KV are awake."""
     # A weights-only wake recreates discarded storage before the new payload arrives.
     # Check after KV restoration (or an ordinary full wake), never against that stale receipt.
-    if getattr(client, "_isoexec_fleet_update", None) is not None:
-        return  # The fleet transaction verifies after its awaited prefix reset.
     if tags != ["weights"]:
         await client.collective_rpc("isoexec_verify_after_wake")
 

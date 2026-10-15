@@ -617,6 +617,8 @@ class V2VLLMWrapper(nn.Module):
             raise
 
     def verify_after_wake(self) -> dict[str, Any]:
+        from isoexec import api
+
         binding = self._synchronization()
         if self._weight_session is None:
             # Initial complete checkpoint construction has no trainer receipt.
@@ -630,34 +632,15 @@ class V2VLLMWrapper(nn.Module):
 
             if binding.phase is SyncPhase.READY:
                 self.require_execution_ready()
-            else:
-                with binding.audit_scope():
-                    self.runtime.revalidate()
-            return binding.verify_after_wake(receipt)
-        except BaseException as exc:
-            self.fail_weight_update(str(exc))
-            raise
+                return binding.verify_after_wake(receipt)
+            verified = binding.verify_after_wake(receipt)
 
-    def commit_weight_update(self, version: str, permit: object, *, gpu_uuid: str,
-                             process_id: str | None = None, slot_id: str | None = None,
-                             native_participant: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        from isoexec import api
+            def publish() -> None:
+                api.record_weights(self, digest=verified["applied_sha256"], version=verified["weight_version"])
 
-        if self._weight_session is None or not self._weight_session.verified:
-            raise Refusal("weight_sync.commit: V2 update requires post-wake verification")
-        receipt = self._weight_session.receipt()
-        binding = self._synchronization()
-        if not isinstance(permit, Mapping):
-            raise Refusal("weight_sync.commit: fleet permit must be a mapping")
-
-        def publish() -> None:
-            api.record_weights(self, digest=receipt["applied_sha256"], version=version)
-
-        try:
-            committed = binding.commit(version, permit, gpu_uuid=gpu_uuid, process_id=process_id, slot_id=slot_id,
-                                       native_participant=native_participant, publish=publish)
+            completed = binding.complete(verified["weight_version"], publish=publish)
             self.require_execution_ready()
-            return committed
+            return completed
         except BaseException as exc:
             self.fail_weight_update(str(exc))
             raise

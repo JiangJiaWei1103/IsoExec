@@ -12,12 +12,10 @@ from isoexec.checks import Refusal
 RPC_REPLY_FLAG = "_isoexec_rpc_reply"
 WORKER_METHODS = frozenset((
     "isoexec_weight_sync_destination", "isoexec_prepare_weight_update", "isoexec_native_residency_status",
-    "isoexec_applied_weight_update", "isoexec_verify_after_wake", "isoexec_commit_weight_update",
-    "isoexec_committed_weight_update", "isoexec_abort_weight_update", "skyrl_start_weight_update",
+    "isoexec_verify_after_wake", "isoexec_abort_weight_update", "skyrl_start_weight_update",
     "skyrl_finish_weight_update", "update_weights_ipc", "update_weights_nccl",
 ))
-CORE_METHODS = frozenset(("isoexec_participant_manifest", "isoexec_publish_weight_version",
-                         "isoexec_native_sleep", "isoexec_native_wake"))
+CORE_METHODS = frozenset(("isoexec_participant_manifest", "isoexec_native_sleep", "isoexec_native_wake"))
 
 
 def rpc_core_id(parallel: Any) -> str:
@@ -81,18 +79,12 @@ def merge_core_replies(method: str, engines: list[bytes], replies: list[Any]) ->
               for engine, reply in zip(engines, replies, strict=True) if isinstance(reply, BaseException)]
     if errors:
         raise Refusal("vLLM 0.28 native core RPC refused after all replies: " + "; ".join(errors))
-    if method in ("isoexec_participant_manifest", "isoexec_publish_weight_version"):
+    if method == "isoexec_participant_manifest":
         records = [_record(reply) for reply in replies]
         scopes = [row.get("rpc_core") for row in records]
         if any(not isinstance(scope, str) or not scope for scope in scopes) or len(set(scopes)) != len(scopes):
             raise Refusal("vLLM 0.28 native DP cores returned missing or duplicate scoped identities")
         roster = [dict(row, transport_core_id=engine.hex()) for engine, row in zip(engines, records, strict=True)]
-        if method == "isoexec_publish_weight_version":
-            first = records[0]
-            fields = ("model_api_version", "status", "source_identity", "weight_version")
-            if first.get("status") != "ok" or any(any(row.get(key) != first.get(key) for key in fields) for row in records):
-                raise Refusal("vLLM 0.28 native DP cores did not publish the same committed source version")
-            return [{**first, "native_cores": roster}]
         slots, workers = [], []
         for row in records:
             if row.get("runtime") != "vllm-0.28" or not isinstance(row.get("expected_rpc_slots"), list) or not isinstance(row.get("workers"), list):

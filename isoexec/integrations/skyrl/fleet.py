@@ -1,4 +1,4 @@
-"""V2 fleet transaction around SkyRL's existing sender and residency owners."""
+"""V2 worker-local completion around SkyRL's weight-sync control flow."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from isoexec.checks import Refusal
-from isoexec.sync.fleet import FleetUpdate, Participant, participants
+from isoexec.sync.participants import ParticipantIdentity, participants
 
 from .inference import reset_prefix_cache_for_weight_update
 from isoexec.runtimes.vllm.participants import manifest_from_reports
@@ -63,7 +63,17 @@ def _completions(value: Any) -> list[dict[str, Any]]:
     raise Refusal("weight_sync.fleet: invalid or missing actual V2 producer completion")
 
 
-def _update(members, identity: str, values: Any, *, producer_roster: tuple[tuple[int, ...], ...]) -> FleetUpdate:
+def _names(value: Any, field: str) -> frozenset[str]:
+    if (not isinstance(value, list)
+            or any(not isinstance(name, str) or not name for name in value)
+            or len(value) != len(set(value))):
+        raise Refusal(f"weight_sync.fleet: invalid {field} name coverage")
+    return frozenset(value)
+
+
+def _validated_completions(members: tuple[ParticipantIdentity, ...], identity: str, values: Any, *,
+                           producer_roster: tuple[tuple[int, ...], ...]) -> tuple[list[dict[str, Any]], str, str,
+                                                                                 dict[tuple[str, str, str], str]]:
     sources = _completions(values)
     if not sources or any(receipt.get("source_identity") != identity for receipt in sources):
         raise Refusal("weight_sync.fleet: missing actual V2 producer completion receipts")
@@ -120,7 +130,7 @@ def _update(members, identity: str, values: Any, *, producer_roster: tuple[tuple
         if any(member.gpu_uuid not in gpu_digests for member in members):
             raise Refusal("weight_sync.fleet: missing producer digest for a destination")
         source_digests = {member.key: gpu_digests[member.gpu_uuid] for member in members}
-    return FleetUpdate(members, identity, version, source_digests, layout)
+    return sources, version, layout, source_digests
 
 
 def _source_coverage(values: Any, rows: Mapping[str, list[dict[str, Any]]], *, layout: str) -> None:
@@ -150,7 +160,7 @@ def _sleep_level(reports: Mapping[str, list[dict[str, Any]]]) -> int:
     return max(allowed)
 
 
-def _physical_status(responses: Mapping[str, Any], members: tuple[Participant, ...],
+def _physical_status(responses: Mapping[str, Any], members: tuple[ParticipantIdentity, ...],
                      identity: str) -> list[dict[str, Any]]:
     expected = {member.key: member for member in members}
     rows = _worker_rows(responses)
@@ -179,7 +189,7 @@ def _physical_status(responses: Mapping[str, Any], members: tuple[Participant, .
     return result
 
 
-async def _native_residency(client: Any, members: tuple[Participant, ...], identity: str,
+async def _native_residency(client: Any, members: tuple[ParticipantIdentity, ...], identity: str,
                             method: str, kwargs: dict[str, Any]) -> None:
     # Executor owns both native worker hooks and sleeping-tag bookkeeping.
     # The reserved RPC retains that owner without EngineCore's scheduler resume.
@@ -199,8 +209,37 @@ async def _native_residency(client: Any, members: tuple[Participant, ...], ident
             raise Refusal(f"weight_sync.fleet: native {method} did not complete on every worker")
 
 
+def _ready_status(responses: Mapping[str, Any], members: tuple[ParticipantIdentity, ...], identity: str,
+                  sources: list[dict[str, Any]], version: str, layout: str,
+                  source_digests: Mapping[tuple[str, str, str], str]) -> None:
+    rows = _worker_rows(responses)
+    _physical_status(responses, members, identity)
+    _source_coverage(sources, rows, layout=layout)
+    expected = {member.key for member in members}
+    seen = set()
+    for server, receipts in rows.items():
+        for row in receipts:
+            process_id, gpu_uuid = row.get("process_id"), row.get("gpu_uuid")
+            if not isinstance(process_id, str) or not process_id or not isinstance(gpu_uuid, str) or not gpu_uuid:
+                raise Refusal("weight_sync.fleet: local completion has no physical worker identity")
+            key = server, process_id, gpu_uuid
+            if (key not in expected or key in seen or row.get("phase") != "READY"
+                    or row.get("weight_version") != version or row.get("layout") != layout
+                    or row.get("source_identity") != identity or row.get("source_sha256") != source_digests.get(key)
+                    or not isinstance(row.get("applied_sha256"), str)
+                    or re.fullmatch(r"[0-9a-f]{64}", row["applied_sha256"]) is None
+                    or _names(row.get("required_source"), "required_source")
+                    != _names(row.get("received_source"), "received_source")
+                    or _names(row.get("required_held"), "required_held")
+                    != _names(row.get("applied_held"), "applied_held")):
+                raise Refusal("weight_sync.fleet: local completion identity/version/coverage differs from its producer")
+            seen.add(key)
+    if seen != expected:
+        raise Refusal("weight_sync.fleet: local completion missed a physical replica")
+
+
 async def save_v2_weights(dispatcher: Any, client: Any, model_id: str | None) -> bool:
-    """Return False for V1; publish V2 only after every physical replica is ready.
+    """Return False for V1; let SkyRL wait while each V2 worker becomes ready.
 
     Failure aborts all replicas and leaves generation paused. The orchestration
     cache-salt counter advances only after the actual source version commits.
@@ -226,7 +265,6 @@ async def save_v2_weights(dispatcher: Any, client: Any, model_id: str | None) ->
     members = participants(reports, identity=identity, manifest=manifest)
     producer_roster = expected_producers(dispatcher)
     sleep_level = _sleep_level(reports)
-    update: FleetUpdate | None = None
     try:
         await client.pause_generation()
         prepared = await client.collective_rpc("isoexec_prepare_weight_update")
@@ -245,29 +283,14 @@ async def save_v2_weights(dispatcher: Any, client: Any, model_id: str | None) ->
         values = dispatcher._broadcast_to_inference_engines(client, model_id=model_id)
         dispatcher._finish_weight_sync(adapter_only_sync=False)
         dispatcher.last_weight_sync_seconds = time.perf_counter() - started
-        update = _update(members, identity, values, producer_roster=producer_roster)
-        # Temporary suppression of generic wake verification belongs only to
-        # this coordinator. Worker synchronization owns readiness and failure.
-        vars(client)["_isoexec_fleet_update"] = update
-        applied = await client.collective_rpc("isoexec_applied_weight_update")
-        applied_rows = _worker_rows(applied)
-        update.accept(applied_rows, phase="APPLIED")
-        _source_coverage(values, applied_rows, layout=update.layout)
+        sources, version, layout, source_digests = _validated_completions(
+            members, identity, values, producer_roster=producer_roster,
+        )
         if dispatcher.colocate_all or offload_kv:
             await _native_residency(client, members, identity, "isoexec_native_wake", {"tags": ["kv_cache"]})
         await reset_prefix_cache_for_weight_update(client, reports)
-        verified = await client.collective_rpc("isoexec_verify_after_wake")
-        update.accept(_worker_rows(verified), phase="VERIFIED")
-        ready = await client.collective_rpc("isoexec_commit_weight_update",
-                                           {"version": update.version, "permit": update.permit()})
-        update.accept(_worker_rows(ready), phase="READY")
-        native_versions = await client.collective_rpc("isoexec_publish_weight_version",
-                                                      {"version": update.version, "source_identity": identity})
-        versions = _core_results(native_versions)
-        if (set(versions) != set(reports) or any(not isinstance(row, Mapping) or row.get("status") != "ok"
-                or row.get("model_api_version") != 2 or row.get("source_identity") != identity
-                or row.get("weight_version") != update.version for row in versions.values())):
-            raise Refusal("weight_sync.fleet: native committed version differs from the verified source")
+        verified = await client.collective_rpc("isoexec_verify_after_wake", {"complete": True})
+        _ready_status(verified, members, identity, sources, version, layout, source_digests)
         await client.resume_generation()
         client.increment_weight_version()
         return True
@@ -281,9 +304,6 @@ async def save_v2_weights(dispatcher: Any, client: Any, model_id: str | None) ->
         except BaseException as abort_error:
             error.add_note(f"Fleet abort also failed: {abort_error}")
         raise
-    finally:
-        if update is not None and getattr(client, "_isoexec_fleet_update", None) is update:
-            vars(client)["_isoexec_fleet_update"] = None
 
 
 __all__ = ["save_v2_weights"]

@@ -2014,46 +2014,39 @@ tensor first. This bounds staging memory but introduces CPU hashing, D2H
 traffic and synchronization costs. It is a correctness implementation, not a
 claim of the old GPU checksum's throughput. CUDA cost still requires measurement.
 
-The fleet core receives decoded server-to-worker reports. SkyRL's RPC
-`body/results` envelope is parsed only in its framework adapter; the native
-vLLM manifest projector also consumes decoded declarations. Expected source
-digests are keyed by complete participant identity for both local/full streams.
-The qualified SkyRL IPC adapter projects its unique-GPU source routing onto
-those keys; the core can distinguish multiple processes on the same GPU without
-claiming that packing is qualified by the native transport.
-
-The fleet coordinator pins a native `ParticipantManifest`: independent expected
-RPC slots and immutable `(server, process ID, GPU UUID, slot, named coordinates)`
-members. The core verifies exact roster coverage without deriving EP rank,
-TP-times-PP worker count or one-DP-rank-per-server packing. The vLLM 0.28 adapter
-projects actual executor slots and initialized WORLD/group membership; SkyRL
-supplies explicit server URLs and independent engine count. Coordinates can
-include ETP/CP and repeat across engines; accepting named axes in a core fixture
-does not qualify native CP, elastic deployment or heterogeneous packing. Actual trainer
-completion receipts supply the source run/version and emitted digest; an
-orchestrator cache-salt counter is not substituted for that version.
+SkyRL owns server fan-out, pause/resume, weight transfer and waiting for RPC
+completion. Its adapter parses the framework `body/results` envelope and pins a
+native `ParticipantManifest` for sleep/wake and final response coverage:
+independent expected RPC slots and immutable `(server, process ID, GPU UUID,
+slot, named coordinates)` members. This validates replies from the
+framework-owned operation; it is not an IsoExec permit or a second transaction.
+The vLLM 0.28 adapter projects actual executor slots and initialized WORLD/group
+membership without deriving EP rank, TP-times-PP worker count or
+one-DP-rank-per-server packing. Actual trainer completion receipts supply the
+source run/version and emitted digest; a cache-salt counter is not substituted
+for that version.
 
 The production order is:
 
 1. Pause generation; gate every execution owner UPDATING before memory changes.
    Use the native Executor to sleep before trainer onload, then wake weights.
-2. Run the existing sender and collect every physical APPLIED receipt.
+2. Run the existing sender. Each receiver checks its complete canonical stream,
+   copies in place, and remains locally APPLIED.
 3. Restore KV memory without resuming scheduling.
 4. Await prefix-cache reset on every server; check held tensor/alias identity
-   without rehashing weights.
-5. Require every physical replica VERIFIED; issue a matching commit permit.
-6. Require every physical replica READY; resume and advance the cache salt.
+   without rehashing weights. The same worker RPC runs `runtime.revalidate()`,
+   records the applied digest/version, and changes VERIFIED to READY locally.
+5. Each EngineCore requires every native worker reply to identify one READY
+   source version before setting and reading back its native weight version.
+6. SkyRL waits for every server reply. The adapter checks response coverage and
+   producer digests, then SkyRL resumes generation and advances the cache salt.
 
-Worker commit also checks its actual process ID, slot, GPU UUID and coordinates against exactly
-one physical permit entry before publishing a version or readiness. Independent
-engines can share coordinates; coordinates alone are not physical membership.
-Native-only coordinates, such as an independent instance axis, are validated
-as part of physical membership without becoming numerical Placement axes.
-Every numerical coordinate must still agree with the prepared local receipt.
-The coordinator owns actual server membership and complete fleet coverage.
-The temporary generic-wake suppression marker is cleared on success, failure
-and cancellation only if it still belongs to that invocation. Removing the
-marker does not unblock failed receivers or resume generation.
+No worker waits for another worker's permit. Independent engines can share
+coordinates; the final response check still uses server, process ID, slot, GPU
+UUID and numerical coordinates so a missing or foreign reply cannot be counted.
+Failure aborts reachable local receivers and leaves generation paused; a failed
+receiver remains FAILED and cannot execute even if framework cleanup later
+attempts to resume.
 
 V2 residency policy consumes `NativeResidencyOwner`; all EngineCore patching and
 private Executor fields live in the version-specific vLLM 0.28.0 adapter. Reserved
@@ -2062,7 +2055,7 @@ sleep/wake through native Executor. This preserves worker
 buffer/GDN hooks and executor `sleeping_tags`/`is_sleeping` bookkeeping. Native
 vLLM `EngineCore.wake_up()`
 may resume scheduling when the last memory pool returns, which would precede
-fleet commit. Failure aborts all reachable receivers and leaves generation
+local completion unless the framework retains its pause. Failure aborts all reachable receivers and leaves generation
 paused; it never rolls partially written weights back or resumes in `finally`.
 Recovery requires a complete new stream. A failed weights-only wake first
 completes the remaining native wake while gated, then sleeps afresh; native
@@ -2086,7 +2079,7 @@ replacement is refused rather than clearing unrelated graphs globally.
 ### Evidence boundary
 
 CPU checks cover source/constant negative controls, real canonical storage and
-receiver RPC lifecycle, physical fleet coverage/failure ordering, and Gloo
+receiver RPC lifecycle, physical response coverage/failure ordering, and Gloo
 collectives with a native-free DDP/optimizer fixture. They do not prove native
 Megatron scheduling, NCCL, CUDA kernels, allocator sleep/wake, or graph replay.
 Historical V1 topology receipts do not qualify a new V2 dataflow.
@@ -2104,8 +2097,7 @@ Primary sources: [ownership](ownership.py), [checks](checks.py),
 [native optimizer binding](../../runtimes/megatron/native_optimizer.py),
 [canonical transfer](../../sync/v2.py), [receiver](../../sync/v2_receiver.py),
 [transfer plan](../../sync/transfer_plan.py),
-[participant manifest](../../sync/participants.py),
-[fleet coverage](../../sync/fleet.py), [SkyRL coordinator](../../integrations/skyrl/fleet.py),
+[participant manifest](../../sync/participants.py), [SkyRL adapter](../../integrations/skyrl/fleet.py),
 [native residency](../../runtimes/vllm/residency_v028.py),
 and [vLLM 0.28.0 EngineCore](https://github.com/vllm-project/vllm/blob/v0.28.0/vllm/v1/engine/core.py).
 
@@ -2347,11 +2339,12 @@ storage. Native target reset, IPC importer lifetime and model-runner finalizatio
 remain part of the native session. Unsupported checkpoint-format, draft, RDT,
 quantized and LoRA sessions are refused before mutation.
 
-After every physical worker finishes, verifies and accepts the fleet permit,
-the coordinator publishes the producer's exact source version through native
-`EngineCore.set_weight_version()`, validates `get_weight_version()` on every
-server, and only then resumes generation. Scheduler pause remains active across
-publication. A native publication failure aborts the fleet and prevents resume.
+After every physical worker finishes, its post-wake RPC revalidates local
+storage, records the applied digest/version and returns READY. The vLLM 0.28
+EngineCore wrapper requires all native worker replies to identify the same
+source version, calls `set_weight_version()`, and validates
+`get_weight_version()` in that same RPC. SkyRL waits for every server response
+before resume. A local or native version publication failure prevents success.
 The framework's prefix-cache salt counter is auxiliary; it does not produce or
 replace the committed source version.
 

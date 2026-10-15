@@ -164,8 +164,12 @@ def test_actual_vllm028_http_rpc_preserves_authoritative_core_records():
             [] if method == "isoexec_weight_sync_destination" else ready), _weight_version="0")
     core.set_weight_version = MethodType(native_core.set_weight_version, core)
     core.get_weight_version = MethodType(native_core.get_weight_version, core)
-    controlled = residency_v028.owner_collective_rpc(
-        lambda *_args, **_kwargs: pytest.fail("reserved RPC must retain Core owner"), version=version)
+    def native_call(_core, method, **_kwargs):
+        if method == "isoexec_verify_after_wake":
+            return ready
+        pytest.fail("reserved RPC must retain Core owner")
+
+    controlled = residency_v028.owner_collective_rpc(native_call, version=version)
 
     async def rpc(method, timeout=None, args=(), kwargs=None):
         return controlled(core, method, timeout=timeout, args=args, kwargs=kwargs)
@@ -177,14 +181,16 @@ def test_actual_vllm028_http_rpc_preserves_authoritative_core_records():
         raw = route.Request({"type": "http", "method": "POST", "path": "/collective_rpc", "headers": [], "app": app}, receive)
         response = await route.collective_rpc(raw)
         assert response.status_code == 200
-        return _core_results({"engine": {"status": response.status_code, "body": json.loads(response.body)}})["engine"]
+        body = json.loads(response.body)
+        if method == "isoexec_participant_manifest":
+            return _core_results({"engine": {"status": response.status_code, "body": body}})["engine"]
+        return body["results"]
 
     manifest = asyncio.run(request("isoexec_participant_manifest"))
     assert manifest == {"runtime": "vllm-0.28", "expected_rpc_ranks": [0, 1],
                         "expected_rpc_slots": ["0", "1"], "rpc_core": "0", "workers": []}
-    published = asyncio.run(request("isoexec_publish_weight_version", {"version": "producer:1", "source_identity": "source"}))
-    assert published["weight_version"] == core.get_weight_version() == "producer:1"
-    assert published["source_identity"] == "source" and published["status"] == "ok"
+    completed = asyncio.run(request("isoexec_verify_after_wake", {"complete": True}))
+    assert completed == ready and core.get_weight_version() == "producer:1"
     assert not torch.cuda.is_initialized()
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from copy import deepcopy
 from functools import wraps
 import os
 import socket
@@ -83,8 +82,7 @@ def v2_rpc_reply(function: Callable[_P, _R]) -> Callable[_P, _R]:
                 raise Refusal("V2 structured RPC reply requires an explicitly selected native model")
             result = function(*args, **kwargs)
         except (Refusal, ShardError, BindingError, ValueError, TypeError) as error:
-            readonly = function.__name__ in ("isoexec_weight_sync_destination", "isoexec_native_residency_status",
-                                             "isoexec_applied_weight_update", "isoexec_committed_weight_update")
+            readonly = function.__name__ in ("isoexec_weight_sync_destination", "isoexec_native_residency_status")
             if host is not None and not readonly:
                 receiver._fail_v2_update(host, error)
             return {"model_api_version": 2, "status": "error", "phase": "REFUSED" if readonly else "FAILED", "operation": function.__name__,
@@ -105,7 +103,6 @@ class AppliedWeightReceiver:
     _ix_update: WeightUpdate | V2WeightUpdate | None
     _ix_digest: str | None
     _ix_version: str | None
-    _ix_applied_receipt: dict[str, Any] | None
     _ix_native_session: NativeWeightUpdateSession
 
     def _abort_v2_update(self, host, reason: str) -> None:
@@ -119,7 +116,6 @@ class AppliedWeightReceiver:
                 host.fail_weight_update(reason)
             finally:
                 self._skyrl_weight_update_active = False
-                self._ix_applied_receipt = None
 
     def _fail_v2_update(self, host, error: BaseException) -> None:
         """Retain the primary failure while recording any cleanup failure."""
@@ -189,7 +185,6 @@ class AppliedWeightReceiver:
         self._ix_update = None
         self._ix_digest = None
         self._ix_version = None
-        self._ix_applied_receipt = None
 
     @v2_rpc_reply
     def isoexec_prepare_weight_update(self):
@@ -197,7 +192,6 @@ class AppliedWeightReceiver:
         if host is None or getattr(self, "_skyrl_weight_update_active", False):
             raise Refusal("weight_sync.prepare: requires an idle V2 transport owner")
         host.prepare_weight_update()
-        self._ix_applied_receipt = None
         return dict(self.isoexec_weight_sync_destination(), status="ok", phase="UPDATING")
 
     @v2_rpc_reply
@@ -282,12 +276,10 @@ class AppliedWeightReceiver:
             receipt = self._ix_update.finish(self._ix_digest, refresh=False)
             api.record_weights(self.model_runner.model, digest=receipt["applied_sha256"], version=receipt["weight_version"])
         else:
-            # APPLIED is deliberately blocked. Fleet verification, usable cache
-            # restoration and explicit commit precede publishing this version.
+            # APPLIED remains blocked until post-wake validation completes locally.
             receipt = host.finish_weight_update(self._ix_digest)
             self._ix_native_session.finish()
             receipt = self._v2_physical_receipt(host, receipt)
-            self._ix_applied_receipt = deepcopy(receipt)
         # Keep the installed local-shard digest separate from the verified incoming-stream digest.
         placement = getattr(self.model_runner.model, "placement", None)
         where = (
@@ -308,9 +300,15 @@ class AppliedWeightReceiver:
         return receipt
 
     @v2_rpc_reply
-    def isoexec_verify_after_wake(self):
+    def isoexec_verify_after_wake(self, *, complete=False):
+        if type(complete) is not bool:
+            raise Refusal("weight_sync.readback: complete must be a boolean")
         host = _v2_host(self)
         if host is not None:
+            from isoexec.model.v2.sync_state import SyncPhase
+
+            if not complete and host._synchronization().phase in (SyncPhase.APPLIED, SyncPhase.VERIFIED):
+                raise Refusal("weight_sync.readback: local completion requires the paused framework operation")
             return self._v2_physical_receipt(host, host.verify_after_wake())
         if not hasattr(self, "_ix_update"):
             # Initial checkpoint wake happens before the first trainer sync.
@@ -323,34 +321,6 @@ class AppliedWeightReceiver:
                 or installed["digests"]["weights"] != receipt["applied_sha256"]):
             raise Refusal("weight_sync.readback: installed V1 version/digest differs from its verified update")
         return dict(receipt, **self.isoexec_weight_sync_destination(), audited=True, status="ok", phase="VERIFIED")
-
-    @v2_rpc_reply
-    def isoexec_commit_weight_update(self, version, permit):
-        host = _v2_host(self)
-        if host is None:
-            raise Refusal("weight_sync.commit: fleet commit requires a V2 synchronization host")
-        gpu_uuid = self.skyrl_get_gpu_uuid()
-        physical = worker_identity(self, host.placement)
-        receipt = host.commit_weight_update(version, permit, gpu_uuid=gpu_uuid,
-                                            process_id=physical["process_id"], slot_id=physical["slot_id"],
-                                            native_participant=physical["participant"])
-        return self._v2_physical_receipt(host, receipt)
-
-    @v2_rpc_reply
-    def isoexec_applied_weight_update(self):
-        """Read the retained APPLIED receipt without changing local readiness."""
-        if _v2_host(self) is None or getattr(self, "_ix_applied_receipt", None) is None:
-            raise Refusal("weight_sync.receipt: this worker has no completed V2 APPLIED update")
-        return deepcopy(self._ix_applied_receipt)
-
-    @v2_rpc_reply
-    def isoexec_committed_weight_update(self):
-        host = _v2_host(self)
-        if host is None or getattr(self, "_weight_update_active", False):
-            raise Refusal("weight_sync.version: native update has not finished")
-        host.require_execution_ready()
-        return dict(self.isoexec_weight_sync_destination(), status="ok", phase="READY",
-                    weight_version=host._synchronization().version)
 
     @v2_rpc_reply
     def isoexec_abort_weight_update(self, reason):

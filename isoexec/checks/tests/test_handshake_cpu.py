@@ -81,8 +81,8 @@ def test_unpublished_first_sync_retry_does_not_label_initial_checkpoint_ahead_of
     from isoexec.checks.weights import is_newer
     fields = dict(source_identity="authored-graph", initial_checkpoint_identity="same-checkpoint")
     receiver = _model(weight_version="0", **fields)
-    # The first complete stream records its source version before fleet commit.
-    # A publication failure keeps the receiver at the initial checkpoint epoch.
+    # The first complete stream records its source version before local completion.
+    # A local publication failure keeps the receiver at the initial checkpoint epoch.
     source = _model(weight_version="producer:1", **fields)
     assert check(receiver, handshake(source))["weight_version"] == "0"
     assert is_newer("producer:2", "0") and not is_newer("producer:1", "producer:1")

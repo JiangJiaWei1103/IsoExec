@@ -10,7 +10,7 @@ from typing import Any, cast
 
 from isoexec.checks import Refusal
 from isoexec.runtimes.residency import NativeResidencyOwner, ResidencyStatus, update_residency
-from .rpc_v028 import all_dp_utility, rpc_core_id, rpc_slots, worker_call, worker_kwargs, worker_refusals
+from .rpc_v028 import RPC_REPLY_FLAG, all_dp_utility, rpc_core_id, rpc_slots, worker_call, worker_kwargs, worker_refusals
 
 
 def require_version(version: object) -> None:
@@ -69,31 +69,35 @@ def participant_manifest(core: Any, *, timeout: float | None) -> dict[str, Any]:
             "rpc_core": rpc_core_id(core.vllm_config.parallel_config), "workers": workers}
 
 
-def publish_weight_version(core: Any, *, version: object, source_identity: object,
-                           timeout: float | None) -> dict[str, Any]:
-    """Publish the producer's verified version through the actual native owner."""
+def _record_ready_weight_version(core: Any, rows: Any) -> None:
+    """Advance one EngineCore after every local worker completed the update."""
     owner = VLLM028ResidencyOwner(core)
-    owner.require_paused()
-    if not isinstance(version, str) or not version or not isinstance(source_identity, str) or not source_identity:
-        raise Refusal("V2 native version publication requires the canonical source version/identity")
-    rows = worker_call(core, "isoexec_committed_weight_update", timeout=timeout)
     errors = worker_refusals(rows)
     if errors:
-        raise Refusal("V2 native version publication refused after all worker replies: " + "; ".join(errors))
+        raise Refusal("V2 local completion refused after all worker replies: " + "; ".join(errors))
     world = core.vllm_config.parallel_config.world_size
+    records = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    versions = {row.get("weight_version") for row in records}
+    identities = {row.get("source_identity") for row in records}
     if (not isinstance(rows, list) or len(rows) != world
-            or {row.get("slot_id") for row in rows if isinstance(row, dict)} != set(rpc_slots(core.vllm_config.parallel_config))
-            or len({row.get("gpu_uuid") for row in rows if isinstance(row, dict)}) != world
+            or len(records) != world or len(versions) != 1 or len(identities) != 1
+            or {row.get("slot_id") for row in records} != set(rpc_slots(core.vllm_config.parallel_config))
+            or len({row.get("gpu_uuid") for row in records}) != world
             or any(not isinstance(row, dict) or row.get("phase") != "READY" or row.get("status") != "ok"
                    or row.get("model_api_version") != 2 or not isinstance(row.get("gpu_uuid"), str) or not row["gpu_uuid"]
-                   or row.get("source_identity") != source_identity or row.get("weight_version") != version
+                   or not isinstance(row.get("source_identity"), str) or not row["source_identity"]
+                   or not isinstance(row.get("weight_version"), str) or not row["weight_version"]
                    for row in rows)):
-        raise Refusal("V2 native version publication requires every committed native worker")
+        raise Refusal("V2 local completion requires every native worker READY on one source version")
+    version = next(iter(versions))
+    if not isinstance(version, str):
+        raise Refusal("V2 local completion has no weight version")
+    if core.get_weight_version() == version:
+        return
+    owner.require_paused()
     core.set_weight_version(version)
     if core.get_weight_version() != version:
-        raise Refusal("V2 native committed weight version readback differs")
-    return {"model_api_version": 2, "status": "ok", "source_identity": source_identity, "weight_version": version,
-            "rpc_core": rpc_core_id(core.vllm_config.parallel_config)}
+        raise Refusal("V2 native completed weight version readback differs")
 
 
 def owner_collective_rpc(
@@ -112,20 +116,24 @@ def owner_collective_rpc(
     def controlled(
         core: Any, method: Any, timeout: float | None = None, args: tuple = (), kwargs: dict | None = None
     ) -> Any:
-        if method not in ("isoexec_native_sleep", "isoexec_native_wake", "isoexec_participant_manifest",
-                          "isoexec_publish_weight_version"):
-            return original(core, method, timeout=timeout, args=args, kwargs=worker_kwargs(core, method, kwargs))
+        if method not in ("isoexec_native_sleep", "isoexec_native_wake", "isoexec_participant_manifest"):
+            if method == "isoexec_verify_after_wake" and args:
+                raise Refusal("V2 post-wake RPC accepts named arguments only")
+            parameters = worker_kwargs(core, method, kwargs)
+            complete = (method == "isoexec_verify_after_wake" and isinstance(parameters, dict)
+                        and parameters.get(RPC_REPLY_FLAG) is True
+                        and isinstance(kwargs, dict) and kwargs.get("complete") is True)
+            if complete:
+                VLLM028ResidencyOwner(core).require_paused()
+            rows = original(core, method, timeout=timeout, args=args, kwargs=parameters)
+            if complete:
+                _record_ready_weight_version(core, rows)
+            return rows
         if version is not None:
             require_version(version)
         if args:
             raise Refusal("V2 native residency RPC accepts named arguments only")
         parameters = dict(kwargs or {})
-        if method == "isoexec_publish_weight_version":
-            if set(parameters) != {"version", "source_identity"}:
-                raise Refusal("V2 native version publication accepts version and source_identity only")
-            # Native collective_rpc returns a list. The HTTP route iterates
-            # it, so a bare Core mapping would be serialized as its key names.
-            return [publish_weight_version(core, timeout=timeout, **parameters)]
         if method == "isoexec_participant_manifest":
             if parameters:
                 raise Refusal("V2 native participant discovery accepts no arguments")

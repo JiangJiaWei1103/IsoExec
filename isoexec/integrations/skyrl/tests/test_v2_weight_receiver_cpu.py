@@ -16,13 +16,14 @@ from isoexec.checks.weights import SENTINEL_HANDSHAKE, digest_of, encode_json, s
 from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver
 from isoexec.model.v2.sync_state import StageSynchronization, SyncPhase
 from isoexec.runtimes.vllm.engagement import after_stage_forward
+from isoexec.runtimes.vllm.rpc_v028 import RPC_REPLY_FLAG
 from isoexec.runtimes.vllm.tests.test_v2_cpu import _native, _prepare, IntermediateTensors
 from isoexec.runtimes.vllm.v2 import V2VLLMWrapper
 from isoexec.schema import ShardError
 from isoexec.runtimes.vllm.weight_session_v028 import VLLM028WeightSession
 
 
-def test_v2_native_rpc_requires_post_wake_fleet_commit_and_blocks_failed_or_unsafe_updates(tmp_path: Path, monkeypatch):
+def test_v2_native_rpc_completes_locally_after_post_wake_and_blocks_failed_updates(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ISOEXEC", "1")
     def native_session(worker, host):
         worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16, quantization=None),
@@ -74,13 +75,13 @@ def test_v2_native_rpc_requires_post_wake_fleet_commit_and_blocks_failed_or_unsa
     version = "v2:1"
     native_calls = []
     replay = after_stage_forward(lambda runner: native_calls.append("replay"), IntermediateTensors)
-    verified = []
+    completed = []
 
     def unexpected_digest(*_args: object, **_kwargs: object) -> bytes:
         pytest.fail("Post-wake verification must not hash weight tensor bytes")
 
     try:
-        for worker, host, controller in zip(workers, hosts, controllers, strict=True):
+        for rank, (worker, host, controller) in enumerate(zip(workers, hosts, controllers, strict=True)):
             runner = SimpleNamespace(get_model=lambda host=host: host)
             pending = worker.isoexec_prepare_weight_update()
             assert pending["phase"] == "UPDATING" and pending["status"] == "ok"
@@ -89,7 +90,7 @@ def test_v2_native_rpc_requires_post_wake_fleet_commit_and_blocks_failed_or_unsa
             worker.skyrl_start_weight_update(False)
             with pytest.raises(Refusal, match="UPDATING"):
                 replay(runner)
-            assert native_calls == []
+            assert native_calls == ["replay"] * rank
             message = {"handshake": api.handshake(host), "weight_version": version, "layout": "full",
                        "source_identity": controller.identity}
             worker._skyrl_load_kernel_weights([(SENTINEL_HANDSHAKE, encode_json(message))])
@@ -99,59 +100,34 @@ def test_v2_native_rpc_requires_post_wake_fleet_commit_and_blocks_failed_or_unsa
             worker._skyrl_load_kernel_weights(payload[2:] + list(sentinels(version, digest_of(payload), device="cpu")))
             applied = worker.skyrl_finish_weight_update()
             assert applied["phase"] == "APPLIED" and controller.phase is SyncPhase.APPLIED
-            assert worker.isoexec_applied_weight_update() == applied
             assert state_of(host).weight_version == "0"
             with pytest.raises(Refusal, match="APPLIED"):
                 replay(runner)
-            with pytest.raises(Refusal, match="post-wake"):
-                worker.isoexec_commit_weight_update(version, {})
             # Even a controller audit scope cannot authorize an external replay.
             with controller.audit_scope(), pytest.raises(Refusal, match="APPLIED"):
                 replay(runner)
+            with pytest.raises(Refusal, match="paused framework operation"):
+                worker.isoexec_verify_after_wake()
+            assert controller.phase is SyncPhase.APPLIED
             with monkeypatch.context() as post_wake:
-                # The production post-wake seam binds the applied receipt without reading weight bytes.
+                # The post-wake seam verifies and publishes local readiness without reading weight bytes.
                 post_wake.setattr("isoexec.checks.weights.tensor_digest", unexpected_digest)
-                verified.append(worker.isoexec_verify_after_wake())
-            assert verified[-1]["phase"] == "VERIFIED" and verified[-1]["applied_sha256"] == applied["applied_sha256"]
-            readback = worker.isoexec_applied_weight_update()
-            readback["phase"] = "READY"
-            assert worker.isoexec_applied_weight_update()["phase"] == "APPLIED"
-        permit = {"complete": True, "weight_version": version, "source_identity": controllers[0].identity,
-                  "participants": [receipt["participant"] for receipt in verified],
-                  "physical_participants": [
-                      {"server": "fixture-server", "gpu_uuid": receipt["gpu_uuid"],
-                       "process_id": receipt["process_id"], "slot_id": receipt["slot_id"],
-                       "participant": receipt["participant"]} for receipt in verified],
-                  }
-        worker, host, controller = workers[0], hosts[0], controllers[0]
-        local = permit["physical_participants"][0]
-        # Another independent engine can expose the exact same rank coordinates.
-        # Its physical permit must not publish this worker's version/readiness.
-        wrong_engine = dict(local, server="other-engine", gpu_uuid="other-gpu")
-        for physical in (None, [wrong_engine], [local, local], [dict(local, process_id="another-process")],
-                         [dict(local, participant=dict(local["participant"], instance=[0, 2]))]):
-            bad = dict(permit, physical_participants=physical)
-            with pytest.raises(Refusal, match="physical GPU|GPU UUID"):
-                controller.commit(version, bad, gpu_uuid=worker.skyrl_get_gpu_uuid(),
-                                  process_id=verified[0]["process_id"], slot_id=verified[0]["slot_id"],
-                                  native_participant=verified[0]["participant"],
-                                  publish=lambda: pytest.fail("Invalid physical permit published a version"))
-            assert controller.phase is SyncPhase.VERIFIED and state_of(host).weight_version == "0"
-            with pytest.raises(Refusal, match="VERIFIED"):
-                replay(SimpleNamespace(get_model=lambda: host))
-        with pytest.raises(Refusal, match="numerical placement"):
-            controller.commit(version, permit, gpu_uuid=worker.skyrl_get_gpu_uuid(),
-                              process_id=verified[0]["process_id"], slot_id=verified[0]["slot_id"],
-                              native_participant=dict(verified[0]["participant"], tp=[0, 2]),
-                              publish=lambda: pytest.fail("Invalid numerical placement published a version"))
-        for worker, host, controller in zip(workers, hosts, controllers, strict=True):
-            assert worker.isoexec_commit_weight_update(version, permit)["phase"] == "READY"
+                completed.append(worker.isoexec_verify_after_wake(complete=True, **{RPC_REPLY_FLAG: True}))
+            assert (completed[-1]["phase"] == "READY" and completed[-1]["status"] == "ok"
+                    and completed[-1]["model_api_version"] == 2
+                    and completed[-1]["applied_sha256"] == applied["applied_sha256"])
             assert controller.phase is SyncPhase.READY and state_of(host).weight_version == version
-            replay(SimpleNamespace(get_model=lambda host=host: host))
+            replay(runner)
             with monkeypatch.context() as post_wake:
                 post_wake.setattr("isoexec.checks.weights.tensor_digest", unexpected_digest)
                 assert worker.isoexec_verify_after_wake()["phase"] == "READY"
         assert native_calls == ["replay", "replay"]
+
+        worker, host, controller = workers[1], hosts[1], controllers[1]
+        assert worker.isoexec_abort_weight_update("framework operation failed after local completion")["phase"] == "FAILED"
+        assert controller.phase is SyncPhase.FAILED and state_of(host).weight_version == version
+        with pytest.raises(Refusal, match="FAILED"):
+            replay(SimpleNamespace(get_model=lambda: host))
 
         worker, host, controller = workers[0], hosts[0], controllers[0]
         worker.skyrl_start_weight_update(False)

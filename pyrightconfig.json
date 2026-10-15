@@ -80,7 +80,6 @@
     "isoexec/runtimes/megatron/tests/test_shared_parameter_sync_cpu.py",
     "isoexec/runtimes/vllm/engagement.py",
     "isoexec/runtimes/vllm/tests/test_engagement_cpu.py",
-    "isoexec/sync/fleet.py",
     "isoexec/sync/pp_gather.py",
     "isoexec/sync/tests/test_fleet_cpu.py",
     "isoexec/sync/tests/test_v2_receiver_cpu.py",

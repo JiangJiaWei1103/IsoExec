@@ -10,7 +10,6 @@ from enum import Enum
 from typing import Any, TYPE_CHECKING
 
 from isoexec.checks import Refusal
-from isoexec.sync.participants import coordinates
 from isoexec.checks.weights import is_newer
 
 if TYPE_CHECKING:
@@ -34,11 +33,11 @@ class UpdateAuthority:
 
 
 class StageSynchronization:
-    """Keep an execution owner blocked until a complete verified update commits.
+    """Keep an execution owner blocked until its local update is complete.
 
     Instances are worker-local and never serialized. A source/graph identity is
     mandatory; a declaration digest or a source package name alone is insufficient.
-    The coordinator validates global receipts before issuing a commit permit.
+    Frameworks coordinate their workers; each worker owns its validation and readiness.
     """
 
     def __init__(self, runtime: RuntimeStage, identity: str, *, initial_version: str = "0",
@@ -164,50 +163,23 @@ class StageSynchronization:
         self._receipt = {**dict(receipt), "phase": self.phase.value}
         return dict(self._receipt)
 
-    def commit(self, version: str, permit: Mapping[str, Any], *, gpu_uuid: str,
-               process_id: str | None = None, slot_id: str | None = None,
-               native_participant: Mapping[str, Any] | None = None,
-               publish: Callable[[], None] | None = None) -> dict[str, Any]:
+    def complete(self, version: str, *, publish: Callable[[], None] | None = None) -> dict[str, Any]:
         if self.phase is not SyncPhase.VERIFIED or self._receipt is None:
-            raise Refusal("V2 fleet commit requires post-wake verification of the applied update")
-        if (version != self._receipt.get("weight_version") or permit.get("weight_version") != version
-                or permit.get("source_identity") != self.identity or permit.get("complete") is not True):
-            raise Refusal("V2 fleet commit permit does not identify a complete matching update")
-        participants = permit.get("participants")
-        logical = self._receipt.get("participant")
-        participant = ({axis: [rank, size] for axis, rank, size in coordinates(native_participant)}
-                       if native_participant is not None else logical)
-        if (not isinstance(logical, Mapping) or not isinstance(participant, Mapping)
-                or any(participant.get(axis) != pair for axis, pair in logical.items())):
-            raise Refusal("V2 native participant coordinates differ from numerical placement")
-        if not isinstance(participants, list) or participant not in participants:
-            raise Refusal("V2 fleet commit permit omits this physical replica")
-        physical = permit.get("physical_participants")
-        if (not isinstance(gpu_uuid, str) or not gpu_uuid or not isinstance(physical, list)
-                or any(not isinstance(entry, Mapping) for entry in physical)):
-            raise Refusal("V2 fleet commit requires physical GPU identity coverage")
-        if any("process_id" in entry for entry in physical) and (not isinstance(process_id, str) or not process_id):
-            raise Refusal("V2 fleet commit requires this physical process identity")
-        if any("slot_id" in entry for entry in physical) and (not isinstance(slot_id, str) or not slot_id):
-            raise Refusal("V2 fleet commit requires this native participant slot")
-        matches = [entry for entry in physical if entry.get("gpu_uuid") == gpu_uuid
-                   and (process_id is None or entry.get("process_id") == process_id)
-                   and (slot_id is None or entry.get("slot_id") == slot_id)]
-        if (len(matches) != 1 or matches[0].get("participant") != participant
-                or not isinstance(matches[0].get("server"), str) or not matches[0]["server"]):
-            raise Refusal("V2 fleet commit permit omits or duplicates this GPU UUID/coordinates")
+            raise Refusal("V2 local completion requires post-wake verification of the applied update")
+        if version != self._receipt.get("weight_version"):
+            raise Refusal("V2 local completion version differs from the verified update")
         try:
             with self.audit_scope():
                 self.runtime.revalidate()
                 if publish is not None:
                     publish()
         except Exception:
-            self.fail("commit publication failed")
+            self.fail("local completion publication failed")
             raise
         self.version, self.generation = version, self.prepared.generation
         self.phase = SyncPhase.READY
         self._authority = None
-        return {**self._receipt, "participant": participant, "phase": self.phase.value, "generation": self.generation}
+        return {**self._receipt, "phase": self.phase.value, "generation": self.generation}
 
     def fail(self, reason: str = "weight update failed") -> None:
         self.phase = SyncPhase.FAILED

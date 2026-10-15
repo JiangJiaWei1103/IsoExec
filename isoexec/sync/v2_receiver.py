@@ -2,7 +2,7 @@
 
 This receiver owns byte and coverage checks. Execution authority belongs to the
 native host's synchronization controller, which must revoke readiness before
-constructing an update and keep it revoked until the fleet commits a version.
+constructing an update and keep it revoked until local post-wake completion.
 """
 
 from __future__ import annotations

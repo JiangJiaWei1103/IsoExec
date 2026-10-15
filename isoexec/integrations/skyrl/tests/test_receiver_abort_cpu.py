@@ -31,7 +31,6 @@ def test_failed_updates_close_the_owned_native_bracket(monkeypatch, operation, h
     worker._ix_native_session = session
     session.start(is_checkpoint_format=False)
     worker._skyrl_weight_update_active = True
-    worker._ix_applied_receipt = {"phase": "APPLIED"}
     worker._ix_update = None
     host = SimpleNamespace(phase="UPDATING")
 
@@ -56,5 +55,5 @@ def test_failed_updates_close_the_owned_native_bracket(monkeypatch, operation, h
         assert worker.isoexec_abort_weight_update("coordinator abort")["phase"] == "FAILED"
     assert calls == ["native_abort", "host_failed"]
     assert not session.active and not worker._weight_update_active
-    assert not worker._skyrl_weight_update_active and worker._ix_applied_receipt is None
+    assert not worker._skyrl_weight_update_active
     assert host.phase == "FAILED"
