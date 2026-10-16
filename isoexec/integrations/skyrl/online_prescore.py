@@ -28,8 +28,8 @@ _REMOTE_COLLECTOR = None
 PREFLIGHT_TIMEOUT_SECONDS = 120.0
 
 
-def _row_identities(batch) -> tuple[RowIdentity, ...]:
-    """Exact selected identities from driver or DP-local worker tensors."""
+def _row_identities_by_batch_row(batch) -> tuple[tuple[RowIdentity, ...], ...]:
+    """Exact selected identities grouped by their position in the incoming batch."""
     sequences = batch["sequences"].detach().cpu()
     attention = batch["attention_mask"].detach().cpu().bool()
     mask = batch["loss_mask"].detach().cpu() > 0
@@ -43,18 +43,23 @@ def _row_identities(batch) -> tuple[RowIdentity, ...]:
         if len(active) != len(set(active)):
             raise Refusal("prescore.coverage: active global sample indices are duplicated")
     response_length = mask.shape[1]
-    out = []
+    out: list[list[RowIdentity]] = [[] for _ in samples]
     for row, response in mask.nonzero(as_tuple=False).tolist():
         target = sequences.shape[1] - response_length + response
         real = attention[row].nonzero(as_tuple=False).flatten()
         first = int(real[0]) if real.numel() else 0
         if target <= first or not bool(attention[row, target]):
             raise Refusal("prescore.coverage: selected response token has no real predictor prefix")
-        out.append(RowIdentity(
+        out[row].append(RowIdentity(
             int(samples[row]), int(response), int(sequences[row, target]),
             tuple(int(token) for token in sequences[row, first:target].tolist()),
         ))
-    return tuple(out)
+    return tuple(tuple(rows) for rows in out)
+
+
+def _row_identities(batch) -> tuple[RowIdentity, ...]:
+    """Exact selected identities from driver or DP-local worker tensors."""
+    return tuple(identity for rows in _row_identities_by_batch_row(batch) for identity in rows)
 
 
 def _plan(training_input) -> PrescorePlan:
@@ -80,10 +85,11 @@ def _plan(training_input) -> PrescorePlan:
         or boundaries[-1][1] != len(training_input)
     ):
         raise Refusal("prescore.coverage: policy mini-batch boundaries must tile the batch in order")
-    calls = tuple(_row_identities(training_input[start:stop]) for start, stop in boundaries)
-    all_rows = _row_identities(training_input)
-    if tuple(row for call in calls for row in call) != all_rows:
-        raise Refusal("prescore.coverage: native forward calls do not tile the expected rows in order")
+    rows_by_batch = _row_identities_by_batch_row(training_input)
+    calls = tuple(
+        tuple(identity for rows in rows_by_batch[start:stop] for identity in rows)
+        for start, stop in boundaries
+    )
     return PrescorePlan(uuid.uuid4().hex, step, step, int(full_rows.shape[2]), calls)
 
 
@@ -126,7 +132,7 @@ class PrescoreCollector:
             return {"ready": False, "received": len(reports), "expected": expected}
         try:
             return {"ready": True, **verify_preflight(state["plan"], reports, call)}
-        except Exception as error:  # the same refusal must reach every polling rank
+        except Exception as error:  # noqa: BLE001 -- the same refusal must reach every polling rank
             return {"error": str(error)}
 
     def report(self, report):

@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from isoexec.checks import Refusal
-from isoexec.checks.prescore import PrescorePlan, PrescoreReport
+from isoexec.checks.prescore import PrescoreReport
 from isoexec.integrations.skyrl import online_prescore as online
 
 
@@ -70,10 +70,34 @@ def stage(version="run:00000000000000000001"):
 def test_plan_uses_exact_rows_boundaries_and_applied_counter():
     batch = data()
     batch.metadata["policy_mini_batch_boundaries"] = [(0, 1), (1, 2)]
+    expected = tuple(
+        online._row_identities(batch[start:stop])
+        for start, stop in batch.metadata["policy_mini_batch_boundaries"]
+    )
     plan = online._plan(batch)
     assert plan.version == plan.step == 1 and plan.vocab == 8
+    assert plan.calls == expected
     assert [[row.sample for row in call] for call in plan.calls] == [[6], [7, 7]]
     assert [row.response for row in plan.calls[1]] == [0, 1]
+
+
+def test_plan_constructs_each_identity_once_and_reuses_it_across_boundaries(monkeypatch):
+    batch = data()
+    batch.metadata["policy_mini_batch_boundaries"] = [(0, 1), (1, 2)]
+    original = online.RowIdentity
+    constructed = []
+
+    def counted(*args):
+        identity = original(*args)
+        constructed.append(identity)
+        return identity
+
+    monkeypatch.setattr(online, "RowIdentity", counted)
+    plan = online._plan(batch)
+
+    assert len(constructed) == 3
+    assert plan.rows == tuple(constructed)
+    assert all(actual is expected for actual, expected in zip(plan.rows, constructed, strict=True))
 
 
 @pytest.mark.parametrize(
