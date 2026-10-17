@@ -7,7 +7,7 @@ or model schema is reconstructed here.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from importlib import import_module
@@ -280,9 +280,11 @@ def _weight_transfer_refusal(transfer: Any) -> str | None:
     if transfer is None:
         return None
     backend = transfer.get("backend") if isinstance(transfer, Mapping) else getattr(transfer, "backend", None)
-    if backend not in ("ipc", "nccl"):
-        return (f"V2 canonical weight updates support IPC and NCCL; weight_transfer_config.backend={backend!r} "
-                "does not use the verified canonical receiver")
+    if backend not in ("ipc", "nccl", "skyrl_ipc", "skyrl_nccl"):
+        return (
+            "V2 canonical weight updates require an IPC or NCCL receive engine; "
+            f"weight_transfer_config.backend={backend!r} is unsupported"
+        )
     return None
 
 
@@ -408,6 +410,73 @@ def _build_runtime(vllm_config: Any):
     return RuntimeStage(prepared)
 
 
+class _PreparedStageWeightUpdate:
+    """Apply one complete stream of full tensors to this rank's prepared stage."""
+
+    def __init__(self, prepared: PreparedStage) -> None:
+        self.prepared = prepared
+        self.full_specs = prepared.preparation.sharding.plan(prepared.placement)
+        self.local_bindings: dict[str, Any] = {}
+        for binding in prepared.bindings:
+            if binding.canonical_name in self.local_bindings:
+                # Keep one tensor binding to avoid repeated copying for shared parameters.
+                continue
+            elif binding.kind == "parameter" or binding.synced:
+                self.local_bindings[binding.canonical_name] = binding
+        self.required_local_names = set(prepared.specs)
+        self.received_names: set[str] = set()
+
+    def apply(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        received = list(weights)
+        names = [name for name, _ in received]
+        # TODO(jiangjiawei1103): Decide whether to reject a name received in an earlier
+        # load_weights() chunk instead of relying on vLLM's checked WeightSource stream.
+        if len(names) != len(set(names)):
+            raise Refusal("weight_sync.coverage: duplicate weight name")
+        unknown = set(names) - set(self.full_specs)
+        if unknown:
+            raise Refusal(f"weight_sync.coverage: unknown weight names {sorted(unknown)[:4]}")
+
+        parameters = dict(self.prepared.module.named_parameters(remove_duplicate=False))
+        buffers = dict(self.prepared.module.named_buffers(remove_duplicate=False))
+        for name, tensor in received:
+            spec = self.full_specs[name]
+            if tuple(tensor.shape) != spec.full_shape or tensor.dtype != torch_dtype(spec.dtype):
+                raise Refusal(
+                    f"weight_sync: {name}: received shape/dtype {tuple(tensor.shape)}/{tensor.dtype} "
+                    f"!= declared {spec.full_shape}/{torch_dtype(spec.dtype)}"
+                )
+            if name not in self.local_bindings:
+                continue
+
+            binding = self.local_bindings[name]
+            local_name = binding.local_name
+            local = spec.slice(tensor).contiguous()
+            dest = parameters.get(local_name) if binding.kind == "parameter" else buffers.get(local_name)
+            if dest is None:
+                raise Refusal(f"weight_sync.destination: {local_name!r} is missing")
+            if tuple(dest.shape) != tuple(local.shape) or dest.dtype != local.dtype:
+                raise Refusal(
+                    f"weight_sync.destination: {local_name}: local shape/dtype "
+                    f"{tuple(dest.shape)}/{dest.dtype} != "
+                    f"{tuple(local.shape)}/{local.dtype}"
+                )
+            with torch.no_grad():
+                dest.copy_(local)
+
+        self.received_names.update(names)
+        return set(names)
+
+    def finish(self) -> dict[str, int]:
+        missing = self.required_local_names - self.received_names
+        if missing:
+            raise Refusal(f"weight_sync.coverage: missing required weight names {sorted(missing)[:4]}")
+        return {
+            "received": len(self.received_names),
+            "updated": len(self.received_names.intersection(self.local_bindings)),
+        }
+
+
 class V2VLLMWrapper(nn.Module):
     """Run each generated stage once and expose its original head to the sampler."""
 
@@ -434,6 +503,8 @@ class V2VLLMWrapper(nn.Module):
         self._weight_authority: UpdateAuthority | None = None
         self._weight_context: AbstractContextManager[LocalStoragePreparation] | None = None
         self._native_update_prepared = False
+        self._prepared_stage_update: _PreparedStageWeightUpdate | None = None
+        self._prepared_stage_update_failed = False
         try:
             if resources is None:
                 has_gdn = any(provider.gdn_cache_projection is not None
@@ -547,6 +618,52 @@ class V2VLLMWrapper(nn.Module):
                           "retire its native CUDA graphs and rebuild before any weight copy")
 
     def start_weight_update(self) -> None:
+        """Start an unquantized BF16 update from full tensors."""
+        model = self.vllm_config.model_config
+        if model.dtype != torch.bfloat16 or model.quantization is not None:
+            raise Refusal("weight_sync: in-place loading requires an unquantized BF16 model")
+        if self._prepared_stage_update is not None:
+            raise Refusal("weight_sync.session: weight update is already active")
+
+        self._prepared_stage_update_failed = False
+        self._prepared_stage_update = _PreparedStageWeightUpdate(self.runtime.prepared)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Copy one chunk of full tensors into existing local storage."""
+        update = self._require_weight_update()
+        try:
+            return update.apply(weights)
+        except BaseException:
+            self.fail_weight_update()
+            raise
+
+    def finish_weight_update(self) -> dict[str, int]:
+        """Require every locally held weight and close this update round."""
+        update = self._require_weight_update()
+        try:
+            result = update.finish()
+        except BaseException:
+            self.fail_weight_update()
+            raise
+        self._prepared_stage_update = None
+        return result
+
+    def fail_weight_update(self) -> None:
+        """Discard this round; a new start may provide a complete replacement."""
+        # TODO(jiangjiawei1103): Make SkyRL keep generation paused or asleep after any partial
+        # start/receive/finish failure because tensors already copied here cannot be rolled back.
+        self._prepared_stage_update = None
+        self._prepared_stage_update_failed = True
+
+    def _require_weight_update(self) -> _PreparedStageWeightUpdate:
+        if self._prepared_stage_update_failed:
+            raise Refusal("weight_sync.session: weight update failed; start a new update")
+        update = self._prepared_stage_update
+        if update is None:
+            raise Refusal("weight_sync.session: weight update is not active")
+        return update
+
+    def _start_weight_update(self) -> None:
         """Quiescence is native-owned; revoke this owner before reading a header."""
         from isoexec.model.v2.sync_state import SyncPhase
 
@@ -569,15 +686,15 @@ class V2VLLMWrapper(nn.Module):
         self._weight_session = None
         self._weight_authority = None
 
-    def prepare_weight_update(self) -> None:
+    def _prepare_weight_update(self) -> None:
         """Gate native/direct execution before sleep discards any allocations."""
         if self._native_update_prepared:
             raise BindingError("V2 native update is already prepared")
-        self.start_weight_update()
+        self._start_weight_update()
         self._native_update_prepared = True
 
-    def begin_weight_update(self, *, version: str, source_identity: object,
-                            layout: str, destination: object) -> V2WeightUpdate:
+    def _begin_weight_update(self, *, version: str, source_identity: object,
+                             layout: str, destination: object) -> V2WeightUpdate:
         from isoexec.sync.v2_receiver import V2WeightUpdate
 
         if not isinstance(source_identity, str) or not source_identity:
@@ -594,11 +711,11 @@ class V2VLLMWrapper(nn.Module):
                                                  source_identity=source_identity, layout=layout,
                                                  destination=destination)
         except BaseException as exc:
-            self.fail_weight_update(str(exc))
+            self._fail_weight_update(str(exc))
             raise
         return self._weight_session
 
-    def finish_weight_update(self, expected_digest: str) -> dict[str, Any]:
+    def _finish_weight_update(self, expected_digest: str) -> dict[str, Any]:
         if self._weight_session is None or self._weight_authority is None or self._weight_context is None:
             raise Refusal("weight_sync.session: V2 update has not started")
         try:
@@ -611,10 +728,10 @@ class V2VLLMWrapper(nn.Module):
             self._synchronization().mark_applied(self._weight_authority, receipt)
             return receipt
         except BaseException as exc:
-            self.fail_weight_update(str(exc))
+            self._fail_weight_update(str(exc))
             raise
 
-    def verify_after_wake(self) -> dict[str, Any]:
+    def _verify_after_wake(self) -> dict[str, Any]:
         from isoexec import api
 
         binding = self._synchronization()
@@ -640,10 +757,10 @@ class V2VLLMWrapper(nn.Module):
             self.require_execution_ready()
             return completed
         except BaseException as exc:
-            self.fail_weight_update(str(exc))
+            self._fail_weight_update(str(exc))
             raise
 
-    def fail_weight_update(self, reason: str) -> None:
+    def _fail_weight_update(self, reason: str) -> None:
         """A failed partial update stays blocked; this does not restore old bytes."""
         self._native_update_prepared = False
         context, self._weight_context = self._weight_context, None
@@ -786,7 +903,7 @@ class V2VLLMWrapper(nn.Module):
 
     def close(self) -> None:
         if self._weight_context is not None:
-            self.fail_weight_update("native owner closed during a weight update")
+            self._fail_weight_update("native owner closed during a weight update")
         self.runtime.invalidate()
         self.resources.close()
 

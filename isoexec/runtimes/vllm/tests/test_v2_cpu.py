@@ -87,6 +87,21 @@ def test_cli_compilation_dataclass_survives_v2_registration_without_mutation(cac
     assert original.pass_config == Passes()
 
 
+def test_skyrl_native_receive_backends_register_v2(cached_author, monkeypatch):
+    from isoexec.runtimes.vllm import registration
+
+    monkeypatch.setattr(registration, "register_plugin", lambda: None)
+    for backend in ("skyrl_ipc", "skyrl_nccl"):
+        result = v2.register_v2(
+            cached_author,
+            {},
+            checkpoint="unopened/checkpoint",
+            engine_kwargs={"weight_transfer_config": {"backend": backend}},
+            cudagraph_mode="NONE",
+        )
+        assert result["weight_transfer_config"] == {"backend": backend}
+
+
 def test_preinstance_cache_shares_registration_queries_and_preserves_capture_identity(cached_author, monkeypatch):
     import os
     from isoexec.runtimes.vllm import preinstance, registration
@@ -107,7 +122,7 @@ def test_preinstance_cache_shares_registration_queries_and_preserves_capture_ide
         monkeypatch.setenv(name, os.environ.get(name, ""))
         monkeypatch.delenv(name)
     raw = {"conv": 4, "tag": True}
-    with pytest.raises(ValueError, match="support IPC and NCCL"):
+    with pytest.raises(ValueError, match="require an IPC or NCCL receive engine"):
         v2.register_v2(cached_author, raw, checkpoint="unopened/checkpoint",
                        engine_kwargs={"weight_transfer_config": {"backend": "sharded_rdt"}})
     assert not captures

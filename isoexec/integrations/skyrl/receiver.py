@@ -113,7 +113,7 @@ class AppliedWeightReceiver:
                 session.abort()
         finally:
             try:
-                host.fail_weight_update(reason)
+                host._fail_weight_update(reason)
             finally:
                 self._skyrl_weight_update_active = False
 
@@ -171,7 +171,7 @@ class AppliedWeightReceiver:
                 self._ix_native_session = session
             session.validate(is_checkpoint_format=is_checkpoint_format)
             try:
-                host.start_weight_update()
+                host._start_weight_update()
                 session.start(is_checkpoint_format=is_checkpoint_format)
             except BaseException as exc:
                 self._fail_v2_update(host, exc)
@@ -191,7 +191,7 @@ class AppliedWeightReceiver:
         host = _v2_host(self)
         if host is None or getattr(self, "_skyrl_weight_update_active", False):
             raise Refusal("weight_sync.prepare: requires an idle V2 transport owner")
-        host.prepare_weight_update()
+        host._prepare_weight_update()
         return dict(self.isoexec_weight_sync_destination(), status="ok", phase="UPDATING")
 
     @v2_rpc_reply
@@ -230,7 +230,7 @@ class AppliedWeightReceiver:
                         destination=message.get("destination"),
                     )
                 else:
-                    self._ix_update = host.begin_weight_update(
+                    self._ix_update = host._begin_weight_update(
                         version=version, source_identity=message.get("source_identity"),
                         layout=message["layout"], destination=message.get("destination"),
                     )
@@ -277,7 +277,7 @@ class AppliedWeightReceiver:
             api.record_weights(self.model_runner.model, digest=receipt["applied_sha256"], version=receipt["weight_version"])
         else:
             # APPLIED remains blocked until post-wake validation completes locally.
-            receipt = host.finish_weight_update(self._ix_digest)
+            receipt = host._finish_weight_update(self._ix_digest)
             self._ix_native_session.finish()
             receipt = self._v2_physical_receipt(host, receipt)
         # Keep the installed local-shard digest separate from the verified incoming-stream digest.
@@ -309,7 +309,7 @@ class AppliedWeightReceiver:
 
             if not complete and host._synchronization().phase in (SyncPhase.APPLIED, SyncPhase.VERIFIED):
                 raise Refusal("weight_sync.readback: local completion requires the paused framework operation")
-            return self._v2_physical_receipt(host, host.verify_after_wake())
+            return self._v2_physical_receipt(host, host._verify_after_wake())
         if not hasattr(self, "_ix_update"):
             # Initial checkpoint wake happens before the first trainer sync.
             return {"audited": False, "reason": "initial checkpoint, no trainer weight update yet"}

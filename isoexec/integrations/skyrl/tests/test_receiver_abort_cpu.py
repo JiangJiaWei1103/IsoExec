@@ -40,7 +40,7 @@ def test_failed_updates_close_the_owned_native_bracket(monkeypatch, operation, h
         if host_cleanup_fails:
             raise RuntimeError("host context cleanup failed")
 
-    host.fail_weight_update = host_fail
+    host._fail_weight_update = host_fail
     monkeypatch.setattr("isoexec.integrations.skyrl.receiver._v2_host", lambda receiver: host)
     if operation == "payload":
         with pytest.raises(Refusal, match="handshake"):

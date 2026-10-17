@@ -16,11 +16,34 @@ from isoexec.sync.weights import FullProvider, gather_full
 from isoexec.sync.transfer_plan import TransferPlan, tensor_transfer_plan
 
 if TYPE_CHECKING:
+    from torch.distributed import ProcessGroup
+
     from isoexec.model.v2.prepare import PreparedStage
 
 
 class WeightLoadHandler(Protocol):
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]], *, strict: bool, layout: str) -> int: ...
+
+
+def require_same_emission_plans(
+    plans: tuple[PlacementEmissionPlan, ...], group: ProcessGroup | None = None
+) -> None:
+    """Require every rank in a process group to hold the same ordered plans."""
+    dist = torch.distributed
+    if not dist.is_initialized():
+        return
+    world_size = dist.get_world_size(group)
+    if world_size == 1:
+        return
+    plans_by_rank: list[object] = [None] * world_size
+    dist.all_gather_object(plans_by_rank, plans, group=group)
+    expected = plans_by_rank[0]
+    differing = [rank for rank, remote in enumerate(plans_by_rank) if remote != expected]
+    if differing:
+        raise ShardError(
+            "V2 weight export requires identical ordered emission_plans across process-group ranks; "
+            f"ranks {differing} differ from rank 0"
+        )
 
 
 @dataclass
@@ -54,23 +77,44 @@ class CanonicalTransfer:
     def destination_specs(self, dst: Placement) -> Mapping[str, LocalSpec]:
         return self.prepared.preparation.sharding.plan(dst)
 
-    def _records(self, synced_buffers: Iterable[str] | None) -> tuple[PlacementEmissionPlan, ...]:
+    def _stage_emission_plans(
+        self, synced_buffers: Iterable[str] | None
+    ) -> tuple[PlacementEmissionPlan, ...]:
         buffers = self.prepared.preparation.metadata.inventory.buffers
         selected = set(buffers) if synced_buffers is None else set(synced_buffers)
         unknown = selected - set(buffers)
         if unknown:
             raise ShardError(f"V2 sync requires declared canonical buffer names, got {sorted(unknown)}")
-        return tuple(record for record in self.ownership
-                     if record.emitter_stage == self.placement.pp.rank
-                     and (record.kind == "parameter" or record.canonical_name in selected))
+        return tuple(
+            plan
+            for plan in self.ownership
+            if plan.emitter_stage == self.placement.pp.rank
+            and (plan.kind == "parameter" or plan.canonical_name in selected)
+        )
+
+    def whole_model_metadata(self) -> Iterator[tuple[str, str, list[int]]]:
+        """Describe full tensors yielded by pipeline_gathered_weights() without reading their values."""
+        specs = self.source_specs()
+        # pipeline_gathered_weights() yields every tensor whose emitter_stage is 0
+        # before any tensor whose emitter_stage is 1, and so on. vLLM requires
+        # metadata() to use that same order. Python's stable sort keeps the existing
+        # self.ownership order for plans that have the same emitter_stage.
+        plans = sorted(self.ownership, key=lambda plan: plan.emitter_stage)
+        for plan in plans:
+            spec = specs[plan.canonical_name]
+            yield (
+                plan.canonical_name,
+                str(torch_dtype(spec.dtype)).removeprefix("torch."),
+                list(spec.full_shape),
+            )
 
     def weight_metadata(self, *, dst: Placement, synced_buffers: Iterable[str] | None = None
                         ) -> Iterator[tuple[str, str, list[int]]]:
         specs = self.destination_specs(dst)
-        for record in self._records(synced_buffers):
-            spec = specs[record.canonical_name]
+        for plan in self._stage_emission_plans(synced_buffers):
+            spec = specs[plan.canonical_name]
             if spec.ep_local:
-                yield record.canonical_name, str(torch_dtype(spec.dtype)).removeprefix("torch."), list(spec.local_shape)
+                yield plan.canonical_name, str(torch_dtype(spec.dtype)).removeprefix("torch."), list(spec.local_shape)
 
     def _require_ready(self) -> None:
         self.prepared.storage_snapshot()
@@ -85,7 +129,7 @@ class CanonicalTransfer:
         return self.placement.etp.group if spec.expert_id is not None else self.placement.tp.group
 
     def _matching_ranks(self, dst: Placement, source: Mapping[str, LocalSpec],
-                        records: tuple[PlacementEmissionPlan, ...], *, supplied_full: bool) -> dict[bool, bool]:
+                        plans: tuple[PlacementEmissionPlan, ...], *, supplied_full: bool) -> dict[bool, bool]:
         import torch.distributed as dist
 
         if supplied_full:
@@ -94,8 +138,8 @@ class CanonicalTransfer:
             return {False: False, True: False}
         result = {}
         for expert, axis, target in ((False, self.placement.tp, dst.tp), (True, self.placement.etp, dst.etp)):
-            needed = any(source[record.canonical_name].sharded
-                         and (source[record.canonical_name].expert_id is not None) == expert for record in records)
+            needed = any(source[plan.canonical_name].sharded
+                         and (source[plan.canonical_name].expert_id is not None) == expert for plan in plans)
             match = axis.size == target.size and axis.rank == target.rank
             if needed and axis.size > 1 and dist.is_initialized():
                 group = cast(dist.ProcessGroup | None, axis.group)
@@ -139,9 +183,9 @@ class CanonicalTransfer:
                        full_provider: FullProvider | None = None) -> Iterator[tuple[str, torch.Tensor]]:
         self._require_ready()
         live, source, target = self.live_tensors(), self.source_specs(), self.destination_specs(dst)
-        records = self._records(synced_buffers)
-        matched = self._matching_ranks(dst, source, records, supplied_full=full_provider is not None)
-        plan = tensor_transfer_plan(records, source, target, self.placement, dst, matched)
+        plans = self._stage_emission_plans(synced_buffers)
+        matched = self._matching_ranks(dst, source, plans, supplied_full=full_provider is not None)
+        plan = tensor_transfer_plan(plans, source, target, self.placement, dst, matched)
         for entry in plan.tensors:
             name = entry.canonical_name
             src, dest = entry.source, entry.destination
@@ -175,7 +219,8 @@ class CanonicalTransfer:
         source, target = self.source_specs(), self.destination_specs(dst)
         matched = {False: self.placement.tp.size == dst.tp.size and self.placement.tp.rank == dst.tp.rank,
                    True: self.placement.etp.size == dst.etp.size and self.placement.etp.rank == dst.etp.rank}
-        return tensor_transfer_plan(self._records(None), source, target, self.placement, dst, matched)
+        return tensor_transfer_plan(self._stage_emission_plans(None), source, target,
+                                    self.placement, dst, matched)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]], *, strict: bool = True,
                      layout: str = "local") -> int:
@@ -186,4 +231,4 @@ class CanonicalTransfer:
         return self.load_handler(weights, strict=strict, layout=layout)
 
 
-__all__ = ["CanonicalTransfer", "WeightLoadHandler"]
+__all__ = ["CanonicalTransfer", "WeightLoadHandler", "require_same_emission_plans"]

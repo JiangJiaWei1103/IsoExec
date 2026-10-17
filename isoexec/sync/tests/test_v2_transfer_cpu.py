@@ -273,11 +273,17 @@ def test_pp_metadata_uses_one_parameter_and_buffer_owner_before_opening_a_stream
     prepared = _materialize(stages, preparation, checkpoint)
     ports = tuple(CanonicalTransfer(stage) for stage in prepared)
     destination = trivial_placement(side="engine")
-    names = [[name for name, _, _ in port.weight_metadata(dst=destination)] for port in ports]
+    metadata = [list(port.weight_metadata(dst=destination)) for port in ports]
+    names = [[name for name, _, _ in rows] for rows in metadata]
     assert "lexicon.weight" in names[0] and "lexicon.weight" not in names[1]
     assert "offset" in names[0] and "offset" not in names[1]
     assert "lexicon.weight" in ports[1].live_tensors()  # A held alias is still a required receiver.
     assert set(names[0]).isdisjoint(names[1])
+    whole = [list(port.whole_model_metadata()) for port in ports]
+    expected = [*metadata[0], *metadata[1]]
+    assert whole == [expected, expected]
+    assert [name for name, _, _ in expected].count("lexicon.weight") == 1
+    assert [name for name, _, _ in expected].count("offset") == 1
     for port in ports:
         with pytest.raises(ShardError, match="installed Phase 6 replica synchronization"):
             list(port.stream_weights(dst=destination))
