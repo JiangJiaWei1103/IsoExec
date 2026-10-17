@@ -536,9 +536,11 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
     engine.enforce_eager = True
     engine.max_num_batched_tokens = 32
     engine.engine_init_kwargs = {"compilation_config": {"pass_config": {"enable_sp": True}}}
+    framework_extension = "skyrl.framework.WorkerExtension"
     args = SimpleNamespace(model="author/repo", tokenizer="author/repo", tensor_parallel_size=2, pipeline_parallel_size=4,
                            data_parallel_size=1, max_num_batched_tokens=32, additional_config=None,
-                           compilation_config=engine.engine_init_kwargs["compilation_config"])
+                           compilation_config=engine.engine_init_kwargs["compilation_config"],
+                           worker_extension_cls=framework_extension)
     hub_calls = []
     monkeypatch.setattr("huggingface_hub.HfApi", lambda: SimpleNamespace(model_info=lambda **kwargs:
                         hub_calls.append(kwargs) or SimpleNamespace(sha="a" * 40)))
@@ -567,7 +569,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
         assert len(hub_calls) == 2
         assert (args.tensor_parallel_size, args.pipeline_parallel_size, args.data_parallel_size) == (2, 4, 1)
         assert cfg.trainer.policy.megatron_config.pipeline_model_parallel_size == 2
-        assert engine.num_engines == 2 and args.worker_extension_cls == "isoexec.integrations.skyrl.vllm.WorkerExtension"
+        assert engine.num_engines == 2 and args.worker_extension_cls == framework_extension
         # A single-file source keeps exact weight selection while native config
         # and tokenizer APIs receive its containing directory.
         weight_file = snapshot / "selected.safetensors"
@@ -582,6 +584,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
         assert args.served_model_name == [str(weight_file)]
         assert args.additional_config["isoexec"]["checkpoint_path"] == str(weight_file)
         assert "checkpoint_artifact" not in args.additional_config["isoexec"]
+        assert args.worker_extension_cls == framework_extension
         assert len(hub_calls) == 2
         with monkeypatch.context() as home_lookup:
             # Exercise tilde expansion without changing the process HOME.

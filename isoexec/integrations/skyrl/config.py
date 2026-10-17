@@ -240,7 +240,6 @@ def engine_args(cfg, args):
                                cudagraph_mode=options.cudagraph_mode, engine_sp=options.engine_sp)
     for name, value in changes.items():
         setattr(args, name, value)
-    args.worker_extension_cls = "isoexec.integrations.skyrl.vllm.WorkerExtension"
     args.additional_config["isoexec"]["capability_resolution"] = cfg.trainer._isoexec_feature_resolution
     # Both hosts derive the model folder from the same checkpoint.
 
