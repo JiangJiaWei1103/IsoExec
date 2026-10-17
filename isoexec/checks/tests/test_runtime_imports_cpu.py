@@ -90,13 +90,13 @@ def test_function_local_imports_are_caught(tmp_path):
         textwrap.dedent(
             """
             def go():
-                from vllm.model_executor.layers import batch_invariant
+                from vllm.model_executor.determinism import batch_invariant
                 return batch_invariant
             """
         )
     )
     found = ri.scan_file(str(f), "ops/fake.py")
-    assert [v.target for v in found] == ["vllm.model_executor.layers.batch_invariant"]
+    assert [v.target for v in found] == ["vllm.model_executor.determinism.batch_invariant"]
     assert found[0].lineno == 3
 
 
@@ -113,10 +113,10 @@ def test_dynamic_imports_are_caught(tmp_path):
             import importlib
 
             def a():
-                return importlib.import_module("vllm.model_executor.layers.batch_invariant")
+                return importlib.import_module("vllm.model_executor.determinism.batch_invariant")
 
             def b(name):
-                return importlib.import_module(f"vllm.model_executor.layers.fla.ops.{name}")
+                return importlib.import_module(f"vllm.third_party.flash_linear_attention.ops.{name}")
 
             def c(name):
                 return importlib.import_module(name)          # unresolvable, not reportable
@@ -127,8 +127,8 @@ def test_dynamic_imports_are_caught(tmp_path):
         )
     )
     assert sorted(v.target for v in ri.scan_file(str(f), "ops/fake.py")) == [
-        "vllm.model_executor.layers.batch_invariant",
-        "vllm.model_executor.layers.fla.ops",
+        "vllm.model_executor.determinism.batch_invariant",
+        "vllm.third_party.flash_linear_attention.ops",
     ]
 
 

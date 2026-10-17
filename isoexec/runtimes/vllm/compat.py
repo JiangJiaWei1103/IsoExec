@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-VALIDATED_VLLM_VERSION = "0.22.1rc1.dev436+g6f573f486.d20260621"
+VALIDATED_VLLM_VERSION = "0.30.0"
 
 VLLM_PROVENANCE = "docstrings additionally cite 0.20.2 (batch_invariant/gpu_worker) and 0.23 (fused_moe config)"
 
@@ -106,7 +106,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "num_logprobs, tokenizer, logprobs and cumulative_logprob are processor instance fields",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.batch_invariant",
+        "vllm.model_executor.determinism.batch_invariant",
         "override_envs_for_invariance",
         PATCH,
         used_by="vllm_patches.neutralize_vllm_nccl_channel_pin",
@@ -154,7 +154,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         note="the per-forward metadata whose field names the GDN plumbing reads by hand",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.fla.ops.utils",
+        "vllm.third_party.flash_linear_attention.ops.utils",
         "FLA_CHUNK_SIZE",
         VENDOR,
         used_by="gdn_engine_patch / ops.gdn.shared.gdn_ops / ops.gdn.shared.gdn_cpr",
@@ -282,14 +282,14 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         "torch varlen_attn_out fallback is bitwise-interchangeable)",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.fla.ops.fused_recurrent",
+        "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
         "fused_recurrent_gated_delta_rule",
         VENDOR,
         accepts=("q", "k", "v", "g", "beta", "scale", "initial_state"),
         used_by="gdn_ops (recurrent decode/prefill)",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.fla.ops.fused_sigmoid_gating",
+        "vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating",
         "fused_sigmoid_gating_delta_rule_update",
         VENDOR,
         accepts=("A_log", "a", "b", "dt_bias", "q", "k", "v"),
@@ -308,52 +308,52 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         used_by="gdn_recurrent_state (native decode conv window slide)",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.fla.ops.chunk",
+        "vllm.third_party.flash_linear_attention.ops.chunk",
         "chunk_gated_delta_rule",
         VENDOR,
         used_by="gdn_ops / gdn_batch_invariant (chunked-parallel training kernel)",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.fla.ops.index",
+        "vllm.third_party.flash_linear_attention.ops.index",
         "prepare_chunk_indices",
         VENDOR,
         used_by="gdn_ops / gdn_batch_invariant",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.fla.ops.index",
+        "vllm.third_party.flash_linear_attention.ops.index",
         "prepare_chunk_offsets",
         VENDOR,
         used_by="gdn_ops / gdn_batch_invariant",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.fla.ops.l2norm",
+        "vllm.third_party.flash_linear_attention.ops.l2norm",
         "l2norm_fwd",
         VENDOR,
         used_by="gdn_ops / gdn_batch_invariant",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.fla.ops.layernorm_guard",
+        "vllm.third_party.flash_linear_attention.ops.layernorm_guard",
         "calc_rows_per_block",
         PATCH,
         used_by="gdn_batch_invariant.pin_gdn_rmsnorm_rows_per_block",
         note="rebound to a constant so RMSNormGated's fp32 tile is M-invariant (decode==prefill)",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.batch_invariant",
+        "vllm.model_executor.determinism.batch_invariant",
         "mm_batch_invariant",
         PATCH,
         used_by="moe_batch_invariant._install_moe_matmul_invariance",
         note="registered as aten::mm CUDA impl globally (load-bearing; see moe_batch_invariant)",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.batch_invariant",
+        "vllm.model_executor.determinism.batch_invariant",
         "addmm_batch_invariant",
         PATCH,
         used_by="moe_batch_invariant._install_moe_matmul_invariance",
         note="registered as aten::addmm CUDA impl globally",
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.batch_invariant",
+        "vllm.model_executor.determinism.batch_invariant",
         "matmul_persistent",
         PATCH,
         used_by="mm_runtime_seam.install_vendored_mm",
@@ -365,7 +365,7 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         ),
     ),
     VLLMSymbol(
-        "vllm.model_executor.layers.batch_invariant",
+        "vllm.model_executor.determinism.batch_invariant",
         "num_compute_units",
         VENDOR,
         used_by="ops.mm.tests.mm_vendor_biteq_gpu",

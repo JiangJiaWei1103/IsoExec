@@ -690,11 +690,6 @@ class UnifiedModelVLLMWrapper(nn.Module):
         self._param_cache: tuple[dict, set[str]] | None = None
         self._sync_names: set[str] = set()
 
-        # Alias the relocated FLA package after CUDA device selection.
-        from isoexec.runtimes.vllm.fla_compat import install_fla_namespace_compat
-
-        install_fla_namespace_compat()
-
         # Check vLLM compatibility during construction, when CUDA imports are safe.
         _check_vllm_surface()
 

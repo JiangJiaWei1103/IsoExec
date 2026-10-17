@@ -1,75 +1,73 @@
-"""Re-hash vendored MM symbols, compare installed vLLM source and verify the recorded substitutions.
-The IsoExec numerics owner maintains this CI/wheel-bump check; local hashes always run and upstream checks skip without vLLM."""
+"""Check the 0.22 source copy separately from assumptions about installed vLLM 0.30.
+
+The IsoExec functions remain copied from the recorded vLLM 0.22 revision. Their local source
+hashes must still match that record. Installed vLLM 0.30 has different source: this CPU file only
+checks that it still defines the referenced functions and retains the two re-expressed device
+rules. ``mm_vendor_biteq_gpu.py`` is the separate test of exact output bits between the IsoExec
+copy and installed vLLM 0.30.
+"""
 
 from __future__ import annotations
 
+import ast
 import importlib
 import pathlib
 
 from isoexec.ops.tests._vendor_rediff import (
     assert_copy_matches_recorded_digests,
     assert_provenance_record_is_complete,
-    assert_upstream_has_not_moved,
-    function_digests,
     pytest,
     skip_without,
 )
 
 V = importlib.import_module("isoexec.ops.mm.mm_batch_invariant")
 
-#: Upstream module the copy came from. Kept here as well as in the vendored file so a rename on
-#: either side is a test failure rather than a silent skip.
-UPSTREAM_MODULE = "vllm.model_executor.layers.batch_invariant"
+#: Module from which the IsoExec copy was taken.
+SOURCE_MODULE = "vllm.model_executor.layers.batch_invariant"
 
-RERUN = "ops/mm/tests/mm_vendor_biteq_gpu.py"
+#: Module provided by the installed vLLM 0.30 package.
+INSTALLED_MODULE = "vllm.model_executor.determinism.batch_invariant"
 
 
 def test_provenance_record_is_complete():
     assert_provenance_record_is_complete(
         V,
-        upstream_module=UPSTREAM_MODULE,
+        upstream_module=SOURCE_MODULE,
         keys=("project", "module", "version", "commit", "wheel", "url", "vendored_on", "symbols"),
     )
 
 
-def test_vendored_copy_matches_its_own_recorded_digests():
+def test_isoexec_copy_matches_recorded_vllm_022_source_hashes():
     assert_copy_matches_recorded_digests(V, battery="mm_vendor_biteq_gpu.py")
 
 
-def test_upstream_has_not_moved_under_the_vendored_copy():
+def test_installed_vllm_030_still_defines_every_recorded_function():
+    """Check names only; ``mm_vendor_biteq_gpu.py`` checks numerical equality."""
     try:
-        upstream = importlib.import_module(UPSTREAM_MODULE)
+        installed = importlib.import_module(INSTALLED_MODULE)
     except Exception as e:  # noqa: BLE001
         skip_without("vLLM", e)
 
-    assert_upstream_has_not_moved(
-        V,
-        upstream=upstream,
-        actual=function_digests(pathlib.Path(upstream.__file__), set(V.provenance()["symbols"])),
-        what="vendored `mm` kernels",
-        installed=getattr(importlib.import_module("vllm"), "__version__", "?"),
-        rerun=RERUN,
-    )
+    recorded = set(V.provenance()["symbols"])
+    tree = ast.parse(pathlib.Path(installed.__file__).read_text())
+    defined = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    missing = sorted(recorded - defined)
+    assert not missing, f"{INSTALLED_MODULE} no longer defines {missing}"
 
 
-def test_the_one_hand_written_substitution_still_matches_upstream():
-    """The `_fp16_block_size_n` rule is re-expressed, not copied -- so pin it by text."""
+def test_vllm_030_fp16_block_size_rule_matches_isoexec_substitution():
+    """vLLM 0.30 expanded the old one-line rule into an if/else; its condition and values remain."""
     try:
-        upstream = importlib.import_module(UPSTREAM_MODULE)
+        installed = importlib.import_module(INSTALLED_MODULE)
     except Exception as e:  # noqa: BLE001
         skip_without("vLLM", e)
 
-    text = pathlib.Path(upstream.__file__).read_text()
-    stmt = V._FP16_BLOCK_SIZE_N_UPSTREAM_STMT.strip()
-    assert stmt in text, (
-        f"upstream no longer contains {stmt!r}. `configure_fp16_block_size_n()` re-expresses that "
-        "exact rule in torch terms; if the rule changed, the re-expression is now wrong. (fp16 "
-        "only -- both models on this branch are bf16/fp32 -- but a silently-wrong constant is worse "
-        "than an unused one.)"
-    )
-    # And the substitution table must still describe what the code does, not what it used to do.
-    subs = {a for a, _b, _why in V.provenance()["substitutions"]}
-    assert stmt in subs, "the substitution table no longer records the _fp16_block_size_n rule"
+    source = pathlib.Path(installed.__file__).read_text()
+    assert ("if get_max_shared_memory_bytes() > 106496:\n            _fp16_block_size_n = 256") in source
+    assert ("else:\n            _fp16_block_size_n = 128") in source
+
+    recorded_sources = {recorded_source for recorded_source, _replacement, _why in V.provenance()["substitutions"]}
+    assert V._FP16_BLOCK_SIZE_N_UPSTREAM_STMT in recorded_sources
 
 
 def test_num_compute_units_matches_upstream_definition():

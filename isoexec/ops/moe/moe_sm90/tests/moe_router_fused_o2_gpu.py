@@ -54,7 +54,7 @@ def eq(name, a, b):
 
 def _install_batch_invariant():
     """Production installs these globally, so compare on them, not on cuBLAS/ATen softmax."""
-    from vllm.model_executor.layers import batch_invariant as bi
+    from vllm.model_executor.determinism import batch_invariant as bi
 
     lib = torch.library.Library("aten", "IMPL")
     lib.impl("aten::mm", bi.mm_batch_invariant, "CUDA")

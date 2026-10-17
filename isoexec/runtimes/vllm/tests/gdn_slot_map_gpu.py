@@ -7,11 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-
-from isoexec.ops.gdn import RecurrentGDN
-from isoexec.ops.gdn import gdn_cpr_state
-from isoexec.runtimes.vllm.gdn_slot_map import wrap_cache_initialization
 from vllm.device_allocator.cumem import CuMemAllocator
+
+from isoexec.ops.gdn import RecurrentGDN, gdn_cpr_state
+from isoexec.runtimes.vllm.gdn_slot_map import wrap_cache_initialization
 
 
 def main():
@@ -38,7 +37,9 @@ def main():
     gdn_cpr_state.CPR_LAYERS[:] = [pool]
     runner = SimpleNamespace()
     with allocator.use_memory_pool(tag="kv_cache"):
-        initialize = wrap_cache_initialization(lambda runner, config, is_profiling=False: None)
+        initialize = wrap_cache_initialization(
+            lambda runner, config, is_profiling=False, kv_cache_allocation_context=None: None
+        )
         initialize(runner, SimpleNamespace(num_blocks=1024))
     new_row = pool._assign(700)
     pool.flush_slot_map()

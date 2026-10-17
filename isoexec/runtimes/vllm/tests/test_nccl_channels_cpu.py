@@ -198,7 +198,7 @@ def test_override_inventory_covers_every_pinned_runtime_nccl_write():
     if not python:
         pytest.skip("pinned ISOEXEC_PY is required")
     source = (Path(python).parent.parent / "lib/python3.12/site-packages/vllm/"
-              "model_executor/layers/batch_invariant.py")
+              "model_executor/determinism/batch_invariant.py")
     module = ast.parse(source.read_text())
     override = next(node for node in module.body
                     if isinstance(node, ast.FunctionDef) and node.name == "override_envs_for_invariance")

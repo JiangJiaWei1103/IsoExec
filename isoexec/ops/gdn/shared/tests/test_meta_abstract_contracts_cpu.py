@@ -23,7 +23,7 @@ def test_gdn_l2norm_meta_contract_preserves_tensor_abi_without_loading_cuda_kern
     # pull in Triton and pick a launch geometry for a tensor that has no storage). The old upstream
     # name is kept in the assertion so a half-finished revert cannot make this pass vacuously.
     assert f"{_GDN}.vendored_fla.l2norm" not in newly_loaded
-    assert "vllm.model_executor.layers.fla.ops.l2norm" not in newly_loaded
+    assert "vllm.third_party.flash_linear_attention.ops.l2norm" not in newly_loaded
 
 
 def test_gdn_core_meta_contract_exposes_outputs_without_selecting_a_cuda_kernel():

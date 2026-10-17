@@ -72,16 +72,24 @@ def neutralize_vllm_nccl_channel_pin() -> bool:
     if not engine_channel_pin_neutralized():
         return False
     try:
-        import vllm.model_executor.layers.batch_invariant as _bi
+        import vllm.model_executor.determinism.batch_invariant as _bi
     except ImportError as error:
-        raise Refusal("vllm.batch_invariant: required NCCL environment boundary is unavailable") from error
+        raise Refusal(
+            "vllm.model_executor.determinism.batch_invariant: required NCCL environment boundary is unavailable"
+        ) from error
+    override = getattr(_bi, "override_envs_for_invariance", None)
+    if not callable(override):
+        raise Refusal(
+            "vllm.model_executor.determinism.batch_invariant.override_envs_for_invariance: "
+            "required NCCL environment boundary is not callable"
+        )
     cap = engine_channel_cap()
     if cap not in ("8", "16"):
         raise Refusal(f"ISOEXEC_ENGINE_NCCL_MAX_NCHANNELS: certified ceilings are 8 and 16, got {cap!r}")
     install_engine_channel_policy(int(cap))
     if getattr(_bi, "_isoexec_channel_pin_neutralized", False):
         return True
-    _bi.override_envs_for_invariance = _without_nccl_overrides(_bi.override_envs_for_invariance)
+    _bi.override_envs_for_invariance = _without_nccl_overrides(override)
     _bi._isoexec_channel_pin_neutralized = True
     logger.info("[isoexec] original engine NCCL communicators configured with bounds 1/%s", cap)
     return True

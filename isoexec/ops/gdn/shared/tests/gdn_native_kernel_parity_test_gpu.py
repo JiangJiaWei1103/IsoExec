@@ -150,7 +150,7 @@ def test_conv(results):
 
 
 def test_core(results, y_conv):
-    from vllm.model_executor.layers.fla.ops.fused_sigmoid_gating import (
+    from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
         fused_sigmoid_gating_delta_rule_update,
     )
 
@@ -252,7 +252,7 @@ def test_core(results, y_conv):
     results.append(_bitwise("T4 core: chunk1+chunk2 == whole (final state)", ssm_c[1], ssm_a[1]))
 
     # --- T5: in-kernel l2norm vs standalone l2norm_fwd ---
-    from vllm.model_executor.layers.fla.ops.chunk import l2norm_fwd
+    from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 
     qn = l2norm_fwd(q.squeeze(0)).unsqueeze(0)
     kn = l2norm_fwd(k.squeeze(0)).unsqueeze(0)

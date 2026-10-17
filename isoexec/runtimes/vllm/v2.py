@@ -379,7 +379,6 @@ def _build_runtime(vllm_config: Any):
     from isoexec.runtimes.precision import pin_fp32_ieee
     from isoexec.runtimes.trainer_installs import install_trainer_kernels
     from isoexec.runtimes.vllm.compat import check_vllm_compat
-    from isoexec.runtimes.vllm.fla_compat import install_fla_namespace_compat
     from isoexec.runtimes.vllm.vllm_plugin import alloc_sleepable
     set_buffer_allocator = _native("isoexec.ops.moe").set_buffer_allocator
 
@@ -395,7 +394,6 @@ def _build_runtime(vllm_config: Any):
     preparation, profiles = capture_profiles(source, raw, model, examples, training=False)
     captured = profiles[False]
     validate_native_config(vllm_config, preparation.metadata)
-    install_fla_namespace_compat()
     set_buffer_allocator(alloc_sleepable)
     install_trainer_kernels()
     placement = native_placement(vllm_config)

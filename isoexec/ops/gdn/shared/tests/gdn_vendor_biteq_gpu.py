@@ -129,17 +129,17 @@ def _expand(t, H, HV):
 
 def _upstream():
     """vLLM's own copies. Imported here, not at module scope, so `--help` works without vLLM."""
-    from vllm.model_executor.layers.fla.ops import chunk as U_chunk
-    from vllm.model_executor.layers.fla.ops import chunk_delta_h as U_cdh
-    from vllm.model_executor.layers.fla.ops import chunk_scaled_dot_kkt as U_kkt
-    from vllm.model_executor.layers.fla.ops import cumsum as U_cumsum
-    from vllm.model_executor.layers.fla.ops import fused_recurrent as U_rec
-    from vllm.model_executor.layers.fla.ops import fused_sigmoid_gating as U_gate
-    from vllm.model_executor.layers.fla.ops import index as U_index
-    from vllm.model_executor.layers.fla.ops import l2norm as U_l2
-    from vllm.model_executor.layers.fla.ops import solve_tril as U_tril
-    from vllm.model_executor.layers.fla.ops import wy_fast as U_wy
     from vllm.model_executor.layers.mamba.ops import causal_conv1d as U_CONV
+    from vllm.third_party.flash_linear_attention.ops import chunk as U_chunk
+    from vllm.third_party.flash_linear_attention.ops import chunk_delta_h as U_cdh
+    from vllm.third_party.flash_linear_attention.ops import chunk_scaled_dot_kkt as U_kkt
+    from vllm.third_party.flash_linear_attention.ops import cumsum as U_cumsum
+    from vllm.third_party.flash_linear_attention.ops import fused_recurrent as U_rec
+    from vllm.third_party.flash_linear_attention.ops import fused_sigmoid_gating as U_gate
+    from vllm.third_party.flash_linear_attention.ops import index as U_index
+    from vllm.third_party.flash_linear_attention.ops import l2norm as U_l2
+    from vllm.third_party.flash_linear_attention.ops import solve_tril as U_tril
+    from vllm.third_party.flash_linear_attention.ops import wy_fast as U_wy
 
     return dict(
         chunk=U_chunk,

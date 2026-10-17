@@ -103,7 +103,7 @@ def state_layer_cls() -> type[Any]:
 
         def _build_pool(self):
             """Allocate the layer's recurrent pool from live shard dimensions and sequence capacity."""
-            utils: Any = import_module("vllm.model_executor.layers.fla.ops.utils")
+            utils: Any = import_module("vllm.third_party.flash_linear_attention.ops.utils")
             FLA_CHUNK_SIZE = utils.FLA_CHUNK_SIZE
             gdn: Any = import_module("isoexec.ops.gdn")
             build_pool = gdn.build_state_pool

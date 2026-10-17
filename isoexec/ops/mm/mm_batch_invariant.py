@@ -32,9 +32,12 @@ transcription: the digest below is computed from the upstream file and from this
 verbatim copy.
 
 Nothing here is invented. The copy is verbatim so ``_VENDORED_FROM["symbols"]`` can carry a sha256
-per function and ``tests/test_mm_vendor_provenance_cpu.py`` can re-diff it against the installed
-wheel on a schedule -- §4's requirement, because a vendored copy without a re-diff trigger rots the
-way every fork does.
+per function and ``tests/test_mm_vendor_provenance_cpu.py`` can detect any local edit to the
+recorded vLLM 0.22 copy. The installed target is vLLM 0.30 and its source differs; exact output
+equality on the supported H100 model shapes is measured separately by
+``tests/mm_vendor_biteq_gpu.py``. That measurement does not cover vLLM 0.30's tuned config shapes.
+
+# TODO(jiangjiawei1103): Replace the entire vendored kernel implementation with a verbatim copy from vLLM 0.30.0.
 
 WHAT IS NOT VERBATIM, and why. Exactly three module-level substitutions, each recorded in
 ``_VENDORED_FROM["substitutions"]`` and each checked by the provenance test:
@@ -53,8 +56,9 @@ WHAT IS NOT VERBATIM, and why. Exactly three module-level substitutions, each re
     this constant is off every live path -- but it is reproduced so the copy is complete rather than
     subtly narrower than what it replaces.
 
-The provenance test detects upstream source changes; the bitwise gate validates
-the retained numerical behavior. Neither measures throughput regressions.
+The provenance test protects the recorded 0.22 source identity and checks the installed 0.30
+function names and re-expressed device rules. The bitwise gate validates the retained numerical
+behavior against installed vLLM 0.30 on its stated cases. Neither measures throughput regressions.
 
 THE SEAM. This module is pure torch+triton and imports no runtime. Installing it into a live vLLM
 process -- the inverted direction, where we write OUR numerics into the engine -- is
@@ -80,10 +84,9 @@ import torch
 import triton
 import triton.language as tl
 
-#: Machine-readable provenance. ``tests/test_mm_vendor_provenance_cpu.py`` reads this, re-extracts
-#: the same symbols from whatever vLLM is installed, and fails when a digest moved. That test IS the
-#: scheduled re-diff §4 requires; its owner is the IsoExec numerics owner, and its trigger is every
-#: CI run plus every wheel bump, because "scheduled" with no runner means "never".
+#: Machine-readable origin of this copy. ``tests/test_mm_vendor_provenance_cpu.py`` verifies that
+#: these local functions still match the recorded vLLM 0.22 hashes. Installed vLLM 0.30 is not the
+#: source of this copy; its outputs are compared separately by ``tests/mm_vendor_biteq_gpu.py``.
 _VENDORED_FROM = {
     "project": "vllm",
     "module": "vllm.model_executor.layers.batch_invariant",

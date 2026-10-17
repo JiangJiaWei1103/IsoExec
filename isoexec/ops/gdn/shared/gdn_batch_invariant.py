@@ -64,7 +64,7 @@ def _import_upstream(module_name: str):
     ledger exists to prevent. This import is category (c): the inverted direction, where we reach
     into the runtime to install OUR determinism. Vendoring cannot remove it.
     """
-    return importlib.import_module(f"vllm.model_executor.layers.fla.ops.{module_name}")
+    return importlib.import_module(f"vllm.third_party.flash_linear_attention.ops.{module_name}")
 
 
 def _autotuner(importer, module_name: str, kernel_name: str):
@@ -247,7 +247,7 @@ def pin_gdn_rmsnorm_rows_per_block() -> bool:
     if _norm_pinned:
         return True
     try:
-        from vllm.model_executor.layers.fla.ops import layernorm_guard as lg
+        from vllm.third_party.flash_linear_attention.ops import layernorm_guard as lg
     except Exception as e:  # pragma: no cover
         logger.warning("[isoexec-gdn] cannot pin RMSNormGated tile height: %s", e)
         return False

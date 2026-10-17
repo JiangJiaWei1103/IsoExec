@@ -5,13 +5,13 @@ the upstream function on the model's real GEMM shapes."* This is that gate, and 
 the swap boring: while it is green, replacing vLLM's kernel object with ours cannot move a single
 bit of any recorded evidence.
 
-WHY REAL SHAPES AND NOT A SWEEP. A vendored copy is bitwise-equal by construction -- same source,
-same triton, same constants -- so a gate over arbitrary shapes proves only that the construction
-argument holds where nobody looks. The shapes that matter are the ones the two models actually run
-per rank, because those are the ones every recorded gate signature was measured on. They come from
-`models/qwen3_5_35b_a3b/profile.gemm_census`, not from a hand-written table, plus the row-parallel
-widths the census deliberately omits (pik calls cuBLASLt for those, but `mm_cublaslt`'s legacy table
-still names them and they reach the Triton fallthrough whenever pik is off).
+WHY REAL SHAPES AND NOT A SWEEP. The IsoExec copy comes from vLLM 0.22, while this test compares it
+with the installed vLLM 0.30 implementation whose source has changed. Equality is therefore a
+measured property of the listed cases, not a consequence of identical source and not a claim about
+unlisted shapes. The shapes that matter here are the ones the two models actually run per rank.
+They come from `models/qwen3_5_35b_a3b/profile.gemm_census`, plus the row-parallel widths the census
+deliberately omits (pik calls cuBLASLt for those, but `mm_cublaslt`'s legacy table still names them
+and they reach the Triton fallthrough whenever pik is off).
 
 WHAT IS COMPARED. For every (shape x M x input population):
 
@@ -123,10 +123,10 @@ def _population(kind, M, K, N, dtype, dev):
 
 
 def _upstream():
-    from vllm.model_executor.layers import batch_invariant as bi
+    from vllm.model_executor.determinism import batch_invariant as bi
 
     # If anything in this process already wrapped `matmul_persistent` (mm_tiles / mm_cublaslt), the
-    # comparison must be against the STOCK vLLM function, not against our own wrapper.
+    # comparison must use the installed vLLM function from before IsoExec changed it.
     return getattr(bi, "_isoexec_stock_matmul_persistent", None) or bi.matmul_persistent, bi
 
 
@@ -165,10 +165,11 @@ def run(models=("35B", "9B"), verbose=True) -> bool:
     up_matmul, bi = _upstream()
 
     prov = V.provenance()
+    installed_version = __import__("vllm").__version__
     print(
-        f"[MM-VENDOR-BITEQ] vendored from {prov['project']} {prov['version']} ({prov['commit']}), "
+        f"[MM-VENDOR-BITEQ] IsoExec copy: {prov['project']} {prov['version']} ({prov['commit']}); "
         f"{len(prov['symbols'])} symbols / {prov['vendored_lines']} of {prov['upstream_total_lines']} "
-        f"upstream lines.  installed now: {__import__('vllm').__version__}",
+        f"source lines. Comparison reference: installed vLLM {installed_version}",
         flush=True,
     )
     # Reproduce upstream's runtime-configured fp16 tile constant before comparing anything, so the
@@ -238,7 +239,7 @@ def run(models=("35B", "9B"), verbose=True) -> bool:
             torch.cuda.empty_cache()
         if verbose:
             mark = "FAIL" if any(label in f for f in failures) else "ok"
-            print(f"[MM-VENDOR-BITEQ]   {mark:4s} ({K},{N},{str(dtype).replace('torch.','')}) {label}", flush=True)
+            print(f"[MM-VENDOR-BITEQ]   {mark:4s} ({K},{N},{str(dtype).replace('torch.', '')}) {label}", flush=True)
 
     # aten::bmm -- a different kernel (bmm_kernel), so it needs its own gate, not mm's.
     for E, Me, K, N, label in BMM_SHAPES:
@@ -265,7 +266,11 @@ def run(models=("35B", "9B"), verbose=True) -> bool:
     for f in failures:
         print(f"[MM-VENDOR-BITEQ]   FAIL {f}", flush=True)
     ok = not failures and total_bad == 0
-    print(f"RESULT: {'PASS' if ok else 'FAIL'}  (vendored mm == vLLM {prov['commit']} bitwise)", flush=True)
+    print(
+        f"RESULT: {'PASS' if ok else 'FAIL'}  (IsoExec copy from {prov['commit']} "
+        f"== installed vLLM {installed_version} on the tested cases)",
+        flush=True,
+    )
     return ok
 
 

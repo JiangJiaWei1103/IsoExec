@@ -115,9 +115,9 @@ DEPENDENCIES: tuple[Dependency, ...] = (
         name="vllm",
         uses="the engine surface: sampler hooks, model loader, attention backend. The SYMBOLS are "
              "checked separately and more precisely by runtimes/vllm/compat.py",
-        accepted=((0, 22), (0, 28)),
-        verified=((0, 22), (0, 28)),
-        read=_module_version("vllm"),
+        accepted=((0, 30, 0), (0, 30, 0)),
+        verified=((0, 30, 0),),
+        read=_patch_version("vllm"),
         required=False,
     ),
     Dependency(

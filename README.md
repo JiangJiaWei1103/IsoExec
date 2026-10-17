@@ -43,21 +43,23 @@ streams derived from the rollout seed and request ID. Explicit request seeds are
 preserved. Reusing one seed for every GRPO response would collapse within-prompt
 reward variation and produce zero advantages.
 
-CUTLASS DSL is pinned to `4.5.2` and checked before kernel installation. Version
-`4.6.2` changes PyTorch RMSNorm rounding and breaks the certified eager/fused
-pair, even when both workers use that same newer version.
+CUTLASS DSL `4.7.1` comes from the SkyRL environment. Models whose bound norms
+reach PyTorch's native RMSNorm reduction still require `4.5.2`; those models are
+refused by `checks/toolchain.py::require_native_rmsnorm_toolchain` rather than
+silently accepting different rounding.
 
-The current validation environments also use Megatron Core `0.19.0`, CUTLASS
-DSL libraries `nvidia-cutlass-dsl-libs-cu13==4.5.2`, and SGLang source revision
-`0f18d389b46bdb8d8860481019f55b402ec65a06`. The GDN trainer backward loads
-flash-linear-attention source revision
+The SkyRL environment uses Megatron Core revision
+`d476c21be396dc666d2e04fa8c199c3851a1551f`, CUTLASS DSL libraries
+`nvidia-cutlass-dsl-libs-cu13==4.7.1`, and vLLM `0.30.0`. The SGLang environment
+uses source revision `0f18d389b46bdb8d8860481019f55b402ec65a06`. The GDN trainer
+backward loads flash-linear-attention source revision
 `ebf3a0cff2be3e6f2b2f99820b8fe4e28855ced0`; set
 `ISOEXEC_FLA_SOURCE` to that checkout in the worker environment. These are
 environment installation requirements, shared by all jobs using that environment.
 
-The vLLM communicator adapter requires NCCL **2.30.7**. It supplies channel bounds
-to the original torch and PyNccl communicators through their configuration APIs;
-the PyNccl boundary checks the exact public ABI before calling NCCL. vLLM's
+The SkyRL environment installs NCCL **2.29.7**. The vLLM communicator adapter
+supplies channel bounds to the original torch and PyNccl communicators through
+their configuration APIs; the PyNccl boundary checks the exact public ABI before calling NCCL. vLLM's
 batch-invariance hook preserves the job's inherited transport settings. IsoExec
 removes process-wide algorithm and channel pins and applies bounds per communicator.
 

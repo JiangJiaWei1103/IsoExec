@@ -315,8 +315,10 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
     worker.tokenizer = get_tokenizer(config_path, trust_remote_code=True)
     worker.megatron_config = model_section.megatron_config
     worker.bridge = None
+    worker.provider = None
     worker.is_vlm = False
     worker.enable_router_replay = False
+    worker.enable_sample_support_replay = worker.cfg.algorithm.enable_sample_support_replay
     worker._logical_model_path = model_path
     worker._deferred_fp8_param_weight_load = False
     worker._fp8_param_unquantized_state_dict = None

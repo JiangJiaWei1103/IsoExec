@@ -95,7 +95,7 @@ _mm_provider = _MatmulPersistentProxy()
 def _runtime_module():
     """vLLM's batch_invariant module, or None. Never raises: a trainer-only process legitimately
     has no engine to patch, and the vendored kernels work perfectly well unpatched."""
-    return sys.modules.get("vllm.model_executor.layers.batch_invariant")
+    return sys.modules.get("vllm.model_executor.determinism.batch_invariant")
 
 
 def runtime_batch_invariant_mode_on() -> bool:

@@ -155,7 +155,7 @@ def _fwd_bwd_kernels():
 
 def main():
     assert torch.cuda.is_available(), "needs a GPU"
-    from vllm.model_executor.layers import batch_invariant as bi
+    from vllm.model_executor.determinism import batch_invariant as bi
 
     bi.enable_batch_invariant_mode()
     print(f"[bmm-scope-test] CUBLAS_WORKSPACE_CONFIG={os.environ.get('CUBLAS_WORKSPACE_CONFIG')}", flush=True)

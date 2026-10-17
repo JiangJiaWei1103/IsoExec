@@ -122,7 +122,7 @@ class Violation:
     """One runtime import, normalised to the dotted thing it takes out of the runtime."""
 
     path: str  # posix, relative to ISOEXEC_DIR
-    target: str  # e.g. "vllm.model_executor.layers.batch_invariant"
+    target: str  # e.g. "vllm.model_executor.determinism.batch_invariant"
     lineno: int
     statement: str
 

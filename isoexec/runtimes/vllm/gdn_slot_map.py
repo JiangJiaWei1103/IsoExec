@@ -1,15 +1,20 @@
 """Finalize GDN slot-map capacity at vLLM's existing cache initialization boundary."""
 
-from functools import wraps
-from contextlib import nullcontext
 import logging
+from contextlib import nullcontext
+from functools import wraps
 
 logger = logging.getLogger(__name__)
 
 
 def wrap_cache_initialization(initialize):
     @wraps(initialize)
-    def wrapped(runner, kv_cache_config, is_profiling=False):
+    def wrapped(
+        runner,
+        kv_cache_config,
+        is_profiling=False,
+        kv_cache_allocation_context=None,
+    ):
         if not is_profiling:
             from ...ops.gdn import CPR_LAYERS
 
@@ -35,6 +40,11 @@ def wrap_cache_initialization(initialize):
                 "initialization_copied_bytes": copied,
             }
             logger.info("IsoExec GDN slot-map capacity: %s", runner._isoexec_slot_map_receipt)
-        return initialize(runner, kv_cache_config, is_profiling=is_profiling)
+        return initialize(
+            runner,
+            kv_cache_config,
+            is_profiling=is_profiling,
+            kv_cache_allocation_context=kv_cache_allocation_context,
+        )
 
     return wrapped

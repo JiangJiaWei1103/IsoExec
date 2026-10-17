@@ -252,7 +252,7 @@ def test_pool_factory_uses_family_provider(monkeypatch):
     monkeypatch.setattr(gdn, "build_state_pool", builder)
     monkeypatch.setitem(
         sys.modules,
-        "vllm.model_executor.layers.fla.ops.utils",
+        "vllm.third_party.flash_linear_attention.ops.utils",
         SimpleNamespace(FLA_CHUNK_SIZE=CHUNK),
     )
     # The local head geometry comes off the view and not off the parameter shapes: the two tiers

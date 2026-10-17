@@ -89,7 +89,7 @@ def _bitcmp(a: torch.Tensor, b: torch.Tensor) -> int:
 
 def _upstream():
     try:
-        from vllm.model_executor.layers import batch_invariant as bi
+        from vllm.model_executor.determinism import batch_invariant as bi
     except Exception as e:  # pragma: no cover
         print(f"[softmax-biteq] SKIP: vLLM not importable ({e}); nothing to compare against")
         return None

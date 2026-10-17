@@ -22,7 +22,7 @@ if not torch.cuda.is_available():  # promoted nightly battery: needs one CUDA de
     raise SystemExit(0)
 
 os.environ["ISOEXEC_MM_TILES"] = "1"
-from vllm.model_executor.layers import batch_invariant as bi
+from vllm.model_executor.determinism import batch_invariant as bi
 
 from isoexec.ops.mm import mm_batch_invariant as V
 from isoexec.ops.mm import mm_tiles

@@ -61,16 +61,35 @@ def test_original_cache_init_observes_final_map_profiling_does_not_freeze(monkey
 
     monkeypatch.setattr(gdn_cpr_state, "CPR_LAYERS", [pool])
     calls = []
+    allocation_context = object()
 
-    def initialize(runner, config, is_profiling=False):
-        calls.append((config.num_blocks, pool.slot2row.numel(), pool._slot_map_finalized, is_profiling))
+    def initialize(runner, config, is_profiling=False, kv_cache_allocation_context=None):
+        calls.append(
+            (
+                config.num_blocks,
+                pool.slot2row.numel(),
+                pool._slot_map_finalized,
+                is_profiling,
+                kv_cache_allocation_context,
+            )
+        )
         return "native result"
 
     wrapped = wrap_cache_initialization(initialize)
     runner = SimpleNamespace()
     assert wrapped(runner, SimpleNamespace(num_blocks=1), is_profiling=True) == "native result"
-    assert wrapped(runner, SimpleNamespace(num_blocks=12)) == "native result"
-    assert calls == [(1, 4, False, True), (12, 13, True, False)]
+    assert (
+        wrapped(
+            runner,
+            SimpleNamespace(num_blocks=12),
+            kv_cache_allocation_context=allocation_context,
+        )
+        == "native result"
+    )
+    assert calls == [
+        (1, 4, False, True, None),
+        (12, 13, True, False, allocation_context),
+    ]
     assert runner._isoexec_slot_map_receipt == {
         "num_blocks": 12, "map_entries": [13], "initialization_copied_bytes": 32,
     }

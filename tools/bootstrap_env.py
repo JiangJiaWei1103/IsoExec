@@ -21,35 +21,42 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 MIRROR = "https://github.com/zanderjiang/SkyRL-IsoExec/releases/download/wheels-20260620"
 PINS = [
-    "nvidia-cutlass-dsl==4.5.2",
-    "nvidia-cutlass-dsl-libs-cu13==4.5.2",
-    "transformers==5.8.0",
-    "tokenizers==0.22.2",
-    "ray==2.51.1",
-    "flashinfer-python==0.6.12",
-    "flashinfer-cubin==0.6.12",
-    "apache-tvm-ffi==0.1.9",
-    "xgrammar==0.2.1",
-    "quack-kernels==0.5.0",
-    "nvidia-nccl-cu13==2.30.7",
-    "nvidia-cudnn-cu13==9.23.1.3",
-    "nvidia-cublas==13.2.0.9",
+    # TODO(jiangjiawei1103): Qualify CUTLASS DSL 4.7.1 for models bound to
+    # torch.nn.functional.rms_norm; they currently require the verified 4.5.2 rounding.
+    "nvidia-cutlass-dsl[cu13]==4.7.1",
+    "nvidia-cutlass-dsl-libs-cu13==4.7.1",
+    "transformers==5.16.1",
+    "tokenizers==0.23.2",
+    "ray==2.57.0",
+    "flashinfer-python==0.6.18.post1",
+    "apache-tvm-ffi==0.1.12",
+    "tilelang==0.1.13",
+    "xgrammar==0.2.3",
+    "quack-kernels[cu13]==0.6.5",
+    "nvidia-nccl-cu13==2.29.7",
+    "nvidia-cudnn-cu13==9.20.0.48",
+    "nvidia-cublas==13.1.1.3",
     "datasets==5.0.1",
-    "torchvision==0.29.0",
+    "torchvision==0.28.0",
     "outlines-core==0.2.14",
     "nvidia-cuda-nvcc==13.0.88",
     "nvidia-cuda-crt==13.0.88",
     "nvidia-nvvm==13.0.88",
     "nvidia-cuda-cccl==13.0.85",
     "nvidia-cuda-runtime==13.0.96",
+    "protobuf==6.33.6",
+    "grpcio-health-checking==1.81.1",
+    "grpcio-reflection==1.81.1",
+    "opentelemetry-sdk==1.44.0",
+    "opentelemetry-exporter-otlp-common==0.65b0",
 ]
 DEPS = [
     "build",
     "ruff",
-    "transformer-engine==2.17.1",
-    "transformer-engine-cu13==2.17.1",
-    "megatron-core==0.19.0",
-    "ray[default]==2.51.1",
+    "transformer-engine==2.19.0",
+    "transformer-engine-cu13==2.19.0",
+    "megatron-core @ git+https://github.com/NVIDIA/Megatron-LM.git@d476c21be396dc666d2e04fa8c199c3851a1551f",
+    "ray[default]==2.57.0",
     "safetensors",
     "numpy",
     "packaging",
@@ -59,14 +66,14 @@ DEPS = [
     "codetiming",
     "datasets",
     "dill",
-    "hydra-core",
+    "hydra-core==1.3.4",
     "pandas",
-    "peft",
+    "peft==0.18.1",
     "pyarrow",
     "pybind11",
     "pylatexenc",
     "torchdata",
-    "tensordict==0.10.0",
+    "tensordict==0.14.2",
     "wandb",
     "tensorboard",
     "mathruler",
@@ -83,7 +90,6 @@ DEPS = [
     "torch-memory-saver==0.0.9.post1",
     "msgpack",
     "ipython",
-    "outlines==0.1.11",
     "soundfile",
     "smg-grpc-servicer>=0.5.0",
     "modelscope",
@@ -159,24 +165,19 @@ def main() -> None:
             raise RuntimeError(f"SHA256 mismatch for cached {name}")
         wheels.append(dest)
     if args.download_only:
-        print("All five numerical wheels match the SHA256 manifest.")
+        print("All numerical wheels match the SHA256 manifest.")
         return
     venv = root / "envs/core"
     py = venv / "bin/python"
     if not py.exists():
         run("uv", "venv", "--python", args.python, str(venv), env=env)
     overrides = root / "overrides.txt"
-    # uv must see the exact Torch/Triton sources on EVERY dependency solve.
-    # Otherwise FlashInfer's generic torch dependency can replace the nightly
-    # with CUDA12 torch and overwrite shared nvidia/* library paths.
+    # uv must see the exact wheel sources on EVERY dependency solve. Otherwise
+    # registry requirements can replace them; flashinfer-cubin and
+    # flashinfer-jit-cache are not published on PyPI at these versions.
     overrides.write_text(
         "\n".join(
-            [
-                f"{p.name.split('-')[0]} @ {p.resolve().as_uri()}"
-                for p in wheels
-                if p.name.startswith(("torch-", "triton-"))
-            ]
-            + PINS
+            [f"{p.name.split('-')[0]} @ {p.resolve().as_uri()}" for p in wheels] + PINS
         )
         + "\n"
     )
@@ -232,39 +233,29 @@ def main() -> None:
         source = args.skyrl_source.resolve()
         run(
             "uv",
-            "pip",
-            "install",
-            "--python",
-            str(py),
-            "--override",
-            str(overrides),
-            "cloudpathlib",
-            "jaxtyping",
-            "func-timeout",
-            "gymnasium==1.1.1",
-            "loguru",
-            "omegaconf==2.3.0",
-            "zstandard",
-            "hf-transfer",
-            "polars",
-            "python-box",
-            "wrapt",
-            "https://github.com/SumanthRH/router/releases/download/0.1.14.post1/"
-            "vllm_router-0.1.14.post1-cp38-abi3-manylinux_2_35_x86_64.whl",
-            env=env,
+            "sync",
+            "--project",
+            str(source),
+            "--frozen",
+            "--extra",
+            "megatron",
+            "--inexact",
+            env=dict(env, UV_PROJECT_ENVIRONMENT=str(venv), VIRTUAL_ENV=str(venv)),
         )
+        # Use SkyRL's lock instead of copying its changing `megatron` dependency list here.
+        # Even with `--inexact`, `uv sync` replaces shared packages and upgrades nvcc to 13.4.
+        # This bootstrap uses CUDA 13.0 headers and SHA-checked IsoExec wheels, so restore those
+        # wheels and the CUDA 13.0 compiler pins before the compile and import checks below.
         run(
             "uv",
             "pip",
             "install",
             "--python",
             str(py),
-            "--no-deps",
-            "megatron-bridge==0.6.0",
-            "-e",
-            str(source),
-            "-e",
-            str(source / "skyrl-gym"),
+            "--override",
+            str(overrides),
+            *map(str, wheels),
+            *PINS,
             env=env,
         )
     site = venv / "lib/python3.12/site-packages"

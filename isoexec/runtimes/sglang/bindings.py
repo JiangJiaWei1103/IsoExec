@@ -583,7 +583,7 @@ class SGLangGDNStateLayer(nn.Module):
         """Allocate the pool once after sharding, using live local head geometry and pinned
         capacity. Request-pool indices must remain within that capacity.
         """
-        from vllm.model_executor.layers.fla.ops.utils import FLA_CHUNK_SIZE
+        from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 
         from isoexec.ops.gdn import build_state_pool as build_pool
 

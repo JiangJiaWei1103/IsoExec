@@ -69,7 +69,7 @@
     },
     {
       "path": "ops/gdn/shared/gdn_batch_invariant.py",
-      "prefix": "vllm.model_executor.layers.fla.ops",
+      "prefix": "vllm.third_party.flash_linear_attention.ops",
       "category": "c",
       "reason": "INVERTED direction, and the two live imports are the only ones left in ops/gdn/shared/ after kernel-ownership.md \u00a75.4 vendored the FLA kernels into ops/gdn/shared/vendored_fla. Neither can be vendored away, because neither reads upstream numerics -- both WRITE ours into vLLM's modules. (1) pin_gdn_rmsnorm_rows_per_block rebinds `fla.ops.layernorm_guard.calc_rows_per_block` to a constant so vLLM's own RMSNormGated (layers.layernorm.RMSNormGated.forward_cuda -> layernorm_guard.rmsnorm_fn) stops sizing its fp32 tile from the row count; the engine keeps that norm, only _forward_core is rebound. (2) _import_upstream pins vLLM's copies of the nine autotuned FLA kernels to the same config index as ours, because QwenGatedDeltaNetAttention._warmup_prefill_kernels still launches them during V1 profiling and our _forward_core rebind does not reach it. A copy of either would pin nothing."
     },
@@ -87,7 +87,7 @@
     },
     {
       "path": "ops/gdn/shared/tests/gdn_native_kernel_parity_test_gpu.py",
-      "prefix": "vllm.model_executor.layers.fla.ops",
+      "prefix": "vllm.third_party.flash_linear_attention.ops",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Parity of our native GDN kernels against vLLM's FLA -- exactly the gate \u00a75.4 will need."
     },
@@ -99,7 +99,7 @@
     },
     {
       "path": "ops/gdn/shared/tests/gdn_vendor_biteq_gpu.py",
-      "prefix": "vllm.model_executor.layers.fla.ops",
+      "prefix": "vllm.third_party.flash_linear_attention.ops",
       "category": "gate",
       "reason": "THE gate that licenses ops/gdn/shared/vendored_fla: every vendored FLA kernel compared against vLLM's own copy on the real 35B-A3B and tiny-oracle GDN geometries, by torch.equal AND by raw bit pattern. Binding upstream here is the point, and is more necessary after vendoring than before -- without it the copy is a fork nobody is checking (kernel-ownership.md \u00a72a, \u00a75.4)."
     },
@@ -123,13 +123,13 @@
     },
     {
       "path": "ops/mm/tests/mm_fwd_only_bmm_gpu.py",
-      "prefix": "vllm.model_executor.layers.batch_invariant",
+      "prefix": "vllm.model_executor.determinism.batch_invariant",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Gates the forward-only bmm scope against vLLM's kernel."
     },
     {
       "path": "ops/mm/tests/mm_tiles_plumbing_gpu.py",
-      "prefix": "vllm.model_executor.layers.batch_invariant",
+      "prefix": "vllm.model_executor.determinism.batch_invariant",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Plumbing check for the tiled mm against the same reference."
     },
@@ -141,7 +141,7 @@
     },
     {
       "path": "ops/mm/tests/mm_vendor_biteq_gpu.py",
-      "prefix": "vllm.model_executor.layers.batch_invariant",
+      "prefix": "vllm.model_executor.determinism.batch_invariant",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. THE \u00a75.3 GATE: vendored mm vs vLLM's matmul_persistent / mm_ / addmm_ / bmm_batch_invariant on the real per-rank shapes of both models, 1160 comparisons by raw bit pattern, zero differing elements."
     },
@@ -153,7 +153,7 @@
     },
     {
       "path": "ops/mm/tests/mm_softmax_vendor_biteq_gpu.py",
-      "prefix": "vllm.model_executor.layers.batch_invariant",
+      "prefix": "vllm.model_executor.determinism.batch_invariant",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Here it is `softmax_batch_invariant`, the MoE router's fp32 softmax and the NINTH vendored symbol (perf2 R6, 2026-09-07): 160 comparisons over the real router shapes (tiny MoE 8 experts / k=2, 35B-A3B 128 / k=8) x five populations (normal, all-equal ties, wide exponent, signed zeros, -inf masks) x {CPU, CUDA}, compared as raw bit patterns rather than by torch.equal, which is blind to sign-of-zero."
     },
@@ -177,7 +177,7 @@
     },
     {
       "path": "ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
-      "prefix": "vllm.model_executor.layers.batch_invariant",
+      "prefix": "vllm.model_executor.determinism.batch_invariant",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Router O2 kernel gated under batch-invariant mode."
     },

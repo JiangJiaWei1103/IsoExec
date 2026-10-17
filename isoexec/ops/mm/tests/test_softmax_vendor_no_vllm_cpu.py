@@ -33,7 +33,7 @@ except ImportError:
 else:
     raise SystemExit("BLOCKER FAILED: `import vllm` succeeded in the child")
 try:
-    from vllm.model_executor.layers import batch_invariant  # noqa: F401
+    from vllm.model_executor.determinism import batch_invariant  # noqa: F401
 except ImportError:
     pass
 else:
