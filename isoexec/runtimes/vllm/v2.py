@@ -429,9 +429,10 @@ class _PreparedStageWeightUpdate:
     def apply(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         received = list(weights)
         names = [name for name, _ in received]
-        # TODO(jiangjiawei1103): Decide whether to reject a name received in an earlier
-        # load_weights() chunk instead of relying on vLLM's checked WeightSource stream.
-        if len(names) != len(set(names)):
+        # vLLM doesn't guarantee weight-name uniqueness. NCCL may split repeated names
+        # across load_weights() calls depending on how vLLM chunks the stream.
+        duplicate_names = set(names) & self.received_names
+        if len(names) != len(set(names)) or duplicate_names:
             raise Refusal("weight_sync.coverage: duplicate weight name")
         unknown = set(names) - set(self.full_specs)
         if unknown:

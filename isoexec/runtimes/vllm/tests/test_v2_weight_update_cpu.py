@@ -92,6 +92,18 @@ def test_weight_update_refuses_invalid_chunks(tmp_path, failure: str) -> None:
         wrapper.load_weights(chunk)
 
 
+def test_weight_update_refuses_duplicate_name_across_chunks(tmp_path) -> None:
+    _source, preparation, stages, checkpoint, _initial = _fixture(tmp_path, ((0, 2),))
+    (prepared,) = _materialize(stages, preparation, checkpoint)
+    wrapper = _wrapper(prepared)
+    name, value = next(iter(_full_tensors(prepared).items()))
+
+    wrapper.start_weight_update()
+    wrapper.load_weights([(name, value)])
+    with pytest.raises(Refusal, match="duplicate weight name"):
+        wrapper.load_weights([(name, value)])
+
+
 def test_weight_update_rejects_stream_missing_local_tensor(tmp_path) -> None:
     _source, preparation, stages, checkpoint, _initial = _fixture(tmp_path, ((0, 2),))
     (prepared,) = _materialize(stages, preparation, checkpoint)
