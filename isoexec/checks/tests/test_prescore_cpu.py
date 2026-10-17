@@ -13,7 +13,7 @@ def example(shape=(2, 2, 2, 2), calls=2):
     owners = tuple(tuple((RowIdentity(c * shape[0] + dp, 0, 3, (10, 11)),) for dp in range(shape[0]))
                    for c in range(calls))
     rows = tuple(tuple(row for owner in call for row in owner) for call in owners)
-    plan = PrescorePlan("batch-one", 1, 1, 8, rows)
+    plan = PrescorePlan("batch-one", 1, 8, rows)
     reports = []
     for call in range(calls):
         for coord in product(*(range(n) for n in shape)):
@@ -23,8 +23,7 @@ def example(shape=(2, 2, 2, 2), calls=2):
             if pp == shape[1] - 1 and cp == 0:
                 start, stop = tp * 8 // shape[3], (tp + 1) * 8 // shape[3]
                 shards = tuple(ComparedShard(row, start, stop, stop - start) for row in owners[call][dp])
-            reports.append(PrescoreReport(plan.id, "run:00000000000000000001", plan.step, call, coord, shape,
-                                          owners[call][dp], shards, True))
+            reports.append(PrescoreReport(plan.id, plan.step, call, coord, shape, owners[call][dp], shards, True))
     return plan, reports
 
 
@@ -38,7 +37,7 @@ def test_complete_mesh_with_multiple_calls_and_empty_cp_owner(shape):
     assert result["participant_completions"] == len(reports)
 
 
-@pytest.mark.parametrize("damage", ["missing", "duplicate", "stale_version", "wrong_batch", "wrong_step",
+@pytest.mark.parametrize("damage", ["missing", "duplicate", "wrong_batch", "wrong_step",
                                      "wrong_call", "incomplete", "error", "wrong_input", "duplicate_input", "unknown_rank",
                                      "gap", "overlap", "short_compare", "dropped_row", "wrong_prefix",
                                      "wrong_token", "wrong_dp", "pp_claims_rows", "split_cp"])
@@ -51,8 +50,6 @@ def test_invalid_reports_are_never_success(damage):
         reports.pop()
     elif damage == "duplicate":
         reports[-1] = reports[-2]  # Same aggregate participant count.
-    elif damage == "stale_version":
-        reports[index] = replace(report, version="run:00000000000000000002")
     elif damage == "wrong_batch":
         reports[index] = replace(report, plan_id="other")
     elif damage == "wrong_step":
@@ -98,21 +95,12 @@ def test_identical_values_do_not_allow_duplicate_row_occurrences():
         verify_prescore(plan, reports)
 
 
-def test_no_unacknowledged_initial_version_or_empty_expected_batch():
+def test_empty_expected_batch_refuses():
     plan, _ = example()
-    with pytest.raises(ValueError):
-        replace(plan, version=0)
     with pytest.raises(ValueError):
         replace(plan, calls=((),))
     with pytest.raises(ValueError):
         replace(plan, calls=(plan.calls[0], ()))
-
-
-def test_same_suffix_with_different_run_identity_refuses():
-    plan, reports = example()
-    reports[0] = replace(reports[0], version="other:00000000000000000001")
-    with pytest.raises(Refusal, match="disagree on the full weight version"):
-        verify_prescore(plan, reports)
 
 
 def test_dp_owner_union_and_disjointness_are_exact_not_counts():

@@ -12,7 +12,6 @@ from functools import wraps
 import torch
 
 from isoexec.checks import Refusal
-from isoexec.checks.handshake import state_of
 from isoexec.checks.prescore import (
     ComparedShard,
     PrescorePlan,
@@ -90,7 +89,7 @@ def _plan(training_input) -> PrescorePlan:
         tuple(identity for rows in rows_by_batch[start:stop] for identity in rows)
         for start, stop in boundaries
     )
-    return PrescorePlan(uuid.uuid4().hex, step, step, int(full_rows.shape[2]), calls)
+    return PrescorePlan(uuid.uuid4().hex, step, int(full_rows.shape[2]), calls)
 
 
 class PrescoreCollector:
@@ -289,9 +288,7 @@ def install_worker(worker):
         if call >= len(plan.calls):
             raise Refusal("prescore.coverage: worker received an extra native forward call")
         coordinate, shape = _coordinate(stage)
-        version = str(state_of(stage).weight_version)
-        base = PrescoreReport(plan.id, version, plan.step, call, coordinate, shape,
-                              _row_identities(data), (), False)
+        base = PrescoreReport(plan.id, plan.step, call, coordinate, shape, _row_identities(data), (), False)
         _wait_preflight(collector, base)
         active = _ActiveReport(base)
         active.response_width = int(data["loss_mask"].shape[1])

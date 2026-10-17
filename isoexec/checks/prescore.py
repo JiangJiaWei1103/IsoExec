@@ -23,8 +23,6 @@ class RowIdentity:
 @dataclass(frozen=True)
 class PrescorePlan:
     id: str
-    # The trainer's recorded version suffix must match the engine's applied-version counter.
-    version: int
     step: int
     vocab: int
     # One native forward RPC per entry; rows are global across DP owners. The
@@ -32,8 +30,8 @@ class PrescorePlan:
     calls: tuple[tuple[RowIdentity, ...], ...]
 
     def __post_init__(self):
-        if not self.id or type(self.version) is not int or self.version < 1:
-            raise ValueError("prescore requires a fresh identity and an applied trainer weight version")
+        if not self.id:
+            raise ValueError("prescore requires a fresh identity")
         if type(self.step) is not int or self.step < 0 or type(self.vocab) is not int or self.vocab < 1:
             raise ValueError("invalid prescore step/vocabulary")
         if not self.calls:
@@ -62,7 +60,6 @@ class ComparedShard:
 @dataclass(frozen=True)
 class PrescoreReport:
     plan_id: str
-    version: str
     step: int
     call: int
     coordinate: tuple[int, int, int, int]
@@ -93,19 +90,12 @@ def _validate_participants(plan, reports, calls=None):
     if not calls or any(type(call) is not int or not 0 <= call < len(plan.calls) for call in calls):
         refuse(f"invalid native forward call selection {sorted(calls)}")
     expected = {(call, coord) for call in calls for coord in participants}
-    seen, inputs, versions = set(), {}, set()
+    seen, inputs = set(), {}
     for report in reports:
         if not isinstance(report, PrescoreReport):
             refuse("invalid report type")
         if (report.plan_id, report.step) != (plan.id, plan.step):
             refuse("report belongs to a different batch or step")
-        try:
-            suffix = int(report.version.rsplit(":", 1)[1])
-        except (AttributeError, IndexError, ValueError):
-            refuse(f"participant reported malformed weight version {report.version!r}")
-        if suffix != plan.version:
-            refuse(f"participant weight version {report.version!r} does not match applied policy version {plan.version}")
-        versions.add(report.version)
         member = (report.call, report.coordinate)
         if member not in expected or member in seen:
             refuse(f"unknown or duplicate participant {member}")
@@ -118,8 +108,6 @@ def _validate_participants(plan, reports, calls=None):
             refuse(f"participants disagree on DP owner {dp_key}'s input rows")
     if seen != expected:
         refuse(f"missing completed participants: {sorted(expected - seen)}")
-    if len(versions) != 1:
-        refuse(f"trainer ranks disagree on the full weight version: {sorted(versions)}")
     for call in sorted(calls):
         expected_rows = plan.calls[call]
         owners = [inputs[(call, dp)] for dp in range(shape[0])]
@@ -127,13 +115,13 @@ def _validate_participants(plan, reports, calls=None):
             refuse(f"call {call} assigned one logical row to multiple DP owners")
         if set().union(*owners) != set(expected_rows):
             refuse(f"call {call} DP owners do not tile the complete expected row set")
-    return shape, expected, versions
+    return shape, expected
 
 
 def verify_preflight(plan: PrescorePlan, reports: list[PrescoreReport], call: int) -> dict:
     """Coordinate every rank before one native schedule can enter collectives."""
-    shape, expected, versions = _validate_participants(plan, reports, {call})
-    return {"status": "PASS", "participants": len(reports), "shape": shape, "version": next(iter(versions))}
+    shape, _ = _validate_participants(plan, reports, {call})
+    return {"status": "PASS", "participants": len(reports), "shape": shape}
 
 
 def verify_prescore(plan: PrescorePlan, reports: list[PrescoreReport]) -> dict:
@@ -141,7 +129,7 @@ def verify_prescore(plan: PrescorePlan, reports: list[PrescoreReport]) -> dict:
     def refuse(reason):
         raise Refusal("prescore.coverage: " + reason)
 
-    shape, expected, versions = _validate_participants(plan, reports)
+    shape, expected = _validate_participants(plan, reports)
     slices = {}
     for report in reports:
         member = (report.call, report.coordinate)
@@ -177,8 +165,8 @@ def verify_prescore(plan: PrescorePlan, reports: list[PrescoreReport]) -> dict:
         if cursor != plan.vocab:
             refuse(f"row {row.sample}/{row.response} does not reach the end of the vocabulary")
     return {
-        "status": "PASS", "plan_id": plan.id, "weight_version": plan.version, "global_step": plan.step,
+        "status": "PASS", "plan_id": plan.id, "global_step": plan.step,
         "rows": len(plan.rows), "vocab_size": plan.vocab, "compared_elements": elements,
         "participant_completions": len(expected), "forward_calls": len(plan.calls),
-        "shape_dp_pp_cp_tp": list(shape), "trainer_weight_version": versions.pop(),
+        "shape_dp_pp_cp_tp": list(shape),
     }

@@ -61,13 +61,13 @@ def data():
     return batch
 
 
-def stage(version="run:00000000000000000001"):
+def stage():
     axis = lambda size=1, rank=0: NS(size=size, rank=rank)
     placement = NS(dp=axis(), pp=axis(), cp=axis(), tp=axis())
-    return NS(unified=NS(placement=placement), _isoexec_checks=NS(weight_version=version))
+    return NS(unified=NS(placement=placement))
 
 
-def test_plan_uses_exact_rows_boundaries_and_applied_counter():
+def test_plan_uses_exact_rows_boundaries_and_global_step():
     batch = data()
     batch.metadata["policy_mini_batch_boundaries"] = [(0, 1), (1, 2)]
     expected = tuple(
@@ -75,7 +75,7 @@ def test_plan_uses_exact_rows_boundaries_and_applied_counter():
         for start, stop in batch.metadata["policy_mini_batch_boundaries"]
     )
     plan = online._plan(batch)
-    assert plan.version == plan.step == 1 and plan.vocab == 8
+    assert plan.step == 1 and plan.vocab == 8
     assert plan.calls == expected
     assert [[row.sample for row in call] for call in plan.calls] == [[6], [7, 7]]
     assert [row.response for row in plan.calls[1]] == [0, 1]
@@ -116,7 +116,7 @@ def test_collector_preflight_and_finalization_are_one_shot():
     collector = online.PrescoreCollector()
     collector.begin(plan)
     rows = plan.calls[0]
-    preflight = PrescoreReport(plan.id, "run:00000000000000000001", 1, 0, (0, 0, 0, 0), (1, 1, 1, 1), rows, (), False)
+    preflight = PrescoreReport(plan.id, 1, 0, (0, 0, 0, 0), (1, 1, 1, 1), rows, (), False)
     collector.preflight(preflight)
     assert collector.preflight_status(plan.id, 0)["ready"]
     collector.report(PrescoreReport(
@@ -136,7 +136,6 @@ def test_collector_refuses_completion_without_matching_preflight():
     rows = plan.calls[0]
     completion = PrescoreReport(
         plan.id,
-        "run:00000000000000000001",
         1,
         0,
         (0, 0, 0, 0),
@@ -161,7 +160,7 @@ def test_driver_begin_and_finish_uses_online_receipt_not_loss_mask_count(monkeyp
     token = online.begin_online_prescore(batch, forward)
     plan = token["plan"]
     rows = plan.calls[0]
-    base = PrescoreReport(plan.id, "run:00000000000000000001", 1, 0, (0, 0, 0, 0), (1, 1, 1, 1), rows, (), False)
+    base = PrescoreReport(plan.id, 1, 0, (0, 0, 0, 0), (1, 1, 1, 1), rows, (), False)
     actor.preflight.remote(base)
     actor.report.remote(PrescoreReport(**{
         **base.__dict__, "shards": tuple(online.ComparedShard(row, 0, 8, 8) for row in rows), "completed": True,
@@ -171,10 +170,9 @@ def test_driver_begin_and_finish_uses_online_receipt_not_loss_mask_count(monkeyp
     assert "isoexec_online_prescore" not in forward.metadata
 
 
-def _worker(monkeypatch, *, version="run:00000000000000000001", emit=True, fail=False):
-    local_stage = stage(version)
+def _worker(monkeypatch, *, emit=True, fail=False):
+    local_stage = stage()
     monkeypatch.setattr("isoexec.integrations.skyrl.scoring._find_isoexec_stage", lambda _: local_stage)
-    monkeypatch.setattr(online, "state_of", lambda _: local_stage._isoexec_checks)
     calls = []
 
     def original(batch):
@@ -219,17 +217,6 @@ def test_missing_comparator_engagement_fails_online_finalization(monkeypatch):
     worker._forward_logprobs(batch)
     with pytest.raises(Refusal, match="complete expected batch"):
         collector.finalize.remote(plan.id)
-
-
-def test_stale_trainer_version_refuses_before_native_schedule(monkeypatch):
-    batch, collector = data(), LocalActor()
-    plan = online._plan(batch)
-    collector.begin.remote(plan)
-    batch.metadata["isoexec_online_prescore"] = {"collector": collector, "plan": plan}
-    worker, calls = _worker(monkeypatch, version="run:00000000000000000000")
-    with pytest.raises(Refusal, match="coordinated preflight"):
-        worker._forward_logprobs(batch)
-    assert calls == []
 
 
 def test_native_failure_is_reported_and_never_becomes_coverage_pass(monkeypatch):

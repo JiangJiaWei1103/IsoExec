@@ -28,7 +28,6 @@ def participant(collector, plan, tp_rank):
     row = plan.calls[0][0]
     base = PrescoreReport(
         plan.id,
-        "ray-probe:00000000000000000001",
         1,
         0,
         (0, 0, 0, tp_rank),
@@ -91,7 +90,7 @@ def test_the_collector_tiles_one_row_across_two_ray_worker_processes(private_ray
     remote_collector = ray.remote(num_cpus=0, max_restarts=0, max_task_retries=0)(PrescoreCollector)
     collector = remote_collector.remote()
     row = RowIdentity(7, 0, 3, (10, 11))
-    plan = PrescorePlan("ray-transport", 1, 1, VOCAB, ((row,),))
+    plan = PrescorePlan("ray-transport", 1, VOCAB, ((row,),))
 
     assert ray.get(collector.begin.remote(plan), timeout=60) == plan.id
 
@@ -108,7 +107,7 @@ def test_finalize_refuses_a_plan_whose_participants_never_reported(private_ray):
     """An incomplete participant barrier must prevent finalization."""
     collector = ray.remote(num_cpus=0, max_restarts=0, max_task_retries=0)(PrescoreCollector).remote()
     row = RowIdentity(1, 0, 0, (5,))
-    plan = PrescorePlan("ray-transport-empty", 1, 1, VOCAB, ((row,),))
+    plan = PrescorePlan("ray-transport-empty", 1, VOCAB, ((row,),))
     assert ray.get(collector.begin.remote(plan), timeout=60) == plan.id
 
     with pytest.raises(ray.exceptions.RayTaskError, match="prescore.coverage"):
