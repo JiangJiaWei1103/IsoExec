@@ -55,8 +55,9 @@ def _leaf_dtype() -> torch.dtype:
 def _disable_pik_p2p() -> None:
     """Force pik's tree all-reduce onto NCCL, disabling the P2P symmetric-memory path.
 
-    Colocated trainer/engine ranks share GPUs and ``symm_mem.rendezvous`` aborts. Bitwise neutral:
-    NCCL moves bytes, pik still owns the tree.
+    SkyRL Ray trainer ranks expose different physical GPUs through the same rank-local ``cuda:0``
+    ordinal, which ``symm_mem.rendezvous`` rejects as overlapping devices. Bitwise neutral: NCCL
+    moves bytes, pik still owns the tree.
     """
     import pik.allreduce as _ar  # type: ignore
     import pik.linear as _lin  # type: ignore
@@ -72,7 +73,7 @@ def _disable_pik_p2p() -> None:
         pass
     print(
         "[ISOEXEC-PIK] disabled pik P2P symmetric-memory all-reduce -> NCCL transport "
-        "(colocated trainer/engine share GPUs; pik still owns the tree arithmetic)",
+        "(SkyRL Ray trainer ranks expose rank-local cuda:0; pik still owns the tree arithmetic)",
         flush=True,
     )
 
@@ -117,6 +118,16 @@ def select_engine_transport(side: str = "ENGINE") -> str:
         _ar.register_transport_hook(_on_transport)
         select_engine_transport._hooked = True  # type: ignore[attr-defined]
     return chosen
+
+
+def select_trainer_transport(side: str = "TRAINER") -> str:
+    """Use NCCL for pik's tree on trainer processes where Ray remaps each rank's GPU to ``cuda:0``."""
+    ensure_pik()
+    if not getattr(select_trainer_transport, "_selected", False):
+        _disable_pik_p2p()
+        _install_transport_hook(side)
+        select_trainer_transport._selected = True  # type: ignore[attr-defined]
+    return "nccl"
 
 
 # Which transport actually ran: a silent P2P->NCCL degradation costs latency with no other symptom.
@@ -351,20 +362,10 @@ def apply_pik_tp_invariant(side: str = "?", selfcheck: bool = False) -> bool:
         return True
 
     ensure_pik()
-    # P2P symm-mem is disabled on the TRAINER (colocated ranks share GPUs, rendezvous aborts) and kept
-    # on the ENGINE (1 rank/GPU). Bitwise neutral; ISOEXEC_PIK_P2P=0 disables it on both sides.
-    _p2p_engine_ok = side == "ENGINE" and os.environ.get("ISOEXEC_PIK_P2P", "1") == "1"
-    if not _p2p_engine_ok:
-        _disable_pik_p2p()
+    if side == "ENGINE":
+        select_engine_transport(side)
     else:
-        print(
-            "[ISOEXEC-ENGINE] pik P2P symmetric-memory all-reduce KEPT (engine TP group is 1 rank/GPU, "
-            "so the colocation overlap that forces NCCL on the trainer does not apply; bitwise-equal). "
-            "This states an INTENTION -- wait for the TRANSPORT RESOLVED line for what actually ran.",
-            flush=True,
-        )
-    # The banners state an intention; this records what actually ran, at the first all-reduce.
-    _install_transport_hook(side)
+        select_trainer_transport(side)
     if selfcheck or os.environ.get("ISOEXEC_PIK_SELFCHECK") == "1":
         from isoexec.ops.collectives.pik_bootstrap import pik_arch_selfcheck
 

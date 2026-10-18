@@ -26,6 +26,7 @@ def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_c
     from isoexec.models.execution_profile import ExecutionProfile
     from isoexec.runtimes.megatron import host, v2
     from isoexec.runtimes import trainer_installs
+    from isoexec.ops.collectives import pik_tp_invariant
     from isoexec.sync import native_weight_sync
     from isoexec.runtimes.parallel import trivial_placement
 
@@ -53,6 +54,10 @@ def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_c
         events.append(('installer', deterministic_attention_backward))
         return {}
     monkeypatch.setattr(trainer_installs, 'install_trainer_kernels', install)
+    def select_trainer_transport(side: str = 'TRAINER') -> str:
+        events.append(('trainer_transport', side))
+        return 'nccl'
+    monkeypatch.setattr(pik_tp_invariant, 'select_trainer_transport', select_trainer_transport)
     profile = ExecutionProfile(text_only=True, mtp=False)
     checkpoint = tmp_path / 'checkpoint'
     checkpoint.mkdir()
@@ -93,12 +98,14 @@ def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_c
             events.clear()
             with pytest.raises(ConstructorReached):
                 megatron.build_module(worker, wrap_with_ddp=False, ddp_config=None, lora_config=None, bf16=True)
-            assert events[0] == ('installer', setting) and events[-1] == ('carrier', setting)
+            assert events[:2] == [('installer', setting), ('trainer_transport', 'TRAINER')]
+            assert events[-1] == ('carrier', setting)
             assert all(event == ('installer', setting) for event in events if event[0] == 'installer')
+            assert events.count(('trainer_transport', 'TRAINER')) == 1
             if version == 2:
                 assert ('capture_bound', 8192) in events
             else:
-                assert len(events) == 2
+                assert len(events) == 3
             assert not hasattr(worker, 'actor_module')
         for invalid in (None, 0, 1, 'true'):
             cfg.policy.megatron_config.transformer_config_kwargs = {'deterministic_mode': invalid}

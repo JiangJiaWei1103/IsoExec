@@ -135,10 +135,22 @@ def validate_model_options(mc):
             )
 
 
+def _install_trainer_kernels(model_path: str, *, deterministic_attention_backward: bool) -> dict[str, Any]:
+    from isoexec.runtimes.trainer_installs import install_trainer_kernels
+
+    installs = install_trainer_kernels(
+        model_path,
+        deterministic_attention_backward=deterministic_attention_backward,
+    )
+    from isoexec.ops.collectives.pik_tp_invariant import select_trainer_transport
+
+    installs["pik_transport_intent"] = select_trainer_transport("TRAINER")
+    return installs
+
+
 def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bool) -> List[nn.Module]:
     from isoexec import api
     from isoexec.models import config_for
-    from isoexec.runtimes.trainer_installs import install_trainer_kernels
     from isoexec.runtimes.megatron.checkpoint import HostTopology
     from isoexec.runtimes.megatron.host import (
         IsoExecModel,
@@ -167,7 +179,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     model_path = section.model.path
     # Install before model construction: imported kernels read these production flags.
     deterministic = mc.transformer_config_kwargs.get("deterministic_mode", False)
-    installs = install_trainer_kernels(model_path, deterministic_attention_backward=deterministic)
+    installs = _install_trainer_kernels(model_path, deterministic_attention_backward=deterministic)
     selected = model_folder.source_config(self.cfg, model_path)
     if selected is None:
         from isoexec.models import component_model_for

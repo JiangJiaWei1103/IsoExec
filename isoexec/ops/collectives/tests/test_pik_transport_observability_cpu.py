@@ -259,5 +259,28 @@ def test_select_engine_transport_env_zero_forces_nccl(ar, monkeypatch, capsys):
     assert PTI.pik_transport_status()["state"] == "nccl"
 
 
+def test_select_trainer_transport_disables_both_p2p_references_once(ar, monkeypatch, capsys):
+    linear = types.ModuleType("pik.linear")
+    linear.p2p_available = lambda group=None: True
+    monkeypatch.setitem(sys.modules, "pik.linear", linear)
+    monkeypatch.setattr(sys.modules["pik"], "linear", linear, raising=False)
+    monkeypatch.setattr(PTI.select_trainer_transport, "_selected", False, raising=False)
+    monkeypatch.setattr(AR, "p2p_available", lambda group=None: True)
+
+    assert PTI.select_trainer_transport("TRAINER") == "nccl"
+    assert AR.p2p_available() is False
+    assert linear.p2p_available() is False
+    assert len(ar._TRANSPORT_HOOKS) == 1
+
+    assert PTI.select_trainer_transport("TRAINER") == "nccl"
+    assert len(ar._TRANSPORT_HOOKS) == 1
+
+    ar._tree_all_reduce_p2p = _stub_p2p
+    ar.tree_all_reduce(_x())
+    out = capsys.readouterr().out
+    assert "disabled pik P2P symmetric-memory all-reduce -> NCCL transport" in out
+    assert "[ISOEXEC-TRAINER] pik tree all-reduce TRANSPORT RESOLVED: nccl" in out
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([os.path.abspath(__file__), "-q"]))
