@@ -31,7 +31,6 @@ from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import Axis, ShardError, torch_dtype
 from isoexec.sync.v2 import CanonicalTransfer
-from isoexec.sync.transfer_plan import TransferCapabilities, plan_wire_transfer
 from isoexec.sync.pp_gather import pipeline_gathered_weights
 
 
@@ -161,8 +160,6 @@ def _expert_pipeline_transfer(rank: int, rendezvous: str, checkpoint: str) -> No
         prepared.load(checkpoint)
         port = CanonicalTransfer(prepared)
         full = load_file(checkpoint, device="cpu")
-        fallback = plan_wire_transfer(4, 4, TransferCapabilities(True, True))
-        assert fallback.layout == "full"
         destination = trivial_placement(side="engine")
         for update in (0, 1):
             if update:
@@ -318,13 +315,6 @@ def test_expert_exchange_uses_declared_identity_at_arbitrary_paths(tmp_path: Pat
                        specs={name: spec for name, spec in specs.items() if spec.ep_local},
                        bindings=tuple(binding for binding in prepared.bindings if binding.local_name in held_names))
     port = CanonicalTransfer(prepared)
-    fallback = plan_wire_transfer(2, 1, TransferCapabilities(True, True))
-    assert fallback.strategy == "logical_full_fallback" and fallback.layout == "full"
-    assert "expert-shard routing" in fallback.reason
-    with pytest.raises(ValueError, match="uniform collective schedule"):
-        plan_wire_transfer(2, 1, TransferCapabilities(True, False))
-    with pytest.raises(ValueError, match="uniform collective schedule"):
-        plan_wire_transfer(1, 1, TransferCapabilities(False, False))
     transfer = port.transfer_plan(dst=trivial_placement(side="engine"))
     assert all(entry.action == "gather_expert_axis" for entry in transfer.tensors
                if entry.source.expert_id is not None)

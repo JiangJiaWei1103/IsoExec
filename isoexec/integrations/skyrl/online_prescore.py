@@ -64,7 +64,7 @@ def _row_identities(batch) -> tuple[RowIdentity, ...]:
 def _plan(training_input) -> PrescorePlan:
     step = training_input.metadata.get("global_step")
     if type(step) is not int or step < 1:
-        raise Refusal("prescore.coverage: synchronous applied weight version/global_step must be a positive integer")
+        raise Refusal("prescore.coverage: global_step must be a positive integer")
     full_rows = training_input["rollout_full_logprobs"]
     if full_rows.ndim != 3 or full_rows.shape[2] < 1:
         raise Refusal("prescore.coverage: expected [batch,response,vocab] rollout rows")

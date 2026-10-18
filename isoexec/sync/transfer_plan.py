@@ -12,38 +12,6 @@ from isoexec.schema import Placement
 
 
 @dataclass(frozen=True)
-class TransferCapabilities:
-    matched_shard_stream: bool
-    uniform_collective_stream: bool
-    expert_shard_routing: bool = False
-
-
-@dataclass(frozen=True)
-class WireTransferPlan:
-    strategy: Literal["matched_shards", "logical_full_fallback"]
-    reason: str
-
-    @property
-    def layout(self) -> Literal["local", "full"]:
-        """Existing wire codec spelling, separate from the planning contract."""
-        return "local" if self.strategy == "matched_shards" else "full"
-
-
-def plan_wire_transfer(source_ep: int, destination_ep: int, capabilities: TransferCapabilities) -> WireTransferPlan:
-    if (source_ep > 1 or destination_ep > 1) and not capabilities.expert_shard_routing:
-        if not capabilities.uniform_collective_stream:
-            raise ValueError("Expert full-stream fallback requires a qualified uniform collective schedule")
-        return WireTransferPlan(
-            "logical_full_fallback", "Native transport has no qualified expert-shard routing schedule"
-        )
-    if not capabilities.matched_shard_stream:
-        if not capabilities.uniform_collective_stream:
-            raise ValueError("Full-stream fallback requires a qualified uniform collective schedule")
-        return WireTransferPlan("logical_full_fallback", "Native transport requires a uniform logical tensor stream")
-    return WireTransferPlan("matched_shards", "Native transport admits matched destination shards")
-
-
-@dataclass(frozen=True)
 class TensorTransfer:
     emission: PlacementEmissionPlan
     source: LocalSpec
@@ -103,9 +71,6 @@ def tensor_transfer_plan(
 
 
 __all__ = [
-    "TransferCapabilities",
-    "WireTransferPlan",
-    "plan_wire_transfer",
     "TensorTransfer",
     "TransferPlan",
     "tensor_transfer_plan",

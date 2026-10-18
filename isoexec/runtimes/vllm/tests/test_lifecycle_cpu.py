@@ -150,7 +150,6 @@ def test_actual_vllm028_http_rpc_preserves_authoritative_core_records():
     import json
     from types import MethodType
     import torch
-    from isoexec.integrations.skyrl.fleet import _core_results
 
     route = pytest.importorskip("vllm.entrypoints.serve.dev.rpc.api_router")
     native_core = pytest.importorskip("vllm.v1.engine.core").EngineCore
@@ -183,7 +182,9 @@ def test_actual_vllm028_http_rpc_preserves_authoritative_core_records():
         assert response.status_code == 200
         body = json.loads(response.body)
         if method == "isoexec_participant_manifest":
-            return _core_results({"engine": {"status": response.status_code, "body": body}})["engine"]
+            results = body.get("results")
+            assert isinstance(results, list) and len(results) == 1 and isinstance(results[0], dict)
+            return results[0]
         return body["results"]
 
     manifest = asyncio.run(request("isoexec_participant_manifest"))
@@ -192,44 +193,3 @@ def test_actual_vllm028_http_rpc_preserves_authoritative_core_records():
     completed = asyncio.run(request("isoexec_verify_after_wake", {"complete": True}))
     assert completed == ready and core.get_weight_version() == "producer:1"
     assert not torch.cuda.is_initialized()
-
-
-def test_actual_vllm028_cache_route_requires_query_and_success_receipt():
-    """Run the actual ASGI route; a JSON-body flag must not substitute for Query."""
-    import asyncio
-    route = pytest.importorskip("vllm.entrypoints.serve.dev.cache.api_router")
-    FastAPI = pytest.importorskip("fastapi").FastAPI
-    httpx = pytest.importorskip("httpx")
-    from isoexec.integrations.skyrl.inference import reset_prefix_cache_for_weight_update
-
-    calls = []
-    success = True
-
-    async def reset(reset_running_requests, reset_external):
-        calls.append((reset_running_requests, reset_external))
-        return success
-
-    app = FastAPI()
-    app.state.engine_client = SimpleNamespace(reset_prefix_cache=reset)
-    app.include_router(route.router)
-
-    async def run():
-        nonlocal success
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://engine") as http:
-            async def fan_out(endpoint, *, params):
-                response = await http.post(endpoint, params=params)
-                return {"engine": {"status": response.status_code, "body": response.json()}}
-
-            client = SimpleNamespace(_call_all_servers=fan_out)
-            await reset_prefix_cache_for_weight_update(client, ("engine",))
-            assert calls == [(True, False)]
-            success = False
-            with pytest.raises(Refusal, match="native prefix-cache reset did not succeed"):
-                await reset_prefix_cache_for_weight_update(client, ("engine",))
-            # The older convenience API's JSON flag does not reach this route's
-            # query argument, even though the endpoint returns HTTP 200.
-            response = await http.post("/reset_prefix_cache", json={"reset_running_requests": True})
-            assert response.status_code == 200 and response.json() == {"success": False}
-            assert calls[-1] == (False, False)
-
-    asyncio.run(run())

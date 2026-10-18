@@ -8,7 +8,7 @@ or model schema is reconstructed here.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from importlib import import_module
 from typing import Any, TYPE_CHECKING
@@ -19,7 +19,7 @@ from torch import nn
 from isoexec.model.binding import bind_stateful_op
 from isoexec.model.contract import ModelContract
 from isoexec.model.v2.metadata import ModelMetadata
-from isoexec.model.v2.prepare import LocalStoragePreparation, PreparedStage
+from isoexec.model.v2.prepare import PreparedStage
 from isoexec.checks import Refusal
 from isoexec.nn.head import LMHead
 from isoexec.runtimes.engine_ops import (
@@ -34,9 +34,7 @@ from .preinstance import PreInstanceFacts, preinstance_facts
 
 if TYPE_CHECKING:
     from isoexec.model.v2.source import ModelSource
-    from isoexec.model.v2.sync_state import StageSynchronization, UpdateAuthority
     from isoexec.schema import Placement
-    from isoexec.sync.v2_receiver import V2WeightUpdate
 
 def _native(module: str) -> Any:
     return import_module(module)
@@ -500,10 +498,6 @@ class V2VLLMWrapper(nn.Module):
         self.load_report = self.runtime.prepared.receipt
         self._engagement_checked = False
         self._checked_without_logprobs = False
-        self._weight_session: V2WeightUpdate | None = None
-        self._weight_authority: UpdateAuthority | None = None
-        self._weight_context: AbstractContextManager[LocalStoragePreparation] | None = None
-        self._native_update_prepared = False
         self._prepared_stage_update: _PreparedStageWeightUpdate | None = None
         self._prepared_stage_update_failed = False
         try:
@@ -528,9 +522,6 @@ class V2VLLMWrapper(nn.Module):
                               score_temperature=temperature)
                 install_temperature(self, temperature)
                 install_engagement()
-            self._native_pointer_layout = self._pointer_layout()
-            self._native_pointer_owners = tuple(self.runtime.prepared.module.parameters()) + tuple(self.runtime.prepared.module.buffers())
-            self._native_pointer_storages = tuple(value.untyped_storage() for value in self._native_pointer_owners)
         except BaseException:
             self.resources.close()
             raise
@@ -557,19 +548,6 @@ class V2VLLMWrapper(nn.Module):
     @property
     def engagement_source(self):
         return self.stage
-
-    def _synchronization(self) -> StageSynchronization:
-        """Native update RPCs require an identity-bound synchronization owner."""
-        from isoexec.model.v2.sync_state import StageSynchronization
-
-        binding = getattr(self.runtime.prepared, "synchronization", None)
-        if not isinstance(binding, StageSynchronization):
-            raise Refusal("weight_sync: V2 native host has no identity-bound synchronization controller")
-        return binding
-
-    @property
-    def weight_sync_identity(self) -> str:
-        return self._synchronization().identity
 
     def _require_resources_and_sync_ready(self) -> None:
         if self.resources.closed:
@@ -604,19 +582,6 @@ class V2VLLMWrapper(nn.Module):
             # For supported configs, build execution-scoped grant and enable admission fast paths.
             with self.runtime.admitted_execution():
                 yield
-
-    def _pointer_layout(self) -> tuple[tuple[Any, ...], ...]:
-        module = self.runtime.prepared.module
-        return tuple((kind, name, id(value), value.data_ptr(), tuple(value.shape), value.dtype,
-                      value.device, tuple(value.stride()))
-                     for kind, values in (("parameter", module.named_parameters(remove_duplicate=False)),
-                                          ("buffer", module.named_buffers(remove_duplicate=False)))
-                     for name, value in values)
-
-    def _require_native_pointer_layout(self) -> None:
-        if self._pointer_layout() != self._native_pointer_layout:
-            raise Refusal("weight_sync.destination: this owner's tensor pointers or layouts changed; "
-                          "retire its native CUDA graphs and rebuild before any weight copy")
 
     def start_weight_update(self) -> None:
         """Start an unquantized BF16 update from full tensors."""
@@ -663,114 +628,6 @@ class V2VLLMWrapper(nn.Module):
         if update is None:
             raise Refusal("weight_sync.session: weight update is not active")
         return update
-
-    def _start_weight_update(self) -> None:
-        """Quiescence is native-owned; revoke this owner before reading a header."""
-        from isoexec.model.v2.sync_state import SyncPhase
-
-        if self.resources.closed:
-            raise BindingError("vLLM V2 native resources have been closed")
-        binding = self._synchronization()
-        if self._native_update_prepared:
-            if binding.phase is not SyncPhase.UPDATING or self._weight_authority is not None:
-                raise BindingError("V2 prepared native update no longer has an unused pending owner")
-            self._native_update_prepared = False
-            return  # The transport joins the pre-sleep owner exactly once.
-        try:
-            self._require_native_pointer_layout()
-            if binding.phase is SyncPhase.READY:
-                self.require_execution_ready()
-            binding.begin_pending()
-        except BaseException as exc:
-            binding.fail(str(exc))
-            raise
-        self._weight_session = None
-        self._weight_authority = None
-
-    def _prepare_weight_update(self) -> None:
-        """Gate native/direct execution before sleep discards any allocations."""
-        if self._native_update_prepared:
-            raise BindingError("V2 native update is already prepared")
-        self._start_weight_update()
-        self._native_update_prepared = True
-
-    def _begin_weight_update(self, *, version: str, source_identity: object,
-                             layout: str, destination: object) -> V2WeightUpdate:
-        from isoexec.sync.v2_receiver import V2WeightUpdate
-
-        if not isinstance(source_identity, str) or not source_identity:
-            raise Refusal("weight_sync.identity: V2 update requires a canonical source_identity")
-        binding = self._synchronization()
-        authority = binding.begin_update(version, source_identity)
-        self._require_native_pointer_layout()
-        self._weight_authority = authority
-        context = self.runtime.distributed_update(authority)
-        try:
-            context.__enter__()
-            self._weight_context = context
-            self._weight_session = V2WeightUpdate(self.runtime.prepared, version=version,
-                                                 source_identity=source_identity, layout=layout,
-                                                 destination=destination)
-        except BaseException as exc:
-            self._fail_weight_update(str(exc))
-            raise
-        return self._weight_session
-
-    def _finish_weight_update(self, expected_digest: str) -> dict[str, Any]:
-        if self._weight_session is None or self._weight_authority is None or self._weight_context is None:
-            raise Refusal("weight_sync.session: V2 update has not started")
-        try:
-            receipt = self._weight_session.finish(expected_digest)
-            context, self._weight_context = self._weight_context, None
-            context.__exit__(None, None, None)
-            self._require_native_pointer_layout()
-            self._weight_session.check_applied_storage()
-            receipt = self._weight_session.receipt()
-            self._synchronization().mark_applied(self._weight_authority, receipt)
-            return receipt
-        except BaseException as exc:
-            self._fail_weight_update(str(exc))
-            raise
-
-    def _verify_after_wake(self) -> dict[str, Any]:
-        from isoexec import api
-
-        binding = self._synchronization()
-        if self._weight_session is None:
-            # Initial complete checkpoint construction has no trainer receipt.
-            self.require_execution_ready()
-            return {"model_api_version": 2, "phase": "READY", "audited": False,
-                    "reason": "initial checkpoint, no trainer weight update yet"}
-        try:
-            receipt = self._weight_session.verify_after_wake()
-            self._require_native_pointer_layout()
-            from isoexec.model.v2.sync_state import SyncPhase
-
-            if binding.phase is SyncPhase.READY:
-                self.require_execution_ready()
-                return binding.verify_after_wake(receipt)
-            verified = binding.verify_after_wake(receipt)
-
-            def publish() -> None:
-                api.record_weights(self, digest=verified["applied_sha256"], version=verified["weight_version"])
-
-            completed = binding.complete(verified["weight_version"], publish=publish)
-            self.require_execution_ready()
-            return completed
-        except BaseException as exc:
-            self._fail_weight_update(str(exc))
-            raise
-
-    def _fail_weight_update(self, reason: str) -> None:
-        """A failed partial update stays blocked; this does not restore old bytes."""
-        self._native_update_prepared = False
-        context, self._weight_context = self._weight_context, None
-        try:
-            if context is not None:
-                error = Refusal(reason)
-                context.__exit__(type(error), error, error.__traceback__)
-        finally:
-            self._synchronization().fail(reason)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Satisfy the native base protocol using an unambiguous held embedding."""
@@ -903,8 +760,6 @@ class V2VLLMWrapper(nn.Module):
         return self.runtime.compute_logits(hidden_states)
 
     def close(self) -> None:
-        if self._weight_context is not None:
-            self._fail_weight_update("native owner closed during a weight update")
         self.runtime.invalidate()
         self.resources.close()
 

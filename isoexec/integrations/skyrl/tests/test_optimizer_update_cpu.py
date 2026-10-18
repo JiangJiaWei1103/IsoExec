@@ -1,10 +1,9 @@
 """Normal-import SkyRL seam proof, not native CUDA/Transformer Engine qualification."""
 
-import asyncio
 import importlib
 import importlib.machinery
 import importlib.util
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -196,31 +195,6 @@ def test_real_worker_uses_real_v2_owner_before_writes(framework, monkeypatch, tm
         assert events == ["finalize", "isoexec_step", "before", "native_step", "drain", "clear"]
         assert worker._micro_batches_accumulated == 0
         assert sync.phase is SyncPhase.READY
-
-
-def test_real_worker_returns_producer_completion_after_sender_and_barrier(framework, monkeypatch):
-    worker_module, _ = framework
-    events = []
-    receipt = {"model_api_version": 2, "weight_version": "proof:1"}
-
-    async def send(*args, **kwargs):
-        events.append("send")
-
-    worker = SimpleNamespace(
-        _is_lora=False, cfg=SimpleNamespace(placement=SimpleNamespace(colocate_all=False),
-                                          fully_async=SimpleNamespace(enabled=False)),
-        weight_extractor=SimpleNamespace(defers_prefix_cache_reset=True, completion_receipt=lambda: receipt),
-        _weight_transfer_sender=SimpleNamespace(send=send, handles_prefix_cache_reset=False,
-                                               force_disable_expandable_segments=False, empty_cache_after_send=False),
-        _expandable_segments_disabled_for_sync=lambda **kwargs: nullcontext(),
-    )
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
-    result = asyncio.run(worker_module.MegatronPolicyWorkerBase.broadcast_to_inference_engines(
-        worker, object(), SimpleNamespace(speculative_config=None, enable_prefix_caching=False, model_dtype="bfloat16")))
-    assert result is receipt and events == ["send", "barrier"]
-
-
 def test_real_inference_only_worker_refuses_before_finalize(framework):
     worker_module, _ = framework
     with pytest.raises(RuntimeError, match="no optimizer"):

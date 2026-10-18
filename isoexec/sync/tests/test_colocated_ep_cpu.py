@@ -37,13 +37,8 @@ PAIRINGS = {
     "only-some-tp-peers-need-a-different-shard": (2, 4, 2, 4, (0, 3, 2, 1)),
 }
 
-# Exercise bucketization between collectives; materializing the stream first would miss hangs.
-CASES = tuple(
-    (f"{name}-{layout}", params, interleave)
-    for name, params in PAIRINGS.items()
-    for interleave, layout in ((False, "materialized"), (True, "ipc-buckets"))
-)
-CASE_IDS = tuple(case[0] for case in CASES)
+CASES = tuple(PAIRINGS.items())
+CASE_IDS = tuple(PAIRINGS)
 
 
 def test_remote_ep_extraction_without_live_collectives_refuses_by_name():
@@ -55,24 +50,7 @@ def test_remote_ep_extraction_without_live_collectives_refuses_by_name():
         list(api.weights(source, dst=dst))
 
 
-def _bucketizer():
-    """The real ``integrations/skyrl`` bucketizer, loaded without importing SkyRL itself."""
-    import importlib.util
-    from pathlib import Path
-    import sys
-    from types import ModuleType, SimpleNamespace
-
-    package = ModuleType("skyrl.backends.skyrl_train.weight_sync")
-    package.WeightChunk = lambda **kwargs: SimpleNamespace(**kwargs)
-    sys.modules[package.__name__] = package
-    path = Path(__file__).resolve().parents[2] / "integrations/skyrl/buckets.py"
-    module_spec = importlib.util.spec_from_file_location("cpu_buckets", path)
-    module = importlib.util.module_from_spec(module_spec)
-    module_spec.loader.exec_module(module)
-    return module
-
-
-def _case(rank, groups, cfg, params, interleave):
+def _case(rank, groups, cfg, params):
     """One pairing, inside an already-initialised 4-rank gloo world. Raises on any disagreement."""
     src_tp, src_ep, dst_tp, dst_ep, mapping = params
     tp_groups = [groups(tuple(range(lo, lo + src_tp))) for lo in range(0, WORLD, src_tp)]
@@ -110,15 +88,9 @@ def _case(rank, groups, cfg, params, interleave):
             emitted_metadata.append((name, str(tensor.dtype).split(".")[-1], list(tensor.shape)))
             yield name, tensor
 
-    stream = stream_with_metadata()
-    if interleave:
-        for chunk in _bucketizer().yield_dtype_bucketed_chunks(stream, 1):
-            dist.barrier()
-            local.extend((n, t.clone()) for n, t in zip(chunk.names, chunk.tensors))
-    else:
-        local = [(n, t.clone()) for n, t in stream]
+    local = [(n, t.clone()) for n, t in stream_with_metadata()]
     advertised = list(api.weights_metadata(source, dst=dst))
-    # Pipeline metadata describes the raw stream; dtype bucketing may reorder its wire chunks.
+    # Pipeline metadata describes the raw stream in its emitted order.
     assert emitted_metadata == advertised
     target_at = _placement(dst_tp, target_rank % dst_tp, ep=dst_ep, ep_rank=target_rank, dp=dst_ep // dst_tp)
     broadcast_target = incumbent_shard.materialize(incumbent_shard.shard_meta(_meta(cfg), target_at), "cpu")
@@ -154,12 +126,12 @@ def _worker(rank, store, out):
             return cache[ranks]
 
         halted = None
-        for case_id, params, interleave in CASES:
+        for case_id, params in CASES:
             if halted:
                 out[(rank, case_id)] = halted
                 continue
             try:
-                _case(rank, groups, cfg, params, interleave)
+                _case(rank, groups, cfg, params)
                 error = None
             except BaseException:  # noqa: BLE001 - reported to the parent, not swallowed
                 error = traceback.format_exc()

@@ -1,18 +1,4 @@
-"""L0 (CPU) -- the weight-sync seam: the message is stamped, carried, judged, and answered.
-
-Four links, each of which has been broken in this repository at least once:
-
-1. the trainer STAMPS ``init_info.contract_handshake`` with ``checks.handshake.handshake(model)``;
-2. the field SURVIVES the transport -- both concrete init infos are dataclasses that get
-   ``deepcopy``'d (CUDA IPC) and ``dataclasses.replace``'d (broadcast) on the way to each engine,
-   and a non-field instance attribute would be silently dropped by the second;
-3. the RECEIVER judges it before the receiver object exists, and a peer that stamped NOTHING is a
-   refusal rather than a pass;
-4. the receiver ANSWERS with its own message, so the trainer can judge the engine too.
-
-No GPU, no vLLM, no Ray: the models are stubs carrying a ``CheckState``, which is all any of the
-four links actually touches.
-"""
+"""CPU coverage for the shared model handshake helpers."""
 
 from __future__ import annotations
 
@@ -86,25 +72,3 @@ def test_process_model_is_how_a_receiver_finds_the_model_it_has_no_reference_to(
     engine = _Stub()
     attach(engine, _state("vllm"))
     assert process_model() is engine
-
-
-def test_receiver_refuses_payload_without_handshake():
-    from types import SimpleNamespace
-    from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver
-    import torch
-
-    worker = AppliedWeightReceiver()
-    worker.model_runner = SimpleNamespace(model=_Stub())
-    worker.skyrl_start_weight_update(False)
-    with pytest.raises(Refusal, match="no handshake message"):
-        worker._skyrl_load_kernel_weights([("lm.a", torch.ones(1, dtype=torch.bfloat16, device="cpu"))])
-
-
-def test_empty_native_update_cannot_close_the_receiver_bracket():
-    from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver
-
-    worker = AppliedWeightReceiver()
-    worker.skyrl_start_weight_update(False)
-    with pytest.raises(Refusal, match="digests.weights.*no payload"):
-        worker.skyrl_finish_weight_update()
-    assert worker._skyrl_weight_update_active

@@ -173,12 +173,6 @@ TOPOLOGY: tuple[TopologyAxisFact, ...] = (
 
 STATES: tuple[StateFact, ...] = (
     StateFact(
-        state_id="engine_prefix_cache",
-        invalidated_by=("weight_sync",),
-        replay_safe=True,
-        ref="lifecycle/ordering.py::check_prefix_cache_flush_on_sync",
-    ),
-    StateFact(
         state_id="gdn_recurrent_state",
         invalidated_by=("weight_sync", "sleep_wake"),
         replay_safe=True,

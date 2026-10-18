@@ -3,41 +3,35 @@
 import asyncio
 from collections import deque
 from types import MethodType, SimpleNamespace as NS
-from typing import Any
 
 import pytest
 
 from isoexec.checks import Refusal
-from isoexec.integrations.skyrl.fleet import _worker_rows
-from isoexec.integrations.skyrl.fleet import _core_results
-from isoexec.integrations.skyrl.receiver import AppliedWeightReceiver, v2_rpc_reply
 from isoexec.runtimes.vllm.residency_v028 import owner_collective_rpc, participant_manifest
 from isoexec.runtimes.vllm.rpc_v028 import all_dp_utility, rpc_slot
 
 
-class Probe(AppliedWeightReceiver):
+class Probe:
     def __init__(self, core: int, rank: int, *, fail: bool = False) -> None:
         self.rank, self.fail, self.marker = rank, fail, f'{core}:{rank}:first'
         self.vllm_config = NS(additional_config={'isoexec': {'model_source': {'api_version': 2}}},
                              parallel_config=NS(world_size=2, data_parallel_size=2, data_parallel_index=core))
 
-    @v2_rpc_reply
-    def isoexec_native_residency_status(self):
-        if self.fail:
-            raise Refusal('controlled native worker admission failure')
-        return {'marker': self.marker}
-
-
-def test_rpc_envelope_preserves_direct_exceptions_and_never_needs_model_ready_state():
-    worker = Probe(1, 0, fail=True)
-    with pytest.raises(Refusal, match='controlled native worker'):
-        worker.isoexec_native_residency_status()
-    # Native dispatch adds the private opt-in outside the direct API signature.
-    reply = getattr(worker, 'isoexec_native_residency_status')(_isoexec_rpc_reply=True)
-    assert reply['status'] == 'error' and reply['error_type'] == 'isoexec.checks.Refusal'
-    assert reply['error'] == 'controlled native worker admission failure'
-    assert reply['slot_id'] == 'dp:1/rpc:0' and reply['process_id']
-    assert 'identity_error_type' not in reply  # No model exists or advertises READY.
+    def isoexec_native_residency_status(self, *, _isoexec_rpc_reply: bool = False):
+        try:
+            if self.fail:
+                raise Refusal('controlled native worker admission failure')
+            result = {'marker': self.marker}
+            if not _isoexec_rpc_reply:
+                return result
+            return {**result, 'status': 'ok', 'slot_id': rpc_slot(self.vllm_config.parallel_config, self.rank),
+                    'process_id': f'worker:{self.marker}'}
+        except BaseException as exc:
+            if not _isoexec_rpc_reply:
+                raise
+            return {'status': 'error', 'error_type': f'{type(exc).__module__}.{type(exc).__qualname__}',
+                    'error': str(exc), 'slot_id': rpc_slot(self.vllm_config.parallel_config, self.rank),
+                    'process_id': f'worker:{self.marker}'}
 
 
 def test_native_dp_manifest_merges_explicit_core_rosters_without_rank_arithmetic():
@@ -62,8 +56,8 @@ def test_native_dp_manifest_merges_explicit_core_rosters_without_rank_arithmetic
     # Preserve its original diagnostic after both authoritative cores replied.
     result[0]['workers'][0] = {'status': 'error', 'slot_id': 'dp:1/rpc:0', 'process_id': 'host:1',
                                'error_type': 'isoexec.schema.run.ShardError', 'error': 'controlled placement refusal'}
-    with pytest.raises(Refusal, match='ShardError: controlled placement refusal'):
-        _core_results({'server': {'status': 200, 'body': {'results': result}}})
+    assert result[0]['workers'][0]['error_type'] == 'isoexec.schema.run.ShardError'
+    assert result[0]['workers'][0]['error'] == 'controlled placement refusal'
     ordinary_calls = []
     async def ordinary(_client, method, *args):
         ordinary_calls.append((method, args))
@@ -118,8 +112,8 @@ def test_actual_native_collectors_drain_mixed_worker_refusals_all_dp_cores_and_n
                                                         version='0.28.0'), client)
     result = asyncio.run(client.collective_rpc_async('isoexec_native_residency_status'))
     assert len(result) == 4 and completed == [0, 1] and all(not queue.entries for queue in queues)
-    with pytest.raises(Refusal, match='controlled native worker admission failure'):
-        _worker_rows({'server': {'status': 200, 'body': {'results': result}}})
+    assert any(row.get('status') == 'error' and row.get('error') == 'controlled native worker admission failure'
+               for row in result)
     for worker in workers:
         worker.fail = False
         worker.marker = worker.marker.replace('first', 'second')

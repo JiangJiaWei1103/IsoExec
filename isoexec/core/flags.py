@@ -1073,24 +1073,6 @@ FLAGS: List[Flag] = [
         "side only: no device op changes.",
     ),
     Flag(
-        "ISOEXEC_LIFECYCLE_ASSERTS",
-        "1",
-        ("both",),
-        "lifecycle ordering invariant checks ([ISOEXEC-LIFECYCLE] INVARIANT VIOLATED)",
-        DIAGNOSTIC,
-        (TRAIN, ENGINE),
-        notes="An invariant check that is on in one runtime and off in the other is worse than off in both, so it is "
-        "forwarded on both channels. NOT WIRED IN THIS PACKAGE: `lifecycle/ordering.py` states four weight-sync "
-        "ordering invariants, and all four observe seams the FRAMEWORK owns, not IsoExec -- "
-        "`worker_dispatch.save_weights_for_sampler` (reapply after the final wake), `vllm_engine.sleep` (a "
-        "kv_cache-scoped sleep must not also offload 'weights'), `vllm_worker.load_weights` (synchronize + "
-        "ipc_collect before the RPC returns) and `megatron_worker.broadcast_to_inference_engines` (flush the "
-        "prefix cache). The extraction from SkyRL-IsoExec brought the checks and left their call sites behind, so "
-        "this flag currently gates nothing: it is read only by `ordering.lifecycle_asserts_enabled`, which nothing "
-        "in-tree calls. The checks are observation-only and fail-soft, so they are kept as the integration "
-        "contract for a framework to call; they are not dead numerics.",
-    ),
-    Flag(
         "ISOEXEC_AUTOFUSE_FAST_CFG",
         "0",
         ("both",),
