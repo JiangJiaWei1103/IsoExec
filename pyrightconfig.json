@@ -165,6 +165,5 @@
     "../.cache/trace-deps/megatron-core-b3393bbb",
     "test_examples/model_v2/typecheck_env/deps",
     "../.cache/trace-deps/megatron-bridge-8e5f0e13/src",
-    "test_examples/model_v2/typecheck_env/vllm-v0.28.0"
   ]
 }
