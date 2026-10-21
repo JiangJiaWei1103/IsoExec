@@ -216,9 +216,6 @@ def register_plugin() -> None:
     from isoexec.runtimes.vllm.v2 import register_v2_classes
 
     register_v2_classes()
-    from isoexec.runtimes.vllm.lifecycle import install as install_lifecycle
-
-    install_lifecycle()
     # The `isoexec` load format: `get_model_loader` resolves it worker-side, so the registration has
     # to exist in the worker, not only where the kwargs were built.
     from isoexec.runtimes.vllm.loader import install_loader

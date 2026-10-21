@@ -633,14 +633,7 @@ def test_the_live_expert_parallel_placement_is_vllms_ep_group(monkeypatch, capsy
     placement = cls._expert_parallel_placement(host, spec, Axis(1, 0, None))
     assert (placement.ep.size, placement.ep.rank, placement.dp.size, placement.dp.rank) == (2, 1, 2, 1)
     assert placement.tp.size == 1 and placement.etp.size == 1 and placement.ep.group is not None
-    assert placement.dp.group is not None  # Destination census validates the actual native DP group.
-    from isoexec.runtimes.vllm.participants import worker_identity
-    worker = SimpleNamespace(rank=0, distributed_init_method="tcp://fixture:1",
-                             vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(
-                                 world_size=1, nnodes=1, data_parallel_size=2, data_parallel_index=1,
-                                 data_parallel_master_ip="fixture", data_parallel_master_port=1,
-                                 enable_elastic_ep=False, distributed_executor_backend="mp")))
-    assert worker_identity(worker, placement)["participant"]["dp"] == [1, 2]
+    assert placement.dp.group is not None
     line = capsys.readouterr().out
     assert "[ISOEXEC-ENGINE-EP] OWNER" in line and "ep_rank=1 ep=2 dp_rank=1 dp=2" in line and "experts=[2,4) of=4" in line
 

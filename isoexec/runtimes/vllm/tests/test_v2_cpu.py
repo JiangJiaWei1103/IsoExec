@@ -626,7 +626,7 @@ def test_v2_registration_transports_json_source_and_keeps_native_parallelism(tmp
     import sys
     from isoexec.model.v2.source import ModelSource
     from isoexec.runtimes.vllm import registration
-    from isoexec.runtimes.vllm import loader, vllm_patches, lifecycle
+    from isoexec.runtimes.vllm import loader, vllm_patches
     from isoexec.ops import attention
     from isoexec.runtimes.trainer_installs import TRAINER_ENV
     from types import ModuleType
@@ -678,7 +678,6 @@ def test_v2_registration_transports_json_source_and_keeps_native_parallelism(tmp
     monkeypatch.setitem(sys.modules, backend.__name__, backend)
     monkeypatch.setattr(attention, "varlen_backend", backend, raising=False)
     installations = []
-    monkeypatch.setattr(lifecycle, "install", lambda: installations.append("lifecycle"))
     monkeypatch.setattr(loader, "install_loader", lambda: installations.append("loader"))
     for patch_name in ("patch_vllm_sampler_logprobs_rowinv", "patch_vllm_sampler_temperature", "patch_vllm_cumem_sleep"):
         monkeypatch.setattr(vllm_patches, patch_name, lambda name=patch_name: installations.append(name))
