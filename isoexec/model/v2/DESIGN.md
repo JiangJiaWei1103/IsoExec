@@ -710,7 +710,7 @@ Each `BoundaryValue` records its name, source and available metadata:
 | `source="root"` | Original model argument that the runtime adapter must bind locally |
 | `source="activation"` | Computed value carried from the preceding pipeline boundary |
 | `kind` | Tensor, scalar, context, or explicitly unknown metadata |
-| `shape`, `stride`, `dtype`, `device` | Logical captured tensor metadata; symbolic dimensions are described as expressions |
+| `shape`, `dtype`, `device` | Logical captured tensor metadata; symbolic dimensions are described as expressions |
 
 Non-final stages return a tuple matching `stage.plan.outputs`; the final full
 stage returns the original logits Tensor. Carry every value live across a cut,
@@ -773,8 +773,8 @@ implement vLLM row selection, local vocabulary geometry or native state binding.
 ### Ownership metadata
 
 `PipelinePlan` retains the global `Inventory` and `ModelContract`. Each StagePlan
-records its logical layers, operation names, local module paths, input/output
-schemas, tensor bindings and projected state contract.
+records its logical layers, local module paths, input/output schemas, tensor
+bindings and projected state contract.
 
 - `TensorBinding.local_name -> canonical_name` preserves global identity. A final
   `head.weight` can map to a first-stage `lexicon.weight` even when the canonical
@@ -782,14 +782,14 @@ schemas, tensor bindings and projected state contract.
 - `tensor_stages` records consumer stages, not a new gradient owner. Global tensors
   without executable consumers remain present with an empty consumer tuple;
   later loading/placement must handle their ownership explicitly.
-- `canonical_ownership` records the authored logical owner independently of PP.
-  Separate `emission_plans` assign consumers, per-stage aliases and a physical
-  emitter. A unique held declared tie owner takes precedence; otherwise
-  `first_consumer` chooses the emitter only for implicit sharing. A named
-  explicit TieDecl owner must be held by exactly one consumer stage; missing
-  or ambiguous owners raise an actionable error rather than changing policy.
-  Every stage retains both manifests,
-  including nonconsumer ranks needed by the native synchronization schedule.
+- `PipelinePlan.canonical_ownership` records the authored logical owner
+  independently of PP. Separate `emission_plans` assign consumers, per-stage
+  aliases and a physical emitter. A unique held declared tie owner takes
+  precedence; otherwise `first_consumer` chooses the emitter only for implicit
+  sharing. A named explicit TieDecl owner must be held by exactly one consumer
+  stage; missing or ambiguous owners raise an actionable error rather than changing policy.
+  Every stage retains the emission plans, including nonconsumer ranks needed by
+  the native synchronization schedule.
   `tensor_ownership` remains a compatibility view of physical emission plans.
 - `state_stages` derives ownership from the captured stateful invocation node.
   Opaque DecoderBlock children retain their original state IDs and paths.
@@ -1791,16 +1791,16 @@ definitions are required. V1 EngineSurface and the other runtime routes remain.
 
 ### Canonical ownership
 
-Every StagePlan carries the same immutable `CanonicalTensorOwnership` records,
-derived from the unpartitioned Inventory. The authored canonical name or declared
-tie owner is the logical owner; changing PP never changes that identity.
-Separate `PlacementEmissionPlan` records assign the consumer stages, local aliases
-and one physical emitter for this partition. A held declared tie owner wins;
-named explicit owners must identify exactly one held consumer, otherwise
-partitioning fails. Implicit sharing may use `first_consumer` for the emitter
-only. Nonconsumer stages retain
-the plans so native collectives follow the same schedule. Inactive checkpoint-only
-tensors retain logical identity without a fabricated physical emitter.
+`PipelinePlan` carries immutable `CanonicalTensorOwnership` records derived from
+the unpartitioned Inventory. The authored canonical name or declared tie owner is
+the logical owner; changing PP never changes that identity. Every StagePlan
+carries the same `PlacementEmissionPlan` records assigning the consumer stages,
+local aliases and one physical emitter for this partition. A held declared tie
+owner wins; named explicit owners must identify exactly one held consumer,
+otherwise partitioning fails. Implicit sharing may use `first_consumer` for the
+emitter only. Nonconsumer stages retain the emission plans so native collectives
+follow the same schedule. Inactive checkpoint-only tensors retain logical
+identity in the global inventory without a fabricated physical emitter.
 
 Name emission and byte transfer have separate structural host protocols.
 `CanonicalTransfer` preserves the host through framework wrappers, reuses

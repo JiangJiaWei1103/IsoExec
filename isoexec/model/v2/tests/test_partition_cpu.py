@@ -224,8 +224,9 @@ def test_stage_state_contract_uses_original_paths_and_invocation_owners():
         assert len(plan.contract.state_refs) == len(plan.contract.state_decls) == 1
         ref, decl = plan.contract.state_refs[0], plan.contract.state_decls[0]
         assert ref.module_path == ref.state_id == decl.state_id == state_paths[index]
-        assert result.stages[index].get_submodule(ref.module_path) is model.get_submodule(ref.module_path)
-        assert captured.state_nodes[ref.module_path] in plan.nodes
+        stage = result.stages[index]
+        assert stage.get_submodule(ref.module_path) is model.get_submodule(ref.module_path)
+        assert captured.state_nodes[ref.module_path] in {node.name for node in stage.graph.nodes}
         assert ref.module_path in plan.contract.op_facts
         assert all(value.name != ref.state_id for value in plan.outputs)
 

@@ -28,7 +28,6 @@ class BoundaryValue:
     kind: Literal["tensor", "scalar", "context", "unknown"]
     shape: tuple[int | str, ...] | None = None
     dtype: torch.dtype | None = None
-    stride: tuple[int | str, ...] | None = None
     device: torch.device | None = None
     recipe: ScalarRecipe | None = field(default=None, repr=False, compare=False)
 
@@ -45,7 +44,6 @@ class TensorBinding:
 class StagePlan:
     index: int
     layers: tuple[int, ...]
-    nodes: tuple[str, ...]
     inputs: tuple[BoundaryValue, ...]
     outputs: tuple[BoundaryValue, ...]
     tensors: tuple[TensorBinding, ...]
@@ -53,8 +51,6 @@ class StagePlan:
     module_paths: tuple[str, ...]
     # Consumer facts only: this does not choose a gradient or emission owner.
     cross_stage_parameters: tuple[tuple[str, tuple[int, ...]], ...] = ()
-    # Global facts are carried on every stage, including nonconsumer PP ranks.
-    canonical_ownership: tuple[CanonicalTensorOwnership, ...] = ()
     emission_plans: tuple[PlacementEmissionPlan, ...] = ()
     # TP-only gradient uses are global facts so PP cannot hide a conflicting use.
     tp_gradient_contributions: tuple[GradientContribution, ...] = ()
@@ -223,16 +219,26 @@ def _value(node: fx.Node, sources: Mapping[Any, ValueSource]) -> BoundaryValue:
     source: Literal["root", "activation"] = "root" if node.op == "placeholder" else "activation"
     value = node.meta.get("val")
     if isinstance(value, torch.Tensor):
-        return BoundaryValue(node.name, source, "tensor", tuple(_dim(dim) for dim in value.shape), value.dtype,
-                             tuple(_dim(dim) for dim in value.stride()), value.device)
+        return BoundaryValue(
+            name=node.name,
+            source=source,
+            kind="tensor",
+            shape=tuple(_dim(dim) for dim in value.shape),
+            dtype=value.dtype,
+            device=value.device,
+        )
     if isinstance(value, (int, float, bool, torch.SymInt, torch.SymFloat, torch.SymBool)):
-        return BoundaryValue(node.name, source, "scalar",
-                             recipe=None if source == "root" else scalar_recipe(node, sources))
+        return BoundaryValue(
+            name=node.name,
+            source=source,
+            kind="scalar",
+            recipe=None if source == "root" else scalar_recipe(node, sources),
+        )
     declared = node.meta.get("isoexec_input_type")
     if node.op == "placeholder":
         kind = "scalar" if declared in (int, float, bool, str, type(None)) else "context"
-        return BoundaryValue(node.name, source, kind)
-    return BoundaryValue(node.name, source, "unknown")
+        return BoundaryValue(name=node.name, source=source, kind=kind)
+    return BoundaryValue(name=node.name, source=source, kind="unknown")
 
 
 def _extract(selected: Sequence[fx.Node], inputs: Sequence[fx.Node],
@@ -359,9 +365,15 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
         module_paths = tuple(str(node.target) for node in selected
                              if node.op == "call_module" and not node.meta.get("isoexec_guard"))
         try:
-            stage.plan = StagePlan(index, tuple(range(start, stop)), tuple(node.name for node in selected),
-                                   tuple(_value(node, sources) for node in inputs),
-                                   tuple(_value(node, sources) for node in outgoing), tensors, contracts[index], module_paths)
+            stage.plan = StagePlan(
+                index=index,
+                layers=tuple(range(start, stop)),
+                inputs=tuple(_value(node, sources) for node in inputs),
+                outputs=tuple(_value(node, sources) for node in outgoing),
+                tensors=tensors,
+                contract=contracts[index],
+                module_paths=module_paths,
+            )
         except ValueError as exc:
             raise _error(captured, str(exc), code="PP_BOUNDARY_UNSUPPORTED", location=f"stage[{index}]") from exc
         stages.append(stage)
@@ -384,7 +396,7 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
                                    if name in plan.inventory.tensors and len(consumers) > 1
                                    and stage.plan.index in consumers))
         stage.plan = replace(stage.plan, cross_stage_parameters=cross_stage,
-                             canonical_ownership=logical, emission_plans=emission,
+                             emission_plans=emission,
                              tp_gradient_contributions=tp_gradient_contributions,
                              gradient_live_nodes=gradient_live_nodes,
                              gradient_contract_errors=adjoints.errors)
