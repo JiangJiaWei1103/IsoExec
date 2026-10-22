@@ -59,8 +59,6 @@ class NodePlan:
 class LoweringPlan:
     nodes: tuple[NodePlan, ...]
     extra_roots: tuple[str, ...]
-    sequence_parameters: frozenset[str]
-    gradient_contributions: tuple[GradientContribution, ...]
     head_node: str | None
     scatter_name: str | None
     gather_name: str | None
@@ -81,9 +79,8 @@ def _scalar_as_data(node: fx.Node, seen: set[fx.Node] | None = None) -> bool:
     return False
 
 
-def _gradient_parameters(contributions: list[GradientContribution]) -> frozenset[str]:
+def _validate_gradient_contributions(contributions: list[GradientContribution]) -> None:
     by_parameter: dict[str, dict[bool, list[str]]] = {}
-    partial = set()
     for use in contributions:
         choices = by_parameter.setdefault(use.canonical, {})
         choices.setdefault(use.partial, []).append(f"{use.domain.value}: {use.local_name} at {use.node}")
@@ -94,9 +91,6 @@ def _gradient_parameters(contributions: list[GradientContribution]) -> frozenset
                 f"{use.canonical}: shared parameter has mixed partial and complete gradient paths; uses={choices}. "
                 "Use separate parameters or an existing component with an explicit gradient-ownership contract"
             )
-        if use.partial:
-            partial.add(use.local_name)
-    return frozenset(partial)
 
 
 def _token_dimension(node: fx.Node) -> Any:
@@ -284,9 +278,16 @@ def analyze_stage(prepared: PreparedStage) -> LoweringPlan:
     for name in (scatter_name, gather_name):
         if name is not None and hasattr(original, name):
             raise ShardError(f"{name}: authored path collides with a native movement binding")
-    gradient_parameters = _gradient_parameters(contributions)
+    _validate_gradient_contributions(contributions)
     partial_canonical = {use.canonical for use in contributions if use.partial}
     tp_parameters = frozenset(binding.local_name for binding in prepared.bindings
                               if binding.kind == "parameter" and binding.canonical_name in partial_canonical)
-    return LoweringPlan(tuple(plans), tuple(extra_roots), gradient_parameters if sp else frozenset(), tuple(contributions),
-                        head, scatter_name, gather_name, bool(sp and placement.side == "engine"), tp_parameters)
+    return LoweringPlan(
+        nodes=tuple(plans),
+        extra_roots=tuple(extra_roots),
+        head_node=head,
+        scatter_name=scatter_name,
+        gather_name=gather_name,
+        external_gather=bool(sp and placement.side == "engine"),
+        tp_gradient_parameters=tp_parameters,
+    )

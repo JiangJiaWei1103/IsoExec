@@ -278,7 +278,7 @@ def test_sp_lowering_preserves_global_scalar_metadata_and_refuses_unowned_semant
         with pytest.raises(ShardError, match="token axis 1"):
             analyze_stage(prepared)
     runtime = RuntimeStage(prepared)
-    assert "bias" in runtime.sequence_sharded_parameters
+    assert "bias" in runtime.tp_gradient_parameters
     from isoexec.model.v2.lowering import _MetadataValue
 
     queries = [module for module in runtime.module.modules() if isinstance(module, _MetadataValue)]
@@ -560,13 +560,13 @@ def test_shared_parameters_refuse_mixed_gradient_domains_and_track_broadcast_nor
     # A norm applied to a replicated broadcast vector receives partial gradient
     # from this rank's SP tokens. Replicated input alone does not mean full grad.
     broadcast = RuntimeStage(_sp_stage(tmp_path, GradientDomainModel(broadcast_norm=True)))
-    assert {"bias", "offset_norm.weight"} <= broadcast.sequence_sharded_parameters
+    assert {"bias", "offset_norm.weight"} <= broadcast.tp_gradient_parameters
     shared = RuntimeStage(_sp_stage(tmp_path, GradientDomainModel(broadcast_shared_norm=True)))
-    assert "units.0.norm.weight" in shared.sequence_sharded_parameters
+    assert "units.0.norm.weight" in shared.tp_gradient_parameters
     # Auto-scattering a replicated full-token lookup reconstructs its complete
     # gradient through the existing adjoint; another TP sum would duplicate it.
     complete = RuntimeStage(_sp_stage(tmp_path, GradientDomainModel(full_functional=True)))
-    assert "table" not in complete.sequence_sharded_parameters
+    assert "table" not in complete.tp_gradient_parameters
 
 
 def test_lifted_tensor_operands_retain_metadata_for_static_sp_scatter(tmp_path: Path):
@@ -589,7 +589,7 @@ def test_lifted_tensor_operands_retain_metadata_for_static_sp_scatter(tmp_path: 
     plan = analyze_stage(prepared)
     assert operands <= {name for node in plan.nodes for name in node.scatter_inputs}
     runtime = RuntimeStage(prepared)
-    assert "bias" not in runtime.sequence_sharded_parameters  # Scatter adjoint owns the complete contribution.
+    assert "bias" not in runtime.tp_gradient_parameters  # Scatter adjoint owns the complete contribution.
     movements = [node for node in runtime.module.graph.nodes if node.op == "call_module"
                  and node.target == plan.scatter_name]
     assert operands <= {node.all_input_nodes[0].name for node in movements}

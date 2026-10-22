@@ -124,13 +124,14 @@ def test_tp_declarations_preserve_pure_sharing_and_nondifferentiable_reads(tmp_p
     placement = replace(trivial_placement(), tp=axis, etp=axis, sp=False)
     (prepared,), _ = _stages(tmp_path, mode, placement, 1, AbstractOpTable())
     runtime = RuntimeStage(prepared)
-    assert not runtime.sequence_sharded_parameters
     uses = prepared.module.plan.tp_gradient_contributions
     assert any(use.canonical == "blocks.0.q_norm" and use.partial for use in uses)
     assert all(use.partial for use in uses if use.canonical == "blocks.0.q_norm")
     assert any(use.canonical == "norm.weight" and not use.partial for use in uses)
     assert prepared.preparation.metadata.inventory["blocks.0.q_norm"].shard.reduce == "sum_over_tp"
     assert "blocks.0.q_norm" in runtime.tp_gradient_parameters
+    if mode == "shared_partial":
+        assert "blocks.1.q_norm" in runtime.tp_gradient_parameters
 
 
 @pytest.mark.parametrize("sp", [False, True])
@@ -142,7 +143,6 @@ def test_detached_component_uses_the_resolved_functional_tp_policy(tmp_path: Pat
     # Without SP the bias sees every token. Under SP it sees local tokens and
     # needs SUM, independently of its detached component's old declaration.
     assert ("blocks.0.q_norm" in runtime.tp_gradient_parameters) is sp
-    assert ("blocks.0.q_norm" in runtime.sequence_sharded_parameters) is sp
     assert prepared.preparation.metadata.inventory["blocks.0.q_norm"].shard.reduce == "sum_over_tp"
     uses = prepared.module.plan.tp_gradient_contributions
     assert any(use.canonical == "blocks.0.q_norm" for use in uses)

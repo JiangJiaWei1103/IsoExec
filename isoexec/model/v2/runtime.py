@@ -77,7 +77,6 @@ class RuntimeStage:
 
     prepared: PreparedStage
     module: StageModule = field(init=False)
-    sequence_sharded_parameters: frozenset[str] = field(init=False)
     tp_gradient_parameters: frozenset[str] = field(init=False)
     _snapshot: StorageSnapshot | None = field(default=None, init=False, repr=False)
     _stream: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
@@ -105,7 +104,6 @@ class RuntimeStage:
     def _compile(self, view: PreparedStage) -> None:
         lowering = analyze_stage(view)
         self.module = rewrite_stage(view, lowering)
-        self.sequence_sharded_parameters = lowering.sequence_parameters
         self.tp_gradient_parameters = lowering.tp_gradient_parameters
         self._stream = {node.name: bool(node.meta["isoexec_sequence_sharded"])
                         for node in self.module.graph.nodes if "isoexec_sequence_sharded" in node.meta}
@@ -151,7 +149,7 @@ class RuntimeStage:
             self.module.head_program.register_forward_pre_hook(self._guard)
 
     def _profile_state(self) -> dict[str, Any]:
-        return {name: getattr(self, name) for name in ("module", "sequence_sharded_parameters", "tp_gradient_parameters", "_stream", "_lowered_names", "_modes",
+        return {name: getattr(self, name) for name in ("module", "tp_gradient_parameters", "_stream", "_lowered_names", "_modes",
                                                      "_trainability", "_program_references", "_extra_roots",
                                                      "_source_stage", "_op_bindings")}
 
