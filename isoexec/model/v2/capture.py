@@ -29,22 +29,9 @@ from .capture_context import capture_defaults
 from .component_capture import is_builtin_capture_component, is_capture_component
 from .export_inputs import InputContract
 from .export_normalize import normalize
-from .graph import ExecutionGraph, ExecutionNode, PipelineError, ValueRef
+from .graph import ExecutionGraph, PipelineError
 from .layers import resolve_layers
 from .rootspec import RootTensorLayout, bind_root_layouts
-
-def _value_refs(value: Any) -> Any:
-    """Describe arguments without claiming ValueRef is an executable FX Argument."""
-    if isinstance(value, fx.Node):
-        return ValueRef(value.name)
-    if isinstance(value, tuple):
-        return tuple(_value_refs(item) for item in value)
-    if isinstance(value, list):
-        return [_value_refs(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _value_refs(item) for key, item in value.items()}
-    return value
-
 
 
 def _name(model: nn.Module) -> str:
@@ -251,16 +238,7 @@ def capture(
             reason="The annotation changed registered modules/tensors, training mode, or scalar configuration.",
             action="Rebuild the model and return existing module references without mutating the model.",
         )
-    nodes = tuple(
-        ExecutionNode(
-            node.name, node.op, node.target,
-            _value_refs(node.args),
-            _value_refs(node.kwargs),
-            tuple(arg.name for arg in node.all_input_nodes), node.meta["isoexec_calls"], node.stack_trace,
-            node.type,
-        ) for node in graph.nodes
-    )
     return ExecutionGraph(
-        program, nodes, calls, layers, layer_source, head.name,
+        program, calls, layers, layer_source, head.name,
         tensors, contract, state_nodes, tuple((path, module.training) for path, module in model.named_modules()), modes,
     )

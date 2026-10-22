@@ -559,7 +559,6 @@ the component's numerical or state semantics. Source:
 | Field | Meaning |
 |---|---|
 | `program` | Normalized executable `GraphModule`, original components, input guards |
-| `nodes` | Operations, nested arguments/constants, `ValueRef` dependencies, scopes and source locations |
 | `calls` | Module invocations, original FQNs/types, parent calls and scoped nodes |
 | `layers`, `layer_source` | Ordered logical layers, inferred or explicitly annotated |
 | `head` | Original terminal LMHead call, including its actual keyword arguments |

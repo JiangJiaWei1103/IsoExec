@@ -9,7 +9,7 @@ from torch import nn
 
 import isoexec.nn as inn
 from isoexec.model.v2.capture import capture
-from isoexec.model.v2.graph import PipelineError, ValueRef
+from isoexec.model.v2.graph import PipelineError
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import make_sequence_context
@@ -85,10 +85,13 @@ def test_capture_preserves_forward_gradients_ties_and_op_table(inplace):
     result = capture(model, (ids, seq))
     assert result.layer_source == "inferred"
     assert [layer.path for layer in result.layers] == ["units.0", "units.1"]
-    multiply = next(node for node in result.nodes if node.target is torch.ops.aten.mul.Tensor and node.args[1] == 0.5)
-    assert isinstance(multiply.args[0], ValueRef) and multiply.args[1] == 0.5
+    multiply = next(
+        node for node in result.program.graph.nodes
+        if node.target is torch.ops.aten.mul.Tensor and node.args[1] == 0.5
+    )
+    assert isinstance(multiply.args[0], torch.fx.Node) and multiply.args[1] == 0.5
     assert all(multiply.name not in layer.nodes for layer in result.layers)
-    head = next(node for node in result.nodes if node.name == result.head)
+    head = next(node for node in result.program.graph.nodes if node.name == result.head)
     assert head.kwargs == {"replicated_tokens": False}
     assert result.inventory.ties[0].aliases == ("readout.weight",)
     assert result.program.get_submodule("lexicon").weight is model.lexicon.weight
@@ -190,7 +193,9 @@ def test_state_contract_links_real_attention_and_gdn_calls_and_rejects_reuse():
     composite_result = capture(composite, example_inputs())
     assert set(composite_result.state_nodes) == {"units.0.mixer"}
     state_owner = composite_result.state_nodes["units.0.mixer"]
-    assert next(node for node in composite_result.nodes if node.name == state_owner).target == "units.0"
+    assert next(
+        node for node in composite_result.program.graph.nodes if node.name == state_owner
+    ).target == "units.0"
     first.repeat = True
     with pytest.raises(PipelineError) as caught:
         capture(model, example_inputs())

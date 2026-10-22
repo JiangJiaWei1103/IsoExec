@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from torch import fx, nn
-from torch.fx.node import Target
 
 from isoexec.model.contract import ModelContract
 from isoexec.nn.inspect import Inventory
@@ -40,24 +39,6 @@ class PipelineError(ValueError):
 
 
 @dataclass(frozen=True)
-class ValueRef:
-    name: str
-
-
-@dataclass(frozen=True)
-class ExecutionNode:
-    name: str
-    op: str
-    target: Target
-    args: tuple[object, ...]
-    kwargs: dict[str, object]
-    inputs: tuple[str, ...]
-    calls: tuple[int, ...]
-    source: str | None
-    type_expr: type | str | None
-
-
-@dataclass(frozen=True)
 class ModuleCall:
     index: int
     path: str
@@ -77,7 +58,6 @@ class LogicalLayer:
 @dataclass(frozen=True)
 class ExecutionGraph:
     program: fx.GraphModule
-    nodes: tuple[ExecutionNode, ...]
     calls: tuple[ModuleCall, ...]
     layers: tuple[LogicalLayer, ...]
     layer_source: str
