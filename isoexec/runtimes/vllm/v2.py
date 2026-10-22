@@ -372,7 +372,7 @@ def _build_runtime(vllm_config: Any):
         raise BindingError("vLLM V2 production construction requires a selected CUDA worker device")
     get_pp_indices = _native("vllm.distributed.utils").get_pp_indices
     from isoexec.model.v2.partition import partition
-    from isoexec.model.v2.prepare import materialize_stage, prepare_model
+    from isoexec.model.v2.prepare import materialize_stage
     from isoexec.model.v2.runtime import RuntimeStage
     from isoexec.model.v2.text import text_inputs
     from isoexec.model.v2.profiles import capture_profiles
