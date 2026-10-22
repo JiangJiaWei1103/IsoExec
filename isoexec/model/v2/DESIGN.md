@@ -790,7 +790,6 @@ bindings and projected state contract.
   stage; missing or ambiguous owners raise an actionable error rather than changing policy.
   Every stage retains the emission plans, including nonconsumer ranks needed by
   the native synchronization schedule.
-  `tensor_ownership` remains a compatibility view of physical emission plans.
 - `state_stages` derives ownership from the captured stateful invocation node.
   Opaque DecoderBlock children retain their original state IDs and paths.
   Persistent state shared across stage owners is refused; no cache transport is

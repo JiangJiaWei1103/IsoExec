@@ -204,7 +204,7 @@ def build_source(
     groups = options.get("pg_collection", placement.host_groups)
     parameter_sync = (prepare_parameter_sync(runtime, groups) if training and any(
         record.kind == "parameter" and len(record.consumer_stages) > 1
-        for record in runtime.plan.tensor_ownership) else None)
+        for record in runtime.plan.emission_plans) else None)
 
     def install_checks(native_model: V2MegatronModel) -> None:
         if bool(options.get("checks", True)):

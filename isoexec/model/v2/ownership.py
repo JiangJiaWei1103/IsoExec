@@ -71,21 +71,8 @@ class PlacementEmissionPlan:
     def kind(self) -> Literal["parameter", "buffer"]:
         return self.tensor.kind
 
-    @property
-    def owner_stage(self) -> int:
-        """Compatibility spelling for the physical emitter, never logical identity."""
-        return self.emitter_stage
-
-    @property
-    def owner_local_name(self) -> str:
-        return self.emitter_local_name
-
     def local_names(self, stage: int) -> tuple[str, ...]:
         return next((names for index, names in self.aliases_by_stage if index == stage), ())
-
-
-# Keep the previous internal type spelling while making its placement role explicit.
-TensorOwnership = PlacementEmissionPlan
 
 
 def canonical_tensor_ownership(inventory: Inventory) -> tuple[CanonicalTensorOwnership, ...]:
@@ -141,18 +128,9 @@ def placement_emission_plan(
     return tuple(records)
 
 
-def tensor_ownership(
-    inventory: Inventory, tensor_stages: Mapping[str, tuple[int, ...]], stages: Sequence[StagePlan]
-) -> tuple[PlacementEmissionPlan, ...]:
-    """Compatibility projection of physical emission facts."""
-    return placement_emission_plan(canonical_tensor_ownership(inventory), tensor_stages, stages)
-
-
 __all__ = [
     "CanonicalTensorOwnership",
     "PlacementEmissionPlan",
-    "TensorOwnership",
     "canonical_tensor_ownership",
     "placement_emission_plan",
-    "tensor_ownership",
 ]

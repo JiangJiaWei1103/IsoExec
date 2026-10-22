@@ -58,11 +58,6 @@ class StagePlan:
     gradient_live_nodes: frozenset[str] = frozenset()
     gradient_contract_errors: tuple[str, ...] = ()
 
-    @property
-    def tensor_ownership(self) -> tuple[PlacementEmissionPlan, ...]:
-        """Compatibility view of deployment emission facts."""
-        return self.emission_plans
-
 
 @dataclass(frozen=True)
 class PipelinePlan:

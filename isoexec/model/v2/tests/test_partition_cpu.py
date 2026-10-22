@@ -114,10 +114,10 @@ def test_stages_preserve_alias_versions_gradients_ties_and_head(assignment):
     assert result.training is False and all(stage.training is False for stage in result.stages)
     assert tuple(plan.layers for plan in result.plan.stages) == tuple(tuple(range(*span)) for span in assignment)
     assert result.plan.tensor_stages["lexicon.weight"] == (0, len(assignment) - 1)
-    ownership = result.plan.stages[0].tensor_ownership
-    assert all(stage.tensor_ownership is ownership for stage in result.plan.stages)
-    tied = next(record for record in ownership if record.canonical_name == "lexicon.weight")
-    assert tied.policy == "declared_tie" and tied.owner_stage == 0 and tied.owner_local_name == "lexicon.weight"
+    emission = result.plan.stages[0].emission_plans
+    assert all(stage.emission_plans is emission for stage in result.plan.stages)
+    tied = next(record for record in emission if record.canonical_name == "lexicon.weight")
+    assert tied.policy == "declared_tie" and tied.emitter_stage == 0 and tied.emitter_local_name == "lexicon.weight"
     assert tied.tensor.logical_owner == "lexicon.weight"
     assert tied.local_names(len(assignment) - 1) == ("head.weight",)
     for stage in result.plan.stages:
