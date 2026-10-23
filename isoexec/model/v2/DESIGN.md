@@ -1218,8 +1218,8 @@ weight version. Python view refresh alone does not validate native graph pointer
 | Tensor slicing / EP ownership at a placement | `PlanFacts` and `LocalSpec` |
 | Numerical component settings and boundary output policy | Existing `ConfigSnapshot` and component facts |
 | Native layer count before PP assignment | `ModelMetadata.layer_count` |
-| Cache/state requirements before engine construction | `ModelMetadata.contract` / `state_specs()`; existing runtime projections consume these directly |
-| Declared component slots | `ModelMetadata.declared_ops` / `ops_for_stage()` |
+| Cache/state requirements before engine construction | `ModelMetadata.contract`; existing runtime projections consume it directly |
+| Declared component slots before placement | Original `Component.slots` on the captured component tree |
 | Actually bound OP IDs, implementations, pins and owned operations | `PreparedStage.bound_ops`, read from current `BoundOp` objects |
 | Required slots awaiting native attachment | `PreparedStage.missing_ops` |
 

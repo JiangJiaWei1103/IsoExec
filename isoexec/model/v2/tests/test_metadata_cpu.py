@@ -25,24 +25,29 @@ def test_global_metadata_reuses_contracts_for_local_state_projection():
     stages = partition(captured, ((0, 1), (1, 2)))
     assert metadata.inventory is captured.inventory and metadata.contract is captured.contract
     assert metadata.layers is captured.layers and metadata.layer_count == 2
-    assert metadata.config.execution_sites == tuple(sorted(metadata.declared_ops))
     assert tuple(layer.path for layer in metadata.layers) == ("units.0", "units.1")
-    for index, path in enumerate(("units.0.mixer", "units.1.mix")):
-        assert tuple(metadata.state_specs(stages[index])) == (path,)
-        assert metadata.state_specs(stages[index])[path] is metadata.state_specs()[path]
-        assert path in metadata.ops_for_stage(stages[index])
+    paths = ("units.0.mixer", "units.1.mix")
+    assert set(paths) <= set(metadata.config.execution_sites)
+    declarations = {decl.state_id: decl.specs for decl in metadata.contract.state_decls}
+    global_specs = {ref.module_path: declarations[ref.state_id] for ref in metadata.contract.state_refs}
+    for index, path in enumerate(paths):
+        contract = stages[index].plan.contract
+        assert tuple(ref.module_path for ref in contract.state_refs) == (path,)
+        assert len(contract.state_decls) == 1
+        assert contract.state_decls[0].specs is global_specs[path]
+        assert path in contract.op_facts
     for tp in (1, 2):
         kwargs = gqa_constructor_kwargs(metadata.contract, "units.0.mixer", tp=tp)
         assert kwargs["num_heads"] == 4 // tp and kwargs["num_kv_heads"] == 2 // tp
         projected = project_gdn_state(metadata.contract, "units.1.mix", tp=tp)
         assert projected.ssm_shape == (4 // tp, 4, 4)
         assert projected.ssm_dtype == "fp32" and projected.conv_dtype == "bf16"
-        assert projected.specs is metadata.state_specs()["units.1.mix"]
-    assert "units.1.mix" not in metadata.ops_for_stage(stages[0])
+        assert projected.specs is global_specs["units.1.mix"]
+    assert "units.1.mix" not in stages[0].plan.contract.op_facts
     assert metadata.inventory["units.1.mix.A_log"].dtype == "bf16"
-    before = (metadata.config, dict(metadata.component_facts), dict(metadata.state_specs()))
+    before = (metadata.config, dict(metadata.component_facts), tuple(metadata.contract.state_decls))
     inn.place(model, trivial_placement(side="trainer"), op_table=OpTable(mode="reference"))
-    assert (metadata.config, dict(metadata.component_facts), dict(metadata.state_specs())) == before
+    assert (metadata.config, dict(metadata.component_facts), tuple(metadata.contract.state_decls)) == before
 
 
 def test_metadata_refuses_a_different_model_or_changed_inventory():
