@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 import inspect
 import traceback
+from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
@@ -17,16 +17,15 @@ import isoexec.nn as inn
 from isoexec.core.registry_build import build_registry
 from isoexec.model.inference import OP_FACTS_BY_OP
 from isoexec.model.sema import build_model_contract
+from isoexec.nn.capture_state import module_tree_state
 from isoexec.nn.inspect import executed_modules, inventory
 from isoexec.nn.unexecuted import Unexecuted, is_unexecuted_subtree
-from isoexec.nn.capture_state import module_tree_state
+from isoexec.schema.sequence import register_pytrees
 from isoexec.state.inference import STATE_SPECS_BY_OP
 
-from isoexec.schema.sequence import register_pytrees
-
-from .export_boundary import CaptureSession, ExportRoot, project_export_meta
 from .capture_context import capture_defaults
 from .component_capture import is_builtin_capture_component, is_capture_component
+from .export_boundary import CaptureSession, ExportRoot, project_export_meta
 from .export_inputs import InputContract
 from .export_normalize import normalize
 from .graph import ExecutionGraph, PipelineError
@@ -90,8 +89,8 @@ def _preflight(model: nn.Module) -> None:
                          code='PP_LAYERS_INVALID', context={'paths': module_paths[identity]})
     for path, module in executed_modules(model, remove_duplicate=False):
         hooks = (module._forward_hooks, module._forward_pre_hooks, module._backward_hooks, module._backward_pre_hooks)
-        if any(hooks) or "forward" in vars(module):
-            raise _error(model, "Module hooks or instance forward overrides are not captured; "
+        if any(hooks):
+            raise _error(model, "Module hooks are not captured; "
                          "put the computation in the authored forward method.", location=path or "<root>")
         if any(getattr(tensor, "_backward_hooks", None) or getattr(tensor, "_post_accumulate_grad_hooks", None)
                for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False))):
@@ -100,9 +99,6 @@ def _preflight(model: nn.Module) -> None:
                          location=path or "<root>")
         if isinstance(module, inn.Component) and module.placed:
             raise _error(model, "Capture must precede component placement and local sharding.", location=path)
-        if isinstance(module, inn.Component) and not is_capture_component(module):
-            raise _error(model, "Custom Component implementations need an export boundary contract; "
-                         "register the exact class with register_capture_component().", location=path)
         if is_capture_component(module):
             if not is_builtin_capture_component(module):
                 for child_path, child in executed_modules(module):

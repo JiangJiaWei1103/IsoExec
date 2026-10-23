@@ -1,7 +1,8 @@
 """One non-Qwen fixture exercises dataflow preservation and author diagnostics."""
 
-from collections.abc import Callable
 import json
+from collections.abc import Callable
+from types import MethodType
 
 import pytest
 import torch
@@ -125,6 +126,49 @@ def test_capture_preserves_forward_gradients_ties_and_op_table(inplace):
     # Negative control: dropping the authored factor must change the answer.
     model.scale = 1.0
     assert not torch.equal(model(ids, seq), actual)
+
+
+def test_instance_forward_override_is_captured_by_the_private_export_clone():
+    model = Model(device="cpu")
+
+    def forward(this, input_ids, seq, *, factor=1.0):
+        return Model.forward(this, input_ids, seq, factor=factor * 2)
+
+    model.forward = MethodType(forward, model)
+    inputs = example_inputs()
+    captured = capture(model, inputs)
+    generator = torch.Generator().manual_seed(23)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.04)
+    inn.place(model, trivial_placement(side="trainer"), op_table=OpTable(mode="reference"))
+    def run(forward):
+        model.zero_grad(set_to_none=True)
+        output = forward(*inputs)
+        output.float().square().mean().backward()
+        gradients = {
+            name: parameter.grad.clone()
+            for name, parameter in model.named_parameters()
+            if parameter.grad is not None
+        }
+        return output.detach(), gradients
+
+    expected, expected_gradients = run(model)
+    actual, actual_gradients = run(captured.program)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert actual_gradients.keys() == expected_gradients.keys()
+    for name in expected_gradients:
+        assert torch.equal(actual_gradients[name].view(torch.uint8), expected_gradients[name].view(torch.uint8)), name
+
+
+def test_module_hooks_remain_an_explicit_preflight_refusal():
+    model = Model()
+    handle = model.units[0].register_forward_hook(lambda _module, _args, output: output)
+    try:
+        with pytest.raises(PipelineError, match="Module hooks are not captured"):
+            capture(model, example_inputs())
+    finally:
+        handle.remove()
 
 
 def test_nested_layers_require_annotation_and_explicit_dag_is_preserved():
