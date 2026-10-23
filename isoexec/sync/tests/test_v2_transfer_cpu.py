@@ -139,7 +139,7 @@ def _expert_pipeline_transfer(rank: int, rendezvous: str, checkpoint: str) -> No
         metadata = prepare_metadata(model, captured)
         preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
                                        WeightMap({name: name for name in metadata.inventory}))
-        stage = partition(captured, ((0, 1), (1, 2))).stages[axes["pp"].rank]
+        stage = partition(captured, ((0, 1), (1, 2)))[axes["pp"].rank]
         prepared = materialize_stage(stage, preparation, replace(trivial_placement(), pp=axes["pp"]),
                                      device="cpu", checkpoint=checkpoint, op_table=OpTable(mode="reference"))
         # Explicit byte-view fixture, as in the single-stage expert exchange
@@ -178,7 +178,7 @@ def _expert_pipeline_transfer(rank: int, rendezvous: str, checkpoint: str) -> No
                              tp=engine_axes["tp"], pp=engine_axes["pp"],
                              dp=engine_axes["dp"], ep=engine_axes["ep"])
             specs = preparation.sharding.plan(engine)
-            held = partition(captured, ((0, 1), (1, 2))).stages[engine_pp].plan.tensors
+            held = partition(captured, ((0, 1), (1, 2)))[engine_pp].plan.tensors
             names = {binding.canonical_name for binding in held if specs[binding.canonical_name].ep_local}
             assert names
             for name in names:
@@ -300,7 +300,7 @@ def test_expert_exchange_uses_declared_identity_at_arbitrary_paths(tmp_path: Pat
             for index, (name, spec) in enumerate(metadata.inventory.items())}
     checkpoint = tmp_path / "experts.safetensors"
     save_file(full, str(checkpoint))
-    (stage,) = partition(captured, ((0, 2),)).stages
+    (stage,) = partition(captured, ((0, 2),))
     prepared = materialize_stage(stage, preparation, trivial_placement(), device="cpu", checkpoint=checkpoint,
                                  op_table=OpTable(mode="reference"))
     ep = Axis(2, 1, object())

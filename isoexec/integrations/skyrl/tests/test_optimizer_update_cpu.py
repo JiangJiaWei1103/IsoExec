@@ -110,7 +110,7 @@ def test_real_prescore_wrapper_selects_eval_profile_with_native_training_parked(
     blueprint.readout = LMHead(vocab=32, hidden=16)
     examples = text_inputs(blueprint, device="cpu", tokens=4, max_tokens=32, profile="trainer")
     graph = capture(blueprint, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
-    host.runtime.add_profile(partition(graph, ((0, 2),)).stages[0], training=False)
+    host.runtime.add_profile(partition(graph, ((0, 2),))[0], training=False)
     host.runtime.install_synchronization(StageSynchronization(
         host.runtime, "prescore-cpu-source", training_validator=host.require_training_resources))
     wrapper = SimpleNamespace(actor_module=[host])

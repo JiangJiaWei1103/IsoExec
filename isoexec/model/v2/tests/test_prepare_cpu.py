@@ -57,7 +57,7 @@ def _fixture(tmp_path: Path, spans=((0, 1), (1, 2)), mixer: nn.Module | None = N
                for name, spec in {**metadata.inventory.tensors, **metadata.inventory.buffers}.items()}
     checkpoint = tmp_path / "model.safetensors"
     save_file(tensors, str(checkpoint))
-    stages = partition(captured, spans).stages
+    stages = partition(captured, spans)
     return model, preparation, stages, checkpoint, tensors
 
 

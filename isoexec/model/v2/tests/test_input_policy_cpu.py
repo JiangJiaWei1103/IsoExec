@@ -10,6 +10,7 @@ from isoexec.model.v2.input_policy import _normalize_token_ids
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import partition
 from isoexec.model.v2.tests.test_capture_cpu import example_inputs
+from isoexec.model.v2.tests.partition_helpers import compose_stages
 from isoexec.model.v2.tests.test_partition_cpu import Model
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
@@ -32,11 +33,12 @@ def test_default_token_dtype_normalizes_before_capture_and_partition_guards():
     seq32 = replace(seq64, input_ids=ids32)
     residual = torch.zeros((4, 16), dtype=torch.bfloat16)
     captured = capture(model, (ids32, seq32, residual))
-    pipeline = partition(captured, ((0, 2), (2, 4)))
+    stages = partition(captured, ((0, 2), (2, 4)))
+    composition = compose_stages(captured, stages)
     inn.place(model, trivial_placement(side="trainer"), op_table=OpTable(mode="reference"))
     expected = model(ids64, seq64, residual)
     assert not torch.equal(expected, model(ids32, seq32, residual))
-    for forward in (captured.program, pipeline):
+    for forward in (captured.program, composition):
         for ids, seq in ((ids32, seq32), (ids64, seq64)):
             assert torch.equal(expected, forward(input_ids=ids, seq=seq, residual=residual))
         with pytest.raises(ValueError, match="dtype"):

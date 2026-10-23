@@ -60,10 +60,10 @@ def test_nonterminal_sp_profiles_keep_distinct_helpers_and_refuse_replaced_sibli
     axis = Axis(2, 0, object())
     placement = replace(trivial_placement(), tp=axis, etp=axis, pp=Axis(2, 0), sp=True)
     spans = ((0, 1), (1, 2))
-    prepared = materialize_stage(partition(training, spans).stages[0], preparation, placement,
+    prepared = materialize_stage(partition(training, spans)[0], preparation, placement,
                                  device="cpu", checkpoint=checkpoint, op_table=OpTable(mode="reference"))
     runtime = RuntimeStage(prepared)
-    runtime.add_profile(partition(evaluation, spans).stages[0], training=False)
+    runtime.add_profile(partition(evaluation, spans)[0], training=False)
     runtime.admit()
     original = runtime.module
     parameters, generation = tuple(prepared.module.parameters()), prepared.generation

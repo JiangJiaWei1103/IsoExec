@@ -22,7 +22,7 @@ def test_global_metadata_reuses_contracts_for_local_state_projection():
     model.units[0] = inn.DecoderBlock(hidden=16, mixer=first.mix, mlp=first.ffn)
     captured = capture(model, example_inputs())
     metadata = prepare_metadata(model, captured)
-    stages = partition(captured, ((0, 1), (1, 2))).plan.stages
+    stages = partition(captured, ((0, 1), (1, 2)))
     assert metadata.inventory is captured.inventory and metadata.contract is captured.contract
     assert metadata.layers is captured.layers and metadata.layer_count == 2
     assert metadata.config.execution_sites == tuple(sorted(metadata.declared_ops))

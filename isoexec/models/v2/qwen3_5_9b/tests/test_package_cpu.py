@@ -62,9 +62,11 @@ def test_official_9b_geometry_captures_all_decoder_layers_and_untied_pp2_weights
     assert [layer.path for layer in captured.layers] == [f"layers.{index}" for index in range(32)]
     preparation = prepare_model(source, model, captured, raw_config=raw)
     stages = partition(captured, ((0, 16), (16, 32)))
-    assert stages.plan.tensor_stages["embed.weight"] == (0,)
-    assert stages.plan.tensor_stages["head.weight"] == (1,)
-    assert len(stages.plan.state_stages) == 32
+    emission = stages[0].plan.emission_plans
+    assert next(record for record in emission if record.canonical_name == "embed.weight").consumer_stages == (0,)
+    assert next(record for record in emission if record.canonical_name == "head.weight").consumer_stages == (1,)
+    state_stages = {decl.state_id: stage.plan.index for stage in stages for decl in stage.plan.contract.state_decls}
+    assert len(state_stages) == 32
     assert preparation.identity is not None
     for rank in (0, 1):
         specs = preparation.sharding.plan(replace(trivial_placement(), tp=Axis(2, rank), etp=Axis(2, rank)))
@@ -137,7 +139,7 @@ def test_untied_hf_weights_and_asymmetric_gdn_packing_load_into_real_pp2_stages(
                 assert torch.equal(specs[f"layers.{index}.mixer.conv_w"].slice(full), expected)
     checkpoint = tmp_path / "model.safetensors"
     save_file(tensors, str(checkpoint))
-    stages = partition(captured, ((0, 2), (2, 4))).stages
+    stages = partition(captured, ((0, 2), (2, 4)))
     prepared = tuple(materialize_stage(stage, preparation, replace(trivial_placement(), pp=Axis(2, index)),
                                       device="cpu", checkpoint=checkpoint, op_table=OpTable(mode="reference"))
                      for index, stage in enumerate(stages))

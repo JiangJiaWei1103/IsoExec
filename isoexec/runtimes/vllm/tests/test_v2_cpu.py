@@ -324,7 +324,7 @@ def _prepare(tmp_path: Path, mixer: nn.Module | None = None):
     rng = torch.Generator().manual_seed(28)
     save_file({name: (torch.randn(item.shape, generator=rng) * 0.02).bfloat16()
                for name, item in metadata.inventory.items()}, str(checkpoint))
-    stages = partition(graph, ((0, 1), (1, 2))).stages
+    stages = partition(graph, ((0, 1), (1, 2)))
     prepared = tuple(materialize_stage(stage, preparation,
                                       replace(trivial_placement(side="engine"), pp=Axis(2, rank)),
                                       device="cpu", checkpoint=checkpoint, op_table=OpTable(mode="reference"))

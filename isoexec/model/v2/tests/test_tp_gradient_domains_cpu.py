@@ -100,7 +100,7 @@ def _stages(folder: Path, mode: str, placement: Placement, pp: int, table: OpTab
     save_file({name: ((torch.arange(prod(spec.shape)).reshape(spec.shape) % 17 - 8) / 64).bfloat16()
                for name, spec in metadata.inventory.items()}, str(checkpoint))
     spans = ((0, 2),) if pp == 1 else ((0, 1), (1, 2))
-    stages = partition(captured, spans).stages
+    stages = partition(captured, spans)
     return tuple(materialize_stage(stage, preparation, replace(placement, pp=Axis(pp, index)),
                                    device="cpu", checkpoint=checkpoint, op_table=table)
                  for index, stage in enumerate(stages)), examples
@@ -200,7 +200,7 @@ def test_new_training_profile_cannot_change_a_constructed_native_finalizer_polic
     examples = text_inputs(training, device="cpu", max_tokens=16)
     graph = capture(training, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
                     root_layouts=examples.root_layouts)
-    runtime.add_profile(partition(graph, ((0, 2),)).stages[0], training=True)
+    runtime.add_profile(partition(graph, ((0, 2),))[0], training=True)
     assert "blocks.0.q_norm" not in runtime.training_tp_gradient_parameters
     with pytest.raises(ShardError, match="policy changed after native finalizer construction"):
         host.train()
@@ -283,7 +283,7 @@ def _gloo_worker(rank: int, rendezvous: str, directory: str) -> None:
                     inputs_eval = text_inputs(evaluation, device="cpu", max_tokens=16)
                     graph = capture(evaluation, inputs_eval.args, inputs_eval.kwargs,
                                     dynamic_shapes=inputs_eval.dynamic_shapes, root_layouts=inputs_eval.root_layouts)
-                    runtime.add_profile(partition(graph, ((0, 2),)).stages[0], training=False)
+                    runtime.add_profile(partition(graph, ((0, 2),))[0], training=False)
                     assert "blocks.0.q_norm" in runtime._profiles[False]["tp_gradient_parameters"]
                     host.eval()
                     assert not getattr(parameter, "reduce_grad_over_tp")

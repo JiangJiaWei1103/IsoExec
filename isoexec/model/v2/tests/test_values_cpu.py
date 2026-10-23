@@ -38,8 +38,8 @@ def test_dynamic_pp_metadata_recipes_recompute_from_roots_and_survive_cloning(mo
 
     monkeypatch.setattr(torch.Tensor, "item", forbid_item)
     for assignments in (((0, 2), (2, 4)), ((0, 1), (1, 2), (2, 3), (3, 4))):
-        pipeline = partition(captured, assignments)
-        for stage in pipeline.stages:
+        stages = partition(captured, assignments)
+        for stage in stages:
             assert stage.meta["isoexec_root_defaults"] == {"factor": 1.0}
             assert clone_stage(stage).meta["isoexec_root_defaults"] == {"factor": 1.0}
             metadata = [value for value in stage.plan.outputs

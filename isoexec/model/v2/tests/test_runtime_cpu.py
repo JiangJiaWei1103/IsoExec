@@ -250,7 +250,7 @@ def _sp_stage(tmp_path: Path, model: LayoutModel, placement=None, op_table: OpTa
     checkpoint = tmp_path / "layout.safetensors"
     save_file({name: torch.zeros(spec.shape, dtype=torch_dtype(spec.dtype))
                for name, spec in metadata.inventory.items()}, str(checkpoint))
-    (stage,) = partition(captured, ((0, 4),)).stages
+    (stage,) = partition(captured, ((0, 4),))
     axis = Axis(2, 0, object())
     placement = replace(trivial_placement(), tp=axis, etp=axis, sp=True) if placement is None else placement
     return materialize_stage(stage, preparation, placement,
@@ -354,7 +354,7 @@ def _context_root(tmp_path: Path, operation: str, cp: int, rank: int = 0, *, dec
     checkpoint = tmp_path / 'cp-root.safetensors'
     save_file({name: (torch.randn(spec.shape, generator=generator) * .07).to(torch_dtype(spec.dtype))
                for name, spec in metadata.inventory.items()}, str(checkpoint))
-    (stage,) = partition(captured, ((0, 2),)).stages
+    (stage,) = partition(captured, ((0, 2),))
     placement = replace(trivial_placement(), cp=Axis(cp, rank, object()) if cp > 1 else Axis(1, 0))
     prepared = materialize_stage(stage, preparation, placement, device='cpu', checkpoint=checkpoint,
                                  op_table=OpTable(mode='reference'))
@@ -476,7 +476,7 @@ def _norm_pipeline(tmp_path: Path, placement, table: OpTable | AbstractOpTable):
     checkpoint = tmp_path / 'norm-pipeline.safetensors'
     save_file({name: (torch.randn(spec.shape, generator=generator) * .07).to(torch_dtype(spec.dtype))
                for name, spec in metadata.inventory.items()}, str(checkpoint))
-    stage = partition(captured, ((0, 1), (1, 2))).stages[0]
+    stage = partition(captured, ((0, 1), (1, 2)))[0]
     return materialize_stage(stage, preparation, placement, device='cpu', checkpoint=checkpoint, op_table=table)
 
 

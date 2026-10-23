@@ -401,7 +401,7 @@ def _build_runtime(vllm_config: Any):
                   for rank in range(placement.pp.size))
     if any(start == stop for start, stop in spans):
         raise BindingError("vLLM's V1 runner requires at least one logical layer per PP stage")
-    stage = partition(captured, spans).stages[placement.pp.rank]
+    stage = partition(captured, spans)[placement.pp.rank]
     prepared = materialize_stage(stage, preparation, placement, device=device,
                                  checkpoint=((vllm_config.additional_config or {}).get("isoexec") or {}).get(
                                      "checkpoint_path", vllm_config.model_config.model))

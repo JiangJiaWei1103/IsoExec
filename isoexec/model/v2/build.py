@@ -164,12 +164,12 @@ def build_source(
         if placement.pp.size != 1:
             raise ValueError("V2 eager construction has one local stage; use the Megatron PP scheduler")
         assignments = ((0, preparation.metadata.layer_count),)
-    stage = partition(captured, assignments).stages[placement.pp.rank]
+    stage = partition(captured, assignments)[placement.pp.rank]
     prepared = materialize_stage(stage, preparation, placement, device=device, checkpoint=checkpoint,
                                  op_table=table)
     runtime = RuntimeStage(prepared)
     other_mode = not training
-    other = partition(profiles[other_mode], assignments).stages[placement.pp.rank]
+    other = partition(profiles[other_mode], assignments)[placement.pp.rank]
     runtime.add_profile(other, training=other_mode)
     if bool(options.get("checks", True)):
         # Component bindings are checked locally here. Complete peer coverage,

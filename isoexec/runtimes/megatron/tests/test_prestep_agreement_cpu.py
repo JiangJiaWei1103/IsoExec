@@ -93,7 +93,7 @@ def _prestep_worker(rank: int, rendezvous: str, directory: str, version: int, mi
         checkpoint = local / 'weights.safetensors'
         save_file({name: torch.ones(spec.shape, dtype=torch.bfloat16) for name, spec in metadata.inventory.items()},
                   str(checkpoint))
-        stage = partition(graph, ((0, 1), (1, 2))).stages[pp]
+        stage = partition(graph, ((0, 1), (1, 2)))[pp]
         runtime = RuntimeStage(materialize_stage(stage, preparation, placement, device='cpu', checkpoint=checkpoint,
                                                  op_table=_ValidationTable(mode='reference')))
         binding = ParameterSync.prepare(runtime, pg_collection=groups)

@@ -164,7 +164,7 @@ def _runtimes(tmp_path: Path, *, pp: int, model: nn.Module | None = None,
     path = tmp_path / "weights.safetensors"
     save_file(weights, str(path))
     assignments = ((0, metadata.layer_count),) if pp == 1 else tuple((rank, rank + 1) for rank in range(pp))
-    stages = partition(captured, assignments).stages
+    stages = partition(captured, assignments)
     runtimes = []
     for rank, stage in enumerate(stages):
         placement = replace(trivial_placement(), pp=Axis(pp, rank, pp_group))
@@ -210,7 +210,7 @@ def test_eval_profile_allows_model_only_onload_but_training_keeps_native_guard(t
     blueprint.readout = LMHead(vocab=32, hidden=16)
     examples = text_inputs(blueprint, device="cpu", tokens=4, max_tokens=32, profile="trainer")
     graph = capture(blueprint, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
-    template = partition(graph, ((0, 2),)).stages[0]
+    template = partition(graph, ((0, 2),))[0]
     host.runtime.add_profile(template, training=False)
     before = _run((host,), inputs)
     generation = host.runtime.prepared.generation

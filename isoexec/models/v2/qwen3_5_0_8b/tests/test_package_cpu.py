@@ -65,9 +65,9 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
                              dynamic_shapes=full_inputs.dynamic_shapes)
         assert len(full_graph.layers) == 24
         for pp in (1, 2):
-            full_plan = partition(full_graph, tuple((rank * 24 // pp, (rank + 1) * 24 // pp)
-                                                   for rank in range(pp)))
-            assert len(full_plan.stages) == pp
+            full_stages = partition(full_graph, tuple((rank * 24 // pp, (rank + 1) * 24 // pp)
+                                                     for rank in range(pp)))
+            assert len(full_stages) == pp
 
     tiny_raw = deepcopy(raw)
     tiny_raw["text_config"].update(hidden_size=16, vocab_size=128, num_hidden_layers=4,
@@ -124,5 +124,8 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
                 assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     for assignments in (((0, 2), (2, 4)), ((0, 1), (1, 2), (2, 3), (3, 4))):
         stages = partition(captured, assignments)
-        assert stages.plan.tensor_stages["embed.weight"] == (0, len(assignments) - 1)
-        assert len(stages.plan.state_stages) == 4
+        emission = stages[0].plan.emission_plans
+        embed = next(record for record in emission if record.canonical_name == "embed.weight")
+        assert embed.consumer_stages == (0, len(assignments) - 1)
+        state_stages = {decl.state_id: stage.plan.index for stage in stages for decl in stage.plan.contract.state_decls}
+        assert len(state_stages) == 4

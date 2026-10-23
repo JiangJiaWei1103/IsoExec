@@ -674,9 +674,8 @@ from isoexec.model.v2.partition import partition
 
 captured = capture(model, example_args, example_kwargs)
 # Example for four logical layers; production adapters supply native assignments.
-pipeline = partition(captured, [(0, 2), (2, 4)])
-logits = pipeline(*example_args, **example_kwargs)
-stage = pipeline.stages[pp_rank]
+stages = partition(captured, [(0, 2), (2, 4)])
+stage = stages[pp_rank]
 ```
 
 Assignments are ordered half-open `(start, stop)` ranges, one per stage. They
@@ -684,6 +683,10 @@ must cover every logical layer exactly once, without gaps or overlaps. Megatron
 currently provides `(offset, count)` via its layer-assignment helpers; its adapter
 will pass `(offset, offset + count)`. vLLM provides `(start, stop)` through
 `get_pp_indices()`. The partitioner never invents a balanced allocation.
+`partition()` returns one `StageModule` per assignment; it does not assemble a
+callable whole model. CPU equivalence tests use the test-only
+[`compose_stages()`](tests/partition_helpers.py) helper. That helper is not a
+native scheduler or production communication path.
 
 Prefix work belongs to the first stage, suffix/final norm/head work to the last.
 Work between logical layers remains with the preceding layer in original graph
@@ -724,13 +727,13 @@ A later stage may also require a root Tensor; the adapter must satisfy that
 requirement explicitly. Scalars or unknown boundary values must receive native
 admission rather than being silently discarded or relabeled as hidden states.
 
-The local `PartitionedModel` composition preserves the original root argument
-binding, including keyword-only parameters/defaults. The generated stages use
-canonical positional values instead. Default text input normalization is
-applied by the whole-model pre-hook; direct stage callers must normalize root
-arguments before binding stage inputs. Input guards execute once at the first
-stage; output metadata checks stay with their corresponding component calls.
-Native worker error propagation and remote input validation remain adapter work.
+The generated stages use canonical positional values and do not retain a
+whole-model root calling convention. The test-only composition helper copies
+the captured whole-model pre-hooks so positional/keyword parity and input-guard
+refusals remain covered. Production adapters normalize root arguments before
+binding stage inputs. Input guards execute once at the first stage; output
+metadata checks stay with their corresponding component calls. Native worker
+error propagation and remote input validation remain adapter work.
 
 Captured metadata is logical and unsharded. Native TP/SP layouts and selected-row
 head execution still require their later placement/adapter contracts. Changing
@@ -746,8 +749,9 @@ pending production example-input provider remain unchanged.
 The final stage also exposes:
 
 ```python
-head_args = pipeline.stages[-1].forward_body(*last_stage_args)
-logits = pipeline.stages[-1].compute_logits(*head_args)
+final_stage = stages[-1]
+head_args = final_stage.forward_body(*last_stage_args)
+logits = final_stage.compute_logits(*head_args)
 ```
 
 `head_inputs` names those cut values in order. The tuple can contain more than
@@ -772,33 +776,38 @@ implement vLLM row selection, local vocabulary geometry or native state binding.
 
 ### Ownership metadata
 
-`PipelinePlan` retains the global `Inventory` and `ModelContract`. Each StagePlan
-records its logical layers, local module paths, input/output schemas, tensor
-bindings and projected state contract.
+The captured `ExecutionGraph`, and later `ModelMetadata`, retain the global
+`Inventory` and `ModelContract`. Each StagePlan records its logical layers,
+local module paths, input/output schemas, tensor bindings and projected state
+contract.
 
 - `TensorBinding.local_name -> canonical_name` preserves global identity. A final
   `head.weight` can map to a first-stage `lexicon.weight` even when the canonical
   name is absent from the final stage's module tree.
-- `tensor_stages` records consumer stages, not a new gradient owner. Global tensors
-  without executable consumers remain present with an empty consumer tuple;
-  later loading/placement must handle their ownership explicitly.
-- `PipelinePlan.canonical_ownership` records the authored logical owner
-  independently of PP. Separate `emission_plans` assign consumers, per-stage
-  aliases and a physical emitter. A unique held declared tie owner takes
-  precedence; otherwise `first_consumer` chooses the emitter only for implicit
-  sharing. A named explicit TieDecl owner must be held by exactly one consumer
-  stage; missing or ambiguous owners raise an actionable error rather than changing policy.
-  Every stage retains the emission plans, including nonconsumer ranks needed by
-  the native synchronization schedule.
-- `state_stages` derives ownership from the captured stateful invocation node.
-  Opaque DecoderBlock children retain their original state IDs and paths.
-  Persistent state shared across stage owners is refused; no cache transport is
-  inferred from an activation dependency.
+- Partitioning derives consumer stages from actual stage bindings. Each
+  `PlacementEmissionPlan.consumer_stages` retains that result; global tensors
+  without executable consumers remain in the global `Inventory` without a
+  fabricated emission record.
+- `canonical_tensor_ownership()` derives the authored logical owner from the
+  global `Inventory`, independently of PP. `emission_plans` then assign
+  consumers, per-stage aliases and a physical emitter. A unique held declared
+  tie owner takes precedence; otherwise `first_consumer` chooses the emitter
+  only for implicit sharing. A named explicit TieDecl owner must be held by
+  exactly one consumer stage; missing or ambiguous owners raise an actionable
+  error rather than changing policy. Every stage retains the same emission
+  plans, including nonconsumer ranks needed by the native synchronization
+  schedule.
+- Partitioning derives state ownership from each captured stateful invocation
+  node and projects the matching declarations/references into each
+  `StagePlan.contract`. Opaque DecoderBlock children retain their original state
+  IDs and paths. Persistent state shared across stage owners is refused; no
+  cache transport is inferred from an activation dependency.
 - Synced buffers retain their global declarations. Other held buffers/constants
   remain local attributes, with synchronization policy left explicit.
 
-All plans and GraphModules remain worker-local. Continue sending the Phase 1 JSON
-source/configuration data and reconstructing locally; no pickle transport is added.
+All StagePlans and GraphModules remain worker-local. Continue sending the Phase 1
+JSON source/configuration data and reconstructing locally; no pickle transport
+is added.
 
 
 <a id="partition-errors-and-evidence"></a>
@@ -1099,9 +1108,9 @@ from isoexec.model.v2.prepare import prepare_model, materialize_stage
 model = source.build_meta(raw_config)
 captured = capture(model, example_args, example_kwargs)
 prepared = prepare_model(source, model, captured)
-pipeline = partition(captured, native_layer_ranges)
+stages = partition(captured, native_layer_ranges)
 local = materialize_stage(
-    pipeline.stages[placement.pp.rank], prepared, placement,
+    stages[placement.pp.rank], prepared, placement,
     device=device, checkpoint=checkpoint, op_table=op_table,
 )
 ```
@@ -1226,7 +1235,8 @@ Engine resource-dependent slots remain visibly unbound until adapter attachment.
 
 Local trainer stages with TP=ETP=EP=CP=1 and SP disabled can run with matching
 capture inputs and bindings. PP extraction can produce multiple such stages;
-their local composition is not native PP scheduling or cross-rank gradient sync.
+tests may compose them locally through `compose_stages()`, but that helper is not
+native PP scheduling or cross-rank gradient sync.
 
 For engine placement or any distributed activation layout, storage preparation
 is allowed when existing components admit that placement. Calling the raw
@@ -1790,16 +1800,17 @@ definitions are required. V1 EngineSurface and the other runtime routes remain.
 
 ### Canonical ownership
 
-`PipelinePlan` carries immutable `CanonicalTensorOwnership` records derived from
-the unpartitioned Inventory. The authored canonical name or declared tie owner is
-the logical owner; changing PP never changes that identity. Every StagePlan
-carries the same `PlacementEmissionPlan` records assigning the consumer stages,
+Partitioning derives immutable `CanonicalTensorOwnership` records from the
+unpartitioned Inventory. The authored canonical name or declared tie owner is
+the logical owner; changing PP never changes that identity. For every consumed
+tensor, `PlacementEmissionPlan.tensor` references the corresponding record, and
+every StagePlan carries the same emission plans assigning consumer stages,
 local aliases and one physical emitter for this partition. A held declared tie
 owner wins; named explicit owners must identify exactly one held consumer,
 otherwise partitioning fails. Implicit sharing may use `first_consumer` for the
 emitter only. Nonconsumer stages retain the emission plans so native collectives
 follow the same schedule. Inactive checkpoint-only tensors retain logical
-identity in the global inventory without a fabricated physical emitter.
+identity in the global Inventory without a fabricated physical emitter.
 
 Name emission and byte transfer have separate structural host protocols.
 `CanonicalTransfer` preserves the host through framework wrappers, reuses
@@ -2929,9 +2940,9 @@ The [native input contract](#phase-5-native-runtime-adapters) describes this pat
 See the [stage extraction API](#phase-3-stage-partitioning). The local
 partitioner now consumes native assignments, preserves live values and canonical
 ownership, and exposes separate terminal body/head programs. CPU PP2/PP4
-composition and gradient checks passed. This is not a native runtime or P2P
-qualification. Placement and loading are now implemented in Phase 4 below;
-native adapter implementation is recorded under Phase 5 below.
+test-only composition and gradient checks passed. This is not a native runtime
+or P2P qualification. Placement and loading are now implemented in Phase 4
+below; native adapter implementation is recorded under Phase 5 below.
 
 
 <a id="architecture-phase-4-implementation-status"></a>

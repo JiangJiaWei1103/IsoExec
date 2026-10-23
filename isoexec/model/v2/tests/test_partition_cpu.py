@@ -9,7 +9,9 @@ from torch import nn
 import isoexec.nn as inn
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.graph import PipelineError
+from isoexec.model.v2.ownership import canonical_tensor_ownership
 from isoexec.model.v2.partition import partition
+from isoexec.model.v2.tests.partition_helpers import compose_stages
 from isoexec.model.v2.tests.test_capture_cpu import Block, Model as StateModel, example_inputs
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
@@ -80,6 +82,7 @@ def test_inferred_layers_follow_live_hidden_dependency_when_final_auxiliary_is_i
     assert captured.layer_source == 'inferred'
     assert [layer.path for layer in captured.layers] == ['blocks.0', 'blocks.1']
     stages = partition(captured, ((0, 1), (1, 2)))
+    composition = compose_stages(captured, stages)
     generator = torch.Generator().manual_seed(211)
     with torch.no_grad():
         for parameter in model.parameters():
@@ -96,7 +99,7 @@ def test_inferred_layers_follow_live_hidden_dependency_when_final_auxiliary_is_i
             gradients[name] = parameter.grad.clone()
         return output, gradients
     eager, eager_gradients = run(model)
-    staged, staged_gradients = run(stages)
+    staged, staged_gradients = run(composition)
     assert torch.equal(eager.view(torch.uint8), staged.view(torch.uint8))
     for name in eager_gradients:
         assert torch.equal(eager_gradients[name].view(torch.uint8), staged_gradients[name].view(torch.uint8)), name
@@ -108,30 +111,30 @@ def test_stages_preserve_alias_versions_gradients_ties_and_head(assignment):
     ids, seq = example_inputs()
     residual = torch.full((ids.numel(), 16), 0.02, dtype=torch.bfloat16, requires_grad=True)
     captured = capture(model, (ids, seq, residual))
-    result = partition(captured, assignment)
-    assert result.plan.inventory is captured.inventory and result.plan.contract is captured.contract
-    assert result.plan.canonical_ownership == partition(captured, ((0, 4),)).plan.canonical_ownership
-    assert result.training is False and all(stage.training is False for stage in result.stages)
-    assert tuple(plan.layers for plan in result.plan.stages) == tuple(tuple(range(*span)) for span in assignment)
-    assert result.plan.tensor_stages["lexicon.weight"] == (0, len(assignment) - 1)
-    emission = result.plan.stages[0].emission_plans
-    assert all(stage.emission_plans is emission for stage in result.plan.stages)
+    stages = partition(captured, assignment)
+    plans = tuple(stage.plan for stage in stages)
+    composition = compose_stages(captured, stages)
+    assert composition.training is False and all(stage.training is False for stage in stages)
+    assert tuple(plan.layers for plan in plans) == tuple(tuple(range(*span)) for span in assignment)
+    emission = plans[0].emission_plans
+    assert all(plan.emission_plans is emission for plan in plans)
     tied = next(record for record in emission if record.canonical_name == "lexicon.weight")
+    assert tied.consumer_stages == (0, len(assignment) - 1)
     assert tied.policy == "declared_tie" and tied.emitter_stage == 0 and tied.emitter_local_name == "lexicon.weight"
     assert tied.tensor.logical_owner == "lexicon.weight"
     assert tied.local_names(len(assignment) - 1) == ("head.weight",)
-    for stage in result.plan.stages:
-        if stage.index in (0, len(assignment) - 1):
-            assert stage.cross_stage_parameters == (("lexicon.weight", (0, len(assignment) - 1)),)
+    for plan in plans:
+        if plan.index in (0, len(assignment) - 1):
+            assert plan.cross_stage_parameters == (("lexicon.weight", (0, len(assignment) - 1)),)
         else:
-            assert not stage.cross_stage_parameters
-    assert result.stages[0].get_parameter("lexicon.weight") is model.lexicon.weight
-    assert result.stages[-1].get_parameter("head.weight") is model.lexicon.weight
-    last_bindings = {binding.local_name: binding.canonical_name for binding in result.plan.stages[-1].tensors}
+            assert not plan.cross_stage_parameters
+    assert stages[0].get_parameter("lexicon.weight") is model.lexicon.weight
+    assert stages[-1].get_parameter("head.weight") is model.lexicon.weight
+    last_bindings = {binding.local_name: binding.canonical_name for binding in plans[-1].tensors}
     assert last_bindings["head.weight"] == "lexicon.weight"
     assert any(sum(value.source == "activation" and value.kind == "tensor" for value in stage.outputs) > 1
-               for stage in result.plan.stages[:-1])
-    stage_names = [{name for name, _ in stage.named_parameters()} for stage in result.stages]
+               for stage in plans[:-1])
+    stage_names = [{name for name, _ in stage.named_parameters()} for stage in stages]
     assert all(not any(name.startswith("blocks.2.") for name in names) for names in stage_names[:1])
 
     generator = torch.Generator().manual_seed(17)
@@ -154,7 +157,7 @@ def test_stages_preserve_alias_versions_gradients_ties_and_head(assignment):
         return logits.detach(), grads
 
     expected, expected_grads = run(model)
-    actual, actual_grads = run(result)
+    actual, actual_grads = run(composition)
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     assert actual_grads.keys() == expected_grads.keys()
     for name in actual_grads:
@@ -162,9 +165,9 @@ def test_stages_preserve_alias_versions_gradients_ties_and_head(assignment):
 
     def separate_logits(*, input_ids, seq, residual):
         values = {"input_ids": input_ids, "seq": seq, "residual": residual, "factor": 0.5}
-        for index, (stage, plan) in enumerate(zip(result.stages, result.plan.stages, strict=True)):
+        for index, (stage, plan) in enumerate(zip(stages, plans, strict=True)):
             arguments = tuple(values[value.name] for value in plan.inputs)
-            if index == len(result.stages) - 1:
+            if index == len(stages) - 1:
                 return stage.compute_logits(*stage.forward_body(*arguments))
             outputs = stage(*arguments)
             values.update((value.name, output) for value, output in zip(plan.outputs, outputs, strict=True))
@@ -182,10 +185,11 @@ def test_stages_preserve_alias_versions_gradients_ties_and_head(assignment):
     assert torch.equal(split_actual.view(torch.uint8), expected.view(torch.uint8))
     for name in split_grads:
         assert torch.equal(split_grads[name].view(torch.uint8), expected_grads[name].view(torch.uint8)), name
-    assert result.plan.tensor_stages["offset"] == (0, len(assignment) - 1)
-    assert all("offset" not in dict(stage.cross_stage_parameters) for stage in result.plan.stages)
+    offset = next(record for record in emission if record.canonical_name == "offset")
+    assert offset.consumer_stages == (0, len(assignment) - 1)
+    assert all("offset" not in dict(plan.cross_stage_parameters) for plan in plans)
     model.offset = torch.full((16,), 0.07, dtype=torch.bfloat16)
-    for stage in result.stages:
+    for stage in stages:
         if "offset" in dict(stage.named_buffers()):
             stage.offset = model.offset.clone()
     changed, changed_grads = run(model)
@@ -195,7 +199,7 @@ def test_stages_preserve_alias_versions_gradients_ties_and_head(assignment):
     for name in reloaded_grads:
         assert torch.equal(reloaded_grads[name].view(torch.uint8), changed_grads[name].view(torch.uint8)), name
     with pytest.raises((ValueError, RuntimeError), match="dtype|metadata"):
-        result(ids.float(), seq, residual)
+        composition(ids.float(), seq, residual)
 
 
 def test_assignment_refusals_name_the_invalid_mapping():
@@ -217,14 +221,15 @@ def test_stage_state_contract_uses_original_paths_and_invocation_owners():
     second.mix = inn.GDN(hidden=16, key_heads=2, value_heads=4, key_head_dim=4, value_head_dim=4, conv_kernel=4)
     model.units[0] = inn.DecoderBlock(hidden=16, mixer=first.mix, mlp=first.ffn)
     captured = capture(model, example_inputs())
-    result = partition(captured, ((0, 1), (1, 2)))
+    stages = partition(captured, ((0, 1), (1, 2)))
     state_paths = ("units.0.mixer", "units.1.mix")
-    assert result.plan.state_stages == dict(zip(state_paths, (0, 1), strict=True))
-    for index, plan in enumerate(result.plan.stages):
+    state_stages = {decl.state_id: stage.plan.index for stage in stages for decl in stage.plan.contract.state_decls}
+    assert state_stages == dict(zip(state_paths, (0, 1), strict=True))
+    for index, stage in enumerate(stages):
+        plan = stage.plan
         assert len(plan.contract.state_refs) == len(plan.contract.state_decls) == 1
         ref, decl = plan.contract.state_refs[0], plan.contract.state_decls[0]
         assert ref.module_path == ref.state_id == decl.state_id == state_paths[index]
-        stage = result.stages[index]
         assert stage.get_submodule(ref.module_path) is model.get_submodule(ref.module_path)
         assert captured.state_nodes[ref.module_path] in {node.name for node in stage.graph.nodes}
         assert ref.module_path in plan.contract.op_facts
@@ -302,10 +307,10 @@ def test_logical_owner_survives_a_partition_change_that_moves_the_physical_emitt
     model = LateShared()
     ids, seq = example_inputs()
     captured = capture(model, (ids, seq, torch.zeros((ids.numel(), 16), dtype=torch.bfloat16)))
-    pp2 = partition(captured, ASSIGNMENTS[0]).plan
-    pp4 = partition(captured, ASSIGNMENTS[1]).plan
-    assert pp2.canonical_ownership == pp4.canonical_ownership
-    first = next(entry for entry in pp2.emission_plans if entry.canonical_name == 'shared')
-    second = next(entry for entry in pp4.emission_plans if entry.canonical_name == 'shared')
+    pp2 = partition(captured, ASSIGNMENTS[0])
+    pp4 = partition(captured, ASSIGNMENTS[1])
+    logical = {entry.canonical_name: entry for entry in canonical_tensor_ownership(captured.inventory)}
+    first = next(entry for entry in pp2[0].plan.emission_plans if entry.canonical_name == 'shared')
+    second = next(entry for entry in pp4[0].plan.emission_plans if entry.canonical_name == 'shared')
     assert first.emitter_stage == 0 and second.emitter_stage == 1
-    assert first.tensor == second.tensor and first.tensor.logical_owner == 'shared'
+    assert first.tensor == second.tensor == logical['shared'] and first.tensor.logical_owner == 'shared'

@@ -43,26 +43,27 @@ def _hosts(model: BufferedModel, tmp_path: Path, spans: tuple[tuple[int, int], .
     checkpoint = tmp_path / "names.safetensors"
     save_file({name: torch.zeros(spec.shape, dtype=torch_dtype(spec.dtype))
                for name, spec in {**metadata.inventory.tensors, **metadata.inventory.buffers}.items()}, str(checkpoint))
-    pipeline = partition(captured, spans)
+    stages = partition(captured, spans)
     hosts = []
-    for rank, stage in enumerate(pipeline.stages):
+    for rank, stage in enumerate(stages):
         placement = replace(trivial_placement(), pp=Axis(len(spans), rank))
         prepared = materialize_stage(stage, preparation, placement, device="cpu", checkpoint=checkpoint,
                                      op_table=OpTable(mode="reference"))
         hosts.append(EagerV2Model(RuntimeStage(prepared).admit(), inspect.signature(model.forward)))
-    return tuple(hosts), pipeline
+    return tuple(hosts), stages
 
 
 def test_public_names_preserve_pp_tie_owner_buffers_and_framework_wrappers(tmp_path: Path):
     model = BufferedModel()
-    hosts, pipeline = _hosts(model, tmp_path, ((0, 1), (1, 2)))
+    hosts, stages = _hosts(model, tmp_path, ((0, 1), (1, 2)))
     first, last = (api.names(host) for host in hosts)
     assert "lexicon.weight" in first and "lexicon.weight" not in last
     assert all("readout.weight" not in names for names in (first, last))
     assert "units.0.ffn.up" in first and "units.1.ffn.up" in last
     assert set(first).isdisjoint(last)
     assert tuple(sorted((*first, *last))) == tuple(sorted(name for name, _ in model.named_parameters()))
-    assert pipeline.plan.tensor_stages["offset"] == (0, 1)
+    offset = next(record for record in stages[0].plan.emission_plans if record.canonical_name == "offset")
+    assert offset.consumer_stages == (0, 1)
     assert all("offset" not in names and "constant" not in names for names in (first, last))
     assert all(not hasattr(host.stage, "cfg") for host in hosts)
     wrapped = SimpleNamespace(module=SimpleNamespace(module=hosts[-1]))
@@ -73,8 +74,8 @@ def test_public_names_preserve_pp_tie_owner_buffers_and_framework_wrappers(tmp_p
 
 
 def test_same_stage_tie_honors_explicit_alias_owner_even_when_parameter_iteration_deduplicates(tmp_path: Path):
-    (host,), pipeline = _hosts(BufferedModel(), tmp_path, ((0, 2),), alias_owner=True)
-    owner = next(record for record in pipeline.plan.emission_plans if record.canonical_name == "lexicon.weight")
+    (host,), stages = _hosts(BufferedModel(), tmp_path, ((0, 2),), alias_owner=True)
+    owner = next(record for record in stages[0].plan.emission_plans if record.canonical_name == "lexicon.weight")
     assert owner.tensor.explicit_owner and owner.emitter_local_name == "readout.weight"
     prepared = host.runtime.prepared
     assert prepared.module.get_parameter("lexicon.weight") is prepared.module.get_parameter("readout.weight")
@@ -101,9 +102,9 @@ class _GenericShared(BufferedModel):
 
 
 def test_public_names_refuse_undeclared_cross_stage_emission_owner(tmp_path: Path):
-    hosts, pipeline = _hosts(_GenericShared(), tmp_path, ((0, 1), (1, 2)))
-    assert pipeline.plan.tensor_stages["shared"] == (0, 1)
-    assert all(tie.logical != "shared" for tie in pipeline.plan.inventory.ties)
+    hosts, stages = _hosts(_GenericShared(), tmp_path, ((0, 1), (1, 2)))
+    shared = next(record for record in stages[0].plan.emission_plans if record.canonical_name == "shared")
+    assert shared.consumer_stages == (0, 1) and not shared.tensor.explicit_owner
     for host in hosts:
         with pytest.raises(ShardError, match="'shared'.*PP stages.*no Phase 5 emission owner.*Phase 6"):
             api.names(host)
@@ -122,8 +123,8 @@ def test_explicit_owner_refuses_missing_or_nonunique_consumers_without_changing_
         partition(replace(captured, inventory=inventory), spans)
     # A valid named head owner stays authoritative across PP.
     inventory = replace(captured.inventory, ties=(replace(tie, owner="readout.weight"),))
-    plan = partition(replace(captured, inventory=inventory), spans).plan
-    owner = next(record for record in plan.emission_plans if record.canonical_name == "lexicon.weight")
+    stages = partition(replace(captured, inventory=inventory), spans)
+    owner = next(record for record in stages[0].plan.emission_plans if record.canonical_name == "lexicon.weight")
     assert owner.tensor.explicit_owner and owner.emitter_stage == 1 and owner.policy == "declared_tie"
 
     class SharedAlias(_GenericShared):
@@ -137,8 +138,8 @@ def test_explicit_owner_refuses_missing_or_nonunique_consumers_without_changing_
     shared = SharedAlias().eval()
     examples = text_inputs(shared, device="cpu")
     captured = capture(shared, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
-    inherited = partition(captured, spans).plan
-    inferred = next(record for record in inherited.emission_plans if record.canonical_name == "shared")
+    stages = partition(captured, spans)
+    inferred = next(record for record in stages[0].plan.emission_plans if record.canonical_name == "shared")
     assert not inferred.tensor.explicit_owner and inferred.policy == "first_consumer"
     assert inferred.emitter_stage == 0 and inferred.consumer_stages == (0, 1)
     ties = tuple(replace(tie, owner="alias") if tie.logical == "shared" else tie for tie in captured.inventory.ties)

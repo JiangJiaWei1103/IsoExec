@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-import operator
 from typing import Any, Literal, cast
 
 import torch
@@ -12,12 +11,11 @@ from torch import fx, nn
 
 from isoexec.model.contract import ModelContract
 from isoexec.nn.component import Component
-from isoexec.nn.inspect import Inventory
 
 from .graph import ExecutionGraph, PipelineError
 from .gradient_domains import GradientContribution, gradient_liveness, replicated_gradient_contributions
 from .head import HeadPrograms, split_head
-from .ownership import CanonicalTensorOwnership, PlacementEmissionPlan, canonical_tensor_ownership, placement_emission_plan
+from .ownership import PlacementEmissionPlan, canonical_tensor_ownership, placement_emission_plan
 from .values import ScalarRecipe, ValueSource, metadata_sources, scalar_recipe
 
 
@@ -57,19 +55,6 @@ class StagePlan:
     # Full-program adjoints remain authoritative after PP extracts local graphs.
     gradient_live_nodes: frozenset[str] = frozenset()
     gradient_contract_errors: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class PipelinePlan:
-    assignments: tuple[tuple[int, int], ...]
-    stages: tuple[StagePlan, ...]
-    tensor_stages: Mapping[str, tuple[int, ...]]
-    state_stages: Mapping[str, int]
-    head_stage: int
-    inventory: Inventory
-    contract: ModelContract
-    canonical_ownership: tuple[CanonicalTensorOwnership, ...] = ()
-    emission_plans: tuple[PlacementEmissionPlan, ...] = ()
 
 
 class StageModule(fx.GraphModule):
@@ -123,20 +108,6 @@ class StageModule(fx.GraphModule):
 
     def compute_logits(self, *args: Any) -> torch.Tensor:
         return cast(torch.Tensor, self.head_program(*args))
-
-
-class PartitionedModel(fx.GraphModule):
-    plan: PipelinePlan
-
-    def __init__(self, stages: Sequence[StageModule], graph: fx.Graph, plan: PipelinePlan) -> None:
-        names = tuple(f"stage_{index}" for index in range(len(stages)))
-        super().__init__(dict(zip(names, stages, strict=True)), graph, class_name="PartitionedModel")
-        self.plan = plan
-        self._stage_names = names
-
-    @property
-    def stages(self) -> tuple[StageModule, ...]:
-        return tuple(cast(StageModule, self.get_submodule(name)) for name in self._stage_names)
 
 
 def _error(captured: ExecutionGraph, reason: str, *, code: str = "PP_ASSIGNMENT_INVALID",
@@ -275,7 +246,7 @@ def _tensor_bindings(captured: ExecutionGraph, stage: StageModule) -> tuple[Tens
 
 
 def _state_contracts(captured: ExecutionGraph, owners: Mapping[fx.Node, int], count: int
-                     ) -> tuple[tuple[ModelContract, ...], dict[str, int]]:
+                     ) -> tuple[ModelContract, ...]:
     by_name = {node.name: stage for node, stage in owners.items()}
     state_stages: dict[str, int] = {}
     ref_stages: dict[str, int] = {}
@@ -295,15 +266,14 @@ def _state_contracts(captured: ExecutionGraph, owners: Mapping[fx.Node, int], co
         tuple(ref for ref in captured.contract.state_refs if ref_stages[ref.module_path] == stage),
         {path: fact for path, fact in captured.contract.op_facts.items() if ref_stages.get(path) == stage},
     ) for stage in range(count))
-    return contracts, state_stages
+    return contracts
 
 
-def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) -> PartitionedModel:
+def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) -> tuple[StageModule, ...]:
     """Extract stages for native-supplied half-open logical-layer ranges.
 
     Root inputs are re-bound by adapters; only computed live values form pipeline
-    activation payloads. The returned composition is a local equivalence harness,
-    not a native scheduler or communication implementation.
+    activation payloads. Native schedulers own stage selection and communication.
     """
     ranges = _assignments(captured, assignments)
     program = captured.program
@@ -329,7 +299,7 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
     count = len(ranges)
     live = [tuple(node for node in nodes if node in owners and owners[node] <= stage < last_use[node])
             for stage in range(count - 1)]
-    contracts, state_stages = _state_contracts(captured, owners, count)
+    contracts = _state_contracts(captured, owners, count)
     stages: list[StageModule] = []
     tensor_stages: dict[str, list[int]] = {name: [] for name in (*captured.inventory, *captured.inventory.buffers)}
     for index, (start, stop) in enumerate(ranges):
@@ -373,35 +343,20 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
             raise _error(captured, str(exc), code="PP_BOUNDARY_UNSUPPORTED", location=f"stage[{index}]") from exc
         stages.append(stage)
 
-    assembly = fx.Graph()
-    values = {node.name: assembly.placeholder(node.name, type_expr=node.type) for node in roots}
-    result: fx.Node | None = None
-    for index, stage in enumerate(stages):
-        result = assembly.call_module(f"stage_{index}", tuple(values[value.name] for value in stage.plan.inputs))
-        if index < count - 1:
-            for offset, value in enumerate(stage.plan.outputs):
-                values[value.name] = assembly.call_function(operator.getitem, (result, offset))
-    assembly.output(result)
-    plan = PipelinePlan(ranges, tuple(stage.plan for stage in stages),
-                        {name: tuple(consumers) for name, consumers in tensor_stages.items()}, state_stages, count - 1, captured.inventory, captured.contract)
-    logical = canonical_tensor_ownership(plan.inventory)
-    emission = placement_emission_plan(logical, plan.tensor_stages, plan.stages)
+    consumer_stages = {name: tuple(consumers) for name, consumers in tensor_stages.items()}
+    stage_plans = tuple(stage.plan for stage in stages)
+    logical = canonical_tensor_ownership(captured.inventory)
+    emission = placement_emission_plan(logical, consumer_stages, stage_plans)
     for stage in stages:
-        cross_stage = tuple(sorted((name, consumers) for name, consumers in plan.tensor_stages.items()
-                                   if name in plan.inventory.tensors and len(consumers) > 1
+        cross_stage = tuple(sorted((name, consumers) for name, consumers in consumer_stages.items()
+                                   if name in captured.inventory.tensors and len(consumers) > 1
                                    and stage.plan.index in consumers))
         stage.plan = replace(stage.plan, cross_stage_parameters=cross_stage,
                              emission_plans=emission,
                              tp_gradient_contributions=tp_gradient_contributions,
                              gradient_live_nodes=gradient_live_nodes,
                              gradient_contract_errors=adjoints.errors)
-    plan = replace(plan, stages=tuple(stage.plan for stage in stages),
-                   canonical_ownership=logical, emission_plans=emission)
-    result_model = PartitionedModel(stages, assembly, plan)
-    result_model.training = program.training
-    for key, hook in program._forward_pre_hooks.items():
-        result_model.register_forward_pre_hook(hook, with_kwargs=key in program._forward_pre_hooks_with_kwargs)
-    return result_model
+    return tuple(stages)
 
 
-__all__ = ["BoundaryValue", "TensorBinding", "StagePlan", "PipelinePlan", "StageModule", "PartitionedModel", "partition"]
+__all__ = ["BoundaryValue", "TensorBinding", "StagePlan", "StageModule", "partition"]

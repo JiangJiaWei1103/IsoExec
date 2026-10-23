@@ -18,6 +18,7 @@ from isoexec.model.v2.prepare import ModelPreparation, materialize_stage
 from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
+from isoexec.model.v2.tests.partition_helpers import compose_stages
 from isoexec.model.v2.weights import WeightMap
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
@@ -43,7 +44,8 @@ def test_mapping_order_is_guarded_at_each_execution_entry(tmp_path: Path, entry:
         run = lambda: captured.program(ids, seq, coefficients=reordered)
     elif entry == "partition":
         stages = partition(captured, ((0, 1), (1, 2)))
-        run = lambda: stages(ids, seq, coefficients=reordered)
+        composition = compose_stages(captured, stages)
+        run = lambda: composition(ids, seq, coefficients=reordered)
     else:
         metadata = prepare_metadata(model, captured)
         preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
@@ -51,7 +53,7 @@ def test_mapping_order_is_guarded_at_each_execution_entry(tmp_path: Path, entry:
         checkpoint = tmp_path / "weights.safetensors"
         save_file({name: torch.zeros(spec.shape, dtype=torch.bfloat16)
                    for name, spec in metadata.inventory.items()}, str(checkpoint))
-        stage = partition(captured, ((0, 2),)).stages[0]
+        stage = partition(captured, ((0, 2),))[0]
         prepared = materialize_stage(stage, preparation, trivial_placement(), device="cpu", checkpoint=checkpoint,
                                      op_table=OpTable(mode="reference"))
         runtime = RuntimeStage(prepared).admit()
