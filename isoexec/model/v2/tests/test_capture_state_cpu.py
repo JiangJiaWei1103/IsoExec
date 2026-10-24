@@ -260,7 +260,7 @@ def test_nested_python_mutation_refuses_without_polluting_original(mutation: str
 
 def test_supported_container_and_tensor_aliases_are_isolated_and_readonly_capture_works() -> None:
     model = PythonMutation('readonly')
-    clone = clone_for_export(model, CaptureSession())
+    clone = clone_for_export(model, CaptureSession(model, example_inputs()))
     assert isinstance(clone, PythonMutation)
     assert clone.config is clone.alias and clone.config is not model.config
     assert clone.config['nested'] is not model.config['nested']
@@ -379,7 +379,7 @@ def test_plain_namespace_partial_defaultdict_and_range_configuration_is_isolated
     setattr(model, 'author_config', namespace)
     setattr(model, 'author_alias', namespace)
     setattr(model, 'author_scale', scale)
-    clone = clone_for_export(model, CaptureSession())
+    clone = clone_for_export(model, CaptureSession(model, example_inputs()))
     config = getattr(clone, 'author_config')
     copied_scale = getattr(clone, 'author_scale')
     assert isinstance(config, SimpleNamespace) and isinstance(copied_scale, partial)

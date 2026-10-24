@@ -12,7 +12,7 @@ from torch.export import ExportedProgram
 from torch.export.graph_signature import InputKind, OutputKind
 
 from .export_boundary import Argument, CaptureSession, Invocation, MARKER_OP
-from .export_inputs import ExportInputGuard, InputContract, graph_value_at_path
+from .export_inputs import ExportInputGuard, graph_value_at_path
 from .graph import ModuleCall
 from .input_policy import _normalize_token_ids, logical_input_contract
 
@@ -83,7 +83,7 @@ def _ancestors(call: Invocation, invocations: Sequence[Invocation]) -> tuple[int
 
 
 def normalize(
-    model: nn.Module, exported: ExportedProgram, session: CaptureSession, inputs: InputContract,
+    model: nn.Module, exported: ExportedProgram, session: CaptureSession,
 ) -> tuple[fx.GraphModule, tuple[ModuleCall, ...]]:
     unsupported = [spec.kind.name for spec in exported.graph_signature.output_specs
                    if spec.kind != OutputKind.USER_OUTPUT]
@@ -93,15 +93,15 @@ def normalize(
             "only activation mutation is normalized in this capture envelope"
         )
     graph = fx.Graph()
-    roots = [graph.placeholder(name) for name in inputs.names]
-    for node, value in zip(roots, inputs.example_values, strict=True):
+    roots = [graph.placeholder(name) for name in session.names]
+    for node, value in zip(roots, session.example_values, strict=True):
         node.meta["isoexec_input_type"] = type(value)
         node.meta["isoexec_input_contract"] = logical_input_contract(value, str(node.target))
     root_objects: dict[str, Any] = {path: module for path, module in model.named_modules() if path}
     guard_name = "_isoexec_export_input_guard"
     if hasattr(model, guard_name):
         raise ValueError(f"{guard_name} is reserved for the export input contract")
-    root_objects[guard_name] = ExportInputGuard(exported, inputs)
+    root_objects[guard_name] = ExportInputGuard(exported, session)
     guard = graph.call_module(guard_name, (tuple(roots),))
     guard.meta["isoexec_guard"] = True
     guard.meta["isoexec_calls"] = ()
@@ -114,7 +114,7 @@ def normalize(
         if node.op == "placeholder":
             spec = next(specs)
             if spec.kind == InputKind.USER_INPUT:
-                env[node] = graph_value_at_path(graph, roots, inputs.leaf_paths[user_index])
+                env[node] = graph_value_at_path(graph, roots, session.leaf_paths[user_index])
                 user_index += 1
             elif spec.kind in (InputKind.PARAMETER, InputKind.BUFFER):
                 path = _original_path(cast(str, spec.target))
@@ -187,7 +187,7 @@ def normalize(
     program.delete_all_unused_submodules()
 
     # Runtime binding needs no example tensors or ExportedProgram ownership.
-    signature, names = inputs.signature, inputs.names
+    signature, names = session.signature, session.names
 
     def canonicalize(_module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]):
         bound = signature.bind(*args, **kwargs)

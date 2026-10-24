@@ -1,7 +1,9 @@
-"""Export-only opaque markers, restored to original component calls before execution."""
+"""One capture session and export-only boundaries for original component calls."""
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -12,9 +14,11 @@ from torch.utils import _pytree as pytree
 
 import isoexec.nn as inn
 from isoexec.schema import SequenceContext
+from isoexec.schema.sequence import register_pytrees
 from isoexec.nn.unexecuted import Unexecuted, is_unexecuted_subtree
 
-from .export_inputs import InputContract
+from .export_inputs import _shape_leaves
+from .input_policy import _normalize_token_ids
 from .component_capture import is_capture_component
 from .capture_effects import capture_effects, execution_modes
 from isoexec.nn.abstract import _OwnedWrites, _tensor_leaves
@@ -88,13 +92,69 @@ def _input_state(values: tuple[Any, ...]) -> tuple[Any, ...]:
 
 
 class CaptureSession:
-    def __init__(self) -> None:
+    """Keep input structure and transient call records together for one capture.
+
+    Input descriptions are initialized once. Each export trace resets only the
+    call records in begin(). Runtime graphs copy the metadata they need and do
+    not retain this session or its example tensors.
+    """
+
+    def __init__(
+        self, model: nn.Module, args: tuple[Any, ...], kwargs: Mapping[str, Any] | None = None,
+    ) -> None:
+        register_pytrees()
+        self.signature = inspect.signature(model.forward)
+        bound = self.signature.bind(*args, **({} if kwargs is None else kwargs))
+        bound.apply_defaults()
+        self.names = tuple(self.signature.parameters)
+        normalized = _normalize_token_ids(bound.arguments)
+        self.example_values = tuple(normalized[name] for name in self.names)
+        leaves, self.tree_spec = pytree.tree_flatten_with_path(self.example_values)
+        self.leaf_paths = tuple(path for path, _ in leaves)
+
         self.calls: list[Invocation] = []
         self.active: list[int] = []
         self.counts: dict[str, int] = {}
         self.module_states: list[tuple[Any, ...]] = []
         self.roots: dict[int, int] = {}
         self.modes = _modes()
+
+    @property
+    def export_values(self) -> tuple[Any, ...]:
+        """Flatten inputs to avoid nested-name collisions in PyTorch's guard code."""
+        return tuple(self.tree_spec.flatten_up_to(self.example_values))
+
+    def export_shapes(self, dynamic_shapes: tuple[Any, ...] | None) -> tuple[Any, ...] | None:
+        if dynamic_shapes is None:
+            return None
+        if len(dynamic_shapes) != len(self.example_values):
+            raise ValueError("dynamic_shapes must describe every canonical forward parameter")
+        return tuple(shape for value, shapes in zip(self.example_values, dynamic_shapes, strict=True)
+                     for shape in _shape_leaves(value, shapes))
+
+    def from_export_values(self, values: Sequence[Any]) -> tuple[Any, ...]:
+        return self.tree_spec.unflatten(list(values))
+
+    def invoke(self, model: nn.Module, canonical_values: Sequence[Any]) -> Any:
+        """Call the original module, preserving its hooks and forward convention."""
+        if len(canonical_values) != len(self.names):
+            raise TypeError(f"Expected {len(self.names)} canonical arguments, got {len(canonical_values)}")
+        positional: list[Any] = []
+        keywords: dict[str, Any] = {}
+        for parameter, value in zip(self.signature.parameters.values(), canonical_values, strict=True):
+            if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                positional.append(value)
+            elif parameter.kind == inspect.Parameter.VAR_POSITIONAL:
+                if not isinstance(value, tuple):
+                    raise TypeError(f"Canonical *{parameter.name} must be a tuple")
+                positional.extend(value)
+            elif parameter.kind == inspect.Parameter.KEYWORD_ONLY:
+                keywords[parameter.name] = value
+            else:
+                if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
+                    raise TypeError(f"Canonical **{parameter.name} must be a mapping with string keys")
+                keywords.update(value)
+        return model(*positional, **keywords)
 
     @property
     def authored(self) -> bool:
@@ -105,6 +165,7 @@ class CaptureSession:
         return bool(self.active) and issubclass(self.calls[self.active[-1]].module_type, inn.Component)
 
     def begin(self, values: tuple[Any, ...]) -> tuple[Any, ...]:
+        """Start a fresh trace without changing its input description."""
         self.calls.clear()
         self.active.clear()
         self.counts.clear()
@@ -225,18 +286,17 @@ def clone_for_export(model: nn.Module, session: CaptureSession, *, path: str = "
 
 
 class ExportRoot(nn.Module):
-    def __init__(self, model: nn.Module, session: CaptureSession, inputs: InputContract) -> None:
+    def __init__(self, model: nn.Module, session: CaptureSession) -> None:
         super().__init__()
         self.model = clone_for_export(model, session)
         self.session = session
-        self.inputs = inputs
 
     def forward(self, *values: Any) -> Any:
-        canonical = self.inputs.from_export_values(values)
+        canonical = self.session.from_export_values(values)
         before = _input_state(canonical)
         wrapped = self.session.begin(canonical)
         with capture_effects(self.session), _OwnedWrites(self.model, _tensor_leaves(canonical)):
-            output = self.inputs.invoke(self.model, wrapped)
+            output = self.session.invoke(self.model, wrapped)
         if _input_state(canonical) != before:
             raise ValueError("Authored forward mutated Python input structure or fields; an explicit effect contract is required")
         return output

@@ -1,12 +1,11 @@
-"""Canonical forward arguments and parameter-free, export-generated input guards."""
+"""Input structure, specialization and parameter-free export guards."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
-import inspect
 import operator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import fx, nn
@@ -16,84 +15,8 @@ from torch.utils import _pytree as pytree
 
 from isoexec.nn.capture_state import scalar_identity
 
-from .input_policy import _normalize_token_ids
-
-
-@dataclass(frozen=True)
-class InputContract:
-    """One value per declared forward parameter, including defaults and variadics.
-
-    ExportRoot receives these values positionally. Invocation reconstructs the
-    authored calling convention, including positional-only and keyword-only
-    parameters; no source or generated Python signature is needed.
-    """
-
-    signature: inspect.Signature
-    names: tuple[str, ...]
-    example_values: tuple[Any, ...]
-    leaf_paths: tuple[pytree.KeyPath, ...]
-    tree_spec: pytree.TreeSpec
-
-    @classmethod
-    def from_call(
-        cls, model: nn.Module, args: tuple[Any, ...], kwargs: Mapping[str, Any] | None = None,
-    ) -> InputContract:
-        signature = inspect.signature(model.forward)
-        bound = signature.bind(*args, **({} if kwargs is None else kwargs))
-        bound.apply_defaults()
-        names = tuple(signature.parameters)
-        normalized = _normalize_token_ids(bound.arguments)
-        values = tuple(normalized[name] for name in names)
-        leaves, spec = pytree.tree_flatten_with_path(values)
-        return cls(signature, names, values, tuple(path for path, _ in leaves), spec)
-
-    @property
-    def export_values(self) -> tuple[Any, ...]:
-        """Give export flat leaves while preserving the author's input structure.
-
-        Flat export paths avoid ambiguous nested attribute-name replacement in
-        PyTorch's generated guard code. Runtime callers keep the original tree.
-        """
-        return tuple(self.tree_spec.flatten_up_to(self.example_values))
-
-    def export_shapes(self, dynamic_shapes: tuple[Any, ...] | None) -> tuple[Any, ...] | None:
-        if dynamic_shapes is None:
-            return None
-        if len(dynamic_shapes) != len(self.example_values):
-            raise ValueError("dynamic_shapes must describe every canonical forward parameter")
-        return tuple(shape for value, shapes in zip(self.example_values, dynamic_shapes, strict=True)
-                     for shape in _shape_leaves(value, shapes))
-
-    def from_export_values(self, values: Sequence[Any]) -> tuple[Any, ...]:
-        return self.tree_spec.unflatten(list(values))
-
-    def bind(self, args: tuple[Any, ...], kwargs: Mapping[str, Any] | None = None) -> tuple[Any, ...]:
-        """Validate a runtime call and return values in the original parameter order."""
-        bound = self.signature.bind(*args, **({} if kwargs is None else kwargs))
-        bound.apply_defaults()
-        normalized = _normalize_token_ids(bound.arguments)
-        return tuple(normalized[name] for name in self.names)
-
-    def invoke(self, model: nn.Module, canonical_values: Sequence[Any]) -> Any:
-        """Call the original module, preserving its hooks and forward convention."""
-        if len(canonical_values) != len(self.names):
-            raise TypeError(f"Expected {len(self.names)} canonical arguments, got {len(canonical_values)}")
-        positional: list[Any] = []
-        keywords: dict[str, Any] = {}
-        for parameter, value in zip(self.signature.parameters.values(), canonical_values, strict=True):
-            if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-                positional.append(value)
-            elif parameter.kind == inspect.Parameter.VAR_POSITIONAL:
-                if not isinstance(value, tuple):
-                    raise TypeError(f"Canonical *{parameter.name} must be a tuple")
-                positional.extend(value)
-            elif parameter.kind == inspect.Parameter.KEYWORD_ONLY:
-                keywords[parameter.name] = value
-            else:
-                if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
-                    raise TypeError(f"Canonical **{parameter.name} must be a mapping with string keys")
-                keywords.update(value)
-        return model(*positional, **keywords)
+if TYPE_CHECKING:
+    from .export_boundary import CaptureSession
 
 
 def _shape_leaves(value: Any, shape: Any) -> list[Any]:
@@ -346,15 +269,15 @@ class ExportInputGuard(nn.Module):
 
     _is_impure = True
 
-    def __init__(self, exported: ExportedProgram, inputs: InputContract) -> None:
+    def __init__(self, exported: ExportedProgram, session: CaptureSession) -> None:
         super().__init__()
         if exported.call_spec.in_spec is None or exported.example_inputs is None:
             raise ValueError("Export input guards require a recorded input tree and example inputs")
-        self._input_spec = inputs.tree_spec
-        self._mapping_keys = _mapping_key_signature(inputs.example_values)
+        self._input_spec = session.tree_spec
+        self._mapping_keys = _mapping_key_signature(session.example_values)
         leaves, _ = pytree.tree_flatten_with_path(exported.example_inputs)
         self._input_paths = tuple(path for path, _ in leaves)
-        self._metadata = _input_metadata(exported, list(inputs.export_values))
+        self._metadata = _input_metadata(exported, list(session.export_values))
         self._ranges = tuple((str(symbol), str(bounds)) for symbol, bounds in exported.range_constraints.items())
         self.constraints = _guard_only_graph(exported.module())
         if self.constraints is None:
@@ -392,4 +315,4 @@ class ExportInputGuard(nn.Module):
                              "Rebuild/capture with matching dynamic_shapes or a sufficient max_tokens bound.") from error
 
 
-__all__ = ["ExportInputGuard", "InputContract", "graph_value_at_path"]
+__all__ = ["ExportInputGuard", "graph_value_at_path"]

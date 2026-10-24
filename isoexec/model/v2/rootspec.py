@@ -1,15 +1,19 @@
 """Native input ownership, separate from authored graph and TP/SP movement."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import fx
 from torch.utils import _pytree as pytree
 
-from .export_inputs import InputContract
 from .values import ValueSource, root_source
+
+if TYPE_CHECKING:
+    from .export_boundary import CaptureSession
 
 
 @dataclass(frozen=True)
@@ -34,7 +38,7 @@ class RootTensorLayout:
             raise ValueError("Native root layout requires a tensor path and global or cp_local with a token axis")
 
 
-def _source(inputs: InputContract, path: pytree.KeyPath) -> ValueSource | None:
+def _source(session: CaptureSession, path: pytree.KeyPath) -> ValueSource | None:
     if not path or not isinstance(path[0], pytree.SequenceKey):
         return None
     selectors: list[tuple[Literal["attr", "item"], str | int]] = []
@@ -47,14 +51,14 @@ def _source(inputs: InputContract, path: pytree.KeyPath) -> ValueSource | None:
             selectors.append(("item", key.key))
         else:
             return None
-    return ValueSource(inputs.names[path[0].idx], tuple(selectors))
+    return ValueSource(session.names[path[0].idx], tuple(selectors))
 
 
-def bind_root_layouts(program: fx.GraphModule, inputs: InputContract,
+def bind_root_layouts(program: fx.GraphModule, session: CaptureSession,
                       declarations: Sequence[RootTensorLayout]) -> None:
     """Bind guarded Tensor identity aliases without retaining any input tensors."""
-    leaves = [(path, value, _source(inputs, path)) for path, value in
-              zip(inputs.leaf_paths, inputs.export_values, strict=True) if isinstance(value, torch.Tensor)]
+    leaves = [(path, value, _source(session, path)) for path, value in
+              zip(session.leaf_paths, session.export_values, strict=True) if isinstance(value, torch.Tensor)]
     lookup = {source: value for _, value, source in leaves if source is not None}
     by_identity: dict[int, int | None] = {}
     declared: set[ValueSource] = set()

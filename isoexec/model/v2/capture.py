@@ -20,13 +20,11 @@ from isoexec.model.sema import build_model_contract
 from isoexec.nn.capture_state import module_tree_state
 from isoexec.nn.inspect import executed_modules, inventory
 from isoexec.nn.unexecuted import Unexecuted, is_unexecuted_subtree
-from isoexec.schema.sequence import register_pytrees
 from isoexec.state.inference import STATE_SPECS_BY_OP
 
 from .capture_context import capture_defaults
 from .component_capture import is_builtin_capture_component, is_capture_component
 from .export_boundary import CaptureSession, ExportRoot, project_export_meta
-from .export_inputs import InputContract
 from .export_normalize import normalize
 from .graph import ExecutionGraph, PipelineError
 from .layers import resolve_layers
@@ -171,17 +169,15 @@ def capture(
             module.prepare_output_contract()
     before, modes = _snapshot(model), _execution_modes()
     try:
-        register_pytrees()
-        inputs = InputContract.from_call(model, example_args, example_kwargs)
+        session = CaptureSession(model, example_args, example_kwargs)
         tensors = inventory(model)
         contract = build_model_contract(
             model, op_ids=build_registry().ops,
             inference_registry=STATE_SPECS_BY_OP, op_facts_registry=OP_FACTS_BY_OP,
         )
-        session = CaptureSession()
-        root = ExportRoot(model, session, inputs)
-        export_shapes = inputs.export_shapes(dynamic_shapes)
-        tensor_inputs = [value for value in inputs.export_values if isinstance(value, torch.Tensor)]
+        root = ExportRoot(model, session)
+        export_shapes = session.export_shapes(dynamic_shapes)
+        tensor_inputs = [value for value in session.export_values if isinstance(value, torch.Tensor)]
         if not tensor_inputs:
             raise ValueError("Capture needs a Tensor example to declare its logical compute device")
         devices = {value.device for value in tensor_inputs if value.device.type not in ("cpu", "meta")}
@@ -195,7 +191,7 @@ def capture(
         with mode:
             project_export_meta(root, logical_device)
             fake_values = tuple(mode.from_tensor(value, static_shapes=False) if isinstance(value, torch.Tensor)
-                                else value for value in inputs.export_values)
+                                else value for value in session.export_values)
             exported = torch.export.export(
                 root, fake_values, strict=False,
                 dynamic_shapes=None if export_shapes is None else {"values": export_shapes},
@@ -211,8 +207,8 @@ def capture(
                         context={"operation": str(node.target), "node": node.name},
                     )
             functional = exported.run_decompositions(decomp_table={})
-        program, calls = normalize(model, functional, session, inputs)
-        bind_root_layouts(program, inputs, root_layouts)
+        program, calls = normalize(model, functional, session)
+        bind_root_layouts(program, session, root_layouts)
         graph = program.graph
     except PipelineError:
         raise
