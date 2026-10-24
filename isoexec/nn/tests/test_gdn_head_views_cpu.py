@@ -7,8 +7,8 @@ import torch
 from torch.overrides import TorchFunctionMode
 
 from isoexec.nn import GDN
+from isoexec.nn.tests._gdn_fixtures import placement
 from isoexec.ops.table import OpTable
-from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import make_sequence_context
 
 
@@ -27,7 +27,7 @@ class _LegacyReshape(TorchFunctionMode):
 def test_gdn_head_views_preserve_packed_strides_aliases_and_gradients(tokens: int) -> None:
     module = GDN(hidden=16, key_heads=2, value_heads=4, key_head_dim=4, value_head_dim=4,
                  conv_kernel=3, device="cpu")
-    module.apply_placement(trivial_placement(), site="gdn", op_table=OpTable(mode="reference"))
+    module.apply_placement(placement(), site="gdn", op_table=OpTable(mode="reference"))
     generator = torch.Generator().manual_seed(413)
     with torch.no_grad():
         for parameter in module.parameters():
