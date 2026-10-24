@@ -2,12 +2,30 @@
 the softmax-over-selected == renormalized-softmax identity, scores_full only on request, and
 batch-shuffle invariance (a row's routing depends on that row only)."""
 
+import pytest
 import torch
 
 from isoexec.ops.moe.routing import route, softmax_renorm, softmax_rows, stable_topk
 from isoexec.schema import Mlp
 
 SPEC = Mlp(intermediate_size=128, num_experts=8, top_k=2)
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 4])
+@pytest.mark.parametrize("top_k", [1, 2, 8])
+def test_topk_canonical_strides_preserve_legacy_values_indices_and_gradients(tokens: int, top_k: int):
+    scores = torch.tensor([[1.0, 3.0, 3.0, 0.5, 3.0, 2.0, 2.0, 0.0]]).repeat(tokens, 1).requires_grad_()
+    order = torch.sort(scores, dim=-1, descending=True, stable=True)
+    expected_values = order.values[..., :top_k].contiguous()
+    expected_indices = order.indices[..., :top_k].to(torch.int32).contiguous()
+    expected_gradient, = torch.autograd.grad(expected_values.square().sum(), scores)
+
+    values, indices = stable_topk(scores, top_k)
+    gradient, = torch.autograd.grad(values.square().sum(), scores)
+    assert values.stride() == indices.stride() == (top_k, 1)
+    assert torch.equal(values.view(torch.uint8), expected_values.view(torch.uint8))
+    assert torch.equal(indices, expected_indices)
+    assert torch.equal(gradient.view(torch.uint8), expected_gradient.view(torch.uint8))
 
 
 def test_fp32_only():
@@ -39,6 +57,7 @@ def test_probs_match_naive_renormalized_softmax():
     assert torch.allclose(r.probs, naive, atol=2e-6, rtol=1e-5)
     assert torch.equal(r.indices, torch.topk(logits, 2, dim=-1).indices.to(torch.int32))  # no ties here
     assert torch.allclose(r.probs.sum(-1), torch.ones(64))
+    assert r.scores_full is not None
     assert r.probs.dtype == torch.float32 and r.scores_full.shape == (64, 8)
     assert torch.allclose(r.scores_full, full, atol=1e-6)
 

@@ -18,8 +18,9 @@ def stable_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tenso
     if scores.dtype != torch.float32:
         raise TypeError(f"routing scores must be fp32, got {scores.dtype}")
     order = torch.sort(scores, dim=-1, descending=True, stable=True)
-    idx = order.indices[..., :k]
-    return order.values[..., :k].contiguous(), idx.to(torch.int32).contiguous()
+    vals = order.values[..., :k].clone(memory_format=torch.contiguous_format)
+    idx = order.indices[..., :k].to(dtype=torch.int32, memory_format=torch.contiguous_format)
+    return vals, idx
 
 
 def softmax_rows(x: torch.Tensor) -> torch.Tensor:

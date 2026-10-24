@@ -9,6 +9,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 import isoexec.nn as inn
 from isoexec.model.v2.capture import capture
+from isoexec.model.v2.text import text_inputs
 from isoexec.ops.moe.reference import (
     ref_combine, ref_expert_mlp, ref_route_mechanics, ref_route_score, ref_shared_expert,
 )
@@ -123,16 +124,25 @@ def test_abstract_mla_rejects_incompatible_operands_before_runtime():
     assert module.placement is None
 
 
-def test_export_preserves_authored_operations_after_bf16_moe_and_real_op_table():
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("routing", ["softmax_renorm", "sigmoid_noaux_bias_select"])
+@pytest.mark.parametrize("shared_intermediate,top_k", [(8, 2), (0, 1), (8, 4)],
+                         ids=["shared", "no_shared_top1", "all_experts"])
+def test_export_preserves_authored_operations_after_moe_and_real_op_table(
+    input_dtype: torch.dtype, routing: str, shared_intermediate: int, top_k: int,
+):
     class Model(nn.Module):
         def __init__(self):
             super().__init__()
             self.embed = inn.Embedding(vocab=32, hidden=16, device="cpu")
-            self.layers = nn.ModuleList([_moe()])
+            self.layers = nn.ModuleList([inn.MoE(
+                hidden=16, num_experts=4, top_k=top_k, intermediate=8,
+                shared_intermediate=shared_intermediate, routing=routing, device="cpu",
+            )])
             self.head = inn.LMHead(vocab=32, padded_vocab=40, hidden=16, device="cpu")
 
-        def forward(self, ids, seq):
-            x = self.embed(ids)
+        def forward(self, input_ids, seq):
+            x = self.embed(input_ids).to(input_dtype)
             for layer in self.layers:
                 x = layer(x, seq)
             x += 0.125 if x.dtype == torch.bfloat16 else 0.25
@@ -140,17 +150,22 @@ def test_export_preserves_authored_operations_after_bf16_moe_and_real_op_table()
 
     model = Model()
     _fill(model)
-    ids, seq = torch.arange(4), _sequence()
-    result = capture(model, (ids, seq))
+    examples = text_inputs(model, device="cpu", max_tokens=8)
+    result = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
     assert [layer.path for layer in result.layers] == ["layers.0"]
     assert result.program.get_submodule("layers.0") is model.layers[0]
     assert all("isoexec_capture" not in str(node.target) for node in result.program.graph.nodes)
     table = OpTable(mode="reference")
     inn.place(model, trivial_placement(side="trainer"), op_table=table)
     assert model.layers[0]._op_table is table
-    assert model.layers[0](model.embed(ids), seq).dtype == torch.bfloat16
-    expected, expected_grads = _gradients(model, lambda: model(ids, seq))
-    actual, actual_grads = _gradients(model, lambda: result.program(ids, seq))
-    _equal(actual, expected)
-    for name in expected_grads:
-        _equal(actual_grads[name], expected_grads[name])
+    for tokens in (1, 4):
+        ids = torch.arange(tokens)
+        cu = torch.tensor([0, tokens], dtype=torch.int32)
+        seq = make_sequence_context(torch.arange(tokens), cu, max_q=tokens, max_kv=tokens,
+                                    input_ids=ids, cu_seqlens_cpu=cu.clone())
+        assert model.layers[0](model.embed(ids).to(input_dtype), seq).dtype == input_dtype
+        expected, expected_grads = _gradients(model, lambda: model(ids, seq))
+        actual, actual_grads = _gradients(model, lambda: result.program(ids, seq))
+        _equal(actual, expected)
+        for name in expected_grads:
+            _equal(actual_grads[name], expected_grads[name])
