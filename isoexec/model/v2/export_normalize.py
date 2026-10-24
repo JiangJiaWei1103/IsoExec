@@ -200,11 +200,13 @@ def normalize(
         name: parameter.default for name, parameter in signature.parameters.items()
         if parameter.default is not inspect.Parameter.empty
     }
+    nodes_by_call: dict[int, list[str]] = {call.index: [] for call in session.calls}
     for node in graph.nodes:
-        node.meta.setdefault("isoexec_calls", ())
+        for call_id in node.meta.setdefault("isoexec_calls", ()):
+            nodes_by_call[call_id].append(node.name)
     calls = tuple(
         ModuleCall(call.index, call.path, call.module_type, call.parent,
-                   tuple(node.name for node in graph.nodes if call.index in node.meta["isoexec_calls"]))
+                   tuple(nodes_by_call[call.index]))
         for call in session.calls
     )
     return program, calls
