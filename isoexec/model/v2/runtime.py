@@ -16,7 +16,7 @@ from isoexec.checks.config import component_facts
 from isoexec.nn.component import Component
 from isoexec.nn.head import LMHead
 from isoexec.nn.inspect import resolved_ops, verify_placed
-from isoexec.schema import Placement, ShardError, torch_dtype
+from isoexec.schema import ShardError, torch_dtype
 
 from .partition import BoundaryValue, StageModule, StagePlan
 from .prepare import LocalStoragePreparation, PreparedStage, StorageSnapshot
@@ -407,7 +407,7 @@ class RuntimeStage:
     ) -> None:
         """Cached executable views borrow the authoritative owner's exact objects."""
         refs = self._program_references if references is None else references
-        programs = {id(self.module): self.module}
+        programs: dict[int, nn.Module] = {id(self.module): self.module}
         programs.update((id(ref.program), ref.program) for ref in refs)
         modules = {key: dict(program.named_modules(remove_duplicate=False)) for key, program in programs.items()}
         authoritative = (dict(self.prepared.module.named_modules(remove_duplicate=False))
