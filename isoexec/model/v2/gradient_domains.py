@@ -106,7 +106,8 @@ def gradient_liveness(program: fx.GraphModule) -> GradientLiveness:
     def mark(node: fx.Node, paths: set[tuple[int | str, ...]] | None = None) -> None:
         allowed = _differentiable_paths(node.meta.get("val"))
         selected = allowed if paths is None else allowed & paths
-        if selected and isinstance(node.meta.get("val"), (tuple, list)):
+        component = node.op == "call_module" and isinstance(program.get_submodule(str(node.target)), Component)
+        if selected and isinstance(node.meta.get("val"), (tuple, list)) and not component:
             if not isinstance(node.target, torch._ops.OpOverload) or node.target not in _TUPLE_OUTPUT_ADJOINTS:
                 # Preserve graph representability at PP partitioning. Native
                 # trainer TP admission refuses this unqualified use later.

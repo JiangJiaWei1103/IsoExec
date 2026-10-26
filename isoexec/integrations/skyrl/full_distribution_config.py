@@ -77,8 +77,8 @@ def validate_full_distribution_config(cfg):
             f"expert_model_parallel_size 1, or a multiple of TP={tp} that divides TP x dense DP = {tp * dense_dp}",
         ),
         (
-            megatron.expert_tensor_parallel_size in (None, 1),
-            "expert_tensor_parallel_size unset or 1",
+            megatron.expert_tensor_parallel_size in ((None, 1, tp) if ep == 1 else (None, 1)),
+            "expert_tensor_parallel_size unset, 1, or TP when EP=1; MoE native groups must match the model placement",
         ),
         (
             megatron.transformer_config_kwargs.get(

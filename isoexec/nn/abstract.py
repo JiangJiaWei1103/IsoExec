@@ -15,6 +15,7 @@ from torch import nn
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils import _pytree as pytree
 
 from isoexec.nn._slots import OpSlots
 from isoexec.nn.component import Component
@@ -112,8 +113,8 @@ class _OwnedWrites(TorchDispatchMode):
         return func(*args, **kwargs)
 
 
-def abstract_output(component: Component, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> torch.Tensor:
-    """Infer one fresh output Tensor through the component forward and abstract OPs."""
+def abstract_output(component: Component, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> Any:
+    """Infer fresh output tensors through the component forward and abstract OPs."""
     tensors = _tensor_leaves((args, kwargs))
     if not tensors:
         raise ValueError("Component abstract inference needs at least one tensor input")
@@ -144,16 +145,19 @@ def abstract_output(component: Component, args: tuple[Any, ...], kwargs: Mapping
                              'an explicit effect contract is required before a pure export marker')
         if _state((fake_args, fake_kwargs)) != before:
             raise ValueError("Component abstract forward writes an argument; an explicit effect contract is required")
-        if not isinstance(result, FakeTensor):
-            raise TypeError("Component abstract forward must return one FakeTensor")
-        if result.layout != torch.strided or result.is_conj() or result.is_neg():
-            raise ValueError("Component output needs strided layout without lazy conjugate/negative views")
-        if result.storage_offset() != 0:
-            raise ValueError("Component output needs storage offset zero for this capture envelope")
+        outputs, _ = pytree.tree_flatten(result)
+        if not outputs or not all(isinstance(value, FakeTensor) for value in outputs):
+            raise TypeError("Component abstract forward must return a Tensor or a pytree of Tensors")
         sources = _tensor_leaves((fake_args, fake_kwargs)) + list(clone.parameters()) + list(clone.buffers())
         is_alias = cast(Callable[[torch.Tensor, torch.Tensor], bool], getattr(torch._C, "_is_alias_of"))
-        if any(is_alias(result, source) for source in sources):
-            raise ValueError("Component output aliases an input or parameter; an explicit alias contract is required")
+        for output in outputs:
+            if output.layout != torch.strided or output.is_conj() or output.is_neg():
+                raise ValueError("Component output needs strided layout without lazy conjugate/negative views")
+            if output.storage_offset() != 0:
+                raise ValueError("Component output needs storage offset zero for this capture envelope")
+            if any(is_alias(output, source) for source in sources):
+                raise ValueError("Component output aliases an input, parameter or another output; an explicit alias contract is required")
+            sources.append(output)
         return result
 
 

@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 import torch
+from torch.utils import _pytree as pytree
 
 from isoexec.checks import Refusal
 from isoexec.checks.engagement import baseline
@@ -48,9 +49,12 @@ def _local_execution(runtime: RuntimeStage, registry: Registry) -> tuple[list[Re
             continue
         sites.append(site)
         path = str(node.target)
-        output = node.meta.get("val")
-        if not isinstance(output, torch.Tensor):
+        outputs = [value for value in pytree.tree_leaves(node.meta.get("val")) if isinstance(value, torch.Tensor)]
+        if not outputs:
             raise Refusal(f"{site}: captured component output dtype is unavailable")
+        # The primary tensor retains the component's boundary precision.
+        # Each auxiliary tensor also has its own executable metadata check.
+        output = outputs[0]
         for record in physical:
             if record.site != path and not record.site.startswith(path + "."):
                 continue

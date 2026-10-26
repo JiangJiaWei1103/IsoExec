@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from isoexec.ops.table import OpTable
 
-from torch import Tensor, nn
+from torch import nn
 
-from isoexec.schema import Placement, ShardAxis, StateSpec, TensorPlanMetadata
-from isoexec.schema.token_layout import TokenLayoutContract
 from isoexec.nn._seams import Seams
 from isoexec.nn._slots import OpSlots
+from isoexec.schema import Placement, ShardAxis, StateSpec, TensorPlanMetadata
+from isoexec.schema.token_layout import TokenLayoutContract
 
 
 class PlacementError(ValueError):
@@ -80,7 +80,7 @@ class Component(nn.Module):
     def prepare_output_contract(self) -> None:
         """Resolve optional output policy before capture; the default leaves configuration intact."""
 
-    def abstract_output(self, *args: Any, **kwargs: Any) -> Tensor:
+    def abstract_output(self, *args: Any, **kwargs: Any) -> Any:
         """Infer output metadata on an isolated FakeTensor copy, leaving this component unplaced."""
         from isoexec.nn.abstract import abstract_output
 

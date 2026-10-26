@@ -17,6 +17,7 @@ from .gradient_domains import GradientContribution, gradient_liveness, replicate
 from .head import HeadPrograms, split_head
 from .ownership import PlacementEmissionPlan, canonical_tensor_ownership, placement_emission_plan
 from .values import ScalarRecipe, ValueSource, metadata_sources, scalar_recipe
+from .outputs import model_outputs
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class StagePlan:
     tensors: tuple[TensorBinding, ...]
     contract: ModelContract
     module_paths: tuple[str, ...]
+    aux_outputs: tuple[tuple[str, str], ...] = ()
     # Consumer facts only: this does not choose a gradient or emission owner.
     cross_stage_parameters: tuple[tuple[str, tuple[int, ...]], ...] = ()
     emission_plans: tuple[PlacementEmissionPlan, ...] = ()
@@ -208,7 +210,7 @@ def _value(node: fx.Node, sources: Mapping[Any, ValueSource]) -> BoundaryValue:
 
 
 def _extract(selected: Sequence[fx.Node], inputs: Sequence[fx.Node],
-             outputs: Sequence[fx.Node], *, final: bool) -> fx.Graph:
+             outputs: Sequence[fx.Node], *, final: bool, aux: Mapping[str, fx.Node] | None = None) -> fx.Graph:
     graph = fx.Graph()
     env: dict[fx.Node, fx.Node] = {}
     for node in inputs:
@@ -226,7 +228,8 @@ def _extract(selected: Sequence[fx.Node], inputs: Sequence[fx.Node],
     for node in selected:
         env[node] = graph.node_copy(node, resolve)
     result = tuple(resolve(node) for node in outputs)
-    graph.output(result[0] if final else result)
+    primary = result[0] if final else result
+    graph.output((primary, {name: resolve(node) for name, node in aux.items()}) if aux else primary)
     return graph
 
 
@@ -291,7 +294,10 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
     owners = _node_owners(captured, ranges)
     sources = metadata_sources(program)
     output = next(node for node in nodes if node.op == "output")
-    returned = output.args[0]
+    returned, aux = model_outputs(output.args[0])
+    if any(node not in owners for node in aux.values()):
+        raise _error(captured, "Auxiliary outputs must be produced by captured operations",
+                     code="PP_BOUNDARY_UNSUPPORTED")
     if not isinstance(returned, fx.Node) or returned not in owners:
         raise _error(captured, "Expected one computed terminal output", code="PP_BOUNDARY_UNSUPPORTED")
     last_use = {node: max((owners[user] for user in node.users if user in owners), default=stage)
@@ -309,7 +315,8 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
         direct_roots = {dependency for node in selected for dependency in node.all_input_nodes
                         if dependency.op == "placeholder"}
         inputs = tuple(node for node in roots if node in direct_roots) + incoming
-        graph = _extract(selected, inputs, outgoing, final=index == count - 1)
+        local_aux = {name: node for name, node in aux.items() if owners.get(node) == index}
+        graph = _extract(selected, inputs, outgoing, final=index == count - 1, aux=local_aux)
         graph.lint()
         reserved = {"plan", "head_inputs", "has_head_programs", "body_program", "head_program", "forward_body",
                     "compute_logits", "_head_programs", "_owns_program", "_refresh_view"}
@@ -338,6 +345,7 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
                 tensors=tensors,
                 contract=contracts[index],
                 module_paths=module_paths,
+                aux_outputs=tuple((name, node.name) for name, node in local_aux.items()),
             )
         except ValueError as exc:
             raise _error(captured, str(exc), code="PP_BOUNDARY_UNSUPPORTED", location=f"stage[{index}]") from exc

@@ -21,6 +21,9 @@ SORTED_TOPK = "moe.route.sorted_topk"
 _EXPERT_INPUTS = {"leaves": ANY, "leaf_dtype": OneOf("bf16", "fp32"), "act": ANY}
 
 IMPLS: tuple[ImplSpec, ...] = (
+    ImplSpec(op="moe.route_mechanics", impl_id="deterministic_softmax_topk", version=1, supported_archs=_SM90),
+    ImplSpec(op="moe.expert_mlp", impl_id="cuda_wgmma_after_fc2_v1", version=1,
+             supported_archs=_SM90, inputs=dict(_EXPERT_INPUTS)),
     ImplSpec(
         op="moe.route_score",
         impl_id="deterministic_fp32_gemm",

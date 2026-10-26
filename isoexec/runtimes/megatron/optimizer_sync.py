@@ -366,7 +366,10 @@ def native_residency(modules: Sequence[Any], optimizer: Any, *, loading: bool,
             try:
                 for stage in stages:
                     for gradient, saved in getattr(stage, "_parked_native_gradients", ()):
-                        gradient.copy_(saved.to(gradient.device))
+                        # Native onload already allocated this same-dtype buffer.
+                        # Copy directly from CPU; staging a second complete GPU
+                        # gradient buffer can exceed memory before backward.
+                        gradient.copy_(saved)
             except Exception as exc:
                 restore_errors.append(f"Native gradient restore: {type(exc).__name__}: {exc}")
         _require_stage_agreement(restore_errors, stages, owner_groups=owner_groups)

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -168,21 +168,41 @@ def expert_reduce(
     """
 
     def reduce(rows: torch.Tensor) -> torch.Tensor:
-        # Through the module seam, not a re-exported private name: `_PikTreeAllReduce` is
-        # `moe_batch_invariant`'s own, and the arch-neutral facade has no business advertising it.
-        from isoexec.ops.moe import moe_batch_invariant
+        # This PIK transport is shared by both expert providers. The facade
+        # selects a GEMM package; SM100 does not own a second copy of this tree.
+        from isoexec.ops.moe.moe_sm90 import moe_batch_invariant
 
         rows = rows if rows.dtype == torch.float32 else rows.to(torch.float32)
         return moe_batch_invariant._PikTreeAllReduce.apply(rows, group)
 
     def f(x, routing, gate_up, down, **kw) -> ExpertOutputs:
+        weight_after_fc2 = bool(kw.get("weight_after_fc2", False))
         if tp_copy is not None:
             # Sum the expert FC1's partial input gradients across its ETP group.
             x = tp_copy(x)
-            routing = RoutingResult(routing.indices, tp_copy(routing.probs), routing.scores_full)
+            if not weight_after_fc2:
+                routing = RoutingResult(routing.indices, tp_copy(routing.probs), routing.scores_full)
+        if weight_after_fc2:
+            # BF16 rounding and routing weights belong AFTER the complete FC2
+            # tree. Applying them independently to rank partials changes bytes.
+            kw["defer_weight_after_fc2"] = True
         if compact_root:
             kw["compact_root"] = True
         out: ExpertOutputs = inner(x, routing, gate_up, down, **kw)
+
+        def finish(rows: torch.Tensor) -> torch.Tensor:
+            result = reduce(rows).clone()
+            if weight_after_fc2:
+                if out.layout != "permuted" or out.combine_rows is None:
+                    raise ShardError("After-FC2 ETP weighting requires permuted rows and combine_rows")
+                # combine_rows walks ascending expert IDs, whereas the router's
+                # slots follow descending scores. Preserve each expert/prob pair.
+                probabilities_by_expert = routing.probs.gather(1, routing.indices.argsort(dim=1))
+                probabilities = torch.empty_like(routing.probs).flatten().scatter(
+                    0, out.combine_rows.flatten().long(), probabilities_by_expert.flatten())
+                result = (result.to(x.dtype) * probabilities[:, None].to(x.dtype)).float()
+            return result
+
         if deferred:
             return ExpertOutputs(
                 rows=out.rows,
@@ -190,11 +210,12 @@ def expert_reduce(
                 routing=out.routing,
                 extra=out.extra,
                 combine_rows=out.combine_rows,
-                reduce=reduce,
+                reduce=finish if weight_after_fc2 else reduce,
+                weight_after_fc2=weight_after_fc2,
             )
         # Clone borrowed symmetric reduction output before another collective can overwrite it.
         return ExpertOutputs(
-            rows=reduce(out.rows).clone(),
+            rows=finish(out.rows),
             layout=out.layout,
             routing=out.routing,
             extra=out.extra,
@@ -216,9 +237,10 @@ def expert_dispatch(
 ) -> Callable[..., ExpertOutputs]:
     """Dispatch token slices to expert owners and fold returned terms in fixed expert order.
     Under SP, keep folded rows local instead of gathering and slicing them again."""
-    ds, ds_rank, ds_group = placement.tp.size, placement.tp.rank, placement.tp.group
+    ds, ds_rank = placement.tp.size, placement.tp.rank
+    ds_group = cast("torch.distributed.ProcessGroup | None", placement.tp.group)
 
-    def f(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor) -> ExpertOutputs:
+    def f(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor, **kw) -> ExpertOutputs:
         import torch.distributed as dist
 
         # Require process-group rank order to match expert and token ownership.
@@ -268,6 +290,7 @@ def expert_dispatch(
                 RoutingResult(r_exp.to(torch.int32).view(n_recv, 1), r_prb.view(n_recv, 1), None),
                 gate_up,
                 down,
+                **kw,
             )
             if got.layout != "permuted" or not isinstance(got.extra, torch.Tensor):
                 raise ShardError(

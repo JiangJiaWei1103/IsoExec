@@ -17,6 +17,10 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 if TYPE_CHECKING:
     from torch import nn
 
+    from isoexec.schema import Placement
+    from .loss import AuxiliaryLoss
+    from .metadata import ModelMetadata
+
 
 class ModelSourceError(ValueError):
     """An author package does not satisfy the V2 construction contract."""
@@ -29,6 +33,7 @@ class ModelSource:
     ``config.py`` exports ``build_config(raw_config)`` and may provide
     ``apply_overrides(base, patch)`` for model-owned override semantics. ``model.py`` exports
     ``Model(config)``, a callable returning an authored ``nn.Module``. The
+    same module may export ``build_aux_loss`` to select a training loss helper.
     ``weight.py`` module is resolved separately when checkpoint loading needs it.
     The package must be importable in each worker; this class does not deploy it.
     """
@@ -119,6 +124,27 @@ class ModelSource:
     def weight_module(self) -> ModuleType:
         """Resolve weight.py without imposing a checkpoint-loading API here."""
         return self._module("weight")
+
+    def build_aux_loss(self, raw_config: Mapping[str, Any], *, metadata: ModelMetadata,
+                       placement: Placement, aux_outputs: tuple[str, ...]) -> AuxiliaryLoss | None:
+        """Select an optional helper from model.py without changing forward.
+
+        The builder receives global model metadata, local placement and declared
+        stage outputs. It must validate the statistics it needs before training.
+        An absent builder, or a builder returning None, explicitly selects no
+        auxiliary loss. No formula is inferred from model_type or output names.
+        """
+        module = self._module("model")
+        factory: object = getattr(module, "build_aux_loss", None)
+        if factory is None:
+            return None
+        if not callable(factory):
+            raise ModelSourceError(f"{module.__name__}.build_aux_loss must be callable when provided")
+        helper = factory(deepcopy(dict(raw_config)), metadata=metadata,
+                         placement=placement, aux_outputs=aux_outputs)
+        if helper is not None and not callable(helper):
+            raise ModelSourceError(f"{module.__name__}.build_aux_loss must return a callable or None")
+        return cast("AuxiliaryLoss | None", helper)
 
 
 def _callable(module: ModuleType, name: str) -> Callable[[object], object]:

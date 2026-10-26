@@ -59,6 +59,12 @@ SEGMENT_TREE_GLU = "moe.expert_mlp.segment_tree_glu"
 _EXPERT_INPUTS = {"leaves": OneOf(1, 2, 4, 8), "leaf_dtype": OneOf("bf16", "fp16"), "act": ANY}
 
 IMPLS: tuple[ImplSpec, ...] = (
+    ImplSpec(op="moe.route_score", impl_id="sm100_router_gemm_fp32_v1", version=1, supported_archs=_SM100),
+    ImplSpec(op="moe.route_mechanics", impl_id="sm100_softmax_full_v1", version=1, supported_archs=_SM100),
+    ImplSpec(op="moe.expert_mlp", impl_id="sm100_tcgen05_after_fc2_v1", version=1,
+             supported_archs=_SM100, inputs=dict(_EXPERT_INPUTS)),
+    ImplSpec(op="moe.combine", impl_id="sm100_after_fc2_combine_v1", version=1, supported_archs=_SM100),
+    ImplSpec(op="moe.shared_expert", impl_id="sm100_after_fc2_shared_v1", version=1, supported_archs=_SM100),
     # An ascending fp32 chain over the hidden axis, one accumulator per (token, expert). NOT a
     # widening of sm90's `deterministic_fp32_gemm`, which is the installed batch-invariant mm
     # and folds in a different order; see README "Remaining gaps".

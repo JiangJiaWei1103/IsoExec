@@ -146,7 +146,7 @@ def _gdn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
 
 
 def _experts(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor,
-             down: torch.Tensor) -> ExpertOutputs:
+             down: torch.Tensor, *, weight_after_fc2: bool = False) -> ExpertOutputs:
     """Per-slot FP32 rows are the carrier contract, prior to combine/output cast."""
     _packed(x, 2, "expert activation")
     _packed(gate_up, 3, "expert gate/up weight")

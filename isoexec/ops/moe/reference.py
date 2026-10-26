@@ -28,7 +28,8 @@ def ref_route_mechanics(scores: torch.Tensor, spec: Mlp, want_scores_full: bool 
     return ROUTING_FUNCTIONS[spec.routing](scores, spec, want_scores_full=want_scores_full, **kwargs)
 
 
-def ref_expert_mlp(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor) -> ExpertOutputs:
+def ref_expert_mlp(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor,
+                   *, weight_after_fc2: bool = False) -> ExpertOutputs:
     """Per (token, slot): fc2(act(fc1(x)) * p) with bf16 GEMM boundaries, fp32 out (probs PRE-fc2)."""
     T, k = routing.indices.shape
     E, twoI, H = gate_up.shape
@@ -41,8 +42,12 @@ def ref_expert_mlp(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tenso
         xs = x[tok]
         gu = ref_mm(xs, gate_up[e])
         h = ref_silu_mul(gu[:, :I], gu[:, I:])
-        h = (h.to(torch.float32) * routing.probs[tok, slot][:, None]).to(x.dtype)
-        rows[tok, slot] = ref_mm(h, down[e]).to(torch.float32)
+        if weight_after_fc2:
+            y = ref_mm(h, down[e]).to(x.dtype) * routing.probs[tok, slot, None].to(x.dtype)
+        else:
+            h = (h.to(torch.float32) * routing.probs[tok, slot][:, None]).to(x.dtype)
+            y = ref_mm(h, down[e])
+        rows[tok, slot] = y.to(torch.float32)
     return ExpertOutputs(rows=rows, layout="per_slot", routing=routing)
 
 

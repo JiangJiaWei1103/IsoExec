@@ -7,6 +7,7 @@ import torch
 
 from isoexec.ops.mm import mm_cublaslt as MC
 from isoexec.ops.mm import mm_tiles
+from isoexec.ops.mm import mm_shapes
 
 
 @pytest.fixture
@@ -42,6 +43,55 @@ def installed_provider(monkeypatch):
     a = torch.ones((2, 4), dtype=torch.bfloat16)
     b = torch.ones((3, 4), dtype=torch.bfloat16).t()
     return MC.V.matmul_persistent, a, b, calls, failure
+
+
+def test_unknown_checkpoint_keeps_truthful_triton_binding(tmp_path, monkeypatch):
+    import json
+    from isoexec.ops.mm.trainer import mm_impl_id
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2_moe", "hidden_size": 2048}))
+    monkeypatch.setenv("ISOEXEC_MM_CUBLASLT", "1")
+    monkeypatch.setattr(mm_tiles, "install_mm_tiles", lambda: None)
+    monkeypatch.setattr(mm_shapes, "live_context", lambda: {"model_path": str(tmp_path), "tp": 2, "etp": 1})
+    def no_driver():
+        raise AssertionError("An uncensused model must not build the unrelated cuBLASLt table")
+    monkeypatch.setattr(MC, "_ext", no_driver)
+    fallback = lambda a, b, bias=None: a @ b
+    monkeypatch.setattr(MC.V, "matmul_persistent", fallback)
+    assert MC.install_mm_cublaslt(require_model_census=True) is False
+    assert MC.V.matmul_persistent is fallback
+    assert mm_impl_id() == "triton_batch_invariant"
+
+
+@pytest.mark.parametrize("context", [None, {"model_path": "fp32-model", "tp": 4, "etp": 2}])
+def test_missing_or_ineligible_census_keeps_existing_provider(monkeypatch, context):
+    monkeypatch.setenv("ISOEXEC_MM_CUBLASLT", "1")
+    monkeypatch.setattr(mm_tiles, "install_mm_tiles", lambda: None)
+    monkeypatch.setattr(mm_shapes, "live_context", lambda: context)
+    monkeypatch.setattr(mm_shapes, "census_for", lambda *args: (mm_shapes.GemmSite("router", 16, 4, torch.float32),))
+    fallback = lambda a, b, bias=None: a @ b
+    monkeypatch.setattr(MC.V, "matmul_persistent", fallback)
+    assert MC.install_mm_cublaslt(require_model_census=True) is False
+    assert MC.V.matmul_persistent is fallback
+
+
+def test_census_policy_is_independent_of_live_parallel_degrees(installed_provider, monkeypatch):
+    provider = installed_provider[0]
+    observed = []
+    monkeypatch.setattr(mm_shapes, "live_context", lambda: {"model_path": "model", "tp": 4, "etp": 2})
+    def census(path, tp, etp):
+        observed.append((path, tp, etp))
+        return (mm_shapes.GemmSite("projection", 4, 3, torch.bfloat16),)
+    monkeypatch.setattr(mm_shapes, "census_for", census)
+    assert MC.install_mm_cublaslt(require_model_census=True)
+    assert observed == [("model", 1, 1)]
+    assert MC.V.matmul_persistent is provider
+
+
+def test_existing_cublaslt_binding_cannot_silently_be_reported_disabled(installed_provider, monkeypatch):
+    monkeypatch.setattr(mm_shapes, "live_context", lambda: None)
+    with pytest.raises(RuntimeError, match="fresh worker"):
+        MC.install_mm_cublaslt(require_model_census=True)
 
 
 @pytest.mark.parametrize("error_type", [RuntimeError, ValueError, torch.cuda.OutOfMemoryError])

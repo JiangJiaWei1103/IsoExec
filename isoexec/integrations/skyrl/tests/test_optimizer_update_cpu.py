@@ -14,7 +14,7 @@ import torch
 
 
 @pytest.fixture(scope="module")
-def framework():
+def framework(request):
     pytest.importorskip("skyrl.train.config")
     before = dict(sys.modules)
     patch = pytest.MonkeyPatch()
@@ -57,18 +57,22 @@ def framework():
             setattr(te, "TransformerLayer", UnavailableTE)
             setattr(te, "ops", SimpleNamespace(Sequential=UnavailableTE))
             setattr(sys.modules["transformer_engine"], "pytorch", te)
-        worker = pytest.importorskip("skyrl.backends.skyrl_train.workers.megatron.megatron_worker")
+        module_name = getattr(request, "param", "skyrl.backends.skyrl_train.workers.megatron.megatron_worker")
+        worker = pytest.importorskip(module_name)
         integration = importlib.import_module("isoexec.integrations.skyrl.megatron")
         source = Path(worker.__file__).resolve()
-        assert source.parts[-2:] == ("megatron", "megatron_worker.py")
-        assert Path(worker.MegatronPolicyWorkerBase.optim_step.__code__.co_filename).resolve() == source
+        assert source.parts[-2:] == ("megatron", module_name.rsplit(".", 1)[1] + ".py")
+        if module_name.endswith("megatron_worker"):
+            assert Path(worker.MegatronPolicyWorkerBase.optim_step.__code__.co_filename).resolve() == source
         yield worker, integration
     finally:
         patch.undo()
-        # Clear imported SDK consumers, so cached HAVE_TE state cannot leak.
+        # Clear SDK consumers so annotation-only HAVE_TE state cannot leak.
+        # Torch's AOT/Inductor modules register process-global cache artifacts;
+        # deleting and reimporting them can register the same artifact twice.
+        # Keep those modules alive for subsequent capture tests in this process.
         for name in tuple(sys.modules):
-            if name not in before and name.startswith(("skyrl.", "megatron.", "torch._dynamo", "torch._inductor",
-                                                      "torch._functorch", "isoexec.integrations.skyrl.megatron")):
+            if name not in before and name.startswith(("skyrl.", "megatron.", "isoexec.integrations.skyrl.megatron")):
                 module = sys.modules.pop(name)
                 parent, _, child = name.rpartition(".")
                 package = sys.modules.get(parent)

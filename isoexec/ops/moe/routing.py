@@ -42,6 +42,13 @@ def softmax_renorm(logits: torch.Tensor, spec: Mlp, *, want_scores_full: bool = 
     return RoutingResult(indices=idx, probs=probs.contiguous(), scores_full=full)
 
 
+def softmax(logits: torch.Tensor, spec: Mlp, *, want_scores_full: bool = True) -> RoutingResult:
+    """Top-k full-softmax probabilities, without renormalizing the selected set."""
+    full = softmax_rows(logits)
+    probs, indices = stable_topk(full, spec.top_k)
+    return RoutingResult(indices, probs, full if want_scores_full else None)
+
+
 def sigmoid_noaux_bias_select(logits: torch.Tensor, spec: Mlp, want_scores_full: bool = True, *, expert_bias):
     """Select using sigmoid scores plus correction bias; weight using unbiased scores.
 
@@ -61,6 +68,7 @@ before the checkpoint's routed scale is applied.
 
 
 ROUTING_FUNCTIONS: dict[str, Callable[..., RoutingResult]] = {
+    "softmax": softmax,
     "softmax_renorm": softmax_renorm,
     "sigmoid_noaux_bias_select": sigmoid_noaux_bias_select,
 }
@@ -69,6 +77,7 @@ ROUTING_FUNCTIONS: dict[str, Callable[..., RoutingResult]] = {
 #: routing name -> the score fn applied to the fp32 router logits BEFORE the mechanics. Identity for
 #: the softmax family: its softmax lives in the mechanics, over the selected set.
 SCORE_FUNCTIONS: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {
+    "softmax": lambda logits: logits,
     "softmax_renorm": lambda logits: logits,
     "sigmoid_noaux_bias_select": lambda logits: logits,
 }

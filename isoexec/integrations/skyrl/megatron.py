@@ -1,6 +1,7 @@
 """SkyRL Megatron lifecycle around IsoExec's host-owned model and optimizer."""
 
 from functools import wraps
+import math
 from typing import Any, List, cast
 import torch
 import torch.nn as nn
@@ -104,10 +105,12 @@ def validate_model_options(mc):
         raise ValueError("trainer.enable_isoexec does not support megatron_config.model_config_kwargs")
     if mc.mtp_num_layers not in (None, 0):
         raise ValueError("trainer.enable_isoexec does not support megatron_config.mtp_num_layers")
-    if mc.moe_aux_loss_coeff or mc.moe_router_load_balancing_type != "none":
-        raise ValueError(
-            "trainer.enable_isoexec requires moe_aux_loss_coeff=0 and moe_router_load_balancing_type='none'"
-        )
+    if mc.moe_router_load_balancing_type not in ("none", "aux_loss"):
+        raise ValueError("IsoExec Megatron auxiliary loss supports only 'none' or 'aux_loss'")
+    coefficient = mc.moe_aux_loss_coeff
+    if (isinstance(coefficient, bool) or not isinstance(coefficient, (int, float))
+            or not math.isfinite(coefficient) or coefficient < 0):
+        raise ValueError("moe_aux_loss_coeff must be a finite nonnegative number")
     if (
         mc.moe_router_dtype != "fp32"
         or mc.moe_router_score_function not in (None, "softmax")
@@ -317,7 +320,7 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
     from transformers import AutoConfig
     from skyrl.utils.tok import get_tokenizer
     from skyrl.backends.skyrl_train.distributed.megatron.optimizer import get_megatron_optimizer_param_scheduler
-    from skyrl.backends.skyrl_train.workers.megatron.megatron_model_wrapper import MegatronModelWrapper
+    from isoexec.integrations.skyrl.aux_loss import build_wrapper
     from skyrl.backends.skyrl_train.utils.profiler import build_profiler_from_policy_cfg
 
     worker._isoexec_section_name = section
@@ -350,7 +353,10 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
             config=model_section.optimizer_config,
             num_training_steps=num_training_steps,
         )
-    worker.model = MegatronModelWrapper(
+    worker.model = build_wrapper(
+        model_path=model_path,
+        megatron_config=model_section.megatron_config,
+        training=training,
         config=worker.cfg,
         actor_module=worker.actor_module,
         actor_optimizer=worker.optimizer,
@@ -363,8 +369,10 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
     install_residency(worker)
     if section == "policy" and training:
         from isoexec.integrations.skyrl.online_prescore import install_worker
+        from isoexec.integrations.skyrl.aux_batch import install_worker as install_aux_batches
 
         install_worker(worker)
+        install_aux_batches(worker)
 
 
 def finish_optimizer_step(worker):

@@ -68,6 +68,20 @@ def test_full_mode_accepts_the_bounded_profile():
     assert cfg.generator.eval_sampling_params.logprobs is None
 
 
+@pytest.mark.parametrize("tp", [2, 4])
+def test_full_mode_admits_explicit_expert_tensor_parallel_with_ep1(tp):
+    cfg = _full_mode_config()
+    cfg.trainer.placement.policy_num_gpus_per_node = tp
+    cfg.trainer.placement.asymmetric_colocation = True
+    mc = cfg.trainer.policy.megatron_config
+    mc.tensor_model_parallel_size = tp
+    mc.expert_tensor_parallel_size = tp
+    validate_logprob_comparison(cfg)
+    mc.expert_model_parallel_size = tp
+    with pytest.raises(ValueError, match="expert_tensor_parallel_size"):
+        validate_logprob_comparison(cfg)
+
+
 def test_real_framework_validation_reaches_the_package_policy():
     config_module = pytest.importorskip("skyrl.train.config")
     framework = pytest.importorskip("skyrl.train.utils.utils")

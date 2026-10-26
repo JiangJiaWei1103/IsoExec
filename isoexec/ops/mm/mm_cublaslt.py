@@ -11,6 +11,7 @@ import hashlib
 import os
 import pathlib
 import tempfile
+from typing import Any, cast
 
 import torch
 
@@ -325,9 +326,11 @@ def _call(ext, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def install_mm_cublaslt() -> bool:
+def install_mm_cublaslt(*, require_model_census: bool = False) -> bool:
     """Install pinned cuBLASLt around the current vendored matmul provider; idempotent and default off.
-    Enabled installation failures refuse. Both runtimes must install the same composition because admitted legacy shapes need not match Triton."""
+    Enabled installation failures refuse. Both runtimes must install the same composition because admitted legacy shapes need not match Triton.
+    Native hosts require a model census; direct kernel tests can exercise the legacy table without one.
+    """
     global _LOG_ONCE, _WRAPPER, _EXT, _ADMITTED, _CENSUS_SITES, _DROPPED
 
     # Install mm_tiles first so cuBLASLt is the outer provider.
@@ -339,6 +342,28 @@ def install_mm_cublaslt() -> bool:
     if not mm_cublaslt_enabled():
         return False
 
+    if require_model_census:
+        from isoexec.ops.mm import mm_shapes
+
+        context = mm_shapes.live_context()
+        try:
+            # Resolve at degree one on both hosts: the installation policy must
+            # not depend on their potentially different TP/ETP placements.
+            sites = (() if context is None else
+                     mm_shapes.census_for(context["model_path"], 1, 1))
+            available = any(site.table_candidate and site.dtype is torch.bfloat16 for site in sites)
+            reason = "no eligible bf16 GEMM census"
+        except Exception as error:
+            available, reason = False, f"{type(error).__name__}: {error}"
+        if not available:
+            if getattr(V.matmul_persistent, "_isoexec_cublaslt", False):
+                raise RuntimeError("Cannot select an uncensused model after cuBLASLt installation; "
+                                   "construct it in a fresh worker")
+            # An unrelated legacy shape table is not evidence that this model
+            # executes cuBLASLt. Keep the actual fallback as the bound provider.
+            print(f"[ISOEXEC-MM-CUBLASLT] keeping triton_batch_invariant: {reason}", flush=True)
+            return False
+
     # Idempotency by stable identity: a no-op when our exact wrapper is already the outermost
     # binding, but re-asserts on top if something has since wrapped over us. Only ever wraps the
     # current top, so the chain cannot grow unboundedly.
@@ -347,7 +372,7 @@ def install_mm_cublaslt() -> bool:
 
     # Build and init the driver (handle + workspace) before any graph capture or hot path.
     try:
-        ext = _ext()
+        ext = cast(Any, _ext())
         ext.init()
     except Exception as e:  # noqa: BLE001
         raise RuntimeError("enabled IsoExec cuBLASLt provider build/init failed") from e
@@ -402,8 +427,8 @@ def install_mm_cublaslt() -> bool:
         _STATS["declined"] += 1
         return prev(a, b, bias=bias)
 
-    matmul_persistent_cublaslt._isoexec_cublaslt = True
-    V._isoexec_stock_matmul_persistent = stock
+    setattr(matmul_persistent_cublaslt, "_isoexec_cublaslt", True)
+    setattr(V, "_isoexec_stock_matmul_persistent", stock)
     V.matmul_persistent = matmul_persistent_cublaslt
     _WRAPPER = matmul_persistent_cublaslt
     # Rebind engine entry points to the installed chain so unscoped calls do not retain upstream routing.

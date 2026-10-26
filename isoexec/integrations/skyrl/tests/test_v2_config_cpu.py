@@ -550,6 +550,8 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
     # This CPU seam exercises configuration/registration; native dependency
     # admission is independently checked inside the actual GPU image.
     monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **_kwargs: [])
+    # Native policy actor selection is covered by test_aux_worker_cpu.
+    monkeypatch.setattr("isoexec.integrations.skyrl.aux_worker.install_policy_worker", lambda: None)
     monkeypatch.setattr("isoexec.runtimes.vllm.registration.register_plugin", lambda: None)
     monkeypatch.setattr("isoexec.runtimes.trainer_installs.apply_trainer_env", lambda *_args: {})
     monkeypatch.setattr("isoexec.runtimes.vllm.vllm_patches.apply_vllm_isoexec_env", lambda: None)

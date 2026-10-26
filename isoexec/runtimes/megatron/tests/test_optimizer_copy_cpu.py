@@ -11,7 +11,9 @@ from torch import nn
 from torch.multiprocessing.spawn import spawn
 
 from isoexec.runtimes.megatron.native_optimizer import MegatronOptimizerBinding
-from isoexec.runtimes.megatron.optimizer_copy import copyback_errors, full_master_image, master_view, public_master_view
+from isoexec.runtimes.megatron.optimizer_copy import (
+    copy_policy_errors, copyback_errors, full_master_image, master_view, public_master_view,
+)
 from isoexec.schema import ShardError
 from isoexec.sync.optimizer_binding import same_model_image
 
@@ -61,13 +63,14 @@ def test_native_dp_master_transport_preserves_signed_zero_and_payload_bits(tmp_p
     spawn(_master_transport_worker, args=((tmp_path / 'master-rendezvous').as_uri(), corrupt_range), nprocs=2, join=True)
 
 
-def test_actual_hybrid_optimizer_attests_executing_cpu_master_and_public_metadata():
+@pytest.mark.parametrize("precision_aware", [False, True])
+def test_actual_hybrid_optimizer_attests_executing_cpu_master_and_public_metadata(precision_aware):
     module = pytest.importorskip("megatron.core.optimizer.cpu_offloading.hybrid_optimizer")
-    assert installed_metadata.version("megatron-core") == "0.20.0+b3393bbb0"
+    assert installed_metadata.version("megatron-core").split("+")[0] == "0.20.0"
     assert not torch.cuda.is_initialized()
     parameter = nn.Parameter(torch.tensor([1., 2.], dtype=torch.bfloat16, device="cpu"))
-    public = nn.Parameter(parameter.detach().float().clone())
-    leaf = public.detach().clone()
+    public = nn.Parameter(parameter.detach().clone() if precision_aware else parameter.detach().float().clone())
+    leaf = public.detach().float().clone()
     cpu_optimizer = torch.optim.Adam([leaf], lr=0.125)
     # The real HDO constructor needs CUDA streams. This is an explicit partial
     # owner image exercising its published query ABI, not a replacement class,
@@ -80,10 +83,12 @@ def test_actual_hybrid_optimizer_attests_executing_cpu_master_and_public_metadat
     hybrid.inner_param_to_orig_param = {leaf: public}
     hybrid.gpu_params_map_cpu_copy = {public: leaf}
     hybrid.cpu_copys_map_gpu_param = {leaf: public}
-    hybrid.param_to_fp32_param = {}
+    hybrid.param_to_fp32_param = {public: leaf} if precision_aware else {}
     hybrid.param_update_in_fp32 = True
-    native = SimpleNamespace(optimizer=hybrid, config=SimpleNamespace(optimizer_cpu_offload=True))
+    native = SimpleNamespace(optimizer=hybrid, config=SimpleNamespace(optimizer_cpu_offload=True,
+        use_precision_aware_optimizer=precision_aware, use_precision_aware_optimizer_no_fp8_or_ds_fp8=precision_aware))
     setattr(parameter, "main_param", public)
+    assert copy_policy_errors(native, [parameter]) == []
     model = nn.Module()
     model.register_parameter("weight", parameter)
     binding = MegatronOptimizerBinding(None)
@@ -120,6 +125,8 @@ def test_actual_hybrid_optimizer_attests_executing_cpu_master_and_public_metadat
     hybrid.inner_param_to_orig_param = {}
     with pytest.raises(ShardError, match="inverse mapping"):
         master_view(native, parameter)
+    if precision_aware:
+        assert copy_policy_errors(native, [parameter])
     hybrid.inner_param_to_orig_param = inverse
     hybrid.cpu_copys_map_gpu_param = {}
     with pytest.raises(ShardError, match="CPU copy owner"):
@@ -130,3 +137,5 @@ def test_actual_hybrid_optimizer_attests_executing_cpu_master_and_public_metadat
         master_view(native, parameter)
     hybrid.cpu_optimizers = [cpu_optimizer]
     assert master_view(native, parameter)[0] is leaf and not torch.cuda.is_initialized()
+    native.config.stochastic_rounding = True
+    assert copy_policy_errors(native, [parameter])

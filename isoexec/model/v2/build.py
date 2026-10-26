@@ -88,6 +88,10 @@ class EagerV2Model(nn.Module):
                 raise ValueError(f"V2 eager reload is incomplete: {sorted(set(live) - seen)}")
         return len(seen)
 
+    @property
+    def last_aux(self) -> dict[str, torch.Tensor]:
+        return self.runtime.last_aux
+
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         bound = self.signature.bind(*args, **kwargs)
         bound.apply_defaults()

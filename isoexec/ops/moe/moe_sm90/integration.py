@@ -1,56 +1,21 @@
 """Shared SM90 CUDA expert forward with compact grouped-GEMM training backward.
 EP moves bytes and ETP folds fixed-width leaves; backward recomputes intermediates and has no forward bitwise contract."""
 
+from typing import Any, cast
+
 import torch
-from torch.autograd.function import once_differentiable
+from isoexec.ops.moe.autograd import expert_autograd
 
 from isoexec.ops.moe.moe_sm90 import ops
 
-_COUNTS = {"forward": 0, "backward": 0}
+_COUNTS = {"forward": 0, "backward": 0, "after_fc2_forward": 0, "after_fc2_backward": 0}
 
 
 def stats():
     return dict(_COUNTS)
 
 
-class _Experts(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, probs, gate_up, down, plan, leaves):
-        h = ops.fc1_glu(x, gate_up, plan, probs)
-        out = ops.fc2(h, down, plan, leaves=leaves)
-        ctx.save_for_backward(x, probs, gate_up, down, h)
-        ctx.plan = plan
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, dout):
-        x, probs, gate_up, down, h = ctx.saved_tensors
-        plan = ctx.plan
-        _COUNTS["backward"] += 1
-        # Recompute the actual rounded operands, including CUDA's SiLU provider.
-        inter = ops.fc1(x, gate_up, plan)
-        unweighted = torch.empty_like(h)
-        ops.extension().activation(inter, torch.ones_like(probs), unweighted)
-        offsets = plan.offsets[1:].contiguous()
-        mm = torch.ops.aten._grouped_mm.default
-        dy = dout.to(x.dtype).contiguous()
-        dw2 = mm(dy.t(), h, offsets)
-        dh = mm(dy, down, offsets)
-        dp = (dh.float() * unweighted.float()).sum(-1)
-        # Respect the casts in the pointwise chain when propagating its VJP.
-        product_grad = (dh.float() * probs[:, None]).to(x.dtype)
-        g, u = inter.chunk(2, dim=-1)
-        with torch.enable_grad():
-            gr = g.detach().requires_grad_(True)
-            ur = u.detach().requires_grad_(True)
-            product = torch.nn.functional.silu(gr) * ur
-            dg, du = torch.autograd.grad(product, (gr, ur), product_grad)
-        di = torch.cat((dg, du), dim=-1)
-        dx = mm(di, gate_up, offsets)
-        dw1 = mm(di.t(), x, offsets)
-        return dx, dp, dw1, dw2, None, None
-
+_Experts = expert_autograd(ops, _COUNTS)
 
 def _compact_root(h, down, plan):
     """FC2's single rounded BF16 root, stored into the owner combine's wire buffer when it grants.
@@ -64,7 +29,8 @@ def _compact_root(h, down, plan):
     return ops.fc2_compact_root(h, down, plan, out=owner_wire_sink(plan.rows, down.size(1), h.device))
 
 
-def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False):
+def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, weight_after_fc2=False,
+               defer_weight_after_fc2=False):
     """Unified expert seam, with explicit lossless storage for one local leaf.
 
     Default callers receive FP32 roots. The ETP owner may opt into compact BF16
@@ -74,7 +40,11 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False):
     from isoexec.ops.moe.carriers import ExpertOutputs
     from isoexec.ops.moe.moe_sm90.moe_fused_permute import compact_route_positions_topk, route_to_permuted_rows
 
-    if not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
+    if defer_weight_after_fc2 and not weight_after_fc2:
+        raise ValueError("Deferred routing weights require weight_after_fc2=True")
+    # The owner's compact wire must never contain an unweighted FC2 result.
+    compact_root = compact_root and not weight_after_fc2
+    if not weight_after_fc2 and not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
         if routing.indices.numel() <= 256 and gate_up.size(0) <= 256:
             plan, indices, probs, combine_rows = ops.small_route_plan(
                 routing.indices.contiguous(), routing.probs.contiguous(), gate_up.size(0)
@@ -94,24 +64,30 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False):
         permuted, probs, counts, indices, combine_rows = route_to_permuted_rows(x, routing, gate_up.shape[0])
         plan = ops.make_plan_from_counts(counts, permuted.shape[0])
         if torch.is_grad_enabled() and any(t.requires_grad for t in (permuted, probs, gate_up, down)):
-            rows = _Experts.apply(permuted, probs, gate_up, down, plan, n_leaves)
+            rows = _Experts.apply(permuted, probs, gate_up, down, plan, n_leaves,
+                                  weight_after_fc2, defer_weight_after_fc2)
         else:
             with torch.no_grad():
-                h = ops.fc1_glu(permuted, gate_up, plan, probs)
+                h = ops.fc1_glu(permuted, gate_up, plan, None if weight_after_fc2 else probs)
                 if compact_root and n_leaves == 1 and h.size(1) == 64 and h.dtype == torch.bfloat16:
                     rows = _compact_root(h, down, plan)
                 else:
                     rows = ops.fc2(h, down, plan, leaves=n_leaves)
+                if weight_after_fc2 and not defer_weight_after_fc2:
+                    rows = (rows.to(x.dtype) * probs[:, None].to(x.dtype)).float()
     _COUNTS["forward"] += 1
+    if weight_after_fc2:
+        _COUNTS["after_fc2_forward"] += 1
     return ExpertOutputs(rows, "permuted", routing, extra=indices, combine_rows=combine_rows)
 
 
 # A consumer must opt in; this is never inferred from a tensor's dtype.
-expert_mlp.supports_compact_root = True
+cast(Any, expert_mlp).supports_compact_root = True
 
 
 #: The registered impl id (``ops/moe/moe_sm90/spec.py``) and the pins it declares.
 IMPL = "cuda_wgmma_v1"
+AFTER_FC2_IMPL = "cuda_wgmma_after_fc2_v1"
 
 # Activation implemented by the fused fc1 epilogue, shared by binding and resolver records.
 ACT = "cuda_silu_mul_v1"

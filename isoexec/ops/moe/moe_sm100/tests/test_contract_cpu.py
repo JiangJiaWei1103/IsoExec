@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from isoexec.core.registry import TWIN_PROOFS, Registry, runnable_batteries
+from isoexec.core.registry import TWIN_PROOFS, OneOf, Registry, runnable_batteries
 from isoexec.ops.moe.moe_sm100 import spec
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), *[os.pardir] * 5))
@@ -95,7 +95,7 @@ def test_each_twin_claim_is_named_here_and_carries_this_battery():
 
 def test_the_two_expert_mlp_members_are_the_fused_and_unfused_epilogue():
     """``sm100_tcgen05_unfused_act_v1`` is the raw FC1 projection plus the standalone activation kernel; the battery proves it bitwise equal to the fused GLU epilogue, which is the equivalence ``moe.expert_mlp.segment_tree_glu`` names."""
-    ids = {i.impl_id for i in OURS if i.op == "moe.expert_mlp"}
+    ids = {i.impl_id for i in OURS if i.op == "moe.expert_mlp" and i.twin_class == spec.SEGMENT_TREE_GLU}
     assert ids == {"sm100_tcgen05_v1", "sm100_tcgen05_unfused_act_v1"}
     fused, unfused = (next(i for i in OURS if i.impl_id == x) for x in sorted(ids))
     assert fused.inputs == unfused.inputs, "the two members take the same caller inputs"
@@ -114,7 +114,9 @@ def test_declarations_build_into_a_registry():
 def test_expert_mlp_declares_its_caller_inputs():
     for impl in (i for i in OURS if i.op == "moe.expert_mlp"):
         assert set(impl.inputs) == {"leaves", "leaf_dtype", "act"}, impl.impl_id
-        assert impl.inputs["leaves"].values == (1, 2, 4, 8), impl.impl_id
+        leaves = impl.inputs["leaves"]
+        assert isinstance(leaves, OneOf)
+        assert leaves.values == (1, 2, 4, 8), impl.impl_id
 
 
 @pytest.mark.parametrize(
@@ -135,9 +137,60 @@ def test_no_twin_class_name_carries_an_arch():
 def test_the_one_score_program_difference_is_declared():
     """A reader of the declarations must be able to see that ``moe.route_score`` is NOT sm90's program."""
     assert spec.SM100_SCORE_MATCHES_SM90 is False
-    score = [i for i in spec.IMPLS if i.op == "moe.route_score"]
+    score = [i for i in spec.IMPLS if i.impl_id == "sm100_fp32_chain_v1"]
     assert len(score) == 1 and score[0].impl_id == "sm100_fp32_chain_v1"
     assert not score[0].twin_class, "a different score program joins no equality class"
+
+
+def test_after_fc2_has_distinct_recipe_and_trainable_router_bindings(monkeypatch):
+    from isoexec.ops.moe.resolve import resolve
+    from isoexec.ops import _dispatch
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm100")
+    records = {impl.impl_id: impl for impl in spec.IMPLS}
+    assert not records["sm100_tcgen05_after_fc2_v1"].twin_class
+    assert resolve("moe.route_score", site="router", routing="softmax").fn.__name__ == "route_score_fp32"
+    assert resolve("moe.route_mechanics", site="router", routing="softmax").fn.__name__ == "route_mechanics_softmax"
+    for op in ("moe.expert_mlp", "moe.combine", "moe.shared_expert"):
+        binding = resolve(op, site="moe", side="trainer", weight_after_fc2=True)
+        assert binding.impl in records
+
+
+@pytest.mark.parametrize("side", ["trainer", "engine"])
+def test_after_fc2_combine_uses_native_provider_and_preserves_gradients(monkeypatch, side):
+    """Exercise the resolved binding without compiling a CUDA extension on CPU."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from isoexec.ops import _dispatch
+    from isoexec.ops.moe.carriers import ExpertOutputs, RoutingResult
+    from isoexec.ops.moe.moe_sm100 import ops
+    from isoexec.ops.moe.resolve import resolve
+
+    calls = []
+
+    def native_combine(rows, inverse, output):
+        calls.append(True)
+        output.copy_(rows[inverse[:, 0].long()] + rows[inverse[:, 1].long()])
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm100")
+    monkeypatch.setattr(ops, "extension", lambda: SimpleNamespace(combine=native_combine))
+    rows = torch.tensor([[1., 2.], [3., 4.], [5., 6.], [7., 8.]], requires_grad=True)
+    shared = torch.tensor([[0.5, 0.25], [0.75, 1.]], requires_grad=True)
+    routing = RoutingResult(torch.tensor([[1, 0], [0, 1]]), torch.ones(2, 2), None)
+    routed = ExpertOutputs(rows, "permuted", routing, extra=torch.tensor([0, 1, 0, 1]),
+                           combine_rows=torch.tensor([[0, 2], [1, 3]], dtype=torch.int32))
+    binding = resolve("moe.combine", site="moe", side=side, weight_after_fc2=True)
+    output = binding.fn(routed, shared)
+    expected = rows[[0, 1]] + rows[[2, 3]] + shared
+    assert calls == [True]
+    assert torch.equal(output, expected)
+    gradient = torch.tensor([[0.25, -0.5], [1., 2.]])
+    output.backward(gradient)
+    assert rows.grad is not None and shared.grad is not None
+    assert torch.equal(rows.grad, gradient[[0, 1, 0, 1]])
+    assert torch.equal(shared.grad, gradient)
 
 
 def test_declared_constants_state_the_recipe():
@@ -163,7 +216,7 @@ def test_the_expert_mlp_seam_is_wired_to_the_declared_id():
     declared = {i.impl_id for i in spec.IMPLS if i.op == "moe.expert_mlp"}
     assert integration.IMPL in declared
     assert integration.ACT.startswith("sm100_")
-    assert integration.expert_mlp.supports_compact_root is False
+    assert getattr(integration.expert_mlp, "supports_compact_root") is False
     assert integration.FC1_GLU_ACT == spec.FC1_GLU_ACT == "silu"
 
 

@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 import torch
@@ -240,3 +241,28 @@ def test_construction_rejects_non_modules_and_materialized_tensors(
     (author_package / "model.py").write_text(factory)
     with pytest.raises(ModelSourceError, match=message):
         ModelSource(author_package.name).build_meta({"shape": {"hidden": 8, "vocab": 16}})
+
+
+@pytest.mark.parametrize("factory, message", [
+    (None, None),
+    ("def build_aux_loss(raw, **kwargs):\n    raw['nested']['coefficient'] = 0\n    return None\n", None),
+    ("build_aux_loss = 7\n", "must be callable"),
+    ("def build_aux_loss(raw, **kwargs):\n    return 7\n", "must return a callable or None"),
+])
+def test_optional_auxiliary_loss_builder_contract_and_private_config(
+    author_package: Path, factory: str | None, message: str | None,
+) -> None:
+    if factory is not None:
+        (author_package / "model.py").write_text(factory)
+    source = ModelSource(author_package.name)
+    raw = {"nested": {"coefficient": 0.25}}
+    # Source selection passes these values through; validating their contents
+    # belongs to the authored builder. No runtime or checkpoint is constructed.
+    arguments: dict[str, Any] = {"metadata": object(), "placement": trivial_placement(),
+                                 "aux_outputs": ("custom_observation",)}
+    if message is None:
+        assert source.build_aux_loss(raw, **arguments) is None
+    else:
+        with pytest.raises(ModelSourceError, match=message):
+            source.build_aux_loss(raw, **arguments)
+    assert raw == {"nested": {"coefficient": 0.25}}

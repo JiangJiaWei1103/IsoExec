@@ -1882,6 +1882,10 @@ def engine_combine_owner(eager_fn):
                 f"shared={type(shared).__name__}. nn.MoE placement wires the group, the deferred "
                 "expert rows and the deferred shared expert together; refusing rather than reducing twice or never"
             )
+        if routed.weight_after_fc2:
+            # The fused owner kernel sums unweighted rank roots. This recipe
+            # must first round the full FC2 root, then multiply each route.
+            return _engine_reference(routed, shared, eager_fn)
         return _engine_owner_dispatch(routed, shared, owner_group, eager_fn)
 
     combine.__name__ = combine.__qualname__ = "engine_combine_owner"

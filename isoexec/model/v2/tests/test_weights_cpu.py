@@ -67,6 +67,24 @@ def test_checkpoint_transforms_ties_synced_buffers_and_stage_filtering(tmp_path:
     assert receipt.stage_filtered == ("elsewhere",)
 
 
+@pytest.mark.parametrize("source_dtype", [torch.bfloat16, torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize("held_dtype,declared", [(torch.bfloat16, "bf16"), (torch.float32, "fp32")])
+def test_checkpoint_cast_and_noncontiguous_local_shard(
+    tmp_path: Path, source_dtype: torch.dtype, held_dtype: torch.dtype, declared: str,
+) -> None:
+    source = torch.linspace(-1.1, 1.1, 24, dtype=source_dtype).reshape(4, 6)
+    checkpoint = tmp_path / "cast.safetensors"
+    save_file({"weight": source}, str(checkpoint))
+    model = nn.Module()
+    model.register_parameter("weight", nn.Parameter(torch.empty((4, 3), dtype=held_dtype)))
+    spec = LocalSpec("weight", (4, 6), row(), 1, ((3, 6),), declared, 2)
+    expected = source[:, 3:].to(held_dtype).contiguous()
+    load_checkpoint(model, {"weight": spec}, (TensorBinding("weight", "weight", "parameter"),),
+                    WeightMap({"weight": "weight"}), checkpoint)
+    actual = model.get_parameter("weight")
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
 @pytest.mark.parametrize('recipe', [False, True])
 def test_encoded_sources_refuse_from_headers_before_callbacks_or_any_destination_write(tmp_path: Path, recipe: bool) -> None:
     model, specs, bindings, weights, mapping = _fixture()

@@ -438,6 +438,7 @@ def test_engine_sp_head_gather_uses_rewritten_node_ownership(tmp_path: Path) -> 
     # A routing-only collaborator: no native admission, kernel, or distributed
     # numerical support is claimed. Exercise the actual forward_body decision.
     probe = SimpleNamespace(require_admission=lambda: events.append('guard'),
+                            plan=runtime.plan,
                             _arguments=lambda *_args: (),
                             module=SimpleNamespace(head_inputs=runtime.module.head_inputs,
                                                    forward_body=lambda: (local,)),

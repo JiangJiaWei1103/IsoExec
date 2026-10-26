@@ -31,7 +31,7 @@ ROUTER_DTYPE = "fp32"
 
 #: The routings this kind admits. A second routing arrives with its own function and its own gate,
 #: not with a field (``ops/moe/routing.py``).
-ROUTINGS = ("softmax_renorm", "sigmoid_noaux_bias_select")
+ROUTINGS = ("softmax_renorm", "softmax", "sigmoid_noaux_bias_select")
 
 #: The routing whose selection reads a per-expert correction bias the checkpoint ships.
 BIAS_ROUTING = "sigmoid_noaux_bias_select"
@@ -177,6 +177,7 @@ class MoE(Component):
         top_k: int,
         intermediate: int,
         routing: str = "softmax_renorm",
+        weight_after_fc2: bool = False,
         shared_intermediate: int = 0,
         shared_expert_gate: bool = True,
         routed_scale: float = 1.0,
@@ -198,6 +199,7 @@ class MoE(Component):
         self.intermediate, self.routing = intermediate, routing
         self.shared_intermediate = shared_intermediate
         self.shared_expert_gate = bool(shared_expert_gate) and bool(shared_intermediate)
+        self.weight_after_fc2 = weight_after_fc2
         self.routed_scale = float(routed_scale)
         # None preserves the legacy binding result until graph preparation selects a boundary.
         self.output_dtype_policy: Literal["input"] | None = None
@@ -264,6 +266,8 @@ class MoE(Component):
         }
         if self.output_dtype_policy is not None:
             facts["boundary_out_dtype"] = self.output_dtype_policy
+        if self.weight_after_fc2:
+            facts["weight_after_fc2"] = True
         return facts
 
     def prepare_output_contract(self) -> None:
@@ -309,19 +313,20 @@ class MoE(Component):
                 "leaves": int(placement.leaves),
                 "leaf_dtype": placement.leaf_dtype,
             },
+            facts={"weight_after_fc2": True} if self.weight_after_fc2 else {},
         )
         self.slots.combine = self.bind_op(
             "moe.combine",
             site=f"{site}.combine",
             inputs={"top_k": self.top_k},
-            facts={"side": placement.side},
+            facts={"side": placement.side, **({"weight_after_fc2": True} if self.weight_after_fc2 else {})},
         )
         if self.shared is not None:
             self.slots.shared_expert = self.bind_op(
                 "moe.shared_expert",
                 site=f"{site}.shared",
                 inputs={"gated": self.shared_expert_gate},
-                facts={"side": placement.side},
+                facts={"side": placement.side, **({"weight_after_fc2": True} if self.weight_after_fc2 else {})},
             )
         else:
             self.slots.declare_unbound("shared_expert", "nothing does: this row has no shared expert", required=False)
@@ -528,25 +533,27 @@ class MoE(Component):
 
 
     def forward(
-        self, x: torch.Tensor, seq: SequenceContext, aux: dict[str, torch.Tensor] | None = None
-    ) -> torch.Tensor:
+        self, x: torch.Tensor, seq: SequenceContext, aux: dict[str, torch.Tensor] | None = None,
+        *, return_aux: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         del seq  # a mixture reads no sequence geometry: every stage is per token
         input_dtype = x.dtype
         # Gather the replicated router/shared inputs; scatter outputs with matching gradient ownership.
         x = self.slots.sp_gather(x)
         scores = self.slots.route_score(x, self.router.weight)
-        want = aux is not None
+        want = aux is not None or return_aux
         if self.routing == BIAS_ROUTING:
             routing = self.slots.route_select(scores, self._spec, want, expert_bias=self.router.expert_bias)
         else:
             routing = self.slots.route_select(scores, self._spec, want)
-        if want and routing.scores_full is not None:
+        if aux is not None and routing.scores_full is not None:
             name = f"{self.require_placed('forward')}.router.scores_full"
             if name in aux:
                 raise KeyError(f"aux entry {name!r} added twice in one forward")
             aux[name] = routing.scores_full
         gate_up, down = self.expert_weight_views()
-        routed = self.slots.expert_mlp(x, routing, gate_up, down)
+        routed = (self.slots.expert_mlp(x, routing, gate_up, down, weight_after_fc2=True)
+                  if self.weight_after_fc2 else self.slots.expert_mlp(x, routing, gate_up, down))
         shared = None
         if self.shared is not None:
             s = self.shared
@@ -559,8 +566,15 @@ class MoE(Component):
             # Return caller-owned storage: the residual join writes in place, so an EP result
             # aliasing the dispatcher's autograd input must be copied.
             owned = combined.clone() if shared is None else combined
-            return self._output(owned, input_dtype)
-        return self._output(self.slots.sp_scatter(self.slots.combine(routed, shared)), input_dtype)
+            output = self._output(owned, input_dtype)
+        else:
+            output = self._output(self.slots.sp_scatter(self.slots.combine(routed, shared)), input_dtype)
+        if return_aux:
+            if routing.scores_full is None:
+                raise RuntimeError("MoE routing did not produce the requested full scores")
+            # Explicit outputs follow the caller's token stream, including under SP.
+            return output, self.slots.sp_scatter(routing.scores_full)
+        return output
 
     def extra_repr(self) -> str:
         return (

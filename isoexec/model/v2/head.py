@@ -8,6 +8,8 @@ from torch import fx
 
 from isoexec.nn.head import LMHead
 
+from .outputs import model_outputs
+
 
 @dataclass(frozen=True)
 class HeadPrograms:
@@ -30,19 +32,20 @@ def split_head(program: fx.GraphModule, head_name: str) -> HeadPrograms:
     head_node = heads[0]
     head_index = nodes.index(head_node)
     suffix = nodes[head_index:]
-    if not suffix or suffix[-1].op != "output" or not isinstance(suffix[-1].args[0], fx.Node):
+    if not suffix or suffix[-1].op != "output":
         raise ValueError("The terminal head must return one tensor value")
     if any(node is not head_node and node.op not in ("get_attr", "output")
            and not node.meta.get("isoexec_validation") for node in suffix):
         raise ValueError("Only captured output validation may follow the terminal LMHead")
-    returned = suffix[-1].args[0]
+    primary, aux = model_outputs(suffix[-1].args[0])
+    returned = primary
     while isinstance(returned, fx.Node) and returned.meta.get("isoexec_validation"):
         returned = returned.args[0]
     if returned is not head_node:
         raise ValueError("The program must return its terminal LMHead result")
 
     suffix_set = set(suffix)
-    required = {value for node in suffix for value in node.all_input_nodes if value not in suffix_set}
+    required = {value for node in suffix[:-1] for value in node.all_input_nodes if value not in suffix_set}
     boundaries = tuple(node for node in nodes[:head_index] if node in required and node.op != "get_attr")
     attributes = tuple(node for node in nodes[:head_index] if node in required and node.op == "get_attr")
 
@@ -50,7 +53,8 @@ def split_head(program: fx.GraphModule, head_name: str) -> HeadPrograms:
     body_values: dict[fx.Node, fx.Node] = {}
     for node in nodes[:head_index]:
         body_values[node] = body_graph.node_copy(node, body_values.__getitem__)
-    body_graph.output(tuple(body_values[node] for node in boundaries))
+    body_output = tuple(body_values[node] for node in boundaries)
+    body_graph.output((body_output, {name: body_values[node] for name, node in aux.items()}) if aux else body_output)
     body = fx.GraphModule(program, body_graph)
     body_graph.eliminate_dead_code()
     body_graph.lint()
@@ -66,8 +70,9 @@ def split_head(program: fx.GraphModule, head_name: str) -> HeadPrograms:
         placeholder = head_graph.placeholder(node.name, type_expr=node.type)
         placeholder.meta.update(node.meta)
         head_values[node] = placeholder
-    for node in (*attributes, *suffix):
+    for node in (*attributes, *suffix[:-1]):
         head_values[node] = head_graph.node_copy(node, head_values.__getitem__)
+    head_graph.output(head_values[primary])
     head = fx.GraphModule(program, head_graph)
     head_graph.lint()
     head.training = program.training

@@ -78,6 +78,7 @@ class RuntimeStage:
     prepared: PreparedStage
     module: StageModule = field(init=False)
     tp_gradient_parameters: frozenset[str] = field(init=False)
+    last_aux: dict[str, torch.Tensor] = field(default_factory=dict, init=False, repr=False)
     _snapshot: StorageSnapshot | None = field(default=None, init=False, repr=False)
     _stream: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
     _lowered_names: Mapping[str, str] = field(default_factory=dict, init=False, repr=False)
@@ -571,21 +572,31 @@ class RuntimeStage:
             result.append(inputs[name])
         return tuple(result)
 
-    def run(self, root_values: Mapping[str, Any], activation_values: Mapping[str, torch.Tensor] | None = None) -> Any:
+    def run(self, root_values: Mapping[str, Any], activation_values: Mapping[str, torch.Tensor] | None = None,
+            *, return_aux: bool = False) -> Any:
         self.require_admission()
+        self.last_aux = {}
         result = self.module(*self._arguments(root_values, activation_values))
-        if self.module.has_head_programs or not self.plan.outputs:
-            return result
-        values = result if isinstance(result, tuple) else (result,)
-        selected = tuple(value for spec, value in zip(self.plan.outputs, values, strict=True) if spec.kind == "tensor")
-        if self.prepared.placement.side == "engine" and self.prepared.placement.sp:
-            selected = tuple(self._gather(value) if self._sequence_layout(spec.name) else value
-                             for spec, value in zip(self.activation_outputs, selected, strict=True))
-        return selected
+        aux: dict[str, torch.Tensor] = {}
+        if self.plan.aux_outputs:
+            result, aux = result
+        if not self.module.has_head_programs and self.plan.outputs:
+            values = result if isinstance(result, tuple) else (result,)
+            result = tuple(value for spec, value in zip(self.plan.outputs, values, strict=True) if spec.kind == "tensor")
+            if self.prepared.placement.side == "engine" and self.prepared.placement.sp:
+                result = tuple(self._gather(value) if self._sequence_layout(spec.name) else value
+                               for spec, value in zip(self.activation_outputs, result, strict=True))
+        if return_aux:
+            return result, aux
+        self.last_aux = aux
+        return result
 
     def forward_body(self, root_values: Mapping[str, Any], activation_values: Mapping[str, torch.Tensor] | None = None) -> tuple[Any, ...]:
         self.require_admission()
+        self.last_aux = {}
         result = self.module.forward_body(*self._arguments(root_values, activation_values))
+        if self.plan.aux_outputs:
+            result, self.last_aux = result
         if self.prepared.placement.side == "engine" and self.prepared.placement.sp:
             result = tuple(self._gather(value) if isinstance(value, torch.Tensor) and self._sequence_layout(name, lowered=True)
                            else value for name, value in zip(self.module.head_inputs, result, strict=True))

@@ -21,6 +21,8 @@ def _fn(x, *a, **k):
 def test_every_census_entry_names_a_registered_op_and_impl():
     registry = build_registry()
     declared = {(op, impl) for op, spec in registry.ops.items() for impl in spec.impls}
+    from isoexec.ops.moe.moe_sm100.spec import IMPLS
+    declared.update((impl.op, impl.impl_id) for impl in IMPLS)
     assert eng.CENSUS, "the census is empty; this proof has no subject"
     for op_id, impl_id in eng.CENSUS:
         assert (op_id, impl_id) in declared, (op_id, impl_id)
@@ -34,8 +36,10 @@ def test_the_decliners_are_all_covered_or_explained():
         # the incumbent), so they owe an engagement proof.
         ("logprobs.log_softmax", "sm90_online_leaf8_v1"),
         ("moe.route_mechanics", "fused_o2"),
-        # All placements keep the base expert ID; its counter covers internal geometry paths.
+        # Each weighting recipe has its own counter across internal geometry paths.
         ("moe.expert_mlp", "cuda_wgmma_v1"),
+        ("moe.expert_mlp", "cuda_wgmma_after_fc2_v1"),
+        ("moe.expert_mlp", "sm100_tcgen05_after_fc2_v1"),
         ("gdn.core", "cuda_cpr_v1"),
         ("mm", "cublaslt_pinned"),
     }
@@ -46,6 +50,29 @@ def test_the_decliners_are_all_covered_or_explained():
     assert not (set(eng.CENSUS) & set(eng.NOT_CENSUSED))
     for key, reason in eng.NOT_CENSUSED.items():
         assert len(reason) > 40, key
+
+
+def test_expert_weighting_orders_have_independent_engagement(monkeypatch):
+    from isoexec.ops import moe
+
+    counts = {"forward": 5, "after_fc2_forward": 0}
+    monkeypatch.setattr(moe, "stats", lambda: counts)
+    assert eng.CENSUS[("moe.expert_mlp", "cuda_wgmma_v1")]()["served"] == 5
+    assert eng.CENSUS[("moe.expert_mlp", "cuda_wgmma_after_fc2_v1")]()["served"] == 0
+    counts["after_fc2_forward"] = 2
+    assert eng.CENSUS[("moe.expert_mlp", "cuda_wgmma_v1")]()["served"] == 3
+    assert eng.CENSUS[("moe.expert_mlp", "cuda_wgmma_after_fc2_v1")]()["served"] == 2
+
+
+def test_sm100_after_fc2_engagement_uses_its_own_provider(monkeypatch):
+    from isoexec.ops.moe.moe_sm100 import integration
+
+    counts = {"forward": 8, "after_fc2_forward": 0}
+    monkeypatch.setattr(integration, "stats", lambda: counts)
+    census = eng.CENSUS[("moe.expert_mlp", "sm100_tcgen05_after_fc2_v1")]
+    assert census()["served"] == 0
+    counts["after_fc2_forward"] = 3
+    assert census()["served"] == 3
 
 
 def test_an_op_this_config_never_reaches_owes_nothing():

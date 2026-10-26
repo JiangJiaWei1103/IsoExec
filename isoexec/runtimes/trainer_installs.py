@@ -117,7 +117,7 @@ def install_trainer_kernels(model_path: str | None = None, *, deterministic_atte
     rec["trainer_batch_invariant"] = bool(enable_trainer_batch_invariant())
     if model_path is not None:
         mm_shapes.set_live_context(model_path=model_path, tp=1, etp=1, side="TRAINER")
-    rec["mm_cublaslt"] = bool(install_mm_cublaslt())
+    rec["mm_cublaslt"] = bool(install_mm_cublaslt(require_model_census=True))
     if deterministic_attention_backward:
         from isoexec.ops.attention.fa3_fa2_backend_v213 import activate
 

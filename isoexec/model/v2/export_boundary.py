@@ -29,6 +29,7 @@ from isoexec.nn.capture_state import StateCopy, module_state, scalar_identity, t
 def component_marker(
     inputs: list[torch.Tensor], parameters: list[torch.Tensor],
     shape: list[int], dtype: torch.dtype, call_id: int, strides: list[int], device: torch.device,
+    output_index: int = 0,
 ) -> torch.Tensor:
     raise RuntimeError("An export-only component marker reached execution; normalize it to an original component call")
 
@@ -37,6 +38,7 @@ def component_marker(
 def _fake_component(
     inputs: list[torch.Tensor], parameters: list[torch.Tensor],
     shape: list[int], dtype: torch.dtype, call_id: int, strides: list[int], device: torch.device,
+    output_index: int = 0,
 ) -> torch.Tensor:
     return torch.empty_strided(shape, strides, dtype=dtype, device=device)
 
@@ -60,6 +62,8 @@ class Invocation:
     args: tuple[Argument, ...] = ()
     kwargs: dict[str, Argument] = field(default_factory=dict)
     output_dtype: torch.dtype | None = None
+    output_spec: Any = None
+    output_paths: tuple[Any, ...] = ()
 
 
 class _CaptureSequence(SequenceContext):
@@ -223,7 +227,7 @@ class _Boundary(nn.Module):
         self.description = (original, session)
         self.training = original.training
 
-    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
         original, session = self.description
         if _modes() != session.modes:
             raise ValueError("Execution context changed inside authored forward; grad/inference/autocast regions need an explicit export contract")
@@ -234,9 +238,13 @@ class _Boundary(nn.Module):
         if not isinstance(original, inn.Component):
             raise TypeError("An export boundary requires a Component abstract contract")
         output = original.abstract_output(*args, **kwargs)
-        call.output_dtype = output.dtype
-        return component_marker(tensors, list(self.parameters()), list(output.shape), output.dtype, call.index,
-                                list(output.stride()), output.device)
+        leaves, call.output_spec = pytree.tree_flatten_with_path(output)
+        call.output_paths = tuple(path for path, _ in leaves)
+        call.output_dtype = leaves[0][1].dtype
+        marked = [component_marker(tensors, list(self.parameters()), list(value.shape), value.dtype, call.index,
+                                   list(value.stride()), value.device, index)
+                  for index, (_, value) in enumerate(leaves)]
+        return pytree.tree_unflatten(marked, call.output_spec)
 
 
 def clone_for_export(model: nn.Module, session: CaptureSession, *, path: str = "", copier: StateCopy | None = None) -> nn.Module:

@@ -84,6 +84,7 @@ def borrow_profile(prepared: PreparedStage, template: StageModule, *, training: 
     boundary = lambda values: tuple((value.source, value.kind, value.shape, value.dtype) for value in values)
     if (template.plan.layers != primary.layers or weighted(template.plan) != weighted(primary)
             or template.plan.contract != primary.contract or template.plan.module_paths != primary.module_paths
+            or tuple(name for name, _ in template.plan.aux_outputs) != tuple(name for name, _ in primary.aux_outputs)
             or boundary(template.plan.inputs) != boundary(primary.inputs)
             or boundary(template.plan.outputs) != boundary(primary.outputs)):
         raise ShardError("V2 train/eval stages require the same storage, state and native PP boundary layouts")

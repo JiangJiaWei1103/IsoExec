@@ -15,14 +15,20 @@ def compose_stages(captured: ExecutionGraph, stages: Sequence[StageModule]) -> f
     values = {node.name: graph.placeholder(node.name, type_expr=node.type) for node in roots}
     names = tuple(f"stage_{index}" for index in range(len(stages)))
     result: fx.Node | None = None
+    aux: dict[str, fx.Node] = {}
     for index, stage in enumerate(stages):
         result = graph.call_module(names[index], tuple(values[value.name] for value in stage.plan.inputs))
+        if stage.plan.aux_outputs:
+            stage_aux = graph.call_function(operator.getitem, (result, 1))
+            result = graph.call_function(operator.getitem, (result, 0))
+            for name, _ in stage.plan.aux_outputs:
+                aux[name] = graph.call_function(operator.getitem, (stage_aux, name))
         if index < len(stages) - 1:
             for offset, value in enumerate(stage.plan.outputs):
                 values[value.name] = graph.call_function(operator.getitem, (result, offset))
     if result is None:
         raise ValueError("Cannot compose an empty stage sequence")
-    graph.output(result)
+    graph.output((result, aux) if aux else result)
     module = fx.GraphModule(dict(zip(names, stages, strict=True)), graph, class_name="PartitionComposition")
     module.training = captured.program.training
     for key, hook in captured.program._forward_pre_hooks.items():

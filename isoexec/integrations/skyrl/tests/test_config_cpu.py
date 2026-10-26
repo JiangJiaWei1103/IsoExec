@@ -1,9 +1,23 @@
 from types import SimpleNamespace as NS
+from typing import Any, cast
 import pytest
 import torch
 from isoexec.checks import Refusal
 from isoexec.integrations.skyrl.audit import require_comparison, check_difference
 from isoexec.integrations.skyrl.config import resolve
+
+
+@pytest.fixture(autouse=True)
+def legacy_execution_profile(monkeypatch):
+    # These option-resolution tests supply config_for stubs, not checkpoints.
+    # Package discovery is covered by test_model_folder_cpu and test_v2_config_cpu.
+    monkeypatch.setattr("isoexec.integrations.skyrl.model_folder.execution_profile", lambda *_args: None)
+
+
+def resolved(cfg):
+    result = resolve(cfg)
+    assert result is not None, "These cases explicitly enable the integration"
+    return result
 
 
 def test_mla_sleep_selection_is_scoped_to_isoexec(monkeypatch):
@@ -12,13 +26,13 @@ def test_mla_sleep_selection_is_scoped_to_isoexec(monkeypatch):
 
     mla = MLA(num_q_heads=4, q_lora_rank=8, kv_lora_rank=8,
               qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, rope_theta=10000)
-    monkeypatch.setattr("isoexec.models.config_for", lambda path: NS(layers=[(mla, None)]))
+    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=[(mla, None)]))
     cfg = config()
     assert preserve_weights_on_sleep(cfg)
     cfg.trainer.enable_isoexec = False
     assert not preserve_weights_on_sleep(cfg)
     cfg.trainer.enable_isoexec = True
-    monkeypatch.setattr("isoexec.models.config_for", lambda path: NS(layers=[(object(), None)]))
+    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=[(object(), None)]))
     assert not preserve_weights_on_sleep(cfg)
 
 
@@ -64,70 +78,70 @@ def config():
 
 
 def test_configuration_preserves_parallel_and_capture(monkeypatch):
-    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
     cfg = config()
-    result = resolve(cfg)
+    result = resolved(cfg)
     assert result.engine_tp == 4 and result.cudagraph_mode == "FULL_DECODE_ONLY"
     assert result.logprob_bound == 0 and result.enable_chunked_prefill
     cfg.generator.inference_engine.enforce_eager = True
-    assert resolve(cfg).cudagraph_mode == "NONE"
+    assert resolved(cfg).cudagraph_mode == "NONE"
 
 
 def test_trainer_pipeline_parallelism_is_left_to_the_mesh_validator(monkeypatch):
     """PP>1 resolves here (the mesh and the Megatron host own its admission); nonsense still refuses,
     and the dimensions this level DOES pin keep refusing."""
-    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
     cfg = config()
     cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 2
-    assert resolve(cfg).engine_tp == 4
+    assert resolved(cfg).engine_tp == 4
     for bad in (0, -1, True, "2", None):
         cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = bad
         with pytest.raises(ValueError, match="pipeline_model_parallel_size"):
-            resolve(cfg)
+            resolved(cfg)
     # Context parallelism resolves at degree 2 (shard() judges the model's rows); other degrees refuse.
     cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 2
     cfg.trainer.policy.megatron_config.context_parallel_size = 2
-    assert resolve(cfg).engine_tp == 4
+    assert resolved(cfg).engine_tp == 4
     for bad in (0, 3, 4, True, "2", None):
         cfg.trainer.policy.megatron_config.context_parallel_size = bad
         with pytest.raises(ValueError, match="context_parallel_size in \\(1, 2\\)"):
-            resolve(cfg)
+            resolved(cfg)
 
 
 def test_full_distribution_mode_is_forwarded_to_isoexec(monkeypatch):
-    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
     cfg = config()
     cfg.trainer.rollout_logprob_comparison = "full"
 
-    assert resolve(cfg).full_distribution_comparison is True
+    assert resolved(cfg).full_distribution_comparison is True
 
 
 def test_full_distribution_requires_native_minibatch_recompute(monkeypatch):
-    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
     cfg = config()
     cfg.trainer.rollout_logprob_comparison = "full"
     cfg.trainer.recompute_old_logprobs_per_minibatch = False
 
     with pytest.raises(ValueError, match="recompute_old_logprobs_per_minibatch=true"):
-        resolve(cfg)
+        resolved(cfg)
 
     cfg.trainer.rollout_logprob_comparison = "action"
-    assert resolve(cfg).full_distribution_comparison is False
+    assert resolved(cfg).full_distribution_comparison is False
 
 
 def test_unsupported_model_and_backend_fail_before_build(monkeypatch):
     cfg = config()
     cfg.trainer.strategy = "fsdp"
     with pytest.raises(ValueError, match="trainer.strategy"):
-        resolve(cfg)
+        resolved(cfg)
     cfg.trainer.strategy = "megatron"
 
-    def refused(model):
+    def refused(model, **_kwargs):
         raise ValueError("unsupported model")
 
     monkeypatch.setattr("isoexec.models.config_for", refused)
     with pytest.raises(ValueError, match="unsupported model"):
-        resolve(cfg)
+        resolved(cfg)
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e-8])
@@ -154,7 +168,7 @@ def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
     # its optional training package. Probe the module this test actually needs.
     SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
 
-    monkeypatch.setattr("isoexec.models.config_for", lambda path: None)
+    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=(), mtp=None))
     cfg = SkyRLTrainConfig()
     if "enable_isoexec" not in cfg.trainer.__dataclass_fields__:
         pytest.skip("requires the standalone integration branch of SkyRL")
@@ -166,7 +180,7 @@ def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
     cfg.generator.inference_engine.tensor_parallel_size = 8
     cfg.generator.inference_engine.enforce_eager = True
     cfg.generator.inference_engine.enable_prefix_caching = False
-    result = resolve(cfg)
+    result = resolved(cfg)
     assert cfg.trainer.policy.megatron_config.tensor_model_parallel_size == 4
     assert result.engine_tp == 8 and result.cudagraph_mode == "NONE"
 
@@ -174,7 +188,7 @@ def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
 def test_real_framework_full_distribution_config_resolves_both_local_projects(monkeypatch):
     SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
 
-    monkeypatch.setattr("isoexec.models.config_for", lambda path: None)
+    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=(), mtp=None))
     cfg = SkyRLTrainConfig.from_cli_overrides(
         [
             "trainer.strategy=megatron",
@@ -193,7 +207,7 @@ def test_real_framework_full_distribution_config_resolves_both_local_projects(mo
         ]
     )
 
-    options = resolve(cfg)
+    options = resolved(cfg)
     assert options.full_distribution_comparison is True
     assert options.engine_tp == 1
     assert options.cudagraph_mode == "NONE"
@@ -216,6 +230,7 @@ def test_channel_config_sets_original_group_bounds_without_global_pins(monkeypat
     mc = NS(tensor_model_parallel_size=2, expert_model_parallel_size=1,
             pipeline_model_parallel_size=1, context_parallel_size=1)
     path = channel_config(mc)
+    assert path is not None
     assert yaml.safe_load(Path(path).read_text()) == {"tp": {"min_ctas": 1, "max_ctas": 8}}
     assert not {"NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"} & os.environ.keys()
 
@@ -225,7 +240,7 @@ def test_enabled_framework_never_skips_the_independent_policy_forward():
     from skyrl.train.trainer import RayPPOTrainer
 
     trainer = NS(cfg=NS(trainer=NS(enable_isoexec=True)))
-    assert RayPPOTrainer._skip_policy_forward(trainer, {}) is False
+    assert cast(Any, RayPPOTrainer)._skip_policy_forward(trainer, {}) is False
 
 
 def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl_pins(monkeypatch):
@@ -267,10 +282,10 @@ def test_hybrid_prefix_capability_resolution_is_explicit(monkeypatch):
 
     gdn = GDN(num_key_heads=1, num_value_heads=1, key_head_dim=16, value_head_dim=16, conv_kernel=4)
     model = NS(layers=((gdn, None),), mtp=None)
-    monkeypatch.setattr("isoexec.models.config_for", lambda path: model)
+    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: model)
     cfg = config()
     cfg.generator.inference_engine.enable_prefix_caching = True
-    result = resolve(cfg)
+    result = resolved(cfg)
     assert cfg.generator.inference_engine.enable_prefix_caching is True
     assert result.enable_prefix_caching is False
     report = cfg.trainer._isoexec_feature_resolution["generator.inference_engine.enable_prefix_caching"]
@@ -281,18 +296,18 @@ def test_hybrid_prefix_capability_resolution_is_explicit(monkeypatch):
 def test_engine_expert_parallelism_resolves_only_across_the_engines_data_parallel_ranks(monkeypatch, colocated):
     """The blanket ``expert_parallel_size == 1`` pin refused the one shape the vLLM host can run (its own
     dispatch over the DP ranks) before the host was asked; found by the login-node config preflight."""
-    monkeypatch.setattr("isoexec.models.config_for", lambda model: None)
+    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
     cfg = config()
     cfg.trainer.placement = NS(colocate_all=colocated)
     engine = cfg.generator.inference_engine
     engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = 1, 2, 2
-    assert resolve(cfg).engine_ep == 2
+    assert resolved(cfg).engine_ep == 2
     engine.tensor_parallel_size, engine.expert_parallel_size = 2, 4
-    assert resolve(cfg).engine_ep == 4
+    assert resolved(cfg).engine_ep == 4
     for tp, dp, ep in ((1, 1, 2), (1, 2, 4), (2, 2, 2)):
         engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = tp, dp, ep
         with pytest.raises(ValueError, match="only across the engine's data-parallel ranks"):
-            resolve(cfg)
+            resolved(cfg)
     engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = 1, 2, 0
     with pytest.raises(ValueError, match="positive integer"):
-        resolve(cfg)
+        resolved(cfg)

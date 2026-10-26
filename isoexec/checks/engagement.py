@@ -30,7 +30,21 @@ def _sm90_experts() -> dict:
     from isoexec.ops.moe import stats
 
     counts = cast(Callable[[], dict[str, int]], stats)()
-    return {"served": counts["forward"], **counts}
+    return {"served": counts["forward"] - counts.get("after_fc2_forward", 0), **counts}
+
+
+def _sm90_experts_after_fc2() -> dict:
+    from isoexec.ops.moe import stats
+
+    counts = cast(Callable[[], dict[str, int]], stats)()
+    return {"served": counts["after_fc2_forward"], **counts}
+
+
+def _sm100_experts_after_fc2() -> dict:
+    from isoexec.ops.moe.moe_sm100.integration import stats
+
+    counts = stats()
+    return {"served": counts["after_fc2_forward"], **counts}
 
 
 def _cublaslt() -> dict:
@@ -53,6 +67,8 @@ CENSUS: Mapping[tuple[str, str], Callable[[], dict]] = {
     ("logprobs.log_softmax", "sm90_online_leaf8_v1"): _logprobs_sm90,
     ("moe.route_mechanics", "fused_o2"): _router_o2,
     ("moe.expert_mlp", "cuda_wgmma_v1"): _sm90_experts,
+    ("moe.expert_mlp", "cuda_wgmma_after_fc2_v1"): _sm90_experts_after_fc2,
+    ("moe.expert_mlp", "sm100_tcgen05_after_fc2_v1"): _sm100_experts_after_fc2,
     ("gdn.core", "cuda_cpr_v1"): _gdn_cpr_core,
     ("mm", "cublaslt_pinned"): _cublaslt,
 }

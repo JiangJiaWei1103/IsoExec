@@ -217,7 +217,7 @@ def load_checkpoint(
         validate_source_dtypes(store, tuple(sorted(required)))
         # Safetensors tensor factories inherit a surrounding native loader's
         # default device. All V2 source reads/transforms retain their CPU ABI;
-        # the destination conversion below names its actual device explicitly.
+        # dtype conversion also stays on CPU, before copying into held storage.
         with torch.no_grad(), torch.device("cpu"):
             for name, destination in destinations.items():
                 ref, spec = refs[name], specs[name]
@@ -247,7 +247,11 @@ def load_checkpoint(
                     value = spec.slice(reader)
                 if tuple(value.shape) != spec.local_shape:
                     raise ValueError(f"{name}: checkpoint slice {tuple(value.shape)} != local shape {spec.local_shape}")
-                destination.copy_(value.to(dtype=destination.dtype, device=destination.device))
+                # Avoid a second device allocation for every checkpoint shard.
+                # Native sleepable pools can retain those transient allocations
+                # until their loading context exits. A contiguous, same-dtype
+                # host source copies directly into the existing destination.
+                destination.copy_(value.to(dtype=destination.dtype, device="cpu").contiguous())
                 loaded.append(name)
         used_keys = {key for name in destinations for key in source_keys(refs[name])}
         for path, stamp in stamps.items():

@@ -28,6 +28,7 @@ from .export_boundary import CaptureSession, ExportRoot, project_export_meta
 from .export_normalize import normalize
 from .graph import ExecutionGraph, PipelineError
 from .layers import resolve_layers
+from .outputs import model_outputs
 from .rootspec import RootTensorLayout, bind_root_layouts
 
 
@@ -124,11 +125,11 @@ def _terminal_head(model: nn.Module, graph: fx.Graph) -> fx.Node:
     output = next(node for node in graph.nodes if node.op == "output")
     work = [node for node in graph.nodes if node.op.startswith("call_")
             and not node.meta.get("isoexec_guard") and not node.meta.get("isoexec_validation")]
-    returned = output.args[0]
+    returned, _ = model_outputs(output.args[0])
     if isinstance(returned, fx.Node) and returned.meta.get("isoexec_validation"):
         returned = returned.args[0]
     if len(heads) != 1 or returned is not heads[0] or work[-1] is not heads[0]:
-        raise _error(model, "forward() must return the logits of one terminal isoexec.nn.LMHead call directly; "
+        raise _error(model, "forward() must return the logits of one terminal isoexec.nn.LMHead call, optionally with named aux tensors; "
                      "post-head operations and extra head calls are outside this contract.", location=output.name,
                      context={"source": output.stack_trace or (work[-1].stack_trace if work else None)})
     return heads[0]

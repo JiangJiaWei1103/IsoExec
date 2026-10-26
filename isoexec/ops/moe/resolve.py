@@ -10,6 +10,7 @@ from isoexec.ops._resolve import integration, kernel_package, provider_of, refus
 #: ``softmax_renorm``'s callable is the trainer's own; ``sigmoid_noaux_bias_select``'s is the shared
 #: routing function ``ops/moe/routing.py`` states and both hosts bind by the same name.
 MECHANICS: dict[str, str] = {
+    "softmax": "deterministic_softmax_topk",
     "softmax_renorm": "deterministic_sorted_topk",
     "sigmoid_noaux_bias_select": "sigmoid_noaux_bias_select",
 }
@@ -29,7 +30,8 @@ ENGINE = "engine"
 _NO_FUSED_ROUTER = "sigmoid_noaux_bias_select"
 
 
-def resolve(op: str, *, site: str, routing: str | None = None, side: str | None = None, **unused: Any):
+def resolve(op: str, *, site: str, routing: str | None = None, side: str | None = None,
+            weight_after_fc2: bool = False, **unused: Any):
     """The mixture kernel serving ``op`` on the live arch, for this ``routing`` and this ``side``."""
     if unused:
         raise refuse(op, site=site, asked=unused, on_offer=("routing", "side"),
@@ -37,7 +39,7 @@ def resolve(op: str, *, site: str, routing: str | None = None, side: str | None 
     from isoexec.ops._dispatch import current_arch
     if current_arch() == "sm100":
         from isoexec.ops.moe.sm100 import resolve_sm100
-        return resolve_sm100(op, site=site, routing=routing, side=side)
+        return resolve_sm100(op, site=site, routing=routing, side=side, weight_after_fc2=weight_after_fc2)
     engine = side == ENGINE
 
     if op == "moe.route_score":
@@ -46,7 +48,7 @@ def resolve(op: str, *, site: str, routing: str | None = None, side: str | None 
         return resolution(op, SCORE_IMPL, route_score_fp32, provider="ops.moe", site=site)
 
     if op == "moe.route_mechanics":
-        impl = MECHANICS.get(routing)
+        impl = MECHANICS.get(routing) if routing is not None else None
         if impl is None:
             raise refuse(op, site=site, asked={"routing": routing}, on_offer=tuple(MECHANICS),
                          why="two routings are two selection functions, so neither substitutes for the other.")
@@ -54,6 +56,10 @@ def resolve(op: str, *, site: str, routing: str | None = None, side: str | None 
             from isoexec.ops.moe.routing import sigmoid_noaux_bias_select
 
             return resolution(op, impl, sigmoid_noaux_bias_select, provider="ops.moe", site=site)
+        if routing == "softmax":
+            from isoexec.ops.moe.eager import route_mechanics_softmax
+
+            return resolution(op, impl, route_mechanics_softmax, provider="ops.moe", site=site)
         from isoexec.ops.moe.eager import route_mechanics_megatron
 
         if engine:
@@ -69,7 +75,8 @@ def resolve(op: str, *, site: str, routing: str | None = None, side: str | None 
         package = kernel_package("moe", op=op, site=site)
         integ = integration(package)
         return resolution(
-            op, integ.IMPL, integ.expert_mlp, provider=provider_of(package), site=site,
+            op, integ.AFTER_FC2_IMPL if weight_after_fc2 else integ.IMPL, integ.expert_mlp,
+            provider=provider_of(package), site=site,
             # The one declared input whose VALUE is the kernel's; see the module docstring.
             inputs={"act": integ.ACT},
         )

@@ -30,6 +30,7 @@ class ExpertOutputs:
     extra: Any = None  # kernel-private (e.g. a permutation) -- opaque to the model
     reduce: Callable[[torch.Tensor], torch.Tensor] | None = None  # the deferred tree, iff layout == "permuted_partial"
     combine_rows: torch.Tensor | None = None  # explicit inverse permutation, [T,k] int32
+    weight_after_fc2: bool = False  # deferred reduction also applies the final routing weight
 
 
 @dataclass(eq=False)

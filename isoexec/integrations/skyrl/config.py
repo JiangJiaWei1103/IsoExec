@@ -173,6 +173,12 @@ def resolve(cfg):
         tokenizer_path=configuration_path(trainer.policy.model.path) if selected is not None else None,
     )
     trainer._isoexec_config = options
+    if selected is not None:
+        from .aux_batch import install_padding_tracking
+        from .aux_worker import install_policy_worker
+
+        install_padding_tracking()
+        install_policy_worker()
     return options
 
 

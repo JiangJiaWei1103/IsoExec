@@ -170,7 +170,7 @@ def dispatch(x: torch.Tensor, probs: torch.Tensor, plan: RoutePlan):
 # -------------------------------------------------------------------------- experts ---
 
 
-def _check_gemm(x, w, plan, *, glu):
+def _check_gemm(x, w, plan, *, glu, k_multiple=SEGMENT_MULTIPLE):
     _check(x, dtype=(torch.bfloat16, torch.float16), ndim=2, contiguous=False, name="x")
     _check(w, dtype=x.dtype, device=x.device, ndim=3, contiguous=False, name="weight")
     if not isinstance(plan, GroupedPlan):
@@ -183,8 +183,8 @@ def _check_gemm(x, w, plan, *, glu):
         raise ValueError("operands must be 16-byte aligned")
     if x.size(1) != w.size(2) or w.size(0) != plan.experts or x.size(0) != plan.rows:
         raise ValueError("incompatible grouped GEMM dimensions")
-    if x.size(1) % SEGMENT_MULTIPLE:
-        raise ValueError(f"K must be a multiple of {SEGMENT_MULTIPLE}")
+    if x.size(1) % k_multiple:
+        raise ValueError(f"K must be a multiple of {k_multiple}")
     if glu and w.size(1) % 2:
         raise ValueError("gate_up must have an even output width")
     for t in (plan.offsets, plan.tiles, plan.total):
@@ -249,11 +249,18 @@ def fc1_glu(x, gate_up, plan: GroupedPlan, probs=None, *, out=None):
 
 def fc2(x, down, plan: GroupedPlan, *, leaves=8, out=None):
     """Grouped FC2: L fixed K segments, each rounded, merged by the balanced tree -> fp32."""
-    _check_gemm(x, down, plan, glu=False)
+    _check_gemm(x, down, plan, glu=False, k_multiple=8)
     if leaves not in LEAVES:
         raise ValueError(f"leaves must be one of {LEAVES}")
-    if x.size(1) % (SEGMENT_MULTIPLE * leaves):
-        raise ValueError(f"each K segment must be a positive multiple of {SEGMENT_MULTIPLE}")
+    if x.size(1) % (8 * leaves):
+        raise ValueError("each logical K segment must be a positive multiple of 8")
+    segment = x.size(1) // leaves
+    padding = -segment % SEGMENT_MULTIPLE
+    if padding:
+        # Preserve the declared leaf boundaries. Padding the entire contraction
+        # would move values between leaves and change their BF16 roundings.
+        x = torch.nn.functional.pad(x.reshape(x.size(0), leaves, segment), (0, padding)).flatten(1)
+        down = torch.nn.functional.pad(down.reshape(*down.shape[:2], leaves, segment), (0, padding)).flatten(2)
     n = down.size(1)
     if out is None:
         out = torch.empty((x.size(0), n), dtype=torch.float32, device=x.device)

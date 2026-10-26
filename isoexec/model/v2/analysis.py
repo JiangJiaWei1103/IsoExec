@@ -126,6 +126,7 @@ def analyze_stage(prepared: PreparedStage) -> LoweringPlan:
     token_symbols = set().union(*(dimension.node.expr.free_symbols for node in original.graph.nodes
                                  for dimension in (_token_dimension(node),) if isinstance(dimension, torch.SymInt)))
     head = None
+    nodes_by_name = {node.name: node for node in original.graph.nodes}
 
     def record(names: set[str], partial: bool, node: fx.Node, domain: GradientDomain) -> None:
         if node.name not in original.plan.gradient_live_nodes:
@@ -201,7 +202,7 @@ def analyze_stage(prepared: PreparedStage) -> LoweringPlan:
                         record(parameter_sources.get(source, set()), bool(layouts.get(source, False) and source.name not in scatters),
                                node, GradientDomain.FUNCTIONAL)
         elif node.op == "call_function" and node.target is _checked_output:
-            source = cast(fx.Node, node.args[0])
+            source = nodes_by_name[node.meta.get("isoexec_component", cast(fx.Node, node.args[0]).name)]
             component = cast(Component, original.get_submodule(str(source.target)))
             contract = token_contract(component)
             effect = None if contract is None else contract.effect
@@ -216,6 +217,10 @@ def analyze_stage(prepared: PreparedStage) -> LoweringPlan:
             sequence = layouts.get(source, False)
             parameter_sources[node] = parameter_sources.get(source, set()).copy()
             scatter_output = bool(sp and effect is TokenLayoutEffect.EMBEDDING)
+        elif node.meta.get("isoexec_component"):
+            source = cast(fx.Node, node.args[0])
+            sequence = layouts.get(source, False)
+            parameter_sources[node] = parameter_sources.get(source, set()).copy()
         else:
             if node.op == "get_attr" and str(node.target) in bindings:
                 binding = bindings[str(node.target)]

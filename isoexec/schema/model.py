@@ -128,7 +128,7 @@ class Mlp:
     num_experts: int = 0
     top_k: int = 0
     shared_intermediate: int = 0
-    routing: Literal["softmax_renorm", "sigmoid_noaux_bias_select"] = "softmax_renorm"
+    routing: Literal["softmax_renorm", "softmax", "sigmoid_noaux_bias_select"] = "softmax_renorm"
     routed_scale: float = 1.0
     shared_expert_gate: bool = True
     activation: Literal["silu_mul"] = "silu_mul"

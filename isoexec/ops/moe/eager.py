@@ -3,6 +3,9 @@ Router projection uses the installed autograd-aware MM override; placement-aware
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import cast
+
 import torch
 import torch.nn.functional as F
 
@@ -26,6 +29,15 @@ def route_mechanics_megatron(logits: torch.Tensor, spec: MlpSpec, want_scores_fu
     probs = softmax_batch_invariant(vals, -1, torch.float32)
     full = softmax_batch_invariant(logits, -1, torch.float32) if want_scores_full else None
     return RoutingResult(indices=idx.to(torch.int32), probs=probs.contiguous(), scores_full=full)
+
+
+def route_mechanics_softmax(logits: torch.Tensor, spec: MlpSpec, want_scores_full: bool = True) -> RoutingResult:
+    """Keep the original full-softmax mass of the selected experts."""
+    from isoexec.ops.mm.mm_batch_invariant import softmax_batch_invariant
+
+    full = softmax_batch_invariant(logits, -1, torch.float32)
+    probs, indices = torch.topk(full, k=spec.top_k, dim=-1, sorted=True)
+    return RoutingResult(indices.to(torch.int32), probs.contiguous(), full if want_scores_full else None)
 
 
 def shared_glu_epilogue(inter: torch.Tensor) -> torch.Tensor:
@@ -79,8 +91,8 @@ def combine_fixed_order(routed: ExpertOutputs, shared: torch.Tensor | None) -> t
     T = routed.routing.indices.shape[0]
     from isoexec.ops.moe import build_combine_rows
 
-    rows = build_combine_rows(routed.extra, T, rows=routed.combine_rows)
-    out = fused_combine(routed.rows, routed.extra, T, rows=rows)
+    rows = cast(Callable[..., torch.Tensor], build_combine_rows)(routed.extra, T, rows=routed.combine_rows)
+    out = cast(Callable[..., torch.Tensor], fused_combine)(routed.rows, routed.extra, T, rows=rows)
     if shared is not None:
         out = out + shared
     return out

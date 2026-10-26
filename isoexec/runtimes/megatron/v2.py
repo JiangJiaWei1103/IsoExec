@@ -22,7 +22,7 @@ from isoexec.nn.head import LMHead
 from isoexec.ops.attention.facts import GQAOpFacts, MLAOpFacts
 from isoexec.ops.gdn.facts import GDNOpFacts
 from isoexec.runtimes.megatron.checkpoint import HostTopology, param_attributes
-from isoexec.runtimes.megatron.mesh import has_expert_tensors, validate_expert_mesh
+from isoexec.runtimes.megatron.mesh import has_expert_tensors, validate_expert_mesh, validate_native_groups
 from isoexec.runtimes.positions import positions_from_cu_seqlens
 from isoexec.schema import SequenceContext, ShardError
 
@@ -284,6 +284,8 @@ class V2MegatronModel(nn.Module):
         actual = HostTopology.from_placement(runtime.prepared.placement, expt_dp_rank=topo.expt_dp_rank)
         if actual != topo:
             raise ShardError("Megatron V2 topology differs from the prepared placement")
+        validate_native_groups(runtime.prepared.preparation.metadata.inventory,
+                               runtime.prepared.placement, pg_collection)
         self.config, self.topo, self.pg_collection = config, topo, pg_collection
         # Authored root values are used on every stage, including metadata shape
         # recipes and token-conditioned components. The framework packs them all.
@@ -295,6 +297,7 @@ class V2MegatronModel(nn.Module):
         self.recompute = bool(recompute)
         self.input_tensor: torch.Tensor | None = None
         self.last_aux: dict[str, torch.Tensor] = {}
+        self.aux_loss_injector: Callable[[torch.Tensor, dict[str, torch.Tensor], Any], torch.Tensor] | None = None
         self.mtp_embed_replica = None
         self.share_embeddings_and_output_weights = False
         validate_pipeline_boundary(runtime.plan, pre_process=self.pre_process, post_process=self.post_process,
@@ -553,8 +556,13 @@ class V2MegatronModel(nn.Module):
             rebound = dict(zip(activations, values, strict=True))
             # Components may populate per-forward rotary caches on their local
             # context. Recompute starts from the same pristine input metadata.
-            return self._runtime.run(text_roots(ids, seq), rebound)
+            result, aux = self._runtime.run(text_roots(ids, seq), rebound, return_aux=True)
+            if not self._runtime.plan.aux_outputs:
+                return result
+            primary = result if isinstance(result, tuple) else (result,)
+            return (*primary, *(aux[name] for name, _ in self._runtime.plan.aux_outputs))
 
+        self.last_aux = {}
         if self.recompute and torch.is_grad_enabled():
             values = tuple(activations.values())
             if not any(value.requires_grad for value in values):
@@ -571,6 +579,12 @@ class V2MegatronModel(nn.Module):
                 result = self._abi.checkpoint(run, False, *values)
         else:
             result = run(*activations.values())
+        if self._runtime.plan.aux_outputs:
+            count = len(self._runtime.plan.aux_outputs)
+            self.last_aux = dict(zip((name for name, _ in self._runtime.plan.aux_outputs), result[-count:], strict=True))
+            result = result[:-count]
+            if self.post_process:
+                result = result[0]
         if not self.post_process:
             if not isinstance(result, tuple) or any(not isinstance(value, torch.Tensor) for value in result):
                 raise ShardError("Megatron V2 stage returned values outside its admitted floating PP envelope")
@@ -580,6 +594,11 @@ class V2MegatronModel(nn.Module):
             if not isinstance(result, torch.Tensor) or result.ndim != 2 or result.shape[0] != tokens:
                 raise ShardError("Megatron V2 terminal LMHead must return [local tokens, local vocabulary] logits")
             output = (result if fp32_output is False else result.float()).unsqueeze(0)
+        # Attach outside the checkpointed region: recompute rebuilds the score
+        # outputs, while the native aux autograd edge is installed exactly once.
+        if self.aux_loss_injector is not None and torch.is_grad_enabled():
+            auxiliary, self.last_aux = self.last_aux, {}
+            output = self.aux_loss_injector(output, auxiliary, packed_seq_params)
         return self._abi.viewless(output, requires_grad=True, keep_graph=True)
 
 
@@ -628,8 +647,24 @@ def wrap_ddp_and_optimizer(model: V2MegatronModel, *, ddp_config: Any = None, op
         release_packing_to_storage_owner(model.logical_model)
         if model.parameter_sync is not None:
             model.parameter_sync.mark_optimizer_replicas()
+        # Native DDP allocates its parameter and gradient buffers before copying
+        # each original parameter into the new parameter buffer. CPU optimizer
+        # offload must not require three complete model images on the GPU during
+        # this initialization. Keep Parameter identities/metadata, and let DDP
+        # copy the CPU values into its CUDA buffers at this quiescent boundary.
+        staged_parameters = []
+        if (getattr(optimizer_config, "optimizer_cpu_offload", False)
+                and getattr(ddp_config, "use_distributed_optimizer", True)):
+            for parameter in model.parameters():
+                if parameter.requires_grad and parameter.device.type == "cuda":
+                    staged_parameters.append((parameter, parameter.device))
+                    parameter.data = parameter.detach().to(device="cpu", copy=True)
+            if staged_parameters:
+                torch.cuda.empty_cache()
         result = wrap(model, ddp_config=ddp_config, optimizer_config=optimizer_config,
                       pg_collection=pg_collection, use_gloo_process_groups=use_gloo_process_groups)
+        if any(parameter.device != device for parameter, device in staged_parameters):
+            raise ShardError("Native DDP did not restore every staged parameter to its original CUDA device")
         # The shared native factory already attached/admitted synchronization
         # and installed its single finalizer before execution can be admitted.
         from isoexec.model.v2.prepare import LocalStoragePreparation

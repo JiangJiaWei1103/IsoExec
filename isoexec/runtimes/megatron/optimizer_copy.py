@@ -18,11 +18,29 @@ def native_optimizers(optimizer: Any) -> tuple[Any, ...]:
     return tuple(children) if children is not None else (optimizer,)
 
 
+def _hybrid_precision_copy(native: Any) -> bool:
+    """Native CPU FP32 masters publish through ordinary deterministic copy_."""
+    inner = getattr(native, "optimizer", None)
+    if (not getattr(getattr(native, "config", None), "optimizer_cpu_offload", False)
+            or not getattr(inner, "param_update_in_fp32", False)):
+        return False
+    from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
+
+    if not isinstance(inner, HybridDeviceOptimizer):
+        return False
+    try:
+        return all(_executing_master(native, public).device.type == "cpu"
+                   for group in inner.param_groups for public in group["params"])
+    except ShardError:
+        return False
+
+
 def copy_policy_errors(optimizer: Any, parameters: Iterable[nn.Parameter], *, ddp_config: Any = None) -> list[str]:
     """Only ordinary BF16/FP16/FP32 copy_ has an attested cast policy here.
 
-    Precision-aware/quantized optimizers own a different conversion contract;
-    stochastic rounding cannot be verified by a deterministic Torch cast.
+    Native HybridDeviceOptimizer CPU FP32 masters use this same copy contract,
+    including its precision-aware mode. Other precision-aware/quantized paths
+    and stochastic rounding require a separate conversion contract.
     """
     errors: list[str] = []
     unsupported = ("use_precision_aware_optimizer", "use_precision_aware_optimizer_no_fp8_or_ds_fp8",
@@ -30,6 +48,7 @@ def copy_policy_errors(optimizer: Any, parameters: Iterable[nn.Parameter], *, dd
                    "stochastic_rounding", "use_stochastic_rounding", "stochastic_rounding_mode")
     for native in native_optimizers(optimizer):
         inner = getattr(native, "optimizer", None)
+        hybrid_precision_copy = _hybrid_precision_copy(native)
         contexts = (getattr(native, "config", None), getattr(native, "ddp_config", None), ddp_config,
                     inner, getattr(inner, "defaults", None), *getattr(inner, "param_groups", ()))
         for context in contexts:
@@ -37,7 +56,9 @@ def copy_policy_errors(optimizer: Any, parameters: Iterable[nn.Parameter], *, dd
                 continue
             for field in unsupported:
                 value = context.get(field, False) if isinstance(context, dict) else getattr(context, field, False)
-                if value:
+                if value and not (field in ("use_precision_aware_optimizer",
+                                             "use_precision_aware_optimizer_no_fp8_or_ds_fp8")
+                                  and hybrid_precision_copy):
                     errors.append(f"native optimizer {field} has no qualified deterministic model-copy policy")
             rounding = (context.get("rounding_mode") if isinstance(context, dict)
                         else getattr(context, "rounding_mode", None))

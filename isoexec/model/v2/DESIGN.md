@@ -506,7 +506,8 @@ print(fake_output.shape, fake_output.dtype, fake_output.stride())
 Normal model authors do not need these internal calls: `capture()` prepares them.
 There is no extra author file or new required model annotation.
 
-The first metadata envelope requires one strided output with zero storage offset,
+The component metadata envelope accepts a Tensor or a pytree of Tensors. Every
+output must have strided storage with zero storage offset,
 no lazy conjugate/negative flag, no alias to input/parameter/buffer storage, and
 no observable argument mutation during abstract execution. Capture outside
 `torch.inference_mode()` with ordinary example tensors; `torch.no_grad()` is
@@ -516,7 +517,10 @@ execution. Input value-dependent validation remains a runtime/adapter obligation
 The original runtime `SequenceContext` still reaches restored components, so
 existing cache identity is preserved. OP-owned RoPE metadata does not execute
 runtime angle-cache writes; outer authored reads/writes of those caches remain
-refused. MoE `aux` writes likewise require a separate effect contract and fail.
+refused. MoE's legacy `aux` dictionary writes remain outside this pure capture
+contract. Use `return_aux=True` to return `(hidden, scores_full)` explicitly;
+both tensors follow the caller's token stream, including under SP. The authored
+model can return `(logits, {name: scores})` while retaining its terminal LMHead.
 The abstract table describes logical unsharded operation semantics, not the exact
 intermediates of every fused runtime implementation.
 
@@ -720,6 +724,82 @@ stage returns the original logits Tensor. Carry every value live across a cut,
 including saved residuals and values consumed only several stages later. Empty
 middle stages forward those values. No detach, value recomputation or implicit
 cross-rank storage sharing is introduced.
+
+For a model returning named auxiliary tensors, `stage.plan.aux_outputs` records
+the names and graph nodes owned by that stage. The stage graph returns its normal
+result together with that local dictionary. Auxiliary tensors are not inserted
+into the hidden-state PP wire. `RuntimeStage.run()` keeps its normal result and
+exposes `last_aux`; `return_aux=True` returns the result and dictionary without
+retaining it. The eager and Megatron hosts expose `last_aux`. Megatron includes
+auxiliary tensors in reentrant checkpoint outputs before rebuilding the dictionary,
+so recomputation preserves the loss gradient instead of retaining no-grad values.
+Loss composition and any cross-stage aggregation remain owned by the trainer.
+
+Standard MoE load balancing is selected by the training configuration, not by a
+Qwen-specific loss file. SkyRL users enable it with
+`trainer.policy.megatron_config.moe_router_load_balancing_type=aux_loss` and
+`trainer.policy.megatron_config.moe_aux_loss_coeff=0.001` (or another explicit
+coefficient). `none` or a zero coefficient disables the native objective;
+`router_aux_loss_coef` in the HF checkpoint does not enable it automatically.
+The IsoExec SkyRL adapter prepares each layer's masked selection counts and full
+softmax probabilities, then calls native `switch_load_balancing_loss_func` directly.
+It sums the layer losses without pooling router statistics or averaging layers.
+
+For a different objective, an author package can still export `build_aux_loss`
+from `model.py`. This is an optional custom helper, not a requirement for Qwen.
+
+`ModelSource.build_aux_loss(raw_config, metadata=..., placement=...,
+aux_outputs=...)` resolves that optional builder. It receives a private copy of
+the raw configuration, global `ModelMetadata`, local `Placement`, and the names
+of that stage's declared auxiliary outputs. The builder validates its required
+tensors and supported placement before returning an `AuxiliaryLoss` callable.
+An absent builder or a `None` result selects no authored auxiliary loss. Native
+load balancing can still be selected by the training settings above. Selecting
+both an authored helper and native `aux_loss` is rejected to prevent duplicate
+gradients. There is no model-name registry or automatic choice based on
+`router_aux_loss_coef`.
+
+The callable receives `(aux, token_mask, cu_seqlens)`: the current differentiable
+outputs, a flat packed token mask, and padded sequence boundaries in those same
+rows. It returns a weighted scalar loss and scalar metrics. A helper owns its
+formula, coefficients, and token/layer/sequence reductions. It must produce a
+finite differentiable zero for an entirely masked microbatch. New helpers may
+require raw logits or other explicitly authored outputs; the adapter does not
+interpret or rename `aux` keys. Adding a helper does not change the model's
+forward graph or the trainer's backward/optimizer loop.
+
+The IsoExec SkyRL adapter subclasses the existing wrapper only at
+`forward_backward_mini_batch`, keeping SkyRL's PPO/SFT loss implementation
+unchanged. Before Ray creates policy actors, configuration resolution selects an
+IsoExec worker subclass whose registered `forward_backward` method scopes row
+observations around the native worker body. Ray invokes the registered class
+method, so installing an instance wrapper after actor creation is insufficient.
+Auxiliary training refuses to run without that observation scope.
+Within one schedule it pairs each forward with that microbatch's
+original mask and padding metadata, using the microbatch counts supplied by SkyRL.
+The host consumes the current differentiable `last_aux` after checkpoint outputs
+have been restored. Native `MoEAuxLossAutoScaler` attaches the weighted auxiliary
+loss to the output while preserving its forward values. The native schedule
+scales auxiliary gradients; the adapter corrects for fully padded microbatches
+so the objective averages over real microbatches. Recompute does not inject a
+second loss. Context and tensor references are cleared on success or failure.
+
+The adapter detaches only logging metrics and appends them to the existing
+per-microbatch reports. SkyRL's reported task loss remains its original scalar;
+auxiliary loss is reported separately. Forward-only scoring does not inject aux
+gradients. No `_aux_loss_fn` field or added loss term is needed in SkyRL's source.
+
+This is a per-layer, per-microbatch objective. With SP, the adapter reduces expert
+assignment counts and valid-token counts over the TP group while preserving each
+rank's differentiable probability slice. Each PP stage computes its own layers'
+losses; the adapter merges stage metrics after the native schedule. DP follows
+SkyRL's real-microbatch averaging. Auxiliary loss requires CP=1 and a MoE carrier
+with `calculate_per_token_loss=False`. Standard `aux_loss` requires full softmax
+probabilities; other native balancing modes and CP need their own statistics and
+mask integration. These rules do not establish GPU correctness for untested
+parallelism degrees or combinations.
+Independently scheduled router-bias updates and their synchronization are outside
+this loss interface.
 
 Root arguments are distinct from activation payloads. For example,
 `SequenceContext` is supplied by the adapter, not serialized as a KV-cache payload.

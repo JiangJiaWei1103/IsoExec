@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import inspect
+import operator
 from typing import Any, Callable, cast
 
 import torch
 from torch import fx, nn
 from torch.export import ExportedProgram
 from torch.export.graph_signature import InputKind, OutputKind
+from torch.utils import _pytree as pytree
 
 from .export_boundary import Argument, CaptureSession, Invocation, MARKER_OP
 from .export_inputs import ExportInputGuard, graph_value_at_path
 from .graph import ModuleCall
 from .input_policy import _normalize_token_ids, logical_input_contract
+from .outputs import model_outputs
 
 
 def _original_path(path: str) -> str:
@@ -109,6 +112,12 @@ def normalize(
     user_index = 0
     specs = iter(exported.graph_signature.input_specs)
     seen_markers: set[int] = set()
+    components: dict[int, fx.Node] = {}
+    output_meta: dict[int, list[Any]] = {call.index: [None] * len(call.output_paths) for call in session.calls}
+    for node in exported.graph.nodes:
+        if node.target == MARKER_OP:
+            arguments = cast(Sequence[Any], node.args)
+            output_meta[arguments[4]][arguments[7] if len(arguments) > 7 else 0] = node.meta.get("val")
 
     for node in exported.graph.nodes:
         if node.op == "placeholder":
@@ -133,31 +142,51 @@ def normalize(
 
         if node.op == "output":
             flat = cast(tuple[Any, ...], fx.map_arg(node.args[0], lambda arg: env[arg]))
-            if len(flat) != 1 or not isinstance(flat[0], fx.Node):
-                raise ValueError("The authored model must return one terminal LMHead tensor")
-            output = graph.output(flat[0])
+            assert exported.call_spec.out_spec is not None
+            returned = pytree.tree_unflatten(list(flat), exported.call_spec.out_spec)
+            logits, aux = model_outputs(returned)
+            output = graph.output((logits, aux) if aux else logits)
             output.meta.update(node.meta)
             continue
 
         if node.op == "call_function" and node.target == MARKER_OP:
-            call_id = cast(int, node.args[4])
-            if call_id in seen_markers or call_id >= len(session.calls):
+            arguments = cast(Sequence[Any], node.args)
+            call_id = cast(int, arguments[4])
+            if call_id >= len(session.calls):
                 raise ValueError("Export changed a component invocation's marker identity")
             seen_markers.add(call_id)
             call = session.calls[call_id]
-            tensors = cast(Sequence[Any], fx.map_arg(node.args[0], lambda arg: env[arg]))
+            tensors = cast(Sequence[Any], fx.map_arg(arguments[0], lambda arg: env[arg]))
             args = tuple(_decode(arg, tensors, roots) for arg in call.args)
             kwargs = {name: _decode(value, tensors, roots) for name, value in call.kwargs.items()}
-            original = graph.call_module(call.path, args, kwargs)
-            original.meta.update(node.meta)
-            original.meta["isoexec_calls"] = _ancestors(call, session.calls)
-            shape = fx.map_arg(node.args[2], lambda arg: env[arg])
-            strides = fx.map_arg(node.args[5], lambda arg: env[arg])
+            if call_id not in components:
+                original = graph.call_module(call.path, args, kwargs)
+                original.meta.update(node.meta)
+                original.meta["val"] = pytree.tree_unflatten(output_meta[call_id], call.output_spec)
+                original.meta["isoexec_calls"] = _ancestors(call, session.calls)
+                components[call_id] = original
+            original = components[call_id]
+            selected = original
+            metadata: Any = original.meta.get("val")
+            output_index = arguments[7] if len(arguments) > 7 else 0
+            for key in call.output_paths[output_index]:
+                if isinstance(key, pytree.GetAttrKey):
+                    selected = graph.call_function(getattr, (selected, key.name))
+                else:
+                    index = key.idx if isinstance(key, pytree.SequenceKey) else key.key
+                    selected = graph.call_function(operator.getitem, (selected, index))
+                metadata = key.get(metadata)
+                selected.meta.update(original.meta)
+                selected.meta["val"] = metadata
+                selected.meta["isoexec_component"] = original.name
+            shape = fx.map_arg(arguments[2], lambda arg: env[arg])
+            strides = fx.map_arg(arguments[5], lambda arg: env[arg])
             checked = graph.call_function(
                 _checked_output,
-                (original, call.output_dtype, call.path, shape, strides, node.args[6], tuple(tensors)),
+                (selected, arguments[3], call.path, shape, strides, arguments[6], tuple(tensors)),
             )
-            checked.meta.update(original.meta)
+            checked.meta.update(selected.meta)
+            checked.meta["isoexec_component"] = original.name
             checked.meta["isoexec_validation"] = True
             env[node] = checked
         else:

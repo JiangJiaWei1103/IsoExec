@@ -348,8 +348,9 @@ def test_native_storage_wrap_and_optimizer_completion_are_owner_scoped(tmp_path:
         borrowed.require_admission()
 
 
+@pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
 def test_v2_native_residency_preserves_pending_grads_without_tensor_byte_digests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gradient_dtype: torch.dtype,
 ):
     from isoexec.model.v2.sync_state import StageSynchronization
     from isoexec.runtimes.megatron import optimizer_sync
@@ -359,7 +360,7 @@ def test_v2_native_residency_preserves_pending_grads_without_tensor_byte_digests
                                 training_validator=host.require_training_resources)
     host.runtime.install_synchronization(sync)
     expected = _run((host,), inputs)
-    gradient = torch.arange(8.0)
+    gradient = torch.arange(8.0, dtype=gradient_dtype)
     buffer = SimpleNamespace(grad_data=gradient)
     ddp = SimpleNamespace(module=host, buffers=[buffer], expert_parallel_buffers=[])
     optimizer = SimpleNamespace(optimizer=None)
@@ -397,7 +398,7 @@ def test_v2_native_residency_preserves_pending_grads_without_tensor_byte_digests
         gradient.untyped_storage().resize_(8 * gradient.element_size())
         gradient.zero_()  # Native restore is zero-initialized; the owner restores pending data.
     assert sync.resident is False
-    assert torch.equal(gradient, torch.arange(8.0))
+    assert torch.equal(gradient, torch.arange(8.0, dtype=gradient_dtype))
     with optimizer_sync.native_residency(
         [ddp], optimizer, loading=True, move_model=True, move_optimizer=False,
     ):
