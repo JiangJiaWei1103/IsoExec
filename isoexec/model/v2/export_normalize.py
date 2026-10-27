@@ -225,6 +225,7 @@ def normalize(
         return tuple(normalized[name] for name in names), {}
 
     program.register_forward_pre_hook(canonicalize, with_kwargs=True)
+    program.meta["isoexec_input_signature"] = signature
     program.meta["isoexec_root_defaults"] = {
         name: parameter.default for name, parameter in signature.parameters.items()
         if parameter.default is not inspect.Parameter.empty

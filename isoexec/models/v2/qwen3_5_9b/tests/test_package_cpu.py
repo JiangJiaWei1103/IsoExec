@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import json
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +39,13 @@ def test_official_9b_geometry_captures_all_decoder_layers_and_untied_pp2_weights
     source = ModelSource("isoexec.models.v2.qwen3_5_9b")
     model = source.build_meta(raw)
     assert isinstance(model, Model)
-    assert small_model.Model is Model and small_config.build_config is build_config
-    assert small_weight.weight_map is weight_map  # Shared architecture, not a replacement wrapper.
+    assert tuple(inspect.signature(model.forward).parameters) == ("input_ids",)
+    assert all(tuple(inspect.signature(layer.forward).parameters) == ("hidden",) for layer in model.layers)
+    assert small_model.Model is not Model
+    assert Model.__module__ == "isoexec.models.v2.qwen3_5_9b.model"
+    assert small_model.Model.__module__ == "isoexec.models.v2.qwen3_5_0_8b.model"
+    assert small_config.build_config is build_config
+    assert small_weight.weight_map is weight_map  # Checkpoint mapping is independent of authored class identity.
     config = model.config
     assert raw == original and raw["text_config"]["mtp_num_hidden_layers"] == 1
     assert (config.hidden, config.intermediate, config.vocab, config.num_layers) == (4096, 12288, 248320, 32)
@@ -58,7 +64,8 @@ def test_official_9b_geometry_captures_all_decoder_layers_and_untied_pp2_weights
     assert set(mapping.tensors) == set(inventory(model))
     assert mapping.tensors["head.weight"] == WeightRef("lm_head.weight")
     examples = text_inputs(model, device="cpu", max_tokens=16)
-    captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
+    captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
+                       root_layouts=examples.root_layouts, seq=examples.seq)
     assert [layer.path for layer in captured.layers] == [f"layers.{index}" for index in range(32)]
     preparation = prepare_model(source, model, captured, raw_config=raw)
     stages = partition(captured, ((0, 16), (16, 32)))
@@ -121,7 +128,8 @@ def test_untied_hf_weights_and_asymmetric_gdn_packing_load_into_real_pp2_stages(
     tensors["model.language_model.embed_tokens.weight"].fill_(0.125)
     tensors["lm_head.weight"].fill_(-0.375)
     examples = text_inputs(model, device="cpu", max_tokens=16)
-    captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
+    captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
+                       root_layouts=examples.root_layouts, seq=examples.seq)
     preparation = prepare_model(source, model, captured, raw_config=raw)
     for rank in (0, 1):
         specs = preparation.sharding.plan(replace(trivial_placement(), tp=Axis(2, rank), etp=Axis(2, rank)))
@@ -151,7 +159,7 @@ def test_untied_hf_weights_and_asymmetric_gdn_packing_load_into_real_pp2_stages(
         for name, full in oracles.items():
             if name in dict(owner.module.named_parameters()):
                 assert torch.equal(owner.module.get_parameter(name), full)
-    values = {"input_ids": examples.args[0], "seq": examples.args[1]}
+    values = {"input_ids": examples.args[0], "seq": examples.seq}
     result = None
     for index, owner in enumerate(prepared):
         result = owner.module(*(values[item.name] for item in owner.module.plan.inputs))

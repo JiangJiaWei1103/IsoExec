@@ -13,6 +13,7 @@ import os
 import time
 from importlib.metadata import version
 from pathlib import Path
+from types import MethodType
 from typing import Any
 
 import pytest
@@ -21,12 +22,13 @@ import torch
 from isoexec.model.v2.build import EagerV2Model, build_source
 from isoexec.model.v2.source import ModelSource
 from isoexec.models.v2.qwen1_5_moe_a2_7b.config import build_config
+from isoexec.models.v2.qwen1_5_moe_a2_7b.model import Block, Model
 from isoexec.nn import Attention, Component
 from isoexec.nn.inspect import place, verify_placed
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.runtimes.trainer_installs import compute_full_logprobs_for_check
-from isoexec.schema import make_sequence_context
+from isoexec.schema import SequenceContext, make_sequence_context
 from isoexec.storage import attach_packed_experts, attach_packed_proj, prepare_packed_storage
 
 CHECKPOINT_REVISION = "1a758c50ecb6350748b9ce0a99d2352fd9fc11c9"
@@ -79,6 +81,20 @@ def _memory() -> dict[str, int]:
 def inference_model(trainer: EagerV2Model, raw: dict[str, Any], table: OpTable | None = None):
     """Independent weights, engine OPs and all rows selected for standalone scoring."""
     inference = SOURCE.build_meta(raw).eval()
+    assert isinstance(inference, Model)
+    # Keep an explicit-sequence numerical reference independent of capture.
+    def forward(model: Model, input_ids: torch.Tensor, seq: SequenceContext):
+        hidden = model.embed(input_ids)
+        aux = {}
+        for index, block in enumerate(model.layers):
+            assert isinstance(block, Block)
+            hidden = hidden + block.attn(block.attn_norm(hidden), seq)
+            value, scores = block.mlp(block.mlp_norm(hidden), seq, return_aux=True)
+            hidden = hidden + value
+            aux[f"layers.{index}.mlp.router.scores_full"] = scores
+        return model.head(model.norm(hidden)), aux
+
+    inference.forward = MethodType(forward, inference)
     copied = {name: parameter.detach().clone() for name, parameter in trainer.runtime.module.named_parameters()}
     inference.load_state_dict(copied, strict=True, assign=True)
     del copied

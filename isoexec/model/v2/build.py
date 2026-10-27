@@ -22,7 +22,7 @@ from .text import CaptureInputs, text_inputs, text_roots
 
 
 class EagerV2Model(nn.Module):
-    """Expose the authored root calling convention over one admitted program."""
+    """Expose the complete graph inputs over one admitted program."""
 
     model_api_version = 2
 
@@ -138,11 +138,12 @@ def build_source(
     if type(training) is not bool:
         raise ValueError("V2 training must be a bool")
     model = source.build_meta(raw_config).train(training)
-    signature = inspect.signature(model.forward)
     inputs = examples or text_inputs(model, device=device, max_tokens=int(options.get("max_tokens", 4096)),
                                      profile="trainer")
     preparation, profiles = capture_profiles(source, raw_config, model, inputs, training=training)
     captured = profiles[training]
+    signature = captured.program.meta["isoexec_input_signature"]
+    assert isinstance(signature, inspect.Signature)
     table = options.get("op_table")
     if table is not None and not isinstance(table, OpTable):
         raise TypeError("V2 op_table must be an OpTable")

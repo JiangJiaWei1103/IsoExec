@@ -342,7 +342,7 @@ from isoexec.models.v2 import ModelSource
 from isoexec.model.v2.capture import capture
 
 model = ModelSource("my_models.decoder").build_meta(raw_config)
-captured = capture(model, (example_input_ids, example_seq))
+captured = capture(model, (example_input_ids,), seq=example_seq)
 print(captured.program.code)
 print([(layer.index, layer.path) for layer in captured.layers])
 ```
@@ -350,12 +350,31 @@ print([(layer.index, layer.path) for layer in captured.layers])
 The internal preparation API requires example inputs. The integration owns
 these examples and their shape policy; authors still write only `config.py`,
 `model.py`, and `weight.py`. Optional `Model.pipeline_layers()` remains a method
-on the model, not a fourth file. Positional, keyword-only, default and variadic
-arguments retain their original calling convention:
+on the model, not a fourth file. For an authored `forward(input_ids)`, the
+separate `seq=` input belongs to the generated program. Capture supplies it to
+registered components that declare a sequence-context dependency, while invoking
+the authored Model and Blocks with only their own arguments. Generated graph
+inputs, input guards, layouts and runtime component calls still include `seq`.
+The context comes from the current trace input and is released after that trace;
+there is no runtime ambient context or retained example tensor.
+
+Existing authored forwards that explicitly accept `seq` keep their calling
+convention:
 
 ```python
 captured = capture(model, (example_ids,), {"seq": example_seq})
 ```
+
+Those forwards keep responsibility for passing `seq` to their components;
+automatic injection applies only when capture supplies an internal sequence
+input. Supplying both an authored `seq` and an internal `seq=` is rejected.
+
+`CaptureInputs.seq` carries the internal context from `text_inputs()` through
+train/eval capture and vLLM pre-instance capture. `dynamic_shapes` describes the
+complete canonical input tuple, with the internal `seq` last. A built eager
+model uses the complete program signature. An authored `forward(input_ids)`
+produces `built(input_ids, seq)`; additional defaulted, keyword-only or variadic
+author parameters make the extra context keyword-only (`built(..., seq=seq)`).
 
 The standard text provider's `max_tokens` is an explicit capture bound, not a
 runtime truncation limit. Inputs beyond the captured shape/value constraints
@@ -433,8 +452,11 @@ an input that violates capture assumptions fails before component execution.
 Dynamic tensor inputs currently require canonical contiguous layout. Different
 shape policies, dtypes, devices, grad flags, or input alias patterns require a
 matching capture, rather than silent reuse. A root `SequenceContext` is a keyed
-pytree; its host integers and optional-field structure are specialized. Changing
-`max_q`, for example, requires a matching capture even with dynamic token shapes.
+pytree; its host integers are specialized unless declared dynamic, and its
+optional-field structure is specialized. The standard `text_inputs()` provider
+declares `max_q` and `max_kv` dynamic. Generic captures that leave these integers
+static require a matching capture when their values change, even with dynamic
+token shapes.
 
 The model must be unplaced. Meta construction is normal; CPU models are useful
 for numerical checks. Capture prepares component-owned output policies, but does
@@ -1526,7 +1548,9 @@ JSON descriptor and separate raw configuration in `additional_config.isoexec`.
 No live source module, graph, Parameter or capture Tensor is transported there.
 
 The shared `text_inputs()` provider describes packed one-dimensional token IDs
-and `SequenceContext` for `forward(input_ids, seq, ...)`. IDs accept int32/int64
+and `SequenceContext`. It supplies `CaptureInputs.seq` when the authored forward
+omits `seq`; existing explicit-seq forwards keep their original arguments.
+IDs accept int32/int64
 and normalize to int64; the root IDs and `seq.input_ids` share the same Tensor.
 Host `max_q`/`max_kv`, packed offsets, positions, devices, optional fields and
 dynamic constraints retain their own contracts. Trainer and engine profiles
@@ -2267,14 +2291,22 @@ trainer:
 
 The explicit built-in dense sources are
 `isoexec.models.v2.qwen3_5_0_8b` and `isoexec.models.v2.qwen3_5_9b`.
-Both expose the same three-file contract and share the authored dense architecture
-and checkpoint mapping under `isoexec.models.common`; configuration supplies
-the geometry and embedding/head ownership. The
+Both expose the same three-file contract. Each package defines its own `Model`
+and `Block`; configuration parsing and checkpoint mapping are shared under
+`isoexec.models.common`. Configuration supplies the geometry and embedding/head
+ownership. The
 [released 9B configuration](https://huggingface.co/Qwen/Qwen3.5-9B/blob/c202236235762e1c871ad0ccb60c8ee5ba337b9a/config.json) has
 32 decoder layers and an untied `lm_head.weight`, while 0.8B ties its head to the
 embedding. Both source profiles execute text only with MTP disabled. Package CPU
 tests check construction, capture, PP2 partitioning and weight packing; native
 GPU qualification remains a separate check.
+
+`isoexec.models.v2.qwen1_5_moe_a2_7b` provides the Qwen1.5-MoE decoder through
+the same three-file contract, with its own `Model` and `Block`. Its authored
+forward returns logits and per-layer `router.scores_full` outputs for the existing
+auxiliary-loss integration. All three packages omit `seq` from authored forwards;
+capture supplies it to registered components and generated stages retain it as
+an explicit runtime input.
 
 For a Hub ID, the driver resolves the requested revision to one commit SHA and
 downloads config, safetensors, tokenizer assets and Python code into that

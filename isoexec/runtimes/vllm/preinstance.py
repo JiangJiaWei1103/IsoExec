@@ -169,7 +169,7 @@ def preinstance_facts(
         examples = text_inputs(model, device=profile.device, tokens=profile.tokens,
                                max_tokens=profile.max_tokens, profile=profile.input_profile)
         captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
-                           root_layouts=examples.root_layouts)
+                           root_layouts=examples.root_layouts, seq=examples.seq)
         metadata = prepare_metadata(model, captured)
         result = PreInstanceFacts(cast(ModelContract, _immutable(metadata.contract)), metadata.layer_count,
                                   metadata.config.digest, profile)

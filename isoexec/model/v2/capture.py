@@ -20,6 +20,7 @@ from isoexec.model.sema import build_model_contract
 from isoexec.nn.capture_state import module_tree_state
 from isoexec.nn.inspect import executed_modules, inventory
 from isoexec.nn.unexecuted import Unexecuted, is_unexecuted_subtree
+from isoexec.schema import SequenceContext
 from isoexec.state.inference import STATE_SPECS_BY_OP
 
 from .capture_context import capture_defaults
@@ -154,11 +155,13 @@ def _state_nodes(model: nn.Module, graph: fx.Graph, contract: Any) -> dict[str, 
 def capture(
     model: nn.Module, example_args: tuple[Any, ...], example_kwargs: Mapping[str, Any] | None = None,
     *, dynamic_shapes: tuple[Any, ...] | None = None, root_layouts: tuple[RootTensorLayout, ...] = (),
+    seq: SequenceContext | None = None,
 ) -> ExecutionGraph:
     """Export and functionalize an unplaced authored model for later PP planning.
 
-    Samples and dynamic_shapes describe one value per canonical forward parameter
-    (including defaults). Export's guards remain executable. The normalized graph
+    Samples describe authored forward parameters (including defaults). An internal
+    seq is appended to the canonical inputs; dynamic_shapes must describe it too.
+    Export's guards remain executable. The normalized graph
     retains original components, parameters and OpTable dispatch; no markers run.
     """
     if not isinstance(model, nn.Module):
@@ -170,7 +173,7 @@ def capture(
             module.prepare_output_contract()
     before, modes = _snapshot(model), _execution_modes()
     try:
-        session = CaptureSession(model, example_args, example_kwargs)
+        session = CaptureSession(model, example_args, example_kwargs, seq=seq)
         tensors = inventory(model)
         contract = build_model_contract(
             model, op_ids=build_registry().ops,

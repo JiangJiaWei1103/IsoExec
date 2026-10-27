@@ -19,7 +19,7 @@ from isoexec.nn.unexecuted import Unexecuted, is_unexecuted_subtree
 
 from .export_inputs import _shape_leaves
 from .input_policy import _normalize_token_ids
-from .component_capture import is_capture_component
+from .component_capture import is_capture_component, supplies_sequence_context
 from .capture_effects import capture_effects, execution_modes
 from isoexec.nn.abstract import _OwnedWrites, _tensor_leaves
 from isoexec.nn.capture_state import StateCopy, module_state, scalar_identity, tensor_state
@@ -105,13 +105,36 @@ class CaptureSession:
 
     def __init__(
         self, model: nn.Module, args: tuple[Any, ...], kwargs: Mapping[str, Any] | None = None,
+        *, seq: SequenceContext | None = None,
     ) -> None:
         register_pytrees()
-        self.signature = inspect.signature(model.forward)
-        bound = self.signature.bind(*args, **({} if kwargs is None else kwargs))
+        self.authored_signature = inspect.signature(model.forward)
+        bound = self.authored_signature.bind(*args, **({} if kwargs is None else kwargs))
         bound.apply_defaults()
-        self.names = tuple(self.signature.parameters)
-        normalized = _normalize_token_ids(bound.arguments)
+        self.signature = self.authored_signature
+        self.names = tuple(self.authored_signature.parameters)
+        arguments = dict(bound.arguments)
+        self.sequence_index: int | None = None
+        if seq is not None:
+            if not isinstance(seq, SequenceContext):
+                raise TypeError("Internal seq must be a SequenceContext")
+            if "seq" in self.names or kwargs is not None and "seq" in kwargs:
+                raise ValueError("Internal seq conflicts with an authored seq argument")
+            parameters = list(self.authored_signature.parameters.values())
+            keyword_only = any(parameter.default is not inspect.Parameter.empty or parameter.kind in (
+                inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.VAR_KEYWORD,
+            ) for parameter in parameters)
+            parameter = inspect.Parameter("seq", inspect.Parameter.KEYWORD_ONLY if keyword_only
+                                          else inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            index = next((index for index, value in enumerate(parameters)
+                          if value.kind == inspect.Parameter.VAR_KEYWORD), len(parameters))
+            parameters.insert(index, parameter)
+            self.signature = self.authored_signature.replace(parameters=parameters)
+            # Canonical roots append seq even when Python places it before **kwargs.
+            self.sequence_index = len(self.names)
+            self.names += ("seq",)
+            arguments["seq"] = seq
+        normalized = _normalize_token_ids(arguments)
         self.example_values = tuple(normalized[name] for name in self.names)
         leaves, self.tree_spec = pytree.tree_flatten_with_path(self.example_values)
         self.leaf_paths = tuple(path for path, _ in leaves)
@@ -121,6 +144,7 @@ class CaptureSession:
         self.counts: dict[str, int] = {}
         self.module_states: list[tuple[Any, ...]] = []
         self.roots: dict[int, int] = {}
+        self.sequence: SequenceContext | None = None
         self.modes = _modes()
 
     @property
@@ -132,7 +156,7 @@ class CaptureSession:
         if dynamic_shapes is None:
             return None
         if len(dynamic_shapes) != len(self.example_values):
-            raise ValueError("dynamic_shapes must describe every canonical forward parameter")
+            raise ValueError("dynamic_shapes must describe every canonical program input, including internal seq")
         return tuple(shape for value, shapes in zip(self.example_values, dynamic_shapes, strict=True)
                      for shape in _shape_leaves(value, shapes))
 
@@ -145,7 +169,9 @@ class CaptureSession:
             raise TypeError(f"Expected {len(self.names)} canonical arguments, got {len(canonical_values)}")
         positional: list[Any] = []
         keywords: dict[str, Any] = {}
-        for parameter, value in zip(self.signature.parameters.values(), canonical_values, strict=True):
+        values = dict(zip(self.names, canonical_values, strict=True))
+        for parameter in self.authored_signature.parameters.values():
+            value = values[parameter.name]
             if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
                 positional.append(value)
             elif parameter.kind == inspect.Parameter.VAR_POSITIONAL:
@@ -175,6 +201,7 @@ class CaptureSession:
         self.counts.clear()
         self.module_states.clear()
         self.roots.clear()
+        self.sequence = None
         self.modes = _modes()
         wrapped: list[Any] = []
         for index, value in enumerate(values):
@@ -183,6 +210,8 @@ class CaptureSession:
                 vars(proxy).update(vars(value))
                 self.roots[id(proxy)] = index
                 wrapped.append(proxy)
+                if index == self.sequence_index:
+                    self.sequence = proxy
             else:
                 wrapped.append(value)
         return tuple(wrapped)
@@ -231,6 +260,14 @@ class _Boundary(nn.Module):
         original, session = self.description
         if _modes() != session.modes:
             raise ValueError("Execution context changed inside authored forward; grad/inference/autocast regions need an explicit export contract")
+        if session.sequence is not None and supplies_sequence_context(original):
+            bound = inspect.signature(original.forward).bind_partial(*args, **kwargs)
+            if "seq" not in bound.arguments:
+                if bound.signature.parameters["seq"].kind == inspect.Parameter.POSITIONAL_ONLY:
+                    # Positional-only arguments need every preceding default filled.
+                    bound.apply_defaults()
+                bound.arguments["seq"] = session.sequence
+                args, kwargs = bound.args, bound.kwargs
         call = session.calls[session.active[-1]]
         tensors: list[torch.Tensor] = []
         call.args = tuple(session.encode(value, tensors) for value in args)
@@ -303,11 +340,14 @@ class ExportRoot(nn.Module):
         canonical = self.session.from_export_values(values)
         before = _input_state(canonical)
         wrapped = self.session.begin(canonical)
-        with capture_effects(self.session), _OwnedWrites(self.model, _tensor_leaves(canonical)):
-            output = self.session.invoke(self.model, wrapped)
-        if _input_state(canonical) != before:
-            raise ValueError("Authored forward mutated Python input structure or fields; an explicit effect contract is required")
-        return output
+        try:
+            with capture_effects(self.session), _OwnedWrites(self.model, _tensor_leaves(canonical)):
+                output = self.session.invoke(self.model, wrapped)
+            if _input_state(canonical) != before:
+                raise ValueError("Authored forward mutated Python input structure or fields; an explicit effect contract is required")
+            return output
+        finally:
+            self.session.sequence = None
 
 
 def project_export_meta(model: nn.Module, device: torch.device) -> None:

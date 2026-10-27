@@ -18,12 +18,17 @@ from .rootspec import RootTensorLayout
 
 @dataclass(frozen=True)
 class CaptureInputs:
-    """Worker-local capture arguments; no model, tensors, or graph cross workers."""
+    """Worker-local authored arguments and optional internal sequence input.
+
+    dynamic_shapes describes authored parameters in signature order, followed by
+    seq when supplied here. No model, tensors, or graph cross workers.
+    """
 
     args: tuple[Any, ...]
     kwargs: dict[str, Any] = field(default_factory=dict)
     dynamic_shapes: tuple[Any, ...] | None = None
     root_layouts: tuple[RootTensorLayout, ...] = ()
+    seq: SequenceContext | None = None
 
 
 def text_roots(input_ids: torch.Tensor, seq: SequenceContext) -> dict[str, Any]:
@@ -49,7 +54,7 @@ def text_inputs(
     tokens: int = 4, max_tokens: int = 4096,
     profile: Literal["trainer", "engine"] = "trainer",
 ) -> CaptureInputs:
-    """Provide the standard ``forward(input_ids, seq, ...)`` capture contract.
+    """Provide packed-text inputs and an internal seq when forward omits it.
 
     Token and packed-request counts vary independently; host length integers use
     export's dynamic scalar guards. Required roots beyond input_ids/seq need
@@ -64,8 +69,8 @@ def text_inputs(
                 if parameter.default is inspect.Parameter.empty
                 and name not in ("input_ids", "seq")
                 and parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)]
-    if required or not {"input_ids", "seq"}.issubset(signature.parameters):
-        raise ValueError(f"Standard V2 text inputs require forward parameters input_ids and seq; "
+    if required or "input_ids" not in signature.parameters:
+        raise ValueError(f"Standard V2 text inputs require forward parameter input_ids; "
                          f"other required roots {required} need explicit CaptureInputs")
     if any(parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
            for parameter in signature.parameters.values()):
@@ -101,6 +106,9 @@ def text_inputs(
         else:
             args.append(value)
         shapes.append({0: token_dim} if name == "input_ids" else sequence_shapes if name == "seq" else None)
+    internal_seq = None if "seq" in signature.parameters else roots["seq"]
+    if internal_seq is not None:
+        shapes.append(sequence_shapes)
     locality = "cp_local" if profile == "trainer" else "global"
     layouts = (
         RootTensorLayout("input_ids", locality, token_axis=0 if locality == "cp_local" else None),
@@ -110,7 +118,7 @@ def text_inputs(
     )
     if profile == "trainer":
         layouts += (RootTensorLayout("seq", "global", path=(("attr", "cu_seqlens_cpu"),)),)
-    return CaptureInputs(tuple(args), kwargs, tuple(shapes), layouts)
+    return CaptureInputs(tuple(args), kwargs, tuple(shapes), layouts, internal_seq)
 
 
 __all__ = ["CaptureInputs", "text_inputs", "text_roots"]

@@ -1,15 +1,15 @@
 """HF checkpoint names and packed-projection transforms for the text decoder."""
 
 from torch.nn.modules.module import Module
+from torch.nn import ModuleList
 
 
 import torch
 
 from isoexec.model.v2.weights import WeightMap, WeightRef
 from isoexec.model.v2.weight_recipes import WeightRecipe, select_rows, select_interleaved_rows
-from isoexec.nn import Attention, GDN, MLP, MoE
+from isoexec.nn import Attention, GDN, LMHead, MLP, MoE
 from .qwen3_5_expert_weights import expert_projection
-from .qwen3_5_model import Model
 
 
 def _zero_centered(weight: torch.Tensor) -> torch.Tensor:
@@ -17,13 +17,16 @@ def _zero_centered(weight: torch.Tensor) -> torch.Tensor:
     return weight.float() - 1.0
 
 
-def weight_map(model: Model) -> WeightMap:
+def weight_map(model: Module) -> WeightMap:
+    head, layers = model.get_submodule("head"), model.get_submodule("layers")
+    if not isinstance(head, LMHead) or not isinstance(layers, ModuleList):
+        raise TypeError("Qwen checkpoint mapping requires an LMHead and a decoder ModuleList")
     prefix = "model.language_model."
     mapping: dict[str, str | WeightRef | WeightRecipe] = {"embed.weight": prefix + "embed_tokens.weight",
                                                         "norm.weight": prefix + "norm.weight"}
-    if not model.head.tied:
+    if not head.tied:
         mapping["head.weight"] = "lm_head.weight"
-    for index, block in enumerate[Module](model.layers):
+    for index, block in enumerate[Module](layers):
         local, hf = f"layers.{index}.", f"{prefix}layers.{index}."
         mapping[local + "attn_norm.weight"] = hf + "input_layernorm.weight"
         mapping[local + "mlp_norm.weight"] = hf + "post_attention_layernorm.weight"

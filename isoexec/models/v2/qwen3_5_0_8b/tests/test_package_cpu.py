@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+import inspect
 
 import torch
 
@@ -43,6 +44,9 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
                                "mrope_interleaved": True}}}
     config = build_config(raw)
     released = Model(config)
+    assert Model.__module__ == "isoexec.models.v2.qwen3_5_0_8b.model"
+    assert tuple(inspect.signature(released.forward).parameters) == ("input_ids",)
+    assert all(tuple(inspect.signature(layer.forward).parameters) == ("hidden",) for layer in released.layers)
     source = ModelSource("isoexec.models.v2.qwen3_5_0_8b")
     assert isinstance(source.build_meta(raw), Model)
     assert raw["text_config"]["mtp_num_hidden_layers"] == 1
@@ -62,7 +66,8 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
     for training in (True, False):
         released.train(training)
         full_graph = capture(released, full_inputs.args, full_inputs.kwargs,
-                             dynamic_shapes=full_inputs.dynamic_shapes)
+                             dynamic_shapes=full_inputs.dynamic_shapes,
+                             root_layouts=full_inputs.root_layouts, seq=full_inputs.seq)
         assert len(full_graph.layers) == 24
         for pp in (1, 2):
             full_stages = partition(full_graph, tuple((rank * 24 // pp, (rank + 1) * 24 // pp)
@@ -106,7 +111,8 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
     assert torch.equal(gamma.transform(torch.ones(4)), torch.zeros(4))
     assert isinstance(tiny.layers[3].mixer, Attention)
     examples = text_inputs(tiny, device="cpu")
-    captured = capture(tiny, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
+    captured = capture(tiny, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
+                       root_layouts=examples.root_layouts, seq=examples.seq)
     assert len(captured.layers) == 4 and captured.layer_source == "explicit"
     preparation = prepare_model(source, tiny, captured, raw_config=tiny_raw)
     assert preparation.identity is not None  # Existing GDN OP facts must be portable identity data.

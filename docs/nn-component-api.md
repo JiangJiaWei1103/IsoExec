@@ -41,8 +41,8 @@ class Block(nn.Module):
         self.norm = inn.RMSNorm(hidden=hidden)
         self.mlp = inn.MLP(hidden=hidden, intermediate=2 * hidden)
 
-    def forward(self, x, seq):
-        return x + self.mlp(self.norm(x), seq)
+    def forward(self, x):
+        return x + self.mlp(self.norm(x))
 
 
 class Model(nn.Module):
@@ -53,10 +53,10 @@ class Model(nn.Module):
         self.norm = inn.RMSNorm(hidden=hidden, role="final")
         self.head = inn.LMHead(vocab=vocab, hidden=hidden)
 
-    def forward(self, input_ids, seq):
+    def forward(self, input_ids):
         x = self.embed(input_ids)
         for block in self.blocks:
-            x = block(x, seq)
+            x = block(x)
         x = x * 0.5
         return self.head(self.norm(x))
 ```
@@ -64,9 +64,15 @@ class Model(nn.Module):
 Keep `forward()` as the model's computation. The framework integration handles
 placement, checkpoint loading, and runtime setup.
 
-For the standard text-model entrypoint, `input_ids` may be `torch.int32` or
-`torch.int64`; `seq` supplies the sequence metadata. Return the terminal
-`isoexec.nn.LMHead` logits directly.
+For text models, write `forward(self, input_ids)` and call blocks as `block(x)`,
+as in the example above. `input_ids` may be `torch.int32` or `torch.int64`.
+Build and run the model through the framework integration, which supplies
+sequence metadata such as token positions and sequence boundaries. You do not
+need to pass `seq` through the model. Return the terminal `isoexec.nn.LMHead`
+logits directly.
+
+Existing models with `forward(self, input_ids, seq)` are still supported.
+Keep passing `seq` to their components.
 
 <a id="pipeline-layer-mapping"></a>
 
@@ -171,7 +177,6 @@ time in `model.py` so every worker sees the definition:
 from isoexec.model.v2.component_capture import register_capture_component
 
 
-@register_capture_component
 class ScaledMLP(inn.MLP):
     def __init__(self, *, output_scale, **kwargs):
         super().__init__(**kwargs)
@@ -182,12 +187,20 @@ class ScaledMLP(inn.MLP):
 
     def forward(self, x, seq=None, aux=None):
         return super().forward(x, seq, aux=aux) * self.output_scale
+
+
+register_capture_component(ScaledMLP, sequence_context=True)
 ```
 
-Each subclass needs its own registration. Keep the registered `forward()`
-definition unchanged. If you change the component's shape, dtype, state,
-layout, or numerical behavior, update its contracts as well; registration does
-not supply those contracts. See
+Each subclass needs its own registration. With `sequence_context=True`,
+IsoExec supplies `seq` when a model written as `forward(self, input_ids)` calls
+the component without it, for example `self.mlp(x)`. Keep the `seq` parameter
+in the component's own `forward()`. An explicitly passed `seq` value, including
+`None`, is used unchanged.
+
+Keep the registered `forward()` definition unchanged. If you change the
+component's shape, dtype, state, layout, or numerical behavior, update its
+contracts as well. See
 [Component extension requirements](../isoexec/model/v2/DESIGN.md#capture-component-registration).
 
 ## Inspect a model during setup

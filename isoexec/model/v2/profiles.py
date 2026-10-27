@@ -30,7 +30,7 @@ def capture_profiles(source: ModelSource, raw: Mapping[str, Any], model: nn.Modu
         for mode in (True, False):
             model.train(mode)
             graph = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes,
-                            root_layouts=inputs.root_layouts)
+                            root_layouts=inputs.root_layouts, seq=inputs.seq)
             preparation = prepare_model(source, model, graph, raw_config=raw)
             assert preparation.identity_document is not None
             graphs[mode], preparations[mode] = graph, preparation

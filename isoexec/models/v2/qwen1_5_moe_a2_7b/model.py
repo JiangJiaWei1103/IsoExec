@@ -4,7 +4,6 @@ import torch
 from torch import nn
 
 from isoexec.nn import Attention, Embedding, LMHead, MoE, RMSNorm
-from isoexec.schema import SequenceContext
 
 from .config import Config
 
@@ -23,9 +22,9 @@ class Block(nn.Module):
             shared_intermediate=config.shared_expert_intermediate_size,
             routing="softmax", weight_after_fc2=True)
 
-    def forward(self, hidden: torch.Tensor, seq: SequenceContext) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = hidden + self.attn(self.attn_norm(hidden), seq)
-        value, scores = self.mlp(self.mlp_norm(hidden), seq, return_aux=True)
+    def forward(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = hidden + self.attn(self.attn_norm(hidden))
+        value, scores = self.mlp(self.mlp_norm(hidden), return_aux=True)
         return hidden + value, scores
 
 
@@ -41,10 +40,10 @@ class Model(nn.Module):
     def pipeline_layers(self) -> nn.ModuleList:
         return self.layers
 
-    def forward(self, input_ids: torch.Tensor, seq: SequenceContext) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    def forward(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         hidden = self.embed(input_ids)
         aux = {}
         for index, layer in enumerate(self.layers):
-            hidden, scores = layer(hidden, seq)
+            hidden, scores = layer(hidden)
             aux[f"layers.{index}.mlp.router.scores_full"] = scores
         return self.head(self.norm(hidden)), aux

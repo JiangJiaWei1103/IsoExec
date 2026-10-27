@@ -1,6 +1,7 @@
 """Real Qwen1.5 authored dataflow, checkpoint mapping, runtime and auxiliary gradients."""
 
 import json
+import inspect
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -41,7 +42,8 @@ def checkpoint_fixture(tmp_path):
     model = SOURCE.build_meta(raw)
     assert isinstance(model, Model)
     examples = text_inputs(model, device="cpu", max_tokens=16)
-    captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
+    captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
+                       root_layouts=examples.root_layouts, seq=examples.seq)
     preparation = prepare_model(SOURCE, model, captured, raw_config=raw)
     mapping = weight_map(model)
     generator = torch.Generator().manual_seed(71)
@@ -60,6 +62,8 @@ def checkpoint_fixture(tmp_path):
 def test_released_model_and_checkpoint_names():
     model = SOURCE.build_meta(configuration(tiny=False))
     assert isinstance(model, Model)
+    assert tuple(inspect.signature(model.forward).parameters) == ("input_ids",)
+    assert all(tuple(inspect.signature(layer.forward).parameters) == ("hidden",) for layer in model.layers)
     block = model.layers[0]
     assert isinstance(block, Block)
     assert len(model.layers) == 24
@@ -82,6 +86,15 @@ def test_incompatible_config_is_not_silently_changed(key, value):
         build_config(raw)
 
 
+def test_native_preinstance_queries_capture_the_implicit_sequence_input():
+    from isoexec.runtimes.vllm.preinstance import preinstance_facts
+
+    facts = preinstance_facts(SOURCE, configuration(), max_tokens=16)
+    assert facts.layer_count == 2
+    assert facts.capture_profile.input_profile == "engine"
+    assert len(facts.contract.state_refs) == 2
+
+
 def test_public_eager_checks_and_independent_engine_forward(tmp_path):
     from isoexec import api
     from isoexec.model.v2.build import EagerV2Model
@@ -95,7 +108,8 @@ def test_public_eager_checks_and_independent_engine_forward(tmp_path):
     assert api.handshake(trainer)["coverage"]["complete"] is True
     engine = inference_model(trainer, raw, OpTable(mode="reference"))
     inputs = text_inputs(SOURCE.build_meta(raw), device="cpu")
-    ids, seq = inputs.args[:2]
+    ids, seq = inputs.args[0], inputs.seq
+    assert seq is not None
     with torch.no_grad():
         expected = trainer(ids, seq)
         actual, aux = engine(ids, replace(seq, rope_freqs=None, rope_cos_sin=None))
