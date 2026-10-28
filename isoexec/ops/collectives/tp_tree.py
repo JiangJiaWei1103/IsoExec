@@ -1,13 +1,24 @@
-"""Row-parallel K reduction using a Placement's fixed contiguous leaves and balanced fp32 tree.
-Each TP rank owns a subtree, preserving the expression across degrees dividing the leaf count."""
+"""Row-parallel K reduction using fixed leaves and a balanced fp32 tree.
+
+Placement callers and kernel factories own reduction settings. Native model
+interfaces receive parallelism semantics through ``pg_collection`` without also
+selecting kernel implementation settings such as leaf count and leaf dtype.
+The native factory consumes the TP group and resolves the existing kernel
+settings internally.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 
+from isoexec.core.bindings import BoundOp
 from isoexec.schema import Placement, ShardError
+
+if TYPE_CHECKING:
+    from isoexec.ops.collectives.pik.plan import ReductionPlan
 
 
 def _tree_domain(placement: Placement, what: str) -> None:
@@ -45,13 +56,20 @@ def make_row_parallel(placement: Placement) -> Callable[[torch.Tensor, torch.Ten
             plan_box.append(_reduction_plan(placement))
         return plan_box[0]
 
+    return _make_row_parallel(tp=tp, rank=rank, group=group, get_plan=_plan)
+
+
+def _make_row_parallel(
+    *, tp: int, rank: int, group: object | None, get_plan: Callable[[], ReductionPlan],
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Build the existing projection and autograd callable for a resolved TP group."""
     def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         from pik.linear import row_parallel_linear  # type: ignore
 
         k_full = int(w.shape[1]) * tp
         with torch.no_grad():
             return row_parallel_linear(
-                x, w, None, plan=_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
+                x, w, None, plan=get_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
             )
 
     class _Fn(torch.autograd.Function):
@@ -79,6 +97,33 @@ def make_row_parallel(placement: Placement) -> Callable[[torch.Tensor, torch.Ten
 
     row_parallel.__name__ = row_parallel.__qualname__ = f"pik_row_parallel_tp{tp}"
     return row_parallel
+
+
+def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str) -> BoundOp:
+    """Bind the TP1 row-parallel projection using the existing kernel settings.
+
+    ``tp_group`` supplies parallelism semantics: TP size, rank, and group handle.
+    Placement-based callers and kernel factories own reduction settings. Keeping
+    leaf count and leaf dtype here avoids making native model interfaces select
+    kernel implementation settings in addition to the parallelism semantics
+    supplied by ``pg_collection``.
+    """
+    from isoexec.ops._resolve import resolution
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+    from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
+
+    tp = tp_group.size()
+    if tp != 1:
+        # TODO(jiangjiawei1103): Remove this refusal when native parallel binding is qualified.
+        raise ShardError(f"{site}: bind_row_parallel currently requires TP1, got tp={tp}")
+    leaves, dtype = _num_leaves(), _leaf_dtype()
+    plan = ensure_pik().ReductionPlan(num_leaves=leaves, leaf_dtype=dtype)
+    fn = _make_row_parallel(tp=tp, rank=tp_group.rank(), group=tp_group, get_plan=lambda: plan)
+    return resolution(
+        "collectives.row_parallel", "pik_tree", fn, provider="ops.collectives", site=site,
+        inputs={"tp": tp, "leaves": plan.num_leaves,
+                "leaf_dtype": "bf16" if plan.leaf_dtype == torch.bfloat16 else "fp32"},
+    )
 
 
 def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
@@ -201,6 +246,7 @@ def make_tree_all_reduce(placement: Placement) -> Callable[..., torch.Tensor]:
 
 
 __all__ = [
+    "bind_row_parallel",
     "make_row_parallel",
     "make_row_parallel_partial",
     "make_row_parallel_rs",
