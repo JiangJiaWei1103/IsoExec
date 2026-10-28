@@ -12,12 +12,12 @@ from torch import fx, nn
 from isoexec.model.contract import ModelContract
 from isoexec.nn.component import Component
 
-from .graph import ExecutionGraph, PipelineError
 from .gradient_domains import GradientContribution, gradient_liveness, replicated_gradient_contributions
+from .graph import ExecutionGraph, PipelineError, get_callable_nodes
 from .head import HeadPrograms, split_head
+from .outputs import model_outputs
 from .ownership import PlacementEmissionPlan, canonical_tensor_ownership, placement_emission_plan
 from .values import ScalarRecipe, ValueSource, metadata_sources, scalar_recipe
-from .outputs import model_outputs
 
 
 @dataclass(frozen=True)
@@ -146,19 +146,18 @@ def _assignments(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]
 
 def _node_owners(captured: ExecutionGraph, assignments: tuple[tuple[int, int], ...]) -> dict[fx.Node, int]:
     nodes = tuple(captured.program.graph.nodes)
+    callable_nodes = get_callable_nodes(nodes)
     by_name = {node.name: node for node in nodes}
     order = {node: index for index, node in enumerate(nodes)}
     layer_stage = {layer: stage for stage, (start, stop) in enumerate(assignments) for layer in range(start, stop)}
     if not captured.layers:
         raise _error(captured, "Captured model has no logical layers")
-    scopes = [tuple(by_name[name] for name in layer.nodes if by_name[name].op.startswith("call_"))
+    scopes = [get_callable_nodes(by_name[name] for name in layer.nodes)
               for layer in captured.layers]
     scoped = {node: layer_stage[index] for index, scope in enumerate(scopes) for node in scope}
     first, last = order[scopes[0][0]], order[scopes[-1][-1]]
     owners: dict[fx.Node, int] = {}
-    for node in nodes:
-        if not node.op.startswith("call_"):
-            continue
+    for node in callable_nodes:
         if node.meta.get("isoexec_guard"):
             owners[node] = 0
         elif node in scoped:

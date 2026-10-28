@@ -27,7 +27,7 @@ from .capture_context import capture_defaults
 from .component_capture import is_builtin_capture_component, is_capture_component
 from .export_boundary import CaptureSession, ExportRoot, project_export_meta
 from .export_normalize import normalize
-from .graph import ExecutionGraph, PipelineError
+from .graph import ExecutionGraph, PipelineError, get_callable_nodes
 from .layers import resolve_layers
 from .outputs import model_outputs
 from .rootspec import RootTensorLayout, bind_root_layouts
@@ -124,8 +124,8 @@ def _terminal_head(model: nn.Module, graph: fx.Graph) -> fx.Node:
     heads = [node for node in graph.nodes if node.op == "call_module" and not node.meta.get("isoexec_guard")
              and isinstance(model.get_submodule(str(node.target)), inn.LMHead)]
     output = next(node for node in graph.nodes if node.op == "output")
-    work = [node for node in graph.nodes if node.op.startswith("call_")
-            and not node.meta.get("isoexec_guard") and not node.meta.get("isoexec_validation")]
+    work = [node for node in get_callable_nodes(graph.nodes)
+            if not node.meta.get("isoexec_guard") and not node.meta.get("isoexec_validation")]
     returned, _ = model_outputs(output.args[0])
     if isinstance(returned, fx.Node) and returned.meta.get("isoexec_validation"):
         returned = returned.args[0]

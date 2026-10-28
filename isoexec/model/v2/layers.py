@@ -10,7 +10,7 @@ from torch import fx, nn
 
 from isoexec.nn import Embedding, LMHead, RMSNorm
 
-from .graph import LogicalLayer, ModuleCall, PipelineError
+from .graph import LogicalLayer, ModuleCall, PipelineError, get_callable_nodes
 
 
 def resolve_layers(
@@ -24,6 +24,7 @@ def resolve_layers(
     """
     model_name = f"{type(model).__module__}.{type(model).__qualname__}"
     nodes = {node.name: node for node in graph.nodes}
+    callable_nodes = get_callable_nodes(graph.nodes)
     order = {name: index for index, name in enumerate(nodes)}
     paths: defaultdict[int, list[str]] = defaultdict(list)
     by_path: defaultdict[str, list[ModuleCall]] = defaultdict(list)
@@ -77,7 +78,7 @@ def resolve_layers(
             if len(invocations) != 1:
                 raise refusal(location, f"{path!r} was invoked {len(invocations)} times; expected once.")
             call = invocations[0]
-            work = tuple(name for name in call.nodes if nodes[name].op.startswith("call_"))
+            work = tuple(node.name for node in get_callable_nodes(nodes[name] for name in call.nodes))
             if not work or not live.intersection(work):
                 raise refusal(location, f"{path!r} has no captured computation contributing to the terminal head.")
             if head.name in call.nodes:
@@ -88,8 +89,8 @@ def resolve_layers(
             if start <= previous_end:
                 raise refusal(location, f"{path!r} is out of forward invocation order.")
             # Calls are synchronous, but explicitly validate that their work is contiguous.
-            outside = [n.name for n in graph.nodes if start <= order[n.name] <= end
-                       and n.op.startswith("call_") and n.name not in call.nodes]
+            outside = [n.name for n in callable_nodes if start <= order[n.name] <= end
+                       and n.name not in call.nodes]
             if outside:
                 raise refusal(location, f"{path!r} has interleaved operations: {outside}.")
             layers.append(LogicalLayer(index, path, call.index, call.nodes))

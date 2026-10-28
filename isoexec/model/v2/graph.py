@@ -6,10 +6,11 @@ capture locally; modules, callables, and GraphModules are never sent here.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from torch import fx, nn
+from torch.fx.passes.tools_common import CALLABLE_NODE_OPS
 
 from isoexec.model.contract import ModelContract
 from isoexec.nn.inspect import Inventory
@@ -67,3 +68,8 @@ class ExecutionGraph:
     state_nodes: dict[str, str]
     training_modes: tuple[tuple[str, bool], ...]
     execution_modes: tuple[bool, bool, tuple[tuple[str, bool, str], ...]]
+
+
+def get_callable_nodes(nodes: Iterable[fx.Node]) -> tuple[fx.Node, ...]:
+    """Return callable nodes by their original order."""
+    return tuple(node for node in nodes if node.op in CALLABLE_NODE_OPS)
