@@ -1,7 +1,4 @@
-"""Importable V2 author packages and worker-local meta construction.
-
-The descriptor contains no live model, callable, checkpoint bytes, or framework
-configuration. Workers receive it alongside the raw model configuration.
+"""A place to build meta device model.
 """
 
 from __future__ import annotations
