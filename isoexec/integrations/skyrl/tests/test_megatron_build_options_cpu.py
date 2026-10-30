@@ -67,7 +67,8 @@ def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_c
     monkeypatch.setattr('isoexec.models.component_model_for', lambda *args, **kwargs: model)
     monkeypatch.setattr('isoexec.models.config_for', lambda *args, **kwargs: schema)
     monkeypatch.setattr(model_folder, 'execution_profile', lambda *args: profile)
-    source = ModelSource('isoexec.models.v2.qwen3_5_0_8b')
+    source = ModelSource('isoexec.models.v2.qwen3_5')
+    v2_raw = {**TINY_DENSE_HF, 'architectures': ['Qwen3_5ForConditionalGeneration']}
     examples = build_module.text_inputs
     def capture_inputs(*args: Any, **kwargs: Any):
         events.append(('capture_bound', kwargs['max_tokens']))
@@ -92,7 +93,7 @@ def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_c
         cfg.policy.megatron_config = framework.MegatronConfig(expert_tensor_parallel_size=1)
         setattr(cfg, '_isoexec_config', IsoExecConfig(engine_tp=1, trainer_capture_max_tokens=8192))
         worker = SimpleNamespace(cfg=cfg, _isoexec_section_name='policy')
-        monkeypatch.setattr(model_folder, 'source_config', lambda *args: None if version == 1 else (source, TINY_DENSE_HF))
+        monkeypatch.setattr(model_folder, 'source_config', lambda *args: None if version == 1 else (source, v2_raw))
         for setting in (False, True):
             cfg.policy.megatron_config.transformer_config_kwargs = {'deterministic_mode': setting}
             events.clear()

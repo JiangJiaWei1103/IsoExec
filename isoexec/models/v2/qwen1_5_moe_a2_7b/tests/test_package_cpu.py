@@ -17,15 +17,16 @@ from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.source import ModelSource
 from isoexec.model.v2.text import text_inputs, text_roots
 from isoexec.model.v2.weights import WeightRef
-from isoexec.models.v2.qwen1_5_moe_a2_7b.config import build_config
-from isoexec.models.v2.qwen1_5_moe_a2_7b.model import Block, Model
-from isoexec.models.v2.qwen1_5_moe_a2_7b.weight import weight_map
+from isoexec.models.v2.qwen2_moe.model import (
+    Qwen2MoeDecoderLayer as Block, Qwen2MoeForCausalLM as Model,
+)
+from isoexec.models.v2.qwen2_moe.weight import weight_map
 from isoexec.nn.inspect import inventory
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import Axis, make_sequence_context
 
-SOURCE = ModelSource("isoexec.models.v2.qwen1_5_moe_a2_7b")
+SOURCE = ModelSource("isoexec.models.v2.qwen2_moe")
 
 
 def configuration(*, tiny=True):
@@ -83,7 +84,7 @@ def test_incompatible_config_is_not_silently_changed(key, value):
     raw = configuration()
     raw[key] = value
     with pytest.raises(ValueError, match=key):
-        build_config(raw)
+        SOURCE.build_meta(raw)
 
 
 def test_native_preinstance_queries_capture_the_implicit_sequence_input():

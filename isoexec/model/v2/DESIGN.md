@@ -1,5 +1,8 @@
 # Unified Model V2 design
 
+New models use HF `config.json` and architecture-named `model.py`, with the existing
+`weight.py` mapping and shard-aware loading. See [How to support new model?](../../../docs/support-new-model.md).
+
 This document collects the V2 architecture, original eight-phase implementation
 plan, source/capture/partition/storage/runtime/synchronization contracts, SkyRL
 integration and checkpoint recipes. Model composition, `pipeline_layers()` usage,
@@ -14,15 +17,15 @@ modules → native Megatron/vLLM adapters. Export was selected because activatio
 `+=` must preserve later alias/view reads. Components and OpTable remain the
 numerical owners; native runtimes retain layer assignment, scheduling,
 communication and cache/storage ownership. V1 retains its existing import paths,
-`EngineSurface` and execution route. Ordinary authors provide `config.py`,
-`model.py` and `weight.py`; ambiguous logical-layer mapping requires an optional
+`EngineSurface` and execution route. New authors provide an HF `config.json`, architecture-named `model.py`, and the existing `weight.py`;
+see [the model support guide](../../../docs/support-new-model.md). Ambiguous logical-layer mapping requires an optional
 model method, not another schema or stage-definition file.
 
 ## Phase map
 
 | Phase | Design responsibility |
 |---|---|
-| [1: Source](#phase-1-source-and-v1-compatibility) | Three-file author API, JSON source descriptors and V1 compatibility |
+| [1: Source](#phase-1-source-and-v1-compatibility) | HF configuration, JSON source descriptors and V1 compatibility |
 | [2: Capture](#phase-2-export-capture) | Export, functionalization, abstract component outputs and input guards |
 | [3: Partition](#phase-3-stage-partitioning) | Native logical-layer assignment, graph cuts and executable stage I/O |
 | [4: Preparation](#phase-4-storage-and-placement) | Placement, generic sharding, local storage and checkpoint materialization |
@@ -55,8 +58,7 @@ Phase 5 cleanup separates backend-neutral provenance, rule-based pure analysis,
 an immutable LoweringPlan and mechanical rewriting from runtime admission.
 Native pre-instance queries share bounded immutable facts; executable capture
 remains worker-local. Packing lifecycle uses existing architecture facades and
-initial admission occurs once after host setup. The three-file author API and
-original eight phases are unchanged.
+initial admission occurs once after host setup. The model-definition API and original eight phases are unchanged by runtime setup.
 
 Export plus PyTorch functionalization replaces symbolic FX **because activation
 `+=` and subsequent alias/view reads must preserve their semantics**. Original
@@ -85,7 +87,7 @@ optional author annotation.
 |---|---|
 | `isoexec.models.<family>` | Existing V1 implementations and metadata; old imports remain valid |
 | `isoexec.models.v1.<family>` | Explicit V1 construction exports referencing those same classes and importers |
-| `isoexec.models.v2.<model>` | Directory for built-in three-file V2 packages |
+| `isoexec.models.v2.<model>` | Built-in architecture packages and checkpoint configurations |
 | `isoexec.model.v2` | Shared V2 source/preparation machinery, without model-family rules |
 
 Phase 1 separates the versioned entry points without relocating the old V1
@@ -105,67 +107,22 @@ The Qwen3.5-0.8B package belongs to Phase 7 of the implementation plan.
 
 <a id="source-three-author-files"></a>
 
-### Three author files
-
-An author package contains three files:
+### HF configuration and model packages
 
 | File | Construction contract |
 |---|---|
-| `config.py` | `build_config(raw_config)` returns the model's own configuration |
-| `model.py` | `Model(config)` returns the authored `torch.nn.Module` |
+| `config.json` | HF `model_type`, `architectures`, dimensions and layer configuration |
+| `model.py` | An architecture-named `torch.nn.Module` whose constructor receives the HF config |
 | `weight.py` | `weight_map(model) -> WeightMap` maps canonical tensors to checkpoint keys and optional transforms |
 
-The package may be an ordinary or [namespace Python package](https://docs.python.org/3.12/reference/import.html#namespace-packages),
-so an author does not need a fourth `__init__.py` export file. It must be importable
-on every worker. It is selected explicitly, without inspecting checkpoint family
-names or changing the V1 folder resolver.
+Keep each checkpoint's config separate from its shared architecture package.
+The package may be an ordinary or namespace Python package and must be importable
+on every worker. See the [model support guide](../../../docs/support-new-model.md)
+and the built-in `qwen3_5` and `qwen2_moe` implementations.
 
-For example, this is a minimal **meta-only** package for this phase:
-
-```python
-# my_models/demo/config.py
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class Config:
-    hidden: int
-    vocab: int
-
-
-def build_config(raw_config):
-    return Config(hidden=int(raw_config["hidden"]), vocab=int(raw_config["vocab"]))
-```
-
-```python
-# my_models/demo/model.py
-from torch import nn
-from isoexec.nn import Embedding, LMHead
-
-
-class Model(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.embed = Embedding(vocab=config.vocab, hidden=config.hidden)
-        self.head = LMHead(vocab=config.vocab, hidden=config.hidden, tied_to=self.embed.weight)
-
-    def forward(self, input_ids, seq):
-        return self.head(self.embed(input_ids) * 0.5)
-```
-
-```python
-# my_models/demo/weight.py
-from isoexec.models.v2 import WeightMap
-
-
-def weight_map(model):
-    return WeightMap({"embed.weight": "model.embed_tokens.weight"})
-```
-
-`weight_module()` only resolves the module when explicitly requested; it does
-not load tensors. Phase 4 `prepare_model()` validates its mapping against the
-whole inventory; `materialize_stage()` loads local slices. The minimal example
-above illustrates the three files; a PP model also needs logical decoder layers.
+`weight_module()` resolves the module when explicitly requested; it does not
+load tensors. `prepare_model()` validates the mapping against the whole inventory;
+`materialize_stage()` loads local slices. A PP model also needs logical decoder layers.
 
 
 <a id="source-construction-and-execution-boundaries"></a>
@@ -173,10 +130,12 @@ above illustrates the three files; a PP model also needs logical decoder layers.
 ### Construction and execution boundaries
 
 ```python
+import json
+from importlib.resources import files
 from isoexec.models.v2 import ModelSource
 
-source = ModelSource("my_models.demo")
-raw_config = {"hidden": 32, "vocab": 64}
+source = ModelSource("isoexec.models.v2.qwen3_5")
+raw_config = json.loads(files("isoexec.models.v2.qwen3_5_0_8b").joinpath("config.json").read_text())
 model = source.build_meta(raw_config)
 ```
 
@@ -221,10 +180,10 @@ import json
 from isoexec.models.v2 import ModelSource
 
 # Sender: only data crosses the worker boundary.
-source = ModelSource("my_models.demo")
+source = ModelSource("isoexec.models.v2.qwen3_5")
 message = json.dumps({
     "source": source.to_dict(),
-    "raw_config": {"hidden": 32, "vocab": 64},
+    "raw_config": raw_config,
 })
 
 # Worker: validate the descriptor, then reconstruct from the installed package.
@@ -242,7 +201,7 @@ own RPC implementation remains outside this descriptor contract.
 |---|---|
 | `source.package` | Importable Python package identifying the authored definition |
 | `source.api_version` | Fixed value `2`, identifying the source contract |
-| `raw_config` | Separate model configuration parsed by that package's `build_config()` |
+| `raw_config` | HF JSON parsed by `AutoConfig` using `model_type` |
 
 Workers reconstruct the definition locally. The descriptor does not carry a live
 `nn.Module`, CUDA tensors, checkpoint bytes, framework configuration, or a closure.
@@ -260,8 +219,8 @@ digests and checkpoint identity.
 |---|---|
 | Invalid package name or `__main__` | Use a dotted package that can be imported in a fresh worker |
 | Invalid source fields or API version | Send exactly `package` and integer `api_version=2` via `to_dict()` |
-| Missing package or role module | Make `config.py`, `model.py`, and `weight.py` available on the worker's Python path |
-| Missing `build_config()` or `Model()` | Add the named callable to the module named by the error |
+| Missing package or role module | Make `model.py` and `weight.py` available on the worker's Python path |
+| Missing `model_type`, `architectures`, or matching class | Supply HF config fields and the named `nn.Module` in `model.py` |
 | Constructor returns a non-module | Return the authored `torch.nn.Module` |
 | A registered tensor is not on `meta` | Remove explicit device allocation from construction; the error names the parameter/buffer |
 | Missing dependency inside author code | Install or fix that dependency; the original `ModuleNotFoundError` is preserved |
@@ -348,7 +307,7 @@ print([(layer.index, layer.path) for layer in captured.layers])
 ```
 
 The internal preparation API requires example inputs. The integration owns
-these examples and their shape policy; authors still write only `config.py`,
+these examples and their shape policy; authors provide only `config.json`,
 `model.py`, and `weight.py`. Optional `Model.pipeline_layers()` remains a method
 on the model, not a fourth file. For an authored `forward(input_ids)`, the
 separate `seq=` input belongs to the generated program. Capture supplies it to
@@ -1562,7 +1521,7 @@ trainer provider declares token IDs and positions CP-local, positions on their
 last dimension, and global device/host cumulative offsets. Guarded repeated
 Tensor references inherit the same declaration; conflicting alias locality or
 token axes fail capture. This input contract belongs to the runtime adapter,
-so standard model authors still write only their three files. Generic CP inputs
+so model authors retain the HF config and model package interface. Generic CP inputs
 without a complete tensor-leaf contract fail with the missing paths and a request
 for explicit native `RootTensorLayout` declarations.
 
@@ -1895,7 +1854,7 @@ Primary implementation sources: [public construction](build.py),
 
 
 Phase 6 connects the authored graph to existing Megatron gradient/optimizer
-owners and SkyRL IPC/NCCL transports. Authors still provide only `config.py`,
+owners and SkyRL IPC/NCCL transports. Authors provide only `config.json`,
 `model.py`, and `weight.py`; no rank-specific tensor names, sharder or stage
 definitions are required. V1 EngineSurface and the other runtime routes remain.
 
@@ -2258,9 +2217,9 @@ unverified; CPU partition coverage does not expand this native qualification.
 
 ### Source configuration
 
-`ModelSource` identifies an importable three-file author package. The workers
-import `config.py` to parse raw model configuration, construct `Model(config)`
-from `model.py` on meta, and use `weight.py` to map Hugging Face or local
+`ModelSource` identifies an importable author package. New packages use HF
+configuration classes and select the `model.py` class through `architectures`.
+Packages retain `weight.py` and load HF or local
 safetensors weights. A source descriptor contains no executable object or model
 instance and does not deploy the package; install it in every worker environment.
 
@@ -2275,9 +2234,9 @@ trainer:
   isoexec_model:
     source:
       api_version: 2
-      package: isoexec.models.v2.qwen3_5_0_8b
+      package: isoexec.models.v2.qwen3_5
     revision: null  # Optional Hub commit, tag or branch; resolved once in the driver.
-    raw_config: {}  # Optional patch interpreted by config.py; shallow replacement without a hook.
+    raw_config: {}  # Recursively merged HF JSON overrides.
     trainer_placement:
       leaves: 8
       leaf_dtype: bf16
@@ -2289,24 +2248,18 @@ trainer:
       path: Qwen/Qwen3.5-0.8B
 ```
 
-The explicit built-in dense sources are
-`isoexec.models.v2.qwen3_5_0_8b` and `isoexec.models.v2.qwen3_5_9b`.
-Both expose the same three-file contract. Each package defines its own `Model`
-and `Block`; configuration parsing and checkpoint mapping are shared under
-`isoexec.models.common`. Configuration supplies the geometry and embedding/head
-ownership. The
-[released 9B configuration](https://huggingface.co/Qwen/Qwen3.5-9B/blob/c202236235762e1c871ad0ccb60c8ee5ba337b9a/config.json) has
-32 decoder layers and an untied `lm_head.weight`, while 0.8B ties its head to the
-embedding. Both source profiles execute text only with MTP disabled. Package CPU
-tests check construction, capture, PP2 partitioning and weight packing; native
-GPU qualification remains a separate check.
+The dense source is `isoexec.models.v2.qwen3_5`. Both sizes use
+`Qwen3_5ForConditionalGeneration`, with separate configurations in
+`qwen3_5_0_8b/config.json` and `qwen3_5_9b/config.json`. The 9B model has
+32 decoder layers and an untied head; 0.8B has 24 layers and a tied head.
+Both execute the text decoder with vision and MTP excluded.
 
-`isoexec.models.v2.qwen1_5_moe_a2_7b` provides the Qwen1.5-MoE decoder through
-the same three-file contract, with its own `Model` and `Block`. Its authored
-forward returns logits and per-layer `router.scores_full` outputs for the existing
-auxiliary-loss integration. All three packages omit `seq` from authored forwards;
-capture supplies it to registered components and generated stages retain it as
-an explicit runtime input.
+`isoexec.models.v2.qwen2_moe` defines `Qwen2MoeForCausalLM`, matching
+its HF architecture and vLLM module names. Qwen1.5-MoE keeps its configuration
+in `qwen1_5_moe_a2_7b/config.json`. It retains per-layer router outputs for the existing
+auxiliary-loss integration. All built-in models use HF configuration objects,
+the existing `weight_map` contract, and implicit sequence context.
+Native GPU qualification remains separate from CPU construction/loading checks.
 
 For a Hub ID, the driver resolves the requested revision to one commit SHA and
 downloads config, safetensors, tokenizer assets and Python code into that
@@ -2329,48 +2282,30 @@ artifact and are refused by this Hub snapshot adapter.
 
 <a id="skyrl-model-owned-configuration-overrides"></a>
 
-### Model-owned configuration overrides
+### HF configuration overrides
 
-The optional `config.py::apply_overrides(base, patch)` hook owns the meaning of
-`trainer.isoexec_model.raw_config`. It returns the effective raw JSON mapping;
-`build_config(raw)` remains unchanged and receives that effective configuration.
-The author still provides only `config.py`, `model.py`, and `weight.py`.
+`trainer.isoexec_model.raw_config` is recursively merged into the checkpoint's
+HF configuration. Nested mappings retain unspecified fields; lists, scalars and
+other JSON values replace the corresponding base value. For example,
+`{"text_config": {"mtp_num_hidden_layers": 0}}` changes that field while retaining
+the other `text_config` fields. No Python configuration hook is imported.
 
-For example, a package can explicitly merge its own `text_config` fields:
-
-```python
-def apply_overrides(base, patch):
-    base["text_config"].update(patch.pop("text_config", {}))
-    base.update(patch)
-    return base
-```
-
-The hook receives private copies, so this example cannot mutate the checkpoint
-document or the caller's patch. Inputs and results must use ordinary finite JSON
-values, with string keys at every mapping level. Custom objects, non-string keys,
-NaN, and infinity are refused. Hooks must be deterministic and must not construct
-runtime resources or depend on worker-local state.
-
-With no hook, the existing shallow replacement behavior is retained: a patch
-such as `{"text_config": {"mtp_num_hidden_layers": 0}}` replaces the entire
-`text_config` subtree. The integration does not guess a deep-merge policy.
+Both inputs are copied and must contain ordinary finite JSON values with string
+keys. Custom objects, non-string keys, NaN and infinity are refused.
 
 The driver resolves each configuration directory once per source/patch/checkpoint
-request and base configuration contents. It rereads the small base JSON during
-driver preparation and compares its ordered digest before reusing a hook result;
-editing a local `config.json` at the same path therefore creates a new request.
-Repeated driver queries reuse one private resolved record inside the
-existing `isoexec_model` JSON mapping. Checkpoints sharing a configuration
-directory, including policy/reference roles, share that resolution. The record
-is published only after every artifact and hook succeeds. Do not write the
-internal `_resolved_source_config` field yourself.
+request and base configuration contents. It rereads the base JSON and compares its
+ordered digest before reusing the resolved record. Editing a local `config.json`
+at the same path therefore creates a new request. Policy/reference checkpoints
+sharing a directory share that resolution. The existing `isoexec_model` JSON
+mapping receives the record only after all artifacts and configurations validate.
+Do not write the internal `_resolved_source_config` field yourself.
 
-Workers read private copies of this effective JSON and do not rerun the hook or
-read a replacement config from the checkpoint. Megatron construction, vLLM's
-`raw_model_config`, its pre-instance cache, and `DefinitionIdentity` consume the
-same values. A changed source, patch, or checkpoint path makes an old record
-stale and raises an actionable error. Re-run driver preparation before starting
-workers for the new request; this is not live model reconfiguration.
+Workers consume private copies of the resolved JSON without merging again or
+reading replacement configs. Megatron construction, vLLM's `raw_model_config`,
+its pre-instance cache and `DefinitionIdentity` consume the same values. A changed
+source, patch or checkpoint path makes an old record stale; repeat driver
+preparation before starting workers for the new request.
 
 
 <a id="skyrl-trainer-capture-and-persistence"></a>
@@ -2545,7 +2480,7 @@ The selected V2 route is `torch.export` capture plus PyTorch functionalization, 
 
 The user chose export because authored activation `+=` must work. Default symbolic FX can record an out-of-place addition and lose the mutation observed through subsequent alias/view reads. PyTorch functionalization must carry those effects into normalized dataflow; handwritten mutation rewrites and model-family exceptions are not the selected solution. Forward and gradient checks remain required before admission.
 
-V1 keeps its existing `EngineSurface` and execution path. V2 uses its own dataflow adapter while retaining the existing components, OpTable, and runtime services. The model package remains three author files: `config.py`, `model.py`, and `weight.py`. The briefly proposed fourth file, `pipeline_parellism.py`, is superseded by the optional method below.
+V1 keeps its existing `EngineSurface` and execution path. V2 uses its own dataflow adapter while retaining the existing components, OpTable, and runtime services. Model authors provide `config.json`, `model.py`, and `weight.py`. The briefly proposed fourth file, `pipeline_parellism.py`, is superseded by the optional method below.
 
 
 <a id="architecture-automatic-inference-with-an-annotation-only-when-needed"></a>
@@ -2940,7 +2875,7 @@ partition(
 
 rather than consuming `torch.fx.GraphModule` directly.
 
-This boundary allows the selected export migration to preserve the three-file author API, logical-layer annotation, and native runtime ownership. Adapter implementation may consume additional constraint/mutation metadata, but it must not become a separate model-family execution path.
+This boundary allows the selected export migration to preserve the HF config and model package interface, logical-layer annotation, and native runtime ownership. Adapter implementation may consume additional constraint/mutation metadata, but it must not become a separate model-family execution path.
 
 ---
 
@@ -3037,7 +2972,7 @@ This rule applies only to token IDs at the standard text-model root. Hidden
 states, `inputs_embeds`, sequence offsets and other inputs retain their own
 contracts. Generic V2 capture still accepts explicitly provided input metadata;
 it must not force every argument or every model to int64. Ordinary text-model
-authors keep the three-file interface.
+authors keep the HF config and model package interface.
 
 The Phase 5 text-input provider and native adapter normalization are now
 implemented. Dynamic shapes, devices, positions and sequence metadata retain

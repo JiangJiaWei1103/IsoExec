@@ -1,7 +1,7 @@
-"""Built-in V2 author packages use config.py, model.py and weight.py.
+"""Built-in V2 packages use HF configs and existing shard-aware checkpoint mappings.
 
-Source preparation lives in ``isoexec.model.v2``. Model implementations added
-under this namespace remain independent of the V1 catalog and runtime adapters.
+Model implementations live in ``qwen3_5`` and ``qwen2_moe``; checkpoint variants
+retain separate config directories.
 """
 
 from isoexec.model.v2 import ModelSource, ModelSourceError

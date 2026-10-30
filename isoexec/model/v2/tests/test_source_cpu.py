@@ -19,21 +19,16 @@ from isoexec.runtimes.parallel import trivial_placement
 def author_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     package = tmp_path / "source_test_model"
     package.mkdir()
-    # Namespace package: the author needs no fourth __init__.py export file.
-    (package / "config.py").write_text(
-        "from types import SimpleNamespace\n"
-        "def build_config(raw):\n"
-        "    raw['shape']['hidden'] = int(raw['shape']['hidden'])\n"
-        "    return SimpleNamespace(**raw['shape'])\n"
-    )
+    # Namespace package: the author needs no __init__.py export file.
     (package / "model.py").write_text(
         "from torch import nn\n"
         "from isoexec.nn import Embedding, LMHead\n"
         "class Model(nn.Module):\n"
         "    def __init__(self, config):\n"
         "        super().__init__()\n"
-        "        self.embedding = Embedding(vocab=config.vocab, hidden=config.hidden)\n"
-        "        self.readout = LMHead(vocab=config.vocab, hidden=config.hidden,\n"
+        "        config.shape['hidden'] = int(config.shape['hidden'])\n"
+        "        self.embedding = Embedding(**config.shape)\n"
+        "        self.readout = LMHead(**config.shape,\n"
         "                              tied_to=self.embedding.weight)\n"
         "    def forward(self, input_ids, seq):\n"
         "        return self.readout(self.embedding(input_ids) * 0.5)\n"
@@ -63,7 +58,7 @@ assert CatalogSource is ModelSource
 assert source.package not in sys.modules
 raw = data['raw_config']
 model = build_component_model(source, raw)
-assert raw['shape']['hidden'] == '8', 'config parser mutated its caller input'
+assert raw['shape']['hidden'] == '8', 'model construction mutated its caller input'
 assert type(model).__module__ == source.package + '.model'
 assert model.embedding.weight.is_meta
 assert model.embedding.weight.shape == (16, 8)
@@ -76,7 +71,8 @@ assert not torch.cuda.is_initialized()
 """
     repo = Path(__file__).resolve().parents[4]
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(author_package.parent), str(repo))))
-    payload = {"source": source.to_dict(), "raw_config": {"shape": {"hidden": "8", "vocab": 16}}}
+    payload = {"source": source.to_dict(), "raw_config": {
+        "model_type": "llama", "architectures": ["Model"], "shape": {"hidden": "8", "vocab": 16}}}
     result = subprocess.run(
         [sys.executable, "-c", script],
         input=json.dumps(payload),
@@ -124,7 +120,8 @@ def test_public_source_build_refuses_discarded_rng_before_weight_loading(
     monkeypatch.setattr(ModelSource, 'weight_module', unexpected_weights)
     with pytest.raises(PipelineError, match='RNG-effect contract'):
         api.build(ModelSource(author_package.name), host='eager',
-                  raw_config={'shape': {'hidden': 8, 'vocab': 16}},
+                  raw_config={'model_type': 'llama', 'architectures': ['Model'],
+                              'shape': {'hidden': 8, 'vocab': 16}},
                   checkpoint='unused.safetensors', placement=trivial_placement(), device='cpu',
                   op_table=OpTable(mode='reference'))
 
@@ -138,24 +135,25 @@ def test_source_and_capture_pin_float_factories_and_restore_native_default_after
 
     source = ModelSource(author_package.name)
     constructor = importlib.import_module(author_package.name + '.model')
-    original_factory = constructor.Model
+    original_init = constructor.Model.__init__
     seen = []
-    def factory(config):
+    def initialize(self, config):
         seen.append(torch.get_default_dtype())
-        return original_factory(config)
-    monkeypatch.setattr(constructor, 'Model', factory)
+        original_init(self, config)
+    monkeypatch.setattr(constructor.Model, '__init__', initialize)
+    raw = {'model_type': 'llama', 'architectures': ['Model'], 'shape': {'hidden': 8, 'vocab': 16}}
     prior = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        model = source.build_meta({'shape': {'hidden': 8, 'vocab': 16}})
+        model = source.build_meta(raw)
         assert seen == [torch.float32] and model.get_parameter('embedding.weight').dtype == torch.bfloat16
         assert torch.get_default_dtype() == torch.bfloat16
-        def fail(config):
+        def fail(self, config):
             assert torch.get_default_dtype() == torch.float32
             raise RuntimeError('construction failed')
-        monkeypatch.setattr(constructor, 'Model', fail)
+        monkeypatch.setattr(constructor.Model, '__init__', fail)
         with pytest.raises(RuntimeError, match='construction failed'):
-            source.build_meta({'shape': {'hidden': 8, 'vocab': 16}})
+            source.build_meta(raw)
         assert torch.get_default_dtype() == torch.bfloat16
         class ConstantModel(Model):
             def forward(self, input_ids, seq, *, factor=1.0):
@@ -176,7 +174,7 @@ def test_source_and_capture_pin_float_factories_and_restore_native_default_after
     finally:
         torch.set_default_dtype(prior)
 
-def test_package_errors_distinguish_a_missing_role_hook_and_dependency(author_package: Path) -> None:
+def test_package_errors_distinguish_a_missing_role_config_field_and_dependency(author_package: Path) -> None:
     from isoexec.models import ResolutionError, build_component_model, v1
 
     # A package string still requests V1. Its file layout must not infer a version.
@@ -184,12 +182,11 @@ def test_package_errors_distinguish_a_missing_role_hook_and_dependency(author_pa
         build_component_model(author_package.name, {})
     with pytest.raises(ResolutionError, match="V1 construction requires a package string"):
         v1.build_component_model(ModelSource(author_package.name), {})
-    with pytest.raises(ModelSourceError, match="config.py, model.py and weight.py"):
+    with pytest.raises(ModelSourceError, match="model.py and weight.py"):
         ModelSource("missing_source_test_model").build_meta({})
-    (author_package / "config.py").write_text("VALUE = 1\n")
-    with pytest.raises(ModelSourceError, match=r"config must define callable build_config"):
+    with pytest.raises(ModelSourceError, match="requires model_type"):
         ModelSource(author_package.name).build_meta({})
-    # The config module is already imported, so use the still-unimported weight role.
+    # A missing dependency in an existing weight role keeps its original error.
     (author_package / "weight.py").write_text("import missing_source_test_dependency\n")
     with pytest.raises(ModuleNotFoundError) as error:
         ModelSource(author_package.name).weight_module()
@@ -222,15 +219,17 @@ def test_v2_runtime_entry_requires_source_data_before_v1_config_or_install(
 @pytest.mark.parametrize(
     "factory, message",
     [
-        ("def Model(config):\n    return object()\n", "must return an nn.Module"),
+        ("def Model(config):\n    return object()\n", "must define an nn.Module"),
         (
-            "from torch import nn\ndef Model(config):\n    return nn.Linear(8, 8, device='cpu')\n",
+            "from torch import nn\nclass Model(nn.Linear):\n"
+            "    def __init__(self, config): super().__init__(8, 8, device='cpu')\n",
             "parameter 'weight' is on cpu",
         ),
         (
-            "import torch\nfrom torch import nn\ndef Model(config):\n"
-            "    model = nn.Module()\n    model.register_buffer('cache', torch.ones(1, device='cpu'))\n"
-            "    return model\n",
+            "import torch\nfrom torch import nn\nclass Model(nn.Module):\n"
+            "    def __init__(self, config):\n"
+            "        super().__init__()\n"
+            "        self.register_buffer('cache', torch.ones(1, device='cpu'))\n",
             "buffer 'cache' is on cpu",
         ),
     ],
@@ -240,7 +239,8 @@ def test_construction_rejects_non_modules_and_materialized_tensors(
 ) -> None:
     (author_package / "model.py").write_text(factory)
     with pytest.raises(ModelSourceError, match=message):
-        ModelSource(author_package.name).build_meta({"shape": {"hidden": 8, "vocab": 16}})
+        ModelSource(author_package.name).build_meta({
+            "model_type": "llama", "architectures": ["Model"], "shape": {"hidden": 8, "vocab": 16}})
 
 
 @pytest.mark.parametrize("factory, message", [

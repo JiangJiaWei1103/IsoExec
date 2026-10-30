@@ -30,13 +30,12 @@ def _artifact_weights(folder: Path, name: str = "model.safetensors") -> Path:
 def config_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     package = tmp_path / "v2_override_author"
     package.mkdir()
-    (package / "config.py").write_text("def build_config(raw): return raw\n")
     (package / "model.py").write_text(
         "from isoexec.model.v2.tests.test_capture_cpu import Model as Base\n"
         "class Model(Base):\n"
         "    def __init__(self, cfg):\n"
         "        super().__init__()\n"
-        "        self.scale = cfg['text']['scale'] * cfg['text'].get('base_factor', 1)\n")
+        "        self.scale = cfg.text['scale'] * cfg.text.get('base_factor', 1)\n")
     (package / "weight.py").write_text(
         "from isoexec.model.v2.weights import WeightMap\n"
         "from isoexec.nn import inventory\n"
@@ -53,7 +52,7 @@ def test_real_skyrl_cli_accepts_source_and_separate_placement_policy():
     SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
     cfg = SkyRLTrainConfig.from_cli_overrides([
         "trainer.isoexec_model.source.api_version=2",
-        "trainer.isoexec_model.source.package=isoexec.models.v2.qwen3_5_0_8b",
+        "trainer.isoexec_model.source.package=isoexec.models.v2.qwen3_5",
         "trainer.isoexec_model.trainer_placement.leaves=16",
         "trainer.isoexec_model.inference_placement.leaves=8",
         "trainer.policy.megatron_config.pipeline_model_parallel_size=2",
@@ -80,7 +79,7 @@ def test_source_config_resolves_local_or_hf_config_without_family_routing(tmp_pa
     model_folder.prepare_checkpoints(trainer)
     local = model_folder.source_config(trainer, str(tmp_path))
     assert local is not None and local[0].package == config_package.name
-    assert local[1] == {"custom_author_field": 7, "nested": {"right": 3}}  # No hook: shallow replacement.
+    assert local[1] == {"custom_author_field": 7, "nested": {"left": 1, "right": 3}}
     weight_file = tmp_path / "model.safetensors"
     _artifact_weights(tmp_path)
     trainer.policy.model.path = str(weight_file)
@@ -392,24 +391,24 @@ def test_driver_refuses_unreadable_local_artifacts_before_publishing(
     assert not hasattr(trainer, "_isoexec_checkpoint_artifacts")
 
 
-def test_model_owned_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_identity(
+def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_identity(
     tmp_path: Path, config_package: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     from isoexec.model.v2.capture import capture
     from isoexec.model.v2.prepare import prepare_model
-    from isoexec.model.v2.source import ModelSourceError
+    from isoexec.model.v2.source import ModelSource, ModelSourceError
     from isoexec.model.v2.text import text_inputs
 
-    (config_package / "config.py").write_text(
-        "calls = 0\n"
-        "def apply_overrides(base, patch):\n"
-        "    global calls\n"
-        "    calls += 1\n"
-        "    base['text'].update(patch.pop('text', {}))\n"
-        "    base.update(patch)\n"
-        "    return base\n"
-        "def build_config(raw): return raw\n")
-    base = {"text": {"hidden": 16, "vocab": 32, "scale": 0.5}}
+    calls = []
+    apply_overrides = ModelSource.apply_overrides
+
+    def counted(source, base, patch):
+        calls.append(1)
+        return apply_overrides(source, base, patch)
+
+    monkeypatch.setattr(ModelSource, "apply_overrides", counted)
+    base = {"model_type": "llama", "architectures": ["Model"],
+            "text": {"hidden": 16, "vocab": 32, "scale": 0.5}}
     patch = {"text": {"scale": 0.25}}
     (tmp_path / "config.json").write_text(json.dumps(base))
     _artifact_weights(tmp_path)
@@ -423,12 +422,11 @@ def test_model_owned_nested_overrides_resolve_once_and_cross_worker_json_with_th
 
     trainer = trainer_for(0.25)
     model_folder.prepare_checkpoints(trainer)
-    parser = importlib.import_module(config_package.name + ".config")
     model_folder.prepare_checkpoints(trainer)
     selected = model_folder.source_config(trainer, str(tmp_path))
     assert selected is not None
     source, raw = selected
-    assert parser.calls == 1 and raw == {"text": {"hidden": 16, "vocab": 32, "scale": 0.25}}
+    assert len(calls) == 1 and raw == {**base, "text": {"hidden": 16, "vocab": 32, "scale": 0.25}}
     assert trainer.isoexec_model["raw_config"] == patch
     assert json.loads((tmp_path / "config.json").read_text()) == base
     assert source.to_dict() == {"api_version": 2, "package": config_package.name}
@@ -443,29 +441,26 @@ def test_model_owned_nested_overrides_resolve_once_and_cross_worker_json_with_th
     raw["text"]["hidden"] = 99  # A consumer cannot mutate the prepared record.
     worker = trainer_for(0.25)
     worker.isoexec_model = json.loads(json.dumps(trainer.isoexec_model))
-    # Keep the actual function definition fixed: rebinding it to a function
-    # from this test changes dependency provenance. Its existing counter
-    # independently proves that neither worker read nor construction reruns it.
+    # Workers consume the resolved JSON without repeating driver-side merging.
     worker_selected = model_folder.source_config(worker, str(tmp_path))
     assert worker_selected is not None and worker_selected[1]["text"]["hidden"] == 16
     assert identity(worker_selected[1]) == expected_identity
-    assert parser.calls == 1
-    assert parser.calls == 1
+    assert len(calls) == 1
 
     changed = trainer_for(0.5)
     model_folder.prepare_checkpoints(changed)
     changed_selected = model_folder.source_config(changed, str(tmp_path))
     assert changed_selected is not None and identity(changed_selected[1]) != expected_identity
-    assert parser.calls == 2  # A new driver request resolves once; workers never resolve it.
+    assert len(calls) == 2  # A new driver request resolves once; workers never resolve it.
     changed_base = deepcopy(base)
     changed_base["text"]["base_factor"] = 2
     (tmp_path / "config.json").write_text(json.dumps(changed_base))
     model_folder.prepare_checkpoints(trainer)
     base_selected = model_folder.source_config(trainer, str(tmp_path))
     assert base_selected is not None and base_selected[1]["text"]["base_factor"] == 2
-    assert parser.calls == 3 and identity(base_selected[1]) != expected_identity
+    assert len(calls) == 3 and identity(base_selected[1]) != expected_identity
     model_folder.prepare_checkpoints(trainer)
-    assert parser.calls == 3
+    assert len(calls) == 3
     other = tmp_path / "other"
     other.mkdir()
     (other / "config.json").write_text(json.dumps(base))
@@ -485,15 +480,14 @@ def test_model_owned_nested_overrides_resolve_once_and_cross_worker_json_with_th
     for invalid in ({"nested": {1: "number", "1": "string"}}, {"value": float("nan")},
                     {"value": float("inf")}, {"value": object()}, {"value": (1, 2)}, cyclic):
         failed = deepcopy(worker)
-        failed.isoexec_model["raw_config"]["text"]["scale"] = 0.75
+        failed.isoexec_model["raw_config"] = invalid
         failed.policy.model.path = os.path.relpath(tmp_path)
         previous_path = failed.policy.model.path
-        previous = deepcopy(failed.isoexec_model)
-        with monkeypatch.context() as context:
-            context.setattr(parser, "apply_overrides", lambda *_args: invalid)
-            with pytest.raises(ModelSourceError, match="JSON"):
-                model_folder.prepare_checkpoints(failed)
-        assert failed.isoexec_model == previous  # Invalid hook output publishes no partial record.
+        previous = deepcopy(failed.isoexec_model["_resolved_source_config"])
+        with pytest.raises((ModelSourceError, ValueError), match="JSON"):
+            model_folder.prepare_checkpoints(failed)
+        assert failed.isoexec_model["_resolved_source_config"] == previous
+        assert failed.isoexec_model["raw_config"] is invalid
         assert failed.policy.model.path == previous_path
 
 
@@ -501,17 +495,17 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
                                                                                monkeypatch: pytest.MonkeyPatch):
     package = tmp_path / "skyrl_v2_author"
     package.mkdir()
-    (package / "config.py").write_text("def build_config(raw): return raw\n")
     (package / "model.py").write_text(
         "from isoexec.model.v2.tests.test_capture_cpu import Model as Base\n"
         "class Model(Base):\n"
         "    def __init__(self, cfg): super().__init__()\n"
     )
     (package / "weight.py").write_text("def weight_map(model): raise RuntimeError('registration must not load weights')\n")
-    (tmp_path / "config.json").write_text('{"custom_author_field": 3}')
+    raw = {"model_type": "llama", "architectures": ["Model"], "custom_author_field": 3}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
     snapshot = tmp_path / "snapshots" / ("a" * 40)
     snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_text('{"custom_author_field": 3}')
+    (snapshot / "config.json").write_text(json.dumps(raw))
     _artifact_weights(snapshot)
     monkeypatch.syspath_prepend(str(tmp_path))
     importlib.invalidate_caches()
@@ -562,7 +556,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
         engine_args(cfg, args)
         settings = json.loads(json.dumps(args.additional_config))["isoexec"]
         assert settings["model_source"] == cfg.trainer.isoexec_model["source"]
-        assert settings["raw_model_config"] == {"custom_author_field": 3}
+        assert settings["raw_model_config"] == raw
         assert settings["placement_policy"] == {"leaves": 8, "leaf_dtype": "bf16"}
         assert settings["engine_sp"] is True
         assert args.model == args.tokenizer == cfg.trainer.policy.model.path == str(snapshot)

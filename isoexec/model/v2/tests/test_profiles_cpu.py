@@ -87,7 +87,6 @@ def test_nonterminal_sp_profiles_keep_distinct_helpers_and_refuse_replaced_sibli
 def test_mode_profiles_select_authored_semantics_and_revoke_stale_aliases(tmp_path: Path, monkeypatch):
     package = tmp_path / "mode_profile_model"
     package.mkdir()
-    (package / "config.py").write_text("def build_config(raw): return raw\n")
     (package / "model.py").write_text(
         "from isoexec.model.v2.tests.test_capture_cpu import Model as Base\n"
         "class Model(Base):\n"
@@ -105,18 +104,19 @@ def test_mode_profiles_select_authored_semantics_and_revoke_stale_aliases(tmp_pa
     monkeypatch.syspath_prepend(str(tmp_path))
     importlib.invalidate_caches()
     source = ModelSource(package.name)
-    meta = source.build_meta({})
+    raw = {"model_type": "llama", "architectures": ["Model"]}
+    meta = source.build_meta(raw)
     generator = torch.Generator().manual_seed(182)
     checkpoint = tmp_path / "model.safetensors"
     save_file({name: torch.randn(parameter.shape, generator=generator).to(parameter.dtype) * 0.1
                for name, parameter in meta.named_parameters()}, str(checkpoint))
     try:
-        built = api.build(source, host="eager", raw_config={}, checkpoint=str(checkpoint),
+        built = api.build(source, host="eager", raw_config=raw, checkpoint=str(checkpoint),
                           device="cpu", placement=trivial_placement(), op_table=OpTable(mode="reference"))
         assert isinstance(built, EagerV2Model)
-        engine_model = source.build_meta({}).eval()
+        engine_model = source.build_meta(raw).eval()
         engine_inputs = text_inputs(engine_model, device="cpu", max_tokens=48, profile="engine")
-        engine_preparation, _ = capture_profiles(source, {}, engine_model, engine_inputs, training=False)
+        engine_preparation, _ = capture_profiles(source, raw, engine_model, engine_inputs, training=False)
         assert engine_preparation.identity == built.runtime.prepared.preparation.identity
         inputs = text_inputs(meta, device="cpu", max_tokens=4096)
         parameters = tuple(built.parameters())

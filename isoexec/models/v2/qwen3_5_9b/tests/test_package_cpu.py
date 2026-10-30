@@ -17,10 +17,8 @@ from isoexec.model.v2.source import ModelSource
 from isoexec.model.v2.text import text_inputs
 from isoexec.model.v2.weight_recipes import WeightRecipe, materialize_recipe
 from isoexec.model.v2.weights import WeightRef
-from isoexec.models.v2.qwen3_5_0_8b import config as small_config, model as small_model, weight as small_weight
-from isoexec.models.v2.qwen3_5_9b.config import build_config
-from isoexec.models.v2.qwen3_5_9b.model import Model
-from isoexec.models.v2.qwen3_5_9b.weight import weight_map
+from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration as Model
+from isoexec.models.v2.qwen3_5.weight import weight_map
 from isoexec.nn import Attention, GDN, inventory
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
@@ -36,22 +34,20 @@ def _released() -> dict[str, Any]:
 def test_official_9b_geometry_captures_all_decoder_layers_and_untied_pp2_weights():
     raw = _released()
     original = deepcopy(raw)
-    source = ModelSource("isoexec.models.v2.qwen3_5_9b")
+    source = ModelSource("isoexec.models.v2.qwen3_5")
     model = source.build_meta(raw)
     assert isinstance(model, Model)
     assert tuple(inspect.signature(model.forward).parameters) == ("input_ids",)
     assert all(tuple(inspect.signature(layer.forward).parameters) == ("hidden",) for layer in model.layers)
-    assert small_model.Model is not Model
-    assert Model.__module__ == "isoexec.models.v2.qwen3_5_9b.model"
-    assert small_model.Model.__module__ == "isoexec.models.v2.qwen3_5_0_8b.model"
-    assert small_config.build_config is build_config
-    assert small_weight.weight_map is weight_map  # Checkpoint mapping is independent of authored class identity.
+    assert Model.__module__ == "isoexec.models.v2.qwen3_5.model"
+    small_raw = json.loads((Path(__file__).parents[2] / "qwen3_5_0_8b/config.json").read_text())
+    assert type(source.build_meta(small_raw)) is type(model)
     config = model.config
     assert raw == original and raw["text_config"]["mtp_num_hidden_layers"] == 1
-    assert (config.hidden, config.intermediate, config.vocab, config.num_layers) == (4096, 12288, 248320, 32)
-    assert (config.heads, config.kv_heads, config.head_dim) == (16, 4, 256)
-    assert (config.key_heads, config.value_heads, config.key_head_dim, config.value_head_dim) == (16, 32, 128, 128)
-    assert not config.tied_head and config.mtp_depth == 0
+    assert (config.hidden_size, config.intermediate_size, config.vocab_size, config.num_hidden_layers) == (4096, 12288, 248320, 32)
+    assert (config.num_attention_heads, config.num_key_value_heads, config.head_dim) == (16, 4, 256)
+    assert (config.linear_num_key_heads, config.linear_num_value_heads, config.linear_key_head_dim, config.linear_value_head_dim) == (16, 32, 128, 128)
+    assert not model.head.tied
     assert model.head.weight is not model.embed.weight and not inventory(model).ties
     assert all(parameter.is_meta for parameter in model.parameters())
     assert sum(isinstance(block.mixer, GDN) for block in model.layers) == 24
@@ -93,7 +89,7 @@ def test_untied_hf_weights_and_asymmetric_gdn_packing_load_into_real_pp2_stages(
                               rope_parameters={"rope_type": "default", "rope_theta": 10000000,
                                                "partial_rotary_factor": 0.25,
                                                "mrope_section": [1, 0, 0], "mrope_interleaved": True})
-    source = ModelSource("isoexec.models.v2.qwen3_5_9b")
+    source = ModelSource("isoexec.models.v2.qwen3_5")
     model = source.build_meta(raw)
     assert isinstance(model, Model)
     mapping = weight_map(model)

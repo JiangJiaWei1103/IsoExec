@@ -18,7 +18,7 @@ implementations. Forward and validation read the same immutable bindings, with
 per-site numerical settings and explicit fused ownership. Engine adapters supply
 runtime resources before validation.
 
-See [component setup](docs/nn-component-api.md),
+See [how to support a new model](docs/support-new-model.md), [component setup](docs/nn-component-api.md),
 [V2 design and native adapters](isoexec/model/v2/DESIGN.md), [private table](docs/op-table-redesign.md)
 and [execution checks](docs/contract-redesign.md). Schema metadata remains in use
 for published precision and installation coverage. The old interpreter and flat

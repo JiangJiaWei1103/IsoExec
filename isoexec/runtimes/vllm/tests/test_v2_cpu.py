@@ -26,6 +26,10 @@ from isoexec.runtimes.vllm import engagement, v2
 from isoexec.schema import Axis, ShardError
 
 
+def _raw_config(**fields):
+    return {"model_type": "llama", "architectures": ["Model"], **fields}
+
+
 @pytest.fixture
 def cached_author(tmp_path: Path, monkeypatch):
     import importlib
@@ -35,20 +39,19 @@ def cached_author(tmp_path: Path, monkeypatch):
 
     package = tmp_path / "cached_v2_test_author"
     package.mkdir()
-    (package / "config.py").write_text("def build_config(raw): return raw\n")
     (package / "model.py").write_text(
         "from isoexec.model.v2.tests.test_capture_cpu import Model as FixtureModel\n"
         "from isoexec.nn import GDN, MoE\n"
         "BUILDS = 0\n"
-        "def Model(config):\n"
-        "    global BUILDS\n"
-        "    BUILDS += 1\n"
-        "    model = FixtureModel()\n"
-        "    model.units[0].mix = GDN(hidden=16, key_heads=2, value_heads=4,\n"
-        "                            key_head_dim=4, value_head_dim=4, conv_kernel=int(config.get('conv', 4)))\n"
-        "    if config.get('experts'):\n"
-        "        model.units[0].ffn = MoE(hidden=16, num_experts=config['experts'], top_k=2, intermediate=32)\n"
-        "    return model\n"
+        "class Model(FixtureModel):\n"
+        "    def __init__(self, config):\n"
+        "        global BUILDS\n"
+        "        BUILDS += 1\n"
+        "        super().__init__()\n"
+        "        self.units[0].mix = GDN(hidden=16, key_heads=2, value_heads=4,\n"
+        "                                 key_head_dim=4, value_head_dim=4, conv_kernel=int(getattr(config, 'conv', 4)))\n"
+        "        if getattr(config, 'experts', 0):\n"
+        "            self.units[0].ffn = MoE(hidden=16, num_experts=config.experts, top_k=2, intermediate=32)\n"
     )
     (package / "weight.py").write_text("raise RuntimeError('metadata queries must not load weights')\n")
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -77,7 +80,7 @@ def test_cli_compilation_dataclass_survives_v2_registration_without_mutation(cac
     original = Compilation()
     monkeypatch.setattr(registration, 'register_plugin', lambda: None)
     kwargs = {'tensor_parallel_size': 2, 'compilation_config': original}
-    result = v2.register_v2(cached_author, {}, checkpoint='unopened/checkpoint', engine_kwargs=kwargs,
+    result = v2.register_v2(cached_author, _raw_config(), checkpoint='unopened/checkpoint', engine_kwargs=kwargs,
                            engine_sp=True, cudagraph_mode='NONE')
     actual = result['compilation_config']
     assert actual['mode'] == 0 and actual['cudagraph_num_of_warmups'] == 1
@@ -94,7 +97,7 @@ def test_skyrl_native_receive_backends_register_v2(cached_author, monkeypatch):
     for backend in ("skyrl_ipc", "skyrl_nccl"):
         result = v2.register_v2(
             cached_author,
-            {},
+            _raw_config(),
             checkpoint="unopened/checkpoint",
             engine_kwargs={"weight_transfer_config": {"backend": backend}},
             cudagraph_mode="NONE",
@@ -121,7 +124,7 @@ def test_preinstance_cache_shares_registration_queries_and_preserves_capture_ide
     for name in (*TRAINER_ENV, "VLLM_USE_V2_MODEL_RUNNER"):
         monkeypatch.setenv(name, os.environ.get(name, ""))
         monkeypatch.delenv(name)
-    raw = {"conv": 4, "tag": True}
+    raw = _raw_config(conv=4, tag=True)
     with pytest.raises(ValueError, match="require an IPC or NCCL receive engine"):
         v2.register_v2(cached_author, raw, checkpoint="unopened/checkpoint",
                        engine_kwargs={"weight_transfer_config": {"backend": "sharded_rdt"}})
@@ -145,11 +148,11 @@ def test_preinstance_cache_shares_registration_queries_and_preserves_capture_ide
     monkeypatch.setattr(v2, "_conv_layout", lambda: "SD")
     assert v2.V2VLLMHybridWrapper.get_mamba_state_shape_from_config(config) == ((3, 16), (2, 4, 4))
     assert len(captures) == 1  # Projection policy never changes global capture.
-    config.additional_config["isoexec"]["raw_model_config"] = {"conv": 8, "tag": True}
+    config.additional_config["isoexec"]["raw_model_config"] = _raw_config(conv=8, tag=True)
     assert v2.V2VLLMHybridWrapper.get_mamba_state_shape_from_config(config) == ((7, 16), (2, 4, 4))
     assert len(captures) == 2
     changes: tuple[tuple[dict[str, Any], Literal["trainer", "engine"], int], ...] = (
-        ({"tag": True, "conv": 4}, "engine", 32), ({"conv": 4, "tag": 1}, "engine", 32),
+        (_raw_config(tag=True, conv=4), "engine", 32), (_raw_config(conv=4, tag=1), "engine", 32),
         (raw, "trainer", 32), (raw, "engine", 48),
     )
     for changed, profile, bound in changes:
@@ -164,14 +167,14 @@ def test_preinstance_cache_shares_registration_queries_and_preserves_capture_ide
         assert torch.get_default_dtype() == torch.float64
     finally:
         torch.set_default_dtype(previous_dtype)
-    preinstance.preinstance_facts(cached_author, {"conv": 4, "tag": 2}, max_tokens=32)
+    preinstance.preinstance_facts(cached_author, _raw_config(conv=4, tag=2), max_tokens=32)
     assert len(captures) == 8 and len(preinstance._CACHE) == 8
     preinstance.preinstance_facts(cached_author, raw, max_tokens=32)
     assert len(captures) == 8  # Ambient float64 reuses the effective FP32 profile.
-    preinstance.preinstance_facts(cached_author, {"conv": 4, "tag": 3}, max_tokens=32)
-    preinstance.preinstance_facts(cached_author, {"conv": 8, "tag": True}, max_tokens=32)
+    preinstance.preinstance_facts(cached_author, _raw_config(conv=4, tag=3), max_tokens=32)
+    preinstance.preinstance_facts(cached_author, _raw_config(conv=8, tag=True), max_tokens=32)
     assert len(captures) == 10  # The actual least-recently-used conv8 entry was evicted.
-    assert raw == {"conv": 4, "tag": True} and not torch.cuda.is_initialized()
+    assert raw == _raw_config(conv=4, tag=True) and not torch.cuda.is_initialized()
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: pytest.fail("cache key must not initialize CUDA"))
     with torch.device("cuda"):
@@ -184,7 +187,7 @@ def test_owned_ep_rejects_graph_capture_before_build_and_retains_explicit_eager_
     monkeypatch.setattr(registration, "register_plugin", lambda: None)
     kwargs = {"tensor_parallel_size": 2, "pipeline_parallel_size": 2, "data_parallel_size": 2,
               "max_num_batched_tokens": 32, "additional_config": {"isoexec": {"engine_ep": 4}}}
-    raw = {"experts": 8}
+    raw = _raw_config(experts=8)
     for mode in (None, "FULL", "FULL_DECODE_ONLY"):
         with pytest.raises(ValueError, match="explicit cudagraph_mode='NONE'"):
             v2.register_v2(cached_author, raw, checkpoint="unopened/checkpoint", engine_kwargs=kwargs,
@@ -256,7 +259,7 @@ def test_preinstance_cache_failure_concurrency_and_process_reset(cached_author, 
         return original_capture(*args, **kwargs)
 
     monkeypatch.setattr(preinstance, "capture", controlled)
-    raw = {"conv": 4}
+    raw = _raw_config(conv=4)
     with pytest.raises(RuntimeError, match="metadata capture failed"):
         preinstance.preinstance_facts(cached_author, raw, max_tokens=32)
     assert not preinstance._CACHE
@@ -468,9 +471,12 @@ def test_execute_model_scope_covers_replay_eager_and_exception_lifecycle(tmp_pat
                          wraps=host.runtime.require_admission) as admission,
         ):
             expected = execute(runner)
+            assert isinstance(expected, torch.Tensor)
             assert full_admission.call_count == 1
             assert admission.call_count == 4
-            assert torch.equal(execute(runner), expected)
+            actual = execute(runner)
+            assert isinstance(actual, torch.Tensor)
+            assert torch.equal(actual, expected)
             assert full_admission.call_count == 2
             assert admission.call_count == 8
 
@@ -480,11 +486,15 @@ def test_execute_model_scope_covers_replay_eager_and_exception_lifecycle(tmp_pat
 
             with pytest.raises(RuntimeError, match="runner failed"):
                 engagement.after_stage_forward(fail, IntermediateTensors)(runner)
-            assert torch.equal(execute(runner), expected)
+            actual = execute(runner)
+            assert isinstance(actual, torch.Tensor)
+            assert torch.equal(actual, expected)
 
             before_full, before_admission = full_admission.call_count, admission.call_count
             config.parallel_config.use_ubatching = True
-            assert torch.equal(execute(runner), expected)
+            actual = execute(runner)
+            assert isinstance(actual, torch.Tensor)
+            assert torch.equal(actual, expected)
             assert full_admission.call_count - before_full == 5
             assert admission.call_count - before_admission == 4
         assert eager_calls == ["eager"] * 5
@@ -637,10 +647,9 @@ def test_v2_registration_transports_json_source_and_keeps_native_parallelism(tmp
 
     package = tmp_path / "native_v2_test_author"
     package.mkdir()
-    (package / "config.py").write_text("def build_config(raw):\n    return raw\n")
     (package / "model.py").write_text(
         "from isoexec.model.v2.tests.test_capture_cpu import Model as FixtureModel\n"
-        "def Model(config):\n    return FixtureModel()\n"
+        "class Model(FixtureModel):\n    def __init__(self, config): super().__init__()\n"
     )
     (package / "weight.py").write_text("def weight_map(model):\n    raise RuntimeError('registration must not load weights')\n")
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -690,7 +699,7 @@ def test_v2_registration_transports_json_source_and_keeps_native_parallelism(tmp
 
     monkeypatch.setattr(registration, "register_plugin", install_plugin)
     source = ModelSource(package.name)
-    raw = {"author_fact": "no HF architecture routing"}
+    raw = _raw_config(author_fact="source-selected architecture")
     kwargs = {"tensor_parallel_size": 2, "pipeline_parallel_size": 2,
               "data_parallel_size": 2, "compilation_config": {"pass_config": {"enable_sp": True}}}
     try:
@@ -717,7 +726,7 @@ def test_v2_registration_transports_json_source_and_keeps_native_parallelism(tmp
         assert tuple(installations) == installed and class_calls == [v2.ARCH_DENSE, v2.ARCH_HYBRID]
         assert result["hf_overrides"]["architectures"] == [v2.ARCH_DENSE]
         assert result["load_format"] == "isoexec" and result["compilation_config"]["pass_config"]["enable_sp"]
-        assert raw == {"author_fact": "no HF architecture routing"}
+        assert raw == _raw_config(author_fact="source-selected architecture")
         assert "model" not in kwargs and kwargs["compilation_config"] == {"pass_config": {"enable_sp": True}}
         assert not torch.cuda.is_initialized()
         assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "0"

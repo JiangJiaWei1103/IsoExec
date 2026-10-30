@@ -28,7 +28,7 @@ pytestmark = pytest.mark.parametrize("framework", [
     "skyrl.backends.skyrl_train.workers.megatron.megatron_model_wrapper"
 ], indirect=True)
 
-SOURCE = ModelSource("isoexec.models.v2.qwen1_5_moe_a2_7b")
+SOURCE = ModelSource("isoexec.models.v2.qwen2_moe")
 
 
 def _settings(coefficient=0.001, mode="aux_loss"):

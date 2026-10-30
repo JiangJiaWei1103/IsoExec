@@ -4,17 +4,17 @@ Use `isoexec.nn` components inside an ordinary PyTorch `nn.Module`. Put the
 model computation in `forward()`, and use the framework integration to build,
 load, and run the model.
 
-For V2, keep the model package in three files:
+For new V2 models, use Hugging Face configuration and the existing weight mapping:
 
 | File | What you write |
 |---|---|
-| `config.py` | `build_config(raw_config)`, which returns your model configuration |
-| `model.py` | `Model(config)`, containing the modules and their `forward()` dataflow |
-| `weight.py` | `weight_map(model)`, which maps model tensors to checkpoint weights |
+| `config.json` | HF `model_type`, `architectures`, dimensions and layer configuration |
+| `model.py` | The architecture-named `nn.Module` and its `forward()` dataflow |
+| `weight.py` | The existing `weight_map(model) -> WeightMap` checkpoint mapping |
 
-The package must be importable on every worker. See the
-[three-file package example](../isoexec/model/v2/DESIGN.md#source-three-author-files)
-for configuration and weight-loading examples.
+The package must be importable on every worker. See
+[How to support new model?](support-new-model.md) for the complete interface and
+Qwen3.5 example.
 
 ## Compose the model
 

@@ -18,9 +18,9 @@ from isoexec.schema import Axis, col
 from isoexec.storage import CheckpointStore
 from isoexec.models.common import qwen3_5_config
 from isoexec.models.qwen3_5_35b_a3b import component_config as legacy_config
-from isoexec.models.v2.qwen3_5_0_8b.config import build_config
-from isoexec.models.v2.qwen3_5_0_8b.model import Model
-from isoexec.models.v2.qwen3_5_0_8b.weight import weight_map
+from transformers import Qwen3_5Config
+from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration as Model
+from isoexec.models.v2.qwen3_5.weight import weight_map
 from isoexec.nn import Attention, GDN, inventory
 
 
@@ -30,7 +30,7 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
                for name in qwen3_5_config.__all__)
     # Architecture fields from Qwen/Qwen3.5-0.8B/config.json. MTP and vision
     # checkpoint namespaces are explicitly excluded by this author profile.
-    raw = {"model_type": "qwen3_5", "tie_word_embeddings": True,
+    raw = {"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5", "tie_word_embeddings": True,
            "text_config": {"model_type": "qwen3_5_text", "hidden_size": 1024,
                            "vocab_size": 248320, "num_hidden_layers": 24,
                            "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 256,
@@ -42,17 +42,17 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
                                "rope_type": "default", "rope_theta": 10000000,
                                "partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10],
                                "mrope_interleaved": True}}}
-    config = build_config(raw)
+    config = Qwen3_5Config.from_dict(raw)
     released = Model(config)
-    assert Model.__module__ == "isoexec.models.v2.qwen3_5_0_8b.model"
+    assert Model.__module__ == "isoexec.models.v2.qwen3_5.model"
     assert tuple(inspect.signature(released.forward).parameters) == ("input_ids",)
     assert all(tuple(inspect.signature(layer.forward).parameters) == ("hidden",) for layer in released.layers)
-    source = ModelSource("isoexec.models.v2.qwen3_5_0_8b")
+    source = ModelSource("isoexec.models.v2.qwen3_5")
     assert isinstance(source.build_meta(raw), Model)
     assert raw["text_config"]["mtp_num_hidden_layers"] == 1
-    assert config.mtp_depth == 0 and config.tied_head
+    assert config.tie_word_embeddings
     assert len(released.layers) == 24 and sum(isinstance(layer.mixer, GDN) for layer in released.layers) == 18
-    assert released.pipeline_layers() is released.layers
+    assert not hasattr(released, "pipeline_layers")
     assert all(parameter.is_meta for parameter in released.parameters())
     assert released.head.weight is released.embed.weight
     assert not hasattr(released, "mtp") and not hasattr(released, "visual")
@@ -113,7 +113,7 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
     examples = text_inputs(tiny, device="cpu")
     captured = capture(tiny, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
                        root_layouts=examples.root_layouts, seq=examples.seq)
-    assert len(captured.layers) == 4 and captured.layer_source == "explicit"
+    assert len(captured.layers) == 4 and captured.layer_source == "inferred"
     preparation = prepare_model(source, tiny, captured, raw_config=tiny_raw)
     assert preparation.identity is not None  # Existing GDN OP facts must be portable identity data.
     # Exercise the real package mappings against independently selected full

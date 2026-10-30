@@ -6,7 +6,7 @@ configuration. Workers receive it alongside the raw model configuration.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib import import_module
@@ -28,13 +28,12 @@ class ModelSourceError(ValueError):
 
 @dataclass(frozen=True)
 class ModelSource:
-    """Identify a three-file author package without importing it.
+    """Identify an author package without importing it.
 
-    ``config.py`` exports ``build_config(raw_config)`` and may provide
-    ``apply_overrides(base, patch)`` for model-owned override semantics. ``model.py`` exports
-    ``Model(config)``, a callable returning an authored ``nn.Module``. The
-    same module may export ``build_aux_loss`` to select a training loss helper.
-    ``weight.py`` module is resolved separately when checkpoint loading needs it.
+    Packages provide HF configuration and an ``nn.Module`` in ``model.py``
+    named by ``architectures``. They may provide a ``build_aux_loss`` helper
+    in ``model.py`` and retain the existing
+    ``weight.py`` module, resolved separately for checkpoint loading.
     The package must be importable in each worker; this class does not deploy it.
     """
 
@@ -68,8 +67,8 @@ class ModelSource:
         except ModuleNotFoundError as exc:
             if exc.name and (name == exc.name or name.startswith(exc.name + ".")):
                 raise ModelSourceError(
-                    f"cannot import {name!r}; V2 packages provide config.py, model.py "
-                    + "and weight.py and must be available on the worker's Python path"
+                    f"cannot import {name!r}; V2 packages provide model.py and weight.py "
+                    + "on the worker's Python path"
                 ) from exc
             raise  # Preserve a missing dependency inside an existing author module.
 
@@ -80,18 +79,32 @@ class ModelSource:
         graph validation and runtime installation belong to subsequent stages.
         """
         config_data = _raw_config_mapping(raw_config)
-        config_factory = _callable(self._module("config"), "build_config")
-        model_factory = _callable(self._module("model"), "Model")
+        module = self._module("model")
         import torch
         from torch import nn
+        from transformers import AutoConfig
         from .capture_context import capture_defaults
 
         with capture_defaults():
-            config = config_factory(deepcopy(dict(config_data)))
+            data = _json_config(deepcopy(dict(config_data)))
+            model_type = data.pop("model_type", None)
+            if not isinstance(model_type, str) or not model_type:
+                raise ModelSourceError("HF config.json requires model_type")
+            architectures = data.get("architectures")
+            if (not isinstance(architectures, list) or not architectures
+                    or any(not isinstance(name, str) or not name.isidentifier() for name in architectures)):
+                raise ModelSourceError("HF config.json requires a nonempty architectures list of class names")
+            config = AutoConfig.for_model(model_type, **data)
+            candidates = [getattr(module, name, None) for name in architectures]
+            factory = next((candidate for candidate in candidates
+                            if isinstance(candidate, type) and issubclass(candidate, nn.Module)), None)
+            if factory is None:
+                raise ModelSourceError(f"{module.__name__} must define an nn.Module from architectures={architectures}")
             with torch.device("meta"):
-                model = model_factory(config)
+                model = factory(config)
         if not isinstance(model, nn.Module):
-            raise ModelSourceError(f"{self.package}.model.Model(config) must return an nn.Module")
+            name = getattr(factory, "__name__", "model factory")
+            raise ModelSourceError(f"{self.package}.model.{name}(config) must return an nn.Module")
         for kind, tensors in (("parameter", model.named_parameters()), ("buffer", model.named_buffers())):
             for name, tensor in tensors:
                 if not tensor.is_meta:
@@ -104,22 +117,13 @@ class ModelSource:
     def apply_overrides(self, base: Mapping[str, object], patch: Mapping[str, object]) -> dict[str, Any]:
         """Resolve effective JSON before worker transport, without constructing a model.
 
-        The optional config hook owns nested semantics. Without it, a patch key
-        replaces the entire top-level value, including any nested subtree.
-        Both inputs are private JSON copies; build_meta receives the result.
+        Nested mappings merge recursively; other values replace the base value.
+        Both inputs are private JSON copies; no author code is imported here.
         """
         if not isinstance(base, Mapping) or not isinstance(patch, Mapping):
             raise ModelSourceError("Model configuration overrides require JSON mappings")
         base_data, patch_data = _json_config(dict(base)), _json_config(dict(patch))
-        module = self._module("config")
-        hook: object = getattr(module, "apply_overrides", None)
-        if hook is None:
-            result = {**base_data, **patch_data}
-        elif callable(hook):
-            result = hook(base_data, patch_data)
-        else:
-            raise ModelSourceError(f"{module.__name__}.apply_overrides must be callable when provided")
-        return _json_config(result)
+        return _merge_config(base_data, patch_data)
 
     def weight_module(self) -> ModuleType:
         """Resolve weight.py without imposing a checkpoint-loading API here."""
@@ -147,11 +151,13 @@ class ModelSource:
         return cast("AuxiliaryLoss | None", helper)
 
 
-def _callable(module: ModuleType, name: str) -> Callable[[object], object]:
-    value: object = getattr(module, name, None)
-    if not callable(value):
-        raise ModelSourceError(f"{module.__name__} must define callable {name}()")
-    return value
+def _merge_config(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """Apply explicit nested HF config overrides without discarding sibling fields."""
+    result = dict(base)
+    for key, value in patch.items():
+        previous = result.get(key)
+        result[key] = _merge_config(previous, value) if isinstance(previous, dict) and isinstance(value, dict) else value
+    return result
 
 
 def _package_name(value: object) -> str:

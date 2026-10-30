@@ -43,8 +43,8 @@ def authored_identity(source: ModelSource, raw_config: Mapping[str, Any], captur
     """
     files = {}
     roles = []
-    for role in ("config", "model", "weight"):
-        module = source.weight_module() if role == "weight" else source._module(role)
+    for role in ("model", "weight"):
+        module = source._module(role)
         roles.append(module)
         filename = getattr(module, "__file__", None)
         if filename is None or not Path(filename).is_file():

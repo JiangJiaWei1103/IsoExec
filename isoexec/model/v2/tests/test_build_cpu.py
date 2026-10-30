@@ -23,10 +23,6 @@ def test_public_source_build_loads_authored_module_and_preserves_gradients(tmp_p
                                                                         monkeypatch: pytest.MonkeyPatch):
     package = tmp_path / "public_v2_model"
     package.mkdir()
-    (package / "config.py").write_text(
-        "from types import SimpleNamespace\n"
-        "def build_config(raw): return SimpleNamespace(**raw)\n"
-    )
     (package / "model.py").write_text(
         "from torch import nn\n"
         "import isoexec.nn as inn\n"
@@ -57,7 +53,7 @@ def test_public_source_build_loads_authored_module_and_preserves_gradients(tmp_p
     monkeypatch.syspath_prepend(str(tmp_path))
     importlib.invalidate_caches()
     source = ModelSource(package.name)
-    raw = {"hidden": 16, "vocab": 32}
+    raw = {"model_type": "llama", "architectures": ["Model"], "hidden": 16, "vocab": 32}
     logical = source.build_meta(raw)
     generator = torch.Generator().manual_seed(103)
     checkpoint = tmp_path / "model.safetensors"

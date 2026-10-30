@@ -94,7 +94,7 @@ def prepare_checkpoints(trainer: Any) -> None:
 
     The cache/snapshot path must be mounted at the same path on every worker.
     Workers receive immutable local paths and one resolved source-config record
-    inside the existing JSON mapping; they never rerun author override hooks.
+    inside the existing JSON mapping; they never repeat configuration merging.
     ``revision`` selects the policy Hub artifact. A reference using that same
     repository shares its pin; other reference artifacts are independently pinned.
     """
@@ -198,7 +198,7 @@ def prepare_checkpoints(trainer: Any) -> None:
         source = ModelSource.from_dict(selected.get("source"))
         effective = {directory: source.apply_overrides(raw, selected.get("raw_config", {})) for directory, raw in base.items()}
     json.dumps(effective, allow_nan=False)
-    # Publish no partial paths/configs when a resolver or author hook fails.
+    # Publish no partial paths/configs when resolution or JSON validation fails.
     for name, path in paths.items():
         getattr(trainer, name).model.path = path
     trainer._isoexec_checkpoint_artifacts = records
@@ -219,7 +219,7 @@ def configuration_path(checkpoint: str) -> str:
 
 
 def source_config(trainer: Any, checkpoint: str) -> tuple[ModelSource, dict[str, Any]] | None:
-    """Read a private copy of driver-resolved JSON; never import the config hook."""
+    """Read a private copy of driver-resolved JSON without importing author code."""
     selected = _selection(trainer)
     if selected is None:
         return None

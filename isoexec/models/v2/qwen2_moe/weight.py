@@ -2,10 +2,10 @@
 
 from isoexec.model.v2.weights import WeightMap
 
-from .model import Model
+from .model import Qwen2MoeForCausalLM
 
 
-def weight_map(model: Model) -> WeightMap:
+def weight_map(model: Qwen2MoeForCausalLM) -> WeightMap:
     mapping = {"embed.weight": "model.embed_tokens.weight", "norm.weight": "model.norm.weight",
                "head.weight": "lm_head.weight"}
     for index in range(model.config.num_hidden_layers):

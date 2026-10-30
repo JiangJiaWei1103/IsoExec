@@ -12,6 +12,7 @@ dependencies = ["torch>=2.11", "triton>=3.6", "safetensors>=0.6.2", "numpy", "pa
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff", "build"]
+model-v2 = ["transformers>=5.16.1,<6"]
 
 [project.entry-points."vllm.general_plugins"]
 isoexec = "isoexec.runtimes.vllm.vllm_plugin:register"
