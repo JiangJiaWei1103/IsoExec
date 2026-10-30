@@ -30,7 +30,7 @@ SOURCE = ModelSource("isoexec.models.v2.qwen2_moe")
 
 
 def configuration(*, tiny=True):
-    raw = json.loads((Path(__file__).parent / "fixtures/config.json").read_text())
+    raw = json.loads((Path(__file__).parent / "fixtures/qwen1_5_moe_a2_7b.json").read_text())
     if tiny:
         raw.update(hidden_size=16, vocab_size=32, num_hidden_layers=2, num_attention_heads=2,
                    num_key_value_heads=1, moe_intermediate_size=8, shared_expert_intermediate_size=16,
@@ -99,7 +99,7 @@ def test_native_preinstance_queries_capture_the_implicit_sequence_input():
 def test_public_eager_checks_and_independent_engine_forward(tmp_path):
     from isoexec import api
     from isoexec.model.v2.build import EagerV2Model
-    from isoexec.models.v2.qwen1_5_moe_a2_7b.tests.test_two_steps_gpu import inference_model
+    from isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_two_steps_gpu import inference_model
 
     _, _, checkpoint = checkpoint_fixture(tmp_path)
     raw = configuration()

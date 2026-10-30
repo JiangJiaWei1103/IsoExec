@@ -7,10 +7,10 @@ from .model_folder import configuration_path, placement_policy, prepare_checkpoi
 
 def preserve_weights_on_sleep(cfg):
     """MLA needs level-1 sleep to retain its absorbed projection state."""
-    if not cfg.trainer.enable_isoexec:
+    if not cfg.enable_isoexec:
         return False
-    prepare_checkpoints(cfg.trainer)
-    selected = source_config(cfg.trainer, cfg.trainer.policy.model.path)
+    prepare_checkpoints(cfg)
+    selected = source_config(cfg.isoexec_model, cfg.trainer, cfg.trainer.policy.model.path)
     if selected is not None:
         from isoexec.runtimes.vllm.preinstance import preinstance_facts
 
@@ -25,7 +25,7 @@ def preserve_weights_on_sleep(cfg):
 
 def resolve(cfg):
     trainer, engine = cfg.trainer, cfg.generator.inference_engine
-    if not trainer.enable_isoexec:
+    if not cfg.enable_isoexec:
         return None
     # Check dependency compatibility before workers start.
     rows = dependencies.check(host="skyrl")
@@ -55,11 +55,11 @@ def resolve(cfg):
     }
     for name, (actual, expected) in checks.items():
         if actual != expected:
-            raise ValueError(f"trainer.enable_isoexec=true requires {name}={expected!r}, got {actual!r}")
+            raise ValueError(f"enable_isoexec=true requires {name}={expected!r}, got {actual!r}")
     full_distribution = getattr(trainer, "rollout_logprob_comparison", "action") == "full"
     if full_distribution and not trainer.recompute_old_logprobs_per_minibatch:
         raise ValueError(
-            "trainer.enable_isoexec=true with full comparison requires "
+            "enable_isoexec=true with full comparison requires "
             "trainer.recompute_old_logprobs_per_minibatch=true so the driver's exact call plan matches native prescore"
         )
     # IsoExec owns engine expert dispatch across DP and TP groups.
@@ -70,7 +70,7 @@ def resolve(cfg):
         engine.data_parallel_size <= 1 or engine_ep != engine.data_parallel_size * engine.tensor_parallel_size
     ):
         raise ValueError(
-            "trainer.enable_isoexec=true hosts engine expert parallelism only across the engine's data-parallel "
+            "enable_isoexec=true hosts engine expert parallelism only across the engine's data-parallel "
             f"ranks: generator.inference_engine.expert_parallel_size must be 1 or data_parallel_size x "
             f"tensor_parallel_size with data_parallel_size > 1, got expert_parallel_size={engine_ep}, "
             f"data_parallel_size={engine.data_parallel_size}, tensor_parallel_size={engine.tensor_parallel_size}"
@@ -83,7 +83,7 @@ def resolve(cfg):
     cp = trainer.policy.megatron_config.context_parallel_size
     if cp not in (1, 2) or isinstance(cp, bool):
         raise ValueError(
-            f"trainer.enable_isoexec=true requires trainer.policy.megatron_config.context_parallel_size in (1, 2), got {cp!r}"
+            f"enable_isoexec=true requires trainer.policy.megatron_config.context_parallel_size in (1, 2), got {cp!r}"
         )
     pp = trainer.policy.megatron_config.pipeline_model_parallel_size
     if not isinstance(pp, int) or isinstance(pp, bool) or pp < 1:
@@ -91,17 +91,17 @@ def resolve(cfg):
             f"trainer.policy.megatron_config.pipeline_model_parallel_size must be a positive integer, got {pp!r}"
         )
     if engine.fp8_weight_sync_mode is not None:
-        raise ValueError("trainer.enable_isoexec=true does not support generator.inference_engine.fp8_weight_sync_mode")
+        raise ValueError("enable_isoexec=true does not support generator.inference_engine.fp8_weight_sync_mode")
     if engine.weight_sync_backend not in ("auto", "cuda_ipc", "nccl", "broadcast"):
         raise ValueError(
-            f"trainer.enable_isoexec=true does not support generator.inference_engine.weight_sync_backend={engine.weight_sync_backend!r}"
+            f"enable_isoexec=true does not support generator.inference_engine.weight_sync_backend={engine.weight_sync_backend!r}"
         )
     if engine.model_dtype not in ("auto", "bfloat16", "bf16"):
         raise ValueError("generator.inference_engine.model_dtype must be bfloat16 for IsoExec")
     if engine.engine_init_kwargs.get("logprobs_mode", "raw_logprobs") != "raw_logprobs":
         raise ValueError("generator.inference_engine.engine_init_kwargs.logprobs_mode must be raw_logprobs for IsoExec")
-    prepare_checkpoints(trainer)
-    selected = source_config(trainer, trainer.policy.model.path)
+    prepare_checkpoints(cfg)
+    selected = source_config(cfg.isoexec_model, trainer, trainer.policy.model.path)
     trainer_capture_max_tokens = 0
     if selected is not None:
         from .trainer_profile import v2_trainer_capture_bound
@@ -201,7 +201,7 @@ def engine_args(cfg, args):
         os.environ["ISOEXEC_ENGINE_DENSE_DP"] = "1"
     apply_vllm_isoexec_env()
     neutralize_vllm_nccl_channel_pin()
-    selected = source_config(cfg.trainer, cfg.trainer.policy.model.path)
+    selected = source_config(cfg.isoexec_model, cfg.trainer, cfg.trainer.policy.model.path)
     if selected is None:
         from dataclasses import asdict
         from isoexec.models import config_for
@@ -218,7 +218,7 @@ def engine_args(cfg, args):
     else:
         source, raw = selected
         checkpoint = cfg.trainer.policy.model.path
-        artifact = getattr(cfg.trainer, "_isoexec_checkpoint_artifacts", {}).get("policy")
+        artifact = getattr(cfg, "_isoexec_checkpoint_artifacts", {}).get("policy")
         origin = artifact["repo_id"] if artifact is not None else original_checkpoint
         if args.model not in (original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
             raise ValueError("V2 engine model must use the resolved policy checkpoint artifact")
@@ -229,7 +229,7 @@ def engine_args(cfg, args):
         args.tokenizer = configuration_path(checkpoint)
         if artifact is not None:
             args.revision = args.tokenizer_revision = args.code_revision = artifact["revision"]
-        policy = {"leaves": 8, "leaf_dtype": "bf16", **placement_policy(cfg.trainer, "inference")}
+        policy = {"leaves": 8, "leaf_dtype": "bf16", **placement_policy(cfg.isoexec_model, "inference")}
         additional = dict(getattr(args, "additional_config", None) or {})
         settings = dict(additional.get("isoexec") or {})
         settings.update(placement_policy=policy, engine_ep=options.engine_ep)

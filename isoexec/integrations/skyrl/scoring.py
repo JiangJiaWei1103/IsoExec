@@ -123,9 +123,9 @@ def bind(wrapper, model_config):
 
     stage = _find_isoexec_stage(wrapper.actor_module)
     if stage is None:
-        raise RuntimeError("trainer.enable_isoexec=true but no IsoExec Megatron stage was built")
+        raise RuntimeError("enable_isoexec=true but no IsoExec Megatron stage was built")
     if not wrapper.remove_microbatch_padding:
-        raise ValueError("trainer.enable_isoexec requires trainer.remove_microbatch_padding=true")
+        raise ValueError("enable_isoexec requires trainer.remove_microbatch_padding=true")
     wrapper._packed_logprobs = partial(packed_logprobs, stage)
     wrapper._forward_kwargs = {"fp32_output": False}
     wrapper._scale_logits = scale_logits

@@ -16,7 +16,10 @@ from isoexec.model.v2.partition import partition
 from isoexec.model.v2.prepare import materialize_stage
 from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.tests.test_source_cpu import author_package  # noqa: F401
-from isoexec.models.v2.qwen1_5_moe_a2_7b.tests.test_package_cpu import checkpoint_fixture, configuration
+from isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu import (
+    checkpoint_fixture,
+    configuration,
+)
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.megatron import v2
 from isoexec.runtimes.megatron.checkpoint import HostTopology
@@ -110,7 +113,9 @@ def test_actual_qwen_aux_loss_padding_gradients_and_two_updates(framework, tmp_p
 def test_aux_loss_balances_each_layer(framework, tmp_path, monkeypatch,
                                      probabilities, top_k, expected_loss, expected_gradients):
     raw = {**configuration(), "num_experts": len(probabilities[0]), "num_experts_per_tok": top_k}
-    monkeypatch.setattr("isoexec.models.v2.qwen1_5_moe_a2_7b.tests.test_package_cpu.configuration", lambda: raw)
+    monkeypatch.setattr(
+        "isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu.configuration", lambda: raw
+    )
     host, _ = _hosts(tmp_path, monkeypatch)
     helper = bind(host, SOURCE, raw, _settings(1.0))
     assert helper is not None
@@ -146,7 +151,9 @@ def test_aux_loss_matches_masked_probability_formula(framework, tmp_path, monkey
 
 def test_microbatch_grouping_defines_the_objective(framework, tmp_path, monkeypatch):
     raw = {**configuration(), "num_experts": 2, "num_experts_per_tok": 1}
-    monkeypatch.setattr("isoexec.models.v2.qwen1_5_moe_a2_7b.tests.test_package_cpu.configuration", lambda: raw)
+    monkeypatch.setattr(
+        "isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu.configuration", lambda: raw
+    )
     host, _ = _hosts(tmp_path, monkeypatch)
     helper = bind(host, SOURCE, raw, _settings(1.0))
     assert helper is not None

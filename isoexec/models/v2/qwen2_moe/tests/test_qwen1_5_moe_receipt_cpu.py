@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from isoexec.models.v2.qwen1_5_moe_a2_7b.tests.test_two_steps_gpu import verify_receipt
+from isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_two_steps_gpu import verify_receipt
 
 
 def complete_receipt():

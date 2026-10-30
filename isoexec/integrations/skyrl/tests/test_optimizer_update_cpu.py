@@ -40,6 +40,7 @@ def framework(request):
                     unavailable_runtime.setitem(sys.modules, "triton", None)
                     importlib.import_module("torch._dynamo")
                     importlib.import_module("torch._inductor.codecache")
+        pytest.importorskip("triton.runtime")
         pytest.importorskip("megatron.core")
         importlib.import_module("megatron.core.extensions.transformer_engine")
         importlib.import_module("megatron.core.models.gpt")
@@ -85,7 +86,7 @@ def test_real_worker_preserves_nonisoexec_and_v1_paths(framework, monkeypatch, e
     worker_module, integration = framework
     events = []
     worker = SimpleNamespace(
-        cfg=SimpleNamespace(enable_isoexec=enabled), optimizer=object(), scheduler=object(),
+        cfg=SimpleNamespace(), enable_isoexec=enabled, isoexec_model=None, optimizer=object(), scheduler=object(),
         model=SimpleNamespace(run_pending_grad_sync=lambda: events.append("finalize")),
         strategy=SimpleNamespace(optimizer_step=lambda *args, **kwargs: events.append("native_step")),
         actor_module=[SimpleNamespace(zero_grad_buffer=lambda: events.append("clear"))],
@@ -184,7 +185,7 @@ def test_real_worker_uses_real_v2_owner_before_writes(framework, monkeypatch, tm
             raise ShardError("blocked owner")
         monkeypatch.setattr(host, "require_execution_ready", refuse)
     worker = SimpleNamespace(
-        cfg=SimpleNamespace(enable_isoexec=True), optimizer=optimizer, scheduler=object(),
+        cfg=SimpleNamespace(), enable_isoexec=True, isoexec_model=None, optimizer=optimizer, scheduler=object(),
         model=SimpleNamespace(run_pending_grad_sync=lambda: events.append("finalize")),
         strategy=SimpleNamespace(optimizer_step=native_step),
         actor_module=[SimpleNamespace(module=host, zero_grad_buffer=lambda: events.append("clear"))],

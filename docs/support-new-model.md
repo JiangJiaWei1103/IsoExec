@@ -12,16 +12,13 @@ isoexec/models/v2/
   qwen3_5/                 # architecture package
     model.py
     weight.py
-  qwen3_5_0_8b/config.json # checkpoint config
-  qwen3_5_9b/config.json
   qwen2_moe/
     model.py
     weight.py
-  qwen1_5_moe_a2_7b/config.json
 ```
 
-- Implementation package: named by architecture (`qwen3_5`, `qwen2_moe`).
-- Config directory: named by checkpoint (`qwen3_5_0_8b`, …); holds `config.json`.
+- Architecture package: named by architecture (`qwen3_5`, `qwen2_moe`); owns `model.py` and `weight.py`.
+- Runtime config and weights: read from the selected local/private directory or pinned Hugging Face snapshot.
 
 ## `config.json`
 

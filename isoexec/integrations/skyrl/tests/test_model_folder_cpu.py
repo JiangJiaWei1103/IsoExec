@@ -27,7 +27,6 @@ def config():
         model=NS(path="tiny", lora=NS(rank=0), fake_int4_qat=NS(enabled=False)),
     )
     trainer = NS(
-        enable_isoexec=True,
         algorithm=NS(temperature=1.0),
         strategy="megatron",
         bf16=True,
@@ -52,7 +51,8 @@ def config():
         max_num_batched_tokens=4096,
         model_dtype="bfloat16",
     )
-    return NS(trainer=trainer, generator=NS(inference_engine=engine, sampling_params=NS(temperature=1.0)))
+    return NS(enable_isoexec=True, isoexec_model=None, trainer=trainer,
+              generator=NS(inference_engine=engine, sampling_params=NS(temperature=1.0)))
 
 
 def _checkpoint(tmp_path, raw=TINY_MOE_HF):
@@ -77,10 +77,10 @@ def test_it_is_the_component_half_of_the_routing_the_carrier_config_already_uses
 
 def test_the_resolved_deployment_record_carries_no_folder(monkeypatch, tmp_path):
     """Model routing belongs to the checkpoint, not deployment options."""
-    from types import SimpleNamespace
-
-    monkeypatch.setattr("isoexec.models.config_for", lambda path: SimpleNamespace(layers=[]))
-    options = resolve(config())
+    monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **_kwargs: [])
+    cfg = config()
+    cfg.trainer.policy.model.path = _checkpoint(tmp_path)
+    options = resolve(cfg)
     assert options is not None
     assert not hasattr(options, "component_model")
 

@@ -51,16 +51,16 @@ def config_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
 def test_real_skyrl_cli_accepts_source_and_separate_placement_policy():
     SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
     cfg = SkyRLTrainConfig.from_cli_overrides([
-        "trainer.isoexec_model.source.api_version=2",
-        "trainer.isoexec_model.source.package=isoexec.models.v2.qwen3_5",
-        "trainer.isoexec_model.trainer_placement.leaves=16",
-        "trainer.isoexec_model.inference_placement.leaves=8",
+        "isoexec_model.source.api_version=2",
+        "isoexec_model.source.package=isoexec.models.v2.qwen3_5",
+        "isoexec_model.trainer_placement.leaves=16",
+        "isoexec_model.inference_placement.leaves=8",
         "trainer.policy.megatron_config.pipeline_model_parallel_size=2",
         "generator.inference_engine.pipeline_parallel_size=4",
     ])
-    assert cfg.trainer.isoexec_model["source"]["api_version"] == 2
-    assert model_folder.placement_policy(cfg.trainer, "trainer") == {"leaves": 16}
-    assert model_folder.placement_policy(cfg.trainer, "inference") == {"leaves": 8}
+    assert cfg.isoexec_model["source"]["api_version"] == 2
+    assert model_folder.placement_policy(cfg.isoexec_model, 'trainer') == {"leaves": 16}
+    assert model_folder.placement_policy(cfg.isoexec_model, 'inference') == {"leaves": 8}
     assert cfg.trainer.policy.megatron_config.pipeline_model_parallel_size == 2
     assert cfg.generator.inference_engine.pipeline_parallel_size == 4
 
@@ -70,29 +70,34 @@ def test_source_config_resolves_local_or_hf_config_without_family_routing(tmp_pa
     raw = {"custom_author_field": 3, "nested": {"left": 1, "right": 2}}
     (tmp_path / "config.json").write_text(json.dumps(raw))
     _artifact_weights(tmp_path)
-    trainer = SimpleNamespace(isoexec_model={
-        "source": {"api_version": 2, "package": config_package.name},
-        "raw_config": {"custom_author_field": 7, "nested": {"right": 3}},
-        "trainer_placement": {"leaves": 16},
-        "inference_placement": {"leaves": 8, "leaf_dtype": "bf16"},
-    }, policy=SimpleNamespace(model=SimpleNamespace(path=str(tmp_path))), algorithm=SimpleNamespace())
+    trainer = SimpleNamespace(
+        isoexec_model={
+            "source": {"api_version": 2, "package": config_package.name},
+            "raw_config": {"custom_author_field": 7, "nested": {"right": 3}},
+            "trainer_placement": {"leaves": 16},
+            "inference_placement": {"leaves": 8, "leaf_dtype": "bf16"},
+        },
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path=str(tmp_path))), algorithm=SimpleNamespace()
+        ),
+    )
     model_folder.prepare_checkpoints(trainer)
-    local = model_folder.source_config(trainer, str(tmp_path))
+    local = model_folder.source_config(trainer.isoexec_model, trainer.trainer, str(tmp_path))
     assert local is not None and local[0].package == config_package.name
     assert local[1] == {"custom_author_field": 7, "nested": {"left": 1, "right": 3}}
     weight_file = tmp_path / "model.safetensors"
     _artifact_weights(tmp_path)
-    trainer.policy.model.path = str(weight_file)
+    trainer.trainer.policy.model.path = str(weight_file)
     model_folder.prepare_checkpoints(trainer)
-    assert model_folder.source_config(trainer, str(weight_file)) == local
+    assert model_folder.source_config(trainer.isoexec_model, trainer.trainer, str(weight_file)) == local
     assert model_folder.configuration_path(str(weight_file)) == str(tmp_path)
     with pytest.raises(ValueError, match="resolved once by the driver"):
-        model_folder.source_config(trainer, "custom-author/checkpoint")
-    assert model_folder.placement_policy(trainer, "trainer") == {"leaves": 16}
-    assert model_folder.placement_policy(trainer, "inference") == {"leaves": 8, "leaf_dtype": "bf16"}
+        model_folder.source_config(trainer.isoexec_model, trainer.trainer, 'custom-author/checkpoint')
+    assert model_folder.placement_policy(trainer.isoexec_model, 'trainer') == {"leaves": 16}
+    assert model_folder.placement_policy(trainer.isoexec_model, 'inference') == {"leaves": 8, "leaf_dtype": "bf16"}
     trainer.isoexec_model["inference_placement"]["typo"] = 2
     with pytest.raises(ValueError, match="only leaves and leaf_dtype"):
-        model_folder.placement_policy(trainer, "inference")
+        model_folder.placement_policy(trainer.isoexec_model, 'inference')
 
 
 def test_hf_artifacts_resolve_one_commit_for_enabled_roles_and_never_requery_workers(tmp_path: Path,
@@ -118,22 +123,25 @@ def test_hf_artifacts_resolve_one_commit_for_enabled_roles_and_never_requery_wor
         return str(snapshot)
     monkeypatch.setattr("huggingface_hub.HfApi", API)
     monkeypatch.setattr("huggingface_hub.snapshot_download", download)
-    trainer = SimpleNamespace(isoexec_model={"source": {"api_version": 2, "package": config_package.name},
-                                             "revision": "moving-branch"},
-                              policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
-                              ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
-                              algorithm=SimpleNamespace(use_kl_loss=True))
+    trainer = SimpleNamespace(
+        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "moving-branch"},
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
+            ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
+            algorithm=SimpleNamespace(use_kl_loss=True),
+        ),
+    )
     model_folder.prepare_checkpoints(trainer)
     model_folder.prepare_checkpoints(trainer)
     assert len(calls) == 2 and calls[0] == ("info", {"repo_id": "author/repo", "revision": "moving-branch"})
-    assert trainer.policy.model.path == trainer.ref.model.path == str(snapshot)
-    captured = model_folder.source_config(trainer, trainer.policy.model.path)
+    assert trainer.trainer.policy.model.path == trainer.trainer.ref.model.path == str(snapshot)
+    captured = model_folder.source_config(trainer.isoexec_model, trainer.trainer, trainer.trainer.policy.model.path)
     assert captured is not None and captured[1]["commit_marker"] == "A"
-    assert resolve_checkpoint(trainer.policy.model.path) == snapshot
+    assert resolve_checkpoint(trainer.trainer.policy.model.path) == snapshot
     assert load_file(str(snapshot / "model.safetensors"))["weight"].item() == 1
     assert len(calls) == 2
     with pytest.raises(FileNotFoundError, match="does not exist"):
-        model_folder.source_config(trainer, str(tmp_path / "unmounted-snapshot"))
+        model_folder.source_config(trainer.isoexec_model, trainer.trainer, str(tmp_path / 'unmounted-snapshot'))
 
 
 def test_later_same_repository_reference_inherits_pin_and_conflicting_authorities_refuse(
@@ -155,24 +163,28 @@ def test_later_same_repository_reference_inherits_pin_and_conflicting_authoritie
         return str(snapshots[kwargs['revision']])
     monkeypatch.setattr('huggingface_hub.HfApi', lambda: SimpleNamespace(model_info=info))
     monkeypatch.setattr('huggingface_hub.snapshot_download', download)
-    trainer = SimpleNamespace(isoexec_model={'source': {'api_version': 2, 'package': config_package.name}, 'revision': 'main'},
-                              policy=SimpleNamespace(model=SimpleNamespace(path='author/repo')),
-                              ref=SimpleNamespace(model=SimpleNamespace(path='author/repo')),
-                              algorithm=SimpleNamespace(use_kl_loss=False))
+    trainer = SimpleNamespace(
+        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "main"},
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
+            ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
+            algorithm=SimpleNamespace(use_kl_loss=False),
+        ),
+    )
     model_folder.prepare_checkpoints(trainer)
-    trainer.algorithm.use_kl_loss = True
+    trainer.trainer.algorithm.use_kl_loss = True
     model_folder.prepare_checkpoints(trainer)
     assert len(calls) == 2  # Mutable main would now report B; it must not be queried again.
-    assert trainer.policy.model.path == trainer.ref.model.path == str(snapshots['a' * 40])
+    assert trainer.trainer.policy.model.path == trainer.trainer.ref.model.path == str(snapshots['a' * 40])
     records = trainer.isoexec_model['_resolved_source_config']['artifacts']
     assert records['ref']['revision'] == records['policy']['revision'] == 'a' * 40
     records['ref']['revision'], records['ref']['path'] = 'b' * 40, str(snapshots['b' * 40])
-    trainer.ref.model.path = records['ref']['path']
+    trainer.trainer.ref.model.path = records['ref']['path']
     before = deepcopy(trainer.isoexec_model)
-    paths = trainer.policy.model.path, trainer.ref.model.path
+    paths = trainer.trainer.policy.model.path, trainer.trainer.ref.model.path
     with pytest.raises(ValueError, match='disagree on the commit'):
         model_folder.prepare_checkpoints(trainer)
-    assert trainer.isoexec_model == before and (trainer.policy.model.path, trainer.ref.model.path) == paths
+    assert trainer.isoexec_model == before and (trainer.trainer.policy.model.path, trainer.trainer.ref.model.path) == paths
     assert len(calls) == 2
 
 
@@ -196,34 +208,38 @@ def test_inactive_reference_provenance_survives_revision_change_and_json_without
         return str(snapshots[kwargs['revision'][0]])
     monkeypatch.setattr('huggingface_hub.HfApi', lambda: SimpleNamespace(model_info=info))
     monkeypatch.setattr('huggingface_hub.snapshot_download', download)
-    trainer = SimpleNamespace(isoexec_model={'source': {'api_version': 2, 'package': config_package.name}, 'revision': 'A'},
-                              policy=SimpleNamespace(model=SimpleNamespace(path='author/repo')),
-                              ref=SimpleNamespace(model=SimpleNamespace(path='author/repo')),
-                              algorithm=SimpleNamespace(use_kl_loss=True))
+    trainer = SimpleNamespace(
+        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "A"},
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
+            ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
+            algorithm=SimpleNamespace(use_kl_loss=True),
+        ),
+    )
     model_folder.prepare_checkpoints(trainer)
-    assert trainer.policy.model.path == trainer.ref.model.path == str(snapshots['a'])
-    trainer.algorithm.use_kl_loss = False
+    assert trainer.trainer.policy.model.path == trainer.trainer.ref.model.path == str(snapshots['a'])
+    trainer.trainer.algorithm.use_kl_loss = False
     model_folder.prepare_checkpoints(trainer)
     trainer.isoexec_model = json.loads(json.dumps(trainer.isoexec_model))
     delattr(trainer, '_isoexec_checkpoint_artifacts')  # The JSON record is the transport authority.
     trainer.isoexec_model['revision'] = 'B'
     model_folder.prepare_checkpoints(trainer)
-    assert trainer.policy.model.path == str(snapshots['b']) and trainer.ref.model.path == str(snapshots['a'])
+    assert trainer.trainer.policy.model.path == str(snapshots['b']) and trainer.trainer.ref.model.path == str(snapshots['a'])
     retained = trainer.isoexec_model['_resolved_source_config']['artifacts']['ref']
     assert retained['repo_id'] == 'author/repo' and retained['requested_revision'] == 'A'
     # An inactive artifact may disappear. Preparation/worker config must never
     # open it, nor use it as an active repository/revision resolution seed.
     (snapshots['a'] / 'model.safetensors').unlink()
     model_folder.prepare_checkpoints(trainer)
-    configured = model_folder.source_config(trainer, trainer.policy.model.path)
+    configured = model_folder.source_config(trainer.isoexec_model, trainer.trainer, trainer.trainer.policy.model.path)
     assert configured is not None and configured[1]['commit_marker'] == 'b'
     trainer.isoexec_model = json.loads(json.dumps(trainer.isoexec_model))
     if replace_reference:
-        trainer.ref.model.path = str(snapshots['c'])
-    trainer.algorithm.use_kl_loss = True
+        trainer.trainer.ref.model.path = str(snapshots['c'])
+    trainer.trainer.algorithm.use_kl_loss = True
     model_folder.prepare_checkpoints(trainer)
     expected = snapshots['c' if replace_reference else 'b']
-    assert trainer.ref.model.path == str(expected)
+    assert trainer.trainer.ref.model.path == str(expected)
     records = trainer.isoexec_model['_resolved_source_config']['artifacts']
     if replace_reference:
         assert 'ref' not in records  # User's new independent local selection owns its provenance.
@@ -251,12 +267,16 @@ def test_reference_reactivation_follows_current_policy_after_revision_round_trip
         return SimpleNamespace(sha=commits[kwargs['revision']] * 40)
     monkeypatch.setattr('huggingface_hub.HfApi', lambda: SimpleNamespace(model_info=info))
     monkeypatch.setattr('huggingface_hub.snapshot_download', lambda **kwargs: str(snapshots[kwargs['revision'][0]]))
-    trainer = SimpleNamespace(isoexec_model={'source': {'api_version': 2, 'package': config_package.name}, 'revision': 'A'},
-                              policy=SimpleNamespace(model=SimpleNamespace(path='author/repo')),
-                              ref=SimpleNamespace(model=SimpleNamespace(path='author/repo')),
-                              algorithm=SimpleNamespace(use_kl_loss=True))
+    trainer = SimpleNamespace(
+        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "A"},
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
+            ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
+            algorithm=SimpleNamespace(use_kl_loss=True),
+        ),
+    )
     model_folder.prepare_checkpoints(trainer)
-    trainer.algorithm.use_kl_loss = False
+    trainer.trainer.algorithm.use_kl_loss = False
     model_folder.prepare_checkpoints(trainer)
     trainer.isoexec_model['revision'] = 'B'
     model_folder.prepare_checkpoints(trainer)
@@ -266,10 +286,10 @@ def test_reference_reactivation_follows_current_policy_after_revision_round_trip
     historical = trainer.isoexec_model['_resolved_source_config']['artifacts']['ref']
     assert historical['revision'] == 'a' * 40
     trainer.isoexec_model = json.loads(json.dumps(trainer.isoexec_model))
-    trainer.algorithm.use_kl_loss = True
+    trainer.trainer.algorithm.use_kl_loss = True
     model_folder.prepare_checkpoints(trainer)
     current = snapshots[commits['A']]
-    assert trainer.policy.model.path == trainer.ref.model.path == str(current)
+    assert trainer.trainer.policy.model.path == trainer.trainer.ref.model.path == str(current)
     records = trainer.isoexec_model['_resolved_source_config']['artifacts']
     assert records['policy'] == records['ref']
     assert len(calls) == 3  # Reactivation reuses the active pin; no fourth mutable lookup.
@@ -291,17 +311,20 @@ def test_exact_symlink_weight_keeps_selected_metadata_root_and_real_bytes(
     selected = metadata / 'model.safetensors'
     selected.symlink_to(blob)
     assert selected.resolve() == blob and resolve_checkpoint(selected) == selected
-    trainer = SimpleNamespace(isoexec_model={'source': {'api_version': 2, 'package': config_package.name}},
-                              policy=SimpleNamespace(model=SimpleNamespace(path=str(selected))),
-                              algorithm=SimpleNamespace())
+    trainer = SimpleNamespace(
+        isoexec_model={"source": {"api_version": 2, "package": config_package.name}},
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path=str(selected))), algorithm=SimpleNamespace()
+        ),
+    )
     model_folder.prepare_checkpoints(trainer)
-    assert trainer.policy.model.path == str(selected)
+    assert trainer.trainer.policy.model.path == str(selected)
     assert model_folder.configuration_path(str(selected)) == str(metadata)
-    configured = model_folder.source_config(trainer, str(selected))
+    configured = model_folder.source_config(trainer.isoexec_model, trainer.trainer, str(selected))
     assert configured is not None and configured[1]['commit_marker'] == 'selected'
     worker = deepcopy(trainer)
     worker.isoexec_model = json.loads(json.dumps(trainer.isoexec_model))
-    assert model_folder.source_config(worker, str(selected)) == configured
+    assert model_folder.source_config(worker.isoexec_model, worker.trainer, str(selected)) == configured
     receipt = load_checkpoint(model, specs, bindings, mapping, selected)
     assert receipt.source == str(selected) and set(receipt.loaded) == {binding.canonical_name for binding in bindings}
     centered = weights['tokens'].float() - weights['tokens'].float().mean(dim=0)
@@ -329,36 +352,46 @@ def test_changed_policy_revision_preserves_hub_origin_across_json_and_publishes_
         return str(snapshots[kwargs["revision"]])
     monkeypatch.setattr("huggingface_hub.HfApi", lambda: SimpleNamespace(model_info=info))
     monkeypatch.setattr("huggingface_hub.snapshot_download", download)
-    trainer = SimpleNamespace(isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "A"},
-                              policy=SimpleNamespace(model=SimpleNamespace(path="author/policy")),
-                              ref=SimpleNamespace(model=SimpleNamespace(path="author/policy" if shared_ref else "author/reference")),
-                              algorithm=SimpleNamespace(use_kl_loss=True))
+    trainer = SimpleNamespace(
+        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "A"},
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path="author/policy")),
+            ref=SimpleNamespace(
+                model=SimpleNamespace(path="author/policy" if shared_ref else "author/reference")
+            ),
+            algorithm=SimpleNamespace(use_kl_loss=True),
+        ),
+    )
     model_folder.prepare_checkpoints(trainer)
     original_calls = len(calls)
     # The driver-origin record must survive the actual JSON boundary rather
     # than depending on an unregistered attribute of the old Python object.
-    copied = SimpleNamespace(isoexec_model=json.loads(json.dumps(trainer.isoexec_model)),
-                             policy=SimpleNamespace(model=SimpleNamespace(path=trainer.policy.model.path)),
-                             ref=SimpleNamespace(model=SimpleNamespace(path=trainer.ref.model.path)),
-                             algorithm=SimpleNamespace(use_kl_loss=True))
+    copied = SimpleNamespace(
+        isoexec_model=json.loads(json.dumps(trainer.isoexec_model)),
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path=trainer.trainer.policy.model.path)),
+            ref=SimpleNamespace(model=SimpleNamespace(path=trainer.trainer.ref.model.path)),
+            algorithm=SimpleNamespace(use_kl_loss=True),
+        ),
+    )
     copied.isoexec_model["revision"] = "B"
     with pytest.raises(ValueError, match="missing or stale"):
-        model_folder.source_config(copied, copied.policy.model.path)
+        model_folder.source_config(copied.isoexec_model, copied.trainer, copied.trainer.policy.model.path)
     previous = deepcopy(copied.isoexec_model)
-    previous_paths = copied.policy.model.path, copied.ref.model.path
+    previous_paths = copied.trainer.policy.model.path, copied.trainer.ref.model.path
     with monkeypatch.context() as failed:
         failed.setattr("huggingface_hub.snapshot_download", lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("download failed")))
         with pytest.raises(RuntimeError, match="download failed"):
             model_folder.prepare_checkpoints(copied)
-    assert copied.isoexec_model == previous and (copied.policy.model.path, copied.ref.model.path) == previous_paths
+    assert copied.isoexec_model == previous and (copied.trainer.policy.model.path, copied.trainer.ref.model.path) == previous_paths
     model_folder.prepare_checkpoints(copied)
-    assert copied.policy.model.path == str(snapshots["b" * 40])
-    assert copied.ref.model.path == str(snapshots[("b" if shared_ref else "c") * 40])
+    assert copied.trainer.policy.model.path == str(snapshots["b" * 40])
+    assert copied.trainer.ref.model.path == str(snapshots[("b" if shared_ref else "c") * 40])
     assert calls[original_calls][1] == {"repo_id": "author/policy", "revision": "B"}
     record = copied.isoexec_model["_resolved_source_config"]["artifacts"]["policy"]
     assert record == {"repo_id": "author/policy", "requested_revision": "B", "revision": "b" * 40,
                       "path": str(snapshots["b" * 40])}
-    selected = model_folder.source_config(copied, copied.policy.model.path)
+    selected = model_folder.source_config(copied.isoexec_model, copied.trainer, copied.trainer.policy.model.path)
     assert selected is not None and selected[1]["commit_marker"] == "b"
     complete_calls = len(calls)
     model_folder.prepare_checkpoints(copied)
@@ -381,13 +414,16 @@ def test_driver_refuses_unreadable_local_artifacts_before_publishing(
         "weights.safetensors" if kind == "invalid_safetensors" else f"weights.{kind}")
     if kind != "config_only":
         checkpoint.write_bytes(b"invalid artifact")
-    trainer = SimpleNamespace(isoexec_model={"source": {"api_version": 2, "package": config_package.name}},
-                              policy=SimpleNamespace(model=SimpleNamespace(path=str(checkpoint))),
-                              algorithm=SimpleNamespace())
+    trainer = SimpleNamespace(
+        isoexec_model={"source": {"api_version": 2, "package": config_package.name}},
+        trainer=SimpleNamespace(
+            policy=SimpleNamespace(model=SimpleNamespace(path=str(checkpoint))), algorithm=SimpleNamespace()
+        ),
+    )
     before = deepcopy(trainer.isoexec_model)
     with pytest.raises(error, match=message):
         model_folder.prepare_checkpoints(trainer)
-    assert trainer.isoexec_model == before and trainer.policy.model.path == str(checkpoint)
+    assert trainer.isoexec_model == before and trainer.trainer.policy.model.path == str(checkpoint)
     assert not hasattr(trainer, "_isoexec_checkpoint_artifacts")
 
 
@@ -414,16 +450,22 @@ def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_ident
     _artifact_weights(tmp_path)
 
     def trainer_for(scale):
-        return SimpleNamespace(isoexec_model={"source": {"api_version": 2, "package": config_package.name},
-                                              "raw_config": {"text": {"scale": scale}}},
-                               policy=SimpleNamespace(model=SimpleNamespace(path=str(tmp_path))),
-                               ref=SimpleNamespace(model=SimpleNamespace(path=str(tmp_path))),
-                               algorithm=SimpleNamespace(use_kl_loss=True))
+        return SimpleNamespace(
+            isoexec_model={
+                "source": {"api_version": 2, "package": config_package.name},
+                "raw_config": {"text": {"scale": scale}},
+            },
+            trainer=SimpleNamespace(
+                policy=SimpleNamespace(model=SimpleNamespace(path=str(tmp_path))),
+                ref=SimpleNamespace(model=SimpleNamespace(path=str(tmp_path))),
+                algorithm=SimpleNamespace(use_kl_loss=True),
+            ),
+        )
 
     trainer = trainer_for(0.25)
     model_folder.prepare_checkpoints(trainer)
     model_folder.prepare_checkpoints(trainer)
-    selected = model_folder.source_config(trainer, str(tmp_path))
+    selected = model_folder.source_config(trainer.isoexec_model, trainer.trainer, str(tmp_path))
     assert selected is not None
     source, raw = selected
     assert len(calls) == 1 and raw == {**base, "text": {"hidden": 16, "vocab": 32, "scale": 0.25}}
@@ -442,21 +484,21 @@ def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_ident
     worker = trainer_for(0.25)
     worker.isoexec_model = json.loads(json.dumps(trainer.isoexec_model))
     # Workers consume the resolved JSON without repeating driver-side merging.
-    worker_selected = model_folder.source_config(worker, str(tmp_path))
+    worker_selected = model_folder.source_config(worker.isoexec_model, worker.trainer, str(tmp_path))
     assert worker_selected is not None and worker_selected[1]["text"]["hidden"] == 16
     assert identity(worker_selected[1]) == expected_identity
     assert len(calls) == 1
 
     changed = trainer_for(0.5)
     model_folder.prepare_checkpoints(changed)
-    changed_selected = model_folder.source_config(changed, str(tmp_path))
+    changed_selected = model_folder.source_config(changed.isoexec_model, changed.trainer, str(tmp_path))
     assert changed_selected is not None and identity(changed_selected[1]) != expected_identity
     assert len(calls) == 2  # A new driver request resolves once; workers never resolve it.
     changed_base = deepcopy(base)
     changed_base["text"]["base_factor"] = 2
     (tmp_path / "config.json").write_text(json.dumps(changed_base))
     model_folder.prepare_checkpoints(trainer)
-    base_selected = model_folder.source_config(trainer, str(tmp_path))
+    base_selected = model_folder.source_config(trainer.isoexec_model, trainer.trainer, str(tmp_path))
     assert base_selected is not None and base_selected[1]["text"]["base_factor"] == 2
     assert len(calls) == 3 and identity(base_selected[1]) != expected_identity
     model_folder.prepare_checkpoints(trainer)
@@ -471,9 +513,9 @@ def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_ident
         elif field == "source":
             stale.isoexec_model["source"]["package"] += "_changed"
         else:
-            stale.policy.model.path = str(other)
+            stale.trainer.policy.model.path = str(other)
         with pytest.raises(ValueError, match="missing or stale.*prepare_checkpoints"):
-            model_folder.source_config(stale, stale.policy.model.path)
+            model_folder.source_config(stale.isoexec_model, stale.trainer, stale.trainer.policy.model.path)
 
     cyclic: dict[str, object] = {}
     cyclic["self"] = cyclic
@@ -481,14 +523,14 @@ def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_ident
                     {"value": float("inf")}, {"value": object()}, {"value": (1, 2)}, cyclic):
         failed = deepcopy(worker)
         failed.isoexec_model["raw_config"] = invalid
-        failed.policy.model.path = os.path.relpath(tmp_path)
-        previous_path = failed.policy.model.path
+        failed.trainer.policy.model.path = os.path.relpath(tmp_path)
+        previous_path = failed.trainer.policy.model.path
         previous = deepcopy(failed.isoexec_model["_resolved_source_config"])
         with pytest.raises((ModelSourceError, ValueError), match="JSON"):
             model_folder.prepare_checkpoints(failed)
         assert failed.isoexec_model["_resolved_source_config"] == previous
         assert failed.isoexec_model["raw_config"] is invalid
-        assert failed.policy.model.path == previous_path
+        assert failed.trainer.policy.model.path == previous_path
 
 
 def test_engine_registration_preserves_independent_native_parallelism_and_source(tmp_path: Path,
@@ -519,7 +561,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
     cfg.generator.batched = True
     cfg.generator.sampling_params.max_generate_length = 1024
     cfg.trainer.policy.model.path = "author/repo"
-    cfg.trainer.isoexec_model = {
+    cfg.isoexec_model = {
         "source": {"api_version": 2, "package": package.name},
         "trainer_placement": {"leaves": 16},
         "inference_placement": {"leaves": 8, "leaf_dtype": "bf16"},
@@ -555,7 +597,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
     try:
         engine_args(cfg, args)
         settings = json.loads(json.dumps(args.additional_config))["isoexec"]
-        assert settings["model_source"] == cfg.trainer.isoexec_model["source"]
+        assert settings["model_source"] == cfg.isoexec_model["source"]
         assert settings["raw_model_config"] == raw
         assert settings["placement_policy"] == {"leaves": 8, "leaf_dtype": "bf16"}
         assert settings["engine_sp"] is True

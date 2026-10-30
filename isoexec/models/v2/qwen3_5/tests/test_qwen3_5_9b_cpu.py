@@ -18,6 +18,7 @@ from isoexec.model.v2.text import text_inputs
 from isoexec.model.v2.weight_recipes import WeightRecipe, materialize_recipe
 from isoexec.model.v2.weights import WeightRef
 from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration as Model
+from isoexec.models.v2.qwen3_5.tests.test_qwen3_5_0_8b_cpu import released_config
 from isoexec.models.v2.qwen3_5.weight import weight_map
 from isoexec.nn import Attention, GDN, inventory
 from isoexec.ops.table import OpTable
@@ -28,7 +29,7 @@ from isoexec.storage import CheckpointStore
 
 def _released() -> dict[str, Any]:
     # Qwen/Qwen3.5-9B, c202236235762e1c871ad0ccb60c8ee5ba337b9a.
-    return json.loads((Path(__file__).parent / "fixtures/config.json").read_text())
+    return json.loads((Path(__file__).parent / "fixtures/qwen3_5_9b.json").read_text())
 
 
 def test_official_9b_geometry_captures_all_decoder_layers_and_untied_pp2_weights():
@@ -40,7 +41,7 @@ def test_official_9b_geometry_captures_all_decoder_layers_and_untied_pp2_weights
     assert tuple(inspect.signature(model.forward).parameters) == ("input_ids",)
     assert all(tuple(inspect.signature(layer.forward).parameters) == ("hidden",) for layer in model.layers)
     assert Model.__module__ == "isoexec.models.v2.qwen3_5.model"
-    small_raw = json.loads((Path(__file__).parents[2] / "qwen3_5_0_8b/config.json").read_text())
+    small_raw = released_config()
     assert type(source.build_meta(small_raw)) is type(model)
     config = model.config
     assert raw == original and raw["text_config"]["mtp_num_hidden_layers"] == 1

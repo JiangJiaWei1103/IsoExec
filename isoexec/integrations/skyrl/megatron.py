@@ -40,14 +40,14 @@ def isoexec_placement_spec(tp, ep=1, dp=1, *, side="trainer", etp=None, leaves=8
 
 def validate_mesh(worker, mc, lora_config):
     if lora_config is not None:
-        raise ValueError("trainer.enable_isoexec does not support trainer.policy.model.lora")
+        raise ValueError("enable_isoexec does not support trainer.policy.model.lora")
     # Qualify CP degree and model rows separately; only the supported two-rank layout is admitted.
     cp = mc.context_parallel_size
     if cp not in (1, 2):
-        raise ValueError(f"trainer.enable_isoexec admits context_parallel_size 1 or 2, got {cp!r}")
+        raise ValueError(f"enable_isoexec admits context_parallel_size 1 or 2, got {cp!r}")
     if cp == 2 and mc.expert_model_parallel_size != 1:
         raise ValueError(
-            "trainer.enable_isoexec: context_parallel_size=2 with expert_model_parallel_size="
+            "enable_isoexec: context_parallel_size=2 with expert_model_parallel_size="
             f"{mc.expert_model_parallel_size} is unqualified (expert dispatch under a CP-cut token set)"
         )
     # Weight synchronization and HF export gather the stages into a complete model stream.
@@ -100,11 +100,11 @@ def validate_model_options(mc):
 
     for name in ("fp8", "fp8_recipe", "fp8_param", "fp8_amax_compute_algo"):
         if getattr(mc, name) is not None:
-            raise ValueError(f"trainer.enable_isoexec does not support megatron_config.{name}")
+            raise ValueError(f"enable_isoexec does not support megatron_config.{name}")
     if mc.model_config_kwargs:
-        raise ValueError("trainer.enable_isoexec does not support megatron_config.model_config_kwargs")
+        raise ValueError("enable_isoexec does not support megatron_config.model_config_kwargs")
     if mc.mtp_num_layers not in (None, 0):
-        raise ValueError("trainer.enable_isoexec does not support megatron_config.mtp_num_layers")
+        raise ValueError("enable_isoexec does not support megatron_config.mtp_num_layers")
     if mc.moe_router_load_balancing_type not in ("none", "aux_loss"):
         raise ValueError("IsoExec Megatron auxiliary loss supports only 'none' or 'aux_loss'")
     coefficient = mc.moe_aux_loss_coeff
@@ -116,7 +116,7 @@ def validate_model_options(mc):
         or mc.moe_router_score_function not in (None, "softmax")
         or mc.moe_router_enable_expert_bias
     ):
-        raise ValueError("trainer.enable_isoexec requires checkpoint router semantics and moe_router_dtype='fp32'")
+        raise ValueError("enable_isoexec requires checkpoint router semantics and moe_router_dtype='fp32'")
     # wrap_ddp_and_optimizer installs dtype-grouped gradient statistics for
     # precision-aware Adam. Checkpoint restrictions remain owned by that host.
     for name, value in mc.transformer_config_kwargs.items():
@@ -134,7 +134,7 @@ def validate_model_options(mc):
                 raise ValueError("megatron_config.transformer_config_kwargs.deterministic_mode must be a bool")
         elif name not in DEFAULT_TRANSFORMER_CONFIG_KWARGS or value != DEFAULT_TRANSFORMER_CONFIG_KWARGS[name]:
             raise ValueError(
-                f"trainer.enable_isoexec does not support megatron_config.transformer_config_kwargs.{name}={value!r}"
+                f"enable_isoexec does not support megatron_config.transformer_config_kwargs.{name}={value!r}"
             )
 
 
@@ -177,13 +177,13 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     declare_engine_placement(tp=_iso.engine_tp, ep=_iso.engine_ep if _iso.engine_ep > 1 else None)
     if not bf16:
         raise NotImplementedError(
-            "trainer.enable_isoexec=true builds a bf16 carrier (params_dtype/pipeline_dtype pinned bf16 by the host's config-field contract); trainer.bf16=false is not wired."
+            "enable_isoexec=true builds a bf16 carrier (params_dtype/pipeline_dtype pinned bf16 by the host's config-field contract); trainer.bf16=false is not wired."
         )
     model_path = section.model.path
     # Install before model construction: imported kernels read these production flags.
     deterministic = mc.transformer_config_kwargs.get("deterministic_mode", False)
     installs = _install_trainer_kernels(model_path, deterministic_attention_backward=deterministic)
-    selected = model_folder.source_config(self.cfg, model_path)
+    selected = model_folder.source_config(self.isoexec_model, self.cfg, model_path)
     if selected is None:
         from isoexec.models import component_model_for
         profile = model_folder.execution_profile(self.cfg, model_path)
@@ -221,7 +221,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         mpu.get_pipeline_model_parallel_group(),
     )
     placement = placement_from_spec(
-        isoexec_placement_spec(tp=tp, ep=ep, dp=dp, **model_folder.placement_policy(self.cfg, "trainer")),
+        isoexec_placement_spec(tp=tp, ep=ep, dp=dp, **model_folder.placement_policy(self.isoexec_model, "trainer")),
         tp=tp_axis,
         ep=Axis(ep, ep_rank, ep_group),
         dp=dp_axis,
@@ -242,7 +242,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     recompute = bool(self.cfg.gradient_checkpointing)
     if recompute and (not rng_tracker_initialized()):
         raise RuntimeError(
-            "trainer.enable_isoexec=true with gradient_checkpointing=true needs mcore's CUDA RNG tracker seeded (model_parallel_cuda_manual_seed) before the first recompute -- tensor_parallel.checkpoint snapshots its states. The Megatron strategy normally does this at setup_distributed; it did not here."
+            "enable_isoexec=true with gradient_checkpointing=true needs mcore's CUDA RNG tracker seeded (model_parallel_cuda_manual_seed) before the first recompute -- tensor_parallel.checkpoint snapshots its states. The Megatron strategy normally does this at setup_distributed; it did not here."
         )
     source_options: dict[str, Any] = {"component_model": component_model} if selected is None else {"raw_config": selected[1]}
     if selected is not None:
@@ -358,6 +358,8 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
         megatron_config=model_section.megatron_config,
         training=training,
         config=worker.cfg,
+        isoexec_model=worker.isoexec_model,
+        enable_isoexec=worker.enable_isoexec,
         actor_module=worker.actor_module,
         actor_optimizer=worker.optimizer,
         policy_loss_fn=worker.policy_loss_fn if section == "policy" else None,
@@ -427,7 +429,7 @@ def save_hf_model(worker, export_dir, tokenizer):
 
     stage = _find_isoexec_stage(worker.actor_module)
     if stage is None:
-        raise RuntimeError("trainer.enable_isoexec=true has no exportable stage")
+        raise RuntimeError("enable_isoexec=true has no exportable stage")
     if not isinstance(stage, IsoExecModel):
         raise NotImplementedError("V2 canonical weight transport is available; HF-format checkpoint export "
                                   "requires the authored weight adapter's export mapping")

@@ -1,7 +1,7 @@
 """Built-in V2 packages use HF configs and existing shard-aware checkpoint mappings.
 
-Model implementations live in ``qwen3_5`` and ``qwen2_moe``; checkpoint variants
-retain separate config directories.
+Each architecture package owns its model and weight mapping. The selected local
+directory or Hugging Face snapshot supplies ``config.json`` and safetensors.
 """
 
 from isoexec.model.v2 import ModelSource, ModelSourceError

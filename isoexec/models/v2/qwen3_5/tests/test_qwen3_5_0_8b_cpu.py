@@ -24,10 +24,7 @@ from isoexec.models.v2.qwen3_5.weight import weight_map
 from isoexec.nn import Attention, GDN, inventory
 
 
-def test_released_text_geometry_and_packed_checkpoint_mapping():
-    assert legacy_config.__all__ == qwen3_5_config.__all__
-    assert all(getattr(legacy_config, name) is getattr(qwen3_5_config, name)
-               for name in qwen3_5_config.__all__)
+def released_config():
     # Architecture fields from Qwen/Qwen3.5-0.8B/config.json. MTP and vision
     # checkpoint namespaces are explicitly excluded by this author profile.
     raw = {"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5", "tie_word_embeddings": True,
@@ -42,6 +39,14 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
                                "rope_type": "default", "rope_theta": 10000000,
                                "partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10],
                                "mrope_interleaved": True}}}
+    return raw
+
+
+def test_released_text_geometry_and_packed_checkpoint_mapping():
+    assert legacy_config.__all__ == qwen3_5_config.__all__
+    assert all(getattr(legacy_config, name) is getattr(qwen3_5_config, name)
+               for name in qwen3_5_config.__all__)
+    raw = released_config()
     config = Qwen3_5Config.from_dict(raw)
     released = Model(config)
     assert Model.__module__ == "isoexec.models.v2.qwen3_5.model"

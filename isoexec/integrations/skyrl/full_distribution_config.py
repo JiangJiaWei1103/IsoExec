@@ -38,7 +38,7 @@ def validate_full_distribution_config(cfg):
     # Every requirement is named, so a refusal says which one failed instead of reciting the whole profile.
     requirements = [
         (trainer.strategy == "megatron", "trainer.strategy=megatron"),
-        (trainer.enable_isoexec, "trainer.enable_isoexec=true"),
+        (cfg.enable_isoexec, "enable_isoexec=true"),
         (engine.backend == "vllm", "inference_engine.backend=vllm"),
         (
             not trainer.fully_async.enabled,

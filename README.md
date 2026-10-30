@@ -67,7 +67,7 @@ On the SkyRL integration branch, add one override to an existing Megatron/vLLM
 training command:
 
 ```sh
-trainer.enable_isoexec=true
+enable_isoexec=true
 ```
 
 On the verl integration branch, add:

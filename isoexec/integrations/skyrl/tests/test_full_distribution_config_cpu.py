@@ -26,7 +26,6 @@ def _full_mode_config():
     )
     trainer = NS(
         strategy="megatron",
-        enable_isoexec=True,
         rollout_logprob_comparison="full",
         fully_async=NS(enabled=False),
         mtp=NS(enabled=False),
@@ -59,7 +58,7 @@ def _full_mode_config():
         sampling_params=NS(temperature=1.0, logprobs=1),
         eval_sampling_params=NS(logprobs=1),
     )
-    return NS(trainer=trainer, generator=generator)
+    return NS(enable_isoexec=True, isoexec_model=None, trainer=trainer, generator=generator)
 
 
 def test_full_mode_accepts_the_bounded_profile():
@@ -88,7 +87,7 @@ def test_real_framework_validation_reaches_the_package_policy():
     cfg = config_module.SkyRLTrainConfig.from_cli_overrides(
         [
             "trainer.strategy=megatron",
-            "trainer.enable_isoexec=true",
+            "enable_isoexec=true",
             "trainer.rollout_logprob_comparison=full",
             "trainer.remove_microbatch_padding=true",
             "trainer.algorithm.temperature=1.0",
@@ -115,7 +114,7 @@ def test_real_framework_validation_reaches_the_package_policy():
         lambda cfg: setattr(cfg.trainer.fully_async, "enabled", True),
         lambda cfg: setattr(cfg.trainer.mtp, "enabled", True),
         lambda cfg: setattr(cfg.trainer, "fused_lm_head_logprob", True),
-        lambda cfg: setattr(cfg.trainer, "enable_isoexec", False),
+        lambda cfg: setattr(cfg, "enable_isoexec", False),
         lambda cfg: setattr(cfg.trainer, "remove_microbatch_padding", False),
         # Non-colocated is supported only with NCCL broadcast weight sync.
         lambda cfg: (

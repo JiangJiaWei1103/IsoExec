@@ -16,16 +16,15 @@ from isoexec.model.v2.source import ModelSource, _json_config
 _RESOLVED_CONFIG = "_resolved_source_config"
 
 
-def _selection(trainer: Any) -> Mapping[str, Any] | None:
-    selected = getattr(trainer, "isoexec_model", None)
+def _selection(selected: object) -> Mapping[str, Any] | None:
     if selected is None:
         return None
     if not isinstance(selected, Mapping) or set(selected) - {"source", "revision", "raw_config", "trainer_placement", "inference_placement", _RESOLVED_CONFIG}:
-        raise ValueError("trainer.isoexec_model requires source, optional revision/raw_config and placement mappings")
+        raise ValueError("isoexec_model requires source, optional revision/raw_config and placement mappings")
     ModelSource.from_dict(selected.get("source"))
     revision = selected.get("revision")
     if revision is not None and (not isinstance(revision, str) or not revision):
-        raise ValueError("trainer.isoexec_model.revision must be a nonempty HF revision string")
+        raise ValueError("isoexec_model.revision must be a nonempty HF revision string")
     return selected
 
 
@@ -40,7 +39,7 @@ def _request_key(selected: Mapping[str, Any], paths: Mapping[str, str],
                  artifacts: Mapping[str, Mapping[str, Any]] | None = None) -> str:
     overrides = selected.get("raw_config", {})
     if not isinstance(overrides, Mapping) or any(not isinstance(key, str) for key in overrides):
-        raise ValueError("trainer.isoexec_model.raw_config must be a JSON mapping with string keys")
+        raise ValueError("isoexec_model.raw_config must be a JSON mapping with string keys")
     patch = _json_config(dict(overrides))
     try:
         encoded = json.dumps({"source": ModelSource.from_dict(selected.get("source")).to_dict(),
@@ -50,7 +49,7 @@ def _request_key(selected: Mapping[str, Any], paths: Mapping[str, str],
                               "artifacts": dict(artifacts or {})},
                              allow_nan=False, sort_keys=True, separators=(",", ":"))
     except (TypeError, ValueError) as exc:
-        raise ValueError("trainer.isoexec_model.raw_config must contain finite JSON-compatible values") from exc
+        raise ValueError("isoexec_model.raw_config must contain finite JSON-compatible values") from exc
     # Mapping order is author-visible; do not sort nested config keys.
     return hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -89,7 +88,7 @@ def _local_artifact(checkpoint: str) -> Path:
     return path
 
 
-def prepare_checkpoints(trainer: Any) -> None:
+def prepare_checkpoints(cfg: Any) -> None:
     """Resolve artifacts and effective model JSON once in the driver.
 
     The cache/snapshot path must be mounted at the same path on every worker.
@@ -98,14 +97,15 @@ def prepare_checkpoints(trainer: Any) -> None:
     ``revision`` selects the policy Hub artifact. A reference using that same
     repository shares its pin; other reference artifacts are independently pinned.
     """
-    selected = _selection(trainer)
+    selected = _selection(getattr(cfg, "isoexec_model", None))
+    trainer = cfg.trainer
     if selected is None:
         return
     _request_key(selected, {})  # Refuse invalid patches before resolving artifacts.
     from isoexec.model.v2.weights import local_checkpoint_path
     previous = selected.get(_RESOLVED_CONFIG)
     saved = previous.get("artifacts", {}) if isinstance(previous, Mapping) else {}
-    records = _artifact_records(saved if saved else getattr(trainer, "_isoexec_checkpoint_artifacts", {}))
+    records = _artifact_records(saved if saved else getattr(cfg, "_isoexec_checkpoint_artifacts", {}))
     roles = _sections(trainer)
     previous_roles = previous.get("active_roles", tuple(records)) if isinstance(previous, Mapping) else tuple(records)
     if (not isinstance(previous_roles, (list, tuple))
@@ -201,8 +201,8 @@ def prepare_checkpoints(trainer: Any) -> None:
     # Publish no partial paths/configs when resolution or JSON validation fails.
     for name, path in paths.items():
         getattr(trainer, name).model.path = path
-    trainer._isoexec_checkpoint_artifacts = records
-    trainer.isoexec_model = {**selected, _RESOLVED_CONFIG: {"request": request, "base_sha256": base_digests,
+    cfg._isoexec_checkpoint_artifacts = records
+    cfg.isoexec_model = {**selected, _RESOLVED_CONFIG: {"request": request, "base_sha256": base_digests,
                                                         "configs": effective, "artifacts": records,
                                                         "active_roles": list(roles)}}
 
@@ -218,9 +218,9 @@ def configuration_path(checkpoint: str) -> str:
     return str(path.parent) if path.is_file() else str(path)
 
 
-def source_config(trainer: Any, checkpoint: str) -> tuple[ModelSource, dict[str, Any]] | None:
+def source_config(isoexec_model: object, trainer: Any, checkpoint: str) -> tuple[ModelSource, dict[str, Any]] | None:
     """Read a private copy of driver-resolved JSON without importing author code."""
-    selected = _selection(trainer)
+    selected = _selection(isoexec_model)
     if selected is None:
         return None
     source = ModelSource.from_dict(selected.get("source"))
@@ -251,15 +251,15 @@ def source_config(trainer: Any, checkpoint: str) -> tuple[ModelSource, dict[str,
     return source, _json_config(raw)
 
 
-def placement_policy(trainer: Any, side: str) -> dict[str, Any]:
-    selected = getattr(trainer, "isoexec_model", None)
+def placement_policy(isoexec_model: object, side: str) -> dict[str, Any]:
+    selected = _selection(isoexec_model)
     if selected is None:
         return {}
     if side not in ("trainer", "inference") or not isinstance(selected, Mapping):
         raise ValueError("V2 placement policy requires a trainer/inference side")
     policy = selected.get(f"{side}_placement", {})
     if not isinstance(policy, Mapping) or set(policy) - {"leaves", "leaf_dtype"}:
-        raise ValueError(f"trainer.isoexec_model.{side}_placement accepts only leaves and leaf_dtype")
+        raise ValueError(f"isoexec_model.{side}_placement accepts only leaves and leaf_dtype")
     result = dict(policy)
     if "leaves" in result and (type(result["leaves"]) is not int or result["leaves"] < 1):
         raise ValueError("V2 placement leaves must be a positive integer")

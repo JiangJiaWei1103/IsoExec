@@ -12,6 +12,8 @@ def legacy_execution_profile(monkeypatch):
     # These option-resolution tests supply config_for stubs, not checkpoints.
     # Package discovery is covered by test_model_folder_cpu and test_v2_config_cpu.
     monkeypatch.setattr("isoexec.integrations.skyrl.model_folder.execution_profile", lambda *_args: None)
+    # Native dependency admission is independent of these option-resolution tests.
+    monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **_kwargs: [])
 
 
 def resolved(cfg):
@@ -29,9 +31,9 @@ def test_mla_sleep_selection_is_scoped_to_isoexec(monkeypatch):
     monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=[(mla, None)]))
     cfg = config()
     assert preserve_weights_on_sleep(cfg)
-    cfg.trainer.enable_isoexec = False
+    cfg.enable_isoexec = False
     assert not preserve_weights_on_sleep(cfg)
-    cfg.trainer.enable_isoexec = True
+    cfg.enable_isoexec = True
     monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=[(object(), None)]))
     assert not preserve_weights_on_sleep(cfg)
 
@@ -49,7 +51,6 @@ def config():
         model=NS(path="tiny", lora=NS(rank=0), fake_int4_qat=NS(enabled=False)),
     )
     trainer = NS(
-        enable_isoexec=True,
         algorithm=NS(temperature=None),
         strategy="megatron",
         bf16=True,
@@ -74,7 +75,8 @@ def config():
         max_num_batched_tokens=4096,
         model_dtype="bfloat16",
     )
-    return NS(trainer=trainer, generator=NS(inference_engine=engine, sampling_params=NS(temperature=1.0)))
+    return NS(enable_isoexec=True, isoexec_model=None, trainer=trainer,
+              generator=NS(inference_engine=engine, sampling_params=NS(temperature=1.0)))
 
 
 def test_configuration_preserves_parallel_and_capture(monkeypatch):
@@ -170,11 +172,11 @@ def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
 
     monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=(), mtp=None))
     cfg = SkyRLTrainConfig()
-    if "enable_isoexec" not in cfg.trainer.__dataclass_fields__:
-        pytest.skip("requires the standalone integration branch of SkyRL")
+    assert "enable_isoexec" in cfg.__dataclass_fields__
+    assert "enable_isoexec" not in cfg.trainer.__dataclass_fields__
     cfg.trainer.strategy = "megatron"
     cfg.trainer.policy.model.path = "supported-checkpoint"
-    cfg.trainer.enable_isoexec = True
+    cfg.enable_isoexec = True
     cfg.trainer.remove_microbatch_padding = True
     cfg.trainer.policy.megatron_config.tensor_model_parallel_size = 4
     cfg.generator.inference_engine.tensor_parallel_size = 8
@@ -192,7 +194,7 @@ def test_real_framework_full_distribution_config_resolves_both_local_projects(mo
     cfg = SkyRLTrainConfig.from_cli_overrides(
         [
             "trainer.strategy=megatron",
-            "trainer.enable_isoexec=true",
+            "enable_isoexec=true",
             "trainer.rollout_logprob_comparison=full",
             "trainer.remove_microbatch_padding=true",
             "trainer.policy.model.path=/local/model",
@@ -239,7 +241,7 @@ def test_enabled_framework_never_skips_the_independent_policy_forward():
     pytest.importorskip("skyrl.train.trainer")
     from skyrl.train.trainer import RayPPOTrainer
 
-    trainer = NS(cfg=NS(trainer=NS(enable_isoexec=True)))
+    trainer = NS(cfg=NS(enable_isoexec=True, trainer=NS()))
     assert cast(Any, RayPPOTrainer)._skip_policy_forward(trainer, {}) is False
 
 

@@ -131,11 +131,13 @@ load tensors. `prepare_model()` validates the mapping against the whole inventor
 
 ```python
 import json
-from importlib.resources import files
+from pathlib import Path
+
 from isoexec.models.v2 import ModelSource
 
+checkpoint = Path("/models/private-qwen")
 source = ModelSource("isoexec.models.v2.qwen3_5")
-raw_config = json.loads(files("isoexec.models.v2.qwen3_5_0_8b").joinpath("config.json").read_text())
+raw_config = json.loads((checkpoint / "config.json").read_text())
 model = source.build_meta(raw_config)
 ```
 
@@ -2226,23 +2228,23 @@ instance and does not deploy the package; install it in every worker environment
 Select V2 explicitly in SkyRL:
 
 ```yaml
+enable_isoexec: true
+isoexec_model:
+  source:
+    api_version: 2
+    package: isoexec.models.v2.qwen3_5
+  revision: null  # Optional Hub commit, tag or branch; resolved once in the driver.
+  raw_config: {}  # Recursively merged HF JSON overrides.
+  trainer_placement:
+    leaves: 8
+    leaf_dtype: bf16
+  inference_placement:
+    leaves: 8
+    leaf_dtype: bf16
 trainer:
-  enable_isoexec: true
   ckpt_interval: -1
   hf_save_interval: -1
   resume_mode: none
-  isoexec_model:
-    source:
-      api_version: 2
-      package: isoexec.models.v2.qwen3_5
-    revision: null  # Optional Hub commit, tag or branch; resolved once in the driver.
-    raw_config: {}  # Recursively merged HF JSON overrides.
-    trainer_placement:
-      leaves: 8
-      leaf_dtype: bf16
-    inference_placement:
-      leaves: 8
-      leaf_dtype: bf16
   policy:
     model:
       path: Qwen/Qwen3.5-0.8B
@@ -2250,13 +2252,13 @@ trainer:
 
 The dense source is `isoexec.models.v2.qwen3_5`. Both sizes use
 `Qwen3_5ForConditionalGeneration`, with separate configurations in
-`qwen3_5_0_8b/config.json` and `qwen3_5_9b/config.json`. The 9B model has
+their selected Hugging Face checkpoint configs. The 9B model has
 32 decoder layers and an untied head; 0.8B has 24 layers and a tied head.
 Both execute the text decoder with vision and MTP excluded.
 
 `isoexec.models.v2.qwen2_moe` defines `Qwen2MoeForCausalLM`, matching
 its HF architecture and vLLM module names. Qwen1.5-MoE keeps its configuration
-in `qwen1_5_moe_a2_7b/config.json`. It retains per-layer router outputs for the existing
+in the selected Qwen1.5-MoE checkpoint config. It retains per-layer router outputs for the existing
 auxiliary-loss integration. All built-in models use HF configuration objects,
 the existing `weight_map` contract, and implicit sequence context.
 Native GPU qualification remains separate from CPU construction/loading checks.
@@ -2284,7 +2286,7 @@ artifact and are refused by this Hub snapshot adapter.
 
 ### HF configuration overrides
 
-`trainer.isoexec_model.raw_config` is recursively merged into the checkpoint's
+`isoexec_model.raw_config` is recursively merged into the checkpoint's
 HF configuration. Nested mappings retain unspecified fields; lists, scalars and
 other JSON values replace the corresponding base value. For example,
 `{"text_config": {"mtp_num_hidden_layers": 0}}` changes that field while retaining
@@ -2347,7 +2349,7 @@ an admission error rather than silently reducing a degree.
 
 Trainer/eager construction uses `build()` and vLLM construction uses `register()`.
 SkyRL passes only the source descriptor and raw configuration to engine workers.
-With no `trainer.isoexec_model`, the existing V1 `EngineSurface` route remains
+With no `isoexec_model`, the existing V1 `EngineSurface` route remains
 selected. Existing SGLang, FSDP and other runtime paths are preserved; this V2
 integration targets Megatron training and vLLM inference.
 

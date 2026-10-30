@@ -130,11 +130,13 @@ def test_skyrl_existing_pass_setting_reaches_the_package_configuration(monkeypat
     cfgmod = pytest.importorskip("skyrl.train.config")
     from isoexec.integrations.skyrl.config import resolve
 
-    monkeypatch.setattr("isoexec.models.config_for", lambda _: CFG_ATTENTION_ONLY)
+    monkeypatch.setattr("isoexec.checks.dependencies.check", lambda **_: [])
+    monkeypatch.setattr("isoexec.models.config_for", lambda *_, **__: CFG_ATTENTION_ONLY)
+    monkeypatch.setattr("isoexec.integrations.skyrl.model_folder.execution_profile", lambda *_: None)
 
     cfg = cfgmod.SkyRLTrainConfig.from_cli_overrides(
         [
-            "trainer.enable_isoexec=true",
+            "enable_isoexec=true",
             "trainer.strategy=megatron",
             "generator.inference_engine.tensor_parallel_size=2",
             'generator.inference_engine.engine_init_kwargs={"compilation_config":{"pass_config":{"enable_sp":true}}}',
