@@ -27,7 +27,7 @@ from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.tests.test_capture_cpu import Block, Model
 from isoexec.model.v2.text import text_inputs
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.ops.table import OpTable
 from isoexec.nn import LMHead
 from isoexec.runtimes.megatron import v2
@@ -157,7 +157,7 @@ def _runtimes(tmp_path: Path, *, pp: int, model: nn.Module | None = None,
     captured = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes)
     metadata = prepare_metadata(model, captured)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in metadata.inventory}))
+                                   CheckpointMapping((), metadata.inventory))
     generator = torch.Generator().manual_seed(138)
     weights = {name: (torch.randn(spec.shape, generator=generator) * 0.04).bfloat16()
                for name, spec in metadata.inventory.tensors.items()}

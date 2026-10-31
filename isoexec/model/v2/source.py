@@ -3,18 +3,20 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib import import_module
-import json
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from torch import nn
+    from transformers import PretrainedConfig
 
     from isoexec.schema import Placement
+
     from .loss import AuxiliaryLoss
     from .metadata import ModelMetadata
 
@@ -29,8 +31,7 @@ class ModelSource:
 
     Packages provide HF configuration and an ``nn.Module`` in ``model.py``
     named by ``architectures``. They may provide a ``build_aux_loss`` helper
-    in ``model.py`` and retain the existing
-    ``weight.py`` module, resolved separately for checkpoint loading.
+    in ``model.py``. ``weight.py`` declares Hugging Face checkpoint conversions.
     The package must be importable in each worker; this class does not deploy it.
     """
 
@@ -75,23 +76,16 @@ class ModelSource:
         Config parsing receives a private copy. Placement, checkpoint loading,
         graph validation and runtime installation belong to subsequent stages.
         """
-        config_data = _raw_config_mapping(raw_config)
         module = self._module("model")
         import torch
         from torch import nn
-        from transformers import AutoConfig
+
         from .capture_context import capture_defaults
 
         with capture_defaults():
-            data = _json_config(deepcopy(dict(config_data)))
-            model_type = data.pop("model_type", None)
-            if not isinstance(model_type, str) or not model_type:
-                raise ModelSourceError("HF config.json requires model_type")
-            architectures = data.get("architectures")
-            if (not isinstance(architectures, list) or not architectures
-                    or any(not isinstance(name, str) or not name.isidentifier() for name in architectures)):
-                raise ModelSourceError("HF config.json requires a nonempty architectures list of class names")
-            config = AutoConfig.for_model(model_type, **data)
+            config = self.build_config(raw_config)
+            architectures = config.architectures
+            assert architectures is not None
             candidates = [getattr(module, name, None) for name in architectures]
             factory = next((candidate for candidate in candidates
                             if isinstance(candidate, type) and issubclass(candidate, nn.Module)), None)
@@ -110,6 +104,20 @@ class ModelSource:
                         + "V2 construction requires meta tensors before placement/loading"
                     )
         return model
+
+    def build_config(self, raw_config: Mapping[str, object]) -> PretrainedConfig:
+        """Parse the same private HF config for model construction and weight conversion."""
+        from transformers import AutoConfig
+
+        data = _json_config(deepcopy(dict(_raw_config_mapping(raw_config))))
+        model_type = data.pop("model_type", None)
+        if not isinstance(model_type, str) or not model_type:
+            raise ModelSourceError("HF config.json requires model_type")
+        architectures = data.get("architectures")
+        if (not isinstance(architectures, list) or not architectures
+                or any(not isinstance(name, str) or not name.isidentifier() for name in architectures)):
+            raise ModelSourceError("HF config.json requires a nonempty architectures list of class names")
+        return AutoConfig.for_model(model_type, **data)
 
     def apply_overrides(self, base: Mapping[str, object], patch: Mapping[str, object]) -> dict[str, Any]:
         """Resolve effective JSON before worker transport, without constructing a model.

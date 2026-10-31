@@ -19,7 +19,7 @@ from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
 from isoexec.model.v2.tests.partition_helpers import compose_stages
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 
@@ -49,7 +49,7 @@ def test_mapping_order_is_guarded_at_each_execution_entry(tmp_path: Path, entry:
     else:
         metadata = prepare_metadata(model, captured)
         preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                       WeightMap({name: name for name in metadata.inventory}))
+                                       CheckpointMapping((), metadata.inventory))
         checkpoint = tmp_path / "weights.safetensors"
         save_file({name: torch.zeros(spec.shape, dtype=torch.bfloat16)
                    for name, spec in metadata.inventory.items()}, str(checkpoint))

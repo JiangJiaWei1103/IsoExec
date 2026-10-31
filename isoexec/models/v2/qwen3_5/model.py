@@ -62,6 +62,9 @@ class Qwen3_5DecoderLayer(nn.Module):
 class Qwen3_5ForConditionalGeneration(nn.Module):
     """One dense model definition for the 0.8B and 9B HF configurations."""
 
+    # TODO: Add vision and MTP execution before loading these namespaces.
+    _keys_to_ignore_on_load_unexpected = (r"^model\.visual\.", r"^mtp\.")
+
     def __init__(self, hf_config: Qwen3_5Config, *, device: str | torch.device = "meta") -> None:
         super().__init__()
         config = hf_config.get_text_config()
@@ -92,6 +95,8 @@ class Qwen3_5ForConditionalGeneration(nn.Module):
             vocab=config.vocab_size, hidden=config.hidden_size, padded_vocab=padded_vocab,
             tied_to=self.embed.weight if hf_config.tie_word_embeddings else None, device=device,
         )
+        if hf_config.tie_word_embeddings:
+            self._keys_to_ignore_on_load_unexpected += (r"^lm_head\.weight$",)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         hidden = self.embed(input_ids)

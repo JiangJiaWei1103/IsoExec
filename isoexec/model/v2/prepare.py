@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import torch
 from torch import nn
@@ -18,17 +18,20 @@ from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import LocalSpec, PlanFacts, validate_component_placement
 from isoexec.schema import Placement, ShardError
 from isoexec.storage import (
-    attach_packed_experts, attach_packed_proj, localize_parameters,
-    parameter_owner, refresh_packed_storage,
+    attach_packed_experts,
+    attach_packed_proj,
+    localize_parameters,
+    parameter_owner,
+    refresh_packed_storage,
 )
 
 from ._clone import clone_stage
+from .graph import ExecutionGraph
 from .metadata import ModelMetadata, prepare_metadata
 from .partition import StageModule, TensorBinding
-from .graph import ExecutionGraph
 from .sharding import stage_tensor_plan, tensor_plan_facts
 from .source import ModelSource
-from .weights import WeightLoad, WeightMap, load_checkpoint, resolve_weight_map
+from .weights import CheckpointMapping, WeightLoad, load_checkpoint, resolve_checkpoint_conversion_mapping
 
 if TYPE_CHECKING:
     from .sync_state import StageSynchronization
@@ -161,7 +164,7 @@ class ModelPreparation:
 
     metadata: ModelMetadata
     sharding: PlanFacts
-    weights: WeightMap
+    weights: CheckpointMapping
     identity: str | None = None
     identity_document: Mapping[str, Any] | None = None
 
@@ -171,15 +174,15 @@ class ModelPreparation:
 
 
 def prepare_model(source: ModelSource, model: nn.Module, captured: ExecutionGraph,
-                  *, raw_config: Mapping[str, Any] | None = None) -> ModelPreparation:
+                  *, raw_config: Mapping[str, Any]) -> ModelPreparation:
     metadata = prepare_metadata(model, captured)
-    identity, document = None, None
-    if raw_config is not None:
-        from .identity import authored_identity
+    from .identity import authored_identity
 
-        identity, document = authored_identity(source, raw_config, captured, metadata.config.digest)
+    identity, document = authored_identity(source, raw_config, captured, metadata.config.digest)
+    config = source.build_config(raw_config)
     return ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                            resolve_weight_map(source, model, metadata.inventory), identity, document)
+                            resolve_checkpoint_conversion_mapping(source, config, model, metadata.inventory),
+                            identity, document)
 
 
 @dataclass

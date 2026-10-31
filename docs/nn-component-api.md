@@ -4,13 +4,13 @@ Use `isoexec.nn` components inside an ordinary PyTorch `nn.Module`. Put the
 model computation in `forward()`, and use the framework integration to build,
 load, and run the model.
 
-For new V2 models, use Hugging Face configuration and the existing weight mapping:
+For new V2 models, use Hugging Face configuration and checkpoint conversions:
 
 | File | What you write |
 |---|---|
 | `config.json` | HF `model_type`, `architectures`, dimensions and layer configuration |
 | `model.py` | The architecture-named `nn.Module` and its `forward()` dataflow |
-| `weight.py` | The existing `weight_map(model) -> WeightMap` checkpoint mapping |
+| `weight.py` | `checkpoint_conversion_mapping(config)` returns HF `WeightRenaming` / `WeightConverter` rules |
 
 The package must be importable on every worker. See
 [How to support new model?](support-new-model.md) for the complete interface and

@@ -21,7 +21,7 @@ from isoexec.model.v2.partition import partition
 from isoexec.model.v2.prepare import ModelPreparation, materialize_stage
 from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.sharding import tensor_plan_facts
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.model.v2.text import text_inputs
 from isoexec.nn import Embedding, LMHead, RMSNorm
 from isoexec.ops.table import OpTable
@@ -50,7 +50,7 @@ def test_nonterminal_sp_profiles_keep_distinct_helpers_and_refuse_replaced_sibli
     training = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes)
     metadata = prepare_metadata(model, training)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in metadata.inventory}))
+                                   CheckpointMapping((), metadata.inventory))
     model.eval()
     evaluation = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes)
     model.train()
@@ -98,8 +98,7 @@ def test_mode_profiles_select_authored_semantics_and_revoke_stale_aliases(tmp_pa
         "        return self.readout(self.finish(hidden) * factor * scale)\n"
     )
     (package / "weight.py").write_text(
-        "from isoexec.model.v2.weights import WeightMap\n"
-        "def weight_map(model): return WeightMap({name:name for name,_ in model.named_parameters()})\n"
+        "def checkpoint_conversion_mapping(config): return []\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     importlib.invalidate_caches()

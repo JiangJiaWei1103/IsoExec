@@ -20,7 +20,7 @@ from isoexec.model.v2.prepare import ModelPreparation, materialize_stage
 from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.text import text_inputs, text_roots
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.nn import Attention, Embedding, LMHead, RMSNorm
 from isoexec.ops.abstract import AbstractOpTable
 from isoexec.ops.table import OpTable
@@ -95,7 +95,7 @@ def _stages(folder: Path, mode: str, placement: Placement, pp: int, table: OpTab
                        root_layouts=examples.root_layouts)
     metadata = prepare_metadata(model, captured)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in metadata.inventory}))
+                                   CheckpointMapping((), metadata.inventory))
     checkpoint = folder / "weights.safetensors"
     save_file({name: ((torch.arange(prod(spec.shape)).reshape(spec.shape) % 17 - 8) / 64).bfloat16()
                for name, spec in metadata.inventory.items()}, str(checkpoint))

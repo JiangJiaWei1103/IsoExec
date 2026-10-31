@@ -1,9 +1,10 @@
 # How to support a new model?
 
 Provide a Hugging Face `config.json`, an architecture-named `nn.Module`, and the
-existing `weight_map` API. See [Qwen3.5](../isoexec/models/v2/qwen3_5/model.py).
+Hugging Face checkpoint conversion API. See [Qwen3.5](../isoexec/models/v2/qwen3_5/model.py).
 
-Install `isoexec[model-v2]` in the worker environment (Transformers 5.16.1+).
+Install `isoexec` in the worker environment. Transformers `>=5.20.2,<6` is installed
+by default.
 
 ## Package layout
 
@@ -57,11 +58,59 @@ class Qwen3_5ForConditionalGeneration(nn.Module):
 - `forward` takes `input_ids` and returns logits by calling those submodules.
 
 ## `weight.py`
-TODO: figure out a way to let user implement weight mapping more easier.
+
+Import `WeightRenaming` and `WeightConverter` directly from Transformers. Return
+checkpoint-to-model rules from `checkpoint_conversion_mapping(config)`:
 
 ```python
-def weight_map(model) -> WeightMap: ...
+from transformers.core_model_loading import Split, WeightConverter, WeightRenaming
+
+
+def checkpoint_conversion_mapping(config):
+    return [
+        WeightRenaming(r"^model\.language_model\.", ""),
+        WeightRenaming(r"^embed_tokens\.weight$", "embed.weight"),
+        # Preserve layers.N as the prefix; do not put layers.* in targets.
+        WeightConverter(
+            source_patterns=r"\.linear_attn\.in_proj_qkv\.weight$",
+            target_patterns=[".mixer.q", ".mixer.k", ".mixer.v"],
+            operations=[Split(dim=0)],
+        ),
+        # Continue for every parameter and synchronized buffer.
+    ]
 ```
 
-Map each registered parameter FQN (for example `layers.0.mixer.q`) to a
-checkpoint key, `WeightRef`, or `WeightRecipe`.
+- `WeightRenaming`: checkpoint name -> registered model name. All renamings run
+  in order, followed by at most one matching converter, as in Transformers.
+- `WeightConverter`: one-to-many, many-to-one, or supported many-to-many tensor
+  conversion using HF `ConversionOps`. Use upstream `Split` for sizes read from
+  target parameter shapes, `Chunk` for
+  equal chunks, and `Concatenate` / `Transpose` where applicable. IsoExec supplies
+  `Deinterleave` for grouped layouts and `AddScalar` for scalar offsets.
+- Names come from `nn.Module` registration, for example `self.layers[0].mixer.q`
+  becomes `layers.0.mixer.q`. Only one checkpoint output may supply each canonical
+  owner; tied aliases share that owner.
+- Explicitly allow unused checkpoint namespaces using the HF model attribute
+  `_keys_to_ignore_on_load_unexpected` (regex patterns matched against renamed
+  names and expanded converter targets, as in HF). Missing model tensors,
+  other unknown keys, duplicate renamed source names, and duplicate targets fail
+  loading. Distinct indexed sources may share a converter pattern for list
+  aggregation, including custom HF `ConversionOps`.
+- Use the same mapping for a private/local `.safetensors` file or directory and
+  a Hugging Face Hub ID with an optional pinned `revision`.
+
+IsoExec validates checkpoint keys before writes. HF conversions see a temporary
+meta module with full target shapes, never TP-local parameter shapes. Rename-only
+weights read local slices directly. Converters receive private full CPU inputs for one conversion
+group at a time; IsoExec selects TP/EP/PP-local storage and copies into existing
+parameters. Operations receive checkpoint dtypes; destination dtype conversion
+happens after the operations. Arithmetic operations should select their compute
+dtype explicitly when needed. Use the same pinned Transformers version in all
+workers; this path has been validated with 5.20.2.
+Authors do not write `LocalSpec`, allocate GPU weights, or manage
+runtime process groups. A converter's temporary CPU memory scales with its
+conversion group. Quantized/encoded checkpoints are not supported by this path.
+
+See the complete [Qwen3.5 mapping](../isoexec/models/v2/qwen3_5/weight.py) and
+[HF conversion implementation](https://github.com/huggingface/transformers/blob/v5.20.2/src/transformers/core_model_loading.py).
+There is no legacy mapping fallback.

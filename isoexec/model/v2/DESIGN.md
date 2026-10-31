@@ -113,7 +113,7 @@ The Qwen3.5-0.8B package belongs to Phase 7 of the implementation plan.
 |---|---|
 | `config.json` | HF `model_type`, `architectures`, dimensions and layer configuration |
 | `model.py` | An architecture-named `torch.nn.Module` whose constructor receives the HF config |
-| `weight.py` | `weight_map(model) -> WeightMap` maps canonical tensors to checkpoint keys and optional transforms |
+| `weight.py` | `checkpoint_conversion_mapping(config)` returns HF checkpoint-to-model conversions |
 
 Keep each checkpoint's config separate from its shared architecture package.
 The package may be an ordinary or namespace Python package and must be importable
@@ -1050,61 +1050,20 @@ documented in [native runtime adapters](#phase-5-native-runtime-adapters).
 
 ### Author checkpoint contract
 
-The third author file defines `weight_map(model) -> WeightMap`. `model` is the
-complete, unplaced authored module, before PP extraction or EP pruning.
+The author's `weight.py` defines `checkpoint_conversion_mapping(config)` and
+returns Hugging Face `WeightRenaming` and `WeightConverter` objects. `config` is
+parsed from the same effective HF JSON used to construct the complete model.
+There is no fallback to the former author API. See
+[checkpoint conversions](#checkpoint-conversion-mapping) and the
+[model support guide](../../../docs/support-new-model.md) for the API.
 
-```python
-# my_models/demo/weight.py
-from isoexec.models.v2 import WeightMap
+IsoExec checks global canonical coverage, ties, source encodings and shapes,
+then copies only the current PP/EP/TP rank's held shards. A failed conversion,
+copy, or packed-storage refresh leaves the stage blocked until a complete
+successful reload. The native owner must quiesce execution before loading.
 
-
-def weight_map(model):
-    return WeightMap({
-        "lexicon.weight": "model.embed_tokens.weight",
-        "blocks.0.ffn.gate": "model.layers.0.mlp.gate_proj.weight",
-        # Continue for every canonical parameter and declared synced buffer.
-    })
-```
-
-Keys are canonical `Inventory` names, including synchronized buffers. Tied
-parameters have one owner entry even when a later PP stage holds only an alias
-such as `head.weight`. The map must cover the complete inventory exactly; local
-stage filtering happens inside IsoExec. A checkpoint's redundant tied head key
-can be explicitly listed in `ignored_keys`; it is not guessed from its name.
-
-Values may be checkpoint key strings, `WeightRef(key, transform)`, or a local
-`WeightRecipe`. A legacy transform receives a private full checkpoint Tensor
-copy on CPU and must return the full logical
-Tensor. It may transpose, pack, or explicitly pad values. The loader validates
-the resulting full shape, then applies the existing `LocalSpec.slice()` and
-converts to the declared destination dtype. There is no implicit padding,
-missing-key initialization, or model-family key handling. Transform callables
-come from the installed author package; they are not serialized to workers.
-
-All mapped source encodings are inspected from checkpoint metadata before any
-destination write or transform callback. Ordinary floating casts remain within
-the supported source/storage contract. Raw FP8 or integer codes are refused:
-an arbitrary `WeightRef` transform followed by a dtype cast is not a qualified
-dequantization policy. This PR does not add quantized checkpoint loading.
-
-`WeightRecipe(sources, read_plan, build_local)` declares one or more checkpoint
-dependencies, projects `LocalSpec` onto explicit source slices, and builds only
-the local logical tensor from owned CPU pieces. The additive API, generic row
-helpers and validation limits are described in
-[V2 weights](#checkpoint-mappings-and-local-recipes).
-
-`ignored_keys` and `ignored_prefixes` are explicit allowances for checkpoint
-entries that are not part of this model. Missing mapped keys and other unknown
-keys fail before copying. A transform/read/refresh failure can happen after
-partial copying; the stage remains blocked until a complete successful reload.
-The caller must stop in-flight execution before reloading. This storage API
-does not implement the native sleep/barrier/update protocol planned for Phase 6.
-
-Both a local `.safetensors` file/directory and an HF repository ID use the same
-reader. HF resolution uses `snapshot_download` with an optional `revision` and
-requires `huggingface_hub`; local files do not. No `from_pretrained()` model
-construction, PyTorch pickle checkpoint, or full checkpoint download is required
-for the local tests.
+Both local/private safetensors paths and pinned HF repository snapshots use
+this loader. No upstream model instance is constructed during production loading.
 
 
 <a id="preparation-component-binding"></a>
@@ -1353,115 +1312,70 @@ Primary sources: [preparation](prepare.py), [tensor facts](sharding.py),
 [PyTorch Module.to_empty](https://docs.pytorch.org/docs/2.11/generated/torch.nn.Module.html#torch.nn.Module.to_empty).
 
 
-<a id="checkpoint-mappings-and-local-recipes"></a>
+<a id="checkpoint-conversion-mapping"></a>
 
-## Checkpoint mappings and local weight recipes
+## Hugging Face checkpoint conversions and local shards
 
-
-The author's `weight.py` defines `weight_map(model) -> WeightMap` for the complete,
-unplaced `nn.Module`. Map every canonical parameter and synchronized buffer
-exactly once. Tied aliases share their canonical entry. IsoExec selects held
-destinations after PP/EP placement and validates all declared checkpoint keys,
-including sources that the current rank does not read.
-
-
-<a id="weights-existing-mappings"></a>
-
-### Existing mappings
+Authors import `WeightRenaming`, `WeightConverter`, and built-in `ConversionOps`
+from `transformers.core_model_loading`. The only weight entrypoint is
+`checkpoint_conversion_mapping(config)`. HF `Split` reads unequal split sizes
+from the full target parameter shapes. `isoexec.weights` supplies general
+`Deinterleave` and `AddScalar` operations for grouped layouts and scalar offsets.
 
 ```python
-from isoexec.models.v2 import WeightMap, WeightRef
+from transformers.core_model_loading import Split, WeightConverter, WeightRenaming
 
-def weight_map(model):
-    return WeightMap({
-        "embed.weight": "checkpoint.embedding",
-        "projection": WeightRef("checkpoint.transposed", lambda x: x.T),
-    })
+
+def checkpoint_conversion_mapping(config):
+    return [
+        WeightRenaming(r"^model\.", ""),
+        WeightConverter(
+            source_patterns=r"\.attn\.qkv\.weight$",
+            target_patterns=[".attn.q", ".attn.k", ".attn.v"],
+            operations=[Split(dim=0)],
+        ),
+        # Other rules must cover the complete model's registered tensors.
+    ]
 ```
 
-A string reads the existing local slice directly. A `WeightRef` transform gets
-a private **full CPU copy**, returns the full logical tensor, and is followed
-by `LocalSpec.slice()`. This compatible fallback supports existing transforms;
-its temporary memory scales with the full source tensor. In-place writes,
-including `.data` and views, cannot contaminate another target sharing its key.
+1. `prepare_model` parses HF config and validates the returned HF rule types.
+   It retains declarations, not checkpoint tensor values or local conversion plans.
+2. At load time, IsoExec uses upstream `rename_source_key`: every matching
+   renaming runs in order, followed by the first matching converter. Layer and
+   expert indices remain in untouched prefixes. Conversion groups are rebuilt
+   from checkpoint names with HF natural ordering, including groups whose
+   inputs span multiple safetensors files.
+3. The entire checkpoint must cover canonical parameters and synchronized
+   buffers exactly once. Registered ties resolve aliases to their canonical
+   owners. The model's HF `_keys_to_ignore_on_load_unexpected` attribute explicitly
+   allows unused raw checkpoint keys by regex; all other unknown keys fail.
+   Missing converter source patterns and encoded source dtypes fail before writes,
+   including inputs held only by another stage or expert rank.
+4. Rename-only sources use `LocalSpec.slice` directly on the safetensors reader.
+   A selected converter receives private full CPU inputs, executes upstream
+   `WeightConverter.convert`, and validates all of that group's outputs before
+   copying any of them. HF operations receive a temporary meta module with full
+   target shapes derived from Inventory; no real full model is allocated. This
+   lets HF Split operate before TP slicing, rather than on a TP-sharded input.
+   Only one group's values are retained at a time. A custom
+   operation may mutate its owned inputs without contaminating the checkpoint.
+5. IsoExec applies the existing local ranges to converted CPU tensors, casts on
+   CPU, and copies into already allocated destination parameters/buffers. No
+   full GPU logical tensors or transient CUDA source copies are allocated by
+   this loader. Conversion CPU memory scales with a group, which can exceed
+   the local shard size. It does not promise minimum source reads for arbitrary
+   HF conversions.
 
+Source dtypes are ordinary BF16/FP16/FP32/FP64; raw quantized encodings require a
+separate dequantization contract. Destination storage remains declared by the
+components. Checkpoint byte hashing and before/after file checks are retained.
+PP/EP filtering, TP ranges, physical packing, weight sync, and native process
+groups remain owned by IsoExec and the selected framework adapters.
 
-<a id="weights-read-only-the-required-local-pieces"></a>
-
-### Read only the required local pieces
-
-`WeightRecipe` separates metadata planning from the local transform:
-
-```python
-WeightRecipe(
-    sources=("source_a", "source_b"),
-    read_plan=plan_reads,       # (LocalSpec, source_shapes) -> tuple[SourceSlice, ...]
-    build_local=build_tensor,  # (tuple[Tensor, ...], LocalSpec) -> local Tensor
-)
-```
-
-`sources` declares complete key dependencies. `read_plan` receives an immutable
-mapping of global source shapes and the existing `LocalSpec`, including its
-ordered shard ranges. It returns bounded rectangular `SourceSlice(key, index)`
-reads. All indices are validated before any tensor read. Each read is copied
-into private CPU storage before `build_local` runs; the callback can mutate it.
-The result must have `spec.local_shape`. The loader casts it to the declared held
-dtype and copies it once into the existing destination storage.
-Source reads and author callbacks run inside an explicit CPU device context,
-including when a native engine's loader has entered `torch.device("cuda")`.
-The caller's device context is restored afterward; destination placement is
-selected explicitly for the final copy.
-
-Built-in helpers handle replicated or dim-0-sharded tensors, including multiple
-ordered ranges:
-
-```python
-from isoexec.models.v2 import WeightMap, concatenate_rows, select_rows, select_interleaved_rows
-
-def weight_map(model):
-    return WeightMap({
-        # N checkpoint keys -> one logical tensor, projected onto local rows.
-        "packed_projection": concatenate_rows(("q", "k", "v")),
-        # A shared source key -> several independent logical targets.
-        "query": select_rows("qkv", offset=0, count=128),
-        "key": select_rows("qkv", offset=128, count=64),
-        "value": select_rows("qkv", offset=192, count=64),
-        # Source layout [group, part, width, ...], flattened on dim 0.
-        "gate": select_interleaved_rows("pairs", groups=8, width=16, parts=2, part=1),
-    })
-```
-
-Other layouts use the same small contract. For example, a transposed checkpoint
-source can serve a destination sharded on dim 1 without reading its full value:
-
-```python
-import torch
-from isoexec.models.v2 import SourceSlice, WeightRecipe
-
-def transpose_reads(spec, shapes):
-    if spec.dim != 1 or shapes["transposed"] != tuple(reversed(spec.full_shape)):
-        raise ValueError("This recipe requires the declared transposed dim-1 layout")
-    return tuple(SourceSlice("transposed", (slice(lo, hi), slice(None)))
-                 for lo, hi in spec.ranges)
-
-def transpose_local(parts, spec):
-    return torch.cat(parts, dim=0).T.contiguous()
-
-recipe = WeightRecipe(("transposed",), transpose_reads, transpose_local)
-```
-
-Planning the minimum reads is the author's responsibility; IsoExec does not
-infer arbitrary transform dependencies. These recipes admit ordinary
-BF16/FP16/FP32 source, result and destination tensors. Encoded/quantized storage
-requires a separate storage contract and fails here. Invalid plans, shapes or
-dtypes raise an error naming the canonical destination. A failed load may have
-copied earlier destinations; the existing stage lifecycle blocks execution
-until a complete successful reload.
-
-Recipes do not change physical packing, native distributed operations or weight
-sync. Checkpoint byte hashing and before/after file checks remain unchanged;
-an HF commit ID alone does not replace verification of the actual local bytes.
-Projected read counts measure requested tensor elements, not physical disk I/O.
+Implementation: [weights.py](weights.py),
+[general operations](../../weights/operations.py),
+[Qwen3.5](../../models/v2/qwen3_5/weight.py),
+[Transformers 5.20.2](https://github.com/huggingface/transformers/blob/v5.20.2/src/transformers/core_model_loading.py).
 
 
 <a id="phase-5-native-runtime-adapters"></a>
@@ -2260,7 +2174,7 @@ Both execute the text decoder with vision and MTP excluded.
 its HF architecture and vLLM module names. Qwen1.5-MoE keeps its configuration
 in the selected Qwen1.5-MoE checkpoint config. It retains per-layer router outputs for the existing
 auxiliary-loss integration. All built-in models use HF configuration objects,
-the existing `weight_map` contract, and implicit sequence context.
+the HF checkpoint conversion contract, and implicit sequence context.
 Native GPU qualification remains separate from CPU construction/loading checks.
 
 For a Hub ID, the driver resolves the requested revision to one commit SHA and
@@ -2999,7 +2913,7 @@ below; native adapter implementation is recorded under Phase 5 below.
 ##### Phase 4 implementation status
 
 See [storage preparation](#phase-4-storage-and-placement) for the implemented
-`weight.py::weight_map(model)` contract and full lifecycle. Global tensor facts
+`weight.py::checkpoint_conversion_mapping(config)` contract and full lifecycle. Global tensor facts
 come from component ownership, without V1 path assumptions. Each selected stage
 is cloned, placed once, locally allocated and loaded from HF/local safetensors.
 Canonical identities, parameter ties and synchronized buffers are retained.

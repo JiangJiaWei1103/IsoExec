@@ -47,8 +47,7 @@ def test_public_source_build_loads_authored_module_and_preserves_gradients(tmp_p
         "        return self.head(x * factor + self.bias_tensor)\n"
     )
     (package / "weight.py").write_text(
-        "from isoexec.models.v2 import WeightMap\n"
-        "def weight_map(model): return WeightMap({name: name for name, _ in model.named_parameters()})\n"
+        "def checkpoint_conversion_mapping(config): return []\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     importlib.invalidate_caches()

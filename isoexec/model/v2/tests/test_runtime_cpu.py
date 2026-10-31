@@ -28,7 +28,7 @@ from isoexec.model.v2.tests.test_capture_cpu import Block, example_inputs
 from isoexec.model.v2.tests.test_prepare_cpu import _fixture, _materialize, _run
 from isoexec.model.v2.tests.test_values_cpu import ShapeModel
 from isoexec.model.v2.text import text_inputs, text_roots
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.ops.abstract import AbstractOpTable
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
@@ -246,7 +246,7 @@ def _sp_stage(tmp_path: Path, model: LayoutModel, placement=None, op_table: OpTa
     annotate_dataflow(captured.program)
     metadata = prepare_metadata(model, captured)
     plans = tensor_plan_facts(model, metadata.inventory)
-    preparation = ModelPreparation(metadata, plans, WeightMap({name: name for name in metadata.inventory}))
+    preparation = ModelPreparation(metadata, plans, CheckpointMapping((), metadata.inventory))
     checkpoint = tmp_path / "layout.safetensors"
     save_file({name: torch.zeros(spec.shape, dtype=torch_dtype(spec.dtype))
                for name, spec in metadata.inventory.items()}, str(checkpoint))
@@ -349,7 +349,7 @@ def _context_root(tmp_path: Path, operation: str, cp: int, rank: int = 0, *, dec
                        root_layouts=examples.root_layouts if declared else ())
     metadata = prepare_metadata(model, captured)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in metadata.inventory}))
+                                   CheckpointMapping((), metadata.inventory))
     generator = torch.Generator().manual_seed(217)
     checkpoint = tmp_path / 'cp-root.safetensors'
     save_file({name: (torch.randn(spec.shape, generator=generator) * .07).to(torch_dtype(spec.dtype))
@@ -472,7 +472,7 @@ def _norm_pipeline(tmp_path: Path, placement, table: OpTable | AbstractOpTable):
                        root_layouts=examples.root_layouts)
     metadata = prepare_metadata(model, captured)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in metadata.inventory}))
+                                   CheckpointMapping((), metadata.inventory))
     generator = torch.Generator().manual_seed(227)
     checkpoint = tmp_path / 'norm-pipeline.safetensors'
     save_file({name: (torch.randn(spec.shape, generator=generator) * .07).to(torch_dtype(spec.dtype))

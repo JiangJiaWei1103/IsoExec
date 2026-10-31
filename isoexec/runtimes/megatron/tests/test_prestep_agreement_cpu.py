@@ -22,7 +22,7 @@ from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.sync_state import StageSynchronization, SyncPhase
 from isoexec.model.v2.text import text_inputs
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.ops.table import OpTable
 from isoexec.core.bindings import BoundOp
 from isoexec.runtimes.megatron import optimizer_sync, v2
@@ -87,7 +87,7 @@ def _prestep_worker(rank: int, rendezvous: str, directory: str, version: int, mi
         graph = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes)
         metadata = prepare_metadata(model, graph)
         preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                       WeightMap({name: name for name in metadata.inventory}))
+                                       CheckpointMapping((), metadata.inventory))
         local = root / str(rank)
         local.mkdir()
         checkpoint = local / 'weights.safetensors'

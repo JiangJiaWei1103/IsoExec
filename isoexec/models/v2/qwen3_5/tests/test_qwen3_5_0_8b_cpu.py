@@ -1,27 +1,27 @@
 """Meta construction and HF packing checks; no native kernels or GPU proof."""
 
+import inspect
 from copy import deepcopy
 from dataclasses import replace
-import inspect
 
 import torch
+from safetensors.torch import save_file
+from transformers import Qwen3_5Config
 
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import partition
-from isoexec.model.v2.prepare import prepare_model
+from isoexec.model.v2.prepare import materialize_stage, prepare_model
 from isoexec.model.v2.source import ModelSource
 from isoexec.model.v2.text import text_inputs
-from isoexec.model.v2.weights import WeightRef
-from isoexec.model.v2.weight_recipes import WeightRecipe, materialize_recipe
-from isoexec.runtimes.parallel import LocalSpec, trivial_placement
-from isoexec.schema import Axis, col
-from isoexec.storage import CheckpointStore
+from isoexec.model.v2.weights import _plan_conversions, resolve_checkpoint_conversion_mapping
 from isoexec.models.common import qwen3_5_config
 from isoexec.models.qwen3_5_35b_a3b import component_config as legacy_config
-from transformers import Qwen3_5Config
 from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration as Model
-from isoexec.models.v2.qwen3_5.weight import weight_map
-from isoexec.nn import Attention, GDN, inventory
+from isoexec.models.v2.qwen3_5.tests._checkpoint import checkpoint_shapes, checkpoint_tensors, load_shards
+from isoexec.nn import GDN, Attention, inventory
+from isoexec.ops.table import OpTable
+from isoexec.runtimes.parallel import trivial_placement
+from isoexec.schema import Axis
 
 
 def released_config():
@@ -42,7 +42,7 @@ def released_config():
     return raw
 
 
-def test_released_text_geometry_and_packed_checkpoint_mapping():
+def test_released_text_geometry_and_packed_checkpoint_mapping(tmp_path):
     assert legacy_config.__all__ == qwen3_5_config.__all__
     assert all(getattr(legacy_config, name) is getattr(qwen3_5_config, name)
                for name in qwen3_5_config.__all__)
@@ -61,9 +61,9 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
     assert all(parameter.is_meta for parameter in released.parameters())
     assert released.head.weight is released.embed.weight
     assert not hasattr(released, "mtp") and not hasattr(released, "visual")
-    mapping = weight_map(released)
-    assert set(mapping.tensors) == set(inventory(released))
-    assert mapping.ignores("model.visual.patch_embed.proj.weight") and mapping.ignores("mtp.fc.weight")
+    mapping = resolve_checkpoint_conversion_mapping(source, config, released, inventory(released))
+    _, ignored = _plan_conversions(mapping, (*checkpoint_shapes(raw), "model.visual.patch_embed.proj.weight", "mtp.fc.weight", "lm_head.weight"))
+    assert ignored == ("lm_head.weight", "model.visual.patch_embed.proj.weight", "mtp.fc.weight")
 
     # Full released geometry must retain singleton decode in both mode graphs;
     # tiny MLP-only fixtures cannot expose packed GDN view specializations.
@@ -89,31 +89,18 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
                                                     "mrope_section": [1, 0, 0], "mrope_interleaved": True})
     tiny = source.build_meta(tiny_raw)
     assert isinstance(tiny, Model)
-    refs = weight_map(tiny).tensors
-    packed = torch.arange(64 * 16, dtype=torch.float32).reshape(64, 16)
-    oracles = {}
-    source_values = {}
-    for name, part in (("q", 0), ("gate", 1)):
-        ref = refs[f"layers.3.mixer.{name}"]
-        assert isinstance(ref, WeightRecipe)
-        expected = torch.cat([packed[head * 16 + part * 8:head * 16 + part * 8 + 8] for head in range(4)])
-        spec = LocalSpec(name, (32, 16), col(), 0, ((0, 32),), "bf16", 1)
-        actual = materialize_recipe(ref, CheckpointStore({ref.sources[0]: packed}), spec)
-        assert torch.equal(actual, expected)
-        oracles[f"layers.3.mixer.{name}"] = expected
-        source_values[ref.sources[0]] = packed
-    projection = torch.arange(48 * 16, dtype=torch.float32).reshape(48, 16)
-    for role, start in (("q", 0), ("k", 16), ("v", 32)):
-        ref = refs[f"layers.0.mixer.{role}"]
-        assert isinstance(ref, WeightRecipe)
-        spec = LocalSpec(role, (16, 16), col(), 0, ((0, 16),), "bf16", 1)
-        actual = materialize_recipe(ref, CheckpointStore({ref.sources[0]: projection}), spec)
-        assert torch.equal(actual, projection[start:start + 16])
-        oracles[f"layers.0.mixer.{role}"] = projection[start:start + 16]
-        source_values[ref.sources[0]] = projection
-    gamma = refs["layers.0.mixer.out_norm"]
-    assert isinstance(gamma, WeightRef) and gamma.transform is not None
-    assert torch.equal(gamma.transform(torch.ones(4)), torch.zeros(4))
+    tensors = checkpoint_tensors(tiny_raw)
+    packed = torch.arange(64 * 16, dtype=torch.float32).reshape(64, 16).bfloat16()
+    projection = torch.arange(48 * 16, dtype=torch.float32).reshape(48, 16).bfloat16()
+    tensors["model.language_model.layers.3.self_attn.q_proj.weight"] = packed
+    tensors["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"] = projection
+    oracles = {f"layers.3.mixer.{name}": torch.cat([packed[head * 16 + part * 8:head * 16 + part * 8 + 8] for head in range(4)])
+               for name, part in (("q", 0), ("gate", 1))}
+    oracles.update({f"layers.0.mixer.{role}": projection[start:start + 16]
+                    for role, start in (("q", 0), ("k", 16), ("v", 32))})
+    oracles["layers.0.mixer.out_norm"] = torch.full((4,), 0.25, dtype=torch.bfloat16)
+    checkpoint = tmp_path / "model.safetensors"
+    save_file(tensors, str(checkpoint))
     assert isinstance(tiny.layers[3].mixer, Attention)
     examples = text_inputs(tiny, device="cpu")
     captured = capture(tiny, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
@@ -127,12 +114,10 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
         for rank in range(tp):
             placement = replace(trivial_placement(), tp=Axis(tp, rank), etp=Axis(tp, rank))
             specs = preparation.sharding.plan(placement)
+            values = load_shards(preparation.weights, {name: specs[name] for name in oracles}, checkpoint)
             for name, full in oracles.items():
-                recipe = refs[name]
-                assert isinstance(recipe, WeightRecipe)
-                actual = materialize_recipe(recipe, CheckpointStore(source_values), specs[name]).bfloat16()
-                expected = specs[name].slice(full).bfloat16()
-                assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+                expected = specs[name].slice(full).bfloat16().contiguous()
+                assert torch.equal(values[name].view(torch.uint8), expected.view(torch.uint8))
     for assignments in (((0, 2), (2, 4)), ((0, 1), (1, 2), (2, 3), (3, 4))):
         stages = partition(captured, assignments)
         emission = stages[0].plan.emission_plans
@@ -140,3 +125,16 @@ def test_released_text_geometry_and_packed_checkpoint_mapping():
         assert embed.consumer_stages == (0, len(assignments) - 1)
         state_stages = {decl.state_id: stage.plan.index for stage in stages for decl in stage.plan.contract.state_decls}
         assert len(state_stages) == 4
+        for rank, stage in enumerate(stages):
+            placement = replace(trivial_placement(), pp=Axis(len(stages), rank))
+            loaded = materialize_stage(stage, preparation, placement, device="cpu", checkpoint=checkpoint,
+                                       op_table=OpTable(mode="reference"))
+            parameters = dict(loaded.module.named_parameters(remove_duplicate=False))
+            tied = [binding for binding in loaded.bindings if binding.canonical_name == "embed.weight"]
+            for binding in tied:
+                assert torch.equal(parameters[binding.local_name],
+                                   tensors["model.language_model.embed_tokens.weight"].bfloat16())
+            if rank == len(stages) - 1:
+                assert tied and any(binding.local_name.endswith("head.weight") for binding in tied)
+                assert loaded.specs["embed.weight"].full_shape == (128, 16)
+                assert loaded.receipt is not None and "embed.weight" in loaded.receipt.loaded

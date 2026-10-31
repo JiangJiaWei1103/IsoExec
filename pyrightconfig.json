@@ -43,6 +43,7 @@
     "isoexec/ops/moe/moe_sm90/packed_experts.py",
     "isoexec/ops/moe/moe_sm90/param_storage.py",
     "isoexec/storage",
+    "isoexec/weights",
     "isoexec/integrations/skyrl/scoring.py",
     "isoexec/nn/block.py",
     "isoexec/nn/embed.py",
@@ -163,7 +164,6 @@
     ".",
     "../SkyRL",
     "../.cache/trace-deps/megatron-core-b3393bbb",
-    "test_examples/model_v2/typecheck_env/deps",
     "../.cache/trace-deps/megatron-bridge-8e5f0e13/src",
   ]
 }

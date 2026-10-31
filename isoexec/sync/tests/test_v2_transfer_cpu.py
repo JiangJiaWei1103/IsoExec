@@ -21,7 +21,7 @@ from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.tests.test_capture_cpu import Model
 from isoexec.model.v2.tests.test_prepare_cpu import _fixture, _materialize
 from isoexec.model.v2.text import text_inputs
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.nn import MoE
 from isoexec.ops.abstract import AbstractOpTable
 from isoexec.ops.moe.carriers import ExpertOutputs, RoutingResult
@@ -138,7 +138,7 @@ def _expert_pipeline_transfer(rank: int, rendezvous: str, checkpoint: str) -> No
         captured = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes)
         metadata = prepare_metadata(model, captured)
         preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                       WeightMap({name: name for name in metadata.inventory}))
+                                       CheckpointMapping((), metadata.inventory))
         stage = partition(captured, ((0, 1), (1, 2)))[axes["pp"].rank]
         prepared = materialize_stage(stage, preparation, replace(trivial_placement(), pp=axes["pp"]),
                                      device="cpu", checkpoint=checkpoint, op_table=OpTable(mode="reference"))
@@ -295,7 +295,7 @@ def test_expert_exchange_uses_declared_identity_at_arbitrary_paths(tmp_path: Pat
     captured = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes)
     metadata = prepare_metadata(model, captured)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in metadata.inventory}))
+                                   CheckpointMapping((), metadata.inventory))
     full = {name: torch.full(spec.shape, index / 16, dtype=torch_dtype(spec.dtype))
             for index, (name, spec) in enumerate(metadata.inventory.items())}
     checkpoint = tmp_path / "experts.safetensors"

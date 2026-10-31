@@ -18,7 +18,7 @@ from isoexec.model.v2.prepare import ModelPreparation, materialize_stage
 from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.tests.test_capture_cpu import Model
 from isoexec.model.v2.text import text_inputs, text_roots
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.nn import Attention, GDN, place
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
@@ -322,7 +322,7 @@ def _prepare(tmp_path: Path, mixer: nn.Module | None = None):
     graph = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
     metadata = prepare_metadata(model, graph)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in metadata.inventory}))
+                                   CheckpointMapping((), metadata.inventory))
     checkpoint = tmp_path / "model.safetensors"
     rng = torch.Generator().manual_seed(28)
     save_file({name: (torch.randn(item.shape, generator=rng) * 0.02).bfloat16()
@@ -651,7 +651,7 @@ def test_v2_registration_transports_json_source_and_keeps_native_parallelism(tmp
         "from isoexec.model.v2.tests.test_capture_cpu import Model as FixtureModel\n"
         "class Model(FixtureModel):\n    def __init__(self, config): super().__init__()\n"
     )
-    (package / "weight.py").write_text("def weight_map(model):\n    raise RuntimeError('registration must not load weights')\n")
+    (package / "weight.py").write_text("def checkpoint_conversion_mapping(config):\n    raise RuntimeError('registration must not load weights')\n")
     monkeypatch.syspath_prepend(str(tmp_path))
     registered = {}
     class_calls = []

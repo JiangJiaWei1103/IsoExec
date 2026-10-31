@@ -8,6 +8,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
+from transformers.core_model_loading import WeightConverter
 
 import isoexec.nn as inn
 from isoexec.model.v2.capture import capture
@@ -16,11 +17,12 @@ from isoexec.model.v2.partition import StageModule, partition
 from isoexec.model.v2.prepare import ModelPreparation, PreparedStage, materialize_stage
 from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.tests.test_capture_cpu import Block, Model, example_inputs
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.ops.abstract import AbstractOpTable
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import Axis, ShardError, replicated
+from isoexec.weights import AddScalar
 
 
 class BufferedModel(Model):
@@ -51,7 +53,7 @@ def _fixture(tmp_path: Path, spans=((0, 1), (1, 2)), mixer: nn.Module | None = N
     captured = capture(model, example_inputs())
     metadata = prepare_metadata(model, captured)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in (*metadata.inventory, *metadata.inventory.buffers)}))
+                                   CheckpointMapping((), metadata.inventory))
     generator = torch.Generator().manual_seed(27)
     tensors = {name: (torch.randn(spec.shape, generator=generator) * 0.04).bfloat16()
                for name, spec in {**metadata.inventory.tensors, **metadata.inventory.buffers}.items()}
@@ -151,6 +153,10 @@ def test_reload_rebinds_current_storage_and_blocks_partial_failure(tmp_path: Pat
     assert not torch.equal(before, after)
     assert torch.equal(model.compute_logits(*model.forward_body(*example_inputs(), 1.0)), after)
     broken = tmp_path / "broken.safetensors"
+    # Direct shape errors are now rejected from headers before any copy. Use a
+    # later converter failure to exercise a genuinely partial load and its guard.
+    prepared.preparation = replace(preparation, weights=CheckpointMapping(
+        (WeightConverter("^offset$", "offset", [AddScalar(0)]),), preparation.metadata.inventory))
     save_file({**tensors, "lexicon.weight": tensors["lexicon.weight"] + 0.125,
                "offset": torch.zeros(15, dtype=torch.bfloat16)}, str(broken))
     with pytest.raises(ValueError, match="full logical shape"):

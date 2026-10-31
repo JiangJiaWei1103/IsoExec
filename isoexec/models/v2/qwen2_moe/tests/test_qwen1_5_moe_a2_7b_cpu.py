@@ -1,7 +1,7 @@
 """Real Qwen1.5 authored dataflow, checkpoint mapping, runtime and auxiliary gradients."""
 
-import json
 import inspect
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -9,6 +9,8 @@ from typing import cast
 import pytest
 import torch
 from safetensors.torch import save_file
+from transformers import Qwen2MoeConfig
+from transformers.models.qwen2_moe.modeling_qwen2_moe import Qwen2MoeForCausalLM as HFModel
 
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import partition
@@ -16,11 +18,13 @@ from isoexec.model.v2.prepare import materialize_stage, prepare_model
 from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.source import ModelSource
 from isoexec.model.v2.text import text_inputs, text_roots
-from isoexec.model.v2.weights import WeightRef
+from isoexec.model.v2.weights import _plan_conversions, resolve_checkpoint_conversion_mapping
 from isoexec.models.v2.qwen2_moe.model import (
-    Qwen2MoeDecoderLayer as Block, Qwen2MoeForCausalLM as Model,
+    Qwen2MoeDecoderLayer as Block,
 )
-from isoexec.models.v2.qwen2_moe.weight import weight_map
+from isoexec.models.v2.qwen2_moe.model import (
+    Qwen2MoeForCausalLM as Model,
+)
 from isoexec.nn.inspect import inventory
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
@@ -38,6 +42,27 @@ def configuration(*, tiny=True):
     return raw
 
 
+def checkpoint_state(raw):
+    """Restore released per-expert keys from Transformers' fused model storage."""
+    with torch.device("meta"):
+        reference = HFModel(Qwen2MoeConfig.from_dict(raw))
+    state = {}
+    for name, tensor in reference.state_dict().items():
+        if name.endswith(".experts.gate_up_proj"):
+            prefix = name.removesuffix("gate_up_proj")
+            gate, up = tensor.chunk(2, dim=1)
+            for index in range(tensor.shape[0]):
+                state[f"{prefix}{index}.gate_proj.weight"] = gate[index]
+                state[f"{prefix}{index}.up_proj.weight"] = up[index]
+        elif name.endswith(".experts.down_proj"):
+            prefix = name.removesuffix("down_proj")
+            for index in range(tensor.shape[0]):
+                state[f"{prefix}{index}.down_proj.weight"] = tensor[index]
+        else:
+            state[name] = tensor
+    return state
+
+
 def checkpoint_fixture(tmp_path):
     raw = configuration()
     model = SOURCE.build_meta(raw)
@@ -46,15 +71,12 @@ def checkpoint_fixture(tmp_path):
     captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
                        root_layouts=examples.root_layouts, seq=examples.seq)
     preparation = prepare_model(SOURCE, model, captured, raw_config=raw)
-    mapping = weight_map(model)
     generator = torch.Generator().manual_seed(71)
-    weights = {}
-    for name, ref in mapping.tensors.items():
-        assert isinstance(ref, WeightRef)
-        tensor = (torch.randn(inventory(model)[name].shape, generator=generator) * 0.1).bfloat16()
+    weights = {name: (torch.randn(parameter.shape, generator=generator) * 0.1).bfloat16()
+               for name, parameter in checkpoint_state(raw).items()}
+    for name, tensor in weights.items():
         if "norm.weight" in name:
             tensor.fill_(1)
-        weights[ref.key] = tensor
     checkpoint = tmp_path / "model.safetensors"
     save_file(weights, str(checkpoint))
     return captured, preparation, checkpoint
@@ -74,7 +96,8 @@ def test_released_model_and_checkpoint_names():
     assert block.attn.qkv_bias and block.attn.qk_norm is None
     assert block.attn.out_gate is None
     names = inventory(model)
-    assert set(weight_map(model).tensors) == set(names)
+    mapping = resolve_checkpoint_conversion_mapping(SOURCE, SOURCE.build_config(configuration(tiny=False)), model, names)
+    _plan_conversions(mapping, tuple(checkpoint_state(configuration(tiny=False))))
     assert names["layers.0.mlp.experts.59.down"].shape == (2048, 1408)
     assert all(parameter.is_meta for parameter in model.parameters())
 

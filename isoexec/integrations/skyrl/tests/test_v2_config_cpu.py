@@ -37,9 +37,7 @@ def config_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
         "        super().__init__()\n"
         "        self.scale = cfg.text['scale'] * cfg.text.get('base_factor', 1)\n")
     (package / "weight.py").write_text(
-        "from isoexec.model.v2.weights import WeightMap\n"
-        "from isoexec.nn import inventory\n"
-        "def weight_map(model): return WeightMap({name: name for name in inventory(model)})\n")
+        "def checkpoint_conversion_mapping(config): return []\n")
     monkeypatch.syspath_prepend(str(tmp_path))
     importlib.invalidate_caches()
     yield package
@@ -542,7 +540,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
         "class Model(Base):\n"
         "    def __init__(self, cfg): super().__init__()\n"
     )
-    (package / "weight.py").write_text("def weight_map(model): raise RuntimeError('registration must not load weights')\n")
+    (package / "weight.py").write_text("def checkpoint_conversion_mapping(config): raise RuntimeError('registration must not load weights')\n")
     raw = {"model_type": "llama", "architectures": ["Model"], "custom_author_field": 3}
     (tmp_path / "config.json").write_text(json.dumps(raw))
     snapshot = tmp_path / "snapshots" / ("a" * 40)
@@ -578,8 +576,11 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
                            compilation_config=engine.engine_init_kwargs["compilation_config"],
                            worker_extension_cls=framework_extension)
     hub_calls = []
-    monkeypatch.setattr("huggingface_hub.HfApi", lambda: SimpleNamespace(model_info=lambda **kwargs:
-                        hub_calls.append(kwargs) or SimpleNamespace(sha="a" * 40)))
+    class HubApi:
+        def model_info(self, **kwargs):
+            hub_calls.append(kwargs)
+            return SimpleNamespace(sha="a" * 40)
+    monkeypatch.setattr("huggingface_hub.HfApi", HubApi)
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **kwargs:
                         hub_calls.append(kwargs) or str(snapshot))
     monkeypatch.setattr("isoexec.models.config_for", lambda *_args: pytest.fail("V2 reached V1 config routing"))

@@ -20,7 +20,7 @@ from isoexec.model.v2.runtime import RuntimeStage
 from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.tests.test_prepare_cpu import BufferedModel
 from isoexec.model.v2.text import text_inputs
-from isoexec.model.v2.weights import WeightMap
+from isoexec.model.v2.weights import CheckpointMapping
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.host_protocol import weight_emission_host
 from isoexec.runtimes.parallel import trivial_placement
@@ -39,7 +39,7 @@ def _hosts(model: BufferedModel, tmp_path: Path, spans: tuple[tuple[int, int], .
         metadata = replace(metadata, inventory=inventory)
         captured = replace(captured, inventory=inventory)
     preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                   WeightMap({name: name for name in (*metadata.inventory, *metadata.inventory.buffers)}))
+                                   CheckpointMapping((), metadata.inventory))
     checkpoint = tmp_path / "names.safetensors"
     save_file({name: torch.zeros(spec.shape, dtype=torch_dtype(spec.dtype))
                for name, spec in {**metadata.inventory.tensors, **metadata.inventory.buffers}.items()}, str(checkpoint))

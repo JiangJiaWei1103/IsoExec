@@ -1,9 +1,9 @@
 """Official dense geometry and local weight/dataflow checks, without native GPU claims."""
 
+import inspect
+import json
 from copy import deepcopy
 from dataclasses import replace
-import json
-import inspect
 from pathlib import Path
 from typing import Any
 
@@ -15,16 +15,14 @@ from isoexec.model.v2.partition import partition
 from isoexec.model.v2.prepare import materialize_stage, prepare_model
 from isoexec.model.v2.source import ModelSource
 from isoexec.model.v2.text import text_inputs
-from isoexec.model.v2.weight_recipes import WeightRecipe, materialize_recipe
-from isoexec.model.v2.weights import WeightRef
+from isoexec.model.v2.weights import _plan_conversions, resolve_checkpoint_conversion_mapping
 from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration as Model
+from isoexec.models.v2.qwen3_5.tests._checkpoint import checkpoint_shapes, checkpoint_tensors, load_shards
 from isoexec.models.v2.qwen3_5.tests.test_qwen3_5_0_8b_cpu import released_config
-from isoexec.models.v2.qwen3_5.weight import weight_map
-from isoexec.nn import Attention, GDN, inventory
+from isoexec.nn import GDN, Attention, inventory
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import Axis
-from isoexec.storage import CheckpointStore
 
 
 def _released() -> dict[str, Any]:
@@ -57,9 +55,10 @@ def test_official_9b_geometry_captures_all_decoder_layers_and_untied_pp2_weights
     assert isinstance(model.layers[0].mixer, GDN)
     assert [spec.shape for spec in model.layers[0].mixer.state_specs()] == [
         (16, 128, 4), (16, 128, 4), (32, 128, 4), (32, 128, 128)]
-    mapping = weight_map(model)
-    assert set(mapping.tensors) == set(inventory(model))
-    assert mapping.tensors["head.weight"] == WeightRef("lm_head.weight")
+    mapping = resolve_checkpoint_conversion_mapping(source, source.build_config(raw), model, inventory(model))
+    groups, ignored = _plan_conversions(mapping, tuple(checkpoint_shapes(raw)))
+    head_group = next(group for group in groups if group.targets == ("head.weight",))
+    assert head_group.sources == ("lm_head.weight",) and not ignored
     examples = text_inputs(model, device="cpu", max_tokens=16)
     captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
                        root_layouts=examples.root_layouts, seq=examples.seq)
@@ -93,14 +92,7 @@ def test_untied_hf_weights_and_asymmetric_gdn_packing_load_into_real_pp2_stages(
     source = ModelSource("isoexec.models.v2.qwen3_5")
     model = source.build_meta(raw)
     assert isinstance(model, Model)
-    mapping = weight_map(model)
-    tensors: dict[str, torch.Tensor] = {}
-    generator = torch.Generator().manual_seed(91)
-    for name, ref in mapping.tensors.items():
-        if isinstance(ref, WeightRef):
-            shape = inventory(model)[name].shape
-            tensors[ref.key] = (torch.full(shape, 1.25, dtype=torch.float32) if ref.transform is not None
-                                else (torch.randn(shape, generator=generator) * 0.04).bfloat16())
+    tensors = checkpoint_tensors(raw)
     oracles: dict[str, torch.Tensor] = {}
     for index, block in enumerate(model.layers):
         mixer = block.mixer
@@ -130,10 +122,12 @@ def test_untied_hf_weights_and_asymmetric_gdn_packing_load_into_real_pp2_stages(
     preparation = prepare_model(source, model, captured, raw_config=raw)
     for rank in (0, 1):
         specs = preparation.sharding.plan(replace(trivial_placement(), tp=Axis(2, rank), etp=Axis(2, rank)))
+        shard_checkpoint = tmp_path / "shards" / "model.safetensors"
+        shard_checkpoint.parent.mkdir(exist_ok=True)
+        save_file(tensors, str(shard_checkpoint))
+        values = load_shards(preparation.weights, {name: specs[name] for name in oracles}, shard_checkpoint)
         for name, full in oracles.items():
-            recipe = mapping.tensors[name]
-            assert isinstance(recipe, WeightRecipe)
-            assert torch.equal(materialize_recipe(recipe, CheckpointStore(tensors), specs[name]).bfloat16(), specs[name].slice(full))
+            assert torch.equal(values[name], specs[name].slice(full))
         for index, block in enumerate(model.layers):
             mixer = block.mixer
             if isinstance(mixer, GDN):
