@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
@@ -11,6 +12,8 @@ from torch import fx, nn
 
 from isoexec.model.contract import ModelContract
 from isoexec.nn.component import Component
+from isoexec.nn.embed import Embedding
+from isoexec.nn.head import LMHead
 
 from .gradient_domains import GradientContribution, gradient_liveness, replicated_gradient_contributions
 from .graph import ExecutionGraph, PipelineError, get_callable_nodes
@@ -18,6 +21,24 @@ from .head import HeadPrograms, split_head
 from .outputs import model_outputs
 from .ownership import PlacementEmissionPlan, canonical_tensor_ownership, placement_emission_plan
 from .values import ScalarRecipe, ValueSource, metadata_sources, scalar_recipe
+
+
+@dataclass(frozen=True)
+class StageDefinition:
+    """Describe a local stage for native pipeline-parallel construction.
+
+    The ``module`` reuses upstream submodules and registered tensors. All its
+    attributes (e.g., graph, submodules, parameters, buffers) must be treated
+    as read-only and immutable during lowering.
+
+    Attributes:
+        module: FX graph module defining the local computation.
+        pp_shared_parameter: qualified name of the local parameter involved in
+            a cross-PP embedding/head tie; None if the stage has no such tie.
+    """
+
+    module: fx.GraphModule
+    pp_shared_parameter: str | None
 
 
 @dataclass(frozen=True)
@@ -126,7 +147,9 @@ def _error(captured: ExecutionGraph, reason: str, *, code: str = "PP_ASSIGNMENT_
     )
 
 
-def _assignments(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+def _validate_pp_ranges(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]], *,
+                        allow_empty: bool = False) -> tuple[tuple[int, int], ...]:
+    """Validate PP layer ranges and return a contiguous cover of all logical layers."""
     if not isinstance(assignments, (tuple, list)) or not assignments:
         raise _error(captured, "Expected one ordered (start, stop) layer range per stage")
     result: list[tuple[int, int]] = []
@@ -137,6 +160,9 @@ def _assignments(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]
         start, stop = pair
         if type(start) is not int or type(stop) is not int or start != cursor or not start <= stop <= count:
             raise _error(captured, f"Stage {index} range {pair!r} is not an ordered contiguous cover of {count} layers")
+        if start == stop and not allow_empty:
+            # TODO(jiangjiawei1103): Remove allow_empty during code cleanup.
+            raise _error(captured, f"Stage {index} must contain at least one logical layer")
         result.append((start, stop))
         cursor = stop
     if cursor != count:
@@ -144,7 +170,7 @@ def _assignments(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]
     return tuple(result)
 
 
-def _node_owners(captured: ExecutionGraph, assignments: tuple[tuple[int, int], ...]) -> dict[fx.Node, int]:
+def _map_callable_nodes_to_pp_ranks(captured: ExecutionGraph, assignments: tuple[tuple[int, int], ...]) -> dict[fx.Node, int]:
     nodes = tuple(captured.program.graph.nodes)
     callable_nodes = get_callable_nodes(nodes)
     by_name = {node.name: node for node in nodes}
@@ -178,6 +204,31 @@ def _node_owners(captured: ExecutionGraph, assignments: tuple[tuple[int, int], .
     return owners
 
 
+def _get_nodes_crossing_pp_cut(
+    callable_nodes: Sequence[fx.Node],
+    pp_rank_by_callable_node: Mapping[fx.Node, int],
+    *,
+    after_pp_rank: int,
+) -> tuple[fx.Node, ...]:
+    """Return nodes computed before the PP cut and consumed after it.
+
+    A node computed at PP rank <= ``after_pp_rank`` and used at PP rank
+    > ``after_pp_rank`` crosses the cut; its value must be passed across it.
+    """
+    crossing_nodes = []
+    # Iterate over all callable nodes since a value may cross a stage that doesn't use it.
+    for node in callable_nodes:
+        if pp_rank_by_callable_node[node] > after_pp_rank:
+            continue
+        for user in node.users:
+            # The output node has no PP rank; handle None PP rank below.
+            user_pp_rank = pp_rank_by_callable_node.get(user)
+            if user_pp_rank is not None and user_pp_rank > after_pp_rank:
+                crossing_nodes.append(node)
+                break
+    return tuple(crossing_nodes)
+
+
 def _dim(value: int | torch.SymInt) -> int | str:
     return str(value) if isinstance(value, torch.SymInt) else value
 
@@ -208,8 +259,14 @@ def _value(node: fx.Node, sources: Mapping[Any, ValueSource]) -> BoundaryValue:
     return BoundaryValue(name=node.name, source=source, kind="unknown")
 
 
-def _extract(selected: Sequence[fx.Node], inputs: Sequence[fx.Node],
-             outputs: Sequence[fx.Node], *, final: bool, aux: Mapping[str, fx.Node] | None = None) -> fx.Graph:
+def _build_local_graph(
+    selected: Sequence[fx.Node],
+    inputs: Sequence[fx.Node],
+    outputs: Sequence[fx.Node],
+    *,
+    final: bool,
+    aux: Mapping[str, fx.Node] | None = None,
+) -> fx.Graph:
     graph = fx.Graph()
     env: dict[fx.Node, fx.Node] = {}
     for node in inputs:
@@ -247,6 +304,16 @@ def _tensor_bindings(captured: ExecutionGraph, stage: StageModule) -> tuple[Tens
     return tuple(bindings)
 
 
+def _validate_state_sharing(captured: ExecutionGraph) -> None:
+    """Reject multiple StateRefs for the same state ID."""
+    seen_state_ids = set()
+    for ref in captured.contract.state_refs:
+        if ref.state_id in seen_state_ids:
+            raise _error(captured, f"Persistent state {ref.state_id!r} has multiple StateRefs; state sharing is unsupported",
+                         code="PP_BOUNDARY_UNSUPPORTED", location=ref.module_path)
+        seen_state_ids.add(ref.state_id)
+
+
 def _state_contracts(captured: ExecutionGraph, owners: Mapping[fx.Node, int], count: int
                      ) -> tuple[ModelContract, ...]:
     by_name = {node.name: stage for node, stage in owners.items()}
@@ -271,13 +338,155 @@ def _state_contracts(captured: ExecutionGraph, owners: Mapping[fx.Node, int], co
     return contracts
 
 
+def _pp_shared_parameter(
+    captured: ExecutionGraph,
+    pp_rank_by_callable_node: Mapping[fx.Node, int],
+    world_size: int,
+    pp_rank: int,
+) -> str | None:
+    """Find this stage's qualified name for shared parameter.
+
+    Support only cross-PP embed/head tie now. Sharing confined to one stage
+    needs no cross-PP name.
+    """
+    gm = captured.program
+    nodes = gm.graph.nodes
+    head = next(node for node in nodes if node.name == captured.head)
+    head_module = gm.get_submodule(str(head.target)) if head.op == "call_module" else None
+    head_weight = id(head_module.weight) if isinstance(head_module, LMHead) else None
+
+    param_refs_by_id = defaultdict(dict)
+    embeds: dict[int, str] = {}
+    # Current embed/head ties use call_module; skip get_attr parameter uses.
+    for node in nodes:
+        if node.op != "call_module":
+            continue
+
+        module = gm.get_submodule(str(node.target))
+        node_pp_rank = pp_rank_by_callable_node[node]
+        for name, parameter in module.named_parameters(remove_duplicate=False):
+            param_refs = param_refs_by_id[id(parameter)]
+            if node_pp_rank not in param_refs:
+                param_refs[node_pp_rank] = f"{node.target}.{name}"
+        if node_pp_rank == 0 and isinstance(module, Embedding) and id(module.weight) not in embeds:
+            embeds[id(module.weight)] = f"{node.target}.weight"
+    shared = None
+    for param_id, refs in param_refs_by_id.items():
+        if len(refs) == 1:
+            # Embed/head tie within the same stage doesn't need cross-PP sharing.
+            continue
+
+        if param_id != head_weight or param_id not in embeds or set(refs) != {0, world_size - 1}:
+            param_name = next(iter(refs.values()))
+            raise _error(captured, f"Parameter {param_name!r} is shared across stages {tuple(refs)}; "
+                         "only the first/last embedding and LMHead tie is supported",
+                         code="PP_BOUNDARY_UNSUPPORTED", location=param_name)
+        if pp_rank == 0:
+            shared = embeds[param_id]
+        elif pp_rank == world_size - 1:
+            shared = f"{head.target}.weight"
+    return shared
+
+
+def define_stage(
+    captured: ExecutionGraph,
+    assignments: Sequence[tuple[int, int]],
+    *,
+    pp_rank: int,
+) -> StageDefinition:
+    """Define the requested PP stage with local inputs and outputs.
+
+    Referenced submodules and registered tensors retain their identities and
+    global names. Returned module must be treated as read-only and immutable
+    during lowering.
+
+    Args:
+        captured: Unplaced captured computation.
+        assignments: Half-open logical-layer ranges, one per PP rank.
+        pp_rank: PP rank index.
+
+    Returns:
+        A stage definition whose module returns ``LMHead`` logits on the final
+        stage, or an ordered tuple of values needed by later stages. With local
+        auxiliary outputs, it returns ``(logits, aux)`` on the final stage or
+        ``(outputs, aux)`` otherwise. Auxiliary values cross stages only if a
+        later stage consumes them.
+    """
+    pp_ranges = _validate_pp_ranges(captured, assignments)
+    if type(pp_rank) is not int or not 0 <= pp_rank < len(pp_ranges):
+        raise _error(captured, f"pp_rank={pp_rank!r} is outside the {len(pp_ranges)} PP stages")
+    _validate_state_sharing(captured)
+
+    src_gm = captured.program
+    src_gm.graph.lint()
+    if any(isinstance(module, Component) and module.placed for module in src_gm.modules()):
+        raise _error(captured, "Partition before component placement and local parameter sharding",
+                     code="PP_BOUNDARY_UNSUPPORTED")
+    nodes = tuple(src_gm.graph.nodes)
+    callable_nodes = get_callable_nodes(nodes)
+    pp_rank_by_callable_node = _map_callable_nodes_to_pp_ranks(captured, pp_ranges)
+
+    output = next(node for node in nodes if node.op == "output")
+    returned, aux = model_outputs(output.args[0])
+    if not isinstance(returned, fx.Node) or returned not in callable_nodes:
+        raise _error(captured, "Expected one computed terminal output", code="PP_BOUNDARY_UNSUPPORTED")
+    if any(node not in callable_nodes for node in aux.values()):
+        raise _error(captured, "Auxiliary outputs must be produced by captured operations",
+                     code="PP_BOUNDARY_UNSUPPORTED")
+
+    if len(pp_ranges) == 1:
+        # TODO(jiangjiawei1103): Remove recompile if we make sure graph isn't edited.
+        src_gm.recompile()
+        return StageDefinition(src_gm, None)
+
+    local_nodes = tuple(node for node in nodes if pp_rank_by_callable_node.get(node) == pp_rank)
+    local_roots = {
+        input_node
+        for node in local_nodes
+        for input_node in node.all_input_nodes
+        # Source placeholders represent forward function inputs.
+        if input_node.op == "placeholder"
+    }
+    # _build_local_graph creates placeholders by inputs order so we preserve positional
+    # arg order for local forward.
+    inputs = tuple(node for node in nodes if node in local_roots)
+    if pp_rank != 0:
+        inputs += _get_nodes_crossing_pp_cut(
+            callable_nodes, pp_rank_by_callable_node, after_pp_rank=pp_rank - 1,
+        )
+    final_stage = pp_rank == len(pp_ranges) - 1
+    if final_stage:
+        outputs = (returned,)
+    else:
+        outputs = _get_nodes_crossing_pp_cut(
+            callable_nodes, pp_rank_by_callable_node, after_pp_rank=pp_rank,
+        )
+    local_aux = {name: node for name, node in aux.items() if node in local_nodes}
+    shared = _pp_shared_parameter(captured, pp_rank_by_callable_node, len(pp_ranges), pp_rank)
+    graph = _build_local_graph(local_nodes, inputs, outputs, final=final_stage, aux=local_aux)
+    stage_gm = fx.GraphModule(src_gm, graph)
+
+    # PyTorch 2.11 re-registers get_attr buffers as persistent.
+    # https://github.com/pytorch/pytorch/blob/70d99e998b4955e0049d13a98d77ae1b14db1f45/torch/fx/graph_module.py#L252-L256
+    # TODO(jiangjiawei1103): Remove this restoration after upgrading to PyTorch with the _copy_attr persistence fix.
+    for node in graph.nodes:
+        if node.op == "get_attr":
+            parent, _, name = str(node.target).rpartition(".")
+            if name in src_gm.get_submodule(parent)._non_persistent_buffers_set:
+                stage_gm.get_submodule(parent)._non_persistent_buffers_set.add(name)
+
+    graph.lint()
+    return StageDefinition(stage_gm, shared)
+
+
 def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) -> tuple[StageModule, ...]:
     """Extract stages for native-supplied half-open logical-layer ranges.
 
     Root inputs are re-bound by adapters; only computed live values form pipeline
     activation payloads. Native schedulers own stage selection and communication.
     """
-    ranges = _assignments(captured, assignments)
+    # Preserve the legacy partition API's empty-stage behavior until cleanup.
+    ranges = _validate_pp_ranges(captured, assignments, allow_empty=True)
     program = captured.program
     from .dataflow import annotate_dataflow
 
@@ -290,7 +499,7 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
                      code="PP_BOUNDARY_UNSUPPORTED")
     nodes = tuple(program.graph.nodes)
     roots = tuple(node for node in nodes if node.op == "placeholder")
-    owners = _node_owners(captured, ranges)
+    owners = _map_callable_nodes_to_pp_ranks(captured, ranges)
     sources = metadata_sources(program)
     output = next(node for node in nodes if node.op == "output")
     returned, aux = model_outputs(output.args[0])
@@ -315,7 +524,7 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
                         if dependency.op == "placeholder"}
         inputs = tuple(node for node in roots if node in direct_roots) + incoming
         local_aux = {name: node for name, node in aux.items() if owners.get(node) == index}
-        graph = _extract(selected, inputs, outgoing, final=index == count - 1, aux=local_aux)
+        graph = _build_local_graph(selected, inputs, outgoing, final=index == count - 1, aux=local_aux)
         graph.lint()
         reserved = {"plan", "head_inputs", "has_head_programs", "body_program", "head_program", "forward_body",
                     "compute_logits", "_head_programs", "_owns_program", "_refresh_view"}
@@ -366,4 +575,4 @@ def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) 
     return tuple(stages)
 
 
-__all__ = ["BoundaryValue", "TensorBinding", "StagePlan", "StageModule", "partition"]
+__all__ = ["BoundaryValue", "StageDefinition", "StageModule", "StagePlan", "TensorBinding", "define_stage", "partition"]

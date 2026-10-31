@@ -6,8 +6,9 @@ from torch import nn
 
 import isoexec.nn as inn
 from isoexec.model.v2.capture import capture
-from isoexec.model.v2.partition import partition
+from isoexec.model.v2.partition import define_stage, partition
 from isoexec.model.v2.tests.partition_helpers import compose_stages
+from isoexec.model.v2.tests.test_definition_cpu import _forward
 from isoexec.model.v2.tests.test_output_contract_cpu import _fill
 from isoexec.model.v2.text import text_inputs
 from isoexec.ops.table import OpTable
@@ -35,15 +36,23 @@ class Model(nn.Module):
 
 @pytest.mark.parametrize("tokens", [1, 4])
 @pytest.mark.parametrize("aux_only", [True, False])
-def test_moe_aux_outputs_and_gradients(tokens, aux_only):
+@pytest.mark.parametrize("entrypoint", ["partition", "define_stage"])
+def test_moe_aux_outputs_and_gradients(tokens, aux_only, entrypoint):
     model = Model()
     _fill(model)
     examples = text_inputs(model, device="cpu", max_tokens=8)
     captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
-    stages = partition(captured, ((0, 1), (1, 2)))
-    assert [tuple(name for name, _ in stage.plan.aux_outputs) for stage in stages] == [
+    if entrypoint == "define_stage":
+        definitions = tuple(define_stage(captured, ((0, 1), (1, 2)), pp_rank=rank) for rank in range(2))
+        stages = tuple(definition.module for definition in definitions)
+
+        def composed(input_ids, seq):
+            return _forward(definitions, input_ids=input_ids, seq=seq)
+    else:
+        stages = partition(captured, ((0, 1), (1, 2)))
+        composed = compose_stages(captured, stages)
+    assert [tuple(next(node for node in stage.graph.nodes if node.op == "output").args[0][1]) for stage in stages] == [
         ("layers.0.router.scores_full",), ("layers.1.router.scores_full",)]
-    composed = compose_stages(captured, stages)
     inn.place(model, trivial_placement(side="trainer"), op_table=OpTable(mode="reference"))
     ids = torch.arange(tokens)
     cu = torch.tensor([0, tokens], dtype=torch.int32)
@@ -76,7 +85,8 @@ def test_moe_aux_outputs_and_gradients(tokens, aux_only):
                 assert torch.equal(got[key], want[key]), key
 
 
-def test_aux_output_without_a_stage_owner_is_rejected():
+@pytest.mark.parametrize("entrypoint", ["partition", "define_stage"])
+def test_aux_output_without_a_stage_owner_is_rejected(entrypoint):
     class RootAux(Model):
         def forward(self, input_ids, seq):
             logits, _ = super().forward(input_ids, seq)
@@ -86,7 +96,10 @@ def test_aux_output_without_a_stage_owner_is_rejected():
     examples = text_inputs(model, device="cpu")
     captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes)
     with pytest.raises(ValueError, match="Auxiliary outputs must be produced"):
-        partition(captured, ((0, 1), (1, 2)))
+        if entrypoint == "define_stage":
+            define_stage(captured, ((0, 1), (1, 2)), pp_rank=0)
+        else:
+            partition(captured, ((0, 1), (1, 2)))
 
 
 def test_component_output_leaves_cannot_alias_each_other():
