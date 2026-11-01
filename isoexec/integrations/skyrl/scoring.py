@@ -272,7 +272,9 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
             1.0,
         )
     else:
-        trainer_rows, _temperature = stage.compute_full_logprobs_for_check(
+        from isoexec.runtimes.trainer_installs import compute_full_logprobs_for_check
+
+        trainer_rows, _temperature = compute_full_logprobs_for_check(
             packed_logits[predictor_indices].float().contiguous(),
             1.0,
         )

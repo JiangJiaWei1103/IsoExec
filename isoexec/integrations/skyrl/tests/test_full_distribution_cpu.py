@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -7,14 +8,19 @@ from isoexec.checks import Refusal
 from isoexec.integrations.skyrl import scoring
 
 
-class _Stage:
-    def compute_full_logprobs_for_check(self, logits, temperature):
+@pytest.fixture(autouse=True)
+def full_logprobs(monkeypatch):
+    def compute(logits, temperature):
         assert temperature == 1.0
         return logits.contiguous(), torch.tensor(1.0, dtype=torch.float32)
 
+    producer = Mock(side_effect=compute)
+    monkeypatch.setattr("isoexec.runtimes.trainer_installs.compute_full_logprobs_for_check", producer)
+    return producer
+
 
 def _case(monkeypatch):
-    monkeypatch.setattr(scoring, "_find_isoexec_stage", lambda actor_module: _Stage())
+    monkeypatch.setattr(scoring, "_find_isoexec_stage", lambda actor_module: SimpleNamespace())
     wrapper = SimpleNamespace(actor_module=[object()])
     sequences = torch.tensor(
         [
@@ -58,10 +64,11 @@ def _case(monkeypatch):
     return wrapper, logits, data, packed
 
 
-def test_combined_skyrl_mapping_uses_isoexec_full_row_comparator(monkeypatch):
+def test_combined_skyrl_mapping_uses_isoexec_full_row_comparator(monkeypatch, full_logprobs):
     wrapper, logits, data, packed = _case(monkeypatch)
 
     assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
+    assert torch.equal(full_logprobs.call_args.args[0], data["rollout_full_logprobs"][data["full_logprob_mask"] > 0])
 
 
 def test_combined_skyrl_mapping_accepts_empty_selected_microbatch(monkeypatch):
@@ -258,7 +265,7 @@ def test_tp_slice_must_fit_the_engine_vocabulary(monkeypatch):
 # ---- context parallelism: a row belongs to the CP rank that holds its predictor token -------------------
 
 
-class _CpStage(_Stage):
+class _CpStage:
     def __init__(self, rank: int):
         cp = SimpleNamespace(size=2, rank=rank, group=object())
         self.unified = SimpleNamespace(placement=SimpleNamespace(cp=cp))
