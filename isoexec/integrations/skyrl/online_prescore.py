@@ -206,10 +206,16 @@ def finish_online_prescore(training_input, data_fwd_pass):
 
 
 def _coordinate(stage):
-    placement = stage.unified.placement
-    axes = (placement.dp, placement.pp, placement.cp, placement.tp)
-    shape = tuple(int(axis.size) for axis in axes)
-    coordinate = tuple(int(axis.rank) for axis in axes)
+    unified = getattr(stage, "unified", None)
+    if unified is not None:
+        placement = unified.placement
+        axes = [(axis.size, axis.rank) for axis in (placement.dp, placement.pp, placement.cp, placement.tp)]
+    else:
+        # Native models carry Megatron process groups instead of a placement.
+        groups = stage.pg_collection
+        axes = [(group.size(), group.rank()) for group in (groups.dp, groups.pp, groups.cp, groups.tp)]
+    shape = tuple(int(size) for size, _ in axes)
+    coordinate = tuple(int(rank) for _, rank in axes)
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() != shape[0] * shape[1] * shape[2] * shape[3]:
         raise Refusal(f"prescore.coverage: live world does not equal DP*PP*CP*TP={shape}")
     return coordinate, shape

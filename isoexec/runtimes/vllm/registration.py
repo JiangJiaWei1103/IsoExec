@@ -6,13 +6,16 @@ import json
 import logging
 import os
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 
 from isoexec.schema import GDN, ModelConfig, decoder_rows
 from isoexec.runtimes.engine_ops import BindingError
 from isoexec.runtimes.vllm.loader import LOAD_FORMAT
+
+if TYPE_CHECKING:
+    from isoexec.model.v2.source import ModelSource
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,54 @@ _CLASS_BY_CAPS = {
 
 # Optional additional_config model-folder override; raw checkpoint routing is authoritative.
 COMPONENT_MODEL_KEY = "component_model"
+NATIVE_ARCH = "VllmModel"
+
+
+def register_native_model_class() -> None:
+    """Register the native constructor and hybrid configuration without building a model."""
+    registry = import_module("vllm.model_executor.models.registry").ModelRegistry
+    registry.register_model(NATIVE_ARCH, "isoexec.runtimes.vllm.factory:VllmModel")
+    configs = import_module("vllm.model_executor.models.config")
+    configs.MODELS_CONFIG_MAP.setdefault(NATIVE_ARCH, configs.HybridAttentionMambaModelConfig)
+
+
+def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, checkpoint: str,
+                    engine_kwargs: Mapping[str, Any] | None = None,
+                    score_temperature: float = 1.0) -> dict[str, Any]:
+    """Return native LLM kwargs for the TP1/PP1 BF16 eager model.
+
+    ``raw_config`` is the original HF config.json before architecture overrides.
+    Source configuration stays in native additional_config for worker-side
+    construction. The ordinary vLLM loader owns checkpoint iteration and loading.
+    An exact file supplies its directory for model configuration and its filename
+    as the native loader's weight pattern.
+    """
+    from pathlib import Path
+
+    from isoexec.model.v2.weights import local_checkpoint_path
+
+    kwargs = dict(engine_kwargs or {})
+    additional = dict(kwargs.get("additional_config") or {})
+    settings = dict(additional.get("isoexec") or {})
+    settings.update(model_source=source.to_dict(), raw_model_config=dict(raw_config),
+                    score_temperature=score_temperature)
+    path = Path(checkpoint).expanduser()
+    settings.pop("checkpoint_path", None)
+    if path.is_file():
+        path = local_checkpoint_path(path)
+        settings["checkpoint_path"] = str(path)
+        kwargs["served_model_name"] = kwargs.get("served_model_name") or [str(path)]
+        checkpoint = str(path.parent)
+    additional["isoexec"] = settings
+    overrides = dict(kwargs.get("hf_overrides") or {})
+    overrides["architectures"] = [NATIVE_ARCH]
+    kwargs.update(model=checkpoint, additional_config=additional, hf_overrides=overrides,
+                  load_format="auto", dtype="bfloat16", enforce_eager=True,
+                  attention_backend="CUSTOM", logprobs_mode="raw_logprobs",
+                  disable_cascade_attn=True, enable_prefix_caching=False,
+                  enable_chunked_prefill=False, mamba_ssm_cache_dtype="float32")
+    register_plugin()
+    return kwargs
 
 
 def execution_profile(vllm_config):
@@ -216,6 +267,7 @@ def register_plugin() -> None:
     from isoexec.runtimes.vllm.v2 import register_v2_classes
 
     register_v2_classes()
+    register_native_model_class()
     # The `isoexec` load format: `get_model_loader` resolves it worker-side, so the registration has
     # to exist in the worker, not only where the kwargs were built.
     from isoexec.runtimes.vllm.loader import install_loader
@@ -257,9 +309,12 @@ __all__ = [
     "MAMBA_SSM_CACHE_DTYPE",
     "MAMBA_CACHE_MODE_WITH_PREFIX_CACHING",
     "ModelCapabilities",
+    "NATIVE_ARCH",
     "capabilities_for_config",
     "component_model_folder",
     "arch_name_for",
     "wrapper_class_for",
+    "register_native",
+    "register_native_model_class",
     "register_plugin",
 ]

@@ -10,7 +10,7 @@ import pytest
 import torch
 
 
-def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_capture_bound(
+def test_actual_worker_public_build_reaches_legacy_carrier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
 ) -> None:
     """Controlled CUDA installation/ordinal leaves; no fake framework or runtime stage."""
@@ -20,11 +20,10 @@ def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_c
     from isoexec import api
     from isoexec.config import IsoExecConfig
     from isoexec.integrations.skyrl import megatron, model_folder
-    from isoexec.model.v2 import ModelSource, build as build_module
     from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF, import_hf
     from isoexec.models import component_model_for
     from isoexec.models.execution_profile import ExecutionProfile
-    from isoexec.runtimes.megatron import host, v2
+    from isoexec.runtimes.megatron import host
     from isoexec.runtimes import trainer_installs
     from isoexec.ops.collectives import pik_tp_invariant
     from isoexec.sync import native_weight_sync
@@ -67,13 +66,6 @@ def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_c
     monkeypatch.setattr('isoexec.models.component_model_for', lambda *args, **kwargs: model)
     monkeypatch.setattr('isoexec.models.config_for', lambda *args, **kwargs: schema)
     monkeypatch.setattr(model_folder, 'execution_profile', lambda *args: profile)
-    source = ModelSource('isoexec.models.v2.qwen3_5')
-    v2_raw = {**TINY_DENSE_HF, 'architectures': ['Qwen3_5ForConditionalGeneration']}
-    examples = build_module.text_inputs
-    def capture_inputs(*args: Any, **kwargs: Any):
-        events.append(('capture_bound', kwargs['max_tokens']))
-        return examples(*args, **kwargs)
-    monkeypatch.setattr(build_module, 'text_inputs', capture_inputs)
 
     class ConstructorReached(Exception):
         pass
@@ -85,35 +77,26 @@ def test_actual_worker_public_build_reaches_both_native_carriers_and_preserves_c
             raise ConstructorReached
         return construct
     monkeypatch.setattr(host, 'make_transformer_config', stop_after(host.make_transformer_config))
-    monkeypatch.setattr(v2, 'make_transformer_config', stop_after(v2.make_transformer_config))
-    for version in (1, 2):
-        cfg = framework.TrainerConfig()
-        cfg.gradient_checkpointing = False
-        cfg.policy.model.path = str(checkpoint)
-        cfg.policy.megatron_config = framework.MegatronConfig(expert_tensor_parallel_size=1)
-        setattr(cfg, '_isoexec_config', IsoExecConfig(engine_tp=1, trainer_capture_max_tokens=8192))
-        worker = SimpleNamespace(cfg=cfg, _isoexec_section_name='policy')
-        monkeypatch.setattr(model_folder, 'source_config', lambda *args: None if version == 1 else (source, v2_raw))
-        for setting in (False, True):
-            cfg.policy.megatron_config.transformer_config_kwargs = {'deterministic_mode': setting}
-            events.clear()
-            with pytest.raises(ConstructorReached):
-                megatron.build_module(worker, wrap_with_ddp=False, ddp_config=None, lora_config=None, bf16=True)
-            assert events[:2] == [('installer', setting), ('trainer_transport', 'TRAINER')]
-            assert events[-1] == ('carrier', setting)
-            assert all(event == ('installer', setting) for event in events if event[0] == 'installer')
-            assert events.count(('trainer_transport', 'TRAINER')) == 1
-            if version == 2:
-                assert ('capture_bound', 8192) in events
-            else:
-                assert len(events) == 3
-            assert not hasattr(worker, 'actor_module')
-        for invalid in (None, 0, 1, 'true'):
-            cfg.policy.megatron_config.transformer_config_kwargs = {'deterministic_mode': invalid}
-            events.clear()
-            with pytest.raises(ValueError, match='deterministic_mode must be a bool'):
-                megatron.build_module(worker, wrap_with_ddp=False, ddp_config=None, lora_config=None, bf16=True)
-            assert not events
+    cfg = framework.TrainerConfig()
+    cfg.gradient_checkpointing = False
+    cfg.policy.model.path = str(checkpoint)
+    cfg.policy.megatron_config = framework.MegatronConfig(expert_tensor_parallel_size=1)
+    setattr(cfg, '_isoexec_config', IsoExecConfig(engine_tp=1))
+    worker = SimpleNamespace(cfg=cfg, _isoexec_section_name='policy', isoexec_model=None)
+    monkeypatch.setattr(model_folder, 'source_config', lambda *args: None)
+    for setting in (False, True):
+        cfg.policy.megatron_config.transformer_config_kwargs = {'deterministic_mode': setting}
+        events.clear()
+        with pytest.raises(ConstructorReached):
+            megatron.build_module(worker, wrap_with_ddp=False, ddp_config=None, lora_config=None, bf16=True)
+        assert events == [('installer', setting), ('trainer_transport', 'TRAINER'), ('carrier', setting)]
+        assert not hasattr(worker, 'actor_module')
+    for invalid in (None, 0, 1, 'true'):
+        cfg.policy.megatron_config.transformer_config_kwargs = {'deterministic_mode': invalid}
+        events.clear()
+        with pytest.raises(ValueError, match='deterministic_mode must be a bool'):
+            megatron.build_module(worker, wrap_with_ddp=False, ddp_config=None, lora_config=None, bf16=True)
+        assert not events
     assert 'deterministic_mode' in api.BUILD_OPTS['megatron']
     with pytest.raises(api.ApiError, match='unknown option'):
         api.build(schema, host='megatron', device='cpu', placement=trivial_placement(), component_model=model,

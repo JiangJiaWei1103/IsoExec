@@ -11,6 +11,7 @@ from isoexec.integrations.skyrl.config import resolve
 def legacy_execution_profile(monkeypatch):
     # These option-resolution tests supply config_for stubs, not checkpoints.
     # Package discovery is covered by test_model_folder_cpu and test_v2_config_cpu.
+    monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **kwargs: [])
     monkeypatch.setattr("isoexec.integrations.skyrl.model_folder.execution_profile", lambda *_args: None)
     # Native dependency admission is independent of these option-resolution tests.
     monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **_kwargs: [])

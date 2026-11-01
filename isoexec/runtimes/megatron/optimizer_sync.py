@@ -198,6 +198,15 @@ def optimizer_update(optimizer: Any, modules: Sequence[Any]) -> Iterator[bool]:
         _prepare_commits(preparations, stages, owner_groups)
 
 
+def finish_native_optimizer_step(modules: Sequence[Any]) -> None:
+    """Complete native writes and parameter gathers before the next model consumer."""
+    for module in modules:
+        for bucket in (*module.bucket_groups, *module.expert_parallel_bucket_groups):
+            if bucket.ddp_config.overlap_param_gather:
+                bucket.finish_param_sync(skip_next_bucket_dispatch=True)
+    torch.cuda.synchronize()
+
+
 def finish_optimizer_step(optimizer: Any, modules: Sequence[Any]) -> None:
     """Preserve V1 completion; V2 must fence writes with optimizer_update()."""
     if _stages(modules):

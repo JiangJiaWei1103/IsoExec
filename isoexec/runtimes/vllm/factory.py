@@ -1,0 +1,56 @@
+"""Construct the model through vLLM's native configuration entry point."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsMRoPE
+
+from isoexec.model.v2.capture import capture
+from isoexec.model.v2.partition import define_stage
+from isoexec.model.v2.source import ModelSource, ModelSourceError
+from isoexec.model.v2.text import text_inputs
+from isoexec.ops._dispatch import install_arch_impls
+from isoexec.runtimes.precision import pin_fp32_ieee
+
+from . import model
+from .scoring_temperature import install as install_scoring_temperature
+from .validation import kv_cache_refusal, structured_outputs_refusal
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+class VllmModel(model.VllmModel, HasInnerState, IsHybrid, SupportsMRoPE):
+    """A native vLLM model built from the configured author package.
+
+    ``additional_config.isoexec`` supplies ``model_source`` and the original
+    ``raw_model_config``. The execution graph and stage definition are temporary;
+    registered state and execution belong to the constructed model.
+    ``checkpoint_path`` optionally selects a filename for the native loader.
+    ``score_temperature`` sets the logprob reporting temperature, defaulting to one.
+    """
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        for refusal in (structured_outputs_refusal(vllm_config), kv_cache_refusal(vllm_config)):
+            if refusal is not None:
+                raise ValueError(refusal)
+        settings = (vllm_config.additional_config or {}).get("isoexec") or {}
+        source = ModelSource.from_dict(settings.get("model_source"))
+        raw = settings.get("raw_model_config")
+        if not isinstance(raw, Mapping):
+            raise ModelSourceError("VllmModel requires additional_config.isoexec.raw_model_config")
+        pin_fp32_ieee()
+        install_arch_impls()
+        author = source.build_meta(raw).eval()
+        examples = text_inputs(author, device=vllm_config.device_config.device,
+                               max_tokens=vllm_config.scheduler_config.max_num_batched_tokens, profile="engine")
+        execution_graph = capture(author, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
+                                  root_layouts=examples.root_layouts, seq=examples.seq)
+        definition = define_stage(execution_graph, ((0, len(execution_graph.layers)),), pp_rank=0)
+        super().__init__(definition, hf_config=source.build_config(raw), vllm_config=vllm_config, prefix=prefix)
+        install_scoring_temperature(self, settings.get("score_temperature", 1.0))
+        if settings.get("checkpoint_path") is not None:
+            self.allow_patterns_overrides = [Path(settings["checkpoint_path"]).name]

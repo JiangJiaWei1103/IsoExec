@@ -111,6 +111,8 @@ class VllmModel(nn.Module):
             for node in self.body.graph.nodes
             if node.op == "call_module" and isinstance(self.body.get_submodule(str(node.target)), Embedding)
         )
+        self._loaded_weights: set[nn.Parameter] | None = None
+        self._weight_update_failed = False
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.body.get_submodule(self._embedding_name)(input_ids)
@@ -200,15 +202,75 @@ class VllmModel(nn.Module):
         """Return FP32 logits over the vocabulary."""
         return self.head(hidden_states)
 
+    def start_weight_update(self) -> None:
+        """Begin one native update using registered logical names.
+
+        The native caller must stop generation before this call. A new start
+        may replace a failed update; overlapping active updates are rejected.
+        """
+        if self._loaded_weights is not None and not self._weight_update_failed:
+            raise ValueError("A weight update is already active")
+        self._loaded_weights = set()
+        self._weight_update_failed = False
+
+    def finish_weight_update(self) -> None:
+        """Finish only after every registered Parameter has been received.
+
+        Failure leaves the update active and generation must remain stopped.
+        Already copied weights are not rolled back.
+        """
+        if self._loaded_weights is None:
+            raise ValueError("No weight update is active")
+        if self._weight_update_failed:
+            raise ValueError("Weight update failed; start a complete replacement update")
+        missing = {name for name, parameter in self.named_parameters() if parameter not in self._loaded_weights}
+        if missing:
+            self._weight_update_failed = True
+            raise ValueError(f"Weight update is missing parameters: {sorted(missing)}")
+        self._loaded_weights = None
+
+    @torch.no_grad()
+    def _load_parameter_updates(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self._weight_update_failed:
+            raise ValueError("Weight update failed; start a complete replacement update")
+        loaded = self._loaded_weights
+        assert loaded is not None
+        names = set()
+        try:
+            for logical_name, tensor in weights:
+                try:
+                    parameter = self.get_parameter(logical_name)
+                except AttributeError as error:
+                    raise ValueError(f"{logical_name}: logical name is not registered") from error
+                if tensor.is_meta or tensor.shape != parameter.shape or tensor.dtype != parameter.dtype:
+                    raise ValueError(f"{logical_name}: update shape/dtype must match the registered Parameter")
+                if parameter in loaded:
+                    incoming = tensor.contiguous().reshape(-1).view(torch.uint8)
+                    current = parameter.detach().to(device=tensor.device).contiguous().reshape(-1).view(torch.uint8)
+                    if not torch.equal(incoming, current):
+                        raise ValueError(f"{logical_name}: conflicting values for a shared Parameter")
+                else:
+                    parameter.copy_(tensor)
+                loaded.add(parameter)
+                names.add(logical_name)
+        except BaseException:
+            self._weight_update_failed = True
+            raise
+        return names
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load HF weights and return the module logical names.
+        """Load HF weights, or logical names during a native update.
 
         The runtime supplies an iterator over the model's checkpoint weights.
-        Weight copies completed before an error are not restored.
+        Weight copies completed before an error are not restored. Native updates
+        receive already converted tensors with matching dtypes; coverage and tied
+        values are checked across all chunks in that update.
 
         Returns:
             Loaded logical names qualified by ``body`` or ``head``. 
         """
+        if self._loaded_weights is not None:
+            return self._load_parameter_updates(weights)
         # HF mapping yields stage names (e.g., "layers.0.mixer.q"), but this model
         # registers body tensors under "body." (e.g., "body.layers.0.mixer.q").
         stage = nn.Module()

@@ -588,6 +588,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
     # admission is independently checked inside the actual GPU image.
     monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **_kwargs: [])
     # Native policy actor selection is covered by test_aux_worker_cpu.
+    monkeypatch.setattr("isoexec.integrations.skyrl.aux_batch.install_padding_tracking", lambda: None)
     monkeypatch.setattr("isoexec.integrations.skyrl.aux_worker.install_policy_worker", lambda: None)
     monkeypatch.setattr("isoexec.runtimes.vllm.registration.register_plugin", lambda: None)
     monkeypatch.setattr("isoexec.runtimes.trainer_installs.apply_trainer_env", lambda *_args: {})
@@ -600,11 +601,12 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
         settings = json.loads(json.dumps(args.additional_config))["isoexec"]
         assert settings["model_source"] == cfg.isoexec_model["source"]
         assert settings["raw_model_config"] == raw
-        assert settings["placement_policy"] == {"leaves": 8, "leaf_dtype": "bf16"}
-        assert settings["engine_sp"] is True
+        from isoexec.runtimes.vllm.registration import NATIVE_ARCH
+
+        assert args.hf_overrides["architectures"] == [NATIVE_ARCH]
+        assert args.load_format == "auto" and args.enforce_eager
         assert args.model == args.tokenizer == cfg.trainer.policy.model.path == str(snapshot)
         assert args.revision == args.tokenizer_revision == args.code_revision == "a" * 40
-        assert settings["checkpoint_artifact"]["revision"] == "a" * 40
         assert len(hub_calls) == 2
         assert (args.tensor_parallel_size, args.pipeline_parallel_size, args.data_parallel_size) == (2, 4, 1)
         assert cfg.trainer.policy.megatron_config.pipeline_model_parallel_size == 2

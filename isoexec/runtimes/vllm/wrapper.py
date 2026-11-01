@@ -27,7 +27,6 @@ from isoexec.runtimes.parallel import (
 )
 from isoexec.runtimes.vllm.bindings import (
     ENGINE_CASES,
-    KV_DTYPE,
     BindingError,
     CprStatePoolBinding,
     PagedAttentionBinding,
@@ -52,6 +51,7 @@ from isoexec.runtimes.engine_surface import (
 )
 from isoexec.runtimes.projection import project_gdn_state
 from isoexec.runtimes.vllm.loader import LOAD_FORMAT
+from isoexec.runtimes.vllm.validation import kv_cache_refusal, structured_outputs_refusal
 from isoexec.runtimes.vllm.projection import gqa_constructor_kwargs, mla_constructor_kwargs
 from isoexec.runtimes.vllm.realization import realize_gdn_state, state_layer_cls
 from isoexec.runtimes.vllm.registration import component_model_folder
@@ -275,14 +275,8 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             "own normalizer. Set VLLM_USE_V2_MODEL_RUNNER=0 (ISOEXEC_VLLM_ENV pins it); a feature that "
             "forces V2 (prefill context parallelism, dspark/DFlash2 drafts, diffusion) is not hosted"
         )
-    backend = vllm_config.structured_outputs_config.backend
-    if backend != "auto":
-        out.append(
-            f"structured outputs are pinned to the {backend!r} grammar backend; the grammar bitmask is "
-            "applied to `logits` IN PLACE in the runner (gpu_model_runner.py:4410 -> "
-            "structured_output/utils.apply_grammar_bitmask) BEFORE the sampler computes raw_logprobs, "
-            "so the returned logprob would carry the mask. Lift path: return the mask with the rollout"
-        )
+    if refusal := structured_outputs_refusal(vllm_config):
+        out.append(refusal)
 
     if not model_config.disable_cascade_attn:
         out.append(
@@ -291,13 +285,8 @@ def install_refusals(vllm_config, run_config: RunConfig, cfg: ModelConfig | None
             "backend discharges; vLLM disables it under VLLM_BATCH_INVARIANT itself (config/vllm.py:"
             "1390-1394), so reaching here means a deployment opted back in"
         )
-    kv_dtype = str(cache_config.cache_dtype)
-    model_dtype = model_config.dtype
-    if kv_dtype not in ("auto", "bfloat16") or model_dtype != torch.bfloat16:
-        out.append(
-            f"A36: attention.core kv_dtype is pinned {KV_DTYPE} (this refuses every fp8/nvfp4 KV cache); "
-            f"cache_dtype={kv_dtype!r} model dtype={model_dtype}"
-        )
+    if refusal := kv_cache_refusal(vllm_config):
+        out.append(refusal)
 
     tp = int(parallel_config.tensor_parallel_size)
     pp = int(parallel_config.pipeline_parallel_size)

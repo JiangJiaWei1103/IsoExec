@@ -1,0 +1,149 @@
+"""Native kwargs construct and load the new module through its registered class."""
+
+import copy
+import json
+import sys
+from importlib import import_module
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+from isoexec.model.realization.tests import test_weights_cpu
+from isoexec.model.v2.source import ModelSource
+from isoexec.runtimes.vllm import registration, scoring_temperature
+from isoexec.runtimes.vllm.model import VllmModel
+from isoexec.runtimes.vllm.tests import _gdn_fixtures, test_definition_cpu
+
+qwen_config = pytest.fixture(test_weights_cpu.qwen_config)
+production_bindings = test_definition_cpu.production_bindings
+tp_group = test_definition_cpu.tp_group
+vllm_config = test_definition_cpu.vllm_config
+
+
+@pytest.fixture
+def model_source():
+    return ModelSource("isoexec.models.v2.qwen3_5")
+
+
+class HasInnerState:
+    has_inner_state = True
+
+
+class IsHybrid:
+    is_hybrid = True
+
+    @classmethod
+    def get_mamba_state_copy_funcs(cls, mamba_types):
+        return {kind: cls.get_mamba_state_copy_func() for kind in mamba_types}
+
+
+class SupportsMRoPE:
+    supports_mrope = True
+
+
+@pytest.fixture
+def native_registry(monkeypatch, vllm_config):
+    vllm_config.structured_outputs_config = SimpleNamespace(backend="auto")
+    monkeypatch.setattr(scoring_temperature, "_OWNER", None)
+    monkeypatch.setattr(scoring_temperature, "_TEMPERATURE", 1.0)
+    interfaces = ModuleType("vllm.model_executor.models.interfaces")
+    interfaces.HasInnerState, interfaces.IsHybrid, interfaces.SupportsMRoPE = HasInnerState, IsHybrid, SupportsMRoPE
+    registry = ModuleType("vllm.model_executor.models.registry")
+    models = {}
+    registry.ModelRegistry = SimpleNamespace(register_model=lambda name, cls: models.update({name: cls}))
+    configs = ModuleType("vllm.model_executor.models.config")
+    configs.MODELS_CONFIG_MAP = {}
+    configs.HybridAttentionMambaModelConfig = object()
+    for module in (interfaces, registry, configs):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(registration, "register_plugin", registration.register_native_model_class)
+    native = import_module("isoexec.runtimes.vllm.factory")
+    monkeypatch.setattr(native, "install_arch_impls", dict)
+    return models, configs
+
+
+@pytest.mark.parametrize("exact_file", [False, True])
+def test_native_registration_kwargs_queries_construction_and_loading(
+    native_registry, qwen_config, model_source, vllm_config, tmp_path, exact_file,
+):
+    models, configs = native_registry
+    raw = json.loads(qwen_config.to_json_string())
+    original = copy.deepcopy(raw)
+    options = {"max_num_batched_tokens": 8, "additional_config": {"keep": True}, "hf_overrides": {"keep": True},
+               "served_model_name": None}
+    options_before = copy.deepcopy(options)
+
+    checkpoint = tmp_path / "selected.safetensors" if exact_file else tmp_path
+    if exact_file:
+        checkpoint.touch()
+    kwargs = registration.register_native(model_source, raw, checkpoint=str(checkpoint), engine_kwargs=options,
+                                          score_temperature=0.7)
+
+    assert kwargs["model"] == str(tmp_path) and kwargs["load_format"] == "auto"
+    assert kwargs["enforce_eager"] and kwargs["dtype"] == "bfloat16"
+    assert kwargs["attention_backend"] == "CUSTOM" and kwargs["mamba_ssm_cache_dtype"] == "float32"
+    assert kwargs["hf_overrides"] == {"keep": True, "architectures": [registration.NATIVE_ARCH]}
+    assert kwargs["additional_config"]["keep"]
+    if exact_file:
+        assert kwargs["served_model_name"] == [str(checkpoint)]
+    assert options == options_before and raw == original
+    assert configs.MODELS_CONFIG_MAP[registration.NATIVE_ARCH] is configs.HybridAttentionMambaModelConfig
+    module_name, class_name = models[registration.NATIVE_ARCH].split(":")
+    factory = getattr(import_module(module_name), class_name)
+    vllm_config.additional_config = kwargs["additional_config"]
+    vllm_config.device_config = SimpleNamespace(device=torch.device("cpu"))
+    vllm_config.scheduler_config.max_num_batched_tokens = 8
+    vllm_config.model_config.hf_text_config = qwen_config.get_text_config()
+
+    assert factory.has_inner_state and factory.is_hybrid and factory.supports_mrope
+    assert not getattr(factory, "supports_pp", False)
+    assert factory.get_mamba_state_dtype_from_config(vllm_config) == (torch.bfloat16, torch.float32)
+    assert factory.get_mamba_state_shape_from_config(vllm_config) == ((3, 48), (4, 4, 4))
+    assert factory.get_mamba_state_copy_funcs({_gdn_fixtures.MambaAttentionBackendEnum.GDN_ATTN}) == {
+        _gdn_fixtures.MambaAttentionBackendEnum.GDN_ATTN: (_gdn_fixtures.conv_copy, _gdn_fixtures.ssm_copy),
+    }
+
+    # Native worker setup can leave export's legacy cuDNN flag inconsistent
+    # with the per-operator IEEE settings.
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.conv.fp32_precision = "ieee"
+    torch.backends.cudnn.rnn.fp32_precision = "ieee"
+    model = factory(vllm_config=vllm_config, prefix="native")
+
+    assert isinstance(model, VllmModel)
+    assert torch.equal(scoring_temperature.temperature_tensor(), torch.tensor(0.7, dtype=torch.float32))
+    assert torch.backends.cudnn.allow_tf32 is False
+    if exact_file:
+        assert model.allow_patterns_overrides == [checkpoint.name]
+    assert model.body.embed.weight is model.head.weight
+    assert model.body.get_submodule("layers.0.mixer.core").prefix == "native.body.layers.0.mixer.core"
+    weight = model.body.embed.weight
+    assert model.load_weights([("model.language_model.embed_tokens.weight", torch.full(weight.shape, 0.25))]) == {
+        "body.embed.weight",
+    }
+    assert model.body.embed.weight is model.head.weight is weight
+    assert torch.equal(weight, torch.full_like(weight, 0.25))
+    assert raw == original
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("structured_outputs_config.backend", "xgrammar", "grammar bitmask"),
+    ("cache_config.cache_dtype", "fp8", "cache_dtype='fp8'"),
+])
+def test_native_construction_rejects_unsupported_scoring_and_cache_settings(
+    native_registry, model_source, qwen_config, vllm_config, field, value, reason,
+):
+    native = import_module("isoexec.runtimes.vllm.factory")
+    vllm_config.additional_config = {"isoexec": {
+        "model_source": model_source.to_dict(),
+        "raw_model_config": json.loads(qwen_config.to_json_string()),
+    }}
+    vllm_config.device_config = SimpleNamespace(device=torch.device("cpu"))
+    vllm_config.scheduler_config.max_num_batched_tokens = 8
+    vllm_config.model_config.hf_text_config = qwen_config.get_text_config()
+    config, name = field.split(".")
+    setattr(getattr(vllm_config, config), name, value)
+
+    with pytest.raises(ValueError, match=reason):
+        native.VllmModel(vllm_config=vllm_config)

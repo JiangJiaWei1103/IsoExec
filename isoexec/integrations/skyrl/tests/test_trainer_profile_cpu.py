@@ -8,6 +8,7 @@ import pytest
 from isoexec.integrations.skyrl.config import resolve
 from isoexec.integrations.skyrl.tests.test_config_cpu import config
 from isoexec.integrations.skyrl.trainer_profile import v2_trainer_capture_bound
+from isoexec.model.v2.source import ModelSource
 
 
 def _profile_config() -> Any:
@@ -46,26 +47,23 @@ def test_actual_skyrl_packer_bound_covers_sample_soft_budget_and_padding() -> No
     assert v2_trainer_capture_bound(cfg) == 10000 * align
 
 
-def test_driver_resolves_bound_and_refuses_checkpoint_before_metadata_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_driver_resolves_bound_and_refuses_checkpoint_without_metadata_capture(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("skyrl.backends.skyrl_train.distributed.megatron.packing_utils")
     cfg = _profile_config()
     monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **kwargs: [])
     monkeypatch.setattr("isoexec.integrations.skyrl.config.prepare_checkpoints", lambda _trainer: None)
-    monkeypatch.setattr("isoexec.integrations.skyrl.config.source_config", lambda *_args: (object(), {}))
-    calls: list[Any] = []
-    from types import SimpleNamespace
-    monkeypatch.setattr("isoexec.runtimes.vllm.preinstance.preinstance_facts",
-                        lambda *_args, **kwargs: calls.append(kwargs) or SimpleNamespace(has_gdn=False))
+    monkeypatch.setattr("isoexec.integrations.skyrl.aux_batch.install_padding_tracking", lambda: None)
+    monkeypatch.setattr("isoexec.integrations.skyrl.aux_worker.install_policy_worker", lambda: None)
+    source = ModelSource("isoexec.models.v2.qwen2_moe")
+    monkeypatch.setattr("isoexec.integrations.skyrl.config.source_config", lambda *_args: (source, {}))
     result = resolve(cfg)
     assert result is not None and result.trainer_capture_max_tokens == 1536
     assert cfg.trainer._isoexec_config is result
     for field, value in (("ckpt_interval", 10), ("hf_save_interval", 1), ("resume_mode", "latest")):
         original = getattr(cfg.trainer, field)
         setattr(cfg.trainer, field, value)
-        before = len(calls)
         with pytest.raises(ValueError, match="checkpoint|export|restore"):
             resolve(cfg)
-        assert len(calls) == before
         setattr(cfg.trainer, field, original)
     cfg.generator.batched = False
     with pytest.raises(ValueError, match="trainer.isoexec_capture_max_tokens"):

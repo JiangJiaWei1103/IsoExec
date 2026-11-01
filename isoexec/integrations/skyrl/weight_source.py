@@ -1,4 +1,4 @@
-"""vLLM ``WeightSource`` implementation over an IsoExec Unified Model."""
+"""Stream registered Megatron weights to native vLLM logical names."""
 
 from __future__ import annotations
 
@@ -8,64 +8,47 @@ from typing import Any
 import torch
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 
-from isoexec.runtimes.host_protocol import canonical_weight_host
-from isoexec.runtimes.parallel import trivial_placement
-from isoexec.schema import torch_dtype
-from isoexec.sync.pp_gather import pipeline_gathered_weights
-from isoexec.sync.v2 import require_same_emission_plans
+from isoexec.nn import LMHead
 
 
 class IsoExecWeightSource(WeightSource):
-    """``WeightSource`` over a V2 Megatron model.
+    """A repeatable TP1/PP1 stream over the current registered Parameters.
 
-    ``metadata`` reads the global source geometry, which contains the global
-     shape. So, there's no collective.
-
-    Args:
-        module: the actor module on the current trainer rank.
-        dtype: inference dtype.
+    Metadata and iteration use the same logical names, order, dtypes and shapes.
+    Tied parameters are emitted once. Iteration borrows their current storage;
+    the caller must finish optimizer writes before transfer begins.
     """
 
     def __init__(self, module: Any, dtype: torch.dtype) -> None:
+        from megatron.core.utils import unwrap_model
+
+        from isoexec.runtimes.megatron.model import MegatronModel
+
         if dtype != torch.bfloat16:
-            raise ValueError(f"IsoExec weight sync requires torch.bfloat16, got {dtype}")
-        chunks = module if isinstance(module, (list, tuple)) else (module,)
-        hosts = []
-        for chunk in chunks:
-            host = canonical_weight_host(chunk)
-            if host is not None:
-                hosts.append(host)
-        # TODO(jiangjiawei1103): Revisit canonical weight host; seems overengineering.
-        # TODO(jiangjiawei1103): Define WeightSource aggregation for multiple model chunks and
-        # virtual_pipeline_model_parallel_size instead of requiring exactly one host per trainer rank.
-        if len(hosts) != 1:
-            raise ValueError(
-                f"IsoExec weight sync requires exactly one V2 canonical weight host per trainer rank, got {len(hosts)}"
-            )
-        self._source_host = hosts[0]
-        transfer = self._source_host.canonical_weight_transfer
+            raise ValueError("IsoExec weight sync requires torch.bfloat16")
+        models = unwrap_model(list(module) if isinstance(module, (list, tuple)) else [module])
+        if len(models) != 1 or not isinstance(models[0], MegatronModel):
+            raise ValueError("IsoExec weight sync requires one native MegatronModel")
+        self._module = models[0].graph_module
+        self._head_name = next(str(node.target) for node in self._module.graph.nodes
+                               if node.op == "call_module"
+                               and isinstance(self._module.get_submodule(str(node.target)), LMHead))
 
-        # SkyRL constructs this WeightSource on every trainer rank before it
-        # initializes NCCL or IPC. For both transports, item i must name the same
-        # tensor on every rank. Refuse different ordered emission_plans now,
-        # before an inference worker starts waiting for tensor i.
-        # TODO(jiangjiawei1103): Revisit whether WeightSource ordering needs the full
-        # PlacementEmissionPlan abstraction or only a smaller rank-agreed ordered name list.
-        require_same_emission_plans(transfer.ownership)
-
-        # This Placement describes the requested output tensors, not the trainer
-        # or inference topology. Every axis is size 1 so the export path
-        # reconstructs full tensors; each vLLM worker later slices its local shard.
-        # TODO(jiangjiawei1103): Revisit a shard-aware transport contract so trainer ranks do not
-        # reconstruct full tensors that each inference rank immediately slices to its PreparedStage shard.
-        self._full_tensor_dst = trivial_placement(side="engine")
-        self._metadata = tuple(transfer.whole_model_metadata())
+    def _parameters(self) -> Iterator[tuple[str, torch.nn.Parameter]]:
+        prefix = self._head_name + "."
+        for logical_name, parameter in self._module.named_parameters():
+            name = ("head." + logical_name.removeprefix(prefix) if logical_name.startswith(prefix)
+                    else "body." + logical_name)
+            yield name, parameter
 
     def metadata(self) -> list[ParamMeta]:
-        return [ParamMeta(name, torch_dtype(dtype), tuple(shape)) for name, dtype, shape in self._metadata]
+        """Describe the next pass without copying parameter data."""
+        return [ParamMeta(name, parameter.dtype, tuple(parameter.shape)) for name, parameter in self._parameters()]
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
-        yield from pipeline_gathered_weights(self._source_host, dst=self._full_tensor_dst)
+        """Yield current parameter storage in metadata order."""
+        for name, parameter in self._parameters():
+            yield name, parameter.detach()
 
 
 __all__ = ["IsoExecWeightSource"]

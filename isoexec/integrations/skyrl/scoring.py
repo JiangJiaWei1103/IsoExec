@@ -6,6 +6,7 @@ from typing import Optional
 import torch
 
 from isoexec.checks import Refusal
+from isoexec.nn import LMHead
 
 
 def _find_isoexec_stage(actor_module):
@@ -27,15 +28,16 @@ def _find_isoexec_stage(actor_module):
             else:
                 break
     from isoexec.runtimes.megatron.host import IsoExecModel
+    from isoexec.runtimes.megatron.model import MegatronModel
 
     for inner in candidates:
-        if isinstance(inner, IsoExecModel):
+        if isinstance(inner, (MegatronModel, IsoExecModel)):
             return inner
     return None
 
 
 def _isoexec_logprobs_packed_sequences(
-    stage,
+    compute_logprobs,
     vocab_parallel_logits: torch.Tensor,
     target: torch.Tensor,
     cu_seqlens_padded: torch.Tensor,
@@ -80,7 +82,7 @@ def _isoexec_logprobs_packed_sequences(
     step = int(chunk_size) if chunk_size is not None and int(chunk_size) < seq_len_local else seq_len_local
     parts = []
     for lg, tg in zip(torch.split(vocab_parallel_logits, step, dim=0), torch.split(rolled_targets, step, dim=0)):
-        parts.append(stage.compute_logprobs(lg.float().contiguous(), tg, 1.0))
+        parts.append(compute_logprobs(lg.float().contiguous(), tg, 1.0))
     probs = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
     if probs.dim() != 1:
         raise ValueError(f"expected 1D per-token logprobs from the unified chain, got shape {tuple(probs.shape)}")
@@ -118,7 +120,7 @@ def _isoexec_logprobs_packed_sequences(
 
 
 def bind(wrapper, model_config):
-    """Preserve SkyRL's accumulation schedule and IsoExec's replicated-gradient finalizer."""
+    """Bind packed logprobs and forward kwargs to the worker's model."""
     from functools import partial
 
     stage = _find_isoexec_stage(wrapper.actor_module)
@@ -126,13 +128,20 @@ def bind(wrapper, model_config):
         raise RuntimeError("enable_isoexec=true but no IsoExec Megatron stage was built")
     if not wrapper.remove_microbatch_padding:
         raise ValueError("enable_isoexec requires trainer.remove_microbatch_padding=true")
-    wrapper._packed_logprobs = partial(packed_logprobs, stage)
-    wrapper._forward_kwargs = {"fp32_output": False}
+    # V2 remains usable without importing the native Megatron SDK.
+    if hasattr(stage, "compute_logprobs"):
+        compute_logprobs = stage.compute_logprobs
+        wrapper._forward_kwargs = {"fp32_output": False}
+    else:
+        head = next(module for module in stage.graph_module.modules() if isinstance(module, LMHead))
+        compute_logprobs = head.log_probs
+        wrapper._forward_kwargs = {}
+    wrapper._packed_logprobs = partial(packed_logprobs, compute_logprobs)
     wrapper._scale_logits = scale_logits
 
 
 def packed_logprobs(
-    stage,
+    compute_logprobs,
     logits,
     target,
     cu_seqlens,
@@ -148,7 +157,7 @@ def packed_logprobs(
     sub_seq_lengths=None,
 ):
     return _isoexec_logprobs_packed_sequences(
-        stage,
+        compute_logprobs,
         logits,
         target,
         cu_seqlens,

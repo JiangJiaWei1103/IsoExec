@@ -152,6 +152,51 @@ def _install_trainer_kernels(model_path: str, *, deterministic_attention_backwar
 
 
 def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bool) -> List[nn.Module]:
+    section = getattr(self.cfg, self._isoexec_section_name)
+    selected = model_folder.source_config(self.isoexec_model, self.cfg, section.model.path)
+    if selected is not None:
+        from megatron.core.distributed import DistributedDataParallelConfig
+        from megatron.core.process_groups_config import ProcessGroupCollection
+
+        from isoexec.runtimes.megatron.factory import build_model, wrap_ddp_and_optimizer
+        from skyrl.backends.skyrl_train.distributed.megatron.optimizer import init_megatron_optim_config
+
+        mc = section.megatron_config
+        validate_mesh(self, mc, lora_config)
+        validate_model_options(mc)
+        if not bf16:
+            raise ValueError("Native SkyRL model construction requires trainer.bf16=True")
+        if self.cfg.gradient_checkpointing:
+            raise ValueError("Native SkyRL model construction requires trainer.gradient_checkpointing=False")
+        deterministic = mc.transformer_config_kwargs.get("deterministic_mode", False)
+        _install_trainer_kernels(section.model.path, deterministic_attention_backward=deterministic)
+        model = build_model(
+            *selected, checkpoint_path=section.model.path, training=wrap_with_ddp,
+            max_tokens=self.cfg._isoexec_config.trainer_capture_max_tokens,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            transformer_config_kwargs={
+                "tensor_model_parallel_size": mc.tensor_model_parallel_size,
+                "pipeline_model_parallel_size": mc.pipeline_model_parallel_size,
+                "context_parallel_size": mc.context_parallel_size,
+                "expert_model_parallel_size": mc.expert_model_parallel_size,
+                "expert_tensor_parallel_size": mc.expert_tensor_parallel_size,
+                "sequence_parallel": mc.transformer_config_kwargs.get("sequence_parallel", False),
+                "deterministic_mode": deterministic,
+            },
+        )
+        self._isoexec_optimizer = None
+        if not wrap_with_ddp:
+            return [model]
+        ddp_options = {"use_distributed_optimizer": True}
+        if ddp_config is not None:
+            ddp_options.update(get_config_as_dict(ddp_config))
+        optim_config = init_megatron_optim_config(section.optimizer_config, mc.optimizer_config_kwargs)
+        ddp, optimizer = wrap_ddp_and_optimizer(
+            model, ddp_config=DistributedDataParallelConfig(**ddp_options), optimizer_config=optim_config,
+        )
+        self._isoexec_optimizer = optimizer
+        return [ddp]
+
     from isoexec import api
     from isoexec.models import config_for
     from isoexec.runtimes.megatron.checkpoint import HostTopology
@@ -165,8 +210,6 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     )
     from isoexec.runtimes.parallel import placement_from_spec
     from isoexec.schema import Axis
-    from isoexec.runtimes.megatron.v2 import V2MegatronModel
-
     section = getattr(self.cfg, self._isoexec_section_name)
     mc = section.megatron_config
     validate_mesh(self, mc, lora_config)
@@ -183,23 +226,18 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
     # Install before model construction: imported kernels read these production flags.
     deterministic = mc.transformer_config_kwargs.get("deterministic_mode", False)
     installs = _install_trainer_kernels(model_path, deterministic_attention_backward=deterministic)
-    selected = model_folder.source_config(self.isoexec_model, self.cfg, model_path)
-    if selected is None:
-        from isoexec.models import component_model_for
-        profile = model_folder.execution_profile(self.cfg, model_path)
-        component_model = component_model_for(model_path, execution_profile=profile)
-        cfg_model = config_for(model_path, execution_profile=profile)
-        from isoexec.nn.inspect import inventory
-        from isoexec.runtimes.megatron.mesh import validate_expert_mesh
+    from isoexec.models import component_model_for
+    profile = model_folder.execution_profile(self.cfg, model_path)
+    component_model = component_model_for(model_path, execution_profile=profile)
+    cfg_model = config_for(model_path, execution_profile=profile)
+    from isoexec.nn.inspect import inventory
+    from isoexec.runtimes.megatron.mesh import validate_expert_mesh
 
-        native_etp = mpu.get_expert_tensor_parallel_world_size()
-        if native_etp is None:
-            raise ValueError("Megatron expert tensor parallel groups must be initialized before model admission")
-        validate_expert_mesh(inventory(component_model), tp=int(mc.tensor_model_parallel_size),
-                             ep=int(mc.expert_model_parallel_size),
-                             etp=int(native_etp))
-    else:
-        component_model, cfg_model = None, selected[0]
+    native_etp = mpu.get_expert_tensor_parallel_world_size()
+    if native_etp is None:
+        raise ValueError("Megatron expert tensor parallel groups must be initialized before model admission")
+    validate_expert_mesh(inventory(component_model), tp=int(mc.tensor_model_parallel_size),
+                         ep=int(mc.expert_model_parallel_size), etp=int(native_etp))
     tp = mpu.get_tensor_model_parallel_world_size()
     dp = mpu.get_data_parallel_world_size(with_context_parallel=False)
     ep = int(mc.expert_model_parallel_size)
@@ -244,13 +282,6 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         raise RuntimeError(
             "enable_isoexec=true with gradient_checkpointing=true needs mcore's CUDA RNG tracker seeded (model_parallel_cuda_manual_seed) before the first recompute -- tensor_parallel.checkpoint snapshots its states. The Megatron strategy normally does this at setup_distributed; it did not here."
         )
-    source_options: dict[str, Any] = {"component_model": component_model} if selected is None else {"raw_config": selected[1]}
-    if selected is not None:
-        source_options["training"] = self._isoexec_section_name == "policy" and not section.inference_only_init
-        if _iso.trainer_capture_max_tokens < 4:
-            raise ValueError("V2 SkyRL trainer requires the driver-resolved trainer_capture_max_tokens; "
-                             "resolve the complete SkyRL configuration before creating workers")
-        source_options["max_tokens"] = _iso.trainer_capture_max_tokens
     model = api.build(
         cfg_model,
         host="megatron",
@@ -269,10 +300,10 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         scoring=_iso.resolved_scoring(True),
         score_temperature=_iso.score_temperature,
         deterministic_mode=deterministic,
-        **source_options,
+        component_model=component_model,
     )
-    if not isinstance(model, (IsoExecModel, V2MegatronModel)):
-        raise TypeError("The Megatron model factory must return its native V1 or V2 host")
+    if not isinstance(model, IsoExecModel):
+        raise TypeError("The Megatron model factory must return IsoExecModel")
     self._isoexec_cfg = cfg_model
     self._isoexec_placement = placement
     attested = model_folder.attested_ops(model.unified)
@@ -282,15 +313,14 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         # decoder); at PP=1 only rank 0 speaks, as before.
         logger.info(
             f"[ISOEXEC-ISOEXEC] trainer host built: model={type(model.unified).__module__}"
-            f" stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={model.runtime.prepared.receipt if isinstance(model, V2MegatronModel) else getattr(model, 'load_report', None)} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
+            f" stage={model.stage} tp={tp} ep={ep} dp={dp} sp={placement.sp} pp_rank={int(mpu.get_pipeline_model_parallel_rank())} params={sum((p.numel() for p in model.parameters())):,} load={getattr(model, 'load_report', None)} recompute={recompute} installs={ {k: v for k, v in installs.items() if k != 'env'} }"
         )
         logger.info(f"[ISOEXEC-ISOEXEC] pg_collection {pg_collection_report(pg_collection)}")
         bound_count = sum(len(ops) for ops in attested.values())
         logger.info(f"[ISOEXEC-ISOEXEC] trainer bound {bound_count} operation sites in {len(attested)} components: {attested}")
         from isoexec import api as _api
 
-        if not isinstance(model, V2MegatronModel) or not wrap_with_ddp:
-            logger.info(f"[ISOEXEC-CHECKS] trainer handshake: {_api.handshake(model)['digests']}")
+        logger.info(f"[ISOEXEC-CHECKS] trainer handshake: {_api.handshake(model)['digests']}")
     self._isoexec_optimizer = None
     if not wrap_with_ddp:
         return [model]
@@ -302,17 +332,10 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         for k, v in get_config_as_dict(ddp_config).items():
             setattr(ddp_cfg, k, v)
     optim_config = init_megatron_optim_config(section.optimizer_config, mc.optimizer_config_kwargs)
-    if isinstance(model, V2MegatronModel):
-        from isoexec.runtimes.megatron.v2 import wrap_ddp_and_optimizer as wrap_v2
-
-        ddp, optimizer = wrap_v2(model, ddp_config=ddp_cfg, optimizer_config=optim_config, pg_collection=pg_collection)
-    else:
-        ddp, optimizer = wrap_ddp_and_optimizer(
-            model, ddp_config=ddp_cfg, optimizer_config=optim_config, pg_collection=pg_collection
-        )
+    ddp, optimizer = wrap_ddp_and_optimizer(
+        model, ddp_config=ddp_cfg, optimizer_config=optim_config, pg_collection=pg_collection
+    )
     self._isoexec_optimizer = optimizer
-    if isinstance(model, V2MegatronModel):
-        logger.info(f"[ISOEXEC-CHECKS] trainer handshake: {api.handshake(model)['digests']}")
     return [ddp]
 
 
@@ -378,13 +401,20 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
 
 
 def finish_optimizer_step(worker):
+    from isoexec.integrations.skyrl.scoring import _find_isoexec_stage
+    from isoexec.runtimes.megatron.model import MegatronModel
+
+    if isinstance(_find_isoexec_stage(worker.actor_module), MegatronModel):
+        from isoexec.runtimes.megatron.optimizer_sync import finish_native_optimizer_step
+
+        return finish_native_optimizer_step(worker.actor_module)
     from isoexec.runtimes.megatron.optimizer_sync import finish_optimizer_step as finish
 
     finish(worker.optimizer, worker.actor_module)
 
 
 def optimizer_step(worker):
-    """Fence the framework's original step before its first model/master write."""
+    """Run the selected model's native optimizer completion path."""
     from isoexec.runtimes.megatron.optimizer_sync import optimizer_update
 
     with optimizer_update(worker.optimizer, worker.actor_module) as owned:

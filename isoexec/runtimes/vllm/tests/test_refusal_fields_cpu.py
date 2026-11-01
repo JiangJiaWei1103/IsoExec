@@ -31,9 +31,10 @@ import sys
 import pytest
 
 from isoexec.checks import lint
-from isoexec.runtimes.vllm import wrapper
+from isoexec.runtimes.vllm import validation, wrapper
 
 WRAPPER_PY = os.path.abspath(wrapper.__file__)
+VALIDATION_PY = os.path.abspath(validation.__file__)
 REFUSAL_FUNCTION = "install_refusals"
 
 #: local name in ``install_refusals`` -> the wheel class it holds. ``vllm_config`` is the root;
@@ -60,9 +61,12 @@ def _refusal_source_span() -> tuple[int, int]:
 
 
 def _reads() -> list[lint.FieldRead]:
-    """Every engine-config field read inside ``install_refusals``."""
+    """Every engine-config field read by ``install_refusals`` and shared checks."""
     lo, hi = _refusal_source_span()
-    return [r for r in lint.scan_field_reads(WRAPPER_PY, "wrapper.py") if lo <= r.line <= hi]
+    return [
+        *[r for r in lint.scan_field_reads(WRAPPER_PY, "wrapper.py") if lo <= r.line <= hi],
+        *lint.scan_field_reads(VALIDATION_PY, "validation.py"),
+    ]
 
 
 def test_the_scan_finds_the_refusal_surface():
@@ -120,10 +124,10 @@ def live_configs():
     what it could not build rather than silently checking less.
     """
     pytest.importorskip("vllm", reason="the refusal fields are a claim about the pinned vLLM wheel")
-    from vllm.config import CacheConfig, ParallelConfig, SchedulerConfig, VllmConfig
+    from vllm.config import CacheConfig, DeviceConfig, ParallelConfig, SchedulerConfig, VllmConfig
 
     built = {
-        "vllm_config": VllmConfig(),
+        "vllm_config": VllmConfig(device_config=DeviceConfig(device="cpu")),
         "cache_config": CacheConfig(),
         "parallel_config": ParallelConfig(),
         "scheduler_config": SchedulerConfig(max_model_len=128, is_encoder_decoder=False),
@@ -174,9 +178,9 @@ def test_every_refusal_field_is_readable_off_a_live_config(live_configs):
 
 _NO_CUDA_PROBE = """
 import torch
-from vllm.config import CacheConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig
+from vllm.config import CacheConfig, DeviceConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig
 
-VllmConfig()
+VllmConfig(device_config=DeviceConfig(device="cpu"))
 CacheConfig()
 ParallelConfig()
 SchedulerConfig(max_model_len=128, is_encoder_decoder=False)
