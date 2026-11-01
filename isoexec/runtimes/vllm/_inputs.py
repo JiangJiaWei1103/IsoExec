@@ -1,0 +1,49 @@
+"""Convert native inference inputs to the graph's sequence context."""
+
+import torch
+
+from isoexec.schema import SequenceContext, make_sequence_context
+
+
+def engine_sequence_context(
+    input_ids: torch.Tensor, positions: torch.Tensor, metadata,
+    *, max_model_len: int, mrope: bool,
+) -> SequenceContext:
+    """Build one forward's context from native positions and request boundaries.
+
+    Positions retain their values; one-dimensional text positions expand to three
+    rows for MRoPE. GDN metadata uses max_model_len as the KV upper bound.
+    Metadata-free profiling represents one request covering all input tokens.
+    """
+    if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("VllmModel input_ids must be a one-dimensional integer tensor")
+    if positions.dtype not in (torch.int32, torch.int64) or positions.device != input_ids.device:
+        raise ValueError("VllmModel positions must be integer positions on the input_ids device")
+    if positions.shape != input_ids.shape and positions.shape != (3, input_ids.numel()):
+        raise ValueError("VllmModel positions must have shape [T] or [3, T] matching input_ids")
+    ids = input_ids.to(dtype=torch.int64)
+    pos = positions.to(dtype=torch.int64)
+    if mrope and pos.ndim == 1:
+        pos = pos.expand(3, -1)
+    pos = pos.contiguous()
+
+    if metadata is None:
+        cu = torch.tensor([0, ids.numel()], dtype=torch.int32, device=ids.device)
+        max_q = max_kv = ids.numel()
+    else:
+        cu = getattr(metadata, "query_start_loc", None)
+        if cu is None:
+            cu = getattr(metadata, "non_spec_query_start_loc", None)
+        if not isinstance(cu, torch.Tensor) or cu.ndim != 1 or cu.numel() < 2:
+            raise ValueError("VllmModel native metadata must provide one-dimensional request boundaries")
+        max_q = getattr(metadata, "max_query_len", None)
+        if max_q is None:
+            if getattr(metadata, "num_prefills", None) == 0 and getattr(metadata, "num_decodes", 0) > 0:
+                max_q = 1
+            else:
+                max_q = max(1, int(torch.diff(cu).max().item()))
+        max_kv = getattr(metadata, "max_seq_len", None)
+        if max_kv is None:
+            max_kv = max_model_len
+        cu = cu.to(device=ids.device, dtype=torch.int32)
+    return make_sequence_context(pos, cu, max_q=int(max_q), max_kv=int(max_kv), input_ids=ids)

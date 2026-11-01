@@ -26,9 +26,9 @@ def test_weight_module_selects_the_builtin_conversion(model_type, module_name):
         weight_module(PretrainedConfig())
 
 
-@pytest.mark.parametrize("tied", [False, True])
-def test_qwen_mapping_loads_stage_weights_and_preserves_registered_objects(tied):
-    config = Qwen3_5Config(
+def qwen_config(*, tied: bool = True) -> Qwen3_5Config:
+    return Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
         tie_word_embeddings=tied,
         text_config={
             "model_type": "qwen3_5_text", "hidden_size": 16, "vocab_size": 128,
@@ -42,6 +42,20 @@ def test_qwen_mapping_loads_stage_weights_and_preserves_registered_objects(tied)
                                 "mrope_interleaved": False},
         },
     )
+
+
+@pytest.fixture
+def qwen_stage(request):
+    model = Qwen3_5ForConditionalGeneration(qwen_config()).eval()
+    examples = text_inputs(model, device="cpu", max_tokens=8, profile=getattr(request, "param", "trainer"))
+    captured = capture(model, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
+                       root_layouts=examples.root_layouts, seq=examples.seq)
+    return define_stage(captured, ((0, 2),), pp_rank=0)
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_qwen_mapping_loads_stage_weights_and_preserves_registered_objects(tied):
+    config = qwen_config(tied=tied)
     model = Qwen3_5ForConditionalGeneration(config).eval()
     assert ignored_patterns(config) == model._keys_to_ignore_on_load_unexpected
     examples = text_inputs(model, device="cpu", max_tokens=8)

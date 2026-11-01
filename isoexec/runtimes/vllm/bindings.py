@@ -307,7 +307,11 @@ class PagedAttentionBinding:
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, layer_ref: str, seq, out: torch.Tensor
     ) -> None:
         del seq  # vLLM's forward context carries this step's metadata; the seam is metadata-driven
-        attn = self.layer(layer_ref)
+        self.run(self.layer(layer_ref), q, k, v, out=out)
+
+    @staticmethod
+    def run(attn, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, out: torch.Tensor) -> None:
+        """Write attention outputs using the native layer's current paged KV cache."""
         import torch.nn.attention.varlen as tv
         from torch.nn.attention import current_flash_attention_impl
         from vllm.model_executor.layers.attention.attention import (

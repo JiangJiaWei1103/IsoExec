@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import torch
-from torch import fx, nn
+from torch import nn
 
 
-def allocate_tensors(graph_module: fx.GraphModule, *, device: torch.device) -> None:
+def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
     """Allocate registered parameters and buffers using their current shapes.
 
     Registered names sharing one tensor still share one physical tensor. Dtype,
@@ -21,15 +21,15 @@ def allocate_tensors(graph_module: fx.GraphModule, *, device: torch.device) -> N
     must discard it and reconstruct from the stage definition.
 
     Args:
-        graph_module: FX graph module to allocate tensors.
+        module: Module to allocate tensors.
         device: Device where the tensor is allocated.
     """
-    if any(not parameter.is_meta for parameter in graph_module.parameters()):
+    if any(not parameter.is_meta for parameter in module.parameters()):
         raise ValueError("Tensor allocation requires meta parameters")
 
     allocated: dict[torch.Tensor, torch.Tensor] = {}
-    for module in graph_module.modules():
-        for name, meta_param in module._parameters.items():
+    for child in module.modules():
+        for name, meta_param in child._parameters.items():
             if meta_param is None:
                 continue
             # Use meta parameter as the hash key to handle sharing; support
@@ -38,10 +38,10 @@ def allocate_tensors(graph_module: fx.GraphModule, *, device: torch.device) -> N
             if tensor is None:
                 tensor = nn.Parameter(torch.empty_like(meta_param, device=device), requires_grad=meta_param.requires_grad)
                 allocated[meta_param] = tensor
-            module._parameters[name] = tensor
+            child._parameters[name] = tensor
 
-    for module in graph_module.modules():
-        for name, buffer in module._buffers.items():
+    for child in module.modules():
+        for name, buffer in child._buffers.items():
             if buffer is None:
                 continue
             tensor = allocated.get(buffer)
@@ -49,4 +49,4 @@ def allocate_tensors(graph_module: fx.GraphModule, *, device: torch.device) -> N
                 # TODO(jiangjiawei1103): Move meta buffer checks to top if all buffers must be meta.
                 tensor = torch.empty_like(buffer, device=device) if buffer.is_meta else buffer.to(device=device)
                 allocated[buffer] = tensor
-            module._buffers[name] = tensor
+            child._buffers[name] = tensor
