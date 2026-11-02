@@ -481,6 +481,61 @@ def patch_vllm_cumem_sleep() -> bool:
     return True
 
 
+def patch_vllm_shm_dequeue() -> bool:
+    """Copy out-of-band buffers out of a vLLM shared-memory ring slot before releasing it.
+
+    vLLM 0.30 unpickles worker responses over memoryviews of the slot. NumPy arrays, such as
+    logprobs=-1 rows, keep aliasing it; once the ring wraps the worker overwrites them while the
+    engine core may still be sending them to the API server. vLLM #61000 (0.32) copies them itself.
+    """
+    try:
+        import inspect
+        import pickle
+
+        from vllm.distributed.device_communicators import shm_broadcast
+    except Exception as e:
+        logger.warning("[isoexec] cannot patch vLLM MessageQueue.dequeue: %s", e)
+        return False
+    queue = shm_broadcast.MessageQueue
+    if getattr(queue.dequeue, "_isoexec_shm_dequeue", False):
+        return True
+    source = inspect.getsource(queue.dequeue)
+    if "bytearray(buffer)" in source:
+        return True
+    params = list(inspect.signature(queue.dequeue).parameters)
+    if params != ["self", "timeout", "indefinite"] or "all_buffers.append(buf[buf_offset:offset])" not in source:
+        print(
+            f"[ISOEXEC-SHM-DEQUEUE] NOT INSTALLED: MessageQueue.dequeue{tuple(params)} is not the vLLM 0.30 "
+            "body this patch replaces; stock dequeue is kept",
+            flush=True,
+        )
+        return False
+    original = queue.dequeue
+    from_bytes_big = shm_broadcast.from_bytes_big
+
+    def dequeue(self, timeout=None, indefinite=False):
+        if not self._is_local_reader:
+            return original(self, timeout, indefinite)
+        with self.acquire_read(timeout, indefinite) as buf:
+            overflow = buf[0] == 1
+            if not overflow:
+                offset = 3
+                buffers = []
+                for index in range(from_bytes_big(buf[1:offset])):
+                    start = offset + 4
+                    offset = start + from_bytes_big(buf[offset:start])
+                    # Out-of-band arrays may outlive this reusable ring slot.
+                    buffers.append(buf[start:offset] if index == 0 else bytearray(buf[start:offset]))
+                obj = pickle.loads(buffers[0], buffers=buffers[1:])
+        if overflow:
+            obj = queue.recv(self.local_socket, timeout)
+        return obj
+
+    dequeue._isoexec_shm_dequeue = True
+    queue.dequeue = dequeue
+    return True
+
+
 _TEMP_STATE = {"all_one": False, "n": -1, "seen": 0, "skipped": 0, "reported": 0}
 
 

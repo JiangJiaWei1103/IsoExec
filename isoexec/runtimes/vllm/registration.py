@@ -281,6 +281,7 @@ def register_plugin() -> None:
         patch_vllm_full_vocabulary_logprobs,
         patch_vllm_sampler_logprobs_rowinv,
         patch_vllm_sampler_temperature,
+        patch_vllm_shm_dequeue,
     )
 
     patch_vllm_sampler_logprobs_rowinv()
@@ -290,6 +291,8 @@ def register_plugin() -> None:
     patch_vllm_sampler_temperature()
     # In every worker process, before any engine sleeps: see the patch for the vLLM 0.28 double unmap.
     patch_vllm_cumem_sleep()
+    # The engine core reads worker responses, whose logprob rows must not alias a reusable ring slot.
+    patch_vllm_shm_dequeue()
 
     # IsoExec supplies the deterministic GDN core required by batch-invariant execution.
     if os.environ.get("ISOEXEC_GDN") == "1":
