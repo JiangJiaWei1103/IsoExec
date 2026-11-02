@@ -95,6 +95,40 @@ def framework(monkeypatch):
                            installs=installs, transports=transports)
 
 
+def test_tp2_provider_keeps_current_parameters_in_ddp_and_optimizer(framework, worker, monkeypatch):
+    from isoexec.ops import _dispatch
+    from isoexec.runtimes.megatron import _binding
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    production, reference = OpTable(), OpTable(mode="reference")
+
+    def bind(op, **kwargs):
+        return (production if op == "logprobs.log_softmax" else reference).bind(op, **kwargs)
+
+    monkeypatch.setattr(_binding, "OpTable", lambda: SimpleNamespace(bind=bind))
+    framework.groups.tp = torch.distributed.ProcessGroup(0, 2)
+    worker.cfg.policy.megatron_config.tensor_model_parallel_size = 2
+    modules = framework.integration.build_module(
+        worker, wrap_with_ddp=True, ddp_config=None, lora_config=None, bf16=True,
+    )
+    model = modules[0].module
+    graph = model.graph_module
+    assert graph.embed.weight.shape == (64, 16) and graph.head.weight is graph.embed.weight
+    assert graph.get_parameter("layers.0.mlp.down").shape == (16, 16)
+    assert graph.get_submodule("layers.1.mixer").kv_heads_local == 1
+    from isoexec.model.v2.export_normalize import _checked_output
+
+    guard = next(node for node in graph.graph.nodes if node.target is _checked_output and node.args[2] == "head")
+    assert guard.args[3][-1] == guard.args[4][-2] == 64
+    assert all(not parameter.is_meta for parameter in model.parameters())
+    assert graph.embed.weight.tensor_model_parallel
+    assert not graph.norm.weight.tensor_model_parallel
+    assert modules[0].pg_collection is framework.groups
+    assert {id(parameter) for group in worker._isoexec_optimizer.param_groups for parameter in group["params"]} == {
+        id(parameter) for parameter in model.parameters()
+    }
+
+
 @pytest.fixture(params=["original", "renamed_without_config"])
 def worker(tmp_path, framework, monkeypatch, request):
     source = ModelSource("isoexec.models.v2.qwen3_5")

@@ -18,11 +18,12 @@ from megatron.core.transformer.module import MegatronModule
 
 from isoexec.model.realization.graph import clone_graph_module
 from isoexec.model.realization.storage import allocate_tensors
+from isoexec.model.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
 from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.partition import StageDefinition
 from isoexec.nn import Attention, LMHead
 
-from ._binding import bind_trainer_ops
+from ._binding import bind_trainer_ops, set_tensor_parallel_attributes
 from ._inputs import packed_sequence_context
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
 
 
 class MegatronModel(MegatronModule):
-    """An isolated TP1/PP1 Megatron native runtime model with allocated state.
+    """An isolated PP1 Megatron native runtime model with allocated TP-local state.
 
     Construction clones ``definition.module`` and preserves local parameter
     ties, logical names, tensor dtypes, and module training modes. Parameters
@@ -45,9 +46,11 @@ class MegatronModel(MegatronModule):
     Args:
         definition: Local stage definition containing the source graph.
         hf_config: Root HF configuration for weight conversion.
-        config: Megatron configuration requiring TP/PP/CP/EP sizes of one,
-            BF16 parameters, SP disabled, and CUDA graphs disabled.
-        pg_collection: Process groups with single-rank TP and PP groups.
+        config: Megatron configuration requiring PP/CP/EP sizes of one, a TP
+            size matching ``pg_collection.tp``, BF16 parameters, SP disabled,
+            and CUDA graphs disabled.
+        pg_collection: Process groups with a native TP group and a single-rank
+            PP group.
 
     Attributes:
         graph_module: FX graph module owning local computation and registered
@@ -67,7 +70,6 @@ class MegatronModel(MegatronModule):
         pg_collection: ProcessGroupCollection,
     ) -> None:
         for name in (
-            "tensor_model_parallel_size",
             "pipeline_model_parallel_size",
             "context_parallel_size",
             "expert_model_parallel_size",
@@ -78,9 +80,10 @@ class MegatronModel(MegatronModule):
             raise ValueError("MegatronModel construction requires BF16 parameters")
         if config.sequence_parallel or config.cuda_graph_impl != "none":
             raise ValueError("MegatronModel construction requires SP off and cuda_graph_impl='none'")
-        for name in ("tp", "pp"):
-            if getattr(pg_collection, name).size() != 1:
-                raise ValueError(f"MegatronModel construction requires a single-rank {name} group")
+        if pg_collection.pp.size() != 1:
+            raise ValueError("MegatronModel construction requires a single-rank pp group")
+        if pg_collection.tp.size() != config.tensor_model_parallel_size:
+            raise ValueError("MegatronModel construction requires matching TP config and group size")
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("MegatronModel construction requires meta parameters")
 
@@ -90,11 +93,17 @@ class MegatronModel(MegatronModule):
 
         # StageDefinition.module must remain read-only.
         self.graph_module = clone_graph_module(definition.module)
+        tp_size = pg_collection.tp.size()
+        shard_parameter_shapes(self.graph_module, tp_size=tp_size, side="trainer")
+        set_local_dims(self.graph_module, tp_size=tp_size)
+        set_head_output_shape(self.graph_module)
         # TODO(jiangjiawei1103): Review binding details.
         bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp)
         # TODO(jiangjiawei1103): DDP/optimizer setup must collect registered Parameters after all
         # construction-time parameter changes.
         allocate_tensors(self.graph_module, device=torch.device("cuda", torch.cuda.current_device()))
+        if tp_size > 1:
+            set_tensor_parallel_attributes(self.graph_module)
         self.training = self.graph_module.training
         self._shared_parameter_name = definition.pp_shared_parameter
         if self._shared_parameter_name is None:
@@ -155,7 +164,8 @@ class MegatronModel(MegatronModule):
                 for each sequence if omitted.
 
         Returns:
-            FP32 logits shaped ``[1, T, vocab]`` without vocabulary padding.
+            FP32 logits shaped ``[1, T, vocab]`` without vocabulary padding at
+            TP1, or this rank's vocabulary shard with padding masked to -inf.
         """
         if input_ids is None or packed_seq_params is None or packed_seq_params.qkv_format != "thd":
             raise ValueError("MegatronModel requires input_ids and PackedSeqParams(qkv_format='thd')")
@@ -191,5 +201,7 @@ class MegatronModel(MegatronModule):
         Returns:
             Loaded logical names qualified by ``graph_module``.
         """
-        logical_names = load_weights(self.graph_module, weights, hf_config=self.hf_config)
+        tp = self.pg_collection.tp
+        logical_names = load_weights(self.graph_module, weights, hf_config=self.hf_config,
+                                     tp_size=tp.size(), tp_rank=tp.rank(), side="trainer")
         return {f"graph_module.{name}" for name in logical_names}

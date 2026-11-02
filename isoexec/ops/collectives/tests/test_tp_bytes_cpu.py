@@ -54,6 +54,7 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     import torch.distributed as dist
 
     from isoexec.ops.collectives.tp_bytes import (
+        bind_kv_gather,
         make_all_gather,
         make_kv_gather,
         make_tp_copy,
@@ -78,6 +79,18 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     res["select_is_slot_slice"] = bool(torch.equal(ag(x, select=(LO, HI)).detach(), want[:, LO * N : HI * N]))
     u = rank // 2  # world=4, 2 kv heads -> step 2
     res["kv_gather_head"] = bool(torch.equal(make_kv_gather(pl, 2)(x).detach(), want[:, u * 2 * N : (u + 1) * 2 * N]))
+    # The TP-group entry native trainers bind selects the same head window and sums only its peers.
+    from isoexec.ops import _dispatch
+
+    _dispatch.ARCH = "sm90"  # production bindings admit the declared architecture; the collective is CPU-safe
+    bound = bind_kv_gather(tp_group=group, kv_heads=2, site="t.kv_gather")
+    res["bound_kv_gather"] = (bound.impl, dict(bound.inputs)) == (
+        "nccl_bytes_tree_rs_bwd", {"tp": world, "side": "trainer", "kv_heads": 2}
+    ) and bool(torch.equal(bound.fn(x).detach(), want[:, u * 2 * N : (u + 1) * 2 * N]))
+    x3 = torch.ones(T, N, requires_grad=True)
+    (bound.fn(x3) * float(rank + 1)).sum().backward()
+    res["bound_kv_gather_adjoint"] = bool(torch.equal(x3.grad, torch.full((T, N), float(4 * u + 3))))
+    res["whole_kv_heads_bind_no_movement"] = bind_kv_gather(tp_group=group, kv_heads=world, site="t").impl == "none"
 
     # Check the backward adjoint as well as forward reconstruction.
     x2 = torch.ones(T, N, requires_grad=True)
@@ -124,6 +137,14 @@ def test_select_is_a_slot_slice_and_kv_gather_picks_this_ranks_head(results):
     for r, res in results.items():
         assert res["select_is_slot_slice"], r
         assert res["kv_gather_head"], r
+
+
+def test_native_kv_gather_binding_matches_the_placement_gather(results):
+    for r, res in results.items():
+        assert res["bound_kv_gather"], r
+        # Ranks 2u and 2u + 1 share head u; their upstream scales are 2u + 1 and 2u + 2.
+        assert res["bound_kv_gather_adjoint"], r
+        assert res["whole_kv_heads_bind_no_movement"], r
 
 
 def test_all_gather_adjoint_sums_exactly_the_peers_that_share_the_window(results):

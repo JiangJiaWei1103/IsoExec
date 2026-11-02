@@ -12,10 +12,10 @@ from typing import Any
 import torch
 from torch import nn
 
-from isoexec.schema import Placement, ShardAxis, col, torch_dtype
 from isoexec.nn import _seams
-from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component, PlacementError
+from isoexec.schema import Placement, ShardAxis, col, torch_dtype
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 
 #: Family policy, not an argument: the head is held bf16, tied or not.
 HELD_DTYPE = "bf16"
@@ -33,6 +33,9 @@ class LMHead(Component):
 
     The head GEMM computes in bf16 and widens at the output boundary. Padding columns are
     trimmed before callers select tokens or normalize probabilities.
+
+    Attributes:
+        tp_group: Borrowed native TP group for masking local vocabulary padding.
     """
 
     SLOT_OPS = MappingProxyType(
@@ -66,6 +69,7 @@ class LMHead(Component):
         super().__init__()
         self.vocab, self.hidden, self.padded_vocab = vocab, hidden, padded
         self.tied = tied_to is not None
+        self.tp_group: torch.distributed.ProcessGroup | None = None
         if tied_to is None:
             self.weight = nn.Parameter(torch.empty(padded, hidden, dtype=torch_dtype(HELD_DTYPE), device=device))
         else:
@@ -143,13 +147,19 @@ class LMHead(Component):
 
     def trim_to_vocab(self, logits: torch.Tensor) -> torch.Tensor:
         """Trim global logits; preserve equal TP shards with padding masked to -inf."""
-        if self.placement is not None and self.placement.tp.size > 1 and logits.shape[-1] != self.padded_vocab:
+        if self.tp_group is not None:
+            tp, rank = self.tp_group.size(), self.tp_group.rank()
+        elif self.placement is not None:
+            tp, rank = self.placement.tp.size, self.placement.tp.rank
+        else:
+            tp, rank = 1, 0
+        if tp > 1 and logits.shape[-1] != self.padded_vocab:
             # A trainer retains equally sized physical vocabulary shards. Padding
             # must contribute neither probability mass nor parameter gradients.
-            width = self.padded_vocab // self.placement.tp.size
+            width = self.padded_vocab // tp
             if logits.shape[-1] != width:
                 raise RuntimeError(f"{self.site}: head output is neither the global vocabulary nor its local shard")
-            columns = torch.arange(width, device=logits.device) + self.placement.tp.rank * width
+            columns = torch.arange(width, device=logits.device) + rank * width
             return logits.masked_fill(columns >= self.vocab, float("-inf"))
         return logits if logits.shape[-1] == self.vocab else logits[..., : self.vocab]
 

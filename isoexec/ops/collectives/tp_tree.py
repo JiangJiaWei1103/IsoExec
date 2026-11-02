@@ -100,7 +100,7 @@ def _make_row_parallel(
 
 
 def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str) -> BoundOp:
-    """Bind the TP1 row-parallel projection using the existing kernel settings.
+    """Bind a row-parallel projection using the existing kernel settings.
 
     ``tp_group`` supplies parallelism semantics: TP size, rank, and group handle.
     Placement-based callers and kernel factories own reduction settings. Keeping
@@ -113,10 +113,9 @@ def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str) ->
     from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
 
     tp = tp_group.size()
-    if tp != 1:
-        # TODO(jiangjiawei1103): Remove this refusal when native parallel binding is qualified.
-        raise ShardError(f"{site}: bind_row_parallel currently requires TP1, got tp={tp}")
     leaves, dtype = _num_leaves(), _leaf_dtype()
+    if tp > leaves or leaves % tp:
+        raise ShardError(f"{site}: TP={tp} must divide leaves={leaves}")
     plan = ensure_pik().ReductionPlan(num_leaves=leaves, leaf_dtype=dtype)
     fn = _make_row_parallel(tp=tp, rank=tp_group.rank(), group=tp_group, get_plan=lambda: plan)
     return resolution(

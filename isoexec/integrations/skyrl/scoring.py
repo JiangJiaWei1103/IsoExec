@@ -275,18 +275,23 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
         raise Refusal("full_distribution: response-to-packed-logit mapping is out of bounds")
 
     shard_check = getattr(stage, "compute_full_logprobs_for_check_shard", None)
+    selected_logits = packed_logits[predictor_indices].float().contiguous()
+    # Native models carry their TP group; at TP>1 the logits are this rank's vocabulary columns.
+    tp = getattr(getattr(stage, "pg_collection", None), "tp", None)
     if shard_check is not None:
-        trainer_rows, _temperature, (vocab_start, vocab_end) = shard_check(
-            packed_logits[predictor_indices].float().contiguous(),
-            1.0,
+        trainer_rows, _temperature, (vocab_start, vocab_end) = shard_check(selected_logits, 1.0)
+    elif tp is not None and tp.size() > 1:
+        from isoexec.runtimes.trainer_installs import compute_full_logprobs_for_check_shard
+
+        width = int(selected_logits.shape[1])
+        vocab_start, vocab_end = tp.rank() * width, (tp.rank() + 1) * width
+        trainer_rows, _temperature = compute_full_logprobs_for_check_shard(
+            selected_logits, 1.0, vocab_start_index=vocab_start, vocab_end_index=vocab_end, group=tp,
         )
     else:
         from isoexec.runtimes.trainer_installs import compute_full_logprobs_for_check
 
-        trainer_rows, _temperature = compute_full_logprobs_for_check(
-            packed_logits[predictor_indices].float().contiguous(),
-            1.0,
-        )
+        trainer_rows, _temperature = compute_full_logprobs_for_check(selected_logits, 1.0)
         vocab_start, vocab_end = 0, int(trainer_rows.shape[1])
     if not (0 <= vocab_start < vocab_end <= vocab_size) or vocab_end - vocab_start != int(trainer_rows.shape[1]):
         raise Refusal(

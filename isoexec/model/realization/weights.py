@@ -7,12 +7,14 @@ from collections import defaultdict
 from collections.abc import Iterable
 from importlib import import_module
 from itertools import chain
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
+
+from .tp import global_shape, slice_weight
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -130,12 +132,26 @@ def _write(
     loaded[dst].add(logical_name)
 
 
+def _global_shapes(module: nn.Module, tp_size: int, side: str) -> SimpleNamespace:
+    """Expose ``get_parameter`` at global TP shapes for HF conversion operations."""
+
+    def get_parameter(name: str) -> torch.Tensor:
+        parameter = module.get_parameter(name)
+        shape = global_shape(module, name, parameter, tp_size=tp_size, side=side)
+        return torch.empty(shape, dtype=parameter.dtype, device="meta")
+
+    return SimpleNamespace(get_parameter=get_parameter)
+
+
 @torch.no_grad()
 def load_weights(
     module: nn.Module,
     weights: Iterable[tuple[str, torch.Tensor]],
     *,
     hf_config: PretrainedConfig,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    side: str | None = None,
 ) -> set[str]:
     """Load HF weights and return the loaded logical names.
 
@@ -143,13 +159,20 @@ def load_weights(
     name of a parameter or buffer registered in ``module``; a shared tensor has
     several, e.g., ``embed.weight`` and ``head.weight``. Each HF weight is mapped
     to its logical names, converted, and written into the registered tensors.
+    With TP, conversion sees global tensors and global target shapes; each
+    registered Parameter then receives this rank's slice of its declared axis.
+    ``side`` ("trainer" or "engine") selects how heads below TP are held.
     Copies completed before an error are not rolled back.
     """
+    if tp_size > 1 and side not in ("trainer", "engine"):
+        raise ValueError(f"TP={tp_size} loading requires side='trainer' or side='engine', got {side!r}")
     # TODO(jiangjiawei1103): Add tests.
     renamings, converters = _conversion_mapping(hf_config)
     ignored = ignored_patterns(hf_config)
 
     registered = _named_tensors(module)
+    # HF operations such as Split size targets from registered shapes, which are TP-local.
+    shapes = module if tp_size == 1 else _global_shapes(module, tp_size, side)
     loaded: defaultdict[torch.Tensor, set[str]] = defaultdict(set)
     for hf_weight_name, tensor in weights:
         # TODO(jiangjiawei1103): Refactor find mapping.
@@ -168,11 +191,15 @@ def load_weights(
         if converter is not None:
             # Clone so an in-place ConversionOps cannot modify the supplied tensor.
             converter.collected_tensors[source_pattern] = [tensor.clone()]
-            converted = converter.convert(logical_names[0], model=module, config=hf_config)
+            converted = converter.convert(logical_names[0], model=shapes, config=hf_config)
             if set(converted) != set(logical_names):
                 raise ValueError(f"{hf_weight_name}: converted logical names do not match {logical_names}")
-        # TODO(jiangjiawei1103): Handle parallelism here.
         for logical_name, src in converted.items():
             dst = registered[logical_name]
+            if tp_size > 1 and isinstance(dst, nn.Parameter):
+                expected = global_shape(module, logical_name, dst, tp_size=tp_size, side=side)
+                if tuple(src.shape) != expected:
+                    raise ValueError(f"{logical_name}: loaded shape {tuple(src.shape)} != global shape {expected}")
+                src = slice_weight(module, logical_name, src, tp_size=tp_size, tp_rank=tp_rank, side=side)
             _write(dst, src, logical_name, loaded)
     return set().union(*loaded.values())

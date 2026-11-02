@@ -416,6 +416,59 @@ def shard_plan(
     return PlanFacts.of_config(cfg, table).plan(placement)
 
 
+def axis_local_spec(
+    name: str,
+    full_shape: tuple[int, ...],
+    axis: ShardAxis,
+    dtype: str,
+    *,
+    tp: int,
+    rank: int,
+    side: str,
+    kind: str,
+) -> LocalSpec:
+    """Plan one replicated, column, or row tensor of ``full_shape`` for ``rank`` of ``tp``.
+
+    Units below ``tp`` follow ``below_units_policy(side, kind)``. Segmented axes reject a stride
+    because ``segmented_ranges`` has no strided form.
+    """
+    base: _LocalSpecBase = {"name": name, "full_shape": tuple(full_shape), "axis": axis, "dtype": dtype, "tp": tp}
+    if axis.kind == "replicated":
+        return LocalSpec(dim=None, ranges=((0, full_shape[0] if full_shape else 1),), **base)
+    if axis.kind not in ("col", "row"):
+        raise ShardError(f"{name}: ShardAxis({axis.kind}) is not a replicated, column, or row axis")
+    if axis.dim is None:
+        raise ShardError(f"{name}: ShardAxis({axis.kind}) needs a dim")
+    if axis.kind == "row" and (axis.units is not None or axis.segments is not None):
+        raise ShardError(f"{name}: units / segments are a col (output-row) rule, not a K-dim rule")
+    if axis.segments is not None:
+        if axis.stride != 1:
+            raise ShardError(f"{name}: segmented axes do not support stride={axis.stride}")
+        if sum(size for size, _ in axis.segments) != full_shape[axis.dim]:
+            raise ShardError(f"{name}: declared segments {axis.segments} do not sum to dim {axis.dim} of {full_shape}")
+        # Shard GDN convolution segments by their own head counts; no partial-head gather is available.
+        below = any(u is not None and u < tp for _, u in axis.segments)
+        seg_pol = below_units_policy(side, kind) if below else None
+        return LocalSpec(
+            dim=axis.dim,
+            ranges=segmented_ranges(axis.segments, tp, rank, below_units=seg_pol or "refuse"),
+            segments=axis.segments,
+            policy=seg_pol,
+            **base,
+        )
+    # Split attention KV units only when the matching gather exists; reject unsupported GDN splits.
+    pol = below_units_policy(side, kind) if (axis.units is not None and axis.units < tp) else None
+    return LocalSpec(
+        dim=axis.dim,
+        ranges=colwise_ranges(full_shape[axis.dim], tp, rank, stride=axis.stride, units=axis.units,
+                              below_units=pol or "refuse"),
+        stride=axis.stride,
+        units=axis.units,
+        policy=pol,
+        **base,
+    )
+
+
 def plan_tensors(
     table: Mapping[str, LogicalTensor],
     placement: Placement,
@@ -440,49 +493,10 @@ def plan_tensors(
         kind = _row_kind(row_kinds, name) if metadata is None else metadata.kind
         if kind not in BELOW_UNITS_ROW_KINDS:
             raise ShardError(f"{name}: unknown tensor kind {kind!r}")
-        # Split attention KV units only when the matching gather exists; reject unsupported GDN splits.
-        pol = (
-            below_units_policy(placement.side, kind)
-            if (ax.units is not None and ax.units < tp)
-            else None
-        )
         base: _LocalSpecBase = {"name": name, "full_shape": tuple(t.shape), "axis": ax, "dtype": t.dtype, "tp": tp}
-        if ax.kind == "replicated":
-            out[name] = LocalSpec(dim=None, ranges=((0, t.shape[0] if t.shape else 1),), **base)
-        elif ax.kind in ("col", "row"):
-            if ax.dim is None:
-                raise ShardError(f"{name}: ShardAxis({ax.kind}) needs a dim")
-            if ax.kind == "row" and (ax.units is not None or ax.segments is not None):
-                raise ShardError(f"{name}: units / segments are a col (output-row) rule, not a K-dim rule")
-            if ax.segments is not None:
-                if sum(size for size, _ in ax.segments) != t.shape[ax.dim]:
-                    raise ShardError(f"{name}: declared segments {ax.segments} do not sum to dim {ax.dim} of {t.shape}")
-                # Shard GDN convolution segments by their own head counts; no partial-head gather is available.
-                below = any(u is not None and u < tp for _, u in ax.segments)
-                seg_pol = below_units_policy(placement.side, kind) if below else None
-                out[name] = LocalSpec(
-                    dim=ax.dim,
-                    ranges=segmented_ranges(ax.segments, tp, rank, below_units=seg_pol or "refuse"),
-                    segments=ax.segments,
-                    policy=seg_pol,
-                    **base,
-                )
-            else:
-                out[name] = LocalSpec(
-                    dim=ax.dim,
-                    ranges=colwise_ranges(
-                        t.shape[ax.dim],
-                        tp,
-                        rank,
-                        stride=ax.stride,
-                        units=ax.units,
-                        below_units=pol or "refuse",
-                    ),
-                    stride=ax.stride,
-                    units=ax.units,
-                    policy=pol,
-                    **base,
-                )
+        if ax.kind in ("replicated", "col", "row"):
+            out[name] = axis_local_spec(name, tuple(t.shape), ax, t.dtype, tp=tp, rank=rank,
+                                        side=placement.side, kind=kind)
         elif ax.kind == "expert":
             if metadata is None:
                 eid = _expert_id(name)
@@ -1432,6 +1446,7 @@ __all__ = [
     "units_replicate",
     "slice_ranges",
     "assemble_full",
+    "axis_local_spec",
     "PlanFacts",
     "TensorPlanMetadata",
     "shard_plan",

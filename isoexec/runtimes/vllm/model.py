@@ -17,9 +17,16 @@ from torch import nn
 
 from isoexec.model.realization.graph import clone_graph_module
 from isoexec.model.realization.storage import allocate_tensors
+from isoexec.model.realization.tp import (
+    global_shape,
+    set_local_dims,
+    shard_parameter_shapes,
+    slice_weight,
+)
 from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.partition import StageDefinition
 from isoexec.nn import Attention, Embedding
+from isoexec.runtimes.engine_ops import gather_vocab
 
 from ._binding import bind_attention_cores, bind_body_ops, bind_gdn_cores, bind_head_ops
 from ._definition import _split_body_and_head
@@ -33,7 +40,7 @@ if TYPE_CHECKING:
 
 
 class VllmModel(nn.Module):
-    """An isolated TP1/PP1 vLLM native runtime model with allocated state.
+    """An isolated PP1 vLLM native runtime model with allocated TP-local state.
 
     Construction clones ``definition.module``, splits it into body and head,
     and preserves local parameter ties, tensor dtypes, and module training
@@ -50,9 +57,9 @@ class VllmModel(nn.Module):
     Args:
         definition: Local stage definition containing the source graph.
         hf_config: Root HF configuration for weight conversion.
-        vllm_config: vLLM configuration requiring TP/PP sizes of one, BF16
-            parameters, eager mode, and quantization off. It also supplies
-            the KV length upper bound.
+        vllm_config: vLLM configuration requiring a PP size of one, a TP size
+            matching the native TP group, BF16 parameters, eager mode, and
+            quantization off. It also supplies the KV length upper bound.
         prefix: Prefix of native layer names registered in vLLM's forward
             context.
 
@@ -69,9 +76,8 @@ class VllmModel(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
     ) -> None:
-        for name in ("tensor_parallel_size", "pipeline_parallel_size"):
-            if getattr(vllm_config.parallel_config, name) != 1:
-                raise ValueError(f"VllmModel construction currently requires {name}=1")
+        if vllm_config.parallel_config.pipeline_parallel_size != 1:
+            raise ValueError("VllmModel construction currently requires pipeline_parallel_size=1")
         if vllm_config.model_config.dtype != torch.bfloat16:
             raise ValueError("VllmModel construction requires BF16 parameters")
         if not vllm_config.model_config.enforce_eager:
@@ -86,18 +92,24 @@ class VllmModel(nn.Module):
         super().__init__()
         self.hf_config = hf_config
         self.vllm_config = vllm_config
+        tp_group = get_tp_group().device_group
+        if tp_group.size() != vllm_config.parallel_config.tensor_parallel_size:
+            raise ValueError("VllmModel construction requires matching TP config and group size")
 
         # StageDefinition.module must remain read-only. self.body reuses graph
         # module object, so don't set self.graph_module.
         graph_module = clone_graph_module(definition.module)
         self.body, self.head = _split_body_and_head(graph_module)
+        # Shard meta shapes before allocation so only TP-local storage is allocated.
+        shard_parameter_shapes(self, tp_size=tp_group.size(), side="engine")
+        set_local_dims(self, tp_size=tp_group.size())
         # Allocate both children together to preserve the embedding/head tie.
         allocate_tensors(self, device=torch.device("cuda", torch.cuda.current_device()))
         # TODO(jiangjiawei1103): Review binding details.
         # Body ops precede cores: they declare the Attention/GDN core and GDN conv
         # slots unbound, which would overwrite cores bound earlier.
-        bind_body_ops(self.body, tp_group=get_tp_group().device_group)
-        bind_head_ops(self.head)
+        bind_body_ops(self.body, tp_group=tp_group)
+        bind_head_ops(self.head, tp_group=tp_group)
         # Cores follow allocation: GDN state pools borrow the GDN weights, and
         # allocation replaces the meta Parameters they would otherwise capture.
         bind_attention_cores(self.body, vllm_config=vllm_config, prefix=prefix)
@@ -200,7 +212,12 @@ class VllmModel(nn.Module):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Return FP32 logits over the vocabulary."""
-        return self.head(hidden_states)
+        logits = self.head(hidden_states)
+        tp_group = self.head.tp_group
+        if tp_group is None or tp_group.size() == 1:
+            return logits
+        # Each rank holds a padded vocabulary shard; gather before trimming the padding.
+        return self.head.trim_to_vocab(gather_vocab(logits, tp_group))
 
     def start_weight_update(self) -> None:
         """Begin one native update using registered logical names.
@@ -235,6 +252,7 @@ class VllmModel(nn.Module):
             raise ValueError("Weight update failed; start a complete replacement update")
         loaded = self._loaded_weights
         assert loaded is not None
+        tp_group = self.head.tp_group
         names = set()
         try:
             for logical_name, tensor in weights:
@@ -242,8 +260,11 @@ class VllmModel(nn.Module):
                     parameter = self.get_parameter(logical_name)
                 except AttributeError as error:
                     raise ValueError(f"{logical_name}: logical name is not registered") from error
-                if tensor.is_meta or tensor.shape != parameter.shape or tensor.dtype != parameter.dtype:
-                    raise ValueError(f"{logical_name}: update shape/dtype must match the registered Parameter")
+                expected = global_shape(self, logical_name, parameter, tp_size=tp_group.size(), side="engine")
+                if tensor.is_meta or tuple(tensor.shape) != expected or tensor.dtype != parameter.dtype:
+                    raise ValueError(f"{logical_name}: update requires the full tensor shape and registered dtype")
+                tensor = slice_weight(self, logical_name, tensor, tp_size=tp_group.size(), tp_rank=tp_group.rank(),
+                                      side="engine")
                 if parameter in loaded:
                     incoming = tensor.contiguous().reshape(-1).view(torch.uint8)
                     current = parameter.detach().to(device=tensor.device).contiguous().reshape(-1).view(torch.uint8)
@@ -263,8 +284,8 @@ class VllmModel(nn.Module):
 
         The runtime supplies an iterator over the model's checkpoint weights.
         Weight copies completed before an error are not restored. Native updates
-        receive already converted tensors with matching dtypes; coverage and tied
-        values are checked across all chunks in that update.
+        receive full tensors in logical-name order with matching dtypes; coverage
+        and tied values are checked across all chunks in that update.
 
         Returns:
             Loaded logical names qualified by ``body`` or ``head``. 
@@ -276,5 +297,7 @@ class VllmModel(nn.Module):
         stage = nn.Module()
         stage._parameters, stage._buffers = self.body._parameters, self.body._buffers
         stage._modules = {**self.body._modules, "head": self.head}
-        logical_names = load_weights(stage, weights, hf_config=self.hf_config)
+        tp_group = self.head.tp_group
+        logical_names = load_weights(stage, weights, hf_config=self.hf_config,
+                                     tp_size=tp_group.size(), tp_rank=tp_group.rank(), side="engine")
         return {name if name.startswith("head.") else f"body.{name}" for name in logical_names}

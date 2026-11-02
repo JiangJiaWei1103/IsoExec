@@ -18,7 +18,7 @@ from isoexec.model.v2.partition import StageDefinition
 from isoexec.nn._seams import no_movement
 from isoexec.ops import _dispatch
 from isoexec.ops.logprobs.eager import head_bf16
-from isoexec.ops.table import OpResolutionError, OpTable
+from isoexec.ops.table import OpTable
 from isoexec.runtimes.engine_ops import lm_head_slice_sampled_rows
 from isoexec.runtimes.vllm import _binding
 from isoexec.runtimes.vllm._binding import bind_body_ops, bind_head_ops
@@ -333,12 +333,12 @@ def test_fused_qk_rope_preserves_ownership_without_a_separate_rotation(vllm_conf
     assert not source.get_submodule("layers.12.attn").slots.resolved()
 
 
-def test_constructor_refuses_non_tp1_native_group(vllm_config, hf_config, monkeypatch):
+def test_constructor_refuses_mismatched_tp_config_and_group(vllm_config, hf_config, monkeypatch):
     source = _module()
     monkeypatch.setattr(sys.modules["vllm.distributed"], "get_tp_group",
                         lambda: SimpleNamespace(device_group=dist.ProcessGroup(0, 2)))
 
-    with pytest.raises(OpResolutionError, match="requires TP1"):
+    with pytest.raises(ValueError, match="matching TP config and group size"):
         VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config)
 
     for module in source.modules():
@@ -346,13 +346,13 @@ def test_constructor_refuses_non_tp1_native_group(vllm_config, hf_config, monkey
             assert not module.slots.resolved()
 
 
-def test_head_binding_preserves_registered_state_and_selects_native_rows():
+def test_head_binding_preserves_registered_state_and_selects_native_rows(tp_group):
     module = _module()
     graph = str(module.graph)
     head = module.head
     weight = head.weight
 
-    bind_head_ops(head)
+    bind_head_ops(head, tp_group=tp_group)
 
     assert str(module.graph) == graph
     assert module.head is head

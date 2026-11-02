@@ -73,10 +73,14 @@ def test_legacy_placement_keeps_its_explicit_reduction_settings(monkeypatch):
     assert result is _must_not_execute
 
 
-def test_binding_refuses_tp2_until_native_parallel_support_is_qualified():
-    # TODO(jiangjiawei1103): Replace this refusal with native TP coverage when supported.
-    with pytest.raises(ShardError, match="requires TP1, got tp=2"):
-        tp_tree.bind_row_parallel(tp_group=dist.ProcessGroup(0, 2), site="model.mlp.row_parallel")
+def test_tp2_binding_uses_the_same_fixed_leaf_tree():
+    bound = tp_tree.bind_row_parallel(tp_group=dist.ProcessGroup(1, 2), site="model.mlp.row_parallel")
+    assert bound.impl == "pik_tree" and bound.inputs == {"tp": 2, "leaves": 8, "leaf_dtype": "bf16"}
+
+
+def test_tp_must_own_whole_leaves():
+    with pytest.raises(ShardError, match="must divide leaves"):
+        tp_tree.bind_row_parallel(tp_group=dist.ProcessGroup(0, 3), site="model.mlp.row_parallel")
 
 
 @pytest.mark.parametrize("setting,value", [

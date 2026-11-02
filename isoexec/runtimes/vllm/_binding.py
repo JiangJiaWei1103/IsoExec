@@ -14,8 +14,9 @@ from isoexec.nn import GDN, MLP, Attention, Embedding, LMHead, RMSNorm
 from isoexec.nn._seams import _identity
 from isoexec.nn.component import Component
 from isoexec.nn.inspect import executed_modules
+from isoexec.ops.collectives.tp_bytes import bind_vocab_parallel_embed
 from isoexec.ops.collectives.tp_tree import bind_row_parallel
-from isoexec.ops.table import OpResolutionError, OpTable
+from isoexec.ops.table import OpTable
 from isoexec.runtimes.engine_ops import SLICE_IMPL, engine_resolution, gdn_core_resolution, lm_head_slice_sampled_rows
 
 from .bindings import PagedAttentionBinding
@@ -25,15 +26,13 @@ if TYPE_CHECKING:
 
 
 def bind_body_ops(body: fx.GraphModule, *, tp_group: dist.ProcessGroup) -> None:
-    """Bind TP1 body operations that do not depend on native cache state.
+    """Bind body operations using the supplied native TP group.
 
     The graph and registered tensors remain unchanged. Row-parallel callables
     retain the native TP group. Attention/GDN cores and GDN convolution remain
     required and unbound until native cache binding determines their ownership.
     Binding failure may leave the body partially bound; the caller must discard it.
     """
-    if tp_group.size() != 1:
-        raise OpResolutionError("vLLM body operation binding currently requires TP1")
     table = OpTable()
     for site, module in executed_modules(body, prefix="body"):
         if isinstance(module, (Embedding, RMSNorm, MLP, Attention, GDN)):
@@ -114,6 +113,7 @@ def _bind_gdn_core(module: GDN, site: str, table: OpTable, *, vllm_config: VllmC
 def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: dist.ProcessGroup) -> None:
     """Bind one component's operations, leaving native cache bindings pending."""
     module.site = module.slots.site = site
+    tp = tp_group.size()
 
     def bind(slot: str, **kwargs) -> BoundOp:
         bound = table.bind(module.slots.op_of(slot), site=f"{site}.{slot}", **kwargs)
@@ -123,7 +123,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
     if isinstance(module, RMSNorm):
         bind("norm", inputs={"eps": module.eps}, convention=module.convention, facts={"width": module.hidden})
     elif isinstance(module, Embedding):
-        bind("lookup", inputs={"tp": 1})
+        module.slots.lookup = bind_vocab_parallel_embed(bind("lookup", inputs={"tp": tp}), tp_group=tp_group)
     elif isinstance(module, MLP):
         bind("mm")
         bind("act", facts={"activation": module.activation})
@@ -134,7 +134,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
             module.slots.declare_unbound("gate", "This attention has no output gate", required=False)
         else:
             bind("gate", inputs={"gate": module.out_gate}, facts={"gate": module.out_gate})
-        module.slots.kv_gather = _identity("collectives.all_gather", tp=1, side="engine", kv_heads=module.kv_heads)
+        module.slots.kv_gather = _identity("collectives.all_gather", tp=tp, side="engine", kv_heads=module.kv_heads)
         module.slots.cp_gather = _identity("collectives.cp_gather", cp=1)
         module.slots.declare_unbound("core", "Native vLLM cache binding supplies this core")
     elif isinstance(module, GDN):
@@ -145,7 +145,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
         module.slots.declare_unbound("conv", "Native vLLM core binding determines convolution ownership")
 
     if isinstance(module, (MLP, Attention, GDN)):
-        module.slots.tp_copy = _identity("collectives.tp_copy", tp=1, side="engine", sp=False)
+        module.slots.tp_copy = _identity("collectives.tp_copy", tp=tp, side="engine", sp=False)
         module.slots.row_parallel = bind_row_parallel(tp_group=tp_group, site=f"{site}.row_parallel")
 
 
@@ -188,15 +188,17 @@ def _bind_qk_rope(module: Attention, bind: Callable[..., BoundOp]) -> None:
     module.slots.qk_rope = BoundOp(rope.op, rope.impl, rope.version, rope.provider, rope.inputs, stage, owns=owns)
 
 
-def bind_head_ops(head: LMHead) -> None:
-    """Bind TP1 head operations for rows already selected by the native runner.
+def bind_head_ops(head: LMHead, *, tp_group: dist.ProcessGroup) -> None:
+    """Bind head operations for rows already selected by the native runner.
 
     Registered parameters remain unchanged. Log-softmax is outside this call path.
     """
     table = OpTable()
+    tp = tp_group.size()
+    head.tp_group = tp_group
     head.site = head.slots.site = "head"
     head.slots.head = table.bind("logprobs.head", site="head.head",
-                                 inputs={"tp": 1, "boundary_out_dtype": "fp32"})
+                                 inputs={"tp": tp, "boundary_out_dtype": "fp32"})
     head.slots.lm_head_slice = engine_resolution("logprobs.lm_head_slice", SLICE_IMPL,
                                                lm_head_slice_sampled_rows, provider="runtimes.vllm")
-    head.slots.tp_copy = _identity("collectives.tp_copy", tp=1, side="engine", sp=False)
+    head.slots.tp_copy = _identity("collectives.tp_copy", tp=tp, side="engine", sp=False)

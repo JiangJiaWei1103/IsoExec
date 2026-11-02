@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 import torch
 
+from isoexec.core.bindings import BoundOp
 from isoexec.schema import Placement
 
 
@@ -53,7 +54,10 @@ class _TpCopy(torch.autograd.Function):
 def make_tp_copy(placement: Placement) -> Callable[[torch.Tensor], torch.Tensor]:
     """Build an identity-forward, fixed-tree-gradient TP operation."""
     tp, _rank, group = _tp(placement)
+    return _make_tp_copy(tp, group)
 
+
+def _make_tp_copy(tp, group):
     def tp_copy(x: torch.Tensor) -> torch.Tensor:
         if not x.requires_grad or not torch.is_grad_enabled():
             return x
@@ -61,6 +65,21 @@ def make_tp_copy(placement: Placement) -> Callable[[torch.Tensor], torch.Tensor]
 
     tp_copy.__name__ = tp_copy.__qualname__ = f"tp_copy_tp{tp}"
     return tp_copy
+
+
+def bind_tp_copy(*, tp_group: torch.distributed.ProcessGroup, site: str) -> BoundOp:
+    """Bind identity forward and a fixed-tree sum of partial gradients."""
+    from isoexec.nn._seams import _identity
+    from isoexec.ops._resolve import resolution
+    from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
+
+    tp = tp_group.size()
+    if tp == 1:
+        return _identity("collectives.tp_copy", tp=1, side="trainer", sp=False)
+    return resolution("collectives.tp_copy", "identity_fwd_tree_sum_bwd", _make_tp_copy(tp, tp_group),
+                      provider="ops.collectives", site=site,
+                      inputs={"tp": tp, "side": "trainer", "sp": False, "leaves": _num_leaves(),
+                              "leaf_dtype": "bf16" if _leaf_dtype() == torch.bfloat16 else "fp32"})
 
 
 class _AllGather(torch.autograd.Function):
@@ -98,7 +117,10 @@ class _AllGather(torch.autograd.Function):
 def make_all_gather(placement: Placement) -> Callable[..., torch.Tensor]:
     """Build a column gather with a fixed-tree reduce-scatter adjoint."""
     tp, _rank, group = _tp(placement)
+    return _make_all_gather(tp, group)
 
+
+def _make_all_gather(tp, group):
     def all_gather(x: torch.Tensor, *, select: tuple[int, int] | None = None) -> torch.Tensor:
         lo, hi = (0, tp) if select is None else select
         if not (0 <= lo < hi <= tp):
@@ -113,17 +135,34 @@ def make_all_gather(placement: Placement) -> Callable[..., torch.Tensor]:
 
 def make_kv_gather(placement: Placement, hk_total: int) -> Callable[[torch.Tensor], torch.Tensor]:
     """Gather split KV heads when the TP degree exceeds the head count."""
-    tp, rank, _group = _tp(placement)
+    tp, rank, group = _tp(placement)
+    return _make_kv_gather(tp, rank, group, hk_total)
+
+
+def _make_kv_gather(tp, rank, group, hk_total):
     if hk_total < 1 or tp % hk_total != 0:
         raise TpBytesError(f"tp={tp} is not a multiple of the {hk_total} declared kv heads (cannot gather a head)")
     if hk_total >= tp:
         raise TpBytesError(f"{hk_total} kv heads at tp={tp}: nothing to gather, the head is whole on every rank")
     step = tp // hk_total
     u = rank // step
-    gather = make_all_gather(placement)
+    gather = _make_all_gather(tp, group)
     fn = functools.partial(gather, select=(u * step, (u + 1) * step))
     fn.__name__ = fn.__qualname__ = f"kv_gather_tp{tp}_heads{hk_total}"  # type: ignore[attr-defined]
     return fn
+
+
+def bind_kv_gather(*, tp_group: torch.distributed.ProcessGroup, kv_heads: int, site: str) -> BoundOp:
+    """Bind the trainer gather of whole KV heads from ranks that hold head fractions."""
+    from isoexec.nn._seams import _identity
+    from isoexec.ops._resolve import resolution
+
+    tp = tp_group.size()
+    if tp == 1 or kv_heads >= tp:
+        return _identity("collectives.all_gather", tp=tp, side="trainer", kv_heads=kv_heads)
+    return resolution("collectives.all_gather", "nccl_bytes_tree_rs_bwd",
+                      _make_kv_gather(tp, tp_group.rank(), tp_group, kv_heads), provider="ops.collectives",
+                      site=site, inputs={"tp": tp, "side": "trainer", "kv_heads": kv_heads})
 
 
 # Sequence parallelism uses rank-ordered token slices and fixed-tree gradient reductions.
@@ -297,6 +336,10 @@ class _OwnerSelect(torch.autograd.Function):
 def make_vocab_parallel_embed(base_fn, placement: Placement):
     """Gather local embedding lookups and select the owning shard without altering signed zeros."""
     tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
+    return _make_vocab_parallel_embed(base_fn, tp, rank, group)
+
+
+def _make_vocab_parallel_embed(base_fn, tp, rank, group):
 
     def f(ids: torch.Tensor, w_local: torch.Tensor) -> torch.Tensor:
         rows = int(w_local.shape[0])
@@ -309,8 +352,23 @@ def make_vocab_parallel_embed(base_fn, placement: Placement):
     return f
 
 
+def bind_vocab_parallel_embed(base: BoundOp, *, tp_group: torch.distributed.ProcessGroup) -> BoundOp:
+    """Bind local lookup followed by byte selection of each token's owner."""
+    from dataclasses import replace
+
+    from isoexec.nn.embed import VOCAB_PARALLEL
+
+    tp = tp_group.size()
+    if tp == 1:
+        return base
+    return replace(base, fn=_make_vocab_parallel_embed(base.fn, tp, tp_group.rank(), tp_group),
+                   inputs={**base.inputs, "vocab_parallel": VOCAB_PARALLEL})
+
+
 __all__ = [
     "TpBytesError",
+    "bind_tp_copy",
+    "bind_vocab_parallel_embed",
     "make_all_gather",
     "make_kv_gather",
     "make_seq_all_gather",

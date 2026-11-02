@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+import torch
 from torch import distributed as dist
 from torch import fx, nn
 
@@ -172,8 +173,41 @@ def test_unsupported_norm_width_refuses_at_its_module_site(monkeypatch, tp_group
         bind_trainer_ops(target, tp_group=tp_group)
 
 
-def test_tp2_group_is_refused_before_binding_identity_slots():
+def test_tp2_group_binds_sharded_head_operations(monkeypatch):
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
     target = _graph_module(inn.LMHead(vocab=32, hidden=16), "hidden")
-    with pytest.raises(OpResolutionError, match="requires TP1"):
-        bind_trainer_ops(target, tp_group=dist.ProcessGroup(0, 2), op_table=OpTable(mode="reference"))
-    assert not target.layer.slots.resolved()
+    group = dist.ProcessGroup(0, 2)
+    bind_trainer_ops(target, tp_group=group)
+    assert target.layer.tp_group is group
+    assert target.layer.slots.resolved()["head"].inputs["tp"] == 2
+    assert target.layer.slots.resolved()["tp_copy"].impl == "identity_fwd_tree_sum_bwd"
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_native_head_masks_local_padding_and_trims_gathered_logits(rank):
+    head = inn.LMHead(vocab=3, padded_vocab=8, hidden=4, device="cpu")
+    head.tp_group = dist.ProcessGroup(rank, 2)
+    logits = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+    expected = torch.tensor([[1.0, 2.0, 3.0, -float("inf")]]) if rank == 0 else torch.full((1, 4), -float("inf"))
+    assert torch.equal(head.trim_to_vocab(logits), expected)
+    gathered = torch.arange(8, dtype=torch.float32).reshape(1, 8)
+    assert torch.equal(head.trim_to_vocab(gathered), torch.tensor([[0.0, 1.0, 2.0]]))
+
+
+def test_tp2_gdn_norm_keeps_the_bound_kernel_callable(monkeypatch):
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    target = _graph_module(inn.GDN(hidden=8, key_heads=2, value_heads=4,
+                                  key_head_dim=4, value_head_dim=4, conv_kernel=4), "hidden", "seq")
+    reference = OpTable(mode="reference")
+
+    def bind(op, **kwargs):
+        bound = reference.bind(op, **kwargs)
+        if op == "norms.gated_out":
+            return replace(bound, fn=lambda output, gate, weight, eps: output * weight + gate)
+        return bound
+
+    bind_trainer_ops(target, tp_group=dist.ProcessGroup(0, 2), op_table=SimpleNamespace(bind=bind))
+    output = torch.ones(1, 2, 4)
+    gate = torch.full_like(output, 2)
+    weight = torch.arange(4, dtype=torch.float32)
+    assert torch.equal(target.layer.slots.out_norm(output, gate, weight, 1e-6), output * weight + gate)

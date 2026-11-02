@@ -262,6 +262,34 @@ def test_tp_slice_must_fit_the_engine_vocabulary(monkeypatch):
         scoring.verify_full_distribution(wrapper, logits, data, packed)
 
 
+def _native_tp_case(monkeypatch, rank):
+    """A native last stage on TP rank ``rank`` of 2 over V=4; its logits are that rank's two columns."""
+    wrapper, logits, data, packed = _case(monkeypatch)
+    logits = torch.cat((logits, torch.full((*logits.shape[:2], 1), -6.0)), dim=-1)
+    data["rollout_full_logprobs"] = torch.cat((data["rollout_full_logprobs"], torch.full((2, 2, 1), -6.0)), dim=-1)
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: rank)
+    monkeypatch.setattr(scoring, "_find_isoexec_stage",
+                        lambda actor_module: SimpleNamespace(pg_collection=SimpleNamespace(tp=group)))
+    return wrapper, logits[..., 2 * rank : 2 * rank + 2], data, packed, group
+
+
+def test_native_tp_rank_checks_its_vocabulary_columns(monkeypatch):
+    producer = Mock(side_effect=lambda logits, temperature, **kwargs: (logits.contiguous(), torch.tensor(1.0)))
+    monkeypatch.setattr("isoexec.runtimes.trainer_installs.compute_full_logprobs_for_check_shard", producer)
+    # Sampled tokens are 1, 2, 2, so columns 0 and 3 are checked only by the full-row comparison.
+    for rank, own, other in ((0, 0, 3), (1, 3, 0)):
+        wrapper, logits, data, packed, group = _native_tp_case(monkeypatch, rank)
+        assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
+        assert producer.call_args.kwargs == {"vocab_start_index": 2 * rank, "vocab_end_index": 2 * rank + 2,
+                                             "group": group}
+        rows = data["rollout_full_logprobs"]
+        rows[0, 1, other] = torch.nextafter(rows[0, 1, other], torch.tensor(0.0))
+        assert scoring.verify_full_distribution(wrapper, logits, data, packed) == 3
+        rows[0, 1, own] = torch.nextafter(rows[0, 1, own], torch.tensor(0.0))
+        with pytest.raises(Refusal, match=f"full_distribution.bits: row=1 token={own} "):
+            scoring.verify_full_distribution(wrapper, logits, data, packed)
+
+
 # ---- context parallelism: a row belongs to the CP rank that holds its predictor token -------------------
 
 

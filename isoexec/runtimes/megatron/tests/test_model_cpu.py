@@ -6,6 +6,10 @@ from torch import distributed as dist
 from transformers import PretrainedConfig
 
 from isoexec.model.realization import weights as weight_loading
+from isoexec.model.realization.graph import clone_graph_module
+from isoexec.model.realization.storage import allocate_tensors
+from isoexec.model.realization.tests import test_tp_cpu
+from isoexec.model.realization.tp import shard_parameter_shapes
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import define_stage
 from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
@@ -17,10 +21,30 @@ from isoexec.schema import make_sequence_context
 
 native = pytest.importorskip("isoexec.runtimes.megatron.model", exc_type=ImportError)
 
+tp_source = test_tp_cpu.source
+
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
+
+
+def test_native_tp_attributes_describe_current_registered_shards(tp_source):
+    target = clone_graph_module(tp_source)
+    shard_parameter_shapes(target, tp_size=2, side="trainer")
+    allocate_tensors(target, device=torch.device("cpu"))
+    parameters = dict(target.named_parameters())
+    _binding.set_tensor_parallel_attributes(target)
+    assert target.embed.weight is target.head.weight
+    for name in ("embed.weight", "attn.q", "gdn.conv_w", "gdn.A_log", "mlp.gate"):
+        parameter = target.get_parameter(name)
+        assert parameter.tensor_model_parallel and parameter.partition_dim == 0 and parameter.partition_stride == 1
+    for name in ("attn.o", "gdn.o", "mlp.down"):
+        assert target.get_parameter(name).tensor_model_parallel and target.get_parameter(name).partition_dim == 1
+    for name in ("norm.weight", "attn.q_norm", "attn.k_norm", "gdn.out_norm"):
+        assert not target.get_parameter(name).tensor_model_parallel and target.get_parameter(name).partition_dim == -1
+    assert all(target.get_parameter(name) is parameter for name, parameter in parameters.items())
+    assert all(not hasattr(parameter, "tensor_model_parallel") for parameter in tp_source.parameters())
 
 
 @pytest.fixture(autouse=True)
@@ -97,7 +121,7 @@ def test_native_constructor_and_loading_keep_registered_state(groups, monkeypatc
 
 
 @pytest.mark.parametrize("field,value", [
-    # TODO(jiangjiawei1103): Remove these TP/PP refusal cases when native parallel construction is supported.
+    # TODO(jiangjiawei1103): Remove the PP refusal case when native pipeline construction is supported.
     ("tensor_model_parallel_size", 2),
     ("pipeline_model_parallel_size", 2),
     ("sequence_parallel", True),

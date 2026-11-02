@@ -226,7 +226,7 @@ class Attention(Component):
 
     def _place(self, placement: Placement) -> None:
         site = self.require_placed("_place")
-        self._set_local_dims(placement)
+        self.set_local_heads(placement.tp.size)
 
         # Placement movement, from the Placement this component receives once.
         seams = self.seams
@@ -267,9 +267,8 @@ class Attention(Component):
         if core is not None:
             self.slots.core = core
 
-    def _set_local_dims(self, placement: Placement) -> None:
-        """Derive local activation heads, including whole heads reconstructed by ``kv_gather``."""
-        tp = placement.tp.size
+    def set_local_heads(self, tp: int) -> None:
+        """Derive local activation heads at ``tp``, including whole heads reconstructed by ``kv_gather``."""
         if self.heads % tp:
             raise PlacementError(f"{self.site}: {self.heads} query heads do not divide tp={tp}")
         heads_local = self.heads // tp
