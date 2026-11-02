@@ -35,10 +35,20 @@ class StageDefinition:
         module: FX graph module defining the local computation.
         pp_shared_parameter: qualified name of the local parameter involved in
             a cross-PP embedding/head tie; None if the stage has no such tie.
+        remote_parameters: global parameter names that only other PP stages
+            register.
+        parameter_aliases: global parameter names this stage registers under
+            another local name, e.g., ``embed.weight`` to a final stage's
+            ``head.weight``.
     """
 
     module: fx.GraphModule
     pp_shared_parameter: str | None
+    # TODO(jiangjiawei1103): After MoE support, review PP weight-name ownership.
+    # Remove these fields and their native-model copies once loading/update boundaries
+    # supply this infor, preserving unknown-name rejection and cross-PP tied-weight loading.
+    remote_parameters: frozenset[str] = frozenset()
+    parameter_aliases: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -476,7 +486,28 @@ def define_stage(
                 stage_gm.get_submodule(parent)._non_persistent_buffers_set.add(name)
 
     graph.lint()
-    return StageDefinition(stage_gm, shared)
+    remote, aliases = _stage_parameter_names(src_gm, stage_gm)
+    return StageDefinition(stage_gm, shared, remote, aliases)
+
+
+def _stage_parameter_names(source: fx.GraphModule, stage: fx.GraphModule) -> tuple[frozenset[str], dict[str, str]]:
+    """Name source Parameters that ``stage`` registers under another name, and those other stages own.
+
+    ``stage`` shares Parameter identity with ``source``.
+    """
+    local = dict(stage.named_parameters(remove_duplicate=False))
+    owners: dict[nn.Parameter, str] = {}
+    for name, parameter in local.items():
+        owners.setdefault(parameter, name)
+    remote, aliases = set(), {}
+    for name, parameter in source.named_parameters(remove_duplicate=False):
+        if name in local:
+            continue
+        if parameter in owners:
+            aliases[name] = owners[parameter]
+        else:
+            remote.add(name)
+    return frozenset(remote), aliases
 
 
 def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) -> tuple[StageModule, ...]:

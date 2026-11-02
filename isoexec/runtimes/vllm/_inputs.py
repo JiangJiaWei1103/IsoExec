@@ -6,7 +6,7 @@ from isoexec.schema import SequenceContext, make_sequence_context
 
 
 def engine_sequence_context(
-    input_ids: torch.Tensor, positions: torch.Tensor, metadata,
+    input_ids: torch.Tensor | None, positions: torch.Tensor, metadata,
     *, max_model_len: int, mrope: bool,
 ) -> SequenceContext:
     """Build one forward's context from native positions and request boundaries.
@@ -15,21 +15,23 @@ def engine_sequence_context(
     rows for MRoPE. GDN metadata uses max_model_len as the KV upper bound.
     Metadata-free profiling represents one request covering all input tokens.
     """
-    if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):
+    if input_ids is not None and (input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64)):
         raise ValueError("VllmModel input_ids must be a one-dimensional integer tensor")
-    if positions.dtype not in (torch.int32, torch.int64) or positions.device != input_ids.device:
+    if (positions.dtype not in (torch.int32, torch.int64)
+            or (input_ids is not None and positions.device != input_ids.device)):
         raise ValueError("VllmModel positions must be integer positions on the input_ids device")
-    if positions.shape != input_ids.shape and positions.shape != (3, input_ids.numel()):
+    count = input_ids.numel() if input_ids is not None else positions.shape[-1]
+    if positions.shape != (count,) and positions.shape != (3, count):
         raise ValueError("VllmModel positions must have shape [T] or [3, T] matching input_ids")
-    ids = input_ids.to(dtype=torch.int64)
+    ids = input_ids.to(dtype=torch.int64) if input_ids is not None else None
     pos = positions.to(dtype=torch.int64)
     if mrope and pos.ndim == 1:
         pos = pos.expand(3, -1)
     pos = pos.contiguous()
 
     if metadata is None:
-        cu = torch.tensor([0, ids.numel()], dtype=torch.int32, device=ids.device)
-        max_q = max_kv = ids.numel()
+        cu = torch.tensor([0, count], dtype=torch.int32, device=pos.device)
+        max_q = max_kv = count
     else:
         cu = getattr(metadata, "query_start_loc", None)
         if cu is None:
@@ -45,5 +47,5 @@ def engine_sequence_context(
         max_kv = getattr(metadata, "max_seq_len", None)
         if max_kv is None:
             max_kv = max_model_len
-        cu = cu.to(device=ids.device, dtype=torch.int32)
+        cu = cu.to(device=pos.device, dtype=torch.int32)
     return make_sequence_context(pos, cu, max_q=int(max_q), max_kv=int(max_kv), input_ids=ids)

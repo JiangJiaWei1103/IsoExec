@@ -34,6 +34,15 @@ def test_packed_context_preserves_explicit_positions():
     assert seq.max_kv == 3
 
 
+def test_later_stage_context_uses_packed_boundaries_without_token_ids():
+    cu = torch.tensor([0, 2, 7], dtype=torch.int32)
+    seq = packed_sequence_context(None, None, cu, max_q=5, max_kv=5, mrope=True)
+    assert seq.input_ids is None
+    assert seq.positions.shape == (3, 7)
+    assert torch.equal(seq.positions[0], torch.tensor([0, 1, 0, 1, 2, 3, 4]))
+    assert torch.equal(seq.cu_seqlens, cu) and seq.max_q == seq.max_kv == 5
+
+
 @pytest.mark.parametrize("boundaries", [[1, 2, 5], [0, 2, 4], [0, 0, 5], [0, 5]])
 def test_packed_context_rejects_inconsistent_boundaries(boundaries):
     with pytest.raises(ValueError, match="boundaries must cover"):

@@ -37,7 +37,12 @@ def tp_group(monkeypatch):
     group = dist.ProcessGroup(0, 1)
     distributed = ModuleType("vllm.distributed")
     distributed.get_tp_group = lambda: SimpleNamespace(device_group=group)
+    distributed.get_pp_group = lambda: SimpleNamespace(device_group=dist.ProcessGroup(0, 1))
     monkeypatch.setitem(sys.modules, "vllm.distributed", distributed)
+    # vLLM's default stage layout without VLLM_PP_LAYER_PARTITION.
+    utils = ModuleType("vllm.distributed.utils")
+    utils.get_pp_indices = lambda layers, rank, size: (layers * rank // size, layers * (rank + 1) // size)
+    monkeypatch.setitem(sys.modules, utils.__name__, utils)
     return group
 
 

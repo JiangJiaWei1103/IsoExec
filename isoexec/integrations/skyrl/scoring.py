@@ -1,7 +1,6 @@
 """Packed sample indexing using the model-owned logprob operation."""
 
 import importlib
-from typing import Optional
 
 import torch
 
@@ -44,9 +43,9 @@ def _isoexec_logprobs_packed_sequences(
     unpacked_seqlen: int,
     *,
     cp_group=None,
-    chunk_size: Optional[int] = None,
-    attention_mask: Optional[torch.Tensor] = None,
-    sub_seq_lengths: Optional[list[list[int]]] = None,
+    chunk_size: int | None = None,
+    attention_mask: torch.Tensor | None = None,
+    sub_seq_lengths: list[list[int]] | None = None,
 ) -> torch.Tensor:
     # Framework utilities are resolved only when the native packed-scoring
     # boundary runs; importing the adapter itself needs no SkyRL installation.
@@ -133,9 +132,11 @@ def bind(wrapper, model_config):
         compute_logprobs = stage.compute_logprobs
         wrapper._forward_kwargs = {"fp32_output": False}
     else:
-        head = next(module for module in stage.graph_module.modules() if isinstance(module, LMHead))
-        compute_logprobs = head.log_probs
         wrapper._forward_kwargs = {}
+        head = next((module for module in stage.graph_module.modules() if isinstance(module, LMHead)), None)
+        if head is None:
+            return
+        compute_logprobs = head.log_probs
     wrapper._packed_logprobs = partial(packed_logprobs, compute_logprobs)
     wrapper._scale_logits = scale_logits
 
@@ -275,6 +276,8 @@ def _verify_full_distribution(wrapper, logits, data, packed_seq_params, evidence
         raise Refusal("full_distribution: response-to-packed-logit mapping is out of bounds")
 
     shard_check = getattr(stage, "compute_full_logprobs_for_check_shard", None)
+    if shard_check is None and not getattr(stage, "post_process", True):
+        raise Refusal("full_distribution: only the last PP stage holds the head's logits")
     selected_logits = packed_logits[predictor_indices].float().contiguous()
     # Native models carry their TP group; at TP>1 the logits are this rank's vocabulary columns.
     tp = getattr(getattr(stage, "pg_collection", None), "tp", None)

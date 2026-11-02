@@ -42,6 +42,10 @@ class SupportsMRoPE:
     supports_mrope = True
 
 
+class SupportsPP:
+    supports_pp = True
+
+
 @pytest.fixture
 def native_registry(monkeypatch, vllm_config):
     vllm_config.structured_outputs_config = SimpleNamespace(backend="auto")
@@ -49,6 +53,7 @@ def native_registry(monkeypatch, vllm_config):
     monkeypatch.setattr(scoring_temperature, "_TEMPERATURE", 1.0)
     interfaces = ModuleType("vllm.model_executor.models.interfaces")
     interfaces.HasInnerState, interfaces.IsHybrid, interfaces.SupportsMRoPE = HasInnerState, IsHybrid, SupportsMRoPE
+    interfaces.SupportsPP = SupportsPP
     registry = ModuleType("vllm.model_executor.models.registry")
     models = {}
     registry.ModelRegistry = SimpleNamespace(register_model=lambda name, cls: models.update({name: cls}))
@@ -97,7 +102,7 @@ def test_native_registration_kwargs_queries_construction_and_loading(
     vllm_config.model_config.hf_text_config = qwen_config.get_text_config()
 
     assert factory.has_inner_state and factory.is_hybrid and factory.supports_mrope
-    assert not getattr(factory, "supports_pp", False)
+    assert factory.supports_pp
     assert factory.get_mamba_state_dtype_from_config(vllm_config) == (torch.bfloat16, torch.float32)
     assert factory.get_mamba_state_shape_from_config(vllm_config) == ((3, 48), (4, 4, 4))
     assert factory.get_mamba_state_copy_funcs({_gdn_fixtures.MambaAttentionBackendEnum.GDN_ATTN}) == {
@@ -147,3 +152,25 @@ def test_native_construction_rejects_unsupported_scoring_and_cache_settings(
 
     with pytest.raises(ValueError, match=reason):
         native.VllmModel(vllm_config=vllm_config)
+
+
+def test_native_pp_stages_follow_the_vllm_layer_partition(native_registry, model_source, qwen_config, vllm_config,
+                                                          monkeypatch):
+    native = import_module("isoexec.runtimes.vllm.factory")
+    vllm_config.additional_config = {"isoexec": {
+        "model_source": model_source.to_dict(),
+        "raw_model_config": json.loads(qwen_config.to_json_string()),
+    }}
+    vllm_config.device_config = SimpleNamespace(device=torch.device("cpu"))
+    vllm_config.scheduler_config.max_num_batched_tokens = 8
+    vllm_config.model_config.hf_text_config = qwen_config.get_text_config()
+    vllm_config.parallel_config.pipeline_parallel_size = 2
+    monkeypatch.setattr(sys.modules["vllm.distributed"], "get_pp_group",
+                        lambda: SimpleNamespace(device_group=torch.distributed.ProcessGroup(0, 2)))
+    # A VLLM_PP_LAYER_PARTITION of "2,0" reaches the native stage definition, which still refuses the empty stage.
+    monkeypatch.setattr(sys.modules["vllm.distributed.utils"], "get_pp_indices",
+                        lambda layers, rank, size: ((0, 2), (2, 2))[rank])
+
+    with pytest.raises(ValueError, match="Stage 1 must contain at least one logical layer"):
+        native.VllmModel(vllm_config=vllm_config)
+

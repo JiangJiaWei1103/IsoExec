@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsMRoPE
+from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsMRoPE, SupportsPP
 
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import define_stage
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-class VllmModel(model.VllmModel, HasInnerState, IsHybrid, SupportsMRoPE):
+class VllmModel(model.VllmModel, HasInnerState, IsHybrid, SupportsMRoPE, SupportsPP):
     """A native vLLM model built from the configured author package.
 
     ``additional_config.isoexec`` supplies ``model_source`` and the original
@@ -49,7 +49,14 @@ class VllmModel(model.VllmModel, HasInnerState, IsHybrid, SupportsMRoPE):
                                max_tokens=vllm_config.scheduler_config.max_num_batched_tokens, profile="engine")
         execution_graph = capture(author, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
                                   root_layouts=examples.root_layouts, seq=examples.seq)
-        definition = define_stage(execution_graph, ((0, len(execution_graph.layers)),), pp_rank=0)
+        from vllm.distributed import get_pp_group
+        from vllm.distributed.utils import get_pp_indices
+
+        group = get_pp_group().device_group
+        count, pp = len(execution_graph.layers), group.size()
+        # vLLM's own stage layout, which honours VLLM_PP_LAYER_PARTITION.
+        assignments = tuple(get_pp_indices(count, rank, pp) for rank in range(pp))
+        definition = define_stage(execution_graph, assignments, pp_rank=group.rank())
         super().__init__(definition, hf_config=source.build_config(raw), vllm_config=vllm_config, prefix=prefix)
         install_scoring_temperature(self, settings.get("score_temperature", 1.0))
         if settings.get("checkpoint_path") is not None:

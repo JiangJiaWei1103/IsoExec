@@ -290,6 +290,13 @@ def test_native_tp_rank_checks_its_vocabulary_columns(monkeypatch):
             scoring.verify_full_distribution(wrapper, logits, data, packed)
 
 
+def test_native_nonfinal_pp_stage_refuses_the_check(monkeypatch):
+    wrapper, logits, data, packed = _case(monkeypatch)
+    monkeypatch.setattr(scoring, "_find_isoexec_stage", lambda actor_module: SimpleNamespace(post_process=False))
+    with pytest.raises(Refusal, match="last PP stage"):
+        scoring.verify_full_distribution(wrapper, logits, data, packed)
+
+
 # ---- context parallelism: a row belongs to the CP rank that holds its predictor token -------------------
 
 

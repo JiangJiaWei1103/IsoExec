@@ -50,13 +50,21 @@ def build_model(
                            max_tokens=max_tokens, profile="trainer")
     execution_graph = capture(author, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
                               root_layouts=examples.root_layouts, seq=examples.seq)
-    definition = define_stage(execution_graph, ((0, len(execution_graph.layers)),), pp_rank=0)
+    from megatron.core.transformer.transformer_block import get_num_layers_to_build
+    from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
+
     config = make_transformer_config(
         execution_graph, **transformer_config_kwargs, bf16=True,
         params_dtype=torch.bfloat16, pipeline_dtype=torch.bfloat16,
         gradient_accumulation_fusion=False, variable_seq_lengths=True,
         calculate_per_token_loss=False, perform_initialization=False,
     )
+    # Megatron's own stage layout, as V1 stage_rows reads it.
+    offsets = [get_transformer_layer_offset(config, vp_stage=None, pp_rank=rank)
+               for rank in range(pg_collection.pp.size())]
+    assignments = tuple((offset, offset + get_num_layers_to_build(config, vp_stage=None, pp_rank=rank))
+                        for rank, offset in enumerate(offsets))
+    definition = define_stage(execution_graph, assignments, pp_rank=pg_collection.pp.rank())
     model = MegatronModel(definition, hf_config=source.build_config(raw_config), config=config,
                           pg_collection=pg_collection)
     with closing(CheckpointStore(checkpoint_path)) as store:

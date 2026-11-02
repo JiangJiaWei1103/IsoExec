@@ -15,13 +15,15 @@ from typing import TYPE_CHECKING
 import torch
 from megatron.core.enums import ModelType
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.utils import make_viewless_tensor
 
 from isoexec.model.realization.graph import clone_graph_module
+from isoexec.model.realization.pp import prepare_pipeline_graph, uses_mrope
 from isoexec.model.realization.storage import allocate_tensors
 from isoexec.model.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
 from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.partition import StageDefinition
-from isoexec.nn import Attention, LMHead
+from isoexec.nn import LMHead
 
 from ._binding import bind_trainer_ops, set_tensor_parallel_attributes
 from ._inputs import packed_sequence_context
@@ -34,7 +36,7 @@ if TYPE_CHECKING:
 
 
 class MegatronModel(MegatronModule):
-    """An isolated PP1 Megatron native runtime model with allocated TP-local state.
+    """An isolated Megatron native runtime stage with allocated TP-local state.
 
     Construction clones ``definition.module`` and preserves local parameter
     ties, logical names, tensor dtypes, and module training modes. Parameters
@@ -46,15 +48,16 @@ class MegatronModel(MegatronModule):
     Args:
         definition: Local stage definition containing the source graph.
         hf_config: Root HF configuration for weight conversion.
-        config: Megatron configuration requiring PP/CP/EP sizes of one, a TP
-            size matching ``pg_collection.tp``, BF16 parameters, SP disabled,
-            and CUDA graphs disabled.
-        pg_collection: Process groups with a native TP group and a single-rank
-            PP group.
+        config: Megatron configuration requiring CP/EP sizes of one, TP and PP
+            sizes matching ``pg_collection``, BF16 parameters, SP disabled, and
+            CUDA graphs disabled.
+        pg_collection: Process groups with native TP and PP groups.
 
     Attributes:
         graph_module: FX graph module owning local computation and registered
             model states.
+        pre_process: Whether this is the first PP stage.
+        post_process: Whether this is the last PP stage.
     """
 
     # Megatron schedule reads model_type even for PP1; GPTModel also sets it:
@@ -70,7 +73,6 @@ class MegatronModel(MegatronModule):
         pg_collection: ProcessGroupCollection,
     ) -> None:
         for name in (
-            "pipeline_model_parallel_size",
             "context_parallel_size",
             "expert_model_parallel_size",
         ):
@@ -80,8 +82,8 @@ class MegatronModel(MegatronModule):
             raise ValueError("MegatronModel construction requires BF16 parameters")
         if config.sequence_parallel or config.cuda_graph_impl != "none":
             raise ValueError("MegatronModel construction requires SP off and cuda_graph_impl='none'")
-        if pg_collection.pp.size() != 1:
-            raise ValueError("MegatronModel construction requires a single-rank pp group")
+        if pg_collection.pp.size() != config.pipeline_model_parallel_size:
+            raise ValueError("MegatronModel construction requires matching PP config and group size")
         if pg_collection.tp.size() != config.tensor_model_parallel_size:
             raise ValueError("MegatronModel construction requires matching TP config and group size")
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
@@ -90,9 +92,17 @@ class MegatronModel(MegatronModule):
         super().__init__(config)
         self.hf_config = hf_config
         self.pg_collection = pg_collection
+        self.pre_process = pg_collection.pp.rank() == 0
+        self.post_process = pg_collection.pp.rank() == pg_collection.pp.size() - 1
+        self._pipeline_input: torch.Tensor | None = None
+        # Other stages' names are skipped, and tied names resolve to the local Parameter, when loading.
+        self._remote_parameters = definition.remote_parameters
+        self._parameter_aliases = dict(definition.parameter_aliases)
 
         # StageDefinition.module must remain read-only.
         self.graph_module = clone_graph_module(definition.module)
+        if pg_collection.pp.size() > 1:
+            prepare_pipeline_graph(self.graph_module)
         tp_size = pg_collection.tp.size()
         shard_parameter_shapes(self.graph_module, tp_size=tp_size, side="trainer")
         set_local_dims(self.graph_module, tp_size=tp_size)
@@ -117,14 +127,20 @@ class MegatronModel(MegatronModule):
                     if head.tied:
                         self._shared_parameter_name = f"{node.target}.weight"
                     break
-        self._mrope = any(
-            isinstance(module, Attention) and module.mrope_section is not None for module in self.graph_module.modules()
-        )
+        self._mrope = uses_mrope(self.graph_module)
+        if definition.pp_shared_parameter is not None:
+            # Megatron's embedding group all-reduces gradients of the replicas tied across PP stages.
+            weight = self.shared_embedding_or_output_weight()
+            weight.shared_embedding = True
+            weight.is_embedding_or_output_parameter = True
+            if self.post_process:
+                weight.shared = True
 
     def set_input_tensor(self, input_tensor: torch.Tensor | list[torch.Tensor | None] | None) -> None:
         """Set input tensor instead of forward()'s input.
 
-        Accept only ``None`` or ``[None]`` as the PP1 input.
+        Retain this microbatch's ``[T, 1, hidden]`` pipeline activation; the first
+        stage accepts only ``None`` or ``[None]``.
 
         For details, please see:
         https://github.com/NVIDIA/Megatron-LM/blob/aa7a2f34/megatron/core/transformer/transformer_block.py#L480-L488
@@ -133,8 +149,9 @@ class MegatronModel(MegatronModule):
             if len(input_tensor) != 1:
                 raise ValueError("MegatronModel expects exactly one pipeline input")
             input_tensor = input_tensor[0]
-        if input_tensor is not None:
-            raise ValueError("PP1 MegatronModel does not accept a pipeline activation")
+        if self.pre_process and input_tensor is not None:
+            raise ValueError("The first Megatron stage does not accept a pipeline activation")
+        self._pipeline_input = input_tensor
 
     @property
     def share_embeddings_and_output_weights(self) -> bool:
@@ -158,17 +175,19 @@ class MegatronModel(MegatronModule):
         """Compute and return logits for tokens packed into one row.
 
         Args:
-            input_ids: Token IDs shaped ``[1, T]``, where T is the total number
-                of tokens in the pack.
+            input_ids: First-stage token IDs shaped ``[1, T]``, where T is the
+                total number of tokens in the pack.
             position_ids: Optional token positions. Positions restart at zero
                 for each sequence if omitted.
 
         Returns:
             FP32 logits shaped ``[1, T, vocab]`` without vocabulary padding at
             TP1, or this rank's vocabulary shard with padding masked to -inf.
+            Nonfinal PP stages return hidden states shaped ``[T, 1, hidden]``.
         """
-        if input_ids is None or packed_seq_params is None or packed_seq_params.qkv_format != "thd":
-            raise ValueError("MegatronModel requires input_ids and PackedSeqParams(qkv_format='thd')")
+        first_stage_ids = input_ids is not None or not self.pre_process
+        if not first_stage_ids or packed_seq_params is None or packed_seq_params.qkv_format != "thd":
+            raise ValueError("MegatronModel requires first-stage input_ids and PackedSeqParams(qkv_format='thd')")
         if attention_mask is not None:
             raise ValueError("Packed MegatronModel requires attention_mask=None")
         if packed_seq_params.local_cp_size not in (None, 1) or packed_seq_params.cp_group is not None:
@@ -181,27 +200,49 @@ class MegatronModel(MegatronModule):
             cu_kv = packed_seq_params.cu_seqlens_kv
         if cu is None or cu_kv is None or (cu_kv is not cu and not torch.equal(cu_kv, cu)):
             raise ValueError("MegatronModel requires matching self-attention q and kv boundaries")
+        incoming, self._pipeline_input = self._pipeline_input, None
+        if not self.pre_process:
+            if incoming is None:
+                raise ValueError("Megatron PP requires a [T, 1, hidden] activation for this packed batch")
+            cu = cu.to(device=incoming.device)
         # TODO(jiangjiawei1103): Review and think about if we really need seq ctx input into gm.
         seq = packed_sequence_context(
-            input_ids,
+            input_ids if self.pre_process else None,
             position_ids,
             cu,
             max_q=packed_seq_params.max_seqlen_q,
             max_kv=packed_seq_params.max_seqlen_kv,
             mrope=self._mrope,
         )
-        return self.graph_module(input_ids=seq.input_ids, seq=seq).unsqueeze(0)
+        if self.pg_collection.pp.size() == 1:
+            return self.graph_module(input_ids=seq.input_ids, seq=seq).unsqueeze(0)
+        hidden = None
+        if not self.pre_process:
+            # The previous stage must send this packed batch's [T, 1, hidden] stream, as V1 requires.
+            expected = (int(seq.positions.shape[-1]), 1, self.config.hidden_size)
+            if tuple(incoming.shape) != expected:
+                raise ValueError(f"Megatron PP requires a {list(expected)} activation for this packed batch, "
+                                 f"got {list(incoming.shape)}")
+            hidden = incoming.squeeze(1)
+        result = self.graph_module(input_ids=seq.input_ids, seq=seq, hidden_states=hidden)
+        if self.post_process:
+            return result.unsqueeze(0)
+        # Native schedules free sent outputs in place, which a view of another tensor does not allow.
+        return make_viewless_tensor(result.unsqueeze(1), requires_grad=True, keep_graph=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load HF weights into the registered tensors.
 
         The runtime supplies an iterator over the model's checkpoint weights.
-        Weight copies completed before an error are not restored.
+        Weight copies completed before an error are not restored. With PP,
+        weights of other stages are skipped and tied names load this stage's
+        Parameter.
 
         Returns:
             Loaded logical names qualified by ``graph_module``.
         """
         tp = self.pg_collection.tp
         logical_names = load_weights(self.graph_module, weights, hf_config=self.hf_config,
-                                     tp_size=tp.size(), tp_rank=tp.rank(), side="trainer")
+                                     tp_size=tp.size(), tp_rank=tp.rank(), side="trainer",
+                                     remote=self._remote_parameters, aliases=self._parameter_aliases)
         return {f"graph_module.{name}" for name in logical_names}

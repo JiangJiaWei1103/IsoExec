@@ -16,6 +16,7 @@ import torch
 from torch import nn
 
 from isoexec.model.realization.graph import clone_graph_module
+from isoexec.model.realization.pp import prepare_pipeline_graph, uses_mrope
 from isoexec.model.realization.storage import allocate_tensors
 from isoexec.model.realization.tp import (
     global_shape,
@@ -25,7 +26,7 @@ from isoexec.model.realization.tp import (
 )
 from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.partition import StageDefinition
-from isoexec.nn import Attention, Embedding
+from isoexec.nn import Embedding
 from isoexec.runtimes.engine_ops import gather_vocab
 
 from ._binding import bind_attention_cores, bind_body_ops, bind_gdn_cores, bind_head_ops
@@ -39,13 +40,18 @@ if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
 
 
+def _registered_name(name: str) -> str:
+    """Qualify a stage graph name by ``body`` or ``head`` as ``VllmModel`` registers it."""
+    return name if name.startswith("head.") else f"body.{name}"
+
+
 class VllmModel(nn.Module):
-    """An isolated PP1 vLLM native runtime model with allocated TP-local state.
+    """An isolated vLLM native runtime stage with allocated TP-local state.
 
     Construction clones ``definition.module``, splits it into body and head,
     and preserves local parameter ties, tensor dtypes, and module training
-    modes. Body logical names gain the ``body.`` prefix; the output head is
-    registered as ``head``. Parameters and meta buffers remain uninitialized
+    modes. Body logical names gain the ``body.`` prefix; the final PP stage's
+    output head is registered as ``head``. Parameters and meta buffers remain uninitialized
     until weight loading.
 
     Attention cores use registered native KV cache layers; GDN cores use
@@ -57,15 +63,16 @@ class VllmModel(nn.Module):
     Args:
         definition: Local stage definition containing the source graph.
         hf_config: Root HF configuration for weight conversion.
-        vllm_config: vLLM configuration requiring a PP size of one, a TP size
-            matching the native TP group, BF16 parameters, eager mode, and
-            quantization off. It also supplies the KV length upper bound.
+        vllm_config: vLLM configuration requiring TP and PP sizes matching the
+            native groups, BF16 parameters, eager mode, and quantization off. It
+            also supplies the KV length upper bound.
         prefix: Prefix of native layer names registered in vLLM's forward
             context.
 
     Attributes:
-        body: FX graph module returning the output head's hidden states.
-        head: LMHead sharing the body's embedding parameter when tied.
+        body: FX stage graph returning hidden states.
+        head: Final PP stage's LMHead, or None; it shares the body's embedding
+            parameter when tied.
     """
 
     def __init__(
@@ -76,8 +83,6 @@ class VllmModel(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
     ) -> None:
-        if vllm_config.parallel_config.pipeline_parallel_size != 1:
-            raise ValueError("VllmModel construction currently requires pipeline_parallel_size=1")
         if vllm_config.model_config.dtype != torch.bfloat16:
             raise ValueError("VllmModel construction requires BF16 parameters")
         if not vllm_config.model_config.enforce_eager:
@@ -87,7 +92,7 @@ class VllmModel(nn.Module):
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("VllmModel construction requires meta parameters")
 
-        from vllm.distributed import get_tp_group
+        from vllm.distributed import get_pp_group, get_tp_group
 
         super().__init__()
         self.hf_config = hf_config
@@ -95,11 +100,17 @@ class VllmModel(nn.Module):
         tp_group = get_tp_group().device_group
         if tp_group.size() != vllm_config.parallel_config.tensor_parallel_size:
             raise ValueError("VllmModel construction requires matching TP config and group size")
+        pp_group = get_pp_group().device_group
+        if pp_group.size() != vllm_config.parallel_config.pipeline_parallel_size:
+            raise ValueError("VllmModel construction requires matching PP config and group size")
+        self._tp_group = tp_group
 
         # StageDefinition.module must remain read-only. self.body reuses graph
         # module object, so don't set self.graph_module.
         graph_module = clone_graph_module(definition.module)
         self.body, self.head = _split_body_and_head(graph_module)
+        if pp_group.size() > 1:
+            prepare_pipeline_graph(self.body)
         # Shard meta shapes before allocation so only TP-local storage is allocated.
         shard_parameter_shapes(self, tp_size=tp_group.size(), side="engine")
         set_local_dims(self, tp_size=tp_group.size())
@@ -109,25 +120,46 @@ class VllmModel(nn.Module):
         # Body ops precede cores: they declare the Attention/GDN core and GDN conv
         # slots unbound, which would overwrite cores bound earlier.
         bind_body_ops(self.body, tp_group=tp_group)
-        bind_head_ops(self.head, tp_group=tp_group)
+        if self.head is not None:
+            bind_head_ops(self.head, tp_group=tp_group)
         # Cores follow allocation: GDN state pools borrow the GDN weights, and
         # allocation replaces the meta Parameters they would otherwise capture.
         bind_attention_cores(self.body, vllm_config=vllm_config, prefix=prefix)
         bind_gdn_cores(self.body, vllm_config=vllm_config, prefix=prefix)
         self.training = self.body.training
-        self._mrope = any(
-            isinstance(module, Attention) and module.mrope_section is not None for module in self.body.modules()
-        )
+        self._mrope = uses_mrope(self.body)
         self._embedding_name = next(
-            str(node.target)
-            for node in self.body.graph.nodes
-            if node.op == "call_module" and isinstance(self.body.get_submodule(str(node.target)), Embedding)
+            (
+                str(node.target)
+                for node in self.body.graph.nodes
+                if node.op == "call_module" and isinstance(self.body.get_submodule(str(node.target)), Embedding)
+            ),
+            None,
         )
+        # Stage names loading skips or resolves: HF loading uses the stage graph's names, and native
+        # updates qualify them by body or head as this model registers them.
+        self._remote_parameters = definition.remote_parameters
+        self._parameter_aliases = dict(definition.parameter_aliases)
+        self._remote_updates = frozenset(_registered_name(name) for name in definition.remote_parameters)
+        self._update_aliases = {_registered_name(name): _registered_name(local)
+                                for name, local in definition.parameter_aliases.items()}
         self._loaded_weights: set[nn.Parameter] | None = None
         self._weight_update_failed = False
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self._embedding_name is None:
+            raise ValueError("Only the first PP stage embeds token IDs")
         return self.body.get_submodule(self._embedding_name)(input_ids)
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device,
+    ) -> IntermediateTensors:
+        """Allocate the native profiling buffer for incoming hidden states."""
+        from vllm.sequence import IntermediateTensors
+
+        return IntermediateTensors({"hidden_states": torch.empty(
+            batch_size, self.vllm_config.model_config.get_hidden_size(), dtype=dtype, device=device,
+        )})
 
     def get_mrope_input_positions(
         self,
@@ -186,17 +218,20 @@ class VllmModel(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | IntermediateTensors:
         """Compute body forward and return hidden states.
 
         Request boundaries come from ForwardContext. Metadata-free profiling
-        represents one request. Pipeline activations and precomputed embeddings
-        are unsupported by this token-ID entry point.
+        represents one request. Nonfirst PP stages consume ``hidden_states``
+        from IntermediateTensors; nonfinal stages return them for the next
+        stage. Precomputed input embeddings are unsupported.
         """
-        if intermediate_tensors is not None:
-            raise ValueError("PP1 VllmModel does not accept pipeline activations")
-        if input_ids is None or inputs_embeds is not None:
-            raise ValueError("VllmModel forward requires input_ids and inputs_embeds=None")
+        if inputs_embeds is not None:
+            raise ValueError("VllmModel forward requires inputs_embeds=None")
+        if self._embedding_name is not None and (input_ids is None or intermediate_tensors is not None):
+            raise ValueError("The first vLLM stage requires input_ids and no pipeline activations")
+        if self._embedding_name is None and intermediate_tensors is None:
+            raise ValueError("A nonfirst vLLM stage requires pipeline activations")
         from vllm.forward_context import get_forward_context
 
         metadata = get_forward_context().attn_metadata
@@ -208,13 +243,23 @@ class VllmModel(nn.Module):
         seq = engine_sequence_context(
             input_ids, positions, metadata, max_model_len=self.vllm_config.model_config.max_model_len, mrope=self._mrope
         )
-        return self.body(input_ids=seq.input_ids, seq=seq)
+        if self.vllm_config.parallel_config.pipeline_parallel_size == 1:
+            return self.body(input_ids=seq.input_ids, seq=seq)
+        hidden = None if intermediate_tensors is None else intermediate_tensors["hidden_states"]
+        result = self.body(input_ids=seq.input_ids, seq=seq, hidden_states=hidden)
+        if self.head is not None:
+            return result
+        from vllm.sequence import IntermediateTensors
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Return FP32 logits over the vocabulary."""
+        return IntermediateTensors({"hidden_states": result})
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        """Return FP32 logits over the vocabulary, or None on a nonfinal PP stage."""
+        if self.head is None:
+            return None
         logits = self.head(hidden_states)
-        tp_group = self.head.tp_group
-        if tp_group is None or tp_group.size() == 1:
+        tp_group = self._tp_group
+        if tp_group.size() == 1:
             return logits
         # Each rank holds a padded vocabulary shard; gather before trimming the padding.
         return self.head.trim_to_vocab(gather_vocab(logits, tp_group))
@@ -252,39 +297,50 @@ class VllmModel(nn.Module):
             raise ValueError("Weight update failed; start a complete replacement update")
         loaded = self._loaded_weights
         assert loaded is not None
-        tp_group = self.head.tp_group
         names = set()
         try:
+            # With PP, updates address every stage's logical names; only local Parameters are written.
             for logical_name, tensor in weights:
+                if logical_name in self._remote_updates:
+                    continue
+                local_name = self._update_aliases.get(logical_name, logical_name)
                 try:
-                    parameter = self.get_parameter(logical_name)
+                    parameter = self.get_parameter(local_name)
                 except AttributeError as error:
                     raise ValueError(f"{logical_name}: logical name is not registered") from error
-                expected = global_shape(self, logical_name, parameter, tp_size=tp_group.size(), side="engine")
-                if tensor.is_meta or tuple(tensor.shape) != expected or tensor.dtype != parameter.dtype:
-                    raise ValueError(f"{logical_name}: update requires the full tensor shape and registered dtype")
-                tensor = slice_weight(self, logical_name, tensor, tp_size=tp_group.size(), tp_rank=tp_group.rank(),
-                                      side="engine")
-                if parameter in loaded:
-                    incoming = tensor.contiguous().reshape(-1).view(torch.uint8)
-                    current = parameter.detach().to(device=tensor.device).contiguous().reshape(-1).view(torch.uint8)
-                    if not torch.equal(incoming, current):
-                        raise ValueError(f"{logical_name}: conflicting values for a shared Parameter")
-                else:
-                    parameter.copy_(tensor)
-                loaded.add(parameter)
-                names.add(logical_name)
+                self._copy_parameter_update(local_name, parameter, tensor, loaded)
+                names.add(local_name)
         except BaseException:
             self._weight_update_failed = True
             raise
         return names
+
+    def _copy_parameter_update(
+        self, logical_name: str, parameter: nn.Parameter, tensor: torch.Tensor, loaded: set[nn.Parameter],
+    ) -> None:
+        """Copy this rank's slice of one full logical tensor into its local Parameter."""
+        tp_group = self._tp_group
+        expected = global_shape(self, logical_name, parameter, tp_size=tp_group.size(), side="engine")
+        if tensor.is_meta or tuple(tensor.shape) != expected or tensor.dtype != parameter.dtype:
+            raise ValueError(f"{logical_name}: update requires the full tensor shape and registered dtype")
+        tensor = slice_weight(self, logical_name, tensor, tp_size=tp_group.size(), tp_rank=tp_group.rank(),
+                              side="engine")
+        if parameter in loaded:
+            incoming = tensor.contiguous().reshape(-1).view(torch.uint8)
+            current = parameter.detach().to(device=tensor.device).contiguous().reshape(-1).view(torch.uint8)
+            if not torch.equal(incoming, current):
+                raise ValueError(f"{logical_name}: conflicting values for a shared Parameter")
+        else:
+            parameter.copy_(tensor)
+        loaded.add(parameter)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load HF weights, or logical names during a native update.
 
         The runtime supplies an iterator over the model's checkpoint weights.
         Weight copies completed before an error are not restored. Native updates
-        receive full tensors in logical-name order with matching dtypes; coverage
+        receive full tensors in logical-name order with matching dtypes; with PP,
+        names cover every stage and only local Parameters are written. Coverage
         and tied values are checked across all chunks in that update.
 
         Returns:
@@ -296,8 +352,9 @@ class VllmModel(nn.Module):
         # registers body tensors under "body." (e.g., "body.layers.0.mixer.q").
         stage = nn.Module()
         stage._parameters, stage._buffers = self.body._parameters, self.body._buffers
-        stage._modules = {**self.body._modules, "head": self.head}
-        tp_group = self.head.tp_group
+        stage._modules = {**self.body._modules, **({"head": self.head} if self.head is not None else {})}
+        tp_group = self._tp_group
         logical_names = load_weights(stage, weights, hf_config=self.hf_config,
-                                     tp_size=tp_group.size(), tp_rank=tp_group.rank(), side="engine")
-        return {name if name.startswith("head.") else f"body.{name}" for name in logical_names}
+                                     tp_size=tp_group.size(), tp_rank=tp_group.rank(), side="engine",
+                                     remote=self._remote_parameters, aliases=self._parameter_aliases)
+        return {_registered_name(name) for name in logical_names}

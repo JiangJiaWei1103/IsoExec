@@ -3,7 +3,7 @@
 import importlib
 import sys
 from dataclasses import dataclass
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -221,3 +221,158 @@ def test_tp2_export_metadata_needs_no_collectives_and_iteration_reads_current_sh
     with torch.no_grad():
         local.embed.weight.fill_(4)
     assert dict(source)["body.embed.weight"][0, 0].item() == 4
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_pp2_receiver_initial_hf_and_chunked_updates_preserve_cross_stage_ties(
+    pair, worker, vllm_config, monkeypatch, rank,
+):
+    from isoexec.model.v2.capture import capture
+    from isoexec.model.v2.partition import define_stage
+    from isoexec.model.v2.text import text_inputs
+
+    _, source, _ = pair
+    raw = worker.raw
+    author = worker.source.build_meta(raw)
+    inputs = text_inputs(author, device="cpu", max_tokens=8, profile="engine")
+    captured = capture(author, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes,
+                       root_layouts=inputs.root_layouts, seq=inputs.seq)
+    definition = define_stage(captured, ((0, 1), (1, 2)), pp_rank=rank)
+    group = torch.distributed.ProcessGroup(rank, 2)
+    monkeypatch.setattr(sys.modules["vllm.distributed"], "get_pp_group",
+                        lambda: SimpleNamespace(device_group=group))
+    vllm_config.parallel_config.pipeline_parallel_size = 2
+    vllm_config.additional_config = {"isoexec": {"model_source": worker.source.to_dict(), "raw_model_config": raw}}
+    vllm_config.model_config.get_hidden_size = lambda: 16
+    vllm_config.compilation_config.static_forward_context.clear()
+    rollout = VllmModel(definition, hf_config=worker.source.build_config(raw), vllm_config=vllm_config)
+    parameters = dict(rollout.named_parameters(remove_duplicate=False))
+    hf = "model.language_model.embed_tokens.weight"
+    assert rollout.load_weights([(hf, torch.full((128, 16), 0.125))]) == {
+        "body.embed.weight" if rank == 0 else "head.weight",
+    }
+    shared = rollout.body.embed.weight if rank == 0 else rollout.head.weight
+    assert torch.equal(shared, torch.full_like(shared, 0.125))
+    with pytest.raises(ValueError, match="Unknown HF"):
+        rollout.load_weights([("model.missing.weight", torch.ones(1))])
+    rollout.start_weight_update()
+    weights = list(source)
+    assert "head.weight" not in dict(weights)
+    for start in range(0, len(weights), 3):
+        rollout.load_weights(weights[start:start + 3])
+    rollout.finish_weight_update()
+    assert torch.equal(shared, dict(weights)["body.embed.weight"])
+    assert all(rollout.get_parameter(name) is parameter for name, parameter in parameters.items())
+    assert rollout._mrope and (rollout.head is None) == (rank == 0)
+    sequence = ModuleType("vllm.sequence")
+
+    class IntermediateTensors(dict):
+        pass
+
+    sequence.IntermediateTensors = IntermediateTensors
+    monkeypatch.setitem(sys.modules, sequence.__name__, sequence)
+    context = ModuleType("vllm.forward_context")
+    context.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+    monkeypatch.setitem(sys.modules, context.__name__, context)
+    calls = []
+
+    def body(**kwargs):
+        calls.append(kwargs)
+        return torch.full((4, 16), 0.25, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(rollout.body, "forward", body)
+    hidden = torch.ones(4, 16, dtype=torch.bfloat16)
+    output = rollout(torch.arange(4) if rank == 0 else None, torch.arange(4),
+                     None if rank == 0 else IntermediateTensors(hidden_states=hidden))
+    assert calls[0]["seq"].positions.shape == (3, 4)
+    if rank == 0:
+        assert isinstance(output, IntermediateTensors) and output["hidden_states"].shape == (4, 16)
+    else:
+        assert calls[0]["hidden_states"] is hidden and calls[0]["seq"].input_ids is None
+        assert isinstance(output, torch.Tensor) and output.shape == (4, 16)
+    assert rollout.make_empty_intermediate_tensors(5, torch.bfloat16, torch.device("cpu"))["hidden_states"].shape == (5, 16)
+
+
+def _pp_rank_sync(rank, rendezvous):
+    from datetime import timedelta
+
+    from megatron.core.distributed.finalize_model_grads import _allreduce_word_embedding_grads
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from torch import distributed as dist
+    from torch import fx, nn
+    from transformers import PretrainedConfig
+
+    from isoexec.model.v2.partition import StageDefinition
+    from isoexec.nn import Embedding, LMHead, RMSNorm
+    from isoexec.ops.table import OpTable
+    from isoexec.runtimes.megatron import _binding
+    from isoexec.runtimes.megatron import model as native
+    from isoexec.schema import SequenceContext
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
+    try:
+        tp_groups = [dist.new_group([index]) for index in range(2)]
+        group = SimpleNamespace(tp=tp_groups[rank], pp=dist.group.WORLD)
+        root, graph = nn.Module(), fx.Graph()
+        ids, seq = graph.placeholder("input_ids"), graph.placeholder("seq")
+        ids.meta["isoexec_input_type"], seq.meta["isoexec_input_type"] = torch.Tensor, SequenceContext
+        embedding = Embedding(vocab=4, hidden=4)
+        if rank == 0:
+            root.embed, root.norm_first = embedding, RMSNorm(hidden=4)
+            value = graph.call_module("embed", (ids,))
+            value = graph.call_module("norm_first", (value,))
+            value.meta["val"] = torch.empty(3, 4, dtype=torch.bfloat16, device="meta")
+            graph.output((value,))
+            shared_name = "embed.weight"
+        else:
+            hidden = graph.placeholder("hidden")
+            hidden.meta["val"] = torch.empty(3, 4, dtype=torch.bfloat16, device="meta")
+            root.norm_last = RMSNorm(hidden=4)
+            root.head = LMHead(vocab=4, hidden=4, tied_to=embedding.weight)
+            value = graph.call_module("norm_last", (hidden,))
+            graph.output(graph.call_module("head", (value,)))
+            shared_name = "head.weight"
+        definition = StageDefinition(fx.GraphModule(root, graph), shared_name)
+        allocate = native.allocate_tensors
+        native.allocate_tensors = lambda module, **kwargs: allocate(module, device=torch.device("cpu"))
+        torch.cuda.current_device = lambda: 0
+        reference = OpTable(mode="reference")
+        _binding.OpTable = lambda: reference
+        config = TransformerConfig(num_layers=2, hidden_size=4, num_attention_heads=1,
+                                   pipeline_model_parallel_size=2, pipeline_dtype=torch.bfloat16,
+                                   params_dtype=torch.bfloat16, bf16=True)
+        model = native.MegatronModel(definition, hf_config=PretrainedConfig(), config=config, pg_collection=group)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.fill_(rank + 1)
+            model.shared_embedding_or_output_weight().copy_(torch.arange(16).reshape(4, 4))
+        shared = model.shared_embedding_or_output_weight()
+        shared.main_grad = torch.full_like(shared, rank + 1, dtype=torch.float32)
+        wrapped = SimpleNamespace(module=model, ddp_config=SimpleNamespace(use_megatron_fsdp=False))
+        _allreduce_word_embedding_grads([wrapped], config, embd_group=dist.group.WORLD, pp_group=dist.group.WORLD)
+        assert torch.equal(shared.main_grad, torch.full((4, 4), 3.0))
+        base = ModuleType("vllm.distributed.weight_transfer.base")
+        base.ParamMeta, base.WeightSource = ParamMeta, object
+        sys.modules[base.__name__] = base
+        from isoexec.integrations.skyrl.weight_source import IsoExecWeightSource
+
+        source = IsoExecWeightSource([model], torch.bfloat16)
+        metadata = source.metadata()
+        assert [item.name for item in metadata] == ["body.embed.weight", "body.norm_first.weight", "body.norm_last.weight"]
+        weights = dict(source)
+        assert torch.equal(weights["body.embed.weight"], torch.arange(16).reshape(4, 4).bfloat16())
+        assert torch.equal(weights["body.norm_first.weight"], torch.ones(4))
+        assert torch.equal(weights["body.norm_last.weight"], torch.full((4,), 2))
+        assert [(item.name, item.dtype, item.shape) for item in metadata] == [
+            (name, tensor.dtype, tuple(tensor.shape)) for name, tensor in weights.items()
+        ]
+        with torch.no_grad():
+            shared.fill_(0.25)
+        assert torch.equal(dict(source)["body.embed.weight"], torch.full((4, 4), 0.25))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_real_pp_group_merges_shared_gradients_and_streams_all_stages(tmp_path):
+    torch.multiprocessing.spawn(_pp_rank_sync, args=((tmp_path / "pp").as_uri(),), nprocs=2, join=True)

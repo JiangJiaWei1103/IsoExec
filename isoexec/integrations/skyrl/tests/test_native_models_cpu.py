@@ -129,6 +129,28 @@ def test_tp2_provider_keeps_current_parameters_in_ddp_and_optimizer(framework, w
     }
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_pp2_provider_loads_local_layers_and_shared_hf_aliases(framework, worker, rank):
+    framework.groups.pp = torch.distributed.ProcessGroup(rank, 2)
+    worker.cfg.policy.megatron_config.pipeline_model_parallel_size = 2
+    modules = framework.integration.build_module(
+        worker, wrap_with_ddp=True, ddp_config=None, lora_config=None, bf16=True,
+    )
+    model = modules[0].module
+    graph = model.graph_module
+    assert model.pre_process == (rank == 0) and model.post_process == (rank == 1)
+    assert model._mrope
+    assert set(graph.layers._modules) == {str(rank)}
+    shared = model.shared_embedding_or_output_weight()
+    assert shared.shared_embedding
+    assert bool(getattr(shared, "shared", False)) == (rank == 1)
+    assert torch.equal(shared, torch.full_like(shared, 0.25))
+    assert all(not parameter.is_meta for parameter in model.parameters())
+    assert {id(parameter) for group in worker._isoexec_optimizer.param_groups for parameter in group["params"]} == {
+        id(parameter) for parameter in model.parameters()
+    }
+
+
 @pytest.fixture(params=["original", "renamed_without_config"])
 def worker(tmp_path, framework, monkeypatch, request):
     source = ModelSource("isoexec.models.v2.qwen3_5")

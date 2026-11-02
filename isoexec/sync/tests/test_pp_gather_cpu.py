@@ -19,7 +19,13 @@ from isoexec.runtimes.parallel import ShardError
 from isoexec.runtimes.tests.test_shard_names_cpu import _meta
 from isoexec.schema import GDN, Attn, Axis, Mlp, ModelConfig, Placement, PlacementSpec
 from isoexec.sync import weights as S
-from isoexec.sync.pp_gather import agreed_destination, destination_identity, pipeline_gathered_weights, stage_schedule
+from isoexec.sync.pp_gather import (
+    agreed_destination,
+    broadcast_stage_stream,
+    destination_identity,
+    pipeline_gathered_weights,
+    stage_schedule,
+)
 from isoexec.tests.incumbent import shard as incumbent_shard
 
 WORLD = 4
@@ -44,6 +50,27 @@ def test_schedule_walks_stages_in_order_and_keeps_each_stream_order():
 def test_schedule_refuses_a_name_advertised_by_two_stages():
     with pytest.raises(ShardError, match="advertised by stages 0 and 1"):
         stage_schedule([[("w", "bfloat16", [1])], [("w", "bfloat16", [1])]])
+
+
+@pytest.mark.parametrize("stream,match", [
+    ([("b", torch.ones(2))], "yielded 'b' where 'a' was advertised"),
+    ([("a", torch.ones(3))], "advertised \\[2\\]/torch.float32"),
+    ([], "advertised 'a' but its stream ended"),
+    ([("a", torch.ones(2)), ("extra", torch.ones(2))], "yielded 'extra' beyond its advertisement"),
+])
+def test_stage_stream_refuses_tensors_its_stage_did_not_advertise(tmp_path, stream, match):
+    # One rank owns every scheduled tensor, so a local refusal cannot strand a waiting peer.
+    dist.init_process_group("gloo", init_method=(tmp_path / "store").as_uri(), rank=0, world_size=1)
+    try:
+        schedule = stage_schedule([[("a", "torch.float32", [2])]])
+        with pytest.raises(ShardError, match=match):
+            list(broadcast_stage_stream(schedule, iter(stream), group=dist.group.WORLD, device="cpu"))
+        streamed = list(broadcast_stage_stream(schedule, iter([("a", torch.ones(2))]), group=dist.group.WORLD,
+                                               device="cpu"))
+        assert [(stage, name) for stage, name, _ in streamed] == [(0, "a")] and torch.equal(streamed[0][2],
+                                                                                            torch.ones(2))
+    finally:
+        dist.destroy_process_group()
 
 
 def test_schedule_normalises_shapes_to_ints():

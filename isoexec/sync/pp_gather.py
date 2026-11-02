@@ -88,6 +88,45 @@ def _needs_recut(placement, dst, identities) -> bool:
     return recut
 
 
+def broadcast_stage_stream(
+    schedule: Sequence[tuple[int, str, str, list[int]]],
+    local: Iterator[tuple[str, torch.Tensor]],
+    *,
+    group,
+    device: Any,
+) -> Iterator[tuple[int, str, torch.Tensor]]:
+    """Broadcast every stage's tensors in ``stage_schedule`` order on every rank of ``group``.
+
+    The owning stage's ``local`` stream must yield exactly its advertised names, shapes and dtypes,
+    in order; a mismatch or a tensor beyond the advertisement refuses.
+    """
+    import torch.distributed as dist
+
+    rank = dist.get_rank(group)
+    group_ranks = dist.get_process_group_ranks(group)
+    for stage, name, dtype, shape in schedule:
+        if stage == rank:
+            try:
+                got_name, tensor = next(local)
+            except StopIteration as exc:
+                raise ShardError(f"pipeline gather: stage {stage} advertised {name!r} but its stream ended") from exc
+            if got_name != name:
+                raise ShardError(f"pipeline gather: stage {stage} yielded {got_name!r} where {name!r} was advertised")
+            buf = tensor.detach().contiguous()
+            del tensor
+            if list(buf.shape) != shape or buf.dtype != _torch_dtype(dtype):
+                raise ShardError(
+                    f"pipeline gather: {name!r} is {tuple(buf.shape)}/{buf.dtype}, advertised {shape}/{dtype}"
+                )
+        else:
+            buf = torch.empty(shape, dtype=_torch_dtype(dtype), device=device)
+        dist.broadcast(buf, src=group_ranks[stage], group=group)
+        yield stage, name, buf
+    leftover = next(local, None)
+    if leftover is not None:
+        raise ShardError(f"pipeline gather: stage {rank} yielded {leftover[0]!r} beyond its advertisement")
+
+
 def pipeline_gathered_weights(
     model, *, dst, synced_buffers: Iterable[str] | None = None, device: Any = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
@@ -138,38 +177,16 @@ def pipeline_gathered_weights(
     mine = iter(api.weights(model, dst=source_dst, synced_buffers=synced_buffers))
     per_stage = [0] * int(pp.size)
     per_stage_bytes = [0] * int(pp.size)
-    for stage, name, dtype, shape in schedule:
-        tensor = None
-        if stage == int(pp.rank):
-            try:
-                got_name, tensor = next(mine)
-            except StopIteration as exc:
-                raise ShardError(f"pipeline gather: stage {stage} advertised {name!r} but its stream ended") from exc
-            if got_name != name:
-                raise ShardError(f"pipeline gather: stage {stage} yielded {got_name!r} where {name!r} was advertised")
-            buf = tensor.detach().contiguous()
-            if list(buf.shape) != shape or buf.dtype != _torch_dtype(dtype):
-                raise ShardError(
-                    f"pipeline gather: {name!r} is {tuple(buf.shape)}/{buf.dtype}, advertised {shape}/{dtype}"
-                )
-        else:
-            buf = torch.empty(shape, dtype=_torch_dtype(dtype), device=device)
-        dist.broadcast(buf, src=group_ranks[stage], group=group)
+    for stage, name, buf in broadcast_stage_stream(schedule, mine, group=group, device=device):
         per_stage[stage] += 1
         per_stage_bytes[stage] += buf.numel() * buf.element_size()
-        if recut:
-            if name in dst_plan and dst_plan[name].sharded:
-                # A contiguous column slice may still alias the full tensor. Clone so a transport
-                # bucket cannot pin full weights; LocalSpec owns all stride/segment/unit arithmetic.
-                buf = dst_plan[name].slice(buf).clone(memory_format=torch.contiguous_format)
-            if tensor is not None:
-                del tensor
+        if recut and name in dst_plan and dst_plan[name].sharded:
+            # A contiguous column slice may still alias the full tensor. Clone so a transport
+            # bucket cannot pin full weights; LocalSpec owns all stride/segment/unit arithmetic.
+            buf = dst_plan[name].slice(buf).clone(memory_format=torch.contiguous_format)
         yield name, buf
         if recut:
             del buf
-    leftover = next(mine, None)
-    if leftover is not None:
-        raise ShardError(f"pipeline gather: stage {int(pp.rank)} yielded {leftover[0]!r} beyond its advertisement")
     # Record each stage's contribution to the completed weight gather.
     print(
         f"[ISOEXEC-PP-GATHER] pid={os.getpid()} pp_rank={int(pp.rank)} pp={int(pp.size)} "
@@ -179,4 +196,5 @@ def pipeline_gathered_weights(
     )
 
 
-__all__ = ["agreed_destination", "destination_identity", "pipeline_gathered_weights", "stage_schedule"]
+__all__ = ["agreed_destination", "broadcast_stage_stream", "destination_identity", "pipeline_gathered_weights",
+           "stage_schedule"]

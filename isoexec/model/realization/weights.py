@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Mapping
 from importlib import import_module
 from itertools import chain
 from types import ModuleType, SimpleNamespace
@@ -152,6 +152,8 @@ def load_weights(
     tp_size: int = 1,
     tp_rank: int = 0,
     side: str | None = None,
+    remote: Collection[str] = (),
+    aliases: Mapping[str, str] | None = None,
 ) -> set[str]:
     """Load HF weights and return the loaded logical names.
 
@@ -162,6 +164,9 @@ def load_weights(
     With TP, conversion sees global tensors and global target shapes; each
     registered Parameter then receives this rank's slice of its declared axis.
     ``side`` ("trainer" or "engine") selects how heads below TP are held.
+    With PP, ``remote`` names belong to other stages and are skipped, and
+    ``aliases`` resolve tied names to this stage's registered names; both come
+    from the stage's ``StageDefinition``.
     Copies completed before an error are not rolled back.
     """
     if tp_size > 1 and side not in ("trainer", "engine"):
@@ -171,13 +176,16 @@ def load_weights(
     ignored = ignored_patterns(hf_config)
 
     registered = _named_tensors(module)
+    aliases = aliases or {}
     # HF operations such as Split size targets from registered shapes, which are TP-local.
     shapes = module if tp_size == 1 else _global_shapes(module, tp_size, side)
     loaded: defaultdict[torch.Tensor, set[str]] = defaultdict(set)
     for hf_weight_name, tensor in weights:
         # TODO(jiangjiawei1103): Refactor find mapping.
         converter, source_pattern, logical_names = _find_mapping(hf_weight_name, renamings, converters)
-        missing = [name for name in logical_names if name not in registered]
+        if remote and all(name in remote for name in logical_names):
+            continue
+        missing = [name for name in logical_names if name not in registered and name not in aliases]
         if len(missing) == len(logical_names) and all(any(re.search(p, name) for p in ignored) for name in missing):
             continue
         if missing:
@@ -194,7 +202,8 @@ def load_weights(
             converted = converter.convert(logical_names[0], model=shapes, config=hf_config)
             if set(converted) != set(logical_names):
                 raise ValueError(f"{hf_weight_name}: converted logical names do not match {logical_names}")
-        for logical_name, src in converted.items():
+        for name, src in converted.items():
+            logical_name = aliases.get(name, name)
             dst = registered[logical_name]
             if tp_size > 1 and isinstance(dst, nn.Parameter):
                 expected = global_shape(module, logical_name, dst, tp_size=tp_size, side=side)

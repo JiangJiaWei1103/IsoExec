@@ -120,8 +120,58 @@ def test_native_constructor_and_loading_keep_registered_state(groups, monkeypatc
     assert target.load_weights(()) == set()
 
 
+def test_pp_stages_use_native_activation_shapes_and_keep_local_objects(groups, monkeypatch):
+    allocate = native.allocate_tensors
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(native, "allocate_tensors", lambda module, **kwargs: allocate(module, device=torch.device("cpu")))
+    authored = Model().eval()
+    examples = text_inputs(authored, device="cpu", max_tokens=8, profile="trainer")
+    captured = capture(authored, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
+                       root_layouts=examples.root_layouts, seq=examples.seq)
+    full = {name: torch.full(parameter.shape, 0.02, dtype=parameter.dtype)
+            for name, parameter in authored.named_parameters()}
+    models = []
+    for rank in range(2):
+        collection = SimpleNamespace(tp=groups.tp, pp=dist.ProcessGroup(rank, 2))
+        config = TransformerConfig(num_layers=2, hidden_size=16, num_attention_heads=4,
+                                   pipeline_model_parallel_size=2, pipeline_dtype=torch.bfloat16,
+                                   bf16=True, params_dtype=torch.bfloat16)
+        model = native.MegatronModel(define_stage(captured, ((0, 1), (1, 2)), pp_rank=rank),
+                                     hf_config=PretrainedConfig(), config=config, pg_collection=collection)
+        model.load_weights(full.items())
+        models.append(model)
+    ids = torch.tensor([[1, 2, 3, 4]])
+    cu = torch.tensor([0, 2, 4], dtype=torch.int32)
+    packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu,
+                             max_seqlen_q=2, max_seqlen_kv=2)
+    models[0].set_input_tensor([None])
+    hidden = models[0](ids, None, None, packed_seq_params=packed)
+    assert hidden.shape == (4, 1, 16) and hidden.dtype == torch.bfloat16 and hidden._base is None
+    received = hidden.detach().requires_grad_()
+    models[1].set_input_tensor([received])
+    unused_padded_ids = torch.tensor([[1, 2, 3, 4, 0, 0, 0, 0]])
+    output = models[1](unused_padded_ids, None, None, packed_seq_params=packed)
+    assert output.shape == (1, 4, 32) and output.dtype == torch.float32
+    output.square().sum().backward()
+    assert received.grad is not None and torch.isfinite(received.grad).all()
+    assert models[0].shared_embedding_or_output_weight() is not models[1].shared_embedding_or_output_weight()
+    assert all(parameter.is_meta for parameter in authored.parameters())
+    with pytest.raises(ValueError, match="activation"):
+        models[1](ids, None, None, packed_seq_params=packed)
+    # Each stage accepts only this packed batch's [T, 1, hidden] stream.
+    for wrong in (received[:, :, :8], received[:3], received.squeeze(1)):
+        models[1].set_input_tensor([wrong.detach()])
+        with pytest.raises(ValueError, match=r"\[4, 1, 16\] activation"):
+            models[1](unused_padded_ids, None, None, packed_seq_params=packed)
+    longer = PackedSeqParams(qkv_format="thd", cu_seqlens_q=torch.tensor([0, 2, 6], dtype=torch.int32),
+                             cu_seqlens_kv=torch.tensor([0, 2, 6], dtype=torch.int32), max_seqlen_q=4, max_seqlen_kv=4)
+    models[0].set_input_tensor([None])
+    hidden = models[0](torch.tensor([[1, 2, 3, 4, 5, 6]]), None, None, packed_seq_params=longer)
+    models[1].set_input_tensor([hidden.detach().requires_grad_()])
+    assert models[1](unused_padded_ids, None, None, packed_seq_params=longer).shape == (1, 6, 32)
+
+
 @pytest.mark.parametrize("field,value", [
-    # TODO(jiangjiawei1103): Remove the PP refusal case when native pipeline construction is supported.
     ("tensor_model_parallel_size", 2),
     ("pipeline_model_parallel_size", 2),
     ("sequence_parallel", True),
