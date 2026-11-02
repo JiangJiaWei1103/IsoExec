@@ -133,6 +133,21 @@ def test_native_registration_kwargs_queries_construction_and_loading(
     assert raw == original
 
 
+def test_native_registration_selects_the_dense_class_without_gdn(native_registry, tmp_path):
+    models, configs = native_registry
+    fixture = "isoexec/models/v2/qwen2_moe/tests/fixtures/qwen1_5_moe_a2_7b.json"
+    raw = {**json.loads(open(fixture).read()), "num_hidden_layers": 1, "num_experts": 4}
+
+    kwargs = registration.register_native(ModelSource("isoexec.models.v2.qwen2_moe"), raw, checkpoint=str(tmp_path))
+
+    assert kwargs["hf_overrides"] == {"architectures": [registration.NATIVE_DENSE_ARCH]}
+    module_name, class_name = models[registration.NATIVE_DENSE_ARCH].split(":")
+    factory = getattr(import_module(module_name), class_name)
+    assert factory.supports_pp and factory.supports_mrope
+    assert not getattr(factory, "is_hybrid", False) and not getattr(factory, "has_inner_state", False)
+    assert registration.NATIVE_DENSE_ARCH not in configs.MODELS_CONFIG_MAP
+
+
 @pytest.mark.parametrize("field,value,reason", [
     ("structured_outputs_config.backend", "xgrammar", "grammar bitmask"),
     ("cache_config.cache_dtype", "fp8", "cache_dtype='fp8'"),

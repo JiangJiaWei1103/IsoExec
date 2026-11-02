@@ -6,18 +6,21 @@ from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
+import torch
 from torch import distributed as dist
 from torch import fx
 
 from isoexec.core.bindings import BoundOp
-from isoexec.nn import GDN, MLP, Attention, Embedding, LMHead, RMSNorm
+from isoexec.nn import GDN, MLP, Attention, Embedding, LMHead, MoE, RMSNorm
 from isoexec.nn._seams import _identity
 from isoexec.nn.component import Component
 from isoexec.nn.inspect import executed_modules
 from isoexec.ops.collectives.tp_bytes import bind_vocab_parallel_embed
 from isoexec.ops.collectives.tp_tree import bind_row_parallel
-from isoexec.ops.table import OpTable
+from isoexec.ops.table import OpResolutionError, OpTable
 from isoexec.runtimes.engine_ops import SLICE_IMPL, engine_resolution, gdn_core_resolution, lm_head_slice_sampled_rows
+from isoexec.runtimes.parallel import validate_component_placement
+from isoexec.schema import Axis, Placement
 
 from .bindings import PagedAttentionBinding
 
@@ -31,18 +34,41 @@ def cudagraph_mode(vllm_config: VllmConfig) -> str:
     return "NONE" if mode is None else getattr(mode, "name", str(mode))
 
 
-def bind_body_ops(body: fx.GraphModule, *, tp_group: dist.ProcessGroup) -> None:
+def placement_from_groups(*, tp_group: dist.ProcessGroup, pp_group: dist.ProcessGroup) -> Placement:
+    """Return the engine Placement that MoE components bind with.
+
+    Engines run without EP, so ETP equals TP and uses the TP group. Leaves and
+    leaf dtype match ``bind_row_parallel``.
+    """
+    from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
+
+    tp, one = Axis(tp_group.size(), tp_group.rank(), tp_group), Axis(1, 0, None)
+    return Placement(tp=tp, ep=one, dp=one, pp=Axis(pp_group.size(), pp_group.rank(), pp_group), etp=tp, cp=one,
+                     side="engine", leaves=_num_leaves(),
+                     leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32")
+
+
+def bind_body_ops(body: fx.GraphModule, *, tp_group: dist.ProcessGroup, placement: Placement | None = None) -> None:
     """Bind body operations using the supplied native TP group.
 
     The graph and registered tensors remain unchanged. Row-parallel callables
-    retain the native TP group. Attention/GDN cores and GDN convolution remain
-    required and unbound until native cache binding determines their ownership.
-    Binding failure may leave the body partially bound; the caller must discard it.
+    retain the native TP group. MoE components bind through
+    ``apply_placement`` with ``placement``. Attention/GDN cores and GDN
+    convolution remain required and unbound until native cache binding
+    determines their ownership. Binding failure may leave the body partially
+    bound; the caller must discard it.
     """
     table = OpTable()
     for site, module in executed_modules(body, prefix="body"):
-        if isinstance(module, (Embedding, RMSNorm, MLP, Attention, GDN)):
+        if isinstance(module, MoE):
+            if placement is None:
+                raise OpResolutionError(f"{site}: MoE engine binding requires a placement")
+            module.apply_placement(placement, site=site, op_table=table)
+        elif isinstance(module, (Embedding, RMSNorm, MLP, Attention, GDN)):
             _bind_component(module, site, table, tp_group=tp_group)
+    if placement is not None:
+        # V1's construction check of the MoE leaf plan.
+        validate_component_placement(body, placement)
 
 
 def bind_attention_cores(body: fx.GraphModule, *, vllm_config: VllmConfig, prefix: str = "") -> None:

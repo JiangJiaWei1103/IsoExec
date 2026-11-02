@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
 
 import torch
@@ -89,6 +89,17 @@ def _expert_group(name: str) -> tuple[str, str, int] | None:
     if len(parts) != 2 or not parts[0].isdigit():
         return None
     return head, parts[1], int(parts[0])
+
+
+def gather_expert_stack(held: Sequence[torch.Tensor], group) -> torch.Tensor:
+    """All-gather each EP rank's contiguous held experts into one stack in global expert order."""
+    import torch.distributed as dist
+
+    local = torch.stack(held)
+    out = torch.empty((dist.get_world_size(group) * local.shape[0], *local.shape[1:]),
+                      dtype=local.dtype, device=local.device)
+    dist.all_gather_into_tensor(out, local.contiguous(), group=group)
+    return out
 
 
 class CrossEPGather:
@@ -210,12 +221,10 @@ class CrossEPGather:
         held, shape, per, lo = self._held(ns, role)
         plan = self._dst_ranges(ns, role, lo, shape)
         if plan is None:
-            local = torch.stack(held)
-            out = torch.empty((self.ep * per, *shape), dtype=local.dtype, device=local.device)
-            dist.all_gather_into_tensor(out, local.contiguous(), group=self.group)
+            out = gather_expert_stack(held, self.group)
             self.collectives += 1
             self.gathered_bytes += out.numel() * out.element_size()
-            self.exchanged_bytes += (out.numel() - local.numel()) * out.element_size()
+            self.exchanged_bytes += (out.numel() - out.numel() // self.ep) * out.element_size()
             return out
 
         # Slice for each destination before all-to-all; preserve global expert order on receipt.
@@ -497,6 +506,7 @@ def load_weights(model, weights: Iterable[tuple[str, torch.Tensor]], *, strict: 
 __all__ = [
     "DECLARED_SYNCED_BUFFERS",
     "CrossEPGather",
+    "gather_expert_stack",
     "gather_full",
     "plan_facts_of",
     "destination_plan",

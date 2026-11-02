@@ -17,15 +17,20 @@ from megatron.core.enums import ModelType
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import make_viewless_tensor
 
-from isoexec.model.realization.graph import clone_graph_module
+from isoexec.model.realization.graph import clone_graph_module, drop_auxiliary_outputs
 from isoexec.model.realization.pp import prepare_pipeline_graph, uses_mrope
 from isoexec.model.realization.storage import allocate_tensors
 from isoexec.model.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
 from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.partition import StageDefinition
-from isoexec.nn import LMHead
+from isoexec.nn import LMHead, MoE
 
-from ._binding import bind_trainer_ops, set_tensor_parallel_attributes
+from ._binding import (
+    bind_trainer_ops,
+    placement_from_groups,
+    set_expert_parallel_attributes,
+    set_tensor_parallel_attributes,
+)
 from ._inputs import packed_sequence_context
 
 if TYPE_CHECKING:
@@ -48,10 +53,11 @@ class MegatronModel(MegatronModule):
     Args:
         definition: Local stage definition containing the source graph.
         hf_config: Root HF configuration for weight conversion.
-        config: Megatron configuration requiring CP/EP sizes of one, TP and PP
+        config: Megatron configuration requiring a CP size of one, TP and PP
             sizes matching ``pg_collection``, BF16 parameters, SP disabled, and
-            CUDA graphs disabled.
-        pg_collection: Process groups with native TP and PP groups.
+            CUDA graphs disabled. EP greater than one requires MoE layers and holds
+            whole experts (ETP=1).
+        pg_collection: Process groups with native TP, PP, and expert groups.
 
     Attributes:
         graph_module: FX graph module owning local computation and registered
@@ -72,12 +78,8 @@ class MegatronModel(MegatronModule):
         config: TransformerConfig,
         pg_collection: ProcessGroupCollection,
     ) -> None:
-        for name in (
-            "context_parallel_size",
-            "expert_model_parallel_size",
-        ):
-            if getattr(config, name) != 1:
-                raise ValueError(f"MegatronModel construction currently requires {name}=1")
+        if config.context_parallel_size != 1:
+            raise ValueError("MegatronModel construction currently requires context_parallel_size=1")
         if not config.bf16 or config.params_dtype != torch.bfloat16:
             raise ValueError("MegatronModel construction requires BF16 parameters")
         if config.sequence_parallel or config.cuda_graph_impl != "none":
@@ -86,6 +88,9 @@ class MegatronModel(MegatronModule):
             raise ValueError("MegatronModel construction requires matching PP config and group size")
         if pg_collection.tp.size() != config.tensor_model_parallel_size:
             raise ValueError("MegatronModel construction requires matching TP config and group size")
+        ep = getattr(pg_collection, "ep", None)
+        if (1 if ep is None else ep.size()) != config.expert_model_parallel_size:
+            raise ValueError("MegatronModel construction requires matching EP config and group size")
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("MegatronModel construction requires meta parameters")
 
@@ -95,25 +100,37 @@ class MegatronModel(MegatronModule):
         self.pre_process = pg_collection.pp.rank() == 0
         self.post_process = pg_collection.pp.rank() == pg_collection.pp.size() - 1
         self._pipeline_input: torch.Tensor | None = None
-        # Other stages' names are skipped, and tied names resolve to the local Parameter, when loading.
-        self._remote_parameters = definition.remote_parameters
-        self._parameter_aliases = dict(definition.parameter_aliases)
 
         # StageDefinition.module must remain read-only.
         self.graph_module = clone_graph_module(definition.module)
+        # Native training consumes no auxiliary outputs, such as MoE router scores.
+        drop_auxiliary_outputs(self.graph_module)
         if pg_collection.pp.size() > 1:
             prepare_pipeline_graph(self.graph_module)
         tp_size = pg_collection.tp.size()
-        shard_parameter_shapes(self.graph_module, tp_size=tp_size, side="trainer")
+        has_moe = any(isinstance(module, MoE) for module in self.graph_module.modules())
+        placement = placement_from_groups(pg_collection) if has_moe else None
+        # Expert tensors split over ETP, which is TP at EP=1 and one at EP>1.
+        self._etp_size = tp_size if placement is None else placement.etp.size
+        shard_parameter_shapes(self.graph_module, tp_size=tp_size, side="trainer", etp_size=self._etp_size)
         set_local_dims(self.graph_module, tp_size=tp_size)
         set_head_output_shape(self.graph_module)
         # TODO(jiangjiawei1103): Review binding details.
-        bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp)
+        bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, placement=placement)
+        # Loading skips other stages' names and resolves tied names to the local Parameter. MoE binding
+        # removes experts other EP ranks own, so their names are skipped the same way.
+        held = set(dict(self.graph_module.named_parameters(remove_duplicate=False)))
+        self._remote_parameters = definition.remote_parameters | {
+            name for name, _ in definition.module.named_parameters(remove_duplicate=False) if name not in held
+        }
+        self._parameter_aliases = dict(definition.parameter_aliases)
         # TODO(jiangjiawei1103): DDP/optimizer setup must collect registered Parameters after all
         # construction-time parameter changes.
         allocate_tensors(self.graph_module, device=torch.device("cuda", torch.cuda.current_device()))
         if tp_size > 1:
             set_tensor_parallel_attributes(self.graph_module)
+        if placement is not None and placement.ep.size > 1:
+            set_expert_parallel_attributes(self.graph_module)
         self.training = self.graph_module.training
         self._shared_parameter_name = definition.pp_shared_parameter
         if self._shared_parameter_name is None:
@@ -234,9 +251,9 @@ class MegatronModel(MegatronModule):
         """Load HF weights into the registered tensors.
 
         The runtime supplies an iterator over the model's checkpoint weights.
-        Weight copies completed before an error are not restored. With PP,
-        weights of other stages are skipped and tied names load this stage's
-        Parameter.
+        Weight copies completed before an error are not restored. With PP or
+        EP, weights of other stages or EP ranks are skipped and tied names load
+        this stage's Parameter.
 
         Returns:
             Loaded logical names qualified by ``graph_module``.
@@ -244,5 +261,6 @@ class MegatronModel(MegatronModule):
         tp = self.pg_collection.tp
         logical_names = load_weights(self.graph_module, weights, hf_config=self.hf_config,
                                      tp_size=tp.size(), tp_rank=tp.rank(), side="trainer",
-                                     remote=self._remote_parameters, aliases=self._parameter_aliases)
+                                     remote=self._remote_parameters, aliases=self._parameter_aliases,
+                                     etp_size=self._etp_size)
         return {f"graph_module.{name}" for name in logical_names}

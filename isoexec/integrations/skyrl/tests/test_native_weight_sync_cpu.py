@@ -376,3 +376,79 @@ def _pp_rank_sync(rank, rendezvous):
 
 def test_real_pp_group_merges_shared_gradients_and_streams_all_stages(tmp_path):
     torch.multiprocessing.spawn(_pp_rank_sync, args=((tmp_path / "pp").as_uri(),), nprocs=2, join=True)
+
+
+def _ep_rank_sync(rank, rendezvous):
+    from datetime import timedelta
+
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from torch import distributed as dist
+    from torch import fx, nn
+    from transformers import PretrainedConfig
+
+    import isoexec.nn as inn
+    from isoexec.model.v2.partition import StageDefinition
+    from isoexec.ops import _dispatch
+    from isoexec.runtimes.megatron import model as native
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
+    try:
+        # Production bindings admit the declared architecture; nothing here executes a kernel.
+        _dispatch.ARCH = "sm90"
+        single = [dist.new_group([index]) for index in range(2)][rank]
+        group = SimpleNamespace(tp=single, pp=single, cp=single, expt_tp=single, dp=dist.group.WORLD,
+                                ep=dist.group.WORLD)
+        root, graph = nn.Module(), fx.Graph()
+        root.moe = inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=6, shared_intermediate=0)
+        graph.output(graph.call_module("moe", (graph.placeholder("x"),)))
+        allocate = native.allocate_tensors
+        native.allocate_tensors = lambda module, **kwargs: allocate(module, device=torch.device("cpu"))
+        torch.cuda.current_device = lambda: 0
+        config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1, num_moe_experts=4,
+                                   moe_router_topk=2, expert_model_parallel_size=2, add_bias_linear=False,
+                                   bf16=True, params_dtype=torch.bfloat16, pipeline_dtype=torch.bfloat16)
+        model = native.MegatronModel(StageDefinition(fx.GraphModule(root, graph), None), hf_config=PretrainedConfig(),
+                                     config=config, pg_collection=group)
+        held = model.graph_module.moe.held_experts()
+        assert [int(name) for name in model.graph_module.moe.experts._modules] == [2 * rank, 2 * rank + 1]
+        assert all(parameter.allreduce is False for expert in held for parameter in expert.parameters())
+        assert getattr(model.graph_module.moe.router.weight, "allreduce", True)
+
+        def expert_value(index, role, shape, offset=0.0):
+            return torch.full(shape, 10 * index + ("gate", "up", "down").index(role) + offset, dtype=torch.bfloat16)
+
+        def fill(offset):
+            with torch.no_grad():
+                model.graph_module.moe.router.weight.fill_(0.5)
+                for name, expert in model.graph_module.moe.experts.named_children():
+                    for role in ("gate", "up", "down"):
+                        parameter = expert.get_parameter(role)
+                        parameter.copy_(expert_value(int(name), role, parameter.shape, offset))
+
+        base = ModuleType("vllm.distributed.weight_transfer.base")
+        base.ParamMeta, base.WeightSource = ParamMeta, object
+        sys.modules[base.__name__] = base
+        from isoexec.integrations.skyrl.weight_source import IsoExecWeightSource
+
+        source = IsoExecWeightSource([model], torch.bfloat16)
+        roles = {"gate": (6, 8), "up": (6, 8), "down": (8, 6)}
+        expected = [("body.moe.router.weight", torch.float32, (4, 8))] + [
+            (f"body.moe.experts.{index}.{role}", torch.bfloat16, shape)
+            for role, shape in roles.items() for index in range(4)
+        ]
+        assert [(item.name, item.dtype, item.shape) for item in source.metadata()] == expected
+        for offset in (0.0, 0.25):
+            fill(offset)
+            weights = list(source)
+            assert [(name, tensor.dtype, tuple(tensor.shape)) for name, tensor in weights] == expected
+            for name, tensor in weights[1:]:
+                index, role = int(name.split(".")[3]), name.split(".")[4]
+                assert torch.equal(tensor, expert_value(index, role, roles[role], offset)), (rank, name)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ep2_source_streams_every_global_expert_from_the_held_stacks(tmp_path):
+    torch.multiprocessing.spawn(_ep_rank_sync, args=((tmp_path / "ep").as_uri(),), nprocs=2, join=True)
+

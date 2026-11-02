@@ -12,6 +12,7 @@ from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import define_stage
 from isoexec.model.v2.source import ModelSource, ModelSourceError
 from isoexec.model.v2.text import text_inputs
+from isoexec.nn import MoE
 from isoexec.ops._dispatch import install_arch_impls
 from isoexec.runtimes.precision import pin_fp32_ieee
 
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-class VllmModel(model.VllmModel, HasInnerState, IsHybrid, SupportsMRoPE, SupportsPP):
+class DenseVllmModel(model.VllmModel, SupportsMRoPE, SupportsPP):
     """A native vLLM model built from the configured author package.
 
     ``additional_config.isoexec`` supplies ``model_source`` and the original
@@ -45,6 +46,12 @@ class VllmModel(model.VllmModel, HasInnerState, IsHybrid, SupportsMRoPE, Support
         pin_fp32_ieee()
         install_arch_impls()
         author = source.build_meta(raw).eval()
+        if any(isinstance(module, MoE) for module in author.modules()):
+            # Router and expert GEMMs reach aten::mm; install_trainer_kernels routes it to
+            # the same batch-invariant kernel on the trainer.
+            from isoexec.ops.moe import moe_batch_invariant
+
+            moe_batch_invariant._install_moe_matmul_invariance()
         examples = text_inputs(author, device=vllm_config.device_config.device,
                                max_tokens=vllm_config.scheduler_config.max_num_batched_tokens, profile="engine")
         execution_graph = capture(author, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
@@ -61,3 +68,7 @@ class VllmModel(model.VllmModel, HasInnerState, IsHybrid, SupportsMRoPE, Support
         install_scoring_temperature(self, settings.get("score_temperature", 1.0))
         if settings.get("checkpoint_path") is not None:
             self.allow_patterns_overrides = [Path(settings["checkpoint_path"]).name]
+
+
+class VllmModel(DenseVllmModel, HasInnerState, IsHybrid):
+    """The native vLLM model for graphs with GDN state layers, which vLLM treats as hybrid."""

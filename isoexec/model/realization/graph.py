@@ -34,3 +34,19 @@ def clone_graph_module(source: fx.GraphModule) -> fx.GraphModule:
     for path, module in cloned.named_modules():
         module._non_persistent_buffers_set = source.get_submodule(path)._non_persistent_buffers_set.copy()
     return cloned
+
+
+def drop_auxiliary_outputs(module: fx.GraphModule) -> None:
+    """Return only the stage's primary output, e.g., logits without MoE router scores.
+
+    ``define_stage`` returns ``(primary, aux)`` when local operations produce
+    auxiliary outputs. Operations that only fed those outputs are removed.
+    """
+    output = next(node for node in module.graph.nodes if node.op == "output")
+    value = output.args[0]
+    if not (isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], dict)):
+        return
+    output.args = (value[0],)
+    module.graph.eliminate_dead_code()
+    module.graph.lint()
+    module.recompile()

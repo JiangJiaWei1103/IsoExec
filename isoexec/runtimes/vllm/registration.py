@@ -44,12 +44,15 @@ _CLASS_BY_CAPS = {
 # Optional additional_config model-folder override; raw checkpoint routing is authoritative.
 COMPONENT_MODEL_KEY = "component_model"
 NATIVE_ARCH = "VllmModel"
+# Graphs without GDN state layers must not take vLLM's hybrid cache configuration.
+NATIVE_DENSE_ARCH = "DenseVllmModel"
 
 
 def register_native_model_class() -> None:
-    """Register the native constructor and hybrid configuration without building a model."""
+    """Register the native constructors and hybrid configuration without building a model."""
     registry = import_module("vllm.model_executor.models.registry").ModelRegistry
     registry.register_model(NATIVE_ARCH, "isoexec.runtimes.vllm.factory:VllmModel")
+    registry.register_model(NATIVE_DENSE_ARCH, "isoexec.runtimes.vllm.factory:DenseVllmModel")
     configs = import_module("vllm.model_executor.models.config")
     configs.MODELS_CONFIG_MAP.setdefault(NATIVE_ARCH, configs.HybridAttentionMambaModelConfig)
 
@@ -64,10 +67,12 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
     construction. The ordinary vLLM loader owns checkpoint iteration and loading.
     An exact file supplies its directory for model configuration and its filename
     as the native loader's weight pattern. ``cudagraph_mode`` is NONE or
-    FULL_DECODE_ONLY; graphs are captured without compilation.
+    FULL_DECODE_ONLY; graphs are captured without compilation. Models with GDN
+    layers select the hybrid native class; others select the dense class.
     """
     from pathlib import Path
 
+    import isoexec.nn
     from isoexec.model.v2.weights import local_checkpoint_path
 
     if cudagraph_mode not in ("NONE", "FULL_DECODE_ONLY"):
@@ -86,7 +91,8 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
         checkpoint = str(path.parent)
     additional["isoexec"] = settings
     overrides = dict(kwargs.get("hf_overrides") or {})
-    overrides["architectures"] = [NATIVE_ARCH]
+    hybrid = any(isinstance(module, isoexec.nn.GDN) for module in source.build_meta(raw_config).modules())
+    overrides["architectures"] = [NATIVE_ARCH if hybrid else NATIVE_DENSE_ARCH]
     compilation = compilation_config_values(kwargs.get("compilation_config"))
     compilation["mode"] = 0  # CompilationMode.none
     compilation["cudagraph_mode"] = cudagraph_mode
@@ -324,6 +330,7 @@ __all__ = [
     "MAMBA_CACHE_MODE_WITH_PREFIX_CACHING",
     "ModelCapabilities",
     "NATIVE_ARCH",
+    "NATIVE_DENSE_ARCH",
     "capabilities_for_config",
     "component_model_folder",
     "arch_name_for",

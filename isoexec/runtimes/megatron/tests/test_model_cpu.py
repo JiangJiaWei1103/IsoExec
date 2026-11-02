@@ -174,6 +174,7 @@ def test_pp_stages_use_native_activation_shapes_and_keep_local_objects(groups, m
 @pytest.mark.parametrize("field,value", [
     ("tensor_model_parallel_size", 2),
     ("pipeline_model_parallel_size", 2),
+    ("expert_model_parallel_size", 2),
     ("sequence_parallel", True),
     ("cuda_graph_impl", "local"),
     ("params_dtype", torch.float32),

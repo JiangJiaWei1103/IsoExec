@@ -5,7 +5,7 @@ import torch
 from torch import fx, nn
 
 import isoexec.nn as inn
-from isoexec.model.realization.graph import clone_graph_module
+from isoexec.model.realization.graph import clone_graph_module, drop_auxiliary_outputs
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import define_stage
 from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
@@ -107,3 +107,15 @@ def test_clone_preserves_captured_input_defaults_and_scalar_guards():
     assert torch.equal(target(ids, seq), target(ids, seq, factor=1.0))
     with pytest.raises(ValueError, match="specialized scalar"):
         target(ids, seq, factor=2.0)
+
+
+def test_dropping_auxiliary_outputs_keeps_the_primary_result():
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.output((graph.call_function(torch.neg, (x,)), {"scores": graph.call_function(torch.exp, (x,))}))
+    module = fx.GraphModule(nn.Module(), graph)
+
+    drop_auxiliary_outputs(module)
+
+    assert torch.equal(module(torch.ones(2)), -torch.ones(2))
+    assert not any(node.target is torch.exp for node in module.graph.nodes)

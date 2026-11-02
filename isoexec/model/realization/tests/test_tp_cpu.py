@@ -111,6 +111,30 @@ def test_local_shapes_preserve_source_graph_and_registered_state(source, tp_size
     assert source.embed.weight is source.head.weight
 
 
+@pytest.mark.parametrize("etp_size", [2, 1])
+def test_experts_split_along_their_etp_axes(etp_size):
+    # ETP=TP at EP=1; EP>1 holds whole experts (ETP=1) while the shared expert still splits over TP.
+    root = nn.Module()
+    root.moe = inn.MoE(hidden=8, num_experts=2, top_k=1, intermediate=6, shared_intermediate=4)
+    full = {name: torch.randn(parameter.shape) for name, parameter in root.named_parameters()}
+
+    shard_parameter_shapes(root, tp_size=2, side="trainer", etp_size=etp_size)
+
+    width = 6 // etp_size
+    assert {name: tuple(value.shape) for name, value in root.named_parameters()} == {
+        "moe.router.weight": (2, 8),
+        **{f"moe.experts.{e}.{role}": shape for e in range(2)
+           for role, shape in (("gate", (width, 8)), ("up", (width, 8)), ("down", (8, width)))},
+        "moe.shared.gate": (2, 8), "moe.shared.up": (2, 8), "moe.shared.down": (8, 2),
+        "moe.shared.expert_gate": (1, 8),
+    }
+    for name, expected in (("moe.experts.1.gate", full["moe.experts.1.gate"][6 - width:]),
+                           ("moe.experts.1.down", full["moe.experts.1.down"][:, 6 - width:])):
+        local = slice_weight(root, name, full[name], tp_size=2, tp_rank=1, side="trainer", etp_size=etp_size)
+        assert torch.equal(local, expected)
+        assert global_shape(root, name, local, tp_size=2, side="trainer", etp_size=etp_size) == full[name].shape
+
+
 @pytest.mark.parametrize("case", ["tie", "heads", "below", "segments", "stride", "strided_segments"])
 def test_invalid_declarations_fail_without_changing_parameters(source, monkeypatch, case):
     target = clone_graph_module(source)

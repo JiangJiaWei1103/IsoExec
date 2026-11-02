@@ -601,9 +601,9 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
         settings = json.loads(json.dumps(args.additional_config))["isoexec"]
         assert settings["model_source"] == cfg.isoexec_model["source"]
         assert settings["raw_model_config"] == raw
-        from isoexec.runtimes.vllm.registration import NATIVE_ARCH
+        from isoexec.runtimes.vllm.registration import NATIVE_DENSE_ARCH
 
-        assert args.hf_overrides["architectures"] == [NATIVE_ARCH]
+        assert args.hf_overrides["architectures"] == [NATIVE_DENSE_ARCH]
         assert args.load_format == "auto" and args.enforce_eager
         assert args.model == args.tokenizer == cfg.trainer.policy.model.path == str(snapshot)
         assert args.revision == args.tokenizer_revision == args.code_revision == "a" * 40

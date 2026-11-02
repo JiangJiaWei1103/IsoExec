@@ -18,12 +18,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
+import torch
 from torch import distributed as dist
 from torch import fx
 
 from isoexec.core.bindings import BoundOp
-from isoexec.nn import GDN, MLP, Attention, Embedding, LMHead, RMSNorm
+from isoexec.model.realization.tp import tensor_axis
+from isoexec.nn import GDN, MLP, Attention, Embedding, LMHead, MoE, RMSNorm
 from isoexec.nn._seams import _identity
 from isoexec.nn.component import Component
 from isoexec.nn.gdn import CORE_FUSED_OPS
@@ -31,22 +34,58 @@ from isoexec.nn.inspect import executed_modules
 from isoexec.ops.collectives.tp_bytes import bind_kv_gather, bind_tp_copy, bind_vocab_parallel_embed
 from isoexec.ops.collectives.tp_tree import bind_row_parallel
 from isoexec.ops.table import OpResolutionError, OpTable
+from isoexec.runtimes.parallel import validate_component_placement
+from isoexec.schema import Axis, Placement
+
+if TYPE_CHECKING:
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+
+def placement_from_groups(pg_collection: ProcessGroupCollection) -> Placement:
+    """Return the trainer Placement that MoE components bind with.
+
+    Leaves and leaf dtype match ``bind_row_parallel``. As in V1, EP greater
+    than one holds whole experts (ETP=1); otherwise ETP equals TP and uses the
+    TP group.
+    """
+    from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
+
+    def axis(group: dist.ProcessGroup) -> Axis:
+        return Axis(group.size(), group.rank(), group)
+
+    tp, ep = axis(pg_collection.tp), axis(pg_collection.ep)
+    etp = tp if ep.size == 1 else Axis(1, 0, None)
+    if pg_collection.expt_tp.size() != etp.size:
+        raise ValueError(f"Native MoE requires expert_tensor_parallel_size={etp.size} at TP={tp.size}, EP={ep.size}")
+    return Placement(tp=tp, ep=ep, dp=axis(pg_collection.dp), pp=axis(pg_collection.pp), etp=etp,
+                     cp=axis(pg_collection.cp), side="trainer", leaves=_num_leaves(),
+                     leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32")
 
 
 def bind_trainer_ops(
-    graph_module: fx.GraphModule, *, tp_group: dist.ProcessGroup, op_table: OpTable | None = None,
+    graph_module: fx.GraphModule, *, tp_group: dist.ProcessGroup, placement: Placement | None = None,
+    op_table: OpTable | None = None,
 ) -> None:
     """Bind trainer slots to the supplied TP group without changing tensor storage.
 
     The caller supplies an independently owned graph module and a native TP
     group. Row-parallel callables retain this group; their factory owns reduction
-    settings. Binding failure may leave the target partially modified; the caller
-    must discard it rather than publish it for execution.
+    settings. MoE components bind through ``apply_placement`` with
+    ``placement``, which also removes experts other EP ranks own; call this
+    before allocation. Binding failure may leave the target partially modified;
+    the caller must discard it rather than publish it for execution.
     """
     table = OpTable() if op_table is None else op_table
     for site, module in executed_modules(graph_module):
-        if isinstance(module, Component):
+        if isinstance(module, MoE):
+            if placement is None:
+                raise OpResolutionError(f"{site}: MoE trainer binding requires a placement")
+            module.apply_placement(placement, site=site, op_table=table)
+        elif isinstance(module, Component):
             _bind_component(module, site, table, tp_group=tp_group)
+    if placement is not None:
+        # V1's construction check: the leaf plan and, at EP>1, a combine in the korder_fp32 twin class.
+        validate_component_placement(graph_module, placement)
 
 
 def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: dist.ProcessGroup) -> None:
@@ -163,7 +202,18 @@ def set_tensor_parallel_attributes(graph_module: fx.GraphModule) -> None:
     from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 
     for logical_name, parameter in graph_module.named_parameters():
-        path, _, role = logical_name.rpartition(".")
-        axis = graph_module.get_submodule(path).tensor_axes()[role]
+        axis = tensor_axis(graph_module, logical_name)
         parallel = axis.kind != "replicated"
         set_tensor_model_parallel_attributes(parameter, parallel, axis.dim if parallel else -1, axis.stride)
+
+
+def set_expert_parallel_attributes(graph_module: fx.GraphModule) -> None:
+    """Mark held experts so Megatron DDP reduces them over the expert DP group.
+
+    Megatron treats ``allreduce=False`` Parameters as expert-parallel; set it
+    only at EP>1, before DDP and optimizer construction.
+    """
+    for module in graph_module.modules():
+        if isinstance(module, MoE):
+            for parameter in module.experts.parameters():
+                parameter.allreduce = False

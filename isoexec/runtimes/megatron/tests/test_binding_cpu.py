@@ -211,3 +211,46 @@ def test_tp2_gdn_norm_keeps_the_bound_kernel_callable(monkeypatch):
     gate = torch.full_like(output, 2)
     weight = torch.arange(4, dtype=torch.float32)
     assert torch.equal(target.layer.slots.out_norm(output, gate, weight, 1e-6), output * weight + gate)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_ep2_moe_binding_keeps_global_experts_and_refuses_an_unqualified_combine(monkeypatch, rank):
+    from isoexec.runtimes.parallel import ShardError, combine_twin_members
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    one = dist.ProcessGroup(0, 1)
+    groups = SimpleNamespace(tp=one, ep=dist.ProcessGroup(rank, 2), dp=one, pp=one, cp=one, expt_tp=one)
+    placement = _binding.placement_from_groups(groups)
+
+    def moe():
+        return _graph_module(inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=6, shared_intermediate=4), "x")
+
+    target = moe()
+    _binding.bind_trainer_ops(target, tp_group=one, placement=placement)
+    held = sorted({int(name.split(".")[2]) for name, _ in target.named_parameters() if ".experts." in name})
+    assert held == [2 * rank, 2 * rank + 1]
+    assert target.layer.slots.resolved()["combine"].impl in combine_twin_members()
+    # A combine outside moe.combine.korder_fp32 may fold experts in another order at another EP layout.
+    with pytest.raises(ShardError, match="korder_fp32"):
+        _binding.bind_trainer_ops(moe(), tp_group=one, placement=placement, op_table=OpTable(mode="reference"))
+
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tp2_ep2_moe_binding_holds_whole_experts(monkeypatch, rank):
+    from isoexec.runtimes.parallel import combine_twin_members
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    one, pair = dist.ProcessGroup(0, 1), dist.ProcessGroup(rank, 2)
+    # V1 admits TP2 EP2 with ETP=1: dispatch splits tokens over TP and experts stay whole.
+    groups = SimpleNamespace(tp=pair, ep=pair, dp=one, pp=one, cp=one, expt_tp=one)
+    placement = _binding.placement_from_groups(groups)
+    target = _graph_module(inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=6, shared_intermediate=4), "x")
+
+    _binding.bind_trainer_ops(target, tp_group=pair, placement=placement)
+
+    assert (placement.tp.size, placement.ep.size, placement.etp.size) == (2, 2, 1)
+    held = sorted({int(name.split(".")[2]) for name, _ in target.named_parameters() if ".experts." in name})
+    assert held == [2 * rank, 2 * rank + 1]
+    assert target.layer.slots.resolved()["combine"].impl in combine_twin_members()
+    assert target.layer.slots.resolved()["expert_mlp"].inputs["dispatch_shard"] == 2

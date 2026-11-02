@@ -132,12 +132,12 @@ def _write(
     loaded[dst].add(logical_name)
 
 
-def _global_shapes(module: nn.Module, tp_size: int, side: str) -> SimpleNamespace:
+def _global_shapes(module: nn.Module, tp_size: int, side: str, etp_size: int | None) -> SimpleNamespace:
     """Expose ``get_parameter`` at global TP shapes for HF conversion operations."""
 
     def get_parameter(name: str) -> torch.Tensor:
         parameter = module.get_parameter(name)
-        shape = global_shape(module, name, parameter, tp_size=tp_size, side=side)
+        shape = global_shape(module, name, parameter, tp_size=tp_size, side=side, etp_size=etp_size)
         return torch.empty(shape, dtype=parameter.dtype, device="meta")
 
     return SimpleNamespace(get_parameter=get_parameter)
@@ -154,6 +154,7 @@ def load_weights(
     side: str | None = None,
     remote: Collection[str] = (),
     aliases: Mapping[str, str] | None = None,
+    etp_size: int | None = None,
 ) -> set[str]:
     """Load HF weights and return the loaded logical names.
 
@@ -164,9 +165,10 @@ def load_weights(
     With TP, conversion sees global tensors and global target shapes; each
     registered Parameter then receives this rank's slice of its declared axis.
     ``side`` ("trainer" or "engine") selects how heads below TP are held.
-    With PP, ``remote`` names belong to other stages and are skipped, and
-    ``aliases`` resolve tied names to this stage's registered names; both come
-    from the stage's ``StageDefinition``.
+    Expert tensors split over ``etp_size`` ranks, which defaults to TP.
+    With PP or EP, ``remote`` names belong to other stages or EP ranks and are
+    skipped, and ``aliases`` resolve tied names to this stage's registered
+    names.
     Copies completed before an error are not rolled back.
     """
     if tp_size > 1 and side not in ("trainer", "engine"):
@@ -178,7 +180,7 @@ def load_weights(
     registered = _named_tensors(module)
     aliases = aliases or {}
     # HF operations such as Split size targets from registered shapes, which are TP-local.
-    shapes = module if tp_size == 1 else _global_shapes(module, tp_size, side)
+    shapes = module if tp_size == 1 else _global_shapes(module, tp_size, side, etp_size)
     loaded: defaultdict[torch.Tensor, set[str]] = defaultdict(set)
     for hf_weight_name, tensor in weights:
         # TODO(jiangjiawei1103): Refactor find mapping.
@@ -206,9 +208,10 @@ def load_weights(
             logical_name = aliases.get(name, name)
             dst = registered[logical_name]
             if tp_size > 1 and isinstance(dst, nn.Parameter):
-                expected = global_shape(module, logical_name, dst, tp_size=tp_size, side=side)
+                expected = global_shape(module, logical_name, dst, tp_size=tp_size, side=side, etp_size=etp_size)
                 if tuple(src.shape) != expected:
                     raise ValueError(f"{logical_name}: loaded shape {tuple(src.shape)} != global shape {expected}")
-                src = slice_weight(module, logical_name, src, tp_size=tp_size, tp_rank=tp_rank, side=side)
+                src = slice_weight(module, logical_name, src, tp_size=tp_size, tp_rank=tp_rank, side=side,
+                                   etp_size=etp_size)
             _write(dst, src, logical_name, loaded)
     return set().union(*loaded.values())

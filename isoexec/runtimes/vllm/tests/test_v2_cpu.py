@@ -717,12 +717,13 @@ def test_v2_registration_transports_json_source_and_keeps_native_parallelism(tmp
         assert (result["tensor_parallel_size"], result["pipeline_parallel_size"], result["data_parallel_size"]) == (2, 2, 2)
         settings = json.loads(json.dumps(result["additional_config"]))["isoexec"]
         assert settings["model_source"] == source.to_dict() and settings["raw_model_config"] == raw
-        expected = [v2.ARCH_DENSE, v2.ARCH_HYBRID, registration.NATIVE_ARCH]
+        expected = [v2.ARCH_DENSE, v2.ARCH_HYBRID, registration.NATIVE_ARCH, registration.NATIVE_DENSE_ARCH]
         assert set(registered) == set(expected)
         assert plugin_calls == [1, 1] and class_calls == expected
         assert registered[v2.ARCH_DENSE] is v2.V2VLLMWrapper
         assert registered[v2.ARCH_HYBRID] is v2.V2VLLMHybridWrapper
         assert registered[registration.NATIVE_ARCH] == "isoexec.runtimes.vllm.factory:VllmModel"
+        assert registered[registration.NATIVE_DENSE_ARCH] == "isoexec.runtimes.vllm.factory:DenseVllmModel"
         assert configs.MODELS_CONFIG_MAP[v2.ARCH_HYBRID] is configs.HybridAttentionMambaModelConfig
         installed = tuple(installations)
         # Same-process repeated calls are idempotent; a fresh worker owns its

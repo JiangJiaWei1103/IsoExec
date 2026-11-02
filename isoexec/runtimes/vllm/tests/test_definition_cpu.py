@@ -392,6 +392,7 @@ def test_constructor_accepts_a_keyword_hidden_input(vllm_config, hf_config):
 @pytest.mark.parametrize("section,field,value", [
     ("parallel_config", "tensor_parallel_size", 2),
     ("parallel_config", "pipeline_parallel_size", 2),
+    ("parallel_config", "enable_expert_parallel", True),
     ("model_config", "dtype", torch.float32),
     ("compilation_config", "cudagraph_mode", SimpleNamespace(name="PIECEWISE")),
     ("compilation_config", "mode", 3),

@@ -26,10 +26,17 @@ from isoexec.model.realization.tp import (
 )
 from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.partition import StageDefinition
-from isoexec.nn import Embedding
+from isoexec.nn import Embedding, MoE
 from isoexec.runtimes.engine_ops import gather_vocab
 
-from ._binding import bind_attention_cores, bind_body_ops, bind_gdn_cores, bind_head_ops, cudagraph_mode
+from ._binding import (
+    bind_attention_cores,
+    bind_body_ops,
+    bind_gdn_cores,
+    bind_head_ops,
+    cudagraph_mode,
+    placement_from_groups,
+)
 from ._definition import _split_body_and_head
 from ._inputs import engine_sequence_context
 
@@ -108,6 +115,9 @@ class VllmModel(nn.Module):
         pp_group = get_pp_group().device_group
         if pp_group.size() != vllm_config.parallel_config.pipeline_parallel_size:
             raise ValueError("VllmModel construction requires matching PP config and group size")
+        # Native engines run MoE without expert parallelism; refuse rather than ignore the request.
+        if getattr(vllm_config.parallel_config, "enable_expert_parallel", False):
+            raise ValueError("VllmModel construction requires enable_expert_parallel=False")
         self._tp_group = tp_group
 
         # StageDefinition.module must remain read-only. self.body reuses graph
@@ -124,7 +134,9 @@ class VllmModel(nn.Module):
         # TODO(jiangjiawei1103): Review binding details.
         # Body ops precede cores: they declare the Attention/GDN core and GDN conv
         # slots unbound, which would overwrite cores bound earlier.
-        bind_body_ops(self.body, tp_group=tp_group)
+        has_moe = any(isinstance(module, MoE) for module in self.body.modules())
+        placement = placement_from_groups(tp_group=tp_group, pp_group=pp_group) if has_moe else None
+        bind_body_ops(self.body, tp_group=tp_group, placement=placement)
         if self.head is not None:
             bind_head_ops(self.head, tp_group=tp_group)
         # Cores follow allocation: GDN state pools borrow the GDN weights, and
