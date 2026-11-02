@@ -25,6 +25,12 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
+def cudagraph_mode(vllm_config: VllmConfig) -> str:
+    """Return the CUDA graph mode name vLLM resolved; ``enforce_eager`` resolves to NONE."""
+    mode = getattr(vllm_config.compilation_config, "cudagraph_mode", None)
+    return "NONE" if mode is None else getattr(mode, "name", str(mode))
+
+
 def bind_body_ops(body: fx.GraphModule, *, tp_group: dist.ProcessGroup) -> None:
     """Bind body operations using the supplied native TP group.
 
@@ -100,7 +106,7 @@ def _bind_gdn_core(module: GDN, site: str, table: OpTable, *, vllm_config: VllmC
         "enable_prefix_caching": vllm_config.cache_config.enable_prefix_caching,
         "enable_chunked_prefill": vllm_config.scheduler_config.enable_chunked_prefill,
         "speculative_config": vllm_config.speculative_config,
-    }, capturing=False)
+    }, capturing=cudagraph_mode(vllm_config) != "NONE")
     lift_gdn_batch_invariance_veto()
     install_cpr_lazy_driver()
     layer_name = f"{prefix}.{site}.core" if prefix else f"{site}.core"

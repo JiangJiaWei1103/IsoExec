@@ -56,19 +56,22 @@ def register_native_model_class() -> None:
 
 def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, checkpoint: str,
                     engine_kwargs: Mapping[str, Any] | None = None,
-                    score_temperature: float = 1.0) -> dict[str, Any]:
-    """Return native LLM kwargs for the TP1/PP1 BF16 eager model.
+                    score_temperature: float = 1.0, cudagraph_mode: str = "NONE") -> dict[str, Any]:
+    """Return native LLM kwargs for the BF16 model.
 
     ``raw_config`` is the original HF config.json before architecture overrides.
     Source configuration stays in native additional_config for worker-side
     construction. The ordinary vLLM loader owns checkpoint iteration and loading.
     An exact file supplies its directory for model configuration and its filename
-    as the native loader's weight pattern.
+    as the native loader's weight pattern. ``cudagraph_mode`` is NONE or
+    FULL_DECODE_ONLY; graphs are captured without compilation.
     """
     from pathlib import Path
 
     from isoexec.model.v2.weights import local_checkpoint_path
 
+    if cudagraph_mode not in ("NONE", "FULL_DECODE_ONLY"):
+        raise ValueError(f"cudagraph_mode={cudagraph_mode!r}: expected NONE or FULL_DECODE_ONLY")
     kwargs = dict(engine_kwargs or {})
     additional = dict(kwargs.get("additional_config") or {})
     settings = dict(additional.get("isoexec") or {})
@@ -84,8 +87,16 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
     additional["isoexec"] = settings
     overrides = dict(kwargs.get("hf_overrides") or {})
     overrides["architectures"] = [NATIVE_ARCH]
+    compilation = compilation_config_values(kwargs.get("compilation_config"))
+    compilation["mode"] = 0  # CompilationMode.none
+    compilation["cudagraph_mode"] = cudagraph_mode
+    # pik collectives need one eager pass per shape before capture freezes them.
+    compilation["cudagraph_num_of_warmups"] = max(1, compilation.get("cudagraph_num_of_warmups", 0))
+    if cudagraph_mode != "NONE" and int(kwargs.get("max_num_seqs") or 0) > 512:
+        compilation.setdefault("max_cudagraph_capture_size", kwargs["max_num_seqs"])
     kwargs.update(model=checkpoint, additional_config=additional, hf_overrides=overrides,
-                  load_format="auto", dtype="bfloat16", enforce_eager=True,
+                  load_format="auto", dtype="bfloat16", enforce_eager=cudagraph_mode == "NONE",
+                  compilation_config=compilation,
                   attention_backend="CUSTOM", logprobs_mode="raw_logprobs",
                   disable_cascade_attn=True, enable_prefix_caching=False,
                   enable_chunked_prefill=False, mamba_ssm_cache_dtype="float32")

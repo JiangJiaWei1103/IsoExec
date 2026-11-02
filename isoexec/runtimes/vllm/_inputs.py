@@ -43,6 +43,8 @@ def engine_sequence_context(
             if getattr(metadata, "num_prefills", None) == 0 and getattr(metadata, "num_decodes", 0) > 0:
                 max_q = 1
             else:
+                if pos.is_cuda and torch.cuda.is_current_stream_capturing():
+                    raise ValueError("VllmModel native metadata must supply max_query_len during CUDA graph capture")
                 max_q = max(1, int(torch.diff(cu).max().item()))
         max_kv = getattr(metadata, "max_seq_len", None)
         if max_kv is None:

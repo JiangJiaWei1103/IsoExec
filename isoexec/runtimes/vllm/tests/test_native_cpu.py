@@ -87,6 +87,7 @@ def test_native_registration_kwargs_queries_construction_and_loading(
 
     assert kwargs["model"] == str(tmp_path) and kwargs["load_format"] == "auto"
     assert kwargs["enforce_eager"] and kwargs["dtype"] == "bfloat16"
+    assert kwargs["compilation_config"]["mode"] == 0 and kwargs["compilation_config"]["cudagraph_mode"] == "NONE"
     assert kwargs["attention_backend"] == "CUSTOM" and kwargs["mamba_ssm_cache_dtype"] == "float32"
     assert kwargs["hf_overrides"] == {"keep": True, "architectures": [registration.NATIVE_ARCH]}
     assert kwargs["additional_config"]["keep"]
@@ -174,3 +175,15 @@ def test_native_pp_stages_follow_the_vllm_layer_partition(native_registry, model
     with pytest.raises(ValueError, match="Stage 1 must contain at least one logical layer"):
         native.VllmModel(vllm_config=vllm_config)
 
+
+def test_native_registration_captures_decode_graphs_without_compilation(native_registry, qwen_config, model_source):
+    raw = json.loads(qwen_config.to_json_string())
+
+    kwargs = registration.register_native(model_source, raw, checkpoint="checkpoint", cudagraph_mode="FULL_DECODE_ONLY",
+                                          engine_kwargs={"max_num_seqs": 1024, "compilation_config": {"mode": 3}})
+
+    assert not kwargs["enforce_eager"]
+    assert kwargs["compilation_config"] == {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY",
+                                            "cudagraph_num_of_warmups": 1, "max_cudagraph_capture_size": 1024}
+    with pytest.raises(ValueError, match="expected NONE or FULL_DECODE_ONLY"):
+        registration.register_native(model_source, raw, checkpoint="checkpoint", cudagraph_mode="PIECEWISE")

@@ -332,6 +332,8 @@ def test_rollout_uses_native_registration_and_preserves_transport(worker, monkey
     cfg.trainer.algorithm.temperature = 0.7
     cfg.trainer.policy.model.path = worker.cfg.policy.model.path
     cfg.generator.inference_engine.tensor_parallel_size = 1
+    # Without an explicit cudagraph_mode, an eager engine resolves to NONE as in V1.
+    cfg.generator.inference_engine.enforce_eager = True
     monkeypatch.setattr(integration_config, "prepare_checkpoints", lambda *args: None)
     monkeypatch.setattr(integration_config, "source_config", lambda *args: (worker.source, worker.raw))
     monkeypatch.setattr(integration_config.dependencies, "check", lambda **kwargs: [])

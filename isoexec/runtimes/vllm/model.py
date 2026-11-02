@@ -29,7 +29,7 @@ from isoexec.model.v2.partition import StageDefinition
 from isoexec.nn import Embedding
 from isoexec.runtimes.engine_ops import gather_vocab
 
-from ._binding import bind_attention_cores, bind_body_ops, bind_gdn_cores, bind_head_ops
+from ._binding import bind_attention_cores, bind_body_ops, bind_gdn_cores, bind_head_ops, cudagraph_mode
 from ._definition import _split_body_and_head
 from ._inputs import engine_sequence_context
 
@@ -64,7 +64,8 @@ class VllmModel(nn.Module):
         definition: Local stage definition containing the source graph.
         hf_config: Root HF configuration for weight conversion.
         vllm_config: vLLM configuration requiring TP and PP sizes matching the
-            native groups, BF16 parameters, eager mode, and quantization off. It
+            native groups, BF16 parameters, compilation mode 0 with
+            cudagraph_mode NONE or FULL_DECODE_ONLY, and quantization off. It
             also supplies the KV length upper bound.
         prefix: Prefix of native layer names registered in vLLM's forward
             context.
@@ -85,8 +86,12 @@ class VllmModel(nn.Module):
     ) -> None:
         if vllm_config.model_config.dtype != torch.bfloat16:
             raise ValueError("VllmModel construction requires BF16 parameters")
-        if not vllm_config.model_config.enforce_eager:
-            raise ValueError("VllmModel construction requires enforce_eager=True")
+        compilation_mode = getattr(vllm_config.compilation_config, "mode", 0) or 0
+        if getattr(compilation_mode, "value", compilation_mode) != 0:
+            raise ValueError("VllmModel construction requires compilation mode 0")
+        # Decode batches replay captured graphs; GDN prefill reads host boundaries and stays eager.
+        if cudagraph_mode(vllm_config) not in ("NONE", "FULL_DECODE_ONLY"):
+            raise ValueError("VllmModel construction requires cudagraph_mode NONE or FULL_DECODE_ONLY")
         if vllm_config.quant_config is not None:
             raise ValueError("VllmModel construction requires quantization off")
         if any(not parameter.is_meta for parameter in definition.module.parameters()):

@@ -393,7 +393,8 @@ def test_constructor_accepts_a_keyword_hidden_input(vllm_config, hf_config):
     ("parallel_config", "tensor_parallel_size", 2),
     ("parallel_config", "pipeline_parallel_size", 2),
     ("model_config", "dtype", torch.float32),
-    ("model_config", "enforce_eager", False),
+    ("compilation_config", "cudagraph_mode", SimpleNamespace(name="PIECEWISE")),
+    ("compilation_config", "mode", 3),
     (None, "quant_config", object()),
 ])
 def test_constructor_refuses_unimplemented_configs_without_changing_source(
@@ -419,3 +420,11 @@ def test_constructor_requires_meta_parameters(vllm_config, hf_config):
 
     with pytest.raises(ValueError, match="requires meta parameters"):
         VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config)
+
+
+def test_constructor_accepts_decode_only_cuda_graphs(vllm_config, hf_config):
+    vllm_config.compilation_config.cudagraph_mode = SimpleNamespace(name="FULL_DECODE_ONLY")
+
+    model = VllmModel(StageDefinition(_module(), None), hf_config=hf_config, vllm_config=vllm_config)
+
+    assert model.head is not None

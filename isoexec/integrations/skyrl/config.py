@@ -20,6 +20,20 @@ def preserve_weights_on_sleep(cfg):
     return any(isinstance(mixer, MLA) for mixer, _ in model.layers)
 
 
+def _cudagraph_mode(engine) -> str:
+    """Resolve the engine CUDA graph mode; graphs are captured without compilation."""
+    compilation = engine.engine_init_kwargs.get("compilation_config", {})
+    if not isinstance(compilation, dict):
+        raise ValueError(
+            "generator.inference_engine.engine_init_kwargs.compilation_config must be a mapping for IsoExec"
+        )
+    if compilation.get("mode", 0) not in (0, "NONE"):
+        raise ValueError(
+            "IsoExec requires generator.inference_engine.engine_init_kwargs.compilation_config.mode=0; CUDA graphs remain supported"
+        )
+    return compilation.get("cudagraph_mode", "NONE" if engine.enforce_eager else "FULL_DECODE_ONLY")
+
+
 def resolve(cfg):
     trainer, engine = cfg.trainer, cfg.generator.inference_engine
     if not cfg.enable_isoexec:
@@ -113,6 +127,7 @@ def resolve(cfg):
 
         options.trainer_capture_max_tokens = v2_trainer_capture_bound(cfg)
         options.tokenizer_path = configuration_path(trainer.policy.model.path)
+        options.cudagraph_mode = _cudagraph_mode(engine)
         trainer._isoexec_config = options
         return options
 
@@ -137,16 +152,8 @@ def resolve(cfg):
             logger.info("IsoExec capability resolution: {}", feature_resolution)
     trainer._isoexec_feature_resolution = feature_resolution
     overrides = engine.engine_init_kwargs
+    mode = _cudagraph_mode(engine)
     compilation = overrides.get("compilation_config", {})
-    if not isinstance(compilation, dict):
-        raise ValueError(
-            "generator.inference_engine.engine_init_kwargs.compilation_config must be a mapping for IsoExec"
-        )
-    if compilation.get("mode", 0) not in (0, "NONE"):
-        raise ValueError(
-            "IsoExec requires generator.inference_engine.engine_init_kwargs.compilation_config.mode=0; CUDA graphs remain supported"
-        )
-    mode = compilation.get("cudagraph_mode", "NONE" if engine.enforce_eager else "FULL_DECODE_ONLY")
     passes = compilation.get("pass_config") or {}
     if not isinstance(passes, dict):
         raise ValueError("generator.inference_engine.engine_init_kwargs.compilation_config.pass_config must be a mapping")
@@ -214,7 +221,8 @@ def engine_args(cfg, args):
         from isoexec.runtimes.vllm.registration import register_native
 
         changes = register_native(source, raw, checkpoint=checkpoint, engine_kwargs=vars(args),
-                                  score_temperature=options.score_temperature)
+                                  score_temperature=options.score_temperature,
+                                  cudagraph_mode=options.cudagraph_mode)
     for name, value in changes.items():
         setattr(args, name, value)
     # Both hosts derive the model folder from the same checkpoint.
