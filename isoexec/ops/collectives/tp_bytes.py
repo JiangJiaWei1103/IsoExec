@@ -67,18 +67,23 @@ def _make_tp_copy(tp, group):
     return tp_copy
 
 
-def bind_tp_copy(*, tp_group: torch.distributed.ProcessGroup, site: str) -> BoundOp:
-    """Bind identity forward and a fixed-tree sum of partial gradients."""
+def bind_tp_copy(*, tp_group: torch.distributed.ProcessGroup, site: str, sp: bool = False) -> BoundOp:
+    """Bind identity forward and a fixed-tree sum of partial gradients.
+
+    Under sequence parallelism, gather tokens in forward and reduce-scatter their partial
+    gradients in backward, as ``Seams.tp_copy`` does.
+    """
     from isoexec.nn._seams import _identity
     from isoexec.ops._resolve import resolution
     from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
 
     tp = tp_group.size()
     if tp == 1:
-        return _identity("collectives.tp_copy", tp=1, side="trainer", sp=False)
-    return resolution("collectives.tp_copy", "identity_fwd_tree_sum_bwd", _make_tp_copy(tp, tp_group),
-                      provider="ops.collectives", site=site,
-                      inputs={"tp": tp, "side": "trainer", "sp": False, "leaves": _num_leaves(),
+        return _identity("collectives.tp_copy", tp=1, side="trainer", sp=sp)
+    impl = "seq_all_gather_fwd_tree_rs_bwd" if sp else "identity_fwd_tree_sum_bwd"
+    fn = _make_seq_all_gather(tp, tp_group) if sp else _make_tp_copy(tp, tp_group)
+    return resolution("collectives.tp_copy", impl, fn, provider="ops.collectives", site=site,
+                      inputs={"tp": tp, "side": "trainer", "sp": sp, "leaves": _num_leaves(),
                               "leaf_dtype": "bf16" if _leaf_dtype() == torch.bfloat16 else "fp32"})
 
 
@@ -277,7 +282,10 @@ def make_seq_all_gather(placement: Placement) -> Callable[[torch.Tensor], torch.
     """``collectives.tp_copy`` under ``Placement.sp``: the module-input seam becomes the sequence
     all-gather (forward bytes, fixed-tree reduce-scatter backward)."""
     tp, _rank, group = _tp(placement)
+    return _make_seq_all_gather(tp, group)
 
+
+def _make_seq_all_gather(tp, group):
     def seq_all_gather(x: torch.Tensor) -> torch.Tensor:
         return _SeqAllGather.apply(x, tp, group)
 
@@ -299,12 +307,25 @@ def make_seq_all_gather_replicated(placement: Placement) -> Callable[[torch.Tens
 def make_seq_scatter(placement: Placement) -> Callable[[torch.Tensor], torch.Tensor]:
     """Whole replicated stream -> this rank's chunk (forward slice, all-gather backward)."""
     tp, rank, group = _tp(placement)
+    return _make_seq_scatter(tp, rank, group)
 
+
+def _make_seq_scatter(tp, rank, group):
     def seq_scatter(x: torch.Tensor) -> torch.Tensor:
         return _SeqScatter.apply(x, tp, rank, group)
 
     seq_scatter.__name__ = seq_scatter.__qualname__ = f"seq_scatter_tp{tp}"
     return seq_scatter
+
+
+def bind_seq_scatter(*, tp_group: torch.distributed.ProcessGroup, site: str) -> BoundOp:
+    """Bind the trainer scatter of the whole residual stream to this rank's sequence chunk."""
+    from isoexec.ops._resolve import resolution
+
+    tp, rank = tp_group.size(), tp_group.rank()
+    return resolution("collectives.sp_scatter", "seq_scatter_fwd_all_gather_bwd",
+                      _make_seq_scatter(tp, rank, tp_group), provider="ops.collectives", site=site,
+                      inputs={"tp": tp, "sp": True, "rank": rank})
 
 
 # Vocabulary parallelism. The forward gathers bytes and selects; the adjoint masks and sums
@@ -367,6 +388,7 @@ def bind_vocab_parallel_embed(base: BoundOp, *, tp_group: torch.distributed.Proc
 
 __all__ = [
     "TpBytesError",
+    "bind_seq_scatter",
     "bind_tp_copy",
     "bind_vocab_parallel_embed",
     "make_all_gather",

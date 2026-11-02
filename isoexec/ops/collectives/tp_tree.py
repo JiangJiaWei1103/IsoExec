@@ -99,14 +99,15 @@ def _make_row_parallel(
     return row_parallel
 
 
-def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str) -> BoundOp:
+def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str, sp: bool = False) -> BoundOp:
     """Bind a row-parallel projection using the existing kernel settings.
 
     ``tp_group`` supplies parallelism semantics: TP size, rank, and group handle.
     Placement-based callers and kernel factories own reduction settings. Keeping
     leaf count and leaf dtype here avoids making native model interfaces select
     kernel implementation settings in addition to the parallelism semantics
-    supplied by ``pg_collection``.
+    supplied by ``pg_collection``. Under sequence parallelism, the same tree
+    returns this rank's token slice, as ``Seams.row_parallel`` does.
     """
     from isoexec.ops._resolve import resolution
     from isoexec.ops.collectives.pik_bootstrap import ensure_pik
@@ -117,9 +118,12 @@ def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str) ->
     if tp > leaves or leaves % tp:
         raise ShardError(f"{site}: TP={tp} must divide leaves={leaves}")
     plan = ensure_pik().ReductionPlan(num_leaves=leaves, leaf_dtype=dtype)
-    fn = _make_row_parallel(tp=tp, rank=tp_group.rank(), group=tp_group, get_plan=lambda: plan)
+    scattered = sp and tp > 1
+    make = _make_row_parallel_rs if scattered else _make_row_parallel
+    fn = make(tp=tp, rank=tp_group.rank(), group=tp_group, get_plan=lambda: plan)
     return resolution(
-        "collectives.row_parallel", "pik_tree", fn, provider="ops.collectives", site=site,
+        "collectives.row_parallel", "pik_tree_rs" if scattered else "pik_tree", fn,
+        provider="ops.collectives", site=site,
         inputs={"tp": tp, "leaves": plan.num_leaves,
                 "leaf_dtype": "bf16" if plan.leaf_dtype == torch.bfloat16 else "fp32"},
     )
@@ -138,13 +142,20 @@ def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.
             plan_box.append(_reduction_plan(placement))
         return plan_box[0]
 
+    return _make_row_parallel_rs(tp=tp, rank=rank, group=group, get_plan=_plan)
+
+
+def _make_row_parallel_rs(
+    *, tp: int, rank: int, group: object, get_plan: Callable[[], ReductionPlan],
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Build the existing scattered projection and autograd callable for a resolved TP group."""
     def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         from pik.linear import row_parallel_linear_rs  # type: ignore
 
         k_full = int(w.shape[1]) * tp
         with torch.no_grad():
             return row_parallel_linear_rs(
-                x, w, plan=_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
+                x, w, plan=get_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
             )
 
     class _Fn(torch.autograd.Function):

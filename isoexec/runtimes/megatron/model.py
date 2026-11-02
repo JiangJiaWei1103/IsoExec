@@ -19,16 +19,19 @@ from megatron.core.utils import make_viewless_tensor
 
 from isoexec.model.realization.graph import clone_graph_module, drop_auxiliary_outputs
 from isoexec.model.realization.pp import prepare_pipeline_graph, uses_mrope
+from isoexec.model.realization.sp import prepare_sequence_parallel_graph
 from isoexec.model.realization.storage import allocate_tensors
 from isoexec.model.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
 from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.partition import StageDefinition
 from isoexec.nn import LMHead, MoE
+from isoexec.ops.collectives.tp_bytes import bind_seq_scatter
 
 from ._binding import (
     bind_trainer_ops,
     placement_from_groups,
     set_expert_parallel_attributes,
+    set_sequence_parallel_attributes,
     set_tensor_parallel_attributes,
 )
 from ._inputs import packed_sequence_context
@@ -54,9 +57,9 @@ class MegatronModel(MegatronModule):
         definition: Local stage definition containing the source graph.
         hf_config: Root HF configuration for weight conversion.
         config: Megatron configuration requiring a CP size of one, TP and PP
-            sizes matching ``pg_collection``, BF16 parameters, SP disabled, and
-            CUDA graphs disabled. EP greater than one requires MoE layers and holds
-            whole experts (ETP=1).
+            sizes matching ``pg_collection``, BF16 parameters, and CUDA graphs
+            disabled. SP requires TP greater than one. EP greater than
+            one requires MoE layers and holds whole experts (ETP=1).
         pg_collection: Process groups with native TP, PP, and expert groups.
 
     Attributes:
@@ -82,8 +85,8 @@ class MegatronModel(MegatronModule):
             raise ValueError("MegatronModel construction currently requires context_parallel_size=1")
         if not config.bf16 or config.params_dtype != torch.bfloat16:
             raise ValueError("MegatronModel construction requires BF16 parameters")
-        if config.sequence_parallel or config.cuda_graph_impl != "none":
-            raise ValueError("MegatronModel construction requires SP off and cuda_graph_impl='none'")
+        if config.cuda_graph_impl != "none":
+            raise ValueError("MegatronModel construction requires cuda_graph_impl='none'")
         if pg_collection.pp.size() != config.pipeline_model_parallel_size:
             raise ValueError("MegatronModel construction requires matching PP config and group size")
         if pg_collection.tp.size() != config.tensor_model_parallel_size:
@@ -91,6 +94,8 @@ class MegatronModel(MegatronModule):
         ep = getattr(pg_collection, "ep", None)
         if (1 if ep is None else ep.size()) != config.expert_model_parallel_size:
             raise ValueError("MegatronModel construction requires matching EP config and group size")
+        if config.sequence_parallel and pg_collection.tp.size() == 1:
+            raise ValueError("MegatronModel construction requires TP>1 with SP")
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("MegatronModel construction requires meta parameters")
 
@@ -108,15 +113,19 @@ class MegatronModel(MegatronModule):
         if pg_collection.pp.size() > 1:
             prepare_pipeline_graph(self.graph_module)
         tp_size = pg_collection.tp.size()
+        sp = config.sequence_parallel
         has_moe = any(isinstance(module, MoE) for module in self.graph_module.modules())
-        placement = placement_from_groups(pg_collection) if has_moe else None
+        placement = placement_from_groups(pg_collection, sp=sp) if has_moe else None
         # Expert tensors split over ETP, which is TP at EP=1 and one at EP>1.
         self._etp_size = tp_size if placement is None else placement.etp.size
         shard_parameter_shapes(self.graph_module, tp_size=tp_size, side="trainer", etp_size=self._etp_size)
         set_local_dims(self.graph_module, tp_size=tp_size)
         set_head_output_shape(self.graph_module)
+        if sp:
+            scatter = bind_seq_scatter(tp_group=pg_collection.tp, site="seq_scatter")
+            prepare_sequence_parallel_graph(self.graph_module, tp_size=tp_size, scatter=scatter.fn)
         # TODO(jiangjiawei1103): Review binding details.
-        bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, placement=placement)
+        bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, sp=sp, placement=placement)
         # Loading skips other stages' names and resolves tied names to the local Parameter. MoE binding
         # removes experts other EP ranks own, so their names are skipped the same way.
         held = set(dict(self.graph_module.named_parameters(remove_duplicate=False)))
@@ -129,6 +138,8 @@ class MegatronModel(MegatronModule):
         allocate_tensors(self.graph_module, device=torch.device("cuda", torch.cuda.current_device()))
         if tp_size > 1:
             set_tensor_parallel_attributes(self.graph_module)
+        if sp:
+            set_sequence_parallel_attributes(self.graph_module)
         if placement is not None and placement.ep.size > 1:
             set_expert_parallel_attributes(self.graph_module)
         self.training = self.graph_module.training
@@ -156,8 +167,9 @@ class MegatronModel(MegatronModule):
     def set_input_tensor(self, input_tensor: torch.Tensor | list[torch.Tensor | None] | None) -> None:
         """Set input tensor instead of forward()'s input.
 
-        Retain this microbatch's ``[T, 1, hidden]`` pipeline activation; the first
-        stage accepts only ``None`` or ``[None]``.
+        Retain this microbatch's ``[T, 1, hidden]`` pipeline activation, or this
+        rank's ``[T // TP, 1, hidden]`` chunk under SP; the first stage accepts
+        only ``None`` or ``[None]``.
 
         For details, please see:
         https://github.com/NVIDIA/Megatron-LM/blob/aa7a2f34/megatron/core/transformer/transformer_block.py#L480-L488
@@ -200,7 +212,8 @@ class MegatronModel(MegatronModule):
         Returns:
             FP32 logits shaped ``[1, T, vocab]`` without vocabulary padding at
             TP1, or this rank's vocabulary shard with padding masked to -inf.
-            Nonfinal PP stages return hidden states shaped ``[T, 1, hidden]``.
+            Nonfinal PP stages return hidden states shaped ``[T, 1, hidden]``,
+            or this rank's ``[T // TP, 1, hidden]`` chunk under SP.
         """
         first_stage_ids = input_ids is not None or not self.pre_process
         if not first_stage_ids or packed_seq_params is None or packed_seq_params.qkv_format != "thd":
@@ -231,12 +244,18 @@ class MegatronModel(MegatronModule):
             max_kv=packed_seq_params.max_seqlen_kv,
             mrope=self._mrope,
         )
+        tokens, tp = int(seq.positions.shape[-1]), self.pg_collection.tp.size()
+        if self.config.sequence_parallel and tokens % tp:
+            raise ValueError(f"SP requires the packed token count to divide TP={tp}, got T={tokens}; "
+                             "SkyRL pads each packed sequence to a multiple of TP")
         if self.pg_collection.pp.size() == 1:
             return self.graph_module(input_ids=seq.input_ids, seq=seq).unsqueeze(0)
         hidden = None
         if not self.pre_process:
-            # The previous stage must send this packed batch's [T, 1, hidden] stream, as V1 requires.
-            expected = (int(seq.positions.shape[-1]), 1, self.config.hidden_size)
+            # The previous stage must send this packed batch's [T, 1, hidden] stream, or this rank's
+            # [T // TP, 1, hidden] chunk under SP, as V1 requires.
+            rows = tokens // tp if self.config.sequence_parallel else tokens
+            expected = (rows, 1, self.config.hidden_size)
             if tuple(incoming.shape) != expected:
                 raise ValueError(f"Megatron PP requires a {list(expected)} activation for this packed batch, "
                                  f"got {list(incoming.shape)}")

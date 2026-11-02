@@ -124,7 +124,7 @@ def validate_model_options(mc):
             if not isinstance(value, int) or value < 1:
                 raise ValueError("megatron_config.transformer_config_kwargs.recompute_num_layers must be positive")
         elif name == "sequence_parallel":
-            # Request IsoExec SP without enabling Megatron's separate SP gradient reductions.
+            # IsoExec owns SP over the TP group: V1 keeps Megatron's flag off; native stages read it.
             if not isinstance(value, bool):
                 raise ValueError("megatron_config.transformer_config_kwargs.sequence_parallel must be a bool")
             if value and mc.tensor_model_parallel_size < 2:

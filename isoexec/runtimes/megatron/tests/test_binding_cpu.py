@@ -59,8 +59,8 @@ def test_binding_uses_declared_facts_without_placement_materialization_or_execut
         requests[site] = (op, kwargs)
         return replace(reference.bind(op, site=site, **kwargs), fn=_must_not_execute)
 
-    def row_parallel(*, tp_group, site):
-        bound = replace(factory(tp_group=tp_group, site=site), fn=_must_not_execute)
+    def row_parallel(*, tp_group, site, sp):
+        bound = replace(factory(tp_group=tp_group, site=site, sp=sp), fn=_must_not_execute)
         row_parallel_requests[site] = (tp_group, bound)
         return bound
 

@@ -52,8 +52,8 @@ def reference_bindings(monkeypatch):
     reference = OpTable(mode="reference")
     monkeypatch.setattr(_binding, "OpTable", lambda: reference)
 
-    def row_parallel(*, tp_group, site):
-        assert tp_group is dist.group.WORLD
+    def row_parallel(*, tp_group, site, sp):
+        assert tp_group is dist.group.WORLD and not sp
         return reference.bind("collectives.row_parallel", site=site)
 
     monkeypatch.setattr(_binding, "bind_row_parallel", row_parallel)

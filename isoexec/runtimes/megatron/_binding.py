@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from megatron.core.process_groups_config import ProcessGroupCollection
 
 
-def placement_from_groups(pg_collection: ProcessGroupCollection) -> Placement:
+def placement_from_groups(pg_collection: ProcessGroupCollection, *, sp: bool = False) -> Placement:
     """Return the trainer Placement that MoE components bind with.
 
     Leaves and leaf dtype match ``bind_row_parallel``. As in V1, EP greater
@@ -59,22 +59,26 @@ def placement_from_groups(pg_collection: ProcessGroupCollection) -> Placement:
         raise ValueError(f"Native MoE requires expert_tensor_parallel_size={etp.size} at TP={tp.size}, EP={ep.size}")
     return Placement(tp=tp, ep=ep, dp=axis(pg_collection.dp), pp=axis(pg_collection.pp), etp=etp,
                      cp=axis(pg_collection.cp), side="trainer", leaves=_num_leaves(),
-                     leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32")
+                     leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32", sp=sp)
 
 
 def bind_trainer_ops(
-    graph_module: fx.GraphModule, *, tp_group: dist.ProcessGroup, placement: Placement | None = None,
-    op_table: OpTable | None = None,
+    graph_module: fx.GraphModule, *, tp_group: dist.ProcessGroup, sp: bool = False,
+    placement: Placement | None = None, op_table: OpTable | None = None,
 ) -> None:
     """Bind trainer slots to the supplied TP group without changing tensor storage.
 
     The caller supplies an independently owned graph module and a native TP
     group. Row-parallel callables retain this group; their factory owns reduction
-    settings. MoE components bind through ``apply_placement`` with
-    ``placement``, which also removes experts other EP ranks own; call this
-    before allocation. Binding failure may leave the target partially modified;
-    the caller must discard it rather than publish it for execution.
+    settings. Under ``sp``, components receive this rank's sequence chunk and
+    return it; ``placement.sp`` must agree. MoE components bind through
+    ``apply_placement`` with ``placement``, which also removes experts other EP
+    ranks own; call this before allocation. Binding failure may leave the target
+    partially modified; the caller must discard it rather than publish it for
+    execution.
     """
+    if placement is not None and placement.sp != sp:
+        raise ValueError(f"Trainer binding has sp={sp} but its MoE placement has sp={placement.sp}")
     table = OpTable() if op_table is None else op_table
     for site, module in executed_modules(graph_module):
         if isinstance(module, MoE):
@@ -82,18 +86,21 @@ def bind_trainer_ops(
                 raise OpResolutionError(f"{site}: MoE trainer binding requires a placement")
             module.apply_placement(placement, site=site, op_table=table)
         elif isinstance(module, Component):
-            _bind_component(module, site, table, tp_group=tp_group)
+            _bind_component(module, site, table, tp_group=tp_group, sp=sp)
     if placement is not None:
         # V1's construction check: the leaf plan and, at EP>1, a combine in the korder_fp32 twin class.
         validate_component_placement(graph_module, placement)
 
 
-def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: dist.ProcessGroup) -> None:
+def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: dist.ProcessGroup,
+                    sp: bool) -> None:
     """Bind one component's trainer operations from its declared configuration."""
     module.site = module.slots.site = site
     tp = tp_group.size()
+    # Replicated weights used inside the gathered region sum partial gradients without a token gather.
+    grad_sum = bind_tp_copy(tp_group=tp_group, site=f"{site}.tp_copy")
     if "tp_copy" in module.slots:
-        module.slots.tp_copy = bind_tp_copy(tp_group=tp_group, site=f"{site}.tp_copy")
+        module.slots.tp_copy = bind_tp_copy(tp_group=tp_group, site=f"{site}.tp_copy", sp=True) if sp else grad_sum
 
     def bind(slot: str, **kwargs) -> BoundOp:
         bound = table.bind(module.slots.op_of(slot), site=f"{site}.{slot}", **kwargs)
@@ -118,7 +125,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
             module.slots.log_softmax = bind_seam(log_softmax, site=f"{site}.log_softmax", group=tp_group)
     elif isinstance(module, Attention):
         bind("mm")
-        _bind_qk_rope(module, bind)
+        _bind_qk_rope(module, bind, grad_sum.fn)
         bind("core", inputs={"scale": module.scale, "head_dim": module.head_dim})
         if module.out_gate is None:
             module.slots.declare_unbound("gate", "This attention has no output gate", required=False)
@@ -129,7 +136,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
         out_norm = bind("out_norm", inputs={"eps": module.eps}, convention=module.out_norm_convention,
                         facts={"width": module.value_head_dim, "activation": module.output_activation})
         if tp > 1:
-            copy = module.slots.tp_copy
+            copy = grad_sum.fn
 
             def norm(output, gate, weight, eps):
                 return out_norm.fn(output, gate, copy(weight), eps)
@@ -147,7 +154,7 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
         raise OpResolutionError(f"{site}: trainer binding does not support {type(module).__name__}")
 
     if "row_parallel" in module.slots:
-        module.slots.row_parallel = bind_row_parallel(tp_group=tp_group, site=f"{site}.row_parallel")
+        module.slots.row_parallel = bind_row_parallel(tp_group=tp_group, site=f"{site}.row_parallel", sp=sp)
     if isinstance(module, Attention):
         module.slots.kv_gather = bind_kv_gather(tp_group=tp_group, kv_heads=module.kv_heads, site=f"{site}.kv_gather")
         module.slots.cp_gather = _identity("collectives.cp_gather", cp=1)
@@ -157,10 +164,10 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
         raise OpResolutionError(f"{site}: required trainer operation slots remain unbound: {missing}")
 
 
-def _bind_qk_rope(module: Attention, bind: Callable[..., BoundOp]) -> None:
+def _bind_qk_rope(module: Attention, bind: Callable[..., BoundOp],
+                  copy: Callable[[torch.Tensor], torch.Tensor]) -> None:
     """Bind separate or fused q/k normalization and rotation from ownership metadata."""
     norm = None
-    copy = module.slots.tp_copy
     if module.qk_norm is None:
         module.slots.declare_unbound("qk_norm", "This attention has no q/k norm", required=False)
     else:
@@ -205,6 +212,21 @@ def set_tensor_parallel_attributes(graph_module: fx.GraphModule) -> None:
         axis = tensor_axis(graph_module, logical_name)
         parallel = axis.kind != "replicated"
         set_tensor_model_parallel_attributes(parameter, parallel, axis.dim if parallel else -1, axis.stride)
+
+
+def set_sequence_parallel_attributes(graph_module: fx.GraphModule) -> None:
+    """Mark RMSNorm weights so Megatron sums their gradients over TP under SP.
+
+    Under SP every RMSNorm reads this rank's sequence chunk of the residual
+    stream, so its weight gradient is partial. Megatron's
+    ``finalize_model_grads`` sums ``sequence_parallel`` Parameters over the TP
+    group when ``config.sequence_parallel`` is set. Set this before DDP and
+    optimizer construction.
+    """
+    for _, module in executed_modules(graph_module):
+        if isinstance(module, RMSNorm):
+            for parameter in module.parameters():
+                parameter.sequence_parallel = True
 
 
 def set_expert_parallel_attributes(graph_module: fx.GraphModule) -> None:
