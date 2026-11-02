@@ -123,8 +123,14 @@ def resolve(cfg):
         max_num_batched_tokens=engine.max_num_batched_tokens or 0,
     )
     if selected is not None:
+        from .aux_batch import install_padding_tracking
+        from .aux_worker import install_policy_worker
         from .trainer_profile import v2_trainer_capture_bound
 
+        # Auxiliary training needs IsoExec's policy actor and padding rows marked at their producer,
+        # both selected before BasePPOExp constructs its workers.
+        install_padding_tracking()
+        install_policy_worker()
         options.trainer_capture_max_tokens = v2_trainer_capture_bound(cfg)
         options.tokenizer_path = configuration_path(trainer.policy.model.path)
         options.cudagraph_mode = _cudagraph_mode(engine)

@@ -23,6 +23,7 @@ from isoexec.model.realization.sp import prepare_sequence_parallel_graph
 from isoexec.model.realization.storage import allocate_tensors
 from isoexec.model.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
 from isoexec.model.realization.weights import load_weights
+from isoexec.model.v2.outputs import model_outputs
 from isoexec.model.v2.partition import StageDefinition
 from isoexec.nn import LMHead, MoE
 from isoexec.ops.collectives.tp_bytes import bind_seq_scatter
@@ -67,6 +68,10 @@ class MegatronModel(MegatronModule):
             model states.
         pre_process: Whether this is the first PP stage.
         post_process: Whether this is the last PP stage.
+        placement: Placement the MoE components bind with, or None.
+        aux_outputs: Names of the auxiliary outputs the PP1 graph returns.
+        aux_loss_injector: Optional training-forward hook receiving logits,
+            auxiliary outputs, and packed sequence parameters.
     """
 
     # Megatron schedule reads model_type even for PP1; GPTModel also sets it:
@@ -108,14 +113,20 @@ class MegatronModel(MegatronModule):
 
         # StageDefinition.module must remain read-only.
         self.graph_module = clone_graph_module(definition.module)
-        # Native training consumes no auxiliary outputs, such as MoE router scores.
-        drop_auxiliary_outputs(self.graph_module)
         if pg_collection.pp.size() > 1:
+            # Pipeline stages cross one hidden tensor; auxiliary outputs, such as
+            # MoE router scores, stay local only at PP1.
+            drop_auxiliary_outputs(self.graph_module)
             prepare_pipeline_graph(self.graph_module)
+        output = next(node for node in self.graph_module.graph.nodes if node.op == "output")
+        _, aux = model_outputs(output.args[0]) if pg_collection.pp.size() == 1 else (None, {})
+        self.aux_outputs = tuple(aux)
+        self.aux_loss_injector = None
+        self.last_aux: dict[str, torch.Tensor] = {}
         tp_size = pg_collection.tp.size()
         sp = config.sequence_parallel
         has_moe = any(isinstance(module, MoE) for module in self.graph_module.modules())
-        placement = placement_from_groups(pg_collection, sp=sp) if has_moe else None
+        self.placement = placement = placement_from_groups(pg_collection, sp=sp) if has_moe else None
         # Expert tensors split over ETP, which is TP at EP=1 and one at EP>1.
         self._etp_size = tp_size if placement is None else placement.etp.size
         shard_parameter_shapes(self.graph_module, tp_size=tp_size, side="trainer", etp_size=self._etp_size)
@@ -249,7 +260,10 @@ class MegatronModel(MegatronModule):
             raise ValueError(f"SP requires the packed token count to divide TP={tp}, got T={tokens}; "
                              "SkyRL pads each packed sequence to a multiple of TP")
         if self.pg_collection.pp.size() == 1:
-            return self.graph_module(input_ids=seq.input_ids, seq=seq).unsqueeze(0)
+            logits, aux = model_outputs(self.graph_module(input_ids=seq.input_ids, seq=seq))
+            if self.aux_loss_injector is not None and torch.is_grad_enabled():
+                logits = self.aux_loss_injector(logits, aux, packed_seq_params)
+            return logits.unsqueeze(0)
         hidden = None
         if not self.pre_process:
             # The previous stage must send this packed batch's [T, 1, hidden] stream, or this rank's

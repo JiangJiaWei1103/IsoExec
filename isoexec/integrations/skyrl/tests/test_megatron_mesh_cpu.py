@@ -41,9 +41,14 @@ def test_actual_worker_admission_reaches_deterministic_installer_before_model_bu
         cfg.policy.model.path = "checkpoint-unread-before-installer"
         cfg.policy.megatron_config = framework.MegatronConfig(tensor_model_parallel_size=2,
             pipeline_model_parallel_size=2, expert_tensor_parallel_size=1)
-        cfg.isoexec_model = ({"source": {"api_version": 2, "package": "author_package"}} if version == 2 else None)
         setattr(cfg, "_isoexec_config", IsoExecConfig(engine_tp=2))
-        worker = SimpleNamespace(cfg=cfg, _isoexec_section_name="policy")
+        # SkyRL's Worker carries the root isoexec_model. A native source reads only its
+        # driver-resolved configuration, and native construction refuses gradient checkpointing.
+        isoexec_model = {"source": {"api_version": 2, "package": "author_package"}} if version == 2 else None
+        if version == 2:
+            cfg.gradient_checkpointing = False
+            monkeypatch.setattr(integration.model_folder, "source_config", lambda *args: (object(), {}))
+        worker = SimpleNamespace(cfg=cfg, isoexec_model=isoexec_model, _isoexec_section_name="policy")
         for request in (None, False, True):
             kwargs = {} if request is None else {"deterministic_mode": request}
             cfg.policy.megatron_config.transformer_config_kwargs = kwargs
@@ -51,8 +56,9 @@ def test_actual_worker_admission_reaches_deterministic_installer_before_model_bu
             integration.validate_model_options(cfg.policy.megatron_config)
             with pytest.raises(InstallerReached):
                 integration.build_module(worker, wrap_with_ddp=False, ddp_config=None, lora_config=None, bf16=True)
-            assert events == [("placement", {"tp": 2, "ep": None}),
-                              ("install", cfg.policy.model.path, request is True)]
+            # Only V1 declares the engine placement for its own weight synchronization.
+            placement = [("placement", {"tp": 2, "ep": None})] if version == 1 else []
+            assert events == [*placement, ("install", cfg.policy.model.path, request is True)]
             assert not hasattr(worker, "actor_module")
         for invalid in (None, 1, "true"):
             cfg.policy.megatron_config.transformer_config_kwargs = {"deterministic_mode": invalid}

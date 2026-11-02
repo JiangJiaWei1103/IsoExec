@@ -429,7 +429,6 @@ def test_native_worker_wires_aux_into_real_skyrl_loss_and_updates(
         actual, expected = _hosts(tmp_path, monkeypatch, recompute)
         raw = configuration()
         cfg = TrainerConfig()
-        cfg.enable_isoexec = True
         cfg.remove_microbatch_padding = True
         cfg.policy.model.path = str(tmp_path)
         cfg.policy.megatron_config.moe_router_load_balancing_type = "aux_loss"
@@ -437,8 +436,9 @@ def test_native_worker_wires_aux_into_real_skyrl_loss_and_updates(
         cfg.algorithm.policy_loss_type = loss_name
         cfg.algorithm.use_kl_loss = cfg.algorithm.use_entropy_loss = False
         cfg.algorithm.enable_sample_support_replay = False
-        # A zero task loss makes a disconnected auxiliary branch fail the test.
-        worker = SimpleNamespace(cfg=cfg, strategy=SimpleNamespace(),
+        # SkyRL's Worker carries the root IsoExec fields. A zero task loss makes a disconnected auxiliary
+        # branch fail the test.
+        worker = SimpleNamespace(cfg=cfg, enable_isoexec=True, isoexec_model=None, strategy=SimpleNamespace(),
             policy_loss_fn=lambda scores, *args, **kwargs: (scores.sum() * 0, {}),
             forward_backward=lambda *args, **kwargs: None,
             _set_expandable_segments=lambda enabled: None)

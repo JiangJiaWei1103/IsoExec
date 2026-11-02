@@ -342,6 +342,11 @@ def test_rollout_uses_native_registration_and_preserves_transport(worker, monkey
     monkeypatch.setattr("isoexec.runtimes.vllm.vllm_patches.apply_vllm_isoexec_env", lambda: None)
     monkeypatch.setattr("isoexec.runtimes.vllm.vllm_patches.neutralize_vllm_nccl_channel_pin", lambda: None)
     monkeypatch.setattr(registration, "register_plugin", lambda: None)
+    installed = []
+    monkeypatch.setattr("isoexec.integrations.skyrl.aux_batch.install_padding_tracking",
+                        lambda: installed.append("padding"))
+    monkeypatch.setattr("isoexec.integrations.skyrl.aux_worker.install_policy_worker",
+                        lambda: installed.append("policy_worker"))
     monkeypatch.setenv("VLLM_PLUGINS", "")
     transport = {"backend": "skyrl_ipc"}
     args = SimpleNamespace(model=worker.cfg.policy.model.path, tokenizer=None,
@@ -362,3 +367,5 @@ def test_rollout_uses_native_registration_and_preserves_transport(worker, monkey
     assert cfg.trainer._isoexec_config.cudagraph_mode == "NONE"
     assert not cfg.trainer._isoexec_config.enable_chunked_prefill
     assert not integration_config.preserve_weights_on_sleep(cfg)
+    # Native sources select both before BasePPOExp constructs its workers.
+    assert installed == ["padding", "policy_worker"]
