@@ -28,6 +28,7 @@ from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.partition import StageDefinition
 from isoexec.nn import Embedding, MoE
 from isoexec.runtimes.engine_ops import gather_vocab
+from isoexec.storage import attach_packed_experts, prepare_packed_storage, refresh_packed_storage
 
 from ._binding import (
     bind_attention_cores,
@@ -139,6 +140,10 @@ class VllmModel(nn.Module):
         bind_body_ops(self.body, tp_group=tp_group, placement=placement)
         if self.head is not None:
             bind_head_ops(self.head, tp_group=tp_group)
+        # Prepare expert aliases inside the weight allocation context, before graph capture.
+        # Checkpoint loads and native updates then write directly into the packed storage.
+        attach_packed_experts(self.body)
+        prepare_packed_storage(self.body)
         # Cores follow allocation: GDN state pools borrow the GDN weights, and
         # allocation replaces the meta Parameters they would otherwise capture.
         bind_attention_cores(self.body, vllm_config=vllm_config, prefix=prefix)
@@ -306,6 +311,12 @@ class VllmModel(nn.Module):
         if missing:
             self._weight_update_failed = True
             raise ValueError(f"Weight update is missing parameters: {sorted(missing)}")
+        try:
+            # Captured graphs retain packed addresses across in-place weight updates.
+            refresh_packed_storage(self.body)
+        except BaseException:
+            self._weight_update_failed = True
+            raise
         self._loaded_weights = None
 
     @torch.no_grad()
