@@ -9,13 +9,15 @@ description = "A shared numerical model for exact trainer and rollout execution"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
+# torch, triton and nvidia-cutlass-dsl mirror `accepted` in isoexec/checks/dependencies.py, which
+# refuses other versions at run time; change both together.
 dependencies = [
-    "torch>=2.11",
-    "triton>=3.6",
+    "torch>=2.13,<2.15",
+    "triton>=3.7,<3.8",
     "safetensors>=0.6.2",
     "numpy",
     "packaging",
-    "nvidia-cutlass-dsl>=4.5.2",
+    "nvidia-cutlass-dsl==4.5.2",
     "transformers>=5.20.2,<6",
 ]
 

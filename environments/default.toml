@@ -1,0 +1,187 @@
+# The IsoExec runtime that `make setup` (scripts/setup_env.py) installs or reuses and `make check-env`
+# checks. The package set is SkyRL's pinned lock plus the overrides and FA3 below; this file does
+# not repeat what the lock fixes.
+
+schema = 1
+
+[host]
+# Setup accepts a compatible bare host and uses uv to obtain the exact Python below.
+platform = "linux-x86_64"
+glibc_minimum = "2.28"
+# uv publishes this CPython patch release for Linux x86_64.
+python = "3.12.12"
+# FA3 and IsoExec's own CUDA sources (torch.utils.cpp_extension, at first use) compile with this
+# toolkit. The lock also installs pip nvidia-cuda-nvcc 13.4.92, which is not on PATH and unused.
+cuda_home = "/usr/local/cuda"
+# CUDA 13.0 release notes: https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/
+cuda_major = 13
+driver_minimum = "580.65.06"
+compute_capability = "9.0"
+
+[skyrl]
+# This lock is the runtime resolution; IsoExec does not resolve its own. A fresh resolution
+# cannot reproduce this package set and only adds chances for torch or triton to drift.
+# Placeholder pin until the upstream SkyRL PR provides a revision. Setup fetches this commit by
+# SHA, so it must stay reachable until then.
+repository = "https://github.com/Future-Outlier/SkyRL.git"
+branch = "codex/isoexec-v2-examples"
+revision = "687704b31600d84fc0ac5e4f2e847ead1c428831"
+lock_sha256 = "ac146d8bfa2770add61a243a11cde781c0cef6784c5f67e717684eb0c4cd1434"
+extras = ["megatron"]
+
+[overrides]
+# Replaced after the lock with --no-deps --require-hashes.
+# nvidia-cutlass-dsl 4.5.2 is the compiler behind the torch.nn.functional.rms_norm native
+#   override; checks/toolchain.py refuses any other version for models whose norms reach it,
+#   because 4.6.2 changed width-128 reduction rounding (docs/history/standalone-bringup-status.md).
+#   SkyRL's lock carries 4.7.1, so packages that ask for another CUTLASS version conflict by
+#   design; [[metadata_conflicts]] lists them.
+# transformers 5.22.0: the lock pins 5.16.1, which lacks core_model_loading.Split that IsoExec's
+#   Hugging Face checkpoint conversion uses.
+uninstall = [
+    "nvidia-cutlass-dsl", "nvidia-cutlass-dsl-libs-base", "nvidia-cutlass-dsl-libs-cu13",
+    "nvidia-cutlass-dsl-libs-core", "nvidia-cutlass-dsl-libs-cu12", "transformers",
+]
+install = [
+    "nvidia-cutlass-dsl==4.5.2 --hash=sha256:68ed1b63ca74aae87955012da9dfd7fdaae471329d0028b229b841c7192ccf52",
+    "nvidia-cutlass-dsl-libs-base==4.5.2 --hash=sha256:15ef6a59193667e663934ef4873f8ccad37455e9b7c3c419c3072113b8aedf61",
+    "nvidia-cutlass-dsl-libs-cu13==4.5.2 --hash=sha256:80f0cd402e0f1d1571e5aed33bfa17dbc9cb90cc5b1352f0f806b4788558e80e",
+    "transformers==5.22.0 --hash=sha256:3cca65f94b0aa33511433c7c1a661c513e4ad8bc0504cb370d181d771e7c9aa0",
+]
+
+[fa3]
+# FlashAttention-3 (the `flash_attn_interface` the trainer activates for THD attention) has no
+# published wheel for torch 2.13 + CUDA 13; setup builds it from this commit with these flags,
+# --no-build-isolation, against the venv's torch and the lock's setuptools 80.10.2.
+# Rebuilds give byte-identical kernel SASS; the .so file differs
+# only in embedded build paths, so the identity is source + flags + nvcc, not a file hash.
+source = "git+https://github.com/Dao-AILab/flash-attention.git@e81a70ce92d6dd96e213c08adbadd7c7e3d17f01#subdirectory=hopper"
+
+[fa3.build_env]
+FLASH_ATTENTION_FORCE_BUILD = "TRUE"
+FLASH_ATTENTION_DISABLE_SM80 = "TRUE"
+FLASH_ATTENTION_DISABLE_FP16 = "TRUE"
+FLASH_ATTENTION_DISABLE_FP8 = "TRUE"
+FLASH_ATTENTION_DISABLE_LOCAL = "TRUE"
+FLASH_ATTENTION_DISABLE_SOFTCAP = "TRUE"
+FLASH_ATTENTION_DISABLE_HDIM64 = "TRUE"
+FLASH_ATTENTION_DISABLE_HDIM96 = "TRUE"
+FLASH_ATTENTION_DISABLE_HDIM128 = "TRUE"
+FLASH_ATTENTION_DISABLE_HDIM192 = "TRUE"
+FLASH_ATTENTION_DISABLE_HDIMDIFF64 = "TRUE"
+FLASH_ATTENTION_DISABLE_HDIMDIFF192 = "TRUE"
+MAX_JOBS = "8"
+NVCC_THREADS = "2"
+
+[env]
+# Process environment passed to setup/check subprocesses; launchers must propagate it to workers.
+CUDA_DEVICE_MAX_CONNECTIONS = "1"
+SKYRL_PYTHONPATH_EXPORT = "1"
+SKYRL_LD_LIBRARY_PATH_EXPORT = "1"
+RAY_ENABLE_UV_RUN_RUNTIME_ENV = "0"
+UV_LINK_MODE = "copy"
+PYTHONDONTWRITEBYTECODE = "1"
+PYTHONUNBUFFERED = "1"
+# The first native kernel builds can exceed SkyRL's default inference startup window.
+SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S = "1200"
+
+[caches]
+# Directories under the setup root.
+UV_CACHE_DIR = "cache/uv"
+TRITON_CACHE_DIR = "cache/triton"
+TORCH_EXTENSIONS_DIR = "cache/torch-extensions"
+TORCHINDUCTOR_CACHE_DIR = "cache/inductor"
+CUDA_CACHE_PATH = "cache/cuda"
+CUTE_DSL_CACHE_DIR = "cache/cute"
+XDG_CACHE_HOME = "cache/xdg"
+HF_HOME = "cache/hf"
+
+# Every installed-metadata conflict in the venv setup builds; any other conflict fails make setup-dev.
+# Source: scripts/check_runtime_dependency_conflicts.py in a venv setup built on H100, 2026-11-03.
+# An omitted `installed` means the required package is not installed.
+#
+# Caused by IsoExec's [overrides] above.
+[[metadata_conflicts]]
+package = "skyrl"
+requirement = "transformers<=5.16.1,>=5.6.1"
+installed = "5.22.0"
+reason = "The pinned SkyRL upper bound predates the core_model_loading.Split override."
+
+[[metadata_conflicts]]
+package = "megatron-bridge"
+requirement = "transformers<=5.15.0,>=5.12.1"
+installed = "5.22.0"
+reason = "transformers override; SkyRL's own override already moves it to 5.16.1."
+
+[[metadata_conflicts]]
+package = "flash-attn"
+requirement = "nvidia-cutlass-dsl[cu13]==4.6.2"
+installed = "4.5.2"
+reason = "CUTLASS 4.5.2 preserves the measured RMSNorm rounding; the flash-attn metadata asks for 4.6.2."
+
+[[metadata_conflicts]]
+package = "flashinfer-python"
+requirement = "nvidia-cutlass-dsl>=4.6.2a0"
+installed = "4.5.2"
+reason = "CUTLASS 4.5.2 override."
+
+[[metadata_conflicts]]
+package = "nvidia-cudnn-frontend"
+requirement = "nvidia-cutlass-dsl[cu13]>=4.6.2"
+installed = "4.5.2"
+reason = "CUTLASS 4.5.2 override."
+
+[[metadata_conflicts]]
+package = "quack-kernels"
+requirement = "nvidia-cutlass-dsl>=4.7"
+installed = "4.5.2"
+reason = "CUTLASS 4.5.2 override."
+
+[[metadata_conflicts]]
+package = "vllm"
+requirement = "nvidia-cutlass-dsl[cu13]==4.7.1"
+installed = "4.5.2"
+reason = "CUTLASS 4.5.2 override; SkyRL's lock installs the 4.7.1 vLLM asks for."
+
+# Caused by [tool.uv] override-dependencies in the pinned SkyRL pyproject.toml, which replace
+# these requirements when the lock is resolved.
+[[metadata_conflicts]]
+package = "flash-attn"
+requirement = "quack-kernels[cu13]==0.6.4"
+installed = "0.6.5"
+reason = "SkyRL override quack-kernels[cu13]==0.6.5."
+
+[[metadata_conflicts]]
+package = "mamba-ssm"
+requirement = "tilelang==0.1.8"
+installed = "0.1.13"
+reason = "SkyRL override tilelang==0.1.13."
+
+[[metadata_conflicts]]
+package = "vllm"
+requirement = "tilelang==0.1.12"
+installed = "0.1.13"
+reason = "SkyRL override tilelang==0.1.13."
+
+[[metadata_conflicts]]
+package = "mamba-ssm"
+requirement = "apache-tvm-ffi<=0.1.9"
+installed = "0.1.12"
+reason = "SkyRL override apache-tvm-ffi==0.1.12."
+
+[[metadata_conflicts]]
+package = "tokenspeed-mla"
+requirement = "apache-tvm-ffi<=0.1.11,>=0.1.5"
+installed = "0.1.12"
+reason = "SkyRL override apache-tvm-ffi==0.1.12."
+
+[[metadata_conflicts]]
+package = "vllm"
+requirement = "apache-tvm-ffi==0.1.11"
+installed = "0.1.12"
+reason = "SkyRL override apache-tvm-ffi==0.1.12."
+
+[[metadata_conflicts]]
+package = "nixl"
+requirement = "nixl-cu12==1.4.1"
+reason = "SkyRL override nixl-cu12; sys_platform == 'never' drops it; the lock installs nixl-cu13."
