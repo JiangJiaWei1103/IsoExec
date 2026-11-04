@@ -1416,12 +1416,21 @@ def _wire_bf16(partial, group) -> bool:
 # The owner folds the residual-boundary cast into its store; live group-wide admission checks these bits.
 
 
-def _unified_owner_core(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool) -> str:
+def _unified_owner_core(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool,
+                        weight_after_fc2: bool = False) -> str:
     """Generate unified owner arithmetic: seed routed fp32 sum from its first term, preserving signed zero.
     Keep the shared bf16 root and gate-product rounds, then narrow their sum once at the store.
     Padded owner slots read safe rows and are discarded by [:T] copy-out."""
+    if weight_after_fc2 and routed_bf16:
+        raise ValueError("After-FC2 owner requires FP32 routed wire")
     stores = "".join(f"    tl.store(out{i} + goff, result, mask=hmask)\n" for i in range(world))
     routed_tree = _named_tree_src(world, routed_bf16, inp="rin", tmp="rt", base="rbase", indent="        ")
+    if weight_after_fc2:
+        routed_tree += """        prob_t = tl.minimum(global_t, T - 1)
+        route_prob_bf = tl.load(route_probs_ptr + prob_t * K + j).to(tl.bfloat16)
+        route_root_bf = rt0.to(tl.bfloat16)
+        rt0 = (route_root_bf.to(tl.float32) * route_prob_bf.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+"""
     src = f"""    t = tl.program_id(0)
     hb = tl.program_id(1)
     hoff = hb * BLOCK + tl.arange(0, BLOCK)
@@ -1464,24 +1473,31 @@ def kernel({args}, out_base, T, H, K: tl.constexpr, BLOCK: tl.constexpr):
 {core}"""
 
 
-def _unified_push_src(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool) -> str:
+def _unified_push_src(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool,
+                      weight_after_fc2: bool = False) -> str:
     args = [f"rin{i}" for i in range(world)] + ["rows_ptr"]
+    if weight_after_fc2:
+        args.append("route_probs_ptr")
     if shared:
         args += [f"sin{i}" for i in range(world)]
         if gated:
             args.append("gate_ptr")
     args += [f"out{i}" for i in range(world)]
     return _UNIFIED_PUSH_TMPL.format(
-        args=", ".join(args), core=_unified_owner_core(world, k, routed_bf16, shared, shared_bf16, gated)
+        args=", ".join(args),
+        core=_unified_owner_core(world, k, routed_bf16, shared, shared_bf16, gated, weight_after_fc2)
     )
 
 
 @functools.cache
-def _unified_owner_push_kernel(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool):
+def _unified_owner_push_kernel(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool,
+                               weight_after_fc2: bool = False):
     tag = f"_unified_owner_push_c{world}_k{k}_r{'bf16' if routed_bf16 else 'fp32'}" + (
         f"_s{'bf16' if shared_bf16 else 'fp32'}{'_gated' if gated else ''}" if shared else "_noshared"
     )
-    return _load(tag, _unified_push_src(world, k, routed_bf16, shared, shared_bf16, gated))
+    if weight_after_fc2:
+        tag += "_after_fc2"
+    return _load(tag, _unified_push_src(world, k, routed_bf16, shared, shared_bf16, gated, weight_after_fc2))
 
 
 def _engine_p2p(group) -> bool:
@@ -1545,8 +1561,10 @@ class _UnifiedExchange:
     them already staged by their producers), one group barrier, the owner kernel, one group barrier,
     copy out ``[:T]``. Kept apart from ``_SharedExchange`` so the bridge's shipped path is untouched."""
 
-    def __init__(self, routed_partial, shared, my_rows, s, Tp, T, H, k, group, routed_bf16, block: int = 1024):
+    def __init__(self, routed_partial, shared, my_rows, s, Tp, T, H, k, group, routed_bf16, block: int = 1024,
+                 *, route_probabilities=None):
         self.routed_partial = routed_partial
+        self.route_probabilities = route_probabilities
         self.shared = shared  # SharedExpertPartial | None
         self.my_rows = my_rows
         self.s, self.Tp, self.T, self.H, self.k = s, Tp, T, H, k
@@ -1604,8 +1622,11 @@ class _UnifiedExchange:
             self.shared is not None,
             self.shared is not None and self.shared.partial.dtype == torch.bfloat16,
             gate is not None,
+            self.route_probabilities is not None,
         )
         args = [*rpeers, self.my_rows]
+        if self.route_probabilities is not None:
+            args.append(self.route_probabilities)
         if speers is not None:
             args += speers
             if gate is not None:
@@ -1714,6 +1735,18 @@ def _engine_eligible(routed, shared, group, T: int, k: int) -> tuple[bool, str]:
     if world < 2 or (world & (world - 1)):
         return False, f"world={world} is not a power of two >= 2"
     rows = routed.rows
+    if routed.weight_after_fc2:
+        probabilities, indices = routed.routing.probs, routed.routing.indices
+        if (rows.dtype != torch.float32 or probabilities.dtype != torch.float32
+                or tuple(probabilities.shape) != (T, k) or tuple(indices.shape) != (T, k)
+                or not rows.is_contiguous() or routed.combine_rows is None
+                or routed.combine_rows.dtype != torch.int32 or tuple(routed.combine_rows.shape) != (T, k)
+                or routed.combine_rows.device != rows.device or not routed.combine_rows.is_contiguous()
+                or not isinstance(routed.extra, torch.Tensor) or routed.extra.numel() != T * k
+                or routed.extra.device != rows.device
+                or probabilities.device != rows.device or indices.device != rows.device
+                or indices.dtype not in (torch.int32, torch.int64)):
+            return False, "After-FC2 owner requires FP32 routed rows/probabilities and colocated integer routes"
     if rows.ndim != 2 or rows.shape[0] != T * k or T <= 0:
         return False, f"routed rows {tuple(rows.shape)} are not [T*k={T * k}, H]"
     if rows.dtype not in (torch.float32, torch.bfloat16):
@@ -1761,10 +1794,13 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
     world = dist.get_world_size(group)
     rank = dist.get_rank(group)
     H = int(rows_p.shape[-1])
-    routed_bf16 = rows_p.dtype == torch.bfloat16 or (rows_p.dtype == torch.float32 and _wire_bf16(rows_p, group))
+    # Preserve the FP32 wire until the complete FC2 tree has been reduced.
+    after_fc2 = routed.weight_after_fc2
+    routed_bf16 = not after_fc2 and (
+        rows_p.dtype == torch.bfloat16 or (rows_p.dtype == torch.float32 and _wire_bf16(rows_p, group)))
     sdt = None if shared is None else shared.partial.dtype
     gated = shared is not None and shared.gate is not None
-    key = (world, T, H, k, "bf16" if routed_bf16 else "fp32", None if sdt is None else str(sdt).split(".")[-1], gated)
+    key = (world, T, H, k, "bf16" if routed_bf16 else "fp32", None if sdt is None else str(sdt).split(".")[-1], gated, after_fc2)
 
     verdict = _ENGINE_ADMIT.get(key)
     if verdict is False:
@@ -1792,16 +1828,20 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
             extra=routed.extra,
             combine_rows=routed.combine_rows,
             reduce=routed.reduce,
+            weight_after_fc2=after_fc2,
         )
         shared_c = None if shared is None else SharedExpertPartial(shared.partial.clone(), shared.gate, shared.finish)
         ref = _engine_reference(routed_c, shared_c, eager_fn)
         ref_bf = ref.to(torch.bfloat16)
         got = None
+        # All ranks must enter the candidate exchange together, including its barriers.
+        local_ok = _agree(local_ok, group, dev)
         if local_ok:
             try:
                 rows = _build_rows(routed.extra, T, k, routed.combine_rows)
                 my_rows, s, Tp = _engine_my_rows(rows, T, k, world, rank)
-                got = _UnifiedExchange(routed_c.rows, shared_c, my_rows, s, Tp, T, H, k, group, routed_bf16).run()
+                got = _UnifiedExchange(routed_c.rows, shared_c, my_rows, s, Tp, T, H, k, group, routed_bf16,
+                                       route_probabilities=_owner_route_probabilities(routed)).run()
             except Exception as exc:  # noqa: BLE001 -- the agreement below keeps every rank together
                 got = None
                 local_ok, why = False, f"candidate raised {exc!r}"
@@ -1851,7 +1891,8 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
         return _engine_reference(routed, shared, eager_fn)
     rows = _build_rows(routed.extra, T, k, routed.combine_rows)
     my_rows, s, Tp = _engine_my_rows(rows, T, k, world, rank)
-    got = _UnifiedExchange(rows_p, shared, my_rows, s, Tp, T, H, k, group, routed_bf16).run()
+    got = _UnifiedExchange(rows_p, shared, my_rows, s, Tp, T, H, k, group, routed_bf16,
+                           route_probabilities=_owner_route_probabilities(routed)).run()
     _ENGINE_COUNTS["served"] += 1
     n = _ENGINE_COUNTS["served"]
     if n <= 2 or n % 4096 == 0:
@@ -1865,10 +1906,38 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
     return got
 
 
+def _owner_route_probabilities(routed):
+    """Owner rows are ascending-expert order, while router slots are score order."""
+    if not routed.weight_after_fc2:
+        return None
+    routing = routed.routing
+    return routing.probs.gather(1, routing.indices.argsort(dim=1))
+
+
+def _negotiate_owner_mode(mode, group, device):
+    """Agree immutable opt-in and arithmetic mode before any rank can take a different path.
+
+    This runs once per bound combine/group, during eager warmup. Both legacy and
+    after-FC2 modes participate, including ranks with the feature disabled.
+    """
+    _ensure_canonical_pik()
+    from pik.allreduce import _capturing
+
+    if _capturing():
+        raise RuntimeError("Owner mode negotiation requires an eager warmup before CUDA graph capture")
+    local = torch.tensor(mode, dtype=torch.int32, device=device)
+    peers = torch.empty(dist.get_world_size(group) * 2, dtype=torch.int32, device=device)
+    dist.all_gather_into_tensor(peers, local, group=group)
+    if not bool((peers.view(-1, 2) == local).all().item()):
+        raise RuntimeError("Owner combine ranks disagree on opt-in or weight_after_fc2 mode")
+
+
 def engine_combine_owner(eager_fn):
     """Wrap eager combination with the engine owner path when owner_group and deferred pieces are supplied.
     Without owner wiring, run eager_fn; refuse a group without deferred pieces or deferred pieces without a group."""
     from isoexec.ops.moe.carriers import SharedExpertPartial
+
+    modes = {}
 
     def combine(routed, shared, *, owner_group=None):
         deferred = routed.layout == "permuted_partial"
@@ -1882,9 +1951,14 @@ def engine_combine_owner(eager_fn):
                 f"shared={type(shared).__name__}. nn.MoE placement wires the group, the deferred "
                 "expert rows and the deferred shared expert together; refusing rather than reducing twice or never"
             )
-        if routed.weight_after_fc2:
-            # The fused owner kernel sums unweighted rank roots. This recipe
-            # must first round the full FC2 root, then multiply each route.
+        mode = (os.environ.get("ISOEXEC_MOE_AFTER_FC2_OWNER", "0") == "1", routed.weight_after_fc2)
+        if owner_group not in modes:
+            _negotiate_owner_mode(mode, owner_group, routed.rows.device)
+            modes[owner_group] = mode
+        elif modes[owner_group] != mode:
+            raise RuntimeError("Owner combine mode changed after negotiation; rebuild the bound model")
+        if routed.weight_after_fc2 and not mode[0]:
+            # Keep the after-FC2 path opt-in.
             return _engine_reference(routed, shared, eager_fn)
         return _engine_owner_dispatch(routed, shared, owner_group, eager_fn)
 

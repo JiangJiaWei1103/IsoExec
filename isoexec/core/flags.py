@@ -903,6 +903,17 @@ FLAGS: List[Flag] = [
         "for the same reason the unpin is: pik owns the invariant reduction. Set empty to restore the full "
         "unpin.",
     ),
+    Flag(
+        "ISOEXEC_MOE_AFTER_FC2_OWNER",
+        "0",
+        ("engine",),
+        "owner combine with routing weights applied after the fixed FC2 tree",
+        DEPLOYMENT,
+        (TRAIN, ENGINE, VLLM_ENV),
+        notes="Opt-in SM90 owner composition preserving the BF16 FC2 root, BF16 routing "
+        "multiply, ascending-expert FP32 fold and final BF16 round. Unsupported shapes "
+        "retain the existing combine path; training backward is unchanged.",
+    ),
     # Parallelism topology / resharding.
     # Engine-arg policy: proven bitwise-safe, hence deployment-half.
     Flag(
@@ -1196,6 +1207,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MM_TILES",
     "ISOEXEC_MM_TILES_DECODE_BUCKET",
     "ISOEXEC_MODEL_PATH",
+    "ISOEXEC_MOE_AFTER_FC2_OWNER",
     "ISOEXEC_MOE_COMBINE_BLOCK_H",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND",
     "ISOEXEC_MOE_COMBINE_SORT",
