@@ -137,13 +137,6 @@ def _executing_master(native: Any, public: torch.Tensor) -> torch.Tensor:
     return master
 
 
-def master_view(optimizer: Any, parameter: nn.Parameter) -> tuple[torch.Tensor | None, int, bool]:
-    """Read the executing FP32 master, including native CPU-offloaded leaves."""
-    public, offset, distributed = public_master_view(optimizer, parameter)
-    return (None if public is None else _executing_master(master_owner(optimizer, parameter), public),
-            offset, distributed)
-
-
 def expected_model_image(master: torch.Tensor, parameter: nn.Parameter) -> torch.Tensor:
     if master.dtype != torch.float32 or parameter.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ShardError("Native model-copy attestation requires an FP32 master and BF16/FP16/FP32 model storage")
@@ -261,15 +254,10 @@ def native_execution_groups(modules: Sequence[Any], *, allow_bare_hosts: bool = 
     groups = []
     for module in modules:
         owner, fields, role = module, ("tp_group", "pp_group", "dp_cp_group"), "DDP"
-        if allow_bare_hosts:
-            from .v2 import V2MegatronModel
+        if allow_bare_hosts and isinstance(module, nn.Module) and getattr(module, "model_api_version", None) == 1:
+            from .host import IsoExecModel
 
-            bare = isinstance(module, V2MegatronModel)
-            if not bare and isinstance(module, nn.Module) and getattr(module, "model_api_version", None) == 1:
-                from .host import IsoExecModel
-
-                bare = isinstance(module, IsoExecModel)
-            if bare:
+            if isinstance(module, IsoExecModel):
                 owner, fields, role = module.pg_collection, ("tp", "pp", "dp_cp"), "bare host pg_collection"
         for field in fields:
             group = getattr(owner, field, None)
@@ -308,5 +296,7 @@ def require_copy_agreement(errors: list[str], *, owner_groups: Sequence[Any] = (
         raise ShardError("Native optimizer model-copy attestation failed: " + "; ".join(failures))
 
 
-__all__ = ["copy_policy_errors", "master_view", "public_master_view", "expected_model_image", "copyback_errors",
-           "native_execution_groups", "require_copy_agreement"]
+__all__ = [
+    "copy_policy_errors", "public_master_view", "expected_model_image", "copyback_errors",
+    "native_execution_groups", "require_copy_agreement",
+]

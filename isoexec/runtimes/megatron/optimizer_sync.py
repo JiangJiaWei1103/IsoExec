@@ -1,18 +1,16 @@
 """Finish pinned optimizer copies before serving or offloading a new policy."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 import importlib
 from typing import Any
 
 import torch
 
-from isoexec.runtimes.megatron.v2 import V2MegatronModel
 from isoexec.checks.weights import tensor_digest
-from isoexec.model.v2.sync_state import SyncPhase
 from isoexec.schema import ShardError
-from .optimizer_copy import copy_policy_errors, copyback_errors, native_execution_groups, require_copy_agreement
+from .optimizer_copy import copyback_errors, native_execution_groups, require_copy_agreement
 
 
 def _require_stage_agreement(errors: list[str], stages: Sequence[Any], *, owner_groups: Sequence[Any] | None = None) -> None:
@@ -21,8 +19,7 @@ def _require_stage_agreement(errors: list[str], stages: Sequence[Any], *, owner_
     if torch.distributed.is_initialized():
         groups = list(owner_groups) if owner_groups is not None else []
         for stage in (() if owner_groups is not None else stages):
-            placement = (stage.runtime.prepared.placement if isinstance(stage, V2MegatronModel)
-                         else stage.unified.placement)
+            placement = stage.unified.placement
             native = getattr(stage, "pg_collection", None)
             for field, axis in (("tp", placement.tp), ("pp", placement.pp), ("dp_cp", placement.dp)):
                 group = getattr(native, field, None) if native is not None else None
@@ -42,42 +39,9 @@ def _require_stage_agreement(errors: list[str], stages: Sequence[Any], *, owner_
             failures = sorted(set(error for report in reports for error in report))
     if failures:
         for stage in stages:
-            if isinstance(stage, V2MegatronModel) and stage.runtime.prepared.synchronization is not None:
-                stage.runtime.prepared.synchronization.fail("native execution-owner validation failed")
             if stage.parameter_sync is not None:
                 stage.parameter_sync.binding.invalidate()
         raise ShardError("Native execution-owner validation failed: " + "; ".join(failures))
-
-
-def _prepare_commits(preparations: Sequence[Callable[[], None]], stages: Sequence[Any],
-                     owner_groups: Sequence[Any]) -> None:
-    """Keep every owner blocked until all local rejection points have agreed."""
-    errors = []
-    for prepare in preparations:
-        try:
-            prepare()
-        except Exception as error:
-            errors.append(f"Native local commit preparation: {type(error).__name__}: {error}")
-    _require_stage_agreement(errors, stages, owner_groups=owner_groups)
-
-
-def _v2_stage(module: Any) -> V2MegatronModel | None:
-    seen: set[int] = set()
-    while id(module) not in seen:
-        seen.add(id(module))
-        if isinstance(module, V2MegatronModel):
-            return module
-        module = getattr(module, "module", None)
-        if module is None:
-            break
-    return None
-
-
-def _stages(modules: Sequence[Any]) -> tuple[V2MegatronModel, ...]:
-    resolved = tuple(_v2_stage(module) for module in modules)
-    if any(stage is not None for stage in resolved) and any(stage is None for stage in resolved):
-        raise RuntimeError("Optimizer completion cannot mix V1 and V2 model owners; finish each owner's update separately")
-    return tuple(dict.fromkeys(stage for stage in resolved if stage is not None))
 
 
 def _v1_tied_stages(modules: Sequence[Any]) -> tuple[Any, ...]:
@@ -95,107 +59,42 @@ def _v1_tied_stages(modules: Sequence[Any]) -> tuple[Any, ...]:
 
 
 @contextmanager
-def optimizer_update(optimizer: Any, modules: Sequence[Any]) -> Iterator[bool]:
-    """Fence the actual native step through copies, gathers and replica checks.
+def optimizer_update(optimizer: Any, modules: Sequence[Any]) -> Iterator[None]:
+    """Fence the actual native step through readiness and replica checks.
 
-    The caller quiesces execution before entering. True means V2 owns completion;
-    False preserves the legacy caller's existing post-step completion callback.
+    The caller quiesces execution before entering and runs
+    ``finish_optimizer_step`` after the step.
     """
-    stages = _stages(modules)
-    if not stages:
-        legacy = _v1_tied_stages(modules)
-        if not legacy:
-            yield False
-            return
-        owner_groups = native_execution_groups(modules)
-        try:
-            errors = []
-            for stage in legacy:
-                try:
-                    stage.parameter_sync.require_ready()
-                except Exception as exc:
-                    errors.append(f"Optimizer pre-step readiness: {type(exc).__name__}: {exc}")
-            _require_stage_agreement(errors, legacy, owner_groups=owner_groups)
-            validation_errors = []
-            for stage in legacy:
-                try:
-                    stage.parameter_sync.before_step()
-                except Exception as exc:
-                    validation_errors.append(f"Canonical optimizer pre-step validation: {type(exc).__name__}: {exc}")
-            _require_stage_agreement(validation_errors, legacy, owner_groups=owner_groups)
-            step_errors = []
-            try:
-                yield False
-            except Exception as exc:
-                step_errors.append(f"Native optimizer step: {type(exc).__name__}: {exc}")
-            _require_stage_agreement(step_errors, legacy, owner_groups=owner_groups)
-        except BaseException:
-            for stage in legacy:
-                stage.parameter_sync.binding.invalidate()
-            raise
+    legacy = _v1_tied_stages(modules)
+    if not legacy:
+        yield
         return
-    policy_errors = []
-    for module in modules:
-        stage = _v2_stage(module)
-        assert stage is not None
-        policy_errors.extend(copy_policy_errors(optimizer, stage.parameters(),
-                                              ddp_config=getattr(module, "ddp_config", None)))
     owner_groups = native_execution_groups(modules)
-    require_copy_agreement(policy_errors, owner_groups=owner_groups)
-    readiness_errors = []
-    for stage in stages:
-        try:
-            stage.require_execution_ready()
-        except Exception as exc:
-            readiness_errors.append(f"Optimizer pre-step readiness: {type(exc).__name__}: {exc}")
-    _require_stage_agreement(readiness_errors, stages, owner_groups=owner_groups)
-    validation_errors = []
-    for stage in stages:
-        if stage.parameter_sync is not None:
+    try:
+        errors = []
+        for stage in legacy:
+            try:
+                stage.parameter_sync.require_ready()
+            except Exception as exc:
+                errors.append(f"Optimizer pre-step readiness: {type(exc).__name__}: {exc}")
+        _require_stage_agreement(errors, legacy, owner_groups=owner_groups)
+        validation_errors = []
+        for stage in legacy:
             try:
                 stage.parameter_sync.before_step()
             except Exception as exc:
                 validation_errors.append(f"Canonical optimizer pre-step validation: {type(exc).__name__}: {exc}")
-    _require_stage_agreement(validation_errors, stages, owner_groups=owner_groups)
-    with ExitStack() as updates:
-        preparations = []
-        for stage in stages:
-            sync = stage.runtime.prepared.synchronization
-            if sync is None:
-                preparation = updates.enter_context(stage.runtime.storage_update())
-                preparations.append(preparation.prepare)
-            else:
-                authority = updates.enter_context(sync.local_update())
-                preparations.append(lambda sync=sync, authority=authority: sync.prepare_local_commit(authority))
+        _require_stage_agreement(validation_errors, legacy, owner_groups=owner_groups)
         step_errors = []
         try:
-            yield True
+            yield
         except Exception as exc:
             step_errors.append(f"Native optimizer step: {type(exc).__name__}: {exc}")
-        _require_stage_agreement(step_errors, stages)
-        chained = getattr(importlib.import_module("megatron.core.optimizer"), "ChainedOptimizer")
-        copy_errors = []
-        try:
-            _finish_copies(optimizer, modules, chained)
-            for module in modules:
-                # Native overlapping gather may wait for its first forward hook.
-                # Drain each native bucket without dispatching a successor twice.
-                for bucket in (*getattr(module, "bucket_groups", ()),
-                               *getattr(module, "expert_parallel_bucket_groups", ())):
-                    if bucket.ddp_config.overlap_param_gather:
-                        bucket.finish_param_sync(skip_next_bucket_dispatch=True)
-        except Exception as exc:
-            copy_errors.append(f"Native optimizer copy completion: {type(exc).__name__}: {exc}")
-        _require_stage_agreement(copy_errors, stages)
-        replica_errors = []
-        for stage in stages:
-            if stage.parameter_sync is not None:
-                try:
-                    stage.parameter_sync.after_step()
-                except Exception as exc:
-                    replica_errors.append(f"Canonical optimizer post-step validation: {type(exc).__name__}: {exc}")
-        _require_stage_agreement(replica_errors, stages, owner_groups=owner_groups)
-        _prepare_commits(preparations, stages, owner_groups)
+        _require_stage_agreement(step_errors, legacy, owner_groups=owner_groups)
+    except BaseException:
+        for stage in legacy:
+            stage.parameter_sync.binding.invalidate()
+        raise
 
 
 def finish_native_optimizer_step(modules: Sequence[Any]) -> None:
@@ -208,9 +107,7 @@ def finish_native_optimizer_step(modules: Sequence[Any]) -> None:
 
 
 def finish_optimizer_step(optimizer: Any, modules: Sequence[Any]) -> None:
-    """Preserve V1 completion; V2 must fence writes with optimizer_update()."""
-    if _stages(modules):
-        raise RuntimeError("V2 optimizer writes require optimizer_update() around the actual native step")
+    """Complete pinned optimizer copies and V1 replica checks after the step."""
     chained = getattr(importlib.import_module("megatron.core.optimizer"), "ChainedOptimizer")
     legacy = _v1_tied_stages(modules)
     try:
@@ -259,26 +156,13 @@ def _parameter_image(parameter: torch.Tensor, module: Any) -> torch.Tensor:
 def _residency_digest(modules: Sequence[Any], optimizer: Any) -> dict[str, bytes]:
     values: dict[str, bytes] = {}
     for index, module in enumerate(modules):
-        stage = _v2_stage(module)
-        if stage is None:
-            candidates = _v1_tied_stages((module,))
-            if not candidates:
-                raise ShardError("Native residency requires its actual canonical model owner")
-            for name, tensor in candidates[0].logical_model.named_parameters():
-                image = _parameter_image(tensor, module)
-                identity = f"model/{index}/{name}"
-                values[identity] = tensor_digest(image, identity)
-            continue
-        held: set[str] = set()
-        for binding in stage.runtime.prepared.bindings:
-            if binding.canonical_name in held or (binding.kind != "parameter" and not binding.synced):
-                continue
-            held.add(binding.canonical_name)
-            tensor = (stage.stage.get_parameter(binding.local_name) if binding.kind == "parameter"
-                      else stage.stage.get_buffer(binding.local_name))
+        candidates = _v1_tied_stages((module,))
+        if not candidates:
+            raise ShardError("Native residency requires its actual canonical model owner")
+        for name, tensor in candidates[0].logical_model.named_parameters():
             image = _parameter_image(tensor, module)
-            name = f"model/{index}/{binding.canonical_name}"
-            values[name] = tensor_digest(image, name)
+            identity = f"model/{index}/{name}"
+            values[identity] = tensor_digest(image, identity)
     natives = getattr(optimizer, "chained_optimizers", (optimizer,)) if optimizer is not None else ()
     for index, native in enumerate(natives):
         inner = native.optimizer
@@ -298,107 +182,10 @@ def _residency_digest(modules: Sequence[Any], optimizer: Any) -> dict[str, bytes
 @contextmanager
 def native_residency(modules: Sequence[Any], optimizer: Any, *, loading: bool,
                      move_model: bool, move_optimizer: bool) -> Iterator[None]:
-    """Fence a trusted native transfer and preserve pending gradients.
-
-    V2 relies on the native owner to preserve model and optimizer values;
-    residency does not audit their contents before and after each transfer.
-    """
-    stages = _stages(modules)
-    if not stages:
-        with _v1_native_residency(modules, optimizer, loading=loading, move_model=move_model,
-                                 move_optimizer=move_optimizer):
-            yield
-        return
-    owner_groups = native_execution_groups(modules, allow_bare_hosts=True)
-    readiness = []
-    for stage in stages:
-        try:
-            sync = stage.runtime.prepared.synchronization
-            if sync is None:
-                raise ShardError("V2 native residency requires installed owner synchronization")
-            if sync.phase is not SyncPhase.READY or sync.prepared.generation != sync.generation:
-                raise ShardError("V2 residency transfer requires a committed native storage generation")
-            if stage.parameter_sync is not None:
-                stage.parameter_sync.require_installed()
-        except Exception as exc:
-            readiness.append(f"Native residency readiness: {type(exc).__name__}: {exc}")
-    _require_stage_agreement(readiness, stages, owner_groups=owner_groups)
-    with ExitStack() as transfers:
-        authorities = []
-        preparations = []
-        for stage in stages:
-            sync = stage.runtime.prepared.synchronization
-            if sync is None:
-                raise ShardError("V2 native residency requires installed owner synchronization")
-            target = loading if move_model else sync.resident
-            authority = transfers.enter_context(sync.native_residency(resident=target))
-            authorities.append(authority)
-            preparations.append(lambda sync=sync, authority=authority: sync.prepare_local_commit(authority))
-        preparation_errors = []
-        try:
-            if not loading and move_optimizer:
-                for module in modules:
-                    stage = _v2_stage(module)
-                    assert stage is not None
-                    if stage._native_training_resident:
-                        stage._parked_native_gradients = tuple(
-                            (buffer.grad_data, buffer.grad_data.detach().to("cpu", copy=True))
-                            for buffer in _native_buffers(module) if buffer.grad_data.untyped_storage().nbytes())
-        except Exception as exc:
-            preparation_errors.append(f"Native gradient preparation: {type(exc).__name__}: {exc}")
-        _require_stage_agreement(preparation_errors, stages, owner_groups=owner_groups)
-        transfer_errors = []
-        try:
-            yield
-        except Exception as exc:
-            transfer_errors.append(f"Native residency transfer: {type(exc).__name__}: {exc}")
-        _require_stage_agreement(transfer_errors, stages, owner_groups=owner_groups)
-        errors = []
-        for stage in stages:
-            try:
-                if stage.parameter_sync is not None:
-                    stage.parameter_sync.require_installed()
-            except Exception as exc:
-                errors.append(f"Native residency binding: {type(exc).__name__}: {exc}")
-        if loading and move_optimizer:
-            try:
-                for stage in stages:
-                    for gradient, saved in getattr(stage, "_parked_native_gradients", ()):
-                        if (not gradient.untyped_storage().nbytes() or gradient.shape != saved.shape
-                                or gradient.dtype != saved.dtype):
-                            errors.append("Native onload did not restore the parked gradient buffer")
-            except Exception as exc:
-                errors.append(f"Native parked gradient metadata: {type(exc).__name__}: {exc}")
-        _require_stage_agreement(errors, stages, owner_groups=owner_groups)
-        restore_errors = []
-        if loading and move_optimizer:
-            try:
-                for stage in stages:
-                    for gradient, saved in getattr(stage, "_parked_native_gradients", ()):
-                        # Native onload already allocated this same-dtype buffer.
-                        # Copy directly from CPU; staging a second complete GPU
-                        # gradient buffer can exceed memory before backward.
-                        gradient.copy_(saved)
-            except Exception as exc:
-                restore_errors.append(f"Native gradient restore: {type(exc).__name__}: {exc}")
-        _require_stage_agreement(restore_errors, stages, owner_groups=owner_groups)
-        if move_optimizer:
-            for stage in stages:
-                stage._native_training_resident = loading
-                if loading:
-                    stage._parked_native_gradients = ()
-        refresh_errors = []
-        for stage, authority in zip(stages, authorities, strict=True):
-            sync = stage.runtime.prepared.synchronization
-            assert sync is not None
-            target = loading if move_model else sync.resident
-            if target and stage._native_training_resident and stage.parameter_sync is not None:
-                try:
-                    stage.parameter_sync.refresh_storage(authority)
-                except Exception as exc:
-                    refresh_errors.append(f"Canonical residency refresh validation: {type(exc).__name__}: {exc}")
-        _require_stage_agreement(refresh_errors, stages, owner_groups=owner_groups)
-        _prepare_commits(preparations, stages, owner_groups)
+    """Fence a native transfer and preserve pending gradients."""
+    with _v1_native_residency(modules, optimizer, loading=loading, move_model=move_model,
+                              move_optimizer=move_optimizer):
+        yield
 
 
 @contextmanager

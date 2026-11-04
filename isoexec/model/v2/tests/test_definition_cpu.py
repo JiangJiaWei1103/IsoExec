@@ -12,12 +12,37 @@ from isoexec.model.contract import ModelContract
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.graph import ExecutionGraph, LogicalLayer, PipelineError
 from isoexec.model.v2.partition import define_stage
-from isoexec.model.v2.tests.test_capture_cpu import Model as StateModel
+from isoexec.model.v2.tests.test_capture_cpu import Block, Model as StateModel
 from isoexec.model.v2.tests.test_capture_cpu import example_inputs
-from isoexec.model.v2.tests.test_partition_cpu import Model
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import replicated
+
+
+class Model(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lexicon = inn.Embedding(vocab=32, hidden=16, device="cpu")
+        self.blocks = nn.ModuleList([Block("cpu") for _ in range(4)])
+        self.register_buffer("offset", torch.full((16,), 0.02, dtype=torch.bfloat16))
+        self.finish = inn.RMSNorm(hidden=16, role="final", device="cpu")
+        self.head = inn.LMHead(vocab=31, padded_vocab=32, hidden=16,
+                                 tied_to=self.lexicon.weight, device="cpu")
+
+    def synced_buffers(self):
+        return {"offset": replicated()}
+
+    def forward(self, input_ids, seq, residual, *, factor=0.5):
+        x = self.lexicon(input_ids) + self.offset
+        carried = x + residual
+        view = carried.view_as(carried)
+        for index, block in enumerate(self.blocks):
+            x = block(x, seq)
+            if index == 0:
+                carried += x
+            if index == 2:
+                x = x + view + residual
+        return self.head(self.finish(x + self.offset) * factor, replicated_tokens=False)
 
 
 def _forward(definitions, **roots):

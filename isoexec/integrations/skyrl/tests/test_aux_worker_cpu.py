@@ -26,8 +26,6 @@ def test_native_driver_selects_scoped_policy_actor_before_setup(framework, monke
     monkeypatch.setattr(integration, "prepare_checkpoints", lambda trainer: None)
     monkeypatch.setattr(integration, "source_config", lambda *args: (object(), {}))
     monkeypatch.setattr("isoexec.integrations.skyrl.trainer_profile.v2_trainer_capture_bound", lambda cfg: 0)
-    monkeypatch.setattr("isoexec.runtimes.vllm.preinstance.preinstance_facts",
-                        lambda *args, **kwargs: type("Facts", (), {"has_gdn": False})())
     monkeypatch.setattr("skyrl.train.entrypoints.main_base.get_tokenizer", lambda *args, **kwargs: object())
     for name in ("get_train_dataset", "get_eval_dataset", "get_colocate_pg"):
         monkeypatch.setattr(BasePPOExp, name, lambda self: None)

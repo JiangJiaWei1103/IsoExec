@@ -9,12 +9,9 @@ import pytest
 import torch
 from torch.multiprocessing.spawn import spawn
 
-from isoexec.model.v2.sync_state import StageSynchronization, SyncPhase
-from isoexec.runtimes.megatron import v2
 from isoexec.runtimes.megatron.checkpoint import HostTopology
 from isoexec.runtimes.megatron.optimizer_copy import native_execution_groups
 from isoexec.runtimes.megatron.optimizer_sync import native_residency
-from isoexec.runtimes.megatron.tests.test_v2_cpu import _abi, _carrier, _run, _runtimes
 from isoexec.schema import Axis, ShardError, make_sequence_context
 
 
@@ -49,31 +46,15 @@ def _v1_host(groups, placement):
     return result, forward
 
 
-def _reference_worker(rank: int, world: int, rendezvous: str, directory: str, version: int) -> None:
+def _reference_worker(rank: int, world: int, rendezvous: str) -> None:
     torch.distributed.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=world,
                                          timeout=timedelta(seconds=10))
-    patch = pytest.MonkeyPatch()
     try:
         singleton = [torch.distributed.new_group([peer], backend='gloo') for peer in range(world)]
         groups = SimpleNamespace(tp=singleton[rank], pp=singleton[rank], dp_cp=torch.distributed.group.WORLD)
         from isoexec.runtimes.parallel import trivial_placement
         placement = replace(trivial_placement(), dp=Axis(world, rank, torch.distributed.group.WORLD))
-        sync = None
-        if version == 2:
-            _abi(patch)  # Only unavailable native model ABI leaves are CPU analogues.
-            local = Path(directory) / str(rank)
-            local.mkdir()
-            (runtime,), inputs, _checkpoint = _runtimes(local, pp=1, training=False)
-            runtime.prepared.placement = placement
-            model = v2.build_host(runtime, _carrier(1), topo=HostTopology.from_placement(placement), pg_collection=groups)
-            model.eval()
-            sync = StageSynchronization(runtime, 'bare-eval-residency', training_validator=model.require_training_resources)
-            runtime.install_synchronization(sync)
-            def forward():
-                with torch.no_grad():
-                    return _run((model,), inputs).detach().clone()
-        else:
-            model, forward = _v1_host(groups, placement)
+        model, forward = _v1_host(groups, placement)
         assert not any(hasattr(model, field) for field in ('tp_group', 'pp_group', 'dp_cp_group'))
         with pytest.raises(ShardError, match='DDP'):
             native_execution_groups((model,))  # Optimizer callers cannot treat bare eval as DDP.
@@ -83,9 +64,7 @@ def _reference_worker(rank: int, world: int, rendezvous: str, directory: str, ve
         entered = False
         with native_residency((model,), None, loading=True, move_model=True, move_optimizer=False):
             entered = True  # Valid bare reference reaches the existing native transfer body.
-            if sync is not None:
-                assert sync.phase is SyncPhase.UPDATING
-        assert entered and (sync is None or sync.phase is SyncPhase.READY)
+        assert entered
         assert torch.equal(forward(), expected) and bool(torch.isfinite(expected).all()) and bool(expected.abs().sum() > 0)
         assert all(torch.equal(parameter, before[name]) for name, parameter in model.named_parameters())
         original = groups.tp
@@ -94,7 +73,7 @@ def _reference_worker(rank: int, world: int, rendezvous: str, directory: str, ve
         with pytest.raises(ShardError, match='bare host pg_collection.*tp'):
             with native_residency((model,), None, loading=True, move_model=True, move_optimizer=False):
                 entered = True
-        assert not entered and (sync is None or sync.phase is SyncPhase.READY)
+        assert not entered
         groups.tp = original
         if world > 1:
             groups.tp = singleton[(rank + 1) % world]
@@ -104,14 +83,10 @@ def _reference_worker(rank: int, world: int, rendezvous: str, directory: str, ve
             groups.tp = original
         assert torch.equal(forward(), expected)
     finally:
-        patch.undo()
         torch.distributed.destroy_process_group()
 
 
 @pytest.mark.parametrize('world', [1, 2])
-@pytest.mark.parametrize('version', [1, 2])
-def test_bare_eval_owner_uses_native_groups_before_reference_transfer(tmp_path: Path, world: int, version: int) -> None:
-    if version == 1:
-        pytest.importorskip('isoexec.runtimes.megatron.host')
-    spawn(_reference_worker, args=(world, (tmp_path / 'reference-rendezvous').as_uri(), str(tmp_path), version),
-          nprocs=world, join=True)
+def test_bare_eval_owner_uses_native_groups_before_reference_transfer(tmp_path: Path, world: int) -> None:
+    pytest.importorskip('isoexec.runtimes.megatron.host')
+    spawn(_reference_worker, args=(world, (tmp_path / 'reference-rendezvous').as_uri()), nprocs=world, join=True)

@@ -15,9 +15,6 @@ import isoexec.nn as inn
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.tests.test_capture_cpu import Model
 from isoexec.model.v2.text import text_inputs, text_roots
-from isoexec.model.v2.rootspec import RootTensorLayout
-from isoexec.model.v2.dataflow import annotate_dataflow
-from isoexec.model.v2.values import root_source
 from isoexec.model.v2.graph import PipelineError
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
@@ -138,50 +135,3 @@ def test_singleton_shape_branch_cannot_silently_disappear(condition: str, existi
             with pytest.raises(ValueError, match="Guard failed:.*> 1"):
                 captured.program(*runtime_args)
         assert symbolic_config.backed_size_oblivious is False
-
-
-def test_native_root_layout_tracks_guarded_aliases_and_declared_mrope_token_axis():
-    model = Model()
-    model.units[0].mix = inn.Attention(hidden=16, heads=4, kv_heads=2, head_dim=4,
-                                     rope_theta=10000, mrope_section=(1, 1, 0))
-    inputs = text_inputs(model, device='cpu', profile='trainer')
-    captured = capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes,
-                       root_layouts=inputs.root_layouts)
-    annotate_dataflow(captured.program)
-    roots = {root_source(node): node for node in captured.program.graph.nodes if root_source(node) is not None}
-    positions = next(node for source, node in roots.items() if source is not None and source.path == (('attr', 'positions'),))
-    assert positions.meta['isoexec_context_token_axis'] == 1
-    layouts = dict(captured.program.meta['isoexec_root_layouts'])
-    offset_sources = [source for source in layouts if source.path == (('attr', 'cu_seqlens'),)]
-    assert offset_sources and all(layouts[source] is None for source in offset_sources)
-    aliases = [node for source, node in roots.items() if source is not None
-               and (source.root == 'input_ids' or source.path == (('attr', 'input_ids'),))]
-    assert aliases and all(node.meta['isoexec_context_token_axis'] == 0 for node in aliases)
-    assert all(not node.meta['isoexec_sequence_stream'] for node in aliases)
-    conflict = (*inputs.root_layouts, RootTensorLayout('seq', 'global', path=(('attr', 'input_ids'),)))
-    with pytest.raises(PipelineError, match='guarded Tensor alias locality/token axis'):
-        capture(model, inputs.args, inputs.kwargs, dynamic_shapes=inputs.dynamic_shapes, root_layouts=conflict)
-    # Equal static sizes cannot justify moving the native token axis. These
-    # actual shape-rule controls would pass a size-only reshape/broadcast check.
-    from isoexec.model.v2.layout_rules import functional_effect
-    from isoexec.schema import ShardError
-
-    graph = torch.fx.Graph()
-    positions = graph.placeholder('positions')
-    positions.meta.update(val=torch.empty(3, 3), isoexec_context_token_axis=1)
-    reshaped = graph.call_function(torch.ops.aten.view.default, (positions, [1, 3, 3]))
-    reshaped.meta['val'] = torch.empty(1, 3, 3)
-    with pytest.raises(ShardError, match='preceding the native token axis'):
-        functional_effect(reshaped, (positions,), ())
-    ids = graph.placeholder('ids')
-    ids.meta.update(val=torch.empty(3), isoexec_context_token_axis=0)
-    broadcast = graph.call_function(torch.ops.aten.add.Tensor, (positions, ids))
-    broadcast.meta['val'] = torch.empty(3, 3)
-    with pytest.raises(ShardError, match='pointwise broadcasting'):
-        functional_effect(broadcast, (positions, ids), ())
-    coordinates = graph.placeholder('coordinates')
-    coordinates.meta.update(val=torch.empty(3, 3, 3), isoexec_context_token_axis=1)
-    reduced = graph.call_function(torch.ops.aten.sum.dim_IntList, (coordinates, [0], False))
-    reduced.meta['val'] = torch.empty(3, 3)
-    with pytest.raises(ShardError, match='reduction moves the native token axis'):
-        functional_effect(reduced, (coordinates,), ())

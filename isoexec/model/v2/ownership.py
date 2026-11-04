@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from isoexec.nn.inspect import Inventory
-from isoexec.schema import ShardError
-from isoexec.sync.native_weight_sync import tie_owner
 
 if TYPE_CHECKING:
-    from .partition import StagePlan
+    pass
 
 
 @dataclass(frozen=True)
@@ -75,62 +71,4 @@ class PlacementEmissionPlan:
         return next((names for index, names in self.aliases_by_stage if index == stage), ())
 
 
-def canonical_tensor_ownership(inventory: Inventory) -> tuple[CanonicalTensorOwnership, ...]:
-    records = []
-    for name in sorted((*inventory.tensors, *inventory.buffers)):
-        kind: Literal["parameter", "buffer"] = "parameter" if name in inventory.tensors else "buffer"
-        tied = next((tie for tie in inventory.ties if tie.logical == name), None) if kind == "parameter" else None
-        aliases = () if tied is None else tuple(alias for alias in tied.aliases if alias != name)
-        owner = tie_owner(name, inventory.ties) if tied is not None else name
-        records.append(CanonicalTensorOwnership(name, kind, owner or name, aliases,
-                                               explicit_owner=tied is not None and tied.owner != "first"))
-    return tuple(records)
-
-
-def placement_emission_plan(
-    logical: Sequence[CanonicalTensorOwnership],
-    tensor_stages: Mapping[str, tuple[int, ...]],
-    stages: Sequence[StagePlan],
-) -> tuple[PlacementEmissionPlan, ...]:
-    """Choose physical emitters after partition, without changing logical owners."""
-    records = []
-    for tensor in logical:
-        name, kind = tensor.canonical_name, tensor.kind
-        consumers = tensor_stages.get(name, ())
-        if not consumers:
-            continue  # Checkpoint-only logical identities remain in the global inventory.
-        aliases = tuple(
-            (
-                index,
-                tuple(
-                    binding.local_name
-                    for binding in stages[index].tensors
-                    if binding.canonical_name == name and binding.kind == kind
-                ),
-            )
-            for index in consumers
-        )
-        if any(not names for _, names in aliases):
-            raise ValueError(f"{name}: canonical tensor has a consumer without a local binding")
-        candidates = tuple(index for index, names in aliases if tensor.logical_owner in names)
-        if tensor.explicit_owner and len(candidates) != 1:
-            raise ShardError(
-                f"{name}: explicit TieDecl.owner {tensor.logical_owner!r} must be held by exactly one consumer "
-                f"stage; matched stages={candidates}, consumer stages={consumers}, local aliases={aliases}. "
-                "Declare an owner FQN held by exactly one stage, or use owner='first' for inferred alias emission"
-            )
-        if tensor.explicit_owner or (tensor.aliases and len(candidates) == 1):
-            emitter, local, policy = candidates[0], tensor.logical_owner, "declared_tie"
-        else:
-            emitter, names = aliases[0]
-            local, policy = names[0], "first_consumer"
-        records.append(PlacementEmissionPlan(tensor, consumers, emitter, local, policy, aliases))
-    return tuple(records)
-
-
-__all__ = [
-    "CanonicalTensorOwnership",
-    "PlacementEmissionPlan",
-    "canonical_tensor_ownership",
-    "placement_emission_plan",
-]
+__all__ = ["CanonicalTensorOwnership", "PlacementEmissionPlan"]

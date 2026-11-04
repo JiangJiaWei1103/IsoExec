@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from itertools import chain
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 from torch import nn
@@ -14,10 +14,6 @@ from isoexec.model.v2.ownership import PlacementEmissionPlan
 from isoexec.runtimes.parallel import LocalSpec
 from isoexec.schema import Placement, ShardError, torch_dtype
 from .optimizer_binding import NativeOptimizerBinding, OptimizerOptions, same_model_image
-
-if TYPE_CHECKING:
-    from isoexec.model.v2.runtime import RuntimeStage
-    from isoexec.model.v2.sync_state import UpdateAuthority
 
 
 def _gather(value: Any, group: Any) -> tuple[Any, ...]:
@@ -42,7 +38,6 @@ class ParameterOwners:
 class ParameterSync:
     """Canonical replica agreement independent of optimizer representation."""
 
-    runtime: RuntimeStage | None
     binding: NativeOptimizerBinding
     group: Any
     records: tuple[PlacementEmissionPlan, ...]
@@ -57,28 +52,10 @@ class ParameterSync:
         return self._owners
 
     @classmethod
-    def prepare(cls, runtime: RuntimeStage, binding: NativeOptimizerBinding) -> ParameterSync:
-        records = tuple(
-            record
-            for record in runtime.plan.emission_plans
-            if record.kind == "parameter" and len(record.consumer_stages) > 1
-        )
-        def validate_authority(authority: Any) -> None:
-            sync = runtime.prepared.synchronization
-            if sync is None:
-                raise ShardError("Native storage refresh requires owner synchronization authority")
-            sync.require_authority(authority)
-        owners = ParameterOwners(runtime.module, runtime.prepared.placement, runtime.plan.index, records,
-                                 runtime.prepared.preparation.sharding.plan(runtime.prepared.placement), validate_authority)
-        result = cls.from_owners(owners, binding)
-        result.runtime = runtime
-        return result
-
-    @classmethod
     def from_owners(cls, owners: ParameterOwners, binding: NativeOptimizerBinding) -> ParameterSync:
         records, group = owners.records, binding.pipeline_group
         axis = owners.placement.pp
-        result = cls(None, binding, group, records, owners.specs)
+        result = cls(binding, group, records, owners.specs)
         result._owners = owners
         def validate_group() -> None:
             if (not records or not torch.distributed.is_initialized() or group is None
@@ -270,15 +247,13 @@ class ParameterSync:
 
     def _invalidate(self, reason: str) -> None:
         self.binding.invalidate()
-        if self.runtime is not None and self.runtime.prepared.synchronization is not None:
-            self.runtime.prepared.synchronization.fail(reason)
 
     def before_step(self) -> None:
         self._require_peer_state(self.require_ready, self._admission)
         self._require_peer_state(lambda: self.binding.validate_query_order(self._held()))
         self._require_peer_state(self._validate_optimizer)
 
-    def refresh_storage(self, authority: UpdateAuthority) -> None:
+    def refresh_storage(self, authority: Any) -> None:
         self.refresh_values(authority)
         self._require_peer_state(lambda: self.binding.refresh_storage(self._held()))
         self._require_peer_state(self.require_ready)

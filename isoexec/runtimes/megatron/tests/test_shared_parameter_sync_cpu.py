@@ -18,7 +18,7 @@ from torch.multiprocessing.spawn import spawn
 
 from collections.abc import Callable, Mapping, Sequence
 from isoexec.model.v2.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
-from isoexec.runtimes.megatron.shared_parameter_sync import ParameterSync
+from isoexec.runtimes.megatron.shared_parameter_sync import install_parameter_sync
 from isoexec.runtimes.megatron.optimizer_copy import copyback_errors, require_copy_agreement
 from isoexec.runtimes.parallel import PlanFacts, trivial_placement
 from isoexec.schema import Axis, LogicalTensor, ShardError, replicated
@@ -26,7 +26,7 @@ from isoexec.sync.optimizer_binding import MasterImage, NamedParameters, Optimiz
 from isoexec.sync.parameter_sync import ParameterOwners, ParameterSync as CanonicalParameterSync
 
 
-def test_actual_shared_native_factory_installs_one_canonical_finalizer_for_v1_and_v2(
+def test_actual_shared_native_factory_installs_one_canonical_finalizer_for_v1(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest,
 ) -> None:
     """Normal native imports, controlled CPU constructors; no native DDP/optimizer execution.
@@ -37,7 +37,6 @@ def test_actual_shared_native_factory_installs_one_canonical_finalizer_for_v1_an
     distributed = pytest.importorskip("megatron.core.distributed")
     optimizer_module = pytest.importorskip("megatron.core.optimizer")
     host = pytest.importorskip("isoexec.runtimes.megatron.host")
-    from isoexec.runtimes.megatron import v2
     from isoexec.runtimes.megatron.checkpoint import HostTopology
     from isoexec.runtimes.megatron.native_optimizer import MegatronOptimizerBinding
 
@@ -56,7 +55,7 @@ def test_actual_shared_native_factory_installs_one_canonical_finalizer_for_v1_an
             self.topo = HostTopology(tp_size=2, pp_size=2, dp_size=2, sp=True)
             native = MegatronOptimizerBinding(torch.distributed.group.WORLD,
                                               validation_groups=(torch.distributed.group.WORLD,))
-            self.parameter_sync = CanonicalParameterSync(None, native, native.pipeline_group, (), {})
+            self.parameter_sync = CanonicalParameterSync(native, native.pipeline_group, (), {})
 
     def cpu_ddp(config: Any, ddp_config: Any, model: Any, **_kwargs: Any) -> Any:
         group = torch.distributed.group.WORLD
@@ -67,7 +66,7 @@ def test_actual_shared_native_factory_installs_one_canonical_finalizer_for_v1_an
     monkeypatch.setattr(distributed, "DistributedDataParallel", cpu_ddp)
     monkeypatch.setattr(optimizer_module, "get_megatron_optimizer",
                         lambda *_args, **_kwargs: SimpleNamespace(scale_loss=lambda loss: loss))
-    for version in (1, 2):
+    for version in (1,):
         model = Model(version)
         calls: list[str] = []
         gradient = torch.tensor([1., 2.])
@@ -91,17 +90,11 @@ def test_actual_shared_native_factory_installs_one_canonical_finalizer_for_v1_an
         monkeypatch.setattr(model.parameter_sync.binding, "admission_errors", lambda _parameters: ())
         monkeypatch.setattr(model.parameter_sync.binding, "validate_query_order", lambda _parameters: None)
         # The real common factory owns storage admission and the callback for
-        # both API versions. No fake RuntimeStage or model dataflow is used.
+        # the V1 API. No fake RuntimeStage or model dataflow is used.
         factory: Any = host.wrap_ddp_and_optimizer
         ddp, optimizer = factory(model)
         assert calls == ["native_storage_admit"]
         callback = model.config.finalize_model_grads_func
-        if version == 2:
-            # Compatibility installer may attach/admit; it must not wrap the
-            # common factory's callback again (the original numerical defect).
-            install: Any = v2.install_parameter_sync
-            install(model, ddp, optimizer)
-            assert model.config.finalize_model_grads_func is callback
         callback(())
         assert calls.count("native_DP_SP") == calls.count("canonical_PP_SUM") == 1
         assert torch.equal(gradient, torch.tensor([2., 4.]))
@@ -179,19 +172,15 @@ class _TensorOptimizerBinding:
         return callback(chunks, num_tokens, **kwargs)
 
 
-def _alternate_binding(rank: int, runtime: Any) -> None:
+def _alternate_binding(rank: int, owners: ParameterOwners) -> None:
     model = nn.Module()
     if rank != 1:
         model.register_parameter("shared", nn.Parameter(torch.tensor([1., 2.], dtype=torch.bfloat16)))
-    runtime = SimpleNamespace(plan=runtime.plan, prepared=runtime.prepared, module=model)
     parameters = tuple(model.named_parameters())
-    native = _TensorOptimizerBinding(runtime.prepared.placement.pp.group, parameters, rank)
+    native = _TensorOptimizerBinding(owners.placement.pp.group, parameters, rank)
     def unavailable_authority(authority: Any) -> None:
         raise ShardError("This binding-only fixture owns no native residency transfer")
-    context = ParameterOwners(model, runtime.prepared.placement, rank,
-                              tuple(runtime.plan.emission_plans),
-                              runtime.prepared.preparation.sharding.plan(runtime.prepared.placement),
-                              unavailable_authority)
+    context = ParameterOwners(model, owners.placement, rank, owners.records, owners.specs, unavailable_authority)
     binding = CanonicalParameterSync.from_owners(context, native)
     binding.mark_optimizer_replicas()
     binding.admit()
@@ -245,13 +234,17 @@ def _worker(rank: int, rendezvous: str) -> None:
         record = PlacementEmissionPlan(CanonicalTensorOwnership("shared", "parameter", "shared"),
                                        (0, 2), 0, "shared", "first_consumer",
                                        ((0, ("shared",)), (2, ("shared",))))
-        plan = SimpleNamespace(index=rank, emission_plans=(record,))
         facts = PlanFacts({"shared": LogicalTensor("shared", (2,), "bf16", replicated())}, {}, {})
-        runtime: Any = SimpleNamespace(plan=plan, module=model,
-                                       prepared=SimpleNamespace(placement=placement,
-                                                                synchronization=None,
-                                                                preparation=SimpleNamespace(sharding=facts)))
-        binding = ParameterSync.prepare(runtime)
+        from isoexec.runtimes.megatron.native_optimizer import MegatronOptimizerBinding, validation_resources
+
+        def refuse_refresh(_authority: Any) -> None:
+            raise ShardError("Native storage refresh requires owner synchronization authority")
+
+        # The owners V1 hosts prepare: this stage's canonical records and every logical tensor's spec.
+        owners = ParameterOwners(model, placement, rank, (record,), facts.plan(placement), refuse_refresh)
+        validation, queries = validation_resources(placement)
+        binding = CanonicalParameterSync.from_owners(owners, MegatronOptimizerBinding(
+            placement.pp.group, validation_groups=validation, query_groups=queries))
         with pytest.raises(ShardError, match="installed native"):
             binding.require_ready()
         binding.mark_optimizer_replicas()
@@ -285,7 +278,7 @@ def _worker(rank: int, rendezvous: str) -> None:
                               force_all_reduce=False,
                               param_to_bucket_group={} if parameter is None else {parameter: bucket},
                               tp_group=groups[rank], pp_group=pp, dp_cp_group=groups[rank])
-        binding.install(model, ddp, optimizer)
+        install_parameter_sync(binding, model, ddp, optimizer)
         assert ddp.force_all_reduce is True
         assert parameter is None or getattr(parameter, "shared") == (rank != 0)
         calls = []
@@ -376,7 +369,7 @@ def _worker(rank: int, rendezvous: str) -> None:
             with pytest.raises(ShardError, match="gradient buffer ownership changed"):
                 binding.require_ready()
             setattr(parameter, "main_grad", gradient)
-        _alternate_binding(rank, runtime)
+        _alternate_binding(rank, owners)
         # A BF16-only comparison would hide this optimizer-master divergence.
         if rank == 2:
             assert master is not None

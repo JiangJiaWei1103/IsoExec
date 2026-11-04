@@ -12,7 +12,7 @@ from torch.multiprocessing.spawn import spawn
 
 from isoexec.runtimes.megatron.native_optimizer import MegatronOptimizerBinding
 from isoexec.runtimes.megatron.optimizer_copy import (
-    copy_policy_errors, copyback_errors, full_master_image, master_view, public_master_view,
+    copy_policy_errors, copyback_errors, full_master_image, public_master_view,
 )
 from isoexec.schema import ShardError
 from isoexec.sync.optimizer_binding import same_model_image
@@ -97,8 +97,7 @@ def test_actual_hybrid_optimizer_attests_executing_cpu_master_and_public_metadat
     setattr(public, "shared", True)  # CPU cloning does not retain this native metadata.
     assert not hasattr(leaf, "shared")
     assert public_master_view(native, parameter) == (public, 0, False)
-    actual, offset, distributed = master_view(native, parameter)
-    assert actual is leaf and offset == 0 and not distributed
+    assert torch.equal(full_master_image(native, parameter), leaf.reshape(parameter.shape))
     assert torch.equal(binding.master_image(parameter, initial=True).value, leaf)
     assert copyback_errors(native, (("weight", parameter),)) == []
 
@@ -106,6 +105,8 @@ def test_actual_hybrid_optimizer_attests_executing_cpu_master_and_public_metadat
     cpu_optimizer.step()  # Real CPU optimizer update; deliberately omit both publication copies.
     hybrid._sync_sub_optimizers_state_to_hdo()
     assert not torch.equal(leaf, public) and torch.equal(parameter.float(), public)
+    # The attested master is the executing CPU leaf, not the stale public copy.
+    assert torch.equal(full_master_image(native, parameter), leaf.reshape(parameter.shape))
     assert "master was not copied back" in copyback_errors(native, (("weight", parameter),))[0]
     with torch.no_grad():
         public.copy_(leaf)
@@ -120,22 +121,23 @@ def test_actual_hybrid_optimizer_attests_executing_cpu_master_and_public_metadat
     for invalid in ({}, {public: leaf.to(torch.bfloat16)}, {public: leaf[:1]}):
         hybrid.param_to_inner_param = invalid
         with pytest.raises(ShardError, match="mapping|shape/dtype/storage"):
-            master_view(native, parameter)
+            full_master_image(native, parameter)
     hybrid.param_to_inner_param = forward
     hybrid.inner_param_to_orig_param = {}
     with pytest.raises(ShardError, match="inverse mapping"):
-        master_view(native, parameter)
+        full_master_image(native, parameter)
     if precision_aware:
         assert copy_policy_errors(native, [parameter])
     hybrid.inner_param_to_orig_param = inverse
     hybrid.cpu_copys_map_gpu_param = {}
     with pytest.raises(ShardError, match="CPU copy owner"):
-        master_view(native, parameter)
+        full_master_image(native, parameter)
     hybrid.cpu_copys_map_gpu_param = {leaf: public}
     hybrid.cpu_optimizers = []
     with pytest.raises(ShardError, match="exactly one suboptimizer"):
-        master_view(native, parameter)
+        full_master_image(native, parameter)
     hybrid.cpu_optimizers = [cpu_optimizer]
-    assert master_view(native, parameter)[0] is leaf and not torch.cuda.is_initialized()
+    assert torch.equal(full_master_image(native, parameter), leaf.reshape(parameter.shape))
+    assert not torch.cuda.is_initialized()
     native.config.stochastic_rounding = True
     assert copy_policy_errors(native, [parameter])

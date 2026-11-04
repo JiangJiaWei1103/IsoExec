@@ -9,51 +9,21 @@ import torch.distributed as dist
 
 from isoexec.integrations.skyrl.aux_batch import VALID_ROWS, annotate_microbatches
 from isoexec.model.v2.loss import AuxiliaryLoss
-from isoexec.model.v2.source import ModelSource
 from isoexec.nn import MoE
 from isoexec.nn.inspect import executed_modules
 from isoexec.runtimes.megatron.model import MegatronModel
-from isoexec.runtimes.megatron.v2 import V2MegatronModel
 from isoexec.schema import Placement
 
 
-def bind(stage: Any, source: ModelSource, raw_config: Mapping[str, Any],
-         megatron_config: Any) -> AuxiliaryLoss | None:
-    """Select one objective after validate_model_options has checked the settings."""
+def bind(stage: Any, megatron_config: Any) -> AuxiliaryLoss | None:
+    """Select Megatron aux_loss after validate_model_options has checked the settings."""
     coefficient = (float(megatron_config.moe_aux_loss_coeff)
                    if megatron_config.moe_router_load_balancing_type == "aux_loss" else 0.0)
-    if isinstance(stage, MegatronModel):
-        return _bind_native(stage, coefficient) if coefficient else None
-    if not isinstance(stage, V2MegatronModel):
-        if coefficient:
-            raise ValueError("Megatron auxiliary loss requires an authored V2 model")
-        return None
-    prepared = stage.runtime.prepared
-    metadata, placement = prepared.preparation.metadata, prepared.placement
-    aux_outputs = tuple(name for name, _ in stage.runtime.plan.aux_outputs)
-    helper = source.build_aux_loss(raw_config, metadata=metadata, placement=placement, aux_outputs=aux_outputs)
-    if helper is not None and coefficient:
-        raise ValueError("Select either an authored auxiliary loss or Megatron aux_loss, not both")
-    if helper is None and not coefficient:
-        return None
-    if placement.cp.size != 1:
-        raise ValueError("SkyRL V2 auxiliary loss currently requires CP=1; MoE CP is not implemented")
-    if getattr(stage.config, "num_moe_experts", None) is None or getattr(stage.config, "calculate_per_token_loss", False):
-        raise ValueError("Native aux backward requires a MoE carrier with calculate_per_token_loss=False")
     if not coefficient:
-        return helper
-
-    mixtures = {path: facts for path, facts in metadata.component_facts.items() if facts.get("kind") == "moe"}
-    if not mixtures or any(facts.get("routing") not in ("softmax", "softmax_renorm")
-                           for facts in mixtures.values()):
-        raise ValueError("Megatron auxiliary loss requires declared full softmax router probabilities")
-    layers = tuple((f"{path}.router.scores_full", int(facts["num_experts"]), int(facts["top_k"]))
-                   for path, facts in mixtures.items() if path in stage.runtime.plan.module_paths)
-    if not {name for name, _, _ in layers} <= set(aux_outputs):
-        raise ValueError("Megatron auxiliary loss needs explicit scores_full outputs for every local MoE layer")
-    stage.config.moe_aux_loss_coeff = coefficient
-    stage.config.moe_router_load_balancing_type = "aux_loss"
-    return _native_aux_loss(layers, placement, coefficient)
+        return None
+    if not isinstance(stage, MegatronModel):
+        raise ValueError("Megatron auxiliary loss requires a native MegatronModel stage")
+    return _bind_native(stage, coefficient)
 
 
 def _bind_native(stage: MegatronModel, coefficient: float) -> AuxiliaryLoss:
@@ -73,16 +43,6 @@ def _bind_native(stage: MegatronModel, coefficient: float) -> AuxiliaryLoss:
     stage.config.moe_aux_loss_coeff = coefficient
     stage.config.moe_router_load_balancing_type = "aux_loss"
     return _native_aux_loss(layers, cast(Placement, stage.placement), coefficient)
-
-
-def _stage_placement(stage: V2MegatronModel | MegatronModel) -> Placement:
-    return cast(Placement, stage.placement) if isinstance(stage, MegatronModel) else stage.runtime.prepared.placement
-
-
-def _stage_aux_outputs(stage: V2MegatronModel | MegatronModel) -> tuple[str, ...]:
-    if isinstance(stage, MegatronModel):
-        return stage.aux_outputs
-    return tuple(name for name, _ in stage.runtime.plan.aux_outputs)
 
 
 def _native_aux_loss(layers: Sequence[tuple[str, int, int]], placement: Placement,
@@ -132,7 +92,7 @@ def _native_aux_loss(layers: Sequence[tuple[str, int, int]], placement: Placemen
 
 
 @contextmanager
-def microbatch_aux_loss(stage: V2MegatronModel | MegatronModel, helper: AuxiliaryLoss,
+def microbatch_aux_loss(stage: MegatronModel, helper: AuxiliaryLoss,
                         micro_batches: Sequence[dict[str, Any]]) -> Iterator[list[dict[str, float]]]:
     """Pair a stage's forwards with their original, unpacked microbatch metadata."""
     from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
@@ -149,7 +109,7 @@ def microbatch_aux_loss(stage: V2MegatronModel | MegatronModel, helper: Auxiliar
         nonlocal index
         batch = micro_batches[index]
         index += 1
-        if not _stage_aux_outputs(stage):
+        if not stage.aux_outputs:
             reports.append({})
             return output
         # SkyRL copies its batch before packing; derived fields on that copy
@@ -172,7 +132,7 @@ def microbatch_aux_loss(stage: V2MegatronModel | MegatronModel, helper: Auxiliar
             if row_validity.numel() != boundaries.numel() - 1:
                 raise ValueError("Aux row validity does not match the packed sequence boundaries")
             mask *= row_validity.repeat_interleave(boundaries[1:] - boundaries[:-1]).to(mask.dtype)
-        placement = _stage_placement(stage)
+        placement = cast(Placement, stage.placement)
         if placement.sp:
             if mask.numel() % placement.tp.size:
                 raise ValueError("Aux packed token count must divide over the SP group")
@@ -242,7 +202,7 @@ def build_wrapper(*, config: Any, isoexec_model: object, actor_module: Any, mode
     if training:
         selected = model_folder.source_config(isoexec_model, config, model_path)
         if selected is not None:
-            helper = bind(stage, *selected, megatron_config)
+            helper = bind(stage, megatron_config)
         elif (megatron_config.moe_router_load_balancing_type == "aux_loss"
               and megatron_config.moe_aux_loss_coeff > 0):
             raise ValueError("Megatron auxiliary loss requires an authored V2 model")
@@ -263,7 +223,7 @@ def build_wrapper(*, config: Any, isoexec_model: object, actor_module: Any, mode
                 reports = super().forward_backward_mini_batch(
                     micro_batches, seq_len, micro_batch_size, temperature, loss_fn,
                     loss_fn_config, forward_only, return_per_token_outputs)
-            metrics = _merge_metrics(_stage_placement(stage), auxiliary_metrics,
+            metrics = _merge_metrics(cast(Placement, stage.placement), auxiliary_metrics,
                                      micro_batches[0]["num_real_microbatches"])
             for report, values in zip(reports, metrics, strict=True):
                 report.update(values)

@@ -281,9 +281,6 @@ def register_plugin() -> None:
         return
     # Defer compatibility imports until worker device setup; plugin import must not initialize CUDA.
     _register_model_to_vllm()
-    from isoexec.runtimes.vllm.v2 import register_v2_classes
-
-    register_v2_classes()
     register_native_model_class()
     # The `isoexec` load format: `get_model_loader` resolves it worker-side, so the registration has
     # to exist in the worker, not only where the kwargs were built.

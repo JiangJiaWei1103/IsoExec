@@ -77,9 +77,8 @@ def _build_loader_cls() -> type:
             the load format costs no wrapper import.
             """
             from .wrapper import UnifiedModelVLLMWrapper
-            from .v2 import V2VLLMWrapper
 
-            if not isinstance(model, (UnifiedModelVLLMWrapper, V2VLLMWrapper)):
+            if not isinstance(model, UnifiedModelVLLMWrapper):
                 raise RuntimeError(
                     f"[isoexec-vllm] load_format={LOAD_FORMAT!r} selected the IsoExec loader, which loads "
                     f"nothing because the unified-model wrapper loads itself in __init__ -- but "

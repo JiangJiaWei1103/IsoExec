@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Callable, cast
 
 import pytest
 import torch
 from torch import nn
 
-import isoexec.nn as inn
-from isoexec.model.v2.tests.test_prepare_cpu import _fixture, _materialize, _run
 from isoexec.ops.mm import packed_proj as projections
 from isoexec.ops.moe.moe_sm90 import packed_experts as experts
 from isoexec.ops.moe.moe_sm90 import param_storage
-from isoexec.schema import ShardError
 
 
 class _Projection(nn.Module):
@@ -162,54 +158,3 @@ def test_refresh_repairs_only_owned_sites_and_preserves_foreign_fallback(monkeyp
         for owner in (a, b, c):
             projections.release_to_storage_owner(owner)
             experts.release_to_storage_owner(owner)
-
-
-def test_prepared_load_refreshes_owned_packing_and_fails_closed(tmp_path: Path) -> None:
-    """The production load entrypoint must call owner-scoped refresh, including failure."""
-    mixer = inn.Attention(hidden=16, heads=4, kv_heads=2, head_dim=4, rope_theta=10000)
-    _, preparation, stages, checkpoint, tensors = _fixture(tmp_path, ((0, 2),), mixer=mixer)
-    (prepared,) = _materialize(stages, preparation, checkpoint)
-    expected = _run((prepared,)).detach()
-    site = prepared.module.get_submodule("units.0.mix")
-    assert isinstance(site, inn.Attention)
-    operand = site.packed_proj
-    assert operand is not None
-    b = _Projection()
-    b.ns = "units.0.mix"
-    assert projections.attach(b) == 1
-    try:
-        buffer = operand()
-        b_buffer = b.operand()
-        assert buffer is not None and b_buffer is not None
-        pointer = buffer.data_ptr()
-        epoch = param_storage.SYNC_EPOCH
-        b_bucket = torch.full((4, 3), 9.0)
-        b.q.data = b_bucket[:2]
-        assert b.operand() is None
-        b_pointer = b.q.data_ptr()
-        attempts = projections.stats()["repacks"]
-
-        site.q = nn.Parameter(torch.zeros_like(site.q))
-        prepared.load(checkpoint)
-        refreshed = operand()
-        assert refreshed is not None and refreshed.data_ptr() == pointer
-        assert torch.equal(refreshed[:16], tensors["units.0.mix.q"])
-        assert torch.equal(_run((prepared,)), expected)
-        assert prepared.receipt is not None
-        prepared.require_storage_snapshot(prepared.storage_snapshot())
-        assert param_storage.SYNC_EPOCH == epoch
-        assert b.operand() is None and b.q.data_ptr() == b_pointer
-        assert projections.stats()["repacks"] == attempts
-
-        own_bucket = torch.zeros((32, 16), dtype=site.q.dtype)
-        site.q.data = own_bucket[:16]
-        with pytest.raises(RuntimeError, match="refresh refused.*qkv_packed"):
-            prepared.load(checkpoint)
-        assert prepared.receipt is None and param_storage.SYNC_EPOCH == epoch
-        with pytest.raises(ShardError, match="not executable"):
-            _run((prepared,))
-        with pytest.raises(ShardError, match="not ready"):
-            prepared.storage_snapshot()
-    finally:
-        projections.release_to_storage_owner(prepared.module)
-        projections.release_to_storage_owner(b)

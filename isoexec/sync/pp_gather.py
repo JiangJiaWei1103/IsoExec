@@ -134,11 +134,8 @@ def pipeline_gathered_weights(
     import torch.distributed as dist
 
     from .. import api
-    from ..runtimes.host_protocol import canonical_weight_host
 
-    canonical = canonical_weight_host(model)
-    transfer = None if canonical is None else canonical.canonical_weight_transfer
-    placement = getattr(model, "placement", None) if transfer is None else transfer.placement
+    placement = getattr(model, "placement", None)
     if placement is None:
         raise ShardError("pipeline_gathered_weights needs a model that went through shard()")
     pp = placement.pp
@@ -155,15 +152,13 @@ def pipeline_gathered_weights(
     source_dst = dst
     dst_plan: Mapping[str, LocalSpec] = {}
     if recut:
-        dst_plan = (destination_plan(model, placement_spec_of(dst), dst_rank=dst.tp.rank, dst_ep_rank=dst.ep.rank)
-                    if transfer is None else transfer.destination_specs(dst))
+        dst_plan = destination_plan(model, placement_spec_of(dst), dst_rank=dst.tp.rank, dst_ep_rank=dst.ep.rank)
         source_dst = api.destination(replace(placement_spec_of(dst), tp=1, ep=1, dp=1, etp=1))
     else:
         agreed_destination(identities)
-    metadata = (api.weights_metadata(model, dst=source_dst) if transfer is None
-                else transfer.weight_metadata(dst=source_dst, synced_buffers=synced_buffers))
+    metadata = api.weights_metadata(model, dst=source_dst)
     local = [(name, dtype, list(shape)) for name, dtype, shape in metadata]
-    if synced_buffers is not None and transfer is None:
+    if synced_buffers is not None:
         wanted = set(synced_buffers)
         held = {n for n, _ in model.named_buffers()}
         local = [m for m in local if m[0] not in held or m[0] in wanted]

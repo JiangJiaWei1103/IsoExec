@@ -9,18 +9,13 @@ from isoexec.nn import LMHead
 
 
 def _find_isoexec_stage(actor_module):
-    from isoexec.runtimes.megatron.v2 import V2MegatronModel
-
     chunks = actor_module if isinstance(actor_module, (list, tuple)) else [actor_module]
-    # V2 detection is native-import-free; V1 retains its original native class.
     candidates = []
     for chunk in chunks:
         inner = chunk
         seen = set()
         while id(inner) not in seen:
             seen.add(id(inner))
-            if isinstance(inner, V2MegatronModel):
-                return inner
             candidates.append(inner)
             if hasattr(inner, "module"):
                 inner = inner.module

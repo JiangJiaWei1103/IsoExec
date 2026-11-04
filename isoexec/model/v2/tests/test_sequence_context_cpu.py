@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, cast
 
-import pytest
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
@@ -13,11 +12,8 @@ from torch.utils.checkpoint import checkpoint
 import isoexec.nn as inn
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.graph import ExecutionGraph
-from isoexec.model.v2.partition import StageModule, partition
-from isoexec.model.v2.tests.partition_helpers import compose_stages
 from isoexec.model.v2.tests.test_output_contract_cpu import _equal
 from isoexec.model.v2.text import text_inputs, text_roots
-from isoexec.model.v2.values import ValueSource
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement
 from isoexec.schema import SequenceContext, make_sequence_context
@@ -54,28 +50,6 @@ class _ImplicitModel(_Model):
         for layer in self.layers:
             hidden = hidden + layer(hidden)
         return self.head(hidden)
-
-
-class _ExplicitAuxModel(_Model):
-    def forward(self, input_ids: torch.Tensor, seq: SequenceContext):
-        hidden = self.embed(input_ids)
-        aux = {}
-        for index, layer in enumerate(self.layers):
-            value, scores = layer(hidden, seq, return_aux=True)
-            hidden = hidden + value
-            aux[f"layers.{index}.router.scores_full"] = scores
-        return self.head(hidden), aux
-
-
-class _ImplicitAuxModel(_Model):
-    def forward(self, input_ids: torch.Tensor):
-        hidden = self.embed(input_ids)
-        aux = {}
-        for index, layer in enumerate(self.layers):
-            value, scores = layer(hidden, return_aux=True)
-            hidden = hidden + value
-            aux[f"layers.{index}.router.scores_full"] = scores
-        return self.head(hidden), aux
 
 
 def _capture_pair(explicit: _Model, implicit: _Model) -> tuple[ExecutionGraph, ExecutionGraph]:
@@ -155,37 +129,6 @@ def _equal_result(actual: _Result, expected: _Result) -> None:
         _equal(actual[1][name], expected[1][name])
 
 
-def _sequence_dependencies(captured: ExecutionGraph, stages: tuple[StageModule, ...]) -> None:
-    seq = next(node for node in captured.program.graph.nodes if node.op == "placeholder" and node.name == "seq")
-    calls = [node for node in captured.program.graph.nodes
-             if node.op == "call_module" and node.target in ("layers.0", "layers.1")]
-    assert len(calls) == 2
-    assert all(seq in node.all_input_nodes for node in calls)
-    assert all(any(value.name == "seq" and value.source == "root" for value in stage.plan.inputs)
-               for stage in stages)
-    layouts = dict(captured.program.meta["isoexec_root_layouts"])
-    assert layouts[ValueSource("input_ids")] == 0
-    assert layouts[ValueSource("seq", (("attr", "input_ids"),))] == 0
-    assert layouts[ValueSource("seq", (("attr", "positions"),))] == 0
-    assert layouts[ValueSource("seq", (("attr", "cu_seqlens"),))] is None
-    assert layouts[ValueSource("seq", (("attr", "cu_seqlens_cpu"),))] is None
-
-
-def test_implicit_sequence_preserves_attention_gdn_gradients_pipeline_and_root_layouts() -> None:
-    explicit, implicit = _ExplicitModel(), _ImplicitModel()
-    before, after = _capture_pair(explicit, implicit)
-    stages = partition(after, ((0, 1), (1, 2)))
-    _sequence_dependencies(after, stages)
-    assert set(after.state_nodes) == {"layers.0", "layers.1"}
-    composed = compose_stages(after, stages)
-    _place(explicit, implicit)
-    expected = _run(explicit, explicit)
-    assert not torch.equal(expected[0][0][0], expected[0][1][0])
-    _equal_result(_run(explicit, before.program), expected)
-    _equal_result(_run(implicit, after.program), expected)
-    _equal_result(_run(implicit, composed), expected)
-
-
 def test_implicit_sequence_recompute_uses_each_forward_batch() -> None:
     explicit, implicit = _ExplicitModel(), _ImplicitModel()
     _, after = _capture_pair(explicit, implicit)
@@ -205,25 +148,3 @@ def test_implicit_sequence_recompute_uses_each_forward_batch() -> None:
     # Preserve the checkpoint schedule in the independent explicit-input oracle.
     expected = _run(explicit, recompute(explicit))
     _equal_result(_run(implicit, recompute(after.program)), expected)
-
-
-@pytest.mark.parametrize("aux_only", [False, True])
-def test_implicit_sequence_preserves_moe_explicit_aux_outputs_and_gradients(aux_only: bool) -> None:
-    explicit, implicit = _ExplicitAuxModel(moe=True), _ImplicitAuxModel(moe=True)
-    before, after = _capture_pair(explicit, implicit)
-    stages = partition(after, ((0, 1), (1, 2)))
-    _sequence_dependencies(after, stages)
-    calls = [node for node in after.program.graph.nodes
-             if node.op == "call_module" and node.target in ("layers.0", "layers.1")]
-    assert all(node.kwargs == {"return_aux": True} and len(node.args) == 2
-               and isinstance(node.args[1], torch.fx.Node) and node.args[1].target == "seq" for node in calls)
-    assert [tuple(name for name, _ in stage.plan.aux_outputs) for stage in stages] == [
-        ("layers.0.router.scores_full",), ("layers.1.router.scores_full",),
-    ]
-    composed = compose_stages(after, stages)
-    _place(explicit, implicit)
-    expected = _run(explicit, explicit, aux_only=aux_only)
-    assert expected[1]["layers.0.router.weight"].abs().sum() > 0
-    _equal_result(_run(explicit, before.program, aux_only=aux_only), expected)
-    _equal_result(_run(implicit, after.program, aux_only=aux_only), expected)
-    _equal_result(_run(implicit, composed, aux_only=aux_only), expected)

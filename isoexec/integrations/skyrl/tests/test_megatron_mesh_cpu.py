@@ -8,9 +8,7 @@ import pytest
 import torch
 
 import isoexec.nn as inn
-from isoexec.model.v2.capture import capture
-from isoexec.model.v2.metadata import prepare_metadata
-from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
+from isoexec.model.v2.tests.test_capture_cpu import Model
 from isoexec.nn.inspect import inventory
 from isoexec.runtimes.megatron.checkpoint import HostTopology, param_attributes
 from isoexec.runtimes.megatron.mesh import has_expert_tensors, validate_expert_mesh
@@ -79,9 +77,7 @@ def test_actual_native_config_mesh_admits_dense_etp1_and_preserves_expert_guards
     native = pytest.importorskip("megatron.core.parallel_state")
     framework = pytest.importorskip("skyrl.train.config.config")
     integration = pytest.importorskip("isoexec.integrations.skyrl.megatron")
-    from isoexec.runtimes.megatron import v2
     from isoexec.runtimes.parallel import placement_from_spec
-    from isoexec.runtimes.precision import pin_fp32_ieee
 
     assert installed_metadata.version("megatron-core") == "0.20.0+b3393bbb0"
     mc = framework.MegatronConfig(tensor_model_parallel_size=2, pipeline_model_parallel_size=2,
@@ -117,18 +113,6 @@ def test_actual_native_config_mesh_admits_dense_etp1_and_preserves_expert_guards
     assert topo.etp_size == 1 and topo.expt_tp_size == placement.etp.size == 2
     assert mc.expert_tensor_parallel_size == 1
 
-    pin_fp32_ieee()
-    metadata = prepare_metadata(dense, capture(dense, example_inputs()))
-    monkeypatch.setattr(native, "model_parallel_is_initialized", lambda: True)
-    monkeypatch.setattr(native, "get_expert_tensor_parallel_world_size", lambda: 1)
-    carrier = v2.make_transformer_config(metadata, topo)
-    assert carrier.expert_tensor_parallel_size == 1
-    assert carrier.tensor_model_parallel_size == 2 and carrier.pipeline_model_parallel_size == 2
-    # Offline callers keep the native degree they explicitly supplied.
-    monkeypatch.setattr(native, "model_parallel_is_initialized", lambda: False)
-    explicit = HostTopology(tp_size=2, pp_size=2, etp_size=2, expt_tp_size=2)
-    assert v2.make_transformer_config(metadata, explicit).expert_tensor_parallel_size == 2
-
     experts = inventory(inn.MoE(hidden=16, num_experts=4, top_k=2, intermediate=8))
     assert has_expert_tensors(experts)
     with pytest.raises(ShardError, match="expert_tensor_parallel_size=1"):
@@ -139,14 +123,4 @@ def test_actual_native_config_mesh_admits_dense_etp1_and_preserves_expert_guards
         validate_expert_mesh(experts, tp=2, ep=2, etp=2)
     with pytest.raises(ShardError, match="needs declared expert tensors"):
         validate_expert_mesh(declared, tp=2, ep=2, etp=1)
-    # The V2 native caller reaches the same refusal before constructing a
-    # carrier or reading checkpoint tensors; a helper-only test is insufficient.
-    routed = Model()
-    routed.units[0].ffn = inn.MoE(hidden=16, num_experts=4, top_k=2, intermediate=8)
-    routed_metadata = prepare_metadata(routed, capture(routed, example_inputs()))
-    monkeypatch.setattr(native, "model_parallel_is_initialized", lambda: True)
-    with pytest.raises(ShardError, match="expert_tensor_parallel_size=1"):
-        v2.make_transformer_config(routed_metadata, topo)
-    monkeypatch.setattr(native, "get_expert_tensor_parallel_world_size", lambda: 2)
-    assert v2.make_transformer_config(routed_metadata, topo).expert_tensor_parallel_size == 2
     assert not torch.cuda.is_initialized()

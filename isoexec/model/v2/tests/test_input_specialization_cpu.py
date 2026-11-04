@@ -3,64 +3,13 @@
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, cast
 
 import pytest
-import torch
-from safetensors.torch import save_file
 from torch.utils import _pytree as pytree
 
 from isoexec.model.v2.capture import capture
-from isoexec.model.v2.metadata import prepare_metadata
-from isoexec.model.v2.partition import partition
-from isoexec.model.v2.prepare import ModelPreparation, materialize_stage
-from isoexec.model.v2.runtime import RuntimeStage
-from isoexec.model.v2.sharding import tensor_plan_facts
 from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
-from isoexec.model.v2.tests.partition_helpers import compose_stages
-from isoexec.model.v2.weights import CheckpointMapping
-from isoexec.ops.table import OpTable
-from isoexec.runtimes.parallel import trivial_placement
-
-
-class OrderedInputsModel(Model):
-    def forward(self, input_ids, seq, *, factor=1.0, coefficients: dict[str, float] | None = None):
-        hidden = self.lexicon(input_ids)
-        for unit in self.units:
-            hidden = unit(hidden, seq)
-        for coefficient in (coefficients or {}).values():
-            hidden = hidden * coefficient + 1
-        return self.readout(self.finish(hidden) * factor)
-
-
-@pytest.mark.parametrize("entry", ["capture", "partition", "runtime"])
-def test_mapping_order_is_guarded_at_each_execution_entry(tmp_path: Path, entry: str):
-    model = OrderedInputsModel()
-    ids, seq = example_inputs()
-    captured = capture(model, (ids, seq), {"coefficients": {"a": 2.0, "b": 3.0}})
-    reordered = {"b": 3.0, "a": 2.0}
-    if entry == "capture":
-        run = lambda: captured.program(ids, seq, coefficients=reordered)
-    elif entry == "partition":
-        stages = partition(captured, ((0, 1), (1, 2)))
-        composition = compose_stages(captured, stages)
-        run = lambda: composition(ids, seq, coefficients=reordered)
-    else:
-        metadata = prepare_metadata(model, captured)
-        preparation = ModelPreparation(metadata, tensor_plan_facts(model, metadata.inventory),
-                                       CheckpointMapping((), metadata.inventory))
-        checkpoint = tmp_path / "weights.safetensors"
-        save_file({name: torch.zeros(spec.shape, dtype=torch.bfloat16)
-                   for name, spec in metadata.inventory.items()}, str(checkpoint))
-        stage = partition(captured, ((0, 2),))[0]
-        prepared = materialize_stage(stage, preparation, trivial_placement(), device="cpu", checkpoint=checkpoint,
-                                     op_table=OpTable(mode="reference"))
-        runtime = RuntimeStage(prepared).admit()
-        run = lambda: runtime.run({"input_ids": ids, "seq": seq, "coefficients": reordered})
-    # Unplaced components in the first two paths ensure the guard runs first.
-    with pytest.raises(ValueError, match="mapping key order"):
-        run()
 
 
 class SignedInputModel(Model):

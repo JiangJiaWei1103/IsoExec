@@ -1,26 +1,19 @@
-"""Map native logical-layer ranges to executable stages and live boundary values."""
+"""Map native logical-layer ranges to executable stage definitions."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast
+from dataclasses import dataclass, field
 
-import torch
 from torch import fx, nn
 
-from isoexec.model.contract import ModelContract
 from isoexec.nn.component import Component
 from isoexec.nn.embed import Embedding
 from isoexec.nn.head import LMHead
 
-from .gradient_domains import GradientContribution, gradient_liveness, replicated_gradient_contributions
 from .graph import ExecutionGraph, PipelineError, get_callable_nodes
-from .head import HeadPrograms, split_head
 from .outputs import model_outputs
-from .ownership import PlacementEmissionPlan, canonical_tensor_ownership, placement_emission_plan
-from .values import ScalarRecipe, ValueSource, metadata_sources, scalar_recipe
 
 
 @dataclass(frozen=True)
@@ -49,98 +42,6 @@ class StageDefinition:
     # supply this infor, preserving unknown-name rejection and cross-PP tied-weight loading.
     remote_parameters: frozenset[str] = frozenset()
     parameter_aliases: Mapping[str, str] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class BoundaryValue:
-    name: str
-    source: Literal["root", "activation"]
-    kind: Literal["tensor", "scalar", "context", "unknown"]
-    shape: tuple[int | str, ...] | None = None
-    dtype: torch.dtype | None = None
-    device: torch.device | None = None
-    recipe: ScalarRecipe | None = field(default=None, repr=False, compare=False)
-
-
-@dataclass(frozen=True)
-class TensorBinding:
-    local_name: str
-    canonical_name: str
-    kind: Literal["parameter", "buffer"]
-    synced: bool = False
-
-
-@dataclass(frozen=True)
-class StagePlan:
-    index: int
-    layers: tuple[int, ...]
-    inputs: tuple[BoundaryValue, ...]
-    outputs: tuple[BoundaryValue, ...]
-    tensors: tuple[TensorBinding, ...]
-    contract: ModelContract
-    module_paths: tuple[str, ...]
-    aux_outputs: tuple[tuple[str, str], ...] = ()
-    # Consumer facts only: this does not choose a gradient or emission owner.
-    cross_stage_parameters: tuple[tuple[str, tuple[int, ...]], ...] = ()
-    emission_plans: tuple[PlacementEmissionPlan, ...] = ()
-    # TP-only gradient uses are global facts so PP cannot hide a conflicting use.
-    tp_gradient_contributions: tuple[GradientContribution, ...] = ()
-    # Full-program adjoints remain authoritative after PP extracts local graphs.
-    gradient_live_nodes: frozenset[str] = frozenset()
-    gradient_contract_errors: tuple[str, ...] = ()
-
-
-class StageModule(fx.GraphModule):
-    plan: StagePlan
-
-    def __init__(self, root: nn.Module, graph: fx.Graph, index: int, head_name: str | None) -> None:
-        super().__init__(root, graph, class_name=f"PipelineStage{index}")
-        self.training = root.training
-        self.meta.update(getattr(root, "meta", {}))
-        # The full-stage graph already owns these exact modules and parameters.
-        # Keeping the alternate programs in a record avoids duplicate registration.
-        self._head_programs: HeadPrograms | None = None if head_name is None else split_head(self, head_name)
-
-    @property
-    def head_inputs(self) -> tuple[str, ...]:
-        return () if self._head_programs is None else self._head_programs.inputs
-
-    @property
-    def has_head_programs(self) -> bool:
-        return self._head_programs is not None
-
-    def _owns_program(self, program: nn.Module) -> bool:
-        programs = self._head_programs
-        return (program is self
-                or (programs is not None and (program is programs.body or program is programs.head)))
-
-    def _refresh_view(self, program: fx.GraphModule) -> fx.GraphModule:
-        # Buffers and assign=True loads can replace held Tensor objects after extraction.
-        for node in program.graph.nodes:
-            if node.op not in ("get_attr", "call_module"):
-                continue
-            target = str(node.target)
-            owner, _, name = target.rpartition(".")
-            setattr(program.get_submodule(owner), name, getattr(self.get_submodule(owner), name))
-        return program
-
-    @property
-    def body_program(self) -> fx.GraphModule:
-        if self._head_programs is None:
-            raise ValueError("Only the final stage has a separate body/head interface")
-        return self._refresh_view(self._head_programs.body)
-
-    @property
-    def head_program(self) -> fx.GraphModule:
-        if self._head_programs is None:
-            raise ValueError("Only the final stage owns the terminal head")
-        return self._refresh_view(self._head_programs.head)
-
-    def forward_body(self, *args: Any) -> tuple[Any, ...]:
-        return cast(tuple[Any, ...], self.body_program(*args))
-
-    def compute_logits(self, *args: Any) -> torch.Tensor:
-        return cast(torch.Tensor, self.head_program(*args))
 
 
 def _error(captured: ExecutionGraph, reason: str, *, code: str = "PP_ASSIGNMENT_INVALID",
@@ -239,36 +140,6 @@ def _get_nodes_crossing_pp_cut(
     return tuple(crossing_nodes)
 
 
-def _dim(value: int | torch.SymInt) -> int | str:
-    return str(value) if isinstance(value, torch.SymInt) else value
-
-
-def _value(node: fx.Node, sources: Mapping[Any, ValueSource]) -> BoundaryValue:
-    source: Literal["root", "activation"] = "root" if node.op == "placeholder" else "activation"
-    value = node.meta.get("val")
-    if isinstance(value, torch.Tensor):
-        return BoundaryValue(
-            name=node.name,
-            source=source,
-            kind="tensor",
-            shape=tuple(_dim(dim) for dim in value.shape),
-            dtype=value.dtype,
-            device=value.device,
-        )
-    if isinstance(value, (int, float, bool, torch.SymInt, torch.SymFloat, torch.SymBool)):
-        return BoundaryValue(
-            name=node.name,
-            source=source,
-            kind="scalar",
-            recipe=None if source == "root" else scalar_recipe(node, sources),
-        )
-    declared = node.meta.get("isoexec_input_type")
-    if node.op == "placeholder":
-        kind = "scalar" if declared in (int, float, bool, str, type(None)) else "context"
-        return BoundaryValue(name=node.name, source=source, kind=kind)
-    return BoundaryValue(name=node.name, source=source, kind="unknown")
-
-
 def _build_local_graph(
     selected: Sequence[fx.Node],
     inputs: Sequence[fx.Node],
@@ -299,21 +170,6 @@ def _build_local_graph(
     return graph
 
 
-def _tensor_bindings(captured: ExecutionGraph, stage: StageModule) -> tuple[TensorBinding, ...]:
-    canonical = {name: name for name in captured.inventory}
-    for tie in captured.inventory.ties:
-        canonical.update({name: tie.logical for name in tie.aliases})
-    bindings: list[TensorBinding] = []
-    for name, _ in stage.named_parameters(remove_duplicate=False):
-        if name not in canonical:
-            raise _error(captured, f"Stage parameter {name!r} has no global inventory identity",
-                         code="PP_BOUNDARY_UNSUPPORTED", location=name)
-        bindings.append(TensorBinding(name, canonical[name], "parameter"))
-    for name, _ in stage.named_buffers(remove_duplicate=False):
-        bindings.append(TensorBinding(name, name, "buffer", name in captured.inventory.buffers))
-    return tuple(bindings)
-
-
 def _validate_state_sharing(captured: ExecutionGraph) -> None:
     """Reject multiple StateRefs for the same state ID."""
     seen_state_ids = set()
@@ -322,30 +178,6 @@ def _validate_state_sharing(captured: ExecutionGraph) -> None:
             raise _error(captured, f"Persistent state {ref.state_id!r} has multiple StateRefs; state sharing is unsupported",
                          code="PP_BOUNDARY_UNSUPPORTED", location=ref.module_path)
         seen_state_ids.add(ref.state_id)
-
-
-def _state_contracts(captured: ExecutionGraph, owners: Mapping[fx.Node, int], count: int
-                     ) -> tuple[ModelContract, ...]:
-    by_name = {node.name: stage for node, stage in owners.items()}
-    state_stages: dict[str, int] = {}
-    ref_stages: dict[str, int] = {}
-    for ref in captured.contract.state_refs:
-        name = captured.state_nodes.get(ref.module_path)
-        if name not in by_name:
-            raise _error(captured, f"Stateful module {ref.module_path!r} has no staged invocation",
-                         code="PP_BOUNDARY_UNSUPPORTED", location=ref.module_path)
-        stage = by_name[cast(str, name)]
-        if ref.state_id in state_stages and state_stages[ref.state_id] != stage:
-            raise _error(captured, f"Persistent state {ref.state_id!r} is shared across stages",
-                         code="PP_BOUNDARY_UNSUPPORTED", location=ref.module_path)
-        state_stages[ref.state_id] = stage
-        ref_stages[ref.module_path] = stage
-    contracts = tuple(ModelContract(
-        tuple(decl for decl in captured.contract.state_decls if state_stages.get(decl.state_id) == stage),
-        tuple(ref for ref in captured.contract.state_refs if ref_stages[ref.module_path] == stage),
-        {path: fact for path, fact in captured.contract.op_facts.items() if ref_stages.get(path) == stage},
-    ) for stage in range(count))
-    return contracts
 
 
 def _pp_shared_parameter(
@@ -510,100 +342,4 @@ def _stage_parameter_names(source: fx.GraphModule, stage: fx.GraphModule) -> tup
     return frozenset(remote), aliases
 
 
-def partition(captured: ExecutionGraph, assignments: Sequence[tuple[int, int]]) -> tuple[StageModule, ...]:
-    """Extract stages for native-supplied half-open logical-layer ranges.
-
-    Root inputs are re-bound by adapters; only computed live values form pipeline
-    activation payloads. Native schedulers own stage selection and communication.
-    """
-    # Preserve the legacy partition API's empty-stage behavior until cleanup.
-    ranges = _validate_pp_ranges(captured, assignments, allow_empty=True)
-    program = captured.program
-    from .dataflow import annotate_dataflow
-
-    annotate_dataflow(program)
-    adjoints = gradient_liveness(program)
-    tp_gradient_contributions = replicated_gradient_contributions(program, captured.inventory, adjoints.nodes)
-    gradient_live_nodes = frozenset(node.name for node in adjoints.nodes)
-    if any(isinstance(module, Component) and module.placed for module in program.modules()):
-        raise _error(captured, "Partition before component placement and local parameter sharding",
-                     code="PP_BOUNDARY_UNSUPPORTED")
-    nodes = tuple(program.graph.nodes)
-    roots = tuple(node for node in nodes if node.op == "placeholder")
-    owners = _map_callable_nodes_to_pp_ranks(captured, ranges)
-    sources = metadata_sources(program)
-    output = next(node for node in nodes if node.op == "output")
-    returned, aux = model_outputs(output.args[0])
-    if any(node not in owners for node in aux.values()):
-        raise _error(captured, "Auxiliary outputs must be produced by captured operations",
-                     code="PP_BOUNDARY_UNSUPPORTED")
-    if not isinstance(returned, fx.Node) or returned not in owners:
-        raise _error(captured, "Expected one computed terminal output", code="PP_BOUNDARY_UNSUPPORTED")
-    last_use = {node: max((owners[user] for user in node.users if user in owners), default=stage)
-                for node, stage in owners.items()}
-    count = len(ranges)
-    live = [tuple(node for node in nodes if node in owners and owners[node] <= stage < last_use[node])
-            for stage in range(count - 1)]
-    contracts = _state_contracts(captured, owners, count)
-    stages: list[StageModule] = []
-    tensor_stages: dict[str, list[int]] = {name: [] for name in (*captured.inventory, *captured.inventory.buffers)}
-    for index, (start, stop) in enumerate(ranges):
-        selected = tuple(node for node in nodes if owners.get(node) == index)
-        incoming = () if index == 0 else live[index - 1]
-        outgoing = (returned,) if index == count - 1 else live[index]
-        direct_roots = {dependency for node in selected for dependency in node.all_input_nodes
-                        if dependency.op == "placeholder"}
-        inputs = tuple(node for node in roots if node in direct_roots) + incoming
-        local_aux = {name: node for name, node in aux.items() if owners.get(node) == index}
-        graph = _build_local_graph(selected, inputs, outgoing, final=index == count - 1, aux=local_aux)
-        graph.lint()
-        reserved = {"plan", "head_inputs", "has_head_programs", "body_program", "head_program", "forward_body",
-                    "compute_logits", "_head_programs", "_owns_program", "_refresh_view"}
-        collisions = {str(node.target).split(".", 1)[0] for node in graph.nodes
-                      if node.op in ("call_module", "get_attr")} & reserved
-        if collisions:
-            raise _error(captured, f"Stage module paths collide with reserved adapter attributes: {sorted(collisions)}; rename those modules",
-                         code="PP_BOUNDARY_UNSUPPORTED", location=f"stage[{index}]")
-        stage = StageModule(program, graph, index, captured.head if index == count - 1 else None)
-        stage.meta["isoexec_metadata_sources"] = dict(sources)
-        graph.lint()
-        tensors = _tensor_bindings(captured, stage)
-        for binding in tensors:
-            if binding.kind == "parameter" or binding.synced:
-                consumers = tensor_stages.setdefault(binding.canonical_name, [])
-                if index not in consumers:
-                    consumers.append(index)
-        module_paths = tuple(str(node.target) for node in selected
-                             if node.op == "call_module" and not node.meta.get("isoexec_guard"))
-        try:
-            stage.plan = StagePlan(
-                index=index,
-                layers=tuple(range(start, stop)),
-                inputs=tuple(_value(node, sources) for node in inputs),
-                outputs=tuple(_value(node, sources) for node in outgoing),
-                tensors=tensors,
-                contract=contracts[index],
-                module_paths=module_paths,
-                aux_outputs=tuple((name, node.name) for name, node in local_aux.items()),
-            )
-        except ValueError as exc:
-            raise _error(captured, str(exc), code="PP_BOUNDARY_UNSUPPORTED", location=f"stage[{index}]") from exc
-        stages.append(stage)
-
-    consumer_stages = {name: tuple(consumers) for name, consumers in tensor_stages.items()}
-    stage_plans = tuple(stage.plan for stage in stages)
-    logical = canonical_tensor_ownership(captured.inventory)
-    emission = placement_emission_plan(logical, consumer_stages, stage_plans)
-    for stage in stages:
-        cross_stage = tuple(sorted((name, consumers) for name, consumers in consumer_stages.items()
-                                   if name in captured.inventory.tensors and len(consumers) > 1
-                                   and stage.plan.index in consumers))
-        stage.plan = replace(stage.plan, cross_stage_parameters=cross_stage,
-                             emission_plans=emission,
-                             tp_gradient_contributions=tp_gradient_contributions,
-                             gradient_live_nodes=gradient_live_nodes,
-                             gradient_contract_errors=adjoints.errors)
-    return tuple(stages)
-
-
-__all__ = ["BoundaryValue", "StageDefinition", "StageModule", "StagePlan", "TensorBinding", "define_stage", "partition"]
+__all__ = ["StageDefinition", "define_stage"]

@@ -12,7 +12,6 @@ if TYPE_CHECKING:
 
     from isoexec.schema import Placement
     from isoexec.sync.weights import FullProvider
-    from isoexec.sync.v2 import CanonicalTransfer
 
 
 @runtime_checkable
@@ -52,28 +51,6 @@ def weight_emission_host(model: object) -> WeightEmissionHost | None:
 
 
 @runtime_checkable
-class CanonicalWeightHost(Protocol):
-    @property
-    def canonical_weight_transfer(self) -> CanonicalTransfer:
-        """Persistent canonical storage and its owner-controlled update port."""
-        ...
-
-
-def canonical_weight_host(model: object) -> CanonicalWeightHost | None:
-    """Retain canonical ownership while traversing framework module wrappers."""
-    seen: set[int] = set()
-    current = model
-    while id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, CanonicalWeightHost):
-            return current
-        current = getattr(current, "module", None)
-        if current is None:
-            break
-    return None
-
-
-@runtime_checkable
 class StorageWeightHost(LogicalModelHost, Protocol):
     @property
     def borrowed_weight_storage(self) -> bool:
@@ -96,5 +73,7 @@ def logical_model(model):
     return model.logical_model if isinstance(model, LogicalModelHost) else model
 
 
-__all__ = ["LogicalModelHost", "WeightEmissionHost", "ExecutionReadyHost", "CanonicalWeightHost", "StorageWeightHost", "logical_model",
-           "weight_emission_host", "canonical_weight_host"]
+__all__ = [
+    "LogicalModelHost", "WeightEmissionHost", "ExecutionReadyHost", "StorageWeightHost", "logical_model",
+    "weight_emission_host",
+]

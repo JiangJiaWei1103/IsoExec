@@ -417,18 +417,17 @@ def optimizer_step(worker):
     """Run the selected model's native optimizer completion path."""
     from isoexec.runtimes.megatron.optimizer_sync import optimizer_update
 
-    with optimizer_update(worker.optimizer, worker.actor_module) as owned:
+    with optimizer_update(worker.optimizer, worker.actor_module):
         result = worker.strategy.optimizer_step(worker.optimizer, worker.model, worker.scheduler, name="actor")
-    if not owned:
-        finish_optimizer_step(worker)
+    finish_optimizer_step(worker)
     return result
 
 
 def install_residency(worker: Any) -> None:
-    """Wrap existing internal strategy transfer seams for this V2 worker only."""
-    from isoexec.runtimes.megatron.optimizer_sync import _stages, _v1_tied_stages, native_residency
+    """Wrap the strategy transfer seams for V1 stages that hold a ParameterSync."""
+    from isoexec.runtimes.megatron.optimizer_sync import _v1_tied_stages, native_residency
 
-    if (not (_stages(worker.actor_module) or _v1_tied_stages(worker.actor_module))
+    if (not _v1_tied_stages(worker.actor_module)
             or getattr(worker.strategy, "_isoexec_residency_installed", False)):
         return
     strategy = worker.strategy

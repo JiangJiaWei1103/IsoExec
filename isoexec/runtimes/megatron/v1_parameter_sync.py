@@ -79,13 +79,4 @@ def prepare(model: Any) -> ParameterSync:
     return result
 
 
-def install(model: Any, ddp: Any, optimizer: Any) -> None:
-    from .shared_parameter_sync import install_parameter_sync
-
-    sync = model.parameter_sync
-    if sync is None or not isinstance(sync.binding, MegatronOptimizerBinding):
-        raise ShardError("V1 tied synchronization needs its actual native optimizer binding")
-    install_parameter_sync(sync, model, ddp, optimizer)
-
-
-__all__ = ["prepare", "install"]
+__all__ = ["prepare"]
