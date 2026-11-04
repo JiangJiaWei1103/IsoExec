@@ -408,7 +408,8 @@ class Attention(Component):
 
     def packed_proj_roles(self) -> tuple[str, ...]:
         """Return projection roles eligible for packing; exclude projections requiring KV gathering."""
-        if not self.placed or self.slots.resolved()["kv_gather"].impl != _seams.NO_MOVEMENT:
+        gather = self.slots.resolved().get("kv_gather")
+        if gather is None or gather.impl != _seams.NO_MOVEMENT:
             return ()
         return ("q", "k", "v") if self.gate is None else ("q", "k", "v", "gate")
 

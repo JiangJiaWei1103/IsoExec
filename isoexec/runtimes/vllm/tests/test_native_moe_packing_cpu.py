@@ -2,10 +2,13 @@
 import pytest
 import torch
 
+from isoexec.core.bindings import BoundOp
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import define_stage
 from isoexec.model.v2.text import text_inputs
 from isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu import SOURCE, checkpoint_state, configuration
+from isoexec.nn import _seams
+from isoexec.nn.attention import Attention
 from isoexec.runtimes.vllm.model import VllmModel
 from isoexec.runtimes.vllm.tests import test_definition_cpu
 
@@ -33,6 +36,9 @@ def _views(model):
             if hasattr(module, 'expert_weight_views'):
                 assert module.expert_views is not None
                 result[name + '.gate_up'], result[name + '.down'] = module.expert_weight_views()
+            if hasattr(module, "packed_proj_roles"):
+                result[name + ".proj"] = module.packed_proj()
+                assert result[name + ".proj"] is not None
     return result
 
 
@@ -44,6 +50,8 @@ def _assert_values(model):
                 experts = module.held_experts()
                 assert torch.equal(gate_up, torch.stack([torch.cat((e.gate, e.up)) for e in experts]))
                 assert torch.equal(down, torch.stack([e.down for e in experts]))
+            if hasattr(module, "packed_proj_roles"):
+                assert torch.equal(module.packed_proj(), torch.cat(module.packed_proj_members(), dim=0))
 
 
 def _load_hf(model):
@@ -95,3 +103,12 @@ def test_existing_opt_out_keeps_expert_views_unpacked(model):
     assert len(layers) == 2
     assert all(layer.expert_views() is None for layer in layers)
     assert all("_isoexec_packed_gate_up" not in layer._buffers for layer in layers)
+
+
+def test_attention_projection_packing_requires_bound_no_movement_seam():
+    attention = Attention(hidden=16, heads=2, kv_heads=1, head_dim=8, rope_theta=10000, out_gate=None)
+    assert not attention.placed
+    assert attention.packed_proj_roles() == ()
+    for impl, expected in ((_seams.NO_MOVEMENT, ("q", "k", "v")), ("test.gather", ())):
+        attention.slots.kv_gather = BoundOp("collectives.all_gather", impl, None, "test", fn=lambda x: x)
+        assert attention.packed_proj_roles() == expected
