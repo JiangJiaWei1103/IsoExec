@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "isoexec"
 version = "0.1.0"
 description = "A shared numerical model for exact trainer and rollout execution"
+readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
