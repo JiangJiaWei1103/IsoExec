@@ -1,8 +1,28 @@
 """Convert native inference inputs to the graph's sequence context."""
 
+from collections.abc import Mapping
+
 import torch
 
 from isoexec.schema import SequenceContext, make_sequence_context
+
+
+def select_sequence_metadata(metadata: Mapping):
+    """Prefer host query lengths supplied by softmax attention in hybrid models.
+
+    GDN metadata omits max_query_len for mixed batches. Selecting it when an
+    attention entry is available would force a device read of the same lengths.
+    GDN-only models retain their existing context construction fallback.
+    """
+    fallback = None
+    for value in metadata.values():
+        if value is None:
+            continue
+        if fallback is None:
+            fallback = value
+        if getattr(value, "max_query_len", None) is not None and getattr(value, "query_start_loc", None) is not None:
+            return value
+    return fallback
 
 
 def engine_sequence_context(

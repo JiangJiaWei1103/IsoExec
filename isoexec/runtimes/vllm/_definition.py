@@ -1,12 +1,32 @@
 """Utilities for splitting graph body and head for native vLLM calls."""
 
 import inspect
+import operator
 from typing import cast
 
 from torch import fx
 
-from isoexec.nn import LMHead
+from isoexec.nn import LMHead, MoE
 
+
+def _elide_unused_moe_aux(body: fx.GraphModule) -> None:
+    """Remove auxiliary production only when all surviving users select the value."""
+    for node in list(body.graph.nodes):
+        if node.op != "call_module" or not isinstance(body.get_submodule(str(node.target)), MoE):
+            continue
+        module = body.get_submodule(str(node.target))
+        arguments = inspect.signature(module.forward).bind_partial(*node.args, **node.kwargs).arguments
+        if arguments.get("return_aux") is not True or arguments.get("aux") is not None:
+            continue
+        users = list(node.users)
+        if not users or any(user.op != "call_function" or user.target is not operator.getitem
+                            or user.args != (node, 0) or user.kwargs for user in users):
+            continue
+        node.kwargs = {**node.kwargs, "return_aux": False}
+        node.meta = dict(users[0].meta)
+        for user in users:
+            user.replace_all_uses_with(node)
+            body.graph.erase_node(user)
 
 def _split_body_and_head(module: fx.GraphModule) -> tuple[fx.GraphModule, LMHead | None]:
     """Split a captured graph into body and terminal LMHead in place.
@@ -30,6 +50,7 @@ def _split_body_and_head(module: fx.GraphModule) -> tuple[fx.GraphModule, LMHead
     output.args = (hidden,)
     output.meta = dict(hidden.meta)
     body.graph.eliminate_dead_code()
+    _elide_unused_moe_aux(body)
     body.delete_all_unused_submodules()
     body.graph.lint()
     body.recompile()

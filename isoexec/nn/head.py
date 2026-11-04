@@ -159,6 +159,8 @@ class LMHead(Component):
             width = self.padded_vocab // tp
             if logits.shape[-1] != width:
                 raise RuntimeError(f"{self.site}: head output is neither the global vocabulary nor its local shard")
+            if (rank + 1) * width <= self.vocab:
+                return logits
             columns = torch.arange(width, device=logits.device) + rank * width
             return logits.masked_fill(columns >= self.vocab, float("-inf"))
         return logits if logits.shape[-1] == self.vocab else logits[..., : self.vocab]

@@ -39,7 +39,7 @@ from ._binding import (
     placement_from_groups,
 )
 from ._definition import _split_body_and_head
-from ._inputs import engine_sequence_context
+from ._inputs import engine_sequence_context, select_sequence_metadata
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -260,7 +260,7 @@ class VllmModel(nn.Module):
         if metadata is not None:
             if not isinstance(metadata, Mapping):
                 raise ValueError("VllmModel forward requires one native attention metadata mapping")
-            metadata = next((value for value in metadata.values() if value is not None), None)
+            metadata = select_sequence_metadata(metadata)
         # TODO(jiangjiawei1103): Review and think about if we really need seq ctx input into gm.
         seq = engine_sequence_context(
             input_ids, positions, metadata, max_model_len=self.vllm_config.model_config.max_model_len, mrope=self._mrope
@@ -279,12 +279,14 @@ class VllmModel(nn.Module):
         """Return FP32 logits over the vocabulary, or None on a nonfinal PP stage."""
         if self.head is None:
             return None
-        logits = self.head(hidden_states)
+        hidden_states = self.head.slots.lm_head_slice(hidden_states)
+        logits = self.head.head_output(hidden_states)
         tp_group = self._tp_group
-        if tp_group.size() == 1:
-            return logits
-        # Each rank holds a padded vocabulary shard; gather before trimming the padding.
-        return self.head.trim_to_vocab(gather_vocab(logits, tp_group))
+        # The head GEMM already rounds to BF16. Gather those bytes before
+        # widening, preserving output bits without doubling collective traffic.
+        if tp_group.size() > 1:
+            logits = gather_vocab(logits, tp_group)
+        return self.head.trim_to_vocab(logits.to(torch.float32))
 
     def start_weight_update(self) -> None:
         """Begin one native update using registered logical names.
