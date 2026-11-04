@@ -61,6 +61,10 @@ class MegatronModel(MegatronModule):
             sizes matching ``pg_collection``, BF16 parameters, and CUDA graphs
             disabled. SP requires TP greater than one. EP greater than
             one requires MoE layers and holds whole experts (ETP=1).
+            Full uniform recompute checkpoints complete authored decoder layers,
+            including normalization and residual paths. ``recompute_num_layers``
+            sets the number of consecutive local layers in each region. Other
+            recompute granularities and block recomputation are unsupported.
         pg_collection: Process groups with native TP, PP, and expert groups.
 
     Attributes:
@@ -101,6 +105,13 @@ class MegatronModel(MegatronModule):
             raise ValueError("MegatronModel construction requires matching EP config and group size")
         if config.sequence_parallel and pg_collection.tp.size() == 1:
             raise ValueError("MegatronModel construction requires TP>1 with SP")
+        if config.recompute_granularity is not None and (
+            config.recompute_granularity != "full"
+            or config.recompute_method != "uniform"
+            or type(config.recompute_num_layers) is not int
+            or config.recompute_num_layers < 1
+        ):
+            raise ValueError("Native activation checkpointing requires full uniform recompute with a positive layer span")
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("MegatronModel construction requires meta parameters")
 
@@ -154,6 +165,15 @@ class MegatronModel(MegatronModule):
         if placement is not None and placement.ep.size > 1:
             set_expert_parallel_attributes(self.graph_module)
         self.training = self.graph_module.training
+        self._activation_checkpoint_regions: tuple = ()
+        self.activation_checkpoint_layers: tuple[tuple[str, ...], ...] = ()
+        if config.recompute_granularity is not None:
+            from ._recompute import checkpoint_layers
+
+            self._activation_checkpoint_regions = checkpoint_layers(
+                self.graph_module, span=config.recompute_num_layers,
+            )
+            self.activation_checkpoint_layers = tuple(region.layer_paths for region in self._activation_checkpoint_regions)
         self._shared_parameter_name = definition.pp_shared_parameter
         if self._shared_parameter_name is None:
             # Capture guarantees one terminal LMHead call; PP1 can resolve
@@ -174,6 +194,15 @@ class MegatronModel(MegatronModule):
             weight.is_embedding_or_output_parameter = True
             if self.post_process:
                 weight.shared = True
+
+    def set_activation_checkpointing(self, enabled: bool) -> None:
+        """Toggle constructed layer regions without changing parameter/state ownership."""
+        if type(enabled) is not bool:
+            raise ValueError("Activation checkpointing toggle must be a bool")
+        if enabled and not self._activation_checkpoint_regions:
+            raise ValueError("Construct the model with full uniform recompute before enabling checkpointing")
+        for region in self._activation_checkpoint_regions:
+            region.enabled = enabled
 
     def set_input_tensor(self, input_tensor: torch.Tensor | list[torch.Tensor | None] | None) -> None:
         """Set input tensor instead of forward()'s input.

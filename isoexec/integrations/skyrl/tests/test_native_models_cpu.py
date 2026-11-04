@@ -254,13 +254,40 @@ def test_initial_loading_requires_every_registered_parameter(framework, worker):
 
 @pytest.mark.parametrize("bf16,recompute,message", [
     (False, False, "trainer.bf16=True"),
-    (True, True, "trainer.gradient_checkpointing=False"),
 ])
 def test_native_construction_rejects_unsupported_settings(framework, worker, bf16, recompute, message):
     worker.cfg.gradient_checkpointing = recompute
 
     with pytest.raises(ValueError, match=re.escape(message)):
         framework.integration.build_module(worker, wrap_with_ddp=True, ddp_config=None, lora_config=None, bf16=bf16)
+    assert not framework.installs
+
+
+@pytest.mark.parametrize("span", [1, 2, 3])
+def test_native_construction_enables_full_layer_checkpointing(framework, worker, span):
+    worker.cfg.gradient_checkpointing = True
+    worker.cfg.policy.megatron_config.transformer_config_kwargs["recompute_num_layers"] = span
+    wrapped, = framework.integration.build_module(
+        worker, wrap_with_ddp=True, ddp_config=None, lora_config=None, bf16=True,
+    )
+    model = wrapped.module
+    assert model.config.recompute_granularity == "full"
+    assert model.config.recompute_num_layers == span
+    assert sum(len(paths) for paths in model.activation_checkpoint_layers) == 2
+    assert len(model.activation_checkpoint_layers) == (2 if span == 1 else 1)
+    model.set_activation_checkpointing(False)
+    assert all(not region.enabled for region in model._activation_checkpoint_regions)
+    model.set_activation_checkpointing(True)
+    assert all(region.enabled for region in model._activation_checkpoint_regions)
+
+
+def test_native_checkpointing_rejects_invalid_spans_before_kernel_install(framework, worker):
+    worker.cfg.gradient_checkpointing = True
+    worker.cfg.policy.megatron_config.transformer_config_kwargs["recompute_num_layers"] = 0
+    with pytest.raises(ValueError, match="recompute_num_layers must be positive"):
+        framework.integration.build_module(
+            worker, wrap_with_ddp=True, ddp_config=None, lora_config=None, bf16=True,
+        )
     assert not framework.installs
 
 

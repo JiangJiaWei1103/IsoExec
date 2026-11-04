@@ -228,6 +228,12 @@ def capture(
     head = _terminal_head(model, graph)
     state_nodes = _state_nodes(model, graph, contract)
     layers, layer_source = resolve_layers(model, graph, calls, head)
+    # Native recomputation follows the same authored layer boundaries as PP.
+    # Immutable node labels survive cloning and native TP/SP/PP lowering.
+    nodes_by_name = {node.name: node for node in graph.nodes}
+    for layer in layers:
+        for name in layer.nodes:
+            nodes_by_name[name].meta["isoexec_logical_layer"] = (layer.index, layer.path)
     if _snapshot(model) != before or _execution_modes() != modes:
         raise PipelineError(
             "PP_LAYERS_INVALID", phase="layer_mapping", model=_name(model), location="pipeline_layers()",

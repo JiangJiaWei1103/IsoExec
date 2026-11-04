@@ -89,6 +89,13 @@ def _build(definition, group, *, sp: bool, pp: bool = False):
 
 def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     import torch.distributed as dist
+    from megatron.core.tensor_parallel import random
+
+    from isoexec.runtimes.megatron._recompute import checkpoint_layers
+
+    # Keep MCore's checkpoint/autograd implementation; substitute CPU RNG I/O.
+    random._get_all_rng_states = lambda: (torch.get_rng_state(), None, None)
+    random._set_all_rng_states = lambda cpu, cuda, tracker: torch.set_rng_state(cpu)
 
     from isoexec.model.realization.tp import gather_weight, slice_weight
     from isoexec.ops.collectives.tests.test_tp_bytes_cpu import _install_cpu_shims
@@ -134,8 +141,10 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
         return local.detach(), grads, marked
 
     runs, res = {}, {}
-    for name, sp in (("tp2", False), ("sp", True)):
+    for name, sp in (("tp2", False), ("sp", True), ("sp_checkpoint", True), ("sp_checkpoint_span", True)):
         module = load(_build(definition, group, sp=sp))
+        if name.startswith("sp_checkpoint"):
+            checkpoint_layers(module, span=2 if name.endswith("span") else 1)
         seq = context(ids)
         runs[name] = finish([module], module(input_ids=seq.input_ids, seq=seq))
         if sp:
@@ -147,8 +156,15 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     res["pp_chunk_rows"] = chunk.shape[0] == CU[-1] // world
     runs["sp_pp2"] = finish([first, last], last(input_ids=None, seq=context(None), hidden_states=chunk))
 
+    first, last = (load(_build(_stage(((0, 1), (1, 2)), stage), group, sp=True, pp=True)) for stage in range(2))
+    checkpoint_layers(first)
+    checkpoint_layers(last)
+    seq = context(ids)
+    chunk = first(input_ids=seq.input_ids, seq=seq, hidden_states=None)
+    runs["sp_pp2_checkpoint"] = finish([first, last], last(input_ids=None, seq=context(None), hidden_states=chunk))
+
     logits, grads, _ = runs["tp2"]
-    for name in ("sp", "sp_pp2"):
+    for name in ("sp", "sp_pp2", "sp_checkpoint", "sp_checkpoint_span", "sp_pp2_checkpoint"):
         actual, actual_grads, marked = runs[name]
         res[name] = {
             "logits_equal": torch.equal(actual, logits),
@@ -167,7 +183,7 @@ def results(tmp_path_factory):
     return run_world(_body, world=WORLD, rendezvous=tmp_path_factory.mktemp("sp") / "store")
 
 
-@pytest.mark.parametrize("layout", ["sp", "sp_pp2"])
+@pytest.mark.parametrize("layout", ["sp", "sp_pp2", "sp_checkpoint", "sp_checkpoint_span", "sp_pp2_checkpoint"])
 def test_native_sp_matches_tp2_without_sp(results, layout):
     for claim in ("scatter_once", "pp_chunk_rows"):
         assert_claim(results, claim, WORLD)

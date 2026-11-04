@@ -33,6 +33,8 @@ def _bind_native(stage: MegatronModel, coefficient: float) -> AuxiliaryLoss:
     if getattr(stage.config, "num_moe_experts", None) is None or getattr(stage.config, "calculate_per_token_loss", False):
         raise ValueError("Native aux backward requires a MoE carrier with calculate_per_token_loss=False")
     layers = []
+    # Checkpoint regions share the registered outer modules. A second walk of
+    # their programs would count each MoE objective twice.
     for site, module in executed_modules(stage.graph_module):
         if isinstance(module, MoE):
             if module.routing not in ("softmax", "softmax_renorm"):

@@ -166,8 +166,7 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         validate_model_options(mc)
         if not bf16:
             raise ValueError("Native SkyRL model construction requires trainer.bf16=True")
-        if self.cfg.gradient_checkpointing:
-            raise ValueError("Native SkyRL model construction requires trainer.gradient_checkpointing=False")
+        recompute = bool(self.cfg.gradient_checkpointing)
         deterministic = mc.transformer_config_kwargs.get("deterministic_mode", False)
         _install_trainer_kernels(section.model.path, deterministic_attention_backward=deterministic)
         model = build_model(
@@ -182,6 +181,9 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
                 "expert_tensor_parallel_size": mc.expert_tensor_parallel_size,
                 "sequence_parallel": mc.transformer_config_kwargs.get("sequence_parallel", False),
                 "deterministic_mode": deterministic,
+                "recompute_granularity": "full" if recompute else None,
+                "recompute_method": "uniform" if recompute else None,
+                "recompute_num_layers": mc.transformer_config_kwargs.get("recompute_num_layers", 1) if recompute else None,
             },
         )
         self._isoexec_optimizer = None

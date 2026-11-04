@@ -193,6 +193,19 @@ def test_native_constructor_refuses_unimplemented_configs_without_changing_sourc
     assert definition.module.get_parameter("lexicon.weight") is source_weight
 
 
+@pytest.mark.parametrize("granularity,method,span", [
+    ("selective", None, None), ("full", "block", 1), ("full", "uniform", 0),
+])
+def test_native_constructor_refuses_unsupported_recompute_before_allocation(groups, granularity, method, span):
+    config = TransformerConfig(num_layers=2, hidden_size=16, num_attention_heads=4,
+                               bf16=True, params_dtype=torch.bfloat16)
+    config.recompute_granularity = granularity
+    config.recompute_method = method
+    config.recompute_num_layers = span
+    with pytest.raises(ValueError, match="full uniform recompute"):
+        native.MegatronModel(None, hf_config=PretrainedConfig(), config=config, pg_collection=groups)
+
+
 def test_native_packed_forward_preserves_logits_gradients_ties_and_updates(groups, monkeypatch):
     allocate = native.allocate_tensors
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)

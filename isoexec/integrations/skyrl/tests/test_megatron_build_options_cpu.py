@@ -46,6 +46,9 @@ def test_actual_worker_public_build_reaches_legacy_carrier(
     monkeypatch.setattr(mpu, 'model_parallel_is_initialized', lambda: True)
     monkeypatch.setattr(host, 'mpu_process_groups', lambda: SimpleNamespace(**{name: group for name in host.PG_COLLECTION_FIELDS}))
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: torch.device('cpu'))
+    # Optional MCore attention imports probe the architecture before we reach
+    # its config constructor. Keep that probe on the CPU fixture's CUDA seam.
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device=None: (9, 0))
     monkeypatch.setattr(host, 'require_trainer_kernel_installs', lambda: None)
     events: list[tuple[Any, ...]] = []
     monkeypatch.setattr(native_weight_sync, 'declare_engine_placement', lambda **kwargs: None)
