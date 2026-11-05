@@ -43,9 +43,9 @@ WHAT IS NOT VERBATIM, and why. Exactly three module-level substitutions, each re
 ``_VENDORED_FROM["substitutions"]`` and each checked by the provenance test:
 
   * ``from vllm.triton_utils import tl, triton`` -> plain ``triton`` / ``triton.language``.
-    vLLM's shim only supplies a placeholder when triton is missing; we pin triton in
-    ``pinned-wheels/`` and it is covered by the A23 toolchain fingerprint, so importing it directly
-    is the same object with one fewer dependency.
+    vLLM's shim only supplies a placeholder when triton is missing; the pinned SkyRL lock installs
+    triton and the A23 toolchain fingerprint compares its version, so importing it directly is the
+    same object with one fewer dependency.
   * ``vllm.utils.platform_utils.num_compute_units`` -> the two-line torch expression it resolves to
     on CUDA (``torch.cuda.get_device_properties(i).multi_processor_count``). This value is a
     ``tl.constexpr`` (``NUM_SMS``) and therefore part of the launch geometry, NOT of the K-reduction
@@ -115,8 +115,8 @@ _VENDORED_FROM = {
         (
             "from vllm.triton_utils import tl, triton",
             "import triton; import triton.language as tl",
-            "vLLM's shim only stubs triton when it is absent; we pin it in pinned-wheels/ and the "
-            "A23 toolchain fingerprint covers it.",
+            "vLLM's shim only stubs triton when it is absent; the pinned SkyRL lock installs it and "
+            "the A23 toolchain fingerprint compares its version.",
         ),
         (
             "from vllm.utils.platform_utils import num_compute_units",

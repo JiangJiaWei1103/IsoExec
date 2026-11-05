@@ -27,7 +27,6 @@ import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
 MANIFEST = REPO / 'environments/default.toml'
-WHEELS = REPO / 'isoexec/pinned-wheels/wheels.txt'
 RELEASE_API = 'https://api.github.com/repos/zanderjiang/IsoExec/releases/tags'
 
 # Runs in the managed venv: the runtime's own dependency check, then, with a wheel, the installed
@@ -245,16 +244,12 @@ def verify(manifest: dict, root: Path, env: dict, wheel: Path | None) -> list[st
     return run(pip('freeze', python), env=env, capture=True).splitlines()
 
 
-def check_wheels_and_conflicts(manifest: dict, skyrl: Path, root: Path, env: dict) -> None:
-    """Check wheels.txt and [[metadata_conflicts]] against the installed lock.
+def check_metadata_conflicts(manifest: dict, root: Path, env: dict) -> None:
+    """Check [[metadata_conflicts]] against the installed lock.
 
-    Both are fixed by this commit and lock_sha256, so only make setup-dev runs this check, for
-    maintainers who change the lock or [overrides]; user setup does not rerun it.
+    The conflicts are fixed by this commit and lock_sha256, so only make setup-dev runs this check,
+    for maintainers who change the lock or [overrides]; user setup does not rerun it.
     """
-    lock = (skyrl / 'uv.lock').read_text()
-    for line in WHEELS.read_text().splitlines():
-        if line.strip() and not line.startswith('#') and line.split()[0] not in lock:
-            raise SetupError(f'wheels.txt row {line.split()[1]} is not a wheel of the pinned SkyRL lock')
     run([root / 'venv/bin/python', '-I', REPO / 'scripts/check_runtime_dependency_conflicts.py',
          json.dumps(manifest['metadata_conflicts'])], env=env, cwd=root)
 
@@ -311,7 +306,7 @@ def setup(args, manifest: dict) -> None:
     install(manifest, skyrl, root, env, wheel)
     packages = verify(manifest, root, env, wheel)
     if args.dev:
-        check_wheels_and_conflicts(manifest, skyrl, root, env)
+        check_metadata_conflicts(manifest, root, env)
     facts['python'] = manifest['host']['python']
     receipt.write_text(json.dumps({
         'status': 'ENV_PASS', 'manifest_digest': manifest_digest(manifest), 'dev': args.dev,

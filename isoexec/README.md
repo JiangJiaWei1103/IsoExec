@@ -17,7 +17,6 @@ adapters call it in each worker before constructing the host model.
 | `runtimes/` | Eager, Megatron, FSDP, FSDP2, vLLM and SGLang host implementations. |
 | `sync/` | Canonical weight streams, shard selection and verified receiver updates. |
 | `integrations/` | Native SkyRL and verl configuration, training and transport adapters. |
-| `pinned-wheels/` | Runtime provenance for the certified environment. |
 
 The native training loop recomputes policy scores before an update and checks
 exact equality against rollout scores for valid tokens from the same policy.

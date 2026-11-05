@@ -51,7 +51,6 @@ def test_the_fingerprint_reports_every_declared_field(monkeypatch):
         "triton",
         "cuda",
         "nccl",
-        "wheels",
         "arch",
         "native_overrides",
         "engine_switches",
@@ -155,12 +154,3 @@ def test_omitting_a_required_switch_refuses(missing_from):
     del target["engine_switches"]["ISOEXEC_GDN_CONFIG_INDEX"]
     with pytest.raises(Refusal, match="toolchain.engine_switches.ISOEXEC_GDN_CONFIG_INDEX"):
         check_toolchain(local, peer)
-
-
-def test_a_gpu_host_cannot_certify_missing_wheel_provenance(monkeypatch):
-    from isoexec.checks import toolchain
-
-    monkeypatch.setattr(toolchain, "detect_arch", lambda: "sm90")
-    monkeypatch.setattr(toolchain, "_pinned_wheels_manifest_sha", lambda: toolchain.UNAVAILABLE)
-    with pytest.raises(Refusal, match="toolchain.wheels.*pinned-wheels/wheels.txt"):
-        toolchain.toolchain_fingerprint(host="vllm")

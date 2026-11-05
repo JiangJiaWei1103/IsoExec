@@ -34,7 +34,7 @@ check-public-api: ## Test exported functions and meta model construction (requir
 setup: ## Download the release wheel and create or reuse the managed runtime
 	$(SETUP) $(if $(WHEEL),--wheel "$(WHEEL)",)
 
-setup-dev: ## Install editable IsoExec and dev tools (default ~/.isoexec-dev); also checks wheels.txt and [[metadata_conflicts]]
+setup-dev: ## Install editable IsoExec and dev tools (default ~/.isoexec-dev); also checks [[metadata_conflicts]]
 	$(SETUP) --dev
 
 check-env: ## Check the existing managed runtime without installing packages

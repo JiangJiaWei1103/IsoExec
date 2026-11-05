@@ -12,7 +12,8 @@ from isoexec.checks.topology import Topology
 from isoexec.checks.weights import is_newer
 
 # Version 7 compares site-specific, versioned bindings and complete pipeline coverage.
-SCHEMA_VERSION = "7"
+# Version 8 drops the toolchain "wheels" field.
+SCHEMA_VERSION = "8"
 # A complete initial checkpoint has not committed a producer-run weight epoch.
 INITIAL_WEIGHT_VERSION = "0"
 
@@ -436,7 +437,7 @@ def compare(local: Any, peer: Any) -> dict:
         "engagement": {local_state.host: local_state.engagement, peer_state.host: peer_state.engagement},
         "capture": {local_state.host: local_msg.get("capture"), peer_state.host: peer_msg.get("capture")},
         "toolchain": {
-            key: local_msg["toolchain"].get(key) for key in ("torch", "triton", "cuda", "nccl", "wheels", "arch")
+            key: local_msg["toolchain"].get(key) for key in ("torch", "triton", "cuda", "nccl", "arch")
         },
         "native_overrides": local_msg["toolchain"].get("native_overrides"),
     }

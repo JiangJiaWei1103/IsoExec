@@ -67,7 +67,7 @@ def _mimo_peers():
 def test_a_ported_folder_produces_a_complete_handshake_message(peers):
     trainer, _ = peers()
     message = handshake(trainer)
-    assert message["schema_version"] == SCHEMA_VERSION == "7"
+    assert message["schema_version"] == SCHEMA_VERSION == "8"
     assert set(message) == {
         "schema_version",
         "digests",

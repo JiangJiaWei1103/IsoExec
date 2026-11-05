@@ -60,8 +60,8 @@ make setup-dev
 ```
 
 After changing the SkyRL lock or `[overrides]` in `environments/default.toml`, run `make setup-dev` with a new 
-`ISOEXEC_ROOT` on a GPU host: only this path checks `isoexec/pinned-wheels/wheels.txt`
-and `[[metadata_conflicts]]` against the installed lock; `make setup` does not rerun these checks.
+`ISOEXEC_ROOT` on a GPU host: only this path checks `[[metadata_conflicts]]` against the
+installed lock; `make setup` does not rerun this check.
 
 ## License
 

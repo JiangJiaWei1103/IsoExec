@@ -1,10 +1,9 @@
 """Fingerprint numerical dependencies, native overrides, and process switches for peer comparison.
-Unavailable versions remain explicit; GPU admission requires the pinned-wheel manifest.
+Unavailable versions remain explicit.
 """
 
 from __future__ import annotations
 
-import hashlib
 from importlib import metadata
 import os
 from typing import Any, Mapping
@@ -15,7 +14,6 @@ from isoexec.ops import _dispatch
 from isoexec.checks import Refusal
 
 UNAVAILABLE = "unavailable"
-_PINNED_WHEELS_MANIFEST = "wheels.txt"
 _RMSNORM_CUTLASS_VERSION = "4.5.2"
 
 
@@ -69,24 +67,6 @@ SGLANG_SWITCHES = (
     "moe_runner_backend",
     "bf16_gemm_backend",
 )
-
-
-def _pinned_wheels_manifest_sha() -> str:
-    """sha256 of ``pinned-wheels/wheels.txt`` -- the binaries IsoExec resolves -- found by walking up.
-
-    Returns ``unavailable`` if absent; GPU fingerprint construction refuses that state.
-    """
-    here = os.path.dirname(os.path.abspath(__file__))
-    for _ in range(8):
-        candidate = os.path.join(here, "pinned-wheels", _PINNED_WHEELS_MANIFEST)
-        if os.path.isfile(candidate):
-            with open(candidate, "rb") as handle:
-                return hashlib.sha256(handle.read()).hexdigest()
-        parent = os.path.dirname(here)
-        if parent == here:
-            break
-        here = parent
-    return UNAVAILABLE
 
 
 def _versions() -> dict[str, str]:
@@ -207,17 +187,14 @@ def toolchain_fingerprint(
 ) -> dict:
     """Build the toolchain handshake record, including host-specific switch metadata."""
     out: dict[str, Any] = _versions()
-    out["wheels"] = _pinned_wheels_manifest_sha()
     out["arch"] = detect_arch()
-    if out["arch"].startswith("sm") and out["wheels"] == UNAVAILABLE:
-        raise Refusal("toolchain.wheels: GPU host requires pinned-wheels/wheels.txt; provenance is unavailable")
     out["native_overrides"] = native_overrides()
     out["engine_switches"] = engine_switches(host=host, server_args=server_args, nccl_channels=nccl_channels)
     return out
 
 
 # Fields compared for equality when both sides report them.
-COMPARED = ("torch", "triton", "cuda", "nccl", "wheels", "arch", "native_overrides")
+COMPARED = ("torch", "triton", "cuda", "nccl", "arch", "native_overrides")
 
 # Report side-local settings and NCCL transport plans without comparing them. Fixed-order
 # collective implementations remain part of the execution digest.
@@ -249,8 +226,8 @@ def _override_diff(ours: Any, theirs: Any) -> str:
 
 
 def check_toolchain(local: Mapping[str, Any], peer: Mapping[str, Any]) -> None:
-    """Compare versions, wheel provenance, architecture, overrides, and mandatory numerical
-    switches. Only named host-local fields may differ or be absent.
+    """Compare versions, architecture, overrides, and mandatory numerical switches. Only named
+    host-local fields may differ or be absent.
     """
     for field in COMPARED:
         if field not in local or field not in peer:
