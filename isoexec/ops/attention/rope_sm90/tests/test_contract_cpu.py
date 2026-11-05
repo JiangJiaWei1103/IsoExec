@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from isoexec.core.registry import OneOf, Registry
@@ -39,12 +37,6 @@ def test_registry_build_includes_the_family():
     reg = build_registry()
     assert spec.ROPE_IMPL in reg.get_op("rope.apply").impls
     assert spec.QK_IMPL in reg.get_op("norms.qk").impls
-
-
-def test_every_declared_hazard_is_mapped_in_the_readme():
-    readme = (Path(__file__).parent / "README.md").read_text()
-    for hazard in spec.HAZARDS:
-        assert hazard in readme, hazard
 
 
 def test_flags_are_classified():

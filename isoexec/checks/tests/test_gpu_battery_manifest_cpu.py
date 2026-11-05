@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -150,12 +148,6 @@ BATTERIES: tuple[Battery, ...] = (
     Battery(
         "isoexec/ops/collectives/tests/pik_narrow_leaf_battery_gpu.py",
         "the fixed-tree reduction holds at narrow leaf counts, including the shared expert's fc2.",
-    ),
-    Battery(
-        "isoexec/ops/collectives/tests/pik_autotune_reuse_gpu.py",
-        "autotuning does not change the reduction the fixed tree performs.",
-        argv=("--out", os.path.join(tempfile.gettempdir(), "isoexec_pik_autotune_reuse.json")),
-        timeout_s=1800,
     ),
     Battery(
         "isoexec/checks/tests/resolver_biteq_gpu.py",

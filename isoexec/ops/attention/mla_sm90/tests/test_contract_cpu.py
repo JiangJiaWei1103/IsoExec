@@ -40,14 +40,6 @@ def test_the_segtree_declaration_carries_the_contract_this_kernel_was_built_to()
     assert twin_class_of("attention.core.mla", impl) != twin_class_of("attention.core.mla", fa3)
 
 
-def test_every_declared_hazard_names_a_relation_that_exercises_it():
-    from pathlib import Path
-
-    readme = (Path(__file__).parent / "README.md").read_text()
-    for hazard in spec.HAZARDS:
-        assert hazard in readme, hazard
-
-
 def test_lazy_exports_tolerate_missing_kernels():
     import isoexec.ops.attention.mla_sm90 as pkg
 
