@@ -117,7 +117,8 @@ __global__ __launch_bounds__(128) void gathered_fc1(
       float g = rounded<T>(d[j]), up = rounded<T>(u[j]);
       float h = rounded<T>(__fdividef(g, __fadd_rn(1.f, expf(-g))));
       h = rounded<T>(__fmul_rn(h, up));
-      h = rounded<T>(__fmul_rn(h, probs[row]));
+      if (probs)
+        h = rounded<T>(__fmul_rn(h, probs[row]));
       output[int64_t(row) * 64 + col] = cast<T>(h);
     }
   }

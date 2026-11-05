@@ -914,6 +914,17 @@ FLAGS: List[Flag] = [
         "multiply, ascending-expert FP32 fold and final BF16 round. Unsupported shapes "
         "retain the existing combine path; training backward is unchanged.",
     ),
+    Flag(
+        "ISOEXEC_MOE_AFTER_FC2_GATHER",
+        "0",
+        ("both",),
+        "gather FC1 inputs directly for no-grad experts weighted after FC2",
+        DEPLOYMENT,
+        (TRAIN, ENGINE, VLLM_ENV),
+        notes="Opt-in SM90 gathered FC1 omits the probability multiply when weights belong "
+        "after FC2, preserving rounded SiLU and up-product operations. Existing geometry "
+        "admission and fallback remain; grad-enabled expert execution is unchanged.",
+    ),
     # Parallelism topology / resharding.
     # Engine-arg policy: proven bitwise-safe, hence deployment-half.
     Flag(
@@ -1207,6 +1218,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MM_TILES",
     "ISOEXEC_MM_TILES_DECODE_BUCKET",
     "ISOEXEC_MODEL_PATH",
+    "ISOEXEC_MOE_AFTER_FC2_GATHER",
     "ISOEXEC_MOE_AFTER_FC2_OWNER",
     "ISOEXEC_MOE_COMBINE_BLOCK_H",
     "ISOEXEC_MOE_COMBINE_FOLD_ROUND",

@@ -436,7 +436,7 @@ void launch_gathered(const at::Tensor &x, const at::Tensor &w,
       sorted.data_ptr<int64_t>(), ids.data_ptr<I>(), ids.size(1),
       static_cast<T *>(out.data_ptr()),
       rows.numel() ? rows.data_ptr<int>() : nullptr, tiles.data_ptr<int>(),
-      total.data_ptr<int>(), probs.data_ptr<float>(), wm);
+      total.data_ptr<int>(), probs.numel() ? probs.data_ptr<float>() : nullptr, wm);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

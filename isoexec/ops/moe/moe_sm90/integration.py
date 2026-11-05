@@ -1,6 +1,7 @@
 """Shared SM90 CUDA expert forward with compact grouped-GEMM training backward.
 EP moves bytes and ETP folds fixed-width leaves; backward recomputes intermediates and has no forward bitwise contract."""
 
+import os
 from typing import Any, cast
 
 import torch
@@ -8,7 +9,9 @@ from isoexec.ops.moe.autograd import expert_autograd
 
 from isoexec.ops.moe.moe_sm90 import ops
 
-_COUNTS = {"forward": 0, "backward": 0, "after_fc2_forward": 0, "after_fc2_backward": 0}
+_AFTER_FC2_GATHER = os.environ.get("ISOEXEC_MOE_AFTER_FC2_GATHER") == "1"
+_COUNTS = {"forward": 0, "backward": 0, "after_fc2_forward": 0, "after_fc2_backward": 0,
+           "after_fc2_gather_forward": 0}
 
 
 def stats():
@@ -44,7 +47,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
         raise ValueError("Deferred routing weights require weight_after_fc2=True")
     # The owner's compact wire must never contain an unweighted FC2 result.
     compact_root = compact_root and not weight_after_fc2
-    if not weight_after_fc2 and not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
+    if (not weight_after_fc2 or _AFTER_FC2_GATHER) and not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
         if routing.indices.numel() <= 256 and gate_up.size(0) <= 256:
             plan, indices, probs, combine_rows = ops.small_route_plan(
                 routing.indices.contiguous(), routing.probs.contiguous(), gate_up.size(0)
@@ -55,11 +58,15 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
             plan = ops.make_plan_from_counts(counts, indices.numel())
             combine_rows = torch.empty_like(routing.indices, dtype=torch.int32)
             emit_rows = combine_rows
-        h = ops._fc1_from_routes(x, gate_up, plan, indices, routing.indices, probs, emit_rows)
+        if weight_after_fc2:
+            _COUNTS["after_fc2_gather_forward"] += 1
+        h = ops._fc1_from_routes(x, gate_up, plan, indices, routing.indices, None if weight_after_fc2 else probs, emit_rows)
         if compact_root and n_leaves == 1 and x.dtype == torch.bfloat16:
             rows = _compact_root(h, down, plan)
         else:
             rows = ops.fc2(h, down, plan, leaves=n_leaves)
+        if weight_after_fc2 and not defer_weight_after_fc2:
+            rows = (rows.to(x.dtype) * probs[:, None].to(x.dtype)).float()
     else:
         permuted, probs, counts, indices, combine_rows = route_to_permuted_rows(x, routing, gate_up.shape[0])
         plan = ops.make_plan_from_counts(counts, permuted.shape[0])

@@ -319,8 +319,13 @@ def _fc1_from_routes(x, weight, plan, sorted_indices, indices, probs, combine_ro
     _check(x, dtype=(torch.bfloat16, torch.float16), ndim=2, contiguous=False)
     _check(weight, dtype=x.dtype, device=x.device, ndim=3, contiguous=False)
     _check(sorted_indices, dtype=torch.int64, device=x.device, ndim=1)
-    _check(probs, dtype=torch.float32, device=x.device, ndim=1)
-    if sorted_indices.numel() != plan.rows or probs.numel() != plan.rows:
+    if probs is None:
+        probs = torch.empty(0, dtype=torch.float32, device=x.device)
+    else:
+        _check(probs, dtype=torch.float32, device=x.device, ndim=1)
+        if probs.numel() != plan.rows:
+            raise ValueError("routed FC1 probabilities must match the grouped plan")
+    if sorted_indices.numel() != plan.rows:
         raise ValueError("routed FC1 metadata must match the grouped plan")
     h = torch.empty((plan.rows, 64), device=x.device, dtype=x.dtype)
     if combine_rows is None:
