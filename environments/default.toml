@@ -7,16 +7,20 @@ schema = 1
 [host]
 # Setup accepts a compatible bare host and uses uv to obtain the exact Python below.
 platform = "linux-x86_64"
-glibc_minimum = "2.28"
 # uv publishes this CPython patch release for Linux x86_64.
 python = "3.12.12"
 # FA3 and IsoExec's own CUDA sources (torch.utils.cpp_extension, at first use) compile with this
-# toolkit. The lock also installs pip nvidia-cuda-nvcc 13.4.92, which is not on PATH and unused.
+# toolkit unless $CUDA_HOME names another. The lock also installs pip nvidia-cuda-nvcc 13.4.92,
+# which is not on PATH and unused.
 cuda_home = "/usr/local/cuda"
 # CUDA 13.0 release notes: https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/
 cuda_major = 13
+# Setup only warns below this driver: it builds without a GPU, and the runtime host may differ.
 driver_minimum = "580.65.06"
-compute_capability = "9.0"
+# IsoExec's sm90 and sm100 kernels: Hopper (9.0, e.g. H100) and Blackwell B200 (10.0). B300 reports
+# 10.3 and RTX Blackwell 12.0 (https://developer.nvidia.com/cuda-gpus); setup refuses a visible GPU
+# outside this list.
+compute_capabilities = ["9.0", "10.0"]
 
 [skyrl]
 # This lock is the runtime resolution; IsoExec does not resolve its own. A fresh resolution

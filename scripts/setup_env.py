@@ -9,6 +9,7 @@ root without a receipt is refused, never deleted.
 from __future__ import annotations
 
 import argparse
+import ctypes.util
 import hashlib
 import json
 import os
@@ -88,34 +89,54 @@ def version_tuple(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in value.split('.'))
 
 
+def cuda_home(manifest: dict) -> str:
+    """The toolkit FA3 and IsoExec's own CUDA sources compile with: $CUDA_HOME, else the manifest's."""
+    return os.environ.get('CUDA_HOME') or manifest['host']['cuda_home']
+
+
 def check_host(manifest: dict) -> dict:
+    """Refuse a host that cannot build the runtime or that shows an unsupported GPU.
+
+    Building needs no GPU, so a host without one, or with an old driver, only gets a warning.
+    """
     host = manifest['host']
     facts = {'platform': f'{platform.system().lower()}-{platform.machine()}'}
     if facts['platform'] != host['platform']:
         raise SetupError(f"incompatible host: platform {facts['platform']} != {host['platform']}")
     libc, libc_version = platform.libc_ver()
     facts['glibc'] = libc_version if libc == 'glibc' else 'unavailable'
-    missing = [name for name in ('uv', 'git', 'make', 'gcc', 'g++', 'nvidia-smi') if shutil.which(name) is None]
+    missing = [name for name in ('git', 'gcc', 'g++') if shutil.which(name) is None]
     if missing:
         raise SetupError(f"missing host commands: {', '.join(missing)}")
-    nvcc = run([Path(host['cuda_home']) / 'bin/nvcc', '--version'], capture=True)
+    facts['cuda_home'] = cuda_home(manifest)
+    nvcc = run([Path(facts['cuda_home']) / 'bin/nvcc', '--version'], capture=True)
     facts['nvcc'] = re.search(r'V(\d+\.\d+\.\d+)', nvcc).group(1)
-    rows = run(['nvidia-smi', '--query-gpu=name,driver_version,compute_cap', '--format=csv,noheader'], capture=True)
+    try:
+        rows = run(['nvidia-smi', '--query-gpu=name,driver_version,compute_cap', '--format=csv,noheader'],
+                   capture=True) if shutil.which('nvidia-smi') else ''
+    except SetupError:
+        rows = ''
     facts['gpus'] = [[field.strip() for field in row.split(',')] for row in rows.splitlines() if row.strip()]
     problems = []
-    if not libc_version or version_tuple(libc_version) < version_tuple(host['glibc_minimum']):
-        problems.append(f"glibc {facts['glibc']} < {host['glibc_minimum']}")
     if version_tuple(facts['nvcc'])[0] != host['cuda_major']:
         problems.append(f"nvcc {facts['nvcc']} is not CUDA {host['cuda_major']}")
-    if not facts['gpus']:
-        problems.append('no visible NVIDIA GPU')
+    # Temporary: SkyRL's _set_numa_affinity calls CDLL(find_library('numa')). Without libnuma that is
+    # CDLL(None), which loads the main program instead of raising, so the next numa_* lookup kills the
+    # trainer worker. Remove once the pinned SkyRL revision skips NUMA affinity without libnuma.
+    if ctypes.util.find_library('numa') is None:
+        problems.append('libnuma not found (Debian/Ubuntu: libnuma1)')
+    # isoexec/core/arch.py tags every major-10 GPU as sm100, so the runtime would not refuse a B300 (10.3).
     for name, driver, capability in facts['gpus']:
-        if capability != host['compute_capability']:
-            problems.append(f"{name} compute capability {capability} != {host['compute_capability']}")
-        if version_tuple(driver) < version_tuple(host['driver_minimum']):
-            problems.append(f"driver {driver} < {host['driver_minimum']}")
+        if capability not in host['compute_capabilities']:
+            problems.append(f"{name} compute capability {capability} is not one of "
+                            f"{', '.join(host['compute_capabilities'])}")
     if problems:
         raise SetupError('incompatible host: ' + '; '.join(problems))
+    if not facts['gpus']:
+        log('warning: no visible NVIDIA GPU; the runtime needs one, setup does not')
+    for name, driver, _ in facts['gpus']:
+        if version_tuple(driver) < version_tuple(host['driver_minimum']):
+            log(f"warning: {name} driver {driver} < {host['driver_minimum']}; CUDA 13 needs a newer driver")
     return facts
 
 
@@ -135,17 +156,11 @@ def check_wheel_version(path: Path, version: str) -> None:
 
 
 def download_release_wheel(directory: Path) -> Path:
-    """Download this checkout's published wheel and verify GitHub's SHA256 digest."""
+    """Download this version's published wheel and verify GitHub's SHA256 digest."""
     version = project_version()
     tag = f'v{version}'
-    request = urllib.request.Request(
-        f'{RELEASE_API}/{tag}',
-        headers={
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': 'IsoExec-setup',
-        },
-    )
+    request = urllib.request.Request(f'{RELEASE_API}/{tag}', headers={
+        'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'IsoExec-setup'})
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             release = json.load(response)
@@ -170,7 +185,8 @@ def download_release_wheel(directory: Path) -> Path:
     partial = directory / f"{asset['name']}.partial"
     path = directory / asset['name']
     try:
-        with urllib.request.urlopen(asset['browser_download_url'], timeout=60) as response, partial.open('wb') as output:
+        with urllib.request.urlopen(asset['browser_download_url'], timeout=60) as response, \
+                partial.open('wb') as output:
             shutil.copyfileobj(response, output)
     except (OSError, urllib.error.URLError) as error:
         partial.unlink(missing_ok=True)
@@ -207,7 +223,7 @@ def process_env(manifest: dict, root: Path, venv: Path) -> dict:
     for name, relative in manifest['caches'].items():
         env[name] = str(root / relative)
     env.update(manifest['env'], UV_PROJECT_ENVIRONMENT=str(venv), ISOEXEC_ROOT=str(root),
-               CUDA_HOME=manifest['host']['cuda_home'])
+               CUDA_HOME=cuda_home(manifest))
     env['PATH'] = str(venv / 'bin') + os.pathsep + env.get('PATH', '')
     return env
 

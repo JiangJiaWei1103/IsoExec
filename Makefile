@@ -5,6 +5,7 @@ ISOEXEC_ROOT ?= $(HOME)/.isoexec
 endif
 WHEEL ?=
 SETUP_FLAGS ?=
+ARGS ?=
 # Any Python 3.12 runs setup; the venv's exact Python comes from environments/default.toml.
 SETUP := uv run --no-project --python 3.12 python scripts/setup_env.py --root "$(ISOEXEC_ROOT)" $(SETUP_FLAGS)
 
@@ -15,7 +16,7 @@ RELEASE_TAG ?=
 CHECK_PYTHON ?= python3
 
 .DEFAULT_GOAL := help
-.PHONY: help build check-wheel check-public-api setup setup-dev check-env
+.PHONY: help build check-wheel check-public-api setup setup-dev check-env run-tiny
 help: ## Show the targets
 	@if [ -t 1 ] && [ -z "$$NO_COLOR" ]; then c='\033[36m'; b='\033[1m'; d='\033[2m'; r='\033[0m'; fi; \
 	awk -v c="$$c" -v b="$$b" -v d="$$d" -v r="$$r" 'BEGIN {FS = ":.*## "; \
@@ -39,3 +40,6 @@ setup-dev: ## Install editable IsoExec and dev tools (default ~/.isoexec-dev); a
 
 check-env: ## Check the existing managed runtime without installing packages
 	$(SETUP) --check-only
+
+run-tiny: setup ## Train Qwen3.5-0.8B for one step on one GPU; ARGS passes SkyRL key=value overrides
+	uv run --no-project --python 3.12 python examples/run_tiny.py --root "$(ISOEXEC_ROOT)" $(ARGS)
