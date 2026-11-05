@@ -27,7 +27,7 @@ def ignored_patterns(hf_config: PretrainedConfig) -> tuple[str, ...]:
     """Return unexpected weight names excluded from native loading."""
     # Match the existing Qwen3_5ForConditionalGeneration declarations during migration.
     # TODO(jiangjiawei1103): Better handling for ignored patterns.
-    if hf_config.model_type == "qwen3_5":
+    if hf_config.model_type in ("qwen3_5", "qwen3_5_moe"):
         patterns = (r"^model\.visual\.", r"^mtp\.")
         if hf_config.tie_word_embeddings:
             patterns += (r"^lm_head\.weight$",)
@@ -184,7 +184,7 @@ def load_weights(
         converter, source_pattern, logical_names = _find_mapping(hf_weight_name, renamings, converters)
         if remote and all(name in remote for name in logical_names):
             continue
-        missing = [name for name in logical_names if name not in registered and name not in aliases]
+        missing = [name for name in logical_names if name not in registered and name not in aliases and name not in remote]
         if len(missing) == len(logical_names) and all(any(re.search(p, name) for p in ignored) for name in missing):
             continue
         if missing:
@@ -202,6 +202,8 @@ def load_weights(
             if set(converted) != set(logical_names):
                 raise ValueError(f"{hf_weight_name}: converted logical names do not match {logical_names}")
         for name, src in converted.items():
+            if name in remote:
+                continue
             logical_name = aliases.get(name, name)
             dst = registered[logical_name]
             if tp_size > 1 and isinstance(dst, nn.Parameter):

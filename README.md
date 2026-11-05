@@ -66,3 +66,6 @@ installed lock; `make setup` does not rerun this check.
 ## License
 
 [Apache-2.0](LICENSE).
+
+The native [Qwen3.5 MoE text model](isoexec/models/v2/qwen3_5_moe/README.md)
+supports the 35B-A3B configuration with Hugging Face checkpoint conversion.
