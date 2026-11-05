@@ -5,9 +5,9 @@ New models use HF `config.json` and architecture-named `model.py`, with the exis
 
 This document collects the V2 architecture, original eight-phase implementation
 plan, source/capture/partition/storage/runtime/synchronization contracts, SkyRL
-integration and checkpoint recipes. Model composition, `pipeline_layers()` usage,
-and error corrections are explained in the [component API](../../docs/nn-component-api.md).
-Internal [Component extension contracts](#capture-component-registration),
+integration and checkpoint recipes. The author-facing package is documented in
+the [model support guide](../../docs/support-new-model.md). Internal
+[Component extension contracts](#capture-component-registration),
 [pipeline diagnostics and failure handling](#partition-diagnostics-and-failure-handling),
 and [placement and operation binding](#preparation-component-binding) live here.
 
@@ -75,7 +75,7 @@ The original eight-phase plan remains in effect, with one whole phase per review
 All Python files in this PR, including earlier phase work, are covered by the
 repository `basedpyright` standard gate. See [graph capture](#phase-2-export-capture) for the
 actual example-input API, supported envelope and diagnostics, and
-[pipeline_layers()](../../docs/nn-component-api.md#pipeline-layer-mapping) for the
+[pipeline_layers()](#architecture-automatic-inference-with-an-annotation-only-when-needed) for the
 optional author annotation.
 
 
@@ -515,15 +515,13 @@ intermediates of every fused runtime implementation.
 Ordinary enclosing `nn.Module` blocks expose their child calls to capture.
 A derived `isoexec.nn.Component` is an opaque execution boundary and requires
 exact-class registration through `register_capture_component()` at import time
-in `model.py`. See the
-[authoring example](../../docs/nn-component-api.md#pipeline-explicit-component-extensions).
+in `model.py`.
 
 Registration does not infer or replace `abstract_output()`, tensor axes/state,
 token layout, numerical facts, or OpTable placement. These remain the
 Component's contract; inherited methods are valid only when their semantics
-still apply. The example retains MLP layout and invokes its resolved operations.
-Capture restores this actual derived instance, rather than substituting a
-builtin MLP. Register at import time so every worker sees the same definition.
+still apply. Capture restores the registered component instance. Register at
+import time so every worker sees the same definition.
 
 Subclasses require their own registration. Changing a registered class's
 `forward()` afterward, hooks, and instance `forward` replacements remain
@@ -907,9 +905,9 @@ Primary sources: [partition implementation](partition.py), [terminal head split]
 
 ### Pipeline diagnostics and failure handling
 
-The [component API](../../docs/nn-component-api.md#pipeline-layer-mapping)
-explains how authors use automatic inference and `pipeline_layers()`.
-This section records internal partition and diagnostic requirements.
+The [accepted author contract](#architecture-automatic-inference-with-an-annotation-only-when-needed)
+records automatic inference and `pipeline_layers()`. This section records
+internal partition and diagnostic requirements.
 
 A **module reference** is an existing `nn.Module` object. Its **FQN** is its
 fully qualified path in the current model tree, such as `decoder.blocks.0`.
@@ -962,7 +960,7 @@ candidates:
 required_information: Ordered existing nn.Module instances representing logical decoder layers.
 action: Add Model.pipeline_layers() and select the intended layer level.
 example: If each outer block is one logical layer, return self.blocks.
-docs: docs/nn-component-api.md#pipeline-layer-mapping
+docs: isoexec/frontend/DESIGN.md#architecture-automatic-inference-with-an-annotation-only-when-needed
 ```
 
 This is the case that requires `pipeline_layers()`. Diagnostics may list candidate interpretations, but must not choose the author's intended model grouping by guesswork.
@@ -2325,7 +2323,7 @@ profiles as the trainer. Ambient grad/inference-dependent author branches are
 not additional public profiles; native numerical qualification remains required
 for the admitted authored model and execution environment.
 
-See [logical layer mapping and actionable PP errors](../../docs/nn-component-api.md#pipeline-layer-mapping)
+See [logical layer mapping and actionable PP errors](#architecture-automatic-inference-with-an-annotation-only-when-needed)
 for automatic inference and the optional `pipeline_layers()` method. Launchers
 and GPU receipts belong in Git-excluded local folders.
 
@@ -2403,7 +2401,7 @@ V1 keeps its existing `EngineSurface` and execution path. V2 uses its own datafl
 
 #### Automatic inference, with an annotation only when needed
 
-For author-facing examples and actionable partition-failure diagnostics, see [pipeline_layers() usage and errors](../../docs/nn-component-api.md#pipeline-layer-mapping).
+This section is the detailed `pipeline_layers()` and partition-diagnostic contract.
 
 First attempt to identify one unambiguous ordered sequence of logical decoder layers from module structure and the actual captured dataflow. A `ModuleList` is a candidate, not proof of execution order or layer membership. Never infer layer semantics from model-family names or attribute names such as `layers` or `blocks` alone.
 

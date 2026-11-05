@@ -1,7 +1,7 @@
 # Multi-architecture op structure
 
 Design notes originating on the `ops-registration-refactor` branch. Companion to
-[OpTable redesign](op-table-redesign.md) and [`isoexec.nn` component API](nn-component-api.md).
+[OpTable redesign](op-table-redesign.md) and the [Model V2 design](../isoexec/frontend/DESIGN.md).
 The proposals below are not a description of an implemented multi-architecture API.
 
 Production declarations currently qualify SM90. The registry now excludes historical eager and

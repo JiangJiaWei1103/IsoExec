@@ -1,116 +1,124 @@
-# How to support a new model?
+# Support a new model
 
-Provide a Hugging Face `config.json`, an architecture-named `nn.Module`, and the
-Hugging Face checkpoint conversion API. See [Qwen3.5](../isoexec/models/v2/qwen3_5/model.py).
+## 1. Models available on Hugging Face
 
-Install `isoexec` in the worker environment. Transformers `>=5.20.2,<6` is installed
-by default.
-
-## Package layout
+For a checkpoint supported by Transformers, reuse its Hugging Face `config.json`
+and weights. Add a Python package that every worker can import:
 
 ```text
-isoexec/models/v2/
-  qwen3_5/                 # architecture package
-    model.py
-    weight.py
-  qwen2_moe/
+models/
+  qwen/
     model.py
     weight.py
 ```
 
-- Architecture package: named by architecture (`qwen3_5`, `qwen2_moe`); owns `model.py` and `weight.py`.
-- Runtime config and weights: read from the selected local/private directory or pinned Hugging Face snapshot.
+### `model.py`
 
-## `config.json`
-
-Same format as Hugging Face:
-
-- `model_type` — selects the Transformers config class
-- `architectures` — class names; IsoExec uses the first matching `nn.Module` in
-  your `model.py`
-
-Private checkpoints use the same file locally. For an unknown `model_type`,
-register it on each worker before construction:
+- Define the model and its blocks as PyTorch `nn.Module`s.
+- Build their layers from `isoexec.nn` components.
 
 ```python
-from transformers import AutoConfig
-
-AutoConfig.register("my_model_type", MyConfig)
+from torch import nn
+import isoexec.nn as inn
 ```
 
-## `model.py`
+The constructor receives the HF config. The model class name must appear in
+`config.json`'s `architectures`.
 
-```python
-class Qwen3_5ForConditionalGeneration(nn.Module):
-    def __init__(self, config: Qwen3_5Config, *, device="meta") -> None: ...
+### `weight.py`
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        hidden = self.embed(input_ids)
-        for layer in self.layers:
-            hidden = layer(hidden)
-        return self.head(self.norm(hidden))
+Define `checkpoint_conversion_mapping(config)` using Hugging Face
+`WeightRenaming` and `WeightConverter`:
+
+- `WeightRenaming` changes a checkpoint key, for example
+  `model.embed_tokens.weight` to `embed.weight`, without changing the tensor.
+- `WeightConverter` transforms a tensor, for example splitting a packed weight
+  or transposing its dimensions.
+
+Return an empty list when checkpoint names and tensors already match the model.
+
+See complete implementations in [Qwen3.5](../isoexec/models/v2/qwen3_5/) and
+[Qwen2 MoE](../isoexec/models/v2/qwen2_moe/).
+
+### Use in SkyRL
+
+In an existing SkyRL Megatron/vLLM recipe, select your package and HF model ID:
+
+```yaml
+enable_isoexec: true
+isoexec_model:
+  source:
+    api_version: 2
+    package: models.qwen
+
+trainer:
+  policy:
+    model:
+      path: Qwen/Qwen3.5-0.8B
 ```
 
-- Class name must appear in `architectures`.
-- Constructor takes the HF config object from `config.json`.
-- Build layers with `isoexec.nn`, and read sizes from that config
-  (for example `hidden_size`, `num_hidden_layers`, `layer_types`).
-- `forward` takes `input_ids` and returns logits by calling those submodules.
+SkyRL uses IsoExec to obtain the files from the same HF commit:
 
-## `weight.py`
-
-Import `WeightRenaming` and `WeightConverter` directly from Transformers. Return
-checkpoint-to-model rules from `checkpoint_conversion_mapping(config)`:
-
-```python
-from transformers.core_model_loading import Split, WeightConverter, WeightRenaming
-
-
-def checkpoint_conversion_mapping(config):
-    return [
-        WeightRenaming(r"^model\.language_model\.", ""),
-        WeightRenaming(r"^embed_tokens\.weight$", "embed.weight"),
-        # Preserve layers.N as the prefix; do not put layers.* in targets.
-        WeightConverter(
-            source_patterns=r"\.linear_attn\.in_proj_qkv\.weight$",
-            target_patterns=[".mixer.q", ".mixer.k", ".mixer.v"],
-            operations=[Split(dim=0)],
-        ),
-        # Continue for every parameter and synchronized buffer.
-    ]
+```text
+HF model ID
+    |
+    v
+Resolve a commit, then download / reuse its files
+    |
+    v
+Local HF cache
+    +-- config.json        -> model configuration
+    +-- *.safetensors      -> weights
+    +-- tokenizer files
 ```
 
-- `WeightRenaming`: checkpoint name -> registered model name. All renamings run
-  in order, followed by at most one matching converter, as in Transformers.
-- `WeightConverter`: one-to-many, many-to-one, or supported many-to-many tensor
-  conversion using HF `ConversionOps`. Use upstream `Split` for sizes read from
-  target parameter shapes, `Chunk` for
-  equal chunks, and `Concatenate` / `Transpose` where applicable. IsoExec supplies
-  `Deinterleave` for grouped layouts and `AddScalar` for scalar offsets.
-- Names come from `nn.Module` registration, for example `self.layers[0].mixer.q`
-  becomes `layers.0.mixer.q`. Only one checkpoint output may supply each canonical
-  owner; tied aliases share that owner.
-- Explicitly allow unused checkpoint namespaces using the HF model attribute
-  `_keys_to_ignore_on_load_unexpected` (regex patterns matched against renamed
-  names and expanded converter targets, as in HF). Missing model tensors,
-  other unknown keys, duplicate renamed source names, and duplicate targets fail
-  loading. Distinct indexed sources may share a converter pattern for list
-  aggregation, including custom HF `ConversionOps`.
-- Use the same mapping for a private/local `.safetensors` file or directory and
-  a Hugging Face Hub ID with an optional pinned `revision`.
+## 2. Models not available on Hugging Face
 
-IsoExec validates checkpoint keys before writes. HF conversions see a temporary
-meta module with full target shapes, never TP-local parameter shapes. Rename-only
-weights read local slices directly. Converters receive private full CPU inputs for one conversion
-group at a time; IsoExec selects TP/EP/PP-local storage and copies into existing
-parameters. Operations receive checkpoint dtypes; destination dtype conversion
-happens after the operations. Arithmetic operations should select their compute
-dtype explicitly when needed. Use the same pinned Transformers version in all
-workers; this path has been validated with 5.20.2.
-Authors do not write `LocalSpec`, allocate GPU weights, or manage
-runtime process groups. A converter's temporary CPU memory scales with its
-conversion group. Quantized/encoded checkpoints are not supported by this path.
+Write `model.py` and `weight.py` the same way, and provide your own local
+checkpoint:
 
-See the complete [Qwen3.5 mapping](../isoexec/models/v2/qwen3_5/weight.py) and
-[HF conversion implementation](https://github.com/huggingface/transformers/blob/v5.20.2/src/transformers/core_model_loading.py).
-There is no legacy mapping fallback.
+```text
+models/
+  my_model/
+    model.py
+    weight.py
+
+checkpoints/
+  my_model/
+    config.json
+    model.safetensors
+    ...                 # tokenizer files
+```
+
+Use the Hugging Face format for `config.json`:
+
+- `model_type` selects the Transformers config class.
+- `architectures` names your model class in `model.py`.
+- Other fields provide the configuration values your model needs.
+
+Use the local directory in the same SkyRL recipe:
+
+```yaml
+enable_isoexec: true
+isoexec_model:
+  source:
+    api_version: 2
+    package: models.my_model
+
+trainer:
+  policy:
+    model:
+      path: /path/to/checkpoints/my_model
+```
+
+SkyRL reads the files directly from your directory:
+
+```text
+Local checkpoint directory
+    |
+    +-- config.json        -> model configuration
+    +-- *.safetensors      -> weights
+    +-- tokenizer files
+```
+
+Make the Python package and checkpoint files available to every worker.
