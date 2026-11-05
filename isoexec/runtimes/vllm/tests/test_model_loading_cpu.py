@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from isoexec.model.realization.tests import test_weights_cpu
+from isoexec.model.v2.source import ModelSource
 from isoexec.runtimes.vllm.model import VllmModel
 from isoexec.runtimes.vllm.tests import test_definition_cpu
 
@@ -14,7 +15,9 @@ vllm_config = test_definition_cpu.vllm_config
 
 @pytest.fixture
 def model(qwen_stage, hf_config, vllm_config):
-    return VllmModel(qwen_stage, hf_config=hf_config, vllm_config=vllm_config)
+    return VllmModel(qwen_stage,
+                     source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                     vllm_config=vllm_config)
 
 
 def test_load_weights_streams_hf_transforms_into_body_without_replacing_state(model, qwen_stage):

@@ -7,16 +7,18 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import load_file
 
 from isoexec.integrations.skyrl.tests import test_native_models_cpu
 from isoexec.model.realization.graph import clone_graph_module
 from isoexec.model.realization.storage import allocate_tensors
 from isoexec.model.realization.tests import test_weights_cpu
 from isoexec.model.realization.tp import shard_parameter_shapes
+from isoexec.model.v2.source import ModelSource
 from isoexec.ops.collectives.tp_tree import bind_row_parallel
 from isoexec.runtimes.vllm import _binding as vllm_binding
 from isoexec.runtimes.vllm.model import VllmModel
-from isoexec.runtimes.vllm.tests import test_definition_cpu
+from isoexec.runtimes.vllm.tests import test_definition_cpu, test_native_cpu
 
 framework = test_native_models_cpu.framework
 worker = test_native_models_cpu.worker
@@ -24,6 +26,40 @@ qwen_stage = test_weights_cpu.qwen_stage
 production_bindings = test_definition_cpu.production_bindings
 tp_group = test_definition_cpu.tp_group
 vllm_config = test_definition_cpu.vllm_config
+native_registry = test_native_cpu.native_registry
+
+
+@pytest.mark.parametrize("worker", ["custom_weights"], indirect=True)
+@pytest.mark.parametrize("runtime", ["trainer", "vllm"])
+def test_native_model_loads_the_selected_packages_checkpoint(
+    worker, framework, native_registry, vllm_config, runtime,
+):
+    from isoexec.runtimes.vllm.registration import NATIVE_ARCH, register_native
+
+    if runtime == "trainer":
+        model, = framework.integration.build_module(
+            worker, wrap_with_ddp=False, ddp_config=None, lora_config=None, bf16=True,
+        )
+        body, head = model.graph_module, model.graph_module.head
+    else:
+        models, _ = native_registry
+        kwargs = register_native(worker.source, worker.raw, checkpoint=worker.cfg.policy.model.path)
+        vllm_config.additional_config = kwargs["additional_config"]
+        vllm_config.device_config = SimpleNamespace(device=torch.device("cpu"))
+        vllm_config.scheduler_config.max_num_batched_tokens = 8
+        vllm_config.model_config.hf_text_config = worker.source.build_config(worker.raw).get_text_config()
+        module, name = models[NATIVE_ARCH].split(":")
+        model = getattr(importlib.import_module(module), name)(vllm_config=vllm_config)
+        weights = load_file(worker.cfg.policy.model.path + "/model.safetensors")
+        loaded = model.load_weights(weights.items())
+        assert {model.get_parameter(name) for name in loaded} == set(model.parameters())
+        body, head = model.body, model.head
+
+    assert model.source == worker.source
+    assert torch.equal(body.embed.weight, torch.full_like(body.embed.weight, 0.25))
+    norm = body.get_parameter("layers.0.mixer.out_norm")
+    assert torch.equal(norm, torch.full_like(norm, -0.75))
+    assert head.weight is body.embed.weight
 
 
 @dataclass(frozen=True)
@@ -43,7 +79,9 @@ def pair(framework, worker, qwen_stage, vllm_config, monkeypatch):
         worker, wrap_with_ddp=True, ddp_config=None, lora_config=None, bf16=True,
     )
     source = source_module.IsoExecWeightSource(modules, torch.bfloat16)
-    rollout = VllmModel(qwen_stage, hf_config=worker.source.build_config(worker.raw), vllm_config=vllm_config)
+    rollout = VllmModel(qwen_stage,
+                        source=worker.source, hf_config=worker.source.build_config(worker.raw),
+                        vllm_config=vllm_config)
     return modules[0].module, source, rollout
 
 
@@ -157,7 +195,7 @@ def test_tp2_receiver_selects_full_tensor_coordinates_and_preserves_registered_s
     monkeypatch.setattr(vllm_binding, "bind_row_parallel", bind_row_parallel)
     vllm_config.parallel_config.tensor_parallel_size = 2
     vllm_config.compilation_config.static_forward_context.clear()
-    rollout = VllmModel(qwen_stage, hf_config=policy.hf_config, vllm_config=vllm_config)
+    rollout = VllmModel(qwen_stage, source=policy.source, hf_config=policy.hf_config, vllm_config=vllm_config)
     parameters = dict(rollout.named_parameters(remove_duplicate=False))
     pointers = {name: parameter.data_ptr() for name, parameter in parameters.items()}
     full = dict(weights)
@@ -245,7 +283,9 @@ def test_pp2_receiver_initial_hf_and_chunked_updates_preserve_cross_stage_ties(
     vllm_config.additional_config = {"isoexec": {"model_source": worker.source.to_dict(), "raw_model_config": raw}}
     vllm_config.model_config.get_hidden_size = lambda: 16
     vllm_config.compilation_config.static_forward_context.clear()
-    rollout = VllmModel(definition, hf_config=worker.source.build_config(raw), vllm_config=vllm_config)
+    rollout = VllmModel(definition,
+                        source=worker.source, hf_config=worker.source.build_config(raw),
+                        vllm_config=vllm_config)
     parameters = dict(rollout.named_parameters(remove_duplicate=False))
     hf = "model.language_model.embed_tokens.weight"
     assert rollout.load_weights([(hf, torch.full((128, 16), 0.125))]) == {
@@ -342,7 +382,8 @@ def _pp_rank_sync(rank, rendezvous):
         config = TransformerConfig(num_layers=2, hidden_size=4, num_attention_heads=1,
                                    pipeline_model_parallel_size=2, pipeline_dtype=torch.bfloat16,
                                    params_dtype=torch.bfloat16, bf16=True)
-        model = native.MegatronModel(definition, hf_config=PretrainedConfig(), config=config, pg_collection=group)
+        model = native.MegatronModel(definition,
+                                     source=ModelSource("isoexec.models.v2.qwen2_moe"), hf_config=PretrainedConfig(), config=config, pg_collection=group)
         with torch.no_grad():
             for parameter in model.parameters():
                 parameter.fill_(rank + 1)
@@ -408,7 +449,8 @@ def _ep_rank_sync(rank, rendezvous):
         config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1, num_moe_experts=4,
                                    moe_router_topk=2, expert_model_parallel_size=2, add_bias_linear=False,
                                    bf16=True, params_dtype=torch.bfloat16, pipeline_dtype=torch.bfloat16)
-        model = native.MegatronModel(StageDefinition(fx.GraphModule(root, graph), None), hf_config=PretrainedConfig(),
+        model = native.MegatronModel(StageDefinition(fx.GraphModule(root, graph), None),
+                                     source=ModelSource("isoexec.models.v2.qwen2_moe"), hf_config=PretrainedConfig(),
                                      config=config, pg_collection=group)
         held = model.graph_module.moe.held_experts()
         assert [int(name) for name in model.graph_module.moe.experts._modules] == [2 * rank, 2 * rank + 1]

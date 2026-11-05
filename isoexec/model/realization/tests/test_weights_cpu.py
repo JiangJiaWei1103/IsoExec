@@ -3,27 +3,20 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
-from transformers import AutoConfig, PretrainedConfig, Qwen3_5Config
+from transformers import PretrainedConfig, Qwen3_5Config
 from transformers.core_model_loading import WeightRenaming
 
 from isoexec.model.realization import weights as weight_loading
 from isoexec.model.realization.graph import clone_graph_module
 from isoexec.model.realization.storage import allocate_tensors
-from isoexec.model.realization.weights import ignored_patterns, load_weights, weight_module
+from isoexec.model.realization.weights import ignored_patterns, load_weights
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import define_stage
+from isoexec.model.v2.source import ModelSource
 from isoexec.model.v2.text import text_inputs
 from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration
 
-
-@pytest.mark.parametrize("model_type,module_name", [
-    ("qwen3_5", "isoexec.models.v2.qwen3_5.weight"),
-    ("qwen2_moe", "isoexec.models.v2.qwen2_moe.weight"),
-])
-def test_weight_module_selects_the_builtin_conversion(model_type, module_name):
-    assert weight_module(AutoConfig.for_model(model_type)).__name__ == module_name
-    with pytest.raises(ValueError, match="No weight module"):
-        weight_module(PretrainedConfig())
+SOURCE = ModelSource("isoexec.models.v2.qwen3_5")
 
 
 def qwen_config(*, tied: bool = True) -> Qwen3_5Config:
@@ -83,7 +76,7 @@ def test_qwen_mapping_loads_stage_weights_and_preserves_registered_objects(tied)
         "mtp.fc.weight": torch.ones(1),
     }
     before = {key: value.clone() for key, value in weights.items()}
-    loaded = load_weights(target, weights.items(), hf_config=config)
+    loaded = load_weights(target, weights.items(), source=SOURCE, hf_config=config)
 
     expected = {"embed.weight": embedding, "head.weight": embedding if tied else head,
                 "layers.0.mixer.out_norm": torch.tensor([0.00390625, 0.0, 0.5, 1.0]),
@@ -103,10 +96,10 @@ def test_qwen_mapping_loads_stage_weights_and_preserves_registered_objects(tied)
 
     with pytest.raises(RuntimeError, match="split_with_sizes"):
         load_weights(target, [(prefix + "layers.0.linear_attn.in_proj_qkv.weight", torch.zeros(49, 16))],
-                     hf_config=config)
+                     source=SOURCE, hf_config=config)
     assert torch.equal(target.get_parameter("layers.0.mixer.q"), qkv[:16].bfloat16())
     with pytest.raises(ValueError, match="not registered"):
-        load_weights(target, [(prefix + "unexpected.weight", torch.ones(1))], hf_config=config)
+        load_weights(target, [(prefix + "unexpected.weight", torch.ones(1))], source=SOURCE, hf_config=config)
 
 
 @pytest.fixture
@@ -121,7 +114,7 @@ def allocated(monkeypatch):
                 WeightRenaming("^hf.offset$", "offset"), WeightRenaming("^hf.missing$", "missing")]
 
     mapping_module = SimpleNamespace(checkpoint_conversion_mapping=checkpoint_conversion_mapping)
-    monkeypatch.setattr(weight_loading, "weight_module", lambda config: mapping_module)
+    monkeypatch.setattr(ModelSource, "weight_module", lambda self: mapping_module)
     monkeypatch.setattr(weight_loading, "ignored_patterns", lambda config: ())
     return model, PretrainedConfig(), mapping_module
 
@@ -132,15 +125,15 @@ def test_load_weights_updates_existing_parameters_and_buffers_and_allows_later_u
     loaded = load_weights(model, [
         ("hf.weight", torch.ones(2, 2)), ("hf.alias", torch.ones(2, 2)),
         ("hf.offset", torch.tensor([0.25, 0.5], dtype=torch.float64)),
-    ], hf_config=config)
+    ], source=SOURCE, hf_config=config)
     assert loaded == {"weight", "alias", "offset"}
     assert model.weight is model.alias is weight and not weight.requires_grad
     assert model.offset is offset and offset.dtype == torch.float32
     assert torch.equal(offset, torch.tensor([0.25, 0.5]))
 
-    assert load_weights(model, [("hf.weight", torch.full((2, 2), 2.0))], hf_config=config) == {"weight"}
+    assert load_weights(model, [("hf.weight", torch.full((2, 2), 2.0))], source=SOURCE, hf_config=config) == {"weight"}
     assert model.weight is weight and torch.equal(weight, torch.full((2, 2), 2.0, dtype=torch.bfloat16))
-    assert load_weights(model, (), hf_config=config) == set()
+    assert load_weights(model, (), source=SOURCE, hf_config=config) == set()
 
 
 @pytest.mark.parametrize("hf_name,tensor,error", [
@@ -156,7 +149,7 @@ def test_load_weights_rejects_invalid_entries_before_overwriting_registered_valu
     model, config, _ = allocated
     weight = model.weight
     with pytest.raises(ValueError, match=error):
-        load_weights(model, [("hf.weight", torch.zeros(2, 2)), (hf_name, tensor)], hf_config=config)
+        load_weights(model, [("hf.weight", torch.zeros(2, 2)), (hf_name, tensor)], source=SOURCE, hf_config=config)
     assert model.weight is model.alias is weight
     assert torch.equal(model.weight.view(torch.uint8), torch.zeros(2, 2, dtype=torch.bfloat16).view(torch.uint8))
 
@@ -165,14 +158,14 @@ def test_load_weights_rejects_a_registered_tensor_without_storage(allocated):
     model, config, _ = allocated
     model.weight = nn.Parameter(torch.empty(2, 2, device="meta"))
     with pytest.raises(ValueError, match="allocated.*registered tensor"):
-        load_weights(model, [("hf.weight", torch.zeros(2, 2))], hf_config=config)
+        load_weights(model, [("hf.weight", torch.zeros(2, 2))], source=SOURCE, hf_config=config)
 
 
 def test_load_weights_accepts_strided_inputs_and_records_both_shared_names(allocated):
     model, config, _ = allocated
     src = torch.arange(8, dtype=torch.float32).reshape(2, 4)[:, ::2]
     pointer = model.weight.data_ptr()
-    loaded = load_weights(model, [("hf.weight", src), ("hf.alias", src)], hf_config=config)
+    loaded = load_weights(model, [("hf.weight", src), ("hf.alias", src)], source=SOURCE, hf_config=config)
     assert loaded == {"weight", "alias"}
     assert torch.equal(model.weight, src.bfloat16())
     assert model.weight.data_ptr() == pointer and not src.is_contiguous()

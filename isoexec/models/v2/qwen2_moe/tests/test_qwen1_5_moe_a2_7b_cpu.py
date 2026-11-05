@@ -9,9 +9,9 @@ import torch
 from transformers import Qwen2MoeConfig
 from transformers.models.qwen2_moe.modeling_qwen2_moe import Qwen2MoeForCausalLM as HFModel
 
-from isoexec.model.v2.source import ModelSource
 from isoexec.model.realization.storage import allocate_tensors
 from isoexec.model.realization.weights import load_weights
+from isoexec.model.v2.source import ModelSource
 from isoexec.models.v2.qwen2_moe.model import (
     Qwen2MoeDecoderLayer as Block,
 )
@@ -74,7 +74,7 @@ def test_released_model_and_checkpoint_names():
     tiny = SOURCE.build_meta(raw)
     allocate_tensors(tiny, device=torch.device("cpu"))
     weights = ((name, torch.zeros(tensor.shape, dtype=tensor.dtype)) for name, tensor in checkpoint_state(raw).items())
-    loaded = load_weights(tiny, weights, hf_config=SOURCE.build_config(raw))
+    loaded = load_weights(tiny, weights, source=SOURCE, hf_config=SOURCE.build_config(raw))
     assert loaded == {name for name, _ in tiny.named_parameters()}
 
 

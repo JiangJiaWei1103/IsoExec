@@ -5,14 +5,15 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
-from importlib import import_module
 from itertools import chain
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
+
+from isoexec.model.v2.source import ModelSource, ModelSourceError
 
 from .tp import global_shape, slice_weight
 
@@ -20,19 +21,6 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
 VALID_DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
-
-
-def weight_module(hf_config: PretrainedConfig) -> ModuleType:
-    """Return the built-in weight module for an HF model configuration."""
-    modules = {
-        "qwen3_5": "isoexec.models.v2.qwen3_5.weight",
-        "qwen2_moe": "isoexec.models.v2.qwen2_moe.weight",
-    }
-    try:
-        module = modules[hf_config.model_type]
-    except KeyError as error:
-        raise ValueError(f"No weight module for HF model_type={hf_config.model_type!r}") from error
-    return import_module(module)
 
 
 def ignored_patterns(hf_config: PretrainedConfig) -> tuple[str, ...]:
@@ -62,10 +50,18 @@ def _is_allocated_floating(tensor: object) -> bool:
     return isinstance(tensor, torch.Tensor) and not tensor.is_meta and tensor.dtype in VALID_DTYPES
 
 
-def _conversion_mapping(hf_config: PretrainedConfig) -> tuple[list[WeightRenaming], list[WeightConverter]]:
-    """Return the renamings and converters of ``checkpoint_conversion_mapping``."""
+def _conversion_mapping(
+    source: ModelSource, hf_config: PretrainedConfig,
+) -> tuple[list[WeightRenaming], list[WeightConverter]]:
+    """Read checkpoint conversions from the selected model package."""
+    factory = getattr(source.weight_module(), "checkpoint_conversion_mapping", None)
+    if not callable(factory):
+        raise ModelSourceError(f"{source.package}.weight must define checkpoint_conversion_mapping(config)")
+    transforms = factory(hf_config)
+    if not isinstance(transforms, Iterable):
+        raise TypeError("checkpoint_conversion_mapping(config) must return an iterable of HF conversion entries")
     renamings, converters = [], []
-    for transform in weight_module(hf_config).checkpoint_conversion_mapping(hf_config):
+    for transform in transforms:
         if isinstance(transform, WeightConverter):
             if len(transform.source_patterns) != 1:
                 raise ValueError("Weight loading currently requires one source pattern per converter")
@@ -148,6 +144,7 @@ def load_weights(
     module: nn.Module,
     weights: Iterable[tuple[str, torch.Tensor]],
     *,
+    source: ModelSource,
     hf_config: PretrainedConfig,
     tp_size: int = 1,
     tp_rank: int = 0,
@@ -156,7 +153,7 @@ def load_weights(
     aliases: Mapping[str, str] | None = None,
     etp_size: int | None = None,
 ) -> set[str]:
-    """Load HF weights and return the loaded logical names.
+    """Load HF weights using ``source``'s weight.py and return the loaded logical names.
 
     An HF weight name is a checkpoint key. A logical name is the fully qualified
     name of a parameter or buffer registered in ``module``; a shared tensor has
@@ -174,7 +171,7 @@ def load_weights(
     if tp_size > 1 and side not in ("trainer", "engine"):
         raise ValueError(f"TP={tp_size} loading requires side='trainer' or side='engine', got {side!r}")
     # TODO(jiangjiawei1103): Add tests.
-    renamings, converters = _conversion_mapping(hf_config)
+    renamings, converters = _conversion_mapping(source, hf_config)
     ignored = ignored_patterns(hf_config)
 
     registered = _named_tensors(module)

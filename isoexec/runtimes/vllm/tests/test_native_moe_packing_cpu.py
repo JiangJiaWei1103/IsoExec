@@ -26,7 +26,7 @@ def model(vllm_config, monkeypatch, request):
     captured = capture(author, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,
                        root_layouts=examples.root_layouts, seq=examples.seq)
     definition = define_stage(captured, ((0, 2),), pp_rank=0)
-    return VllmModel(definition, hf_config=SOURCE.build_config(raw), vllm_config=vllm_config)
+    return VllmModel(definition, source=SOURCE, hf_config=SOURCE.build_config(raw), vllm_config=vllm_config)
 
 
 def _views(model):

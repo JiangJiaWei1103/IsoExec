@@ -1,8 +1,8 @@
 """Actual Qwen programs on native MegatronModel stages and SkyRL loss callbacks; no CUDA/scheduler qualification."""
 
+import importlib
 from dataclasses import replace
 from datetime import timedelta
-import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -92,7 +92,8 @@ def _hosts(world, monkeypatch, raw=None):
             tensor.fill_(1)
     hosts = []
     for _ in range(2):
-        host = native.MegatronModel(definition, hf_config=SOURCE.build_config(raw), config=config, pg_collection=groups)
+        host = native.MegatronModel(definition,
+                                    source=SOURCE, hf_config=SOURCE.build_config(raw), config=config, pg_collection=groups)
         host.load_weights(weights.items())
         hosts.append(host)
     return hosts
@@ -238,8 +239,9 @@ def test_synthetic_rows_are_excluded_without_dropping_real_loss_masked_rows(fram
 
 
 def test_aux_metric_matches_real_microbatch_and_dp_averaging(framework, world, monkeypatch):
-    from isoexec.integrations.skyrl.aux_loss import _merge_metrics
     from skyrl.backends.skyrl_train.workers.worker_utils import reduce_metrics
+
+    from isoexec.integrations.skyrl.aux_loss import _merge_metrics
 
     host, _ = _hosts(world, monkeypatch)
     raw = [{"moe_aux_loss": 1.8, "moe_aux_loss_coeff": 0.01}] * 2
@@ -322,10 +324,11 @@ def test_native_worker_wires_aux_into_real_skyrl_loss_and_updates(
     framework, world, tmp_path, monkeypatch, loss_name,
 ):
     """Normal imports and actual loss closure; CPU scheduling analogue only."""
-    from skyrl.train.config.config import TrainerConfig
+    from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
     from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
     from skyrl.backends.skyrl_train.workers.worker_utils import BaseBatchIterator
-    from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
+    from skyrl.train.config.config import TrainerConfig
+
     from isoexec.integrations.skyrl.aux_batch import worker_microbatches
 
     _native_scale(monkeypatch)

@@ -47,6 +47,8 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
     from vllm.sequence import IntermediateTensors
 
+    from isoexec.model.v2.source import ModelSource
+
 
 def _registered_name(name: str) -> str:
     """Qualify a stage graph name by ``body`` or ``head`` as ``VllmModel`` registers it."""
@@ -70,6 +72,7 @@ class VllmModel(nn.Module):
 
     Args:
         definition: Local stage definition containing the source graph.
+        source: Author package supplying checkpoint conversions.
         hf_config: Root HF configuration for weight conversion.
         vllm_config: vLLM configuration requiring TP and PP sizes matching the
             native groups, BF16 parameters, compilation mode 0 with
@@ -88,6 +91,7 @@ class VllmModel(nn.Module):
         self,
         definition: StageDefinition,
         *,
+        source: ModelSource,
         hf_config: PretrainedConfig,
         vllm_config: VllmConfig,
         prefix: str = "",
@@ -108,6 +112,7 @@ class VllmModel(nn.Module):
         from vllm.distributed import get_pp_group, get_tp_group
 
         super().__init__()
+        self.source = source
         self.hf_config = hf_config
         self.vllm_config = vllm_config
         tp_group = get_tp_group().device_group
@@ -385,7 +390,7 @@ class VllmModel(nn.Module):
         stage._parameters, stage._buffers = self.body._parameters, self.body._buffers
         stage._modules = {**self.body._modules, **({"head": self.head} if self.head is not None else {})}
         tp_group = self._tp_group
-        logical_names = load_weights(stage, weights, hf_config=self.hf_config,
+        logical_names = load_weights(stage, weights, source=self.source, hf_config=self.hf_config,
                                      tp_size=tp_group.size(), tp_rank=tp_group.rank(), side="engine",
                                      remote=self._remote_parameters, aliases=self._parameter_aliases)
         return {_registered_name(name) for name in logical_names}

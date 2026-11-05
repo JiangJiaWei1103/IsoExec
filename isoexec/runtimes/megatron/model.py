@@ -43,6 +43,8 @@ if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
     from transformers import PretrainedConfig
 
+    from isoexec.model.v2.source import ModelSource
+
 
 class MegatronModel(MegatronModule):
     """An isolated Megatron native runtime stage with allocated TP-local state.
@@ -56,6 +58,7 @@ class MegatronModel(MegatronModule):
 
     Args:
         definition: Local stage definition containing the source graph.
+        source: Author package supplying checkpoint conversions.
         hf_config: Root HF configuration for weight conversion.
         config: Megatron configuration requiring a CP size of one, TP and PP
             sizes matching ``pg_collection``, BF16 parameters, and CUDA graphs
@@ -86,6 +89,7 @@ class MegatronModel(MegatronModule):
         self,
         definition: StageDefinition,
         *,
+        source: ModelSource,
         hf_config: PretrainedConfig,
         config: TransformerConfig,
         pg_collection: ProcessGroupCollection,
@@ -116,6 +120,7 @@ class MegatronModel(MegatronModule):
             raise ValueError("MegatronModel construction requires meta parameters")
 
         super().__init__(config)
+        self.source = source
         self.hf_config = hf_config
         self.pg_collection = pg_collection
         self.pre_process = pg_collection.pp.rank() == 0
@@ -321,7 +326,7 @@ class MegatronModel(MegatronModule):
             Loaded logical names qualified by ``graph_module``.
         """
         tp = self.pg_collection.tp
-        logical_names = load_weights(self.graph_module, weights, hf_config=self.hf_config,
+        logical_names = load_weights(self.graph_module, weights, source=self.source, hf_config=self.hf_config,
                                      tp_size=tp.size(), tp_rank=tp.rank(), side="trainer",
                                      remote=self._remote_parameters, aliases=self._parameter_aliases,
                                      etp_size=self._etp_size)

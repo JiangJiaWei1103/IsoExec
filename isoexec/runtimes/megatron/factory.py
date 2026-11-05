@@ -65,7 +65,7 @@ def build_model(
     assignments = tuple((offset, offset + get_num_layers_to_build(config, vp_stage=None, pp_rank=rank))
                         for rank, offset in enumerate(offsets))
     definition = define_stage(execution_graph, assignments, pp_rank=pg_collection.pp.rank())
-    model = MegatronModel(definition, hf_config=source.build_config(raw_config), config=config,
+    model = MegatronModel(definition, source=source, hf_config=source.build_config(raw_config), config=config,
                           pg_collection=pg_collection)
     with closing(CheckpointStore(checkpoint_path)) as store:
         keys = store.keys()

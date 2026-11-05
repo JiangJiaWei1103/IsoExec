@@ -14,6 +14,7 @@ from isoexec.model.realization.tests.test_weights_cpu import qwen_config
 from isoexec.model.realization.weights import ignored_patterns, load_weights
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import define_stage
+from isoexec.model.v2.source import ModelSource
 from isoexec.model.v2.text import text_inputs
 from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration
 
@@ -84,11 +85,12 @@ def test_stage_loading_skips_other_stages_and_resolves_the_tied_head(stages, ran
     target = clone_graph_module(definition.module)
     allocate_tensors(target, device=torch.device("cpu"))
 
-    loaded = load_weights(target, weights.items(), hf_config=config, remote=definition.remote_parameters,
+    loaded = load_weights(target, weights.items(),
+                          source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=config, remote=definition.remote_parameters,
                           aliases=definition.parameter_aliases)
 
     assert set(dict(target.named_parameters())) <= loaded
     shared = target.get_parameter(definition.pp_shared_parameter)
     assert torch.equal(shared, weights["model.language_model.embed_tokens.weight"].to(shared.dtype))
     with pytest.raises(ValueError, match="not registered"):
-        load_weights(target, weights.items(), hf_config=config)
+        load_weights(target, weights.items(), source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=config)

@@ -15,6 +15,7 @@ from isoexec.model.realization.graph import clone_graph_module
 from isoexec.model.realization.storage import allocate_tensors
 from isoexec.model.realization.tests import test_weights_cpu
 from isoexec.model.v2.partition import StageDefinition
+from isoexec.model.v2.source import ModelSource
 from isoexec.nn._seams import no_movement
 from isoexec.ops import _dispatch
 from isoexec.ops.logprobs.eager import head_bf16
@@ -167,7 +168,9 @@ def test_constructor_preserves_source_objects_names_and_embedding_head_ties(tied
     source_output = next(node for node in source.graph.nodes if node.op == "output")
     source_output_value = source_output.meta["val"]
 
-    model = VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config, prefix="model")
+    model = VllmModel(StageDefinition(source, None),
+                      source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                      vllm_config=vllm_config, prefix="model")
     body, head = model.body, model.head
 
     assert str(source.graph) == source_graph and source.get_submodule("head") is source_head
@@ -308,7 +311,9 @@ def test_attention_without_norm_or_gate_keeps_optional_slots_unbound(vllm_config
         hidden=4, heads=2, kv_heads=1, head_dim=4, rope_theta=10000, qk_norm=None, out_gate=None,
     )
 
-    model = VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config)
+    model = VllmModel(StageDefinition(source, None),
+                      source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                      vllm_config=vllm_config)
 
     attention = model.body.get_submodule("layers.12.attn")
     assert not any(slot.required for slot in attention.slots.unfilled().values())
@@ -329,7 +334,9 @@ def test_fused_qk_rope_preserves_ownership_without_a_separate_rotation(vllm_conf
         return reference.bind(op, site=site, **kwargs)
 
     monkeypatch.setattr(_binding, "OpTable", lambda: SimpleNamespace(mode="reference", bind=bind))
-    model = VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config)
+    model = VllmModel(StageDefinition(source, None),
+                      source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                      vllm_config=vllm_config)
 
     attention = model.body.get_submodule("layers.12.attn")
     assert not attention.slots.unfilled()["qk_norm"].required
@@ -344,7 +351,9 @@ def test_constructor_refuses_mismatched_tp_config_and_group(vllm_config, hf_conf
                         lambda: SimpleNamespace(device_group=dist.ProcessGroup(0, 2)))
 
     with pytest.raises(ValueError, match="matching TP config and group size"):
-        VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config)
+        VllmModel(StageDefinition(source, None),
+                  source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                  vllm_config=vllm_config)
 
     for module in source.modules():
         if isinstance(module, inn.Component):
@@ -381,7 +390,9 @@ def test_head_binding_preserves_registered_state_and_selects_native_rows(tp_grou
 def test_constructor_accepts_a_keyword_hidden_input(vllm_config, hf_config):
     source = _module(keyword=True, auxiliary=True)
 
-    model = VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config)
+    model = VllmModel(StageDefinition(source, None),
+                      source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                      vllm_config=vllm_config)
 
     body_output = next(node for node in model.body.graph.nodes if node.op == "output")
     assert isinstance(body_output.args[0], fx.Node)
@@ -408,7 +419,9 @@ def test_constructor_refuses_unimplemented_configs_without_changing_source(
     setattr(vllm_config if section is None else getattr(vllm_config, section), field, value)
 
     with pytest.raises(ValueError, match="VllmModel construction"):
-        VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config)
+        VllmModel(StageDefinition(source, None),
+                  source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                  vllm_config=vllm_config)
 
     assert str(source.graph) == source_graph
     assert source.get_buffer("offset") is offset
@@ -420,12 +433,16 @@ def test_constructor_requires_meta_parameters(vllm_config, hf_config):
     source = _module().to_empty(device="cpu")
 
     with pytest.raises(ValueError, match="requires meta parameters"):
-        VllmModel(StageDefinition(source, None), hf_config=hf_config, vllm_config=vllm_config)
+        VllmModel(StageDefinition(source, None),
+                  source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                  vllm_config=vllm_config)
 
 
 def test_constructor_accepts_decode_only_cuda_graphs(vllm_config, hf_config):
     vllm_config.compilation_config.cudagraph_mode = SimpleNamespace(name="FULL_DECODE_ONLY")
 
-    model = VllmModel(StageDefinition(_module(), None), hf_config=hf_config, vllm_config=vllm_config)
+    model = VllmModel(StageDefinition(_module(), None),
+                      source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                      vllm_config=vllm_config)
 
     assert model.head is not None

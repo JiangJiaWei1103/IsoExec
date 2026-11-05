@@ -64,7 +64,8 @@ class DenseVllmModel(model.VllmModel, SupportsMRoPE, SupportsPP):
         # vLLM's own stage layout, which honours VLLM_PP_LAYER_PARTITION.
         assignments = tuple(get_pp_indices(count, rank, pp) for rank in range(pp))
         definition = define_stage(execution_graph, assignments, pp_rank=group.rank())
-        super().__init__(definition, hf_config=source.build_config(raw), vllm_config=vllm_config, prefix=prefix)
+        super().__init__(definition, source=source, hf_config=source.build_config(raw),
+                         vllm_config=vllm_config, prefix=prefix)
         install_scoring_temperature(self, settings.get("score_temperature", 1.0))
         if settings.get("checkpoint_path") is not None:
             self.allow_patterns_overrides = [Path(settings["checkpoint_path"]).name]

@@ -17,9 +17,9 @@ from torch import nn
 from isoexec.config import IsoExecConfig
 from isoexec.integrations.skyrl import config as integration_config
 from isoexec.integrations.skyrl.tests.test_config_cpu import config as skyrl_config
-from isoexec.model.v2.source import ModelSource
 from isoexec.model.realization.tests.test_weights_cpu import qwen_config
 from isoexec.model.realization.weights import ignored_patterns
+from isoexec.model.v2.source import ModelSource
 from isoexec.ops.table import OpTable
 
 
@@ -154,8 +154,8 @@ def test_pp2_provider_loads_local_layers_and_shared_hf_aliases(framework, worker
 @pytest.fixture(params=["original", "renamed_without_config"])
 def worker(tmp_path, framework, monkeypatch, request):
     source = ModelSource("isoexec.models.v2.qwen3_5")
-    if request.param == "renamed_without_config":
-        package = tmp_path / "another_author"
+    if request.param != "original":
+        package = tmp_path / ("custom_weight_author" if request.param == "custom_weights" else "another_author")
         package.mkdir()
         (package / "model.py").write_text(
             "from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration as Base\n"
@@ -164,9 +164,17 @@ def worker(tmp_path, framework, monkeypatch, request):
             "        super().__init__(config)\n"
             "        del self.config\n"
         )
-        (package / "weight.py").write_text(
-            "from isoexec.models.v2.qwen3_5.weight import checkpoint_conversion_mapping\n"
-        )
+        if request.param == "custom_weights":
+            (package / "weight.py").write_text(
+                "from transformers.core_model_loading import WeightRenaming\n"
+                "from isoexec.models.v2.qwen3_5.weight import checkpoint_conversion_mapping as base_mapping\n"
+                "def checkpoint_conversion_mapping(config):\n"
+                "    return [WeightRenaming(r'^custom\\.', ''), *base_mapping(config)]\n"
+            )
+        else:
+            (package / "weight.py").write_text(
+                "from isoexec.models.v2.qwen3_5.weight import checkpoint_conversion_mapping\n"
+            )
         monkeypatch.syspath_prepend(str(tmp_path))
         source = ModelSource(package.name)
     raw = json.loads(qwen_config().to_json_string())
@@ -178,6 +186,8 @@ def worker(tmp_path, framework, monkeypatch, request):
     ignored = ignored_patterns(config)
     weights = {name: torch.full(tensor.shape, 0.25) for name, tensor in reference.state_dict().items()
                if not any(re.search(pattern, name) for pattern in ignored)}
+    if request.param == "custom_weights":
+        weights = {f"custom.{name}": tensor for name, tensor in weights.items()}
     save_file(weights, tmp_path / "model.safetensors")
     (tmp_path / "config.json").write_text(json.dumps(raw))
     mc = SimpleNamespace(
@@ -198,7 +208,10 @@ def worker(tmp_path, framework, monkeypatch, request):
     monkeypatch.setattr(framework.integration.model_folder, "source_config", lambda *args: (source, raw))
     worker.source, worker.raw = source, raw
     worker.parameter_dtypes = {name: parameter.dtype for name, parameter in author.named_parameters(remove_duplicate=False)}
-    return worker
+    yield worker
+    if request.param != "original":
+        for name in (f"{source.package}.model", f"{source.package}.weight", source.package):
+            sys.modules.pop(name, None)
 
 
 @pytest.mark.parametrize("role,training", [("policy", True), ("policy", False), ("ref", False)])
@@ -214,6 +227,7 @@ def test_policy_and_reference_use_loaded_native_parameters(framework, worker, ro
     model = wrapped.module if training else wrapped
 
     assert isinstance(model, framework.model.MegatronModel)
+    assert model.source == worker.source
     assert model.training is model.graph_module.training is training
     assert model.hf_config.to_dict() == worker.source.build_config(worker.raw).to_dict()
     assert model.pg_collection is framework.groups

@@ -12,6 +12,7 @@ from isoexec.model.realization.tests import test_tp_cpu
 from isoexec.model.realization.tp import shard_parameter_shapes
 from isoexec.model.v2.capture import capture
 from isoexec.model.v2.partition import define_stage
+from isoexec.model.v2.source import ModelSource
 from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
 from isoexec.model.v2.text import text_inputs
 from isoexec.nn.component import Component
@@ -60,7 +61,7 @@ def reference_bindings(monkeypatch):
     mapping_module = SimpleNamespace(
         checkpoint_conversion_mapping=lambda config: [],
     )
-    monkeypatch.setattr(weight_loading, "weight_module", lambda config: mapping_module)
+    monkeypatch.setattr(ModelSource, "weight_module", lambda self: mapping_module)
     monkeypatch.setattr(weight_loading, "ignored_patterns", lambda config: (r"^unused\.",))
 
 
@@ -91,7 +92,8 @@ def test_native_constructor_and_loading_keep_registered_state(groups, monkeypatc
     config = TransformerConfig(num_layers=2, hidden_size=16, num_attention_heads=4,
                                bf16=True, params_dtype=torch.bfloat16)
     hf_config = PretrainedConfig()
-    target = native.MegatronModel(definition, hf_config=hf_config, config=config, pg_collection=groups)
+    target = native.MegatronModel(definition,
+                                  source=ModelSource("fixture_model"), hf_config=hf_config, config=config, pg_collection=groups)
 
     assert isinstance(target, MegatronModule)
     assert target.config is config
@@ -137,7 +139,7 @@ def test_pp_stages_use_native_activation_shapes_and_keep_local_objects(groups, m
                                    pipeline_model_parallel_size=2, pipeline_dtype=torch.bfloat16,
                                    bf16=True, params_dtype=torch.bfloat16)
         model = native.MegatronModel(define_stage(captured, ((0, 1), (1, 2)), pp_rank=rank),
-                                     hf_config=PretrainedConfig(), config=config, pg_collection=collection)
+                                     source=ModelSource("fixture_model"), hf_config=PretrainedConfig(), config=config, pg_collection=collection)
         model.load_weights(full.items())
         models.append(model)
     ids = torch.tensor([[1, 2, 3, 4]])
@@ -188,7 +190,7 @@ def test_native_constructor_refuses_unimplemented_configs_without_changing_sourc
                                bf16=True, params_dtype=torch.bfloat16)
     setattr(config, field, value)
     with pytest.raises(ValueError, match="MegatronModel construction"):
-        native.MegatronModel(definition, hf_config=PretrainedConfig(),
+        native.MegatronModel(definition, source=ModelSource("fixture_model"), hf_config=PretrainedConfig(),
                              config=config, pg_collection=groups)
     assert definition.module.get_parameter("lexicon.weight") is source_weight
 
@@ -203,7 +205,8 @@ def test_native_constructor_refuses_unsupported_recompute_before_allocation(grou
     config.recompute_method = method
     config.recompute_num_layers = span
     with pytest.raises(ValueError, match="full uniform recompute"):
-        native.MegatronModel(None, hf_config=PretrainedConfig(), config=config, pg_collection=groups)
+        native.MegatronModel(None,
+                             source=ModelSource("fixture_model"), hf_config=PretrainedConfig(), config=config, pg_collection=groups)
 
 
 def test_native_packed_forward_preserves_logits_gradients_ties_and_updates(groups, monkeypatch):
@@ -217,7 +220,7 @@ def test_native_packed_forward_preserves_logits_gradients_ties_and_updates(group
     definition = define_stage(captured, ((0, 2),), pp_rank=0)
     config = TransformerConfig(num_layers=2, hidden_size=16, num_attention_heads=4,
                                bf16=True, params_dtype=torch.bfloat16)
-    model = native.MegatronModel(definition, hf_config=PretrainedConfig(),
+    model = native.MegatronModel(definition, source=ModelSource("fixture_model"), hf_config=PretrainedConfig(),
                                 config=config, pg_collection=groups)
     generator = torch.Generator().manual_seed(42)
     weights = [(name, torch.randn(parameter.shape, generator=generator) * 0.03)

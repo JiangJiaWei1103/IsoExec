@@ -23,6 +23,7 @@ from isoexec.model.realization.tp import (
 )
 from isoexec.model.realization.weights import load_weights
 from isoexec.model.v2.export_normalize import _checked_output
+from isoexec.model.v2.source import ModelSource
 from isoexec.schema import col, replicated, row
 
 qwen_stage = test_weights_cpu.qwen_stage
@@ -186,7 +187,8 @@ def test_qwen_hf_conversion_precedes_rank_selection(qwen_stage, rank):
     }
     before = {name: value.clone() for name, value in weights.items()}
 
-    loaded = load_weights(target, weights.items(), hf_config=test_weights_cpu.qwen_config(), tp_size=2, tp_rank=rank,
+    loaded = load_weights(target, weights.items(),
+                          source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=test_weights_cpu.qwen_config(), tp_size=2, tp_rank=rank,
                           side="trainer")
 
     q_rows, gate_rows = (([0, 1, 2, 3, 8, 9, 10, 11], [4, 5, 6, 7, 12, 13, 14, 15]) if rank == 0 else
@@ -222,7 +224,7 @@ def test_qwen_hf_conversion_precedes_rank_selection(qwen_stage, rank):
 ])
 def test_strided_segmented_row_and_replicated_entries(monkeypatch, axis, rank, indices):
     mapping_module = SimpleNamespace(checkpoint_conversion_mapping=lambda config: [WeightRenaming("^hf.weight$", "weight")])
-    monkeypatch.setattr(weight_loading, "weight_module", lambda config: mapping_module)
+    monkeypatch.setattr(ModelSource, "weight_module", lambda self: mapping_module)
     monkeypatch.setattr(weight_loading, "ignored_patterns", lambda config: ())
     model = nn.Module()
     shape = (4, 16) if axis.kind == "row" else (16, 4)
@@ -234,7 +236,8 @@ def test_strided_segmented_row_and_replicated_entries(monkeypatch, axis, rank, i
     incoming = torch.arange(64, dtype=torch.float32).reshape(shape)
     before = incoming.clone()
 
-    load_weights(model, [("hf.weight", incoming)], hf_config=PretrainedConfig(), tp_size=2, tp_rank=rank,
+    load_weights(model, [("hf.weight", incoming)],
+                 source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=PretrainedConfig(), tp_size=2, tp_rank=rank,
                  side="trainer")
 
     expected = incoming[:, indices] if axis.kind == "row" else incoming[indices]
@@ -242,7 +245,8 @@ def test_strided_segmented_row_and_replicated_entries(monkeypatch, axis, rank, i
     assert torch.equal(incoming, before)
     if axis.kind != "replicated":
         with pytest.raises(ValueError, match="global shape"):
-            load_weights(model, [("hf.weight", torch.zeros_like(weight))], hf_config=PretrainedConfig(),
+            load_weights(model, [("hf.weight", torch.zeros_like(weight))],
+                         source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=PretrainedConfig(),
                          tp_size=2, tp_rank=rank, side="trainer")
         assert torch.equal(weight, expected.bfloat16())
 

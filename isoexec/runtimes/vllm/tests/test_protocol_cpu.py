@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from isoexec.model.realization.tests import test_weights_cpu
+from isoexec.model.v2.source import ModelSource
 from isoexec.ops import gdn
 from isoexec.ops.gdn.shared import gdn_ops
 from isoexec.runtimes.vllm.model import VllmModel
@@ -20,7 +21,9 @@ vllm_config = test_definition_cpu.vllm_config
 def test_embed_input_ids_calls_the_registered_embedding_without_replacing_weights(
     qwen_stage, hf_config, vllm_config, monkeypatch,
 ):
-    model = VllmModel(qwen_stage, hf_config=hf_config, vllm_config=vllm_config)
+    model = VllmModel(qwen_stage,
+                      source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                      vllm_config=vllm_config)
     embedding = model.body.get_submodule("embed")
     weight = embedding.weight
     ids = torch.tensor([3, 5, 7], dtype=torch.int32)
@@ -41,7 +44,9 @@ def test_embed_input_ids_calls_the_registered_embedding_without_replacing_weight
 def test_text_mrope_positions_return_three_rows_and_reject_multimodal_features(
     qwen_stage, hf_config, vllm_config,
 ):
-    model = VllmModel(qwen_stage, hf_config=hf_config, vllm_config=vllm_config)
+    model = VllmModel(qwen_stage,
+                      source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                      vllm_config=vllm_config)
 
     positions, delta = model.get_mrope_input_positions([3, 5, 7], [])
 
@@ -60,7 +65,9 @@ def test_mamba_class_queries_match_registered_gdn_pages(qwen_config, qwen_stage,
     assert shape == ((3, 48), (4, 4, 4))
     assert dtype == (torch.bfloat16, torch.float32)
     assert copies == (_gdn_fixtures.conv_copy, _gdn_fixtures.ssm_copy)
-    model = VllmModel(qwen_stage, hf_config=hf_config, vllm_config=vllm_config)
+    model = VllmModel(qwen_stage,
+                      source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                      vllm_config=vllm_config)
     layer = model.body.get_submodule("layers.0.mixer.core")
     assert layer.get_state_shape() == shape and layer.get_state_dtype() == dtype
     monkeypatch.setattr(gdn_ops, "gdn_cpr_min_pages", lambda: True)
