@@ -138,7 +138,7 @@ def _census_shapes():
     """
     import glob
 
-    from isoexec.models import config_for
+    from isoexec.models.v1.registry import config_for
     from isoexec.models.qwen3_5_35b_a3b.profile import (
         gemm_census,
     )

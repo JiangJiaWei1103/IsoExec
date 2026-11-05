@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from isoexec.frontend.contract.contract import ModelContract
+from isoexec.compiler.contract.contract import ModelContract
 from isoexec.ops.gdn.facts import GDNOpFacts, validate_gdn_op_facts
 from isoexec.schema import ShardAxis, col
 from isoexec.state.validation import ContractError

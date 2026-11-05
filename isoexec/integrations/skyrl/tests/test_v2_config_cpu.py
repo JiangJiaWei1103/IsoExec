@@ -31,7 +31,7 @@ def config_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     package = tmp_path / "v2_override_author"
     package.mkdir()
     (package / "model.py").write_text(
-        "from isoexec.frontend.tests.test_capture_cpu import Model as Base\n"
+        "from isoexec.compiler.tests.test_capture_cpu import Model as Base\n"
         "class Model(Base):\n"
         "    def __init__(self, cfg):\n"
         "        super().__init__()\n"
@@ -98,7 +98,7 @@ def test_hf_artifacts_resolve_one_commit_for_enabled_roles_and_never_requery_wor
                                                                                    config_package: Path):
     import torch
     from safetensors.torch import save_file, load_file
-    from isoexec.frontend.weights import resolve_checkpoint
+    from isoexec.compiler.weights import resolve_checkpoint
     commit = "a" * 40
     snapshot = tmp_path / "snapshots" / commit
     snapshot.mkdir(parents=True)
@@ -293,7 +293,7 @@ def test_exact_symlink_weight_keeps_selected_metadata_root_and_real_bytes(
 ):
     from safetensors.torch import load_file
 
-    from isoexec.frontend.weights import resolve_checkpoint
+    from isoexec.compiler.weights import resolve_checkpoint
     weights = {"tokens": torch.arange(12, dtype=torch.float32).reshape(3, 4)}
     blobs = tmp_path / 'blob-data'
     blobs.mkdir()
@@ -422,7 +422,7 @@ def test_driver_refuses_unreadable_local_artifacts_before_publishing(
 def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_config(
     tmp_path: Path, config_package: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    from isoexec.frontend.source import ModelSource, ModelSourceError
+    from isoexec.compiler.source import ModelSource, ModelSourceError
 
     calls = []
     apply_overrides = ModelSource.apply_overrides
@@ -521,7 +521,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
     package = tmp_path / "skyrl_v2_author"
     package.mkdir()
     (package / "model.py").write_text(
-        "from isoexec.frontend.tests.test_capture_cpu import Model as Base\n"
+        "from isoexec.compiler.tests.test_capture_cpu import Model as Base\n"
         "class Model(Base):\n"
         "    def __init__(self, cfg): super().__init__()\n"
     )

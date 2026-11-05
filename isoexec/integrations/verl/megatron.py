@@ -69,7 +69,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         from isoexec.integrations.verl.config import recompute_options
         recompute, span = recompute_options(self.engine_config)
         # Construct after registration establishes import-time kernel flags.
-        from isoexec.models import component_model_for
+        from isoexec.models.v1.registry import component_model_for
         model = api.build(self.model_config.local_path, host="megatron", placement=placement,
                           checkpoint=self.model_config.local_path,
                           component_model=component_model_for(self.model_config.local_path),

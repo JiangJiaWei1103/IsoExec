@@ -7,10 +7,10 @@ import torch
 from transformers import Qwen3_5MoeConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextModel
 
-from isoexec.frontend.capture.capture import capture
-from isoexec.frontend.realization.weights import _conversion_mapping, _find_mapping, ignored_patterns
-from isoexec.frontend.source import ModelSource
-from isoexec.frontend.text import text_inputs
+from isoexec.compiler.capture.capture import capture
+from isoexec.compiler.realization.weights import _conversion_mapping, _find_mapping, ignored_patterns
+from isoexec.compiler.source import ModelSource
+from isoexec.compiler.text import text_inputs
 from isoexec.nn import GDN, MoE
 from isoexec.runtimes.parallel import trivial_placement
 
@@ -99,11 +99,11 @@ def test_moe_forward_matches_independent_transformers_block():
 
 @pytest.mark.parametrize("tp_size,tp_rank,ep", [(1, 0, False), (2, 0, False), (2, 1, False), (2, 0, True)])
 def test_native_runtime_loader_handles_fused_experts_and_remote_ownership(tp_size, tp_rank, ep, monkeypatch):
-    from isoexec.frontend.realization.graph import clone_graph_module
-    from isoexec.frontend.realization.storage import allocate_tensors
-    from isoexec.frontend.realization.tp import shard_parameter_shapes, slice_weight
-    from isoexec.frontend.realization.weights import ignored_patterns, load_weights
-    from isoexec.frontend.partition import define_stage
+    from isoexec.compiler.realization.graph import clone_graph_module
+    from isoexec.compiler.realization.storage import allocate_tensors
+    from isoexec.compiler.realization.tp import shard_parameter_shapes, slice_weight
+    from isoexec.compiler.realization.weights import ignored_patterns, load_weights
+    from isoexec.compiler.partition import define_stage
 
     raw = configuration()
     config = SOURCE.build_config(raw)

@@ -63,7 +63,7 @@ def _cfg(name):
 
     if name == "qwen3_6_27b":
         return config()
-    from isoexec.models import config_for
+    from isoexec.models.v1.registry import config_for
 
     return config_for(f"/mnt/local_storage/isoexec-bringup/models/{name}")
 

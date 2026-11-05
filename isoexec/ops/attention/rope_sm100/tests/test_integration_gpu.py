@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 
 import pytest
 import torch
@@ -174,63 +173,3 @@ def test_qwen_attention_stage_is_batch_invariant(_reference_table_rows):
             assert bitwise_equal(captured[-1][1], full[1][row:row + 1])
 
 
-def test_mla_rope_reads_raw_interleaved_lanes(_reference_table_rows):
-    from isoexec.models.glm4_7_flash import config_from_hf
-    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
-    from isoexec.ops.attention.rope_sm100 import build_table, rope
-    from isoexec.tests.incumbent.mla import LatentAttention
-
-    cfg = config_from_hf(copy.deepcopy(HF))
-    table = _rebound_table(cfg, fused=False)
-    assert table["rope.apply"].impl_id == "sm100_table_v1"
-    idx, spec = next((i, m) for i, (m, _) in enumerate(cfg.layers) if type(m).__name__ == "MLA")
-    mla = LatentAttention(cfg, spec, f"layers.{idx}", table, DEV)
-    _init(mla, 2)
-    captured = []
-    _stub(mla, captured)
-    mla.norm = lambda x, w, eps: x
-    T = 40
-    x = (torch.randn(T, cfg.hidden, device=DEV) * 0.5).to(BF)
-    pos = torch.arange(T, device=DEV) * 3
-    with torch.no_grad():
-        mla(x, _seq([T], pos))
-    _, q_pe, _, k_pe = captured[-1][:4]
-    s = spec
-    ql = mla.mm(x, mla.q_down)
-    qf = mla.mm(ql, mla.q_up).view(T, s.num_q_heads, s.head_dim)
-    kv = mla.mm(x, mla.kv_down)
-    tab = build_table(s.rope_theta, s.rotary_dim, 4096, DEV)
-    rq, rk = rope(qf[..., s.qk_nope_head_dim:], kv[:, s.kv_lora_rank:].unsqueeze(1), pos, tab,
-                  style="interleaved", out_style="neox")
-    assert bitwise_equal(q_pe, rq) and bitwise_equal(k_pe, rk.squeeze(1))
-    # rotate-half order, as the gather path produces: undoing the gather gives interleaved rope values
-    def gather(t):
-        return t.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-
-    ref = rope(gather(qf[..., s.qk_nope_head_dim:]), None, pos, tab)[0]
-    assert bitwise_equal(q_pe, ref)
-
-
-def test_mla_rope_is_batch_invariant(_reference_table_rows):
-    """The MLA stage's raw interleaved RoPE bits do not depend on neighboring rows."""
-    from isoexec.models.glm4_7_flash import config_from_hf
-    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
-    from isoexec.tests.incumbent.mla import LatentAttention
-
-    cfg = config_from_hf(copy.deepcopy(HF))
-    idx, spec = next((i, m) for i, (m, _) in enumerate(cfg.layers) if type(m).__name__ == "MLA")
-    mla = LatentAttention(cfg, spec, f"layers.{idx}", _rebound_table(cfg, fused=False), DEV)
-    _init(mla, 2)
-    captured = []
-    _stub(mla, captured)
-    mla.norm = lambda x, w, eps: x
-    x = (torch.randn(40, cfg.hidden, device=DEV) * 0.5).to(BF)
-    pos = torch.arange(40, device=DEV) * 3
-    with torch.no_grad():
-        mla(x, _seq([40], pos))
-        full = (captured[-1][1], captured[-1][3])
-        for row in (0, 7, 23, 39):
-            captured.clear()
-            mla(x[row:row + 1], _seq([1], pos[row:row + 1]))
-            assert bitwise_equal(captured[-1][1], full[0][row:row + 1])
-            assert bitwise_equal(captured[-1][3], full[1][row:row + 1])

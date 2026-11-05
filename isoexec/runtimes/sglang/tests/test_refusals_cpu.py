@@ -59,18 +59,6 @@ def _sa(**over):
     return SimpleNamespace(**d)
 
 
-def test_mla_sleep_is_admitted_but_prefix_cache_remains_refused():
-    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
-    from isoexec.models.glm4_7_flash import config_from_hf
-    cfg = config_from_hf(HF)
-    for sleeping in (True, False):
-        sa = _sa(enable_memory_saver=sleeping, disable_radix_cache=True)
-        assert install_refusals(sa, _rc(), cfg, environ={}) == []
-        sa.disable_radix_cache = False
-        refused = install_refusals(sa, _rc(), cfg, environ={})
-        assert any('prefix-cache lifecycle' in reason for reason in refused)
-
-
 def _rc(**over):
     base = dict(
         profile_variant=PROFILE_VARIANT,

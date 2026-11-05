@@ -17,7 +17,7 @@ from isoexec.checks.tests._trees import pin_arch, placement, resolutions
 ACCELERATOR = "sm90"
 
 # Canonical fleet keys; coverage below must track the model routing table.
-FLEET = ("qwen3_5_35b", "qwen3_5_9b", "qwen3_6_27b", "mimo_7b", "glm4_7_flash")
+FLEET = ("qwen3_5_35b", "qwen3_5_9b", "qwen3_6_27b")
 
 
 def _hf(model: str) -> dict:
@@ -147,54 +147,6 @@ TRAINER_TP1: dict[str, dict[str, object]] = {
         "residual.add.mlp": "eager",
         "rope.apply": "sm90_qk_norm_rope_v2",
     },
-    # Dense softmax attention, no q/k gamma, no gate, no mixture: the smallest map in the fleet, and
-    # the only one whose rotation has a standalone binding at every row (`sm90_table_v1`).
-    "mimo_7b": {
-        "attention.core.gqa": "varlen_custom",
-        "collectives.all_gather": "none",
-        "collectives.cp_gather": "none",
-        "collectives.row_parallel": "pik_tree",
-        "collectives.tp_copy": "none",
-        "embed.lookup": "eager",
-        "logprobs.head": "eager",
-        "logprobs.lm_head_slice": "identity",
-        "logprobs.log_softmax": "sm90_online_leaf8_v1",
-        "mlp.act": "eager",
-        "mm": "triton_batch_invariant",
-        "norms.rms.final": "sm90_rms_v1",
-        "norms.rms.pre_attn": "sm90_rms_v1",
-        "norms.rms.pre_mlp": "sm90_rms_v1",
-        "residual.add.attn": "eager",
-        "residual.add.mlp": "eager",
-        "rope.apply": "sm90_table_v1",
-    },
-    # The only MLA model and the only sigmoid/no-aux-bias router in the fleet: `attention.core.mla`,
-    # `norms.mla` and `moe.route_mechanics:sigmoid_noaux_bias_select` have no other site anywhere.
-    "glm4_7_flash": {
-        "attention.core.mla": "fa3_absorbed_ns1",
-        "collectives.row_parallel": "pik_tree",
-        "collectives.sp_gather": "none",
-        "collectives.sp_scatter": "none",
-        "collectives.tp_copy": "none",
-        "embed.lookup": "eager",
-        "logprobs.head": "eager",
-        "logprobs.lm_head_slice": "identity",
-        "logprobs.log_softmax": "sm90_online_leaf8_v1",
-        "mlp.act": "eager",
-        "mm": "triton_batch_invariant",
-        "moe.combine": "pik_leaf_tree",
-        "moe.expert_mlp": "cuda_wgmma_v1",
-        "moe.route_mechanics": "sigmoid_noaux_bias_select",
-        "moe.route_score": "deterministic_fp32_gemm",
-        "moe.shared_expert": "eager",
-        "norms.mla": "sm90_rms_v1",
-        "norms.rms.final": "sm90_rms_v1",
-        "norms.rms.pre_attn": "sm90_rms_v1",
-        "norms.rms.pre_mlp": "sm90_rms_v1",
-        "residual.add.attn": "eager",
-        "residual.add.mlp": "eager",
-        "rope.apply": "sm90_table_v1",
-    },
 }
 
 # Production 35B topology with and without sequence parallelism. EP changes movement, not the
@@ -237,7 +189,8 @@ SURVEY: tuple[dict, ...] = (
 INSTALL_DEPENDENT: frozenset[str] = frozenset({"mm:cublaslt_pinned", "mm:triton_batch_invariant"})
 
 # Exact declarations unreachable by placement. Engine bindings and alternative adapters attach
-# outside the model placement survey; the combine counterpart supports runtime EP admission.
+# outside the model placement survey; the combine counterpart supports runtime EP admission;
+# NO_MODEL declarations were reached only by model folders that have since been removed.
 ORPHANS: dict[str, str] = {
     "attention.gate:eager_swish": (
         "ALTERNATIVE: generic Attention specs may request a swish output gate; "
@@ -265,13 +218,23 @@ ORPHANS: dict[str, str] = {
         "keep pik_leaf_tree and record owner movement separately"
     ),
     "attention.core.mla:sm90_absorbed_segtree": (
-        "UNGRADUATED: ops/attention/resolve.py::core_mla_impl selects this tested alternative "
-        "when seg_tokens is present. models/glm4_7_flash/component_config.py does not carry "
-        "that capacity fact, so the fleet selects fa3_absorbed_ns1"
+        "NO_MODEL: GLM-4.7-Flash was the only MLA model folder; ops/attention/resolve.py::core_mla_impl "
+        "selected this tested alternative only when seg_tokens was present"
+    ),
+    "attention.core.mla:fa3_absorbed_ns1": "NO_MODEL: GLM-4.7-Flash was the only MLA model folder",
+    "norms.mla:sm90_rms_v1": "NO_MODEL: GLM-4.7-Flash was the only MLA model folder",
+    "moe.route_mechanics:sigmoid_noaux_bias_select": (
+        "NO_MODEL: GLM-4.7-Flash was the only sigmoid/no-aux-bias router"
+    ),
+    "rope.apply:sm90_table_v1": (
+        "NO_MODEL: MiMo-7B and GLM-4.7-Flash were the only folders with a standalone table rotation"
+    ),
+    "collectives.cp_gather:all_gather_unzigzag_fwd_sum_rs_bwd": (
+        "NO_MODEL: MiMo-7B was the only dense softmax-attention folder admitted for context parallelism"
     ),
 }
 
-ORPHAN_KINDS = ("ENGINE", "ALTERNATIVE", "PROOF", "UNGRADUATED")
+ORPHAN_KINDS = ("ENGINE", "ALTERNATIVE", "PROOF", "UNGRADUATED", "NO_MODEL")
 
 
 @pytest.fixture(autouse=True)
@@ -306,12 +269,12 @@ def test_the_35b_production_shape_changes_only_the_collectives(shape):
 
 
 def test_every_folder_in_the_component_table_has_a_map_here():
-    """The fleet is read off ``models/__init__.SUPPORTED``, so a sixth folder fails here.
+    """The fleet is read off ``models/v1/registry.SUPPORTED``, so an added folder fails here.
 
     Without this the coverage claim would be "every model I remembered to list", which is the shape
     of statement that goes quietly false.
     """
-    from isoexec.models import SUPPORTED
+    from isoexec.models.v1.registry import SUPPORTED
 
     declared = {"qwen3_5_35b" if folder == "qwen3_5_35b_a3b" else folder for folder in SUPPORTED}
     assert declared == set(FLEET) == set(TRAINER_TP1)
@@ -346,8 +309,9 @@ def test_the_declared_impls_no_placement_reaches_are_exactly_the_orphan_list():
 def test_every_orphan_says_which_kind_it_is():
     """The reasons are the deliverable, so their SHAPE is checked too.
 
-    Reasons distinguish runtime attachment, retained alternatives, proof dependencies and
-    ungraduated model configuration. Every remaining declaration needs one of these reasons.
+    Reasons distinguish runtime attachment, retained alternatives, proof dependencies, ungraduated
+    model configuration and declarations left without a model folder. Every remaining declaration
+    needs one of these reasons.
     """
     unclassified = sorted(pair for pair, why in ORPHANS.items() if not why.startswith(ORPHAN_KINDS))
     assert not unclassified

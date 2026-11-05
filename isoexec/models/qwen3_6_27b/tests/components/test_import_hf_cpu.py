@@ -163,7 +163,7 @@ def test_import_does_not_mutate_the_committed_checkpoint_config():
 
 
 def test_checkpoint_routes_to_the_canonical_component_folder():
-    from isoexec.models import component_folder_for, build_component_model
+    from isoexec.models.v1.registry import component_folder_for, build_component_model
 
     raw = F.real_hf()
     folder = component_folder_for(raw)

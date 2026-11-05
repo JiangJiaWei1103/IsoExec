@@ -1,6 +1,6 @@
 """Project validated ModelContract facts into vLLM constructor arguments."""
 
-from isoexec.frontend.contract.contract import ModelContract
+from isoexec.compiler.contract.contract import ModelContract
 from isoexec.ops.attention.facts import (
     GQAOpFacts,
     MLAOpFacts,

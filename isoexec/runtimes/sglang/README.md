@@ -45,7 +45,7 @@ json-model-override key (`entry.COMPONENT_MODEL_KEY`, which
 component model instead: sharded and placed by `parallel.shard_component`,
 bound through `EngineSurface.rows`, and reported under `describe()["model_tier"]`.
 
-No fleet default moves. `models/__init__.py` still routes a checkpoint to the
+No fleet default moves. `models/v1/registry.py` still routes a checkpoint to the
 incumbent folder, and a checkpoint with latent-attention (MLA) rows is refused on
 the component tier by name: the engine's component row adapter builds a row for an
 `isoexec.nn` `Attention` and for a `GDN`, and a latent-attention row is neither, so

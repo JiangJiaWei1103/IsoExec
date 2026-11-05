@@ -309,7 +309,7 @@ def _build_fsdp_model(
     )
     broadcast_buffers(model)
     from isoexec.checks.handshake import attach, state_for
-    from isoexec.models import precision_for
+    from isoexec.models.v1.registry import precision_for
 
     attach(
         model,

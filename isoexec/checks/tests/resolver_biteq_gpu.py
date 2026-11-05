@@ -74,20 +74,18 @@ def _trees():
 
 
 def ported():
-    """``[(name, placed nn tree, incumbent OpTable)]`` for the two ported folders, shipped geometry.
+    """``[(name, placed nn tree, incumbent OpTable)]`` for the ported folder, shipped geometry.
 
     The SHIPPED geometry and not the tiny synthetic checkpoints: recipe v1 has a forward for a
     closed set of normalized widths and the tiny models are below it, which both paths refuse in
     the same sentence (asserted in ``checks/tests/test_tree_accelerator_cpu.py``).
     """
-    from isoexec.models.mimo_7b.config import import_hf as mimo_cfg
     from isoexec.models.qwen3_5_35b_a3b.config import import_hf as qwen_cfg
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
     T = _trees()
     out = []
     for name, factory, cfg in (
         ("qwen3_5", lambda: T.qwen_model(real=True), lambda: qwen_cfg(T.qwen_hf(real=True))),
-        ("mimo_7b", T.mimo_model, lambda: mimo_cfg(T.mimo_hf())),
     ):
         model = factory()
         place(model, placement())

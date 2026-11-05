@@ -54,7 +54,7 @@ class IsoExecFSDPEngine(FSDPEngineWithLMHead):
             from torch.distributed.fsdp import MixedPrecision
             policy = MixedPrecision(param_dtype=None, reduce_dtype=reduce_dtype, buffer_dtype=None,
                                     cast_forward_inputs=False, cast_root_forward_inputs=False)
-        from isoexec.models import component_model_for
+        from isoexec.models.v1.registry import component_model_for
 
         self.module = api.build(
             self.model_config.local_path,

@@ -54,7 +54,7 @@ class IsoExecConfig:
     files a host reads, not what arithmetic it performs, so it states nothing the execution digest
     compares. What it must not become is a second way to say which checkpoint this is -- the model
     folder and the carrier config are both ROUTED from the checkpoint
-    (``models.component_folder_for``) precisely so a deployment cannot state that wrongly.
+    (``models.v1.registry.component_folder_for``) precisely so a deployment cannot state that wrongly.
 
     ``None`` is therefore the answer and not a placeholder: a tokenizer loaded at a revision the
     weights did not come from tokenizes differently, which moves the rows the two sides are supposed

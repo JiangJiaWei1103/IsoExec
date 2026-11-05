@@ -1,4 +1,4 @@
-"""Exercise installation and handshake validation over placed Qwen and MiMo component trees."""
+"""Exercise installation and handshake validation over placed Qwen component trees."""
 
 from __future__ import annotations
 
@@ -51,19 +51,10 @@ def _qwen_peers(*, real: bool = False):
     return trainer, engine
 
 
-def _mimo_peers():
-    hf = T.mimo_hf()
-    snapshot = config_snapshot(T.mimo_model())
-    trainer, engine = T.placed_pair(T.mimo_model)
-    _install(trainer, snapshot, hf, "mimo_7b")
-    _install(engine, snapshot, hf, "mimo_7b", host="vllm")
-    return trainer, engine
-
-
 # the message a ported folder produces
 
 
-@pytest.mark.parametrize("peers", [_qwen_peers, _mimo_peers], ids=["qwen3_5_35b", "mimo_7b"])
+@pytest.mark.parametrize("peers", [_qwen_peers], ids=["qwen3_5_35b"])
 def test_a_ported_folder_produces_a_complete_handshake_message(peers):
     trainer, _ = peers()
     message = handshake(trainer)
@@ -90,7 +81,7 @@ def test_a_ported_folder_produces_a_complete_handshake_message(peers):
     assert set(message["per_op_precision"]) and all(len(v) == 64 for v in message["per_op_precision"].values())
 
 
-@pytest.mark.parametrize("peers", [_qwen_peers, _mimo_peers], ids=["qwen3_5_35b", "mimo_7b"])
+@pytest.mark.parametrize("peers", [_qwen_peers], ids=["qwen3_5_35b"])
 def test_a_trainer_and_an_engine_for_the_same_model_compare_equal(peers):
     """Trainer and engine agree after the engine attaches its cache-bearing cores."""
     trainer, engine = peers()

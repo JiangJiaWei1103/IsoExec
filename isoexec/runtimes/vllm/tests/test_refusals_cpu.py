@@ -125,7 +125,7 @@ def install_refusals(vllm_config, run_config, cfg=None):
 
 def test_naming_no_model_folder_is_not_a_refusal_any_more():
     """It used to be: the engine required ``additional_config.isoexec.component_model``. The folder
-    is now ROUTED from the checkpoint (``models.component_folder_for``), the same fact the carrier
+    is now ROUTED from the checkpoint (``models.v1.registry.component_folder_for``), the same fact the carrier
     config is read from, so there is nothing for a deployment to omit. What is still refused -- in
     ``registration.component_model_folder``, where the routing happens rather than in this list --
     is a key that names a different folder than the checkpoint routes to."""

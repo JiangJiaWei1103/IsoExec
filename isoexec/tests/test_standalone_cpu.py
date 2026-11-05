@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from isoexec.models import ResolutionError, _folder_for
+from isoexec.models.v1.registry import ResolutionError, _folder_for
 
 
 def test_public_import_has_no_framework_or_cuda_side_effect():

@@ -17,9 +17,9 @@ from torch import nn
 from isoexec.config import IsoExecConfig
 from isoexec.integrations.skyrl import config as integration_config
 from isoexec.integrations.skyrl.tests.test_config_cpu import config as skyrl_config
-from isoexec.frontend.realization.tests.test_weights_cpu import qwen_config
-from isoexec.frontend.realization.weights import ignored_patterns
-from isoexec.frontend.source import ModelSource
+from isoexec.compiler.realization.tests.test_weights_cpu import qwen_config
+from isoexec.compiler.realization.weights import ignored_patterns
+from isoexec.compiler.source import ModelSource
 from isoexec.ops.table import OpTable
 
 
@@ -116,7 +116,7 @@ def test_tp2_provider_keeps_current_parameters_in_ddp_and_optimizer(framework, w
     assert graph.embed.weight.shape == (64, 16) and graph.head.weight is graph.embed.weight
     assert graph.get_parameter("layers.0.mlp.down").shape == (16, 16)
     assert graph.get_submodule("layers.1.mixer").kv_heads_local == 1
-    from isoexec.frontend.capture.export_normalize import _checked_output
+    from isoexec.compiler.capture.export_normalize import _checked_output
 
     guard = next(node for node in graph.graph.nodes if node.target is _checked_output and node.args[2] == "head")
     assert guard.args[3][-1] == guard.args[4][-2] == 64

@@ -8,7 +8,7 @@ import pytest
 from isoexec.integrations.skyrl.config import resolve
 from isoexec.integrations.skyrl.tests.test_config_cpu import config
 from isoexec.integrations.skyrl.trainer_profile import v2_trainer_capture_bound
-from isoexec.frontend.source import ModelSource
+from isoexec.compiler.source import ModelSource
 
 
 def _profile_config() -> Any:

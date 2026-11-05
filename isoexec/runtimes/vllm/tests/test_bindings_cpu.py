@@ -218,7 +218,7 @@ def test_engine_run_config_carries_the_precision_variant_the_digest_reads():
     version, its case set and its handshake message. Nothing derives a contract now; what the
     RunConfig is still for is the precision variant, which ``_attach_checks`` materializes into the
     execution digest, and the placement, which check 7 admits."""
-    from isoexec.models import precision_for
+    from isoexec.models.v1.registry import precision_for
     from isoexec.runtimes.vllm.wrapper import (
         HOST,
         PROFILE_VARIANT,

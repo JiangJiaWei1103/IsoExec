@@ -50,7 +50,7 @@ def _build_eager_model(
     model.load_report = model.shard_report
     # Attach checks after placement: `nn.place` has resolved every slot on the tree by now.
     from isoexec.checks.handshake import attach, state_for
-    from isoexec.models import precision_for
+    from isoexec.models.v1.registry import precision_for
     from isoexec.models.precision import DEFAULT_VARIANT
 
     variant = precision_variant or DEFAULT_VARIANT

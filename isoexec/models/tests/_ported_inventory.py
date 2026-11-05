@@ -20,9 +20,7 @@ def test_inventory_equals_the_incumbent_vocabulary(request, hf):
 
 
 def test_ties_and_synced_buffers_agree_with_the_incumbent(request, hf):
-    """Check parameter-identity ties and synced buffers. These families have neither; GLM supplies
-    its own case for the router correction buffer.
-    """
+    """Check parameter-identity ties and synced buffers. These families have neither."""
     module = request.module
     cfg, incumbent_cfg = module.FIXTURES.configs(hf)
     inv = inventory(module.MODEL(cfg))

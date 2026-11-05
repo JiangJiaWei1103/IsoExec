@@ -72,15 +72,6 @@ def mirror_weights(left: torch.nn.Module, right: torch.nn.Module, *, seed: int, 
     _fill(lhs, rhs, [name for name, _ in left.named_parameters()], seed=seed, scales=scales)
 
 
-def mirror_weights_and_buffers(left: torch.nn.Module, right: torch.nn.Module, *, seed: int, scales=None) -> None:
-    """Mirror parameters and synced buffers in sorted-name order. This includes GLM's correction
-    bias, which is a parameter in the incumbent and a buffer in the composed model.
-    """
-    lhs = {**dict(left.named_parameters()), **dict(left.named_buffers())}
-    rhs = {**dict(right.named_parameters()), **dict(right.named_buffers())}
-    _fill(lhs, rhs, sorted(lhs), seed=seed, scales=scales)
-
-
 def set_both(left: torch.nn.Module, right: torch.nn.Module, name: str, value: float) -> None:
     """Pin one named parameter to an exact value on both sides."""
     with torch.no_grad():

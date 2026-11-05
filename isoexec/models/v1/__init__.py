@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from isoexec.models import (
+from .registry import (
     FOLDER_SURFACE,
     SUPPORTED,
     ResolutionError,

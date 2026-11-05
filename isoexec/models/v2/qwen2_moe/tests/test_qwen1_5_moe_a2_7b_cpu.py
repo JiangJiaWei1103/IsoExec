@@ -9,9 +9,9 @@ import torch
 from transformers import Qwen2MoeConfig
 from transformers.models.qwen2_moe.modeling_qwen2_moe import Qwen2MoeForCausalLM as HFModel
 
-from isoexec.model.realization.storage import allocate_tensors
-from isoexec.model.realization.weights import load_weights
-from isoexec.model.v2.source import ModelSource
+from isoexec.compiler.realization.storage import allocate_tensors
+from isoexec.compiler.realization.weights import load_weights
+from isoexec.compiler.source import ModelSource
 from isoexec.models.v2.qwen2_moe.model import (
     Qwen2MoeDecoderLayer as Block,
 )

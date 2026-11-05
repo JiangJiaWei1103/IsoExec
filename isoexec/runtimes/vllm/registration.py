@@ -15,7 +15,7 @@ from isoexec.runtimes.engine_ops import BindingError
 from isoexec.runtimes.vllm.loader import LOAD_FORMAT
 
 if TYPE_CHECKING:
-    from isoexec.frontend.source import ModelSource
+    from isoexec.compiler.source import ModelSource
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
     from pathlib import Path
 
     import isoexec.nn
-    from isoexec.frontend.weights import local_checkpoint_path
+    from isoexec.compiler.weights import local_checkpoint_path
 
     if cudagraph_mode not in ("NONE", "FULL_DECODE_ONLY"):
         raise ValueError(f"cudagraph_mode={cudagraph_mode!r}: expected NONE or FULL_DECODE_ONLY")
@@ -126,7 +126,7 @@ def component_model_folder(vllm_config, model_path: str) -> str:
     """Route raw checkpoint architecture to the canonical model folder. An additional_config folder
     override is accepted only when it agrees.
     """
-    from isoexec.models import component_folder_for
+    from isoexec.models.v1.registry import component_folder_for
     from isoexec.runtimes.vllm.wrapper import read_hf_config_dict
 
     routed = component_folder_for(read_hf_config_dict(model_path))

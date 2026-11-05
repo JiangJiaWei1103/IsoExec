@@ -23,7 +23,7 @@ from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 from isoexec.checks.handshake import attach, state_for
 from isoexec.runtimes.positions import positions_from_cu_seqlens
 from isoexec.schema import LogicalTensor
-from isoexec.models import precision_for
+from isoexec.models.v1.registry import precision_for
 from isoexec.models.precision import DEFAULT_VARIANT
 from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import Attn, MLA, ModelConfig, SequenceContext, TieDecl, decoder_rows
@@ -274,7 +274,7 @@ class StageSurface:
     """
 
     #: The carrier ``ModelConfig``: mcore geometry, the state-dict fold, the precision variant.
-    #: Taken from the caller's ``models.config_for(path)``; an ``isoexec.nn`` model's own ``cfg`` is
+    #: Taken from the caller's ``models.v1.registry.config_for(path)``; an ``isoexec.nn`` model's own ``cfg`` is
     #: its family config and is not this.
     cfg: ModelConfig
     #: ``{logical FQN: LogicalTensor}`` at global shape, over the whole model (not this stage).

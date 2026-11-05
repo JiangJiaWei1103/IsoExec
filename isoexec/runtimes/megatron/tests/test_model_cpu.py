@@ -5,16 +5,16 @@ import torch
 from torch import distributed as dist
 from transformers import PretrainedConfig
 
-from isoexec.frontend.realization import weights as weight_loading
-from isoexec.frontend.realization.graph import clone_graph_module
-from isoexec.frontend.realization.storage import allocate_tensors
-from isoexec.frontend.realization.tests import test_tp_cpu
-from isoexec.frontend.realization.tp import shard_parameter_shapes
-from isoexec.frontend.capture.capture import capture
-from isoexec.frontend.partition import define_stage
-from isoexec.frontend.source import ModelSource
-from isoexec.frontend.tests.test_capture_cpu import Model, example_inputs
-from isoexec.frontend.text import text_inputs
+from isoexec.compiler.realization import weights as weight_loading
+from isoexec.compiler.realization.graph import clone_graph_module
+from isoexec.compiler.realization.storage import allocate_tensors
+from isoexec.compiler.realization.tests import test_tp_cpu
+from isoexec.compiler.realization.tp import shard_parameter_shapes
+from isoexec.compiler.capture.capture import capture
+from isoexec.compiler.partition import define_stage
+from isoexec.compiler.source import ModelSource
+from isoexec.compiler.tests.test_capture_cpu import Model, example_inputs
+from isoexec.compiler.text import text_inputs
 from isoexec.nn.component import Component
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.megatron import _binding

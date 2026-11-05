@@ -14,7 +14,7 @@ enable an auxiliary training loss.
 Checkpoint conversion currently supports loading only: the fused expert
 converter does not provide an inverse for Hugging Face export. Conversion rules
 use Transformers `WeightRenaming` and
-`WeightConverter`; `isoexec.model.realization.weights` loads converted tensors
+`WeightConverter`; `isoexec.compiler.realization.weights` loads converted tensors
 into the current native runtime and skips experts owned by other EP ranks.
 
 The package does not select a GDN kernel backend or enable activation

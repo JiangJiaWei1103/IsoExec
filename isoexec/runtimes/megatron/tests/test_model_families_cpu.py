@@ -6,16 +6,15 @@ arithmetic tests.
 from __future__ import annotations
 from isoexec.ops.table import OpTable as ImplementationTable
 
+import copy
 import importlib
 
 import pytest
 import torch
 
-from isoexec.models import SUPPORTED, _folder_for, build_component_model, component_folder_for
-from isoexec.models.mimo_7b.tests.components._fixtures import TINY_MIMO_HF
+from isoexec.models.v1.registry import SUPPORTED, _folder_for, build_component_model, component_folder_for
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF, TINY_MOE_HF
 from isoexec.models.qwen3_6_27b.tests.components._fixtures import TINY_27B_HF
-from isoexec.models.tests.test_glm4_7_flash_cpu import HF as TINY_GLM_HF
 
 from isoexec.runtimes.megatron.tests._weights import hf_weights
 
@@ -27,8 +26,6 @@ CHECKPOINTS = {
     "qwen3_5_moe": TINY_MOE_HF,
     "qwen3_5_dense": TINY_DENSE_HF,
     "qwen3_6_27b_swish_gate": TINY_27B_HF,
-    "glm4_7_flash_mla": TINY_GLM_HF,
-    "mimo_7b": TINY_MIMO_HF,
 }
 
 
@@ -102,11 +99,12 @@ def test_a_config_and_a_tree_that_disagree_about_mtp_are_refused():
     carries the attribute and a checkpoint may set ``mtp_num_hidden_layers`` to zero. What the two
     have to agree on is whether the head stage holds rows.
     """
-    glm_raw, qwen_raw = TINY_GLM_HF, TINY_MOE_HF
+    no_mtp_raw, qwen_raw = copy.deepcopy(TINY_MOE_HF), TINY_MOE_HF
+    no_mtp_raw["text_config"]["mtp_num_hidden_layers"] = 0
 
     # a tree holding rows the config does not declare
-    tree = build_component_model(component_folder_for(glm_raw), glm_raw)
-    cfg = _carrier(glm_raw)
+    tree = build_component_model(component_folder_for(no_mtp_raw), no_mtp_raw)
+    cfg = _carrier(no_mtp_raw)
     assert not cfg.mtp
     _head_stage(cfg, tree)  # an empty mtp beside a config declaring none is admitted
     tree.mtp = torch.nn.ModuleList([torch.nn.Identity()])  # a row, and no undeclared tensors

@@ -19,7 +19,6 @@ from __future__ import annotations
 
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.models.qwen3_5_35b_a3b.profile import (
-    STRUCTURAL_CONSTRAINTS,
     check_structural_constraints,
     decoder_rows,
 )
@@ -64,8 +63,3 @@ def test_a_different_interleave_is_still_refused():
     layers = tuple((attn if i % 2 == 0 else gdn, mlp) for i, (_, mlp) in enumerate(cfg.layers))
     bad = check_structural_constraints(dataclasses.replace(cfg, layers=layers))
     assert any(r.startswith("attention_interval") for r in bad), bad
-
-
-def test_the_constraint_text_says_what_the_code_does():
-    text = dict(STRUCTURAL_CONSTRAINTS)["attention_interval"]
-    assert "full_attention_interval" in text and "uniform full attention" in text

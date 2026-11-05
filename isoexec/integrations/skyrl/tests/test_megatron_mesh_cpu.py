@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 import torch
 
-from isoexec.frontend.tests.test_capture_cpu import Model
+from isoexec.compiler.tests.test_capture_cpu import Model
 
 
 def test_actual_worker_admission_reaches_deterministic_installer_before_model_build(

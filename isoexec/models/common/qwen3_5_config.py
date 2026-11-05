@@ -318,7 +318,7 @@ def import_hf(hf_config: Mapping[str, Any], *, dialect: str = HF_DIALECT) -> Qwe
     return import_hf_report(hf_config, dialect=dialect)[0]
 
 
-#: The name ``models/__init__.py`` resolves a checkpoint folder through.
+#: The name ``models/v1/registry.py`` resolves a checkpoint folder through.
 config_from_hf = import_hf
 
 

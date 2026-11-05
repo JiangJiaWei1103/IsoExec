@@ -7,7 +7,7 @@ import json
 import pytest
 import torch
 
-from isoexec.models import component_model_for, config_for
+from isoexec.models.v1.registry import component_model_for, config_for
 from isoexec.models.execution_profile import ExecutionProfile
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_DENSE_HF
 from isoexec.models.qwen3_5_35b_a3b.config import import_hf as schema_import

@@ -12,14 +12,13 @@ from isoexec.models.qwen3_5_35b_a3b.config import (
     precision_for,
     tiny_configs,
 )
-from isoexec.models.qwen3_5_35b_a3b.profile import CPR_CHUNK_SIZE, MODEL_ID, PROFILE, precision_variants
+from isoexec.models.qwen3_5_35b_a3b.profile import CPR_CHUNK_SIZE, MODEL_ID, precision_variants
 from isoexec.models.qwen3_5_35b_a3b.weights import hf_dialect_map, hf_key_to_logical, sub_tensor_table
 
 __all__ = [
     "MODEL_ID",
     "HF_DIALECT",
     "CPR_CHUNK_SIZE",
-    "PROFILE",
     "precision_variants",
     "import_hf",
     "import_hf_report",

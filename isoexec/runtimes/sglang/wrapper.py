@@ -14,10 +14,10 @@ import torch
 from torch import nn
 
 from isoexec.core.registry_build import build_registry
-from isoexec.frontend.contract.binding import bind_stateful_op
-from isoexec.frontend.contract.inference import OP_FACTS_BY_OP
-from isoexec.frontend.contract.sema import build_model_contract
-from isoexec.models import build_component_model
+from isoexec.compiler.contract.binding import bind_stateful_op
+from isoexec.compiler.contract.inference import OP_FACTS_BY_OP
+from isoexec.compiler.contract.sema import build_model_contract
+from isoexec.models.v1.registry import build_component_model
 from isoexec.schema import Axis, ModelConfig, RunConfig, decoder_rows
 from isoexec.runtimes.engine_ops import (
     gather_vocab,
@@ -115,7 +115,7 @@ def model_config_for(model_path: str) -> ModelConfig:
     ``models.config_for`` dispatch (the same object the trainer and the vLLM host build)."""
     cfg = _CFG_CACHE.get(model_path)
     if cfg is None:
-        from isoexec import models
+        from isoexec.models.v1 import registry as models
 
         cfg = models.config_for(model_path)
         _CFG_CACHE[model_path] = cfg
@@ -126,7 +126,7 @@ def component_model_folder(hf_config, model_path: str) -> str:
     """Route the checkpoint's architecture to its canonical model folder. Accept an explicit
     deployment folder only when it agrees.
     """
-    from isoexec.models import component_folder_for
+    from isoexec.models.v1.registry import component_folder_for
 
     from isoexec.runtimes.sglang.entry import COMPONENT_MODEL_KEY
 
@@ -565,7 +565,7 @@ class UnifiedModelSGLangWrapper(nn.Module):
         the requested EP topology.
         """
         from isoexec.checks.handshake import attach, state_for
-        from isoexec.models import precision_for
+        from isoexec.models.v1.registry import precision_for
 
         variant = self.run_config.precision_variant
         attach(

@@ -8,8 +8,8 @@ import torch
 from torch import fx, nn
 
 import isoexec.nn as inn
-from isoexec.frontend.realization.graph import clone_graph_module
-from isoexec.frontend.realization.storage import allocate_tensors
+from isoexec.compiler.realization.graph import clone_graph_module
+from isoexec.compiler.realization.storage import allocate_tensors
 from isoexec.ops import gdn
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.vllm import _binding, gdn_engine_patch

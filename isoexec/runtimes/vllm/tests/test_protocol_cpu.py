@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from isoexec.frontend.realization.tests import test_weights_cpu
-from isoexec.frontend.source import ModelSource
+from isoexec.compiler.realization.tests import test_weights_cpu
+from isoexec.compiler.source import ModelSource
 from isoexec.ops import gdn
 from isoexec.ops.gdn.shared import gdn_ops
 from isoexec.runtimes.vllm.model import VllmModel

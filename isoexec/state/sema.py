@@ -19,7 +19,7 @@ from isoexec.state.contract import StateDecl, StateRef, StateSpec
 from isoexec.state.validation import ContractError, validate_id, validate_state_spec
 
 if TYPE_CHECKING:
-    from isoexec.frontend.contract.sema import build_model_contract
+    from isoexec.compiler.contract.sema import build_model_contract
 
 _ROOT_STATE_ID = "<root>"
 
@@ -102,7 +102,7 @@ def _infer_state_decls_and_refs(
 
 def __getattr__(name: str):
     if name == "build_model_contract":
-        from isoexec.frontend.contract.sema import build_model_contract
+        from isoexec.compiler.contract.sema import build_model_contract
 
         return build_model_contract
     raise AttributeError(name)

@@ -91,7 +91,7 @@ def arms(cfg):
     return trainer, engine
 
 
-@pytest.mark.parametrize("case", ("gqa", "mla", "gdn"))
+@pytest.mark.parametrize("case", ("gqa", "gdn"))
 def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case, monkeypatch):
     """Exercise the wrapper loop with native attention construction and post-bind checks stood in."""
     import sys
@@ -121,13 +121,6 @@ def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case,
     attention_module = types.ModuleType("vllm.model_executor.layers.attention")
     attention_module.Attention = NativeAttention
     monkeypatch.setitem(sys.modules, attention_module.__name__, attention_module)
-
-    if case == "mla":
-        mla_module = types.ModuleType("isoexec.runtimes.vllm.mla")
-        mla_module.make_attention = lambda **kwargs: NativeAttention(**kwargs)
-        mla_module.stage = lambda _attention: _refuse
-        mla_module.install_kv_wake_reset = lambda: None
-        monkeypatch.setitem(sys.modules, mla_module.__name__, mla_module)
 
     realization_calls = []
     if case == "gdn":
@@ -223,10 +216,9 @@ def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case,
         assert bound_op.op == ref.op_id
 
     expected_gqa = len(refs) if case == "gqa" else 0
-    expected_mla = len(refs) if case == "mla" else 0
     expected_gdn = len(refs) if case == "gdn" else 0
     assert host.bound["attention_layers"] == expected_gqa
-    assert host.bound["mla_layers"] == expected_mla
+    assert host.bound["mla_layers"] == 0
     assert host.bound["gdn_layers"] == expected_gdn
 
 
@@ -237,7 +229,7 @@ def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
     import json
     from types import SimpleNamespace
 
-    from isoexec.models import component_folder_for
+    from isoexec.models.v1.registry import component_folder_for
     from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
     from isoexec.runtimes.engine_ops import BindingError
     from isoexec.runtimes.vllm.registration import COMPONENT_MODEL_KEY, component_model_folder
@@ -253,7 +245,7 @@ def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
     # A key that agrees is accepted; one that disagrees is two models in one run.
     agreeing = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: routed}})
     assert component_model_folder(agreeing, path) == routed
-    other = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: "isoexec.models.mimo_7b"}})
+    other = SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: "isoexec.models.qwen3_6_27b"}})
     with pytest.raises(BindingError, match="two models in one run"):
         component_model_folder(other, path)
     with pytest.raises(BindingError, match=COMPONENT_MODEL_KEY):

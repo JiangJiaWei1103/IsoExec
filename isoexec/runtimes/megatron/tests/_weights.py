@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from isoexec.schema import sub_tensor_table, torch_dtype
-from isoexec.models import weight_dialect_for
+from isoexec.models.v1.registry import weight_dialect_for
 
 
 def hf_weights(cfg, *, seed: int = 7, scale: float = 0.05) -> dict[str, torch.Tensor]:

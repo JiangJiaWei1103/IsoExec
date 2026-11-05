@@ -7,7 +7,7 @@ class IntegrationError(ValueError):
 
 
 def validate_model(model):
-    from isoexec.models import config_for
+    from isoexec.models.v1.registry import config_for
 
     if model.model_type != "language_model":
         raise IntegrationError(f"model.model_type={model.model_type!r}: IsoExec supports language_model")

@@ -16,7 +16,7 @@ from isoexec.schema import Axis, ModelConfig, Placement, PlacementSpec
 if TYPE_CHECKING:
     from torch import nn
 
-    from isoexec.frontend.source import ModelSource
+    from isoexec.compiler.source import ModelSource
     from isoexec.schema.vocabulary import TiedHeadConfig
 
     class _NamedParameterModel(Protocol):
@@ -106,14 +106,14 @@ def _config_of(model: "str | ModelConfig") -> "ModelConfig":
     """The canonical ``ModelConfig`` for a checkpoint directory, or the one already in hand."""
     if isinstance(model, ModelConfig):
         return model
-    from isoexec.models import config_for
+    from isoexec.models.v1.registry import config_for
 
     return config_for(model)
 
 
 def _require_runtime_source[T](model: T | ModelSource, *, host: str, operation: str) -> T:
     """Refuse a ModelSource before the V1 config and runtime installers are entered."""
-    from isoexec.frontend.source import ModelSource
+    from isoexec.compiler.source import ModelSource
 
     if isinstance(model, ModelSource):
         raise ApiError(
@@ -175,7 +175,7 @@ def _require_component_model(host: str, component_model: nn.Module | None) -> nn
         raise ApiError(
             f"api.build(host={host!r}) needs component_model=: the model is an ``isoexec.nn`` tree a "
             "model folder ships, and the caller constructs it from the checkpoint's own config -- "
-            "``models.build_component_model(folder, raw_hf_config)``, or ``models.component_model_for"
+            "``models.v1.registry.build_component_model(folder, raw_hf_config)``, or ``models.v1.registry.component_model_for"
             "(path)`` when a directory is in hand. ``cfg`` beside it is the CARRIER config (the "
             "published precision variant, the vocabulary a scoring caller reads), not a second "
             "statement of what the model is."
@@ -486,7 +486,7 @@ def _register_sglang(
     """Register the SGLang model and attention backend before its registry is imported.
 
     Takes no model folder: the engine routes it from the checkpoint it is pointed at
-    (``runtimes/sglang/wrapper.component_model_folder`` -> ``models.component_folder_for``), the
+    (``runtimes/sglang/wrapper.component_model_folder`` -> ``models.v1.registry.component_folder_for``), the
     same fact and the same function the trainer's launcher uses. A parameter here could only
     restate that answer, or contradict it.
     """

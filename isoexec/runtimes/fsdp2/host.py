@@ -341,7 +341,7 @@ def _build_fsdp2_model(
     # and its recompute" -- and it hashes ``describe()``, host-added pins and all, which is exactly
     # what that question wants and exactly what a CROSS-host digest must not compare.
     from isoexec.checks.handshake import attach, state_for
-    from isoexec.models import precision_for
+    from isoexec.models.v1.registry import precision_for
 
     variant = run_config.precision_variant
     attach(

@@ -37,7 +37,7 @@ from isoexec import build, register, weights, load, names, handshake, check, Iso
 assert all(callable(f) for f in (build, register, weights, load, names, handshake, check))
 assert IsoExecConfig().logprob_bound == 0.0
 import torch
-from isoexec.models import build_component_model, component_folder_for
+from isoexec.models.v1.registry import build_component_model, component_folder_for
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
 model = build_component_model(component_folder_for(TINY_MOE_HF), TINY_MOE_HF)
 assert all(parameter.is_meta for parameter in model.parameters())

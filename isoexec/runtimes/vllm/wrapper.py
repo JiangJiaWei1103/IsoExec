@@ -11,9 +11,9 @@ import torch
 from torch import nn
 
 from isoexec.core.registry_build import build_registry
-from isoexec.frontend.contract.binding import bind_stateful_op
-from isoexec.frontend.contract.inference import OP_FACTS_BY_OP
-from isoexec.frontend.contract.sema import build_model_contract
+from isoexec.compiler.contract.binding import bind_stateful_op
+from isoexec.compiler.contract.inference import OP_FACTS_BY_OP
+from isoexec.compiler.contract.sema import build_model_contract
 from isoexec.ops.collectives.pik_tp_invariant import (
     pik_transport_status as _pik_transport_status,
 )
@@ -35,7 +35,7 @@ from isoexec.runtimes.vllm.bindings import (
     vllm_mamba_state_dtypes,
     vllm_mamba_state_shapes,
 )
-from isoexec.models import build_component_model
+from isoexec.models.v1.registry import build_component_model
 from isoexec.runtimes.engine_ops import (
     SLICE_IMPL,
     gather_vocab,
@@ -186,7 +186,7 @@ def model_config_for(model_path: str, *, execution_profile: ExecutionProfile | N
     cfg = _CFG_CACHE.get(key)
     if cfg is None:
         import importlib
-        from isoexec.models import _folder_for
+        from isoexec.models.v1.registry import _folder_for
 
         raw = read_hf_config_dict(model_path)
         importer = importlib.import_module(f"isoexec.models.{_folder_for(raw)}")
@@ -1018,7 +1018,7 @@ class UnifiedModelVLLMWrapper(nn.Module):
     def _attach_checks(self) -> None:
         """Attach compatibility checks after sharding and all engine bindings are complete."""
         from isoexec.checks.handshake import attach, state_for
-        from isoexec.models import precision_for
+        from isoexec.models.v1.registry import precision_for
         from isoexec.runtimes.vllm.nccl_channels import channel_limits
 
         variant = self.run_config.precision_variant

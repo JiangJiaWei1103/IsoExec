@@ -21,10 +21,10 @@ SEED = 31
 
 
 def _stage(assignments=((0, 2),), pp_rank=0):
-    from isoexec.frontend.realization.tests.test_weights_cpu import qwen_config
-    from isoexec.frontend.capture.capture import capture
-    from isoexec.frontend.partition import define_stage
-    from isoexec.frontend.text import text_inputs
+    from isoexec.compiler.realization.tests.test_weights_cpu import qwen_config
+    from isoexec.compiler.capture.capture import capture
+    from isoexec.compiler.partition import define_stage
+    from isoexec.compiler.text import text_inputs
     from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration
 
     config = qwen_config(tied=False)
@@ -58,11 +58,11 @@ def _table():
 
 def _build(definition, group, *, sp: bool, pp: bool = False):
     from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.frontend.realization.graph import clone_graph_module, drop_auxiliary_outputs
-    from isoexec.frontend.realization.pp import prepare_pipeline_graph
-    from isoexec.frontend.realization.sp import prepare_sequence_parallel_graph
-    from isoexec.frontend.realization.storage import allocate_tensors
-    from isoexec.frontend.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
+    from isoexec.compiler.realization.graph import clone_graph_module, drop_auxiliary_outputs
+    from isoexec.compiler.realization.pp import prepare_pipeline_graph
+    from isoexec.compiler.realization.sp import prepare_sequence_parallel_graph
+    from isoexec.compiler.realization.storage import allocate_tensors
+    from isoexec.compiler.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
     from isoexec.ops import _dispatch
     from isoexec.ops.collectives.tp_bytes import bind_seq_scatter
     from isoexec.runtimes.megatron._binding import bind_trainer_ops, set_sequence_parallel_attributes
@@ -97,7 +97,7 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     random._get_all_rng_states = lambda: (torch.get_rng_state(), None, None)
     random._set_all_rng_states = lambda cpu, cuda, tracker: torch.set_rng_state(cpu)
 
-    from isoexec.frontend.realization.tp import gather_weight, slice_weight
+    from isoexec.compiler.realization.tp import gather_weight, slice_weight
     from isoexec.ops.collectives.tests.test_tp_bytes_cpu import _install_cpu_shims
     from isoexec.runtimes.megatron._inputs import packed_sequence_context
     from isoexec.runtimes.megatron.tests.test_native_tp_attention_cpu import _install_cpu_gemm
@@ -200,8 +200,8 @@ def test_native_sp_matches_tp2_without_sp(results, layout):
 def test_native_sp_refuses_an_unsupported_operation_on_the_token_chunk():
     import operator
 
-    from isoexec.frontend.realization.graph import clone_graph_module
-    from isoexec.frontend.realization.sp import prepare_sequence_parallel_graph
+    from isoexec.compiler.realization.graph import clone_graph_module
+    from isoexec.compiler.realization.sp import prepare_sequence_parallel_graph
 
     module = clone_graph_module(_stage().module)
     add = next(node for node in module.graph.nodes if node.target is torch.ops.aten.add.Tensor)

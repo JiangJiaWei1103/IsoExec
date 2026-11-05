@@ -755,7 +755,7 @@ def config_load_vocabulary(
     value_transforms: Mapping[str, str] | None = None,
 ) -> LoadVocabulary:
     """The checkpoint vocabulary a ``ModelConfig`` resolves to, through its own folder's importer."""
-    from isoexec.models import weight_dialect_for
+    from isoexec.models.v1.registry import weight_dialect_for
 
     model_dialect = weight_dialect_for(cfg)
     dmap = model_dialect.hf_dialect_map(cfg) if dialect is None else dialect

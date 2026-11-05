@@ -56,21 +56,3 @@ def test_native_latent_pool_is_zeroed_once_and_preserves_previous_tokens(monkeyp
         binding.run_mla(q, rope[:,None], c, rope, None, None, None, 1., layer_ref='lm.layers.0')
 
 
-def test_native_model_config_allocates_latent_pool_for_wrapper(tmp_path):
-    import json
-    import pytest
-    native = pytest.importorskip('sglang.srt.configs.model_config')
-    from isoexec.models.tests.test_glm4_7_flash_cpu import HF
-    from isoexec.models.glm4_7_flash import config_from_hf
-    from isoexec.runtimes.sglang.entry import json_model_override_args, _engine_kwargs_for_model
-    (tmp_path / 'config.json').write_text(json.dumps(HF))
-    cfg = config_from_hf(HF)
-    override = json_model_override_args(cfg, str(tmp_path))
-    assert override['architectures'] == ['IsoExecUnifiedModelForCausalLM', 'Glm4MoeLiteForCausalLM']
-    model = native.ModelConfig(str(tmp_path), model_override_args=json.dumps(override), context_length=128)
-    assert model.attention_arch == native.AttentionArch.MLA
-    assert model.kv_lora_rank == HF['kv_lora_rank']
-    assert model.qk_rope_head_dim == HF['qk_rope_head_dim']
-    kwargs = _engine_kwargs_for_model({}, cfg, str(tmp_path))
-    assert kwargs['page_size'] == 16 and kwargs['disable_radix_cache']
-    assert kwargs['disable_cuda_graph'] and kwargs['chunked_prefill_size'] == -1

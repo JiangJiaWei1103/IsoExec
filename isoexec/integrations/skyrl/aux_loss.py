@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 
 from isoexec.integrations.skyrl.aux_batch import VALID_ROWS, annotate_microbatches
-from isoexec.frontend.loss import AuxiliaryLoss
+from isoexec.compiler.loss import AuxiliaryLoss
 from isoexec.nn import MoE
 from isoexec.nn.inspect import executed_modules
 from isoexec.runtimes.megatron.model import MegatronModel

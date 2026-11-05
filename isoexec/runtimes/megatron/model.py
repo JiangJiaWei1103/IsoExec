@@ -17,14 +17,14 @@ from megatron.core.enums import ModelType
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import make_viewless_tensor
 
-from isoexec.frontend.realization.graph import clone_graph_module, drop_auxiliary_outputs
-from isoexec.frontend.realization.pp import prepare_pipeline_graph, uses_mrope
-from isoexec.frontend.realization.sp import prepare_sequence_parallel_graph
-from isoexec.frontend.realization.storage import allocate_tensors
-from isoexec.frontend.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
-from isoexec.frontend.realization.weights import load_weights
-from isoexec.frontend.outputs import model_outputs
-from isoexec.frontend.partition import StageDefinition
+from isoexec.compiler.realization.graph import clone_graph_module, drop_auxiliary_outputs
+from isoexec.compiler.realization.pp import prepare_pipeline_graph, uses_mrope
+from isoexec.compiler.realization.sp import prepare_sequence_parallel_graph
+from isoexec.compiler.realization.storage import allocate_tensors
+from isoexec.compiler.realization.tp import set_head_output_shape, set_local_dims, shard_parameter_shapes
+from isoexec.compiler.realization.weights import load_weights
+from isoexec.compiler.outputs import model_outputs
+from isoexec.compiler.partition import StageDefinition
 from isoexec.nn import LMHead, MoE
 from isoexec.ops.collectives.tp_bytes import bind_seq_scatter
 
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
     from transformers import PretrainedConfig
 
-    from isoexec.frontend.source import ModelSource
+    from isoexec.compiler.source import ModelSource
 
 
 class MegatronModel(MegatronModule):

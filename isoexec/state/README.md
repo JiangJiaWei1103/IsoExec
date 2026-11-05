@@ -1,13 +1,13 @@
 # State
 
-`isoexec.frontend.contract.sema.build_model_contract()` builds a
-`isoexec.frontend.contract.contract.ModelContract` from an `nn.Module`, registered op IDs,
+`isoexec.compiler.contract.sema.build_model_contract()` builds a
+`isoexec.compiler.contract.contract.ModelContract` from an `nn.Module`, registered op IDs,
 and op-owned inference functions. The state package owns state declarations and
 state inference; model-level assembly also collects any registered `op_facts`.
 
 ```python
 from isoexec.core.registry_build import build_registry
-from isoexec.frontend.contract.sema import build_model_contract
+from isoexec.compiler.contract.sema import build_model_contract
 from isoexec.state.inference import STATE_SPECS_BY_OP
 
 op_registry = build_registry()
@@ -59,7 +59,7 @@ shape, registered-buffer memory accounting, sleep/wake, and capture behavior
 still belong to those concrete runtime layers. They are not a final
 `StateHandle` interface.
 
-`isoexec.frontend.contract.binding.bind_stateful_op()` resolves either the exact
+`isoexec.compiler.contract.binding.bind_stateful_op()` resolves either the exact
 `StateRef.module_path` or an explicit lowering-provided native path, verifies
 the live module's `stateful_op_id`, and calls its
 `bind_stateful_op(op_id, binding)` method. Production GQA/MLA/GDN components retain
@@ -137,7 +137,7 @@ A consumer must not require a field before the PR supplying it has landed.
   paths to the same stateful instance, including through an aliased parent,
   are rejected. Stateless module instances may appear at multiple paths.
 
-`isoexec.frontend.contract.validation.validate_model_contract()` checks all materialized
+`isoexec.compiler.contract.validation.validate_model_contract()` checks all materialized
 fields and reference links. State inference additionally checks the live module
 tree and each invocation's inferred requirements before assembly returns that
 contract.
@@ -200,7 +200,7 @@ or state round-trip equality.
 Run from the repository root:
 
 ```bash
-pytest isoexec/frontend/tests isoexec/state/tests \
+pytest isoexec/compiler/tests isoexec/state/tests \
   isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
@@ -211,7 +211,7 @@ pytest isoexec/frontend/tests isoexec/state/tests \
 pytest isoexec/runtimes/vllm/tests/test_nn_engine_tier_cpu.py \
   isoexec/runtimes/sglang/tests/test_nn_engine_tier_cpu.py \
   -k production_bind -q
-ruff check isoexec/frontend/contract isoexec/state \
+ruff check isoexec/compiler/contract isoexec/state \
   isoexec/ops/attention/facts.py \
   isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/state.py \
@@ -220,7 +220,7 @@ ruff check isoexec/frontend/contract isoexec/state \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
   isoexec/ops/gdn/state.py \
   isoexec/ops/gdn/tests/test_state_inference_cpu.py
-ruff format --check isoexec/frontend/contract isoexec/state \
+ruff format --check isoexec/compiler/contract isoexec/state \
   isoexec/ops/attention/facts.py \
   isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/state.py \
@@ -237,7 +237,7 @@ CUDA-only dependencies:
 ```bash
 uv run --no-project --python 3.12 \
   --with torch==2.11.0 --with pytest --with numpy \
-  python -m pytest isoexec/frontend/tests isoexec/state/tests \
+  python -m pytest isoexec/compiler/tests isoexec/state/tests \
   isoexec/ops/attention/tests/test_op_facts_cpu.py \
   isoexec/ops/attention/tests/test_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \

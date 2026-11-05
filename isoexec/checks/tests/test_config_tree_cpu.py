@@ -55,18 +55,6 @@ def test_the_mtp_row_is_in_the_document_although_nothing_executes_it():
 
 
 @pytest.mark.parametrize("tp,pp", DEGREES)
-def test_the_digest_is_one_hex_across_tp_and_pp(tp, pp):
-    """Compare pre-placement snapshots and placed decoder rows across TP/PP. Reference head and
-    shared-expert seams do not support whole-model TP placement.
-    """
-    one_hex = {tree_config_digest(T.mimo_model())}
-    model = T.mimo_model()
-    place(model.lm.layers, T.placement(tp=tp, pp=pp), prefix="lm.layers", op_table=ReferenceOpTable(mode="reference"))
-    one_hex.add(tree_config_digest(model))
-    assert one_hex == {"6d1840c4b076b9aeedaca2cbe0a0247405a45a998c2056505a1798d7a49c890c"}
-
-
-@pytest.mark.parametrize("tp,pp", DEGREES)
 def test_the_hybrid_mixers_hash_the_same_at_every_degree_too(tp, pp):
     """Sweep shipped hybrid geometry through TP=8; the tiny fixture has too few GDN key heads."""
     base = tree_config_digest(T.qwen_model(real=True))

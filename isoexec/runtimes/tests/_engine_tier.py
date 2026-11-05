@@ -41,10 +41,10 @@ def composition(model) -> dict[str, tuple[str, tuple]]:
 
 
 def model_contract_before_engine_placement(case: str):
-    """Build a GQA, MLA, or GDN contract before placing its model on the engine side."""
+    """Build a GQA or GDN contract before placing its model on the engine side."""
     from isoexec.core.registry_build import build_registry
-    from isoexec.frontend.contract.inference import OP_FACTS_BY_OP
-    from isoexec.frontend.contract.sema import build_model_contract
+    from isoexec.compiler.contract.inference import OP_FACTS_BY_OP
+    from isoexec.compiler.contract.sema import build_model_contract
     from isoexec.ops.table import OpTable
     from isoexec.runtimes import parallel
     from isoexec.runtimes.engine_surface import engine_surface
@@ -64,15 +64,8 @@ def model_contract_before_engine_placement(case: str):
             num_hidden_layers=1,
             mtp_num_hidden_layers=0,
         )
-    elif case == "mla":
-        from isoexec.models.glm4_7_flash import Model
-        from isoexec.models.glm4_7_flash.component_config import import_hf as import_component
-        from isoexec.models.glm4_7_flash.config import config_from_hf as import_schema
-        from isoexec.models.tests.test_glm4_7_flash_cpu import HF
-
-        hf = HF
     else:
-        raise ValueError(f"expected 'gqa', 'mla', or 'gdn', got {case!r}")
+        raise ValueError(f"expected 'gqa' or 'gdn', got {case!r}")
 
     cfg = import_schema(hf)
     model = Model(import_component(hf))

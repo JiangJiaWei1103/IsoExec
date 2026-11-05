@@ -10,11 +10,11 @@ import torch
 from safetensors.torch import load_file
 
 from isoexec.integrations.skyrl.tests import test_native_models_cpu
-from isoexec.frontend.realization.graph import clone_graph_module
-from isoexec.frontend.realization.storage import allocate_tensors
-from isoexec.frontend.realization.tests import test_weights_cpu
-from isoexec.frontend.realization.tp import shard_parameter_shapes
-from isoexec.frontend.source import ModelSource
+from isoexec.compiler.realization.graph import clone_graph_module
+from isoexec.compiler.realization.storage import allocate_tensors
+from isoexec.compiler.realization.tests import test_weights_cpu
+from isoexec.compiler.realization.tp import shard_parameter_shapes
+from isoexec.compiler.source import ModelSource
 from isoexec.ops.collectives.tp_tree import bind_row_parallel
 from isoexec.runtimes.vllm import _binding as vllm_binding
 from isoexec.runtimes.vllm.model import VllmModel
@@ -265,9 +265,9 @@ def test_tp2_export_metadata_needs_no_collectives_and_iteration_reads_current_sh
 def test_pp2_receiver_initial_hf_and_chunked_updates_preserve_cross_stage_ties(
     pair, worker, vllm_config, monkeypatch, rank,
 ):
-    from isoexec.frontend.capture.capture import capture
-    from isoexec.frontend.partition import define_stage
-    from isoexec.frontend.text import text_inputs
+    from isoexec.compiler.capture.capture import capture
+    from isoexec.compiler.partition import define_stage
+    from isoexec.compiler.text import text_inputs
 
     _, source, _ = pair
     raw = worker.raw
@@ -342,7 +342,7 @@ def _pp_rank_sync(rank, rendezvous):
     from torch import fx, nn
     from transformers import PretrainedConfig
 
-    from isoexec.frontend.partition import StageDefinition
+    from isoexec.compiler.partition import StageDefinition
     from isoexec.nn import Embedding, LMHead, RMSNorm
     from isoexec.ops.table import OpTable
     from isoexec.runtimes.megatron import _binding
@@ -428,7 +428,7 @@ def _ep_rank_sync(rank, rendezvous):
     from transformers import PretrainedConfig
 
     import isoexec.nn as inn
-    from isoexec.frontend.partition import StageDefinition
+    from isoexec.compiler.partition import StageDefinition
     from isoexec.ops import _dispatch
     from isoexec.runtimes.megatron import model as native
 

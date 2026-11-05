@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsMRoPE, SupportsPP
 
-from isoexec.frontend.capture.capture import capture
-from isoexec.frontend.partition import define_stage
-from isoexec.frontend.source import ModelSource, ModelSourceError
-from isoexec.frontend.text import text_inputs
+from isoexec.compiler.capture.capture import capture
+from isoexec.compiler.partition import define_stage
+from isoexec.compiler.source import ModelSource, ModelSourceError
+from isoexec.compiler.text import text_inputs
 from isoexec.nn import MoE
 from isoexec.ops._dispatch import install_arch_impls
 from isoexec.runtimes.precision import pin_fp32_ieee

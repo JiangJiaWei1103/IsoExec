@@ -55,7 +55,7 @@ def model_provider(
     from megatron.training.global_vars import get_args
 
     from isoexec import api
-    from isoexec.models import component_model_for
+    from isoexec.models.v1.registry import component_model_for
     from isoexec.runtimes.megatron.checkpoint import HostTopology
     from isoexec.runtimes.megatron.host import mpu_process_groups
     from isoexec.runtimes.trainer_installs import install_trainer_kernels, pik_leaves

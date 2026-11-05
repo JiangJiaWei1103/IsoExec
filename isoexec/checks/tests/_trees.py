@@ -23,9 +23,6 @@ _MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 # Use shipped geometry: the tiny fixture has too few GDN key heads for TP=8.
 REAL_QWEN = os.path.join(_MODELS, "qwen3_5_35b_a3b", "tests", "fixtures", "qwen3_5_35b_a3b_config.json")
 
-# The MiMo-7B ``config.json`` the incumbent's own tests read.
-REAL_MIMO = os.path.join(_MODELS, "mimo_7b", "tests", "config.json")
-
 
 def _read(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as fh:
@@ -88,10 +85,6 @@ def qwen_hf(*, real: bool = False) -> dict:
     return TINY_MOE_HF
 
 
-def mimo_hf() -> dict:
-    return _read(REAL_MIMO)
-
-
 def qwen_model(*, real: bool = False):
     """The Qwen3.5 experimental ``Model`` on meta, unplaced."""
     from isoexec.models.qwen3_5_35b_a3b import Model
@@ -100,21 +93,12 @@ def qwen_model(*, real: bool = False):
     return Model(import_hf(qwen_hf(real=real)), device="meta")
 
 
-def mimo_model():
-    """The MiMo-7B experimental ``Model`` on meta, unplaced."""
-    from isoexec.models.mimo_7b import Model
-    from isoexec.models.mimo_7b.component_config import import_hf
-
-    return Model(import_hf(mimo_hf()), device="meta")
-
-
 def precision_of(hf: dict, folder: str, variant: str = "bf16_triton") -> dict:
     """Read the model folder’s published per-op precision variants."""
-    from isoexec.models import precision_for
+    from isoexec.models.v1.registry import precision_for
 
     importer = {
         "qwen3_5_35b_a3b": "isoexec.models.qwen3_5_35b_a3b.config",
-        "mimo_7b": "isoexec.models.mimo_7b",
     }[folder]
     module = __import__(importer, fromlist=["*"])
     return precision_for(module.import_hf(hf), variant)
@@ -154,11 +138,8 @@ def placed_pair(model_factory, *, op_table=None, **kwargs):
 __all__ = [
     "GROUP",
     "LEAVES",
-    "REAL_MIMO",
     "REAL_QWEN",
     "complete_engine",
-    "mimo_hf",
-    "mimo_model",
     "pin_arch",
     "placed_pair",
     "placement",

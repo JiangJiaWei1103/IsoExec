@@ -138,7 +138,7 @@ def live_context() -> Optional[dict]:
 def census_for(model_path: str, tp: int, etp: int) -> tuple:
     """Resolve the checkpoint config and GEMM census through its owning model folder at the requested parallelism.
     Missing censuses raise so callers can report unavailable coverage instead of an empty model."""
-    from isoexec.models import config_for, gemm_census_for
+    from isoexec.models.v1.registry import config_for, gemm_census_for
 
     return gemm_census_for(config_for(model_path), tp=int(tp), etp=int(etp))
 

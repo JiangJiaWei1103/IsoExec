@@ -23,7 +23,6 @@ ACCELERATOR = "sm90"
 # Use shipped model widths admitted by the SM90 norm recipes.
 PORTED = (
     ("qwen3_5", lambda: T.qwen_model(real=True), "isoexec.models.qwen3_5_35b_a3b.config", lambda: T.qwen_hf(real=True)),
-    ("mimo_7b", T.mimo_model, "isoexec.models.mimo_7b.config", T.mimo_hf),
 )
 
 
@@ -32,22 +31,6 @@ UNREACHED: dict[str, frozenset[str]] = {
     # Qwen3.5-35B-A3B is all-mixture: every row's MLP is the MoE path, so the dense activation is
     # bound by the table and reached by nothing.
     "qwen3_5": frozenset({"collectives.tree_all_reduce", "mlp.act"}),
-    # MiMo has no mixture, GDN, output gate, or per-head Q/K norm.
-    "mimo_7b": frozenset({
-        "attention.gate",
-        "collectives.tree_all_reduce",
-        "conv.short",
-        "gdn.core",
-        "gdn.gating",
-        "gdn.l2norm",
-        "moe.combine",
-        "moe.expert_mlp",
-        "moe.route_mechanics",
-        "moe.route_score",
-        "moe.shared_expert",
-        "norms.gated_out",
-        "norms.qk",
-    }),
 }
 
 

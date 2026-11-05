@@ -6,7 +6,7 @@
     "isoexec/config.py",
     "isoexec/models/__init__.py",
     "isoexec/models/tests/test_component_folder_cpu.py",
-    "isoexec/frontend",
+    "isoexec/compiler",
     "isoexec/sync/ownership.py",
     "isoexec/models/v1",
     "isoexec/models/v2",

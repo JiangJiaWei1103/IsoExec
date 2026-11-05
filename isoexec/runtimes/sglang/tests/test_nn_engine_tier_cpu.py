@@ -91,7 +91,7 @@ def arms(cfg):
     return trainer, engine
 
 
-@pytest.mark.parametrize("case", ("gqa", "mla", "gdn"))
+@pytest.mark.parametrize("case", ("gqa", "gdn"))
 def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case, monkeypatch):
     """Exercise the wrapper loop with native attention construction and post-bind checks stood in."""
     import sys
@@ -101,7 +101,6 @@ def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case,
     from torch import nn
 
     from isoexec.runtimes.sglang import wrapper as wrapper_module
-    from isoexec.runtimes.sglang.mla import LatentSGLangBinding
     from isoexec.runtimes.vllm.bindings import CprStatePoolBinding
 
     cfg, model, contract, ref_by_module_id, placement, surface = model_contract_before_engine_placement(case)
@@ -165,7 +164,7 @@ def test_production_bind_projects_each_state_ref_and_installs_its_bound_op(case,
     host._state_ref_by_module_id = ref_by_module_id
     host.surface = surface
     host.tp_size = 1
-    host.attention_binding = LatentSGLangBinding() if case == "mla" else TorchVarlenOverSGLangKV()
+    host.attention_binding = TorchVarlenOverSGLangKV()
     host.state_binding = CprStatePoolBinding()
     host.attn_layers = nn.ModuleList()
     host.state_layers = nn.ModuleList()
@@ -221,7 +220,7 @@ def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
     import json
     from types import SimpleNamespace
 
-    from isoexec.models import component_folder_for
+    from isoexec.models.v1.registry import component_folder_for
     from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
     from isoexec.runtimes.engine_ops import BindingError
     from isoexec.runtimes.sglang.entry import COMPONENT_MODEL_KEY
@@ -235,7 +234,7 @@ def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
     assert component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: None}), path) == routed
     assert component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: routed}), path) == routed
     with pytest.raises(BindingError, match="two models in one run"):
-        component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: "isoexec.models.mimo_7b"}), path)
+        component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: "isoexec.models.qwen3_6_27b"}), path)
     with pytest.raises(BindingError, match=COMPONENT_MODEL_KEY):
         component_model_folder(SimpleNamespace(**{COMPONENT_MODEL_KEY: True}), path)
 
