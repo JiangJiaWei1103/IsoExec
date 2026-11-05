@@ -1468,7 +1468,7 @@ clean. It is above cuBLAS under every mode.
 `M ∈ {256, 512, 1024, 2048, 4096, 8192, 16384}` × every bf16 dense weight the example models present
 at a deployed TP (`benchmark.RL_CENSUS`, 40 sites, 39 served). "Deployed" is not one number in
 this tree: Qwen3.5-35B-A3B has trainer TP4 and vLLM engine TP8
-(`examples/production/run_verl_qwen35_dapo.py`); MiMo-7B TP4 (its README); GLM-4.7-Flash TP1 and TP2
+(`examples/production/run_verl_qwen35_dapo.py` as of `e789fd0e`); MiMo-7B TP4 (its README); GLM-4.7-Flash TP1 and TP2
 qualified (TP8 is impossible, 20 MLA heads); Qwen3.5-9B declares none, so TP1 and TP4 bracket it.
 Row-parallel sites (`attn.o`, `*.fc2`) are included. `mimo.mlp.fc2@tp4` (`K = 2752`) is declined by
 §1.4 and served by the incumbent.

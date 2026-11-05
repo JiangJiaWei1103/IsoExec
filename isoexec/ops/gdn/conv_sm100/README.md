@@ -30,7 +30,7 @@ q/k/v head count, so D **is** TP-dependent. Qwen3.5 declares 16 key heads x 128 
 128 (`linear_num_key_heads`, `linear_key_head_dim`, `linear_num_value_heads`,
 `linear_value_head_dim`), identically in the 9B and the 35B-A3B, i.e. D = 2*2048 + 4096 = **8192 at
 TP1**. At the deployed TPs -- vLLM rollout TP8 and Megatron training TP4, from
-`examples/production/run_verl_qwen35_dapo.py` -- that is **D = 1024** and **D = 2048**, which are
+`examples/production/run_verl_qwen35_dapo.py` as of `e789fd0e` -- that is **D = 1024** and **D = 2048**, which are
 exactly the two geometries this package has always benchmarked. GLM-4.7-Flash and MiMo-7B have no
 linear-attention rows and therefore no short conv at all, so there is no third geometry to add.
 

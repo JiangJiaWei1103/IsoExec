@@ -37,8 +37,8 @@ The final wheel verified 535 packaged source files and isolated public imports.
 The final HTTP-client suite passed 77 tests. A subsequent native tiny PPO run
 checked the final source: exact scores, nonzero gradient, 47 changed weight
 tensors, export and clean HTTP teardown.
-Historical rebuild instructions and validation tools are preserved on the `debug` branch.
-The production environment bootstrap remains in `tools/bootstrap_env.py`.
+Historical rebuild instructions, `tools/bootstrap_env.py` and validation tools are preserved on the
+`debug` branch; `make setup` (`scripts/setup_env.py`) now builds the runtime.
 
 The classic FSDP/SGLang OOM regression now passes two native Qwen9B updates.
 Fixes release FSDP gathered layer weights before backward, move sleeping SGLang

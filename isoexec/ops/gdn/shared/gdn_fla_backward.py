@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 def _default_fla_source() -> str:
     """Find the legacy repo-local third_party/flash-linear-attention checkout, or return empty.
-    Bootstrap normally sets ISOEXEC_FLA_SOURCE to a sibling checkout; installing FLA as a
+    ISOEXEC_FLA_SOURCE normally names a sibling checkout; installing FLA as a
     distribution would make transformers import FusedRMSNormGated from the incompatible fla shim."""
     from pathlib import Path
 
@@ -63,9 +63,7 @@ def get_fla_chunk_backward():
                 f"'import fla' found nothing: ISOEXEC_FLA_SOURCE={env or '<unset>'!r}, "
                 f"the checkout this loader searched was {_FLA_SOURCE or '<none>'!r}, and the "
                 f"running interpreter has no installed fla either. Point ISOEXEC_FLA_SOURCE at a "
-                f"flash-linear-attention checkout at the revision README.md ('Framework use') "
-                f"names; tools/bootstrap_env.py writes exactly that export into the environment "
-                f"file it generates, so sourcing that file is the ordinary fix. "
+                f"flash-linear-attention checkout at the revision README.md ('Framework use') names. "
                 f"ISOEXEC_GDN_FLA_BACKWARD=0 is NOT a remedy for every caller: it selects the "
                 f"reference VJP for gdn_ops.py's autograd Functions only, and the sm90 trainer "
                 f"core (integration.py::_Core.backward) has no reference arm and needs this "

@@ -778,7 +778,7 @@ So `moe_align_block_size`, `silu_and_mul` and `moe_sum` all fail on a B200 with
 `cudaErrorNoKernelImageForDevice`, and vLLM's Triton expert kernels cannot be reached through them
 — `fused_experts` dies inside `_prepare_expert_assignment`. The Blackwell backend vLLM's modular
 MoE actually resolves to is **`FlashInferExperts`**, and FlashInfer 0.6.12 (the version
-`tools/bootstrap_env.py` pins, installed in that same venv) ships and JITs sm100 kernels. The
+`tools/bootstrap_env.py` pinned before `02ae38ee`, installed in that same venv) ships and JITs sm100 kernels. The
 baseline is therefore `flashinfer.fused_moe.cutlass_fused_moe` — that backend's kernel, not a
 stand-in for it. A second reference, `torch.ops.aten._grouped_mm` with torch dispatch and combine,
 is reported beside it: it is the shape a CUTLASS or DeepGEMM grouped-GEMM backend has, it needs no
@@ -816,7 +816,7 @@ done   # then again with --flip into f-$tag.json, then merge the rows in ROWS or
 ```
 
 The baseline interpreter for the table above is `/home/akj2/vllm_qwen_debug/.venv` —
-**flashinfer 0.6.12** (the version `tools/bootstrap_env.py` pins) on torch 2.11.0+cu130. Its torch
+**flashinfer 0.6.12** (the version `tools/bootstrap_env.py` pinned before `02ae38ee`) on torch 2.11.0+cu130. Its torch
 is not the bringup pin, and that is immaterial to the comparison: `cutlass_fused_moe` JITs its own
 sm100 CUTLASS kernels and torch there is the launch wrapper, not the arithmetic. What it *is* material
 to is the router, which is the same torch expression on both sides and whose fp32 GEMM torch resolves
