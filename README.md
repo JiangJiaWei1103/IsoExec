@@ -3,7 +3,6 @@
 > One model. One numerical path. Same bits.
 
 IsoExec is a cross-framework execution layer that enables RL trainers and rollout engines to compute bit-identical
-IsoExec is a cross-framework execution layer that enables RL trainers and rollout engines to compute bit-identical
 execution. It eliminates training-inference mismatch by introducing:
 
 - **One model definition.** An `nn.Module` built from `isoexec.nn` components and shared between the trainer and rollout
