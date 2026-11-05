@@ -26,7 +26,6 @@ from isoexec.runtimes.megatron import (
 from isoexec.runtimes.megatron.checkpoint import (
     HostTopology,
     build_sharded_state_dict,
-    check_keep_vars_identity,
     param_attributes,
     replica_id,
     stamp_param_attributes,
@@ -174,10 +173,6 @@ def test_pin_violation_is_loud(tiny):
     tcfg.qk_layernorm = True
     with pytest.raises(H.HostInstallError, match="qk_layernorm"):
         H.check_pins(tcfg)
-
-
-def test_every_pinned_field_exists_on_installed_transformer_config():
-    assert compat.missing_pinned_fields() == []
 
 
 def test_fp32_carrier_variant_keeps_the_dtype_pins_consistent(tiny):
@@ -461,7 +456,7 @@ def test_sharded_state_dict_keep_vars_identity_and_metadata(tiny):
     params = dict(m.named_parameters())
     sd = m.sharded_state_dict(prefix="")
     assert set(sd) == set(params)
-    assert check_keep_vars_identity(sd, params) == len(params)
+    assert all(sd[name].data is parameter for name, parameter in params.items())
     st = sd["lm.layers.0.mixer.q"]
     assert st.data is params["lm.layers.0.mixer.q"]
     assert (
@@ -675,26 +670,6 @@ def test_dtype_uniform_param_group_overrides():
     assert len(hits32) == 1 and overrides[hits32[0]] == {"lr_mult": 1.0}  # own group, default hyperparameters
     assert hits16 == []  # bf16 matrices stay in the default group
     assert len(overrides) == 2  # standard no-weight-decay key + the fp32 key
-
-
-
-
-def test_compat_inventory_count_within_a26_ceiling():
-    assert compat.count_symbols() <= compat.A26_CEILING
-    assert compat.count_symbols() == 15
-
-
-def test_compat_inventory_resolves_on_installed_mcore():
-    resolved = compat.resolve_inventory()
-    assert set(resolved) == {s.name for s in compat.INVENTORY}
-    provenance = compat.installed_mcore_provenance()
-    assert provenance["distribution_version"] == compat.MCORE_DISTRIBUTION_VERIFIED
-    # A wheel has no runtime checkout suffix. A checkout may report the exact
-    # local build; the query verified its source ownership/bytes in both cases.
-    assert provenance["module_version"] in (compat.MCORE_VERSION_VERIFIED, compat.MCORE_DISTRIBUTION_VERIFIED)
-    expected_modules = {"megatron.core", *(symbol.module for symbol in compat.INVENTORY),
-                        *(getattr(resolved[symbol.name], "__module__") for symbol in compat.INVENTORY)}
-    assert set(provenance["modules"]) == expected_modules
 
 
 
@@ -952,24 +927,6 @@ def test_actual_mcore_expert_gradient_filter_receives_native_etp_group(monkeypat
     assert param_is_not_tensor_parallel_duplicate(parameter, tp_group=groups.tp, expert_tp_group=groups.expt_tp)
     # The former dense-TP fallback dropped this real expert shard from norm.
     assert not param_is_not_tensor_parallel_duplicate(parameter, tp_group=groups.tp, expert_tp_group=groups.tp)
-
-
-def test_pg_collection_report_is_present_or_none_for_every_field():
-    """Require each process-group field to be present or explicitly None."""
-    from megatron.core.process_groups_config import ProcessGroupCollection
-
-    pgc = ProcessGroupCollection(**{name: None for name in H.PG_COLLECTION_FIELDS})
-    rep = H.pg_collection_report(pgc)
-    assert set(rep) == set(H.PG_COLLECTION_FIELDS) and set(rep.values()) == {None}
-
-    # Newer 0.19 builds default optional dataclass fields to None. Construct a
-    # genuinely missing field instead of relying on that upstream default.
-    from types import SimpleNamespace
-
-    partial = SimpleNamespace(**{name: None for name in list(H.PG_COLLECTION_FIELDS)[:-1]})
-    with pytest.raises(H.HostInstallError) as e:
-        H.pg_collection_report(partial)
-    assert "intra_dist_opt" in str(e.value)
 
 
 def test_the_pg_collection_is_threaded_to_both_consumers():

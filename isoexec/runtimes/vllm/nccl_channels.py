@@ -189,11 +189,6 @@ def install_engine_channel_policy(cap=16):
             setattr(dist, name, _wrap_torch_group(original, cap))
 
 
-def channel_receipts():
-    """Accepted InitRankConfig calls and retained torch group options; metadata only."""
-    return tuple(dict(receipt) for receipt in _RECEIPTS)
-
-
 def channel_limits():
     return {f"{receipt['backend']}:{index}": receipt["max_ctas"]
             for index, receipt in enumerate(_RECEIPTS)}

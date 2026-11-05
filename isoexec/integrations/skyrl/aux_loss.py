@@ -192,22 +192,13 @@ def _merge_metrics(placement: Placement, reports: list[dict[str, float]], real_c
     return merged
 
 
-def build_wrapper(*, config: Any, isoexec_model: object, actor_module: Any, model_path: str,
-                  megatron_config: Any, training: bool, **kwargs: Any) -> Any:
+def build_wrapper(*, config: Any, actor_module: Any, megatron_config: Any, training: bool, **kwargs: Any) -> Any:
     """Select auxiliary loss and construct the matching SkyRL wrapper together."""
     from skyrl.backends.skyrl_train.workers.megatron.megatron_model_wrapper import MegatronModelWrapper
-    from isoexec.integrations.skyrl import model_folder
     from isoexec.integrations.skyrl.scoring import _find_isoexec_stage
 
     stage = _find_isoexec_stage(actor_module)
-    helper = None
-    if training:
-        selected = model_folder.source_config(isoexec_model, config, model_path)
-        if selected is not None:
-            helper = bind(stage, megatron_config)
-        elif (megatron_config.moe_router_load_balancing_type == "aux_loss"
-              and megatron_config.moe_aux_loss_coeff > 0):
-            raise ValueError("Megatron auxiliary loss requires an authored V2 model")
+    helper = bind(stage, megatron_config) if training else None
     if helper is None:
         return MegatronModelWrapper(config=config, actor_module=actor_module, **kwargs)
 

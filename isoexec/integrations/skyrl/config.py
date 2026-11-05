@@ -5,21 +5,6 @@ from isoexec.config import IsoExecConfig
 from .model_folder import configuration_path, prepare_checkpoints, source_config
 
 
-def preserve_weights_on_sleep(cfg):
-    """MLA needs level-1 sleep to retain its absorbed projection state."""
-    if not cfg.enable_isoexec:
-        return False
-    prepare_checkpoints(cfg)
-    selected = source_config(cfg.isoexec_model, cfg.trainer, cfg.trainer.policy.model.path)
-    if selected is not None:
-        return False
-    from isoexec.models import config_for
-    from isoexec.schema import MLA
-
-    model = config_for(cfg.trainer.policy.model.path)
-    return any(isinstance(mixer, MLA) for mixer, _ in model.layers)
-
-
 def _cudagraph_mode(engine) -> str:
     """Resolve the engine CUDA graph mode; graphs are captured without compilation."""
     compilation = engine.engine_init_kwargs.get("compilation_config", {})
@@ -112,7 +97,8 @@ def resolve(cfg):
     if engine.engine_init_kwargs.get("logprobs_mode", "raw_logprobs") != "raw_logprobs":
         raise ValueError("generator.inference_engine.engine_init_kwargs.logprobs_mode must be raw_logprobs for IsoExec")
     prepare_checkpoints(cfg)
-    selected = source_config(cfg.isoexec_model, trainer, trainer.policy.model.path)
+    # Refuse a missing or stale native model source before workers start.
+    source_config(cfg.isoexec_model, trainer, trainer.policy.model.path)
     options = IsoExecConfig(
         scoring="contracted",
         score_temperature=(trainer.algorithm.temperature if trainer.algorithm.temperature is not None
@@ -122,63 +108,23 @@ def resolve(cfg):
         max_model_len=engine.engine_init_kwargs.get("max_model_len", 0),
         max_num_batched_tokens=engine.max_num_batched_tokens or 0,
     )
-    if selected is not None:
-        from .aux_batch import install_padding_tracking
-        from .aux_worker import install_policy_worker
-        from .trainer_profile import v2_trainer_capture_bound
+    from .aux_batch import install_padding_tracking
+    from .aux_worker import install_policy_worker
+    from .trainer_profile import v2_trainer_capture_bound
 
-        # Auxiliary training needs IsoExec's policy actor and padding rows marked at their producer,
-        # both selected before BasePPOExp constructs its workers.
-        install_padding_tracking()
-        install_policy_worker()
-        options.trainer_capture_max_tokens = v2_trainer_capture_bound(cfg)
-        options.tokenizer_path = configuration_path(trainer.policy.model.path)
-        options.cudagraph_mode = _cudagraph_mode(engine)
-        trainer._isoexec_config = options
-        return options
-
-    from isoexec.models import config_for
-    from isoexec.runtimes.vllm.registration import capabilities_for_config
-
-    from .model_folder import execution_profile
-    hybrid = capabilities_for_config(config_for(trainer.policy.model.path,
-                execution_profile=execution_profile(trainer, trainer.policy.model.path))).is_hybrid
-    prefix_caching = engine.enable_prefix_caching
-    feature_resolution = {}
-    if prefix_caching:
-        if hybrid:
-            from loguru import logger
-
-            prefix_caching = False
-            feature_resolution["generator.inference_engine.enable_prefix_caching"] = {
-                "requested": True,
-                "resolved": False,
-                "reason": "IsoExec GDN prefix reuse is unsupported",
-            }
-            logger.info("IsoExec capability resolution: {}", feature_resolution)
-    trainer._isoexec_feature_resolution = feature_resolution
-    overrides = engine.engine_init_kwargs
-    mode = _cudagraph_mode(engine)
-    compilation = overrides.get("compilation_config", {})
-    passes = compilation.get("pass_config") or {}
-    if not isinstance(passes, dict):
-        raise ValueError("generator.inference_engine.engine_init_kwargs.compilation_config.pass_config must be a mapping")
-    engine_sp = passes.get("enable_sp", False)
-    if not isinstance(engine_sp, bool):
-        raise ValueError("generator.inference_engine.engine_init_kwargs.compilation_config.pass_config.enable_sp must be a bool")
-    if engine_sp and engine.num_engines != 1:
-        raise ValueError("engine SP initially requires generator.inference_engine.num_engines=1")
-    options.engine_sp = engine_sp
-    options.enable_prefix_caching = prefix_caching
-    options.enable_chunked_prefill = overrides.get("enable_chunked_prefill", engine.enable_chunked_prefill)
-    options.cudagraph_mode = mode
+    # Auxiliary training needs IsoExec's policy actor and padding rows marked at their producer,
+    # both selected before BasePPOExp constructs its workers.
+    install_padding_tracking()
+    install_policy_worker()
+    options.trainer_capture_max_tokens = v2_trainer_capture_bound(cfg)
+    options.tokenizer_path = configuration_path(trainer.policy.model.path)
+    options.cudagraph_mode = _cudagraph_mode(engine)
     trainer._isoexec_config = options
     return options
 
 
 def engine_args(cfg, args):
     """Register the model after normal SkyRL option resolution, preserving transport."""
-    from isoexec import api
     from isoexec.runtimes.trainer_installs import apply_trainer_env
     from isoexec.runtimes.vllm.vllm_patches import apply_vllm_isoexec_env, neutralize_vllm_nccl_channel_pin
     import os
@@ -189,49 +135,28 @@ def engine_args(cfg, args):
         return
     apply_trainer_env(args.model)
     os.environ["VLLM_PLUGINS"] = "isoexec"
-    if int(getattr(args, "data_parallel_size", 1) or 1) > 1:
-        # Dense-only engine data parallelism: each replica is a full IsoExec host producing its own
-        # rows. The wrapper still refuses MoE under DP; this only declares the deployment's intent.
-        os.environ["ISOEXEC_ENGINE_DENSE_DP"] = "1"
     apply_vllm_isoexec_env()
     neutralize_vllm_nccl_channel_pin()
-    selected = source_config(cfg.isoexec_model, cfg.trainer, cfg.trainer.policy.model.path)
-    if selected is None:
-        from dataclasses import asdict
-        from isoexec.models import config_for
-        from .model_folder import execution_profile
-        profile = execution_profile(cfg.trainer, args.model)
-        additional = dict(getattr(args, "additional_config", None) or {})
-        settings = dict(additional.get("isoexec") or {})
-        if profile is not None:
-            settings["execution_profile"] = asdict(profile)
-        settings["capability_resolution"] = cfg.trainer._isoexec_feature_resolution
-        additional["isoexec"] = settings
-        args.additional_config = additional
-        changes = api.register("vllm", model=args.model, cfg=config_for(args.model, execution_profile=profile),
-                               engine_kwargs=vars(args), isoexec_config=options)
-    else:
-        source, raw = selected
-        checkpoint = cfg.trainer.policy.model.path
-        artifact = getattr(cfg, "_isoexec_checkpoint_artifacts", {}).get("policy")
-        origin = artifact["repo_id"] if artifact is not None else original_checkpoint
-        if args.model not in (original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
-            raise ValueError("V2 engine model must use the resolved policy checkpoint artifact")
-        args.model = configuration_path(checkpoint)
-        tokenizer = getattr(args, "tokenizer", None)
-        if tokenizer not in (None, original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
-            raise ValueError("V2 tokenizer must use the same resolved policy artifact")
-        args.tokenizer = configuration_path(checkpoint)
-        if artifact is not None:
-            args.revision = args.tokenizer_revision = args.code_revision = artifact["revision"]
-        from isoexec.runtimes.vllm.registration import register_native
+    source, raw = source_config(cfg.isoexec_model, cfg.trainer, cfg.trainer.policy.model.path)
+    checkpoint = cfg.trainer.policy.model.path
+    artifact = getattr(cfg, "_isoexec_checkpoint_artifacts", {}).get("policy")
+    origin = artifact["repo_id"] if artifact is not None else original_checkpoint
+    if args.model not in (original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
+        raise ValueError("V2 engine model must use the resolved policy checkpoint artifact")
+    args.model = configuration_path(checkpoint)
+    tokenizer = getattr(args, "tokenizer", None)
+    if tokenizer not in (None, original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
+        raise ValueError("V2 tokenizer must use the same resolved policy artifact")
+    args.tokenizer = configuration_path(checkpoint)
+    if artifact is not None:
+        args.revision = args.tokenizer_revision = args.code_revision = artifact["revision"]
+    from isoexec.runtimes.vllm.registration import register_native
 
-        changes = register_native(source, raw, checkpoint=checkpoint, engine_kwargs=vars(args),
-                                  score_temperature=options.score_temperature,
-                                  cudagraph_mode=options.cudagraph_mode)
+    changes = register_native(source, raw, checkpoint=checkpoint, engine_kwargs=vars(args),
+                              score_temperature=options.score_temperature,
+                              cudagraph_mode=options.cudagraph_mode)
     for name, value in changes.items():
         setattr(args, name, value)
-    # Both hosts derive the model folder from the same checkpoint.
 
 
 def engine_runtime_env(args):

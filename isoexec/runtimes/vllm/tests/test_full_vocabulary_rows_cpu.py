@@ -70,7 +70,7 @@ def test_complete_rows_stay_arrays_and_pack_to_the_values_the_engine_sent(proces
         np.frombuffer(base64.b64decode(packed["data"]), "<f4").reshape(2, 9).view(np.uint32),
         values.view(np.uint32),
     )
-    assert patches.full_vocabulary_rows_census() == {"calls": 1, "rows": 2, "fallback": 0, "reported": 2}
+    assert patches._FULL_ROW_STATE == {"calls": 1, "rows": 2, "fallback": 0, "reported": 2}
 
 
 @pytest.mark.parametrize(
@@ -85,7 +85,7 @@ def test_every_other_request_keeps_vllms_own_container(processor, request_kwargs
     cls(**request_kwargs)._update_sample_logprobs(lists)
 
     assert calls == [lists]
-    assert patches.full_vocabulary_rows_census()["calls"] == 0
+    assert patches._FULL_ROW_STATE["calls"] == 0
 
 
 def test_an_incomplete_row_falls_back_whole_without_a_partial_append(processor):
@@ -98,7 +98,7 @@ def test_an_incomplete_row_falls_back_whole_without_a_partial_append(processor):
     request._update_sample_logprobs((token_ids, logprobs, ranks, None))
 
     assert len(calls) == 1 and request.logprobs == ["stock"] and request.cumulative_logprob == 0.0
-    assert patches.full_vocabulary_rows_census() == {"calls": 1, "rows": 0, "fallback": 1, "reported": 1}
+    assert patches._FULL_ROW_STATE == {"calls": 1, "rows": 0, "fallback": 1, "reported": 1}
 
 
 def test_a_shorter_ranks_list_bounds_the_positions_as_vllm_does(processor):
@@ -113,4 +113,4 @@ def test_a_shorter_ranks_list_bounds_the_positions_as_vllm_does(processor):
     row = request.logprobs[0]
     assert row.sampled_token_id == 2 and [row[tid].logprob for tid in range(3)] == values[0].tolist()
     assert request.cumulative_logprob == float(values[0, 2])
-    assert patches.full_vocabulary_rows_census() == {"calls": 1, "rows": 1, "fallback": 0, "reported": 1}
+    assert patches._FULL_ROW_STATE == {"calls": 1, "rows": 1, "fallback": 0, "reported": 1}

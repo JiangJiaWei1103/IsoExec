@@ -16,7 +16,7 @@ from isoexec.runtimes.megatron import optimizer_sync
 from isoexec.runtimes.megatron.shared_parameter_sync import install_parameter_sync
 from isoexec.runtimes.megatron.tests._tied_owner import tied_owner
 from isoexec.runtimes.parallel import trivial_placement
-from isoexec.schema import Axis, ShardError
+from isoexec.schema import Axis
 
 
 def _prestep_worker(rank: int, rendezvous: str, directory: str, mismatch: bool, operation: str) -> None:
@@ -53,19 +53,10 @@ def _prestep_worker(rank: int, rendezvous: str, directory: str, mismatch: bool, 
                               param_to_bucket_group={parameter: bucket for parameter in parameters},
                               tp_group=tp_groups[pp], pp_group=pp_groups[tp], dp_cp_group=singletons[rank])
         install_parameter_sync(host.parameter_sync, host, ddp, native)
-        if mismatch and rank == 0 and operation == 'prestep':
-            cpu.param_groups[0]['lr'] = 0.25  # Real live options differ in one PP subgroup only.
         before = [master.detach().clone() for master in masters]
         entered, error = False, None
         try:
-            if operation == 'prestep':
-                with optimizer_sync.optimizer_update(native, (ddp,)):
-                    entered = True
-                    for master in masters:
-                        master.grad = torch.ones_like(master)
-                    cpu.step()
-                    raise ShardError('controlled normal step stop')
-            elif operation == 'after_step':
+            if operation == 'after_step':
                 original_import = optimizer_sync.importlib.import_module
                 patch.setattr(optimizer_sync.importlib, 'import_module', lambda name:
                               SimpleNamespace(ChainedOptimizer=type('UnusedCPUChain', (), {}))
@@ -81,21 +72,15 @@ def _prestep_worker(rank: int, rendezvous: str, directory: str, mismatch: bool, 
                 patch.setattr(optimizer_sync.importlib, 'import_module', lambda name:
                               SimpleNamespace(ChainedOptimizer=type('UnusedCPUChain', (), {}))
                               if name == 'megatron.core.optimizer' else original_import(name))
-                with optimizer_sync.optimizer_update(native, (ddp,)):
-                    entered = True
-                    for master in masters:
-                        master.grad = torch.ones_like(master)
-                    cpu.step()
-                    with torch.no_grad():
-                        for parameter, master in zip(parameters, masters, strict=True):
-                            if not (mismatch and rank == 0):  # One owner misses its model copy.
-                                parameter.copy_(master.to(parameter.dtype))
+                entered = True
+                for master in masters:
+                    master.grad = torch.ones_like(master)
+                cpu.step()
+                with torch.no_grad():
+                    for parameter, master in zip(parameters, masters, strict=True):
+                        if not (mismatch and rank == 0):  # One owner misses its model copy.
+                            parameter.copy_(master.to(parameter.dtype))
                 optimizer_sync.finish_optimizer_step(native, (ddp,))
-            else:
-                host._native_training_resident = operation != 'refresh_values'
-                with optimizer_sync.native_residency((ddp,), native, loading=True, move_model=True, move_optimizer=False):
-                    if mismatch and rank == 0:
-                        cpu.param_groups[0]['lr'] = 0.25  # Scalar options are checked by the canonical refresh.
         except Exception as caught:
             error = str(caught)
         report = dict(rank=rank, operation=operation, mismatch=mismatch, entered=entered,
@@ -114,30 +99,14 @@ def _prestep_worker(rank: int, rendezvous: str, directory: str, mismatch: bool, 
 
 
 @pytest.mark.parametrize('mismatch', [False, True])
-def test_pp_subgroup_prestep_refusal_blocks_every_tp_peer_before_writes(tmp_path: Path, mismatch: bool) -> None:
-    spawn(_prestep_worker, args=((tmp_path / 'prestep-rendezvous').as_uri(), str(tmp_path), mismatch, 'prestep'),
-          nprocs=4, join=True)
-    reports = [json.loads((tmp_path / f'report-{rank}.json').read_text()) for rank in range(4)]
-    if mismatch:
-        assert all(not report['entered'] and not report['master_changed'] for report in reports), reports
-        assert all('pipeline optimizer options differ' in report['error'] for report in reports), reports
-    else:
-        assert all(report['entered'] and report['master_changed'] for report in reports), reports
-        assert all('controlled normal step stop' in report['error'] for report in reports), reports
-    assert all(report['binding_ready'] is False for report in reports)
-
-
-@pytest.mark.parametrize('operation', ['after_step', 'refresh_storage', 'refresh_values'])
-@pytest.mark.parametrize('mismatch', [False, True])
-def test_v1_canonical_tail_refusal_reaches_every_tp_peer(tmp_path: Path, operation: str, mismatch: bool) -> None:
-    spawn(_prestep_worker, args=((tmp_path / 'tail-rendezvous').as_uri(), str(tmp_path), mismatch, operation),
+def test_v1_canonical_tail_refusal_reaches_every_tp_peer(tmp_path: Path, mismatch: bool) -> None:
+    spawn(_prestep_worker, args=((tmp_path / 'tail-rendezvous').as_uri(), str(tmp_path), mismatch, 'after_step'),
           nprocs=4, join=True)
     reports = [json.loads((tmp_path / f'report-{rank}.json').read_text()) for rank in range(4)]
     if mismatch:
         assert all(report['error'] is not None and 'execution-owner' in report['error']
                    and report['binding_ready'] is False for report in reports), reports
-        expected = 'replicas have different' if operation == 'after_step' else 'pipeline optimizer options differ'
-        assert all(expected in report['error'] for report in reports), reports
+        assert all('replicas have different' in report['error'] for report in reports), reports
     else:
         assert all(report['error'] is None and report['binding_ready'] is True for report in reports), reports
 

@@ -95,114 +95,8 @@ def neutralize_vllm_nccl_channel_pin() -> bool:
     return True
 
 
-def apply_flash_num_splits_patch() -> bool:
-    try:
-        import vllm.v1.attention.backends.flash_attn as _fa
-    except Exception as e:
-        logger.warning("[isoexec] flash num_splits patch: cannot import flash_attn backend: %s", e)
-        return False
-    if getattr(_fa, "_isoexec_num_splits_patched", False):
-        return True
-    _orig = _fa.flash_attn_varlen_func
-
-    def _wrapped(*args, **kwargs):
-        if os.environ.get("VLLM_BATCH_INVARIANT") == "1" and "num_splits" not in kwargs:
-            kwargs["num_splits"] = 1
-        return _orig(*args, **kwargs)
-
-    _wrapped._isoexec_orig = _orig
-    _fa.flash_attn_varlen_func = _wrapped
-    _fa._isoexec_num_splits_patched = True
-    logger.info("[isoexec] patched flash_attn_varlen_func -> num_splits=1 (main decode path, batch-invariant)")
-    print("[ISOEXEC-ATTN] flash_attn_varlen_func pinned to num_splits=1 (decode==prefill fix)", flush=True)
-    return True
-
-
-def _isoexec_engine_arg_overrides() -> dict:
-    return {
-        "enforce_eager": True,
-        "enable_prefix_caching": False,
-    }
-
-
-def patch_vllm_logprobs_batch_invariant() -> bool:
-    """Bind the V2 runner's token-logprob kernel to the trainer's numerical recipe."""
-    try:
-        import torch
-        import vllm.v1.worker.gpu.sample.logprob as _lp
-    except Exception as e:
-        logger.warning("[isoexec] cannot patch vLLM logprob kernel: %s", e)
-        return False
-    if getattr(_lp, "_isoexec_logprob_patched", False):
-        return True
-
-    # Lazy import, fail-to-incumbent: a missing module leaves the aten-order path in charge.
-    try:
-        # Through the module at call time, like the V1 full-row hook below.
-        from isoexec.ops.logprobs import integration as _rowinv_module_sampled
-
-        def _rowinv_sampled_logprobs(*args, **kwargs):
-            return _rowinv_module_sampled.sampled_logprobs(*args, **kwargs)
-
-        _rowinv_available = True
-    except ImportError as _rowinv_import_error:
-        _err = repr(_rowinv_import_error)
-        _rowinv_available = False
-        logger.error("[isoexec] logprobs provider import failed; engine keeps the incumbent: %s", _err)
-        print(
-            f"[ISOEXEC-ROWINV-LOGPROB] REFUSED: module import failed; engine keeps the incumbent ({_err})",
-            flush=True,
-        )
-
-        def _rowinv_sampled_logprobs(*args, **kwargs):  # type: ignore[misc]  # pragma: no cover
-            return None
-
-    def _reference_compute_token_logprobs(logits, token_ids):
-
-        token_ids = token_ids.to(torch.int64)
-        x = logits.to(torch.float32)
-        x = x - torch.amax(x, dim=-1, keepdim=True)
-        lse = x.exp().sum(-1, keepdim=True).float().log()
-        logprobs = x - lse
-        return logprobs.gather(-1, token_ids)
-
-    def _batch_invariant_compute_token_logprobs(logits, token_ids):
-        # Try the SM90 implementation first; fall back only when it declines.
-        if _rowinv_available:
-            got = _rowinv_sampled_logprobs(
-                logits,
-                token_ids,
-                vocab_start_index=0,
-                vocab_end_index=logits.shape[-1],
-                group=None,
-                # The dtype the row arrives in, before the incumbent's fp32 widening.
-                src_dtype=logits.dtype,
-                reference=lambda: _reference_compute_token_logprobs(logits, token_ids),
-            )
-            if got is not None:
-                return got
-        return _reference_compute_token_logprobs(logits, token_ids)
-
-    _lp.compute_token_logprobs = _batch_invariant_compute_token_logprobs
-    _lp._isoexec_logprob_patched = True
-    logger.info("[isoexec] patched V2-runner compute_token_logprobs (INERT on the V1 runner)")
-    print(
-        "[ISOEXEC-ENGINE] patched vLLM V2-runner compute_token_logprobs -> aten log_softmax. "
-        "NOTE: this module belongs to Model Runner V2 and is NEVER CALLED by the V1 GPUModelRunner "
-        "that this host pins (VLLM_USE_V2_MODEL_RUNNER=0; a V2 resolution is refused at install); kept "
-        "for a future V2 flip only. The V1 logprob producer is Sampler.compute_logprobs -- see "
-        "patch_vllm_sampler_logprobs_rowinv.",
-        flush=True,
-    )
-    return True
-
-
 #: Keep sampler routing counters separate from numerical-kernel engagement counters.
 _CL_STATE = {"calls": 0, "rowinv_owned": 0, "incumbent": 0, "reported": 0}
-
-
-def sampler_logprobs_census() -> dict:
-    return dict(_CL_STATE)
 
 
 def _cl_report() -> None:
@@ -215,28 +109,6 @@ def _cl_report() -> None:
         f"calls={n} rowinv_owned={_CL_STATE['rowinv_owned']} incumbent={_CL_STATE['incumbent']}",
         flush=True,
     )
-
-
-def sampler_logprobs_hook_state() -> dict:
-    """Return the sampler hook's live engagement counters."""
-    state = {"v1_hook_installed": False, "v1_hook_calls": 0, "rowinv_available": False, "error": ""}
-    try:
-        from vllm.v1.sample.sampler import Sampler
-
-        raw = Sampler.__dict__.get("compute_logprobs")
-        if isinstance(raw, staticmethod):
-            raw = raw.__func__
-        state["v1_hook_installed"] = bool(getattr(raw, "_isoexec_rowinv_full_row_hook", False))
-        state["v1_hook_calls"] = int(_CL_STATE["calls"])
-    except Exception as e:  # noqa: BLE001 -- no vllm means no evidence, and the record says so
-        state["error"] = repr(e)
-    try:
-        from isoexec.ops.logprobs import integration  # noqa: F401
-
-        state["rowinv_available"] = True
-    except Exception as e:  # noqa: BLE001
-        state["error"] = (state["error"] + "; " if state["error"] else "") + repr(e)
-    return state
 
 
 def _make_vllm_sampler_compute_logprobs(
@@ -349,10 +221,6 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
 
 
 _FULL_ROW_STATE = {"calls": 0, "rows": 0, "fallback": 0, "reported": 0}
-
-
-def full_vocabulary_rows_census() -> dict:
-    return dict(_FULL_ROW_STATE)
 
 
 def _full_row_report() -> None:
@@ -617,5 +485,3 @@ def _ix_temp_report() -> None:
     )
 
 
-def isoexec_sampling_constraints() -> dict:
-    return {"temperature": 1.0, "logprobs_mode": "raw_logprobs"}

@@ -590,7 +590,7 @@ def names(model: object) -> tuple[str, ...]:
     if emitter is not None:
         return emitter.emitted_parameter_names()
     from isoexec.schema import ties_for
-    from isoexec.sync.native_weight_sync import emits_under_ties
+    from isoexec.sync.weights import emits_under_ties
 
     # Preserve the existing V1 configuration and tie-emission contract.
     owner = cast("_NamedParameterModel", logical_model(model))

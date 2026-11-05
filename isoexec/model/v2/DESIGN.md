@@ -2253,19 +2253,19 @@ Megatron's default PP assignment requires the decoder-layer count to be divisibl
 by PP. The adapter reports that policy before native assignment; unequal first/
 last stages and custom native layouts are not exposed by this V2 adapter.
 
-Both placement policies are optional. Their defaults are `leaves: 8` and
-`leaf_dtype: bf16`; they accept only those two fields. `leaves` must be a positive
-integer and `leaf_dtype` is `bf16` or `fp32`. Native parallelism remains configured
-independently through SkyRL's Megatron and inference-engine fields, including
-their TP, PP, DP, EP and SP settings. These policies do not override native ranks,
-groups or GPU allocation. Unsupported dataflow/layout/native combinations return
-an admission error rather than silently reducing a degree.
+Both placement policies are optional. `isoexec_model` accepts the
+`trainer_placement` and `inference_placement` keys, but the native runtime models
+do not read them. Native parallelism is configured through SkyRL's Megatron and
+inference-engine fields, including their TP, PP, DP, EP and SP settings.
+Unsupported dataflow/layout/native combinations return an admission error rather
+than silently reducing a degree.
 
 Trainer/eager construction uses `build()` and vLLM construction uses `register()`.
 SkyRL passes only the source descriptor and raw configuration to engine workers.
-With no `isoexec_model`, the existing V1 `EngineSurface` route remains
-selected. Existing SGLang, FSDP and other runtime paths are preserved; this V2
-integration targets Megatron training and vLLM inference.
+SkyRL builds only the native runtime models: with `enable_isoexec: true` and no
+`isoexec_model`, `resolve` refuses before workers start. Existing SGLang, FSDP and
+other runtime paths are preserved; this V2 integration targets Megatron training
+and vLLM inference.
 
 
 <a id="skyrl-training-and-prescore-evaluation"></a>

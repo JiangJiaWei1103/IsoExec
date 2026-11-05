@@ -41,7 +41,7 @@ def test_rowinv_full_rows_are_returned_unchanged_with_the_engine_temperature():
     assert observed["value"] is logits
     assert observed["src_dtype"] is torch.bfloat16
     assert observed["temperature"] is temperature
-    assert patches.sampler_logprobs_census() == {
+    assert patches._CL_STATE == {
         "calls": 1,
         "rowinv_owned": 1,
         "incumbent": 0,
@@ -67,7 +67,7 @@ def test_rowinv_decline_falls_back_to_the_incumbent_once():
 
     assert wrapped(logits) is incumbent
     assert calls == [logits]
-    assert patches.sampler_logprobs_census() == {
+    assert patches._CL_STATE == {
         "calls": 1,
         "rowinv_owned": 0,
         "incumbent": 1,

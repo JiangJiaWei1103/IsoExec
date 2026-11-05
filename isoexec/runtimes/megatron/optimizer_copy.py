@@ -241,24 +241,17 @@ def copyback_errors(optimizer: Any, named_parameters: Iterable[tuple[str, nn.Par
     return errors
 
 
-def native_execution_groups(modules: Sequence[Any], *, allow_bare_hosts: bool = False) -> tuple[Any, ...]:
+def native_execution_groups(modules: Sequence[Any]) -> tuple[Any, ...]:
     """Resolve native lifecycle ownership, never gradient-statistics or global groups.
 
-    Optimizer callers require their actual DDP owner. Residency additionally
-    admits the existing bare native reference/inference hosts and their explicit
-    process-group collection. Role coverage and membership are checked before
-    transfer, including native singleton communicators.
+    Optimizer callers require their actual DDP owner. Role coverage and membership
+    are checked, including native singleton communicators.
     """
     if not torch.distributed.is_initialized():
         return ()
     groups = []
     for module in modules:
         owner, fields, role = module, ("tp_group", "pp_group", "dp_cp_group"), "DDP"
-        if allow_bare_hosts and isinstance(module, nn.Module) and getattr(module, "model_api_version", None) == 1:
-            from .host import IsoExecModel
-
-            if isinstance(module, IsoExecModel):
-                owner, fields, role = module.pg_collection, ("tp", "pp", "dp_cp"), "bare host pg_collection"
         for field in fields:
             group = getattr(owner, field, None)
             if group is None:

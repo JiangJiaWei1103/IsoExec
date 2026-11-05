@@ -113,21 +113,6 @@ VLLM_SYMBOLS: List[VLLMSymbol] = [
         note="wrapped to drop the NCCL channel pin it re-sets (ISOEXEC_ENGINE_NCCL_UNPIN=1)",
     ),
     VLLMSymbol(
-        "vllm.v1.attention.backends.flash_attn",
-        "flash_attn_varlen_func",
-        PATCH,
-        accepts=("num_splits",),
-        used_by="vllm_patches.apply_flash_num_splits_patch",
-        note="wrapped to inject num_splits=1 on the main decode path under VLLM_BATCH_INVARIANT",
-    ),
-    VLLMSymbol(
-        "vllm.v1.worker.gpu.sample.logprob",
-        "compute_token_logprobs",
-        PATCH,
-        used_by="vllm_patches.patch_vllm_logprobs_batch_invariant",
-        note="replaced with an aten log_softmax formulation matching the trainer bitwise",
-    ),
-    VLLMSymbol(
         "vllm.v1.attention.backends.gdn_attn",
         "GDNAttentionBackend",
         PATCH,

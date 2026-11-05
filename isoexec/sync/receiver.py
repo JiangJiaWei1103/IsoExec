@@ -8,8 +8,13 @@ import torch
 
 from isoexec.checks import Refusal
 from isoexec.checks.weights import WeightDigest
-from isoexec.sync.native_weight_sync import is_synced_buffer
-from isoexec.sync.weights import DECLARED_SYNCED_BUFFERS, canonical_parameters, canonical_local_plan, local_weights
+from isoexec.sync.weights import (
+    DECLARED_SYNCED_BUFFERS,
+    canonical_local_plan,
+    canonical_parameters,
+    is_synced_buffer,
+    local_weights,
+)
 
 
 def destination_identity(placement) -> dict:
@@ -53,7 +58,7 @@ class WeightUpdate:
     def __init__(self, model, *, version: str, layout: str = "local", destination=_IN_PROCESS):
         from isoexec.api import names
         from isoexec.schema import ties_for
-        from isoexec.sync.native_weight_sync import tie_owner
+        from isoexec.sync.weights import tie_owner
 
         if layout not in ("local", "full"):
             raise Refusal(f"weight_sync.layout: unsupported {layout!r}")

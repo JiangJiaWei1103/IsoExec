@@ -80,7 +80,7 @@ def framework(request):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_real_worker_preserves_nonisoexec_and_v1_paths(framework, monkeypatch, enabled):
+def test_real_worker_preserves_nonisoexec_and_isoexec_paths(framework, monkeypatch, enabled):
     worker_module, integration = framework
     events = []
     worker = SimpleNamespace(
@@ -90,9 +90,9 @@ def test_real_worker_preserves_nonisoexec_and_v1_paths(framework, monkeypatch, e
         actor_module=[SimpleNamespace(zero_grad_buffer=lambda: events.append("clear"))],
         _micro_batches_accumulated=4,
     )
-    monkeypatch.setattr(integration, "finish_optimizer_step", lambda _worker: events.append("v1_finish"))
+    monkeypatch.setattr(integration, "finish_optimizer_step", lambda _worker: events.append("isoexec_finish"))
     assert worker_module.MegatronPolicyWorkerBase.optim_step(worker) is None
-    assert events == (["finalize", "native_step", "v1_finish", "clear"] if enabled
+    assert events == (["finalize", "native_step", "isoexec_finish", "clear"] if enabled
                       else ["finalize", "native_step", "clear"])
     assert worker._micro_batches_accumulated == 0
 

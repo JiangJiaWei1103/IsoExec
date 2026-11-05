@@ -21,11 +21,10 @@ def _find_isoexec_stage(actor_module):
                 inner = inner.module
             else:
                 break
-    from isoexec.runtimes.megatron.host import IsoExecModel
     from isoexec.runtimes.megatron.model import MegatronModel
 
     for inner in candidates:
-        if isinstance(inner, (MegatronModel, IsoExecModel)):
+        if isinstance(inner, MegatronModel):
             return inner
     return None
 

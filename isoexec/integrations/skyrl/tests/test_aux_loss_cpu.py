@@ -372,7 +372,6 @@ def test_native_worker_wires_aux_into_real_skyrl_loss_and_updates(
         return [actual]
 
     monkeypatch.setattr(integration, "build_module", build)
-    monkeypatch.setattr(integration, "install_residency", lambda worker: None)
     monkeypatch.setattr(integration.model_folder, "configuration_path", lambda path: path)
     monkeypatch.setattr(integration.model_folder, "source_config", lambda *args: (SOURCE, raw))
     monkeypatch.setattr("transformers.AutoConfig.from_pretrained", lambda *args, **kwargs: SimpleNamespace())

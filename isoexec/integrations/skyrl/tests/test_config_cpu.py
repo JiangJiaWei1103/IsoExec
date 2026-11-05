@@ -1,20 +1,31 @@
+import json
 from types import SimpleNamespace as NS
 from typing import Any, cast
 import pytest
+from safetensors.torch import save_file
 import torch
 from isoexec.checks import Refusal
 from isoexec.integrations.skyrl.audit import require_comparison, check_difference
 from isoexec.integrations.skyrl.config import resolve
 
+SOURCE = {"api_version": 2, "package": "isoexec.models.v2.qwen3_5"}
+
 
 @pytest.fixture(autouse=True)
-def legacy_execution_profile(monkeypatch):
-    # These option-resolution tests supply config_for stubs, not checkpoints.
-    # Package discovery is covered by test_model_folder_cpu and test_v2_config_cpu.
-    monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **kwargs: [])
-    monkeypatch.setattr("isoexec.integrations.skyrl.model_folder.execution_profile", lambda *_args: None)
-    # Native dependency admission is independent of these option-resolution tests.
+def native_driver(monkeypatch):
+    # Native dependency admission runs inside the GPU image; policy actor and padding selection are
+    # covered by test_aux_worker_cpu and test_aux_batch_cpu.
     monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **_kwargs: [])
+    monkeypatch.setattr("isoexec.integrations.skyrl.aux_batch.install_padding_tracking", lambda: None)
+    monkeypatch.setattr("isoexec.integrations.skyrl.aux_worker.install_policy_worker", lambda: None)
+
+
+@pytest.fixture
+def checkpoint(tmp_path):
+    """A local artifact the driver resolves: config.json beside one safetensors file."""
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+    save_file({"probe": torch.tensor([1.0])}, str(tmp_path / "model.safetensors"))
+    return str(tmp_path)
 
 
 def resolved(cfg):
@@ -23,23 +34,8 @@ def resolved(cfg):
     return result
 
 
-def test_mla_sleep_selection_is_scoped_to_isoexec(monkeypatch):
-    from isoexec.integrations.skyrl.config import preserve_weights_on_sleep
-    from isoexec.schema import MLA
-
-    mla = MLA(num_q_heads=4, q_lora_rank=8, kv_lora_rank=8,
-              qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=4, rope_theta=10000)
-    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=[(mla, None)]))
-    cfg = config()
-    assert preserve_weights_on_sleep(cfg)
-    cfg.enable_isoexec = False
-    assert not preserve_weights_on_sleep(cfg)
-    cfg.enable_isoexec = True
-    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=[(object(), None)]))
-    assert not preserve_weights_on_sleep(cfg)
-
-
-def config():
+def config(checkpoint=None):
+    """SkyRL options for :func:`resolve`; ``checkpoint`` selects a resolvable native source."""
     mc = NS(
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
@@ -76,25 +72,30 @@ def config():
         max_num_batched_tokens=4096,
         model_dtype="bfloat16",
     )
-    return NS(enable_isoexec=True, isoexec_model=None, trainer=trainer,
-              generator=NS(inference_engine=engine, sampling_params=NS(temperature=1.0)))
+    cfg = NS(enable_isoexec=True, isoexec_model=None, trainer=trainer,
+             generator=NS(inference_engine=engine, sampling_params=NS(temperature=1.0)))
+    if checkpoint is not None:
+        cfg.isoexec_model = {"source": dict(SOURCE)}
+        policy.model.path = checkpoint
+        trainer.ckpt_interval = trainer.hf_save_interval = -1
+        trainer.resume_mode = "none"
+        trainer.isoexec_capture_max_tokens = 4096
+    return cfg
 
 
-def test_configuration_preserves_parallel_and_capture(monkeypatch):
-    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
-    cfg = config()
+def test_configuration_preserves_parallel_and_capture(checkpoint):
+    cfg = config(checkpoint)
     result = resolved(cfg)
     assert result.engine_tp == 4 and result.cudagraph_mode == "FULL_DECODE_ONLY"
-    assert result.logprob_bound == 0 and result.enable_chunked_prefill
+    assert result.logprob_bound == 0 and result.trainer_capture_max_tokens == 4096
     cfg.generator.inference_engine.enforce_eager = True
     assert resolved(cfg).cudagraph_mode == "NONE"
 
 
-def test_trainer_pipeline_parallelism_is_left_to_the_mesh_validator(monkeypatch):
+def test_trainer_pipeline_parallelism_is_left_to_the_mesh_validator(checkpoint):
     """PP>1 resolves here (the mesh and the Megatron host own its admission); nonsense still refuses,
     and the dimensions this level DOES pin keep refusing."""
-    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
-    cfg = config()
+    cfg = config(checkpoint)
     cfg.trainer.policy.megatron_config.pipeline_model_parallel_size = 2
     assert resolved(cfg).engine_tp == 4
     for bad in (0, -1, True, "2", None):
@@ -111,17 +112,15 @@ def test_trainer_pipeline_parallelism_is_left_to_the_mesh_validator(monkeypatch)
             resolved(cfg)
 
 
-def test_full_distribution_mode_is_forwarded_to_isoexec(monkeypatch):
-    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
-    cfg = config()
+def test_full_distribution_mode_is_forwarded_to_isoexec(checkpoint):
+    cfg = config(checkpoint)
     cfg.trainer.rollout_logprob_comparison = "full"
 
     assert resolved(cfg).full_distribution_comparison is True
 
 
-def test_full_distribution_requires_native_minibatch_recompute(monkeypatch):
-    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
-    cfg = config()
+def test_full_distribution_requires_native_minibatch_recompute(checkpoint):
+    cfg = config(checkpoint)
     cfg.trainer.rollout_logprob_comparison = "full"
     cfg.trainer.recompute_old_logprobs_per_minibatch = False
 
@@ -132,18 +131,14 @@ def test_full_distribution_requires_native_minibatch_recompute(monkeypatch):
     assert resolved(cfg).full_distribution_comparison is False
 
 
-def test_unsupported_model_and_backend_fail_before_build(monkeypatch):
-    cfg = config()
+def test_unsupported_backend_and_missing_native_source_fail_before_build(checkpoint):
+    cfg = config(checkpoint)
     cfg.trainer.strategy = "fsdp"
     with pytest.raises(ValueError, match="trainer.strategy"):
         resolved(cfg)
     cfg.trainer.strategy = "megatron"
-
-    def refused(model, **_kwargs):
-        raise ValueError("unsupported model")
-
-    monkeypatch.setattr("isoexec.models.config_for", refused)
-    with pytest.raises(ValueError, match="unsupported model"):
+    cfg.isoexec_model = None
+    with pytest.raises(ValueError, match="requires isoexec_model.source"):
         resolved(cfg)
 
 
@@ -166,17 +161,20 @@ def test_missing_and_empty_measurements_are_not_passes():
         )
 
 
-def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
+def test_real_framework_config_one_flag_preserves_training_choices(checkpoint):
     # A source checkout can expose a namespace named skyrl without installing
     # its optional training package. Probe the module this test actually needs.
     SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
 
-    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=(), mtp=None))
     cfg = SkyRLTrainConfig()
     assert "enable_isoexec" in cfg.__dataclass_fields__
     assert "enable_isoexec" not in cfg.trainer.__dataclass_fields__
     cfg.trainer.strategy = "megatron"
-    cfg.trainer.policy.model.path = "supported-checkpoint"
+    cfg.trainer.policy.model.path = checkpoint
+    cfg.isoexec_model = {"source": dict(SOURCE)}
+    cfg.trainer.ckpt_interval = -1
+    cfg.trainer.resume_mode = "none"
+    cfg.trainer.isoexec_capture_max_tokens = 4096
     cfg.enable_isoexec = True
     cfg.trainer.remove_microbatch_padding = True
     cfg.trainer.policy.megatron_config.tensor_model_parallel_size = 4
@@ -188,17 +186,21 @@ def test_real_framework_config_one_flag_preserves_training_choices(monkeypatch):
     assert result.engine_tp == 8 and result.cudagraph_mode == "NONE"
 
 
-def test_real_framework_full_distribution_config_resolves_both_local_projects(monkeypatch):
+def test_real_framework_full_distribution_config_resolves_both_local_projects(checkpoint):
     SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
 
-    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: NS(layers=(), mtp=None))
     cfg = SkyRLTrainConfig.from_cli_overrides(
         [
             "trainer.strategy=megatron",
             "enable_isoexec=true",
+            f"isoexec_model.source.api_version={SOURCE['api_version']}",
+            f"isoexec_model.source.package={SOURCE['package']}",
+            "trainer.ckpt_interval=-1",
+            "trainer.resume_mode=none",
+            "trainer.isoexec_capture_max_tokens=4096",
             "trainer.rollout_logprob_comparison=full",
             "trainer.remove_microbatch_padding=true",
-            "trainer.policy.model.path=/local/model",
+            f"trainer.policy.model.path={checkpoint}",
             "trainer.placement.policy_num_gpus_per_node=1",
             "generator.inference_engine.logprob_output=full",
             "generator.inference_engine.tensor_parallel_size=1",
@@ -280,27 +282,11 @@ def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl
     assert dict(os.environ) == before
 
 
-def test_hybrid_prefix_capability_resolution_is_explicit(monkeypatch):
-    from isoexec.schema.model import GDN
-
-    gdn = GDN(num_key_heads=1, num_value_heads=1, key_head_dim=16, value_head_dim=16, conv_kernel=4)
-    model = NS(layers=((gdn, None),), mtp=None)
-    monkeypatch.setattr("isoexec.models.config_for", lambda path, **_kwargs: model)
-    cfg = config()
-    cfg.generator.inference_engine.enable_prefix_caching = True
-    result = resolved(cfg)
-    assert cfg.generator.inference_engine.enable_prefix_caching is True
-    assert result.enable_prefix_caching is False
-    report = cfg.trainer._isoexec_feature_resolution["generator.inference_engine.enable_prefix_caching"]
-    assert report == {"requested": True, "resolved": False, "reason": "IsoExec GDN prefix reuse is unsupported"}
-
-
 @pytest.mark.parametrize("colocated", [False, True])
-def test_engine_expert_parallelism_resolves_only_across_the_engines_data_parallel_ranks(monkeypatch, colocated):
+def test_engine_expert_parallelism_resolves_only_across_the_engines_data_parallel_ranks(checkpoint, colocated):
     """The blanket ``expert_parallel_size == 1`` pin refused the one shape the vLLM host can run (its own
     dispatch over the DP ranks) before the host was asked; found by the login-node config preflight."""
-    monkeypatch.setattr("isoexec.models.config_for", lambda model, **_kwargs: NS(layers=(), mtp=None))
-    cfg = config()
+    cfg = config(checkpoint)
     cfg.trainer.placement = NS(colocate_all=colocated)
     engine = cfg.generator.inference_engine
     engine.tensor_parallel_size, engine.data_parallel_size, engine.expert_parallel_size = 1, 2, 2

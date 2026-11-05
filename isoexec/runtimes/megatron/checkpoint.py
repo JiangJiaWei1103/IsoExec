@@ -447,20 +447,6 @@ def build_sharded_state_dict(
     return out
 
 
-def check_keep_vars_identity(
-    sharded: Mapping[str, object], named_params: Mapping[str, object], prefix: str = ""
-) -> int:
-    """Conformance row: every sharded entry's ``.data`` is the parameter object it names. Returns the
-    number of entries checked; raises on the first violation."""
-    n = 0
-    for name, p in named_params.items():
-        st = sharded[f"{prefix}{name}"]
-        if getattr(st, "data", None) is not p:
-            raise AssertionError(f"{prefix}{name}: sharded .data is not the live parameter")
-        n += 1
-    return n
-
-
 __all__ = [
     "TP_KINDS",
     "MTP_GRAD_NORM_GROUP",
@@ -480,5 +466,4 @@ __all__ = [
     "plan_entry",
     "segment_sharded_factory",
     "build_sharded_state_dict",
-    "check_keep_vars_identity",
 ]

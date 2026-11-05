@@ -407,6 +407,5 @@ def test_rollout_uses_native_registration_and_preserves_transport(worker, monkey
     assert args.additional_config["isoexec"]["score_temperature"] == 0.7
     assert cfg.trainer._isoexec_config.cudagraph_mode == "NONE"
     assert not cfg.trainer._isoexec_config.enable_chunked_prefill
-    assert not integration_config.preserve_weights_on_sleep(cfg)
     # Native sources select both before BasePPOExp constructs its workers.
     assert installed == ["padding", "policy_worker"]

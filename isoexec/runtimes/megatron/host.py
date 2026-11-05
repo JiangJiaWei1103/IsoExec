@@ -224,18 +224,6 @@ def mpu_process_groups(*, required: Iterable[str] | None = None):
     return pgc
 
 
-def pg_collection_report(pgc) -> dict[str, int | None]:
-    """``{field: group size}`` (``None`` where the field is present but empty) -- what a gate or a
-    worker log should print to say which communicator each reduction is riding."""
-    out: dict[str, int | None] = {}
-    for name in PG_COLLECTION_FIELDS:
-        if not hasattr(pgc, name):
-            raise HostInstallError(f"pg_collection_report: {name!r} is not set on {type(pgc).__name__}")
-        g = getattr(pgc, name)
-        out[name] = None if g is None else int(g.size())
-    return out
-
-
 # Pipeline stage module.
 
 
@@ -1202,51 +1190,6 @@ def make_finalize_model_grads(model: IsoExecModel):
 # Participation and gradient ownership checks.
 
 
-class ParticipationMonitor:
-    """Records which trainable parameters produced a gradient in the last backward (A42: under
-    ``overlap_grad_reduce`` DDP's grad-ready counts need every trainable parameter to produce one every
-    microbatch, zero-token experts included)."""
-
-    def __init__(self, module: nn.Module) -> None:
-        self.names: list[str] = []
-        self.seen: set[str] = set()
-        self._handles = []
-        for name, p in module.named_parameters():
-            if not p.requires_grad:
-                continue
-            self.names.append(name)
-            self._handles.append(p.register_post_accumulate_grad_hook(self._mark(name)))
-
-    def _mark(self, name: str):
-        def hook(_param):
-            self.seen.add(name)
-
-        return hook
-
-    def reset(self) -> None:
-        self.seen.clear()
-
-    def missing(self) -> list[str]:
-        return sorted(set(self.names) - self.seen)
-
-    def remove(self) -> None:
-        for h in self._handles:
-            h.remove()
-        self._handles = []
-
-
-def rng_tracker_initialized() -> bool:
-    """The host PROCESS must have seeded mcore's CUDA RNG tracker (``model_parallel_cuda_manual_seed``)
-    before any recompute: ``CheckpointFunction`` snapshots its states."""
-    from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
-
-    try:
-        tracker = get_cuda_rng_tracker()
-        return tracker is not None and bool(tracker.get_states())
-    except Exception:  # noqa: BLE001 -- "not initialized" surfaces as an exception in some versions
-        return False
-
-
 __all__ = [
     "HostInstallError",
     "make_transformer_config",
@@ -1261,7 +1204,6 @@ __all__ = [
     "sync_mtp_embedding_replica",
     "PG_COLLECTION_FIELDS",
     "mpu_process_groups",
-    "pg_collection_report",
     "IsoExecModel",
     "OVERLAP_GRAD_REDUCE_EP_PRECONDITION",
     "default_ddp_config",
@@ -1270,6 +1212,4 @@ __all__ = [
     "leaf_fp32_optimizer_shards",
     "wrap_ddp_and_optimizer",
     "require_trainer_kernel_installs",
-    "ParticipationMonitor",
-    "rng_tracker_initialized",
 ]

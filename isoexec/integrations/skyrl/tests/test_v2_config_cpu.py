@@ -57,8 +57,8 @@ def test_real_skyrl_cli_accepts_source_and_separate_placement_policy():
         "generator.inference_engine.pipeline_parallel_size=4",
     ])
     assert cfg.isoexec_model["source"]["api_version"] == 2
-    assert model_folder.placement_policy(cfg.isoexec_model, 'trainer') == {"leaves": 16}
-    assert model_folder.placement_policy(cfg.isoexec_model, 'inference') == {"leaves": 8}
+    assert cfg.isoexec_model["trainer_placement"] == {"leaves": 16}
+    assert cfg.isoexec_model["inference_placement"] == {"leaves": 8}
     assert cfg.trainer.policy.megatron_config.pipeline_model_parallel_size == 2
     assert cfg.generator.inference_engine.pipeline_parallel_size == 4
 
@@ -91,11 +91,6 @@ def test_source_config_resolves_local_or_hf_config_without_family_routing(tmp_pa
     assert model_folder.configuration_path(str(weight_file)) == str(tmp_path)
     with pytest.raises(ValueError, match="resolved once by the driver"):
         model_folder.source_config(trainer.isoexec_model, trainer.trainer, 'custom-author/checkpoint')
-    assert model_folder.placement_policy(trainer.isoexec_model, 'trainer') == {"leaves": 16}
-    assert model_folder.placement_policy(trainer.isoexec_model, 'inference') == {"leaves": 8, "leaf_dtype": "bf16"}
-    trainer.isoexec_model["inference_placement"]["typo"] = 2
-    with pytest.raises(ValueError, match="only leaves and leaf_dtype"):
-        model_folder.placement_policy(trainer.isoexec_model, 'inference')
 
 
 def test_hf_artifacts_resolve_one_commit_for_enabled_roles_and_never_requery_workers(tmp_path: Path,
@@ -573,7 +568,6 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
     monkeypatch.setattr("huggingface_hub.HfApi", HubApi)
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **kwargs:
                         hub_calls.append(kwargs) or str(snapshot))
-    monkeypatch.setattr("isoexec.models.config_for", lambda *_args: pytest.fail("V2 reached V1 config routing"))
     # This CPU seam exercises configuration/registration; native dependency
     # admission is independently checked inside the actual GPU image.
     monkeypatch.setattr("isoexec.integrations.skyrl.config.dependencies.check", lambda **_kwargs: [])

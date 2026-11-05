@@ -79,8 +79,8 @@ def test_init_uses_config_on_the_original_communicator_and_records_acceptance():
     result = channels._initialize_rank(library, 2, UniqueId(), 1, 16)
     assert result.value == 123
     assert calls == [(2, 1, 1, 16)]
-    assert channels.channel_receipts()[-1]["max_ctas"] == 16
-    json.dumps(channels.channel_receipts())
+    assert channels._RECEIPTS[-1]["max_ctas"] == 16
+    json.dumps(channels._RECEIPTS)
 
 
 @pytest.mark.parametrize("version", [21699, 22601, 23008, 24000])

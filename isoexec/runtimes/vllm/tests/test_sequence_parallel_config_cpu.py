@@ -126,25 +126,6 @@ def test_actual_api_register_wires_the_config_without_mutating_caller(monkeypatc
     assert actual["compilation_config"]["pass_config"]["enable_sp"]
 
 
-def test_skyrl_existing_pass_setting_reaches_the_package_configuration(monkeypatch):
-    cfgmod = pytest.importorskip("skyrl.train.config")
-    from isoexec.integrations.skyrl.config import resolve
-
-    monkeypatch.setattr("isoexec.checks.dependencies.check", lambda **_: [])
-    monkeypatch.setattr("isoexec.models.config_for", lambda *_, **__: CFG_ATTENTION_ONLY)
-    monkeypatch.setattr("isoexec.integrations.skyrl.model_folder.execution_profile", lambda *_: None)
-
-    cfg = cfgmod.SkyRLTrainConfig.from_cli_overrides(
-        [
-            "enable_isoexec=true",
-            "trainer.strategy=megatron",
-            "generator.inference_engine.tensor_parallel_size=2",
-            'generator.inference_engine.engine_init_kwargs={"compilation_config":{"pass_config":{"enable_sp":true}}}',
-        ]
-    )
-    assert resolve(cfg).engine_sp is True
-
-
 def test_pinned_native_compilation_fields_accept_the_padding_only_configuration():
     native = pytest.importorskip("vllm.config")
     passes = native.PassConfig(enable_sp=True, sp_min_token_num=1, fuse_gemm_comms=False)

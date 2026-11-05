@@ -22,12 +22,75 @@ from isoexec.runtimes.parallel import (
     units_replicate,
 )
 from isoexec.schema import Axis, ModelConfig, PlacementSpec
-from isoexec.sync.native_weight_sync import (
-    _gather_tp_to_full,
-    emits_under_ties,
-    is_synced_buffer,
-    tie_owner,
+
+
+# Buffers that are model state on the logprob path and must ride the sync alongside
+# ``named_parameters()``. An explicit allowlist rather than ``include_buffers=True``, because most
+# buffers are per-forward inference scratch (rope caches, per-expert token counters) that the engine
+# rebuilds itself. Matched on a dotted-name suffix, so layer-index and wrapper-prefix independent.
+SYNCED_BUFFER_SUFFIXES = (
+    "mlp.router.expert_bias",  # GLM-4.7-Flash / DeepSeek noaux_tc routing bias (fp32, replicated)
 )
+
+
+def is_synced_buffer(name: str, declared=None) -> bool:
+    """True for a buffer that must ride the weight sync.
+
+    ``declared=None`` keeps the shipped suffix allowlist (``SYNCED_BUFFER_SUFFIXES``). The unified
+    model passes its DECLARED syncable buffer set instead (schema 04 section 6: "declared-syncable
+    buffers ride along") -- exact logical names or dotted-name suffixes -- and nothing outside it
+    syncs, so a new buffer is a declaration, never a guess.
+    """
+    suffixes = SYNCED_BUFFER_SUFFIXES if declared is None else tuple(declared)
+    return any(name == s or name.endswith("." + s) for s in suffixes)
+
+
+def tie_owner(name: str, ties) -> str | None:
+    """The logical name that OWNS ``name`` under the declared ``TieDecl``s: ``name`` itself when it is
+    a declared owner, the owner's name when ``name`` is a declared alias, None when untied."""
+    for t in ties or ():
+        aliases = tuple(getattr(t, "aliases", ()))
+        owner_field = getattr(t, "owner", "first")
+        members = (t.logical,) + aliases
+        owner = t.logical if owner_field == "first" else owner_field
+        if owner not in members:
+            raise ValueError(f"TieDecl {t.logical!r}: owner {owner!r} is not a member of {members}")
+        if name in members:
+            return owner
+    return None
+
+
+def emits_under_ties(name: str, ties) -> bool:
+    """TieDecl-aware emission (A29 / 04 section 6): only the declared owner of a tied tensor emits or
+    syncs it; every alias is a declared replica and is never double-shipped."""
+    owner = tie_owner(name, ties)
+    return owner is None or owner == name
+
+
+def _gather_tp_to_full(shard: torch.Tensor, dim: int, stride: int, tp_group) -> torch.Tensor:
+    """All-gather a TP shard across the group and rebuild the full tensor along ``dim``.
+
+    Reconstruction matches Megatron's own sharding (``_initialize_affine_weight_*``): the full
+    dim is split into ``world*stride`` equal pieces and rank r owns pieces ``[r, r+world, ...]``
+    (strided). So master piece k came from rank ``k % world``'s ``(k // world)``-th sub-piece.
+    stride==1 (the common case) collapses to a plain concat in rank order.
+    """
+    import torch.distributed as dist
+
+    world = dist.get_world_size(tp_group)
+    if world == 1:
+        return shard
+    shard = shard.contiguous()
+    gathered = [torch.empty_like(shard) for _ in range(world)]
+    dist.all_gather(gathered, shard, group=tp_group)
+    if stride == 1:
+        return torch.cat(gathered, dim=dim)
+    subs = [torch.chunk(gathered[r], stride, dim=dim) for r in range(world)]  # [world][stride]
+    pieces = [None] * (world * stride)
+    for r in range(world):
+        for j in range(stride):
+            pieces[r + j * world] = subs[r][j]
+    return torch.cat(pieces, dim=dim)
 
 
 def canonical_parameters(model, *, parameters: Iterable[tuple[str, torch.Tensor]] | None = None) -> dict[str, torch.Tensor]:
@@ -505,6 +568,9 @@ def load_weights(model, weights: Iterable[tuple[str, torch.Tensor]], *, strict: 
 
 __all__ = [
     "DECLARED_SYNCED_BUFFERS",
+    "is_synced_buffer",
+    "tie_owner",
+    "emits_under_ties",
     "CrossEPGather",
     "gather_expert_stack",
     "gather_full",

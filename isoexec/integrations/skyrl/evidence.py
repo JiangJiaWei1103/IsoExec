@@ -24,10 +24,6 @@ def prefix_digest(token_ids: Sequence[int]) -> str:
     return hashlib.sha256(arr.tobytes()).hexdigest()
 
 
-def float32_bits(value: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", float(value)))[0]
-
-
 @dataclass
 class RowKeys:
     """Column-oriented keys for the rows of one compared micro-batch."""
@@ -218,6 +214,5 @@ __all__ = [
     "FullDistributionEvidence",
     "RowKeys",
     "build_row_keys",
-    "float32_bits",
     "prefix_digest",
 ]

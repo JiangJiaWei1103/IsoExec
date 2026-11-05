@@ -21,7 +21,6 @@ INTERNAL = {
     "_register_model_to_vllm": "runtimes/vllm",
     "_register_model_to_sglang": "runtimes/sglang",
     "_hf_overrides_for": "runtimes/vllm",
-    "_isoexec_engine_arg_overrides": "runtimes/vllm",
 }
 
 # External references to private constructors that are data or documentation, not calls.

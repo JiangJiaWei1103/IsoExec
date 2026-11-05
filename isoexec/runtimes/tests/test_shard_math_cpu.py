@@ -7,9 +7,6 @@ import torch
 
 from isoexec.runtimes import parallel as P
 from isoexec.schema import col, row
-from isoexec.sync.native_weight_sync import (
-    _split_full_to_shard,
-)
 from isoexec.tests.incumbent import shard as incumbent_shard
 
 
@@ -40,7 +37,8 @@ def test_colwise_ranges_contiguous_and_strided_match_megatron_convention():
     for tp, stride in ((2, 1), (2, 2), (4, 2)):
         for r in range(tp):
             got = P.slice_ranges(full, 0, P.colwise_ranges(16, tp, r, stride=stride), ndim=2)
-            assert torch.equal(got, _split_full_to_shard(full, 0, stride, tp, r))
+            # Megatron's strided split: rank r owns pieces r, r + tp, ... of tp * stride equal pieces.
+            assert torch.equal(got, torch.cat(torch.chunk(full, tp * stride, dim=0)[r::tp], dim=0))
 
 
 def test_below_units_policy_replicates_whole_units():

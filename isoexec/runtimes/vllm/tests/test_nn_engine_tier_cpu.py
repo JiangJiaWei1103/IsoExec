@@ -260,22 +260,6 @@ def test_the_model_folder_is_routed_from_the_checkpoint(tmp_path):
         component_model_folder(SimpleNamespace(additional_config={"isoexec": {COMPONENT_MODEL_KEY: True}}), path)
 
 
-def test_the_trainer_and_this_engine_route_a_checkpoint_to_one_folder(tmp_path):
-    """The invariant the routing exists for, asserted across the tier boundary."""
-    import json
-    from types import SimpleNamespace
-
-    from isoexec.integrations.skyrl import model_folder as trainer_door
-    from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
-    from isoexec.runtimes.vllm.registration import component_model_folder
-
-    (tmp_path / "config.json").write_text(json.dumps(TINY_MOE_HF))
-    path = str(tmp_path)
-    assert component_model_folder(SimpleNamespace(additional_config=None), path) == trainer_door.resolve(path)
-
-
-
-
 def test_the_engine_leaves_no_slot_waiting_on_a_verb(arms):
     assert_no_slot_is_waiting(arms[1])
 

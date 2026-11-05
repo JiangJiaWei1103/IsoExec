@@ -1,5 +1,5 @@
-"""Route trainer checkpoints through the canonical model packages shared with engines. Imports stay
-free of runtime and CUDA initialization.
+"""Resolve the native model source and its checkpoint artifacts once in the driver; workers read the
+same JSON. Imports stay free of runtime and CUDA initialization.
 """
 
 from __future__ import annotations
@@ -218,11 +218,14 @@ def configuration_path(checkpoint: str) -> str:
     return str(path.parent) if path.is_file() else str(path)
 
 
-def source_config(isoexec_model: object, trainer: Any, checkpoint: str) -> tuple[ModelSource, dict[str, Any]] | None:
+def source_config(isoexec_model: object, trainer: Any, checkpoint: str) -> tuple[ModelSource, dict[str, Any]]:
     """Read a private copy of driver-resolved JSON without importing author code."""
     selected = _selection(isoexec_model)
     if selected is None:
-        return None
+        raise ValueError(
+            "enable_isoexec=true requires isoexec_model.source: SkyRL builds only the native runtime models, "
+            "for example isoexec_model.source={'api_version': 2, 'package': 'isoexec.models.v2.qwen3_5'}"
+        )
     source = ModelSource.from_dict(selected.get("source"))
     path = Path(checkpoint).expanduser()
     if not path.exists() and (path.is_absolute() or checkpoint.startswith((".", "~"))):
@@ -251,72 +254,8 @@ def source_config(isoexec_model: object, trainer: Any, checkpoint: str) -> tuple
     return source, _json_config(raw)
 
 
-def placement_policy(isoexec_model: object, side: str) -> dict[str, Any]:
-    selected = _selection(isoexec_model)
-    if selected is None:
-        return {}
-    if side not in ("trainer", "inference") or not isinstance(selected, Mapping):
-        raise ValueError("V2 placement policy requires a trainer/inference side")
-    policy = selected.get(f"{side}_placement", {})
-    if not isinstance(policy, Mapping) or set(policy) - {"leaves", "leaf_dtype"}:
-        raise ValueError(f"isoexec_model.{side}_placement accepts only leaves and leaf_dtype")
-    result = dict(policy)
-    if "leaves" in result and (type(result["leaves"]) is not int or result["leaves"] < 1):
-        raise ValueError("V2 placement leaves must be a positive integer")
-    if "leaf_dtype" in result and result["leaf_dtype"] not in ("bf16", "fp32"):
-        raise ValueError("V2 placement leaf_dtype must be bf16 or fp32")
-    return result
-
-
-def resolve(model_path: str) -> str:
-    """The importable model folder this checkpoint's trainer and engine both build from."""
-    from isoexec.models import component_folder_for, raw_config_for
-
-    return component_folder_for(raw_config_for(model_path))
-
-
-def build(model_path: str):
-    """Build an unplaced meta component model from a checkpoint directory. Call after
-    install_trainer_kernels because model imports read production kernel flags.
-    """
-    from isoexec.models import component_model_for
-
-    return component_model_for(model_path)
-
-
-def execution_profile(trainer: Any, model_path: str):
-    """Use an explicit package-owned execution profile when the folder publishes it.
-
-    Older packages retain their original decoder-only contract. Explicit API
-    callers can require a profile; this integration discovers the additive hook.
-    """
-    from importlib import import_module
-    from isoexec.models.execution_profile import ExecutionProfile
-    if getattr(trainer.mtp, "enabled", False):
-        raise ValueError("IsoExec currently requires MTP execution disabled")
-    module = import_module(resolve(model_path))
-    return ExecutionProfile(text_only=True, mtp=False) if callable(getattr(module, "execution_config_from_hf", None)) else None
-
-
-def attested_ops(placed) -> dict[str, dict[str, str]]:
-    """Report implementation IDs by site and operation. Numerical settings are included in the
-    execution digest, not this diagnostic.
-    """
-    from isoexec.checks.execution import records_from_tree
-
-    sites: dict[str, dict[str, str]] = {}
-    for record in records_from_tree(placed):
-        sites.setdefault(record.site, {})[record.op] = record.impl
-    return sites
-
-
 __all__ = [
-    "attested_ops",
-    "build",
-    "resolve",
     "source_config",
-    "placement_policy",
     "prepare_checkpoints",
     "configuration_path",
-    "execution_profile",
 ]
