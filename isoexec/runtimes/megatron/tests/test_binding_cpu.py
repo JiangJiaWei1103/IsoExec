@@ -10,10 +10,10 @@ from torch import fx, nn
 
 import isoexec.nn as inn
 from isoexec.core.bindings import BoundOp
-from isoexec.model.realization.graph import clone_graph_module
-from isoexec.model.v2.capture import capture
-from isoexec.model.v2.partition import define_stage
-from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
+from isoexec.frontend.realization.graph import clone_graph_module
+from isoexec.frontend.capture.capture import capture
+from isoexec.frontend.partition import define_stage
+from isoexec.frontend.tests.test_capture_cpu import Model, example_inputs
 from isoexec.nn._seams import no_movement
 from isoexec.ops import _dispatch
 from isoexec.ops.table import OpResolutionError, OpTable

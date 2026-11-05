@@ -15,7 +15,7 @@ from isoexec.runtimes.engine_ops import BindingError
 from isoexec.runtimes.vllm.loader import LOAD_FORMAT
 
 if TYPE_CHECKING:
-    from isoexec.model.v2.source import ModelSource
+    from isoexec.frontend.source import ModelSource
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
     from pathlib import Path
 
     import isoexec.nn
-    from isoexec.model.v2.weights import local_checkpoint_path
+    from isoexec.frontend.weights import local_checkpoint_path
 
     if cudagraph_mode not in ("NONE", "FULL_DECODE_ONLY"):
         raise ValueError(f"cudagraph_mode={cudagraph_mode!r}: expected NONE or FULL_DECODE_ONLY")

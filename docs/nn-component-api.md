@@ -160,7 +160,7 @@ rank numbers, stage inputs/outputs, or deployment settings.
 - Avoid custom `autograd.Function`, hooks, instance `forward` replacements,
   and authored grad/inference/autocast mode changes.
 
-See the [capture limits](../isoexec/model/v2/DESIGN.md#capture-mutation-and-refusal-boundaries)
+See the [capture limits](../isoexec/frontend/DESIGN.md#capture-mutation-and-refusal-boundaries)
 for the complete contract.
 
 <a id="pipeline-explicit-component-extensions"></a>
@@ -174,7 +174,7 @@ If you subclass an `isoexec.nn.Component`, register the exact class at import
 time in `model.py` so every worker sees the definition:
 
 ```python
-from isoexec.model.v2.component_capture import register_capture_component
+from isoexec.frontend.capture.component_capture import register_capture_component
 
 
 class ScaledMLP(inn.MLP):
@@ -201,7 +201,7 @@ in the component's own `forward()`. An explicitly passed `seq` value, including
 Keep the registered `forward()` definition unchanged. If you change the
 component's shape, dtype, state, layout, or numerical behavior, update its
 contracts as well. See
-[Component extension requirements](../isoexec/model/v2/DESIGN.md#capture-component-registration).
+[Component extension requirements](../isoexec/frontend/DESIGN.md#capture-component-registration).
 
 ## Inspect a model during setup
 
@@ -216,7 +216,7 @@ These helpers are useful when inspecting the constructed model:
 
 `resolved_ops()` and `verify_placed()` reject components that have not been
 placed. The setup and binding lifecycle is described in
-[component placement](../isoexec/model/v2/DESIGN.md#preparation-component-binding).
+[component placement](../isoexec/frontend/DESIGN.md#preparation-component-binding).
 
 ## Fix a reported error
 
@@ -238,4 +238,4 @@ multiple candidate layer levels, choose the level intended by your model and
 return those modules through `pipeline_layers()`.
 
 Internal validation, error fields, and worker failure handling are documented
-in [pipeline diagnostics](../isoexec/model/v2/DESIGN.md#partition-diagnostics-and-failure-handling).
+in [pipeline diagnostics](../isoexec/frontend/DESIGN.md#partition-diagnostics-and-failure-handling).

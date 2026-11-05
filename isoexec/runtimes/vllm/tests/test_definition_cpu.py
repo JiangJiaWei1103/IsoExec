@@ -11,11 +11,11 @@ from torch import fx, nn
 
 import isoexec.nn as inn
 from isoexec.core.bindings import BoundOp
-from isoexec.model.realization.graph import clone_graph_module
-from isoexec.model.realization.storage import allocate_tensors
-from isoexec.model.realization.tests import test_weights_cpu
-from isoexec.model.v2.partition import StageDefinition
-from isoexec.model.v2.source import ModelSource
+from isoexec.frontend.realization.graph import clone_graph_module
+from isoexec.frontend.realization.storage import allocate_tensors
+from isoexec.frontend.realization.tests import test_weights_cpu
+from isoexec.frontend.partition import StageDefinition
+from isoexec.frontend.source import ModelSource
 from isoexec.nn._seams import no_movement
 from isoexec.ops import _dispatch
 from isoexec.ops.logprobs.eager import head_bf16

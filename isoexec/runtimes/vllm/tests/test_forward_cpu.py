@@ -6,8 +6,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from isoexec.model.realization.tests import test_weights_cpu
-from isoexec.model.v2.source import ModelSource
+from isoexec.frontend.realization.tests import test_weights_cpu
+from isoexec.frontend.source import ModelSource
 from isoexec.runtimes.vllm.model import VllmModel
 from isoexec.runtimes.vllm.tests import test_definition_cpu
 

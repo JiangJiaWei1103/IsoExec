@@ -5,7 +5,7 @@ from types import MappingProxyType
 
 import pytest
 
-from isoexec.model.contract import ModelContract
+from isoexec.frontend.contract.contract import ModelContract
 from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.ops.attention.facts import GQAOpFacts, MLAOpFacts
 from isoexec.runtimes.errors import ProjectionError

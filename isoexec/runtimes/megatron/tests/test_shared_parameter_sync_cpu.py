@@ -17,7 +17,7 @@ from torch import nn
 from torch.multiprocessing.spawn import spawn
 
 from collections.abc import Callable, Mapping, Sequence
-from isoexec.model.v2.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
+from isoexec.sync.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
 from isoexec.runtimes.megatron.shared_parameter_sync import install_parameter_sync
 from isoexec.runtimes.megatron.optimizer_copy import copyback_errors, require_copy_agreement
 from isoexec.runtimes.parallel import PlanFacts, trivial_placement

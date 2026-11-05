@@ -8,8 +8,8 @@ import torch
 from torch import fx, nn
 
 import isoexec.nn as inn
-from isoexec.model.realization.graph import clone_graph_module
-from isoexec.model.realization.storage import allocate_tensors
+from isoexec.frontend.realization.graph import clone_graph_module
+from isoexec.frontend.realization.storage import allocate_tensors
 from isoexec.runtimes.vllm._binding import bind_attention_cores, bind_body_ops
 from isoexec.runtimes.vllm.bindings import PagedAttentionBinding
 from isoexec.runtimes.vllm.tests import test_definition_cpu

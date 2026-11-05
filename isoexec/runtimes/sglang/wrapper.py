@@ -14,9 +14,9 @@ import torch
 from torch import nn
 
 from isoexec.core.registry_build import build_registry
-from isoexec.model.binding import bind_stateful_op
-from isoexec.model.inference import OP_FACTS_BY_OP
-from isoexec.model.sema import build_model_contract
+from isoexec.frontend.contract.binding import bind_stateful_op
+from isoexec.frontend.contract.inference import OP_FACTS_BY_OP
+from isoexec.frontend.contract.sema import build_model_contract
 from isoexec.models import build_component_model
 from isoexec.schema import Axis, ModelConfig, RunConfig, decoder_rows
 from isoexec.runtimes.engine_ops import (

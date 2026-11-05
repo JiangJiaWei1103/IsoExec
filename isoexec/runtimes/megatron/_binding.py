@@ -25,7 +25,7 @@ from torch import distributed as dist
 from torch import fx
 
 from isoexec.core.bindings import BoundOp
-from isoexec.model.realization.tp import tensor_axis
+from isoexec.frontend.realization.tp import tensor_axis
 from isoexec.nn import GDN, MLP, Attention, Embedding, LMHead, MoE, RMSNorm
 from isoexec.nn._seams import _identity
 from isoexec.nn.component import Component

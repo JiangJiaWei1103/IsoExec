@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from torch.multiprocessing.spawn import spawn
 
-from isoexec.model.v2.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
+from isoexec.sync.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
 from isoexec.runtimes.megatron.native_optimizer import MegatronOptimizerBinding
 from isoexec.runtimes.parallel import PlanFacts, trivial_placement
 from isoexec.schema import Axis, LogicalTensor, ShardError, replicated

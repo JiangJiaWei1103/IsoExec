@@ -9,7 +9,7 @@ from isoexec.nn import MLP, Attention, LMHead, MoE
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
 
-    from isoexec.model.v2.graph import ExecutionGraph
+    from isoexec.frontend.capture.graph import ExecutionGraph
 
 
 def make_transformer_config(execution_graph: ExecutionGraph, **options: Any) -> TransformerConfig:

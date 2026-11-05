@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from isoexec.model.v2.capture import capture
-from isoexec.model.v2.partition import define_stage
-from isoexec.model.v2.text import text_inputs
+from isoexec.frontend.capture.capture import capture
+from isoexec.frontend.partition import define_stage
+from isoexec.frontend.text import text_inputs
 from isoexec.storage import CheckpointStore
 
 from ._config import make_transformer_config
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from megatron.core.optimizer import MegatronOptimizer, OptimizerConfig
     from megatron.core.process_groups_config import ProcessGroupCollection
 
-    from isoexec.model.v2.source import ModelSource
+    from isoexec.frontend.source import ModelSource
 
 
 def build_model(

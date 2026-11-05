@@ -3,7 +3,7 @@
 from typing import Any
 import torch
 
-from isoexec.model.v2.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
+from isoexec.sync.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
 from isoexec.runtimes.parallel import shard_plan
 from isoexec.schema import ShardError
 from isoexec.sync.parameter_sync import ParameterOwners, ParameterSync, _gather

@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from isoexec.model.v2.source import ModelSource, _json_config
+from isoexec.frontend.source import ModelSource, _json_config
 
 _RESOLVED_CONFIG = "_resolved_source_config"
 
@@ -72,7 +72,7 @@ def _artifact_records(value: object) -> dict[str, dict[str, Any]]:
 
 def _local_artifact(checkpoint: str) -> Path:
     """Reuse the production reader's file/format admission before starting workers."""
-    from isoexec.model.v2.weights import resolve_checkpoint
+    from isoexec.frontend.weights import resolve_checkpoint
     from isoexec.storage import CheckpointStore
 
     path = resolve_checkpoint(checkpoint)
@@ -102,7 +102,7 @@ def prepare_checkpoints(cfg: Any) -> None:
     if selected is None:
         return
     _request_key(selected, {})  # Refuse invalid patches before resolving artifacts.
-    from isoexec.model.v2.weights import local_checkpoint_path
+    from isoexec.frontend.weights import local_checkpoint_path
     previous = selected.get(_RESOLVED_CONFIG)
     saved = previous.get("artifacts", {}) if isinstance(previous, Mapping) else {}
     records = _artifact_records(saved if saved else getattr(cfg, "_isoexec_checkpoint_artifacts", {}))
@@ -209,7 +209,7 @@ def prepare_checkpoints(cfg: Any) -> None:
 
 def configuration_path(checkpoint: str) -> str:
     """Configuration/tokenizer directory beside an exact local weight file."""
-    from isoexec.model.v2.weights import local_checkpoint_path
+    from isoexec.frontend.weights import local_checkpoint_path
 
     path = Path(checkpoint).expanduser()
     if not path.exists():
@@ -233,7 +233,7 @@ def source_config(isoexec_model: object, trainer: Any, checkpoint: str) -> tuple
     if not path.exists():
         raise ValueError("V2 Hub artifacts must be resolved once by the driver before source_config; "
                          "use prepare_checkpoints() and mount its immutable snapshot path on every worker")
-    from isoexec.model.v2.weights import local_checkpoint_path
+    from isoexec.frontend.weights import local_checkpoint_path
 
     path = local_checkpoint_path(path)
     paths = {name: str(local_checkpoint_path(getattr(trainer, name).model.path)) for name in _sections(trainer)}

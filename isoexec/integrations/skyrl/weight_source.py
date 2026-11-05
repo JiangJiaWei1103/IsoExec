@@ -8,7 +8,7 @@ from typing import Any
 import torch
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 
-from isoexec.model.realization.tp import gather_weight, global_shape
+from isoexec.frontend.realization.tp import gather_weight, global_shape
 from isoexec.sync.pp_gather import broadcast_stage_stream, stage_schedule
 from isoexec.sync.weights import gather_expert_stack
 from isoexec.nn import LMHead

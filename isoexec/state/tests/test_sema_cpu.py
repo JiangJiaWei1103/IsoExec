@@ -5,8 +5,8 @@ from torch import nn
 
 from isoexec import schema
 from isoexec.core.registry import ImplSpec, Registry
-from isoexec.model.contract import ModelContract
-from isoexec.model.sema import build_model_contract
+from isoexec.frontend.contract.contract import ModelContract
+from isoexec.frontend.contract.sema import build_model_contract
 from isoexec.ops.attention.state import infer_attention_state_specs
 from isoexec.ops.gdn.conv_state import infer_conv_state_specs
 from isoexec.ops.gdn.state import infer_gdn_state_specs

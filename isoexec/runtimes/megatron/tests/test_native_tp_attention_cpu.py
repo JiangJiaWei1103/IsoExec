@@ -52,8 +52,8 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     import torch.distributed as dist
 
     from isoexec.core.arch import NON_ACCELERATOR_ARCH
-    from isoexec.model.realization.storage import allocate_tensors
-    from isoexec.model.realization.tp import gather_weight, set_local_dims, shard_parameter_shapes, slice_weight
+    from isoexec.frontend.realization.storage import allocate_tensors
+    from isoexec.frontend.realization.tp import gather_weight, set_local_dims, shard_parameter_shapes, slice_weight
     from isoexec.nn import place
     from isoexec.nn.tests import _fixtures as F
     from isoexec.ops import _dispatch

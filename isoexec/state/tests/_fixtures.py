@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 from isoexec.core.registry_build import build_registry
-from isoexec.model.contract import ModelContract
+from isoexec.frontend.contract.contract import ModelContract
 from isoexec.schema import GDN as GdnSpec
 from isoexec.schema import MLA
 from isoexec.schema import Attn as AttnSpec

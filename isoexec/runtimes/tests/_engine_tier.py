@@ -43,8 +43,8 @@ def composition(model) -> dict[str, tuple[str, tuple]]:
 def model_contract_before_engine_placement(case: str):
     """Build a GQA, MLA, or GDN contract before placing its model on the engine side."""
     from isoexec.core.registry_build import build_registry
-    from isoexec.model.inference import OP_FACTS_BY_OP
-    from isoexec.model.sema import build_model_contract
+    from isoexec.frontend.contract.inference import OP_FACTS_BY_OP
+    from isoexec.frontend.contract.sema import build_model_contract
     from isoexec.ops.table import OpTable
     from isoexec.runtimes import parallel
     from isoexec.runtimes.engine_surface import engine_surface

@@ -10,7 +10,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from isoexec.model.v2.ownership import PlacementEmissionPlan
+from isoexec.sync.ownership import PlacementEmissionPlan
 from isoexec.runtimes.parallel import LocalSpec
 from isoexec.schema import Placement, ShardError, torch_dtype
 from .optimizer_binding import NativeOptimizerBinding, OptimizerOptions, same_model_image

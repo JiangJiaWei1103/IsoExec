@@ -14,14 +14,14 @@ from typing import Any
 import torch
 from torch import nn
 
-from isoexec.model.realization.graph import clone_graph_module
-from isoexec.model.realization.storage import allocate_tensors
-from isoexec.model.realization.tp import local_spec, shard_parameter_shapes
-from isoexec.model.v2.capture import capture
-from isoexec.model.v2.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
-from isoexec.model.v2.partition import define_stage
-from isoexec.model.v2.tests.test_capture_cpu import Model
-from isoexec.model.v2.text import text_inputs
+from isoexec.frontend.realization.graph import clone_graph_module
+from isoexec.frontend.realization.storage import allocate_tensors
+from isoexec.frontend.realization.tp import local_spec, shard_parameter_shapes
+from isoexec.frontend.capture.capture import capture
+from isoexec.sync.ownership import CanonicalTensorOwnership, PlacementEmissionPlan
+from isoexec.frontend.partition import define_stage
+from isoexec.frontend.tests.test_capture_cpu import Model
+from isoexec.frontend.text import text_inputs
 from isoexec.runtimes.megatron.native_optimizer import MegatronOptimizerBinding, validation_resources
 from isoexec.schema import Placement, ShardError
 from isoexec.schema.params import TORCH_DTYPES

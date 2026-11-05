@@ -7,8 +7,8 @@ import torch
 from torch import nn
 
 from isoexec import nn as inn
-from isoexec.model.v2.capture import capture
-from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
+from isoexec.frontend.capture.capture import capture
+from isoexec.frontend.tests.test_capture_cpu import Model, example_inputs
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.megatron._recompute import checkpoint_layers
 from isoexec.runtimes.megatron.tests.test_recompute_cpu import cpu_checkpoint_rng  # noqa: F401 -- pytest fixture

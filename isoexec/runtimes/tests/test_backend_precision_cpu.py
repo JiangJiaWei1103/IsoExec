@@ -5,8 +5,8 @@ import torch
 from torch import nn
 from typing import cast
 
-from isoexec.model.v2.capture import capture
-from isoexec.model.v2.tests.test_capture_cpu import Model, example_inputs
+from isoexec.frontend.capture.capture import capture
+from isoexec.frontend.tests.test_capture_cpu import Model, example_inputs
 from isoexec.nn import place
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.parallel import trivial_placement

@@ -10,7 +10,7 @@ import torch
 
 from isoexec.integrations.skyrl.aux_loss import bind, microbatch_aux_loss
 from isoexec.integrations.skyrl.tests.test_optimizer_update_cpu import framework  # noqa: F401
-from isoexec.model.v2 import ModelSource
+from isoexec.frontend.source import ModelSource
 from isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu import checkpoint_state, configuration
 from isoexec.ops.table import OpTable
 from isoexec.schema import Axis
@@ -54,9 +54,9 @@ def _hosts(world, monkeypatch, raw=None):
     """Two native PP1 MegatronModel stages loaded from one seeded checkpoint, bound to reference ops on CPU."""
     from megatron.core.process_groups_config import ProcessGroupCollection
 
-    from isoexec.model.v2.capture import capture
-    from isoexec.model.v2.partition import define_stage
-    from isoexec.model.v2.text import text_inputs
+    from isoexec.frontend.capture.capture import capture
+    from isoexec.frontend.partition import define_stage
+    from isoexec.frontend.text import text_inputs
     from isoexec.runtimes.megatron import _binding
     from isoexec.runtimes.megatron import model as native
     from isoexec.runtimes.megatron._config import make_transformer_config

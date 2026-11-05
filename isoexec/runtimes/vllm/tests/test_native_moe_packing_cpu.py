@@ -3,9 +3,9 @@ import pytest
 import torch
 
 from isoexec.core.bindings import BoundOp
-from isoexec.model.v2.capture import capture
-from isoexec.model.v2.partition import define_stage
-from isoexec.model.v2.text import text_inputs
+from isoexec.frontend.capture.capture import capture
+from isoexec.frontend.partition import define_stage
+from isoexec.frontend.text import text_inputs
 from isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu import SOURCE, checkpoint_state, configuration
 from isoexec.nn import _seams
 from isoexec.nn.attention import Attention

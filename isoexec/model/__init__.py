@@ -1,5 +1,1 @@
-"""Portable model contracts and model-level assembly."""
-
-from isoexec.model.contract import ModelContract
-
-__all__ = ["ModelContract"]
+"""Transitional package: only ``isoexec.model.v2`` remains, for ``isoexec.models`` imports."""

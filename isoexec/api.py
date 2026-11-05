@@ -16,7 +16,7 @@ from isoexec.schema import Axis, ModelConfig, Placement, PlacementSpec
 if TYPE_CHECKING:
     from torch import nn
 
-    from isoexec.model.v2 import ModelSource
+    from isoexec.frontend.source import ModelSource
     from isoexec.schema.vocabulary import TiedHeadConfig
 
     class _NamedParameterModel(Protocol):
@@ -113,7 +113,7 @@ def _config_of(model: "str | ModelConfig") -> "ModelConfig":
 
 def _require_runtime_source[T](model: T | ModelSource, *, host: str, operation: str) -> T:
     """Refuse a ModelSource before the V1 config and runtime installers are entered."""
-    from isoexec.model.v2 import ModelSource
+    from isoexec.frontend.source import ModelSource
 
     if isinstance(model, ModelSource):
         raise ApiError(

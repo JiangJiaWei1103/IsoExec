@@ -15,17 +15,17 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from isoexec.model.realization.graph import clone_graph_module
-from isoexec.model.realization.pp import prepare_pipeline_graph, uses_mrope
-from isoexec.model.realization.storage import allocate_tensors
-from isoexec.model.realization.tp import (
+from isoexec.frontend.realization.graph import clone_graph_module
+from isoexec.frontend.realization.pp import prepare_pipeline_graph, uses_mrope
+from isoexec.frontend.realization.storage import allocate_tensors
+from isoexec.frontend.realization.tp import (
     global_shape,
     set_local_dims,
     shard_parameter_shapes,
     slice_weight,
 )
-from isoexec.model.realization.weights import load_weights
-from isoexec.model.v2.partition import StageDefinition
+from isoexec.frontend.realization.weights import load_weights
+from isoexec.frontend.partition import StageDefinition
 from isoexec.nn import Embedding, MoE
 from isoexec.runtimes.engine_ops import gather_vocab
 from isoexec.storage import attach_packed_experts, attach_packed_proj, prepare_packed_storage, refresh_packed_storage
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
     from vllm.sequence import IntermediateTensors
 
-    from isoexec.model.v2.source import ModelSource
+    from isoexec.frontend.source import ModelSource
 
 
 def _registered_name(name: str) -> str:

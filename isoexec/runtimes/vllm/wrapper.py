@@ -11,9 +11,9 @@ import torch
 from torch import nn
 
 from isoexec.core.registry_build import build_registry
-from isoexec.model.binding import bind_stateful_op
-from isoexec.model.inference import OP_FACTS_BY_OP
-from isoexec.model.sema import build_model_contract
+from isoexec.frontend.contract.binding import bind_stateful_op
+from isoexec.frontend.contract.inference import OP_FACTS_BY_OP
+from isoexec.frontend.contract.sema import build_model_contract
 from isoexec.ops.collectives.pik_tp_invariant import (
     pik_transport_status as _pik_transport_status,
 )

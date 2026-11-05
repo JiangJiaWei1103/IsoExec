@@ -7,7 +7,7 @@ from isoexec.schema import ShardAxis
 from isoexec.state.contract import StateDecl, StateRef, StateSpec
 
 if TYPE_CHECKING:
-    from isoexec.model.validation import validate_model_contract
+    from isoexec.frontend.contract.validation import validate_model_contract
 
 
 class ContractError(ValueError):
@@ -128,7 +128,7 @@ def validate_state_declarations(
 
 def __getattr__(name: str):
     if name == "validate_model_contract":
-        from isoexec.model.validation import validate_model_contract
+        from isoexec.frontend.contract.validation import validate_model_contract
 
         return validate_model_contract
     raise AttributeError(name)

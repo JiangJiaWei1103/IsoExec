@@ -5,9 +5,9 @@ from dataclasses import replace
 import pytest
 
 from isoexec.core.registry_build import build_registry
-from isoexec.model.contract import ModelContract
-from isoexec.model.inference import OP_FACTS_BY_OP
-from isoexec.model.sema import build_model_contract
+from isoexec.frontend.contract.contract import ModelContract
+from isoexec.frontend.contract.inference import OP_FACTS_BY_OP
+from isoexec.frontend.contract.sema import build_model_contract
 from isoexec.models.qwen3_5_35b_a3b import Model, tiny_configs
 from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
 from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF

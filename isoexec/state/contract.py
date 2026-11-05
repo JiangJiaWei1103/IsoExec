@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Literal
 from isoexec.schema import ShardAxis
 
 if TYPE_CHECKING:
-    from isoexec.model.contract import ModelContract
+    from isoexec.frontend.contract.contract import ModelContract
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ class StateRef:
 def __getattr__(name: str):
     """Retain the former state-contract import without owning the model type."""
     if name == "ModelContract":
-        from isoexec.model.contract import ModelContract
+        from isoexec.frontend.contract.contract import ModelContract
 
         return ModelContract
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
