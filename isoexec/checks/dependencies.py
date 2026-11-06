@@ -70,16 +70,6 @@ def _patch_version(module: str, *, distribution: str | None = None) -> Callable[
     return read
 
 
-def _importable(module: str) -> bool:
-    """Check module availability without importing it."""
-    from importlib.util import find_spec
-
-    try:
-        return find_spec(module) is not None
-    except BaseException:  # noqa: BLE001
-        return False
-
-
 def _module_version(module: str) -> Callable[[], tuple[int, ...] | None]:
     def read() -> tuple[int, ...] | None:
         try:
@@ -131,19 +121,6 @@ DEPENDENCIES: tuple[Dependency, ...] = (
         kind="numerics",
         advisory="only the eager torch RMSNorm expressions reach this reduction; the shipped "
                  "compositions bind the arch norm kernels",
-    ),
-    Dependency(
-        name="flash_attn_interface",
-        uses="torch.nn.attention.activate_flash_attention_impl(FLASH_ATTENTION_3), which the TRAINER "
-             "must switch on because it builds no vLLM engine and would otherwise dispatch varlen_attn "
-             "to a different kernel than the engine (ops/attention/megatron_varlen_attn.py)",
-        # Require importable FA3 so trainer and engine use the same attention implementation.
-        # Presence is encoded as (0,); absence is None.
-        accepted=((0,), (0,)),
-        verified=((0,),),
-        read=lambda: (0,) if _importable("flash_attn_interface") else None,
-        required=True,
-        kind="numerics",
     ),
     Dependency(
         name="triton",

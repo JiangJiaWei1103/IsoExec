@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install the published IsoExec wheel, or editable IsoExec for development, in a managed root.
 
-The root's venv holds the pinned SkyRL lock, FA3 built from source, the pinned CUTLASS headers
+The root's venv holds the pinned SkyRL lock, the pinned CUTLASS headers
 and the overrides in environments/default.toml. Rerunning setup, or --check-only, checks an existing root instead of
 installing again. --wheel selects a local candidate instead of the published wheel. A nonempty
 root without a receipt is refused, never deleted.
@@ -35,7 +35,7 @@ RELEASE_API = 'https://api.github.com/repos/zanderjiang/IsoExec/releases/tags'
 PROBE = r'''
 import importlib.metadata as metadata, platform, sys, zipfile
 from pathlib import Path
-import torch, flash_attn_interface, megatron.core, vllm, skyrl, isoexec
+import torch, megatron.core, vllm, skyrl, isoexec
 from isoexec.checks import dependencies
 dependencies.check(host='setup')
 if sys.argv[1]:
@@ -90,7 +90,7 @@ def version_tuple(value: str) -> tuple[int, ...]:
 
 
 def cuda_home(manifest: dict) -> str:
-    """The toolkit FA3 and IsoExec's own CUDA sources compile with.
+    """The toolkit IsoExec's own CUDA sources (vendored FA3 included) compile with.
 
     $CUDA_HOME, else $CUDA_PATH, else the toolkit whose nvcc is on PATH; the same order
     torch.utils.cpp_extension uses, so setup and runtime builds agree on one compiler.
@@ -274,9 +274,6 @@ def install(manifest: dict, skyrl: Path, root: Path, env: dict, wheel: Path | No
     cutlass_headers(manifest, root / 'venv', env, fetch=True)
     extras = [flag for extra in manifest['skyrl']['extras'] for flag in ('--extra', extra)]
     run(['uv', 'sync', '--project', skyrl, '--frozen', '--inexact', *extras], env=env, cwd=skyrl)
-    # Do not reuse an FA3 binary built with a different nvcc or different build flags.
-    run(pip('install', python, '--reinstall-package', 'flash-attn-3', '--no-cache', '--no-deps',
-            '--no-build-isolation', manifest['fa3']['source']), env={**env, **manifest['fa3']['build_env']})
     run(pip('install', python, '--no-deps', *(['-e', REPO] if wheel is None else [wheel])), env=env)
     overrides = manifest['overrides']
     run(pip('uninstall', python, *overrides['uninstall']), env=env)

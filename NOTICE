@@ -8,8 +8,7 @@ copied or derived from the projects named, each under the license shown and repr
 here. Each listed file also keeps the upstream copyright notice in its header.
 
 Not redistributed: NVIDIA CUTLASS (BSD 3-Clause) headers are fetched at a pinned commit by
-`make setup`, and FlashAttention 3 is built from source by `make setup`; neither is part of this
-repository or its wheel.
+`make setup`; they are not part of this repository or its wheel.
 
 ====================================================================================================
 vLLM (https://github.com/vllm-project/vllm)
@@ -121,7 +120,12 @@ SOFTWARE.
 FlashAttention (https://github.com/Dao-AILab/flash-attention)
 License: BSD 3-Clause License
 Copyright (c) 2024, Tri Dao
+Copyright (c) 2024, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao
 Used in:
+  - isoexec/ops/attention/gqa_sm90/fa3/ (FlashAttention-3, hopper/ at commit e81a70ce92d6dd96e213c08adbadd7c7e3d17f01,
+    a file subset copied unmodified except the operator namespace in flash_api_stable.cpp; the
+    repository's LICENSE and AUTHORS are kept beside it as LICENSE.txt and AUTHORS.txt, and
+    fa3/PROVENANCE.json records each file's upstream and vendored hash)
   - isoexec/ops/attention/mla_sm90/csrc/fwd/leaf.cuh, gemm() helper (adapted from hopper/utils.h, via FlashMLA)
 
 BSD 3-Clause License

@@ -75,8 +75,9 @@ IsoExec builds on the work of these projects:
 
 - [FlashMLA](https://github.com/deepseek-ai/FlashMLA) (DeepSeek): the SM90 and SM100 MLA kernels
   are derived from it.
-- [FlashAttention](https://github.com/Dao-AILab/flash-attention) (Tri Dao): FA3 is the varlen
-  attention backend, and an FA3 helper is used in the MLA kernels.
+- [FlashAttention](https://github.com/Dao-AILab/flash-attention) (Tri Dao): FA3 (vendored in
+  `isoexec/ops/attention/gqa_sm90/fa3`) is the GQA attention kernel for trainer and engine, and an
+  FA3 helper is used in the MLA kernels.
 - [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) (Songlin Yang, Yu
   Zhang and contributors) and [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) (Tri Dao):
   the GDN kernels, vendored by way of vLLM.
