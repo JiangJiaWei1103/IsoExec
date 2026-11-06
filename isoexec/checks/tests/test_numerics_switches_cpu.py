@@ -1,5 +1,5 @@
-"""Require every environment read under ops/ and runtimes/ to be classified as compared or
-side-local.
+"""Require every environment read under ops/ and runtimes/ to be declared in core/flags as a
+numerics switch or a side-local setting.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from isoexec.core import flags
 ISOEXEC_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # The tree a read can select numerics from. ``core/``, ``debug/`` and the gates are deliberately out:
 # they read environment to decide what to RUN, not what a kernel does.
-NUMERICS_ROOTS = ("ops", "runtimes", "common")
+NUMERICS_ROOTS = ("ops", "runtimes")
 
 
 def _string_constants(tree: ast.AST) -> dict[str, str]:
@@ -104,61 +104,18 @@ def test_every_numerics_env_read_is_classified():
     unclassified = {key: sites for key, sites in sorted(reads.items()) if key not in table}
     assert not unclassified, (
         "these environment keys are read on a numerics path and appear in neither "
-        "core/flags.NUMERICS_SWITCHES nor core/flags.SIDE_LOCAL_SWITCHES, so check 3 does not "
-        f"compare them and two processes can differ in them silently: {unclassified}"
+        "core/flags.NUMERICS_SWITCHES nor core/flags.SIDE_LOCAL_SWITCHES, so nothing states "
+        f"whether two processes may differ in them: {unclassified}"
     )
 
 
-def test_the_two_classes_are_disjoint_and_the_compared_set_is_what_toolchain_reports():
-    from isoexec.checks.toolchain import (
-        PROCESS_SWITCHES,
-        SIDE_LOCAL_SWITCHES,
-    )
-
+def test_the_two_classes_are_disjoint():
     assert not (set(flags.NUMERICS_SWITCHES) & set(flags.SIDE_LOCAL_SWITCHES))
-    assert set(PROCESS_SWITCHES) == set(flags.NUMERICS_SWITCHES)
-    assert set(SIDE_LOCAL_SWITCHES) == set(flags.SIDE_LOCAL_SWITCHES)
 
 
 def test_every_side_local_exemption_carries_a_reason():
     for name, reason in flags.SIDE_LOCAL_SWITCHES.items():
         assert isinstance(reason, str) and len(reason) > 12, name
-
-
-def test_the_compared_switches_ride_the_message_and_a_one_sided_value_refuses():
-    from isoexec.checks import Refusal
-    from isoexec.checks.toolchain import (
-        check_toolchain,
-        toolchain_fingerprint,
-    )
-
-    local = toolchain_fingerprint(host="megatron")
-    assert set(flags.NUMERICS_SWITCHES) <= set(local["engine_switches"])
-    check_toolchain(local, local)
-    peer = {**local, "engine_switches": {**local["engine_switches"], "ISOEXEC_PIK_LEAVES": "4"}}
-    try:
-        check_toolchain(local, peer)
-    except Refusal as refusal:
-        assert str(refusal).startswith("toolchain.engine_switches.ISOEXEC_PIK_LEAVES")
-    else:
-        raise AssertionError("a one-sided numerics switch must refuse")
-
-
-def test_a_side_local_switch_does_not_refuse():
-    from isoexec.checks.toolchain import (
-        check_toolchain,
-        toolchain_fingerprint,
-    )
-
-    local = toolchain_fingerprint(host="megatron")
-    peer = {
-        **local,
-        "engine_switches": {
-            **local["engine_switches"],
-            "side_local": {**local["engine_switches"]["side_local"], "PIK_CACHE": "/elsewhere"},
-        },
-    }
-    check_toolchain(local, peer)  # a cache path is not a composition
 
 
 def test_every_compared_switch_has_a_declared_default():
@@ -167,15 +124,3 @@ def test_every_compared_switch_has_a_declared_default():
         flag = flags.get(name)
         assert not flag.default_dynamic, name
         assert isinstance(flag.default, str), name
-
-
-def test_unset_and_explicit_default_compare_equal(monkeypatch):
-    from isoexec.checks.toolchain import engine_switches
-
-    name = "PIK_AUTOTUNE_M_BUCKET_FLOOR"
-    monkeypatch.delenv(name, raising=False)
-    unset = engine_switches(host="eager")
-    # Require the switch to be reported before comparing its default values.
-    assert name in unset, f"{name} is not in the switch fingerprint at all; nothing is compared"
-    monkeypatch.setenv(name, "1")
-    assert unset == engine_switches(host="eager")

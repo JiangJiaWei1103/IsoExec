@@ -1,6 +1,5 @@
-"""Validate model configuration, execution, toolchain, weights, numerical agreement, engagement,
-topology, and code ownership. Failures raise Refusal with the mismatched field; only toolchain
-checks read environment settings.
+"""Validate dependencies, model facts, weight bytes, and numerical agreement. Failures raise Refusal
+with the mismatched field; no check reads environment settings.
 """
 
 from __future__ import annotations

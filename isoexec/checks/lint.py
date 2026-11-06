@@ -16,12 +16,15 @@ from typing import Iterable
 # Roots scanned, relative to the isoexec package directory.
 SCANNED_ROOTS = ("ops", "core", "nn", "schema")
 
-# Include api.py: plugin imports must remain free of runtime and CUDA initialization.
-SCANNED_FILES = ("api.py",)
+# Include the top-level package files: plugin imports must remain free of runtime and CUDA
+# initialization.
+SCANNED_FILES = ("__init__.py", "config.py")
 
 # Import layering applies to every shipping module, including runtime adapters.
-LAYER_ROOTS = (*SCANNED_ROOTS, "checks", "runtimes", "models", "integrations", "lifecycle", "sync", "debug")
-LAYER_FILES = ("__init__.py", "api.py", "config.py")
+LAYER_ROOTS = (
+    *SCANNED_ROOTS, "checks", "compiler", "runtimes", "models", "integrations", "state", "storage", "sync", "weights",
+)
+LAYER_FILES = ("__init__.py", "config.py")
 
 # Roots that must stay at zero violations and zero exemptions, forever.
 ZERO_EXEMPTION_ROOTS = ("core", "nn", "schema")
@@ -49,8 +52,7 @@ _SCHEMA_REASON = (
     "    reads it. A schema/ module that imports {tier} inverts that and makes the type a model is\n"
     "    described with depend on the machinery that executes it. This fires on tests too, on\n"
     "    purpose: a proof that needs a composition is a proof about the tier that composes, and it\n"
-    "    belongs in that tier's test folder -- see runtimes/eager/tests/test_config_choice_bindings_cpu.py,\n"
-    "    which moved out of schema/tests/ for exactly this reason."
+    "    belongs in that tier's test folder."
 )
 
 LAYER_EDGE_REASONS: dict[tuple[str, str], str] = {
@@ -148,7 +150,7 @@ class LayerViolation:
     """One import that crosses a forbidden module-layering edge."""
 
     path: str  # posix, relative to ISOEXEC_DIR -- the importing file
-    importer_root: str  # e.g. "common"
+    importer_root: str  # e.g. "core"
     imported_root: str  # e.g. "ops"
     target: str  # the resolved dotted name, relative to the isoexec package
     lineno: int
@@ -234,7 +236,7 @@ def _dynamic_import_target(node: ast.Call) -> str | None:
 def _package_parts(relpath: str) -> list[str]:
     """The package a file's relative imports resolve against, as parts under the isoexec package.
 
-    ``common/moe/layer.py`` -> ``["common", "moe"]``. For ``__init__.py`` that is the package itself,
+    ``nn/moe/layer.py`` -> ``["nn", "moe"]``. For ``__init__.py`` that is the package itself,
     which is the same directory, so the dirname works for both module and package files.
     """
     return [p for p in os.path.dirname(relpath).split("/") if p]
@@ -622,7 +624,7 @@ def _unknown_field_problems(reads: list[FieldRead]) -> list[str]:
     return out
 
 
-TENSOR_ROOTS = ("common", "nn", "ops", "runtimes")
+TENSOR_ROOTS = ("compiler", "nn", "ops", "runtimes")
 _TENSOR_FACTORIES = frozenset(
     {
         "empty",

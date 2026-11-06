@@ -1,4 +1,4 @@
-"""Check that only toolchain.py reads ambient environment within checks/."""
+"""Check that no module in checks/ reads ambient environment."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import ast
 import os
 
 CHECKS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ALLOWED = frozenset({"toolchain.py"})
 _ENV_NAMES = frozenset({"environ", "getenv", "environb"})
 
 
@@ -25,23 +24,17 @@ def _env_reads(path: str) -> list[str]:
     return hits
 
 
-def test_only_toolchain_reads_the_environment():
+def test_no_check_reads_the_environment():
     # Check scan coverage separately from environment-read detection.
-    scanned = [n for n in sorted(os.listdir(CHECKS_DIR)) if n.endswith(".py") and n not in ALLOWED]
+    scanned = [n for n in sorted(os.listdir(CHECKS_DIR)) if n.endswith(".py")]
     assert len(scanned) > 5, f"only {len(scanned)} checks/ modules were scanned: {scanned}"
     offenders = {}
-    for name in sorted(os.listdir(CHECKS_DIR)):
-        if not name.endswith(".py") or name in ALLOWED:
-            continue
+    for name in scanned:
         hits = _env_reads(os.path.join(CHECKS_DIR, name))
         if hits:
             offenders[name] = hits
     assert not offenders, (
-        f"checks/ modules reading the environment outside toolchain.py: {offenders}. "
-        f"A check that reads ambient env is not comparing what it says it compares."
+        f"checks/ modules reading the environment: {offenders}. "
+        f"A check that reads ambient env is not comparing what it says it compares; "
+        f"the caller reads it and passes the value in."
     )
-
-
-def test_toolchain_does_read_it():
-    """The allowance is load-bearing, not vestigial: if this stops being true, drop the exception."""
-    assert _env_reads(os.path.join(CHECKS_DIR, "toolchain.py"))

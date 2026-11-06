@@ -329,7 +329,7 @@ def test_cli_exits_nonzero_on_a_layering_violation(sandbox, monkeypatch):
     assert ri.main([]) == 1
 
 
-@pytest.mark.parametrize("path", ["checks/new.py", "runtimes/new.py", "models/new.py", "api.py"])
+@pytest.mark.parametrize("path", ["checks/new.py", "compiler/new.py", "runtimes/new.py", "models/new.py", "config.py"])
 def test_every_shipping_root_refuses_test_only_imports(sandbox, path):
     root, ledger = sandbox
     source = root / path
