@@ -19,6 +19,8 @@ from typing import Any, Protocol, cast
 import torch
 from torch.library import Library
 
+from isoexec.ops.attention.fa3_dims import require_fa3_forward
+
 
 RECIPE = "isoexec_fa3_fwd_fa2_bwd_thd_bf16_v213"
 FA3_SOURCE_SHA256 = "4d6fda24a42030da863c9765a173028be1fa3fb6d75b7f0fea492a7603af8cdd"
@@ -157,6 +159,7 @@ def _wrap(forward: _Forward) -> _Forward:
                          dropout_p, is_causal, return_debug_mask, window_size_left=window_size_left,
                          window_size_right=window_size_right, seqused_k=seqused_k, alibi_slopes=alibi_slopes,
                          block_table=block_table, out=out, num_splits=num_splits)
+        require_fa3_forward(query.shape[-1], value.shape[-1], where=RECIPE)
         require_active()
         result = forward(query, key, value, cum_seq_q, cum_seq_k, max_q, max_k,
                          dropout_p, is_causal, return_debug_mask, scale=scale,

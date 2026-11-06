@@ -69,6 +69,9 @@ revision = "147f5673d0c1c3dcf66f78d677fd647e4a020219"
 # --no-build-isolation, against the venv's torch and the lock's setuptools 80.10.2.
 # Rebuilds give byte-identical kernel SASS; the .so file differs
 # only in embedded build paths, so the identity is source + flags + nvcc, not a file hash.
+# Head dims: 64, 128 and 256, plus (64, 256)/(64, 512) for absorbed MLA (HDIMDIFF64). FA3 silently
+# runs a wider kernel for a head dim compiled out, which is wrong when V is wider than that kernel;
+# isoexec/ops/attention/fa3_dims.py mirrors these flags and refuses such calls.
 source = "git+https://github.com/Dao-AILab/flash-attention.git@e81a70ce92d6dd96e213c08adbadd7c7e3d17f01#subdirectory=hopper"
 
 [fa3.build_env]
@@ -78,11 +81,8 @@ FLASH_ATTENTION_DISABLE_FP16 = "TRUE"
 FLASH_ATTENTION_DISABLE_FP8 = "TRUE"
 FLASH_ATTENTION_DISABLE_LOCAL = "TRUE"
 FLASH_ATTENTION_DISABLE_SOFTCAP = "TRUE"
-FLASH_ATTENTION_DISABLE_HDIM64 = "TRUE"
 FLASH_ATTENTION_DISABLE_HDIM96 = "TRUE"
-FLASH_ATTENTION_DISABLE_HDIM128 = "TRUE"
 FLASH_ATTENTION_DISABLE_HDIM192 = "TRUE"
-FLASH_ATTENTION_DISABLE_HDIMDIFF64 = "TRUE"
 FLASH_ATTENTION_DISABLE_HDIMDIFF192 = "TRUE"
 MAX_JOBS = "8"
 NVCC_THREADS = "2"
