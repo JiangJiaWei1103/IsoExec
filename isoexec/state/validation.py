@@ -65,7 +65,7 @@ def validate_state_spec(spec: StateSpec) -> None:
     if type(spec.window_tokens) is not int or spec.window_tokens <= 0:
         raise ContractError("sliding_window requires window_tokens > 0")
     if spec.window_tokens % spec.tokens_per_entry:
-        raise ContractError("v1 does not represent partial retention of one logical entry")
+        raise ContractError("window_tokens must be a multiple of tokens_per_entry: partial retention of one logical entry is not representable")
 
 
 def validate_state_declarations(
