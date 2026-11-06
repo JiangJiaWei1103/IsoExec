@@ -39,7 +39,6 @@ from types import GetSetDescriptorType
 from typing import Callable, cast
 
 import torch
-from isoexec.storage.parameter import _register_inplace_copy_wrapper
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +150,6 @@ def watched_class(cls: type) -> type:
     w = _WATCHED_CLASSES.get(cls)
     if w is None:
         w = type(f"_DataWatched{cls.__name__}", (DataWatch, cls), {"_ix_unwatched": cls})
-        _register_inplace_copy_wrapper(w, cls)
         _WATCHED_CLASSES[cls] = w
     return w
 
