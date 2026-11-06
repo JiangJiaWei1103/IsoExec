@@ -36,7 +36,7 @@ def test_actual_worker_admission_reaches_deterministic_installer_before_model_bu
     # driver-resolved configuration, and native construction refuses gradient checkpointing.
     cfg.gradient_checkpointing = False
     monkeypatch.setattr(integration.model_folder, "source_config", lambda *args: (object(), {}))
-    worker = SimpleNamespace(cfg=cfg, isoexec_model={"source": {"api_version": 2, "package": "author_package"}},
+    worker = SimpleNamespace(cfg=cfg, isoexec_model={"source": {"package": "author_package"}},
                              _isoexec_section_name="policy")
     for request in (None, False, True):
         kwargs = {} if request is None else {"deterministic_mode": request}

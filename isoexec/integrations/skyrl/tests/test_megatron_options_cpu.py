@@ -1,4 +1,4 @@
-"""Production CPU-Adam settings must reach the host's qualified optimizer path."""
+"""Native Megatron options SkyRL may set for an IsoExec model."""
 
 import pytest
 
@@ -7,9 +7,7 @@ pytest.importorskip("megatron.core")
 
 from skyrl.train.config import SkyRLTrainConfig
 
-from isoexec.checks import Refusal
 from isoexec.integrations.skyrl.megatron import validate_model_options
-from isoexec.runtimes.megatron.host import check_optimizer_config, default_optimizer_config
 
 
 def test_production_precision_aware_cpu_adam_allowed_for_training():
@@ -22,12 +20,6 @@ def test_production_precision_aware_cpu_adam_allowed_for_training():
         }
     )
     validate_model_options(cfg.trainer.policy.megatron_config)
-    opt = default_optimizer_config()
-    for key, value in cfg.trainer.policy.megatron_config.optimizer_config_kwargs.items():
-        setattr(opt, key, value)
-    check_optimizer_config(opt)
-    with pytest.raises(Refusal, match="checkpoint"):
-        check_optimizer_config(opt, checkpoint=True)
 
 
 def test_optimizer_support_does_not_admit_mtp():

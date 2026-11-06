@@ -56,7 +56,7 @@ def _request_key(selected: Mapping[str, Any], paths: Mapping[str, str],
 
 def _artifact_records(value: object) -> dict[str, dict[str, Any]]:
     if not isinstance(value, Mapping) or set(value) - {"policy", "ref"}:
-        raise ValueError("V2 checkpoint origin records must describe policy/ref artifacts")
+        raise ValueError("Checkpoint origin records must describe policy/ref artifacts")
     result = {}
     for role, record in value.items():
         if (not isinstance(record, Mapping) or set(record) != {"repo_id", "revision", "requested_revision", "path"}
@@ -65,7 +65,7 @@ def _artifact_records(value: object) -> dict[str, dict[str, Any]]:
                 or not isinstance(record["revision"], str) or re.fullmatch(r"[0-9a-f]{40}", record["revision"]) is None
                 or (record["requested_revision"] is not None and
                     (not isinstance(record["requested_revision"], str) or not record["requested_revision"]))):
-            raise ValueError("V2 checkpoint origin record lacks its immutable HF request/path identity")
+            raise ValueError("Checkpoint origin record lacks its immutable HF request/path identity")
         result[role] = dict(record)
     return result
 
@@ -78,11 +78,11 @@ def _local_artifact(checkpoint: str) -> Path:
     path = resolve_checkpoint(checkpoint)
     config = path / "config.json" if path.is_dir() else path.parent / "config.json"
     if not config.is_file():
-        raise FileNotFoundError(f"V2 checkpoint artifact requires config.json beside its safetensors: {path}")
+        raise FileNotFoundError(f"Checkpoint artifact requires config.json beside its safetensors: {path}")
     store = CheckpointStore(str(path))
     try:
         if not store.keys():
-            raise ValueError(f"V2 checkpoint artifact contains no tensor keys: {path}")
+            raise ValueError(f"Checkpoint artifact contains no tensor keys: {path}")
     finally:
         store.close()
     return path
@@ -111,7 +111,7 @@ def prepare_checkpoints(cfg: Any) -> None:
     if (not isinstance(previous_roles, (list, tuple))
             or any(not isinstance(name, str) or name not in ("policy", "ref") for name in previous_roles)
             or len(set(previous_roles)) != len(previous_roles)):
-        raise ValueError("V2 checkpoint active-role provenance is invalid")
+        raise ValueError("Checkpoint active-role provenance is invalid")
     origins = {}
     reused = {}
     for name in roles:
@@ -156,7 +156,7 @@ def prepare_checkpoints(cfg: Any) -> None:
             paths[name] = str(_local_artifact(str(path)))
             continue
         if record is None and (path.is_absolute() or checkpoint.startswith((".", "~")) or checkpoint.endswith((".safetensors", ".bin", ".pt"))):
-            raise FileNotFoundError(f"V2 checkpoint artifact is unavailable: {checkpoint}; mount the resolved snapshot on every worker")
+            raise FileNotFoundError(f"Checkpoint artifact is unavailable: {checkpoint}; mount the resolved snapshot on every worker")
         origin = origins[name]
         request = origin, requested
         if request not in resolved:
@@ -178,7 +178,7 @@ def prepare_checkpoints(cfg: Any) -> None:
                 if config_file.is_file():
                     values = json.loads(config_file.read_text()).get("auto_map", {})
                     if "--" in json.dumps(values):
-                        raise ValueError("V2 HF artifact has external auto_map code; provide a local artifact with pinned code dependencies")
+                        raise ValueError("HF artifact has external auto_map code; provide a local artifact with pinned code dependencies")
             record = {"repo_id": origin, "revision": commit, "requested_revision": requested, "path": str(snapshot)}
             resolved[request] = str(snapshot), record
         paths[name], pin = resolved[request]
@@ -223,14 +223,14 @@ def source_config(isoexec_model: object, trainer: Any, checkpoint: str) -> tuple
     if selected is None:
         raise ValueError(
             "enable_isoexec=true requires isoexec_model.source: SkyRL builds only the native runtime models, "
-            "for example isoexec_model.source={'api_version': 2, 'package': 'isoexec.models.qwen3_5'}"
+            "for example isoexec_model.source={'package': 'isoexec.models.qwen3_5'}"
         )
     source = ModelSource.from_dict(selected.get("source"))
     path = Path(checkpoint).expanduser()
     if not path.exists() and (path.is_absolute() or checkpoint.startswith((".", "~"))):
-        raise FileNotFoundError(f"V2 checkpoint configuration path does not exist: {checkpoint}")
+        raise FileNotFoundError(f"Checkpoint configuration path does not exist: {checkpoint}")
     if not path.exists():
-        raise ValueError("V2 Hub artifacts must be resolved once by the driver before source_config; "
+        raise ValueError("Hub artifacts must be resolved once by the driver before source_config; "
                          "use prepare_checkpoints() and mount its immutable snapshot path on every worker")
     from isoexec.compiler.weights import local_checkpoint_path
 
@@ -248,7 +248,7 @@ def source_config(isoexec_model: object, trainer: Any, checkpoint: str) -> tuple
             or prepared["request"] != _request_key(selected, paths, prepared["base_sha256"], _artifact_records(prepared["artifacts"]))
             or str(path) not in paths.values()
             or not isinstance(prepared["configs"], dict) or set(prepared["configs"]) != directories):
-        raise ValueError("V2 source configuration is missing or stale; run prepare_checkpoints() in the driver before starting workers")
+        raise ValueError("Model source configuration is missing or stale; run prepare_checkpoints() in the driver before starting workers")
     raw = prepared["configs"][configuration_path(str(path))]
     return source, _json_config(raw)
 

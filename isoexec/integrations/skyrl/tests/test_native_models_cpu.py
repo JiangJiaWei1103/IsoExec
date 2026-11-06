@@ -373,12 +373,12 @@ def test_rollout_uses_native_registration_and_preserves_transport(worker, monkey
     cfg.trainer.algorithm.temperature = 0.7
     cfg.trainer.policy.model.path = worker.cfg.policy.model.path
     cfg.generator.inference_engine.tensor_parallel_size = 1
-    # Without an explicit cudagraph_mode, an eager engine resolves to NONE as in V1.
+    # Without an explicit cudagraph_mode, an eager engine resolves to NONE.
     cfg.generator.inference_engine.enforce_eager = True
     monkeypatch.setattr(integration_config, "prepare_checkpoints", lambda *args: None)
     monkeypatch.setattr(integration_config, "source_config", lambda *args: (worker.source, worker.raw))
     monkeypatch.setattr(integration_config.dependencies, "check", lambda **kwargs: [])
-    monkeypatch.setattr("isoexec.integrations.skyrl.trainer_profile.v2_trainer_capture_bound", lambda cfg: 16)
+    monkeypatch.setattr("isoexec.integrations.skyrl.trainer_profile.trainer_capture_bound", lambda cfg: 16)
     monkeypatch.setattr("isoexec.runtimes.trainer_installs.apply_trainer_env", lambda *args: {})
     monkeypatch.setattr("isoexec.runtimes.vllm.vllm_patches.apply_vllm_isoexec_env", lambda: None)
     monkeypatch.setattr("isoexec.runtimes.vllm.vllm_patches.neutralize_vllm_nccl_channel_pin", lambda: None)

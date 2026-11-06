@@ -3,14 +3,12 @@
 import importlib
 from typing import Any, cast
 
-import pytest
-
 from isoexec.integrations.skyrl.aux_worker import install_policy_worker
 from isoexec.integrations.skyrl.tests.test_config_cpu import config
 from isoexec.integrations.skyrl.tests.test_optimizer_update_cpu import framework  # noqa: F401
 
 
-def test_native_driver_selects_scoped_policy_actor_before_setup(framework, monkeypatch):
+def test_native_driver_selects_scoped_policy_actor_before_setup(framework, monkeypatch):  # noqa: F811
     import ray
 
     native, _ = framework
@@ -25,7 +23,7 @@ def test_native_driver_selects_scoped_policy_actor_before_setup(framework, monke
     monkeypatch.setattr(integration.dependencies, "check", lambda **kwargs: [])
     monkeypatch.setattr(integration, "prepare_checkpoints", lambda trainer: None)
     monkeypatch.setattr(integration, "source_config", lambda *args: (object(), {}))
-    monkeypatch.setattr("isoexec.integrations.skyrl.trainer_profile.v2_trainer_capture_bound", lambda cfg: 0)
+    monkeypatch.setattr("isoexec.integrations.skyrl.trainer_profile.trainer_capture_bound", lambda cfg: 0)
     monkeypatch.setattr("skyrl.train.entrypoints.main_base.get_tokenizer", lambda *args, **kwargs: object())
     for name in ("get_train_dataset", "get_eval_dataset", "get_colocate_pg"):
         monkeypatch.setattr(BasePPOExp, name, lambda self: None)

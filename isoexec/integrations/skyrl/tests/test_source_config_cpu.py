@@ -1,4 +1,4 @@
-"""Explicit V2 sources cross the actual SkyRL registration seam as JSON."""
+"""Explicit model sources cross the actual SkyRL registration seam as JSON."""
 
 import importlib
 from copy import deepcopy
@@ -28,7 +28,7 @@ def _artifact_weights(folder: Path, name: str = "model.safetensors") -> Path:
 
 @pytest.fixture
 def config_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    package = tmp_path / "v2_override_author"
+    package = tmp_path / "override_author"
     package.mkdir()
     (package / "model.py").write_text(
         "from isoexec.compiler.tests.test_capture_cpu import Model as Base\n"
@@ -49,14 +49,13 @@ def config_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
 def test_real_skyrl_cli_accepts_source_and_separate_placement_policy():
     SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
     cfg = SkyRLTrainConfig.from_cli_overrides([
-        "isoexec_model.source.api_version=2",
         "isoexec_model.source.package=isoexec.models.qwen3_5",
         "isoexec_model.trainer_placement.leaves=16",
         "isoexec_model.inference_placement.leaves=8",
         "trainer.policy.megatron_config.pipeline_model_parallel_size=2",
         "generator.inference_engine.pipeline_parallel_size=4",
     ])
-    assert cfg.isoexec_model["source"]["api_version"] == 2
+    assert cfg.isoexec_model["source"] == {"package": "isoexec.models.qwen3_5"}
     assert cfg.isoexec_model["trainer_placement"] == {"leaves": 16}
     assert cfg.isoexec_model["inference_placement"] == {"leaves": 8}
     assert cfg.trainer.policy.megatron_config.pipeline_model_parallel_size == 2
@@ -70,7 +69,7 @@ def test_source_config_resolves_local_or_hf_config_without_family_routing(tmp_pa
     _artifact_weights(tmp_path)
     trainer = SimpleNamespace(
         isoexec_model={
-            "source": {"api_version": 2, "package": config_package.name},
+            "source": {"package": config_package.name},
             "raw_config": {"custom_author_field": 7, "nested": {"right": 3}},
             "trainer_placement": {"leaves": 16},
             "inference_placement": {"leaves": 8, "leaf_dtype": "bf16"},
@@ -117,7 +116,7 @@ def test_hf_artifacts_resolve_one_commit_for_enabled_roles_and_never_requery_wor
     monkeypatch.setattr("huggingface_hub.HfApi", API)
     monkeypatch.setattr("huggingface_hub.snapshot_download", download)
     trainer = SimpleNamespace(
-        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "moving-branch"},
+        isoexec_model={"source": {"package": config_package.name}, "revision": "moving-branch"},
         trainer=SimpleNamespace(
             policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
             ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
@@ -157,7 +156,7 @@ def test_later_same_repository_reference_inherits_pin_and_conflicting_authoritie
     monkeypatch.setattr('huggingface_hub.HfApi', lambda: SimpleNamespace(model_info=info))
     monkeypatch.setattr('huggingface_hub.snapshot_download', download)
     trainer = SimpleNamespace(
-        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "main"},
+        isoexec_model={"source": {"package": config_package.name}, "revision": "main"},
         trainer=SimpleNamespace(
             policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
             ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
@@ -202,7 +201,7 @@ def test_inactive_reference_provenance_survives_revision_change_and_json_without
     monkeypatch.setattr('huggingface_hub.HfApi', lambda: SimpleNamespace(model_info=info))
     monkeypatch.setattr('huggingface_hub.snapshot_download', download)
     trainer = SimpleNamespace(
-        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "A"},
+        isoexec_model={"source": {"package": config_package.name}, "revision": "A"},
         trainer=SimpleNamespace(
             policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
             ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
@@ -261,7 +260,7 @@ def test_reference_reactivation_follows_current_policy_after_revision_round_trip
     monkeypatch.setattr('huggingface_hub.HfApi', lambda: SimpleNamespace(model_info=info))
     monkeypatch.setattr('huggingface_hub.snapshot_download', lambda **kwargs: str(snapshots[kwargs['revision'][0]]))
     trainer = SimpleNamespace(
-        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "A"},
+        isoexec_model={"source": {"package": config_package.name}, "revision": "A"},
         trainer=SimpleNamespace(
             policy=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
             ref=SimpleNamespace(model=SimpleNamespace(path="author/repo")),
@@ -306,7 +305,7 @@ def test_exact_symlink_weight_keeps_selected_metadata_root_and_real_bytes(
     selected.symlink_to(blob)
     assert selected.resolve() == blob and resolve_checkpoint(selected) == selected
     trainer = SimpleNamespace(
-        isoexec_model={"source": {"api_version": 2, "package": config_package.name}},
+        isoexec_model={"source": {"package": config_package.name}},
         trainer=SimpleNamespace(
             policy=SimpleNamespace(model=SimpleNamespace(path=str(selected))), algorithm=SimpleNamespace()
         ),
@@ -345,7 +344,7 @@ def test_changed_policy_revision_preserves_hub_origin_across_json_and_publishes_
     monkeypatch.setattr("huggingface_hub.HfApi", lambda: SimpleNamespace(model_info=info))
     monkeypatch.setattr("huggingface_hub.snapshot_download", download)
     trainer = SimpleNamespace(
-        isoexec_model={"source": {"api_version": 2, "package": config_package.name}, "revision": "A"},
+        isoexec_model={"source": {"package": config_package.name}, "revision": "A"},
         trainer=SimpleNamespace(
             policy=SimpleNamespace(model=SimpleNamespace(path="author/policy")),
             ref=SimpleNamespace(
@@ -407,7 +406,7 @@ def test_driver_refuses_unreadable_local_artifacts_before_publishing(
     if kind != "config_only":
         checkpoint.write_bytes(b"invalid artifact")
     trainer = SimpleNamespace(
-        isoexec_model={"source": {"api_version": 2, "package": config_package.name}},
+        isoexec_model={"source": {"package": config_package.name}},
         trainer=SimpleNamespace(
             policy=SimpleNamespace(model=SimpleNamespace(path=str(checkpoint))), algorithm=SimpleNamespace()
         ),
@@ -441,7 +440,7 @@ def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_confi
     def trainer_for(scale):
         return SimpleNamespace(
             isoexec_model={
-                "source": {"api_version": 2, "package": config_package.name},
+                "source": {"package": config_package.name},
                 "raw_config": {"text": {"scale": scale}},
             },
             trainer=SimpleNamespace(
@@ -460,7 +459,7 @@ def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_confi
     assert len(calls) == 1 and raw == {**base, "text": {"hidden": 16, "vocab": 32, "scale": 0.25}}
     assert trainer.isoexec_model["raw_config"] == patch
     assert json.loads((tmp_path / "config.json").read_text()) == base
-    assert source.to_dict() == {"api_version": 2, "package": config_package.name}
+    assert source.to_dict() == {"package": config_package.name}
 
     expected = deepcopy(raw)
     raw["text"]["hidden"] = 99  # A consumer cannot mutate the prepared record.
@@ -518,7 +517,7 @@ def test_nested_overrides_resolve_once_and_cross_worker_json_with_the_same_confi
 
 def test_engine_registration_preserves_independent_native_parallelism_and_source(tmp_path: Path,
                                                                                monkeypatch: pytest.MonkeyPatch):
-    package = tmp_path / "skyrl_v2_author"
+    package = tmp_path / "skyrl_author"
     package.mkdir()
     (package / "model.py").write_text(
         "from isoexec.compiler.tests.test_capture_cpu import Model as Base\n"
@@ -545,7 +544,7 @@ def test_engine_registration_preserves_independent_native_parallelism_and_source
     cfg.generator.sampling_params.max_generate_length = 1024
     cfg.trainer.policy.model.path = "author/repo"
     cfg.isoexec_model = {
-        "source": {"api_version": 2, "package": package.name},
+        "source": {"package": package.name},
         "trainer_placement": {"leaves": 16},
         "inference_placement": {"leaves": 8, "leaf_dtype": "bf16"},
     }
