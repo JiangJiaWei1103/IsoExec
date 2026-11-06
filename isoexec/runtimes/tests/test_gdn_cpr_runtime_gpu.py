@@ -187,7 +187,7 @@ def test_nn_gdn_and_sampled_logprobs_match_chunked_graph_engine(production):
     from isoexec.ops.table import OpTable
     from isoexec.schema import Axis, Placement, make_sequence_context
 
-    from isoexec.runtimes.vllm.wrapper import _gdn_core_stage_fn, gdn_core_resolution
+    from isoexec.runtimes.engine_ops import gdn_core_resolution
 
     ensure_pik()  # the runtime normally installs the canonical vendored module at startup
     table = OpTable()
@@ -225,8 +225,14 @@ def test_nn_gdn_and_sampled_logprobs_match_chunked_graph_engine(production):
                                 has_initial_state=[self.has] * len(self.slots_cpu))
 
     driver = Driver()
-    stage = _gdn_core_stage_fn(driver)
-    bound = gdn_core_resolution("qualification.mixer", stage, table=table)
+
+    def stage(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, *, cu_seqlens_cpu=None):
+        # The native state layer's composition (runtimes/vllm/_gdn.py), with the driver standing in
+        # for vLLM's GDN metadata.
+        del A_log, dt_bias, cu_seqlens, cu_seqlens_cpu
+        return driver.core(torch.cat((q.flatten(1), k.flatten(1), v.flatten(1)), dim=-1), alpha, beta)
+
+    bound = gdn_core_resolution("qualification.mixer", stage, table=table, provider="runtimes.vllm")
     engine.attach_core(bound)
     assert bound.impl == trainer.slots.resolved()["core"].impl == "cuda_cpr_v1"
     assert bound.owns["conv.short"] == trainer.slots.resolved()["conv"].impl == "sm90_cuda_v1"

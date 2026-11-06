@@ -1,8 +1,10 @@
 """vLLM general plugin that installs the IsoExec engine stack in every vLLM process.
 
 Each TP rank is its own process, so everything must be installed per worker. vLLM may load plugins
-several times per process, so installs are idempotent and require either explicit API registration
-(``VLLM_ISOEXEC_REGISTERED=1``) or the legacy ``ISOEXEC=1`` job flag.
+several times per process, so installs are idempotent. A job opts in with ``VLLM_ISOEXEC_REGISTERED=1``,
+which ``registration.register_plugin`` exports in the driver and
+``runtimes.environment.resolved_environment`` carries into fresh engine actors; every other vLLM job
+is untouched.
 """
 
 from __future__ import annotations
@@ -43,23 +45,20 @@ def alloc_sleepable(shape, dtype, device):
 
 
 def register() -> None:
-    """vLLM general-plugin entry point: register the unified-model host in this worker process.
+    """vLLM general-plugin entry point: install the IsoExec engine stack in this process.
 
-    Idempotent; a non-IsoExec job is untouched. The bridge-built branch this used to carry (the
-    `AutoBridge` GPTModel registration, the shared-owner memory-profile scope, the MoE/GDN/autofuse
-    installers that the foreign builder needed) is deleted with the bridge: the unified host declares
-    what it binds and installs it itself in `registration` / `wrapper`.
+    Idempotent; a job without ``VLLM_ISOEXEC_REGISTERED=1`` is untouched.
     """
     global _installed
 
     if _installed:
         return
-    if os.environ.get("ISOEXEC") != "1" and os.environ.get("VLLM_ISOEXEC_REGISTERED") != "1":
+    if os.environ.get("VLLM_ISOEXEC_REGISTERED") != "1":
         return
     # Aliased expert-weight buffers (ops/moe/moe_sm90/packed_experts.py)
     # must come from vLLM's sleepable CuMem pool: a plain torch.empty lands outside it, so level-1
     # sleep cannot offload the expert weights and they stay resident through the whole training
-    # window. That policy needs `vllm.device_allocator.cumem`, which `common/` may not import, so it
+    # window. That policy needs `vllm.device_allocator.cumem`, which `ops/` may not import, so it
     # is injected here rather than called -- and here rather than at either module's import, because
     # a layer packs on its first forward.
     from ...ops.moe import set_buffer_allocator
@@ -79,4 +78,4 @@ def register() -> None:
     register_plugin()
     # A failed nested installation must not poison this worker's retry path.
     _installed = True
-    print(f"[ISOEXEC-PLUGIN] unified-model host registered in pid {os.getpid()}", flush=True)
+    print(f"[ISOEXEC-PLUGIN] native model registered in pid {os.getpid()}", flush=True)

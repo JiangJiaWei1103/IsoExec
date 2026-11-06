@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 ISOEXEC_VLLM_ENV = {
     "VLLM_BATCH_INVARIANT": "1",
     "VLLM_USE_AOT_COMPILE": "0",
-    # Use the V1 runner because its sampler and engagement hooks are the qualified path.
+    # Keep vLLM's v1 model runner: the sampler hooks and the GDN driver patch target it.
     "VLLM_USE_V2_MODEL_RUNNER": "0",
 }
 
@@ -105,7 +105,7 @@ def _cl_report() -> None:
         return
     _CL_STATE["reported"] = n
     print(
-        f"[ISOEXEC-SAMPLER-LOGPROBS] pid={os.getpid()} V1 Sampler.compute_logprobs hook: "
+        f"[ISOEXEC-SAMPLER-LOGPROBS] pid={os.getpid()} vLLM v1 Sampler.compute_logprobs hook: "
         f"calls={n} rowinv_owned={_CL_STATE['rowinv_owned']} incumbent={_CL_STATE['incumbent']}",
         flush=True,
     )
@@ -117,7 +117,7 @@ def _make_vllm_sampler_compute_logprobs(
     prepare_logits,
     temperature_tensor,
 ):
-    """Build the V1 sampler wrapper from injected, vLLM-free callables."""
+    """Build the vLLM v1 sampler wrapper from injected, vLLM-free callables."""
 
     from functools import wraps
 
@@ -171,16 +171,16 @@ def _install_vllm_sampler_compute_logprobs(
 
 
 def patch_vllm_sampler_logprobs_rowinv() -> bool:
-    """Install the fixed-recipe logprob producer on the V1 sampler."""
+    """Install the fixed-recipe logprob producer on the vLLM v1 sampler."""
     try:
         from vllm.v1.sample.sampler import Sampler
     except Exception as e:
-        logger.warning("[isoexec] cannot hook V1 Sampler.compute_logprobs: %s", e)
+        logger.warning("[isoexec] cannot hook vLLM v1 Sampler.compute_logprobs: %s", e)
         return False
     descriptor = Sampler.__dict__.get("compute_logprobs")
     raw = descriptor.__func__ if isinstance(descriptor, staticmethod) else descriptor
     if raw is None:
-        logger.warning("[isoexec] V1 Sampler has no compute_logprobs; hook not installed")
+        logger.warning("[isoexec] vLLM v1 Sampler has no compute_logprobs; hook not installed")
         return False
     if getattr(raw, "_isoexec_rowinv_full_row_hook", False):
         return True
@@ -188,11 +188,10 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
         # Resolve the provider at call time so the sampler follows the live adapter.
         from isoexec.ops.logprobs import integration as _rowinv_module
     except ImportError as e:
-        logger.error("[isoexec] logprobs provider import failed; V1 sampler hook not installed: %r", e)
+        logger.error("[isoexec] logprobs provider import failed; vLLM v1 sampler hook not installed: %r", e)
         print(
-            f"[ISOEXEC-ROWINV-LOGPROB] V1 sampler hook REFUSED: import failed ({e!r}); "
-            "the engine keeps the incumbent and the census stays served=0, which the engagement "
-            "boundary refuses",
+            f"[ISOEXEC-ROWINV-LOGPROB] vLLM v1 sampler hook REFUSED: import failed ({e!r}); "
+            "the engine keeps vLLM's own logprobs and the rowinv census stays served=0",
             flush=True,
         )
         return False
@@ -208,11 +207,11 @@ def patch_vllm_sampler_logprobs_rowinv() -> bool:
         temperature_tensor,
     )
     if not installed:
-        logger.warning("[isoexec] V1 Sampler has no compute_logprobs; hook not installed")
+        logger.warning("[isoexec] vLLM v1 Sampler has no compute_logprobs; hook not installed")
         return False
-    logger.info("[isoexec] hooked V1 Sampler.compute_logprobs -> rowinv full-row leaf tree")
+    logger.info("[isoexec] hooked vLLM v1 Sampler.compute_logprobs -> rowinv full-row leaf tree")
     print(
-        "[ISOEXEC-ROWINV-LOGPROB] V1 Sampler.compute_logprobs HOOKED (full-row leaf-tree "
+        "[ISOEXEC-ROWINV-LOGPROB] vLLM v1 Sampler.compute_logprobs HOOKED (full-row leaf-tree "
         "denominator; sampled and prompt logprobs both flow through this site). A hook installed "
         "is not a hook engaged: judge by served>0 in the rowinv census.",
         flush=True,
@@ -462,10 +461,10 @@ def patch_vllm_sampler_temperature() -> bool:
     InputBatch._make_sampling_metadata = _make_sampling_metadata
     Sampler.apply_temperature = staticmethod(_apply_temperature)
     Sampler._isoexec_temp_patched = True
-    logger.info("[isoexec] patched vLLM V1 Sampler.apply_temperature -> identity at temperature 1.0")
+    logger.info("[isoexec] patched vLLM v1 Sampler.apply_temperature -> identity at temperature 1.0")
     print(
         "[ISOEXEC-SAMPLER] temperature-divide skip INSTALLED "
-        "(V1 Sampler.apply_temperature is the identity when every temperature is exactly 1.0; "
+        "(vLLM v1 Sampler.apply_temperature is the identity when every temperature is exactly 1.0; "
         "x/1.0 is bit-preserving, so logits, sampled tokens and logprobs are unchanged)",
         flush=True,
     )

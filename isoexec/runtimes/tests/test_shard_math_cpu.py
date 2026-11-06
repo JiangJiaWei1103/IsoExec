@@ -1,13 +1,12 @@
-"""L0 (CPU): the pure slicing math behind ``shard()`` -- col/row with the Megatron strided
+"""L0 (CPU): the pure slicing math behind TP placement -- col/row with the Megatron strided
 convention, the below-units policy, segmented dims (GDN conv_w), contiguous EP expert ranges,
-TP-independent padded vocab, recipe member reads (flat, stacked 3-D, gqa_grouped) and assembly."""
+assembly, and the placement leaf plan."""
 
 import pytest
 import torch
 
 from isoexec.runtimes import parallel as P
 from isoexec.schema import col, row
-from isoexec.tests.incumbent import shard as incumbent_shard
 
 
 def _spec(name, full_shape, axis, tp, rank, **kw):
@@ -102,9 +101,11 @@ def test_segmented_conv_w_and_expert_range():
     with pytest.raises(P.ShardError, match="below tp"):
         P.segmented_ranges(segs2, 4, 1)  # the default refuses rather than guessing
     assert P.below_units_policy("trainer", "gdn") == "refuse"
-    assert P.expert_range(8, 2, 1) == (4, 8) and P.expert_range(256, 8, 3) == (96, 128)
-    with pytest.raises(P.ShardError):
-        P.expert_range(6, 4, 0)
+    from isoexec.nn.moe import expert_range
+
+    assert expert_range(8, 2, 1, site="moe") == (4, 8) and expert_range(256, 8, 3, site="moe") == (96, 128)
+    with pytest.raises(ValueError, match="do not divide"):
+        expert_range(6, 4, 0, site="moe")
 
 
 def test_assemble_full_round_trips_stride_replication_and_segments():
@@ -156,54 +157,7 @@ class _SliceReader:
         return list(self.t.shape)
 
 
-def test_read_plain_pads_vocab_rows_beyond_checkpoint():
-    # logical padded vocab 12 rows, checkpoint 10 rows, TP=2: rank 1 owns rows 6..12
-    hf = torch.arange(10 * 4, dtype=torch.bfloat16).reshape(10, 4)
-    spec = _spec("lm.embed.weight", (12, 4), col(), 2, 1)
-    got = P._read_plain(spec, _SliceReader(hf), (10, 4))
-    assert (
-        got.shape == (6, 4)
-        and torch.equal(got[:4], hf[6:10])
-        and torch.equal(got[4:], torch.zeros(2, 4, dtype=hf.dtype))
-    )
-    whole = P._read_plain(_spec("lm.embed.weight", (12, 4), col(), 1, 0), _SliceReader(hf), (10, 4))
-    assert whole.shape == (12, 4) and torch.equal(whole[:10], hf)
-    with pytest.raises(P.ShardError, match="checkpoint shape"):
-        P._read_plain(_spec("x", (12, 5), col(), 1, 0), _SliceReader(hf), (10, 4))
-
-
-def test_member_reads_flat_stacked_and_gqa_grouped():
-    # stacked experts [E=2, 2I=8, H=3]: member e.gate rows [0,4) / e.up rows [4,8) of block e
-    E, I, H = 2, 4, 3
-    stacked = torch.arange(E * 2 * I * H).reshape(E, 2 * I, H)
-    for e in range(E):
-        for j, role in enumerate(("gate", "up")):
-            off = e * 2 * I + j * I
-            rd = P._member_reader(_SliceReader(stacked), stacked.shape, (I, H), off)
-            spec = _spec(f"e{e}.{role}", (I, H), col(), 2, 1)  # ETP=2 rank 1 -> rows [2,4)
-            assert torch.equal(spec.slice(rd), stacked[e, j * I + 2 : j * I + 4, :])
-    down = torch.arange(E * H * I).reshape(E, H, I)  # [E, H, I]; member e.down rows [e*H, (e+1)*H) of the flat view
-    rd = P._member_reader(_SliceReader(down), down.shape, (H, I), 1 * H)
-    spec = _spec("e1.down", (H, I), row(), 2, 0)
-    assert torch.equal(spec.slice(rd), down[1, :, 0:2])
-    # flat concat [q 4 | k 2 | v 2] x H
-    flat = torch.arange(8 * H).reshape(8, H)
-    rd = P._member_reader(_SliceReader(flat), flat.shape, (2, H), 4)  # k
-    assert torch.equal(_spec("k", (2, H), col(units=2), 2, 1).slice(rd), flat[5:6])
-    # gqa_grouped: groups=4 heads, per head [d=2 rows q | d=2 rows gate]
-    groups, d = 4, 2
-    q = torch.arange(groups * d * H).reshape(groups * d, H)
-    gate = 100 + torch.arange(groups * d * H).reshape(groups * d, H)
-    hf = torch.cat([q.view(groups, d, H), gate.view(groups, d, H)], dim=1).reshape(groups * 2 * d, H)
-    for j, (member, ref) in enumerate((("q", q), ("gate", gate))):
-        for r in range(2):
-            spec = _spec(member, (groups * d, H), col(), 2, r)  # heads [2r, 2r+2)
-            got = P._read_member_gqa_grouped(_SliceReader(hf), spec, [d, d], j, groups)
-            assert torch.equal(got, ref[r * 4 : (r + 1) * 4])
-
-
 def test_placement_validation_and_expert_parallel_derivation():
-    from isoexec.tests.incumbent.bindings import OpBinding, OpTable
     from isoexec.schema import Axis, Placement
 
     def pl(tp, ep=1, dp=1, leaves=8, dt="bf16", side="engine"):
@@ -220,18 +174,13 @@ def test_placement_validation_and_expert_parallel_derivation():
             leaf_dtype=dt,
         )
 
-    table = OpTable(
-        {"collectives.row_parallel": OpBinding(lambda x, w: x, "pik_tree", pins={"leaves": 8, "leaf_dtype": "bf16"})}
-    )
-    assert incumbent_shard.validate_placement(pl(4), table)["etp"] == 4
-    with pytest.raises(P.ShardError, match="disagrees"):
-        incumbent_shard.validate_placement(pl(4, leaves=4), table)
-    with pytest.raises(P.ShardError, match="disagrees"):
-        incumbent_shard.validate_placement(pl(4, dt="fp32"), table)
+    facts, problems = P._validate_leaf_plan(pl(4))
+    assert facts["etp"] == 4 and facts["leaves"] == 8 and problems == []
     with pytest.raises(P.ShardError, match="power of two"):
-        incumbent_shard.validate_placement(pl(3, leaves=6), OpTable({}))
+        P._validate_leaf_plan(pl(3, leaves=6))
+    assert P._validate_leaf_plan(pl(4, dt="fp32"))[0]["leaf_dtype"] == "fp32"
     with pytest.raises(P.ShardError, match="must divide"):
-        incumbent_shard.validate_placement(pl(16, leaves=8), OpTable({}))
+        P._validate_leaf_plan(pl(16, leaves=8))
     # production trainer: tp=4, dp=2, ep=8 -> etp=1; engine: tp=8, ep=1 -> etp=8.
     # ``expert_parallel`` is a read now, not a derivation from tp*dp/ep: the Placement states the
     # degree and its ``__post_init__`` refuses the one grid that has no handle.

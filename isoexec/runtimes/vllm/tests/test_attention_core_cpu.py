@@ -75,7 +75,7 @@ def test_native_attention_registration_preserves_graph_weights_and_layer_identit
         assert "core" not in source.get_submodule(f"layers.{index}.mixer")._modules
 
 
-def test_cores_and_legacy_binding_route_to_the_registered_layers_current_cache(vllm_config, tp_group, monkeypatch):
+def test_cores_route_to_the_registered_layers_current_cache(vllm_config, tp_group, monkeypatch):
     body = _body()
     bind_body_ops(body, tp_group=tp_group)
     allocate_tensors(body, device=torch.device("cpu"))
@@ -98,8 +98,3 @@ def test_cores_and_legacy_binding_route_to_the_registered_layers_current_cache(v
 
         assert calls[-1][0] is layer and calls[-1][1] is cache and calls[-1][2] is output
         assert output.shape == (3, heads, head_dim)
-
-        legacy = PagedAttentionBinding()
-        legacy.bind(layer.layer_name, layer)
-        legacy(q, k, v, layer_ref=layer.layer_name, seq=None, out=output)
-        assert calls[-1][0] is layer and calls[-1][1] is cache and calls[-1][2] is output

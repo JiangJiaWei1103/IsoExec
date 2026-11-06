@@ -11,6 +11,7 @@ import torch
 
 from isoexec.compiler.realization.tests import test_weights_cpu
 from isoexec.compiler.source import ModelSource
+from isoexec.runtimes.precision import pin_fp32_ieee
 from isoexec.runtimes.vllm import registration, scoring_temperature
 from isoexec.runtimes.vllm.model import VllmModel
 from isoexec.runtimes.vllm.tests import _gdn_fixtures, test_definition_cpu
@@ -64,7 +65,16 @@ def native_registry(monkeypatch, vllm_config):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(registration, "register_plugin", registration.register_native_model_class)
     native = import_module("isoexec.runtimes.vllm.factory")
-    monkeypatch.setattr(native, "install_arch_impls", dict)
+    vllm_config.model_config.model = "configured/checkpoint"
+
+    def install_trainer_kernels(model_path, **kwargs):
+        # The real installs bind CUDA kernels; keep the process-wide precision pin they start with.
+        install_trainer_kernels.calls.append((model_path, kwargs))
+        pin_fp32_ieee()
+        return {}
+
+    install_trainer_kernels.calls = []
+    monkeypatch.setattr(native, "install_trainer_kernels", install_trainer_kernels)
     return models, configs
 
 
@@ -118,6 +128,11 @@ def test_native_registration_kwargs_queries_construction_and_loading(
     model = factory(vllm_config=vllm_config, prefix="native")
 
     assert isinstance(model, VllmModel)
+    # The engine performs the trainer's kernel installs for the same configured model, once.
+    installs = import_module("isoexec.runtimes.vllm.factory").install_trainer_kernels.calls
+    assert len(installs) == 1
+    path, census = installs[0]
+    assert path == "configured/checkpoint" and census["source"] == model_source and census["raw_config"] == raw
     assert torch.equal(scoring_temperature.temperature_tensor(), torch.tensor(0.7, dtype=torch.float32))
     assert torch.backends.cudnn.allow_tf32 is False
     if exact_file:

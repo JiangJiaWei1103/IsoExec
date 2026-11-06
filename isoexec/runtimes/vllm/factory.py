@@ -12,9 +12,7 @@ from isoexec.compiler.capture.capture import capture
 from isoexec.compiler.partition import define_stage
 from isoexec.compiler.source import ModelSource, ModelSourceError
 from isoexec.compiler.text import text_inputs
-from isoexec.nn import MoE
-from isoexec.ops._dispatch import install_arch_impls
-from isoexec.runtimes.precision import pin_fp32_ieee
+from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
 from . import model
 from .scoring_temperature import install as install_scoring_temperature
@@ -43,15 +41,11 @@ class DenseVllmModel(model.VllmModel, SupportsMRoPE, SupportsPP):
         raw = settings.get("raw_model_config")
         if not isinstance(raw, Mapping):
             raise ModelSourceError("VllmModel requires additional_config.isoexec.raw_model_config")
-        pin_fp32_ieee()
-        install_arch_impls()
+        # The trainer's process-wide kernel installs, so both sides make identical kernel decisions
+        # (GEMM provider and the model's cuBLASLt shape census, aten overrides, FA3, pik, arch impls).
+        # Bound ops record the installed provider, so this precedes binding.
+        install_trainer_kernels(vllm_config.model_config.model, source=source, raw_config=raw)
         author = source.build_meta(raw).eval()
-        if any(isinstance(module, MoE) for module in author.modules()):
-            # Router and expert GEMMs reach aten::mm; install_trainer_kernels routes it to
-            # the same batch-invariant kernel on the trainer.
-            from isoexec.ops.moe import moe_batch_invariant
-
-            moe_batch_invariant._install_moe_matmul_invariance()
         examples = text_inputs(author, device=vllm_config.device_config.device,
                                max_tokens=vllm_config.scheduler_config.max_num_batched_tokens, profile="engine")
         execution_graph = capture(author, examples.args, examples.kwargs, dynamic_shapes=examples.dynamic_shapes,

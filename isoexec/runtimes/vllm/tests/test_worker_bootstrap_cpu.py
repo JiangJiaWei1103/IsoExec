@@ -1,4 +1,4 @@
-"""Explicit registration must bootstrap spawned workers without legacy flags."""
+"""Explicit registration must bootstrap spawned workers through ``VLLM_ISOEXEC_REGISTERED``."""
 import pytest
 from isoexec.runtimes.vllm import registration, vllm_plugin
 
@@ -11,11 +11,12 @@ def test_explicit_registration_exports_bootstrap_even_when_already_installed(mon
     assert os.environ['VLLM_ISOEXEC_REGISTERED'] == '1'
 
 
-@pytest.mark.parametrize('legacy,explicit,expected', [('0', '1', True), ('1', '0', True), ('0', '0', False)])
-def test_worker_plugin_accepts_explicit_or_legacy_marker(monkeypatch, legacy, explicit, expected):
+@pytest.mark.parametrize('job,explicit,expected', [('0', '1', True), ('1', '0', False), ('1', '1', True)])
+def test_worker_plugin_requires_the_explicit_marker(monkeypatch, job, explicit, expected):
+    """``ISOEXEC=1`` alone (a trainer process, say) does not install the engine stack."""
     from isoexec.ops.moe import param_storage
     from isoexec.runtimes.vllm import vllm_patches
-    monkeypatch.setenv('ISOEXEC', legacy)
+    monkeypatch.setenv('ISOEXEC', job)
     monkeypatch.setenv('VLLM_ISOEXEC_REGISTERED', explicit)
     monkeypatch.setattr(vllm_plugin, '_installed', False)
     calls = []
@@ -52,7 +53,7 @@ def test_worker_plugin_retries_failed_installation_without_publishing_readiness(
     assert attempts == [1, 1]
 
 
-def test_fresh_worker_plugin_uses_resolved_environment_without_driver_or_legacy_registration(monkeypatch):
+def test_fresh_worker_plugin_uses_resolved_environment_without_driver_registration(monkeypatch):
     from isoexec.ops.moe import param_storage
     from isoexec.runtimes.environment import resolved_environment
     from isoexec.runtimes.vllm import vllm_patches
