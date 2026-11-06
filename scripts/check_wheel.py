@@ -14,7 +14,7 @@ import sys
 import tempfile
 import zipfile
 
-SUFFIXES = {'.py', '.cu', '.cuh', '.cpp', '.h', '.json', '.yaml', '.txt'}
+SUFFIXES = {'.py', '.cu', '.cuh', '.cpp', '.h', '.hpp', '.json', '.yaml', '.txt'}
 
 IMPORT_CHECK = '''
 import importlib.metadata, sys

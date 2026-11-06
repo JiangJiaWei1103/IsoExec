@@ -17,6 +17,10 @@ TWIN_PROOFS: Dict[str, tuple] = {
         DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_attention.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_sglang_attention.py",
     ),
+    "attention.gqa_sm90_ns1": (
+        "isoexec/ops/attention/gqa_sm90/tests/test_seam_gpu.py",
+        "isoexec/ops/attention/gqa_sm90/tests/test_ops_gpu.py",
+    ),
     "gdn.cpr": (
         "isoexec/ops/gdn/gdn_cpr_sm100/tests/test_identity_gpu.py",
         "isoexec/ops/gdn/gdn_cpr_sm100/tests/test_splits_and_slots_gpu.py",
