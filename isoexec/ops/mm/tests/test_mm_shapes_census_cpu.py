@@ -1,87 +1,94 @@
-"""Require each checkpoint's GEMM census to come from its own model folder.
-The generic census module must not hard-code a model profile."""
+"""The census comes from the registered model, never from a profile the shape module invents.
+A process with no registered census is refused, not handed an empty or borrowed site list."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
+import torch
 
-from isoexec.models.v1.registry import ResolutionError, config_for, gemm_census_for
 from isoexec.ops.mm import mm_shapes
 
-def _checkpoint(tmp_path: Path, name: str, raw: dict) -> str:
-    """A directory shaped like a checkpoint: `config.json` is the whole entry condition."""
-    d = tmp_path / name
-    d.mkdir()
-    (d / "config.json").write_text(json.dumps(raw), encoding="utf-8")
-    return str(d)
+BF16, FP32 = mm_shapes.dtype_of("bf16"), mm_shapes.dtype_of("fp32")
 
 
 @pytest.fixture
-def unpublished_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    """A checkpoint whose publishing folder ships no `profile.py` (`qwen3_5_9b`)."""
-    from isoexec.models.v1 import registry as models
-    from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
-
-    monkeypatch.setattr(models, "_folder_for_config", lambda config: "qwen3_5_9b")
-    return _checkpoint(tmp_path, "unpublished", TINY_MOE_HF)
-
-
-@pytest.fixture
-def qwen35_moe_path(tmp_path: Path) -> str:
-    from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
-
-    return _checkpoint(tmp_path, "qwen35_moe", TINY_MOE_HF)
+def census() -> mm_shapes.GemmCensus:
+    """Two decoder layers' worth of sites, the way ``isoexec.nn.gemm_census`` records them."""
+    layer = (
+        mm_shapes.GemmSpec("attn.qkv", 256, 768, BF16, "tp"),
+        mm_shapes.GemmSpec("moe.router", 256, 8, FP32),
+        mm_shapes.GemmSpec("shexp.gate", 256, 1, BF16),
+        mm_shapes.GemmSpec("shexp.fc1", 256, 256, BF16, "tp"),
+    )
+    return mm_shapes.GemmCensus(layer + layer + (mm_shapes.GemmSpec("lm_head", 256, 2048, BF16, "tp"),))
 
 
-def test_a_folder_without_a_profile_is_refused_not_given_qwen35s_census(unpublished_path):
-    """THE BUG. Before M6.4 this returned Qwen3.5's `attn.qkv`/`mlp.fc1`/`lm_head` sites for any model."""
-    with pytest.raises(ResolutionError) as excinfo:
-        mm_shapes.census_for(unpublished_path, 1, 1)
-    message = str(excinfo.value)
-    assert "qwen3_5_9b" in message and "profile" in message  # names the folder AND what it owes
+@pytest.fixture(autouse=True)
+def _isolate_live_context(monkeypatch):
+    monkeypatch.setattr(mm_shapes, "_LIVE", None, raising=False)
+    yield
+    mm_shapes._LIVE = None
 
 
-def test_the_refusal_is_not_an_empty_census(unpublished_path):
+def test_no_registered_census_is_refused_not_given_another_models_sites():
+    with pytest.raises(LookupError, match="set_live_context"):
+        mm_shapes.census_for(None, 1, 1)
+
+
+def test_the_refusal_is_not_an_empty_census():
     """An empty census reads as "this model runs no dense GEMMs", which is the same wrong answer
     with the evidence deleted. `census_union` must propagate, not swallow into `{}`."""
-    with pytest.raises(ResolutionError):
-        mm_shapes.census_union(unpublished_path, (1, 2), (1, 2))
+    with pytest.raises(LookupError):
+        mm_shapes.census_union(None, (1, 2), (1, 2))
 
 
-def test_the_publishing_folder_still_answers_for_its_own_family(qwen35_moe_path):
-    sites = mm_shapes.census_for(qwen35_moe_path, 1, 1)
-    names = {s.name for s in sites}
-    assert {"attn.qkv", "moe.router", "lm_head"} <= names  # MoE sites: qwen35's profile answered
-    assert sites == gemm_census_for(config_for(qwen35_moe_path), tp=1, etp=1)
+def test_occurrences_become_per_token_call_counts(census):
+    sites = {s.name: s for s in mm_shapes.census_for(census, 1, 1)}
+    assert [s.name for s in mm_shapes.census_for(census, 1, 1)] == sorted(sites)
+    assert (sites["attn.qkv"].calls, sites["lm_head"].calls) == (2, 1)
+    assert sites["moe.router"].dtype is torch.float32
 
 
-def test_tp_still_shards_the_sharded_sites(qwen35_moe_path):
-    """Dispatch changed, derivation did not: `(tp, etp)` still reach the folder's census."""
-    at1 = {s.name: s for s in mm_shapes.census_for(qwen35_moe_path, 1, 1)}
-    at2 = {s.name: s for s in mm_shapes.census_for(qwen35_moe_path, 2, 2)}
+def test_tp_shards_the_sharded_sites(census):
+    at1 = {s.name: s for s in mm_shapes.census_for(census, 1, 1)}
+    at2 = {s.name: s for s in mm_shapes.census_for(census, 2, 2)}
     assert at2["attn.qkv"].N == at1["attn.qkv"].N // 2
     assert at2["moe.router"].N == at1["moe.router"].N  # axis="none": unsharded either way
 
 
-def test_coverage_banner_names_the_refusal_instead_of_inventing_coverage(unpublished_path, capsys, monkeypatch):
-    monkeypatch.setattr(mm_shapes, "_LIVE", None, raising=False)
-    mm_shapes.set_live_context(model_path=unpublished_path, tp=1, etp=1, side="TRAINER")
-    try:
-        mm_shapes.report_install_coverage("MM_CUBLASLT", lambda key: True, flag="ISOEXEC_MM_CUBLASLT")
-    finally:
-        mm_shapes._LIVE = None
+def test_union_drops_inexact_cuts_and_head_granule_refusals():
+    census = mm_shapes.GemmCensus((
+        mm_shapes.GemmSpec("attn.qkv", 64, 96, BF16, "tp"),
+        mm_shapes.GemmSpec("mla.q_up", 32, 6 * 16, BF16, "tp", granule=6),
+    ))
+    with pytest.raises(ValueError, match="divisible by TP=4"):
+        census.sites(4, 4)
+    union = mm_shapes.census_union(census, (1, 2, 4), (1,))
+    assert union == {
+        (64, 96, BF16): "attn.qkv@tp1/etp1", (32, 96, BF16): "mla.q_up@tp1/etp1",
+        (64, 48, BF16): "attn.qkv@tp2/etp1", (32, 48, BF16): "mla.q_up@tp2/etp1",
+    }
+
+
+def test_coverage_banner_names_the_missing_census_instead_of_inventing_coverage(capsys, monkeypatch):
+    monkeypatch.setenv("ISOEXEC_MODEL_PATH", "/ckpt")
+    mm_shapes.set_live_context(census=None, model_path="/ckpt", tp=1, etp=1, side="TRAINER")
+    mm_shapes.report_install_coverage("MM_CUBLASLT", lambda key: True, flag="ISOEXEC_MM_CUBLASLT")
     out = capsys.readouterr().out
-    assert "no census" in out and "ResolutionError" in out and "qwen3_5_9b" in out
+    assert "no census" in out and "LookupError" in out and "set_live_context" in out
     assert "sites covered" not in out  # never reports coverage against another model's sites
 
 
-def test_mm_shapes_names_no_model_folder():
-    """The structural half: `ops/` may ask the model tier, and may not know its folder names."""
-    src = Path(mm_shapes.__file__).read_text(encoding="utf-8")
-    from isoexec.models.v1.registry import SUPPORTED
+def test_coverage_banner_reports_the_registered_census(census, capsys):
+    mm_shapes.set_live_context(census=census, model_path="/ckpt", tp=2, etp=2, side="TRAINER")
+    mm_shapes.report_install_coverage("MM_TILES", lambda key: key == (256, 384, BF16), flag="ISOEXEC_MM_TILES")
+    out = capsys.readouterr().out
+    assert "1/5 sites covered" in out and "(256,384,bf16) attn.qkv" in out
 
-    named = sorted(folder for folder in SUPPORTED if folder in src)
-    assert named == [], f"mm_shapes.py names model folder(s) {named}; dispatch belongs in models/"
+
+def test_mm_shapes_names_no_model_package():
+    """The structural half: `ops/` is handed a census, and may not know model packages."""
+    src = Path(mm_shapes.__file__).read_text(encoding="utf-8")
+    assert "isoexec.models" not in src and "qwen" not in src.lower()

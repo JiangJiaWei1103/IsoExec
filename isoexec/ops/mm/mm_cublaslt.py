@@ -278,7 +278,7 @@ def _admit_shapes(ext) -> tuple[set, dict, list]:
     ctx = mm_shapes.live_context()
     if ctx is not None:
         try:
-            census = mm_shapes.census_union(ctx["model_path"], _CENSUS_TPS, _CENSUS_ETPS)
+            census = mm_shapes.census_union(ctx["census"], _CENSUS_TPS, _CENSUS_ETPS)
         except Exception as e:  # noqa: BLE001
             census = {}
             dropped.append(f"census unavailable: {type(e).__name__}: {e}")
@@ -350,7 +350,7 @@ def install_mm_cublaslt(*, require_model_census: bool = False) -> bool:
             # Resolve at degree one on both hosts: the installation policy must
             # not depend on their potentially different TP/ETP placements.
             sites = (() if context is None else
-                     mm_shapes.census_for(context["model_path"], 1, 1))
+                     mm_shapes.census_for(context["census"], 1, 1))
             available = any(site.table_candidate and site.dtype is torch.bfloat16 for site in sites)
             reason = "no eligible bf16 GEMM census"
         except Exception as error:

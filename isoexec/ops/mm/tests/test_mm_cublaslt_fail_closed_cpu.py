@@ -45,14 +45,13 @@ def installed_provider(monkeypatch):
     return MC.V.matmul_persistent, a, b, calls, failure
 
 
-def test_unknown_checkpoint_keeps_truthful_triton_binding(tmp_path, monkeypatch):
-    import json
+def test_unregistered_census_keeps_truthful_triton_binding(monkeypatch):
     from isoexec.ops.mm.trainer import mm_impl_id
 
-    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2_moe", "hidden_size": 2048}))
     monkeypatch.setenv("ISOEXEC_MM_CUBLASLT", "1")
     monkeypatch.setattr(mm_tiles, "install_mm_tiles", lambda: None)
-    monkeypatch.setattr(mm_shapes, "live_context", lambda: {"model_path": str(tmp_path), "tp": 2, "etp": 1})
+    monkeypatch.setattr(mm_shapes, "live_context",
+                        lambda: {"model_path": "/ckpt", "census": None, "tp": 2, "etp": 1})
     def no_driver():
         raise AssertionError("An uncensused model must not build the unrelated cuBLASLt table")
     monkeypatch.setattr(MC, "_ext", no_driver)
@@ -63,7 +62,7 @@ def test_unknown_checkpoint_keeps_truthful_triton_binding(tmp_path, monkeypatch)
     assert mm_impl_id() == "triton_batch_invariant"
 
 
-@pytest.mark.parametrize("context", [None, {"model_path": "fp32-model", "tp": 4, "etp": 2}])
+@pytest.mark.parametrize("context", [None, {"model_path": "fp32-model", "census": object(), "tp": 4, "etp": 2}])
 def test_missing_or_ineligible_census_keeps_existing_provider(monkeypatch, context):
     monkeypatch.setenv("ISOEXEC_MM_CUBLASLT", "1")
     monkeypatch.setattr(mm_tiles, "install_mm_tiles", lambda: None)
@@ -78,13 +77,14 @@ def test_missing_or_ineligible_census_keeps_existing_provider(monkeypatch, conte
 def test_census_policy_is_independent_of_live_parallel_degrees(installed_provider, monkeypatch):
     provider = installed_provider[0]
     observed = []
-    monkeypatch.setattr(mm_shapes, "live_context", lambda: {"model_path": "model", "tp": 4, "etp": 2})
-    def census(path, tp, etp):
-        observed.append((path, tp, etp))
+    model = object()
+    monkeypatch.setattr(mm_shapes, "live_context", lambda: {"model_path": "model", "census": model, "tp": 4, "etp": 2})
+    def census(registered, tp, etp):
+        observed.append((registered, tp, etp))
         return (mm_shapes.GemmSite("projection", 4, 3, torch.bfloat16),)
     monkeypatch.setattr(mm_shapes, "census_for", census)
     assert MC.install_mm_cublaslt(require_model_census=True)
-    assert observed == [("model", 1, 1)]
+    assert observed == [(model, 1, 1)]
     assert MC.V.matmul_persistent is provider
 
 

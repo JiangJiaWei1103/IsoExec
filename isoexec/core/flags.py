@@ -271,11 +271,12 @@ FLAGS: List[Flag] = [
         "ISOEXEC_MODEL_PATH",
         "",
         ("both",),
-        "the model path/id every process resolves its ModelProfile (and dense-GEMM census) from",
+        "the model path that labels the dense-GEMM coverage report",
         DIAGNOSTIC,
         (TRAIN,),
-        notes="Names the model the process is already running so the shape-table coverage report can say which live "
-        "shapes a table covers. It selects nothing and cannot move a bit.",
+        notes="Names the model the process is already running in the shape-table coverage report. The census "
+        "itself is registered from the constructed model (mm_shapes.set_live_context); this selects nothing "
+        "and cannot move a bit.",
     ),
     Flag(
         "ISOEXEC_MM_FWD_ONLY",

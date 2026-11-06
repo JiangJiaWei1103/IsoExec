@@ -117,11 +117,16 @@ def validate_model_options(mc):
             )
 
 
-def _install_trainer_kernels(model_path: str, *, deterministic_attention_backward: bool) -> dict[str, Any]:
+def _install_trainer_kernels(model_path: str, *, source: Any, raw_config: dict[str, Any],
+                             deterministic_attention_backward: bool) -> dict[str, Any]:
+    # ``source``/``raw_config`` are ``model_folder.source_config(...)``: the engine builds its model
+    # from the same pair, so both sides derive the same GEMM census and kernel decisions.
     from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
     installs = install_trainer_kernels(
         model_path,
+        source=source,
+        raw_config=raw_config,
         deterministic_attention_backward=deterministic_attention_backward,
     )
     from isoexec.ops.collectives.pik_tp_invariant import select_trainer_transport
