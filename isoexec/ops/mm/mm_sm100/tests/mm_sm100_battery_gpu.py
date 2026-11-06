@@ -26,7 +26,7 @@ def bitwise_equal(x, y) -> bool:
     return bool(torch.equal(_bits(x), _bits(y)))
 
 
-# (M, N, K). The TileFoundry 12-row foundation matrix plus census shapes of the example models:
+# (M, N, K). The 12-row foundation matrix plus census shapes of the example models:
 # Qwen 3.5 35B qkv at TP8/TP1, the 9B MLP fc1, the 27B qkv, and a row-parallel width.
 ACCURACY_SHAPES = [
     (m, n, k)

@@ -325,8 +325,8 @@ struct Runner {
 
 // ----------------------------------------------------------- configuration ---
 // Tile shapes and pipeline knobs are pure ownership and scheduling: they change
-// which worker computes what, never the arithmetic. The two families are
-// TileFoundry's two hand-kernel selections (gemm/README.md): a 128x64 pair tile
+// which worker computes what, never the arithmetic. The two families are the
+// two hand-selected kernel configurations: a 128x64 pair tile
 // with four K atoms and four stages, which gives narrow weights enough tiles,
 // and a 256x128 pair tile with one K atom and eight stages for wide ones.
 
@@ -405,8 +405,8 @@ using P192 = Cfg</*BM*/128, /*BN*/192, /*KATOMS*/1, STAGES, /*TWO_CTA*/1,
 
 // 512x128 pair: BM 256 is the first configuration in this package with kNumMWaves = 2, so the
 // issuer runs two accumulators per segment and the epilogue two M waves per tile. That code path
-// exists and has never been instantiated here. TileFoundry measured TG_BLOCK_M 256 at +1 % on its
-// own rows; the RL matrix has rows where M is large and N small, where it is the only tile that
+// exists and has never been instantiated here. BM 256 measured +1 % on the foundation matrix
+// rows; the RL matrix has rows where M is large and N small, where it is the only tile that
 // keeps the cluster count off a wave boundary.
 template <int SPC, int PART, int STAGES = 4>
 using Tall = Cfg</*BM*/256, /*BN*/128, /*KATOMS*/1, STAGES, /*TWO_CTA*/1,

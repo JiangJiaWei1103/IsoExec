@@ -1,7 +1,6 @@
 // SM100 tcgen05 BF16 GEMM leaf with fixed K segments.
 // Each segment uses its own FP32 accumulator; the epilogue merges adjacent
 // segments in the declared tree. TMA bounds suppress padded M/N accesses.
-// The pipeline follows TileFoundry tcgen05_gemm.cu (experiments/dtir_cuda/gemm).
 
 #pragma once
 
@@ -178,8 +177,7 @@ __device__ __forceinline__ uint32_t fast_div(uint32_t a, uint32_t b) {
 //
 // Cfg controls tile geometry, pipeline depth, segment ownership, and epilogue.
 // PART 0 stores a whole tree; PART 1 publishes FP32 roots; PART 2 folds roots
-// in segment order after the final CTA arrives. Other schedule names follow
-// TileFoundry tcgen05_gemm.cu.
+// in segment order after the final CTA arrives.
 template <int BM_, int BN_, int KATOMS_, int STAGES_, int TWO_CTA_, int GROUP_,
           int MCAST_, int SPC_, int PART_, int AROWS_ = 0,
           int EPI_ = 4, int PRO_ = 6, int FREE_ = 1, int FILL_ = 2, int MAINSW_ = 3,
@@ -696,7 +694,7 @@ const uint32_t tiles_m_all = (p.m + C::kBlockM - 1) / C::kBlockM;
         // phantom-row zeroing. It works in practice only because the allocation latency dwarfs
         // the zeroing, which is not a guarantee. The barrier is already there, so the release
         // costs nothing; a configuration that fetches its tile's full A height has nothing to
-        // publish and keeps the relaxed arrive TileFoundry selected.
+        // publish and keeps the relaxed arrive.
         cute::cluster_arrive();
       } else {
         cute::cluster_arrive_relaxed();

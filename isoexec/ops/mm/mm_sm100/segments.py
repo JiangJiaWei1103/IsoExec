@@ -625,12 +625,12 @@ def _model_tile(M: int, K: int, N: int, split: int):
 # Adding them back costs 49 of the 275 rows' agreement with the measured best: 226/275 without them
 # against 215/275 with, and 89 % of rows within 3 % of the twenty-candidate oracle against 85 %.
 
-#: FLOP one SM's tensor core retires per clock on this machine, from TileFoundry's measurement of
+#: FLOP one SM's tensor core retires per clock on this machine, from a measurement of
 #: the sustained rate (1.67 PFLOP/s over 148 SMs at ~1.46 GHz effective).
 FLOP_PER_CLK_PER_SM = 7737.0
 
-#: Flat per-instruction overhead of a ``tcgen05.mma``, INDEPENDENT of its size -- TileFoundry's
-#: measurement (README section 6), and the reason a tile that buys parallelism by shrinking the
+#: Flat per-instruction overhead of a ``tcgen05.mma``, INDEPENDENT of its size -- a
+#: measured constant, and the reason a tile that buys parallelism by shrinking the
 #: UMMA loses more in the mainloop than it gains in the fill. It is what makes this a cost model
 #: and not a utilisation model: a pure utilisation rule would always pick the smallest tile.
 UMMA_OVERHEAD_CLK = 17.0
@@ -845,7 +845,7 @@ def write_table(rows: list[SegmentEntry], path: Path | None = None) -> dict:
 
 # ------------------------------------------------------------------ the published weight set
 # Every bf16 dense-GEMM weight the example models present, at every tensor-parallel degree the
-# census covers, plus the TileFoundry foundation matrix. Sites that are fp32 (the routers), or
+# census covers, plus the foundation matrix. Sites that are fp32 (the routers), or
 # whose K the segment alignment cannot express, or narrower than one store subtile, are absent:
 # the leaf declines them and the incumbent provider serves them.
 
@@ -863,7 +863,7 @@ CENSUS_SITES = (
 #: with TP instead of N.
 ROW_PARALLEL_SITES = ((512, 2048), (1536, 4096), (2048, 2048), (14336, 5120), (4096, 4096))
 
-#: The TileFoundry foundation matrix, as (K, N).
+#: The foundation matrix of reference GEMM shapes, as (K, N).
 FOUNDATION_SITES = ((2048, 1152), (4096, 4096), (5120, 14336))
 
 CENSUS_TPS = (1, 2, 4, 8)
