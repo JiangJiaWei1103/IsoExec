@@ -1,6 +1,6 @@
 """Primitives for tensor-parallel (TP) local parameter shapes and weight slices.
 
-Local geometry uses the V1 shard rules in ``isoexec.runtimes.parallel``: below the head granule,
+Local geometry uses the shard rules in ``isoexec.runtimes.parallel``: below the head granule,
 engines replicate KV heads while trainers split them and gather activations. A ``LocalSpec`` is
 planned for one tensor at a time and never stored.
 """
@@ -20,13 +20,13 @@ from isoexec.sync.weights import gather_full
 
 
 def _kind(owner: nn.Module) -> str:
-    """The V1 row kind that selects a below-units policy."""
+    """The tensor-owner kind that selects a below-units policy."""
     return "attn" if isinstance(owner, Attention) else "gdn" if isinstance(owner, GDN) else "other"
 
 
 def _degree(owner: nn.Module, role: str, *, tp_size: int, tp_rank: int, etp_size: int | None) -> tuple[int, int]:
-    """Return the ranks a tensor splits over and this rank among them: ETP for expert tensors, as V1
-    ``plan_tensors`` does, and TP otherwise. ``etp_size=None`` means ETP equals TP."""
+    """Return the ranks a tensor splits over and this rank among them: ETP for expert tensors and
+    TP otherwise. ``etp_size=None`` means ETP equals TP."""
     if etp_size is None or etp_size == tp_size or owner.tensor_axes()[role].kind != "expert":
         return tp_size, tp_rank
     if etp_size != 1:
@@ -85,7 +85,7 @@ def shard_parameter_shapes(module: nn.Module, *, tp_size: int, side: str, etp_si
 
 
 def set_local_dims(module: nn.Module, *, tp_size: int) -> None:
-    """Set Attention activation heads with the V1 rule at ``tp_size`` and GDN dimensions from weights.
+    """Set Attention activation heads with the shard rule at ``tp_size`` and GDN dimensions from weights.
 
     Below the KV head granule every rank consumes one whole KV head: engines replicate it and
     trainers reassemble it with ``kv_gather``, so the registered KV rows do not determine it.

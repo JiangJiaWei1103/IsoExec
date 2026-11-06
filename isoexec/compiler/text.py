@@ -1,4 +1,4 @@
-"""Standard packed-text examples and native root binding for V2 adapters."""
+"""Standard packed-text examples and native root binding for model adapters."""
 
 from __future__ import annotations
 
@@ -39,13 +39,13 @@ def text_roots(input_ids: torch.Tensor, seq: SequenceContext) -> dict[str, Any]:
     Native adapters own sequence validation and movement before this binding.
     """
     if not isinstance(input_ids, torch.Tensor) or input_ids.ndim != 1:
-        raise ValueError("Standard V2 text input_ids must be a packed one-dimensional Tensor")
+        raise ValueError("Standard text input_ids must be a packed one-dimensional Tensor")
     if not isinstance(seq, SequenceContext):
-        raise TypeError("Standard V2 text seq must be a SequenceContext")
+        raise TypeError("Standard text seq must be a SequenceContext")
     if type(seq.max_q) is not int or type(seq.max_kv) is not int:
-        raise ValueError("Standard V2 text max_q and max_kv must be host integers")
+        raise ValueError("Standard text max_q and max_kv must be host integers")
     if seq.max_q < 1 or seq.max_kv < seq.max_q:
-        raise ValueError("Standard V2 text lengths require 1 <= max_q <= max_kv")
+        raise ValueError("Standard text lengths require 1 <= max_q <= max_kv")
     return _normalize_token_ids({"input_ids": input_ids, "seq": replace(seq, input_ids=input_ids)})
 
 
@@ -70,11 +70,11 @@ def text_inputs(
                 and name not in ("input_ids", "seq")
                 and parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)]
     if required or "input_ids" not in signature.parameters:
-        raise ValueError(f"Standard V2 text inputs require forward parameter input_ids; "
+        raise ValueError(f"Standard text inputs require forward parameter input_ids; "
                          f"other required roots {required} need explicit CaptureInputs")
     if any(parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
            for parameter in signature.parameters.values()):
-        raise ValueError("A variadic V2 forward needs explicit CaptureInputs")
+        raise ValueError("A variadic model forward needs explicit CaptureInputs")
 
     target = torch.device(device)
     ids = torch.zeros(tokens, dtype=torch.int64, device=target)

@@ -1,4 +1,4 @@
-"""V2 source reconstruction without native runtimes or checkpoint loading."""
+"""Model source reconstruction without native runtimes or checkpoint loading."""
 
 import json
 import os
@@ -12,7 +12,6 @@ import pytest
 import torch
 
 from isoexec.compiler.source import ModelSource, ModelSourceError
-from isoexec.runtimes.parallel import trivial_placement
 
 
 @pytest.fixture
@@ -43,7 +42,7 @@ def author_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
 
 def test_json_worker_reconstructs_the_authored_module_and_preserves_ties(author_package: Path) -> None:
     source = ModelSource(author_package.name)
-    assert source.api_version == 2
+    assert source.to_dict() == {"package": author_package.name}
     assert author_package.name not in sys.modules
     script = """
 import json
@@ -57,7 +56,7 @@ source = ModelSource.from_dict(data['source'])
 assert CatalogSource is ModelSource
 assert RootSource is ModelSource
 assert set(sys.modules['isoexec.models'].__all__) == {'ModelSource', 'ModelSourceError', 'build_component_model'}
-assert not any(name.startswith('isoexec.models.v1') for name in sys.modules)
+assert not any(name.startswith('isoexec.models.') for name in sys.modules)
 assert 'torch' not in sys.modules
 assert source.package not in sys.modules
 raw = data['raw_config']
@@ -69,7 +68,7 @@ assert model.embedding.weight.shape == (16, 8)
 assert model.embedding.weight is model.readout.weight
 assert source.package + '.weight' not in sys.modules
 assert source.weight_module().CHECKPOINT_FORMAT == 'fixture'
-assert not any(name in sys.modules for name in ('vllm', 'megatron', 'sglang'))
+assert not any(name in sys.modules for name in ('vllm', 'megatron'))
 import torch
 assert not torch.cuda.is_initialized()
 """
@@ -89,14 +88,11 @@ assert not torch.cuda.is_initialized()
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_source_data_refuses_invalid_versions_and_fields_without_importing() -> None:
-    data = {"package": "unimported_author.decoder", "api_version": 2}
-    for version in (1, "2", 2.0):
-        with pytest.raises(ModelSourceError, match="api_version must be integer 2"):
-            ModelSource.from_dict({**data, "api_version": version})
-
-    for invalid in (None, {"package": data["package"]}, {**data, "model": {}}):
-        with pytest.raises(ModelSourceError, match="exactly 'api_version' and 'package'"):
+def test_source_data_refuses_invalid_fields_without_importing() -> None:
+    data = {"package": "unimported_author.decoder"}
+    assert ModelSource.from_dict(data) == ModelSource(data["package"])
+    for invalid in (None, {}, {**data, "api_version": 2}, {**data, "model": {}}):
+        with pytest.raises(ModelSourceError, match="exactly 'package'"):
             ModelSource.from_dict(invalid)
     with pytest.raises(ModelSourceError, match="importable dotted Python package"):
         ModelSource.from_dict({**data, "package": "__main__"})
@@ -152,16 +148,11 @@ def test_source_and_capture_pin_float_factories_and_restore_native_default_after
         torch.set_default_dtype(prior)
 
 def test_package_errors_distinguish_a_missing_role_config_field_and_dependency(author_package: Path) -> None:
-    from isoexec.models import build_component_model, v1
-    from isoexec.models.v1 import ResolutionError
+    from isoexec.models import build_component_model
 
-    # The root constructor accepts only V2; V1 retains its explicit namespace.
-    with pytest.raises(TypeError, match="requires a V2 ModelSource"):
+    # The constructor takes a ModelSource, never a bare package string or checkpoint path.
+    with pytest.raises(TypeError, match="requires a ModelSource"):
         build_component_model(cast(ModelSource, author_package.name), {})
-    with pytest.raises(ResolutionError, match="does not export"):
-        v1.build_component_model(author_package.name, {})
-    with pytest.raises(ResolutionError, match="V1 construction requires a package string"):
-        v1.build_component_model(ModelSource(author_package.name), {})
     with pytest.raises(ModelSourceError, match="model.py and weight.py"):
         ModelSource("missing_source_test_model").build_meta({})
     with pytest.raises(ModelSourceError, match="requires model_type"):
@@ -171,28 +162,6 @@ def test_package_errors_distinguish_a_missing_role_config_field_and_dependency(a
     with pytest.raises(ModuleNotFoundError) as error:
         ModelSource(author_package.name).weight_module()
     assert error.value.name == "missing_source_test_dependency"
-
-
-@pytest.mark.parametrize("operation, host", [("build", "megatron"), ("register", "vllm")])
-def test_model_source_is_refused_before_v1_config_or_install(
-    monkeypatch: pytest.MonkeyPatch, operation: str, host: str,
-) -> None:
-    from isoexec import api
-
-    def unexpected_v1_entry(*args: object, **kwargs: object) -> None:
-        pytest.fail("V2 source entered a V1 config, device, or registration path")
-
-    for name in ("_carrier", "_config_of", "_device", "_register_vllm"):
-        monkeypatch.setattr(api, name, unexpected_v1_entry)
-    source = ModelSource("unimported_author.decoder")
-    with pytest.raises(api.ApiError, match="native runtime models") as error:
-        if operation == "build":
-            api.build(source, host=host, placement=trivial_placement())
-        else:
-            # A V1 carrier beside a V2 source must not bypass source selection.
-            api.register(host, model=source, cfg=object())
-    assert source.package in str(error.value)
-    assert source.package not in sys.modules
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,4 @@
-"""One logical floating default for V2 construction and graph capture."""
+"""One logical floating default for model construction and graph capture."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager

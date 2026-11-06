@@ -7,8 +7,8 @@ from torch import nn
 
 from isoexec.compiler.contract.inference import OP_FACTS_BY_OP, OpFactsRule
 from isoexec.compiler.contract.sema import build_model_contract
-from isoexec.models.qwen3_5_35b_a3b import TINY_MOE_HF, model_config_from_hf
-from isoexec.models.qwen3_5_35b_a3b import Model as Qwen35Model
+from isoexec.compiler.source import ModelSource
+from isoexec.models.qwen3_5_moe.tests.tiny import TINY_MOE_HF
 from isoexec.nn import GDN, Attention, LatentAttention
 from isoexec.ops.attention.facts import GQAOpFacts, MLAOpFacts, validate_gqa_op_facts
 from isoexec.ops.attention.state import infer_attention_state_specs, infer_mla_state_specs
@@ -136,22 +136,22 @@ def test_production_gdn_authors_one_aggregate_stateful_op():
     }
 
 
-def test_production_qwen_root_skips_unexecuted_mtp_contracts():
-    model = Qwen35Model(model_config_from_hf(TINY_MOE_HF), device="meta")
+def test_production_qwen_root_declares_one_contract_per_mixer():
+    model = ModelSource("isoexec.models.qwen3_5_moe").build_meta(TINY_MOE_HF)
 
     contract = build(model)
 
     assert [(ref.module_path, ref.op_id) for ref in contract.state_refs] == [
-        ("lm.layers.0.mixer", GDN_OP_ID),
-        ("lm.layers.1.mixer", GDN_OP_ID),
-        ("lm.layers.2.mixer", GDN_OP_ID),
-        ("lm.layers.3.mixer", GQA_OP_ID),
+        ("layers.0.mixer", GDN_OP_ID),
+        ("layers.1.mixer", GDN_OP_ID),
+        ("layers.2.mixer", GDN_OP_ID),
+        ("layers.3.mixer", GQA_OP_ID),
     ]
     assert {decl.state_id: tuple(spec.name for spec in decl.specs) for decl in contract.state_decls} == {
-        "lm.layers.0.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
-        "lm.layers.1.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
-        "lm.layers.2.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
-        "lm.layers.3.mixer": ("k", "v"),
+        "layers.0.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "layers.1.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "layers.2.mixer": ("conv_q", "conv_k", "conv_v", "ssm"),
+        "layers.3.mixer": ("k", "v"),
     }
 
 
