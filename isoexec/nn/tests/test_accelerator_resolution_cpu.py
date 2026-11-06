@@ -28,7 +28,7 @@ DISPATCHED: tuple[tuple[str, dict, str], ...] = (
 )
 UNTABLED: tuple[tuple[str, dict, str], ...] = (
     ("mm", {}, "triton_batch_invariant"),
-    ("attention.core.gqa", {}, "varlen_custom"),
+    ("attention.core.gqa", {}, "sm90_fa3_varlen_ns1"),
     ("attention.gate", {"facts": {"gate": "sigmoid"}}, "compiled_sigmoid_gate_fp32"),
     ("residual.add.attn", {}, "eager"),
     ("embed.lookup", {}, "eager"),

@@ -35,6 +35,7 @@ class Family:
 FAMILIES: dict[str, Family] = {
     "conv": Family(("install",), {"sm90": "gdn.conv_sm90", "sm100": "gdn.conv_sm100", "cpu": None}, "gdn.conv_sm90"),
     "gdn": Family((), {"sm90": "gdn.gdn_cpr_sm90", "sm100": "gdn.gdn_cpr_sm100", "cpu": None}, "gdn.gdn_cpr_sm90"),
+    "gqa": Family((), {"sm90": "attention.gqa_sm90", "sm100": None, "cpu": None}, "attention.gqa_sm90"),
     "logprobs": Family((), {"sm90": "logprobs.logprobs_sm90", "sm100": "logprobs.logprobs_sm100", "cpu": None}, "logprobs.logprobs_sm90"),
     "moe": Family((), {"sm90": "moe.moe_sm90", "sm100": "moe.moe_sm100", "cpu": None}, "moe.moe_sm90"),
     "norms": Family((), {"sm90": "norms.norms_sm90", "sm100": "norms.norms_sm100", "cpu": None}, "norms.norms_sm90"),

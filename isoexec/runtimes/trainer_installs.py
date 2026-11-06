@@ -79,6 +79,33 @@ def apply_trainer_env(model_path: str | None) -> dict[str, str]:
     return applied
 
 
+def enable_trainer_batch_invariant() -> bool:
+    """Install owned batch-invariant reductions and forward-scoped GEMMs."""
+    from isoexec.ops.mm.batch_invariant_install import install
+    from isoexec.ops.mm.mm_fwd_scope import install_bmm_scope
+
+    install()
+    install_bmm_scope()
+    return True
+
+
+def install_attention(deterministic_backward: bool) -> dict[str, Any]:
+    """Load the arch-selected GQA attention package (gqa_sm90 on SM90) and set its backward policy.
+
+    ``deterministic_backward`` (Megatron ``deterministic_mode``) also turns on torch's deterministic
+    algorithms, and makes a backward FA3 cannot run deterministically (head dim 256) refuse instead of
+    running its atomic kernel.
+    """
+    from isoexec.ops._dispatch import backend_module
+
+    if deterministic_backward:
+        torch.use_deterministic_algorithms(True, warn_only=False)
+    receipt = dict(backend_module("gqa", "integration").install(deterministic_backward=deterministic_backward))
+    receipt["deterministic_algorithms"] = torch.are_deterministic_algorithms_enabled()
+    receipt["deterministic_warn_only"] = torch.is_deterministic_algorithms_warn_only_enabled()
+    return receipt
+
+
 def model_gemm_census(source: ModelSource | str, raw_config: Mapping[str, object]) -> GemmCensus:
     """The dense GEMM census of the model ``source`` builds from ``raw_config`` (on meta).
 
@@ -118,22 +145,16 @@ def install_trainer_kernels(
     # Another native owner may reset process flags after the kernel install.
     pin_fp32_ieee()
     if _INSTALLED:
+        # Another owner may have reset torch's algorithm policy; restore it and refresh the record.
         if deterministic_attention_backward:
-            from isoexec.ops.attention.fa3_fa2_backend_v213 import activate
-
-            _INSTALLED["attention_recipe"] = activate()
-        else:
-            _INSTALLED["attention_recipe"] = {**_INSTALLED["attention_recipe"],
-                                            "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
-                                            "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
+            torch.use_deterministic_algorithms(True, warn_only=False)
+        _INSTALLED["attention_recipe"] = {**_INSTALLED["attention_recipe"],
+                                          "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+                                          "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
         return dict(_INSTALLED)
     if not torch.cuda.is_available():
         raise RuntimeError("the trainer kernel installs bind CUDA kernels; no CUDA device is available")
     applied = apply_trainer_env(model_path)
-    from isoexec.ops.attention.megatron_varlen_attn import (
-        activate_trainer_flash_attention_impl,
-        enable_trainer_batch_invariant,
-    )
     from isoexec.ops.collectives.pik_bootstrap import ensure_pik
     from isoexec.ops.mm import mm_shapes
     from isoexec.ops.mm.mm_cublaslt import install_mm_cublaslt
@@ -152,16 +173,7 @@ def install_trainer_kernels(
         mm_shapes.set_live_context(census=census, model_path=model_path or "", tp=1, etp=1, side="TRAINER")
         rec["gemm_census"] = census.digest()
     rec["mm_cublaslt"] = bool(install_mm_cublaslt(require_model_census=True))
-    if deterministic_attention_backward:
-        from isoexec.ops.attention.fa3_fa2_backend_v213 import activate
-
-        rec["attention_recipe"] = activate()
-        rec["fa3"] = rec["attention_recipe"]["recipe"]
-    else:
-        rec["fa3"] = activate_trainer_flash_attention_impl()
-        rec["attention_recipe"] = {"recipe": rec["fa3"], "forward": "FA3", "backward": "FA3",
-                                   "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
-                                   "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
+    rec["attention_recipe"] = install_attention(deterministic_attention_backward)
     rec["deterministic_attention_backward"] = deterministic_attention_backward
     ensure_pik()
     rec["pik"] = True

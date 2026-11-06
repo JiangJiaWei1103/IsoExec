@@ -64,7 +64,7 @@ def test_shared_fa3_call_pins_and_cache_views():
                              torch.tensor([0, 4], dtype=torch.int32), torch.tensor([4], dtype=torch.int32),
                              4, 4, scale=.25, kv_lora_rank=8, flash_attn=flash)
     assert result is q
-    assert observed["num_splits"] == 1 and observed["fa_version"] == 3
+    assert observed["num_splits"] == 1 and "fa_version" not in observed
     assert observed["causal"] and observed["window_size"] == [-1, 0]
     assert observed["k"].untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
     assert observed["v"].untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
@@ -106,7 +106,7 @@ def test_hybrid_backward_wiring_against_unabsorbed_fp64(monkeypatch):
         with torch.no_grad():
             return torch.ops.aten.bmm(a, b)
     monkeypatch.setattr(torch, "bmm", forward_only_bmm)
-    def varlen(q, k, v, cu, cu_k, max_q, max_k, *, scale, **kwargs):
+    def varlen(q, k, v, cu, cu_k, max_q, max_k, scale):
         result = []
         for start, end in zip(cu[:-1].tolist(), cu[1:].tolist()):
             score = torch.einsum("thd,shd->hts", q[start:end], k[start:end]) * scale
@@ -122,7 +122,7 @@ def test_hybrid_backward_wiring_against_unabsorbed_fp64(monkeypatch):
             k = kw["k"][blocks].reshape(-1, 1, 16)[:n].expand(-1, 2, -1)
             q = torch.cat((kw["q_v"][offset:offset+n], kw["q"][offset:offset+n]), -1)
             cu = torch.tensor([0, n], device=q.device, dtype=torch.int32)
-            result.append(varlen(q, torch.cat((c, k), -1), c, cu, cu, n, n, scale=kw["softmax_scale"]))
+            result.append(varlen(q, torch.cat((c, k), -1), c, cu, cu, n, n, kw["softmax_scale"]))
             offset += n
         return torch.cat(result)
     got = absorbed_mla(*tensors, seq_lens=(4, 5), scale=.25, flash_attn=flash, varlen_attn=varlen)
@@ -137,18 +137,18 @@ def test_hybrid_backward_wiring_against_unabsorbed_fp64(monkeypatch):
         assert rel < .025, rel.item()
 
 
+def _gqa_sm90():
+    from isoexec.ops.attention import gqa_sm90
+
+    if not gqa_sm90.available():
+        pytest.skip("requires an SM90 GPU and the gqa_sm90 FA3 build")
+    return gqa_sm90.flash_attn_paged
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("heads", [5, 20])
-@pytest.mark.parametrize("provider", ["vllm", "standalone"])
-def test_real_fa3_prefill_decode_chunk_batch_and_poison(heads, provider):
-    try:
-        from vllm.vllm_flash_attn import flash_attn_varlen_func
-    except ImportError:
-        pytest.skip("requires the pinned vLLM FA3 wheel")
-    vllm_flash = flash_attn_varlen_func
-    if provider == "standalone":
-        from isoexec.ops.attention.mla_fa3 import flash_attn_paged
-        flash_attn_varlen_func = flash_attn_paged
+def test_real_fa3_prefill_decode_chunk_batch_and_poison(heads):
+    flash_attn_varlen_func = _gqa_sm90()
     torch.manual_seed(111)
     length, device, dtype = 259, "cuda", torch.bfloat16
     c = torch.randn(length, 512, device=device, dtype=dtype)
@@ -163,9 +163,6 @@ def test_real_fa3_prefill_decode_chunk_batch_and_poison(heads, provider):
             torch.tensor(klens, device=device, dtype=torch.int32), max(qlens), max(klens),
             scale=1/16, kv_lora_rank=512, flash_attn=flash or flash_attn_varlen_func)
     full = call(q, qp, cache, table, (length,), (length,))
-    if provider == "standalone":
-        twin = call(q, qp, cache, table, (length,), (length,), flash=vllm_flash)
-        assert torch.equal(_bits(full), _bits(twin))
     for start, end in [(0, 1), (127, 128), (128, 194), (258, 259)]:
         part = call(q[start:end], qp[start:end], cache, table, (end-start,), (end,))
         assert torch.equal(_bits(part), _bits(full[start:end]))
@@ -189,15 +186,8 @@ def test_real_fa3_prefill_decode_chunk_batch_and_poison(heads, provider):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize('heads', [5, 20])
 def test_fa3_decode_graph_replay_with_null_lane(heads):
-    """Require bit-identical graph replay with a null lane using the pinned standalone FA3 wheel.
-    Skip explicitly when that provider is absent; the sibling gate checks vLLM's FA3."""
-    pytest.importorskip(
-        "flash_attn_interface",
-        reason="NOT PROVEN ON THIS HOST: that a graph-captured absorbed-MLA decode with a null "
-               "lane replays bit-identically. That is a statement about the pinned standalone FA3 "
-               "wheel (flash_attn_interface), which is not installed in this environment.",
-    )
-    from isoexec.ops.attention.mla_fa3 import flash_attn_paged
+    """Require bit-identical graph replay with a null lane through gqa_sm90's FA3 paged entry."""
+    flash_attn_paged = _gqa_sm90()
     torch.manual_seed(61)
     q = torch.randn(2, heads, 512, device='cuda', dtype=torch.bfloat16)
     qp = torch.randn(2, heads, 64, device='cuda', dtype=torch.bfloat16)

@@ -12,9 +12,6 @@ GATES: dict[str, tuple[str, str]] = {
     "swish": ("eager_swish", "attention_gate_swish"),
 }
 
-#: The trainer core activates FA3 before calling varlen attention.
-CORE_GQA_IMPL = "varlen_custom"
-
 #: MLA recipes differ in bits; both hosts must use the same selection.
 CORE_MLA_FA3_IMPL = "fa3_absorbed_ns1"
 CORE_MLA_SEGTREE_IMPL = "sm90_absorbed_segtree"
@@ -81,9 +78,10 @@ def resolve(
                                                             "mrope_section", "mrope_interleaved", "qk_norm",
                                                             "seg_tokens"))
     if op == "attention.core.gqa":
-        from isoexec.ops.attention.varlen_core import attention_core_varlen
-
-        return resolution(op, CORE_GQA_IMPL, attention_core_varlen, provider="ops.attention", site=site)
+        # The trainer's packed core; the engine binds the same package's paged core (runtimes/vllm).
+        package = kernel_package("gqa", op=op, site=site)
+        integ = integration(package)
+        return resolution(op, integ.TRAINER_IMPL, integ.trainer_core, provider=provider_of(package), site=site)
 
     if op == "attention.core.mla":
         impl = core_mla_impl(seg_tokens)
@@ -120,5 +118,5 @@ def resolve(
                  why="the attention family states these op ids and no others.")
 
 
-__all__ = ["CORE_GQA_IMPL", "CORE_MLA_FA3_IMPL", "CORE_MLA_SEGTREE_IMPL", "GATES",
+__all__ = ["CORE_MLA_FA3_IMPL", "CORE_MLA_SEGTREE_IMPL", "GATES",
            "core_mla_impl", "resolve"]

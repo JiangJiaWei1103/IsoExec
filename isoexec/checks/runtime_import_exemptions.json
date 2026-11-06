@@ -8,24 +8,6 @@
   ],
   "exemptions": [
     {
-      "path": "ops/attention/tests/test_mla_absorbed_cpu.py",
-      "prefix": "vllm.vllm_flash_attn",
-      "category": "gate",
-      "reason": "Qualification gate compares the released standalone FA3 absorbed MLA binding with the runtime's FA3 entry point; production eager execution imports only the standalone flash_attn_interface package."
-    },
-    {
-      "path": "ops/attention/tests/varlen_vllm_flash_ns1_gpu.py",
-      "prefix": "vllm.vllm_flash_attn",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Proves vLLM's FA3 at num_splits=1 is bitwise-equal to torch varlen; FA3 stays external, this gate is what licenses using it."
-    },
-    {
-      "path": "ops/attention/varlen_backend.py",
-      "prefix": "vllm.compilation.breakable_cudagraph",
-      "category": "c",
-      "reason": "CUDA-graph capture control for the registered backend, already guarded with a no-op fallback. Compilation plumbing, not arithmetic."
-    },
-    {
       "path": "ops/attention/varlen_backend.py",
       "prefix": "vllm.model_executor.layers.attention.attention",
       "category": "c",
@@ -36,12 +18,6 @@
       "prefix": "vllm.v1.attention",
       "category": "c",
       "reason": "Registers a CUSTOM vLLM attention backend. Subclassing the engine's backend/metadata types IS the registration interface; `vllm.v1.attention.backends.*` is named plumbing in \u00a72c. Engine-side only."
-    },
-    {
-      "path": "ops/attention/varlen_backend.py",
-      "prefix": "vllm.vllm_flash_attn",
-      "category": "c",
-      "reason": "FA3 itself, reached through the vLLM wheel that ships it. FA3 stays an external pinned dependency, required by checks/dependencies.py (kernel-ownership.md \u00a71 and \u00a74) -- BELOW the ownership line, not above it. Guarded, with a torch varlen fallback."
     },
     {
       "path": "ops/collectives/pik/integrations/vllm_patch.py",
@@ -215,13 +191,19 @@
       "path": "ops/attention/tests/test_varlen_backend_contract_cpu.py",
       "prefix": "vllm.v1.attention",
       "category": "gate",
-      "reason": "Gate test, of the class check 8 exists for: it imports the pinned wheel's own `FlashAttentionBackend` / `FlashAttentionMetadataBuilder` / `AttentionCGSupport` / `AttentionBackendEnum` in order to assert that the three class facts the CUSTOM backend owes vLLM are still what the WHEEL says -- `forward_includes_kv_cache_update=False` and `supports_batch_invariance()->True` are INHERITED, and re-declaring them on our side to avoid this import is exactly the failure mode the test exists to prevent (our copy would then agree with itself forever). Assertions only: nothing here builds a backend, allocates, or runs a kernel. Mirrors ops/attention/tests/varlen_vllm_flash_ns1_gpu.py."
+      "reason": "Gate test, of the class check 8 exists for: it imports the pinned wheel's own `FlashAttentionBackend` / `FlashAttentionMetadataBuilder` / `AttentionCGSupport` / `AttentionBackendEnum` in order to assert that the three class facts the CUSTOM backend owes vLLM are still what the WHEEL says -- `forward_includes_kv_cache_update=False` and `supports_batch_invariance()->True` are INHERITED, and re-declaring them on our side to avoid this import is exactly the failure mode the test exists to prevent (our copy would then agree with itself forever). Assertions only: nothing here builds a backend, allocates, or runs a kernel."
     },
     {
       "path": "ops/attention/mla_sm90/tests/_harness.py",
       "prefix": "vllm.third_party.flashmla.flash_mla_interface.flash_mla_with_kvcache",
       "category": "gate",
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
+    },
+    {
+      "path": "ops/attention/mla_sm90/tests/_harness.py",
+      "prefix": "vllm.vllm_flash_attn",
+      "category": "gate",
+      "reason": "Test-only incumbent comparator: FA3 with its own split heuristic (num_splits=0), which IsoExec's gqa_sm90 build compiles out. The sensitivity battery shows that incumbent failing the relations; production MLA never imports it."
     },
     {
       "path": "ops/attention/mla_sm90/tests/_harness.py",

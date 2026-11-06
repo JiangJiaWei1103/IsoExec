@@ -233,11 +233,11 @@ class SM90Backend(Backend):
         self._fwd = fwd_mod.mla_sm90_fwd
         self.has_overrides = True
         try:
+            from isoexec.ops.attention import gqa_sm90
             from isoexec.ops.attention.mla_sm90.bwd import mla_sm90_attention_grads  # noqa: F401
-            import flash_attn_interface  # noqa: F401
 
-            self.has_backward = True
-        except Exception:  # FA3 not installed
+            self.has_backward = gqa_sm90.available()
+        except Exception:  # the gqa_sm90 FA3 build is unavailable
             pass
 
     def fwd(self, b: Batch, exec_override=None, seg_tokens=None):
@@ -349,23 +349,46 @@ class FlashMLABackend(Backend):
 
 
 class FA3Backend(Backend):
+    """FA3's absorbed-MLA forward. ``num_splits=1`` is IsoExec's own build (gqa_sm90, the production
+    kernel); ``num_splits=0`` is FA3's split heuristic, which gqa_sm90 compiles out, so that incumbent
+    comes from vLLM's own FA3 build (``vllm.vllm_flash_attn``, fa_version=3) as a comparator only."""
+
     def __init__(self, seg_tokens: int = 512, num_splits: int = 1):
         super().__init__(seg_tokens)
-        from flash_attn_interface import flash_attn_with_kvcache
+        if num_splits == 1:
+            from isoexec.ops.attention.gqa_sm90 import ops
 
-        self._fn = flash_attn_with_kvcache
+            ops.forward_kernel(64, LATENT)
+            self._fn = self._gqa_sm90
+        else:
+            from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+            self._vllm = flash_attn_varlen_func
+            self._fn = self._vllm_fa3
         self.num_splits = num_splits
         self.name = f"fa3_ns{num_splits}"
+
+    @staticmethod
+    def _gqa_sm90(b: Batch):
+        from isoexec.ops.attention.gqa_sm90 import ops
+
+        kv = b.kv_cache
+        return ops.paged_fwd(b.q[..., LATENT:].contiguous(), kv[..., LATENT:], kv[..., :LATENT], b.cu_seqlens_q,
+                             b.seqused_k, b.block_table, b.max_seqlen_q, None, SCALE,
+                             q_v=b.q[..., :LATENT].contiguous())
+
+    def _vllm_fa3(self, b: Batch):
+        kv = b.kv_cache
+        return self._vllm(b.q[..., LATENT:].contiguous(), kv[..., LATENT:], kv[..., :LATENT], b.max_seqlen_q,
+                          b.cu_seqlens_q, int(b.seqused_k.max()), seqused_k=b.seqused_k,
+                          q_v=b.q[..., :LATENT].contiguous(), softmax_scale=SCALE, causal=True,
+                          window_size=[-1, 0], block_table=b.block_table, return_softmax_lse=True,
+                          num_splits=self.num_splits, fa_version=3)
 
     def fwd(self, b: Batch, exec_override=None):
         if b.block_table.shape[0] == 0:
             raise Unsupported("FA3 needs B >= 1")
-        kv = b.kv_cache
-        out, lse, *_ = self._fn(
-            q=b.q[..., LATENT:].contiguous(), k_cache=kv[..., LATENT:], v_cache=kv[..., :LATENT],
-            qv=b.q[..., :LATENT].contiguous(), cache_seqlens=b.seqused_k, page_table=b.block_table,
-            cu_seqlens_q=b.cu_seqlens_q, max_seqlen_q=b.max_seqlen_q, softmax_scale=SCALE, causal=True,
-            window_size=(-1, 0), num_splits=self.num_splits, return_softmax_lse=True)
+        out, lse = self._fn(b)[:2]
         return out, lse.transpose(0, 1).contiguous()
 
 

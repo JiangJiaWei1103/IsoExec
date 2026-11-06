@@ -12,8 +12,11 @@ pytestmark = pytest.mark.skipif(not cuda_ok(), reason="requires an SM90 (H100) d
 
 def _kernels():
     try:
-        import flash_attn_interface  # noqa: F401
+        from isoexec.ops.attention import gqa_sm90
         from isoexec.ops.attention.mla_sm90.fwd import mla_sm90_fwd
+
+        if not gqa_sm90.available():
+            raise RuntimeError("the gqa_sm90 FA3 build (MLA backward) is unavailable")
     except Exception as exc:
         pytest.skip(f"mla_sm90 kernels not importable: {exc}")
     return mla_sm90_fwd

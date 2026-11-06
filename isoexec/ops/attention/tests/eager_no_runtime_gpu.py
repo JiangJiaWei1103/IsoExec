@@ -7,7 +7,6 @@ legacy process-wide aten installer (which still imports vLLM for non-attention o
 from __future__ import annotations
 
 import importlib.abc
-import os
 import sys
 
 
@@ -21,15 +20,12 @@ class NoRuntime(importlib.abc.MetaPathFinder):
 def main():
     assert not any(m.split(".", 1)[0] in {"vllm", "megatron"} for m in sys.modules)
     sys.meta_path.insert(0, NoRuntime())
-    os.environ["ISOEXEC_VARLEN_VLLM_FLASH"] = "1"
     import torch
-    from torch.nn.attention import activate_flash_attention_impl
 
-    from isoexec.ops.attention.varlen_core import attention_core_varlen
+    from isoexec.ops.attention.gqa_sm90.integration import trainer_core as attention_core_varlen
     from isoexec.runtimes.trainer_installs import apply_trainer_env
 
     apply_trainer_env(None)
-    activate_flash_attention_impl("FA3")
     dev = torch.device("cuda", 0)
     torch.manual_seed(47)
     count = 0

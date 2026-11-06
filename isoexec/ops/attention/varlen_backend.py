@@ -2,18 +2,15 @@
 # (https://github.com/pytorch/torchtitan), modified for IsoExec:
 # Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
 # Used under the BSD 3-Clause License reproduced in NOTICE.
-"""Query-length invariant paged attention using varlen FlashAttention with one split."""
+"""vLLM CUSTOM attention backend: vLLM's FlashAttention cache layout and metadata, gqa_sm90's paged kernel.
 
-import logging
-import os
-from typing import Any
+The native model calls the kernel through ``runtimes/vllm/bindings.PagedAttentionBinding``; this
+backend supplies the KV cache layout, the cache-update op and the metadata builder, and its own
+``forward`` runs the same gqa_sm90 paged core (FA3, ``num_splits=1``) for any caller of vLLM's
+``Attention.forward``.
+"""
 
 import torch
-import torch.nn.attention.varlen  # noqa: F401 -> force-load the lazy varlen submodule (varlen_attn_out)
-from torch.nn.attention import (
-    activate_flash_attention_impl,
-    current_flash_attention_impl,
-)
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 from vllm.v1.attention.backends.flash_attn import (
@@ -25,37 +22,6 @@ from vllm.v1.attention.backends.flash_attn import (
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from isoexec.ops.attention.paged_kv import split_paged_kv_cache
-from isoexec.ops.attention.spec import FA_VERSION, FLASH_IMPL, NUM_SPLITS
-
-try:
-    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-except Exception:  # pragma: no cover - enforce_eager path doesn't need it
-
-    def eager_break_during_capture(fn):
-        return fn
-
-
-logger = logging.getLogger(__name__)
-
-# Force the pinned single split so the varlen kernel is query-length-invariant (bitwise
-# decode==prefill); the flag only exists to let a diagnostic run observe the unpinned kernel.
-_FORCE_NUM_SPLITS_1 = os.environ.get("VARLEN_FORCE_NUM_SPLITS_1", "1") == "1"
-
-# Single-split FA3 matches the trainer's varlen attention bits at higher throughput.
-_USE_VLLM_FLASH_NS1 = os.environ.get("ISOEXEC_VARLEN_VLLM_FLASH", "1") == "1"
-try:
-    from vllm.vllm_flash_attn import (
-        flash_attn_varlen_func as _vllm_flash_attn_varlen_func,
-    )
-except Exception:  # pragma: no cover - torch fallback stays available
-    _vllm_flash_attn_varlen_func = None
-
-
-def _has_sm90() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    major, _ = torch.cuda.get_device_capability()
-    return major >= 9
 
 
 class PyTorchVarlenAttentionMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -85,14 +51,7 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.out_transform = None  # no epilogue
-        self.enable_gqa = self.num_heads > self.num_kv_heads
-        if _has_sm90():
-            if current_flash_attention_impl() != FLASH_IMPL:
-                activate_flash_attention_impl(FLASH_IMPL)
-        else:
-            logger.warning("FA3 not available (requires SM 9.0+), falling back to FA2.")
 
-    @eager_break_during_capture
     def forward(
         self,
         layer: torch.nn.Module,
@@ -106,126 +65,33 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
-        assert self.vllm_flash_attn_version is not None, "FlashAttention version not detected."
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("fused output quantization is not yet supported for FlashAttentionImpl")
 
-        if not getattr(PyTorchVarlenAttentionImpl, "_FWD_LOGGED", False):
-            PyTorchVarlenAttentionImpl._FWD_LOGGED = True
-            _vfa_live = (
-                _USE_VLLM_FLASH_NS1
-                and _vllm_flash_attn_varlen_func is not None
-                and current_flash_attention_impl() == FLASH_IMPL
-                and _FORCE_NUM_SPLITS_1
-            )
-            _kernel_name = (
-                "vllm.vllm_flash_attn.flash_attn_varlen_func[fa3]"
-                if _vfa_live
-                else "torch.nn.attention.varlen.varlen_attn_out"
-            )
-            _msg = (
-                "[isoexec-varlen] PyTorchVarlenAttentionImpl.forward IS EXECUTING "
-                f"({_kernel_name}, num_splits="
-                f"{NUM_SPLITS if _FORCE_NUM_SPLITS_1 else 'auto'})"
-            )
-            print(_msg, flush=True)
-
         # Re-read live per-layer metadata + kv_cache from forward context
         attn_metadata, _, kv_cache, _ = get_attention_context(layer.layer_name)
-
         if attn_metadata is None:
             return output.fill_(0)
-
-        attn_type = self.attn_type
-        num_actual_tokens = attn_metadata.num_actual_tokens
-
-        assert attn_type not in (
-            AttentionType.ENCODER_ONLY,
-            AttentionType.ENCODER,
-        ), "Encoder-only attention not supported yet."
-
-        key_cache, value_cache = split_paged_kv_cache(
-            kv_cache,
-            num_kv_heads=self.num_kv_heads,
-            head_size=self.head_size,
+        assert self.attn_type not in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER), (
+            "Encoder-only attention not supported yet."
         )
-
         assert not self.kv_cache_dtype.startswith("fp8"), "FP8 KV cache not supported."
         assert not attn_metadata.use_cascade, "Cascade not supported yet."
-
-        cu_seqlens_q = attn_metadata.query_start_loc
-        seqused_k = attn_metadata.seq_lens
-        max_seqlen_q = attn_metadata.max_query_len
-        max_seqlen_k = attn_metadata.max_seq_len
-        block_table = attn_metadata.block_table
-
         assert self.dcp_world_size == 1, "DCP not supported yet."
-
+        assert self.alibi_slopes is None, "Alibi slopes not supported yet."
         if not attn_metadata.causal:
             raise RuntimeError("Non-causal attention not supported yet.")
+        if self.sliding_window != (-1, -1):
+            raise RuntimeError("sliding-window attention is outside gqa_sm90's (-1, 0) causal pin")
 
-        if self.sliding_window == (-1, -1):
-            sliding_window_size = (-1, 0)
-        else:
-            sliding_window_size = self.sliding_window
+        key_cache, value_cache = split_paged_kv_cache(kv_cache, num_kv_heads=self.num_kv_heads,
+                                                      head_size=self.head_size)
+        from isoexec.ops._dispatch import backend_module
 
-        assert self.alibi_slopes is None, "Alibi slopes not supported yet."
-
-        if current_flash_attention_impl() == FLASH_IMPL:
-            cu_seqlens_k = None
-        else:
-            num_seqs = seqused_k.shape[0]
-            cu_seqlens_k = torch.zeros(num_seqs + 1, dtype=torch.int32, device=query.device)
-            cu_seqlens_k[1:] = torch.cumsum(seqused_k, dim=0)
-
-        extra_kwargs: dict[str, Any] = {}
-        fa_impl = current_flash_attention_impl()
-        # Also forced for FA2/None regardless of the flag: a NaN workaround.
-        force_ns1 = fa_impl in (None, "FA2") or _FORCE_NUM_SPLITS_1
-        if force_ns1:
-            extra_kwargs["num_splits"] = NUM_SPLITS
-
-        # Fast path, taken only under FA3 + forced ns1 -- the configuration the bitwise proof covers.
-        if _USE_VLLM_FLASH_NS1 and _vllm_flash_attn_varlen_func is not None and fa_impl == FLASH_IMPL and force_ns1:
-            return _vllm_flash_attn_varlen_func(
-                query[:num_actual_tokens],
-                key_cache,
-                value_cache,
-                max_seqlen_q,
-                cu_seqlens_q,
-                max_seqlen_k,
-                cu_seqlens_k,
-                seqused_k=seqused_k,
-                causal=True,
-                softmax_scale=self.scale,
-                window_size=list(sliding_window_size),
-                block_table=block_table,
-                out=output[:num_actual_tokens],
-                num_splits=NUM_SPLITS,
-                fa_version=FA_VERSION,
-            )
-
-        if self.enable_gqa:
-            extra_kwargs["enable_gqa"] = True
-
-        result = torch.nn.attention.varlen.varlen_attn_out(
-            output[:num_actual_tokens],
-            query[:num_actual_tokens],
-            key_cache,
-            value_cache,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            scale=self.scale,
-            window_size=sliding_window_size,
-            block_table=block_table,
-            seqused_k=seqused_k,
-            **extra_kwargs,
-        )
-        return result
-
-
-def register_varlen_custom_backend() -> bool:
-    """Report whether torch's varlen FlashAttention kernel exists; registration is an import side effect."""
-    return hasattr(torch.nn.attention.varlen, "varlen_attn_out")
+        n = attn_metadata.num_actual_tokens
+        backend_module("gqa", "integration").paged_core(
+            query[:n], key_cache, value_cache,
+            cu_seqlens_q=attn_metadata.query_start_loc, seqused_k=attn_metadata.seq_lens,
+            block_table=attn_metadata.block_table, max_seqlen_q=int(attn_metadata.max_query_len),
+            max_seqlen_k=int(attn_metadata.max_seq_len), scale=self.scale, out=output[:n])
+        return output

@@ -3,8 +3,6 @@ The recipes have different rounding schedules; resolve.core_mla_impl selects one
 
 from __future__ import annotations
 
-from isoexec.ops.attention.spec import FLASH_IMPL
-
 
 def _packed_lens(seq):
     """The per-sequence lengths of a packed batch, as host ints."""
@@ -13,15 +11,13 @@ def _packed_lens(seq):
 
 
 def mla_core_absorbed(q_nope, q_pe, c, k_pe, uk, uv, seq, scale):
-    """Trainer binding to the recovered FA3 absorbed forward/unabsorbed backward."""
-    from isoexec.ops.attention.mla_fa3 import flash_attn_paged
-    from torch.nn.attention import varlen, activate_flash_attention_impl
+    """Trainer binding to the FA3 absorbed forward/unabsorbed backward (both through gqa_sm90)."""
+    from isoexec.ops.attention.gqa_sm90.ops import flash_attn_paged, varlen_attention
     from isoexec.ops.attention.mla_absorbed import absorbed_mla
-    activate_flash_attention_impl(FLASH_IMPL)
     # Trainer pack metadata is currently GPU-resident. This correctness-first
     # path synchronizes once per call; engine adapters bind their paged core.
     return absorbed_mla(q_nope, q_pe, c, k_pe, uk, uv, seq_lens=_packed_lens(seq), scale=scale,
-                        flash_attn=flash_attn_paged, varlen_attn=varlen.varlen_attn)
+                        flash_attn=flash_attn_paged, varlen_attn=varlen_attention)
 
 
 def mla_core_segtree(seg_tokens: int, *, arch: str = "sm90"):

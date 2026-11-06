@@ -102,7 +102,7 @@ def _bind_attention_core(module: Attention, site: str, *, vllm_config: VllmConfi
         PagedAttentionBinding.run(layer, q, k, v, out=output)
         return output
 
-    module.slots.core = engine_resolution("attention.core.gqa", PagedAttentionBinding.impl_id,
+    module.slots.core = engine_resolution("attention.core.gqa", PagedAttentionBinding.impl_id(),
                                          core, provider="runtimes.vllm")
 
 

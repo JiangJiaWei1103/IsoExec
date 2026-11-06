@@ -10,13 +10,6 @@ DEBUG_PROOF_ROOT = f"https://github.com/zanderjiang/IsoExec/blob/{DEBUG_PROOF_RE
 TWIN_PROOFS: Dict[str, tuple] = {
     "mm.dense.segtree": ("isoexec/ops/mm/mm_sm100/tests/mm_sm100_battery_gpu.py",),
     "moe.expert_mlp.segment_tree_glu": ("isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",),
-    "attention.varlen_ns1": (
-        "isoexec/ops/attention/tests/varlen_paged_seam_biteq_gpu.py",
-        "isoexec/ops/attention/tests/varlen_vllm_flash_ns1_gpu.py",
-        "isoexec/ops/attention/tests/sgl_fa3_kvcache_seam_biteq_gpu.py",
-        DEBUG_PROOF_ROOT + "examples/validation/gate_vllm_attention.py",
-        DEBUG_PROOF_ROOT + "examples/validation/gate_sglang_attention.py",
-    ),
     "attention.gqa_sm90_ns1": (
         "isoexec/ops/attention/gqa_sm90/tests/test_seam_gpu.py",
         "isoexec/ops/attention/gqa_sm90/tests/test_ops_gpu.py",

@@ -26,8 +26,6 @@ KNOWN_WRONG_CHANNEL = frozenset(
         "ISOEXEC_MOE_PACKED_EXPERTS",
         "ISOEXEC_PIK_ONESHOT_MB",
         "ISOEXEC_PIK_P2P",
-        "ISOEXEC_VARLEN_OUT",
-        "ISOEXEC_VARLEN_PAGED",
     }
 )
 
@@ -51,7 +49,6 @@ KNOWN_UNREACHED_SINGLE_SIDED = frozenset(
         "ISOEXEC_MOE_PIK_OWNER_COMBINE",
         "ISOEXEC_MOE_ROUTER_O2",
         "ISOEXEC_MOE_SHARED_OWNER_FUSION",
-        "ISOEXEC_VARLEN_VLLM_FLASH",
     }
 )
 
@@ -281,6 +278,10 @@ def test_moe_deterministic_declaration_is_gone():
         "ISOEXEC_SELECTIVE_TE",
         "ISOEXEC_SPEC_PROVIDER",
         "ISOEXEC_VARLEN_ATTN",
+        "ISOEXEC_VARLEN_OUT",
+        "ISOEXEC_VARLEN_PAGED",
+        "ISOEXEC_VARLEN_VLLM_FLASH",
+        "VARLEN_FORCE_NUM_SPLITS_1",
     ),
 )
 def test_retired_bridge_flags_are_not_forwarded(name):

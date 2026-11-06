@@ -125,6 +125,20 @@ FLAGS: List[Flag] = [
         "MLA compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
     ),
     Flag(
+        "ISOEXEC_GQA_SM90_CUTLASS", "", ("both",),
+        "CUTLASS checkout used to build the vendored FA3 kernels (default: the one make setup installs)",
+        FUNCTION, (TRAIN, ENGINE),
+        notes="Compared conservatively: selecting another header tree can change generated numerical code.",
+    ),
+    Flag(
+        "ISOEXEC_GQA_SM90_BUILD_DIR", "", ("both",),
+        "external gqa_sm90 (vendored FA3) extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+    ),
+    Flag(
+        "ISOEXEC_GQA_SM90_BUILD_VERBOSE", "0", ("both",),
+        "gqa_sm90 compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
+    Flag(
         "ISOEXEC_MLA_SM90_PARTIAL_BYTES", "1073741824", ("both",),
         "maximum MLA partial-tree scratch bytes", DEPLOYMENT, (TRAIN, ENGINE),
         notes="Bounds published canonical-tree nodes; changes scheduling, not the tree or its merge order.",
@@ -212,27 +226,6 @@ FLAGS: List[Flag] = [
         notes="also hard-set to 1 in ISOEXEC_VLLM_ENV (in-process, pre-init)",
     ),
     Flag(
-        "VARLEN_FORCE_NUM_SPLITS_1",
-        "1",
-        ("trainer",),
-        "varlen attention num_splits=1 -- the core IsoExec pin, ON, and LOAD-BEARING",
-        FUNCTION,
-        (TRAIN,),
-        notes="num_splits=1 is what makes the varlen kernel query-length invariant, i.e. bitwise decode==prefill at "
-        "every length; with splits>1 the trainer forward stops matching the rollout. Trainer-side only -- the "
-        "engine reaches num_splits=1 through the VLLM_BATCH_INVARIANT-gated flash_attn patch instead.",
-    ),
-    Flag(
-        "ISOEXEC_VARLEN_VLLM_FLASH",
-        "1",
-        ("engine",),
-        "engine attention fast path: vLLM flash_attn_varlen_func(ns1, fa3) instead of torch varlen",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="Bitwise-interchangeable with the torch kernel, so a pure perf knob; 0 falls back to torch "
-        "varlen_attn_out.",
-    ),
-    Flag(
         "ISOEXEC_MM_TILES_DECODE_BUCKET",
         "0",
         ("both",),
@@ -288,15 +281,6 @@ FLAGS: List[Flag] = [
         "bitwise-neutral by construction; a failed post-install verification de-registers and leaves vLLM "
         "unscoped bmm in place.",
     ),
-    Flag(
-        "ISOEXEC_VARLEN_OUT",
-        "0",
-        ("both",),
-        "trainer core_attn matches engine paged varlen_attn_out",
-        FUNCTION,
-        (TRAIN,),
-    ),
-    Flag("ISOEXEC_VARLEN_PAGED", "0", ("both",), "paged varlen attention selection", FUNCTION, (TRAIN,)),
     # GDN.
     Flag("ISOEXEC_GDN", "0", ("both",), "install fla shim (trainer) + GDN engine patch", FUNCTION, (TRAIN,)),
     Flag(
@@ -1186,6 +1170,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_GDN_PIN_CONFIGS",
     "ISOEXEC_GDN_SEQ_META_CACHE",
     "ISOEXEC_GDN_SLOT_MAP_SIZE",
+    "ISOEXEC_GQA_SM90_CUTLASS",
     "ISOEXEC_MLA_SM90_CUDA_HOME",
     "ISOEXEC_MLA_SM90_CUTLASS",
     "ISOEXEC_MLA_SM90_PROFILE",
@@ -1231,18 +1216,16 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_SELFCHECK",
     "ISOEXEC_SAMPLER_TEMP_SKIP",
     "ISOEXEC_TRAINER_SP",
-    "ISOEXEC_VARLEN_OUT",
-    "ISOEXEC_VARLEN_PAGED",
-    "ISOEXEC_VARLEN_VLLM_FLASH",
     "PIK_AUTOTUNE_M_BUCKET_FLOOR",
     "USE_DEFAULT_FLA_NORM",
-    "VARLEN_FORCE_NUM_SPLITS_1",
     "VLLM_BATCH_INVARIANT",
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "TORCH_EXTENSIONS_DIR": "a filesystem cache root; compiler inputs are classified separately",
     "XDG_CACHE_HOME": "a user filesystem cache root; selects no numerical recipe",
+    "ISOEXEC_GQA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
+    "ISOEXEC_GQA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
     "ISOEXEC_MLA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",

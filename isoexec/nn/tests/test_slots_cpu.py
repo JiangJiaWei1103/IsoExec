@@ -141,7 +141,7 @@ def test_an_engine_leaves_the_core_unbound_for_attach_core():
     # injection point writes through, rather than a copy inside each ``attach_core``.
     with pytest.raises(SlotError, match="takes 'attention.core.gqa'"):
         attn.attach_core(BoundOp("gdn.core", "cpr", 1, "runtimes.vllm", {}, len))
-    paged = BoundOp("attention.core.gqa", "torch_varlen_fa3_ns1_paged", 1, "runtimes.vllm", {"num_pages": 4}, len)
+    paged = BoundOp("attention.core.gqa", "sm90_fa3_paged_ns1", 1, "runtimes.vllm", {"num_pages": 4}, len)
     attn.attach_core(paged)
     assert attn.slots.resolved()["core"] is paged
     with pytest.raises(PlacementError, match="already filled"):

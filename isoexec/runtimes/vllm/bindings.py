@@ -8,22 +8,34 @@ from isoexec.ops.attention.paged_kv import split_paged_kv_cache
 from isoexec.runtimes.engine_ops import BindingError
 
 
-class PagedAttentionBinding:
-    """The engine's ``attention.core.gqa`` implementation over a native vLLM ``Attention`` layer."""
+def _gqa_integration():
+    """The arch-selected GQA package's integration (gqa_sm90 on SM90); refuses an arch without one."""
+    from isoexec.ops._dispatch import backend_module
 
-    impl_id = "torch_varlen_fa3_ns1_paged"
+    return backend_module("gqa", "integration")  # not the facade: no reference fallback on an engine
+
+
+class PagedAttentionBinding:
+    """The engine's ``attention.core.gqa`` implementation over a native vLLM ``Attention`` layer.
+
+    The kernel is the arch-selected GQA package's paged core (``ops/attention/gqa_sm90``: FA3,
+    ``num_splits=1``), the same kernels the trainer's packed core runs.
+    """
+
     #: Report material only: the impl declares no inputs, so none of this enters the digest.
     pins = {
-        "kernel": "torch.nn.attention.varlen.varlen_attn_out",
+        "kernel": "ops.attention.gqa_sm90.paged_fwd",
         "backend": "CUSTOM",
         "window": "(-1, 0)",
     }
 
     @staticmethod
+    def impl_id() -> str:
+        return _gqa_integration().PAGED_IMPL
+
+    @staticmethod
     def run(attn, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, out: torch.Tensor) -> None:
         """Write attention outputs using the native layer's current paged KV cache."""
-        import torch.nn.attention.varlen as tv
-        from torch.nn.attention import current_flash_attention_impl
         from vllm.model_executor.layers.attention.attention import (
             _encode_layer_name,
             get_attention_context,
@@ -50,8 +62,6 @@ class PagedAttentionBinding:
         if md is None:  # vLLM's metadata-less dummy run: shapes only
             output.zero_()
             return
-        if current_flash_attention_impl() != "FA3":
-            raise BindingError(f"torch flash impl is {current_flash_attention_impl()!r}; the pin is FA3")
         if not getattr(md, "causal", True) or getattr(md, "use_cascade", False):
             raise BindingError("non-causal / cascade attention is outside this binding")
         if str(getattr(attn, "kv_cache_dtype", "auto")).startswith("fp8"):
@@ -62,21 +72,17 @@ class PagedAttentionBinding:
             num_kv_heads=attn.num_kv_heads,
             head_size=attn.head_size,
         )
-        tv.varlen_attn_out(
-            output[:n],
+        _gqa_integration().paged_core(
             query[:n],
             key_cache,
             value_cache,
-            md.query_start_loc,
-            None,
-            int(md.max_query_len),
-            int(md.max_seq_len),
-            scale=float(attn.impl.scale),
-            window_size=(-1, 0),
-            enable_gqa=attn.num_heads > attn.num_kv_heads,
+            cu_seqlens_q=md.query_start_loc,
             seqused_k=md.seq_lens,
             block_table=md.block_table,
-            num_splits=1,
+            max_seqlen_q=int(md.max_query_len),
+            max_seqlen_k=int(md.max_seq_len),
+            scale=float(attn.impl.scale),
+            out=output[:n],
         )
         if n < T:
             output[n:].zero_()

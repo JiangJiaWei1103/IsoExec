@@ -11,9 +11,8 @@ import operator
 
 import torch
 
-# The absorbed forward is the same FA3 single-split kernel the GQA core runs, so it reads the
-# same constants rather than restating them.
-from isoexec.ops.attention.spec import FA_VERSION, NUM_SPLITS
+# The absorbed forward is the same FA3 single-split kernel the GQA core runs (gqa_sm90).
+from isoexec.ops.attention.spec import NUM_SPLITS
 
 
 def split_kv_up_weight(weight, *, num_heads: int, qk_nope_dim: int, v_head_dim: int, kv_lora_rank: int):
@@ -121,7 +120,6 @@ this is FA3's causal convention for decode and chunked prefill.
         causal=True,
         window_size=[-1, 0],
         num_splits=NUM_SPLITS,
-        fa_version=FA_VERSION,
     )
 
 
@@ -134,9 +132,7 @@ def _unabsorbed(q_nope, q_pe, c_kv, k_pe, w_uk, w_uv, cu, max_seq, scale, varlen
     values = torch.ops.aten.bmm(latent, w_uv.transpose(1, 2)).transpose(0, 1).contiguous()
     queries = torch.cat((q_nope, q_pe), dim=-1).contiguous()
     keys = torch.cat((k_nope, k_pe.unsqueeze(1).expand(-1, heads, -1)), dim=-1).contiguous()
-    result = varlen_attn(queries, keys, values, cu, cu, max_seq, max_seq,
-                         scale=scale, num_splits=NUM_SPLITS, window_size=(-1, 0))
-    return result[0] if isinstance(result, tuple) else result
+    return varlen_attn(queries, keys, values, cu, cu, max_seq, max_seq, scale)
 
 
 class _AbsorbedMLA(torch.autograd.Function):
@@ -166,8 +162,8 @@ def absorbed_mla(q_nope, q_pe, c_kv, k_pe, w_uk, w_uv, *, seq_lens: Sequence[int
                  scale: float, flash_attn: Callable, varlen_attn: Callable, page: int = 64):
     """Packed trainer forward with the original unabsorbed-gradient contract.
 
-``flash_attn`` must be the pinned vLLM FA3-compatible entry point; ``varlen_attn``
-is the gradient-capable torch varlen binding. Neither provider is auto-discovered
+``flash_attn`` is the pinned FA3 paged entry point (gqa_sm90.flash_attn_paged);
+``varlen_attn`` is the gradient-capable varlen binding (gqa_sm90.varlen_attention). Neither provider is auto-discovered
 or silently substituted. Runtime admission must qualify both supplied bindings.
 """
     if q_nope.ndim != 3:

@@ -10,12 +10,15 @@ from isoexec.ops import _dispatch
 SM90_PACKAGES = {
     "conv": "gdn.conv_sm90",
     "gdn": "gdn.gdn_cpr_sm90",
+    "gqa": "attention.gqa_sm90",
     "logprobs": "logprobs.logprobs_sm90",
     "moe": "moe.moe_sm90",
     "norms": "norms.norms_sm90",
     "rope": "attention.rope_sm90",
 }
 SM100_PACKAGES = {name: package.replace("sm90", "sm100") for name, package in SM90_PACKAGES.items()}
+#: Seams with no SM100 package yet: the SM100 row is ``None`` and resolution refuses there.
+SM100_PACKAGES["gqa"] = None
 
 
 def test_every_seam_has_a_cpu_row_and_both_proven_packages():
@@ -44,7 +47,7 @@ def test_sm90_selects_every_package(monkeypatch):
 
 def test_sm100_selects_every_package(monkeypatch):
     monkeypatch.setattr(_dispatch, "ARCH", "sm100")
-    assert _dispatch.resolved() == SM100_PACKAGES
+    assert _dispatch.resolved() == {name: package or "legacy" for name, package in SM100_PACKAGES.items()}
 
 
 def test_no_accelerator_selects_the_reference_impls(monkeypatch):

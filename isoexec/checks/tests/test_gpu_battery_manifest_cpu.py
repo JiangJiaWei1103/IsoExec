@@ -40,25 +40,6 @@ BATTERIES: tuple[Battery, ...] = (
         "SM100 fixed-segment GEMM accuracy and bitwise invariance across execution plans and batch composition.",
     ),
     Battery(
-        "isoexec/ops/attention/tests/varlen_paged_seam_biteq_gpu.py",
-        "THE SEAM: the trainer's attention.core.gqa:varlen_custom is bitwise-equal to the engines' "
-        "torch_varlen_fa3_ns1_paged over a paged KV cache. Every rollout bit-equality claim rests "
-        "on this one.",
-        argv=("--negative-controls",),
-        timeout_s=1800,
-    ),
-    Battery(
-        "isoexec/ops/attention/tests/varlen_vllm_flash_ns1_gpu.py",
-        "attention.core.gqa:vllm_flash_ns1 == varlen_custom at num_splits=1/FA3 (the same twin "
-        "class, a member no binder currently resolves).",
-    ),
-    Battery(
-        "isoexec/ops/attention/tests/sgl_fa3_kvcache_seam_biteq_gpu.py",
-        "the twin class's fourth member: sgl-kernel's FA3 vs varlen_custom, reproducing the "
-        "archived SGLang gate's head_dim-64 divergence past 128 keys as its own calibration.",
-        timeout_s=1800,
-    ),
-    Battery(
         "isoexec/ops/attention/tests/attention_gate_biteq_gpu.py",
         "attention.gate:compiled_sigmoid_gate_fp32 is bitwise-equal to the megatron method it "
         "vendors, on both models' real per-rank widths.",
@@ -151,6 +132,10 @@ BATTERIES: tuple[Battery, ...] = (
 )
 
 NOT_RUN_HERE: dict[str, str] = {
+    "isoexec/ops/attention/gqa_sm90/tests/compare_pip_fa3_gpu.py": (
+        "one-time qualification against the pip-built flash_attn_3 wheel gqa_sm90 replaced; setup no "
+        "longer installs that wheel"
+    ),
     "isoexec/ops/moe/moe_sm90/tests/owner_graph_tp8_gpu.py": (
         "8-rank NCCL owner-combine graph and saved-reference check; needs torchrun"
     ),
