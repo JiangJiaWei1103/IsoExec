@@ -46,6 +46,11 @@ class IsoExecConfig:
     trainer_capture_max_tokens: int = 0
     """Resolved upper bound on padded packed trainer tokens; trainer model capture requires a positive bound."""
 
+    model_revision: str | None = None
+    """Revision SkyRL loads the tokenizer at (``skyrl/train/entrypoints/main_base.py`` reads it).
+    Always ``None``: the tokenizer comes from ``tokenizer_path``, the snapshot already resolved to the
+    same commit as the weights, so a second revision could only disagree with it."""
+
     tokenizer_path: str | None = None
     """Configuration/tokenizer directory when weights select a local file."""
 
