@@ -6,7 +6,7 @@ from isoexec.core.bindings import BoundOp
 from isoexec.compiler.capture.capture import capture
 from isoexec.compiler.partition import define_stage
 from isoexec.compiler.text import text_inputs
-from isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu import SOURCE, checkpoint_state, configuration
+from isoexec.models.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu import SOURCE, checkpoint_state, configuration
 from isoexec.nn import _seams
 from isoexec.nn.attention import Attention
 from isoexec.runtimes.vllm.model import VllmModel

@@ -12,15 +12,15 @@ from transformers.models.qwen2_moe.modeling_qwen2_moe import Qwen2MoeForCausalLM
 from isoexec.compiler.realization.storage import allocate_tensors
 from isoexec.compiler.realization.weights import load_weights
 from isoexec.compiler.source import ModelSource
-from isoexec.models.v2.qwen2_moe.model import (
+from isoexec.models.qwen2_moe.model import (
     Qwen2MoeDecoderLayer as Block,
 )
-from isoexec.models.v2.qwen2_moe.model import (
+from isoexec.models.qwen2_moe.model import (
     Qwen2MoeForCausalLM as Model,
 )
 from isoexec.nn.inspect import inventory
 
-SOURCE = ModelSource("isoexec.models.v2.qwen2_moe")
+SOURCE = ModelSource("isoexec.models.qwen2_moe")
 
 
 def configuration(*, tiny=True):

@@ -223,7 +223,7 @@ def source_config(isoexec_model: object, trainer: Any, checkpoint: str) -> tuple
     if selected is None:
         raise ValueError(
             "enable_isoexec=true requires isoexec_model.source: SkyRL builds only the native runtime models, "
-            "for example isoexec_model.source={'api_version': 2, 'package': 'isoexec.models.v2.qwen3_5'}"
+            "for example isoexec_model.source={'api_version': 2, 'package': 'isoexec.models.qwen3_5'}"
         )
     source = ModelSource.from_dict(selected.get("source"))
     path = Path(checkpoint).expanduser()

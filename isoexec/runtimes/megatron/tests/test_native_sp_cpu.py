@@ -25,7 +25,7 @@ def _stage(assignments=((0, 2),), pp_rank=0):
     from isoexec.compiler.capture.capture import capture
     from isoexec.compiler.partition import define_stage
     from isoexec.compiler.text import text_inputs
-    from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration
+    from isoexec.models.qwen3_5.model import Qwen3_5ForConditionalGeneration
 
     config = qwen_config(tied=False)
     config.text_config.layer_types = ["full_attention", "full_attention"]

@@ -54,7 +54,7 @@ def test_driver_resolves_bound_and_refuses_checkpoint_without_metadata_capture(m
     monkeypatch.setattr("isoexec.integrations.skyrl.config.prepare_checkpoints", lambda _trainer: None)
     monkeypatch.setattr("isoexec.integrations.skyrl.aux_batch.install_padding_tracking", lambda: None)
     monkeypatch.setattr("isoexec.integrations.skyrl.aux_worker.install_policy_worker", lambda: None)
-    source = ModelSource("isoexec.models.v2.qwen2_moe")
+    source = ModelSource("isoexec.models.qwen2_moe")
     monkeypatch.setattr("isoexec.integrations.skyrl.config.source_config", lambda *_args: (source, {}))
     result = resolve(cfg)
     assert result is not None and result.trainer_capture_max_tokens == 1536

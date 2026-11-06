@@ -89,7 +89,7 @@ optional author annotation.
 | `isoexec.models.<family>` | Existing V1 implementations and metadata; old imports remain valid |
 | `isoexec.models.v1.<family>` | Explicit V1 construction exports referencing those same classes and importers |
 | `isoexec.models.v1.registry` | V1 checkpoint routing, construction and publishing metadata |
-| `isoexec.models.v2.<model>` | Built-in architecture packages and checkpoint configurations |
+| `isoexec.models.<model>` | Built-in architecture packages and checkpoint configurations |
 | `isoexec.compiler` | Shared V2 source/preparation machinery, without model-family rules |
 
 Phase 1 separates the versioned entry points without relocating the old V1
@@ -135,10 +135,10 @@ load tensors. `prepare_model()` validates the mapping against the whole inventor
 import json
 from pathlib import Path
 
-from isoexec.models.v2 import ModelSource
+from isoexec.models import ModelSource
 
 checkpoint = Path("/models/private-qwen")
-source = ModelSource("isoexec.models.v2.qwen3_5")
+source = ModelSource("isoexec.models.qwen3_5")
 raw_config = json.loads((checkpoint / "config.json").read_text())
 model = source.build_meta(raw_config)
 ```
@@ -182,10 +182,10 @@ remain on meta. Import errors inside author code retain their original cause.
 
 ```python
 import json
-from isoexec.models.v2 import ModelSource
+from isoexec.models import ModelSource
 
 # Sender: only data crosses the worker boundary.
-source = ModelSource("isoexec.models.v2.qwen3_5")
+source = ModelSource("isoexec.models.qwen3_5")
 message = json.dumps({
     "source": source.to_dict(),
     "raw_config": raw_config,
@@ -302,7 +302,7 @@ remains owned by that Component's runtime contract.
 ### Capture API
 
 ```python
-from isoexec.models.v2 import ModelSource
+from isoexec.models import ModelSource
 from isoexec.compiler.capture.capture import capture
 
 model = ModelSource("my_models.decoder").build_meta(raw_config)
@@ -1375,7 +1375,7 @@ groups remain owned by IsoExec and the selected framework adapters.
 
 Implementation: [weights.py](weights.py),
 [general operations](../weights/operations.py),
-[Qwen3.5](../models/v2/qwen3_5/weight.py),
+[Qwen3.5](../models/qwen3_5/weight.py),
 [Transformers 5.20.2](https://github.com/huggingface/transformers/blob/v5.20.2/src/transformers/core_model_loading.py).
 
 
@@ -1399,7 +1399,7 @@ An explicit `ModelSource` selects V2 before the V1 configuration loader:
 
 ```python
 import isoexec
-from isoexec.models.v2 import ModelSource
+from isoexec.models import ModelSource
 
 source = ModelSource("my_models.demo")
 model = isoexec.build(
@@ -2147,7 +2147,7 @@ enable_isoexec: true
 isoexec_model:
   source:
     api_version: 2
-    package: isoexec.models.v2.qwen3_5
+    package: isoexec.models.qwen3_5
   revision: null  # Optional Hub commit, tag or branch; resolved once in the driver.
   raw_config: {}  # Recursively merged HF JSON overrides.
   trainer_placement:
@@ -2165,13 +2165,13 @@ trainer:
       path: Qwen/Qwen3.5-0.8B
 ```
 
-The dense source is `isoexec.models.v2.qwen3_5`. Both sizes use
+The dense source is `isoexec.models.qwen3_5`. Both sizes use
 `Qwen3_5ForConditionalGeneration`, with separate configurations in
 their selected Hugging Face checkpoint configs. The 9B model has
 32 decoder layers and an untied head; 0.8B has 24 layers and a tied head.
 Both execute the text decoder with vision and MTP excluded.
 
-`isoexec.models.v2.qwen2_moe` defines `Qwen2MoeForCausalLM`, matching
+`isoexec.models.qwen2_moe` defines `Qwen2MoeForCausalLM`, matching
 its HF architecture and vLLM module names. Qwen1.5-MoE keeps its configuration
 in the selected Qwen1.5-MoE checkpoint config. It retains per-layer router outputs for the existing
 auxiliary-loss integration. All built-in models use HF configuration objects,

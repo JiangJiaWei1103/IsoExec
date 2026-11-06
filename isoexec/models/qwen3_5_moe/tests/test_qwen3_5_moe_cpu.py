@@ -14,7 +14,7 @@ from isoexec.compiler.text import text_inputs
 from isoexec.nn import GDN, MoE
 from isoexec.runtimes.parallel import trivial_placement
 
-SOURCE = ModelSource("isoexec.models.v2.qwen3_5_moe")
+SOURCE = ModelSource("isoexec.models.qwen3_5_moe")
 
 
 def configuration(tiny=True):
@@ -67,7 +67,7 @@ def test_unsupported_geometry_refused(key, value):
 def test_moe_forward_matches_independent_transformers_block():
     from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
 
-    from isoexec.models.v2.qwen3_5_moe.model import Qwen3_5MoeForConditionalGeneration
+    from isoexec.models.qwen3_5_moe.model import Qwen3_5MoeForConditionalGeneration
     from isoexec.ops.table import OpTable
     from isoexec.schema import make_sequence_context
 
@@ -161,7 +161,7 @@ def test_native_runtime_loader_handles_fused_experts_and_remote_ownership(tp_siz
         assert load_weights(target, [(fused_key, torch.ones(1))], source=SOURCE, hf_config=config,
                             remote=fully_remote) == set()
         # Conversion must still produce all declared outputs, including remote outputs.
-        from isoexec.models.v2.qwen3_5_moe.weight import _ExpertProjection
+        from isoexec.models.qwen3_5_moe.weight import _ExpertProjection
         convert = _ExpertProjection.convert
 
         def incomplete(self, *args, **kwargs):

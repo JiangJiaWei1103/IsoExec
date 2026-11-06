@@ -383,7 +383,7 @@ def _pp_rank_sync(rank, rendezvous):
                                    pipeline_model_parallel_size=2, pipeline_dtype=torch.bfloat16,
                                    params_dtype=torch.bfloat16, bf16=True)
         model = native.MegatronModel(definition,
-                                     source=ModelSource("isoexec.models.v2.qwen2_moe"), hf_config=PretrainedConfig(), config=config, pg_collection=group)
+                                     source=ModelSource("isoexec.models.qwen2_moe"), hf_config=PretrainedConfig(), config=config, pg_collection=group)
         with torch.no_grad():
             for parameter in model.parameters():
                 parameter.fill_(rank + 1)
@@ -450,7 +450,7 @@ def _ep_rank_sync(rank, rendezvous):
                                    moe_router_topk=2, expert_model_parallel_size=2, add_bias_linear=False,
                                    bf16=True, params_dtype=torch.bfloat16, pipeline_dtype=torch.bfloat16)
         model = native.MegatronModel(StageDefinition(fx.GraphModule(root, graph), None),
-                                     source=ModelSource("isoexec.models.v2.qwen2_moe"), hf_config=PretrainedConfig(),
+                                     source=ModelSource("isoexec.models.qwen2_moe"), hf_config=PretrainedConfig(),
                                      config=config, pg_collection=group)
         held = model.graph_module.moe.held_experts()
         assert [int(name) for name in model.graph_module.moe.experts._modules] == [2 * rank, 2 * rank + 1]

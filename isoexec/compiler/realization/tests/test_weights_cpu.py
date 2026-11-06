@@ -14,9 +14,9 @@ from isoexec.compiler.capture.capture import capture
 from isoexec.compiler.partition import define_stage
 from isoexec.compiler.source import ModelSource
 from isoexec.compiler.text import text_inputs
-from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration
+from isoexec.models.qwen3_5.model import Qwen3_5ForConditionalGeneration
 
-SOURCE = ModelSource("isoexec.models.v2.qwen3_5")
+SOURCE = ModelSource("isoexec.models.qwen3_5")
 
 
 def qwen_config(*, tied: bool = True) -> Qwen3_5Config:

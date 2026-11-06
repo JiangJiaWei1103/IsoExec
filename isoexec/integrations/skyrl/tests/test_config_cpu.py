@@ -8,7 +8,7 @@ from isoexec.checks import Refusal
 from isoexec.integrations.skyrl.audit import require_comparison, check_difference
 from isoexec.integrations.skyrl.config import resolve
 
-SOURCE = {"api_version": 2, "package": "isoexec.models.v2.qwen3_5"}
+SOURCE = {"api_version": 2, "package": "isoexec.models.qwen3_5"}
 
 
 @pytest.fixture(autouse=True)

@@ -1,6 +1,6 @@
 # Qwen3.5 MoE text
 
-Use `isoexec.models.v2.qwen3_5_moe` as the existing IsoExec model source package,
+Use `isoexec.models.qwen3_5_moe` as the existing IsoExec model source package,
 with `Qwen/Qwen3.5-35B-A3B-Base` or a local checkpoint directory. The HF
 `architectures` entry selects `Qwen3_5MoeForConditionalGeneration`.
 

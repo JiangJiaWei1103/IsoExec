@@ -9,12 +9,12 @@ import torch
 from transformers import Qwen3_5Config
 from transformers.core_model_loading import Split, WeightConverter, WeightRenaming
 
-from isoexec.models.v2.qwen3_5.weight import checkpoint_conversion_mapping
+from isoexec.models.qwen3_5.weight import checkpoint_conversion_mapping
 from isoexec.weights import AddScalar, Deinterleave
 
 
 def _config() -> Qwen3_5Config:
-    path = Path(__file__).parents[2] / "models/v2/qwen3_5/tests/fixtures/qwen3_5_9b.json"
+    path = Path(__file__).parents[2] / "models/qwen3_5/tests/fixtures/qwen3_5_9b.json"
     raw = json.loads(path.read_text())
     raw.pop("model_type")
     return Qwen3_5Config(**raw)

@@ -153,12 +153,12 @@ def test_pp2_provider_loads_local_layers_and_shared_hf_aliases(framework, worker
 
 @pytest.fixture(params=["original", "renamed_without_config"])
 def worker(tmp_path, framework, monkeypatch, request):
-    source = ModelSource("isoexec.models.v2.qwen3_5")
+    source = ModelSource("isoexec.models.qwen3_5")
     if request.param != "original":
         package = tmp_path / ("custom_weight_author" if request.param == "custom_weights" else "another_author")
         package.mkdir()
         (package / "model.py").write_text(
-            "from isoexec.models.v2.qwen3_5.model import Qwen3_5ForConditionalGeneration as Base\n"
+            "from isoexec.models.qwen3_5.model import Qwen3_5ForConditionalGeneration as Base\n"
             "class Qwen3_5ForConditionalGeneration(Base):\n"
             "    def __init__(self, config):\n"
             "        super().__init__(config)\n"
@@ -167,13 +167,13 @@ def worker(tmp_path, framework, monkeypatch, request):
         if request.param == "custom_weights":
             (package / "weight.py").write_text(
                 "from transformers.core_model_loading import WeightRenaming\n"
-                "from isoexec.models.v2.qwen3_5.weight import checkpoint_conversion_mapping as base_mapping\n"
+                "from isoexec.models.qwen3_5.weight import checkpoint_conversion_mapping as base_mapping\n"
                 "def checkpoint_conversion_mapping(config):\n"
                 "    return [WeightRenaming(r'^custom\\.', ''), *base_mapping(config)]\n"
             )
         else:
             (package / "weight.py").write_text(
-                "from isoexec.models.v2.qwen3_5.weight import checkpoint_conversion_mapping\n"
+                "from isoexec.models.qwen3_5.weight import checkpoint_conversion_mapping\n"
             )
         monkeypatch.syspath_prepend(str(tmp_path))
         source = ModelSource(package.name)

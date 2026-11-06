@@ -37,8 +37,8 @@ Define `checkpoint_conversion_mapping(config)` using Hugging Face
 
 Return an empty list when checkpoint names and tensors already match the model.
 
-See complete implementations in [Qwen3.5](../isoexec/models/v2/qwen3_5/) and
-[Qwen2 MoE](../isoexec/models/v2/qwen2_moe/).
+See complete implementations in [Qwen3.5](../isoexec/models/qwen3_5/) and
+[Qwen2 MoE](../isoexec/models/qwen2_moe/).
 
 ### Use in SkyRL
 

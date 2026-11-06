@@ -23,7 +23,7 @@ pytestmark = pytest.mark.parametrize("qwen_stage", ["engine"], indirect=True)
 @pytest.fixture
 def model(qwen_stage, hf_config, vllm_config):
     return VllmModel(qwen_stage,
-                     source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=hf_config,
+                     source=ModelSource("isoexec.models.qwen3_5"), hf_config=hf_config,
                      vllm_config=vllm_config)
 
 

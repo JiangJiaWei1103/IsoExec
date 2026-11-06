@@ -188,7 +188,7 @@ def test_qwen_hf_conversion_precedes_rank_selection(qwen_stage, rank):
     before = {name: value.clone() for name, value in weights.items()}
 
     loaded = load_weights(target, weights.items(),
-                          source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=test_weights_cpu.qwen_config(), tp_size=2, tp_rank=rank,
+                          source=ModelSource("isoexec.models.qwen3_5"), hf_config=test_weights_cpu.qwen_config(), tp_size=2, tp_rank=rank,
                           side="trainer")
 
     q_rows, gate_rows = (([0, 1, 2, 3, 8, 9, 10, 11], [4, 5, 6, 7, 12, 13, 14, 15]) if rank == 0 else
@@ -237,7 +237,7 @@ def test_strided_segmented_row_and_replicated_entries(monkeypatch, axis, rank, i
     before = incoming.clone()
 
     load_weights(model, [("hf.weight", incoming)],
-                 source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=PretrainedConfig(), tp_size=2, tp_rank=rank,
+                 source=ModelSource("isoexec.models.qwen3_5"), hf_config=PretrainedConfig(), tp_size=2, tp_rank=rank,
                  side="trainer")
 
     expected = incoming[:, indices] if axis.kind == "row" else incoming[indices]
@@ -246,7 +246,7 @@ def test_strided_segmented_row_and_replicated_entries(monkeypatch, axis, rank, i
     if axis.kind != "replicated":
         with pytest.raises(ValueError, match="global shape"):
             load_weights(model, [("hf.weight", torch.zeros_like(weight))],
-                         source=ModelSource("isoexec.models.v2.qwen3_5"), hf_config=PretrainedConfig(),
+                         source=ModelSource("isoexec.models.qwen3_5"), hf_config=PretrainedConfig(),
                          tp_size=2, tp_rank=rank, side="trainer")
         assert torch.equal(weight, expected.bfloat16())
 

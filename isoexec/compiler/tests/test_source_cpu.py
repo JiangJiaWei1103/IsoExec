@@ -50,7 +50,7 @@ import json
 import sys
 from isoexec.compiler.source import ModelSource
 from isoexec.models import ModelSource as RootSource, build_component_model
-from isoexec.models.v2 import ModelSource as CatalogSource
+from isoexec.models import ModelSource as CatalogSource
 
 data = json.load(sys.stdin)
 source = ModelSource.from_dict(data['source'])

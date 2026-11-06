@@ -11,7 +11,7 @@ import torch
 from isoexec.integrations.skyrl.aux_loss import bind, microbatch_aux_loss
 from isoexec.integrations.skyrl.tests.test_optimizer_update_cpu import framework  # noqa: F401
 from isoexec.compiler.source import ModelSource
-from isoexec.models.v2.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu import checkpoint_state, configuration
+from isoexec.models.qwen2_moe.tests.test_qwen1_5_moe_a2_7b_cpu import checkpoint_state, configuration
 from isoexec.ops.table import OpTable
 from isoexec.schema import Axis
 
@@ -19,7 +19,7 @@ pytestmark = pytest.mark.parametrize("framework", [
     "skyrl.backends.skyrl_train.workers.megatron.megatron_model_wrapper"
 ], indirect=True)
 
-SOURCE = ModelSource("isoexec.models.v2.qwen2_moe")
+SOURCE = ModelSource("isoexec.models.qwen2_moe")
 
 
 def _settings(coefficient=0.001, mode="aux_loss"):

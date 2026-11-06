@@ -50,7 +50,7 @@ def test_real_skyrl_cli_accepts_source_and_separate_placement_policy():
     SkyRLTrainConfig = pytest.importorskip("skyrl.train.config").SkyRLTrainConfig
     cfg = SkyRLTrainConfig.from_cli_overrides([
         "isoexec_model.source.api_version=2",
-        "isoexec_model.source.package=isoexec.models.v2.qwen3_5",
+        "isoexec_model.source.package=isoexec.models.qwen3_5",
         "isoexec_model.trainer_placement.leaves=16",
         "isoexec_model.inference_placement.leaves=8",
         "trainer.policy.megatron_config.pipeline_model_parallel_size=2",

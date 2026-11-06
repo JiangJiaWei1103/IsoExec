@@ -30,7 +30,7 @@ def overrides(model: Path, data: Path, run_dir: Path) -> dict:
     return {
         'data.train_data': [str(data / 'train.parquet')], 'data.val_data': [str(data / 'validation.parquet')],
         'enable_isoexec': True,
-        'isoexec_model': {'source': {'api_version': 2, 'package': 'isoexec.models.v2.qwen3_5'}},
+        'isoexec_model': {'source': {'api_version': 2, 'package': 'isoexec.models.qwen3_5'}},
         'trainer.strategy': 'megatron', 'trainer.bf16': True,
         'trainer.policy.model.path': str(model), 'trainer.ref.model.path': str(model),
         'trainer.policy.language_model_only': True, 'trainer.ref.language_model_only': True,

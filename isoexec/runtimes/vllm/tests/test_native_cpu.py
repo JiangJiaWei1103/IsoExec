@@ -23,7 +23,7 @@ vllm_config = test_definition_cpu.vllm_config
 
 @pytest.fixture
 def model_source():
-    return ModelSource("isoexec.models.v2.qwen3_5")
+    return ModelSource("isoexec.models.qwen3_5")
 
 
 class HasInnerState:
@@ -135,10 +135,10 @@ def test_native_registration_kwargs_queries_construction_and_loading(
 
 def test_native_registration_selects_the_dense_class_without_gdn(native_registry, tmp_path):
     models, configs = native_registry
-    fixture = "isoexec/models/v2/qwen2_moe/tests/fixtures/qwen1_5_moe_a2_7b.json"
+    fixture = "isoexec/models/qwen2_moe/tests/fixtures/qwen1_5_moe_a2_7b.json"
     raw = {**json.loads(open(fixture).read()), "num_hidden_layers": 1, "num_experts": 4}
 
-    kwargs = registration.register_native(ModelSource("isoexec.models.v2.qwen2_moe"), raw, checkpoint=str(tmp_path))
+    kwargs = registration.register_native(ModelSource("isoexec.models.qwen2_moe"), raw, checkpoint=str(tmp_path))
 
     assert kwargs["hf_overrides"] == {"architectures": [registration.NATIVE_DENSE_ARCH]}
     module_name, class_name = models[registration.NATIVE_DENSE_ARCH].split(":")
