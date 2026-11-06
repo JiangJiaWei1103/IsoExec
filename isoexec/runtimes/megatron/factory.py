@@ -59,7 +59,7 @@ def build_model(
         gradient_accumulation_fusion=False, variable_seq_lengths=True,
         calculate_per_token_loss=False, perform_initialization=False,
     )
-    # Megatron's own stage layout, as V1 stage_rows reads it.
+    # Megatron's own pipeline stage layout: each rank's [first, last) decoder rows.
     offsets = [get_transformer_layer_offset(config, vp_stage=None, pp_rank=rank)
                for rank in range(pg_collection.pp.size())]
     assignments = tuple((offset, offset + get_num_layers_to_build(config, vp_stage=None, pp_rank=rank))
@@ -92,7 +92,7 @@ def wrap_ddp_and_optimizer(
     from megatron.core.distributed.finalize_model_grads import finalize_model_grads
     from megatron.core.optimizer import get_megatron_optimizer
 
-    from .host import dtype_uniform_param_group_overrides, leaf_fp32_optimizer_shards
+    from .optimizer import dtype_uniform_param_group_overrides, leaf_fp32_optimizer_shards
 
     config, groups = model.config, model.pg_collection
     ddp = DistributedDataParallel(config, ddp_config, model, pg_collection=groups)

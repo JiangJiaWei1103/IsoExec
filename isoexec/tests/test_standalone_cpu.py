@@ -9,8 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from isoexec.models.v1.registry import ResolutionError, _folder_for
-
 
 def test_public_import_has_no_framework_or_cuda_side_effect():
     program = """
@@ -18,27 +16,28 @@ import sys
 for name in ('skyrl', 'verl', 'vllm', 'sglang', 'megatron'):
     sys.modules[name] = None
 import isoexec
-from isoexec import build, register, weights, load, names, handshake, check, IsoExecConfig
-import torch
-assert not torch.cuda.is_initialized()
-assert all(callable(f) for f in (build, register, weights, load, names, handshake, check))
-assert IsoExecConfig().precision == 'bf16_cublaslt'
-assert IsoExecConfig().policy(True).bound == 0.0
+assert 'torch' not in sys.modules and 'transformers' not in sys.modules
+assert sorted(isoexec.__all__) == ['IsoExecConfig', 'ModelSource', 'ModelSourceError']
+from isoexec import IsoExecConfig, ModelSource, ModelSourceError
+assert 'torch' not in sys.modules
+assert ModelSource('isoexec.models.qwen3_5').package == 'isoexec.models.qwen3_5'
+assert issubclass(ModelSourceError, ValueError)
 assert IsoExecConfig().scoring == 'contracted'
+import torch
+from isoexec.config import IsoExecConfig as Config
+assert Config().policy(True).bound == 0.0
+assert not torch.cuda.is_initialized()
 """
     result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("raw", [
-    {"model_type": "llama", "num_experts": 8},
-    {"model_type": "llama", "hidden_size": 5120},
-    {"model_type": "qwen3_5_not_supported"},
-    {"model_type": "other", "output_gate_type": "swish"},
-])
-def test_unknown_model_is_not_admitted_by_dimension_or_expert_count(raw):
-    with pytest.raises(ResolutionError, match="no model folder"):
-        _folder_for(raw)
+def test_public_package_has_no_other_attributes():
+    import isoexec
+
+    for name in ("api", "build", "register", "weights", "load", "names", "handshake", "check"):
+        with pytest.raises(AttributeError):
+            getattr(isoexec, name)
 
 
 def test_owned_reduction_kernels_match_recorded_source_bytes():
@@ -88,12 +87,12 @@ def test_framework_imports_stay_inside_their_adapters():
 
 def test_framework_import_boundary_covers_shared_runtime(tmp_path):
     for relative in (
-        "core/model.py", "runtimes/eager/host.py",
+        "core/model.py", "runtimes/megatron/model.py",
         "integrations/skyrl/adapter.py",
     ):
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("import skyrl\n")
     assert set(_framework_import_violations(tmp_path)) == {
-        "core/model.py:1", "runtimes/eager/host.py:1",
+        "core/model.py:1", "runtimes/megatron/model.py:1",
     }

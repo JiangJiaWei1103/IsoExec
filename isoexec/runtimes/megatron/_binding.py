@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 def placement_from_groups(pg_collection: ProcessGroupCollection, *, sp: bool = False) -> Placement:
     """Return the trainer Placement that MoE components bind with.
 
-    Leaves and leaf dtype match ``bind_row_parallel``. As in V1, EP greater
+    Leaves and leaf dtype match ``bind_row_parallel``. EP greater
     than one holds whole experts (ETP=1); otherwise ETP equals TP and uses the
     TP group.
     """
@@ -88,7 +88,7 @@ def bind_trainer_ops(
         elif isinstance(module, Component):
             _bind_component(module, site, table, tp_group=tp_group, sp=sp)
     if placement is not None:
-        # V1's construction check: the leaf plan and, at EP>1, a combine in the korder_fp32 twin class.
+        # Construction check: the leaf plan and, at EP>1, a combine in the korder_fp32 twin class.
         validate_component_placement(graph_module, placement)
 
 

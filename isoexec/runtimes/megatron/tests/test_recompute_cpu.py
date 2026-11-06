@@ -3,9 +3,19 @@
 import pytest
 import torch
 
-from isoexec.nn.tests import _moe_fixtures as F
-from isoexec.nn.tests.test_moe_parity_cpu import _sequence
+from isoexec.nn import MoE
 from isoexec.ops.table import OpTable
+from isoexec.schema import make_sequence_context
+
+HIDDEN = 64
+SITE = "lm.layers.0.mlp"
+
+
+def _sequence():
+    """Two packed sequences of 4 and 5 tokens."""
+    cu = torch.tensor((0, 4, 9), dtype=torch.int32)
+    pos = torch.cat([torch.arange(4), torch.arange(5)]).to(torch.int64)
+    return make_sequence_context(pos, cu, max_q=5)
 
 
 @pytest.fixture
@@ -63,19 +73,20 @@ def _ep_body(rank, world, out, init_method):
         runs = []
         for checkpointed in (False, True):
             torch.manual_seed(919)
-            module = F.component(F.spec(shared_intermediate=0), device='cpu')
+            module = MoE(hidden=HIDDEN, num_experts=8, top_k=2, intermediate=32, routing='softmax_renorm',
+                         shared_intermediate=0, device='cpu')
             with torch.no_grad():
                 for p in module.parameters():
                     p.copy_(torch.randn_like(p) * 0.03)
                 if empty_owner:
                     module.router.weight.zero_()
                     module.router.weight[:2].fill_(1)
-            module.apply_placement(placement, site=F.SITE, op_table=Table(mode='reference'))
+            module.apply_placement(placement, site=SITE, op_table=Table(mode='reference'))
             # Exercise the complete local decoder boundary, including norm and
             # residual, around the real EP routing/collective implementation.
             root = torch.nn.Module()
             root.layer = torch.nn.Module()
-            root.layer.norm = torch.nn.RMSNorm(F.HIDDEN, eps=1e-6, dtype=torch.bfloat16)
+            root.layer.norm = torch.nn.RMSNorm(HIDDEN, eps=1e-6, dtype=torch.bfloat16)
             root.layer.moe = module
             graph = torch.fx.Graph()
             hidden, seq = graph.placeholder('hidden'), graph.placeholder('seq')
@@ -91,8 +102,8 @@ def _ep_body(rank, world, out, init_method):
             module = torch.fx.GraphModule(root, graph)
             if checkpointed:
                 checkpoint_layers(module)
-            x = (torch.ones(9, F.HIDDEN, dtype=torch.bfloat16) if empty_owner else
-                 torch.randn(9, F.HIDDEN, dtype=torch.bfloat16)).requires_grad_()
+            x = (torch.ones(9, HIDDEN, dtype=torch.bfloat16) if empty_owner else
+                 torch.randn(9, HIDDEN, dtype=torch.bfloat16)).requires_grad_()
             y, scores = module(x, _sequence())
             (y.float().square().sum() + scores.float().square().sum() * 0.01).backward()
             runs.append((y.detach(), x.grad, {n: p.grad for n, p in module.named_parameters()}))

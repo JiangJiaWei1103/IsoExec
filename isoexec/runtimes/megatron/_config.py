@@ -23,7 +23,7 @@ def make_transformer_config(execution_graph: ExecutionGraph, **options: Any) -> 
     moe = next((module for module in graph_module.modules() if isinstance(module, MoE)), None)
     # MCore requires an expert count for expert parallelism. With experts it refuses
     # the default allgather dispatcher under variable sequence lengths and linear
-    # biases under ETP>1; V1 and V2 select alltoall without biases.
+    # biases under ETP>1, so select alltoall without biases.
     experts = {} if moe is None else {
         "num_moe_experts": moe.num_experts, "moe_ffn_hidden_size": moe.intermediate,
         "moe_token_dispatcher_type": "alltoall", "add_bias_linear": False,
