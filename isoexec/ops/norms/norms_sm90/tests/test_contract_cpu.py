@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from isoexec.core.registry import Registry
-from isoexec.ops.norms.norms_sm90 import integration as I
 from isoexec.ops.norms.norms_sm90 import ops as O
 from isoexec.ops.norms.norms_sm90.spec import GATED_IMPL, IMPLS, RECIPE_VERSION, RMS_IMPL
 
@@ -56,38 +55,6 @@ def test_the_arch_selects_the_family(monkeypatch):
     assert _dispatch.selected("norms") == "norms.norms_sm90"
     monkeypatch.setattr(_dispatch, "ARCH", "cpu")
     assert _dispatch.selected("norms") is None  # no accelerator: the reference impls
-
-
-def _cfg():
-    from isoexec.schema.tests._configs import row_table
-
-    return row_table("qwen3_6_27b")
-
-
-def test_bind_rebinds_every_norm_site():
-    from isoexec.tests.incumbent.bindings import OpBinding
-    from isoexec.tests.incumbent.op_adapters import bind_norms_sm90
-
-    cfg = _cfg()
-    entries = {op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}
-    entries["norms.qk"] = OpBinding(lambda *a: None, "eager_zero_centered")
-    entries["norms.gated_out"] = OpBinding(lambda *a: None, "eager", pins={"convention": "gated_rms_zero_centered"})
-    bind_norms_sm90(entries, cfg)
-    for op in I.RMS_STAGES:
-        assert entries[op].impl_id == RMS_IMPL
-        assert entries[op].pins["convention"] == "rms_zero_centered"
-    assert entries["norms.qk"].impl_id == "eager_zero_centered"  # rope_sm90's site, untouched
-    assert entries["norms.gated_out"].impl_id == GATED_IMPL
-
-
-def test_bind_refuses_an_unsupported_width():
-    from isoexec.tests.incumbent.bindings import OpBinding
-    from isoexec.tests.incumbent.op_adapters import bind_norms_sm90
-
-    cfg = _cfg()
-    bad = type(cfg)(**{**{f: getattr(cfg, f) for f in cfg.__dataclass_fields__}, "hidden": 4095})
-    with pytest.raises(ValueError, match="4095"):
-        bind_norms_sm90({op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}, bad)
 
 
 def test_cpu_tensors_are_rejected_before_any_kernel_runs():

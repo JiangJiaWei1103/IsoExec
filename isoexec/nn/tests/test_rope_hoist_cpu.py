@@ -21,9 +21,9 @@ from isoexec.nn.tests import _fixtures as F
 #: Two packed sequences of 9 and 14 tokens. Packed, because that is what both hosts hand a forward.
 CU_SEQLENS = (0, 9, 23)
 
-#: The rope schedule keys ``core/rope.py::stack_rope_tables`` refuses a disagreement on. The
-#: component tier has no such build-time refusal (see the last test), so the same tuple is what a
-#: shipped composition is checked to agree about.
+#: The rope schedule keys one cached angle table assumes every attention row agrees on. The
+#: component tier has no build-time refusal for a disagreement, so this tuple is what a shipped
+#: composition is checked to agree about.
 SCHEDULE = ("rope_theta", "rotary_dim", "rope_style", "mrope_section", "mrope_interleaved")
 
 

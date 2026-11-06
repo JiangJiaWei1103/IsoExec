@@ -9,7 +9,7 @@ from typing import Callable
 
 import torch
 
-from isoexec.schema import Attn, ModelConfig, SequenceContext
+from isoexec.schema import Attn, SequenceContext
 
 
 @dataclass(frozen=True)
@@ -74,22 +74,6 @@ def resolve_rope(spec: Attn) -> RotaryTables:
     return RotaryTables(rotary_dim=rotary_dim, style=spec.rope_style, theta=theta, fn=fn)
 
 
-def stack_rope_tables(cfg: ModelConfig) -> RotaryTables | None:
-    """Return the shared rotary schedule, or None without attention rows. Refuse disagreement in
-    theta, rotary dimensions, style, or MRoPE sections.
-    """
-    specs = [m for m, _ in cfg.layers if isinstance(m, Attn)]
-    if not specs:
-        return None
-    keys = {(float(s.rope_theta), int(s.rotary_dim), s.rope_style, s.mrope_section, s.mrope_interleaved) for s in specs}
-    if len(keys) > 1:
-        raise ValueError(
-            f"{cfg.model_id}: attention rows disagree on (rope_theta, rotary_dim, rope_style, mrope_section, mrope_interleaved) "
-            f"{sorted(keys, key=repr)}; the per-forward rope table assumes one schedule per model"
-        )
-    return resolve_rope(specs[0])
-
-
 def ensure_rope_freqs(seq: SequenceContext, tables: RotaryTables) -> torch.Tensor:
     """Populate seq.rope_freqs once per forward and return it. Callers must create a fresh context
     when positions change.
@@ -107,5 +91,4 @@ __all__ = [
     "inv_freq",
     "resolve_rope",
     "rotary_freqs",
-    "stack_rope_tables",
 ]

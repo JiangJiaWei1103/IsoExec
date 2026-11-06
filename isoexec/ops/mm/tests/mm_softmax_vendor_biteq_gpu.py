@@ -15,7 +15,7 @@ WHAT IS COMPARED. For every (shape x input population), on GPU and on CPU:
     produce. Zero differing elements is the pass condition, not "close".
 
 WHY THESE SHAPES. The router's real ones, both ways it is called from
-``runtimes/eager/host.py::route_mechanics_megatron``: the FULL score matrix ``[T, E]`` (the
+``ops/moe/eager.py::route_mechanics_megatron``: the FULL score matrix ``[T, E]`` (the
 ``scores_full`` aux) and the TOP-K slice ``[T, k]`` (the probabilities that scale the expert
 outputs). ``E`` and ``k`` come from the shipped configurations -- the tiny MoE oracle (8 experts,
 k=2), the 35B-A3B (128 experts, k=8) -- and ``T`` spans decode (1) and prefill (3584) widths.

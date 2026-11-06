@@ -101,28 +101,3 @@ def test_the_row_is_the_only_switch(monkeypatch):
     assert _dispatch.resolved()["norms"] == "legacy"
 
 
-def test_the_resolution_is_reported_and_compared_by_check_three(monkeypatch):
-    from isoexec.checks import Refusal
-    from isoexec.checks.toolchain import NOT_COMPARED, check_toolchain, engine_switches
-
-    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
-    local = engine_switches(host="megatron")
-    assert local["arch_impls"] == _dispatch.resolved()
-    assert "arch_impls" not in NOT_COMPARED
-    monkeypatch.setattr(_dispatch, "ARCH", NON_ACCELERATOR_ARCH)
-    peer = engine_switches(host="vllm")
-    fields = {f: "x" for f in ("torch", "triton", "cuda", "nccl", "arch", "native_overrides")}
-    with pytest.raises(Refusal, match="arch_impls"):
-        check_toolchain({**fields, "engine_switches": local}, {**fields, "engine_switches": peer})
-
-
-def test_a_peer_that_does_not_report_the_resolution_refuses():
-    """An older revision, whose arch seam does not exist, cannot pass as agreeing."""
-    from isoexec.checks import Refusal
-    from isoexec.checks.toolchain import check_toolchain, engine_switches
-
-    local = engine_switches(host="megatron")
-    peer = {k: v for k, v in local.items() if k != "arch_impls"}
-    fields = {f: "x" for f in ("torch", "triton", "cuda", "nccl", "arch", "native_overrides")}
-    with pytest.raises(Refusal, match="arch_impls"):
-        check_toolchain({**fields, "engine_switches": local}, {**fields, "engine_switches": peer})

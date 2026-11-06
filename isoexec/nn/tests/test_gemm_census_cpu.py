@@ -1,8 +1,8 @@
 """The dense GEMM census read off a constructed component tree.
 
 ``fixtures/gemm_census_snapshot.json`` freezes, for the shipped model packages at tiny and released
-geometries and every ``(tp, etp)`` in {1,2,4,8}^2, the census the row-table derivation produced at
-commit 9aced96c (``models/qwen3_5_35b_a3b/profile.py::gemm_census``). Those shapes gate the pinned
+geometries and every ``(tp, etp)`` in {1,2,4,8}^2, the census the earlier config-table derivation
+produced at commit 9aced96c. Those shapes gate the pinned
 cuBLASLt provider and the shape tables on both runtimes, so any drift is a deliberate re-record.
 """
 

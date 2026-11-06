@@ -162,21 +162,14 @@ def test_reference_gdn_core_uses_kernel_chunk_and_expands_heads(monkeypatch):
     args, kwargs = calls[0]
     assert args[0].shape == (1, 3, 2, 2)
     assert kwargs["cu_seqlens"].dtype == torch.int32
-    from isoexec.tests.incumbent.gdn_contract import legacy_core
-
-    legacy = legacy_core(gdn.gdn_core, check_reference_chunk=True)
-    for chunk in (64, None):
-        assert torch.equal(legacy(q, q, v, gate, gate, None, None, cu, chunk), v)
-    with pytest.raises(ValueError, match="pinned chunk"):
-        legacy(q, q, v, gate, gate, None, None, cu, 32)
-    assert len(calls) == 3
+    assert len(calls) == 1
     assert gdn.refuse_incompatible_flags() is None
 
 
 def test_model_runtime_and_integration_imports_use_neutral_families():
     violations = []
     inspected = 0
-    for directory in ("core", "common", "models", "runtimes", "integrations", "checks", "sync"):
+    for directory in ("core", "models", "runtimes", "integrations", "checks", "sync"):
         for path in (_ROOT / directory).rglob("*.py"):
             if "tests" in path.parts:
                 continue

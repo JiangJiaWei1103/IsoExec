@@ -1,4 +1,4 @@
-"""Ordered GDN tensor and state-spec parity against the incumbent declarations. Cases cover
+"""Ordered GDN tensor and state-spec parity against the schema declarations. Cases cover
 segmented q/k/v convolution axes and TP-summed output-gamma gradients.
 """
 
@@ -29,7 +29,7 @@ def _spec(hk, hv, dk, dv, w):
 
 
 @pytest.mark.parametrize(("hk", "hv", "dk", "dv", "w"), GEOMETRIES)
-def test_inventory_equals_the_incumbent_vocabulary(hk, hv, dk, dv, w):
+def test_inventory_equals_the_schema_vocabulary(hk, hv, dk, dv, w):
     spec = _spec(hk, hv, dk, dv, w)
     got = list(inventory(F.component(spec, device="meta"), prefix=F.SITE).values())
     want = list(gdn_vocabulary(F.NS, spec, F.HIDDEN))
@@ -56,8 +56,8 @@ def test_the_comparison_is_ordered_and_field_for_field():
 
 
 @pytest.mark.parametrize(("hk", "hv", "dk", "dv", "w"), GEOMETRIES)
-def test_state_specs_reproduce_the_incumbent_declaration(hk, hv, dk, dv, w):
-    """Compare cache/state specifications field for field with the incumbent declaration."""
+def test_state_specs_reproduce_the_schema_declaration(hk, hv, dk, dv, w):
+    """Compare cache/state specifications field for field with the schema declaration."""
     spec = _spec(hk, hv, dk, dv, w)
     got, want = F.component(spec).state_specs(), gdn_state_specs(spec)
     assert got == want, f"\n got: {got}\nwant: {want}"

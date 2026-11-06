@@ -100,31 +100,6 @@ class TieDecl:
 
 
 @dataclass(frozen=True)
-class PackingRecipe:
-    """A BIND-TIME PHYSICAL VIEW over logical parameters (design A16). ``named_parameters()`` are the
-    logical sub-tensors; ``shard()`` splits each member per its own ``ShardAxis`` and the recipe only
-    says how the members are concatenated back into the checkpoint's packed tensor."""
-
-    physical: str
-    members: tuple[str, ...]
-    interleave: Literal["concat", "gqa_grouped"] = "concat"
-
-
-@dataclass(frozen=True)
-class DialectMap:
-    """A checkpoint dialect: the rename table and the packing recipes that carry a foreign
-    checkpoint's names onto the logical ones. Importers are one-way and an unknown
-    architecture-relevant key REFUSES."""
-
-    name: str  # "hf_qwen3_5", ...
-    renames: tuple[tuple[str, str], ...]
-    recipes: tuple[PackingRecipe, ...]
-    #: Model-owned checkpoint namespaces excluded by this effective execution
-    #: contract. Empty preserves the original rename/recipe-only dialect API.
-    ignored_prefixes: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
 class LogicalTensor:
     """A logical tensor's name, global shape, held dtype, and shard declaration."""
 
@@ -147,7 +122,5 @@ __all__ = [
     "expert",
     "StateSpec",
     "TieDecl",
-    "PackingRecipe",
-    "DialectMap",
     "torch_dtype",
 ]

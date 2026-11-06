@@ -1,18 +1,16 @@
-"""Shared tiny attention geometry for independent incumbent and component CPU comparisons."""
+"""Shared tiny attention geometry for component CPU tests."""
 
 from __future__ import annotations
 
 import torch
 
 from isoexec.nn import Attention
-from isoexec.schema import Attn, Axis, Mlp, ModelConfig, Placement
-from isoexec.tests.incumbent.attention import Attention as CommonAttention
-from isoexec.tests.incumbent.bindings import reference_table
+from isoexec.schema import Attn, Axis, Placement
 
 #: A handle sentinel. These tests never run a collective; a placement only has to carry a group.
 GROUP = object()
 
-#: The tiny Qwen3.5 text shape (``models/qwen3_5_35b_a3b/config.py::_TINY_TEXT_COMMON``), which is
+#: The tiny Qwen3.5 text shape (``models/qwen3_5/tests/tiny.py::TINY_TEXT_COMMON``), which is
 #: 4 query heads over 2 kv heads at head_dim 64 with a quarter-rotary and a sigmoid output gate.
 HIDDEN = 256
 HEADS = 4
@@ -45,29 +43,6 @@ def spec(
         out_gate=out_gate,
         mrope_section=(3, 3, 2) if mrope else None,
         mrope_interleaved=mrope,
-    )
-
-
-def config(row: Attn) -> ModelConfig:
-    """A one-row model around ``row`` -- what ``isoexec/tests/incumbent/`` needs to construct the incumbent mixer."""
-    return ModelConfig(
-        model_id="tiny_attn",
-        hidden=HIDDEN,
-        vocab=2048,
-        padded_vocab=2048,
-        rms_eps=EPS,
-        layers=((row, Mlp(intermediate_size=512)),),
-    )
-
-
-def incumbent(row: Attn, *, device: str = "meta") -> CommonAttention:
-    """``common.Attention`` over the plain-torch reference table -- the parity oracle."""
-    return CommonAttention(
-        config(row),
-        row,
-        NS,
-        reference_table(selectors={"attention.gate": {"gate": row.out_gate or "sigmoid"}}),
-        device,
     )
 
 

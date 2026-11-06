@@ -2,12 +2,6 @@
 requires only the standard library; torch conversion and pytree registration are explicit calls.
 """
 
-from isoexec.schema.digest import (
-    ConfigFormatError,
-    config_digest,
-    config_from_json,
-    config_json,
-)
 from isoexec.schema.kinds import (
     STACK_SITES,
     KindError,
@@ -21,25 +15,19 @@ from isoexec.schema.kinds import (
 from isoexec.schema.model import (
     GDN,
     MLA,
-    MIXER_KINDS,
     Attn,
     Mlp,
     ModelConfig,
     Mtp,
     Row,
-    decoder_rows,
     layer_ns,
-    mtp_depths,
-    mtp_rows,
     n_decoder,
 )
 from isoexec.schema.params import (
     SHARD_KINDS,
     TORCH_DTYPES,
-    DialectMap,
     HeldDtypeError,
     LogicalTensor,
-    PackingRecipe,
     ShardAxis,
     TensorPlanMetadata,
     StateSpec,
@@ -50,25 +38,19 @@ from isoexec.schema.params import (
     row,
     torch_dtype,
 )
-from isoexec.schema.run import SIDES, Axis, Placement, PlacementSpec, ShardError
+from isoexec.schema.run import SIDES, Axis, Placement, ShardError
 from isoexec.schema.sequence import SequenceContext, make_sequence_context, num_tokens, register_pytrees
-from isoexec.schema.state import attention_state_specs, gdn_state_specs, row_state_specs, state_specs
-from isoexec.schema.validate import SchemaValidationError, validate_config
+from isoexec.schema.state import attention_state_specs, gdn_state_specs
 from isoexec.schema.vocabulary import (
     EXPERT,
     REPL,
     ROW1,
     SUM_OVER_TP,
-    VocabularyError,
     attention_vocabulary,
     dense_vocabulary,
     gdn_vocabulary,
-    mla_vocabulary,
     moe_vocabulary,
-    mtp_glue_vocabulary,
-    row_vocabulary,
     stack_vocabulary,
-    sub_tensor_table,
     ties_for,
 )
 
@@ -81,17 +63,8 @@ __all__ = [
     "Mtp",
     "ModelConfig",
     "Row",
-    "MIXER_KINDS",
     "n_decoder",
-    "decoder_rows",
-    "mtp_rows",
-    "mtp_depths",
     "layer_ns",
-    # digest
-    "ConfigFormatError",
-    "config_json",
-    "config_digest",
-    "config_from_json",
     # params
     "SHARD_KINDS",
     "ShardAxis",
@@ -102,8 +75,6 @@ __all__ = [
     "expert",
     "StateSpec",
     "TieDecl",
-    "PackingRecipe",
-    "DialectMap",
     "LogicalTensor",
     "TORCH_DTYPES",
     "torch_dtype",
@@ -114,30 +85,22 @@ __all__ = [
     "num_tokens",
     "register_pytrees",
     # vocabulary: the config -> logical tensor fold
-    "VocabularyError",
     "REPL",
     "SUM_OVER_TP",
     "ROW1",
     "EXPERT",
     "attention_vocabulary",
-    "mla_vocabulary",
     "gdn_vocabulary",
     "moe_vocabulary",
     "dense_vocabulary",
-    "row_vocabulary",
     "stack_vocabulary",
-    "mtp_glue_vocabulary",
-    "sub_tensor_table",
     "ties_for",
     # state: the config -> declared cache fold
     "attention_state_specs",
     "gdn_state_specs",
-    "row_state_specs",
-    "state_specs",
     # run / placement
     "Axis",
     "Placement",
-    "PlacementSpec",
     "SIDES",
     "ShardError",
     # kinds: the site fold
@@ -149,7 +112,4 @@ __all__ = [
     "record_sites",
     "sites",
     "region_ids_used",
-    # validate
-    "SchemaValidationError",
-    "validate_config",
 ]

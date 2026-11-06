@@ -631,7 +631,7 @@ def _refresh_packed_layers(layers) -> int:
         out = pack_layer(layer, force=True)
         if out is None:
             raise RuntimeError(
-                f"[isoexec-moe-pack] refresh failed for {layer.ns}: pack_layer returned None at the sync "
+                f"[isoexec-moe-pack] refresh failed for {getattr(layer, 'site', None) or type(layer).__name__}: pack_layer returned None at the sync "
                 "boundary; captured decode cannot read stale expert weights"
             )
         for role, buf in out.items():

@@ -156,13 +156,9 @@ def fla_pin_fingerprint() -> str:
     return f"gdn.fla_autotune=idx{idx}/n{len(chosen)}/miss{len(missing)}/sha{digest}"
 
 
-# THE AUTOTUNE PIN AS A CROSS-SIDE FACT. This used to register `fla_pin_fingerprint` with the
-# obligation ledger (`enforce.register_pinned_observation`) so the handshake could ask for it. The
-# handshake asks the environment now: `ISOEXEC_GDN_CONFIG_INDEX` and
-# `ISOEXEC_GDN_PIN_CONFIGS` are compared switches of `checks/toolchain.py`, which is where the
-# fact belongs -- the pin is a property of the process, not an obligation anyone discharges, and
-# comparing the two sides' switch values catches the split this registration existed for without a
-# ledger to write it into. `fla_pin_fingerprint` stays: it is what the GDN install logs.
+# THE AUTOTUNE PIN AS A CROSS-SIDE FACT. The pin is a property of the process, carried by the
+# environment (`ISOEXEC_GDN_CONFIG_INDEX`, `ISOEXEC_GDN_PIN_CONFIGS`) that both sides inherit, not an
+# obligation anyone discharges. `fla_pin_fingerprint` is what the GDN install logs.
 
 
 def _upstream_importable() -> bool:

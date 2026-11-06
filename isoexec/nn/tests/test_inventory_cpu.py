@@ -1,4 +1,4 @@
-"""Ordered attention inventory parity against the incumbent vocabulary, covering names, shapes,
+"""Ordered attention inventory parity against the schema vocabulary, covering names, shapes,
 dtypes and shard axes.
 """
 
@@ -24,7 +24,7 @@ CASES = [
 
 
 @pytest.mark.parametrize("kwargs", CASES)
-def test_inventory_equals_the_incumbent_vocabulary(kwargs):
+def test_inventory_equals_the_schema_vocabulary(kwargs):
     row = F.spec(**kwargs)
     got = list(inventory(F.component(row, device="meta"), prefix=F.SITE).values())
     want = list(attention_vocabulary(F.NS, row, F.HIDDEN))
@@ -44,8 +44,8 @@ def test_the_comparison_is_ordered_and_field_for_field():
 
 
 @pytest.mark.parametrize("kwargs", CASES)
-def test_state_specs_reproduce_the_incumbent_declaration(kwargs):
-    """Compare cache/state specifications field for field with the incumbent declaration."""
+def test_state_specs_reproduce_the_schema_declaration(kwargs):
+    """Compare cache/state specifications field for field with the schema declaration."""
     row = F.spec(**kwargs)
     assert F.component(row).state_specs() == attention_state_specs(row)
 

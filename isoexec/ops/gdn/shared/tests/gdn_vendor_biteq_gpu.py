@@ -30,7 +30,7 @@ C = 64  # FLA_CHUNK_SIZE, and the CPR chunk size the contract pins
 
 # Real per-rank GDN geometry. (label, H key heads, HV value heads, K, V, conv width).
 # Qwen3.5-35B-A3B: linear_num_key_heads=16, linear_num_value_heads=32, linear_{key,value}_head_dim=128,
-# linear_conv_kernel_dim=4 -- see models/qwen3_5_35b_a3b/tests/fixtures/qwen3_5_35b_a3b_config.json.
+# linear_conv_kernel_dim=4 -- see models/qwen3_5_moe/tests/fixtures/qwen3_5_35b_a3b.json.
 # tiny_qwen35_moe: 4 / 8 / 32 / 32 / 4.
 GEOMETRIES = [
     ("35B-A3B @TP8 (engine)", 2, 4, 128, 128, 4),

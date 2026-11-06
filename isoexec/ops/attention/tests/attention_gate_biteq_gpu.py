@@ -4,7 +4,7 @@ kernel-ownership.md §5.5 moves `attention.gate` off the Megatron method into `o
 against the current bindings". This is that gate.
 
 WHAT IS COMPARED. `attention_gate.attention_gate_sigmoid` -- the binding after the swap -- against a
-faithful reconstruction of the binding BEFORE it: `runtimes/eager/host.attention_gate_megatron`,
+faithful reconstruction of the binding BEFORE it: the former trainer `attention_gate_megatron` binding,
 i.e. the same `[T, 1, hq*dv]` thd view around `megatron.core.transformer.attention.Attention.
 _apply_output_gate`. Reconstructed rather than imported, so the gate keeps working after the host
 stops importing megatron -- which is the point of the change.
@@ -102,7 +102,7 @@ def _population(shape, dtype, pop: str, dev, gen) -> torch.Tensor:
 
 
 def _megatron_binding():
-    """The binding as it was: `runtimes/eager/host.attention_gate_megatron`, rebuilt around mcore."""
+    """The binding as it was: the former trainer `attention_gate_megatron` binding, rebuilt around mcore."""
     from megatron.core.transformer.attention import Attention
 
     def apply(o: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -116,7 +116,7 @@ def _megatron_binding():
 
 
 def _host_swish(o: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """`runtimes/eager/host.attention_gate_swish`, verbatim, as it stood before the move."""
+    """The former trainer `attention_gate_swish` binding, verbatim, as it stood before the move."""
     y = o.to(torch.float32) * F.silu(gate.to(torch.float32))
     return y.to(o.dtype)
 

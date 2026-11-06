@@ -7,7 +7,6 @@ import torch
 
 from isoexec.nn import RMSNorm, place, resolved_ops, verify_placed
 from isoexec.ops.table import OpResolutionError, OpTable
-from isoexec.tests.incumbent.bindings import reference_table
 
 resolve = OpTable(mode="reference").bind
 from isoexec.nn._slots import BoundOp, OpSlots, SlotError, Unbound, UnfilledSlotError
@@ -178,7 +177,7 @@ def test_the_row_parallel_seam_resolves_the_leaf_tree_at_every_tp(tp):
     # The CPU reference retains ref.leaf_tree with no version; claiming pik_tree
     # would falsely match the declared SM90 twin class.
     assert seam.provider == "ops.reference" and seam.version is None
-    assert seam.impl == reference_table()["collectives.row_parallel"].impl_id == "ref.leaf_tree"
+    assert seam.impl == "ref.leaf_tree"
     assert seam.impl != "pik_tree"
 
 

@@ -113,7 +113,7 @@ def _page_kv(k: torch.Tensor, v: torch.Tensor, seq_lens, page: int = PAGE):
 
 
 def trainer_side(q, k, v, cu, max_seqlen, scale):
-    """``varlen_custom``: the shipped trainer entry point, called as ``runtimes/eager/host`` binds it."""
+    """``varlen_custom``: the shipped trainer entry point, called as the trainer binding calls it."""
     from isoexec.ops.attention import varlen_core
 
     # The module cache is keyed on geometry and reads the env in TorchVarlenCoreAttn.__init__;

@@ -32,12 +32,10 @@ def test_the_segtree_declaration_carries_the_contract_this_kernel_was_built_to()
     assert impl.inputs == {"seg_tokens": ANY}
     assert impl.twin_class == ""
     assert "num_splits" not in impl.inputs
-    # The two recipes must therefore digest differently, which is the whole reason the selection
-    # has to be one decision both hosts read rather than two that happen to agree.
-    from isoexec.checks.execution import twin_class_of
-
+    # The two recipes therefore sit in different equivalence classes, which is the whole reason the
+    # selection has to be one decision both hosts read rather than two that happen to agree.
     fa3 = build_registry().get_op("attention.core.mla").impls["fa3_absorbed_ns1"]
-    assert twin_class_of("attention.core.mla", impl) != twin_class_of("attention.core.mla", fa3)
+    assert fa3.impl_id != impl.impl_id and not (impl.twin_class and impl.twin_class == fa3.twin_class)
 
 
 def test_lazy_exports_tolerate_missing_kernels():
