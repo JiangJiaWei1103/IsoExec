@@ -1,7 +1,7 @@
 # The IsoExec runtime that `make setup` (scripts/setup_env.py) installs or reuses and `make check-env`
 # checks. The package set is SkyRL's pinned lock plus the overrides below; this file does not
 # repeat what the lock fixes. FlashAttention-3 is vendored (isoexec/ops/attention/gqa_sm90/fa3) and
-# compiles at first use like IsoExec's other CUDA sources; setup installs no FA3 wheel.
+# compiles at first use like IsoExec's other CUDA sources.
 
 schema = 1
 

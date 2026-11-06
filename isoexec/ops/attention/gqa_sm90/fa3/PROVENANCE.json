@@ -2,7 +2,7 @@
   "_README": [
     "FlashAttention-3 (hopper/) at a pinned commit: the subset gqa_sm90 compiles, byte-identical to upstream except the rewrite rules below.",
     "The file list is the include closure of the translation units in gqa_sm90/_extension.py (SOURCES) under its build profile.",
-    "upstream_sha256 detects upstream changes; vendored_sha256 detects local edits. Regenerate with tests/_vendor.py; tests/test_vendor_cpu.py checks both.",
+    "upstream_sha256 detects upstream changes; vendored_sha256 detects local edits. To update, copy the listed files from upstream at upstream.commit and apply rewrite_rules; tests/test_vendor_cpu.py checks both.",
     "LICENSE and AUTHORS are the repository-root files, stored with a .txt suffix so the wheel carries them."
   ],
   "upstream": {

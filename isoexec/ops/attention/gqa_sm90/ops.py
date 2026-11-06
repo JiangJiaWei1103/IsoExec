@@ -4,14 +4,11 @@ Every entry pins ``num_splits=1``, causal attention with an unlimited left windo
 PackGQA override (FA3's own per-launch choice, which does not change a row's arithmetic), and
 ``sm_margin=0``. Callers pass explicit cumulative offsets and host maximum lengths.
 
-Backward runs FA3's own kernels. FA3 compiles a deterministic backward only below head dim 256
-(spec.DETERMINISTIC_BWD_MAX_HEAD_DIM); there it is always used. At 256 FA3 has only its atomic
-(run-to-run nondeterministic) backward, which runs unless the process requires determinism
-(``require_deterministic_backward(True)``, set by the trainer install from Megatron's
-``deterministic_mode``). Then, and only then, the 256 backward is torch's native FlashAttention-2
-kernel in its deterministic mode on FA3's saved output and LSE -- the recipe deterministic runs used
-before gqa_sm90 -- because FA3 has no deterministic kernel there to run. Explicitly numerical-only
-callers (``allow_nondeterministic=True``) always get FA3's kernel.
+Backward runs FA3's own kernels, deterministic below head dim 256 (spec.DETERMINISTIC_BWD_MAX_HEAD_DIM).
+At 256 FA3 has only its atomic backward. When the process requires determinism
+(``require_deterministic_backward(True)``, from Megatron's ``deterministic_mode``), that head dim
+instead runs torch's FlashAttention-2 backward in deterministic mode on FA3's saved output and LSE.
+``allow_nondeterministic=True`` always selects FA3's kernel.
 """
 
 from __future__ import annotations
@@ -137,7 +134,7 @@ def varlen_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q
     if not deterministic and _REQUIRE_DETERMINISTIC_BWD and not allow_nondeterministic:
         return _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
                                       scale)
-    q, k, v, out, dout = (t.contiguous() if t.stride(-1) != 1 else t for t in (q, k, v, out, dout))
+    q, k, v, out, dout = map(_contig, (q, k, v, out, dout))
     dq = torch.empty_like(q) if dq is None else dq
     dk = torch.empty_like(k) if dk is None else dk
     dv = torch.empty_like(v) if dv is None else dv

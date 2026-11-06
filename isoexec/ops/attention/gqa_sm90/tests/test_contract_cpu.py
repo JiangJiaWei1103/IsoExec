@@ -11,14 +11,6 @@ import pytest
 from isoexec.ops.attention.gqa_sm90 import spec
 from isoexec.ops.attention.gqa_sm90._extension import FA3_DIR, SOURCES
 
-#: The ``[fa3.build_env]`` profile of the pip-built FA3 this package replaced (environments/default.toml
-#: before the vendoring). gqa_sm90 builds exactly these switches, plus DISABLE_SPLIT.
-REPLACED_BUILD_ENV = (
-    "FLASH_ATTENTION_DISABLE_SM80", "FLASH_ATTENTION_DISABLE_FP16", "FLASH_ATTENTION_DISABLE_FP8",
-    "FLASH_ATTENTION_DISABLE_LOCAL", "FLASH_ATTENTION_DISABLE_SOFTCAP", "FLASH_ATTENTION_DISABLE_HDIM96",
-    "FLASH_ATTENTION_DISABLE_HDIM192", "FLASH_ATTENTION_DISABLE_HDIMDIFF192",
-)
-
 
 def test_the_package_declares_both_cores_in_one_twin_class():
     from isoexec.core.registry import TWIN_PROOFS, Registry, runnable_batteries
@@ -65,11 +57,8 @@ def test_resolution_binds_the_trainer_core_on_sm90_and_refuses_elsewhere(monkeyp
         resolve("attention.core.gqa", site="t")
 
 
-def test_the_build_profile_is_the_replaced_wheel_profile_plus_no_split():
-    mine = {d.removeprefix("FLASHATTENTION_DISABLE_") for d in spec.BUILD_DEFINES}
-    theirs = {e.removeprefix("FLASH_ATTENTION_DISABLE_") for e in REPLACED_BUILD_ENV}
-    # setup.py spells SM80 as -DFLASHATTENTION_DISABLE_SM8x.
-    assert mine == (theirs - {"SM80"}) | {"SM8x", "SPLIT"}
+def test_the_build_compiles_split_kv_out_and_targets_sm90a():
+    assert "FLASHATTENTION_DISABLE_SPLIT" in spec.BUILD_DEFINES
     assert "--use_fast_math" in spec.NVCC_FLAGS and "-gencode=arch=compute_90a,code=sm_90a" in spec.NVCC_FLAGS
 
 

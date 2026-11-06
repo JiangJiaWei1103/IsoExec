@@ -132,10 +132,6 @@ BATTERIES: tuple[Battery, ...] = (
 )
 
 NOT_RUN_HERE: dict[str, str] = {
-    "isoexec/ops/attention/gqa_sm90/tests/compare_pip_fa3_gpu.py": (
-        "one-time qualification against the pip-built flash_attn_3 wheel gqa_sm90 replaced; setup no "
-        "longer installs that wheel"
-    ),
     "isoexec/ops/moe/moe_sm90/tests/owner_graph_tp8_gpu.py": (
         "8-rank NCCL owner-combine graph and saved-reference check; needs torchrun"
     ),
