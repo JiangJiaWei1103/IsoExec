@@ -6,14 +6,18 @@ PackGQA override (FA3's own per-launch choice, which does not change a row's ari
 
 Backward runs FA3's own kernels. FA3 compiles a deterministic backward only below head dim 256
 (spec.DETERMINISTIC_BWD_MAX_HEAD_DIM); there it is always used. At 256 FA3 has only its atomic
-(run-to-run nondeterministic) backward: it runs when determinism is not required and is refused when
-the process requires it (``require_deterministic_backward(True)``, set by the trainer install from
-``deterministic_attention_backward``), unless the caller is an explicitly numerical-only backward.
+(run-to-run nondeterministic) backward, which runs unless the process requires determinism
+(``require_deterministic_backward(True)``, set by the trainer install from Megatron's
+``deterministic_mode``). Then, and only then, the 256 backward is torch's native FlashAttention-2
+kernel in its deterministic mode on FA3's saved output and LSE -- the recipe deterministic runs used
+before gqa_sm90 -- because FA3 has no deterministic kernel there to run. Explicitly numerical-only
+callers (``allow_nondeterministic=True``) always get FA3's kernel.
 """
 
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import torch
 
@@ -62,8 +66,13 @@ def deterministic_backward(d: int, dv: int) -> bool:
     return round_up_headdim(max(d, dv)) <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM
 
 
+@lru_cache(None)
+def _is_sm90(index: int) -> bool:
+    return torch.cuda.get_device_capability(index) == (9, 0)
+
+
 def _require_sm90(t: torch.Tensor, where: str) -> None:
-    if t.device.type != "cuda" or torch.cuda.get_device_capability(t.device) != (9, 0):
+    if t.device.type != "cuda" or not _is_sm90(t.device.index if t.device.index is not None else torch.cuda.current_device()):
         raise RuntimeError(f"{where}: gqa_sm90 runs on SM90 CUDA devices only (got {t.device})")
 
 
@@ -126,15 +135,30 @@ def varlen_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q
     """FA3's varlen backward -> ``(dq, dk, dv)``; deterministic wherever FA3 provides it (module docstring)."""
     deterministic = deterministic_backward(q.shape[-1], v.shape[-1])
     if not deterministic and _REQUIRE_DETERMINISTIC_BWD and not allow_nondeterministic:
-        raise RuntimeError(
-            f"gqa_sm90.varlen_bwd: determinism is required but FA3 has no deterministic backward for head dim "
-            f"{round_up_headdim(max(q.shape[-1], v.shape[-1]))} (only up to {spec.DETERMINISTIC_BWD_MAX_HEAD_DIM})")
+        return _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                                      scale)
     q, k, v, out, dout = (t.contiguous() if t.stride(-1) != 1 else t for t in (q, k, v, out, dout))
     dq = torch.empty_like(q) if dq is None else dq
     dk = torch.empty_like(k) if dk is None else dk
     dv = torch.empty_like(v) if dv is None else dv
     _ops().bwd(dout, q, k, v, out, _contig(lse), dq, dk, dv, cu_seqlens_q, cu_seqlens_k, None, None,
                int(max_seqlen_q), int(max_seqlen_k), float(scale), True, -1, 0, 0.0, deterministic, 0)
+    return dq, dk, dv
+
+
+def _fa2_deterministic_bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale):
+    """Torch's native FA2 varlen backward (deterministic mode) for a head dim FA3 cannot run deterministically."""
+    where = "gqa_sm90.varlen_bwd"
+    if q.shape[-1] != v.shape[-1]:
+        raise RuntimeError(f"{where}: determinism is required but neither FA3 nor FA2 has a deterministic backward "
+                           f"for Q/K head dim {q.shape[-1]} with V head dim {v.shape[-1]}")
+    if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
+        raise RuntimeError(f"{where}: the FA2 deterministic backward needs torch.use_deterministic_algorithms(True)")
+    seed = torch.zeros(2, dtype=torch.uint64, device=q.device)
+    offset = torch.zeros((), dtype=torch.uint64, device=q.device)
+    dq, dk, dv = torch.ops.aten._flash_attention_backward(
+        dout.contiguous(), q, k, v, out, lse.contiguous(), cu_seqlens_q, cu_seqlens_k, int(max_seqlen_q),
+        int(max_seqlen_k), 0.0, True, seed, offset, scale=float(scale), window_size_left=-1, window_size_right=0)
     return dq, dk, dv
 
 

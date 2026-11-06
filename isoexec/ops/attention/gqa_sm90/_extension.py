@@ -75,8 +75,7 @@ def extension():
     cccl = Path(cuda_home) / "include" / "cccl"  # CUDA 13 keeps CCCL here (hopper/setup.py adds it too)
     if cccl.is_dir():
         includes.append(str(cccl))
-    env = {"TORCH_CUDA_ARCH_LIST": "9.0a", "MAX_JOBS": os.environ.get("MAX_JOBS", str(min(len(SOURCES), os.cpu_count() or 8)))}
-    with _LOCK, patch.dict(os.environ, env):
+    with _LOCK, patch.dict(os.environ, {"TORCH_CUDA_ARCH_LIST": "9.0a"}):
         cpp.load(
             name="isoexec_gqa_sm90_fa3",
             sources=[str(FA3_DIR / f) for f in SOURCES],

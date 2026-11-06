@@ -46,9 +46,10 @@ def install(*, deterministic_backward: bool = False) -> dict[str, Any]:
         "package": "attention.gqa_sm90",
         "impl": TRAINER_IMPL,
         "forward": "FA3",
-        "backward": "FA3",
+        "backward": {h: ("FA3-deterministic" if h <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM
+                         else "FA2-deterministic" if deterministic_backward else "FA3-atomic")
+                     for h in spec.HEAD_DIMS},
         "fa3_commit": spec.FA3_COMMIT,
         "num_splits": spec.NUM_SPLITS,
-        "deterministic_backward_head_dims": [h for h in spec.HEAD_DIMS if h <= spec.DETERMINISTIC_BWD_MAX_HEAD_DIM],
         "deterministic_backward_required": deterministic_backward,
     }

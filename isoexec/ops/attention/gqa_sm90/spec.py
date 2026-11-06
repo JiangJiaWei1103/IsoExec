@@ -58,7 +58,8 @@ HEAD_DIMS = (64, 128, 256)
 #: (Q/K, V) forward kernels with a V wider than Q/K.
 HDIMDIFF64 = ((64, 256), (64, 512))
 #: FA3 compiles its deterministic backward only below head dim 256 (flash_bwd_launch_template.h:
-#: ``Deterministic_ && kHeadDim < 256``; flash_api refuses ``deterministic`` at 256).
+#: ``Deterministic_ && kHeadDim < 256``; flash_api refuses ``deterministic`` at 256). Above it the
+#: backward is FA3's atomic kernel, or torch's FA2 deterministic one when determinism is required (ops.py).
 DETERMINISTIC_BWD_MAX_HEAD_DIM = 128
 
 TRAINER_IMPL = "sm90_fa3_varlen_ns1"
