@@ -110,13 +110,13 @@ def resolve(cfg):
     )
     from .aux_batch import install_padding_tracking
     from .aux_worker import install_policy_worker
-    from .trainer_profile import v2_trainer_capture_bound
+    from .trainer_profile import trainer_capture_bound
 
     # Auxiliary training needs IsoExec's policy actor and padding rows marked at their producer,
     # both selected before BasePPOExp constructs its workers.
     install_padding_tracking()
     install_policy_worker()
-    options.trainer_capture_max_tokens = v2_trainer_capture_bound(cfg)
+    options.trainer_capture_max_tokens = trainer_capture_bound(cfg)
     options.tokenizer_path = configuration_path(trainer.policy.model.path)
     options.cudagraph_mode = _cudagraph_mode(engine)
     trainer._isoexec_config = options
@@ -142,11 +142,11 @@ def engine_args(cfg, args):
     artifact = getattr(cfg, "_isoexec_checkpoint_artifacts", {}).get("policy")
     origin = artifact["repo_id"] if artifact is not None else original_checkpoint
     if args.model not in (original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
-        raise ValueError("V2 engine model must use the resolved policy checkpoint artifact")
+        raise ValueError("Engine model must use the resolved policy checkpoint artifact")
     args.model = configuration_path(checkpoint)
     tokenizer = getattr(args, "tokenizer", None)
     if tokenizer not in (None, original_checkpoint, checkpoint, origin, configuration_path(checkpoint)):
-        raise ValueError("V2 tokenizer must use the same resolved policy artifact")
+        raise ValueError("Tokenizer must use the same resolved policy artifact")
     args.tokenizer = configuration_path(checkpoint)
     if artifact is not None:
         args.revision = args.tokenizer_revision = args.code_revision = artifact["revision"]

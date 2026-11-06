@@ -121,7 +121,7 @@ def bind(wrapper, model_config):
         raise RuntimeError("enable_isoexec=true but no IsoExec Megatron stage was built")
     if not wrapper.remove_microbatch_padding:
         raise ValueError("enable_isoexec requires trainer.remove_microbatch_padding=true")
-    # V2 remains usable without importing the native Megatron SDK.
+    # The stage remains usable without importing the native Megatron SDK.
     if hasattr(stage, "compute_logprobs"):
         compute_logprobs = stage.compute_logprobs
         wrapper._forward_kwargs = {"fp32_output": False}

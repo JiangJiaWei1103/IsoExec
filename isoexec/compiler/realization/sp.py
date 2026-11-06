@@ -1,7 +1,7 @@
 """Primitives for adapting stage graphs to native trainer sequence parallelism (SP).
 
 Under SP the residual stream between components holds this TP rank's equal, rank-ordered token
-chunk, as in V1. The first stage scatters the Embedding output once; component seams gather tokens
+chunk. The first stage scatters the Embedding output once; component seams gather tokens
 and reduce-scatter their outputs, and the LMHead gathers the stream before the head.
 """
 
@@ -25,7 +25,7 @@ def prepare_sequence_parallel_graph(
     """Carry this rank's token chunk between the stage's components and adjust captured checks.
 
     The first PP stage scatters its Embedding output once; a later stage receives the chunk as
-    ``hidden_states``, as V1 stages send ``[T // TP, hidden]`` streams. From there to the LMHead,
+    ``hidden_states`` as a ``[T // TP, hidden]`` stream. From there to the LMHead,
     the stream may pass only through RMSNorm, Attention, GDN, MLP, and MoE calls, their tuple
     outputs, and ``aten.add.Tensor`` of two chunks; other operations on it are refused. Checks of
     chunked outputs expect ``T // tp_size`` rows and the gathered LMHead output expects ``T``. A

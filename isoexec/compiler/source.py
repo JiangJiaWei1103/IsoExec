@@ -6,10 +6,10 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from torch import nn
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 class ModelSourceError(ValueError):
-    """An author package does not satisfy the V2 construction contract."""
+    """An author package does not satisfy the model package construction contract."""
 
 
 @dataclass(frozen=True)
@@ -30,26 +30,22 @@ class ModelSource:
     """
 
     package: str
-    api_version: Literal[2] = field(default=2, init=False)
 
     def __post_init__(self) -> None:
         _ = _package_name(self.package)
 
-    def to_dict(self) -> dict[str, str | int]:
+    def to_dict(self) -> dict[str, str]:
         """Return the explicit JSON-compatible source fields for worker transport."""
-        return {"api_version": self.api_version, "package": self.package}
+        return {"package": self.package}
 
     @classmethod
     def from_dict(cls, data: object) -> ModelSource:
         """Validate source fields without importing or reconstructing author code."""
         if not isinstance(data, Mapping):
-            raise ModelSourceError("source data must contain exactly 'api_version' and 'package'")
+            raise ModelSourceError("source data must contain exactly 'package'")
         fields = cast(Mapping[object, object], data)
-        if set(fields) != {"api_version", "package"}:
-            raise ModelSourceError("source data must contain exactly 'api_version' and 'package'")
-        version = fields["api_version"]
-        if type(version) is not int or version != 2:
-            raise ModelSourceError(f"source api_version must be integer 2, got {version!r}")
+        if set(fields) != {"package"}:
+            raise ModelSourceError("source data must contain exactly 'package'")
         return cls(package=_package_name(fields["package"]))
 
     def _module(self, role: str) -> ModuleType:
@@ -59,7 +55,7 @@ class ModelSource:
         except ModuleNotFoundError as exc:
             if exc.name and (name == exc.name or name.startswith(exc.name + ".")):
                 raise ModelSourceError(
-                    f"cannot import {name!r}; V2 packages provide model.py and weight.py "
+                    f"cannot import {name!r}; model packages provide model.py and weight.py "
                     + "on the worker's Python path"
                 ) from exc
             raise  # Preserve a missing dependency inside an existing author module.
@@ -95,7 +91,7 @@ class ModelSource:
                 if not tensor.is_meta:
                     raise ModelSourceError(
                         f"{self.package}.model: {kind} {name!r} is on {tensor.device}; "
-                        + "V2 construction requires meta tensors before placement/loading"
+                        + "model construction requires meta tensors before placement/loading"
                     )
         return model
 
@@ -145,7 +141,7 @@ def _package_name(value: object) -> str:
         or value.split(".")[0] == "__main__"
     ):
         raise ModelSourceError(
-            "V2 package must be an importable dotted Python package, not a "
+            "model package must be an importable dotted Python package, not a "
             + "checkpoint path or __main__; e.g. 'my_models.decoder'"
         )
     return value

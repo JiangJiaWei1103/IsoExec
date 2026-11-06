@@ -37,11 +37,14 @@ make run-tiny
 
 ## Supported Models
 
-| Model | SM90 | SM100 |
+| Model | Package | Checkpoints |
 | --- | --- | --- |
-| Qwen3.5 | Yes | Yes |
-| GLM-5.3-Flash | No | Yes |
-| DeepSeek-V4.1-Flash | No | Yes |
+| Qwen3.5 | `isoexec.models.qwen3_5` | `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-9B` |
+| Qwen3.5 MoE | `isoexec.models.qwen3_5_moe` | `Qwen/Qwen3.5-35B-A3B-Base` |
+| Qwen2 MoE | `isoexec.models.qwen2_moe` | `Qwen/Qwen1.5-MoE-A2.7B` |
+
+Select a package with `isoexec_model.source.package` in a SkyRL Megatron/vLLM recipe. See
+[STATUS](./STATUS.md) for what is natively qualified.
 
 ## Host Requirements
 
@@ -63,6 +66,8 @@ this check.
 ## Documentation
 
 - [Support a new model](./docs/support-new-model.md)
+- [Compiler design](./isoexec/compiler/DESIGN.md)
+- [Status and limits](./STATUS.md)
 
 ## License
 

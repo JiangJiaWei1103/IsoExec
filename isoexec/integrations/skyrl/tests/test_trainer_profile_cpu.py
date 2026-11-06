@@ -1,4 +1,4 @@
-"""Actual SkyRL packing rules and early V2 profile admission; no native GPU proof."""
+"""Actual SkyRL packing rules and early trainer profile admission; no native GPU proof."""
 
 from typing import Any
 from types import SimpleNamespace
@@ -7,7 +7,7 @@ import pytest
 
 from isoexec.integrations.skyrl.config import resolve
 from isoexec.integrations.skyrl.tests.test_config_cpu import config
-from isoexec.integrations.skyrl.trainer_profile import v2_trainer_capture_bound
+from isoexec.integrations.skyrl.trainer_profile import trainer_capture_bound
 from isoexec.compiler.source import ModelSource
 
 
@@ -37,14 +37,14 @@ def test_actual_skyrl_packer_bound_covers_sample_soft_budget_and_padding() -> No
     trainer.micro_forward_batch_size_per_gpu = 3
     align = packing.get_packed_seq_align_size(2, 2)
     padded_longest = ((7001 + align - 1) // align) * align
-    assert v2_trainer_capture_bound(cfg) == 3 * padded_longest > 4096
+    assert trainer_capture_bound(cfg) == 3 * padded_longest > 4096
     trainer.max_tokens_per_microbatch = 17
     lengths = [7001, 1, 1, 1, 8, 9, 3, 5]
     plan = balanced("balanced", bin_capacity=17).pack(lengths)
     packed = [sum(((lengths[i] + align - 1) // align) * align for i in group) for group in plan]
-    assert max(packed) <= v2_trainer_capture_bound(cfg) == padded_longest
+    assert max(packed) <= trainer_capture_bound(cfg) == padded_longest
     trainer.max_tokens_per_microbatch = 10000
-    assert v2_trainer_capture_bound(cfg) == 10000 * align
+    assert trainer_capture_bound(cfg) == 10000 * align
 
 
 def test_driver_resolves_bound_and_refuses_checkpoint_without_metadata_capture(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -82,11 +82,11 @@ def test_actual_framework_config_exposes_bound_and_default_checkpoint_refuses() 
     cfg = SkyRLTrainConfig()
     assert cfg.trainer.isoexec_capture_max_tokens is None
     with pytest.raises(ValueError, match="ckpt_interval.*10"):
-        v2_trainer_capture_bound(cfg)
+        trainer_capture_bound(cfg)
     cfg.trainer.ckpt_interval = -1
     cfg.trainer.resume_mode = "none"
     cfg.trainer.isoexec_capture_max_tokens = 12000
-    assert v2_trainer_capture_bound(cfg) == 12000
+    assert trainer_capture_bound(cfg) == 12000
 
 
 @pytest.mark.parametrize("kl_flag", ["use_kl_loss", "use_kl_in_reward"])
@@ -98,19 +98,19 @@ def test_reference_padding_and_forward_batch_are_covered_only_when_enabled(kl_fl
     cfg.generator.sampling_params.max_generate_length = 4
     trainer.ref = SimpleNamespace(megatron_config=SimpleNamespace(
         tensor_model_parallel_size=2, context_parallel_size=1))
-    assert v2_trainer_capture_bound(cfg) == 9
+    assert trainer_capture_bound(cfg) == 9
     setattr(trainer.algorithm, kl_flag, True)
-    assert v2_trainer_capture_bound(cfg) == 10
+    assert trainer_capture_bound(cfg) == 10
     trainer.micro_train_batch_size_per_gpu = 4
     trainer.micro_forward_batch_size_per_gpu = 3
     # Policy's four 9-token sequences dominate reference's three 10-token
     # sequences; reference must not inherit the training microbatch count.
-    assert v2_trainer_capture_bound(cfg) == 36
+    assert trainer_capture_bound(cfg) == 36
     trainer.ref.megatron_config.context_parallel_size = 2
     alignment = packing.get_packed_seq_align_size(2, 2)
     ref_global = 3 * ((9 + alignment - 1) // alignment) * alignment
-    assert v2_trainer_capture_bound(cfg) == ref_global == 48
+    assert trainer_capture_bound(cfg) == ref_global == 48
     trainer.max_tokens_per_microbatch = 17
-    assert v2_trainer_capture_bound(cfg) == 17 * alignment
+    assert trainer_capture_bound(cfg) == 17 * alignment
     trainer.isoexec_capture_max_tokens = 123
-    assert v2_trainer_capture_bound(cfg) == 123
+    assert trainer_capture_bound(cfg) == 123

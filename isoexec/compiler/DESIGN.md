@@ -1,9 +1,9 @@
-# Unified Model V2 design
+# IsoExec model compiler design
 
-New models use HF `config.json` and architecture-named `model.py`, with the existing
+Models use HF `config.json` and an architecture-named `model.py`, with a
 `weight.py` mapping and shard-aware loading. See [How to support new model?](../../docs/support-new-model.md).
 
-This document collects the V2 architecture, original eight-phase implementation
+This document collects the model architecture, original eight-phase implementation
 plan, source/capture/partition/storage/runtime/synchronization contracts, SkyRL
 integration and checkpoint recipes. The author-facing package is documented in
 the [model support guide](../../docs/support-new-model.md). Internal
@@ -16,16 +16,16 @@ functionalization → IsoExec execution graph and partitioner → executable sta
 modules → native Megatron/vLLM adapters. Export was selected because activation
 `+=` must preserve later alias/view reads. Components and OpTable remain the
 numerical owners; native runtimes retain layer assignment, scheduling,
-communication and cache/storage ownership. V1 retains its existing import paths,
-`EngineSurface` and execution route. New authors provide an HF `config.json`, architecture-named `model.py`, and the existing `weight.py`;
-see [the model support guide](../../docs/support-new-model.md). Ambiguous logical-layer mapping requires an optional
-model method, not another schema or stage-definition file.
+communication and cache/storage ownership. Authors provide an HF `config.json`,
+architecture-named `model.py`, and `weight.py`; see
+[the model support guide](../../docs/support-new-model.md). Ambiguous logical-layer
+mapping requires an optional model method, not another schema or stage-definition file.
 
 ## Phase map
 
 | Phase | Design responsibility |
 |---|---|
-| [1: Source](#phase-1-source-and-v1-compatibility) | HF configuration, JSON source descriptors and V1 compatibility |
+| [1: Source](#phase-1-source) | HF configuration and JSON source descriptors |
 | [2: Capture](#phase-2-export-capture) | Export, functionalization, abstract component outputs and input guards |
 | [3: Partition](#phase-3-stage-partitioning) | Native logical-layer assignment, graph cuts and executable stage I/O |
 | [4: Preparation](#phase-4-storage-and-placement) | Placement, generic sharding, local storage and checkpoint materialization |
@@ -42,15 +42,15 @@ architecture surveys are retained as design background, not new model support
 or newly verified factual claims.
 
 
-<a id="phase-1-source-and-v1-compatibility"></a>
+<a id="phase-1-source"></a>
 
-## Phase 1: source and V1 compatibility
+## Phase 1: source
 
 
-This implementation provides an importable model source, explicit construction
-routing, local `torch.export` capture, logical-layer mapping and executable stage
+This implementation provides an importable model source, explicit construction,
+local `torch.export` capture, logical-layer mapping and executable stage
 extraction from native assignments, generic placement and HF/local checkpoint
-loading. Phase 5 now connects generated programs to Megatron and vLLM adapters.
+loading. Phase 5 connects generated programs to Megatron and vLLM adapters.
 See [stage extraction](#phase-3-stage-partitioning), [storage preparation](#phase-4-storage-and-placement) and
 [native dataflow adapters](#phase-5-native-runtime-adapters). The completed native scope is recorded in [Phase 8](#phase-8-native-qualification-and-limits).
 
@@ -66,45 +66,36 @@ components and OpTable calls remain the execution owners; there are no
 model-family mutation rewrites or symbolic-trace fallback. FX GraphModules are
 internal executable artifacts. Phase 1 JSON source transport stays unchanged.
 
-Component output metadata now follows existing forward composition with OP-owned
-abstract bindings. V2 MoE returns the original hidden-state input dtype after the
-complete combine; unprepared V1 behavior is preserved. See [capture](#phase-2-export-capture) for the
+Component output metadata follows existing forward composition with OP-owned
+abstract bindings. MoE returns the hidden-state input dtype after the complete
+combine once capture prepares its output contract; an unprepared component keeps
+its FP32 binding result. See [capture](#phase-2-export-capture) for the
 preparation contract and native qualification limits.
 
 The original eight-phase plan remains in effect, with one whole phase per review.
-All Python files in this PR, including earlier phase work, are covered by the
-repository `basedpyright` standard gate. See [graph capture](#phase-2-export-capture) for the
+See [graph capture](#phase-2-export-capture) for the
 actual example-input API, supported envelope and diagnostics, and
 [pipeline_layers()](#architecture-automatic-inference-with-an-annotation-only-when-needed) for the
 optional author annotation.
 
 
-<a id="source-package-layout-and-v1-compatibility"></a>
+<a id="source-package-layout"></a>
 
-### Package layout and V1 compatibility
+### Package layout
 
 | Location | Responsibility |
 |---|---|
-| `isoexec.models` | V2 source and construction exports |
-| `isoexec.models.<family>` | Existing V1 implementations and metadata; old imports remain valid |
-| `isoexec.models.v1.<family>` | Explicit V1 construction exports referencing those same classes and importers |
-| `isoexec.models.v1.registry` | V1 checkpoint routing, construction and publishing metadata |
-| `isoexec.models.<model>` | Built-in architecture packages and checkpoint configurations |
-| `isoexec.compiler` | Shared V2 source/preparation machinery, without model-family rules |
+| `isoexec` | Lazily exports `IsoExecConfig`, `ModelSource` and `ModelSourceError` |
+| `isoexec.models` | `ModelSource`, `ModelSourceError` and `build_component_model(source, hf_config)` |
+| `isoexec.models.<name>` | Built-in architecture packages `qwen3_5`, `qwen3_5_moe` and `qwen2_moe`, each a `model.py` and `weight.py` |
+| `isoexec.compiler` | Shared source, capture, partition and preparation machinery, without model-family rules |
+| `isoexec.runtimes.megatron` | Megatron trainer construction (`factory.py`) and stage execution (`model.py`) |
+| `isoexec.runtimes.vllm` | vLLM engine registration (`registration.register_native`), construction (`factory.py`) and execution (`model.py`) |
+| `isoexec.integrations.skyrl` | SkyRL source/placement configuration, checkpoint resolution and worker wiring |
 
-Phase 1 separates the versioned entry points without relocating the old V1
-implementations. The V1 packages expose `Model` and `model_config_from_hf`.
-Their implementation submodules, such as `config.py` and `weights.py`, retain
-their original import paths. No import hooks or duplicate module loading are used.
-
-`isoexec.models.v1.component_model_for(checkpoint_dir)` constructs through the
-versioned V1 namespace. Callers that need the original model-folder routing use
-`isoexec.models.v1.registry`; those routes and original class identities are
-unchanged. The `isoexec.models` root exposes V2 only.
-
-The V2 namespace exports `ModelSource` for convenience; it is the same class as
-`isoexec.compiler.source.ModelSource`. No built-in V2 model is claimed in Phase 1.
-The Qwen3.5-0.8B package belongs to Phase 7 of the implementation plan.
+`isoexec.models` exports `ModelSource` for convenience; it is the same class as
+`isoexec.compiler.source.ModelSource`. Importing it does not import any built-in
+model package.
 
 
 <a id="source-three-author-files"></a>
@@ -151,21 +142,16 @@ from isoexec.models import build_component_model
 model = build_component_model(source, raw_config)
 ```
 
-This root constructor requires a V2 `ModelSource`. Package strings use
-`isoexec.models.v1.build_component_model()` or
-`isoexec.models.v1.registry.build_component_model()`, retaining the V1 `Model`
-and `model_config_from_hf` exports. The API version is explicit.
+`build_component_model()` requires a `ModelSource`; a bare package string or
+checkpoint path is refused.
 
-`isoexec.build(source, raw_config=..., checkpoint=..., ...)` now constructs eager
-or Megatron trainer programs. `isoexec.register("vllm", model=source,
-raw_config=..., checkpoint=..., ...)` returns native engine kwargs carrying the
-JSON source/configuration descriptor. These routes are selected before V1 config
-loading, without guessing the version from checkpoint names. Other V2 hosts
-require their own adapter and fail explicitly. V1 routes remain unchanged.
-
-The public lifecycle split is unchanged: trainer/eager execution uses
-`build()`, while engine installation uses `register()`. Meta construction is
-not executable model admission; the example's component operations are unbound.
+Native construction is owned by the runtime adapters. Megatron trainer programs
+are built by `isoexec.runtimes.megatron.factory`; vLLM engines are configured by
+`isoexec.runtimes.vllm.registration.register_native(source, raw_config,
+checkpoint=..., engine_kwargs=...)`, which returns native engine kwargs carrying
+the JSON source/configuration descriptor. The SkyRL integration drives both.
+Meta construction is not executable model admission; the example's component
+operations are unbound.
 
 
 <a id="source-worker-reconstruction-and-identity"></a>
@@ -173,7 +159,7 @@ not executable model admission; the example's component operations are unbound.
 ### Worker reconstruction and identity
 
 The source crosses worker boundaries as a plain dictionary with exactly
-`api_version` and `package`, encoded using JSON when a byte/text transport is
+`package`, encoded using JSON when a byte/text transport is
 needed. Use `to_dict()` and `from_dict()` instead of serializing the Python object.
 The raw model config travels separately as JSON-compatible data; parsing receives
 a private copy. The constructor runs with
@@ -197,15 +183,14 @@ source = ModelSource.from_dict(data["source"])
 model = source.build_meta(data["raw_config"])
 ```
 
-`from_dict()` requires integer API version `2`, rejects missing/unknown fields,
-and validates the package name without importing it. Phase 1 code and its fresh
-worker test do not use `pickle`/`cloudpickle` for source transport. A framework's
-own RPC implementation remains outside this descriptor contract.
+`from_dict()` requires exactly the `package` field, rejects missing/unknown fields,
+and validates the package name without importing it. Source transport does not
+use `pickle`/`cloudpickle`. A framework's own RPC implementation remains outside
+this descriptor contract.
 
 | Input | Meaning |
 |---|---|
 | `source.package` | Importable Python package identifying the authored definition |
-| `source.api_version` | Fixed value `2`, identifying the source contract |
 | `raw_config` | HF JSON parsed by `AutoConfig` using `model_type` |
 
 Workers reconstruct the definition locally. The descriptor does not carry a live
@@ -223,15 +208,14 @@ digests and checkpoint identity.
 | Failure | Required action |
 |---|---|
 | Invalid package name or `__main__` | Use a dotted package that can be imported in a fresh worker |
-| Invalid source fields or API version | Send exactly `package` and integer `api_version=2` via `to_dict()` |
+| Invalid source fields | Send exactly `package` via `to_dict()` |
 | Missing package or role module | Make `model.py` and `weight.py` available on the worker's Python path |
 | Missing `model_type`, `architectures`, or matching class | Supply HF config fields and the named `nn.Module` in `model.py` |
 | Constructor returns a non-module | Return the authored `torch.nn.Module` |
 | A registered tensor is not on `meta` | Remove explicit device allocation from construction; the error names the parameter/buffer |
 | Missing dependency inside author code | Install or fix that dependency; the original `ModuleNotFoundError` is preserved |
-| V2 source passed to the V1-only constructor | Use the shared constructor or `source.build_meta()` |
-| Missing V2 `raw_config` or checkpoint | Supply raw model data and an HF/local safetensors checkpoint |
-| Unsupported V2 host, root or native boundary | Follow the named adapter/input/layout diagnostic |
+| Missing `raw_config` or checkpoint | Supply raw model data and an HF/local safetensors checkpoint |
+| Unsupported host, root or native boundary | Follow the named adapter/input/layout diagnostic |
 
 Package modules and configuration parsing must not initialize CUDA or install a
 framework runtime. Constructor validation can reject materialized registered
@@ -252,7 +236,7 @@ The returned object is the author's module, not a replacement model or native pl
 
 
 Component output metadata is now inferred by `Component.abstract_output()` through
-its existing forward and operation-owned abstract bindings. V2 MoE returns the
+its existing forward and operation-owned abstract bindings. MoE returns the
 original hidden-state input dtype; LMHead retains FP32 logits. This corrects the
 former component-type output-spec table. Stage extraction is described in
 [partitioning](#phase-3-stage-partitioning).
@@ -291,7 +275,7 @@ elimination. This includes used and discarded random draws, Bernoulli sampling
 and active dropout. Discarding a draw still changes later RNG values; preserving
 tensor dependencies alone does not preserve that observable effect. The error
 is `PP_CAPTURE_UNSUPPORTED` and names the operation, source location and action.
-V2 needs an explicit RNG-effect contract for native scheduling, microbatches and
+IsoExec needs an explicit RNG-effect contract for native scheduling, microbatches and
 recomputation before admitting such authored operations. A `pipeline_layers()`
 annotation cannot repair this. Randomness inside an admitted opaque Component
 remains owned by that Component's runtime contract.
@@ -335,7 +319,7 @@ input. Supplying both an authored `seq` and an internal `seq=` is rejected.
 
 `CaptureInputs.seq` carries the internal context from `text_inputs()` through
 train/eval capture and vLLM pre-instance capture. `dynamic_shapes` describes the
-complete canonical input tuple, with the internal `seq` last. A built eager
+complete canonical input tuple, with the internal `seq` last. A captured
 model uses the complete program signature. An authored `forward(input_ids)`
 produces `built(input_ids, seq)`; additional defaulted, keyword-only or variadic
 author parameters make the extra context keyword-only (`built(..., seq=seq)`).
@@ -426,8 +410,7 @@ The model must be unplaced. Meta construction is normal; CPU models are useful
 for numerical checks. Capture prepares component-owned output policies, but does
 not load weights, place the original model, bind its runtime OpTable, or initialize
 a native runtime. Metadata inference uses an isolated copy at logical degree-one
-geometry, with a private AbstractOpTable; this is not a deployment topology limit. Public V2 `build()`/`register()` remain guarded
-until the later adapters are connected.
+geometry, with a private AbstractOpTable; this is not a deployment topology limit.
 
 
 <a id="capture-component-boundary-and-execution"></a>
@@ -474,7 +457,7 @@ and FP32 inputs produce FP32 metadata where the underlying operations admit them
 The source includes a TODO for the user's discussion with Alex about the final
 precision contract and native fused paths.
 
-Unprepared V1 MoE keeps its existing binding result and facts. V2 preparation is
+An unprepared MoE keeps its FP32 binding result and facts. Preparation is
 idempotent and precedes placement. It does not globally alter the shared combine
 operation or replace an existing native model. A backend that already rounded to
 BF16 cannot recover a wider-precision result by upcasting: native precision and
@@ -680,8 +663,7 @@ Prefix work belongs to the first stage, suffix/final norm/head work to the last.
 Work between logical layers remains with the preceding layer in original graph
 order. All dependencies are checked for forward stage order. Empty ranges are
 represented by transparent stages carrying live values; this is a local graph
-capability, not admission of an empty stage by a native backend. In particular,
-the existing vLLM V1 wrapper rejects empty assignments.
+capability, not admission of an empty stage by a native backend.
 
 Partition before placement/local parameter sharding. Stage modules retain the
 original held components and tensors at original relative FQNs. They are not
@@ -714,7 +696,7 @@ the names and graph nodes owned by that stage. The stage graph returns its norma
 result together with that local dictionary. Auxiliary tensors are not inserted
 into the hidden-state PP wire. `RuntimeStage.run()` keeps its normal result and
 exposes `last_aux`; `return_aux=True` returns the result and dictionary without
-retaining it. The eager and Megatron hosts expose `last_aux`. Megatron includes
+retaining it. The Megatron host exposes `last_aux`. Megatron includes
 auxiliary tensors in reentrant checkpoint outputs before rebuilding the dictionary,
 so recomputation preserves the loss gradient instead of retaining no-grad values.
 Loss composition and any cross-stage aggregation remain owned by the trainer.
@@ -1071,8 +1053,7 @@ this loader. No upstream model instance is constructed during production loading
 
 ### Component placement and operation binding
 
-This component setup contract is shared by V1 and V2. The V2 preparation path
-applies it to the extracted stage's original components.
+The preparation path applies this component setup contract to the extracted stage's original components.
 
 A unified model constructs `Attention`, `GDN`, `LatentAttention`, `MoE`, `MLP`,
 `RMSNorm`, `Embedding`, `LMHead` and `DecoderBlock` as ordinary modules. Constructors
@@ -1157,8 +1138,8 @@ Expert holders state their global ID/count and ETP axis. The generic collector
 checks canonical identities, aliases, shape/dtype and shard axes, without a
 component-class or expert-role switch. Owner-specific validation runs before
 pruning. Plain holders can use the same protocol for new parameter roles. No
-`lm.layers`, `.mixer`, checkpoint-family, or alternative fake V1 namespace is
-required by V2. New component kinds still need their own correct tensor axes,
+`lm.layers`, `.mixer`, or checkpoint-family namespace is
+required. New component kinds still need their own correct tensor axes,
 placement and OP contracts; writing three author files does not implement a new
 distributed component.
 
@@ -1173,9 +1154,8 @@ registered as a hidden child of a materialized stage.
 
 `isoexec.storage` provides `CheckpointStore`, `localize_parameters`,
 `parameter_owner`, `attach_packed_experts`, `attach_packed_proj` and
-`refresh_packed_storage`. V2 uses these supported internal primitives. Existing
-private names in `runtimes.parallel` remain aliases to the same implementations
-for V1 consumers; there is no copied reader or localization algorithm.
+`refresh_packed_storage`. The model path uses these supported internal primitives;
+there is no copied reader or localization algorithm.
 
 `refresh_packed_storage(stage)` selects packing by module identity in the stage's
 tree. An unrelated model with identical FQNs cannot fail this stage's refresh.
@@ -1386,7 +1366,7 @@ Implementation: [weights.py](weights.py),
 
 Phase 5 connects generated stage programs to Megatron and vLLM. The adapters
 execute the authored dataflow and the original component/OpTable bindings.
-They do not construct a native replacement model or a V1 EngineSurface.
+They do not construct a native replacement model.
 CPU results establish the local contracts described below; native scheduling,
 CUDA kernels, collectives and graph replay still require qualification.
 
@@ -1395,31 +1375,31 @@ CUDA kernels, collectives and graph replay still require qualification.
 
 ### Construction and input ownership
 
-An explicit `ModelSource` selects V2 before the V1 configuration loader:
+An explicit `ModelSource` and raw HF configuration select the model for both
+native runtimes:
 
 ```python
-import isoexec
 from isoexec.models import ModelSource
+from isoexec.runtimes.megatron.factory import build_model
+from isoexec.runtimes.vllm.registration import register_native
 
 source = ModelSource("my_models.demo")
-model = isoexec.build(
-    source, host="megatron", placement=trainer_placement,
-    raw_config=raw_model_config, checkpoint=checkpoint, device="cuda",
+model = build_model(
+    source, raw_model_config, checkpoint_path=checkpoint, training=True,
+    max_tokens=4096, pg_collection=pg_collection, transformer_config_kwargs={},
 )
-engine_kwargs = isoexec.register(
-    "vllm", model=source, raw_config=raw_model_config,
-    checkpoint=checkpoint, placement=engine_placement,
+engine_kwargs = register_native(
+    source, raw_model_config, checkpoint=checkpoint,
     engine_kwargs={"max_num_batched_tokens": 4096},
 )
 ```
 
-The placements carry the existing native process groups and independent trainer
-and engine axes. `build()` also accepts the eager trainer host with PP=1.
-V1, SGLang and FSDP consumers retain their existing routes. SkyRL's source/YAML
-selection and the built-in Qwen package remain Phase 7.
+The trainer's process groups and the engine's own parallel settings stay
+independent. SkyRL's source/YAML selection and the built-in Qwen packages are
+described in Phase 7.
 
-`build()` returns the model; the serving framework constructs its own model
-using the kwargs returned by `register()`. Worker settings carry the source's
+`build_model()` returns the native trainer model; the serving framework constructs
+its own model using the kwargs returned by `register_native()`. Worker settings carry the source's
 JSON descriptor and separate raw configuration in `additional_config.isoexec`.
 No live source module, graph, Parameter or capture Tensor is transported there.
 
@@ -1451,7 +1431,7 @@ declared axis, broadcasts and dimensions preceding it; an unsupported axis move
 is refused rather than guessed from an equal dimension size.
 
 Extra required roots need explicit `CaptureInputs` from
-`isoexec.compiler.text`, passed as `capture_inputs=` to `build()`. The provider
+`isoexec.compiler.text`. The provider
 does not invent their shape or dtype. Native adapters currently bind the
 standard text roots; another root convention needs an adapter that supplies it.
 
@@ -1525,7 +1505,7 @@ partial gradients, while a scattered full-token norm uses the existing complete
 adjoint. Lifted parameters/buffers/constants retain export Tensor metadata so
 layout analysis sees their operands and inserts needed scatters. CP likewise uses existing
 component semantics; unsupported authored operations get a specific diagnostic.
-No singleton-only V2 axis policy replaces component/native admission.
+No singleton-only axis policy replaces component/native admission.
 
 Gradient liveness is derived from the complete author graph before PP cuts.
 Tuple/list selections use exact ATen output-adjoint rules: integer indices and
@@ -1550,7 +1530,7 @@ only for the admitted layout transformation.
 
 ### Megatron producer and consumer
 
-The V2 host constructs a real `TransformerConfig` carrier from global model
+The Megatron factory constructs a real `TransformerConfig` carrier from global model
 metadata, uses native layer-count/offset functions, then partitions the captured
 graph. The carrier does not create native TransformerLayers. Current assignment
 support is a contiguous native PP cover; VPP/custom chunks need an explicit
@@ -1618,14 +1598,13 @@ collectives and cannot bypass the production Megatron gate.
 
 #### Canonical emission names
 
-`api.names()` finds a `WeightEmissionHost` through framework wrappers before
-unwrapping to its logical module. V2 hosts use actual held TensorBindings and
-global Inventory tie declarations: only the declared tie owner emits its
+Name emission unwraps framework wrappers to the logical stage module, then uses
+actual held TensorBindings and global Inventory tie declarations: only the declared tie owner emits its
 canonical name, aliases do not, and buffers are excluded. Generic cross-stage
 parameters use the explicit first-consumer policy only after synchronization
 installation; otherwise they refuse. Physical holders are not automatically emission owners.
 
-The original V1 cfg/ties path is unchanged. V2 stages gain no synthetic `.cfg`.
+Stages gain no synthetic `.cfg`.
 This protocol enumerates names only. CanonicalTransfer and the synchronized
 receiver separately provide bounded byte transport and version acknowledgement.
 
@@ -1634,7 +1613,7 @@ receiver separately provide bounded byte transport and version acknowledgement.
 
 ### vLLM producer and consumer
 
-V2 registration installs independent dense/hybrid wrapper classes and the
+vLLM registration installs independent dense/hybrid wrapper classes and the
 existing custom loader. Pre-instance GDN shape/dtype queries use the same global
 ModelContract. Resource binding follows original StateRef FQNs and live storage
 callbacks; attention/recurrent cache modules own only their native resources.
@@ -1743,25 +1722,24 @@ graph lifecycle. Content-only scoped updates do not themselves attest W0/W1.
 ### Remaining integration and proof
 
 Phase 6 implements the ownership, transport and transaction contracts described
-in [[synchronization](#phase-6-ownership-and-synchronization)](#phase-6-ownership-and-synchronization). Direct source-less CPU fixtures retain
+in [synchronization](#phase-6-ownership-and-synchronization). Direct source-less CPU fixtures retain
 their guards. Source/CPU evidence does not qualify native gradient, transport,
 allocator or CUDA replay behavior. Cross-PP checkpoint equality is not a gradient
 synchronization proof.
 
-Qwen3.5-0.8B V1/V2 PP1 and PP2 native Modal runs completed, each with W0
+Qwen3.5-0.8B PP1 and PP2 native Modal runs completed, each with W0
 comparison, one optimizer update and W1 comparison. See the
 [qualification snapshot](#skyrl-native-qualification-snapshot)
 for the exact source/runtime/hardware scope and remaining W1 bitwise differences.
 PP4 and larger-model native qualification are deferred. CPU adapter analogues
 alone do not qualify native PP, DDP, collectives or CUDA graph replay.
 
-Primary implementation sources: [public construction](build.py),
-[text inputs](text.py), [pure analysis](analysis.py),
-[functional rules](layout_rules.py), [mechanical rewrite](lowering.py),
-[admission](runtime.py),
-[metadata recipes](capture/values.py), [Megatron adapter](../runtimes/megatron/v2.py),
-[vLLM adapter](../runtimes/vllm/v2.py),
-[pre-instance cache](../runtimes/vllm/preinstance.py), and
+Primary implementation sources: [source](source.py),
+[text inputs](text.py), [capture](capture/capture.py),
+[partition](partition.py), [realization](realization/),
+[metadata recipes](capture/values.py), [Megatron adapter](../runtimes/megatron/factory.py),
+[vLLM adapter](../runtimes/vllm/factory.py),
+[vLLM registration](../runtimes/vllm/registration.py), and
 [PyTorch export functionalization](https://docs.pytorch.org/docs/main/user_guide/torch_compiler/export.html).
 
 
@@ -1773,7 +1751,7 @@ Primary implementation sources: [public construction](build.py),
 Phase 6 connects the authored graph to existing Megatron gradient/optimizer
 owners and SkyRL IPC/NCCL transports. Authors provide only `config.json`,
 `model.py`, and `weight.py`; no rank-specific tensor names, sharder or stage
-definitions are required. V1 EngineSurface and the other runtime routes remain.
+definitions are required.
 
 
 <a id="synchronization-canonical-ownership"></a>
@@ -1846,7 +1824,7 @@ not supply the required complete gradients.
 
 After native copy/gather completion, `parameter_sync.after_step()` verifies the
 model values, replicas and FP32 masters that belong to its cross-stage ownership
-records. The V2 optimizer path otherwise trusts native optimizer copyback and does
+records. The optimizer path otherwise trusts native optimizer copyback and does
 not run the global `copyback_errors()` check after every update. IsoExec therefore
 does not guarantee per-step detection when an ordinary parameter's authoritative
 FP32 master changes but its live model storage stays stale. A configuration with
@@ -1892,13 +1870,12 @@ The SkyRL optimizer entrypoint fences **before** `strategy.optimizer_step()`.
 It drains native copy/gather completion and verifies replicas before source
 execution/export becomes ready. A post-step callback alone is insufficient.
 Trusted trainer offload/onload uses a separate residency transaction. The native
-owner is responsible for preserving model and optimizer values; V2 does not hash
+owner is responsible for preserving model and optimizer values; IsoExec does not hash
 their contents before and after every transfer. Residency retains execution
 blocking, pending gradient preservation, binding/admission validation and
 distributed failure agreement. An offloaded owner cannot execute or export.
 Rebinding native gradient storage requires the installed owner authority;
-arbitrary replacement followed by `admit()` remains invalid. This does not change
-V1 residency auditing or the sender/receiver weight-transfer digest checks.
+arbitrary replacement followed by `admit()` remains invalid.
 
 Trainer weight reload after optimizer construction is explicitly refused until
 an optimizer-master-aware reload contract exists. Eager PP1 supports complete,
@@ -1983,19 +1960,18 @@ their metadata identity; NaN payloads and signed-zero bits remain distinct.
 The wire root remains 32 bytes (64 hexadecimal characters); public tensor
 leaves are now 32 bytes rather than 16. Mixed-schema peers refuse a digest
 mismatch with no legacy-checksum fallback; all participating processes must
-be rebuilt together. Cross-endian peers also disagree explicitly. V2 local
+be rebuilt together. Cross-endian peers also disagree explicitly. Local
 copy attestation directly compares byte views while source data is available,
 and retains a pre-copy cryptographic witness even if the incoming view aliases
 destination storage. Finish audits use the retained SHA-256 leaves.
 
-V2 post-wake verification does not rehash weights. A stale sleep backup
+Post-wake verification does not rehash weights. A stale sleep backup
 overwriting newly synchronized bytes is a sleep/wake ordering hazard, and the
 framework owns that order: `wake(weights) -> weight sync -> wake(kv_cache)`.
 After wake the receiver checks held tensor/alias identity and the native pointer
 layout, then returns the receipt whose digest was verified at apply. This
 intentionally drops a byte-level read-back; regression and qualification tests
-cover the transfer and runtime behavior instead. This does not change the V1
-post-wake witness check or the sender/receiver weight-transfer digest checks.
+cover the transfer and runtime behavior instead.
 
 Hashing reads every audited device byte to the CPU in at most 4 MiB pieces,
 including non-contiguous column slices; it never flattens/copies a full large
@@ -2037,10 +2013,9 @@ Failure aborts reachable local receivers and leaves generation paused; a failed
 receiver remains FAILED and cannot execute even if framework cleanup later
 attempts to resume.
 
-V2 residency policy consumes `NativeResidencyOwner`; all EngineCore patching and
+The residency policy consumes `NativeResidencyOwner`; all EngineCore patching and
 private Executor fields live in the version-specific vLLM 0.28.0 adapter. Reserved
-RPCs refuse other versions; ordinary V1 RPCs retain their existing path. V2 routes
-sleep/wake through native Executor. This preserves worker
+RPCs refuse other versions. Sleep/wake is routed through native Executor. This preserves worker
 buffer/GDN hooks and executor `sleeping_tags`/`is_sleeping` bookkeeping. Native
 vLLM `EngineCore.wake_up()`
 may resume scheduling when the last memory pool returns, which would precede
@@ -2048,7 +2023,7 @@ local completion unless the framework retains its pause. Failure aborts all reac
 paused; it never rolls partially written weights back or resumes in `finally`.
 Recovery requires a complete new stream. A failed weights-only wake first
 completes the remaining native wake while gated, then sleeps afresh; native
-Executor.sleep would otherwise skip a partially sleeping owner. V2 admits the existing IPC/NCCL path;
+Executor.sleep would otherwise skip a partially sleeping owner. IsoExec admits the existing IPC/NCCL path;
 native RDT/delta reload requires another receiver contract and is refused.
 
 The residency owner declares its managed resource set. Generic policy receives
@@ -2071,23 +2046,18 @@ CPU checks cover source/constant negative controls, real canonical storage and
 receiver RPC lifecycle, physical response coverage/failure ordering, and Gloo
 collectives with a native-free DDP/optimizer fixture. They do not prove native
 Megatron scheduling, NCCL, CUDA kernels, allocator sleep/wake, or graph replay.
-Historical V1 topology receipts do not qualify a new V2 dataflow.
+Historical topology receipts do not qualify a new dataflow.
 
 The Qwen3.5-0.8B text-only/MTP-off package and SkyRL configuration completed
-native V1/V2 PP1 and PP2 runs on Modal, each with W0 comparison, one real
+native PP1 and PP2 runs on Modal, each with W0 comparison, one real
 optimizer update and W1 comparison; no W2 was produced. See the
 [qualification snapshot](#skyrl-native-qualification-snapshot)
 for independent artifact verification and remaining W1 bitwise differences.
 PP4 and larger-model native qualification are deferred.
 
-Primary sources: [ownership](../sync/ownership.py), [checks](checks.py),
-[identity](identity.py), [transactions](sync_state.py),
-[optimizer binding contract](../sync/optimizer_binding.py),
-[native optimizer binding](../runtimes/megatron/native_optimizer.py),
-[canonical transfer](../sync/v2.py), [receiver](../sync/v2_receiver.py),
-[transfer plan](../sync/transfer_plan.py),
-[participant manifest](../sync/participants.py), [SkyRL adapter](../integrations/skyrl/fleet.py),
-[native residency](../runtimes/vllm/residency_v028.py),
+Primary sources: [weight transfer](../sync/weights.py),
+[PP gather](../sync/pp_gather.py), [Megatron model](../runtimes/megatron/model.py),
+[vLLM model](../runtimes/vllm/model.py), [SkyRL weight source](../integrations/skyrl/weight_source.py),
 and [vLLM 0.28.0 EngineCore](https://github.com/vllm-project/vllm/blob/v0.28.0/vllm/v1/engine/core.py).
 
 
@@ -2101,8 +2071,9 @@ and [vLLM 0.28.0 EngineCore](https://github.com/vllm-project/vllm/blob/v0.28.0/v
 ### Native qualification snapshot
 
 On 2026-10-04, Qwen/Qwen3.5-0.8B at revision
-`2fc06364715b967f1860aea9cf38778875588b17` completed four real SkyRL runs:
-V1 and V2 at PP1 (4 H100s), and V1 and V2 at PP2 (8 H100s). Each used
+`2fc06364715b967f1860aea9cf38778875588b17` completed four real SkyRL runs,
+comparing this model path against the previous implementation at PP1 (4 H100s)
+and at PP2 (8 H100s). Each used
 Megatron TP2, dense DP2 and SP; two independent vLLM engines each used TP2,
 the matching PP degree, native DP1 and no SP. Trainer/inference were colocated.
 CP, EP, ETP, PCP and DCP were 1. Execution was text-only, BF16, MTP/speculative
@@ -2111,7 +2082,7 @@ exactly one native optimizer update, W1 sync/readback/ACK and W1 comparison.
 Negative controls, nonzero outputs, complete vocabulary coverage, native
 lifecycle evidence and independent downloaded artifact verification passed.
 
-For both topologies, V1/V2 W0 weights and all 362 finalized gradient tensors
+For both topologies, the two implementations' W0 weights and all 362 finalized gradient tensors
 were bitwise equal. W0/W1 full logits and FP32 full logprobs were exact across
 128 valid response rows per topology, each covering all 248320 vocabulary
 entries; trajectories and training batches also matched. W1 weights retained
@@ -2124,8 +2095,7 @@ topology change was made to conceal these differences.
 The qualified immutable source bundle is
 `89f34aedebe8fa04d97d2d468f8e5922595077dcdd5963e7dd64e5fa5c95958f`.
 Complete source, resolved configs, weights, gradients, logits, full logprobs and
-receipts remain local under Git-excluded `test_examples/model_v2/parity8/` and
-in Modal Volume `isoexec-model-v2-pp-proof`. GPU claims apply only to the
+receipts were retained outside the repository. GPU claims apply only to the
 recorded source/runtime/H100 topologies. PP4, larger models and MTP-on remain
 unverified; CPU partition coverage does not expand this native qualification.
 
@@ -2140,13 +2110,12 @@ Packages retain `weight.py` and load HF or local
 safetensors weights. A source descriptor contains no executable object or model
 instance and does not deploy the package; install it in every worker environment.
 
-Select V2 explicitly in SkyRL:
+Select the model package in SkyRL:
 
 ```yaml
 enable_isoexec: true
 isoexec_model:
   source:
-    api_version: 2
     package: isoexec.models.qwen3_5
   revision: null  # Optional Hub commit, tag or branch; resolved once in the driver.
   raw_config: {}  # Recursively merged HF JSON overrides.
@@ -2184,7 +2153,7 @@ immutable snapshot. It rewrites the policy and enabled reference paths before
 the experiment constructs its tokenizer or workers. Repeated resolution uses
 the already selected local path. Workers do not independently resolve a moving
 Hub branch. Parsing belongs to the selected package;
-V2 source selection does not consult V1 model-family routing. The weight loader
+source selection does not route by checkpoint model family. The weight loader
 reads the same local artifact. Local safetensors files retain their exact weight
 file identity and use config/tokenizer files from their containing directory;
 the native engine receives that directory for configuration and the exact file
@@ -2229,12 +2198,12 @@ preparation before starting workers for the new request.
 
 ### Trainer capture and persistence
 
-V2 canonical weight synchronization supports rollout updates. Native training
+Canonical weight synchronization supports rollout updates. Native training
 checkpoint save/restore and HF-format export remain unsupported: arbitrary
 authored weight transformations do not supply an inverse/export contract.
 SkyRL rejects positive `trainer.ckpt_interval` / `trainer.hf_save_interval`,
 checkpoint resume requests and `resume_path` during driver resolution, before
-workers start. Disable them as shown above; this policy does not change V1.
+workers start. Disable them as shown above.
 
 For standard batched rollouts, the adapter derives the trainer capture token
 bound from `trainer.max_prompt_length`, `generator.sampling_params.max_generate_length`,
@@ -2252,7 +2221,7 @@ to rebuild the capture with a sufficient bound.
 
 Megatron's default PP assignment requires the decoder-layer count to be divisible
 by PP. The adapter reports that policy before native assignment; unequal first/
-last stages and custom native layouts are not exposed by this V2 adapter.
+last stages and custom native layouts are not exposed by this adapter.
 
 Both placement policies are optional. `isoexec_model` accepts the
 `trainer_placement` and `inference_placement` keys, but the native runtime models
@@ -2261,11 +2230,10 @@ inference-engine fields, including their TP, PP, DP, EP and SP settings.
 Unsupported dataflow/layout/native combinations return an admission error rather
 than silently reducing a degree.
 
-Trainer/eager construction uses `build()` and vLLM construction uses `register()`.
-SkyRL passes only the source descriptor and raw configuration to engine workers.
+Trainer construction uses `isoexec.runtimes.megatron.factory.build_model()` and vLLM
+construction uses `isoexec.runtimes.vllm.registration.register_native()`. SkyRL passes only the source descriptor and raw configuration to engine workers.
 SkyRL builds only the native runtime models: with `enable_isoexec: true` and no
-`isoexec_model`, `resolve` refuses before workers start. Existing SGLang, FSDP and
-other runtime paths are preserved; this V2 integration targets Megatron training
+`isoexec_model`, `resolve` refuses before workers start. The integration targets Megatron training
 and vLLM inference.
 
 
@@ -2273,7 +2241,7 @@ and vLLM inference.
 
 ### Training and prescore evaluation
 
-Before placement, V2 captures the same meta author model in both `.train()` and
+Before placement, IsoExec captures the same meta author model in both `.train()` and
 `.eval()` modes using `torch.export`. Both semantic programs contribute to its
 source identity. The programs must retain the same ordered logical layers,
 component calls, state contract, tensor inventory and native PP boundary layouts.
@@ -2304,7 +2272,7 @@ framework extractor requests native checkpoint loading; IsoExec's canonical
 extractor requests raw in-place loading. The declaration travels through the
 existing IPC/NCCL sender to the receiver.
 
-For vLLM 0.28, the V2 raw-session adapter delegates the actual native Worker's
+For vLLM 0.28, the raw-session adapter delegates the actual native Worker's
 start/finish bookkeeping and reuses the existing native transfer engine. Its
 explicit raw-engine facade follows the native in-place lifecycle contract;
 checkpoint layerwise reload is not invoked because it replaces parameter
@@ -2336,7 +2304,7 @@ and GPU receipts belong in Git-excluded local folders.
 ## Phase 8: native qualification and limits
 
 The completed snapshot is documented under [native qualification](#skyrl-native-qualification-snapshot).
-It covers Qwen3.5-0.8B V1/V2 at PP1 and PP2 on H100, each with W0 comparison,
+It covers Qwen3.5-0.8B at PP1 and PP2 on H100, each with W0 comparison,
 exactly one real optimizer update, W1 sync/readback/ACK and W1 comparison.
 Resolved configurations, full-vocabulary nonzero outputs, negative controls,
 native engagement and independent artifact verification remain required.
@@ -2350,7 +2318,7 @@ independently replayed. PP4, larger models and MTP-on remain unverified.
 
 ## Architecture decisions and phase history
 
-> Latest status (2026-10-04): use **`torch.export` plus PyTorch functionalization** because activation `+=` must preserve later alias/view reads. FX GraphModules remain executable artifacts. Qwen3.5-0.8B V1/V2 native qualification and independent artifact verification completed for PP1 and PP2 on H100. Cross-API W0, finalized gradients, logits and full logprobs are exact; W1 has 9/6 BF16 element differences, so the full-weight bitwise gate remains false. PP4 and larger-model GPU qualification are deferred. See the [qualification scope](#skyrl-native-qualification-snapshot), [capture](#phase-2-export-capture), [native adapters](#phase-5-native-runtime-adapters), and [synchronization](#phase-6-ownership-and-synchronization).
+> Latest status (2026-10-04): use **`torch.export` plus PyTorch functionalization** because activation `+=` must preserve later alias/view reads. FX GraphModules remain executable artifacts. Qwen3.5-0.8B native qualification and independent artifact verification completed for PP1 and PP2 on H100. Against the previous implementation, W0, finalized gradients, logits and full logprobs are exact; W1 has 9/6 BF16 element differences, so the full-weight bitwise gate remains false. PP4 and larger-model GPU qualification are deferred. See the [qualification scope](#skyrl-native-qualification-snapshot), [capture](#phase-2-export-capture), [native adapters](#phase-5-native-runtime-adapters), and [synchronization](#phase-6-ownership-and-synchronization).
 
 The following frontier-model survey is retained as historical background from the earlier design discussion; it was not revalidated by this capture-decision update. Its representatives were:
 
@@ -2368,7 +2336,7 @@ Below is a concise version you can paste into the design doc.
 
 ### Goal
 
-Unified Model V2 needs to transform an author-defined `nn.Module.forward()` into per-stage executable modules while continuing to reuse Megatron and vLLM for layer assignment and pipeline scheduling.
+IsoExec needs to transform an author-defined `nn.Module.forward()` into per-stage executable modules while continuing to reuse Megatron and vLLM for layer assignment and pipeline scheduling.
 
 The problem has two separate steps:
 
@@ -2393,11 +2361,11 @@ Graph capture determines **what the authored forward actually executes**. Partit
 
 ### Accepted author contract (2026-10-01)
 
-The selected V2 route is `torch.export` capture plus PyTorch functionalization, an IsoExec-owned execution graph and partitioner, and executable per-stage `GraphModule`s consumed by the Megatron/vLLM adapters. This decision supersedes the earlier custom symbolic-FX tracer. Native runtimes continue to own layer assignment, PP scheduling, and communication. The former symbolic-FX receipts remain historical. The replacement export path now has separate CPU forward/gradient/input-guard evidence; this does not establish native PP support.
+The selected route is `torch.export` capture plus PyTorch functionalization, an IsoExec-owned execution graph and partitioner, and executable per-stage `GraphModule`s consumed by the Megatron/vLLM adapters. This decision supersedes the earlier custom symbolic-FX tracer. Native runtimes continue to own layer assignment, PP scheduling, and communication. The former symbolic-FX receipts remain historical. The replacement export path now has separate CPU forward/gradient/input-guard evidence; this does not establish native PP support.
 
 The user chose export because authored activation `+=` must work. Default symbolic FX can record an out-of-place addition and lose the mutation observed through subsequent alias/view reads. PyTorch functionalization must carry those effects into normalized dataflow; handwritten mutation rewrites and model-family exceptions are not the selected solution. Forward and gradient checks remain required before admission.
 
-V1 keeps its existing `EngineSurface` and execution path. V2 uses its own dataflow adapter while retaining the existing components, OpTable, and runtime services. Model authors provide `config.json`, `model.py`, and `weight.py`. The briefly proposed fourth file, `pipeline_parellism.py`, is superseded by the optional method below.
+The model path uses its own dataflow adapter while retaining the existing components, OpTable, and runtime services. Model authors provide `config.json`, `model.py`, and `weight.py`. The briefly proposed fourth file, `pipeline_parellism.py`, is superseded by the optional method below.
 
 
 <a id="architecture-automatic-inference-with-an-annotation-only-when-needed"></a>
@@ -2452,7 +2420,7 @@ Primary API references: [Export module-call metadata and graph signatures](https
 
 #### Modal acceptance matrix
 
-The latest user-selected scope is PP=1 and PP=2 for Qwen3.5-0.8B, each run through V1 and V2, with text-only execution and MTP disabled. These four native runs completed. Each topology sets the same PP degree on the Megatron trainer and each vLLM inference engine.
+The latest user-selected scope is PP=1 and PP=2 for Qwen3.5-0.8B, each run through this model path and the previous implementation, with text-only execution and MTP disabled. These four native runs completed. Each topology sets the same PP degree on the Megatron trainer and each vLLM inference engine.
 
 The combined topology retains the user's previously selected trainer TP2 + SP + dense DP2 and two independent inference engines, each with TP2. It adds the requested PP degree without reducing these axes to fit fewer GPUs:
 
@@ -2463,7 +2431,7 @@ The combined topology retains the user's previously selected trainer TP2 + SP + 
 
 Trainer and inference use the same physical GPU set through the native colocation/sleep/wake lifecycle. Each engine's internal DP degree remains 1; inference DP here is the two independent engines, with inference SP disabled. CP, EP, ETP, PCP and DCP are explicitly 1. Both topologies ran on one node; no multi-node or PP4 qualification is claimed.
 
-This table specifies the selected combined acceptance topology. It does not claim that every parallelism axis is active: trainer CP, inference DCP/PCP and inference SP retain the earlier baseline values for these cases, and dense Qwen0.8B has no MoE experts to distribute. These case values must not become global V2 admission limits. Other placements must be checked against component semantics, native runtime capabilities, and numerical invariants; unsupported combinations require a precise diagnostic rather than silent fallback.
+This table specifies the selected combined acceptance topology. It does not claim that every parallelism axis is active: trainer CP, inference DCP/PCP and inference SP retain the earlier baseline values for these cases, and dense Qwen0.8B has no MoE experts to distribute. These case values must not become global admission limits. Other placements must be checked against component semantics, native runtime capabilities, and numerical invariants; unsupported combinations require a precise diagnostic rather than silent fallback.
 
 The user clarified that **two steps means two full-distribution comparisons, W0 and W1, with exactly one optimizer update between them**:
 
@@ -2489,7 +2457,7 @@ Use the user's existing Modal-enforced limits. Do not introduce another budget-a
 |---|---|---|---|
 | **1. Structured model interface** | Deterministic, easy to validate, no tracing dependency | Restricts model-author freedom; requires explicit block/stage structure | Safest fallback |
 | **2. `torch.distributed.pipelining`** | Official PyTorch frontend already captures forward dataflow and reconstructs stage modules | API is still alpha; automatic splitting requires full-graph `torch.export`; its runtime abstraction is not the Megatron/vLLM runtime we want to keep | Worth prototyping |
-| **3. `torch.export` + functionalization + IsoExec partitioner** | PyTorch handles activation mutation/view normalization and records capture constraints | Needs an export-compatible component boundary, input/shape contracts, FQN/state mapping, and training verification | **Selected V2 route for this PR**; scoped Qwen3.5-0.8B PP1/PP2 native runs completed; see the qualified scope and remaining W1 bitwise difference |
+| **3. `torch.export` + functionalization + IsoExec partitioner** | PyTorch handles activation mutation/view normalization and records capture constraints | Needs an export-compatible component boundary, input/shape contracts, FQN/state mapping, and training verification | **Selected route**; scoped Qwen3.5-0.8B PP1/PP2 native runs completed; see the qualified scope and remaining W1 bitwise difference |
 | **4. `torch.fx.symbolic_trace` + IsoExec partitioner** | Simple, inspectable graph; useful existing prototype | Preserving general in-place/alias behavior requires additional analysis; syntax-only rewriting is insufficient | Historical prototype; superseded as the capture frontend |
 | **5. `make_fx` / lower-level Dynamo capture** | Powerful tensor-level capture and useful compiler metadata | Too low-level for preserving model/module semantics cleanly | Useful internal tool, not primary design |
 | **6. TorchScript (`jit.trace` / `jit.script`)** | Mature historical tooling | Poor fit with current PyTorch compiler direction and modern dynamic models | Not recommended |
@@ -2524,7 +2492,7 @@ For the frontier representative, we use **Qwen3.8-2.4T-A95B**. It has 92 languag
 
 **Natural PP boundary:** decoder-block boundaries.
 
-**Main V2 issue:** recurrent Gated DeltaNet state must follow the correct stage, but there is no obvious requirement for arbitrary cross-layer activation edges in the normal text stack.
+**Main issue:** recurrent Gated DeltaNet state must follow the correct stage, but there is no obvious requirement for arbitrary cross-layer activation edges in the normal text stack.
 
 ---
 
@@ -2562,7 +2530,7 @@ repeated
 
 **Natural PP boundary:** decoder blocks, but the main model's IndexShare dependencies may restrict which boundaries are simple.
 
-**Main V2 issue:** cross-layer/shared dependencies must be represented explicitly rather than assuming that every stage only receives one `hidden_states` tensor.
+**Main issue:** cross-layer/shared dependencies must be represented explicitly rather than assuming that every stage only receives one `hidden_states` tensor.
 
 ---
 
@@ -2586,7 +2554,7 @@ For example, the config explicitly names KV sources at layers 2, 8, 14 and 20, m
 
 **Natural PP boundary:** transformer-block boundaries are still the obvious starting point.
 
-**Main V2 issue:** a block's execution can depend on information produced by another layer, so an arbitrary block boundary may require extra stage inputs or replicated/runtime-owned state.
+**Main issue:** a block's execution can depend on information produced by another layer, so an arbitrary block boundary may require extra stage inputs or replicated/runtime-owned state.
 
 ---
 
@@ -2620,7 +2588,7 @@ through the layer loop. :chatgpt-content-reference{index="9"}
 
 **Natural PP boundary:** decoder blocks are still valid candidates, but stage I/O may need both `hidden_states` and `block_residual`.
 
-**Main V2 issue:** a single-tensor stage interface is insufficient.
+**Main issue:** a single-tensor stage interface is insufficient.
 
 ---
 
@@ -2633,7 +2601,7 @@ Legend:
 
 - **Good**: architecture fits the approach naturally.
 - **Possible**: feasible, but IsoExec must explicitly handle additional graph/state semantics.
-- **Poor**: not attractive for the V2 production design.
+- **Poor**: not attractive for the production design.
 
 | Approach | Qwen3.8 | GLM-5.3 | DeepSeek-V4.1 | Kimi K3 |
 |---|---|---|---|---|
@@ -2684,7 +2652,7 @@ The theoretical maximum below assumes one decoder block per stage; this is not a
 | DeepSeek-V4.1-Flash | 40 | block boundary | cross-layer KV/index/Engram dependencies |
 | Kimi K3 | 93 | block boundary | AttnRes carries extra cross-layer tensor |
 
-So V2 should not define:
+So IsoExec should not define:
 
 ```text
 PP edge = one hidden_states tensor
@@ -2699,7 +2667,7 @@ Instead, the partitioner should infer a stage's actual live-out values from the 
 
 ### Accepted execution route: torch.export plus functionalization
 
-For this V2 implementation we will use:
+For this implementation we will use:
 
 ```text
 Author nn.Module
@@ -2755,16 +2723,13 @@ Prepare example inputs, SequenceContext structure, and dynamic-shape constraints
 
 The capture frontend and graph representation remain private implementation details.
 
-The author-facing API stays:
+The author-facing API stays the model package:
 
 ```python
-model = Model(...)
-
-isoexec.build(
-    model,
-    ...
-)
+model = ModelSource("my_models.demo").build_meta(raw_config)
 ```
+
+The native runtime adapters capture that module; authors do not call capture.
 
 Internally, capture must prepare the authored model, representative inputs, and
 shape constraints, then normalize the exported program into `ExecutionGraph`.
@@ -2818,8 +2783,7 @@ The acceptance target is **Qwen3.5-0.8B, text-only and MTP-off**. The current Mo
 
 Keep the original eight-phase plan and complete one whole phase before requesting
 review. The export replacement, output-contract correction, Phase 3 local extraction,
-Phase 4 storage preparation and Phase 5 native adapters are implemented for review. Work stays in the
-primary `nn-module-v2-1` checkout. All Python files included in this PR must pass
+Phase 4 storage preparation and Phase 5 native adapters are implemented for review. All Python files included in this PR must pass
 `basedpyright`, including files from earlier phases.
 
 
@@ -2834,12 +2798,12 @@ Kimi K3 official model/config/source: :chatgpt-content-reference{index="13"}
 Current PyTorch pipeline/export documentation: :chatgpt-content-reference{index="14"}
 
 
-<a id="architecture-latest-decision-v2-moe-output-follows-the-hidden-state-input-dtype-2026-10-01"></a>
+<a id="architecture-latest-decision-moe-output-follows-the-hidden-state-input-dtype-2026-10-01"></a>
 
-#### Latest decision: V2 MoE output follows the hidden-state input dtype (2026-10-01)
+#### Latest decision: MoE output follows the hidden-state input dtype (2026-10-01)
 
 The user selected **the original hidden-state input dtype for the externally
-visible output of V2 MoE**. This supersedes both the proposed FP32 boundary and
+visible output of MoE**. This supersedes both the proposed FP32 boundary and
 intermediate fixed-BF16 decision. It is an explicit output policy, not an inference
 from weight storage or accumulation dtype. Existing BF16 model inputs therefore
 receive BF16 outputs; wider inputs require matching native operation support.
@@ -2847,7 +2811,7 @@ receive BF16 outputs; wider inputs require matching native operation support.
 Preserve router, routing probability and accumulation precision. Convert only the
 complete routed/shared result at the final component boundary, including both
 ordinary combine/scatter and `combined_local` returns. The source captures the
-original input dtype before any movement. Unprepared V1 defaults/facts remain
+original input dtype before any movement. Unprepared component defaults/facts remain
 unchanged; LMHead logits remain FP32. The MoE source includes the requested TODO
 for discussion with Alex about precision boundaries and fused native paths.
 
@@ -2863,7 +2827,7 @@ The focused current selection passed 180 CPU tests with one CUDA-only skip, and
 all 29 PR Python files passed basedpyright standard with zero errors/warnings.
 MoE BF16 and FP32 reference cases match an explicit final-cast oracle in forward,
 input gradients and parameter gradients; early-BF16 rounding is a negative
-control. Existing V1 parity and the dynamic-token probe also passed. These checks
+control. Parity with the previous implementation and the dynamic-token probe also passed. These checks
 do not qualify native GPU precision or distributed behavior. An implementation
 that already rounded to BF16 cannot satisfy a wider numerical contract by merely
 upcasting; later native admission must check this.
@@ -2887,7 +2851,7 @@ names.
 
 This rule applies only to token IDs at the standard text-model root. Hidden
 states, `inputs_embeds`, sequence offsets and other inputs retain their own
-contracts. Generic V2 capture still accepts explicitly provided input metadata;
+contracts. Generic capture still accepts explicitly provided input metadata;
 it must not force every argument or every model to int64. Ordinary text-model
 authors keep the HF config and model package interface.
 
@@ -2915,34 +2879,33 @@ below; native adapter implementation is recorded under Phase 5 below.
 
 See [storage preparation](#phase-4-storage-and-placement) for the implemented
 `weight.py::checkpoint_conversion_mapping(config)` contract and full lifecycle. Global tensor facts
-come from component ownership, without V1 path assumptions. Each selected stage
+come from component ownership, without model-path assumptions. Each selected stage
 is cloned, placed once, locally allocated and loaded from HF/local safetensors.
 Canonical identities, parameter ties and synchronized buffers are retained.
 State/cache queries reuse ModelContract; declared slots and actual OP bindings
 remain separate records. Native distributed stage execution stays blocked until
 Phase 5 supplies validated local layouts and resources. Existing component
-placement admission is preserved; no singleton-only V2 policy is introduced.
+placement admission is preserved; no singleton-only policy is introduced.
 
 
 <a id="architecture-phase-4-correction"></a>
 
 ##### Phase 4 correction
 
-The V2 load path now refreshes only packing owned by the selected stage and does
+The load path now refreshes only packing owned by the selected stage and does
 not advance the process-wide packing sync epoch. Components/holders supply
-neutral planning metadata; V2 consumes supported shared storage primitives.
+neutral planning metadata; the load path consumes supported shared storage primitives.
 Worker-local storage snapshots revoke stale assumptions before a load, remain
 invalid after failure and detect direct storage/binding replacements. They are
 candidate storage evidence, not native execution admission. See the
-[updated preparation contract](#phase-4-storage-and-placement) and
-[correction review](../../test_examples/model_v2/review/phase_04_fix.md).
+[updated preparation contract](#phase-4-storage-and-placement).
 
 
 <a id="architecture-phase-5-implementation-status"></a>
 
 ##### Phase 5 implementation status
 
-The independent V2 runtime now executes the generated stage dataflow through
+The independent runtime now executes the generated stage dataflow through
 Megatron and vLLM adapter ABIs, preserving original components and OpTable.
 It lowers supported TP/SP layouts, keeps pure scalar metadata worker-local,
 and validates storage/configuration/mode/OP bindings before execution. See
@@ -2953,7 +2916,7 @@ Megatron's native variable-shape wire carries a differentiable feature envelope
 for same-token/same-dtype tensors. vLLM uses named token-major IntermediateTensors
 and canonical token roots; the final runner selects rows before the original
 LMHead executes. State/cache ownership comes from declared component facts and
-StateRefs rather than model paths or a reconstructed V1 EngineSurface.
+StateRefs rather than model paths.
 
 A generic packed-root capability is read by two SkyRL preprocessing call sites.
 Source/YAML configuration remains Phase 7; the original eight phases and two
@@ -2997,8 +2960,8 @@ prepared owner's initial generation; local mutation/reload cannot be re-admitted
 through a new runtime view. This is local protection, not distributed version
 agreement. Cross-PP gradient/replica synchronization remains Phase 6.
 
-V2 public name emission uses WeightEmissionHost, actual held bindings and existing
-declared tie-owner semantics; it does not invent a V1 cfg or a generic PP owner.
+Public name emission uses actual held bindings and existing
+declared tie-owner semantics; it does not invent a model cfg or a generic PP owner.
 Both SkyRL packed-root consumers share a generic helper and are covered by real
 preprocessing output checks. Mathematical canonical-gradient summation is now a
 separate local oracle, with untied fixtures for production adapter ABI checks.

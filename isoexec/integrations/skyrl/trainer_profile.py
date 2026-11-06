@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 
-def v2_trainer_capture_bound(cfg: Any) -> int:
+def trainer_capture_bound(cfg: Any) -> int:
     """Bound native packed THD, including its soft token budget and padding.
 
     The standard batched producer emits at most prompt + generated tokens.
@@ -17,24 +17,24 @@ def v2_trainer_capture_bound(cfg: Any) -> int:
         interval = getattr(trainer, field)
         if type(interval) is not int or interval > 0:
             raise ValueError(
-                f"V2 authored weight mappings do not define native checkpoint/HF export inversion; "
+                f"Authored weight mappings do not define native checkpoint/HF export inversion; "
                 f"set trainer.{field}<=0 before workers start (got {interval!r})"
             )
     if getattr(trainer, "resume_mode", None) not in (None, "none") or getattr(trainer, "resume_path", None):
-        raise ValueError("V2 native training checkpoint restore is unsupported; set trainer.resume_mode='none' "
+        raise ValueError("Native training checkpoint restore is unsupported; set trainer.resume_mode='none' "
                          "and clear trainer.resume_path")
     explicit = getattr(trainer, "isoexec_capture_max_tokens", None)
     if explicit is not None:
         if type(explicit) is not int or explicit < 4:
-            raise ValueError("trainer.isoexec_capture_max_tokens must be an integer >=4 for packed V2 capture")
+            raise ValueError("trainer.isoexec_capture_max_tokens must be an integer >=4 for packed capture")
         return explicit
     if not generator.batched:
-        raise ValueError("V2 custom/unbatched trajectories need trainer.isoexec_capture_max_tokens: "
+        raise ValueError("Custom/unbatched trajectories need trainer.isoexec_capture_max_tokens: "
                          "set a finite upper bound on the padded tokens in one train/prescore microbatch")
 
     def positive(value: Any, name: str) -> int:
         if type(value) is not int or value < 1:
-            raise ValueError(f"V2 trainer capture needs positive integer {name}, got {value!r}")
+            raise ValueError(f"Trainer capture needs positive integer {name}, got {value!r}")
         return value
 
     prompt = positive(trainer.max_prompt_length, "trainer.max_prompt_length")
@@ -68,4 +68,4 @@ def v2_trainer_capture_bound(cfg: Any) -> int:
     return max(bounds)
 
 
-__all__ = ["v2_trainer_capture_bound"]
+__all__ = ["trainer_capture_bound"]

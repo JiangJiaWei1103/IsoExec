@@ -1,4 +1,4 @@
-"""Logical output metadata and the explicit V2 MoE output rounding boundary."""
+"""Logical output metadata and the explicit MoE output rounding boundary."""
 
 from collections.abc import Callable
 
@@ -51,7 +51,7 @@ def _equal(left: torch.Tensor, right: torch.Tensor) -> None:
 
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
-def test_moe_rounds_after_complete_combine_and_preserves_unprepared_v1(input_dtype: torch.dtype):
+def test_moe_rounds_after_complete_combine_and_preserves_unprepared_output(input_dtype: torch.dtype):
     original, prepared = _moe(), _moe()
     _fill(original)
     prepared.load_state_dict(original.state_dict())

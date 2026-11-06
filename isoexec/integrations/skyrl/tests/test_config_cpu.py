@@ -8,7 +8,7 @@ from isoexec.checks import Refusal
 from isoexec.integrations.skyrl.audit import require_comparison, check_difference
 from isoexec.integrations.skyrl.config import resolve
 
-SOURCE = {"api_version": 2, "package": "isoexec.models.qwen3_5"}
+SOURCE = {"package": "isoexec.models.qwen3_5"}
 
 
 @pytest.fixture(autouse=True)
@@ -193,7 +193,6 @@ def test_real_framework_full_distribution_config_resolves_both_local_projects(ch
         [
             "trainer.strategy=megatron",
             "enable_isoexec=true",
-            f"isoexec_model.source.api_version={SOURCE['api_version']}",
             f"isoexec_model.source.package={SOURCE['package']}",
             "trainer.ckpt_interval=-1",
             "trainer.resume_mode=none",

@@ -167,7 +167,7 @@ def capture(
     if not isinstance(model, nn.Module):
         raise TypeError("capture() requires an authored nn.Module")
     _preflight(model)
-    # Resolve logical output policy before capture; V1 skips this preparation.
+    # Resolve logical output policy before capture.
     for _, module in executed_modules(model):
         if isinstance(module, inn.Component):
             module.prepare_output_contract()
@@ -207,7 +207,7 @@ def capture(
                     raise _error(
                         model, f"Authored stochastic operation {node.target} requires an explicit RNG-effect contract.",
                         location=node.stack_trace or str(node.target),
-                        action="Remove authored stochastic operations until V2 models RNG seed/counter and native scheduling effects.",
+                        action="Remove authored stochastic operations until IsoExec models RNG seed/counter and native scheduling effects.",
                         context={"operation": str(node.target), "node": node.name},
                     )
             functional = exported.run_decompositions(decomp_table={})

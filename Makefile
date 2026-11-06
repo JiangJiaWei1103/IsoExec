@@ -29,7 +29,7 @@ build: ## Build committed HEAD into new directories; no GPU/Torch required
 check-wheel: ## Check package files, installation and import isoexec (no Torch needed)
 	"$(CHECK_PYTHON)" scripts/check_wheel.py $(DIST_DIR)/isoexec-*.whl --source "$(BUILD_DIR)/src"
 
-check-public-api: ## Test exported functions and meta model construction (requires Torch)
+check-public-api: ## Test the exported API and meta model construction (requires Torch)
 	"$(CHECK_PYTHON)" scripts/check_wheel.py $(DIST_DIR)/isoexec-*.whl --public-api
 
 setup: ## Download the release wheel and create or reuse the managed runtime

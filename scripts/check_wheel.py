@@ -30,16 +30,18 @@ PUBLIC_API_CHECK = '''
 import importlib.abc
 class Boundary(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'skyrl', 'verl', 'vllm', 'sglang', 'megatron'}:
+        if fullname.split('.')[0] in {'skyrl', 'vllm', 'megatron'}:
             raise AssertionError('framework imported by public API: ' + fullname)
 sys.meta_path.insert(0, Boundary())
-from isoexec import build, register, weights, load, names, handshake, check, IsoExecConfig
-assert all(callable(f) for f in (build, register, weights, load, names, handshake, check))
+import isoexec
+from isoexec import IsoExecConfig, ModelSource, ModelSourceError
+assert set(isoexec.__all__) == {'IsoExecConfig', 'ModelSource', 'ModelSourceError'}, isoexec.__all__
+assert issubclass(ModelSourceError, ValueError)
 assert IsoExecConfig().logprob_bound == 0.0
 import torch
-from isoexec.models.v1.registry import build_component_model, component_folder_for
-from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
-model = build_component_model(component_folder_for(TINY_MOE_HF), TINY_MOE_HF)
+from isoexec.models.qwen3_5_moe.tests.tiny import TINY_MOE_HF
+source = ModelSource.from_dict({'package': 'isoexec.models.qwen3_5_moe'})
+model = source.build_meta(TINY_MOE_HF)
 assert all(parameter.is_meta for parameter in model.parameters())
 from isoexec.core.bindings import BoundOp
 from isoexec.ops.table import OpTable
