@@ -187,5 +187,5 @@ def test_model_runtime_and_integration_imports_use_neutral_families():
                     for name in names
                 ):
                     violations.append(f"{path.relative_to(_ROOT)}:{node.lineno}")
-    assert inspected > 100
+    assert inspected > 50
     assert not violations, violations

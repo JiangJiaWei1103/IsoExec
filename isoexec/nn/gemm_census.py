@@ -8,6 +8,8 @@ batched/indexed expert kernels consume them). Site names are the shape tables' v
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from torch import nn
 
 from isoexec.nn.attention import Attention
@@ -17,10 +19,15 @@ from isoexec.nn.inspect import executed_modules
 from isoexec.nn.mla import LatentAttention
 from isoexec.nn.mlp import MLP
 from isoexec.nn.moe import MoE
-from isoexec.ops.mm.mm_shapes import GemmCensus, GemmSpec, dtype_of
+
+if TYPE_CHECKING:
+    from isoexec.ops.mm.mm_shapes import GemmCensus, GemmSpec
 
 
 def _component_sites(module: nn.Module) -> tuple[GemmSpec, ...]:
+    # Imported per call: constructing or importing a component must load no ops module.
+    from isoexec.ops.mm.mm_shapes import GemmSpec, dtype_of
+
     bf16, fp32 = dtype_of("bf16"), dtype_of("fp32")
     if isinstance(module, Attention):
         width = (module.heads + 2 * module.kv_heads) * module.head_dim
@@ -57,6 +64,8 @@ def gemm_census(model: nn.Module) -> GemmCensus:
     Dimensions are the components' global ones, so a placed tree and its unplaced meta original
     give equal censuses. ``GemmCensus.sites(tp, etp)`` instantiates it.
     """
+    from isoexec.ops.mm.mm_shapes import GemmCensus
+
     return GemmCensus(tuple(spec for _, module in executed_modules(model) for spec in _component_sites(module)))
 
 
