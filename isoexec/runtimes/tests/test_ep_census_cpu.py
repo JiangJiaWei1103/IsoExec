@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from isoexec.runtimes import parallel as P
+from isoexec.ops.moe import expert_parallel as P
 
 
 @pytest.fixture(autouse=True)

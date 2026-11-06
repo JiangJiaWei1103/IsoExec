@@ -67,22 +67,22 @@ def native_registry(monkeypatch, vllm_config):
     native = import_module("isoexec.runtimes.vllm.factory")
     vllm_config.model_config.model = "configured/checkpoint"
 
-    def install_trainer_kernels(model_path):
+    def install_trainer_kernels(model_path, **kwargs):
         # The real installs bind CUDA kernels; keep the process-wide precision pin they start with.
-        installs.append(model_path)
+        install_trainer_kernels.calls.append((model_path, kwargs))
         pin_fp32_ieee()
         return {}
 
-    installs = []
+    install_trainer_kernels.calls = []
     monkeypatch.setattr(native, "install_trainer_kernels", install_trainer_kernels)
-    return models, configs, installs
+    return models, configs
 
 
 @pytest.mark.parametrize("exact_file", [False, True])
 def test_native_registration_kwargs_queries_construction_and_loading(
     native_registry, qwen_config, model_source, vllm_config, tmp_path, exact_file,
 ):
-    models, configs, installs = native_registry
+    models, configs = native_registry
     raw = json.loads(qwen_config.to_json_string())
     original = copy.deepcopy(raw)
     options = {"max_num_batched_tokens": 8, "additional_config": {"keep": True}, "hf_overrides": {"keep": True},
@@ -129,7 +129,10 @@ def test_native_registration_kwargs_queries_construction_and_loading(
 
     assert isinstance(model, VllmModel)
     # The engine performs the trainer's kernel installs for the same configured model, once.
-    assert installs == ["configured/checkpoint"]
+    installs = import_module("isoexec.runtimes.vllm.factory").install_trainer_kernels.calls
+    assert len(installs) == 1
+    path, census = installs[0]
+    assert path == "configured/checkpoint" and census["source"] == model_source and census["raw_config"] == raw
     assert torch.equal(scoring_temperature.temperature_tensor(), torch.tensor(0.7, dtype=torch.float32))
     assert torch.backends.cudnn.allow_tf32 is False
     if exact_file:
@@ -146,7 +149,7 @@ def test_native_registration_kwargs_queries_construction_and_loading(
 
 
 def test_native_registration_selects_the_dense_class_without_gdn(native_registry, tmp_path):
-    models, configs, _ = native_registry
+    models, configs = native_registry
     fixture = "isoexec/models/qwen2_moe/tests/fixtures/qwen1_5_moe_a2_7b.json"
     raw = {**json.loads(open(fixture).read()), "num_hidden_layers": 1, "num_experts": 4}
 

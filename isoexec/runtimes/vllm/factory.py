@@ -42,9 +42,9 @@ class DenseVllmModel(model.VllmModel, SupportsMRoPE, SupportsPP):
         if not isinstance(raw, Mapping):
             raise ModelSourceError("VllmModel requires additional_config.isoexec.raw_model_config")
         # The trainer's process-wide kernel installs, so both sides make identical kernel decisions
-        # (GEMM provider and cuBLASLt shape admission, aten overrides, FA3, pik, arch impls). Bound
-        # ops record the installed provider, so this precedes binding.
-        install_trainer_kernels(vllm_config.model_config.model)
+        # (GEMM provider and the model's cuBLASLt shape census, aten overrides, FA3, pik, arch impls).
+        # Bound ops record the installed provider, so this precedes binding.
+        install_trainer_kernels(vllm_config.model_config.model, source=source, raw_config=raw)
         author = source.build_meta(raw).eval()
         examples = text_inputs(author, device=vllm_config.device_config.device,
                                max_tokens=vllm_config.scheduler_config.max_num_batched_tokens, profile="engine")

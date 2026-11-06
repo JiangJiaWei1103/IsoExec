@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from isoexec.ops.moe.expert_parallel import ep_routing_census
 from isoexec.runtimes import parallel as P
 
 
@@ -48,6 +49,6 @@ def test_the_live_mesh_must_agree_and_an_unproved_degree_needs_a_qualification_r
 
 
 def test_the_census_names_its_ep_group():
-    line = P.ep_routing_census([3, 5], [2, 6], ep_rank=0, ep=2, emit=False, group="g2")
+    line = ep_routing_census([3, 5], [2, 6], ep_rank=0, ep=2, emit=False, group="g2")
     assert line.endswith("routes_received=[2, 6] group=g2") or " group=g2" in line
-    assert " group=" not in P.ep_routing_census([1, 1], [1, 1], ep_rank=0, ep=2, emit=False)
+    assert " group=" not in ep_routing_census([1, 1], [1, 1], ep_rank=0, ep=2, emit=False)
