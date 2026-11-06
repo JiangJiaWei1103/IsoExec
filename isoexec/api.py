@@ -26,13 +26,13 @@ if TYPE_CHECKING:
         def named_parameters(self) -> Iterator[tuple[str, nn.Parameter]]: ...
 
 # Engine hosts use registration; trainer hosts construct models directly.
-HOSTS = ("eager", "megatron", "fsdp", "fsdp2", "vllm", "sglang")
+HOSTS = ("eager", "megatron", "vllm")
 
 # Hosts whose model object this process constructs.
-TRAINER_HOSTS = ("eager", "megatron", "fsdp", "fsdp2")
+TRAINER_HOSTS = ("eager", "megatron")
 
 # Hosts whose model object the serving framework constructs from its own config.
-ENGINE_HOSTS = ("vllm", "sglang")
+ENGINE_HOSTS = ("vllm",)
 
 # Use BF16 for deployment and FP32 for finite-difference reference checks.
 PRECISIONS = {"bf16": "bfloat16", "fp32": "float32"}
@@ -57,22 +57,7 @@ BUILD_OPTS: dict[str, tuple[str, ...]] = {
         "checks",
         "deterministic_mode",
     ),
-    "fsdp2": (
-        "component_model",
-        "run_config",
-        "device_mesh",  # defaults to ``placement.host_groups``, which IS the mesh (placement_from_mesh)
-        "recompute",
-        "recompute_span",
-        "reshard_after_forward",
-        "mp_policy",
-        "freeze_mtp",
-    ),
-    "fsdp": (
-        "component_model", "run_config", "device_mesh", "recompute", "recompute_span",
-        "reshard_after_forward", "mp_policy", "freeze_mtp", "cpu_offload",
-    ),
     "vllm": (),
-    "sglang": (),
 }
 
 
@@ -199,8 +184,7 @@ def build(
     if host in ENGINE_HOSTS:
         raise ApiError(
             f"api.build(host={host!r}): the engine constructs its own model -- vLLM from its "
-            "``vllm_config`` while resolving the architecture, SGLang from the ``hf_config`` its "
-            "loader hands the entry class. Call api.register(host, ...) instead: it installs the "
+            "``vllm_config`` while resolving the architecture. Call api.register(host, ...) instead: it installs the "
             "class and returns the engine kwargs that make the framework build OUR model."
         )
     import math
@@ -216,22 +200,8 @@ def build(
 
     if host == "eager":
         result = _build_eager(cfg, placement=placement, weights=weights, device=dev, **opts)
-    elif host == "megatron":
-        result = _build_megatron(cfg, placement=placement, weights=weights, device=dev, carrier=carrier, **opts)
-    elif host == "fsdp2":
-        result = _build_fsdp2(cfg, placement=placement, weights=weights, device=dev, **opts)
     else:
-        from isoexec.runtimes.fsdp.host import _build_fsdp_model
-
-        mesh = opts.pop("device_mesh", placement.host_groups)
-        if mesh is None:
-            raise ApiError("api.build(host='fsdp'): device_mesh is required")
-        _require_component_model("fsdp", opts.get("component_model"))
-        result = _build_fsdp_model(
-            cfg, opts.pop("run_config", None), mesh,
-            leaves=placement.leaves, leaf_dtype=placement.leaf_dtype,
-            weights=weights, device=dev, **opts,
-        )
+        result = _build_megatron(cfg, placement=placement, weights=weights, device=dev, carrier=carrier, **opts)
     if score_temperature != 1.0:
         from isoexec.checks.handshake import state_of
 
@@ -333,58 +303,14 @@ def _build_megatron(
     )
 
 
-def _build_fsdp2(
-    cfg,
-    *,
-    placement: Placement,
-    weights,
-    device,
-    run_config=None,
-    device_mesh=None,
-    recompute: bool = False,
-    recompute_span: int = 1,
-    reshard_after_forward: bool = True,
-    mp_policy=None,
-    freeze_mtp: bool = True,
-    component_model: nn.Module | None = None,
-):
-    """Build the FSDP2 host using the placement derived from its device mesh."""
-    from isoexec.runtimes.fsdp2.host import _build_fsdp2_model
-
-    component_model = _require_component_model("fsdp2", component_model)
-
-    mesh = device_mesh if device_mesh is not None else placement.host_groups
-    if mesh is None:
-        raise ApiError(
-            "api.build(host='fsdp2') needs the DeviceMesh: FSDP2 chunks its storage over the mesh's dp "
-            "dim and shard() plans over its tp dim. Pass placement=placement_from_mesh(mesh, ...) "
-            "(which carries the mesh on host_groups) or device_mesh=mesh."
-        )
-    return _build_fsdp2_model(
-        cfg,
-        run_config,
-        mesh,
-        leaves=placement.leaves,
-        leaf_dtype=placement.leaf_dtype,
-        weights=weights,
-        device=device,
-        recompute=recompute,
-        recompute_span=recompute_span,
-        reshard_after_forward=reshard_after_forward,
-        mp_policy=mp_policy,
-        freeze_mtp=freeze_mtp,
-        component_model=component_model,
-    )
-
-
 def register(host: str, **build_kwargs) -> dict[str, Any]:
     """Register this process and return the required engine settings."""
     _check_host(host)
     _require_runtime_source(build_kwargs.get("model"), host=host, operation="register")
-    if host in ("vllm", "sglang"):
+    if host == "vllm":
         from inspect import signature
 
-        install = _register_vllm if host == "vllm" else _register_sglang
+        install = _register_vllm
         try:
             signature(install).bind(**build_kwargs)
         except TypeError as exc:
@@ -473,49 +399,6 @@ def _register_vllm(
     return after
 
 
-def _register_sglang(
-    *,
-    model: "str | ModelConfig | None" = None,
-    cfg: "ModelConfig | None" = None,
-    model_path: str | None = None,
-    engine_kwargs: "Mapping[str, Any] | None" = None,
-    run_config=None,
-    verify: bool = True,
-    placement: Placement | None = None,
-) -> dict[str, Any]:
-    """Register the SGLang model and attention backend before its registry is imported.
-
-    Takes no model folder: the engine routes it from the checkpoint it is pointed at
-    (``runtimes/sglang/wrapper.component_model_folder`` -> ``models.v1.registry.component_folder_for``), the
-    same fact and the same function the trainer's launcher uses. A parameter here could only
-    restate that answer, or contradict it.
-    """
-    from isoexec.runtimes.sglang.entry import (
-        _engine_kwargs_for_model,
-        _register_model_to_sglang,
-    )
-
-    if placement is not None and placement.side != "engine":
-        raise ApiError(
-            f"api.register('sglang', placement=...) with side={placement.side!r}: an engine host's "
-            "placement is the ENGINE side"
-        )
-    path = model_path if model_path is not None else _model_path(model)
-    if path is None:
-        raise ApiError(
-            "api.register('sglang') needs the checkpoint PATH: SGLang's model loader takes it off the "
-            "hf_config through --json-model-override-args, and the wrapper builds from it"
-        )
-    _register_model_to_sglang(verify=verify)
-    if engine_kwargs is None:
-        return {}
-    if cfg is None:
-        cfg = _config_of(model if model is not None else path)
-    after = dict(engine_kwargs)
-    _engine_kwargs_for_model(after, cfg, path, run_config)
-    return after
-
-
 def weights(
     model,
     *,
@@ -572,7 +455,7 @@ def load(model, weights: "Iterable[tuple[str, Any]]", *, strict: bool = True, la
     from isoexec.runtimes.host_protocol import StorageWeightHost, logical_model
 
     if isinstance(model, StorageWeightHost):
-        raise ApiError("api.load(model): FSDP storage hosts require checkpoint restore into persistent shards; "
+        raise ApiError("api.load(model): storage hosts require checkpoint restore into persistent shards; "
                        "loading transient export views is unsupported")
     model = logical_model(model)
     if layout not in ("local", "full"):

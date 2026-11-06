@@ -56,10 +56,8 @@ def test_the_shipped_production_shapes_are_admitted():
 
 
 def test_data_parallelism_is_free():
-    # The FSDP2 host's TP axis IS its expert-tensor axis (``placement_from_mesh``), so the TP=2 row
-    # it can actually produce is the etp=2 one.
     for dp in (1, 2, 16):
-        check_topology(Topology("fsdp2", "sm90", 2, 1, 2, 1, 1, dp))
+        check_topology(Topology("megatron", "sm90", 2, 1, 2, 1, 1, dp))
 
 
 def test_an_unproven_degree_refuses_naming_the_tuple_and_the_nearest_row():
@@ -72,34 +70,6 @@ def test_an_unproven_degree_refuses_naming_the_tuple_and_the_nearest_row():
 def test_an_unknown_host_refuses():
     with pytest.raises(Refusal, match="unknown host"):
         resolved_topology("torchtitan", arch="sm90")
-
-
-class _ServerArgs:
-    """SGLang after ``__post_init__``: an A2A MoE backend has already set ep_size = tp_size."""
-
-    tp_size = 2
-    ep_size = 2
-    pp_size = 1
-    dp_size = 1
-
-
-def test_sglangs_resolved_ep_is_read_not_the_request():
-    topology = resolved_topology("sglang", arch="sm90", server_args=_ServerArgs())
-    assert (topology.tp, topology.ep) == (2, 2)
-    with pytest.raises(Refusal, match="topology"):
-        check_topology(topology)
-
-
-def test_sglang_tp4_gate_admits_only_the_proved_parallelism():
-    args = _ServerArgs()
-    args.tp_size, args.ep_size = 4, 1
-    topology = resolved_topology("sglang", arch="sm90", server_args=args)
-    assert topology.envelope == ("sglang", "sm90", 4, 1, 1, 1, 1)
-    check_topology(topology)
-    assert "--tp 4" in TOPOLOGY_PROOFS[topology.envelope][0]
-    args.tp_size = 3
-    with pytest.raises(Refusal, match="topology"):
-        check_topology(resolved_topology("sglang", arch="sm90", server_args=args))
 
 
 def test_vllm_topology_comes_from_the_resolved_parallel_config():

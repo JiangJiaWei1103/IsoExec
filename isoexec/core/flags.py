@@ -1286,9 +1286,6 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
         "read only to LOG which devices a process sees when it joins a communicator (runtimes/vllm/nccl_channels); "
         "device visibility is per process by construction and selects no kernel"
     ),
-    "SGLANG_ENABLE_METADATA_GLUE_GRAPH": (
-        "SGLang-only metadata capture; install refuses enabled because replay preparation must remain on the host"
-    ),
     "ISOEXEC_MM_CUBLASLT_CACHE": "a filesystem cache location",
     "ISOEXEC_MM_CUBLASLT_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_ROPE_SM90_MAX_POSITIONS": "rope_sm90 table capacity; a row's bits do not depend on it",

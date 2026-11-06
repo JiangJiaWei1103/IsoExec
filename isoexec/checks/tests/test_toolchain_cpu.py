@@ -60,61 +60,7 @@ def test_the_fingerprint_reports_every_declared_field(monkeypatch):
     assert switches["VLLM_BATCH_INVARIANT"] == "1"
     assert set(NCCL_ENV) <= set(switches["nccl"])
     assert switches["nccl"]["per_communicator"] == {}
-    assert switches["aten_overrides"] in (
-        "none",
-        "vllm_batch_invariant",
-        "sglang_deterministic",
-        "vllm_batch_invariant+sglang_deterministic",
-    )
-    assert "sglang" not in switches
-
-
-def test_the_sglang_submap_appears_only_for_the_sglang_host():
-    class _ServerArgs:
-        enable_deterministic_inference = True
-        rl_on_policy_target = "flashinfer"
-        sampling_backend = "pytorch"
-        moe_runner_backend = "triton"
-        bf16_gemm_backend = "torch"
-
-    fp = toolchain_fingerprint(host="sglang", server_args=_ServerArgs())
-    assert fp["engine_switches"]["sglang"]["sampling_backend"] == "pytorch"
-
-
-def test_aten_overrides_reports_the_live_library_not_the_deployment_flag(monkeypatch):
-    """Report the active aten override; deterministic deployment flags alone do not identify it."""
-    import sys
-    from types import SimpleNamespace
-
-    from isoexec.runtimes.sglang.install import (
-        _SGLANG_BI_MODULE,
-    )
-
-    # The stub provides every directly read ServerArgs field.
-    sa = SimpleNamespace(
-        enable_deterministic_inference=True,
-        rl_on_policy_target="fsdp",
-        sampling_backend="pytorch",
-        moe_runner_backend="triton",
-        bf16_gemm_backend="auto",
-    )
-    monkeypatch.setattr(
-        "isoexec.ops.mm.mm_runtime_seam.runtime_batch_invariant_mode_on",
-        lambda: False,
-    )
-    # sglang not loaded: no evidence, so the deployment's own statement stands.
-    monkeypatch.delitem(sys.modules, _SGLANG_BI_MODULE, raising=False)
-    assert toolchain_fingerprint(host="sglang", server_args=sa)["engine_switches"]["aten_overrides"] == (
-        "sglang_deterministic"
-    )
-    # sglang loaded with the library refused: the honest answer is that nobody owns it.
-    monkeypatch.setitem(sys.modules, _SGLANG_BI_MODULE, SimpleNamespace(is_batch_invariant_mode_enabled=lambda: False))
-    assert toolchain_fingerprint(host="sglang", server_args=sa)["engine_switches"]["aten_overrides"] == "none"
-    # sglang loaded with the library live: the evidence overrides everything.
-    monkeypatch.setitem(sys.modules, _SGLANG_BI_MODULE, SimpleNamespace(is_batch_invariant_mode_enabled=lambda: True))
-    assert toolchain_fingerprint(host="sglang", server_args=sa)["engine_switches"]["aten_overrides"] == (
-        "sglang_deterministic"
-    )
+    assert switches["aten_overrides"] in ("none", "vllm_batch_invariant")
 
 
 def test_a_version_mismatch_refuses_naming_the_component():
@@ -131,14 +77,6 @@ def test_a_one_sided_switch_refuses_naming_the_switch(monkeypatch):
     peer = toolchain_fingerprint(host="vllm")
     with pytest.raises(Refusal, match=r"toolchain\.engine_switches\.VLLM_BATCH_INVARIANT"):
         check_toolchain(local, peer)
-
-
-def test_a_switch_only_one_side_reports_is_not_compared():
-    """Host-only switches are asserted locally at install; refusing here refuses every real pair."""
-    local = toolchain_fingerprint(host="megatron")
-    peer = dict(local)
-    peer["engine_switches"] = dict(local["engine_switches"], sglang={"sampling_backend": "pytorch"})
-    check_toolchain(local, peer)
 
 
 def test_the_per_communicator_channel_map_rides_the_switches():

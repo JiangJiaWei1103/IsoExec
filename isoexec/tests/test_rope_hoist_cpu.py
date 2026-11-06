@@ -86,8 +86,8 @@ def test_stack_forward_builds_the_angle_table_exactly_once():
 
 
 def test_a_host_that_drives_the_layer_loop_itself_needs_no_change():
-    """What ``runtimes/megatron/host.run_layers`` and ``runtimes/fsdp2/host._run_layers``
-    do: iterate the blocks, never calling ``Stack.forward``. The first attention row fills the
+    """What ``runtimes/megatron/host.run_layers`` does: iterate the blocks, never calling
+    ``Stack.forward``. The first attention row fills the
     field, the rest read it -- one table, no host edit."""
     cfg = _two_attention_row_config()
     m, ids, cu, lens = _model_and_batch(cfg)

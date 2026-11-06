@@ -32,16 +32,14 @@ def test_there_is_no_deployment_field_for_the_folder():
 # the engine's half of the same answer
 
 
-def test_the_engines_reach_the_same_folder_from_the_same_checkpoint(tmp_path):
-    """vLLM and SGLang derive the same model folder from the checkpoint."""
+def test_the_engine_reaches_the_folder_from_the_checkpoint(tmp_path):
+    """vLLM derives the model folder from the checkpoint."""
     from types import SimpleNamespace
 
-    from isoexec.runtimes.sglang.wrapper import component_model_folder as sglang_folder
     from isoexec.runtimes.vllm.registration import component_model_folder as vllm_folder
 
     path = _checkpoint(tmp_path)
     assert vllm_folder(SimpleNamespace(additional_config=None), path) == FOLDER
-    assert sglang_folder(SimpleNamespace(), path) == FOLDER
 
 
 def test_the_launcher_writes_no_model_folder_at_the_engines_door():

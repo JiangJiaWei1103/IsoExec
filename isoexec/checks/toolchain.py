@@ -58,16 +58,6 @@ PROCESS_SWITCHES: tuple[str, ...] = tuple(_flags.NUMERICS_SWITCHES)
 # filesystem location, a logging level, an engine posture the trainer has no counterpart for).
 SIDE_LOCAL_SWITCHES: Mapping[str, str] = dict(_flags.SIDE_LOCAL_SWITCHES)
 
-# SGLang ``ServerArgs`` fields that select kernels. Host-only: they are asserted locally by
-# ``runtimes/sglang/install.install_refusals`` and ride the message as receipt material.
-SGLANG_SWITCHES = (
-    "enable_deterministic_inference",
-    "rl_on_policy_target",
-    "sampling_backend",
-    "moe_runner_backend",
-    "bf16_gemm_backend",
-)
-
 
 def _versions() -> dict[str, str]:
     """``{torch, triton, cuda, nccl}`` of this process."""
@@ -114,51 +104,21 @@ def native_overrides() -> dict:
     return out
 
 
-def aten_override_owner(*, server_args: Any = None) -> str:
-    """Identify live libraries overriding aten::mm and aten::_log_softmax. Report simultaneous
-    owners explicitly and use declarations only when no live library is available.
-    """
-    vllm_on = False
+def aten_override_owner() -> str:
+    """Identify the live library overriding aten::mm and aten::_log_softmax."""
     try:
         from isoexec.ops.mm.mm_runtime_seam import runtime_batch_invariant_mode_on
 
-        vllm_on = bool(runtime_batch_invariant_mode_on())
+        if runtime_batch_invariant_mode_on():
+            return "vllm_batch_invariant"
     except Exception:  # noqa: BLE001 -- no vLLM in this process
         pass
-    sglang_live = None
-    try:
-        from isoexec.runtimes.sglang.install import sglang_batch_invariant_library_live
-
-        sglang_live = sglang_batch_invariant_library_live()
-    except Exception:  # noqa: BLE001 -- the host package is not importable here
-        pass
-    if sglang_live:
-        return "vllm_batch_invariant+sglang_deterministic" if vllm_on else "sglang_deterministic"
-    if vllm_on:
-        return "vllm_batch_invariant"
-    if sglang_live is None and server_args is not None and bool(server_args.enable_deterministic_inference):
-        # No library to ask (sglang is not loaded in this process): report what the deployment says.
-        return "sglang_deterministic"
     return "none"
-
-
-def _sglang_switches(server_args: Any) -> dict:
-    """Read kernel-selecting ServerArgs fields explicitly so field renames fail validation."""
-    if server_args is None:
-        return {name: None for name in SGLANG_SWITCHES}
-    return {
-        "enable_deterministic_inference": server_args.enable_deterministic_inference,
-        "rl_on_policy_target": server_args.rl_on_policy_target,
-        "sampling_backend": server_args.sampling_backend,
-        "moe_runner_backend": server_args.moe_runner_backend,
-        "bf16_gemm_backend": server_args.bf16_gemm_backend,
-    }
 
 
 def engine_switches(
     *,
     host: str,
-    server_args: Any = None,
     nccl_channels: Mapping[str, int] | None = None,
 ) -> dict:
     """Collect numerical environment settings, communicator channel limits, and live aten-override
@@ -170,26 +130,23 @@ def engine_switches(
         **{name: os.environ.get(name) for name in NCCL_ENV},
         "per_communicator": {str(k): int(v) for k, v in sorted((nccl_channels or {}).items())},
     }
-    out["aten_overrides"] = aten_override_owner(server_args=server_args)
+    out["aten_overrides"] = aten_override_owner()
     # Which kernel package each op family RESOLVED to. Compared, and the only thing that can refuse a
     # pair whose `gdn` / `conv` selections differ: those impl ids do not move when their kernels do.
     out["arch_impls"] = _dispatch.resolved()
-    if host == "sglang":
-        out["sglang"] = _sglang_switches(server_args)
     return out
 
 
 def toolchain_fingerprint(
     *,
     host: str,
-    server_args: Any = None,
     nccl_channels: Mapping[str, int] | None = None,
 ) -> dict:
     """Build the toolchain handshake record, including host-specific switch metadata."""
     out: dict[str, Any] = _versions()
     out["arch"] = detect_arch()
     out["native_overrides"] = native_overrides()
-    out["engine_switches"] = engine_switches(host=host, server_args=server_args, nccl_channels=nccl_channels)
+    out["engine_switches"] = engine_switches(host=host, nccl_channels=nccl_channels)
     return out
 
 
@@ -198,7 +155,7 @@ COMPARED = ("torch", "triton", "cuda", "nccl", "arch", "native_overrides")
 
 # Report side-local settings and NCCL transport plans without comparing them. Fixed-order
 # collective implementations remain part of the execution digest.
-NOT_COMPARED = ("nccl", "side_local", "sglang")
+NOT_COMPARED = ("nccl", "side_local")
 
 
 def _override_diff(ours: Any, theirs: Any) -> str:

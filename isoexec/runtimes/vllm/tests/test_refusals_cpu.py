@@ -404,7 +404,7 @@ def test_run_config_refusals():
     reasons = install_refusals(_vc(), _rc(placement=PlacementSpec(tp=1, ep=2, dp=1, leaves=8, side="engine", etp=1)))
     assert any("must equal data_parallel_size x tensor_parallel_size" in r for r in reasons)
     assert any("needs a model with MoE rows" in r for r in reasons)
-    assert any("host" in r for r in install_refusals(_vc(), _rc(host="sglang")))
+    assert any("host" in r for r in install_refusals(_vc(), _rc(host="megatron")))
     # Reject differences between requested and resolved engine settings.
     assert any(
         "disagrees with the regime this engine resolved" in r

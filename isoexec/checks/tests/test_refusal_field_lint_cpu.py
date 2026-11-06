@@ -14,9 +14,9 @@ STUB = textwrap.dedent(
     '''
     """A stub runtime module."""
 
-    def install_refusals(server_args, vllm_config):
+    def install_refusals(parallel_config, vllm_config):
         out = []
-        if not server_args.enable_deterministic_inference:
+        if not parallel_config.enable_deterministic_inference:
             out.append("deterministic mode must be on")
         if getattr(vllm_config, "enforce_eager", False):
             out.append("enforce_eager is not admissible")
@@ -67,7 +67,7 @@ def test_the_scanner_reads_both_forms(tmp_path):
     root = _write(tmp_path, STUB)
     reads = scan_field_reads(os.path.join(root, "runtimes", "vllm", "stub.py"), "runtimes/vllm/stub.py")
     got = {(r.obj, r.field, r.defaulted) for r in reads}
-    assert ("server_args", "enable_deterministic_inference", False) in got
+    assert ("parallel_config", "enable_deterministic_inference", False) in got
     assert ("vllm_config", "enforce_eager", True) in got
 
 

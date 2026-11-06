@@ -106,11 +106,11 @@ def test_importing_api_initializes_no_cuda():
 # claim 3: the option table is closed, and every key in it is real
 
 
-@pytest.mark.parametrize("host", ["eager", "megatron", "fsdp2"])
+@pytest.mark.parametrize("host", ["eager", "megatron"])
 def test_build_opts_name_real_parameters_of_the_translation(host):
     """Every advertised option is a parameter of the ``_build_<host>`` that receives it. A key that
     named nothing would be accepted by ``_check_opts`` and then explode as a TypeError."""
-    fn = {"eager": api._build_eager, "megatron": api._build_megatron, "fsdp2": api._build_fsdp2}[host]
+    fn = {"eager": api._build_eager, "megatron": api._build_megatron}[host]
     params = set(inspect.signature(fn).parameters)
     missing = [k for k in api.BUILD_OPTS[host] if k not in params]
     assert not missing, f"api.BUILD_OPTS[{host!r}] advertises {missing}, which _build_{host} does not take"

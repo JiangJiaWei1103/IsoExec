@@ -428,8 +428,6 @@ REFUSAL_ROOTS = ("ops", "sync", "runtimes", "checks")
 # Tracked engine-config aliases; defaulted getattr would conceal renamed fields.
 ENGINE_CONFIG_NAMES = frozenset(
     {
-        "server_args",
-        "sa",
         "vllm_config",
         "_vllm_config",
         "kv_cache_config",
@@ -522,8 +520,6 @@ def scan_field_reads(abspath: str, relpath: str) -> list[FieldRead]:
             kind = self.bindings.get(name)
             if kind is None:
                 kind = terminal if terminal in ENGINE_CONFIG_NAMES else ""
-            if kind == "model_config" and relpath.startswith("runtimes/sglang/"):
-                kind = "SGLModelConfig"
             if kind:
                 out.append(FieldRead(relpath, line, name, field, defaulted, kind))
 
@@ -586,22 +582,6 @@ def _engine_config_fields() -> dict[str, frozenset] | None:
                 known[local] = _declared_fields(attr)
     except Exception:  # noqa: BLE001 -- no vLLM wheel in this job
         pass
-    try:
-        from sglang.srt.configs.model_config import ModelConfig as SGLModelConfig
-        from sglang.srt.server_args import ServerArgs
-
-        fields = _declared_fields(ServerArgs)
-        known["server_args"] = fields
-        known["sa"] = fields
-        # SGLang ModelConfig declares resolved fields in its constructor.
-        import inspect
-
-        source = ast.parse(inspect.getsource(SGLModelConfig))
-        assigned = {n.attr for n in ast.walk(source) if isinstance(n, ast.Attribute)
-                    and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name) and n.value.id == "self"}
-        known["SGLModelConfig"] = _declared_fields(SGLModelConfig) | assigned
-    except Exception:  # noqa: BLE001 -- no SGLang wheel in this job
-        pass
     if "vllm_config" in known:
         known["VllmConfig"] = known["_vllm_config"] = known["vllm_config"]
     try:
@@ -626,8 +606,8 @@ def _unknown_field_problems(reads: list[FieldRead]) -> list[str]:
     known = _engine_config_fields()
     if known is None:
         return [
-            "UNVERIFIABLE REFUSAL FIELDS: neither vllm.config nor sglang ServerArgs imports in this\n"
-            "    process, so no refusal field could be checked against the pinned engine. This rule runs\n"
+            "UNVERIFIABLE REFUSAL FIELDS: vllm.config does not import in this process,\n"
+            "    so no refusal field could be checked against the pinned engine. This rule runs\n"
             "    in the job that HAS the wheels; a skip here is a failure, not a pass."
         ]
     out: list[str] = []

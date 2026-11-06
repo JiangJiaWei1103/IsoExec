@@ -16,10 +16,8 @@ REPO = os.path.dirname(ISOEXEC_DIR)
 INTERNAL = {
     "_build_eager_model": "runtimes/eager",
     "_build_megatron_host_model": "runtimes/megatron",
-    "_build_fsdp2_model": "runtimes/fsdp2",
     "_engine_kwargs_for_model": None,
     "_register_model_to_vllm": "runtimes/vllm",
-    "_register_model_to_sglang": "runtimes/sglang",
     "_hf_overrides_for": "runtimes/vllm",
 }
 

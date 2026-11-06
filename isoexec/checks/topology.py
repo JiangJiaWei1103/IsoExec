@@ -7,7 +7,7 @@ from typing import Any, Mapping, NamedTuple
 from isoexec.core.arch import detect_arch
 from isoexec.checks import Refusal
 
-HOSTS = ("megatron", "vllm", "sglang", "fsdp", "fsdp2", "eager")
+HOSTS = ("megatron", "vllm", "eager")
 
 
 class Topology(NamedTuple):
@@ -116,13 +116,6 @@ ADMITTED: frozenset[tuple] = frozenset(
     # vllm: its own expert parallelism is REFUSED at install (wrapper.install_refusals),
     #    and `_from_vllm` pins etp=1, so tp is the only axis a row can differ in.
     + _rows("vllm", "sm90", (1, 2, 4, 8))
-    # sglang: `_from_server_args` pins etp=1 and ep>1 is refused.
-    + _rows("sglang", "sm90", (1, 2, 4, 8))
-    # fsdp2: the mesh's tp axis IS the expert-tensor axis (placement_from_mesh); dp is free.
-    + _rows("fsdp2", "sm90", (1,))
-    + _etp_rows("fsdp2", "sm90", (2,))
-    # Classic FSDP: real DP1/DP2 storage, tied/untied and recompute proof.
-    + _rows("fsdp", "sm90", (1,))
     # graduated from QUALIFYING by the SkyRL + IsoExec full-distribution campaign (CAMPAIGN_PROOFS)
     + tuple(_CAMPAIGN_PROOFS)
 )
@@ -144,14 +137,6 @@ TOPOLOGY_PROOFS: Mapping[tuple, tuple[str, ...]] = {
     ("megatron", "sm90", 1, 2, 1, 1, 1): ("gate_megatron.py --tp 1 --ep 2",),
     ("megatron", "sm90", 4, 8, 1, 1, 1): ("gate_ep.py", "gate_megatron.py"),
     **{row: ("gate_vllm_engine.py --tp", "gate_trainer_engine.py") for row in _rows("vllm", "sm90", (1, 2, 4, 8))},
-    **{row: ("gate_sglang_engine.py",) for row in _rows("sglang", "sm90", (1, 2, 8))},
-    ("sglang", "sm90", 4, 1, 1, 1, 1): (
-        "gate_sglang_engine.py --tp 4 --capture --streaming-weight-sync "
-        "--weight-sync-perturb --sleep-cycle --sleep-kv-cache",
-    ),
-    ("fsdp2", "sm90", 1, 1, 1, 1, 1): ("gate_fsdp2.py",),
-    ("fsdp", "sm90", 1, 1, 1, 1, 1): ("gate_fsdp_storage.py --nproc-per-node 1,2",),
-    ("fsdp2", "sm90", 2, 1, 2, 1, 1): ("gate_fsdp2.py",),
     **_CAMPAIGN_PROOFS,
 }
 
@@ -206,18 +191,6 @@ def _from_vllm(vllm_config: Any) -> dict[str, int]:
     }
 
 
-def _from_server_args(server_args: Any) -> dict[str, int]:
-    """Read resolved topology after SGLang has finalized its server arguments."""
-    return {
-        "tp": int(server_args.tp_size),
-        "ep": int(server_args.ep_size),
-        "etp": 1,
-        "pp": int(server_args.pp_size),
-        "cp": 1,
-        "dp": int(server_args.dp_size or 1),
-    }
-
-
 def resolved_topology(
     host: str,
     *,
@@ -225,20 +198,17 @@ def resolved_topology(
     placement: Any = None,
     mpu: Any = None,
     vllm_config: Any = None,
-    server_args: Any = None,
 ) -> Topology:
     """This process's resolved topology, read from whichever surface the host resolves it on."""
     if host not in HOSTS:
         raise Refusal(f"topology: unknown host {host!r}; the vocabulary is {list(HOSTS)}")
-    sources = [s for s in (mpu, vllm_config, server_args, placement) if s is not None]
+    sources = [s for s in (mpu, vllm_config, placement) if s is not None]
     if len(sources) > 1:
         raise Refusal("topology: more than one source given; the resolved degrees have exactly one owner per host")
     if mpu is not None:
         degrees = _from_mpu(mpu)
     elif vllm_config is not None:
         degrees = _from_vllm(vllm_config)
-    elif server_args is not None:
-        degrees = _from_server_args(server_args)
     else:
         degrees = degrees_from_placement(placement)
     # SP is a layout, not a degree. The vLLM host explicitly declares its owned eager layout
@@ -258,7 +228,6 @@ def execution_topology(
     placement: Any = None,
     mpu: Any = None,
     vllm_config: Any = None,
-    server_args: Any = None,
 ) -> Topology:
     """Resolve the host's topology and verify the placement used for execution.
 
@@ -267,7 +236,7 @@ def execution_topology(
     not a second topology source. MPU has no sequence-layout API, so its SP
     layout still comes from the placed model.
     """
-    host_sources = {"megatron": mpu, "vllm": vllm_config, "sglang": server_args}
+    host_sources = {"megatron": mpu, "vllm": vllm_config}
     for owner, source in host_sources.items():
         if source is not None and owner != host:
             raise Refusal(f"topology: {owner} source cannot describe host {host!r}")
@@ -278,7 +247,6 @@ def execution_topology(
         placement=None if host_owned else placement,
         mpu=mpu,
         vllm_config=vllm_config,
-        server_args=server_args,
     )
     if not host_owned or placement is None:
         return topology

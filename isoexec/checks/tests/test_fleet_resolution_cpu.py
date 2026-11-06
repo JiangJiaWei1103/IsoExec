@@ -197,8 +197,7 @@ ORPHANS: dict[str, str] = {
         "the Qwen profiles keep sigmoid attention and use swish only as a GDN SiLU alias"
     ),
     "attention.core.gqa:torch_varlen_fa3_ns1_paged": (
-        "ENGINE: runtimes/vllm/bindings.py::PagedAttentionBinding and "
-        "runtimes/sglang/bindings.py::TorchVarlenOverSGLangKV attach the paged core at runtime"
+        "ENGINE: runtimes/vllm/bindings.py::PagedAttentionBinding attaches the paged core at runtime"
     ),
     "logprobs.lm_head_slice:sampled_rows": (
         "ENGINE: runtimes/engine_ops.py::SLICE_IMPL is bound by runtimes/engine_surface.py; "
@@ -209,8 +208,7 @@ ORPHANS: dict[str, str] = {
         "ops/attention/tests/varlen_vllm_flash_ns1_gpu.py; current wrappers use the paged core"
     ),
     "attention.core.gqa:sgl_fa3_kvcache_ns1": (
-        "ALTERNATIVE: runtimes/sglang/bindings.py::SGLangFA3Binding remains available; "
-        "the current wrapper selects TorchVarlenOverSGLangKV or MLA instead"
+        "ALTERNATIVE: retained SGLang FA3 KV-cache proof counterpart; no shipped engine binds it"
     ),
     "moe.combine:pik_leaf_tree_ep_owner_fold": (
         "PROOF: runtimes/parallel.py::combine_twin_members reads moe.combine.korder_fp32 "

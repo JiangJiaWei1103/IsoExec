@@ -48,8 +48,6 @@ ROUTERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     # Every trainer host builds an ``isoexec.nn`` model and nothing else, so each has ONE exit.
     ("runtimes/eager/host.py", "_build_eager_model", ("shard_component",)),
     ("runtimes/megatron/host.py", "_build_megatron_host_model", ("shard_component",)),
-    ("runtimes/fsdp/host.py", "_build_fsdp_model", ("shard_component",)),
-    ("runtimes/fsdp2/host.py", "_build_fsdp2_model", ("shard_component",)),
 )
 
 

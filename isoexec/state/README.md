@@ -43,12 +43,11 @@ GDN facts inference records the aggregate component's model-owned head geometry
 and `conv_kernel`. Kernel-selected chunk size and execution ownership are not
 stored in `ModelContract`.
 
-`isoexec.runtimes.vllm.projection` and
-`isoexec.runtimes.sglang.projection` convert GQA/MLA facts into each host's
+`isoexec.runtimes.vllm.projection` converts GQA/MLA facts into the engine's
 TP-local semantic constructor kwargs. They accept no live model or module
 metadata. Shared `isoexec.runtimes.projection.project_gdn_state()` validates one
 GDN `StateRef`, its `GDNOpFacts`, and its `StateDecl`, then produces the existing
-TP-local pool geometry. Both production wrappers consume these projections.
+TP-local pool geometry. The production vLLM wrapper consumes these projections.
 
 `isoexec.runtimes.vllm.realization.realize_gdn_state()` and its SGLang peer are
 the only wrapper-facing GDN allocation seam. The selected CPR implementation
@@ -206,10 +205,8 @@ pytest isoexec/compiler/tests isoexec/state/tests \
   isoexec/ops/gdn/tests/test_conv_state_inference_cpu.py \
   isoexec/ops/gdn/tests/test_state_inference_cpu.py \
   isoexec/runtimes/tests/test_gdn_projection_cpu.py \
-  isoexec/runtimes/vllm/tests/test_projection_cpu.py \
-  isoexec/runtimes/sglang/tests/test_projection_cpu.py -q
+  isoexec/runtimes/vllm/tests/test_projection_cpu.py -q
 pytest isoexec/runtimes/vllm/tests/test_nn_engine_tier_cpu.py \
-  isoexec/runtimes/sglang/tests/test_nn_engine_tier_cpu.py \
   -k production_bind -q
 ruff check isoexec/compiler/contract isoexec/state \
   isoexec/ops/attention/facts.py \
@@ -246,6 +243,5 @@ uv run --no-project --python 3.12 \
 uv run --no-project --python 3.12 \
   --with torch==2.11.0 --with pytest --with numpy \
   python -m pytest isoexec/runtimes/vllm/tests/test_nn_engine_tier_cpu.py \
-  isoexec/runtimes/sglang/tests/test_nn_engine_tier_cpu.py \
   -k production_bind -q
 ```

@@ -176,8 +176,7 @@ def test_real_conv_trainer_vs_chunked_engine_graph_and_reused_slots(production):
         assert calls[name] > witness[name], name
 
 
-@pytest.mark.parametrize("engine_api", ["vllm", "sglang"])
-def test_nn_gdn_and_sampled_logprobs_match_chunked_graph_engine(production, engine_api):
+def test_nn_gdn_and_sampled_logprobs_match_chunked_graph_engine(production):
     """Full GDN mixer with random weights, real host core adapter and score ops.
 
     The tiny driver supplies scheduler decisions directly; it does not emulate
@@ -188,10 +187,7 @@ def test_nn_gdn_and_sampled_logprobs_match_chunked_graph_engine(production, engi
     from isoexec.ops.table import OpTable
     from isoexec.schema import Axis, Placement, make_sequence_context
 
-    if engine_api == "vllm":
-        from isoexec.runtimes.vllm.wrapper import _gdn_core_stage_fn, gdn_core_resolution
-    else:
-        from isoexec.runtimes.sglang.wrapper import _gdn_core_stage_fn, gdn_core_resolution
+    from isoexec.runtimes.vllm.wrapper import _gdn_core_stage_fn, gdn_core_resolution
 
     ensure_pik()  # the runtime normally installs the canonical vendored module at startup
     table = OpTable()
@@ -222,15 +218,14 @@ def test_nn_gdn_and_sampled_logprobs_match_chunked_graph_engine(production, engi
         has = False
 
         def core(self, x, a, b, facts=None):
-            assert facts is (self if engine_api == "sglang" else None)
+            assert facts is None
             if self.decode:
                 return pool.decode(self.slots, x, a, b)
             return pool.prefill(self.slots, self.slots_cpu, x, a, b, self.qsl,
                                 has_initial_state=[self.has] * len(self.slots_cpu))
 
     driver = Driver()
-    stage = (_gdn_core_stage_fn(driver) if engine_api == "vllm"
-             else _gdn_core_stage_fn(driver, lambda: driver))
+    stage = _gdn_core_stage_fn(driver)
     bound = gdn_core_resolution("qualification.mixer", stage, table=table)
     engine.attach_core(bound)
     assert bound.impl == trainer.slots.resolved()["core"].impl == "cuda_cpr_v1"

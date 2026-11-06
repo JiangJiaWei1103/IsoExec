@@ -51,11 +51,6 @@ def _admit(monkeypatch, host, live, **sources):
     "host,live,sources",
     [
         ("vllm", placement(tp=8, side="engine"), {"vllm_config": vllm(tp=8)}),
-        (
-            "sglang",
-            placement(tp=2, side="engine"),
-            {"server_args": SimpleNamespace(tp_size=2, ep_size=1, pp_size=1, dp_size=1)},
-        ),
         ("megatron", placement(tp=2), {"mpu": _mpu()}),
         ("megatron", placement(tp=2, sp=True), {"mpu": _mpu()}),
         (
@@ -112,7 +107,6 @@ def test_state_for_does_not_alias_arbitrary_expert_tp_at_ep_one(monkeypatch):
     "host,sources",
     [
         ("megatron", {"mpu": _mpu()}),
-        ("sglang", {"server_args": SimpleNamespace(tp_size=2, ep_size=1, pp_size=1, dp_size=1)}),
     ],
 )
 def test_state_for_checks_other_host_placements_too(monkeypatch, host, sources):
@@ -141,8 +135,8 @@ def test_state_for_keeps_the_live_group_for_host_owned_pipeline_census(monkeypat
 
 
 def test_state_for_refuses_two_host_sources(monkeypatch):
-    with pytest.raises(Refusal, match="sglang source cannot describe host 'vllm'"):
-        _admit(monkeypatch, "vllm", placement(), vllm_config=vllm(), server_args=object())
+    with pytest.raises(Refusal, match="megatron source cannot describe host 'vllm'"):
+        _admit(monkeypatch, "vllm", placement(), vllm_config=vllm(), mpu=_mpu())
 
 
 def test_state_for_still_validates_host_context_parallelism(monkeypatch):
