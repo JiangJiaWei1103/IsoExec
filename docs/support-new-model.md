@@ -37,8 +37,8 @@ Define `checkpoint_conversion_mapping(config)` using Hugging Face
 
 Return an empty list when checkpoint names and tensors already match the model.
 
-See complete implementations in [Qwen3.5](../isoexec/models/qwen3_5/) and
-[Qwen2 MoE](../isoexec/models/qwen2_moe/).
+See complete implementations in [Qwen3.5](../isoexec/models/qwen3_5/),
+[Qwen3.5 MoE](../isoexec/models/qwen3_5_moe/) and [Qwen2 MoE](../isoexec/models/qwen2_moe/).
 
 ### Use in SkyRL
 
@@ -48,7 +48,6 @@ In an existing SkyRL Megatron/vLLM recipe, select your package and HF model ID:
 enable_isoexec: true
 isoexec_model:
   source:
-    api_version: 2
     package: models.qwen
 
 trainer:
@@ -56,6 +55,9 @@ trainer:
     model:
       path: Qwen/Qwen3.5-0.8B
 ```
+
+`source` holds exactly one field, `package`. A built-in architecture is selected the same
+way, for example `package: isoexec.models.qwen3_5`.
 
 SkyRL uses IsoExec to obtain the files from the same HF commit:
 
@@ -102,7 +104,6 @@ Use the local directory in the same SkyRL recipe:
 enable_isoexec: true
 isoexec_model:
   source:
-    api_version: 2
     package: models.my_model
 
 trainer:
