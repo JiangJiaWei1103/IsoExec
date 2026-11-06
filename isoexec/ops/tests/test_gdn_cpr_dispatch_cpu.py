@@ -63,11 +63,3 @@ def test_shared_helpers_do_not_bypass_arch_refusal(monkeypatch):
         gdn.__getattr__("CPR_LAYERS")
 
 
-def test_cpr_engagement_uses_its_own_launches(cpr_provider, monkeypatch):
-    from isoexec.checks.engagement import CENSUS
-    from isoexec.ops.gdn.gdn_cpr_sm90 import ops
-
-    monkeypatch.setattr(ops, "_CALLS", {"prefill": 2, "trainer_forward": 3, "decode": 4})
-    assert CENSUS[("gdn.core", "cuda_cpr_v1")]() == {
-        "served": 9, "prefill": 2, "trainer_forward": 3, "decode": 4,
-    }

@@ -5,8 +5,8 @@ reuse is unrestricted, chunk-aligned, or disabled according to each state declar
 from __future__ import annotations
 
 from isoexec.schema.model import GDN as GdnSpec
-from isoexec.schema.model import MLA, Attn, ModelConfig, Row, layer_ns
-from isoexec.schema.params import StateSpec, col, replicated
+from isoexec.schema.model import Attn
+from isoexec.schema.params import StateSpec, col
 
 
 def attention_state_specs(spec: Attn) -> tuple[StateSpec, ...]:
@@ -45,36 +45,7 @@ def gdn_state_specs(spec: GdnSpec) -> tuple[StateSpec, ...]:
     )
 
 
-def row_state_specs(layer: Row) -> tuple[StateSpec, ...]:
-    """Every ``StateSpec`` one row declares; ``()`` for a stateless row."""
-    m = layer[0]
-    if isinstance(m, MLA):
-        return (StateSpec("kv_latent", (m.kv_lora_rank + m.qk_rope_head_dim,), "bf16",
-                          "per_token", "all", shard=replicated()),)
-    if isinstance(m, Attn):
-        return attention_state_specs(m)
-    if isinstance(m, GdnSpec):
-        return gdn_state_specs(m)
-    return ()
-
-
-def state_specs(cfg: ModelConfig) -> dict[str, tuple[StateSpec, ...]]:
-    """``{layer namespace: declared StateSpecs}`` for every stateful row of the table.
-
-    A fold over the layer table, not a walk of a live module tree: cache planning needs the answer at
-    meta stage, before a model exists. Rows that declare no state are omitted, never present-and-empty.
-    """
-    out: dict[str, tuple[StateSpec, ...]] = {}
-    for i, layer in enumerate(cfg.layers):
-        specs = row_state_specs(layer)
-        if specs:
-            out[layer_ns(cfg, i)] = specs
-    return out
-
-
 __all__ = [
     "attention_state_specs",
     "gdn_state_specs",
-    "row_state_specs",
-    "state_specs",
 ]

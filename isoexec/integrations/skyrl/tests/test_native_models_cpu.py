@@ -46,8 +46,8 @@ def framework(monkeypatch):
     integration = importlib.import_module("isoexec.integrations.skyrl.megatron")
     installs, transports = [], []
 
-    def install(path, *, deterministic_attention_backward):
-        installs.append((path, deterministic_attention_backward))
+    def install(path, *, source, raw_config, deterministic_attention_backward):
+        installs.append((path, source, raw_config, deterministic_attention_backward))
         return {}
 
     def select_transport(side):
@@ -241,7 +241,11 @@ def test_policy_and_reference_use_loaded_native_parameters(framework, worker, ro
     )
     assert torch.equal(model.graph_module.embed.weight, torch.full_like(model.graph_module.embed.weight, 0.25))
     assert framework.bounds == [16] and worker.raw == original
-    assert framework.installs == [(getattr(worker.cfg, role).model.path, role == "policy")]
+    # The census inputs are the same source and config the model was built from.
+    assert [(path, source, deterministic) for path, source, _, deterministic in framework.installs] == [
+        (getattr(worker.cfg, role).model.path, worker.source, role == "policy")
+    ]
+    assert worker.source.build_config(framework.installs[0][2]).to_dict() == model.hf_config.to_dict()
     assert framework.transports == ["TRAINER"]
     if training:
         optimizer = worker._isoexec_optimizer

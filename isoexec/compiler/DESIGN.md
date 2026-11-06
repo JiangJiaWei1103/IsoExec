@@ -881,8 +881,8 @@ not make partition reject a representable graph. Native adapters consume the
 facts for their current ownership-capability admission.
 
 Primary sources: [partition implementation](partition.py), [terminal head split](head.py),
-[Megatron assignment](../runtimes/megatron/host.py),
-[vLLM assignment](../runtimes/vllm/wrapper.py),
+[Megatron assignment](../runtimes/megatron/model.py),
+[vLLM assignment](../runtimes/vllm/model.py),
 [PyTorch FX GraphModule](https://docs.pytorch.org/docs/2.11/fx.html#torch.fx.GraphModule).
 
 
@@ -1084,8 +1084,7 @@ their numerical identity. Inventory and inspection skip unexecuted subtrees for
 execution evidence while retaining their loaded and synchronized parameters.
 
 Reference tests explicitly pass `OpTable(mode="reference")` to placement. Production
-selection does not fall back to reference arithmetic. An independent flat-table
-model interpreter remains under `tests/incumbent/` for forward/backward parity.
+selection does not fall back to reference arithmetic.
 Production components import no test oracle or runtime implementation.
 
 The dependency direction is `models/runtimes → nn → ops → core/schema`. Operation

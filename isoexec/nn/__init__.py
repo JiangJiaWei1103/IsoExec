@@ -10,6 +10,7 @@ from isoexec.nn.block import DecoderBlock
 from isoexec.nn.component import Component, PlacementError
 from isoexec.nn.embed import Embedding
 from isoexec.nn.gdn import GDN
+from isoexec.nn.gemm_census import gemm_census
 from isoexec.nn.head import LMHead
 from isoexec.nn.inspect import Inventory, InventoryError, executed_modules, inventory, place, resolved_ops, verify_placed
 from isoexec.nn.mla import LatentAttention
@@ -50,6 +51,7 @@ __all__ = [
     "UnfilledSlotError",
     "bind_seam",
     "executed_modules",
+    "gemm_census",
     "inventory",
     "is_unexecuted_subtree",
     "place",

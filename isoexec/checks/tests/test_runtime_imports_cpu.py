@@ -231,11 +231,11 @@ def test_module_runs_as_a_script():
 
 
 def test_core_does_not_import_ops():
-    """The live property. ``isoexec/tests/incumbent/`` is the model-composition tier; ``ops/`` is the
+    """The live property. ``core/`` is the shared-machinery tier; ``ops/`` is the
     op-implementation and registry tier, and the dependency runs one way only."""
     assert len(_scanned()) >= MIN_SCANNED, _DEAD_SCAN
     violations = ri.scan_layering()
-    assert violations == [], "isoexec/tests/incumbent/ must not import from isoexec/ops/:\n" + "\n".join(
+    assert violations == [], "isoexec/core/ must not import from isoexec/ops/:\n" + "\n".join(
         str(v) for v in violations
     )
 
@@ -266,7 +266,7 @@ def test_the_whole_tree_check_covers_layering():
     ],
 )
 def test_a_core_to_ops_import_fails(sandbox, path, source, where):
-    """ACCEPTANCE: adding a ``isoexec/tests/incumbent/ -> ops/`` import must fail the lint, however it is written.
+    """ACCEPTANCE: adding a ``core/ -> ops/`` import must fail the lint, however it is written.
 
     A layering rule an inner function or a string literal can walk around is not a rule.
     """
@@ -291,7 +291,7 @@ def test_the_permitted_direction_is_permitted(sandbox):
 
 def test_within_core_relative_imports_are_not_violations(sandbox):
     """The check resolves relative imports against the importing file's package; a sibling or a
-    parent inside ``isoexec/tests/incumbent/`` must not be mistaken for a cross-root one."""
+    parent inside ``core/`` must not be mistaken for a cross-root one."""
     root, ledger = sandbox
     (root / "core" / "moe").mkdir(parents=True)
     (root / "core" / "moe" / "layer.py").write_text(
@@ -334,6 +334,6 @@ def test_every_shipping_root_refuses_test_only_imports(sandbox, path):
     root, ledger = sandbox
     source = root / path
     source.parent.mkdir(parents=True, exist_ok=True)
-    source.write_text("from isoexec.tests.incumbent import Stack\n")
+    source.write_text("from isoexec.tests.helpers import fixture\n")
     failures = _run_lint_against(str(root), ledger)
     assert any("FORBIDDEN LAYERING IMPORT" in message and path in message for message in failures)

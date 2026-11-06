@@ -74,7 +74,7 @@ def _freqs(T: int, rotary_dim: int, dev, gen) -> torch.Tensor:
 
 
 def _megatron_binding():
-    """The binding as it was: `runtimes/eager/host.rope_megatron`, rebuilt around mcore's function.
+    """The binding as it was: the former trainer `rope_megatron` binding, rebuilt around mcore's function.
 
     Reconstructed, not imported: after the swap the host no longer reaches megatron at all, and a
     gate that imported the host would stop comparing against upstream on the day it mattered.

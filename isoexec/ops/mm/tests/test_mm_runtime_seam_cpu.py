@@ -4,7 +4,7 @@ The seam points vLLM's batch-invariant module at our vendored kernels (kernel-ow
 It is the one thing under `ops/mm/` that can break a caller without breaking a number, because two
 separate mechanisms in this tree read the *object* bound there rather than calling it:
 
-  1. ``runtimes/eager/host.mm_impl_id()`` reads ``bi.matmul_persistent._isoexec_cublaslt`` to decide
+  1. ``ops/mm/trainer.mm_impl_id()`` reads ``bi.matmul_persistent._isoexec_cublaslt`` to decide
      whether this process owes the registry's ``cublaslt_pinned`` or its ``triton_batch_invariant``.
      That predicate exists so a process cannot ATTEST a provider it does not run -- it is what
      retired the `fingerprint:mm:*` exemption. A seam that hides the marker makes the engine attest
@@ -51,7 +51,7 @@ def test_proxy_delegates_provider_markers(restore_v):
     V.matmul_persistent = fake_cublaslt
 
     assert getattr(proxy, "_isoexec_cublaslt", False) is True, (
-        "the seam hides the installed provider's marker -- runtimes/eager/host.mm_impl_id() would "
+        "the seam hides the installed provider's marker -- ops/mm/trainer.mm_impl_id() would "
         "report `triton_batch_invariant` for a process running cuBLASLt, and "
         "fingerprint:mm:engine_* would violate on every engine run"
     )

@@ -1,6 +1,5 @@
-"""Count GDN in-projection launches and compare the incumbent/component aten sequences through core
-entry. Bitwise parity alone cannot detect replacement of one packed GEMM with six separate
-GEMMs.
+"""Count GDN in-projection launches through core entry. Bitwise parity alone cannot detect
+replacement of one packed GEMM with six separate GEMMs.
 """
 
 from __future__ import annotations
@@ -13,9 +12,6 @@ from isoexec.nn._slots import BoundOp, Unbound
 from isoexec.ops.mm.reference import ref_mm
 from isoexec.ops.table import OpTable
 from isoexec.schema import make_sequence_context
-from isoexec.tests.incumbent.bindings import OpBinding, reference_table
-from isoexec.tests.incumbent.bindings import OpTable as IncumbentOpTable
-from isoexec.tests.incumbent.gdn import GDN as CommonGDN
 
 from isoexec.nn.tests import _gdn_fixtures as F
 
@@ -196,37 +192,3 @@ def test_a_bound_conv_short_is_cat_then_split():
 
 
 
-def _incumbent_up_to_core(log: _AtenLog, *, conv_subsumed: bool) -> list[str]:
-    """Run the incumbent projection-to-core window for an independent aten trace."""
-    base = reference_table()
-    core = base["gdn.core"]
-    spy = _Spy(log, ref_mm)
-
-    def core_fn(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, chunk_size):
-        del chunk_size
-        return spy.core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens)
-
-    owns = {**core.owns, **({"conv.short": "ref.conv_silu"} if conv_subsumed else {})}
-    entries = {k: base[k] for k in base.op_ids() if not (conv_subsumed and k == "conv.short")}
-    entries["gdn.core"] = OpBinding(core_fn, core.impl_id, owns=owns, pins=core.pins)
-    entries["mm"] = OpBinding(spy.mm, base["mm"].impl_id)
-    row = F.spec()
-    mixer = CommonGDN(F.config(row), row, F.NS, IncumbentOpTable(entries), torch.device("cpu"))
-    _fill(mixer)
-    x, seq = _x(4), _seq()
-    with log, torch.no_grad():
-        mixer(x, seq)
-    return spy.up_to_core
-
-
-@pytest.mark.parametrize("conv_subsumed", [True, False])
-def test_the_two_tiers_make_the_same_aten_sequence(conv_subsumed):
-    """Compare the projection-to-core aten sequence for incumbent and component paths."""
-    nn_log = _AtenLog()
-    gdn, spy = _mixer(nn_log, conv_subsumed=conv_subsumed)
-    x, seq = _x(4), _seq()
-    with nn_log, torch.no_grad():
-        gdn(x, seq)
-    component = spy.up_to_core
-    incumbent = _incumbent_up_to_core(_AtenLog(), conv_subsumed=conv_subsumed)
-    assert component == incumbent, f"nn: {component}\nincumbent: {incumbent}"

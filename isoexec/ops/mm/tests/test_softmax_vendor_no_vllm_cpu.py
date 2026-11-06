@@ -49,7 +49,7 @@ p = softmax_batch_invariant(x, -1, torch.float32)
 assert p.dtype is torch.float32, p.dtype
 assert torch.allclose(p.sum(-1), torch.ones(2)), p.sum(-1)
 
-# 2. The eager host's router path, which is what actually used to import vLLM.
+# 2. The reference router path, which is what actually used to import vLLM.
 from isoexec.ops.moe.eager import route_mechanics_megatron
 from isoexec.schema import Mlp
 

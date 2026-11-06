@@ -5,13 +5,17 @@ plan kernels actually use.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import os
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 
 from isoexec.ops.logprobs.temperature import temperature_divide
+
+if TYPE_CHECKING:
+    from isoexec.compiler.source import ModelSource
+    from isoexec.ops.mm.mm_shapes import GemmCensus
 
 
 class _FullLogprobsShard(Protocol):
@@ -75,10 +79,38 @@ def apply_trainer_env(model_path: str | None) -> dict[str, str]:
     return applied
 
 
-def install_trainer_kernels(model_path: str | None = None, *, deterministic_attention_backward: bool = False) -> dict[str, Any]:
-    """Perform the trainer's process-wide kernel installs once and return what was installed."""
+def model_gemm_census(source: ModelSource | str, raw_config: Mapping[str, object]) -> GemmCensus:
+    """The dense GEMM census of the model ``source`` builds from ``raw_config`` (on meta).
+
+    A function of the package and the effective HF config alone, so the trainer and the engine,
+    given the same pair, register equal censuses and reach the same shape-admission decisions.
+    """
+    from isoexec.compiler.source import ModelSource
+    from isoexec.nn import gemm_census
+
+    source = source if isinstance(source, ModelSource) else ModelSource(package=source)
+    return gemm_census(source.build_meta(raw_config))
+
+
+def install_trainer_kernels(
+    model_path: str | None = None,
+    *,
+    source: ModelSource | str | None = None,
+    raw_config: Mapping[str, object] | None = None,
+    deterministic_attention_backward: bool = False,
+) -> dict[str, Any]:
+    """Perform the trainer's process-wide kernel installs once and return what was installed.
+
+    ``source`` and ``raw_config`` (the effective HF config the model is built from) select the
+    model whose GEMM census gates cuBLASLt shape admission; ``model_path`` labels it. A process
+    that names a model must give both, so it cannot install a census-free composition its peer
+    does not. Kernel tests that name no model install without a census.
+    """
     if type(deterministic_attention_backward) is not bool:
         raise TypeError("deterministic_attention_backward must be a bool")
+    if (source is None) != (raw_config is None) or (model_path is not None and source is None):
+        raise ValueError("install_trainer_kernels needs both source and raw_config (the effective HF config) "
+                         "to derive the model's GEMM census")
     if _INSTALLED and _INSTALLED.get("deterministic_attention_backward", False) != deterministic_attention_backward:
         raise RuntimeError("One trainer worker cannot mix native attention backward profiles")
     from isoexec.runtimes.precision import pin_fp32_ieee
@@ -96,7 +128,7 @@ def install_trainer_kernels(model_path: str | None = None, *, deterministic_atte
                                             "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
         return dict(_INSTALLED)
     if not torch.cuda.is_available():
-        raise RuntimeError("the eager host binds CUDA kernels; no CUDA device is available")
+        raise RuntimeError("the trainer kernel installs bind CUDA kernels; no CUDA device is available")
     applied = apply_trainer_env(model_path)
     from isoexec.ops.attention.megatron_varlen_attn import (
         activate_trainer_flash_attention_impl,
@@ -115,8 +147,10 @@ def install_trainer_kernels(model_path: str | None = None, *, deterministic_atte
     _mbi._install_moe_matmul_invariance()  # aten::mm / aten::addmm -> mm_fwd_scope (returns None)
     rec["moe_matmul_invariance"] = getattr(_mbi, "_matmul_invariance_lib", None) is not None
     rec["trainer_batch_invariant"] = bool(enable_trainer_batch_invariant())
-    if model_path is not None:
-        mm_shapes.set_live_context(model_path=model_path, tp=1, etp=1, side="TRAINER")
+    if source is not None and raw_config is not None:
+        census = model_gemm_census(source, raw_config)
+        mm_shapes.set_live_context(census=census, model_path=model_path or "", tp=1, etp=1, side="TRAINER")
+        rec["gemm_census"] = census.digest()
     rec["mm_cublaslt"] = bool(install_mm_cublaslt(require_model_census=True))
     if deterministic_attention_backward:
         from isoexec.ops.attention.fa3_fa2_backend_v213 import activate
@@ -185,5 +219,6 @@ __all__ = [
     "compute_full_logprobs_for_check",
     "compute_full_logprobs_for_check_shard",
     "install_trainer_kernels",
+    "model_gemm_census",
     "pik_leaves",
 ]

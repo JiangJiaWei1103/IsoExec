@@ -3,18 +3,17 @@ Launch with torchrun --nproc_per_node=8. Reference tensors stay outside the sour
 """
 
 import argparse
+import functools
 import os
 
 import torch
 import torch.distributed as dist
 
-from isoexec.tests.incumbent.bindings import OpBinding
 from isoexec.ops.moe.carriers import RoutingResult
 from isoexec.ops.moe.moe_sm90.integration import expert_mlp
 from isoexec.ops.moe.moe_sm90.moe_combine_backward import fused_combine
 from isoexec.ops.moe.moe_sm90.moe_pik_combine_owner import _engine_owner_dispatch
-from isoexec.runtimes.parallel import ExpertParallel
-from isoexec.tests.incumbent.table import make_expert_reduce
+from isoexec.ops.moe.expert_parallel import SEAM_N_LEAVES, expert_reduce
 
 
 def main():
@@ -28,8 +27,12 @@ def main():
     torch.set_num_threads(1)
     dist.init_process_group("nccl", device_id=torch.device("cuda", rank))
     assert dist.get_world_size() == 8, "this gate requires eight ranks"
-    xp = ExpertParallel(ep=1, ep_rank=0, etp=8, etp_rank=rank, group=dist.group.WORLD)
-    binding = make_expert_reduce(OpBinding(expert_mlp, "cuda_wgmma_v1"), xp, 8, deferred=True)
+    # ETP=8 over 8 fc2 leaves: one leaf per rank, owner-deferred, compact root when the kernel has one.
+    etp, n_leaves = 8, 8 // 8
+    reduce_fn = expert_reduce(
+        functools.partial(expert_mlp, **{SEAM_N_LEAVES: n_leaves}), etp=etp, group=dist.group.WORLD,
+        deferred=True, tp_copy=None, compact_root=n_leaves == 1 and getattr(expert_mlp, "supports_compact_root", False),
+    )
     torch.manual_seed(177 + rank)
     E, H, I = 256, 2048, 64
     w1 = torch.randn(E, 2 * I, H, device="cuda", dtype=torch.bfloat16) * 0.02
@@ -48,7 +51,7 @@ def main():
                 return fused_combine(routed.rows, routed.extra, tokens, rows=routed.combine_rows)
 
             def fn(x=x, routing=routing, eager=eager):
-                routed = binding.fn(x, routing, w1, w2)
+                routed = reduce_fn(x, routing, w1, w2)
                 return _engine_owner_dispatch(routed, None, dist.group.WORLD, eager)
 
             y = fn()

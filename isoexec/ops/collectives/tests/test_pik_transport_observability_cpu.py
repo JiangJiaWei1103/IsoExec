@@ -203,7 +203,7 @@ def test_install_transport_hook_announces_the_resolved_transport(ar, capsys):
     """The hook used to also RECORD the resolved transport into the install fingerprint
     (`_record_transport_fingerprint`, deleted with the ledger in M6.3). What survives is the fact a
     reader needs and the one a check consumes: the banner says which transport resolved, and
-    `pik_transport_status` -- which `checks/engagement.CENSUS` reads -- carries the counts."""
+    `pik_transport_status` -- the engagement report -- carries the counts."""
     PTI._install_transport_hook("ENGINE")
 
     ar._tree_all_reduce_p2p = _stub_p2p

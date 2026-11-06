@@ -1,5 +1,6 @@
 """Dense-GEMM shape vocabulary and install-time coverage reports.
-Each model folder supplies its census at the live TP/ETP degrees; provider and tile choices remain in kernel tables."""
+The census comes from the constructed model's components (``isoexec.nn.gemm_census``) and is
+instantiated at the live TP/ETP degrees; provider and tile choices remain in kernel tables."""
 
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ from typing import Callable, Optional
 
 import torch
 
-# dtype spelling used by the per-model censuses, so a models/*.py never has to import torch.
+# Short dtype spellings for banners.
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 _DTYPE_NAMES = {v: k for k, v in _DTYPES.items()}
 
@@ -58,21 +59,85 @@ class GemmSite:
 
 
 def dtype_of(name: str) -> torch.dtype:
-    """``"bf16"`` -> ``torch.bfloat16``.  Used by the per-model censuses."""
+    """``"bf16"`` -> ``torch.bfloat16``."""
     return _DTYPES[name]
+
+
+@dataclass(frozen=True)
+class GemmSpec:
+    """One executed occurrence of a dense GEMM site at full (unsharded) width.
+
+    ``granule`` is the head count a TP-sharded site's width is cut along when the cut must be
+    whole (latent attention's ``q_up``); ``0`` means the width is floor-divided like the other
+    column-parallel sites.
+    """
+
+    name: str
+    K: int
+    N: int
+    dtype: torch.dtype
+    axis: str = "none"
+    granule: int = 0
+
+
+@dataclass(frozen=True)
+class GemmCensus:
+    """The dense GEMM sites of one constructed model, independent of parallelism.
+
+    Built from the model's components by ``isoexec.nn.gemm_census(model)``, so it is a function of
+    the model package and its effective HF config alone: a trainer and an engine that construct the
+    same model hold equal censuses and reach the same shape-admission decisions. ``specs`` holds one
+    entry per executed occurrence; ``sites(tp, etp)`` instantiates them at a parallelism.
+    """
+
+    specs: tuple[GemmSpec, ...]
+
+    def sites(self, tp: int, etp: int) -> tuple[GemmSite, ...]:
+        """Every dense 2-D GEMM site at ``(tp, etp)``, sorted by ``(name, K, N)``.
+
+        Column-parallel widths are floor-divided by TP (``census_union`` drops inexact cuts);
+        a site with a head ``granule`` refuses a TP that does not divide it. Row-parallel sites
+        and the routed experts are absent by construction (``isoexec.nn.gemm_census``).
+        """
+        tp = max(1, int(tp))
+        _ = max(1, int(etp or tp))  # no censused site is cut by ETP: routed experts are absent
+        for spec in self.specs:
+            if spec.axis == "tp" and spec.granule and spec.granule % tp:
+                raise ValueError(f"{spec.name}: {spec.granule} heads must be divisible by TP={tp} "
+                                 "before deriving GEMM shapes")
+        sites: dict[tuple, GemmSite] = {}
+        for spec in self.specs:
+            n = spec.N // tp if spec.axis == "tp" else spec.N
+            if n <= 0:
+                continue
+            key = (spec.name, spec.K, n, spec.dtype, spec.axis)
+            prev = sites.get(key)
+            sites[key] = GemmSite(spec.name, spec.K, n, spec.dtype, spec.axis, (prev.calls if prev else 0) + 1)
+        return tuple(sorted(sites.values(), key=lambda g: (g.name, g.K, g.N)))
+
+    def digest(self) -> str:
+        """A stable identity for comparing two processes' censuses in a receipt."""
+        import hashlib
+
+        rows = sorted((s.name, s.K, s.N, _DTYPE_NAMES.get(s.dtype, str(s.dtype)), s.axis, s.granule)
+                      for s in self.specs)
+        return hashlib.sha256(repr(rows).encode()).hexdigest()[:16]
 
 
 _LIVE: Optional[dict] = None  # explicitly-registered context, when a runtime knows better than env
 
 
-def set_live_context(*, model_path: str, tp: int, etp: int, side: str = "?") -> None:
-    """Register the model/parallelism this process is actually running.
+def set_live_context(*, census: Optional[GemmCensus], model_path: str = "", tp: int, etp: int,
+                     side: str = "?") -> None:
+    """Register the model census and parallelism this process is actually running.
 
-    Runtimes that know these before the providers install should call this; everything else falls
-    back to the environment. Last-writer-wins and never raises -- this feeds diagnostics only.
+    ``census`` is ``isoexec.nn.gemm_census(model)`` of the model this process builds (or ``None``
+    when it has none); ``model_path`` only labels the banner. Runtimes call this before the
+    providers install. Last-writer-wins and never raises.
     """
     global _LIVE
-    _LIVE = {"model_path": model_path, "tp": int(tp), "etp": int(etp), "side": str(side)}
+    _LIVE = {"model_path": str(model_path or ""), "census": census, "tp": int(tp), "etp": int(etp),
+             "side": str(side)}
 
 
 def _int_env(name: str) -> Optional[int]:
@@ -84,12 +149,14 @@ def _int_env(name: str) -> Optional[int]:
 
 
 def live_context() -> Optional[dict]:
-    """Return model_path, tp, etp and side when discoverable.
-    Live runtime parallelism wins over environment and registered defaults; registered model_path remains authoritative."""
+    """Return model_path, census, tp, etp and side when discoverable.
+    Live runtime parallelism wins over environment and registered defaults; the registered census
+    and model_path remain authoritative."""
     registered = dict(_LIVE) if _LIVE is not None else None
 
+    census = (registered or {}).get("census")
     model_path = (registered or {}).get("model_path") or os.environ.get("ISOEXEC_MODEL_PATH") or ""
-    if not model_path:
+    if not model_path and census is None:
         return None
 
     side, tp, etp = "?", None, None
@@ -132,46 +199,50 @@ def live_context() -> Optional[dict]:
 
     if tp is None:
         return None
-    return {"model_path": model_path, "tp": int(tp), "etp": int(etp or tp), "side": side}
+    return {"model_path": model_path, "census": census, "tp": int(tp), "etp": int(etp or tp), "side": side}
 
 
-def census_for(model_path: str, tp: int, etp: int) -> tuple:
-    """Resolve the checkpoint config and GEMM census through its owning model folder at the requested parallelism.
-    Missing censuses raise so callers can report unavailable coverage instead of an empty model."""
-    from isoexec.models.v1.registry import config_for, gemm_census_for
+_NO_CENSUS = ("no GEMM census is registered for this process: the runtime that constructs the model "
+              "registers isoexec.nn.gemm_census(model) through mm_shapes.set_live_context(census=...)")
 
-    return gemm_census_for(config_for(model_path), tp=int(tp), etp=int(etp))
+
+def census_for(census: Optional[GemmCensus], tp: int, etp: int) -> tuple:
+    """The census's GEMM sites at the requested parallelism.
+    A missing census raises so callers can report unavailable coverage instead of an empty model."""
+    if census is None:
+        raise LookupError(_NO_CENSUS)
+    return census.sites(int(tp), int(etp))
 
 
 def live_census() -> tuple:
     """``(sites, context, why_empty)`` for this process; ``((), None, None)`` when unresolvable.
 
-    ``why_empty`` carries the reason an empty census is empty -- the model folder publishes none,
-    or the census itself refused -- because the banner that prints it is the only place a run says
-    so, and "no shapes" and "nobody published shapes" are different diagnoses.
+    ``why_empty`` carries the reason an empty census is empty -- none was registered, or the
+    census itself refused -- because the banner that prints it is the only place a run says so,
+    and "no shapes" and "nobody registered shapes" are different diagnoses.
     """
     ctx = live_context()
     if ctx is None:
         return (), None, None
     try:
-        return census_for(ctx["model_path"], ctx["tp"], ctx["etp"]), ctx, None
+        return census_for(ctx["census"], ctx["tp"], ctx["etp"]), ctx, None
     except Exception as e:  # noqa: BLE001 -- diagnostics must never take down a run
         return (), ctx, f"{type(e).__name__}: {e}"
 
 
-def census_union(model_path: str, tps, etps) -> dict:
+def census_union(census: Optional[GemmCensus], tps, etps) -> dict:
     """``{(K, N, dtype): site_name}`` over a cross-product of parallelisms.
 
     This is how a shape table is populated: lookup is by key, so listing every shape the supported
     TPs can produce costs nothing at a TP that does not produce it. Combinations whose division is
     not exact are dropped, as are sites marked ``table_candidate=False``.
     """
-    ref = {s.name: s for s in census_for(model_path, 1, 1)}
+    ref = {s.name: s for s in census_for(census, 1, 1)}
     out: dict = {}
     for tp in tps:
         for etp in etps:
             try:
-                sites = census_for(model_path, tp, etp)
+                sites = census_for(census, tp, etp)
             except Exception:
                 continue
             for s in sites:
@@ -196,7 +267,7 @@ def report_install_coverage(table_name: str, covered: Callable[[tuple], bool], *
         if ctx is None:
             print(
                 f"[ISOEXEC-MM-COVERAGE] {table_name}: could not resolve the live model/parallelism "
-                f"(set ISOEXEC_MODEL_PATH in the launcher, or call mm_shapes.set_live_context). "
+                f"(call mm_shapes.set_live_context with the model's census). "
                 f"Coverage will be reported from OBSERVED traffic instead -- see the "
                 f"[ISOEXEC-MM-COVERAGE] OBSERVED banner after the first forward.",
                 flush=True,
@@ -205,10 +276,10 @@ def report_install_coverage(table_name: str, covered: Callable[[tuple], bool], *
         if not sites:
             print(
                 f"[ISOEXEC-MM-COVERAGE] {table_name}: no census for model {ctx['model_path']!r} "
-                f"({why_empty or 'the model folder returned an empty census'}), so install-time "
+                f"({why_empty or 'the model has no dense GEMM site'}), so install-time "
                 f"coverage is UNKNOWN -- a green self-check on this table proves only that the "
-                f"table is internally sound, NOT that it covers this model. Publish "
-                f"gemm_census(config, tp, etp) from that model's models/<folder>/profile.py. "
+                f"table is internally sound, NOT that it covers this model. Register "
+                f"isoexec.nn.gemm_census(model) with mm_shapes.set_live_context. "
                 f"Falling back to OBSERVED traffic.",
                 flush=True,
             )

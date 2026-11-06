@@ -631,7 +631,7 @@ def _refresh_packed_layers(layers) -> int:
         out = pack_layer(layer, force=True)
         if out is None:
             raise RuntimeError(
-                f"[isoexec-moe-pack] refresh failed for {layer.ns}: pack_layer returned None at the sync "
+                f"[isoexec-moe-pack] refresh failed for {getattr(layer, 'site', None) or type(layer).__name__}: pack_layer returned None at the sync "
                 "boundary; captured decode cannot read stale expert weights"
             )
         for role, buf in out.items():
@@ -775,8 +775,7 @@ def attach(model) -> int:
     """Install the packing hook on every mixture layer of ``model``; returns how many were attached.
 
     Every build path calls this once, after the parameters exist and after any sharding has re-pointed
-    them: ``runtimes/parallel.shard()``, the eager host's build (``api.build(host="eager")``), and the Megatron
-    host's TP=1 materialize. A layer whose hook was never installed reads ``expert_views is None`` and
+    them (``storage.packing.attach_packed_experts``, called by the runtimes after materialization). A layer whose hook was never installed reads ``expert_views is None`` and
     takes the exact ``torch.stack`` path -- the same bits, more launches -- so a missed build path is a
     performance bug the ``bench_step`` pack stats catch, never a correctness one.
 

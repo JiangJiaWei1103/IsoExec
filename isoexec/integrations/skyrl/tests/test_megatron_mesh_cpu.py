@@ -23,7 +23,8 @@ def test_actual_worker_admission_reaches_deterministic_installer_before_model_bu
     events: list[Any] = []
     class InstallerReached(Exception):
         pass
-    def install(path: str, *, deterministic_attention_backward: bool = False) -> dict[str, Any]:
+    def install(path: str, *, source: Any = None, raw_config: Any = None,
+                deterministic_attention_backward: bool = False) -> dict[str, Any]:
         events.append(("install", path, deterministic_attention_backward))
         raise InstallerReached
     monkeypatch.setattr(trainer_installs, "install_trainer_kernels", install)

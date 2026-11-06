@@ -37,11 +37,11 @@ FORBIDDEN_LAYER_EDGES: tuple[tuple[str, str], ...] = (
     ("nn", "runtimes"),
 )
 
-# Production code may not import isoexec.tests; parity tests may use the incumbent oracle.
+# Production code may not import isoexec.tests; tests may share helpers from it.
 PRODUCTION_TEST_IMPORT_ROOT = "tests"
 
 # Kept as the general form: ``(importer root, imported root)`` pairs that fire on production source
-# only. Every scanned root is forbidden to reach the retired tier.
+# only. Every scanned root is forbidden to reach test code.
 PRODUCTION_ONLY_LAYER_EDGES: tuple[tuple[str, str], ...] = tuple(
     (root, PRODUCTION_TEST_IMPORT_ROOT) for root in (*LAYER_ROOTS, *LAYER_FILES)
 )
@@ -58,12 +58,10 @@ _SCHEMA_REASON = (
 LAYER_EDGE_REASONS: dict[tuple[str, str], str] = {
     **{
         (root, PRODUCTION_TEST_IMPORT_ROOT): (
-            "isoexec/tests/ holds the RETIRED incumbent (tests/incumbent/: the Stack, its kind modules,\n"
-            "    its placement transform and its OpTable). It is a parity ORACLE, not a tier: production\n"
-            "    source importing it means the interpreter this tier replaced is load-bearing again. What\n"
-            "    both sides need lives UNDER both -- schema/ for the config folds and the declarations,\n"
-            "    core/ for the torch helpers. A PARITY TEST may import it, and that is why this rule does\n"
-            "    not fire on test files."
+            "isoexec/tests/ holds test code and shared test helpers, not a tier: production source\n"
+            "    importing it makes a test helper load-bearing. What production and tests both need lives\n"
+            "    in the tier that owns it -- schema/ for declarations, core/ for the torch helpers. A test\n"
+            "    may import it, and that is why this rule does not fire on test files."
         )
         for root in (*LAYER_ROOTS, *LAYER_FILES)
     },

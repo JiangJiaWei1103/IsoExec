@@ -119,11 +119,16 @@ def validate_model_options(mc):
             )
 
 
-def _install_trainer_kernels(model_path: str, *, deterministic_attention_backward: bool) -> dict[str, Any]:
+def _install_trainer_kernels(model_path: str, *, source: Any, raw_config: dict[str, Any],
+                             deterministic_attention_backward: bool) -> dict[str, Any]:
+    # ``source``/``raw_config`` are ``model_folder.source_config(...)``: the engine builds its model
+    # from the same pair, so both sides derive the same GEMM census and kernel decisions.
     from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
     installs = install_trainer_kernels(
         model_path,
+        source=source,
+        raw_config=raw_config,
         deterministic_attention_backward=deterministic_attention_backward,
     )
     from isoexec.ops.collectives.pik_tp_invariant import select_trainer_transport
@@ -148,7 +153,8 @@ def build_module(self, *, wrap_with_ddp: bool, ddp_config, lora_config, bf16: bo
         raise ValueError("Native SkyRL model construction requires trainer.bf16=True")
     recompute = bool(self.cfg.gradient_checkpointing)
     deterministic = mc.transformer_config_kwargs.get("deterministic_mode", False)
-    _install_trainer_kernels(section.model.path, deterministic_attention_backward=deterministic)
+    _install_trainer_kernels(section.model.path, source=selected[0], raw_config=selected[1],
+                             deterministic_attention_backward=deterministic)
     model = build_model(
         *selected, checkpoint_path=section.model.path, training=wrap_with_ddp,
         max_tokens=self.cfg._isoexec_config.trainer_capture_max_tokens,

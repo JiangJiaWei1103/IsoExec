@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
 
 import pytest
 import torch
@@ -31,21 +29,6 @@ def test_bound_callables_have_the_op_table_signature():
     out = I.gated(True)(gx, gz, gw, EPS)
     assert out.shape == (t, hv * dv)
     assert bitwise_equal(out, O.gated_rms_norm(gx, gz, gw, EPS, True))
-
-
-def test_the_table_builder_binds_through_the_one_arch_seam():
-    """Check the trainer table builder uses the shared architecture selector.
-    Engine component-resolution agreement is covered by runtime tier tests."""
-    from isoexec.ops._dispatch import FAMILIES
-    from isoexec.tests.incumbent import trainer_table as host
-
-    assert FAMILIES["norms"].archs["sm90"] == "norms.norms_sm90" and FAMILIES["norms"].verbs == ("bind",)
-    calls = [
-        n.func.id
-        for n in ast.walk(ast.parse(inspect.getsource(host.trainer_op_table).lstrip()))
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-    ]
-    assert "bind_arch_impls" in calls, "trainer_op_table does not call bind_arch_impls"
 
 
 def test_trainer_and_engine_forward_agree_bitwise():

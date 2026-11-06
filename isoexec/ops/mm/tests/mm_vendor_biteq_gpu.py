@@ -9,7 +9,7 @@ WHY REAL SHAPES AND NOT A SWEEP. The IsoExec copy comes from vLLM 0.22, while th
 with the installed vLLM 0.30 implementation whose source has changed. Equality is therefore a
 measured property of the listed cases, not a consequence of identical source and not a claim about
 unlisted shapes. The shapes that matter here are the ones the two models actually run per rank.
-They come from `models/qwen3_5_35b_a3b/profile.gemm_census`, plus the row-parallel widths the census
+They come from the model's GEMM census (`isoexec.nn.gemm_census`), plus the row-parallel widths the census
 deliberately omits (pik calls cuBLASLt for those, but `mm_cublaslt`'s legacy table still names them
 and they reach the Triton fallthrough whenever pik is off).
 
@@ -131,26 +131,29 @@ def _upstream():
 
 
 def _census_shapes():
-    """Re-derive the per-rank shapes from the model folder, when a checkpoint is reachable.
+    """Re-derive the per-rank shapes from the model package, when a checkpoint is reachable.
 
     A hard-coded shape list is a claim about the model; this turns it into a checked claim. Returns
     None when neither model is in the local HF cache, in which case the hard-coded list stands on its own.
     """
-    from isoexec.models.v1.registry import config_for
-    from isoexec.models.qwen3_5_35b_a3b.profile import (
-        gemm_census,
-    )
+    import json
+
+    from isoexec.runtimes.trainer_installs import model_gemm_census
     from isoexec.tests.hf_cache import cached_snapshot
 
     found = {}
-    for tag, repo in (("35B", "Qwen/Qwen3.5-35B-A3B-Base"), ("9B", "Qwen/Qwen3.5-9B")):
+    for tag, package, repo in (
+        ("35B", "isoexec.models.qwen3_5_moe", "Qwen/Qwen3.5-35B-A3B-Base"),
+        ("9B", "isoexec.models.qwen3_5", "Qwen/Qwen3.5-9B"),
+    ):
         path = cached_snapshot(repo)
         if path is None:
             continue
-        cfg = config_for(path)
+        with open(f"{path}/config.json", encoding="utf-8") as fh:
+            census = model_gemm_census(package, json.load(fh))
         keys = set()
         for tp in (1, 8):
-            for s in gemm_census(cfg, tp=tp, etp=tp):
+            for s in census.sites(tp, tp):
                 keys.add((s.K, s.N, s.dtype))
         found[tag] = keys
     return found or None

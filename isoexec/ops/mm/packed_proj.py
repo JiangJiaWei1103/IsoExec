@@ -443,7 +443,7 @@ def pack_site(mod, *, force: bool = False) -> torch.Tensor | None:
         ALLOC_COUNT += 1
     # Design v4.1 section 2.2: every tensor the model owns is a Parameter or a REGISTERED buffer.
     # Non-persistent, so it never reaches a state_dict or a distributed checkpoint, and outside
-    # ``DECLARED_SYNCED_BUFFERS`` (an allowlist), so it never rides a weight sync -- it holds the
+    # the weight-sync allowlist, so it never rides a weight sync -- it holds the
     # parameters' own bytes, which ride it as parameters.
     if mod._buffers.get(bufname) is not buf:
         if bufname in mod._buffers:

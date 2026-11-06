@@ -386,7 +386,7 @@ def ref_router_topk(logits, k, *, scaling_factor=None):
     """The ``[T,k]`` eager sequence, transcribed -- the fallback and the gate's reference.
 
     ``megatron``'s selection half without the dense scatter, i.e. exactly what
-    ``runtimes/eager/host.route_mechanics_megatron`` computes, spelled out with vllm's
+    ``ops/moe/eager.route_mechanics_megatron`` computes, spelled out with vllm's
     ``softmax_batch_invariant`` decomposition (the aten override both runtimes install).
     """
     scores, top_indices = torch.topk(logits, k=k, dim=1, sorted=True)

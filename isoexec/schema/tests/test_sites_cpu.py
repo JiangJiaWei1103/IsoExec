@@ -1,8 +1,7 @@
-"""L0: the census fold.
+"""L0: the site fold.
 
-The site list of both shipped tiny configs is byte-identical to the snapshot frozen at v4 M1 -- the
-fold changed shape in M3 (rows instead of records, no optional-stage rules beyond ``out_gate``) and
-the sites it produces did not move. Plus FQN uniqueness, the fold/stack decomposition, and totality.
+The site list of both tiny row tables is byte-identical to the frozen snapshot. Plus FQN
+uniqueness, the fold/stack decomposition, and totality.
 """
 
 import json
@@ -10,19 +9,18 @@ import os
 
 import pytest
 
-from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.schema import (
     GDN,
     Attn,
     KindError,
     Mlp,
-    census,
     mixer_sites,
     mlp_sites,
     record_sites,
     sites,
 )
 from isoexec.schema.kinds import STACK_SITES, row_sites
+from isoexec.schema.tests._configs import tiny_configs
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures", "sites_qwen35.json")
 
@@ -47,19 +45,6 @@ def test_sites_is_the_row_fold_plus_the_stack():
         fqns = [f for f, _ in folded]
         assert len(set(fqns)) == len(fqns), name
         assert fqns[-1] == "lm.lm_head_slice"
-
-
-def test_census_groups_sites_per_family_in_sorted_order():
-    cfg = tiny_configs()["tiny_moe"]
-    regs = census(cfg)
-    assert [r.op_family for r in regs] == sorted(r.op_family for r in regs)
-    by = {r.op_family: r.sites for r in regs}
-    assert by["gdn.core"] == ("lm.layers.0.mixer.core", "lm.layers.1.mixer.core", "lm.layers.2.mixer.core")
-    assert by["attention.core.gqa"] == ("lm.layers.3.mixer.core", "mtp.0.layers.mixer.core")
-    assert by["moe.shared_expert"][0] == "lm.layers.0.mlp.shared"
-    assert sum(len(v) for v in by.values()) == len(sites(cfg))
-    dense = {r.op_family for r in census(tiny_configs()["tiny_dense"])}
-    assert "mlp.act" in dense and not any(f.startswith("moe.") for f in dense)
 
 
 def test_out_gate_is_the_one_remaining_optional_stage():

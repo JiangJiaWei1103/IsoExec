@@ -1,6 +1,4 @@
-"""Shared tiny mixture, embedding and head fixtures for independent incumbent/component
-comparisons.
-"""
+"""Shared tiny mixture, embedding and head fixtures for component CPU tests."""
 
 from __future__ import annotations
 
@@ -10,8 +8,6 @@ from isoexec.nn.embed import Embedding
 from isoexec.nn.head import LMHead
 from isoexec.nn.moe import MoE
 from isoexec.schema import Attn, Axis, Mlp, ModelConfig, Placement
-from isoexec.tests.incumbent.bindings import reference_table
-from isoexec.tests.incumbent.moe.layer import MoE as CommonMoE
 
 #: A handle sentinel. These tests never run a collective; a placement only has to carry a group.
 GROUP = object()
@@ -54,7 +50,7 @@ def spec(
 
 
 def config(mlp: Mlp, *, tied_head: bool = False) -> ModelConfig:
-    """A one-row model around ``mlp`` -- what ``isoexec/tests/incumbent/`` needs to construct the incumbent layer."""
+    """A one-row model around ``mlp`` -- what the schema vocabulary folds."""
     return ModelConfig(
         model_id="tiny_moe",
         hidden=HIDDEN,
@@ -64,11 +60,6 @@ def config(mlp: Mlp, *, tied_head: bool = False) -> ModelConfig:
         tied_head=tied_head,
         layers=((MIXER, mlp),),
     )
-
-
-def incumbent(mlp: Mlp, *, device: str = "meta") -> CommonMoE:
-    """``common.MoE`` over the plain-torch reference table -- the parity oracle."""
-    return CommonMoE(config(mlp), mlp, NS, reference_table(), device)
 
 
 def component(mlp: Mlp, *, device: str = "meta") -> MoE:
@@ -122,11 +113,6 @@ def placement(
     )
 
 
-#: The one name the two tiers hold differently: a zero-grad parameter on the incumbent, a synced
-#: buffer on the component. See ``test_moe_inventory_cpu`` for why, and why the row is unchanged.
-EXPERT_BIAS = "router.expert_bias"
-
-
 def mirror_weights(left, right, *, seed: int, scales=None, default: float = 1.0) -> None:
     """Fill both modules with identical values matched by parameter name. Scaling controls the
     exponent range used by underflow tests.
@@ -136,7 +122,7 @@ def mirror_weights(left, right, *, seed: int, scales=None, default: float = 1.0)
     lhs = dict(left.named_parameters()) | {n: b for n, b in left.named_buffers() if b is not None}
     rhs = dict(right.named_parameters()) | {n: b for n, b in right.named_buffers() if b is not None}
     assert set(lhs) == set(rhs), f"tensor names differ: {sorted(set(lhs) ^ set(rhs))}"
-    # one fixed name order, taken from the incumbent's own walk and extended with whatever it holds
+    # one fixed name order, taken from the left module's own walk and extended with whatever it holds
     # as a buffer, so the generator draws the same sequence for both sides whatever a tier registers.
     order = [n for n, _ in left.named_parameters()]
     order += [n for n in lhs if n not in set(order)]

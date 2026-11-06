@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 # The two sides of the composition. A trainer holds gradients; an engine does not.
 SIDES = ("trainer", "engine")
@@ -96,49 +96,4 @@ class Placement:
                 )
 
 
-@dataclass(frozen=True)
-class PlacementSpec:
-    """The serializable half of a `Placement` (no handles)."""
-
-    tp: int
-    ep: int
-    dp: int
-    leaves: int
-    leaf_dtype: str = "bf16"
-    side: str = field(kw_only=True)
-    etp: int = field(kw_only=True)
-
-    def __post_init__(self) -> None:
-        if self.side not in SIDES:
-            raise ValueError(f"PlacementSpec.side must be one of {list(SIDES)}, got {self.side!r}")
-        for name in ("tp", "ep", "dp", "etp"):
-            if not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
-                raise ValueError(f"PlacementSpec.{name} must be an int >= 1, got {getattr(self, name)!r}")
-        if self.leaf_dtype not in LEAF_DTYPES:
-            raise ValueError(f"PlacementSpec.leaf_dtype must be one of {list(LEAF_DTYPES)}, got {self.leaf_dtype!r}")
-        want_etp = self.tp if self.ep == 1 else 1
-        if self.etp != want_etp:
-            raise ValueError(f"PlacementSpec.etp={self.etp} but ep={self.ep} and tp={self.tp} require etp={want_etp}")
-
-
-@dataclass(frozen=True)
-class RunConfig:
-    """THE only input to ``build_contract`` besides the profile; delivered to both sides by file.
-    It replaces the ``ISOEXEC_*`` env-flag surface."""
-
-    profile_variant: str
-    precision_variant: str  # key into the profile's published precision_variants
-    host: str
-    placement: PlacementSpec  # serializable; NOT live handles
-    backward_tier: str  # uncontracted; logged
-    capture_regime: str  # deployment digest input
-    score_temperature: float = 1.0
-
-    def __post_init__(self) -> None:
-        import math
-
-        if not math.isfinite(self.score_temperature) or self.score_temperature <= 0:
-            raise ValueError("score_temperature must be finite and positive")
-
-
-__all__ = ["Axis", "LEAF_DTYPES", "Placement", "PlacementSpec", "RunConfig", "SIDES", "ShardError"]
+__all__ = ["Axis", "LEAF_DTYPES", "Placement", "SIDES", "ShardError"]

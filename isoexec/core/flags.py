@@ -144,26 +144,13 @@ FLAGS: List[Flag] = [
         "ISOEXEC_TOPOLOGY_QUALIFYING",
         "0",
         ("both",),
-        "admit the shapes listed in checks/topology.QUALIFYING for this run only (qualification harness)",
+        "admit the qualifying shapes runtimes/parallel.py lists for this run only (qualification harness)",
         DEPLOYMENT,
         (TRAIN, ENGINE),
         notes="Set by a qualification harness (tools/validation/run_skyrl_case.py), never by a production "
         "deployment: the gate that would prove a new parallel shape is the run that needs it admitted. "
         "Every use prints one [ISOEXEC-TOPOLOGY] QUALIFYING line naming the row and the qualifying run; a "
         "row graduates to ADMITTED / ADMITTED_SP with a TOPOLOGY_PROOFS entry only after that run passes.",
-    ),
-    Flag(
-        "ISOEXEC_ENGINE_DENSE_DP",
-        "0",
-        ("engine",),
-        "admit vLLM data parallelism over a DENSE model (replicas, each producing its own rows)",
-        DEPLOYMENT,
-        (ENGINE,),
-        notes="Set by integrations/skyrl/config.py::engine_args when the deployment asks for "
-        "generator.inference_engine.data_parallel_size > 1; carried to the engine actors through "
-        "engine_runtime_env. MoE models stay refused regardless (the combine order is not fixed under "
-        "DP). Admission asserts nothing about numerics: DP padding is bit-harmless under batch "
-        "invariance, and the framework must attest per-replica served rows at every weight version.",
     ),
     Flag(
         "VLLM_USE_AOT_COMPILE",
@@ -184,8 +171,7 @@ FLAGS: List[Flag] = [
         notes="ISOEXEC_VLLM_ENV dict and runtimes/environment.resolved_environment. vLLM resolves Model "
         "Runner V2 by default for a dense attention-only architecture; V2 never reaches the "
         "Sampler.compute_logprobs full-row hook or the sample_tokens engagement check, so the engine "
-        "would serve vLLM's own log-softmax. runtimes/vllm/wrapper.install_refusals refuses a "
-        "deployment whose VllmConfig.use_v2_model_runner is still true.",
+        "would serve vLLM's own log-softmax.",
     ),
     Flag(
         "NCCL_ALGO",
@@ -271,11 +257,12 @@ FLAGS: List[Flag] = [
         "ISOEXEC_MODEL_PATH",
         "",
         ("both",),
-        "the model path/id every process resolves its ModelProfile (and dense-GEMM census) from",
+        "the model path that labels the dense-GEMM coverage report",
         DIAGNOSTIC,
         (TRAIN,),
-        notes="Names the model the process is already running so the shape-table coverage report can say which live "
-        "shapes a table covers. It selects nothing and cannot move a bit.",
+        notes="Names the model the process is already running in the shape-table coverage report. The census "
+        "itself is registered from the constructed model (mm_shapes.set_live_context); this selects nothing "
+        "and cannot move a bit.",
     ),
     Flag(
         "ISOEXEC_MM_FWD_ONLY",
@@ -652,16 +639,6 @@ FLAGS: List[Flag] = [
         (TRAIN, ENGINE),
         notes="The check refuses to enable pik on a GPU where a GEMM tiling knob moves the bits of "
         "a non-split-K K-reduction, i.e. where pik's TP-invariance premise does not hold.",
-    ),
-    Flag(
-        "ISOEXEC_COMPAT_STRICT",
-        "0",
-        ("both",),
-        "raise instead of warn when the megatron/vLLM compatibility surface has moved",
-        DEPLOYMENT,
-        (TRAIN, ENGINE),
-        notes="Read by the megatron and vLLM compat checks. Default WARN keeps a surface change "
-        "from taking down a run; =1 is the CI/bring-up polarity.",
     ),
     Flag(
         "ISOEXEC_AUTOFUSE_DECOMP",
@@ -1273,11 +1250,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
     "VLLM_USE_V2_MODEL_RUNNER": "engine-only native runner admission; V2 requires runner V1 and rejects other values, while trainers use their own execution owner",
     "ISOEXEC_TOPOLOGY_QUALIFYING": (
-        "admission only: lets a qualification harness run a shape listed in checks/topology.QUALIFYING; it selects no "
+        "admission only: lets a qualification harness run a qualifying shape runtimes/parallel.py lists; it selects no "
         "kernel and no reduction order, and each host judges its own side's topology"
-    ),
-    "ISOEXEC_ENGINE_DENSE_DP": (
-        "admission only, engine side: admits replicated (dense) engine data parallelism; selects no kernel"
     ),
     "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR": (
         "an evidence directory: turns on the [ISOEXEC-MOE-EP] routing census printout; selects no kernel"
@@ -1301,15 +1275,14 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_GDN_CPR_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_MOE_SM90_BUILD_DIR": "a filesystem cache location",
     "ISOEXEC_MOE_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
-    "NCCL_ALGO": "reported inside the nccl sub-map (checks/toolchain.NOT_COMPARED)",
-    "NCCL_MAX_NCHANNELS": "reported inside the nccl sub-map (checks/toolchain.NOT_COMPARED)",
-    "NCCL_MIN_NCHANNELS": "reported inside the nccl sub-map (checks/toolchain.NOT_COMPARED)",
+    "NCCL_ALGO": "reported inside the nccl sub-map (not compared across sides)",
+    "NCCL_MAX_NCHANNELS": "reported inside the nccl sub-map (not compared across sides)",
+    "NCCL_MIN_NCHANNELS": "reported inside the nccl sub-map (not compared across sides)",
     "PIK_CACHE": "a filesystem cache location",
     "PIK_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_AUTOFUSE": "the deleted kill switch (M6.5)",
     "ISOEXEC_AUTOFUSE_DECOMP": "the deleted kill switch (M6.5)",
     "ISOEXEC_AUTOFUSE_FAST_CFG": "the deleted kill switch (M6.5)",
-    "ISOEXEC_COMPAT_STRICT": "whether a vLLM surface mismatch warns or raises; selects no kernel",
     "ISOEXEC_FLA_SOURCE": "a filesystem checkout location",
     "SKYRL_TE_CUDA_RUNTIME_LIB": "a filesystem library location",
     "VLLM_ENABLE_V1_MULTIPROCESSING": "vLLM's process model; selects no kernel",

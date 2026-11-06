@@ -28,9 +28,13 @@ def installed():
     ckpt = os.path.join(root, "tiny_qwen35_moe")
     if not os.path.isdir(ckpt):
         pytest.skip(f"needs the tiny oracle checkpoint at {ckpt}")
+    import json
+
     from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
-    return install_trainer_kernels(ckpt)
+    with open(f"{ckpt}/config.json", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    return install_trainer_kernels(ckpt, source="isoexec.models.qwen3_5_moe", raw_config=raw)
 
 
 @pytest.mark.parametrize("K,N,tp", CASES)
