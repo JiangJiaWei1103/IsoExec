@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import torch
 
+from isoexec.core.paths import cuda_toolkit_dirs, user_cache_dir
 from isoexec.ops.mm import mm_batch_invariant as V
 from isoexec.ops.mm import mm_runtime_seam as seam
 
@@ -88,7 +89,7 @@ def _ext():
     for base in (
         pathlib.Path(torch.__file__).parent.parent / "nvidia" / "cu13",
         pathlib.Path(torch.__file__).parent.parent / "nvidia" / "cublas",
-        pathlib.Path("/usr/local/cuda"),
+        *cuda_toolkit_dirs(),  # after the wheel dirs, so a cu13 wheel wins over a system toolkit
     ):
         if (base / "include" / "cublasLt.h").exists():
             inc.append(str(base / "include"))
@@ -129,13 +130,7 @@ def _build_dir() -> str:
     # bytes also isolates revisions in one checkout without changing the pinned kernel itself.
     source = (_HERE / "csrc" / "cublaslt_pinned.cpp").resolve()
     key = hashlib.sha256(os.fsencode(_HERE.resolve()) + b"\0" + source.read_bytes()).hexdigest()[:24]
-    d = (
-        pathlib.Path(
-            os.environ.get("ISOEXEC_MM_CUBLASLT_CACHE", pathlib.Path.home() / ".cache" / "isoexec_mm_cublaslt")
-        )
-        / "ext"
-        / key
-    )
+    d = user_cache_dir("isoexec_mm_cublaslt", env="ISOEXEC_MM_CUBLASLT_CACHE") / "ext" / key
     d.mkdir(parents=True, exist_ok=True)
     return str(d)
 

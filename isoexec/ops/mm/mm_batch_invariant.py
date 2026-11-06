@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# The vendored functions below are copied from vLLM 6f573f486,
+# vllm/model_executor/layers/batch_invariant.py (Apache-2.0); see NOTICE.
 """VENDORED: the batch-invariant dense-GEMM kernels that ``mm`` binds, copied from vLLM.
 
 ``mm`` is every dense GEMM in every composition entry, on every step of every host, and its

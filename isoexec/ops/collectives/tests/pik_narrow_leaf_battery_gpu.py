@@ -14,8 +14,10 @@ Two geometries, both real:
   h8   H=256,  shared I=128  -> leaf_k = 16   (the tiny MoE oracle checkpoints; the narrow-leaf case)
   b35  H=2048, shared I=512  -> leaf_k = 64   (the 35B production shape)
 
-    source /mnt/local_store/isoexec-bringup/env.sh
-    $PY isoexec/ops/collectives/tests/pik_narrow_leaf_battery_gpu.py
+Run from the repo checkout with the managed runtime's Python (``make setup`` creates it under
+``$ISOEXEC_ROOT``, default ``~/.isoexec``; ``make setup-dev`` uses ``~/.isoexec-dev``)::
+
+    $ISOEXEC_ROOT/venv/bin/python isoexec/ops/collectives/tests/pik_narrow_leaf_battery_gpu.py
 """
 
 from __future__ import annotations

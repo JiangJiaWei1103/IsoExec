@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import torch
 
-from isoexec.ops.build_cache import sm90_build_dir
+from isoexec.ops.build_cache import cutlass_revision, require_pinned_cutlass, sm90_build_dir
 
 from isoexec.ops.attention.mla_sm90.spec import PAGE
 
@@ -135,12 +135,19 @@ def extension(profile: str | None = None):
     name = _profile_name(profile)
     import torch.utils.cpp_extension as cpp
 
-    cuda_home = os.environ.get("ISOEXEC_MLA_SM90_CUDA_HOME", "/mnt/local_storage/isoexec-moe-sm90/cuda13/nvidia/cu13")
-    cutlass = Path(os.environ.get("ISOEXEC_MLA_SM90_CUTLASS", "/mnt/local_storage/flashmla-build/src/csrc/cutlass"))
-    tag = f"torch-{torch.__version__}-py{sys.version_info.major}{sys.version_info.minor}-{name}-{profile_digest(name)}"
+    # The same toolkit as every other IsoExec CUDA source (CUDA_HOME, which setup pins) unless overridden.
+    cuda_home = os.environ.get("ISOEXEC_MLA_SM90_CUDA_HOME") or cpp.CUDA_HOME
+    if not cuda_home:
+        raise RuntimeError("mla_sm90 found no CUDA toolkit; set CUDA_HOME or ISOEXEC_MLA_SM90_CUDA_HOME")
+    cutlass_inc = require_pinned_cutlass("mla", "SM90")
+    # Headers select generated code, so a different CUTLASS must never reuse a cached build.
+    identity = f"{cutlass_revision(cutlass_inc) or 'unrecorded'}@{cutlass_inc.resolve()}"
+    cutlass_tag = hashlib.sha256(identity.encode()).hexdigest()[:8]
+    tag = (f"torch-{torch.__version__}-py{sys.version_info.major}{sys.version_info.minor}-{name}-"
+           f"{profile_digest(name)}-c{cutlass_tag}")
     build = sm90_build_dir("ISOEXEC_MLA_SM90_BUILD_DIR", "mla-sm90", tag, _SRC, append_tag_to_override=True)
     build.mkdir(parents=True, exist_ok=True)
-    include = [str(_SRC), str(cutlass / "include"), str(cutlass / "tools" / "util" / "include"),
+    include = [str(_SRC), str(cutlass_inc), str(cutlass_inc.parent / "tools" / "util" / "include"),
                str(Path(cuda_home) / "targets" / "x86_64-linux" / "include" / "cccl"),
                str(Path(cuda_home) / "include" / "cccl")]
     env = {"TORCH_CUDA_ARCH_LIST": "9.0a", "CUDA_HOME": cuda_home,

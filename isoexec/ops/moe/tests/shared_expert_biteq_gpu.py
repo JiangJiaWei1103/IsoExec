@@ -413,11 +413,23 @@ def main() -> int:
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument(
         "--model-path",
-        default="/mnt/local_storage/isoexec-bringup/models/Qwen3.5-35B-A3B-Base",
-        help="what the cuBLASLt shape census derives the shared-expert GEMM shapes from",
+        default=None,
+        help="what the cuBLASLt shape census derives the shared-expert GEMM shapes from "
+        "(default: Qwen/Qwen3.5-35B-A3B-Base from the local Hugging Face cache)",
     )
     args = ap.parse_args()
     verbose = not args.quiet
+    if args.model_path is None:
+        from isoexec.tests.hf_cache import cached_snapshot
+
+        args.model_path = cached_snapshot("Qwen/Qwen3.5-35B-A3B-Base")
+        if args.model_path is None:
+            print(
+                f"{TAG} ENVIRONMENT: no --model-path and Qwen/Qwen3.5-35B-A3B-Base config.json is not in the "
+                "local Hugging Face cache (HF_HOME / HF_HUB_CACHE). A skip is not a pass.",
+                flush=True,
+            )
+            return 3
 
     if not torch.cuda.is_available():
         print(f"{TAG} ENVIRONMENT: no CUDA device. A skip is not a pass.", flush=True)

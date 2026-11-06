@@ -18,8 +18,10 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     out = Path(args.out).resolve()
-    if out.is_relative_to("/home/ray/default"):
-        raise ValueError("--out must be outside the source workspace")
+    # The directory holding the ``isoexec`` package: the checkout root, or site-packages when installed.
+    source_root = Path(__file__).resolve().parents[4]
+    if out.is_relative_to(source_root):
+        raise ValueError(f"--out must be outside the source tree {source_root}")
     os.environ["ISOEXEC_GDN_SLOT_MAP_SIZE"] = "4"
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)

@@ -39,5 +39,5 @@ def test_pinned_extension_refuses_cuda12_cache_entry(tmp_path):
             tmp_path / "pik_cublaslt.so",
             runtime,
             readelf_output=readelf,
-            ldd_output="libcublasLt.so.12 => /usr/local/cuda/libcublasLt.so.12 (0x1)",
+            ldd_output=f"libcublasLt.so.12 => {tmp_path / 'system'}/libcublasLt.so.12 (0x1)",
         )

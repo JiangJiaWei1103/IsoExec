@@ -1,3 +1,6 @@
+# _apply_output_gate is copied from Megatron-LM 71e418ea7, megatron/core/transformer/attention.py:
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Used under the BSD 3-Clause License reproduced in NOTICE. The rest of this file is IsoExec's (Apache-2.0).
 """Attention output gates: compiled fp32 sigmoid and eager fp32 SiLU, each with one output-dtype round.
 The sigmoid method is vendored from megatron-core; its torch.compile decorator is part of the rounding schedule.
 Provenance and symbol digests below are checked by test_attention_gate_provenance_cpu.py on every CI run and wheel bump."""

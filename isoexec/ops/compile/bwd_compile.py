@@ -9,6 +9,8 @@ import pathlib
 import threading
 from dataclasses import dataclass
 
+from isoexec.core.paths import user_cache_dir
+
 BANNER = "[ISOEXEC-BWD-COMPILE]"
 
 #: Bumped when the admission bar changes; folded into the ledger key so verdicts recorded under a
@@ -65,10 +67,7 @@ def bwd_compile_role() -> str:
 
 
 def ledger_path() -> pathlib.Path:
-    env = os.environ.get("ISOEXEC_BWD_COMPILE_LEDGER", "")
-    if env:
-        return pathlib.Path(env)
-    return pathlib.Path.home() / ".cache" / "skyrl-isoexec" / "bwd_compile.json"
+    return user_cache_dir("skyrl-isoexec", "bwd_compile.json", env="ISOEXEC_BWD_COMPILE_LEDGER")
 
 
 @dataclass(frozen=True)

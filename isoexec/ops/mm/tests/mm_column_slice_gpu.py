@@ -22,7 +22,10 @@ CASES = (
 
 @pytest.fixture(scope="module")
 def installed():
-    ckpt = os.environ.get("ISOEXEC_ORACLE_ROOT", "/mnt/local_store/isoexec-fixtures") + "/tiny_qwen35_moe"
+    root = os.environ.get("ISOEXEC_ORACLE_ROOT")
+    if not root:
+        pytest.skip("ISOEXEC_ORACLE_ROOT is unset (the directory holding the tiny_qwen35_moe oracle checkpoint)")
+    ckpt = os.path.join(root, "tiny_qwen35_moe")
     if not os.path.isdir(ckpt):
         pytest.skip(f"needs the tiny oracle checkpoint at {ckpt}")
     from isoexec.runtimes.trainer_installs import install_trainer_kernels

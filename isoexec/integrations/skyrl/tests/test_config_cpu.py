@@ -247,7 +247,7 @@ def test_enabled_framework_never_skips_the_independent_policy_forward():
     assert cast(Any, RayPPOTrainer)._skip_policy_forward(trainer, {}) is False
 
 
-def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl_pins(monkeypatch):
+def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl_pins(monkeypatch, tmp_path):
     import os
     from isoexec.integrations.skyrl.config import engine_runtime_env
     # Import the defaults before measuring resolution; Torch imports initialize
@@ -257,26 +257,28 @@ def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl
     assert host.TRAINER_ENV
 
     monkeypatch.delenv("ISOEXEC", raising=False)
-    monkeypatch.setenv("ISOEXEC_FLA_SOURCE", "/pinned/fla")
+    fla, cudnn = str(tmp_path / "fla"), str(tmp_path / "cudnn" / "lib")
+    monkeypatch.setenv("ISOEXEC_FLA_SOURCE", fla)
     monkeypatch.setenv("ISOEXEC_MM_CUBLASLT", "1")
     monkeypatch.setenv("NCCL_ALGO", "allreduce:tree")
     monkeypatch.setenv("NCCL_MIN_NCHANNELS", "1")
     monkeypatch.setenv("NCCL_MAX_NCHANNELS", "1")
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/pinned/cudnn/lib")
-    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", "/mnt/local_store/inductor")
-    monkeypatch.setenv("ISOEXEC_MM_CUBLASLT_CACHE", "/mnt/local_store/private-mm")
+    monkeypatch.setenv("LD_LIBRARY_PATH", cudnn)
+    inductor, private_mm = str(tmp_path / "inductor"), str(tmp_path / "private-mm")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", inductor)
+    monkeypatch.setenv("ISOEXEC_MM_CUBLASLT_CACHE", private_mm)
     before = dict(os.environ)
     env = engine_runtime_env(NS(model="model-path"))
     assert env["ISOEXEC"] == "1"
     assert env["ISOEXEC_PIK"] == "1"
     assert env["ISOEXEC_GDN"] == "1"
-    assert env["ISOEXEC_FLA_SOURCE"] == "/pinned/fla"
+    assert env["ISOEXEC_FLA_SOURCE"] == fla
     assert env["ISOEXEC_MODEL_PATH"] == "model-path"
     assert env["VLLM_PLUGINS"] == "isoexec"
     assert env["VLLM_BATCH_INVARIANT"] == "1"
-    assert env["LD_LIBRARY_PATH"] == "/pinned/cudnn/lib"
-    assert env["TORCHINDUCTOR_CACHE_DIR"] == "/mnt/local_store/inductor"
-    assert env["ISOEXEC_MM_CUBLASLT_CACHE"] == "/mnt/local_store/private-mm"
+    assert env["LD_LIBRARY_PATH"] == cudnn
+    assert env["TORCHINDUCTOR_CACHE_DIR"] == inductor
+    assert env["ISOEXEC_MM_CUBLASLT_CACHE"] == private_mm
     assert not {"NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"} & env.keys()
     assert dict(os.environ) == before
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 import functools
 import importlib.util
 import os
-import pathlib
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,10 +15,12 @@ from contextvars import ContextVar
 import torch
 import torch.distributed as dist
 
+from isoexec.core.paths import pik_cache_dir
+
 # The tree over `world` peers is pik's balanced tree (left = lower rank), emitted straight-line so the
 # evaluation order is pinned and matches pik.codegen / the landed tree_all_reduce.
 
-_CACHE_DIR = pathlib.Path(os.environ.get("PIK_CACHE", pathlib.Path.home() / ".cache" / "pik")) / "owner_combine"
+_CACHE_DIR = pik_cache_dir() / "owner_combine"
 
 
 def _ensure_canonical_pik():

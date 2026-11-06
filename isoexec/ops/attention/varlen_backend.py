@@ -1,3 +1,7 @@
+# Derived from torchtitan, torchtitan/experiments/rl/models/attention.py
+# (https://github.com/pytorch/torchtitan), modified for IsoExec:
+# Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+# Used under the BSD 3-Clause License reproduced in NOTICE.
 """Query-length invariant paged attention using varlen FlashAttention with one split."""
 
 import logging

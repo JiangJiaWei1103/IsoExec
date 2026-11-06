@@ -134,24 +134,20 @@ def _census_shapes():
     """Re-derive the per-rank shapes from the model folder, when a checkpoint is reachable.
 
     A hard-coded shape list is a claim about the model; this turns it into a checked claim. Returns
-    None when no checkpoint is mounted, in which case the hard-coded list stands on its own.
+    None when neither model is in the local HF cache, in which case the hard-coded list stands on its own.
     """
-    import glob
-
     from isoexec.models.v1.registry import config_for
     from isoexec.models.qwen3_5_35b_a3b.profile import (
         gemm_census,
     )
+    from isoexec.tests.hf_cache import cached_snapshot
 
     found = {}
-    for tag, pat in (
-        ("35B", "/mnt/local_store/hf/hub/models--Qwen--Qwen3.5-35B-A3B-Base/snapshots/*"),
-        ("9B", "/mnt/local_store/hf/hub/models--Qwen--Qwen3.5-9B/snapshots/*"),
-    ):
-        paths = glob.glob(pat)
-        if not paths:
+    for tag, repo in (("35B", "Qwen/Qwen3.5-35B-A3B-Base"), ("9B", "Qwen/Qwen3.5-9B")):
+        path = cached_snapshot(repo)
+        if path is None:
             continue
-        cfg = config_for(paths[0])
+        cfg = config_for(path)
         keys = set()
         for tp in (1, 8):
             for s in gemm_census(cfg, tp=tp, etp=tp):

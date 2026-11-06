@@ -128,7 +128,7 @@ from pathlib import Path
 
 from isoexec.models import ModelSource
 
-checkpoint = Path("/models/private-qwen")
+checkpoint = Path("path/to/your-qwen-checkpoint")  # a local Hugging Face checkpoint directory
 source = ModelSource("isoexec.models.qwen3_5")
 raw_config = json.loads((checkpoint / "config.json").read_text())
 model = source.build_meta(raw_config)

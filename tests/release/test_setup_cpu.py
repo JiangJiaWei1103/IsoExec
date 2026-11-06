@@ -52,3 +52,36 @@ def test_only_conflicts_listed_in_the_manifest_pass(manifest):
                  dist('vllm', '0.30.0', 'torch==2.9.0', 'pytest; extra == "test"'), dist('torch', '2.13.0')]
     assert unknown(installed_conflicts(installed), manifest['metadata_conflicts']) == [
         {'package': 'vllm', 'requirement': 'torch==2.9.0', 'installed': '2.13.0'}]
+
+
+def _fake_toolkit(root):
+    (root / 'bin').mkdir(parents=True)
+    nvcc = root / 'bin/nvcc'
+    nvcc.write_text('#!/bin/sh\n')
+    nvcc.chmod(0o755)
+    return root
+
+
+@pytest.mark.parametrize('variable', ['CUDA_HOME', 'CUDA_PATH'])
+def test_cuda_home_honors_the_environment_first(tmp_path, monkeypatch, manifest, variable):
+    for name in ('CUDA_HOME', 'CUDA_PATH'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(variable, str(tmp_path / 'explicit'))
+    monkeypatch.setenv('PATH', str(_fake_toolkit(tmp_path / 'on-path') / 'bin'))
+    assert setup_env.cuda_home(manifest) == str(tmp_path / 'explicit')
+
+
+def test_cuda_home_falls_back_to_nvcc_on_path(tmp_path, monkeypatch, manifest):
+    for name in ('CUDA_HOME', 'CUDA_PATH'):
+        monkeypatch.delenv(name, raising=False)
+    toolkit = _fake_toolkit(tmp_path / 'toolkit')
+    monkeypatch.setenv('PATH', str(toolkit / 'bin'))
+    assert setup_env.cuda_home(manifest) == str(toolkit.resolve())
+
+
+def test_cuda_home_without_a_toolkit_is_refused(tmp_path, monkeypatch, manifest):
+    for name in ('CUDA_HOME', 'CUDA_PATH'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('PATH', str(tmp_path))
+    with pytest.raises(setup_env.SetupError, match='set CUDA_HOME'):
+        setup_env.cuda_home(manifest)

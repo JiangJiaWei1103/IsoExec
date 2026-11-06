@@ -249,18 +249,29 @@ def vendor_convention() -> bool:
     on both engines, in every path -- so "the shared rows" is a well-defined set and the trainer's
     row ``i`` is the engine's row ``i``.
     """
-    import glob
+    import importlib.util
 
-    roots = [
-        p for p in glob.glob("/mnt/local_storage/venvs/*/lib/python3*/site-packages")
-        + ["/home/ray/default", "/mnt/local_storage/research", "/mnt/local_storage/scratch-sglang/sglang/python"]
-        if os.path.isdir(p)
-    ]
+    # Sources come from the running environment. vLLM and SGLang usually live in different venvs, so
+    # ISOEXEC_VENDOR_SOURCE_ROOTS (os.pathsep-separated; no default) may name extra directories that
+    # contain the package trees, e.g. another venv's site-packages or an SGLang checkout's python/.
+    extra = [r for r in os.environ.get("ISOEXEC_VENDOR_SOURCE_ROOTS", "").split(os.pathsep) if r]
     seen = 0
     for vendor, rel, needles in _VENDOR:
+        pkg = rel.split("/", 1)[0]
+        roots = list(extra)
+        try:
+            spec = importlib.util.find_spec(pkg)  # locates the top-level package without importing it
+        except (ImportError, ValueError):
+            spec = None
+        if spec is not None and spec.submodule_search_locations:
+            roots += [os.path.dirname(loc) for loc in spec.submodule_search_locations]
         path = next((os.path.join(r, rel) for r in roots if os.path.isfile(os.path.join(r, rel))), None)
         if path is None:
-            print(f"{TAG}   {vendor}: source not on this machine -- convention NOT re-verified here", flush=True)
+            print(
+                f"{TAG}   {vendor}: {pkg} not installed in this environment and not under "
+                f"ISOEXEC_VENDOR_SOURCE_ROOTS -- convention NOT re-verified here",
+                flush=True,
+            )
             continue
         print(f"{TAG}   {vendor}: {path}", flush=True)
         with open(path, encoding="utf-8") as fh:

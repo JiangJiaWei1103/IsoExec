@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Install the published IsoExec wheel, or editable IsoExec for development, in a managed root.
 
-The root's venv holds the pinned SkyRL lock, FA3 built from source and the overrides in
-environments/default.toml. Rerunning setup, or --check-only, checks an existing root instead of
+The root's venv holds the pinned SkyRL lock, FA3 built from source, the pinned CUTLASS headers
+and the overrides in environments/default.toml. Rerunning setup, or --check-only, checks an existing root instead of
 installing again. --wheel selects a local candidate instead of the published wheel. A nonempty
 root without a receipt is refused, never deleted.
 """
@@ -90,8 +90,19 @@ def version_tuple(value: str) -> tuple[int, ...]:
 
 
 def cuda_home(manifest: dict) -> str:
-    """The toolkit FA3 and IsoExec's own CUDA sources compile with: $CUDA_HOME, else the manifest's."""
-    return os.environ.get('CUDA_HOME') or manifest['host']['cuda_home']
+    """The toolkit FA3 and IsoExec's own CUDA sources compile with.
+
+    $CUDA_HOME, else $CUDA_PATH, else the toolkit whose nvcc is on PATH; the same order
+    torch.utils.cpp_extension uses, so setup and runtime builds agree on one compiler.
+    """
+    configured = os.environ.get('CUDA_HOME') or os.environ.get('CUDA_PATH')
+    if configured:
+        return configured
+    nvcc = shutil.which('nvcc')
+    if nvcc:
+        return str(Path(nvcc).resolve().parents[1])
+    raise SetupError(f"no CUDA {manifest['host']['cuda_major']} toolkit found: set CUDA_HOME, or put its "
+                     "bin/ (with nvcc) on PATH")
 
 
 def check_host(manifest: dict) -> dict:
@@ -216,6 +227,33 @@ def skyrl_checkout(manifest: dict, path: Path, env: dict, *, clone: bool) -> Pat
     return path
 
 
+CUTLASS_PARTS = ('include', 'tools/util/include')
+CUTLASS_REVISION_FILE = '.isoexec-revision'  # isoexec.ops.build_cache.CUTLASS_REVISION_FILE
+
+
+def cutlass_headers(manifest: dict, venv: Path, env: dict, *, fetch: bool) -> Path:
+    """CUTLASS headers at the pinned revision, where isoexec.ops.build_cache finds them in the venv."""
+    spec = manifest['cutlass']
+    path = venv / 'share/isoexec/cutlass'
+    if fetch:
+        path.mkdir(parents=True)
+        run(['git', 'init', '-q', path], env=env)
+        run(['git', '-C', path, 'sparse-checkout', 'set', *CUTLASS_PARTS], env=env)
+        run(['git', '-C', path, 'fetch', '-q', '--depth', '1', '--filter=blob:none', spec['repository'],
+             spec['revision']], env=env)
+        run(['git', '-C', path, 'checkout', '-q', 'FETCH_HEAD'], env=env)
+        (path / CUTLASS_REVISION_FILE).write_text(spec['revision'] + '\n')
+    if not (path / 'include/cutlass/version.h').is_file():
+        raise SetupError(f'CUTLASS headers are missing from {path}; choose a new ISOEXEC_ROOT')
+    if run(['git', '-C', path, 'rev-parse', 'HEAD'], env=env, capture=True).strip() != spec['revision']:
+        raise SetupError(f"CUTLASS checkout {path} is not at {spec['revision']}")
+    if run(['git', '-C', path, 'status', '--porcelain', '--untracked-files=no'], env=env, capture=True).strip():
+        raise SetupError(f'CUTLASS checkout {path} has local modifications')
+    if (path / CUTLASS_REVISION_FILE).read_text().strip() != spec['revision']:
+        raise SetupError(f'{path / CUTLASS_REVISION_FILE} does not record {spec["revision"]}')
+    return path
+
+
 def process_env(manifest: dict, root: Path, venv: Path) -> dict:
     env = dict(os.environ)
     for name in ('VIRTUAL_ENV', 'PYTHONPATH', 'PYTHONHOME', 'UV_PROJECT', 'UV_WORKING_DIRECTORY'):
@@ -233,6 +271,7 @@ def install(manifest: dict, skyrl: Path, root: Path, env: dict, wheel: Path | No
     python = root / 'venv/bin/python'
     # uv downloads this exact Python when the host does not have it.
     run(['uv', 'venv', '--no-config', '-q', '--python', manifest['host']['python'], root / 'venv'], env=env)
+    cutlass_headers(manifest, root / 'venv', env, fetch=True)
     extras = [flag for extra in manifest['skyrl']['extras'] for flag in ('--extra', extra)]
     run(['uv', 'sync', '--project', skyrl, '--frozen', '--inexact', *extras], env=env, cwd=skyrl)
     # Do not reuse an FA3 binary built with a different nvcc or different build flags.
@@ -254,6 +293,7 @@ def verify(manifest: dict, root: Path, env: dict, wheel: Path | None) -> list[st
     That check, not this script, holds the accepted versions; it reads the libnccl torch loads.
     """
     python = root / 'venv/bin/python'
+    cutlass_headers(manifest, root / 'venv', env, fetch=False)
     found = run([python, '-I', '-c', PROBE, wheel or ''], env=env, cwd=root, capture=True).splitlines()[-1]
     if found != manifest['host']['python']:
         raise SetupError(f"venv Python {found} != {manifest['host']['python']}")

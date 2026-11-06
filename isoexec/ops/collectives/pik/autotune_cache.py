@@ -13,12 +13,13 @@ from __future__ import annotations
 import atexit
 import json
 import os
-import pathlib
 import threading
 
 import triton
 
-_CACHE_DIR = pathlib.Path(os.environ.get("PIK_CACHE", pathlib.Path.home() / ".cache" / "pik"))
+from isoexec.core.paths import pik_cache_dir
+
+_CACHE_DIR = pik_cache_dir()
 _CACHE_FILE = _CACHE_DIR / "autotune.json"
 
 _REGISTRY: dict[str, triton.runtime.Autotuner] = {}

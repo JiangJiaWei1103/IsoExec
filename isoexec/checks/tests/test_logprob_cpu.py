@@ -33,9 +33,9 @@ def test_a_tiny_disagreement_refuses_under_a_zero_bound():
         check_logprob_gate(_metrics(1e-7, 1e-7), CONTRACTED, audited=True)
 
 
-def test_the_kill_switches_no_longer_demote(monkeypatch):
+def test_the_kill_switches_no_longer_demote(monkeypatch, tmp_path):
     monkeypatch.setenv("ISOEXEC_MANIFEST_STRICT", "0")
-    monkeypatch.setenv("ISOEXEC_DEBUG_TRACE", "/tmp/x")
+    monkeypatch.setenv("ISOEXEC_DEBUG_TRACE", str(tmp_path / "trace"))
     with pytest.raises(Refusal, match="scoring: mean"):
         check_logprob_gate(_metrics(1e-7, 1e-7), CONTRACTED, audited=True)
 

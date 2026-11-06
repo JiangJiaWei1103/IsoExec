@@ -101,9 +101,10 @@ def test_every_local_name_is_one_this_test_knows_the_class_of():
 
 #: A tiny local checkpoint the gates already carry, used ONLY so ``ModelConfig`` has an HF config to
 #: resolve. What is under test is the vLLM class's field surface, not our importer.
-TINY_CHECKPOINT = os.environ.get(
-    "ISOEXEC_TEST_CHECKPOINT", "/mnt/local_store/isoexec-bringup/models/tiny-qwen35-attn"
-)
+#: Set ``ISOEXEC_TEST_CHECKPOINT`` to a tiny local HF checkpoint directory (e.g. ``tiny-qwen35-attn``).
+#: There is no default: unset, the ``ModelConfig`` halves skip; set to a non-directory, they fail.
+TINY_CHECKPOINT = os.environ.get("ISOEXEC_TEST_CHECKPOINT")
+_NO_CHECKPOINT = "ISOEXEC_TEST_CHECKPOINT is unset (a tiny local HF checkpoint dir), so no ModelConfig can be built"
 
 
 @pytest.fixture(scope="module")
@@ -132,7 +133,7 @@ def live_configs():
         "parallel_config": ParallelConfig(),
         "scheduler_config": SchedulerConfig(max_model_len=128, is_encoder_decoder=False),
     }
-    if os.path.isdir(TINY_CHECKPOINT):
+    if TINY_CHECKPOINT is not None and os.path.isdir(TINY_CHECKPOINT):
         from vllm.config import ModelConfig
 
         built["model_config"] = ModelConfig(
@@ -158,7 +159,7 @@ def test_every_refusal_field_is_readable_off_a_live_config(live_configs):
     ``model_config`` is the one that matters most here -- ``VllmConfig().model_config`` is ``None``,
     so a test that read fields off THAT would have been checking ``NoneType``.
     """
-    assert "model_config" in live_configs, (
+    assert "model_config" in live_configs or TINY_CHECKPOINT is None, (
         f"{TINY_CHECKPOINT} is absent, so no live ModelConfig could be built and the four "
         "model_config refusal fields would go unchecked here"
     )
@@ -174,6 +175,8 @@ def test_every_refusal_field_is_readable_off_a_live_config(live_configs):
     assert (
         unreadable == []
     ), "install_refusals reads fields that a freshly built vLLM config cannot answer:\n  " + "\n  ".join(unreadable)
+    if "model_config" not in live_configs:
+        pytest.skip(f"{_NO_CHECKPOINT}; the other configs were read, the model_config refusal fields were not")
 
 
 _NO_CUDA_PROBE = """
@@ -197,6 +200,8 @@ def test_building_these_configs_initializes_no_cuda():
     measuring the suite, not the constructors.
     """
     pytest.importorskip("vllm", reason="the refusal fields are a claim about the pinned vLLM wheel")
+    if TINY_CHECKPOINT is None:
+        pytest.skip(_NO_CHECKPOINT)
     if not os.path.isdir(TINY_CHECKPOINT):
         pytest.skip(f"{TINY_CHECKPOINT} is absent, so no ModelConfig can be built")
     out = subprocess.run(

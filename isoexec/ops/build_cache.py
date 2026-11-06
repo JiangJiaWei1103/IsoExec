@@ -72,8 +72,8 @@ def build_sm90_extension(
     includes = []
     if include_csrc:
         includes.append(str(src))
-    if include_cccl:
-        cccl = Path(CUDA_HOME or "/usr/local/cuda") / "include" / "cccl"
+    if include_cccl and CUDA_HOME:
+        cccl = Path(CUDA_HOME) / "include" / "cccl"
         if cccl.is_dir():
             includes.append(str(cccl))
 
@@ -101,32 +101,81 @@ _SOURCE_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", 
 arch_build_dir = sm90_build_dir
 
 
+#: The CUTLASS commit ``make setup`` installs ([cutlass] in environments/default.toml; a test keeps
+#: the two equal). It is FlashMLA ba89a34's csrc/cutlass submodule, which mla_sm90 was derived from
+#: and qualified against. It reports 4.3.5 but is not the v4.3.5 tag: SM90 TMA copy headers differ.
+CUTLASS_REVISION = "147f5673d0c1c3dcf66f78d677fd647e4a020219"
+#: Where setup puts that commit's headers, inside the managed venv, with its revision recorded.
+CUTLASS_INSTALLED = Path(sys.prefix) / "share" / "isoexec" / "cutlass"
+CUTLASS_REVISION_FILE = ".isoexec-revision"
+
 CUTLASS_CANDIDATES = (
+    str(CUTLASS_INSTALLED / "include"),
     str(Path(__file__).resolve().parents[2] / "third_party" / "cutlass" / "include"),
-    "/usr/local/include",
 )
 
 
-def cutlass_include(family: str = "") -> Path | None:
-    """The CUTLASS include root for an SM100 build, or ``None`` when no checkout is present."""
-    overrides = [f"ISOEXEC_{family.upper()}_SM100_CUTLASS", "ISOEXEC_SM100_CUTLASS"] if family else [
-        "ISOEXEC_SM100_CUTLASS"
-    ]
+def _cutlass_tree(path: Path) -> Path | None:
+    """``path`` as a CUTLASS include root; accepts either ``<cutlass>`` or ``<cutlass>/include``."""
+    for include in (path, path / "include"):
+        if (include / "cutlass" / "version.h").is_file():
+            return include
+    return None
+
+
+def cutlass_revision(include: Path) -> str | None:
+    """The commit setup recorded for an installed tree, or ``None`` for a tree setup did not install."""
+    marker = include.parent / CUTLASS_REVISION_FILE
+    return marker.read_text().strip() if marker.is_file() else None
+
+
+def cutlass_include(family: str = "", arch: str = "SM100") -> Path | None:
+    """The CUTLASS include root for a build, or ``None`` when no checkout is present.
+
+    ``ISOEXEC_<FAMILY>_<ARCH>_CUTLASS`` or ``ISOEXEC_<ARCH>_CUTLASS`` select a tree explicitly;
+    otherwise the first of ``CUTLASS_CANDIDATES`` that holds one, the setup-installed tree first.
+    """
+    overrides = [f"ISOEXEC_{arch}_CUTLASS"]
+    if family:
+        overrides.insert(0, f"ISOEXEC_{family.upper()}_{arch}_CUTLASS")
     for name in overrides:
         configured = os.environ.get(name)
         if configured:
-            path = Path(configured).expanduser()
-            if not (path / "cutlass" / "version.h").is_file():
+            include = _cutlass_tree(Path(configured).expanduser())
+            if include is None:
                 raise RuntimeError(
                     f"{name}={configured!r} does not hold a CUTLASS include tree "
-                    f"(no cutlass/version.h under it); point it at <cutlass>/include"
+                    f"(no cutlass/version.h under it or its include/); point it at a CUTLASS checkout"
                 )
-            return path
+            return include
     for candidate in CUTLASS_CANDIDATES:
         path = Path(candidate)
         if (path / "cutlass" / "version.h").is_file():
             return path
     return None
+
+
+def require_pinned_cutlass(family: str, arch: str) -> Path:
+    """The CUTLASS include root at ``CUTLASS_REVISION``, refusing a missing or differently pinned tree.
+
+    An explicit override that setup did not install carries no revision and is taken as the
+    caller's responsibility; a setup-installed tree at another commit is refused, since other
+    CuTe headers can change the generated kernel.
+    """
+    include = cutlass_include(family, arch)
+    if include is None:
+        raise RuntimeError(
+            f"ops/{family} needs CUTLASS headers at {CUTLASS_REVISION[:8]} and none were found "
+            f"(searched {list(CUTLASS_CANDIDATES)}). Run `make setup` (it installs them into the venv), "
+            f"or set ISOEXEC_{family.upper()}_{arch}_CUTLASS to a CUTLASS checkout at that commit."
+        )
+    revision = cutlass_revision(include)
+    if revision is not None and revision != CUTLASS_REVISION:
+        raise RuntimeError(
+            f"CUTLASS at {include.parent} is {revision[:8]}, not {CUTLASS_REVISION[:8]}; "
+            f"rerun `make setup` with a new ISOEXEC_ROOT"
+        )
+    return include
 
 
 def cutlass_identity(family: str = "") -> str:
@@ -192,8 +241,8 @@ def build_sm100_extension(
     includes = []
     if include_csrc:
         includes.append(str(src))
-    if include_cccl:
-        cccl = Path(CUDA_HOME or "/usr/local/cuda") / "include" / "cccl"
+    if include_cccl and CUDA_HOME:
+        cccl = Path(CUDA_HOME) / "include" / "cccl"
         if cccl.is_dir():
             includes.append(str(cccl))
     if include_cutlass:

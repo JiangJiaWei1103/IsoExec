@@ -32,8 +32,8 @@ def test_census_accumulates_and_is_silent_without_the_evidence_sink(capsys):
     assert P.ep_routing_census_state() is not state  # a copy
 
 
-def test_census_prints_one_line_per_call_under_the_evidence_sink(capsys, monkeypatch):
-    monkeypatch.setenv(P._EP_CENSUS_ENV, "/tmp/evidence")
+def test_census_prints_one_line_per_call_under_the_evidence_sink(capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv(P._EP_CENSUS_ENV, str(tmp_path / "evidence"))
     P.ep_routing_census([7, 0], [3, 3], ep_rank=1, ep=2)
     P.ep_routing_census([0, 2], [1, 0], ep_rank=1, ep=2)
     out = capsys.readouterr().out.splitlines()

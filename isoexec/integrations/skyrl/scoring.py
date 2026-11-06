@@ -1,3 +1,8 @@
+# _isoexec_logprobs_packed_sequences is modified from SkyRL
+# (https://github.com/NovaSky-AI/SkyRL), skyrl/backends/skyrl_train/distributed/megatron/model_utils.py
+# from_parallel_logits_to_logprobs_packed_sequences, itself ported from NeMo-Aligner by way of NeMo-RL:
+# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Licensed under the Apache License, Version 2.0; see LICENSE and NOTICE.
 """Packed sample indexing using the model-owned logprob operation."""
 
 import importlib

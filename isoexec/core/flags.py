@@ -107,17 +107,17 @@ FLAGS: List[Flag] = [
         notes="Selects FTZ and division policy; strict and fast are distinct numerical identities.",
     ),
     Flag(
-        "ISOEXEC_MLA_SM90_CUDA_HOME", "/mnt/local_storage/isoexec-moe-sm90/cuda13/nvidia/cu13", ("both",),
-        "CUDA toolkit used to build MLA forward kernels", FUNCTION, (TRAIN, ENGINE),
+        "ISOEXEC_MLA_SM90_CUDA_HOME", "", ("both",),
+        "CUDA toolkit used to build MLA forward kernels (default: torch's CUDA_HOME)", FUNCTION, (TRAIN, ENGINE),
         notes="Compared conservatively: this path selects compiler binaries and headers, not just a cache.",
     ),
     Flag(
-        "ISOEXEC_MLA_SM90_CUTLASS", "/mnt/local_storage/flashmla-build/src/csrc/cutlass", ("both",),
-        "CUTLASS headers used to build MLA forward kernels", FUNCTION, (TRAIN, ENGINE),
+        "ISOEXEC_MLA_SM90_CUTLASS", "", ("both",),
+        "CUTLASS checkout used to build MLA forward kernels (default: the one make setup installs)", FUNCTION, (TRAIN, ENGINE),
         notes="Compared conservatively: selecting another header tree can change generated numerical code.",
     ),
     Flag(
-        "ISOEXEC_MLA_SM90_BUILD_DIR", "/mnt/local_storage/isoexec-mla-sm90/build/fwd", ("both",),
+        "ISOEXEC_MLA_SM90_BUILD_DIR", "", ("both",),
         "external MLA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
     ),
     Flag(
@@ -1122,7 +1122,7 @@ FLAGS: List[Flag] = [
         "ISOEXEC_BWD_COMPILE_LEDGER",
         "",
         ("trainer",),
-        "path of the backward-region compile ledger (default ~/.cache/skyrl-isoexec/bwd_compile.json)",
+        "path of the backward-region compile ledger (default $XDG_CACHE_HOME/skyrl-isoexec/bwd_compile.json, else ~/.cache/skyrl-isoexec/bwd_compile.json)",
         DEPLOYMENT,
         (TRAIN,),
     ),

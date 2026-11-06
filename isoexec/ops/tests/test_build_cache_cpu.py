@@ -1,11 +1,25 @@
 """Native extension caches must not depend on one host's private mount layout."""
 
 import importlib
+import tomllib
 from pathlib import Path
 
 import pytest
 
+from isoexec.ops import build_cache
 from isoexec.ops.build_cache import NUMERICS_FLAGS, sm90_build_dir
+
+MANIFEST = Path(__file__).resolve().parents[3] / "environments" / "default.toml"
+
+
+def _fake_cutlass(root: Path, revision: str | None = None) -> Path:
+    (root / "include" / "cutlass").mkdir(parents=True)
+    (root / "include" / "cutlass" / "version.h").write_text(
+        "#define CUTLASS_MAJOR 4\n#define CUTLASS_MINOR 3\n#define CUTLASS_PATCH 5\n"
+    )
+    if revision is not None:
+        (root / build_cache.CUTLASS_REVISION_FILE).write_text(revision + "\n")
+    return root
 
 
 def test_default_cache_is_writable_and_source_isolated(tmp_path, monkeypatch):
@@ -18,7 +32,7 @@ def test_default_cache_is_writable_and_source_isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", raising=False)
 
     first = sm90_build_dir("ISOEXEC_GDN_CPR_SM90_BUILD_DIR", "gdn_cpr-sm90", "torch-test", source)
-    # The requested cache itself may legitimately live under /mnt/local_storage.
+    # The requested cache itself may legitimately live under any mount.
     # Portability means honoring that root, not forbidding a particular mount.
     assert first.is_relative_to(cache / "isoexec" / "gdn_cpr-sm90")
     same_sources = tmp_path / "second-checkout"
@@ -90,6 +104,9 @@ def test_extensions_load_from_resolved_cache(tmp_path, monkeypatch, module_name,
         return object()
 
     monkeypatch.setattr(cpp, "load", fake_load)
+    if module_name.startswith("attention.mla_sm90"):
+        monkeypatch.setenv("ISOEXEC_MLA_SM90_CUTLASS", str(_fake_cutlass(tmp_path / "cutlass")))
+        monkeypatch.setenv("ISOEXEC_MLA_SM90_CUDA_HOME", str(tmp_path / "cuda"))
     module = importlib.import_module(f"isoexec.ops.{module_name}")
     module.extension.cache_clear()
     try:
@@ -106,3 +123,44 @@ def test_extensions_load_from_resolved_cache(tmp_path, monkeypatch, module_name,
     # MLA is separate because its selected profile is included in profile_digest.
     if not module_name.startswith("attention.mla_sm90"):
         assert set(NUMERICS_FLAGS) <= set(flags), (module_name, flags)
+
+
+def test_cutlass_pin_matches_the_setup_manifest():
+    manifest = tomllib.loads(MANIFEST.read_text())
+    assert manifest["cutlass"]["revision"] == build_cache.CUTLASS_REVISION
+
+
+def test_pinned_cutlass_needs_no_environment_when_setup_installed_it(tmp_path, monkeypatch):
+    installed = _fake_cutlass(tmp_path / "venv-cutlass", build_cache.CUTLASS_REVISION)
+    monkeypatch.delenv("ISOEXEC_MLA_SM90_CUTLASS", raising=False)
+    monkeypatch.delenv("ISOEXEC_SM90_CUTLASS", raising=False)
+    monkeypatch.setattr(build_cache, "CUTLASS_CANDIDATES", (str(installed / "include"),))
+    assert build_cache.require_pinned_cutlass("mla", "SM90") == installed / "include"
+
+
+def test_missing_cutlass_names_make_setup(tmp_path, monkeypatch):
+    monkeypatch.delenv("ISOEXEC_MLA_SM90_CUTLASS", raising=False)
+    monkeypatch.delenv("ISOEXEC_SM90_CUTLASS", raising=False)
+    monkeypatch.setattr(build_cache, "CUTLASS_CANDIDATES", (str(tmp_path / "absent"),))
+    with pytest.raises(RuntimeError, match="make setup"):
+        build_cache.require_pinned_cutlass("mla", "SM90")
+
+
+def test_installed_cutlass_at_another_revision_is_refused(tmp_path, monkeypatch):
+    other = _fake_cutlass(tmp_path / "other", "0" * 40)
+    monkeypatch.setenv("ISOEXEC_MLA_SM90_CUTLASS", str(other))
+    with pytest.raises(RuntimeError, match="not 147f5673"):
+        build_cache.require_pinned_cutlass("mla", "SM90")
+
+
+@pytest.mark.parametrize("suffix", ["", "include"])
+def test_cutlass_override_accepts_checkout_or_include_root(tmp_path, monkeypatch, suffix):
+    root = _fake_cutlass(tmp_path / "checkout")
+    monkeypatch.setenv("ISOEXEC_MLA_SM90_CUTLASS", str(root / suffix))
+    assert build_cache.require_pinned_cutlass("mla", "SM90") == root / "include"
+
+
+def test_cutlass_override_without_headers_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("ISOEXEC_MLA_SM90_CUTLASS", str(tmp_path))
+    with pytest.raises(RuntimeError, match="does not hold a CUTLASS include tree"):
+        build_cache.require_pinned_cutlass("mla", "SM90")

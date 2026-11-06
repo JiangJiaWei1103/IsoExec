@@ -58,6 +58,10 @@ def test_the_arch_selects_the_family(monkeypatch):
     assert _dispatch.selected("norms") is None  # no accelerator: the reference impls
 
 
+#: The released checkpoints whose ``config.json`` the GLM and MiMo cases are read from (HF cache).
+_HF_REPOS = {"GLM-4.7-Flash": "zai-org/GLM-4.7-Flash", "MiMo-7B-RL": "XiaomiMiMo/MiMo-7B-RL"}
+
+
 def _cfg(name):
     from isoexec.models.qwen3_6_27b.config import config
 
@@ -65,7 +69,9 @@ def _cfg(name):
         return config()
     from isoexec.models.v1.registry import config_for
 
-    return config_for(f"/mnt/local_storage/isoexec-bringup/models/{name}")
+    from isoexec.tests.hf_cache import require_snapshot
+
+    return config_for(require_snapshot(_HF_REPOS[name]))
 
 
 @pytest.mark.parametrize(

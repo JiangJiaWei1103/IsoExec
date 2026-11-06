@@ -11,8 +11,9 @@ from __future__ import annotations
 import functools
 import importlib.util
 import os
-import pathlib
 import sys
+
+from isoexec.core.paths import pik_cache_dir
 
 _LEAF_BODY = """
     x_ptrs_{d} = x_ptr + offs_m[:, None] * stride_xm + ({lo} * LEAF_K + offs_k)[None, :] * stride_xk
@@ -172,7 +173,7 @@ def kernel(
 """
 
 
-_CACHE_DIR = pathlib.Path(os.environ.get("PIK_CACHE", pathlib.Path.home() / ".cache" / "pik"))
+_CACHE_DIR = pik_cache_dir()
 
 
 def _load(name: str, src: str):

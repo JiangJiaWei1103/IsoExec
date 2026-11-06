@@ -1,3 +1,7 @@
+# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# The vendored functions below are copied from Megatron-LM 71e418ea7,
+# megatron/core/models/common/embeddings/rope_utils.py, under the BSD 3-Clause License
+# reproduced in NOTICE.
 """Megatron rotate-half RoPE vendored as the eager rope.apply reference.
 The recipe rounds fp32 cos/sin to the operand dtype and uses three bf16 multiply/add rounds;
 the fp32 single-round recipe is numerically distinct.

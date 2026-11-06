@@ -16,7 +16,8 @@ from isoexec.ops.attention.mla_sm90.ops import kernel_fwd, kernel_plan
 LATENT, ROPE, WIDTH, PAGE = 512, 64, 576, 64
 SCALE = 1.0 / math.sqrt(256.0)
 DTYPE = torch.bfloat16
-FLASHMLA_HEAD = os.environ.get("ISOEXEC_FLASHMLA_PATH", "/mnt/local_storage/flashmla-build/src")
+# Stock FlashMLA comparator: a built checkout of https://github.com/deepseek-ai/FlashMLA (opt-in).
+FLASHMLA_HEAD = os.environ.get("ISOEXEC_FLASHMLA_PATH", "")
 
 
 class Unsupported(Exception):
@@ -315,6 +316,8 @@ class FlashMLABackend(Backend):
     def __init__(self, seg_tokens: int = 512, source: str = "head"):
         super().__init__(seg_tokens)
         if source == "head":
+            if not FLASHMLA_HEAD:
+                raise ImportError("flashmla_head needs ISOEXEC_FLASHMLA_PATH set to a built FlashMLA checkout")
             if FLASHMLA_HEAD not in sys.path:
                 sys.path.insert(0, FLASHMLA_HEAD)
             from flash_mla import flash_mla_with_kvcache, get_mla_metadata

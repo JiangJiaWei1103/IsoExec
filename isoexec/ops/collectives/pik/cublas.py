@@ -10,6 +10,8 @@ import subprocess
 
 import torch
 
+from isoexec.core.paths import cuda_toolkit_dirs, pik_cache_dir
+
 _HERE = pathlib.Path(__file__).parent
 
 
@@ -105,7 +107,7 @@ def _ext():
         for base in (
             pathlib.Path(torch.__file__).parent.parent / "nvidia" / "cu13",
             pathlib.Path(torch.__file__).parent.parent / "nvidia" / "cublas",
-            pathlib.Path("/usr/local/cuda"),
+            *cuda_toolkit_dirs(),  # after the wheel dirs, so a cu13 wheel wins over a system toolkit
         ):
             if (base / "include" / "cublasLt.h").exists():
                 inc.append(str(base / "include"))
@@ -129,7 +131,7 @@ def _ext():
 
 
 def _ensure_build_dir() -> str:
-    d = pathlib.Path(os.environ.get("PIK_CACHE", pathlib.Path.home() / ".cache" / "pik")) / "ext"
+    d = pik_cache_dir() / "ext"
     d.mkdir(parents=True, exist_ok=True)
     return str(d)
 

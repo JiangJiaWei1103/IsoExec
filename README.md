@@ -50,7 +50,7 @@ Select a package with `isoexec_model.source.package` in a SkyRL Megatron/vLLM re
 
 - Linux x86_64 (glibc 2.28 or newer)
 - NVIDIA driver 580.65.06 or newer (the CUDA 13.0 minimum)
-- CUDA 13 toolkit; setup uses `$CUDA_HOME`, or `/usr/local/cuda` when it is unset
+- CUDA 13 toolkit; setup uses `$CUDA_HOME`, else `$CUDA_PATH`, else the toolkit whose `nvcc` is on `PATH`
 - `gcc`, `g++`, `git`, `make`, `uv`, and `libnuma` (Debian/Ubuntu: `libnuma1`)
 
 ## Development
@@ -69,6 +69,27 @@ this check.
 - [Compiler design](./isoexec/compiler/DESIGN.md)
 - [Status and limits](./STATUS.md)
 
+## Acknowledgements
+
+IsoExec builds on the work of these projects:
+
+- [FlashMLA](https://github.com/deepseek-ai/FlashMLA) (DeepSeek): the SM90 and SM100 MLA kernels
+  are derived from it.
+- [FlashAttention](https://github.com/Dao-AILab/flash-attention) (Tri Dao): FA3 is the varlen
+  attention backend, and an FA3 helper is used in the MLA kernels.
+- [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) (Songlin Yang, Yu
+  Zhang and contributors) and [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) (Tri Dao):
+  the GDN kernels, vendored by way of vLLM.
+- [vLLM](https://github.com/vllm-project/vllm): the inference runtime, and the source of the vendored
+  GDN, convolution and batch-invariant GEMM kernels.
+- [Megatron-LM](https://github.com/NVIDIA/Megatron-LM) (NVIDIA): the training runtime, and the source
+  of the vendored RoPE and attention output-gate references.
+- [CUTLASS](https://github.com/NVIDIA/cutlass) (NVIDIA): CuTe/CUTLASS headers for the native kernels,
+  fetched at a pinned commit by `make setup`.
+- [SkyRL](https://github.com/NovaSky-AI/SkyRL) and [torchtitan](https://github.com/pytorch/torchtitan):
+  the RL integration, and the packed-sequence logprob and varlen attention code adapted from them.
+
 ## License
 
-[Apache-2.0](LICENSE).
+[Apache-2.0](LICENSE). Third-party code included in this repository keeps its own license; see
+[NOTICE](NOTICE) for the files, copyright holders and full license texts.
