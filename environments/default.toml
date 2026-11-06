@@ -8,8 +8,9 @@ schema = 1
 [host]
 # Setup accepts a compatible bare host and uses uv to obtain the exact Python below.
 platform = "linux-x86_64"
-# uv publishes this CPython patch release for Linux x86_64.
-python = "3.12.12"
+# Ray requires the driver and the cluster to run the same CPython patch release; this matches the
+# managed Ray image (Ray 2.57.0 on CPython 3.12.13). uv publishes it for Linux x86_64.
+python = "3.12.13"
 # IsoExec's own CUDA sources, vendored FA3 included (torch.utils.cpp_extension, at first use),
 # compile with the host's CUDA toolkit: $CUDA_HOME, else $CUDA_PATH, else the one whose nvcc is on
 # PATH. The lock also installs pip nvidia-cuda-nvcc 13.4.92, which is not on PATH and unused: its
