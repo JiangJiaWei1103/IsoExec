@@ -51,8 +51,11 @@ def validate_mesh(worker, mc, lora_config):
                          f"for expert_model_parallel_size={ep}")
     if ep > 1:
         # Validate expert-data-parallel replication against the qualified degrees.
-        from isoexec.runtimes.megatron.host import _topology_qualifying_declared
-        from isoexec.runtimes.parallel import expert_data_parallel_degree, expert_data_parallel_refusal
+        from isoexec.runtimes.parallel import (
+            expert_data_parallel_degree,
+            expert_data_parallel_refusal,
+            topology_qualifying_declared,
+        )
 
         dp = mpu.get_data_parallel_world_size(with_context_parallel=False)
         expert_dp = expert_data_parallel_degree(tp, dp, ep)
@@ -62,7 +65,7 @@ def validate_mesh(worker, mc, lora_config):
                 int(mpu.get_expert_data_parallel_world_size()),
             torch.distributed.get_process_group_ranks(cast(torch.distributed.ProcessGroup, mpu.get_expert_model_parallel_group())),
             torch.distributed.get_process_group_ranks(cast(torch.distributed.ProcessGroup, mpu.get_tensor_model_parallel_group())),
-                qualifying=_topology_qualifying_declared(),
+                qualifying=topology_qualifying_declared(),
             )
             if refusal:
                 raise ValueError(refusal)
@@ -96,8 +99,7 @@ def validate_model_options(mc):
         or mc.moe_router_enable_expert_bias
     ):
         raise ValueError("enable_isoexec requires checkpoint router semantics and moe_router_dtype='fp32'")
-    # wrap_ddp_and_optimizer installs dtype-grouped gradient statistics for
-    # precision-aware Adam. Checkpoint restrictions remain owned by that host.
+    # wrap_ddp_and_optimizer installs dtype-grouped gradient statistics for precision-aware Adam.
     for name, value in mc.transformer_config_kwargs.items():
         if name == "recompute_num_layers":
             if not isinstance(value, int) or value < 1:
@@ -237,7 +239,7 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
 
 
 def finish_optimizer_step(worker):
-    from isoexec.runtimes.megatron.optimizer_sync import finish_native_optimizer_step
+    from isoexec.runtimes.megatron.optimizer import finish_native_optimizer_step
 
     return finish_native_optimizer_step(worker.actor_module)
 

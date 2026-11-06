@@ -44,29 +44,10 @@ class IsoExecConfig:
     max_num_batched_tokens: int = 0
     """Engine token budget; zero preserves the inference engine's configured budget."""
     trainer_capture_max_tokens: int = 0
-    """Resolved upper bound on padded packed trainer tokens; V2 native builds require a positive bound."""
-
-    model_revision: str | None = None
-    """Checkpoint revision the TOKENIZER is loaded at (``skyrl/train/entrypoints/main_base.py``
-    passes it as ``revision``); ``None`` takes the checkpoint as it sits on disk.
-
-    A DEPLOYMENT fact, like ``max_model_len`` above and unlike ``precision`` below: it selects which
-    files a host reads, not what arithmetic it performs, so it states nothing the execution digest
-    compares. What it must not become is a second way to say which checkpoint this is -- the model
-    folder and the carrier config are both ROUTED from the checkpoint
-    (``models.v1.registry.component_folder_for``) precisely so a deployment cannot state that wrongly.
-
-    ``None`` is therefore the answer and not a placeholder: a tokenizer loaded at a revision the
-    weights did not come from tokenizes differently, which moves the rows the two sides are supposed
-    to agree on, and nothing in the handshake would catch it -- the digests cover ops and precision,
-    not text. The field exists because the integration reads it; answering ``None`` explicitly is
-    what makes the decline visible instead of an ``AttributeError``."""
+    """Resolved upper bound on padded packed trainer tokens; trainer model capture requires a positive bound."""
 
     tokenizer_path: str | None = None
-    """V2 configuration/tokenizer directory when weights select a local file."""
-
-    precision: str = "bf16_cublaslt"
-    """Published precision variant; compared across hosts in the execution digest."""
+    """Configuration/tokenizer directory when weights select a local file."""
 
     def resolved_scoring(self, enable_isoexec: bool) -> Literal["contracted", "framework_owned"]:
         """``scoring`` with ``auto`` resolved against which model was actually built."""

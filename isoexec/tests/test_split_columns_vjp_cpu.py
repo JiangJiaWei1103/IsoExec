@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import torch
 
-from isoexec.tests.incumbent.linear import split_columns
+from isoexec.core.linear import split_columns
 
 # ``(label, column widths)`` -- the real packed layouts.
 LAYOUTS = (
@@ -26,7 +26,7 @@ class _W:
         self.shape = (n,)
 
 
-def _incumbent(out, widths):
+def _sliced(out, widths):
     parts, off = [], 0
     for n in widths:
         parts.append(out[:, off : off + n])
@@ -60,7 +60,7 @@ def test_the_four_spellings_disagree_exactly_where_the_docstring_says():
     ga = torch.tensor([[-0.0, 1.0]])
     gb = torch.tensor([[-0.0, 2.0]])
     torch.autograd.backward([a, b], [ga, gb])
-    incumbent = _bits(y.grad).tolist()
+    sliced = _bits(y.grad).tolist()
 
     added = torch.empty(1, 4)
     torch.add(ga, 0, out=added[:, :2])
@@ -72,13 +72,13 @@ def test_the_four_spellings_disagree_exactly_where_the_docstring_says():
 
     catted = torch.cat([ga, gb], dim=1)
 
-    assert incumbent == [[0, 1065353216, 0, 1073741824]], incumbent
-    assert _bits(added).tolist() == incumbent, "add-of-zero must reproduce the incumbent"
-    assert _bits(copied).tolist() != incumbent, "copy_ was expected to PRESERVE -0.0 and differ"
-    assert _bits(catted).tolist() != incumbent, "cat was expected to PRESERVE -0.0 and differ"
+    assert sliced == [[0, 1065353216, 0, 1073741824]], sliced
+    assert _bits(added).tolist() == sliced, "add-of-zero must reproduce autograd slicing"
+    assert _bits(copied).tolist() != sliced, "copy_ was expected to PRESERVE -0.0 and differ"
+    assert _bits(catted).tolist() != sliced, "cat was expected to PRESERVE -0.0 and differ"
 
 
-def test_fused_vjp_is_bitwise_the_incumbent():
+def test_fused_vjp_is_bitwise_autograd_slicing():
     for label, widths in LAYOUTS:
         weights = tuple(_W(n) for n in widths)
         N = sum(widths)
@@ -88,7 +88,7 @@ def test_fused_vjp_is_bitwise_the_incumbent():
             cot = _cotangents(widths, T, seed=1234 + T)
 
             a = base.clone().requires_grad_(True)
-            torch.autograd.backward(list(_incumbent(a * 1.0, widths)), cot)
+            torch.autograd.backward(list(_sliced(a * 1.0, widths)), cot)
 
             b = base.clone().requires_grad_(True)
             torch.autograd.backward(list(split_columns(b * 1.0, weights)), cot)
@@ -103,7 +103,7 @@ def test_forward_outputs_are_the_same_views():
     weights = tuple(_W(n) for n in widths)
     out = torch.randn(11, sum(widths), requires_grad=True)
     parts = split_columns(out, weights)
-    plain = _incumbent(out, widths)
+    plain = _sliced(out, widths)
     for p, q in zip(parts, plain):
         assert p.shape == q.shape
         assert p.untyped_storage().data_ptr() == out.untyped_storage().data_ptr(), "a copy was made"
@@ -123,7 +123,7 @@ def test_no_grad_path_is_the_plain_slices():
 
 if __name__ == "__main__":  # pragma: no cover
     test_the_four_spellings_disagree_exactly_where_the_docstring_says()
-    test_fused_vjp_is_bitwise_the_incumbent()
+    test_fused_vjp_is_bitwise_autograd_slicing()
     test_forward_outputs_are_the_same_views()
     test_no_grad_path_is_the_plain_slices()
     print("PASS test_split_columns_vjp_cpu")

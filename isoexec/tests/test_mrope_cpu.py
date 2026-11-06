@@ -5,12 +5,8 @@ import dataclasses
 import pytest
 import torch
 
-from isoexec.tests.incumbent.rope import (
-    inv_freq,
-    resolve_rope,
-    stack_rope_tables,
-)
-from isoexec.schema import Attn, Mlp, ModelConfig
+from isoexec.core.rope import inv_freq, resolve_rope
+from isoexec.schema import Attn
 
 SPEC = Attn(num_q_heads=4, num_kv_heads=2, head_dim=16, rope_theta=10000.0, mrope_section=(3, 3, 2))
 
@@ -41,10 +37,3 @@ def test_multimodal_positions_without_geometry_refuse():
     with pytest.raises(ValueError, match="mrope_section"):
         resolve_rope(spec)(torch.zeros((3, 2), dtype=torch.int64, device="cpu"))
 
-
-def test_mixed_mrope_schedules_cannot_share_one_forward_table():
-    other = dataclasses.replace(SPEC, mrope_interleaved=True)
-    mlp = Mlp(intermediate_size=32)
-    cfg = ModelConfig(model_id="mixed", hidden=64, vocab=32, padded_vocab=32, layers=((SPEC, mlp), (other, mlp)))
-    with pytest.raises(ValueError, match="mrope_section"):
-        stack_rope_tables(cfg)

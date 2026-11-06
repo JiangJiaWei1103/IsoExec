@@ -7,13 +7,15 @@ from __future__ import annotations
 from importlib import import_module
 
 __version__ = "0.1.0"
-__all__ = ["build", "register", "weights", "load", "names", "handshake", "check", "IsoExecConfig"]
+__all__ = ["IsoExecConfig", "ModelSource", "ModelSourceError"]
+
+_HOMES = {"IsoExecConfig": ".config", "ModelSource": ".compiler.source", "ModelSourceError": ".compiler.source"}
 
 
 def __getattr__(name):
-    if name not in __all__:
+    home = _HOMES.get(name)
+    if home is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = import_module(".config" if name == "IsoExecConfig" else ".api", __name__)
-    value = getattr(module, name)
+    value = getattr(import_module(home, __name__), name)
     globals()[name] = value
     return value

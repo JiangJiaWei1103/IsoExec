@@ -242,7 +242,7 @@ def test_tp2_ep2_moe_binding_holds_whole_experts(monkeypatch, rank):
 
     monkeypatch.setattr(_dispatch, "ARCH", "sm90")
     one, pair = dist.ProcessGroup(0, 1), dist.ProcessGroup(rank, 2)
-    # V1 admits TP2 EP2 with ETP=1: dispatch splits tokens over TP and experts stay whole.
+    # TP2 EP2 runs with ETP=1: dispatch splits tokens over TP and experts stay whole.
     groups = SimpleNamespace(tp=pair, ep=pair, dp=one, pp=one, cp=one, expt_tp=one)
     placement = _binding.placement_from_groups(groups)
     target = _graph_module(inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=6, shared_intermediate=4), "x")

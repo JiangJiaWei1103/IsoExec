@@ -301,7 +301,7 @@ class MegatronModel(MegatronModule):
         hidden = None
         if not self.pre_process:
             # The previous stage must send this packed batch's [T, 1, hidden] stream, or this rank's
-            # [T // TP, 1, hidden] chunk under SP, as V1 requires.
+            # [T // TP, 1, hidden] chunk under SP.
             rows = tokens // tp if self.config.sequence_parallel else tokens
             expected = (rows, 1, self.config.hidden_size)
             if tuple(incoming.shape) != expected:

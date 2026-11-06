@@ -48,6 +48,18 @@ def _install_cpu_gemm() -> None:
     ensure_pik()
 
 
+HIDDEN = 256
+HEAD_DIM = 64
+
+
+def _attention(*, device: str = "meta"):
+    """Eight query heads over two KV heads: at TP4 each rank holds half a KV head."""
+    from isoexec.nn import Attention
+
+    return Attention(hidden=HIDDEN, heads=8, kv_heads=2, head_dim=HEAD_DIM, rope_theta=1e7, rotary_fraction=0.25,
+                     qk_norm="rms_zero_centered", eps=1e-6, out_gate="sigmoid", device=device)
+
+
 def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     import torch.distributed as dist
 
@@ -55,10 +67,10 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     from isoexec.compiler.realization.storage import allocate_tensors
     from isoexec.compiler.realization.tp import gather_weight, set_local_dims, shard_parameter_shapes, slice_weight
     from isoexec.nn import place
-    from isoexec.nn.tests import _fixtures as F
     from isoexec.ops import _dispatch
     from isoexec.ops.collectives.tests.test_tp_bytes_cpu import _install_cpu_shims
     from isoexec.ops.table import OpTable
+    from isoexec.runtimes.parallel import trivial_placement
     from isoexec.runtimes.megatron._binding import bind_trainer_ops
     from isoexec.schema import make_sequence_context
 
@@ -66,15 +78,14 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     _install_cpu_shims()
     _install_cpu_gemm()
     group = dist.group.WORLD
-    row = F.spec(heads=8, kv_heads=2)
-    reference = F.component(row, device="cpu")
+    reference = _attention(device="cpu")
     gen = torch.Generator().manual_seed(SEED)
     with torch.no_grad():
         for parameter in reference.parameters():
             parameter.copy_(torch.randn(parameter.shape, generator=gen).to(parameter.dtype))
 
     root = nn.Module()
-    root.layer = F.component(row)
+    root.layer = _attention()
     graph = fx.Graph()
     graph.output(graph.call_module("layer", (graph.placeholder("x"), graph.placeholder("seq"))))
     native = fx.GraphModule(root, graph)
@@ -84,7 +95,7 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     _dispatch.ARCH = "sm90"
     bind_trainer_ops(native, tp_group=group, op_table=OpTable(mode="reference"))
     _dispatch.ARCH = NON_ACCELERATOR_ARCH
-    place(reference, F.placement(1, 0), prefix=F.SITE, op_table=OpTable(mode="reference"))
+    place(reference, trivial_placement(), prefix="lm.layers.0.mixer", op_table=OpTable(mode="reference"))
     allocate_tensors(native, device=torch.device("cpu"))
     full = dict(reference.named_parameters())
     with torch.no_grad():
@@ -92,8 +103,8 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
             parameter.copy_(slice_weight(native, f"layer.{name}", full[name], tp_size=world, tp_rank=rank,
                                          side="trainer"))
 
-    x = torch.randn(CU[-1], F.HIDDEN, generator=gen).to(torch.bfloat16)
-    upstream = torch.randn(CU[-1], F.HIDDEN, generator=gen).to(torch.bfloat16)
+    x = torch.randn(CU[-1], HIDDEN, generator=gen).to(torch.bfloat16)
+    upstream = torch.randn(CU[-1], HIDDEN, generator=gen).to(torch.bfloat16)
     positions = torch.cat([torch.arange(b - a) for a, b in itertools.pairwise(CU)]).to(torch.int64)
     seq = make_sequence_context(positions, torch.tensor(CU, dtype=torch.int32),
                                 max_q=max(b - a for a, b in itertools.pairwise(CU)))
@@ -106,7 +117,7 @@ def _body(rank: int, world: int, out: dict, init_method: str) -> None:
     res = {
         "kv_gather_is_bound": layer.slots.resolved()["kv_gather"].impl == "nccl_bytes_tree_rs_bwd",
         "local_heads": (layer.heads_local, layer.kv_heads_local) == (2, 1),
-        "kv_rows_are_a_head_fraction": tuple(layer.k.shape) == (2 * F.HEAD_DIM // world, F.HIDDEN),
+        "kv_rows_are_a_head_fraction": tuple(layer.k.shape) == (2 * HEAD_DIM // world, HIDDEN),
         "output": _relative_error(actual, expected),
         "input_grad": _relative_error(x_native.grad, x_ref.grad),
     }
