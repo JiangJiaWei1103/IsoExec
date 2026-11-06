@@ -35,7 +35,9 @@ assert not torch.cuda.is_initialized()
 def test_public_package_has_no_other_attributes():
     import isoexec
 
-    for name in ("api", "build", "register", "weights", "load", "names", "handshake", "check"):
+    assert sorted(isoexec.__all__) == ["IsoExecConfig", "ModelSource", "ModelSourceError"]
+    # ``isoexec.weights`` is a subpackage, so it is bound once anything imports it.
+    for name in ("api", "build", "register", "load", "names", "handshake", "check"):
         with pytest.raises(AttributeError):
             getattr(isoexec, name)
 
