@@ -28,7 +28,7 @@ import torch
 #
 # WHAT REMAINS IS THE LIBRARY, and it is what every host actually binds: ``_fixed_order_combine``
 # (the ascending-expert reference the fused combine and the leaf tree are gated against),
-# ``_install_moe_matmul_invariance`` (LIVE, called unguarded from ``runtimes/eager/host.py``),
+# ``_install_moe_matmul_invariance`` (LIVE, called unguarded from ``runtimes/trainer_installs.py``),
 # ``_PikTreeAllReduce`` (LIVE from ``runtimes/parallel.py``), and the bf16-wire predicate.
 
 # How many distinct (num_tokens, topk) shapes ``_fixed_order_combine`` structurally validates before
@@ -143,10 +143,9 @@ def _install_moe_matmul_invariance() -> None:
 # ``softmax_batch_invariant`` USED TO LIVE HERE, as a forwarder into
 # ``vllm.model_executor.layers.batch_invariant``. It is now VENDORED, in
 # ``ops/mm/mm_batch_invariant.py`` beside the other eight symbols copied out of that same upstream
-# module (kernel-ownership.md section 2a). The forwarder was the last runtime import on the eager
-# oracle's own path, so removing it is what lets the reference trainer be built in a process with no
-# vLLM installed -- asserted by ``ops/mm/tests/test_softmax_vendor_no_vllm_cpu.py``.
-# ``runtimes/eager/host.py`` imports it from there now; nothing else called it.
+# module (kernel-ownership.md section 2a). The forwarder was the last runtime import on the
+# reference router's path, so removing it is what lets the reference trainer be built in a process
+# with no vLLM installed -- asserted by ``ops/mm/tests/test_softmax_vendor_no_vllm_cpu.py``.
 
 
 # bf16-wire / fp32-root fast path (kill switch ISOEXEC_MOE_PIK_BF16_WIRE=0). When world == G

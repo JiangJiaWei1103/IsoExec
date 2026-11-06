@@ -8,7 +8,7 @@ import torch.distributed as dist
 from isoexec.ops.logprobs.logprobs_sm90 import ops
 
 #: How the temperature divide composes with the row reduction; part of the peer handshake's scoring
-#: digest (``checks/handshake``).
+#: digest.
 TEMPERATURE_FUSION_POLICY = "rowinv_temperature_v1:full_rows>=128|vocab<=2048;otherwise=div_then_rowinv"
 
 _S = {"full_calls": 0, "full_rows": 0, "sampled_calls": 0, "tokens": 0, "declined": 0, "decline_reason": ""}

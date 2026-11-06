@@ -473,7 +473,11 @@ def main() -> int:
     try:
         from isoexec.runtimes.trainer_installs import install_trainer_kernels
 
-        rec = install_trainer_kernels(args.model_path)
+        import json
+
+        with open(f"{args.model_path}/config.json", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        rec = install_trainer_kernels(args.model_path, source="isoexec.models.qwen3_5_moe", raw_config=raw)
     except Exception as e:
         install_err = f"{type(e).__name__}: {e}"
         rec = {}

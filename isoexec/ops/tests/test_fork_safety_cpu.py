@@ -13,9 +13,9 @@ import torch
 #: plugin surface, whose registration call is the last thing to run in the parent.
 _SURFACE = """
 import torch
-import isoexec.ops, isoexec.tests.incumbent, isoexec.nn
+import isoexec.ops, isoexec.nn
 try:
-    from isoexec.runtimes.vllm import registration, wrapper  # noqa: F401
+    from isoexec.runtimes.vllm import registration  # noqa: F401
     registration.register_plugin()
 except Exception as exc:  # vLLM is not installed in every validation environment
     print("PLUGIN_SKIPPED:" + type(exc).__name__)

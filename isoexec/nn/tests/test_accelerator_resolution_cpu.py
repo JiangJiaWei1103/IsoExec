@@ -235,89 +235,8 @@ def test_the_reference_arm_is_untouched_by_any_of_this():
 
 
 
-# Inputs excluded from a declared implementation's execution digest must be
-# model facts checked by config identity or qualified placement coordinates.
-CONFIGURATION = frozenset({"top_k", "routed_scale", "gated", "routing"})
-
-# Placement coordinates change ownership or transport while preserving the
-# fixed leaf tree and ascending-global-expert fold.
-COORDINATES = frozenset({"tp", "etp", "ep", "ep_movement", "fc2_leaves_local", "dispatch_shard", "seams"})
-
-
-def _unhashed(model, registry) -> dict[str, list[str]]:
-    """``{input key: the declared (op, impl) that recorded it}`` for the keys the fold drops."""
-    from isoexec.checks.execution import PLACEMENT_SCOPED, records_from_tree
-
-    out: dict[str, set[str]] = {}
-    for record in records_from_tree(model):
-        if record.op in PLACEMENT_SCOPED or record.inputs is None:
-            continue  # scoped out of the shared digest on both sides, or an owned record
-        spec = registry.get_op(record.op).impls.get(record.impl) if registry.has_op(record.op) else None
-        if spec is None:
-            continue  # an undeclared pair is hashed whole, so nothing it records is dropped
-        for key in record.inputs:
-            if key not in spec.inputs:
-                out.setdefault(key, set()).add(f"{record.op}:{record.impl}")
-    return {key: sorted(where) for key, where in sorted(out.items())}
-
-
-@pytest.mark.parametrize(
-    ("label", "placement"),
-    [
-        ("tp1", {}),
-        ("ep2", {"ep": 2, "shared": False}),
-        ("etp4", {"tp": 4}),
-        ("sp", {"tp": 2, "sp": True}),
-        # Owner mode is held to the same input rules. Its live bitwise comparison,
-        # not a discarded tree_site key, validates deferred reduction identity.
-        ("engine_owner_etp4", {"tp": 4, "side": "engine"}),
-    ],
-)
-def test_no_placed_mixture_records_a_decision_the_digest_cannot_see(on_accelerator, label, placement):
-    """Require every unhashed binding input to be a checked model fact or qualified placement
-    coordinate.
-    """
-    from isoexec.core.registry_build import build_registry
-
-    from isoexec.nn.tests import _moe_fixtures as MF
-
-    shared = placement.pop("shared", True)
-    moe = MF.component(MF.spec(shared_intermediate=MF.SHARED_INTERMEDIATE if shared else 0))
-    moe.apply_placement(MF.placement(**placement), site=MF.SITE)
-    unhashed = _unhashed(moe, build_registry())
-    unexplained = {key: where for key, where in unhashed.items() if key not in CONFIGURATION | COORDINATES}
-    assert not unexplained, (
-        f"{label}: these inputs are recorded beside a declared impl that does not declare them, so "
-        f"the execution digest drops them and two peers differing in them compare EQUAL: {unexplained}"
-    )
-    # Not vacuous: the walk has to have SEEN the keys the placement is about.
-    expected = {
-        "ep2": {"ep", "ep_movement"},
-        "etp4": {"etp", "fc2_leaves_local", "seams"},
-        "engine_owner_etp4": {"etp", "fc2_leaves_local", "seams"},
-    }.get(label, set())
-    assert expected <= set(unhashed), f"{label}: the walk never reached {expected - set(unhashed)}"
-
-
-#: The ops a mixture row states. The engine and the trainer must hash equal on every one of them --
-#: ``collectives.tp_copy`` is left out because it is the one place they legitimately differ (an
-#: engine holds no gradients, so it wires no input-gradient sum and records ``none``).
-MIXTURE_OPS = (
-    "collectives.row_parallel",
-    "moe.combine",
-    "moe.expert_mlp",
-    "moe.route_mechanics",
-    "moe.route_score",
-    "moe.shared_expert",
-)
-
-
-def test_the_engine_mixture_owns_its_fc2_trees_at_the_combine_and_still_digests_as_the_trainer(on_accelerator):
-    """Deferred owner reductions must preserve trainer numerical identity without adding discarded
-    decision inputs.
-    """
-    from isoexec.checks.execution import per_op_digests, records_from_tree
-
+def test_the_engine_mixture_owns_its_fc2_trees_at_the_combine(on_accelerator):
+    """Deferred owner reductions keep the trainer's combine and shared-expert kernels."""
     from isoexec.nn.tests import _moe_fixtures as MF
 
     def placed(side):
@@ -341,9 +260,6 @@ def test_the_engine_mixture_owns_its_fc2_trees_at_the_combine_and_still_digests_
     assert not t_slots["expert_mlp"].fn.__name__.endswith("|deferred")
     assert e_slots["expert_mlp"].fn.__name__.endswith("|deferred")
 
-    t_digest, e_digest = per_op_digests(records_from_tree(trainer)), per_op_digests(records_from_tree(engine))
-    assert set(MIXTURE_OPS) <= set(t_digest) & set(e_digest), "the walk never reached the mixture's ops"
-    assert {op: t_digest[op] for op in MIXTURE_OPS} == {op: e_digest[op] for op in MIXTURE_OPS}
 
 
 if __name__ == "__main__":  # pragma: no cover

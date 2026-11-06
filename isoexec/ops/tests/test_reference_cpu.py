@@ -9,7 +9,6 @@ import sys
 import pytest
 
 from isoexec.core.bindings import BoundOp
-from isoexec.tests.incumbent.bindings import reference_table
 from isoexec.core.registry_build import build_registry
 from isoexec.ops import reference as ops_reference
 from isoexec.ops.collectives.reference import REF_LEAF_DTYPE, REF_LEAVES
@@ -21,7 +20,7 @@ from isoexec.ops.reference import (
 )
 
 # Explicit expected operation surface detects missing reference bindings.
-V1_OP_IDS: frozenset[str] = frozenset(
+OP_IDS: frozenset[str] = frozenset(
     {
         "attention.core.gqa",
         "attention.core.mla",
@@ -52,13 +51,18 @@ V1_OP_IDS: frozenset[str] = frozenset(
     }
 )
 
+def reference_table(*, conventions=None):
+    """The assembled reference bindings, ``{op id: BoundOp}``."""
+    return reference_bindings(ReferencePlan(conventions=dict(conventions or {})))
+
+
 #: The ops ``gdn.core`` COMPUTES but is not asked for separately, because the reference runs the
 #: l2 norm and the gating in-kernel exactly as the production fused impl does.
 GDN_OWNED: frozenset[str] = frozenset({"gdn.l2norm", "gdn.gating"})
 
 
-def test_the_table_states_every_v1_op_id_and_no_others():
-    assert frozenset(reference_table().op_ids()) == V1_OP_IDS
+def test_the_table_states_every_op_id_and_no_others():
+    assert frozenset(reference_table()) == OP_IDS
 
 
 def test_every_family_answers_the_one_call_shape():
@@ -72,16 +76,15 @@ def test_every_family_answers_the_one_call_shape():
             assert isinstance(binding, BoundOp), f"{family} bound {op!r} to {type(binding).__name__}"
             assert op not in seen, f"{op!r} claimed by both {seen[op]} and {family}"
             seen[op] = family
-    assert frozenset(seen) == V1_OP_IDS
+    assert frozenset(seen) == OP_IDS
 
 
 def test_no_reference_impl_id_is_declared_by_any_kernel():
     """Keep every reference implementation outside production registry IDs and equivalence classes."""
     registry = build_registry()
     table = reference_table()
-    for op in table.op_ids():
-        binding = table[op]
-        ids = {op: binding.impl_id, **dict(binding.owns)}
+    for op, binding in table.items():
+        ids = {op: binding.impl, **dict(binding.owns)}
         for owned_op, impl in ids.items():
             assert impl.startswith("ref."), f"{owned_op}:{impl} is not in the ref.* namespace"
             declared = registry.get_op(owned_op).impls if registry.has_op(owned_op) else {}
@@ -94,7 +97,7 @@ def test_no_reference_impl_id_is_declared_by_any_kernel():
 
 def test_gdn_core_owns_the_steps_it_computes_in_kernel():
     table = reference_table()
-    assert frozenset(table["gdn.core"].owns) == GDN_OWNED
+    assert frozenset(table["gdn.core"].owns) - {"gdn.core"} == GDN_OWNED
     for owned in GDN_OWNED:
         assert owned not in table, f"{owned!r} is owned by gdn.core and must not also be bound"
 
@@ -106,24 +109,6 @@ def test_the_leaf_plan_is_the_callers_and_is_declared_on_the_binding():
     other = reference_bindings(ReferencePlan(leaves=4, leaf_dtype="fp32"))["collectives.row_parallel"]
     assert dict(other.inputs) == {"leaves": 4, "leaf_dtype": "fp32"}
     assert other.fn is not default.fn
-
-
-def test_the_stack_adapter_carries_every_field():
-    """Require reference_table conversion to preserve callable, identity, ownership and declared inputs.
-    Compare callables by qualified name because leaf-plan bindings create fresh equivalent closures."""
-    bound = reference_bindings(ReferencePlan())
-    table = reference_table()
-    assert frozenset(table.op_ids()) == frozenset(bound)
-    for op, b in bound.items():
-        entry = table[op]
-        assert entry.fn.__qualname__ == b.fn.__qualname__ and entry.impl_id == b.impl
-        assert dict(entry.owns) == dict(b.owns)
-        assert dict(entry.pins) == dict(b.inputs)
-
-
-def test_the_adapter_rebinds_the_same_object():
-    """It re-CARRIES the family's callable; it does not wrap it. One entry is enough to say so."""
-    assert reference_table()["mm"].fn is reference_bindings(ReferencePlan())["mm"].fn
 
 
 @pytest.mark.parametrize(
@@ -192,8 +177,8 @@ print("PULLED:" + ",".join(leaked))
 _BUILD_PROBE = """
 import sys
 import torch
-from isoexec.tests.incumbent.bindings import reference_table
-reference_table()
+from isoexec.ops.reference import ReferencePlan, reference_bindings
+reference_bindings(ReferencePlan())
 print("CUDA_INIT:" + str(torch.cuda.is_initialized()))
 print("RUNTIME:" + ",".join(sorted(m for m in sys.modules if m.split(".")[0] in ("vllm", "megatron"))))
 """

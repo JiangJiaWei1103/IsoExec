@@ -7,14 +7,11 @@ from __future__ import annotations
 from isoexec.nn.gdn import GDN
 from isoexec.nn.mlp import MLP
 from isoexec.schema import GDN as GdnSpec
-from isoexec.schema import Axis, Mlp, ModelConfig, Placement
-from isoexec.tests.incumbent.bindings import reference_table
-from isoexec.tests.incumbent.gdn import GDN as CommonGDN
-from isoexec.tests.incumbent.mlp import Mlp as CommonMlp
+from isoexec.schema import Axis, Mlp, Placement
 
 from isoexec.nn.tests._fixtures import GROUP, bits, mirror_weights  # noqa: F401  (re-exported for the proof files)
 
-#: The tiny Qwen3.5 linear shape (``models/qwen3_5_35b_a3b/config.py::_TINY_TEXT_COMMON``): 4 key
+#: The tiny Qwen3.5 linear shape (``models/qwen3_5/tests/tiny.py::TINY_TEXT_COMMON``): 4 key
 #: heads over 8 value heads at head_dim 32, conv kernel 4. ``value_heads != key_heads`` is the
 #: shipped geometry, not an edge case, and it is what makes the segmented conv axis load-bearing.
 HIDDEN = 256
@@ -51,25 +48,8 @@ def mlp_spec(*, intermediate: int = INTERMEDIATE) -> Mlp:
     return Mlp(intermediate_size=intermediate)
 
 
-def config(row: GdnSpec, mlp: Mlp | None = None) -> ModelConfig:
-    """A one-row model around ``row`` -- what ``isoexec/tests/incumbent/`` needs to construct the incumbent mixer."""
-    return ModelConfig(
-        model_id="tiny_gdn",
-        hidden=HIDDEN,
-        vocab=2048,
-        padded_vocab=2048,
-        rms_eps=EPS,
-        layers=((row, mlp or mlp_spec()),),
-    )
-
-
-def incumbent(row: GdnSpec, *, device: str = "meta") -> CommonGDN:
-    """``common.GDN`` over the plain-torch reference table -- the parity oracle."""
-    return CommonGDN(config(row), row, NS, reference_table(), device)
-
-
 def component(row: GdnSpec, *, device: str = "meta") -> GDN:
-    """Build GDN with the same fields as the incumbent row. Chunk length remains owned by the
+    """Build GDN with the same fields as the schema row. Chunk length remains owned by the
     resolved core.
     """
     return GDN(
@@ -83,11 +63,6 @@ def component(row: GdnSpec, *, device: str = "meta") -> GDN:
         eps=EPS,
         device=device,
     )
-
-
-def mlp_incumbent(row: Mlp, *, device: str = "meta") -> CommonMlp:
-    """``common.Mlp`` over the plain-torch reference table."""
-    return CommonMlp(config(spec(), row), row, NS, reference_table(), device)
 
 
 def mlp_component(row: Mlp, *, device: str = "meta") -> MLP:

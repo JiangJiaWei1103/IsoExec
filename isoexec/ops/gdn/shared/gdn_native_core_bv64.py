@@ -176,6 +176,6 @@ def native_core_census() -> dict:
     """``{served, declined}`` for the BV64 native GDN core -- the trainer's ``gdn.core`` kernel.
 
     ``served > 0`` is the only evidence this kernel ran: an impl id in the op table proves the
-    binding, never the execution (``checks/engagement.py``).
+    binding, never the execution (the provider's engagement counters).
     """
     return dict(_STATS)

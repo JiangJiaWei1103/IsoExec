@@ -7,10 +7,7 @@ change. The layer table is fully materialized -- one ``(mixer, mlp)`` row per la
 first and then the MTP rows -- so nothing derives a layer's kind from an interval, a frequency or a
 pattern string.
 
-``schema/digest.py::config_json`` is the on-disk and on-wire form and its SHA256
-is the config digest; that module records the narrow legacy-default extensions.
-The dataclasses are its typed view. Import-time
-rule (lint L2): this module imports nothing beyond the standard library.
+Import-time rule (lint L2): this module imports nothing beyond the standard library.
 """
 
 from __future__ import annotations
@@ -178,22 +175,9 @@ class ModelConfig:
 
 Row = tuple[Attn | GDN | MLA, Mlp]
 
-MIXER_KINDS: dict[str, type] = {"attn": Attn, "gdn": GDN, "mla": MLA}
-
-
 def n_decoder(cfg: ModelConfig) -> int:
     """How many of ``cfg.layers`` are decoder rows (the rest are the MTP rows)."""
     return len(cfg.layers) - (cfg.mtp.depth if cfg.mtp is not None else 0)
-
-
-def decoder_rows(cfg: ModelConfig) -> tuple[Row, ...]:
-    """The decoder rows, in order."""
-    return cfg.layers[: n_decoder(cfg)]
-
-
-def mtp_rows(cfg: ModelConfig) -> tuple[Row, ...]:
-    """The MTP rows, in depth order."""
-    return cfg.layers[n_decoder(cfg) :]
 
 
 def layer_ns(cfg: ModelConfig, i: int) -> str:
@@ -205,13 +189,6 @@ def layer_ns(cfg: ModelConfig, i: int) -> str:
     return f"lm.layers.{i}" if i < n else f"mtp.{i - n}.layers"
 
 
-def mtp_depths(cfg: ModelConfig) -> tuple[int, ...]:
-    """The MTP depths that own parameters: every depth, or only depth 0 when weights are shared."""
-    if cfg.mtp is None:
-        return ()
-    return (0,) if cfg.mtp.share_weights else tuple(range(cfg.mtp.depth))
-
-
 __all__ = [
     "Attn",
     "MLA",
@@ -220,10 +197,6 @@ __all__ = [
     "Mtp",
     "ModelConfig",
     "Row",
-    "MIXER_KINDS",
     "n_decoder",
-    "decoder_rows",
-    "mtp_rows",
     "layer_ns",
-    "mtp_depths",
 ]

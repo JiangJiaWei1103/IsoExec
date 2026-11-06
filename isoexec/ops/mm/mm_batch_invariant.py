@@ -20,11 +20,11 @@ file wholesale:
     mm_tiles      -> matmul_kernel_persistent (re-tiled) + num_compute_units
 
 ``softmax_batch_invariant`` is the MoE router's fp32 softmax and the ninth symbol. It was the last
-runtime import on the eager oracle's own path: ``runtimes/eager/host.py`` bound it through a
+runtime import on the reference router's path: the reference trainer bound it through a
 forwarder in ``ops/moe/moe_sm90/moe_batch_invariant.py`` that did ``from vllm... import batch_invariant``,
 so the reference trainer -- the thing every gate compares against -- could not be built in a process
 without vLLM installed. Vendoring it here closes that (kernel-ownership.md section 2a) and is what
-``ops/mm/tests/test_softmax_vendor_no_vllm_cpu.py`` asserts, by building the eager host in a
+``ops/mm/tests/test_softmax_vendor_no_vllm_cpu.py`` asserts, by running the reference router in a
 subprocess with ``sys.modules["vllm"] = None``. It is five lines of pure torch and it is NOT a
 transcription: the digest below is computed from the upstream file and from this copy by the same
 ``ast`` slice, and they agree. Note it accepts and IGNORES ``dtype`` -- upstream does, the aten

@@ -19,7 +19,6 @@ from isoexec.nn.inspect import InventoryError
 from isoexec.nn.moe import BIAS_ROUTING, MoE
 from isoexec.ops.table import OpTable
 from isoexec.schema import col, expert, moe_vocabulary, replicated, row, stack_vocabulary, ties_for, torch_dtype
-from isoexec.sync.weights import DECLARED_SYNCED_BUFFERS
 
 from isoexec.nn.tests import _moe_fixtures as F
 
@@ -38,7 +37,7 @@ CASES = [
 
 
 @pytest.mark.parametrize("kwargs", CASES)
-def test_inventory_equals_the_incumbent_vocabulary(kwargs):
+def test_inventory_equals_the_schema_vocabulary(kwargs):
     mlp = F.spec(**kwargs)
     inv = inventory(F.component(mlp, device="meta"), prefix=F.SITE)
     want = list(moe_vocabulary(F.NS, mlp, F.HIDDEN))
@@ -57,10 +56,6 @@ def test_the_correction_bias_is_a_synced_buffer_exactly_when_the_routing_reads_o
     expected = {f"{F.SITE}.router.expert_bias"} if mlp.routing == BIAS_ROUTING else set()
     assert set(inv.buffers) == expected
     assert (moe.router.expert_bias is not None) == bool(expected)
-    # The transport's allowlist is a SUFFIX of the component's declared name, which is what lets it
-    # eventually be read off the component instead of written out in sync/weights.py.
-    for fqn in inv.buffers:
-        assert any(fqn.endswith(declared) for declared in DECLARED_SYNCED_BUFFERS), fqn
 
 
 def test_the_comparison_is_ordered_and_field_for_field():

@@ -60,7 +60,7 @@ class _MatmulPersistentProxy:
     different kernels, which is the exact split-brain the manifest handshake exists to refuse.
 
     ATTRIBUTE TRANSPARENCY is the second half, and it is not cosmetic. The contract's `mm` impl id
-    is a LIVE PREDICATE, not a literal: `runtimes/eager/host.mm_impl_id()` reads
+    is a LIVE PREDICATE, not a literal: `ops/mm/trainer.mm_impl_id()` reads
     ``bi.matmul_persistent._isoexec_cublaslt`` to decide whether this process owes
     ``cublaslt_pinned`` or ``triton_batch_invariant``, precisely so a process cannot attest a
     provider it does not run. A plain function trampoline answers False to that question whatever is

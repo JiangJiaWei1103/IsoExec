@@ -1,6 +1,5 @@
 """Check CP admission, attention gather installation and unsupported component refusals. Per-site
-records expose the gather, while the shared execution digest excludes this trainer-only
-placement operation.
+records expose the gather as a trainer-only placement operation.
 """
 
 from __future__ import annotations
@@ -49,7 +48,7 @@ def _placed_attention(cp: int, *, side: str = "trainer") -> Attention:
 
 
 def _record(module) -> dict[str, tuple]:
-    """``{slot: (op, impl, sorted inputs)}`` -- the three things ``checks/execution.py`` folds."""
+    """``{slot: (op, impl, sorted inputs)}`` for every resolved slot of the site."""
     return {
         slot: (r.op, r.impl, tuple(sorted((k, repr(v)) for k, v in r.inputs.items())))
         for slot, r in resolved_ops(module)[F.SITE].items()
@@ -69,8 +68,7 @@ def test_attention_is_placed_at_cp_two_and_installs_the_gather():
     core = attn.slots.resolved()["core"]
     assert core.fn.cp_layout == "gather_full_keep_owned"
     # The callable that PERFORMS the gather says so, and it agrees with the slot that owns the
-    # record -- which is what ``checks/execution.records_from_tree`` cross-checks rather than
-    # emitting a second, input-less record for one movement.
+    # record rather than emitting a second, input-less record for one movement.
     assert core.owns[CP_OP] == CP_IMPL and core.owns[core.op] == core.impl
 
 
@@ -166,23 +164,6 @@ def test_the_record_comparison_is_sensitive_to_the_cut_now():
     assert control_a["cp_gather"][:2] == (CP_OP, NO_MOVEMENT)
     # ...and the CP degree is in the record now, where it was in nothing at all before.
     assert "cp" in {key for record in cut.values() for key, _ in record[2]}
-
-
-def test_the_whole_model_digest_folds_equal_across_the_cut_and_that_is_the_claim():
-    """The trainer-only CP seam is placement-scoped, so shared execution identity remains equal
-    across the cut.
-    """
-    from isoexec.checks.execution import PLACEMENT_SCOPED, execution_view, records_from_tree
-    from isoexec.core.registry_build import build_registry
-
-    assert CP_OP in PLACEMENT_SCOPED
-    registry = build_registry()
-    one, two = records_from_tree(_placed_attention(cp=1)), records_from_tree(_placed_attention(cp=2))
-    # The records differ -- that is the test above -- and the folded view does not.
-    assert {(r.op, r.impl) for r in one} != {(r.op, r.impl) for r in two}
-    assert CP_IMPL in {r.impl for r in two}
-    assert execution_view(one, registry) == execution_view(two, registry)
-    assert CP_OP not in execution_view(two, registry)
 
 
 if __name__ == "__main__":  # pragma: no cover

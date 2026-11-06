@@ -7,15 +7,11 @@ import pytest
 torch = pytest.importorskip("torch")
 import torch.nn as nn  # noqa: E402
 
-from isoexec.tests.incumbent import (  # noqa: E402
-    MoE,  # noqa: E402
-    build_unified_model,
-    make_sequence_context,
-)
-from isoexec.tests.incumbent.bindings import reference_table  # noqa: E402
-from isoexec.models.qwen3_5_35b_a3b import (  # noqa: E402
-    tiny_configs,
-)
+from isoexec.nn import MoE  # noqa: E402
+from isoexec.ops.table import OpTable  # noqa: E402
+from isoexec.schema import make_sequence_context  # noqa: E402
+
+from isoexec.nn.tests import _moe_fixtures as F  # noqa: E402
 from isoexec.ops.moe.moe_sm90 import (  # noqa: E402
     packed_experts as P,
 )
@@ -24,11 +20,19 @@ from isoexec.ops.moe.moe_sm90 import (  # noqa: E402
 )
 
 
+class _Layers(nn.Module):
+    """Two placed mixture layers on the reference table, the way a runtime holds them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(F.component(F.spec(), device="cpu") for _ in range(2))
+        for i, layer in enumerate(self.layers):
+            layer.apply_placement(F.placement(), site=f"lm.layers.{i}.mlp", op_table=OpTable(mode="reference"))
+
+
 @pytest.fixture
 def model():
-    cfg = tiny_configs()["tiny_moe"]
-    m = build_unified_model(cfg, reference_table())
-    m.to_empty(device="cpu")
+    m = _Layers()
     g = torch.Generator().manual_seed(7)
     with torch.no_grad():
         for p in m.parameters():
@@ -46,7 +50,7 @@ def model():
 
 @pytest.fixture
 def layer(model):
-    return next(lay.mlp for lay in model.lm.layers if isinstance(lay.mlp, MoE))
+    return model.layers[0]
 
 
 def _stack_views(layer):
@@ -130,7 +134,7 @@ def test_views_are_bitwise_and_free(layer):
     # free: the "stack" IS the buffer, and every parameter is a slice of it
     assert gate_up.data_ptr() == bufs["gate_up"].data_ptr()
     assert down.data_ptr() == bufs["down"].data_ptr()
-    I = layer.spec.intermediate_size
+    I = layer.intermediate
     for i, e in enumerate(layer.held_experts()):
         assert e.gate.data_ptr() == bufs["gate_up"][i, :I].data_ptr()
         assert e.up.data_ptr() == bufs["gate_up"][i, I:].data_ptr()
@@ -352,3 +356,23 @@ def test_packed_buffers_use_the_injected_allocator(layer):
     finally:
         PS.set_buffer_allocator(None)
     assert PS.alloc_param_buffer((2, 3), torch.float32, torch.device("cpu")).shape == (2, 3)
+
+
+def test_an_unattached_layer_still_produces_the_same_views():
+    """The fallback is EXACT, which is why a missed build path is silent: only the launch count
+    shows it."""
+    m = _Layers()
+    g = torch.Generator().manual_seed(3)
+    with torch.no_grad():
+        for p in m.parameters():
+            p.copy_(torch.randn(p.shape, generator=g).mul_(0.05).to(p.dtype))
+    layer = m.layers[0]
+    assert layer.expert_views is None
+    stacked = layer.expert_weight_views()
+    try:
+        assert P.attach(m) == len(m.layers)
+        packed = layer.expert_weight_views()
+        for a, b in zip(stacked, packed):
+            assert torch.equal(a, b), "the packed view must be bit-identical to the stack it replaces"
+    finally:
+        P.release_to_storage_owner(m)

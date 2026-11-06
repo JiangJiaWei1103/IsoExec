@@ -62,21 +62,19 @@ def test_the_component_tier_may_import_ops(tmp_path):
     assert lint.scan_file_layering(str(path), "nn/attention.py") == []
 
 
-def test_the_component_tier_may_not_import_the_tier_it_replaced(tmp_path):
-    """Production components must not import the incumbent implementation; parity tests are a
-    separate allowed boundary.
-    """
+def test_the_component_tier_may_not_import_test_code(tmp_path):
+    """Production components must not import ``isoexec/tests``; tests are a separate allowed boundary."""
     path = tmp_path / "m.py"
-    path.write_text("from isoexec.tests.incumbent.rope import resolve_rope\n")
+    path.write_text("from isoexec.tests.helpers import resolve_rope\n")
     found = lint.scan_file_layering(str(path), "nn/attention.py")
     assert [(v.importer_root, v.imported_root) for v in found] == [("nn", "tests")]
 
 
-def test_a_parity_proof_may_import_both_tiers_because_that_is_what_it_compares(tmp_path):
-    """Allow tests to import both independent compositions for parity."""
+def test_a_test_may_import_test_code(tmp_path):
+    """Allow tests to import shared test helpers."""
     path = tmp_path / "m.py"
-    path.write_text("from isoexec.tests.incumbent.attention import Attention\n")
-    assert lint.scan_file_layering(str(path), "nn/tests/test_attention_parity_cpu.py") == []
+    path.write_text("from isoexec.tests.helpers import Attention\n")
+    assert lint.scan_file_layering(str(path), "nn/tests/test_attention_cpu.py") == []
     assert lint.scan_file_layering(str(path), "nn/tests/_fixtures.py") == []
 
 
