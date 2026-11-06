@@ -15,7 +15,7 @@ def test_this_package_declares_no_impl_and_the_family_declares_it():
     assert not hasattr(spec, "IMPLS")
     assert spec.PAGE == 64
     assert set(build_registry().get_op("attention.core.mla").impls) == {
-        "fa3_absorbed_ns1", "sm90_absorbed_segtree",
+        "fa3_absorbed_ns1", "sm90_absorbed_segtree", "sm100_absorbed_segtree",
     }
 
 

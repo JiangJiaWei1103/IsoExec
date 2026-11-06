@@ -9,6 +9,7 @@ import argparse
 import ast
 import inspect
 import sys
+import textwrap
 
 import torch
 
@@ -34,7 +35,7 @@ POPULATIONS = ("normal", "large", "small", "signed_zero")
 
 
 def _assert_engine_call_provenance() -> None:
-    """Refuse unless ``PagedAttentionBinding.__call__`` really makes the call this file reproduces.
+    """Refuse unless ``PagedAttentionBinding.run`` really makes the call this file reproduces.
 
     The battery cannot stand up a live vLLM engine, so it issues the kernel call itself. That is
     only evidence while the two stay identical, which is a thing to CHECK, not to assert in a
@@ -42,7 +43,7 @@ def _assert_engine_call_provenance() -> None:
     """
     from isoexec.runtimes.vllm.bindings import PagedAttentionBinding
 
-    tree = ast.parse(inspect.getsource(PagedAttentionBinding.__call__).lstrip())
+    tree = ast.parse(textwrap.dedent(inspect.getsource(PagedAttentionBinding.run)))
     calls = [
         n
         for n in ast.walk(tree)
