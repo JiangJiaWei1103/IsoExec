@@ -33,7 +33,6 @@ Run: one GPU, as a file.
 
 from __future__ import annotations
 
-import sys
 
 import torch
 

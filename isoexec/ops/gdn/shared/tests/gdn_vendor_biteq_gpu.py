@@ -5,7 +5,6 @@ nondeterminism, signed-zero differences and vacuous NaN agreement."""
 from __future__ import annotations
 
 import argparse
-import sys
 
 import torch
 

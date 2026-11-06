@@ -1,6 +1,5 @@
 """CPU gates: kernel constants, lazy exports, reference self-consistency, op argument refusals."""
 
-import math
 
 import pytest
 import torch
