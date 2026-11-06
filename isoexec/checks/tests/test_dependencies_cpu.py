@@ -85,24 +85,25 @@ def test_the_nccl_range_covers_both_environments_this_repo_is_run_in():
         assert low <= shipped <= high, shipped
 
 
-def test_a_dependency_with_an_owner_reports_instead_of_refusing(monkeypatch, capsys):
-    """A model-scoped requirement must not be refused by a table that cannot see the model.
+def test_an_advisory_dependency_reports_instead_of_refusing(monkeypatch, capsys):
+    """A requirement only some compositions reach must not be refused by a table that cannot see
+    the model.
 
-    Qwen3.5-35B-A3B binds a fused sm90 recipe at every norm site and never calls F.rms_norm, so
-    refusing it over nvidia-cutlass-dsl would block a run on a library it does not execute.
+    The shipped compositions bind arch norm kernels at every norm site and never call F.rms_norm,
+    so refusing them over nvidia-cutlass-dsl would block a run on a library they do not execute.
     """
     monkeypatch.setattr(dependencies, "DEPENDENCIES", (
         dependencies.Dependency(
             name="nvidia-cutlass-dsl", uses="the reduction behind torch.nn.functional.rms_norm",
             accepted=((4, 5, 2), (4, 5, 2)), verified=((4, 5, 2),), read=lambda: (4, 6, 2),
             required=False, kind="numerics",
-            enforced_by="checks/toolchain.py::require_native_rmsnorm_toolchain"),))
+            advisory="only the eager torch RMSNorm expressions reach this reduction"),))
     dependencies.check(host="test")
-    assert "not refused here" in capsys.readouterr().out
+    assert "not refused because only the eager" in capsys.readouterr().out
 
 
-def test_an_unowned_numerics_mismatch_still_refuses(monkeypatch):
-    """Without an owner there is nothing better-informed downstream, so the table must refuse."""
+def test_a_numerics_mismatch_without_an_advisory_refuses(monkeypatch):
+    """Without a stated reason to only report, the table must refuse."""
     monkeypatch.setattr(dependencies, "DEPENDENCIES", (
         dependencies.Dependency(
             name="nvidia-cutlass-dsl", uses="the reduction behind torch.nn.functional.rms_norm",

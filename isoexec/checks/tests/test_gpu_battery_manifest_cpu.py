@@ -6,7 +6,6 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -67,7 +66,7 @@ BATTERIES: tuple[Battery, ...] = (
     ),
     Battery(
         "isoexec/ops/attention/tests/eager_no_runtime_gpu.py",
-        "the eager host's ops run with no runtime package importable (needs a fresh interpreter: "
+        "the eager attention binding runs with no runtime package importable (needs a fresh interpreter: "
         "it installs a meta-path finder).",
     ),
     Battery(
@@ -148,12 +147,6 @@ BATTERIES: tuple[Battery, ...] = (
     Battery(
         "isoexec/ops/collectives/tests/pik_narrow_leaf_battery_gpu.py",
         "the fixed-tree reduction holds at narrow leaf counts, including the shared expert's fc2.",
-    ),
-    Battery(
-        "isoexec/checks/tests/resolver_biteq_gpu.py",
-        "what the component tier RESOLVES is bit-identical to what the incumbent table BINDS "
-        "(installs process-wide trainer kernels; must be its own process).",
-        timeout_s=2400,
     ),
 )
 

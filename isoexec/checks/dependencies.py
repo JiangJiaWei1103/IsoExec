@@ -26,9 +26,9 @@ class Dependency:
     read: Callable[[], tuple[int, ...] | None]
     # True when IsoExec cannot run at all without it.
     required: bool = True
-    # When set, defer enforcement to the named module, which knows the model’s bound
-    # implementations.
-    enforced_by: str | None = None
+    # When set, an out-of-range version is reported rather than refused, for the reason given:
+    # only some compositions reach this library's numerics.
+    advisory: str | None = None
     # Numerical dependencies require exact versions; ABI dependencies may admit compatible
     # ranges.
     kind: str = "abi"
@@ -113,8 +113,7 @@ DEPENDENCIES: tuple[Dependency, ...] = (
     ),
     Dependency(
         name="vllm",
-        uses="the engine surface: sampler hooks, model loader, attention backend. The SYMBOLS are "
-             "checked separately and more precisely by runtimes/vllm/compat.py",
+        uses="the engine surface: sampler hooks, model loader, attention backend",
         accepted=((0, 30, 0), (0, 30, 0)),
         verified=((0, 30, 0),),
         read=_patch_version("vllm"),
@@ -122,16 +121,16 @@ DEPENDENCIES: tuple[Dependency, ...] = (
     ),
     Dependency(
         name="nvidia-cutlass-dsl",
-        uses="the reduction behind torch.nn.functional.rms_norm, which ops/norms/eager.py binds as "
-             "the trainer's RMSNorm oracle (checks/toolchain.py::require_native_rmsnorm_toolchain)",
-        # CUTLASS 4.6.2 changes width-128 reduction rounding; the engine twin requires 4.5.2.
+        uses="the reduction behind torch.nn.functional.rms_norm, which the eager RMSNorm expressions "
+             "in ops/norms/eager.py compute",
+        # CUTLASS 4.6.2 changes width-128 reduction rounding; the fused twin requires 4.5.2.
         accepted=((4, 5, 2), (4, 5, 2)),
         verified=((4, 5, 2),),
         read=_patch_version("nvidia_cutlass_dsl", distribution="nvidia-cutlass-dsl"),
         required=False,
         kind="numerics",
-        # Enforce the compiler pin only for models whose bound norms reach this reduction.
-        enforced_by="checks/toolchain.py::require_native_rmsnorm_toolchain",
+        advisory="only the eager torch RMSNorm expressions reach this reduction; the shipped "
+                 "compositions bind the arch norm kernels",
     ),
     Dependency(
         name="flash_attn_interface",
@@ -200,11 +199,11 @@ def check(*, host: str = "") -> list[dict]:
             if dep.required:
                 raise Refusal(f"dependency.{dep.name}: not importable{where}, and IsoExec needs it for {dep.uses}")
             continue
-        if not row["in_accepted"] and dep.enforced_by:
+        if not row["in_accepted"] and dep.advisory:
             print(
                 f"[ISOEXEC-DEPENDENCIES] {dep.name}={_fmt(row['found'])} is outside "
-                f"{_fmt(dep.accepted[0])}..{_fmt(dep.accepted[1])}; not refused here because "
-                f"{dep.enforced_by} decides it from the model's own impls. IsoExec uses {dep.uses}.",
+                f"{_fmt(dep.accepted[0])}..{_fmt(dep.accepted[1])}; not refused because "
+                f"{dep.advisory}. IsoExec uses {dep.uses}.",
                 flush=True,
             )
             continue

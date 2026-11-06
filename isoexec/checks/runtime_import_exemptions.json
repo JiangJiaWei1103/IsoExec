@@ -41,7 +41,7 @@
       "path": "ops/attention/varlen_backend.py",
       "prefix": "vllm.vllm_flash_attn",
       "category": "c",
-      "reason": "FA3 itself, reached through the vLLM wheel that ships it. FA3 stays an external pinned dependency covered by the toolchain fingerprint (kernel-ownership.md \u00a71 and \u00a74) -- BELOW the ownership line, not above it. Guarded, with a torch varlen fallback."
+      "reason": "FA3 itself, reached through the vLLM wheel that ships it. FA3 stays an external pinned dependency, required by checks/dependencies.py (kernel-ownership.md \u00a71 and \u00a74) -- BELOW the ownership line, not above it. Guarded, with a torch varlen fallback."
     },
     {
       "path": "ops/collectives/pik/integrations/vllm_patch.py",
