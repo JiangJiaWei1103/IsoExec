@@ -12,7 +12,7 @@ import torch
 from isoexec.tests.incumbent.bindings import OpBinding
 from isoexec.ops.moe.carriers import ExpertOutputs
 from isoexec.ops.moe.carriers import RoutingResult
-from isoexec.models.qwen3_5_35b_a3b import tiny_configs
+from isoexec.runtimes.tests._schema_configs import tiny_moe
 from isoexec.runtimes import parallel as P
 from isoexec.tests.incumbent.trainer_table import trainer_op_table
 from isoexec.schema import (
@@ -33,7 +33,7 @@ def _trainer_table():
     from dataclasses import replace
     from isoexec.schema import GDN
 
-    cfg = tiny_configs()["tiny_moe"]
+    cfg = tiny_moe()
     # Binding metadata needs a width supported by the selected norm recipe.
     cfg = replace(cfg, layers=tuple(
         (replace(mixer, value_head_dim=128) if isinstance(mixer, GDN) else mixer, mlp)

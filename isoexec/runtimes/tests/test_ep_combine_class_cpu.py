@@ -8,7 +8,7 @@ import pytest
 
 from isoexec.tests.incumbent.bindings import OpBinding, OpTable
 from isoexec.tests.incumbent.bindings import reference_table
-from isoexec.models.qwen3_5_35b_a3b import tiny_configs
+from isoexec.runtimes.tests._schema_configs import tiny_moe
 from isoexec.runtimes import parallel as P
 from isoexec.schema import Axis, Placement
 
@@ -47,7 +47,7 @@ def _placement(ep: int = 4) -> Placement:
 def _table() -> OpTable:
     """The shipped trainer composition for the tiny MoE config."""
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
-    return trainer_op_table(tiny_configs()["tiny_moe"])
+    return trainer_op_table(tiny_moe())
 
 
 def _reference_expert_mlp() -> OpBinding:
@@ -133,10 +133,10 @@ def test_the_only_arch_dependence_is_the_norm_recipe_and_it_is_not_the_combine(m
     monkeypatch.setattr(_dispatch, "ARCH", ACCELERATOR)
     from isoexec.tests.incumbent.trainer_table import trainer_op_table
     with pytest.raises(ValueError, match=r"norms_sm90 .* no forward for widths \[32\]"):
-        trainer_op_table(tiny_configs()["tiny_moe"])
+        trainer_op_table(tiny_moe())
 
     # Architecture selection changes the expert kernel, not the combine binding under test.
-    cfg = tiny_configs()["tiny_moe"]
+    cfg = tiny_moe()
     entries = {P.COMBINE: pinned_combine, "moe.expert_mlp": _reference_expert_mlp()}
     from isoexec.tests.incumbent.op_adapters import bind_moe_sm90
 

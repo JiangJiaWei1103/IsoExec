@@ -1,4 +1,4 @@
-"""Engine operation bindings shared by vLLM and SGLang. Bindings retain family-declared numerical
+"""Engine-side operation bindings for the vLLM runtime. Bindings retain family-declared numerical
 identities and require an explicit host provider.
 """
 
@@ -35,26 +35,6 @@ def gather_vocab(logits_local: torch.Tensor, group) -> torch.Tensor:
     parts = [torch.empty_like(logits_local) for _ in range(world)]
     torch.distributed.all_gather(parts, logits_local.contiguous(), group=group)
     return torch.cat(parts, dim=-1)
-
-
-def log_softmax_rowinv_full(
-    logits_fp32: torch.Tensor, targets: torch.Tensor | None, temperature: float = 1.0, *, group=None
-):
-    """Compute full engine logprobs, or select requested tokens, using the shared numerical recipe."""
-    from isoexec.ops.logprobs import full_logprobs
-    from isoexec.ops.logprobs.temperature import temperature_divide
-
-    logits_fp32 = gather_vocab(logits_fp32, group)
-    # The divide is the engines' divide, by a float32 tensor -- see ops/logprobs/temperature.py.
-    x = temperature_divide(logits_fp32, temperature)
-    full = full_logprobs(x, src_dtype=x.dtype, reference=lambda: torch.log_softmax(x, dim=-1, dtype=torch.float32))
-    if full is None:
-        raise RuntimeError(
-            "selected logprobs provider declined the full-row layout; refusing to serve silently different bits"
-        )
-    if targets is None:
-        return full
-    return full.gather(-1, targets.to(torch.long).unsqueeze(-1)).squeeze(-1)
 
 
 def _declared_version(op: str, impl: str) -> int | None:
@@ -101,16 +81,6 @@ def gdn_core_resolution(site: str, fn, *, table, provider: str):
     return replace(core, fn=fn, owns=owns, provider=core.provider if table.mode == "reference" else provider)
 
 
-def mla_core_resolution(site: str, fn, *, table, provider: str):
-    """Bind the cache-bearing MLA core using its family-declared identity. Rotation, latent norms
-    and up projections remain separate mixer stages.
-    """
-    core = table.bind("attention.core.mla", site=f"{site}.core")
-    return replace(core, fn=fn, provider=core.provider if table.mode == "reference" else provider)
-
-
-
-
 __all__ = [
     "BindingError",
     "SLICE_IMPL",
@@ -118,6 +88,4 @@ __all__ = [
     "gather_vocab",
     "gdn_core_resolution",
     "lm_head_slice_sampled_rows",
-    "log_softmax_rowinv_full",
-    "mla_core_resolution",
 ]

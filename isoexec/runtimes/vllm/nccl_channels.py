@@ -187,8 +187,3 @@ def install_engine_channel_policy(cap=16):
         original = getattr(dist, name)
         if not getattr(original, "_isoexec_channels", False):
             setattr(dist, name, _wrap_torch_group(original, cap))
-
-
-def channel_limits():
-    return {f"{receipt['backend']}:{index}": receipt["max_ctas"]
-            for index, receipt in enumerate(_RECEIPTS)}

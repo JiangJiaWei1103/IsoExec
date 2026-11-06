@@ -11,6 +11,7 @@ import torch
 
 from isoexec.compiler.realization.tests import test_weights_cpu
 from isoexec.compiler.source import ModelSource
+from isoexec.runtimes.precision import pin_fp32_ieee
 from isoexec.runtimes.vllm import registration, scoring_temperature
 from isoexec.runtimes.vllm.model import VllmModel
 from isoexec.runtimes.vllm.tests import _gdn_fixtures, test_definition_cpu
@@ -64,15 +65,24 @@ def native_registry(monkeypatch, vllm_config):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(registration, "register_plugin", registration.register_native_model_class)
     native = import_module("isoexec.runtimes.vllm.factory")
-    monkeypatch.setattr(native, "install_arch_impls", dict)
-    return models, configs
+    vllm_config.model_config.model = "configured/checkpoint"
+
+    def install_trainer_kernels(model_path):
+        # The real installs bind CUDA kernels; keep the process-wide precision pin they start with.
+        installs.append(model_path)
+        pin_fp32_ieee()
+        return {}
+
+    installs = []
+    monkeypatch.setattr(native, "install_trainer_kernels", install_trainer_kernels)
+    return models, configs, installs
 
 
 @pytest.mark.parametrize("exact_file", [False, True])
 def test_native_registration_kwargs_queries_construction_and_loading(
     native_registry, qwen_config, model_source, vllm_config, tmp_path, exact_file,
 ):
-    models, configs = native_registry
+    models, configs, installs = native_registry
     raw = json.loads(qwen_config.to_json_string())
     original = copy.deepcopy(raw)
     options = {"max_num_batched_tokens": 8, "additional_config": {"keep": True}, "hf_overrides": {"keep": True},
@@ -118,6 +128,8 @@ def test_native_registration_kwargs_queries_construction_and_loading(
     model = factory(vllm_config=vllm_config, prefix="native")
 
     assert isinstance(model, VllmModel)
+    # The engine performs the trainer's kernel installs for the same configured model, once.
+    assert installs == ["configured/checkpoint"]
     assert torch.equal(scoring_temperature.temperature_tensor(), torch.tensor(0.7, dtype=torch.float32))
     assert torch.backends.cudnn.allow_tf32 is False
     if exact_file:
@@ -134,7 +146,7 @@ def test_native_registration_kwargs_queries_construction_and_loading(
 
 
 def test_native_registration_selects_the_dense_class_without_gdn(native_registry, tmp_path):
-    models, configs = native_registry
+    models, configs, _ = native_registry
     fixture = "isoexec/models/qwen2_moe/tests/fixtures/qwen1_5_moe_a2_7b.json"
     raw = {**json.loads(open(fixture).read()), "num_hidden_layers": 1, "num_experts": 4}
 

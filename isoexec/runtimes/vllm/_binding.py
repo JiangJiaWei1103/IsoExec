@@ -67,7 +67,7 @@ def bind_body_ops(body: fx.GraphModule, *, tp_group: dist.ProcessGroup, placemen
         elif isinstance(module, (Embedding, RMSNorm, MLP, Attention, GDN)):
             _bind_component(module, site, table, tp_group=tp_group)
     if placement is not None:
-        # V1's construction check of the MoE leaf plan.
+        # Construction check of the MoE leaf plan.
         validate_component_placement(body, placement)
 
 

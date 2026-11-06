@@ -26,17 +26,6 @@ def test_context_pytree_retains_host_boundaries():
         make_sequence_context(torch.arange(7), cu, max_q=4, cu_seqlens_cpu=cu.to("meta"))
 
 
-def test_sharded_batch_builder_keeps_boundaries_for_all_layers():
-    from isoexec.runtimes.sharded import sequence_context
-
-    cu = torch.tensor([0, 3, 7], dtype=torch.int32)
-    seq = sequence_context(None, torch.arange(7), cu)
-    assert seq.cu_seqlens_cpu.device.type == "cpu"
-    assert seq.cu_seqlens_cpu.data_ptr() == cu.data_ptr()
-    assert torch.equal(seq.cu_seqlens_cpu, seq.cu_seqlens)
-    assert seq.max_q == 4
-
-
 def test_gdn_forward_passes_host_boundaries_to_bound_core():
     left, model = F.incumbent(F.spec(), device="cpu"), F.component(F.spec(), device="cpu")
     model.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))

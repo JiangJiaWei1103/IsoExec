@@ -15,7 +15,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 
-# Engagement count for unified vLLM GDN calls.
+# Engagement count for native vLLM GDN calls.
 CALL_COUNT = 0
 
 
@@ -303,7 +303,7 @@ def gdn_layer_core(state, md, mixed_qkv, a, b):
 
 
 def gdn_metadata(prefix: str):
-    """This layer's ``GDNAttentionMetadata``, or None during a V1 profiling run.
+    """This layer's ``GDNAttentionMetadata``, or None during a vLLM profiling run.
 
     Every layer resolves to the FIRST GDN layer's metadata object so the stack shares one slot-id
     space. The alias must live here, not in a driver hook: CUDA-graph capture bakes in the address

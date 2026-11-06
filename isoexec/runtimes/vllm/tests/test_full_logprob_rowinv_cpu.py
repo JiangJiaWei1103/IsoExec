@@ -1,4 +1,4 @@
-"""CPU contracts for the production V1 sampler full-row path."""
+"""CPU contracts for the production vLLM v1 sampler full-row path."""
 
 from __future__ import annotations
 
