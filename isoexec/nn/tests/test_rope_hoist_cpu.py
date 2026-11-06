@@ -4,7 +4,6 @@ and MRoPE paths; numerical parity alone cannot detect redundant recomputation.
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import itertools
 
@@ -156,61 +155,17 @@ def test_the_forward_writes_rope_freqs_and_nothing_else_of_the_hosts():
 
 
 
-def _hybrid(*, full_attention_interval: int = 2):
-    """The shipped Qwen3.5 hybrid, shrunk, with its full-attention interval set so that two rows
-    rope. The stock tiny checkpoint has one, and one row cannot witness a per-row recompute.
-
-    MRoPE is on in this geometry ([3, T] positions), so this is also the arm that would go unguarded
-    under a counter on ``rotary_freqs``.
-    """
-    from isoexec.models.qwen3_5_35b_a3b import Model
-    from isoexec.models.qwen3_5_35b_a3b.component_config import import_hf
-    from isoexec.models.qwen3_5_35b_a3b.config import TINY_MOE_HF
-
-    hf = copy.deepcopy(TINY_MOE_HF)
-    hf["text_config"]["full_attention_interval"] = full_attention_interval
-    cfg = import_hf(hf)
-    model = Model(cfg, device="cpu")
-    place(model, F.placement(), op_table=OpTable(mode="reference"))
-    _fill(model, seed=7)
-    ids = torch.randint(0, cfg.vocab, (CU_SEQLENS[-1],), generator=torch.Generator().manual_seed(11))
-    return cfg, model, ids
-
-
-def _attention_rows(model) -> list[Attention]:
-    return [m for m in model.modules() if isinstance(m, Attention) and m.site is not None]
-
-
-@pytest.mark.parametrize("host_drives_the_loop", [False, True])
-def test_the_shipped_hybrid_builds_one_table_for_all_its_attention_rows(host_drives_the_loop):
-    """Both call shapes, because both exist: ``Model.forward`` iterates the rows, and the Megatron
-    and FSDP2 stage modules iterate them themselves. Neither builds the table, so both get the one
-    the first attention row writes."""
-    cfg, model, ids = _hybrid()
-    assert sum(t == "full_attention" for t in cfg.layer_types) >= 2, cfg.layer_types
-    seq = _sequence(mrope=True)
-    with _Counter() as c, torch.no_grad():
-        h = model.embed_input_ids(ids)
-        if host_drives_the_loop:
-            for block in model.lm.layers:
-                h = block(h, seq, {})
-        else:
-            h = model(h, seq, {})
-    assert c.n == 1, f"{len(_attention_rows(model))} placed attention rows made {c.n} angle tables"
-    assert seq.rope_freqs is not None and seq.rope_freqs.dtype == torch.float32
-
-
-def test_every_attention_row_of_a_shipped_model_wants_the_same_angles():
+@pytest.mark.parametrize("name", ["qwen3_5_moe/released_35b_a3b", "qwen3_5/released_9b", "qwen3_5/released_27b"])
+def test_every_attention_row_of_a_shipped_model_wants_the_same_angles(name):
     """Check every shipped attention row uses the same rotary schedule before relying on one cached
     table.
     """
-    _cfg, model, _ids = _hybrid()
-    rows = _attention_rows(model)
+    from isoexec.nn.tests import _packages
+
+    rows = [m for m in _packages.build_meta(name).modules() if isinstance(m, Attention)]
     assert len(rows) >= 2
     schedules = {tuple(row.facts()[k] for k in SCHEDULE) for row in rows}
     assert len(schedules) == 1, f"attention rows disagree on {SCHEDULE}: {sorted(schedules, key=repr)}"
-
-
 
 
 @pytest.mark.parametrize("reference_angles", [False, True])

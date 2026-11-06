@@ -121,24 +121,4 @@ class PlacementSpec:
             raise ValueError(f"PlacementSpec.etp={self.etp} but ep={self.ep} and tp={self.tp} require etp={want_etp}")
 
 
-@dataclass(frozen=True)
-class RunConfig:
-    """THE only input to ``build_contract`` besides the profile; delivered to both sides by file.
-    It replaces the ``ISOEXEC_*`` env-flag surface."""
-
-    profile_variant: str
-    precision_variant: str  # key into the profile's published precision_variants
-    host: str
-    placement: PlacementSpec  # serializable; NOT live handles
-    backward_tier: str  # uncontracted; logged
-    capture_regime: str  # deployment digest input
-    score_temperature: float = 1.0
-
-    def __post_init__(self) -> None:
-        import math
-
-        if not math.isfinite(self.score_temperature) or self.score_temperature <= 0:
-            raise ValueError("score_temperature must be finite and positive")
-
-
-__all__ = ["Axis", "LEAF_DTYPES", "Placement", "PlacementSpec", "RunConfig", "SIDES", "ShardError"]
+__all__ = ["Axis", "LEAF_DTYPES", "Placement", "PlacementSpec", "SIDES", "ShardError"]

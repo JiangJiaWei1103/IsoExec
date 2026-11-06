@@ -9,7 +9,6 @@ cuBLASLt provider and the shape tables on both runtimes, so any drift is a delib
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 import torch
@@ -18,7 +17,9 @@ from isoexec.compiler.source import ModelSource
 from isoexec.nn import GDN, LMHead, MLP, Attention, LatentAttention, MoE, gemm_census
 from isoexec.ops.mm import mm_shapes
 
-SNAPSHOT = json.loads((Path(__file__).parent / "fixtures" / "gemm_census_snapshot.json").read_text())
+from isoexec.nn.tests import _packages
+
+SNAPSHOT = _packages.cases()
 
 
 def _rows(sites) -> list:

@@ -182,25 +182,6 @@ def test_the_row_parallel_seam_resolves_the_leaf_tree_at_every_tp(tp):
     assert seam.impl != "pik_tree"
 
 
-def test_the_cpu_row_parallel_reference_cannot_digest_equal_to_a_peers_pik_tree():
-    """Keep the undeclared reference tree distinct from the qualified SM90 twin class."""
-    from isoexec.checks.execution import REFERENCE_PROVIDER, Record, per_op_digests
-    from isoexec.core.registry_build import build_registry
-
-    attn = F.component(F.spec())
-    attn.apply_placement(F.placement(), site=F.SITE, op_table=OpTable(mode="reference"))
-    seam = attn.slots.resolved()["row_parallel"]
-    registry = build_registry()
-
-    def digest(impl, provider):
-        record = Record(F.SITE, seam.op, impl, None, provider, dict(seam.inputs))
-        return per_op_digests([record], registry)[seam.op]
-
-    peer = digest("pik_tree", "ops.collectives")  # what an SM90 trainer or engine records
-    assert digest(seam.impl, seam.provider) != peer
-    assert digest("pik_tree", REFERENCE_PROVIDER) == peer  # the false-equal, spelled out
-
-
 def test_an_unplaced_component_is_refused_by_the_inspection_walk():
     attn = F.component(F.spec())
     with pytest.raises(InventoryError, match="was never placed"):

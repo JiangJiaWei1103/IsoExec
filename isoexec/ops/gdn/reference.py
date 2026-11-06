@@ -71,7 +71,7 @@ def bindings(plan: "ReferencePlan") -> dict[str, BoundOp]:
 
     ``gdn.core`` OWNS ``gdn.l2norm`` and ``gdn.gating`` because :func:`ref_gdn_core` computes both
     in-kernel, like the production fused impl -- so a table built from this module skips exactly the
-    steps the eager host skips.
+    steps the production fused impl skips.
     """
     del plan
     return {

@@ -11,16 +11,12 @@ from isoexec.schema.digest import (
 from isoexec.schema.kinds import (
     STACK_SITES,
     KindError,
-    RegionDecl,
-    census,
     mixer_sites,
     mlp_sites,
     record_sites,
     region_ids_used,
-    regions,
     row_sites,
     sites,
-    spans,
 )
 from isoexec.schema.model import (
     GDN,
@@ -54,7 +50,7 @@ from isoexec.schema.params import (
     row,
     torch_dtype,
 )
-from isoexec.schema.run import SIDES, Axis, Placement, PlacementSpec, RunConfig, ShardError
+from isoexec.schema.run import SIDES, Axis, Placement, PlacementSpec, ShardError
 from isoexec.schema.sequence import SequenceContext, make_sequence_context, num_tokens, register_pytrees
 from isoexec.schema.state import attention_state_specs, gdn_state_specs, row_state_specs, state_specs
 from isoexec.schema.validate import SchemaValidationError, validate_config
@@ -142,22 +138,17 @@ __all__ = [
     "Axis",
     "Placement",
     "PlacementSpec",
-    "RunConfig",
     "SIDES",
     "ShardError",
-    # kinds / census
+    # kinds: the site fold
     "STACK_SITES",
-    "RegionDecl",
     "KindError",
     "mixer_sites",
     "mlp_sites",
     "row_sites",
     "record_sites",
     "sites",
-    "census",
     "region_ids_used",
-    "regions",
-    "spans",
     # validate
     "SchemaValidationError",
     "validate_config",

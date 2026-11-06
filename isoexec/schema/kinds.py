@@ -1,22 +1,11 @@
-"""The per-row site fold and the census: the op ids a config reaches are what it emits."""
+"""The per-row site fold: the op ids a config reaches are what it emits."""
 
 from __future__ import annotations
-
-from dataclasses import dataclass
 
 from isoexec.schema.model import GDN, Attn, Mlp, ModelConfig, Row, layer_ns
 
 Stage = tuple[str, str]
 Stages = tuple[Stage, ...]
-
-
-@dataclass(frozen=True)
-class RegionDecl:
-    """One op family and every site that calls it, in fold order. Composition itself stays
-    layer-free: the site list is what a host reports and a census test pins."""
-
-    op_family: str
-    sites: tuple[str, ...]
 
 
 class KindError(ValueError):
@@ -106,44 +95,18 @@ def sites(cfg: ModelConfig) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
-def census(cfg: ModelConfig) -> tuple[RegionDecl, ...]:
-    """The generated region census: one ``RegionDecl`` per op family present, sites in fold order,
-    families in sorted-id order."""
-    by_op: dict[str, list[str]] = {}
-    for site, op in sites(cfg):
-        by_op.setdefault(op, []).append(site)
-    return tuple(RegionDecl(op_family=op, sites=tuple(by_op[op])) for op in sorted(by_op))
-
-
 def region_ids_used(cfg: ModelConfig) -> frozenset[str]:
-    """The op ids the census reaches (the domain over which precision wildcards expand)."""
+    """The op ids the site fold reaches."""
     return frozenset(op for _, op in sites(cfg))
-
-
-def regions(cfg: ModelConfig, prof: object | None = None) -> tuple[RegionDecl, ...]:
-    """The census as a function of the PLAN (A47): answerable before a model exists. ``prof`` is
-    accepted and unused -- region structure is semantic, never a function of precision."""
-    del prof
-    return census(cfg)
-
-
-def spans(cfg: ModelConfig, prof: object | None = None) -> tuple[()]:
-    """Return compiled-span candidates from the operator census; no spans are currently admitted."""
-    del cfg, prof
-    return ()
 
 
 __all__ = [
     "STACK_SITES",
-    "RegionDecl",
     "KindError",
     "mixer_sites",
     "mlp_sites",
     "row_sites",
     "record_sites",
     "sites",
-    "census",
     "region_ids_used",
-    "regions",
-    "spans",
 ]

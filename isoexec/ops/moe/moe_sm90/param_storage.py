@@ -247,7 +247,7 @@ def on_scoped_sync_boundary(
 ) -> Callable[[torch.nn.Module], object]:
     """Register a refresher that visits only modules owned by the given root.
 
-    A V2 stage can share a process with unrelated models. Refreshers receive the
+    A runtime stage can share a process with unrelated models. Refreshers receive the
     actual module tree, so ownership is determined by object identity rather than
     a name or by the process-wide packed-module registries.
     """

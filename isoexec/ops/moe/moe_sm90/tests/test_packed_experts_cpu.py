@@ -13,9 +13,7 @@ from isoexec.tests.incumbent import (  # noqa: E402
     make_sequence_context,
 )
 from isoexec.tests.incumbent.bindings import reference_table  # noqa: E402
-from isoexec.models.qwen3_5_35b_a3b import (  # noqa: E402
-    tiny_configs,
-)
+from isoexec.schema.tests._configs import tiny_configs  # noqa: E402
 from isoexec.ops.moe.moe_sm90 import (  # noqa: E402
     packed_experts as P,
 )

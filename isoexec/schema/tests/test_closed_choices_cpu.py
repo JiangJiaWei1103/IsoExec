@@ -4,13 +4,13 @@ import json
 
 import pytest
 
-from isoexec.models.qwen3_5_35b_a3b import tiny_configs
 from isoexec.schema import (
     Mlp,
     Mtp,
     config_from_json,
     config_json,
 )
+from isoexec.schema.tests._configs import tiny_configs
 
 
 @pytest.mark.parametrize("field,value", [("activation", "gelu"), ("routing", "sigmoid_topk")])
@@ -33,5 +33,3 @@ def test_json_cannot_construct_an_unsupported_activation():
     with pytest.raises(ValueError, match="activation"):
         config_from_json(json.dumps(doc))
 
-
-# Host binding choices are tested under runtimes/eager to preserve schema import boundaries.

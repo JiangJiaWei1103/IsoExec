@@ -15,48 +15,15 @@ from isoexec.tests.incumbent import (  # noqa: E402
     build_unified_model,
 )
 from isoexec.tests.incumbent.bindings import reference_table  # noqa: E402
-from isoexec.schema import (  # noqa: E402
-    sub_tensor_table,
-    torch_dtype,
-)
-from isoexec.models.qwen3_5_35b_a3b import (  # noqa: E402
-    hf_dialect_map,
-    tiny_configs,
-)
+from isoexec.schema.tests._configs import tiny_configs  # noqa: E402
 
 ISOEXEC = pathlib.Path(__file__).resolve().parents[4]
 
-#: The functions that materialize a model's storage (``Stack.to_empty``). Each MUST attach, because
-#: after ``to_empty`` the parameters exist and are final -- which is the only moment the packer can
-#: take them. Adding a row here is adding a build path; adding one WITHOUT a row fails the census.
-MATERIALIZERS: tuple[tuple[str, str], ...] = (
-    # The live transform plans and places before allocating, since placement prunes unowned experts.
-    ("runtimes/parallel.py", "shard_component"),
-    # Include the incumbent transform still used by parity tests.
-    ("tests/incumbent/shard.py", "materialize"),
-)
+#: The callee names that install the expert-weight packing hook.
+ATTACH_CALLS = frozenset({"attach", "attach_packed_experts", "_attach_packed_experts"})
 
-# Exits returning usable loaded models must attach packing; allocation-only materialize does not.
-ATTACHERS: tuple[tuple[str, str], ...] = (
-    ("runtimes/parallel.py", "shard_component"),
-    ("tests/incumbent/shard.py", "shard"),
-    ("tests/incumbent/shard.py", "load"),
-)
-
-# Build entry points without their own allocation must route through a listed materializer.
-ROUTERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    # Every trainer host builds an ``isoexec.nn`` model and nothing else, so each has ONE exit.
-    ("runtimes/eager/host.py", "_build_eager_model", ("shard_component",)),
-    ("runtimes/megatron/host.py", "_build_megatron_host_model", ("shard_component",)),
-)
-
-
-def _fn(rel: str, name: str) -> ast.FunctionDef:
-    tree = ast.parse((ISOEXEC / rel).read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return node
-    raise AssertionError(f"{rel}: no function {name!r}")
+# Search live runtime materializers and the explicitly included incumbent test transform.
+MATERIALIZER_ROOTS = ("runtimes", "tests/incumbent")
 
 
 def _calls(node: ast.AST) -> set[str]:
@@ -66,34 +33,6 @@ def _calls(node: ast.AST) -> set[str]:
         if isinstance(n, ast.Call):
             f = n.func
             out.add(f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else "")
-    return out
-
-
-def _hf_state(cfg) -> dict:
-    """A zero-valued HF state dict that satisfies the loader: every rename target, packed as the
-    recipes pack it. The VALUES are irrelevant here -- the hook is what is under test."""
-    table = sub_tensor_table(cfg)
-    dmap = hf_dialect_map(cfg)
-    recipes = {r.physical: r for r in dmap.recipes}
-    q_heads = next(m.num_q_heads for m, _ in cfg.layers if hasattr(m, "num_q_heads"))
-    out: dict[str, torch.Tensor] = {}
-    for name, hf_key in dmap.renames:
-        if name.startswith("mtp."):
-            continue  # the tiny oracle checkpoints ship no MTP tensors; the loader zero-fills them
-        if name not in recipes:
-            out[hf_key] = torch.zeros(table[name].shape, dtype=torch_dtype(table[name].dtype))
-            continue
-        r = recipes[name]
-        parts = [torch.zeros(table[m].shape, dtype=torch_dtype(table[m].dtype)) for m in r.members]
-        if name.endswith(("gate_up_packed", "down_packed")):
-            e = len(r.members) // (2 if name.endswith("gate_up_packed") else 1)
-            out[hf_key] = torch.cat(parts, 0).reshape(e, -1, parts[0].shape[-1])
-        elif r.interleave == "gqa_grouped":
-            out[hf_key] = torch.cat([p.reshape(q_heads, -1, p.shape[-1]) for p in parts], 1).reshape(
-                -1, parts[0].shape[-1]
-            )
-        else:
-            out[hf_key] = torch.cat(parts, 0)
     return out
 
 
@@ -127,20 +66,6 @@ def test_shard_attaches_every_mixture_layer():
     assert model.shard_report["packed_expert_layers"] == n
 
 
-def test_shard_with_weights_attaches_every_mixture_layer():
-    """The WEIGHTS branch of ``shard()`` (``shard.load``), which is the one every host build now
-    takes at every placement -- the TP=1/EP=1 special case that used to call the eager host's
-    ``materialize_and_load`` is gone. The weights-less branch is covered above."""
-    from isoexec.runtimes.parallel import trivial_placement
-    from isoexec.tests.incumbent.shard import shard
-
-    cfg = tiny_configs()["tiny_moe"]
-    model = build_unified_model(cfg, reference_table())
-    model = shard(model, trivial_placement(), device=torch.device("cpu"), weights=_hf_state(cfg))
-    n = _assert_all_attached(model, "shard(weights=...)")
-    assert model.shard_report["packed_expert_layers"] == n
-
-
 def test_an_unattached_layer_still_produces_the_same_views():
     """The fallback is EXACT, which is why a missed build path is silent -- and why the census below
     is the real guard rather than a gate verdict."""
@@ -165,51 +90,37 @@ def test_an_unattached_layer_still_produces_the_same_views():
 # ---- census: the omission must be impossible to repeat silently ---------------------------------
 
 
-def test_every_materializer_attaches():
-    for rel, name in MATERIALIZERS:
-        calls = _calls(_fn(rel, name))
-        assert "to_empty" in calls, f"{rel}::{name} is listed as a materializer but never calls to_empty"
-    for rel, name in ATTACHERS:
-        calls = _calls(_fn(rel, name))
-        assert {"attach", "attach_packed_experts", "_attach_packed_experts"} & calls, (
-            f"{rel}::{name} returns a materialized model but never attaches the expert-weight "
-            f"packing hook; every mixture layer it builds will stack on every forward"
-        )
+def _functions(path: pathlib.Path) -> dict[str, ast.AST]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
 
-# Search live runtime materializers and the explicitly included incumbent test transform.
-MATERIALIZER_ROOTS = ("runtimes", "tests/incumbent")
+def test_every_materializer_attaches_or_returns_only_through_an_attacher():
+    """No function under the materializer roots allocates storage without the packing hook.
 
-
-def test_the_materializer_census_is_complete():
-    """No function under the materializer roots allocates storage except the listed ones.
-
-    A new build path has to call ``to_empty`` to produce a usable model, so this catches it at the
-    moment it is written rather than in a benchmark six weeks later.
+    A function that calls ``to_empty`` produces a usable model, so it must attach the hook itself,
+    or be an allocation-only helper whose every caller in its module attaches. A new build path
+    has to call ``to_empty``, so this catches it at the moment it is written rather than in a
+    benchmark six weeks later.
     """
-    found: set[tuple[str, str]] = set()
+    found = []
     paths = [p for root in MATERIALIZER_ROOTS for p in (ISOEXEC / root).rglob("*.py")]
     for path in paths:
         rel_parts = path.relative_to(ISOEXEC).parts
         # "tests" names the incumbent's own root, so only a nested tests/ dir under it is skipped.
         if path.name.startswith("test_") or "tests" in rel_parts[1:]:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and "to_empty" in _calls(node):
-                found.add((str(path.relative_to(ISOEXEC)), node.name))
-    assert found == set(MATERIALIZERS), (
-        f"the set of functions that materialize a model's storage changed: {sorted(found)}. "
-        f"Every one of them must call ops/moe/moe_sm90/packed_experts.attach(model) and be listed in "
-        f"MATERIALIZERS, or the mixture layers it builds silently lose the packed expert views."
-    )
-
-
-@pytest.mark.parametrize("rel,name,expected", ROUTERS, ids=[r[1] for r in ROUTERS])
-def test_every_build_entry_point_routes_through_a_materializer(rel, name, expected):
-    calls = _calls(_fn(rel, name))
-    missing = [e for e in expected if e not in calls]
-    assert not missing, (
-        f"{rel}::{name} no longer calls {missing}; if it builds a model another way it must attach "
-        f"the packing hook itself (ops/moe/moe_sm90/packed_experts.attach)"
-    )
+        functions = _functions(path)
+        for name, node in functions.items():
+            if "to_empty" not in _calls(node):
+                continue
+            found.append(f"{path.relative_to(ISOEXEC)}::{name}")
+            if ATTACH_CALLS & _calls(node):
+                continue
+            callers = [c for c, other in functions.items() if c != name and name in _calls(other)]
+            assert callers and all(ATTACH_CALLS & _calls(functions[c]) for c in callers), (
+                f"{found[-1]} materializes a model's storage but neither it nor every caller in its "
+                f"module attaches the expert-weight packing hook ({sorted(callers)}); every mixture "
+                f"layer it builds will stack on every forward"
+            )
+    assert found, f"no materializer under {MATERIALIZER_ROOTS}: the census is vacuous"

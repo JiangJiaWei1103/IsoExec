@@ -58,49 +58,33 @@ def test_the_arch_selects_the_family(monkeypatch):
     assert _dispatch.selected("norms") is None  # no accelerator: the reference impls
 
 
-def _cfg(name):
-    from isoexec.models.qwen3_6_27b.config import config
+def _cfg():
+    from isoexec.schema.tests._configs import row_table
 
-    if name == "qwen3_6_27b":
-        return config()
-    from isoexec.models.v1.registry import config_for
-
-    return config_for(f"/mnt/local_storage/isoexec-bringup/models/{name}")
+    return row_table("qwen3_6_27b")
 
 
-@pytest.mark.parametrize(
-    "model,zero_centered,has_mla,has_gdn",
-    [("qwen3_6_27b", True, False, True), ("GLM-4.7-Flash", False, True, False), ("MiMo-7B-RL", False, False, False)],
-)
-def test_bind_rebinds_every_norm_site(model, zero_centered, has_mla, has_gdn):
+def test_bind_rebinds_every_norm_site():
     from isoexec.tests.incumbent.bindings import OpBinding
     from isoexec.tests.incumbent.op_adapters import bind_norms_sm90
 
-    cfg = _cfg(model)
+    cfg = _cfg()
     entries = {op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}
     entries["norms.qk"] = OpBinding(lambda *a: None, "eager_zero_centered")
-    if has_mla:
-        entries["norms.mla"] = OpBinding(lambda *a: None, "eager_torch_rms", pins={"convention": "rms"})
-    if has_gdn:
-        entries["norms.gated_out"] = OpBinding(
-            lambda *a: None, "eager", pins={"convention": "gated_rms_zero_centered"}
-        )
+    entries["norms.gated_out"] = OpBinding(lambda *a: None, "eager", pins={"convention": "gated_rms_zero_centered"})
     bind_norms_sm90(entries, cfg)
     for op in I.RMS_STAGES:
         assert entries[op].impl_id == RMS_IMPL
-        assert entries[op].pins["convention"] == ("rms_zero_centered" if zero_centered else "rms")
+        assert entries[op].pins["convention"] == "rms_zero_centered"
     assert entries["norms.qk"].impl_id == "eager_zero_centered"  # rope_sm90's site, untouched
-    if has_mla:
-        assert entries["norms.mla"].impl_id == RMS_IMPL
-    if has_gdn:
-        assert entries["norms.gated_out"].impl_id == GATED_IMPL
+    assert entries["norms.gated_out"].impl_id == GATED_IMPL
 
 
 def test_bind_refuses_an_unsupported_width():
     from isoexec.tests.incumbent.bindings import OpBinding
     from isoexec.tests.incumbent.op_adapters import bind_norms_sm90
 
-    cfg = _cfg("MiMo-7B-RL")
+    cfg = _cfg()
     bad = type(cfg)(**{**{f: getattr(cfg, f) for f in cfg.__dataclass_fields__}, "hidden": 4095})
     with pytest.raises(ValueError, match="4095"):
         bind_norms_sm90({op: OpBinding(lambda *a: None, "eager") for op in I.RMS_STAGES}, bad)

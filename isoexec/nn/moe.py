@@ -275,7 +275,7 @@ class MoE(Component):
         if self.placed:
             raise PlacementError("MoE output precision must be selected before placement")
         # TODO: Confirm the output boundary and native fusion rules with Alex.
-        # V2 rounds the complete combine to the original input dtype. A kernel
+        # Graph builds round the complete combine to the original input dtype. A kernel
         # that already rounded to BF16 cannot recover wider precision by upcasting.
         self.output_dtype_policy = "input"
 

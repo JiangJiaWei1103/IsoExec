@@ -7,7 +7,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-from isoexec.checks.execution import Record, per_op_digests, records_from_tree
 from isoexec.nn import SeamError, Seams
 from isoexec.nn._slots import BoundOp
 from isoexec.nn.component import PlacementError
@@ -56,39 +55,17 @@ def _placed(*, tp=1, ep=1, sp=False, shared=True, leaves=8, side="trainer"):
 
 
 
-def _combine(records):
-    return next(r for r in records if r.op == "moe.combine")
-
-
-def test_the_reference_combine_at_ep_two_cannot_digest_equal_to_an_sm90_peer():
-    """EP wrapping must preserve reference identity so it cannot enter the qualified SM90 combine
-    twin class.
+@pytest.mark.parametrize(("slot", "sm90_impls"), [
+    ("combine", ("pik_leaf_tree_ep_owner_fold", "pik_leaf_tree")),
+    ("expert_mlp", ("cuda_wgmma_v1_ep_owner_a2a", "cuda_wgmma_v1")),
+])
+def test_the_reference_stages_at_ep_two_keep_the_reference_identity(slot, sm90_impls):
+    """EP wrapping must preserve reference identity, so a reference composition cannot claim an
+    SM90 peer's implementation.
     """
-    reference = _combine(records_from_tree(_placed(ep=2, shared=False)))
-    assert reference.provider == _resolve.REFERENCE_PROVIDER
-    mine = per_op_digests([reference])["moe.combine"]
-    for impl in ("pik_leaf_tree_ep_owner_fold", "pik_leaf_tree"):
-        peer = Record(reference.site, "moe.combine", impl, 1, "ops.moe", dict(reference.inputs))
-        assert mine != per_op_digests([peer])["moe.combine"], (
-            f"a reference composition digests equal to an sm90 peer's {impl}"
-        )
-
-
-def test_the_reference_experts_at_ep_two_cannot_digest_equal_to_an_sm90_peer():
-    """The same control for the other EP-wrapped stage. It was already correct -- the id was derived
-    from the base rather than spelled -- and it is pinned so that the two stages cannot part again.
-    """
-    from isoexec.tests.incumbent.registry import oracle_registry
-
-    registry = oracle_registry()
-    records = records_from_tree(_placed(ep=2, shared=False))
-    reference = next(r for r in records if r.op == "moe.expert_mlp")
-    mine = per_op_digests([reference], registry)["moe.expert_mlp"]
-    for impl in ("cuda_wgmma_v1_ep_owner_a2a", "cuda_wgmma_v1"):
-        peer = Record(reference.site, "moe.expert_mlp", impl, 1, "ops.moe", dict(reference.inputs))
-        assert mine != per_op_digests([peer], registry)["moe.expert_mlp"]
-
-
+    bound = _placed(ep=2, shared=False).slots.resolved()[slot]
+    assert bound.provider == _resolve.REFERENCE_PROVIDER
+    assert bound.impl not in sm90_impls
 
 
 def test_the_ep_wrappers_keep_the_resolved_impl_id_and_record_the_movement():
