@@ -25,11 +25,11 @@ compute_capabilities = ["9.0", "10.0"]
 [skyrl]
 # This lock is the runtime resolution; IsoExec does not resolve its own. A fresh resolution
 # cannot reproduce this package set and only adds chances for torch or triton to drift.
-# Placeholder pin until the upstream SkyRL PR provides a revision. Setup fetches this commit by
-# SHA, so it must stay reachable until then.
-repository = "https://github.com/Future-Outlier/SkyRL.git"
-branch = "codex/isoexec-v2-examples"
-revision = "687704b31600d84fc0ac5e4f2e847ead1c428831"
+# SkyRL's IsoExec integration branch: the GSM8K and Qwen3.5-35B-A3B DAPO recipes under
+# examples/train/isoexec. Setup fetches this commit by SHA, so it must stay reachable.
+repository = "https://github.com/zanderjiang/SkyRL.git"
+branch = "isoexec-release"
+revision = "25b3b3ee45be40805e00dbfcb0ce827ca65ed2c8"
 lock_sha256 = "ac146d8bfa2770add61a243a11cde781c0cef6784c5f67e717684eb0c4cd1434"
 extras = ["megatron"]
 
