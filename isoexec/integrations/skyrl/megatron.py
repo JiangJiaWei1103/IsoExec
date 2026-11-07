@@ -236,6 +236,10 @@ def init_model(worker, model_path, num_training_steps, *, section="policy"):
     worker.profiler = build_profiler_from_policy_cfg(worker.cfg)
     worker.empty_cuda_cache = model_section.megatron_config.empty_cuda_cache
     worker._set_expandable_segments(True)
+    # Colocated engines reclaim the GPU after each offload; return the driver's local memory too.
+    from isoexec.runtimes.megatron.residency import install as install_residency
+
+    install_residency(worker)
     if section == "policy" and training:
         from isoexec.integrations.skyrl.online_prescore import install_worker
         from isoexec.integrations.skyrl.aux_batch import install_worker as install_aux_batches

@@ -177,6 +177,9 @@ def install_trainer_kernels(
     rec["deterministic_attention_backward"] = deterministic_attention_backward
     ensure_pik()
     rec["pik"] = True
+    from isoexec.core.local_memory import install_autotune_guard
+
+    rec["autotune_lmem_guard"] = install_autotune_guard()
     # Install architecture-specific families that bind through module attributes.
     from isoexec.ops._dispatch import install_arch_impls, resolved
 
