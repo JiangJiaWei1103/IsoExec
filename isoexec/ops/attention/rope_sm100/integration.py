@@ -16,6 +16,12 @@ def max_positions() -> int:
     return int(os.environ.get(MAX_POSITIONS_FLAG, "262144"))
 
 
+# One read-only table per (device, constants, length) for the whole process. Every attention layer
+# builds its own ``rope.apply`` closure; sharing the table keeps 64 MiB (262144 x 64 fp32) per
+# process instead of one copy per layer, which stays resident through offload and sleep.
+_SHARED_TABLES: dict[tuple, Any] = {}
+
+
 class _TableSet:
     """Tables keyed by constants and device; filled on first use (construction-scoped, not per forward)."""
 
@@ -29,10 +35,14 @@ class _TableSet:
         key = (device, float(theta), int(rotary_dim), tuple(sections) if sections else None, bool(interleaved))
         tab = self._tables.get(key)
         if tab is None:
-            from isoexec.ops.attention.rope_sm100.ops import build_table
+            shared_key = (*key, max_positions())
+            tab = _SHARED_TABLES.get(shared_key)
+            if tab is None:
+                from isoexec.ops.attention.rope_sm100.ops import build_table
 
-            tab = build_table(float(theta), int(rotary_dim), max_positions(), device, mrope_section=sections,
-                              mrope_interleaved=bool(interleaved))
+                tab = build_table(float(theta), int(rotary_dim), max_positions(), device, mrope_section=sections,
+                                  mrope_interleaved=bool(interleaved))
+                _SHARED_TABLES[shared_key] = tab
             self._tables[key] = tab
         return tab
 
