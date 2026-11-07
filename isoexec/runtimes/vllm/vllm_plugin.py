@@ -55,6 +55,21 @@ def register() -> None:
         return
     if os.environ.get("VLLM_ISOEXEC_REGISTERED") != "1":
         return
+    # Autotune sweeps in the engine (vLLM's own FLA copies warm up at profiling) must not leave the
+    # context's local-memory reservation inflated beside the KV cache.
+    from ...core.local_memory import install_autotune_guard
+
+    install_autotune_guard()
+    # Engine memory defaults; an explicit user setting wins.
+    # Note (Alexander): expandable segments on. Fixed-size allocator segments fragmented ~5 GiB/GPU
+    # outside vLLM's gpu_memory_utilization budget (35B DAPO). No numerics or measurable perf change.
+    if not (os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or os.environ.get("PYTORCH_ALLOC_CONF")):
+        import torch
+
+        torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+    # Note (Alexander): NVLS off. It costs 1 GiB per engine NCCL communicator, mostly outside the budget,
+    # and buys nothing here: engine NCCL only all-gathers bytes (pik owns the reductions).
+    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
     # Aliased expert-weight buffers (ops/moe/moe_sm90/packed_experts.py)
     # must come from vLLM's sleepable CuMem pool: a plain torch.empty lands outside it, so level-1
     # sleep cannot offload the expert weights and they stay resident through the whole training
