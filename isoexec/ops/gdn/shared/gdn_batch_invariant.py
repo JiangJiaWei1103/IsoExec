@@ -220,6 +220,56 @@ def pin_fla_autotune_configs() -> int:
     return len(pinned)
 
 
+# Note (Alexander): FLA backward autotune is off for these kernels. Their candidates are not
+# bitwise-equal, so the bits depended on autotune timing (cold-cache runs picked different
+# configs), and dqkwg's num_warps=2 candidates spill ~27 KB/thread, leaving ~6.5 GiB of CUDA
+# stack reserved for the rest of the process. Each pin is the config autotune selects, verified
+# bit-identical at the 35B trainer shapes. Architectures without measured pins keep autotune.
+_FLA_BACKWARD_PINS: dict[str, dict[tuple[str, str], dict]] = {
+    "sm90": {
+        ("common.chunk_o", "chunk_bwd_kernel_dqkwg"): {"num_warps": 4, "num_stages": 3},
+        ("common.chunk_delta_h", "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64"):
+            {"num_warps": 4, "num_stages": 3, "BV": 32},
+        ("gated_delta_rule.wy_fast", "prepare_wy_repr_bwd_kernel"): {"num_warps": 4, "num_stages": 3},
+        ("utils.cumsum", "chunk_local_cumsum_scalar_kernel"): {"num_warps": 1, "num_stages": 3},
+    },
+}
+
+
+def pin_fla_backward_configs(import_module, arch: str | None = None) -> list[str]:
+    """Pin the measured FLA backward kernels of the live ``fla`` tree; return the pinned identities.
+
+    ``import_module(name)`` must resolve ``fla.ops.<name>`` in the tree the backward will run.
+    Raises if a measured pin no longer matches a candidate, so a FLA bump cannot silently drop it.
+    """
+    if arch is None:
+        from isoexec.core.arch import live_device_arch
+
+        arch = live_device_arch()
+    table = _FLA_BACKWARD_PINS.get(arch)
+    if not table:
+        print(f"[ISOEXEC-GDN] UNPINNED: no measured FLA backward configs for {arch}; FLA backward "
+              "autotunes here (bits may depend on the autotune cache); the local-memory guard "
+              "still restores the stack limit after each sweep.", flush=True)
+        return []
+    pinned = []
+    for (module_name, kernel_name), want in table.items():
+        at = _autotuner(import_module, module_name, kernel_name)
+        if at is None:
+            raise RuntimeError(f"[isoexec-gdn] measured backward pin {module_name}.{kernel_name} has no autotuner "
+                               "in the loaded fla; re-measure the pin for this FLA revision")
+        match = [c for c in at.configs
+                 if all(getattr(c, k, c.kwargs.get(k)) == v for k, v in want.items())]
+        if not match:
+            raise RuntimeError(f"[isoexec-gdn] no {kernel_name} candidate matches the measured pin {want}; "
+                               f"candidates: {[_config_identity(kernel_name, c) for c in at.configs]}")
+        at.configs = [match[0]]
+        at.cache.clear()
+        pinned.append(_config_identity(kernel_name, match[0]))
+    print(f"[ISOEXEC-GDN] pinned {len(pinned)} FLA backward configs for {arch}: {pinned}", flush=True)
+    return pinned
+
+
 _norm_pinned = False
 
 

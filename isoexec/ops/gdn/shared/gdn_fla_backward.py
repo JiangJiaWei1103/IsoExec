@@ -70,6 +70,10 @@ def get_fla_chunk_backward():
                 f"checkout whatever the flag says."
             ) from exc
         chunk = real.chunk_gated_delta_rule
+        # Pin before the warmup's first launch so no unpinned candidate is ever benchmarked.
+        from .gdn_batch_invariant import pin_fla_backward_configs
+
+        pin_fla_backward_configs(lambda name: importlib.import_module(f"fla.ops.{name}"))
         _warmup(chunk)  # force deferred imports while the real fla is still in sys.modules
         _fla_chunk = chunk
         ver = getattr(importlib.import_module("fla"), "__version__", "?")
