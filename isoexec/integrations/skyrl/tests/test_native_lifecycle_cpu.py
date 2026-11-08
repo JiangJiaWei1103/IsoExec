@@ -48,7 +48,7 @@ def test_optimizer_completion_exports_current_weights_and_preserves_ties(pair, f
 
     assert result == 2.0
     assert policy.graph_module.embed.weight is policy.graph_module.head.weight is parameter
-    assert torch.equal(dict(source)["body.embed.weight"], torch.full_like(parameter, 0.75))
+    assert torch.equal(dict(source.iter_full())["body.embed.weight"], torch.full_like(parameter, 0.75))
 
 
 def test_native_optimizer_failure_is_propagated_without_param_sync(pair, framework, monkeypatch):

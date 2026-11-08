@@ -113,8 +113,12 @@ def _cublas_addmm(bias, a, b, *, beta=1, alpha=1):
 
 
 def _cublas_bmm(a, b):
+    # Not aten::bmm.out: vLLM 0.33's batch-invariant mode also overrides that overload with its
+    # Triton bmm on SM90. ATen's CUDA bmm is baddbmm with beta=0 (bmm_out_cuda calls
+    # baddbmm_out_cuda_impl), so this is the same cuBLAS call and the same bits, and beta=0 never
+    # reads the uninitialized input.
     out = torch.empty((a.shape[0], a.shape[1], b.shape[2]), device=a.device, dtype=a.dtype)
-    return torch.ops.aten.bmm.out(a, b, out=out)
+    return torch.baddbmm(out, a, b, beta=0, alpha=1)
 
 
 def make_scoped_impls():
@@ -123,8 +127,8 @@ def make_scoped_impls():
     The Triton branch calls the VENDORED wrappers -- byte-for-byte copies of the vLLM ones this
     used to call -- with the same structure the unscoped install has, so it resolves
     ``mm_batch_invariant.matmul_persistent`` through module globals at call time and still picks up
-    ``mm_tiles`` / ``mm_cublaslt``; the forward composition is untouched by construction, and the
-    forward bits are unchanged by measurement (``tests/mm_vendor_biteq_gpu.py``).
+    ``mm_tiles`` / ``mm_cublaslt``; the forward composition is untouched by construction (``tests/mm_fwd_only_bmm_gpu.py`` checks
+    forward bits ON == OFF).
     """
 
     def mm_impl(a, b):

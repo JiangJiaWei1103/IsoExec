@@ -13,11 +13,11 @@ license = "Apache-2.0"
 # refuses other versions at run time; change both together.
 dependencies = [
     "torch>=2.13,<2.15",
-    "triton>=3.7,<3.8",
+    "triton>=3.8,<3.9",
     "safetensors>=0.6.2",
     "numpy",
     "packaging",
-    "nvidia-cutlass-dsl==4.5.2",
+    "nvidia-cutlass-dsl==4.8.0",
     # The vendored FlashAttention-4 SM100 backward (isoexec/ops/_vendor/flash_attn_cute) compiles with
     # CuTe DSL's TVM-FFI calling convention; FA4's own requirement.
     "apache-tvm-ffi>=0.1.5,<0.2",

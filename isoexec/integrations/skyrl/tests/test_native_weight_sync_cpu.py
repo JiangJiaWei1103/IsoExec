@@ -89,8 +89,8 @@ def test_metadata_and_chunks_use_current_parameters_without_hf_conversion(pair):
     policy, source, rollout = pair
     parameters = dict(rollout.named_parameters(remove_duplicate=False))
     pointers = {name: value.data_ptr() for name, value in parameters.items()}
-    weights = list(source)
-    metadata = source.metadata()
+    weights = list(source.iter_full())
+    metadata = source.metadata
 
     assert [(item.name, item.dtype, item.shape) for item in metadata] == [
         (name, tensor.dtype, tuple(tensor.shape)) for name, tensor in weights
@@ -113,11 +113,11 @@ def test_metadata_and_chunks_use_current_parameters_without_hf_conversion(pair):
 
     with torch.no_grad():
         policy.graph_module.embed.weight.fill_(0.75)
-    current = dict(source)
+    current = dict(source.iter_full())
     assert current["body.embed.weight"].data_ptr() == policy.graph_module.embed.weight.data_ptr()
     assert torch.equal(current["body.embed.weight"], torch.full_like(current["body.embed.weight"], 0.75))
     rollout.start_weight_update()
-    rollout.load_weights(iter(source))
+    rollout.load_weights(source.iter_full())
     rollout.finish_weight_update()
     assert rollout.head.weight is parameters["head.weight"]
     assert torch.equal(rollout.head.weight, current["body.embed.weight"])
@@ -125,7 +125,7 @@ def test_metadata_and_chunks_use_current_parameters_without_hf_conversion(pair):
 
 def test_finish_rejects_partial_update_and_new_start_can_replace_it(pair):
     _, source, rollout = pair
-    weights = list(source)
+    weights = list(source.iter_full())
     rollout.start_weight_update()
     rollout.load_weights(weights[:-1])
     with pytest.raises(ValueError, match="missing parameters"):
@@ -133,14 +133,14 @@ def test_finish_rejects_partial_update_and_new_start_can_replace_it(pair):
     with pytest.raises(ValueError, match="failed"):
         rollout.load_weights(weights[-1:])
     rollout.start_weight_update()
-    rollout.load_weights(iter(source))
+    rollout.load_weights(source.iter_full())
     rollout.finish_weight_update()
 
 
 @pytest.mark.parametrize("failure", ["name", "shape", "dtype", "iterator"])
 def test_failed_chunk_cannot_be_finished_even_after_prior_full_coverage(pair, failure):
     _, source, rollout = pair
-    weights = list(source)
+    weights = list(source.iter_full())
     name, tensor = weights[0]
     rollout.start_weight_update()
     rollout.load_weights(weights)
@@ -159,7 +159,7 @@ def test_failed_chunk_cannot_be_finished_even_after_prior_full_coverage(pair, fa
 
 def test_tied_values_must_agree_across_chunks(pair):
     _, source, rollout = pair
-    incoming = dict(source)["body.embed.weight"]
+    incoming = dict(source.iter_full())["body.embed.weight"]
     parameter = rollout.head.weight
     rollout.start_weight_update()
     assert rollout.load_weights([("body.embed.weight", incoming)]) == {"body.embed.weight"}
@@ -187,7 +187,7 @@ def test_tp2_receiver_selects_full_tensor_coordinates_and_preserves_registered_s
     for parameter in policy.graph_module.parameters():
         with torch.no_grad():
             parameter.copy_(torch.arange(parameter.numel()).reshape(parameter.shape))
-    weights = list(source)
+    weights = list(source.iter_full())
     group = torch.distributed.ProcessGroup(rank, 2)
     monkeypatch.setattr(sys.modules["vllm.distributed"], "get_tp_group",
                         lambda: type("Group", (), {"device_group": group})())
@@ -233,7 +233,7 @@ def test_tp2_export_metadata_needs_no_collectives_and_iteration_reads_current_sh
     policy.graph_module = local
     policy.pg_collection.tp = torch.distributed.ProcessGroup(0, 2)
     source = IsoExecWeightSource([policy], torch.bfloat16)
-    metadata = source.metadata()
+    metadata = source.metadata
     shapes = dict(qwen_stage.module.named_parameters())
     assert [(item.name, item.dtype, item.shape) for item in metadata] == [
         ("body." + name, parameter.dtype, tuple(parameter.shape)) for name, parameter in shapes.items()
@@ -250,7 +250,7 @@ def test_tp2_export_metadata_needs_no_collectives_and_iteration_reads_current_sh
     with torch.no_grad():
         for parameter in local.parameters():
             parameter.fill_(2)
-    weights = dict(source)
+    weights = dict(source.iter_full())
     assert torch.equal(weights["body.embed.weight"], torch.cat((torch.full((64, 16), 2), torch.full((64, 16), 3))))
     assert torch.equal(weights["body.layers.0.mlp.down"],
                        torch.cat((torch.full((16, 16), 2), torch.full((16, 16), 3)), dim=1))
@@ -258,7 +258,7 @@ def test_tp2_export_metadata_needs_no_collectives_and_iteration_reads_current_sh
     assert called and "head.weight" not in weights
     with torch.no_grad():
         local.embed.weight.fill_(4)
-    assert dict(source)["body.embed.weight"][0, 0].item() == 4
+    assert dict(source.iter_full())["body.embed.weight"][0, 0].item() == 4
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -296,7 +296,7 @@ def test_pp2_receiver_initial_hf_and_chunked_updates_preserve_cross_stage_ties(
     with pytest.raises(ValueError, match="Unknown HF"):
         rollout.load_weights([("model.missing.weight", torch.ones(1))])
     rollout.start_weight_update()
-    weights = list(source)
+    weights = list(source.iter_full())
     assert "head.weight" not in dict(weights)
     for start in range(0, len(weights), 3):
         rollout.load_weights(weights[start:start + 3])
@@ -399,9 +399,9 @@ def _pp_rank_sync(rank, rendezvous):
         from isoexec.integrations.skyrl.weight_source import IsoExecWeightSource
 
         source = IsoExecWeightSource([model], torch.bfloat16)
-        metadata = source.metadata()
+        metadata = source.metadata
         assert [item.name for item in metadata] == ["body.embed.weight", "body.norm_first.weight", "body.norm_last.weight"]
-        weights = dict(source)
+        weights = dict(source.iter_full())
         assert torch.equal(weights["body.embed.weight"], torch.arange(16).reshape(4, 4).bfloat16())
         assert torch.equal(weights["body.norm_first.weight"], torch.ones(4))
         assert torch.equal(weights["body.norm_last.weight"], torch.full((4,), 2))
@@ -410,7 +410,7 @@ def _pp_rank_sync(rank, rendezvous):
         ]
         with torch.no_grad():
             shared.fill_(0.25)
-        assert torch.equal(dict(source)["body.embed.weight"], torch.full((4, 4), 0.25))
+        assert torch.equal(dict(source.iter_full())["body.embed.weight"], torch.full((4, 4), 0.25))
     finally:
         dist.destroy_process_group()
 
@@ -479,10 +479,10 @@ def _ep_rank_sync(rank, rendezvous):
             (f"body.moe.experts.{index}.{role}", torch.bfloat16, shape)
             for role, shape in roles.items() for index in range(4)
         ]
-        assert [(item.name, item.dtype, item.shape) for item in source.metadata()] == expected
+        assert [(item.name, item.dtype, item.shape) for item in source.metadata] == expected
         for offset in (0.0, 0.25):
             fill(offset)
-            weights = list(source)
+            weights = list(source.iter_full())
             assert [(name, tensor.dtype, tuple(tensor.shape)) for name, tensor in weights] == expected
             for name, tensor in weights[1:]:
                 index, role = int(name.split(".")[3]), name.split(".")[4]

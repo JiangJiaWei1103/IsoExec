@@ -46,15 +46,29 @@ def capture_effects(session: _Session) -> Iterator[None]:
     if previous is not None and not callable(previous):
         raise ValueError("Capture effect inspection requires disabling the active Python profiler during capture")
     forbidden = {
-        torch.autograd.Function.apply.__func__.__code__: "custom autograd.Function backward",
         torch.Tensor.register_hook.__code__: "tensor backward hooks",
         torch.Tensor.register_post_accumulate_grad_hook.__code__: "tensor backward hooks",
     }
+    # torch <= 2.13 wraps Function.apply in Python, so entering it is a "call" of that code object.
+    # torch 2.14 binds torch._C._FunctionBase.apply directly: no Python frame is entered, and the
+    # profiler reports a "c_call" whose arg is the builtin bound to the Function subclass.
+    apply = torch.autograd.Function.apply
+    if hasattr(apply, "__func__") and hasattr(apply.__func__, "__code__"):
+        forbidden[apply.__func__.__code__] = "custom autograd.Function backward"
+
+    def _is_function_apply(arg: Any) -> bool:
+        owner = getattr(arg, "__self__", None)
+        return (getattr(arg, "__name__", None) == "apply" and isinstance(owner, type)
+                and issubclass(owner, torch.autograd.Function))
 
     def observe(frame: FrameType, event: Literal["call", "return", "c_call", "c_return", "c_exception"], arg: Any) -> None:
-        if event == "call" and session.authored and not session.opaque and frame.f_code in forbidden:
-            raise ValueError(f"Authored {forbidden[frame.f_code]} needs an explicit capture effect contract; "
-                             "compose existing Components or an explicit supported tensor operation")
+        if session.authored and not session.opaque:
+            effect = (forbidden.get(frame.f_code) if event == "call"
+                      else "custom autograd.Function backward" if event == "c_call" and _is_function_apply(arg)
+                      else None)
+            if effect is not None:
+                raise ValueError(f"Authored {effect} needs an explicit capture effect contract; "
+                                 "compose existing Components or an explicit supported tensor operation")
         if previous is not None:
             previous(frame, event, arg)
 

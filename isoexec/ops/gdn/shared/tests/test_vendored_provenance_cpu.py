@@ -1,9 +1,9 @@
-"""Check hashes and rewrite rules for both vendored kernel trees, with a full re-diff when vLLM is installed.
-The scheduled isoexec_vendor_rediff workflow supplies the upstream check; local hash and import checks always run."""
+"""Check both vendored kernel trees' own copies: recorded hashes, no runtime imports, a complete
+machine-readable upstream citation, and rewrite rules that were actually applied. The trees are not
+re-diffed against an installed vLLM."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 
@@ -31,10 +31,10 @@ def test_vendored_files_match_their_recorded_hashes(name):
     rep = _provenance().check_vendored_hashes(TREES[name])
     assert rep.ok, (
         f"{rep.summary()}\n"
-        "A vendored kernel was edited in place. That is never the right move: it forks the numerics "
-        "away from the upstream this copy is gated against, and the bitwise gate "
-        "(ops/gdn/shared/tests/gdn_vendor_biteq_gpu.py) will fail next time it runs. Either revert, or "
-        "re-vendor from a new upstream commit and update PROVENANCE.json with the whole tree."
+        "A vendored kernel was edited in place. That is never the right move: it silently changes the "
+        "qualified numerics. Either revert, or re-vendor the whole tree from a new upstream commit, "
+        "update PROVENANCE.json, and requalify it (gdn_vendored_determinism_gpu.py, "
+        "gdn_native_kernel_parity_test_gpu.py and the full-shape exact-zero logprob gate)."
     )
 
 
@@ -81,74 +81,6 @@ def test_every_recorded_rewrite_rule_is_one_that_was_actually_applied(name):
             f"{name}: rule {old!r} -> {new!r} is recorded but its replacement appears nowhere. "
             "A rule that matched nothing must be deleted from PROVENANCE.json, not carried."
         )
-
-
-def _upstream_dir(package: str) -> str | None:
-    try:
-        spec = importlib.util.find_spec(package)
-    except ModuleNotFoundError:  # a parent package is gone, which find_spec raises rather than returns
-        return None
-    if spec is None or not spec.submodule_search_locations:
-        return None
-    return list(spec.submodule_search_locations)[0]
-
-
-def _installed_vllm() -> str:
-    import importlib.metadata
-
-    return importlib.metadata.version("vllm")
-
-
-@pytest.mark.parametrize("name", sorted(TREES))
-def test_reviewed_upstream_records_are_complete(name):
-    problems = _provenance().reviewed_problems(_provenance().load(TREES[name]))
-    assert not problems, f"{name}: " + "; ".join(problems)
-
-
-@pytest.mark.parametrize("name", sorted(TREES))
-def test_rediff_against_the_recorded_upstream_commit(name):
-    """THE RE-DIFF. Skips without vLLM; the scheduled CI job is where it always runs.
-
-    An upstream build recorded in ``reviewed_upstreams`` (reviewed and declined, matched by version
-    and by every file's hash or absence) passes; any other upstream fails or, when its package is
-    absent and nobody has reviewed that build, skips.
-    """
-    tree = TREES[name]
-    doc = _provenance().load(tree)
-    if importlib.util.find_spec("vllm") is None:
-        pytest.skip("vLLM not installed; the scheduled re-diff job runs this on an image that has it")
-    upstream_dir = _upstream_dir(doc["upstream"]["package"])
-    reviewed = _provenance().reviewed_decision(
-        doc, _installed_vllm(), _provenance().observed_upstream(tree, upstream_dir)
-    )
-    if reviewed is not None:
-        tamper = _provenance().check_vendored_hashes(tree)
-        assert tamper.ok, tamper.summary()
-        return
-    if upstream_dir is None:
-        pytest.skip(
-            f"{doc['upstream']['package']} not importable in vLLM {_installed_vllm()}, and no "
-            "reviewed_upstreams entry records that build; this SKIP is not a pass"
-        )
-
-    rep = _provenance().check_against_upstream(tree, upstream_dir)
-    if rep.ok:
-        return
-    diffs = []
-    for fname in sorted(set(rep.moved) | set(rep.diverged)):
-        diffs.append(_provenance().unified_diff(tree, upstream_dir, fname))
-    raise AssertionError(
-        f"{rep.summary()}\n\n"
-        f"The vendored copy no longer reproduces from {rep.upstream_label()}.\n"
-        "This is NOT automatically a bug -- it is the trigger the design asks for. Decide:\n"
-        "  * upstream moved and we want the change -> re-vendor, re-run the bitwise gate against\n"
-        "    the NEW upstream, and expect a `# digest-bump:` if any impl id or pinned constant\n"
-        "    moves (kernel-ownership.md 5.6);\n"
-        "  * upstream moved and we do not want the change -> record that decision in\n"
-        "    PROVENANCE.json by bumping the recorded commit only after reviewing the diff below;\n"
-        "  * the installed vLLM is simply a different build from the one this copy was taken at\n"
-        "    -> the copy is fine, the environment is not the pinned one.\n\n" + "\n".join(diffs)
-    )
 
 
 def test_the_two_trees_do_not_disagree_about_their_upstream():

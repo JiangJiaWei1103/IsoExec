@@ -302,7 +302,7 @@ FLAGS: List[Flag] = [
         "unscoped bmm in place.",
     ),
     # GDN.
-    Flag("ISOEXEC_GDN", "0", ("both",), "install fla shim (trainer) + GDN engine patch", FUNCTION, (TRAIN,)),
+    Flag("ISOEXEC_GDN", "0", ("both",), "GDN engine patch (IsoExec installs no trainer-side fla shim)", FUNCTION, (TRAIN,)),
     Flag(
         "ISOEXEC_GDN_KERNEL",
         "recurrent",
@@ -510,16 +510,6 @@ FLAGS: List[Flag] = [
         (TRAIN,),
         notes="Trainer-only; read by integrations/skyrl/evidence.py. Empty disables recording. It selects nothing "
         "and cannot move a bit: the comparison outcome is identical with or without it.",
-    ),
-    Flag(
-        "ISOEXEC_FLA_SOURCE",
-        "",
-        ("trainer",),
-        "path to a local flash-linear-attention checkout",
-        DEPLOYMENT,
-        (TRAIN,),
-        notes="TRAIN allowlist only; read trainer-side. Empty means the installed ``fla`` package is used "
-        "instead of a source tree; set it only to point at a checkout that is not on sys.path.",
     ),
     Flag(
         "FLA_TILELANG",
@@ -1284,6 +1274,26 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
         "read only to LOG which devices a process sees when it joins a communicator (runtimes/vllm/nccl_channels); "
         "device visibility is per process by construction and selects no kernel"
     ),
+    # Read only inside ops/gdn/shared/vendored_fla_bwd, FLA 0.5.2's own switches, unchanged by vendoring. That tree
+    # is the trainer-only GDN backward; an engine never loads it, so trainer and engine cannot disagree through them.
+    "FLA_CACHE_MODE": (
+        "trainer-only GDN backward (vendored_fla_bwd): FLA's on-disk kernel-config cache; unset means 'disabled', "
+        "which consults no config file, and the backward kernels whose candidates differ in bits are pinned"
+    ),
+    "FLA_CONFIG_DIR": "trainer-only GDN backward (vendored_fla_bwd): FLA config-cache directory, read only when FLA_CACHE_MODE is set",
+    "FLA_GPU_NAME": "trainer-only GDN backward (vendored_fla_bwd): FLA config-cache GPU name, read only when FLA_CACHE_MODE is set",
+    "FLA_CACHE_RESULTS": (
+        "trainer-only GDN backward (vendored_fla_bwd): Triton's on-disk autotune-result cache for FLA's autotuners; "
+        "the pinned backward kernels have one candidate, so it selects nothing for them"
+    ),
+    "FLA_DISABLE_TENSOR_CACHE": "trainer-only GDN backward (vendored_fla_bwd): memoizes chunk-index tensors by identity; selects no kernel",
+    "FLA_TENSOR_CACHE_SIZE": "trainer-only GDN backward (vendored_fla_bwd): size of that index-tensor memo; selects no kernel",
+    "CUDA_HOME": "vendored_fla_bwd's has_usable_nvcc TileLang probe, which nothing calls (backend dispatch is the identity)",
+    "CUDA_PATH": "vendored_fla_bwd's has_usable_nvcc TileLang probe, which nothing calls (backend dispatch is the identity)",
+    "TRITON_F32_DEFAULT": (
+        "WRITTEN, not read, by vendored_fla_bwd/utils/_device.py, and only on pre-Ampere NVIDIA GPUs (no TF32), "
+        "which IsoExec does not run on"
+    ),
     "ISOEXEC_MM_CUBLASLT_CACHE": "a filesystem cache location",
     "ISOEXEC_MM_CUBLASLT_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_ROPE_SM90_MAX_POSITIONS": "rope_sm90 table capacity; a row's bits do not depend on it",
@@ -1314,7 +1324,6 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_AUTOFUSE": "the deleted kill switch (M6.5)",
     "ISOEXEC_AUTOFUSE_DECOMP": "the deleted kill switch (M6.5)",
     "ISOEXEC_AUTOFUSE_FAST_CFG": "the deleted kill switch (M6.5)",
-    "ISOEXEC_FLA_SOURCE": "a filesystem checkout location",
     "SKYRL_TE_CUDA_RUNTIME_LIB": "a filesystem library location",
     "VLLM_ENABLE_V1_MULTIPROCESSING": "vLLM's process model; selects no kernel",
 }

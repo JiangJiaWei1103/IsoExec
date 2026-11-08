@@ -30,9 +30,9 @@ in every production launcher) re-registers `aten::bmm` against our vendored bmm 
 post-registration, which is what actually owns the bmm dispatch. The module-attribute rebind here
 covers everything that resolves `bi.<name>` at call time, and is honest about covering no more.
 
-Bitwise-neutral by construction and by measurement: `tests/mm_vendor_biteq_gpu.py` proves the two
-callables agree on every real per-rank shape of both models, 1160 comparisons, zero differing bit
-patterns. Swapping one for the other cannot move a recorded gate.
+Bitwise-neutral by construction: after the rebind the engine and the trainer resolve the same vendored
+callables (`tests/mm_tiles_plumbing_gpu.py` checks the engine entry point and the trainer entry point
+give the same bits).
 """
 
 from __future__ import annotations
@@ -161,8 +161,7 @@ def install_vendored_mm() -> bool:
             f"(matmul_persistent, {', '.join(_REBIND_WRAPPERS)}). Copied "
             f"byte-for-byte from {prov['project']} {prov['version']} ({prov['commit']}), "
             f"{len(prov['symbols'])} symbols / {prov['vendored_lines']} of "
-            f"{prov['upstream_total_lines']} upstream lines, gated bitwise on the real per-rank "
-            f"shapes of both models (ops/mm/tests/mm_vendor_biteq_gpu.py). `mm` is OURS: an "
+            f"{prov['upstream_total_lines']} upstream lines. `mm` is OURS: an "
             f"upstream patch release can no longer change this rounding schedule under the "
             f"contract. NOTE this rebind does not retake aten::bmm or torch.bmm, which vLLM "
             f"captures by value -- ISOEXEC_MM_FWD_ONLY_BMM=1 does that.",

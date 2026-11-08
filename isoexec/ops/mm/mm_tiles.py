@@ -32,9 +32,8 @@ def _stock():
     """The untiled kernel every unlisted shape falls through to, and the certification reference.
 
     Before vendoring this was ``vllm...batch_invariant.matmul_persistent``; it is now our copy of
-    exactly that function, so the fallthrough is bit-for-bit what it always was (proven shape by
-    shape in ``tests/mm_vendor_biteq_gpu.py``) and no longer moves when upstream ships a patch
-    release. ``_isoexec_stock_matmul_persistent`` keeps its established meaning: whatever
+    exactly that function, so the fallthrough is bit-for-bit what it was when vendored and no
+    longer moves when upstream ships a patch release. ``_isoexec_stock_matmul_persistent`` keeps its established meaning: whatever
     ``matmul_persistent`` was before anything wrapped it.
     """
     return getattr(V, "_isoexec_stock_matmul_persistent", V.matmul_persistent)

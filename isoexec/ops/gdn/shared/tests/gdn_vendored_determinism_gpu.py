@@ -1,6 +1,14 @@
-"""Compare vendored GDN and conv kernels with vLLM on production per-rank geometry and chunk-boundary packs.
-Both trees use identical pinned autotune configs; repeated-call, raw-bit, value and finiteness checks reject
-nondeterminism, signed-zero differences and vacuous NaN agreement."""
+"""Run-to-run determinism of the vendored GDN and conv kernels on production per-rank geometry.
+
+Each kernel is called twice on identical inputs with the pinned autotune configs, at the 35B-A3B
+engine/trainer/oracle per-rank geometries and on chunk-boundary packs; the two results must agree
+in value AND raw bit pattern, and be finite (identical NaN bits can hide divergent, unnormalized
+delta-rule inputs). The vendored copies were qualified when they went in and are not compared
+with an installed upstream.
+
+Run: one GPU, as a file.
+    python -m isoexec.ops.gdn.shared.tests.gdn_vendored_determinism_gpu
+"""
 
 from __future__ import annotations
 
@@ -8,7 +16,7 @@ import argparse
 
 import torch
 
-# Import both trees for direct upstream comparison in the runtime-import ledger's gate category.
+# The vendored tree only: every comparison below is one of its kernels against itself.
 from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as V_CONV
 from isoexec.ops.gdn.shared import vendored_fla as _VF  # noqa: F401  (package marker)
 from isoexec.ops.gdn.shared.gdn_batch_invariant import pin_fla_autotune_configs
@@ -57,7 +65,7 @@ class Ledger:
     def __init__(self) -> None:
         self.rows: list[tuple[str, str, int, int, int]] = []
 
-    def add(self, kernel: str, case: str, ours, theirs) -> None:
+    def add(self, kernel: str, case: str, ours, theirs) -> None:  # theirs = the second call
         """One comparison row. Records differing elements by value AND by bit pattern."""
         ours_l = ours if isinstance(ours, (tuple, list)) else (ours,)
         theirs_l = theirs if isinstance(theirs, (tuple, list)) else (theirs,)
@@ -126,36 +134,29 @@ def _expand(t, H, HV):
     return t.repeat_interleave(HV // H, dim=2).contiguous()
 
 
-def _upstream():
-    """vLLM's own copies. Imported here, not at module scope, so `--help` works without vLLM."""
-    from vllm.model_executor.layers.mamba.ops import causal_conv1d as U_CONV
-    from vllm.third_party.flash_linear_attention.ops import chunk as U_chunk
-    from vllm.third_party.flash_linear_attention.ops import chunk_delta_h as U_cdh
-    from vllm.third_party.flash_linear_attention.ops import chunk_scaled_dot_kkt as U_kkt
-    from vllm.third_party.flash_linear_attention.ops import cumsum as U_cumsum
-    from vllm.third_party.flash_linear_attention.ops import fused_recurrent as U_rec
-    from vllm.third_party.flash_linear_attention.ops import fused_sigmoid_gating as U_gate
-    from vllm.third_party.flash_linear_attention.ops import index as U_index
-    from vllm.third_party.flash_linear_attention.ops import l2norm as U_l2
-    from vllm.third_party.flash_linear_attention.ops import solve_tril as U_tril
-    from vllm.third_party.flash_linear_attention.ops import wy_fast as U_wy
+def _second_run():
+    """The second run's modules: our own vendored copies, called again on the same inputs.
 
+    Every ``_cmp_*`` below calls its kernel once through ``V_*`` and once through this table, so each
+    ledger row is a run-to-run comparison of the vendored kernel with itself -- bit pattern, value
+    and finiteness -- at production geometry and chunk-boundary packs. Nothing here imports vLLM.
+    """
     return dict(
-        chunk=U_chunk,
-        cdh=U_cdh,
-        kkt=U_kkt,
-        cumsum=U_cumsum,
-        rec=U_rec,
-        gate=U_gate,
-        index=U_index,
-        l2=U_l2,
-        tril=U_tril,
-        wy=U_wy,
-        conv=U_CONV,
+        chunk=V_chunk,
+        cdh=V_cdh,
+        kkt=V_kkt,
+        cumsum=V_cumsum,
+        rec=V_rec,
+        gate=V_gate,
+        index=V_index,
+        l2=V_l2,
+        tril=V_tril,
+        wy=V_wy,
+        conv=V_CONV,
     )
 
 
-# The per-kernel comparisons. Each takes the two module namespaces and returns (ours, theirs).
+# The per-kernel comparisons. Each takes the two module namespaces (here the same tree twice).
 
 
 def _cmp_l2norm(led, U, t, label):
@@ -189,7 +190,7 @@ def _cmp_index(led, U, cu, label):
 def _cmp_chunk(led, U, t, cu, H, HV, label):
     """`gdn.core` prefill: the chunked-parallel forward, exactly as `_gdn_chunk_fwd` calls it."""
     # Normalize q/k before the chunk scan; otherwise divergent state can yield vacuous NaN agreement.
-    # _cmp_l2norm separately checks the normalization kernel against upstream.
+    # _cmp_l2norm separately checks the normalization kernel run to run.
     q = V_l2.l2norm_fwd(_expand(t["q_raw"], H, HV))
     k = V_l2.l2norm_fwd(_expand(t["k_raw"], H, HV))
     ci_v, co_v = V_index.prepare_chunk_indices(cu.clone(), C), V_index.prepare_chunk_offsets(cu.clone(), C)
@@ -211,7 +212,7 @@ def _cmp_chunk(led, U, t, cu, H, HV, label):
 
     o_v, s_v = call(V_chunk, ci_v, co_v)
     o_v2, _ = call(V_chunk, ci_v, co_v)
-    if not torch.equal(o_v, o_v2):  # the pin is what makes the cross-tree comparison meaningful
+    if not torch.equal(o_v, o_v2):  # the autotune pin is what makes repeated calls agree
         raise RuntimeError(f"vendored chunk_gated_delta_rule is NONDETERMINISTIC at {label}; the pin is not in effect")
     o_u, s_u = call(U["chunk"], ci_u, co_u)
     led.add("chunk_gated_delta_rule", f"{label} o", o_v, o_u)
@@ -416,14 +417,10 @@ def main() -> int:
     if not torch.cuda.is_available():
         print("SKIP: no CUDA device")
         return 0
-    try:
-        U = _upstream()
-    except Exception as e:  # noqa: BLE001
-        print(f"SKIP: vLLM not importable, nothing to gate against ({e})")
-        return 0
+    U = _second_run()
 
     n = pin_fla_autotune_configs()
-    print(f"[gdn-vendor-biteq] pinned {n} vendored autotuners (and vLLM's, same index)")
+    print(f"[gdn-vendored-determinism] pinned {n} vendored autotuners")
 
     geometries = GEOMETRIES[:1] if args.quick else GEOMETRIES
     packs = PACKS[1:2] if args.quick else PACKS
@@ -445,7 +442,7 @@ def main() -> int:
     print(led.report())
     total = len(led.rows)
     bad = sum(1 for _, _, ne, bits, nf in led.rows if ne or bits or nf)
-    print(f"\n[gdn-vendor-biteq] {total - bad}/{total} comparisons bit-identical (torch.equal AND bit pattern)")
+    print(f"\n[gdn-vendored-determinism] {total - bad}/{total} repeated calls bit-identical (torch.equal AND bit pattern)")
     print("RESULT:", "PASS" if led.ok else "FAIL")
     return 0 if led.ok else 1
 

@@ -16,8 +16,8 @@ are thin:
   already wrapped in ``except BaseException: return [-1]``. No kernel constant depends on it.
 
 Keeping the substitution here rather than in the kernel bodies is deliberate: the recorded rewrite
-rules stay one-line import redirects, so a re-diff against a newer upstream shows what UPSTREAM
-changed and never what we changed.
+rules stay one-line import redirects, so diffing against a newer upstream when re-vendoring shows
+what UPSTREAM changed and never what we changed.
 """
 
 from __future__ import annotations

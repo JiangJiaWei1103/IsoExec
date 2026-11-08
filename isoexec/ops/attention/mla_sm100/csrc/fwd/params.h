@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Derived from DeepSeek FlashMLA (csrc/kernels/params.h), Copyright (c) 2025 DeepSeek, MIT License.
+// Derived from DeepSeek FlashMLA (https://github.com/deepseek-ai/FlashMLA at ba89a34, via mla_sm90; csrc/kernels/params.h), Copyright (c) 2025 DeepSeek, MIT License.
 // Modifications for IsoExec mla_sm100 (position-anchored runs of segments, full-precision nodes, tree combine).
 // Identical record and plan layout to mla_sm90: the plan and the tree are the numerical program, not the schedule.
 #pragma once

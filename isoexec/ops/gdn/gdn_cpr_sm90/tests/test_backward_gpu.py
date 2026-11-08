@@ -47,14 +47,11 @@ def test_backward_matches_float64_reference(lanes, hk, hv, save_states):
 
 @pytest.mark.parametrize("save_states", [True, False])
 def test_backward_agrees_with_fla_chunk(save_states):
-    """Agreement with upstream FLA's own forward+backward gradients (a different rounding of the same
-    function), within the backward tolerance: max |ours - FLA| <= 5e-2 max |FLA|."""
-    try:
-        from isoexec.ops.gdn.shared.gdn_fla_backward import get_fla_chunk_backward
+    """Agreement with FLA's own forward+backward gradients (the vendored FLA 0.5.2 chunk path; a different
+    rounding of the same function), within the backward tolerance: max |ours - FLA| <= 5e-2 max |FLA|."""
+    from isoexec.ops.gdn.shared.gdn_fla_backward import get_fla_chunk_backward
 
-        chunk = get_fla_chunk_backward()
-    except Exception as exc:  # pragma: no cover - FLA checkout missing
-        pytest.skip(f"no FLA checkout: {exc}")
+    chunk = get_fla_chunk_backward()
     lanes, hv = [64, 33, 150], 4
     d = make(lanes, 2, hv, seed=32)
     leaves = [d[n].detach().clone().requires_grad_(True) for n in NAMES]
@@ -101,16 +98,13 @@ def test_trainer_saves_are_flas_intermediates(hk, hv):
     """What the trainer forward saves for the backward is, layout and meaning, what FLA's own forward
     computes (the normalized q/k and inverse norms, A, w, the chunk states h in FLA's chunk order,
     value-major, and v_new): each within bf16 rounding of FLA's (relative L2 <= 1e-2)."""
-    try:
-        import inspect
+    import inspect
 
-        from isoexec.ops.gdn.gdn_cpr_sm90.fla_backward import load
-        from isoexec.ops.gdn.shared.gdn_fla_backward import get_fla_chunk_backward
+    from isoexec.ops.gdn.gdn_cpr_sm90.fla_backward import load
+    from isoexec.ops.gdn.shared.gdn_fla_backward import get_fla_chunk_backward
 
-        F = load()
-        ns = inspect.unwrap(get_fla_chunk_backward()).__globals__
-    except Exception as exc:  # pragma: no cover - FLA checkout missing
-        pytest.skip(f"no FLA checkout: {exc}")
+    F = load()
+    ns = inspect.unwrap(get_fla_chunk_backward()).__globals__
     from isoexec.ops.gdn.gdn_cpr_sm90 import ops
 
     lanes = [130, 1, 64, 257]

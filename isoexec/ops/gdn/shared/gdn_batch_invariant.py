@@ -237,10 +237,11 @@ _FLA_BACKWARD_PINS: dict[str, dict[tuple[str, str], dict]] = {
 
 
 def pin_fla_backward_configs(import_module, arch: str | None = None) -> list[str]:
-    """Pin the measured FLA backward kernels of the live ``fla`` tree; return the pinned identities.
+    """Pin the measured FLA backward kernels of the vendored backward tree; return the pinned identities.
 
-    ``import_module(name)`` must resolve ``fla.ops.<name>`` in the tree the backward will run.
-    Raises if a measured pin no longer matches a candidate, so a FLA bump cannot silently drop it.
+    ``import_module(name)`` must resolve ``<tree>.ops.<name>`` in the tree the backward will run, which is
+    ``vendored_fla_bwd`` (``gdn_fla_backward._import_vendored``). Raises if a measured pin no longer
+    matches a candidate, so a re-vendor at a new FLA revision cannot silently drop it.
     """
     if arch is None:
         from isoexec.core.arch import live_device_arch
@@ -257,7 +258,7 @@ def pin_fla_backward_configs(import_module, arch: str | None = None) -> list[str
         at = _autotuner(import_module, module_name, kernel_name)
         if at is None:
             raise RuntimeError(f"[isoexec-gdn] measured backward pin {module_name}.{kernel_name} has no autotuner "
-                               "in the loaded fla; re-measure the pin for this FLA revision")
+                               "in the vendored FLA tree; re-measure the pin for this FLA revision")
         match = [c for c in at.configs
                  if all(getattr(c, k, c.kwargs.get(k)) == v for k, v in want.items())]
         if not match:

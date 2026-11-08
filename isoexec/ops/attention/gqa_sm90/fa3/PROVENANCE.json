@@ -2,7 +2,7 @@
   "_README": [
     "FlashAttention-3 (hopper/) at a pinned commit: the subset gqa_sm90 compiles, byte-identical to upstream except the rewrite rules below.",
     "The file list is the include closure of the translation units in gqa_sm90/_extension.py (SOURCES) under its build profile.",
-    "upstream_sha256 detects upstream changes; vendored_sha256 detects local edits. To update, copy the listed files from upstream at upstream.commit and apply rewrite_rules; tests/test_vendor_cpu.py checks both.",
+    "upstream_sha256 records the upstream files the copy was taken from, as citation; it is not compared with an installed or checked-out upstream. vendored_sha256 detects local edits (tests/test_vendor_cpu.py). To update, copy the listed files from upstream at upstream.commit, apply rewrite_rules, and requalify (gqa_sm90/tests/test_ops_gpu.py, test_seam_gpu.py).",
     "LICENSE and AUTHORS are the repository-root files, stored with a .txt suffix so the wheel carries them."
   ],
   "upstream": {
@@ -11,7 +11,7 @@
     "subdirectory": "hopper",
     "license": "BSD-3-Clause",
     "cutlass_submodule": "7127592069c2fe01b041e174ba4345ef9b279671",
-    "cutlass_note": "Built against isoexec.ops.build_cache.CUTLASS_REVISION (147f5673), which differs from FA3's submodule only in copyright years, one constexpr keyword position, an unused '(void) workspace;' and CUTLASS_PATCH 4->5; the kernel SASS is identical (tests/compare_pip_fa3_gpu.py).",
+    "cutlass_note": "Built against isoexec.ops.build_cache.CUTLASS_REVISION (147f5673), which differs from FA3's submodule only in copyright years, one constexpr keyword position, an unused '(void) workspace;' and CUTLASS_PATCH 4->5; the kernel SASS was identical when this was recorded (the comparison script that measured it has since been removed).",
     "captured": "2026-11-06"
   },
   "rewrite_rules": [

@@ -140,7 +140,6 @@ def register_plugin() -> None:
         patch_vllm_kernel_warmup,
         patch_vllm_sampler_logprobs_rowinv,
         patch_vllm_sampler_temperature,
-        patch_vllm_shm_dequeue,
     )
 
     patch_vllm_sampler_logprobs_rowinv()
@@ -150,8 +149,6 @@ def register_plugin() -> None:
     patch_vllm_sampler_temperature()
     # In every worker process, before any engine sleeps: see the patch for the vLLM 0.28 double unmap.
     patch_vllm_cumem_sleep()
-    # The engine core reads worker responses, whose logprob rows must not alias a reusable ring slot.
-    patch_vllm_shm_dequeue()
     # IsoExec models own their kernels: vLLM's SM100 CuTe-DSL router warmup has nothing to build.
     patch_vllm_kernel_warmup()
 

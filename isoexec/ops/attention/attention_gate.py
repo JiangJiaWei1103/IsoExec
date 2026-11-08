@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 #: Upstream provenance and recorded symbol digests.
 _VENDORED_FROM = {
+    "license": "BSD-3-Clause",
     "project": "megatron-core",
     "module": "megatron.core.transformer.attention",
     "version": "0.19.0+71e418ea7",

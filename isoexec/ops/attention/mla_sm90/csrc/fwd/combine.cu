@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Derived from DeepSeek FlashMLA (csrc/kernels/smxx/decode/combine/combine.cu), Copyright (c) 2025 DeepSeek, MIT License.
+// Derived from DeepSeek FlashMLA (https://github.com/deepseek-ai/FlashMLA at ba89a34; csrc/kernels/smxx/decode/combine/combine.cu), Copyright (c) 2025 DeepSeek, MIT License.
 //
 // Merge fp32 leaf states with the canonical adjacent-pair tree, carrying unpaired nodes unchanged.
 // A streaming binary counter merges equal-sized nodes, then folds the remaining stack from the top.

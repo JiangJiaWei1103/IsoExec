@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Derived from DeepSeek FlashMLA (csrc/api/dense_decode.cpp), Copyright (c) 2025 DeepSeek, MIT License.
+// Derived from DeepSeek FlashMLA (https://github.com/deepseek-ai/FlashMLA at ba89a34; csrc/api/dense_decode.cpp), Copyright (c) 2025 DeepSeek, MIT License.
 //
 // Torch bindings of the IsoExec mla_sm90 forward: plan kernel, leaf kernel, tree combine kernel.
 // Shapes and capacities are validated in fwd.py; this file checks what protects memory.

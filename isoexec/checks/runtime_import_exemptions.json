@@ -80,18 +80,6 @@
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Parity of the conv path against vLLM's causal_conv1d."
     },
     {
-      "path": "ops/gdn/shared/tests/gdn_vendor_biteq_gpu.py",
-      "prefix": "vllm.third_party.flash_linear_attention.ops",
-      "category": "gate",
-      "reason": "THE gate that licenses ops/gdn/shared/vendored_fla: every vendored FLA kernel compared against vLLM's own copy on the real 35B-A3B and tiny-oracle GDN geometries, by torch.equal AND by raw bit pattern. Binding upstream here is the point, and is more necessary after vendoring than before -- without it the copy is a fork nobody is checking (kernel-ownership.md \u00a72a, \u00a75.4)."
-    },
-    {
-      "path": "ops/gdn/shared/tests/gdn_vendor_biteq_gpu.py",
-      "prefix": "vllm.model_executor.layers.mamba.ops.causal_conv1d",
-      "category": "gate",
-      "reason": "Same gate, for ops/gdn/conv_sm90/vendored: causal_conv1d_fn (varlen prefill) and causal_conv1d_update (in-place decode window slide) against vLLM's copies, output and conv_state both."
-    },
-    {
       "path": "ops/mm/mm_fwd_scope.py",
       "prefix": "megatron.core.tensor_parallel",
       "category": "c",
@@ -114,84 +102,6 @@
       "prefix": "vllm.model_executor.determinism.batch_invariant",
       "category": "gate",
       "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Plumbing check for the tiled mm against the same reference."
-    },
-    {
-      "path": "ops/mm/tests/mm_vendor_biteq_gpu.py",
-      "prefix": "vllm",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Reads vllm.__version__ so the gate's own banner names the wheel it compared against."
-    },
-    {
-      "path": "ops/mm/tests/mm_vendor_biteq_gpu.py",
-      "prefix": "vllm.model_executor.determinism.batch_invariant",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. THE \u00a75.3 GATE: vendored mm vs vLLM's matmul_persistent / mm_ / addmm_ / bmm_batch_invariant on the real per-rank shapes of both models, 1160 comparisons by raw bit pattern, zero differing elements."
-    },
-    {
-      "path": "ops/mm/tests/mm_softmax_vendor_biteq_gpu.py",
-      "prefix": "vllm",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Here it is `softmax_batch_invariant`, the MoE router's fp32 softmax and the NINTH vendored symbol (perf2 R6, 2026-09-07): 160 comparisons over the real router shapes (tiny MoE 8 experts / k=2, 35B-A3B 128 / k=8) x five populations (normal, all-equal ties, wide exponent, signed zeros, -inf masks) x {CPU, CUDA}, compared as raw bit patterns rather than by torch.equal, which is blind to sign-of-zero."
-    },
-    {
-      "path": "ops/mm/tests/mm_softmax_vendor_biteq_gpu.py",
-      "prefix": "vllm.model_executor.determinism.batch_invariant",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Here it is `softmax_batch_invariant`, the MoE router's fp32 softmax and the NINTH vendored symbol (perf2 R6, 2026-09-07): 160 comparisons over the real router shapes (tiny MoE 8 experts / k=2, 35B-A3B 128 / k=8) x five populations (normal, all-equal ties, wide exponent, signed zeros, -inf masks) x {CPU, CUDA}, compared as raw bit patterns rather than by torch.equal, which is blind to sign-of-zero."
-    },
-    {
-      "path": "ops/mm/tests/test_mm_vendor_provenance_cpu.py",
-      "prefix": "vllm",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. THE SCHEDULED RE-DIFF (kernel-ownership.md \u00a74): re-extracts the eight vendored mm symbols from the installed wheel and fails when a digest moved, naming both commits. Reads vllm.__version__ for the failure message."
-    },
-    {
-      "path": "ops/mm/tests/test_mm_vendor_provenance_cpu.py",
-      "prefix": "vllm.utils.platform_utils.num_compute_units",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. NUM_SMS is a tl.constexpr and therefore part of the launch geometry the copy must reproduce exactly; this asserts our torch-only re-expression still equals vLLM's answer on the live device."
-    },
-    {
-      "path": "ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
-      "prefix": "megatron.core.transformer.moe.moe_utils",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Compares our router against mcore's topk_routing_with_score_function, the thing it must match."
-    },
-    {
-      "path": "ops/moe/moe_sm90/tests/moe_router_fused_o2_gpu.py",
-      "prefix": "vllm.model_executor.determinism.batch_invariant",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Router O2 kernel gated under batch-invariant mode."
-    },
-    {
-      "path": "ops/attention/rope_sm90/tests/test_rope_vendor_provenance_cpu.py",
-      "prefix": "megatron.core.models.common.embeddings.rope_utils",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. The scheduled RE-DIFF for ops/attention/rope_sm90/rope_reference.py (kernel-ownership.md \u00a74): re-slices _rotate_half and _apply_rotary_pos_emb_bshd out of the installed megatron-core and fails when they no longer match the recorded digests."
-    },
-    {
-      "path": "ops/attention/tests/test_attention_gate_provenance_cpu.py",
-      "prefix": "megatron.core.transformer.attention",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. The scheduled RE-DIFF for ops/attention/attention_gate.py: re-slices Attention._apply_output_gate out of the installed megatron-core and fails when it moves."
-    },
-    {
-      "path": "ops/attention/tests/test_attention_gate_provenance_cpu.py",
-      "prefix": "megatron.core.jit",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Pins the ONE substitution the gate vendoring makes: megatron resolves `jit_fuser` here, and the vendored copy asserts both the upstream statement's text and that mcore's resolved object IS torch.compile. The decorator is part of the rounding schedule -- an undecorated copy differs from it by one ulp of sigmoid."
-    },
-    {
-      "path": "ops/attention/rope_sm90/tests/rope_vendor_biteq_gpu.py",
-      "prefix": "megatron.core.models.common.embeddings.rope_utils",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Rebuilds the PRE-SWAP binding (host.rope_megatron) around mcore's _apply_rotary_pos_emb_bshd and compares it with ops/attention/rope_sm90/rope_reference.rope_apply_eager on both models' real per-rank geometry, by torch.equal AND raw bit pattern."
-    },
-    {
-      "path": "ops/attention/tests/attention_gate_biteq_gpu.py",
-      "prefix": "megatron.core.transformer.attention",
-      "category": "gate",
-      "reason": "Gate test: imports the upstream kernel in order to prove ours equals it bitwise. This is the vendoring discipline, not a violation of it -- after the kernel is vendored this import is the only thing keeping the copy honest, so it stays. Rebuilds the PRE-SWAP binding (host.attention_gate_megatron) around mcore's Attention._apply_output_gate and compares it with ops/attention/attention_gate.attention_gate_sigmoid. Also measures the UNDECORATED transcription against mcore, which is the evidence that the @jit_fuser/torch.compile decoration is part of the schedule."
     },
     {
       "path": "ops/attention/tests/test_varlen_backend_contract_cpu.py",

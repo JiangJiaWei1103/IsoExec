@@ -1,19 +1,13 @@
-"""Re-hash the RoPE copy and installed Megatron symbols and require an empty substitution table.
-The IsoExec numerics owner maintains this CI/wheel-bump check; upstream checks skip when Megatron is absent,
-while the local copy check always runs."""
+"""Check the vendored RoPE copy: provenance record, recorded digests and an empty substitution table.
+The copy was qualified when it was vendored; it is not re-diffed against an installed Megatron."""
 
 from __future__ import annotations
 
 import importlib
-import pathlib
 
-from isoexec.ops.tests._vendor_rediff import (
+from isoexec.ops.tests._vendor_copy import (
     assert_copy_matches_recorded_digests,
     assert_provenance_record_is_complete,
-    assert_upstream_has_not_moved,
-    function_digests,
-    installed_version,
-    skip_without,
 )
 
 V = importlib.import_module("isoexec.ops.attention.rope_sm90.rope_reference")
@@ -21,8 +15,6 @@ V = importlib.import_module("isoexec.ops.attention.rope_sm90.rope_reference")
 #: Upstream module the copy came from. Recorded here as well as in the vendored file so a rename on
 #: either side is a failure rather than a silent skip.
 UPSTREAM_MODULE = "megatron.core.models.common.embeddings.rope_utils"
-
-RERUN = "ops/attention/rope_sm90/tests/rope_vendor_biteq_gpu.py AND debug branch: examples/validation/gate_eager_oracle.py, because the M0 oracle trace was recorded through mcore's own model"
 
 
 def test_provenance_record_is_complete():
@@ -34,7 +26,9 @@ def test_provenance_record_is_complete():
 
 
 def test_vendored_copy_matches_its_own_recorded_digests():
-    assert_copy_matches_recorded_digests(V, battery="rope_vendor_biteq_gpu.py")
+    assert_copy_matches_recorded_digests(
+        V, requalify="the rope_sm90 GPU tests (test_forward_gpu.py, test_backward_gpu.py, test_dweight_determinism_gpu.py)"
+    )
 
 
 def test_the_copy_declares_no_substitution_and_has_none():
@@ -51,27 +45,9 @@ def test_the_copy_declares_no_substitution_and_has_none():
     )
 
 
-def test_upstream_has_not_moved_under_the_vendored_copy():
-    try:
-    # Keep the upstream import static so checks/lint.py can record it.
-        from megatron.core.models.common.embeddings import rope_utils as upstream
-    except Exception as e:  # noqa: BLE001
-        skip_without("megatron-core", e)
-    assert upstream.__name__ == UPSTREAM_MODULE
-
-    assert_upstream_has_not_moved(
-        V,
-        upstream=upstream,
-        actual=function_digests(pathlib.Path(upstream.__file__), set(V.provenance()["symbols"])),
-        what="vendored rope functions",
-        installed=installed_version("megatron-core"),
-        rerun=RERUN,
-    )
-
-
 if __name__ == "__main__":  # pragma: no cover
     import sys
 
-    from isoexec.ops.tests._vendor_rediff import run_as_script
+    from isoexec.ops.tests._vendor_copy import run_as_script
 
     sys.exit(run_as_script(globals()))

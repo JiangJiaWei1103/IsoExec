@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Packed convolution launch metadata from vLLM g6f573f486 (explicit CPU allocation)."""
+"""Packed convolution launch metadata from vLLM g6f573f486 (explicit CPU allocation).
+
+Source: ``compute_causal_conv1d_metadata`` in vllm/v1/attention/backends/utils.py at commit 6f573f486
+(https://github.com/vllm-project/vllm/blob/6f573f486/vllm/v1/attention/backends/utils.py), Apache-2.0;
+see NOTICE. ``conv_metadata.json`` records its hash and substitutions."""
 import numpy as np
 import torch
 

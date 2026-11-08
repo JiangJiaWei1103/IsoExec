@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Derived from DeepSeek FlashMLA (csrc/kernels/sm90/decode/dense/splitkv_mla.cuh, HEAD ba89a34),
+// Derived from DeepSeek FlashMLA (https://github.com/deepseek-ai/FlashMLA; csrc/kernels/sm90/decode/dense/splitkv_mla.cuh, HEAD ba89a34),
 // Copyright (c) 2025 DeepSeek, MIT License.
 //
 // FlashMLA tile arithmetic over position-anchored segment runs, folded with canonical tree merges.

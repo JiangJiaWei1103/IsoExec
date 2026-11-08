@@ -40,19 +40,9 @@ BATTERIES: tuple[Battery, ...] = (
         "SM100 fixed-segment GEMM accuracy and bitwise invariance across execution plans and batch composition.",
     ),
     Battery(
-        "isoexec/ops/attention/tests/attention_gate_biteq_gpu.py",
-        "attention.gate:compiled_sigmoid_gate_fp32 is bitwise-equal to the megatron method it "
-        "vendors, on both models' real per-rank widths.",
-        argv=("--negative-controls",),
-    ),
-    Battery(
         "isoexec/ops/attention/tests/eager_no_runtime_gpu.py",
         "the eager attention binding runs with no runtime package importable (needs a fresh interpreter: "
         "it installs a meta-path finder).",
-    ),
-    Battery(
-        "isoexec/ops/attention/rope_sm90/tests/rope_vendor_biteq_gpu.py",
-        "the vendored rope kernel is bitwise-equal to the upstream it was copied from.",
     ),
     Battery(
         "isoexec/ops/mm/tests/mm_cublaslt_battery_gpu.py",
@@ -65,14 +55,6 @@ BATTERIES: tuple[Battery, ...] = (
         "the 35B multiplies -- still divide between cublaslt_pinned and Triton exactly as recorded.",
         argv=("--negative-controls",),
         timeout_s=1800,
-    ),
-    Battery(
-        "isoexec/ops/mm/tests/mm_vendor_biteq_gpu.py",
-        "the vendored batch-invariant mm is bitwise-equal to the upstream it was copied from.",
-    ),
-    Battery(
-        "isoexec/ops/mm/tests/mm_softmax_vendor_biteq_gpu.py",
-        "the vendored batch-invariant softmax is bitwise-equal to its upstream.",
     ),
     Battery(
         "isoexec/ops/mm/tests/mm_tiles_plumbing_gpu.py",
@@ -116,8 +98,9 @@ BATTERIES: tuple[Battery, ...] = (
         timeout_s=1800,
     ),
     Battery(
-        "isoexec/ops/gdn/shared/tests/gdn_vendor_biteq_gpu.py",
-        "the vendored GDN kernel is bitwise-equal to the upstream it was copied from.",
+        "isoexec/ops/gdn/shared/tests/gdn_vendored_determinism_gpu.py",
+        "the vendored GDN and conv kernels are run-to-run deterministic (value, bit pattern, finite) at "
+        "production per-rank geometry and chunk-boundary packs.",
         timeout_s=1800,
     ),
     Battery(

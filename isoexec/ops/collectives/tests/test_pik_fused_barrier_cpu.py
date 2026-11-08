@@ -234,14 +234,33 @@ def _fp_ops(ptx: str) -> list[str]:
     return ops
 
 
+def _is_exact_widening(op: str) -> bool:
+    """``cvt.f32.bf16`` / ``cvt.f32.f16``: every input value is representable, so where the
+    compiler schedules it cannot change a bit."""
+    parts = op.split(".")
+    return parts[0] == "cvt" and len(parts) == 3 and parts[1] == "f32" and parts[2] in ("bf16", "f16")
+
+
 @pytest.mark.parametrize("c,push,in_bf16,out_bf16", list(_variants()))
 def test_ptx_arithmetic_is_identical_to_the_unfused_kernel(c, push, in_bf16, out_bf16):
-    """Same sm_90 float instruction sequence: values, association and rounding all unchanged."""
+    """Same sm_90 arithmetic: the rounding instructions (adds, multiplies, narrowing converts) in
+    the same order, and the same exact widening converts.
+
+    Note (Alexander): compared up to the placement of exact widening converts, not as one ordered
+    list. The fused kernel only has to produce the unfused kernel's bits, and the compiler may
+    schedule an exact bf16->f32 convert anywhere (Triton 3.8 hoists them).
+    """
     pytest.importorskip("triton.backends.compiler")
     ref = _fp_ops(_compile(c, push, in_bf16, out_bf16, fused=False))
     got = _fp_ops(_compile(c, push, in_bf16, out_bf16, fused=True))
-    assert ref == got, f"c={c} push={push} bf16={in_bf16}/{out_bf16}\nref={ref}\ngot={got}"
-    assert ref, "the reduction emitted no float instructions at all -- the compare is vacuous"
+    tag = f"c={c} push={push} bf16={in_bf16}/{out_bf16}"
+    rounding_ref = [op for op in ref if not _is_exact_widening(op)]
+    rounding_got = [op for op in got if not _is_exact_widening(op)]
+    assert rounding_ref == rounding_got, f"{tag}\nref={rounding_ref}\ngot={rounding_got}"
+    widen_ref = sorted(op for op in ref if _is_exact_widening(op))
+    widen_got = sorted(op for op in got if _is_exact_widening(op))
+    assert widen_ref == widen_got, f"{tag}: widening converts differ\nref={widen_ref}\ngot={widen_got}"
+    assert rounding_ref, "the reduction emitted no rounding instructions at all -- the compare is vacuous"
 
 
 @pytest.mark.parametrize("c,push", [(w, p) for w in WORLDS for p in (False, True)])

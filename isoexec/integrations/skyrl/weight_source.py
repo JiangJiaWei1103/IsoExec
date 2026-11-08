@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import cached_property
 from typing import Any
 
 import torch
@@ -17,7 +18,7 @@ from isoexec.nn import LMHead
 class IsoExecWeightSource(WeightSource):
     """A repeatable stream of full tensors from the current registered Parameters.
 
-    Metadata and iteration use the same logical names, order, dtypes and shapes.
+    ``metadata`` and ``iter_full()`` (vLLM 0.33's WeightSource contract) use the same logical names, order, dtypes and shapes.
     Tied parameters are emitted once. Every model-parallel rank must iterate in
     the same order. Each EP-held expert role is streamed as every global expert, in order.
     The caller must finish optimizer writes before transfer begins.
@@ -84,13 +85,18 @@ class IsoExecWeightSource(WeightSource):
         torch.distributed.all_gather_object(stages, local, group=self._pp_group)
         return stages
 
+    @cached_property
     def metadata(self) -> list[ParamMeta]:
-        """Describe the complete stream without copying parameter data."""
+        """Describe the complete stream without copying parameter data.
+
+        vLLM 0.33 requires a cached property: engines read it every round, and the stream's names,
+        dtypes and shapes are fixed for the model's life. With PP > 1 the first read is a collective
+        over the PP group, as before."""
         stages = self._stage_metadata(self._local_entries())
         stage_schedule(stages)  # a name advertised by two stages refuses
         return [ParamMeta(name, dtype, shape) for stage in stages for name, dtype, shape in stage]
 
-    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         """Gather TP shards and EP-held experts, and broadcast each stage's weights from that stage, in metadata
         order on every rank."""
         entries = self._local_entries()

@@ -67,7 +67,7 @@ _INSTALLED: dict[str, Any] = {}
 
 
 def apply_trainer_env(model_path: str | None) -> dict[str, str]:
-    """``setdefault`` the production flag set (import-time readers such as the fla shim and
+    """``setdefault`` the production flag set (import-time readers such as
     the kernels consult it) and the model path the mm census derives shapes from."""
     applied = {}
     for k, v in TRAINER_ENV.items():

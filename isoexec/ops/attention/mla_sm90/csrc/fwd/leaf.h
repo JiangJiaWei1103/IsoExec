@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Derived from DeepSeek FlashMLA (csrc/kernels/sm90/decode/dense/splitkv_mla.h), Copyright (c) 2025 DeepSeek, MIT License.
+// Derived from DeepSeek FlashMLA (https://github.com/deepseek-ai/FlashMLA at ba89a34; csrc/kernels/sm90/decode/dense/splitkv_mla.h), Copyright (c) 2025 DeepSeek, MIT License.
 #pragma once
 
 #include <cstdint>

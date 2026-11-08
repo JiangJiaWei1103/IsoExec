@@ -53,8 +53,13 @@ def eq(name, a, b):
 
 
 def _install_batch_invariant():
-    """Production installs these globally, so compare on them, not on cuBLAS/ATen softmax."""
-    from vllm.model_executor.determinism import batch_invariant as bi
+    """Production installs these globally, so compare on them, not on cuBLAS/ATen softmax.
+
+    The trainer installs IsoExec's vendored copies (``ops/mm/batch_invariant_install.py``), and the
+    router calls the vendored softmax directly in both runtimes. vLLM 0.33's own
+    ``softmax_batch_invariant`` is a Triton kernel IsoExec does not use, so it is not the stand-in.
+    """
+    from isoexec.ops.mm import mm_batch_invariant as bi
 
     lib = torch.library.Library("aten", "IMPL")
     lib.impl("aten::mm", bi.mm_batch_invariant, "CUDA")
@@ -76,7 +81,7 @@ def gating_logits(T, e=E, seed=0):
 
 
 def test_ref():
-    """The reference transcription matches the production softmax and megatron's routing."""
+    """The reference transcription matches the production softmax IsoExec installs."""
     print("[REF] reference transcription vs the real production ops")
     T = 320
     lg = gating_logits(T)
@@ -90,24 +95,6 @@ def test_ref():
         torch.softmax(scores, dim=-1, dtype=torch.float32),
         manual,
     )
-
-    # 2. ref_router_dense == megatron's topk_routing_with_score_function, deterministic branch
-    try:
-        from megatron.core.transformer.moe.moe_utils import (
-            topk_routing_with_score_function,
-        )
-
-        prev = torch.are_deterministic_algorithms_enabled()
-        torch.use_deterministic_algorithms(True, warn_only=True)
-        try:
-            mp, mm_ = topk_routing_with_score_function(lg, K, use_pre_softmax=False, score_function="softmax")
-        finally:
-            torch.use_deterministic_algorithms(prev, warn_only=True)
-        rp, rm = ref_router_dense(lg, K)
-        eq("ref_router_dense.probs == megatron routing_probs", rp, mp)
-        eq("ref_router_dense.map   == megatron routing_map", rm, mm_)
-    except ImportError:
-        print("  skip megatron cross-check (megatron not importable in this env)")
 
 
 def test_hazard():

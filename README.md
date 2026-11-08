@@ -84,7 +84,8 @@ IsoExec builds on the work of these projects:
   backward imports, vendored beside it.
 - [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) (Songlin Yang, Yu
   Zhang and contributors) and [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) (Tri Dao):
-  the GDN kernels, vendored by way of vLLM.
+  the GDN kernels. The forward and convolution kernels are vendored by way of vLLM; the trainer's GDN
+  backward is vendored directly from flash-linear-attention 0.5.2 (`isoexec/ops/gdn/shared/vendored_fla_bwd`).
 - [vLLM](https://github.com/vllm-project/vllm): the inference runtime, and the source of the vendored
   GDN, convolution and batch-invariant GEMM kernels.
 - [Megatron-LM](https://github.com/NVIDIA/Megatron-LM) (NVIDIA): the training runtime, and the source

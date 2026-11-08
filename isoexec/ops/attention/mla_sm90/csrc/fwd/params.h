@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Derived from DeepSeek FlashMLA (csrc/kernels/params.h), Copyright (c) 2025 DeepSeek, MIT License.
+// Derived from DeepSeek FlashMLA (https://github.com/deepseek-ai/FlashMLA at ba89a34; csrc/kernels/params.h), Copyright (c) 2025 DeepSeek, MIT License.
 // Modifications for IsoExec mla_sm90 (position-anchored runs of segments, full-precision nodes, tree combine).
 #pragma once
 

@@ -3,12 +3,12 @@
 The backward (integration.py) runs FLA's chunked GDN backward kernels on this family's saved forward
 intermediates. FLA does not export the pieces it needs -- the backward's stages, and the two Triton kernels
 launched without their wrappers' per-value-head group sums (``csrc/backward.cu`` does those) -- so they are
-taken from the namespaces of the FLA functions that use them. That couples this module to one FLA revision:
-the certified one named in the repository README ('Framework use'), loaded through the shared GDN loader
-(the owner of the ``fla`` import, which swaps the trainer's shim out of ``sys.modules`` around it).
-:func:`load` checks every name and every kernel parameter this module relies on and names what moved.
+taken from the namespaces of the FLA functions that use them. The source is IsoExec's vendored copy of
+flash-linear-attention 0.5.2 (``ops/gdn/shared/vendored_fla_bwd``), loaded and pinned by the shared GDN
+loader; no ``fla`` package is imported. :func:`load` checks every name and every kernel parameter this
+module relies on and names what moved, so a re-vendor that drops one fails here, not inside a launch.
 
-Loading is lazy on purpose: importing FLA is slow, needs the checkout, and only a backward needs it (an
+Loading is lazy on purpose: it compiles and pins Triton kernels, and only a backward needs it (an
 engine never does).
 """
 
@@ -26,7 +26,7 @@ import torch
 
 from isoexec.ops.gdn.shared.gdn_fla_backward import get_fla_chunk_backward
 
-#: Stages of ``chunk_gated_delta_rule_bwd`` and helpers, read from ``fla.ops.gated_delta_rule.chunk``.
+#: Stages of ``chunk_gated_delta_rule_bwd`` and helpers, read from the vendored ``ops/gated_delta_rule/chunk.py``.
 _CHUNK_NAMES = ("fused_beta_sigmoid", "fused_beta_sigmoid_bwd", "prepare_chunk_indices", "gdn_gate_chunk_cumsum",
                 "gdn_gate_bwd", "chunk_local_cumsum", "recompute_w_u_fwd", "chunk_gated_delta_rule_fwd_h",
                 "chunk_bwd_dv_local", "chunk_gated_delta_rule_bwd_dhu", "chunk_bwd_dqkwg", "prepare_wy_repr_bwd",
@@ -54,7 +54,7 @@ _STAGE_KWARGS = {
 
 
 class FlaMoved(RuntimeError):
-    """The FLA checkout does not provide what this backward was written against."""
+    """The vendored FLA tree does not provide what this backward was written against."""
 
 
 @dataclass(frozen=True)
@@ -143,11 +143,11 @@ def _params(fn) -> set:
 
 @lru_cache(None)
 def load() -> SimpleNamespace:
-    """FLA's backward building blocks, loaded and checked once."""
+    """FLA's backward building blocks from the vendored tree, loaded and checked once."""
     chunk_ns = inspect.unwrap(get_fla_chunk_backward()).__globals__
     missing = [name for name in _CHUNK_NAMES if name not in chunk_ns]
     ns = SimpleNamespace(**{name: chunk_ns[name] for name in _CHUNK_NAMES if name in chunk_ns})
-    problems = [f"fla.ops.gated_delta_rule.chunk has no {name!r}" for name in missing]
+    problems = [f"vendored_fla_bwd.ops.gated_delta_rule.chunk has no {name!r}" for name in missing]
     for (owner, kernel), passed in _KERNELS.items():
         if owner not in chunk_ns:
             continue
@@ -176,8 +176,8 @@ def load() -> SimpleNamespace:
             problems.append(str(error))
     if problems:
         raise FlaMoved(
-            "gdn_cpr_sm90's trainer backward was written against the flash-linear-attention revision the "
-            "repository README names ('Framework use'); the checkout found differs:\n  - " + "\n  - ".join(problems))
+            "gdn_cpr_sm90's trainer backward was written against flash-linear-attention 0.5.2 as vendored in "
+            "ops/gdn/shared/vendored_fla_bwd; the loaded tree differs:\n  - " + "\n  - ".join(problems))
     return ns
 
 

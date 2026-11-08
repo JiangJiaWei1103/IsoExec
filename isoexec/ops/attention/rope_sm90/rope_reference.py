@@ -5,7 +5,7 @@
 """Megatron rotate-half RoPE vendored as the eager rope.apply reference.
 The recipe rounds fp32 cos/sin to the operand dtype and uses three bf16 multiply/add rounds;
 the fp32 single-round recipe is numerically distinct.
-Symbol provenance below is re-diffed by test_rope_vendor_provenance_cpu.py on each CI run and wheel bump."""
+Symbol provenance below is citation; test_rope_vendor_provenance_cpu.py checks this copy against its recorded digests."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from torch import Tensor
 
 #: Digests cover each vendored symbol's decorated source text on both sides.
 _VENDORED_FROM = {
+    "license": "BSD-3-Clause",
     "project": "megatron-core",
     "module": "megatron.core.models.common.embeddings.rope_utils",
     "version": "0.19.0+71e418ea7",
@@ -33,27 +34,6 @@ _VENDORED_FROM = {
     },
     # No substitutions are needed; provenance tests assert the empty table.
     "substitutions": [],
-    # Upstream builds reviewed against this copy and declined (ops/tests/_vendor_rediff.py).
-    "reviewed_upstreams": [
-        {
-            "version": "0.20.0+d476c21be",
-            "commit": "d476c21be",
-            "symbols": {
-                "_rotate_half": "de7b8b4e63615eb85f5334de600caf51c665f0ac17d98288bbfbb33c451015e8",
-                "_apply_rotary_pos_emb_bshd": "1f6ee667c5ab9ec294bbb9f3dbf01b23df7b2ee2d2679fbde66a2435a72c59c6",
-            },
-            "decision": "stay",
-            "reviewed_on": "2026-11-07",
-            "reason": (
-                "the build environments/default.toml's SkyRL lock installs. _rotate_half is unchanged; "
-                "_apply_rotary_pos_emb_bshd gains two keyword arguments that default off (inverse, "
-                "mla_output_remove_interleaving) and squeezes freqs only when freqs.dim() == t.dim() + 1. "
-                "rope_apply_eager passes t [T,1,H,D] and freqs [T,1,1,rot] (equal rank) with neither "
-                "keyword, so every call this copy serves runs the same arithmetic in both versions; "
-                "taking the text would only re-open the bitwise gate"
-            ),
-        },
-    ],
 }
 
 

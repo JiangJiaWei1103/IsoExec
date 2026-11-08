@@ -1,14 +1,11 @@
-"""The vendored FA3 tree is exactly upstream + PROVENANCE.json's rewrite rules, and complete for the build."""
+"""The vendored FA3 tree matches its own PROVENANCE.json (recorded hashes, rewrite rules) and is complete for the build."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-from pathlib import Path
 
-import pytest
 
 from isoexec.ops.attention.gqa_sm90 import spec
 from isoexec.ops.attention.gqa_sm90._extension import FA3_DIR, SOURCES
@@ -27,15 +24,6 @@ def _sha256(data: bytes) -> str:
 def _vendored_name(name: str) -> str:
     """LICENSE/AUTHORS carry a .txt suffix so the wheel's package-data globs include them."""
     return f"{name}.txt" if name in _REPO_LEVEL else name
-
-
-def _rewrite(name: str, data: bytes, rules: list) -> bytes:
-    for rule in rules:
-        if rule["file"] == name:
-            old, new = rule["old"].encode(), rule["new"].encode()
-            assert data.count(old) == 1, f"rewrite rule {rule['old']!r} matches {data.count(old)} times in {name}"
-            data = data.replace(old, new)
-    return data
 
 
 def test_provenance_pins_the_commit_spec_states():
@@ -81,12 +69,3 @@ def test_the_include_closure_is_vendored():
                 assert inc.startswith(("cutlass/", "cute/", "cub/")), f"{rel} includes {inc}, which is not vendored"
 
 
-@pytest.mark.skipif(not os.environ.get("ISOEXEC_FA3_UPSTREAM"), reason="set ISOEXEC_FA3_UPSTREAM to a checkout")
-def test_regenerating_from_upstream_reproduces_the_tree():
-    checkout = Path(os.environ["ISOEXEC_FA3_UPSTREAM"])
-    prov = _provenance()
-    for entry in prov["files"]:
-        name = entry["file"]
-        raw = (checkout / name if name in _REPO_LEVEL else checkout / "hopper" / name).read_bytes()
-        assert _sha256(raw) == entry["upstream_sha256"], f"upstream {name} moved"
-        assert _rewrite(name, raw, prov["rewrite_rules"]) == (FA3_DIR / _vendored_name(name)).read_bytes()

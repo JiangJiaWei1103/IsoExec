@@ -15,17 +15,23 @@ vLLM (https://github.com/vllm-project/vllm)
 License: Apache License 2.0 (the same text as this repository's LICENSE)
 Copyright contributors to the vLLM project
 Used in:
-  - isoexec/ops/gdn/shared/vendored_fla/ (vLLM's copy of flash-linear-attention kernels, commit 6f573f486)
-  - isoexec/ops/gdn/conv_sm90/vendored/causal_conv1d.py (commit 6f573f486)
-  - isoexec/ops/mm/mm_batch_invariant.py and isoexec/ops/mm/batch_invariant_reductions.py (commit 6f573f486)
-  - isoexec/ops/gdn/shared/conv_metadata.py (commit 6f573f486)
+  - isoexec/ops/gdn/shared/vendored_fla/ (vllm/model_executor/layers/fla/ops/, vLLM's copy of flash-linear-attention
+    kernels, commit 6f573f486; PROVENANCE.json records each file)
+  - isoexec/ops/gdn/conv_sm90/vendored/causal_conv1d.py (vllm/model_executor/layers/mamba/ops/causal_conv1d.py, commit 6f573f486)
+  - isoexec/ops/mm/mm_batch_invariant.py and isoexec/ops/mm/batch_invariant_reductions.py
+    (vllm/model_executor/layers/batch_invariant.py, commit 6f573f486)
+  - isoexec/ops/gdn/shared/conv_metadata.py (vllm/v1/attention/backends/utils.py, commit 6f573f486)
 
 ====================================================================================================
 flash-linear-attention (https://github.com/fla-org/flash-linear-attention)
 License: MIT License
 Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li (the 0.5.2 sources in vendored_fla_bwd/)
 Used in:
   - isoexec/ops/gdn/shared/vendored_fla/ (via vLLM, which copied these kernels from flash-linear-attention)
+  - isoexec/ops/gdn/shared/vendored_fla_bwd/ (copied directly from flash-linear-attention 0.5.2, tag v0.5.2,
+    commit 9c8e42e762fce087c27b673af4922795d9edb85e: the chunk gated-delta-rule forward/backward kernels and
+    the fla.utils helpers they use; provenance in that directory's PROVENANCE.json)
 
 MIT License
 
@@ -92,7 +98,7 @@ License: MIT License
 Copyright (c) 2025 DeepSeek
 Used in:
   - isoexec/ops/attention/mla_sm90/ (derived from FlashMLA ba89a34)
-  - isoexec/ops/attention/mla_sm100/
+  - isoexec/ops/attention/mla_sm100/ (SM100 port of mla_sm90, so derived from the same FlashMLA ba89a34 sources)
 
 MIT License
 

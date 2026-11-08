@@ -9,5 +9,8 @@
     "mean_dim": "62dd3f8dc05a8a3ae89321ef39217092ef36258c14b0d1329717adf14e681188",
     "_log_softmax_batch_invariant": "23be5f59b8e8e14f9553088395fa813e3e475552f6b9a5e6fe151ed5eb01056c",
     "mean_batch_invariant": "56134721771e0ba2f7affc1b2e8444ea3662eaa147df7b42e6649c154cc73e48"
-  }
+  },
+  "module": "vllm.model_executor.layers.batch_invariant",
+  "url": "https://github.com/vllm-project/vllm/blob/6f573f486/vllm/model_executor/layers/batch_invariant.py",
+  "license": "Apache-2.0"
 }

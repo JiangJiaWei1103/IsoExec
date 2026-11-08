@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pinned reduction kernels, copied verbatim from vLLM g6f573f486.
 
+Source: vllm/model_executor/layers/batch_invariant.py at commit 6f573f486
+(https://github.com/vllm-project/vllm/blob/6f573f486/vllm/model_executor/layers/batch_invariant.py),
+Apache-2.0; see NOTICE.
+
 Only the import preamble differs. Symbol hashes are in batch_invariant_reductions.json;
 trainer installation uses these owned functions without importing a serving framework.
 """

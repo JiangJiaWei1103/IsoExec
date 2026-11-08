@@ -235,8 +235,7 @@ def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl
     assert host.TRAINER_ENV
 
     monkeypatch.delenv("ISOEXEC", raising=False)
-    fla, cudnn = str(tmp_path / "fla"), str(tmp_path / "cudnn" / "lib")
-    monkeypatch.setenv("ISOEXEC_FLA_SOURCE", fla)
+    cudnn = str(tmp_path / "cudnn" / "lib")
     monkeypatch.setenv("ISOEXEC_MM_CUBLASLT", "1")
     monkeypatch.setenv("NCCL_ALGO", "allreduce:tree")
     monkeypatch.setenv("NCCL_MIN_NCHANNELS", "1")
@@ -250,7 +249,6 @@ def test_engine_actor_environment_contains_resolved_defaults_without_global_nccl
     assert env["ISOEXEC"] == "1"
     assert env["ISOEXEC_PIK"] == "1"
     assert env["ISOEXEC_GDN"] == "1"
-    assert env["ISOEXEC_FLA_SOURCE"] == fla
     assert env["ISOEXEC_MODEL_PATH"] == "model-path"
     assert env["VLLM_PLUGINS"] == "isoexec"
     assert env["VLLM_BATCH_INVARIANT"] == "1"

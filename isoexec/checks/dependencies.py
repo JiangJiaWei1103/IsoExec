@@ -104,8 +104,8 @@ DEPENDENCIES: tuple[Dependency, ...] = (
     Dependency(
         name="vllm",
         uses="the engine surface: sampler hooks, model loader, attention backend",
-        accepted=((0, 30, 0), (0, 30, 0)),
-        verified=((0, 30, 0),),
+        accepted=((0, 33, 0), (0, 33, 0)),
+        verified=((0, 33, 0),),
         read=_patch_version("vllm"),
         required=False,
     ),
@@ -114,9 +114,14 @@ DEPENDENCIES: tuple[Dependency, ...] = (
         uses="the reduction behind torch.nn.functional.rms_norm, which the eager RMSNorm expressions "
              "in ops/norms/eager.py compute, and the compiler of the vendored FlashAttention-4 SM100 "
              "attention backward (ops/_vendor/flash_attn_cute)",
-        # CUTLASS 4.6.2 changes width-128 reduction rounding; the fused twin requires 4.5.2.
-        accepted=((4, 5, 2), (4, 5, 2)),
-        verified=((4, 5, 2),),
+        # 4.5.2 was the measured point (4.6.2 changed width-128 reduction rounding). vLLM 0.33's
+        # flashinfer 0.7.2 does not import under 4.5.2 (no cute.FastDivmodDivisorV2), so the lock's
+        # 4.8.0 is installed. torch 2.14 enables its _native CuTe DSL overrides only for cutedsl
+        # 4.4.1/4.4.2/4.5.2, so under 4.8.0 eager rms_norm runs ATen's kernel instead.
+        # The vendored FA4 SM100 backward (#161) was qualified on B200 at 4.5.2; at 4.8.0 it is
+        # unverified on SM100 (it is outside the cross-host contract; see advisory).
+        accepted=((4, 8, 0), (4, 8, 0)),
+        verified=((4, 8, 0),),
         read=_patch_version("nvidia_cutlass_dsl", distribution="nvidia-cutlass-dsl"),
         required=False,
         kind="numerics",
@@ -127,8 +132,8 @@ DEPENDENCIES: tuple[Dependency, ...] = (
     Dependency(
         name="triton",
         uses="the sm90 kernels' JIT; its codegen decides the bits those kernels produce",
-        accepted=((3, 7), (3, 7)),
-        verified=((3, 7),),
+        accepted=((3, 8), (3, 8)),
+        verified=((3, 8),),
         read=_module_version("triton"),
         required=False,
     ),

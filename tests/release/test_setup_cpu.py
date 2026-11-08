@@ -87,13 +87,26 @@ def test_cuda_home_without_a_toolkit_is_refused(tmp_path, monkeypatch, manifest)
         setup_env.cuda_home(manifest)
 
 
-def test_the_cu13_cute_dsl_build_installs_after_the_base_build(manifest):
-    """libs-base and libs-cu13 write the same paths; only a later, separate install makes cu13's win."""
+def test_cute_dsl_comes_from_the_lock_not_the_overrides(manifest):
+    """CuTe DSL 4.8.0's libs wheels write disjoint paths, so the lock's install needs no ordering fix.
+
+    Note (Alexander): 4.5.2's libs-base and libs-cu13 wrote 99 shared paths, which is what
+    ``install_last`` / ``verify_intact`` exist for; with the lock's 4.8.0 nothing is overridden.
+    """
     overrides = manifest['overrides']
-    first = ' '.join(overrides['install'])
-    assert 'nvidia-cutlass-dsl-libs-base==' in first and 'nvidia-cutlass-dsl-libs-cu13' not in first
-    assert [line.split('==')[0] for line in overrides['install_last']] == ['nvidia-cutlass-dsl-libs-cu13']
-    assert overrides['verify_intact'] == 'nvidia-cutlass-dsl-libs-cu13'
+    assert not any('cutlass' in line for line in overrides.get('install', []))
+    assert not overrides.get('install_last') and not overrides.get('verify_intact')
+
+
+def _two_stage_manifest(manifest):
+    """The real manifest with a two-stage override, to test the mechanism ``install_last`` provides."""
+    overrides = {
+        'uninstall': ['nvidia-cutlass-dsl-libs-base', 'nvidia-cutlass-dsl-libs-cu13'],
+        'install': ['nvidia-cutlass-dsl-libs-base==4.8.0 --hash=sha256:' + '0' * 64],
+        'install_last': ['nvidia-cutlass-dsl-libs-cu13==4.8.0 --hash=sha256:' + '1' * 64],
+        'verify_intact': 'nvidia-cutlass-dsl-libs-cu13',
+    }
+    return {**manifest, 'overrides': overrides}
 
 
 def test_install_overrides_runs_the_two_installs_in_order_then_checks_the_cu13_files(tmp_path, monkeypatch, manifest):
@@ -103,6 +116,7 @@ def test_install_overrides_runs_the_two_installs_in_order_then_checks_the_cu13_f
         calls.append([str(part) for part in command])
         return '0\n' if capture else ''
 
+    manifest = _two_stage_manifest(manifest)
     monkeypatch.setattr(setup_env, 'run', run)
     setup_env.install_overrides(manifest, tmp_path, tmp_path / 'venv/bin/python', {})
     assert [c[2] for c in calls[:3]] == ['uninstall', 'install', 'install']

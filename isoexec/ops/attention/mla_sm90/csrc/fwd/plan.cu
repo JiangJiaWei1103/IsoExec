@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Derived from DeepSeek FlashMLA (csrc/kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu),
+// Derived from DeepSeek FlashMLA (https://github.com/deepseek-ai/FlashMLA at ba89a34; csrc/kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu),
 // Copyright (c) 2025 DeepSeek, MIT License.
 //
 // Plan position-anchored SEG runs aligned to canonical tree nodes; scheduling cannot change arithmetic.

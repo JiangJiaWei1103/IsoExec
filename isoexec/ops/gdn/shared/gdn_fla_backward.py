@@ -1,30 +1,17 @@
-"""Load FLA's fused backward from ISOEXEC_FLA_SOURCE while temporarily replacing and then restoring the fla shim.
-ISOEXEC_GDN_FLA_BACKWARD controls gdn_ops autograd paths; the SM90 trainer core always requires FLA."""
+"""Load the vendored FLA 0.5.2 chunk gated-delta-rule (fused Triton backward) from ``vendored_fla_bwd``.
+
+The source lives in IsoExec (``ops/gdn/shared/vendored_fla_bwd``, provenance in its PROVENANCE.json);
+nothing here imports the ``fla`` package or touches ``sys.modules['fla']``.
+ISOEXEC_GDN_FLA_BACKWARD controls gdn_ops autograd paths; the SM90 trainer core always uses this backward."""
 
 from __future__ import annotations
 
 import logging
 import os
-import sys
 
 logger = logging.getLogger(__name__)
 
-
-def _default_fla_source() -> str:
-    """Find the legacy repo-local third_party/flash-linear-attention checkout, or return empty.
-    ISOEXEC_FLA_SOURCE normally names a sibling checkout; installing FLA as a
-    distribution would make transformers import FusedRMSNormGated from the incompatible fla shim."""
-    from pathlib import Path
-
-    candidate = Path(__file__).resolve().parents[4] / "third_party" / "flash-linear-attention"
-    return str(candidate) if (candidate / "fla").is_dir() else ""
-
-
-#: Path to a flash-linear-attention source checkout. ``ISOEXEC_FLA_SOURCE`` overrides;
-#: otherwise the repo-local ``third_party/`` checkout is used when present.
-_FLA_SOURCE = os.environ.get("ISOEXEC_FLA_SOURCE", "").strip() or _default_fla_source()
-
-_fla_chunk = None  # memoized real FLA chunk_gated_delta_rule (fwd+bwd)
+_fla_chunk = None  # memoized vendored chunk_gated_delta_rule (fwd+bwd), pinned and warmed
 
 
 def fla_backward_enabled() -> bool:
@@ -32,69 +19,44 @@ def fla_backward_enabled() -> bool:
     return os.environ.get("ISOEXEC_GDN_FLA_BACKWARD") == "1"
 
 
-def get_fla_chunk_backward():
-    """Return the real FLA ``chunk_gated_delta_rule`` (with its fused backward), loaded once.
+def _import_vendored(name: str):
+    """``fla.ops.<name>`` of the vendored tree, the resolver ``pin_fla_backward_configs`` expects."""
+    import importlib
 
-    Temp-swaps the ``fla`` shim out of ``sys.modules`` for the import, then restores it. A tiny warmup
-    forces every kernel-module import while the real ``fla`` is live, so the captured function never needs
-    ``sys.modules['fla']`` again.
+    return importlib.import_module(f"{__package__}.vendored_fla_bwd.ops.{name}")
+
+
+def get_fla_chunk_backward():
+    """Return the vendored FLA ``chunk_gated_delta_rule`` (with its fused backward), pinned once.
+
+    ``inspect.unwrap(result).__globals__`` is the namespace of ``vendored_fla_bwd/ops/gated_delta_rule/chunk.py``;
+    ``gdn_cpr_sm90/fla_backward.py`` reads the backward's stages from it.
     """
     global _fla_chunk
     if _fla_chunk is not None:
         return _fla_chunk
 
-    import importlib
+    from .gdn_batch_invariant import pin_fla_backward_configs
+    from .vendored_fla_bwd import __version__
+    from .vendored_fla_bwd.ops.gated_delta_rule.chunk import chunk_gated_delta_rule
 
-    # FLA reads this at call time to pick its backend; force Triton. Set globally rather than
-    # restored, because FLA may read it on every call and not just at import.
-    os.environ["FLA_DISABLE_BACKEND_DISPATCH"] = "1"
-
-    saved = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "fla" or k.startswith("fla.")}
-    added_path = bool(_FLA_SOURCE) and _FLA_SOURCE not in sys.path
-    if added_path:
-        sys.path.insert(0, _FLA_SOURCE)
-    try:
-        try:
-            real = importlib.import_module("fla.ops.gated_delta_rule")
-        except ModuleNotFoundError as exc:
-        # SM90 always requires this checkout; the optional backward flag governs other paths.
-            env = os.environ.get("ISOEXEC_FLA_SOURCE", "").strip()
-            raise ModuleNotFoundError(
-                f"'import fla' found nothing: ISOEXEC_FLA_SOURCE={env or '<unset>'!r}, "
-                f"the checkout this loader searched was {_FLA_SOURCE or '<none>'!r}, and the "
-                f"running interpreter has no installed fla either. Point ISOEXEC_FLA_SOURCE at a "
-                f"flash-linear-attention checkout at the revision README.md ('Framework use') names. "
-                f"ISOEXEC_GDN_FLA_BACKWARD=0 is NOT a remedy for every caller: it selects the "
-                f"reference VJP for gdn_ops.py's autograd Functions only, and the sm90 trainer "
-                f"core (integration.py::_Core.backward) has no reference arm and needs this "
-                f"checkout whatever the flag says."
-            ) from exc
-        chunk = real.chunk_gated_delta_rule
-        # Pin before the warmup's first launch so no unpinned candidate is ever benchmarked.
-        from .gdn_batch_invariant import pin_fla_backward_configs
-
-        pin_fla_backward_configs(lambda name: importlib.import_module(f"fla.ops.{name}"))
-        _warmup(chunk)  # force deferred imports while the real fla is still in sys.modules
-        _fla_chunk = chunk
-        ver = getattr(importlib.import_module("fla"), "__version__", "?")
-        logger.info(
-            "[isoexec-gdn] loaded FLA fused backward (v%s) from %s", ver, _FLA_SOURCE or "the installed environment"
-        )
-    finally:
-        # Drop the real fla.* we imported and put the shim back, so forward routing is unchanged.
-        for k in [k for k in sys.modules if k == "fla" or k.startswith("fla.")]:
-            del sys.modules[k]
-        sys.modules.update(saved)
-        if added_path:
-            try:
-                sys.path.remove(_FLA_SOURCE)
-            except ValueError:
-                pass
+    # Pin before the warmup's first launch so no unpinned candidate is ever benchmarked.
+    pin_fla_backward_configs(_import_vendored)
+    _warmup(chunk_gated_delta_rule)
+    _fla_chunk = chunk_gated_delta_rule
+    logger.info("[isoexec-gdn] loaded vendored FLA fused backward (v%s)", __version__)
     return _fla_chunk
 
 
 def _warmup(chunk) -> None:
-    """One tiny fwd+bwd so every FLA kernel module is imported before the shim is restored.
+    """One tiny fwd+bwd at load time, as the previous loader did.
+
+    It no longer has an import job to do. It is kept because the kernels left unpinned autotune once
+    per key, and none of their keys include T or the varlen layout. For example,
+    ``chunk_gated_delta_rule_fwd_kkt_solve_kernel`` is keyed on (H, HV, K, BC), and this launch has the
+    same key as the GQA-expanded H=HV=8, K=128 calls of ``fla_chunk_vjp``, so the warmup decides that
+    kernel's config for them. Dropping it would move the decision to the first real call and could
+    change which candidate runs.
 
     Runs under ``enable_grad`` because this is called from inside a backward pass, where autograd is
     otherwise disabled and the warmup forward would record no graph.

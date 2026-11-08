@@ -2,9 +2,9 @@
 # VENDORED KERNEL -- DO NOT EDIT BY HAND.
 # upstream_module: vllm.model_executor.layers.fla.ops.chunk_scaled_dot_kkt
 # upstream_dist:   vllm 1.0.0.dev20260620+cu130  (scm 0.22.1rc1.dev436+g6f573f486, commit 6f573f486)
-# provenance:      ops/gdn/vendored_fla/PROVENANCE.json
-# regenerate:      rewrite(upstream_source) with the rules in PROVENANCE.json; the re-diff test
-#                  reproduces this file byte-for-byte and fails when upstream moves.
+# upstream_url:    https://github.com/vllm-project/vllm (Apache-2.0; see NOTICE)
+# provenance:      ops/gdn/shared/vendored_fla/PROVENANCE.json
+# local changes:   only the rewrite_rules recorded in PROVENANCE.json; vendored_sha256 pins this file.
 # why vendored:    kernel-ownership.md 1 -- this kernel DETERMINES a rounding schedule the
 #                  IsoExec arithmetic contract pins, and its upstream is an internal module of a
 #                  fast-moving project with no API-stability contract. Test 2 says: vendor it.

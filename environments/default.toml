@@ -31,39 +31,24 @@ compute_capabilities = ["9.0", "10.0"]
 # examples/train/isoexec. Setup fetches this commit by SHA, so it must stay reachable.
 repository = "https://github.com/zanderjiang/SkyRL.git"
 branch = "isoexec-release"
-revision = "25b3b3ee45be40805e00dbfcb0ce827ca65ed2c8"
-lock_sha256 = "ac146d8bfa2770add61a243a11cde781c0cef6784c5f67e717684eb0c4cd1434"
+revision = "937bcdf35fc5c967f35e97048f1fe24255857e51"
+lock_sha256 = "780bc419b3c9cae7c54ca82dc2684c8fbbfccd8dafd6bf6e078e5662610718a7"
 extras = ["megatron"]
 
 [overrides]
 # Replaced after the lock with --no-deps --require-hashes.
-# nvidia-cutlass-dsl 4.5.2 is the compiler behind the torch.nn.functional.rms_norm native
-#   override; checks/toolchain.py refuses any other version for models whose norms reach it,
-#   because 4.6.2 changed width-128 reduction rounding (docs/history/standalone-bringup-status.md).
-#   SkyRL's lock carries 4.7.1, so packages that ask for another CUTLASS version conflict by
-#   design; [[metadata_conflicts]] lists them.
 # transformers 5.22.0: the lock pins 5.16.1, which lacks core_model_loading.Split that IsoExec's
-#   Hugging Face checkpoint conversion uses.
-# `install_last` runs as a separate, later install than `install`. nvidia-cutlass-dsl-libs-base
-#   (the CUDA 12 build) and -libs-cu13 (the CUDA 13 build) write 99 of the same paths with different
-#   contents -- the compiler library, the generated MLIR bindings, the TVM-FFI provider -- and one
-#   install of both leaves whichever file was written last, which varies between installs. Installing
-#   libs-cu13 afterwards makes every shared path the cu13 build's (torch here is cu130); setup then
-#   checks that every file libs-cu13 recorded is its own.
-uninstall = [
-    "nvidia-cutlass-dsl", "nvidia-cutlass-dsl-libs-base", "nvidia-cutlass-dsl-libs-cu13",
-    "nvidia-cutlass-dsl-libs-core", "nvidia-cutlass-dsl-libs-cu12", "transformers",
-]
+#   Hugging Face checkpoint conversion uses. vLLM 0.33.0 declares transformers<5.21.0; see
+#   [[metadata_conflicts]].
+# nvidia-cutlass-dsl is no longer overridden: the lock's 4.8.0 (vLLM 0.33.0's pin) is installed.
+#   The 4.5.2 override cannot coexist with flashinfer 0.7.2, which needs cute.FastDivmodDivisorV2
+#   (absent in 4.5.2) at import, and megatron-core imports flashinfer unconditionally. torch 2.14
+#   admits only cutedsl 4.4.1/4.4.2/4.5.2 for its _native overrides, so under 4.8.0 eager
+#   torch.nn.functional.rms_norm runs ATen's kernel (see checks/dependencies.py).
+uninstall = ["transformers"]
 install = [
-    "nvidia-cutlass-dsl==4.5.2 --hash=sha256:68ed1b63ca74aae87955012da9dfd7fdaae471329d0028b229b841c7192ccf52",
-    "nvidia-cutlass-dsl-libs-base==4.5.2 --hash=sha256:15ef6a59193667e663934ef4873f8ccad37455e9b7c3c419c3072113b8aedf61",
     "transformers==5.22.0 --hash=sha256:3cca65f94b0aa33511433c7c1a661c513e4ad8bc0504cb370d181d771e7c9aa0",
 ]
-install_last = [
-    "nvidia-cutlass-dsl-libs-cu13==4.5.2 --hash=sha256:80f0cd402e0f1d1571e5aed33bfa17dbc9cb90cc5b1352f0f806b4788558e80e",
-]
-#: The distribution whose recorded files must all be intact after the overrides (see install_last).
-verify_intact = "nvidia-cutlass-dsl-libs-cu13"
 
 [cutlass]
 # CUTLASS/CuTe headers for IsoExec's CUDA sources that include them (mla_sm90, gqa_sm90's vendored
@@ -101,7 +86,8 @@ XDG_CACHE_HOME = "cache/xdg"
 HF_HOME = "cache/hf"
 
 # Every installed-metadata conflict in the venv setup builds; any other conflict fails make setup-dev.
-# Source: scripts/check_runtime_dependency_conflicts.py in a venv setup built on H100, 2026-11-03.
+# Source: scripts/check_runtime_dependency_conflicts.py in a venv setup built on H100, 2026-11-07
+# (vLLM 0.33.0, torch 2.14.0).
 # An omitted `installed` means the required package is not installed.
 #
 # Caused by IsoExec's [overrides] above.
@@ -118,42 +104,24 @@ installed = "5.22.0"
 reason = "transformers override; SkyRL's own override already moves it to 5.16.1."
 
 [[metadata_conflicts]]
-package = "flash-attn"
-requirement = "nvidia-cutlass-dsl[cu13]==4.6.2"
-installed = "4.5.2"
-reason = "CUTLASS 4.5.2 preserves the measured RMSNorm rounding; the flash-attn metadata asks for 4.6.2."
-
-[[metadata_conflicts]]
-package = "flashinfer-python"
-requirement = "nvidia-cutlass-dsl>=4.6.2a0"
-installed = "4.5.2"
-reason = "CUTLASS 4.5.2 override."
-
-[[metadata_conflicts]]
-package = "nvidia-cudnn-frontend"
-requirement = "nvidia-cutlass-dsl[cu13]>=4.6.2"
-installed = "4.5.2"
-reason = "CUTLASS 4.5.2 override."
-
-[[metadata_conflicts]]
-package = "quack-kernels"
-requirement = "nvidia-cutlass-dsl>=4.7"
-installed = "4.5.2"
-reason = "CUTLASS 4.5.2 override."
-
-[[metadata_conflicts]]
 package = "vllm"
-requirement = "nvidia-cutlass-dsl[cu13]==4.7.1"
-installed = "4.5.2"
-reason = "CUTLASS 4.5.2 override; SkyRL's lock installs the 4.7.1 vLLM asks for."
+requirement = "transformers<5.21.0,>=5.16.1"
+installed = "5.22.0"
+reason = "transformers override; vLLM 0.33.0 caps transformers below 5.21."
 
 # Caused by [tool.uv] override-dependencies in the pinned SkyRL pyproject.toml, which replace
 # these requirements when the lock is resolved.
 [[metadata_conflicts]]
-package = "flash-attn"
-requirement = "quack-kernels[cu13]==0.6.4"
-installed = "0.6.5"
-reason = "SkyRL override quack-kernels[cu13]==0.6.5."
+package = "megatron-bridge"
+requirement = "flashinfer-python==0.6.18.post1"
+installed = "0.7.2.post1"
+reason = "SkyRL override flashinfer-python==0.7.2.post1 (vLLM 0.33.0's pin)."
+
+[[metadata_conflicts]]
+package = "megatron-bridge"
+requirement = "flashinfer-cubin==0.6.18.post1"
+installed = "0.7.2.post1"
+reason = "SkyRL override flashinfer-cubin==0.7.2.post1 (must match flashinfer-python)."
 
 [[metadata_conflicts]]
 package = "mamba-ssm"
@@ -174,12 +142,6 @@ installed = "0.1.12"
 reason = "SkyRL override apache-tvm-ffi==0.1.12."
 
 [[metadata_conflicts]]
-package = "tokenspeed-mla"
-requirement = "apache-tvm-ffi<=0.1.11,>=0.1.5"
-installed = "0.1.12"
-reason = "SkyRL override apache-tvm-ffi==0.1.12."
-
-[[metadata_conflicts]]
 package = "vllm"
 requirement = "apache-tvm-ffi==0.1.11"
 installed = "0.1.12"
@@ -187,5 +149,5 @@ reason = "SkyRL override apache-tvm-ffi==0.1.12."
 
 [[metadata_conflicts]]
 package = "nixl"
-requirement = "nixl-cu12==1.4.1"
+requirement = "nixl-cu12==1.5.2"
 reason = "SkyRL override nixl-cu12; sys_platform == 'never' drops it; the lock installs nixl-cu13."

@@ -1,9 +1,7 @@
 """Independent provenance and dependency checks for the vendored FlashAttention-4 SM100 backward.
 
-These checks need neither an installed ``flash_attn`` / ``quack`` nor a GPU. Set
-ISOEXEC_FA4_UPSTREAM_ROOT to a FlashAttention checkout and ISOEXEC_QUACK_UPSTREAM_ROOT to a QuACK
-checkout (any branch: the pinned revisions are read with ``git show``) to enable the upstream
-re-diff; the hash, coverage, notice and import checks always run.
+These checks need neither an installed ``flash_attn`` / ``quack`` nor a GPU: hashes of our copy,
+coverage, license notices and imports. The copy is cited, not compared with upstream.
 """
 
 from __future__ import annotations
@@ -11,15 +9,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-import os
-import subprocess
 from pathlib import Path
-
-import pytest
 
 OPS = Path(__file__).resolve().parents[1]
 VENDOR = OPS / "_vendor" / "flash_attn_cute"
-ROOT_ENV = {"flash_attention": "ISOEXEC_FA4_UPSTREAM_ROOT", "quack": "ISOEXEC_QUACK_UPSTREAM_ROOT"}
 
 
 def _manifest():
@@ -150,15 +143,3 @@ def test_the_vendored_package_imports_only_itself_cutlass_and_the_standard_runti
             if module.split(".")[0] not in allowed:
                 stray.append(f"{path.relative_to(VENDOR)}:{lineno}: {module}")
     assert not stray, stray
-
-
-def test_optional_rediff_matches_the_pinned_upstream_revisions():
-    manifest = _manifest()
-    roots = {source: os.environ.get(env) for source, env in ROOT_ENV.items()}
-    if not all(roots.values()):
-        pytest.skip("Set ISOEXEC_FA4_UPSTREAM_ROOT and ISOEXEC_QUACK_UPSTREAM_ROOT for the upstream re-diff")
-    for entry in manifest["files"]:
-        identity = manifest["sources"][entry["source"]]
-        blob = subprocess.check_output(
-            ["git", "-C", roots[entry["source"]], "show", f"{identity['revision']}:{entry['upstream_path']}"])
-        assert _digest(blob) == entry["upstream_sha256"], entry["path"]

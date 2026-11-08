@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Derived from DeepSeek FlashMLA (csrc/kernels/smxx/decode/combine/combine.cu), Copyright (c) 2025 DeepSeek, MIT License.
+// Derived from DeepSeek FlashMLA (https://github.com/deepseek-ai/FlashMLA at ba89a34, via mla_sm90; csrc/kernels/smxx/decode/combine/combine.cu), Copyright (c) 2025 DeepSeek, MIT License.
 
 // For lower-index a: M=max(a.M,b.M), sa=exp2f(a.M-M), sb=exp2f(b.M-M);
 // O=a.O*sa+b.O*sb and L=a.L*sa+b.L*sb, without FMA contraction.

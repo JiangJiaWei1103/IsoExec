@@ -27,7 +27,7 @@ Vendoring can never remove that import; a copy of it would be dead code that pin
 not copied: `kda`, `fused_gdn_prefill_post_conv` -- vLLM calls them, we never do.
 
 DO NOT EDIT the copied files. They are `header + rewrite(upstream)` under the rules recorded in
-PROVENANCE.json, and `_provenance.py` proves that byte-for-byte. Changing the numerics means
+PROVENANCE.json, and `_provenance.py` pins each file to its recorded vendored_sha256. Changing the numerics means
 changing our advertised rounding schedule, which is a digest bump with a canonical diff (D8), not
 an edit. Fixing a bug upstream fixed means re-vendoring at a new commit and re-running the gates.
 """

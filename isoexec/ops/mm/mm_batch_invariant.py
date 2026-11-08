@@ -37,9 +37,8 @@ verbatim copy.
 
 Nothing here is invented. The copy is verbatim so ``_VENDORED_FROM["symbols"]`` can carry a sha256
 per function and ``tests/test_mm_vendor_provenance_cpu.py`` can detect any local edit to the
-recorded vLLM 0.22 copy. The installed target is vLLM 0.30 and its source differs; exact output
-equality on the supported H100 model shapes is measured separately by
-``tests/mm_vendor_biteq_gpu.py``. That measurement does not cover vLLM 0.30's tuned config shapes.
+recorded vLLM 0.22 copy. The copy was qualified for determinism when it was vendored and is not
+compared with whatever vLLM is installed.
 
 # TODO(jiangjiawei1103): Replace the entire vendored kernel implementation with a verbatim copy from vLLM 0.30.0.
 
@@ -89,9 +88,10 @@ import triton
 import triton.language as tl
 
 #: Machine-readable origin of this copy. ``tests/test_mm_vendor_provenance_cpu.py`` verifies that
-#: these local functions still match the recorded vLLM 0.22 hashes. Installed vLLM 0.30 is not the
-#: source of this copy; its outputs are compared separately by ``tests/mm_vendor_biteq_gpu.py``.
+#: these local functions still match the recorded vLLM 0.22 hashes. The record is citation; the copy
+#: is not compared with the installed vLLM.
 _VENDORED_FROM = {
+    "license": "Apache-2.0",
     "project": "vllm",
     "module": "vllm.model_executor.layers.batch_invariant",
     "version": "0.22.1rc1.dev436+g6f573f486",
@@ -227,8 +227,8 @@ def configure_fp16_block_size_n(device_id: int = 0) -> int:
 # fmt: off
 # The formatter is switched off for the rest of the file ON PURPOSE: black would reflow upstream's
 # 80-column layout to this repo's 120 and every provenance digest below would stop matching the
-# wheel it was copied from. A verbatim copy has to stay byte-for-byte verbatim or the re-diff check
-# is worthless. Nothing after this marker is ours to format.
+# wheel it was copied from. A verbatim copy has to stay byte-for-byte verbatim or the recorded
+# digests stop identifying it. Nothing after this marker is ours to format.
 
 
 def _matmul_launch_metadata(
