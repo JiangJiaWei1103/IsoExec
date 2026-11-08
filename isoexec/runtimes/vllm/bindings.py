@@ -9,7 +9,8 @@ from isoexec.runtimes.engine_ops import BindingError
 
 
 def _gqa_integration():
-    """The arch-selected GQA package's integration (gqa_sm90 on SM90); refuses an arch without one."""
+    """The arch-selected GQA package's integration (gqa_sm90 on SM90, gqa_sm100 on SM100); refuses an
+    arch without one."""
     from isoexec.ops._dispatch import backend_module
 
     return backend_module("gqa", "integration")  # not the facade: no reference fallback on an engine
@@ -19,12 +20,13 @@ class PagedAttentionBinding:
     """The engine's ``attention.core.gqa`` implementation over a native vLLM ``Attention`` layer.
 
     The kernel is the arch-selected GQA package's paged core (``ops/attention/gqa_sm90``: FA3,
-    ``num_splits=1``), the same kernels the trainer's packed core runs.
+    ``num_splits=1``; ``ops/attention/gqa_sm100``: the segment-tree forward), the same kernel the
+    trainer's packed core runs.
     """
 
     #: Report material only: the impl declares no inputs, so none of this enters the digest.
     pins = {
-        "kernel": "ops.attention.gqa_sm90.paged_fwd",
+        "kernel": "ops.attention.gqa (arch-selected).paged_core",
         "backend": "CUSTOM",
         "window": "(-1, 0)",
     }

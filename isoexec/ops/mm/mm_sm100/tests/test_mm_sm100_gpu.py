@@ -68,7 +68,7 @@ def test_unsplit_weights_are_bit_identical_to_cublas(mm):
     from isoexec.ops.mm.mm_sm100 import segments as seg
 
     N, K = 4096, 4096
-    if seg.segment_count(K, N, torch.bfloat16) != 1:
+    if seg.segment_count(K, torch.bfloat16) != 1:
         pytest.skip("the published table splits this weight, so the bits differ by design")
     a, b = operands(64, N, K)
     assert torch.equal(_bits(mm.mm_sm100(a, b)), _bits(torch.matmul(a, b)))
@@ -79,7 +79,7 @@ def test_segments_per_cta_does_not_change_the_bits(mm):
     from isoexec.ops.mm.mm_sm100 import segments as seg
 
     N, K = 1152, 2048
-    plans = seg.legal_plans(512, K, N, torch.bfloat16)
+    plans = seg.plans_at_split(512, K, N, 2)  # an execution split: the table publishes S = 1
     spcs = {p.spc for p in plans}
     if len(spcs) < 2:
         pytest.skip("this shape admits one cut of the tree only")
@@ -124,12 +124,11 @@ def test_declines_rather_than_serves_what_it_cannot(mm):
         mm.mm(a, b, bias=torch.zeros(1152, device="cuda", dtype=torch.bfloat16))
 
 
-@pytest.mark.parametrize("K,N", sorted(__import__(
-    "isoexec.ops.mm.mm_sm100.segments", fromlist=["MEASURED_SPLITS"]).MEASURED_SPLITS))
-def test_policy_v3_weights_are_plan_and_batch_invariant(K, N):
-    """Section 4.32: on every weight policy v3 moved, the production plan (a cut tree at M <= its band),
-    every other legal plan at the published S, and the fp32-root publisher agree bitwise, and a row's
-    bits do not read M (rows of an M = 1 / 23 call equal the same rows of an M = 2048 call)."""
+@pytest.mark.parametrize("K,N", [(4096, 64), (4096, 128), (5120, 512)])
+def test_narrow_weights_are_plan_and_batch_invariant(K, N):
+    """On the narrowest audited weights (the ones policy v3 split): the production plan, every other
+    legal plan at the published S, and the fp32-root publisher agree bitwise, and a row's bits do not
+    read M (rows of an M = 1 / 23 call equal the same rows of an M = 2048 call)."""
     from isoexec.ops.mm.mm_sm100 import ops as mm_ops
     from isoexec.ops.mm.mm_sm100 import segments as seg
 

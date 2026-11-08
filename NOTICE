@@ -121,12 +121,21 @@ FlashAttention (https://github.com/Dao-AILab/flash-attention)
 License: BSD 3-Clause License
 Copyright (c) 2024, Tri Dao
 Copyright (c) 2024, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao
+Copyright (c) 2025, the respective contributors of flash_attn/cute (FlashAttention-4), as shown by its AUTHORS file
 Used in:
   - isoexec/ops/attention/gqa_sm90/fa3/ (FlashAttention-3, hopper/ at commit e81a70ce92d6dd96e213c08adbadd7c7e3d17f01,
     a file subset copied unmodified except the operator namespace in flash_api_stable.cpp; the
     repository's LICENSE and AUTHORS are kept beside it as LICENSE.txt and AUTHORS.txt, and
     fa3/PROVENANCE.json records each file's upstream and vendored hash)
   - isoexec/ops/attention/mla_sm90/csrc/fwd/leaf.cuh, gemm() helper (adapted from hopper/utils.h, via FlashMLA)
+  - isoexec/ops/_vendor/flash_attn_cute/ (FlashAttention-4's SM100 backward, flash_attn/cute/ at commit
+    0bbb25a3a5ad3c58c029b3d287d6c9af56a5cad5: the backward's import closure, imports rewritten to the
+    package and the SM100 varlen path of interface.py extracted into interface_bwd_sm100.py; LICENSE and
+    AUTHORS kept in licenses/, and upstream_manifest.json records each file's upstream and vendored hash
+    and every modification)
+  - isoexec/ops/attention/gqa_sm100/csrc/ (the forward's execution -- warp roles, TMEM layout, TMA and MMA
+    issue order, the exp2 emulation -- is derived from FlashAttention-4's SM100 forward through TileFoundry's
+    CUDA port of it; the derived files keep the notice)
 
 BSD 3-Clause License
 
@@ -235,3 +244,12 @@ License: Apache License 2.0 (the same text as this repository's LICENSE)
 Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 Used in:
   - isoexec/integrations/skyrl/scoring.py, _isoexec_logprobs_packed_sequences (modified from SkyRL's from_parallel_logits_to_logprobs_packed_sequences, ported from NeMo-Aligner by way of NeMo-RL)
+
+====================================================================================================
+QuACK (https://github.com/Dao-AILab/quack)
+License: Apache License 2.0 (the same text as this repository's LICENSE)
+Copyright (c) 2025-2026, QuACK team; Copyright (c) 2025-2026, Tri Dao, Wentao Guo, Ted Zadouri, Vijay Thakkar
+Used in:
+  - isoexec/ops/_vendor/flash_attn_cute/quack/ (the QuACK modules FlashAttention-4's SM100 backward imports,
+    quack/ at tag v0.5.0, commit 25b4b879b66cbab75ca127c5f5b1c3d84c84aadb, imports rewritten to the package;
+    LICENSE kept as licenses/quack.txt)

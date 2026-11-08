@@ -348,6 +348,37 @@ def patch_vllm_cumem_sleep() -> bool:
     return True
 
 
+def patch_vllm_kernel_warmup() -> bool:
+    """Skip vLLM's CuTe-DSL MoE-router GEMM warmup for an IsoExec model; other models keep it.
+
+    An IsoExec model routes with its own kernels and builds no vLLM ``GateLinear``, so this warmup
+    has nothing to compile. On SM100 vLLM imports the warmup's CuTe-DSL module, and through it
+    ``quack``, before it looks for a gate; ``quack`` needs a newer CuTe DSL than the pinned one, so
+    the import alone fails engine start. Every other warmup checks for its own layers first.
+    """
+    try:
+        from vllm.model_executor.warmup import kernel_warmup
+    except Exception as e:
+        logger.warning("[isoexec] cannot patch vLLM kernel warmup: %s", e)
+        return False
+    original = getattr(kernel_warmup, "_warmup_bf16x3_router_gemm", None)
+    if original is None:
+        return False
+    if getattr(original, "_isoexec_skips_native", False):
+        return True
+
+    def _warmup_bf16x3_router_gemm(model, *args, **kwargs):
+        from isoexec.runtimes.vllm.model import VllmModel
+
+        if isinstance(model, VllmModel):
+            return None
+        return original(model, *args, **kwargs)
+
+    _warmup_bf16x3_router_gemm._isoexec_skips_native = True  # type: ignore[attr-defined]
+    kernel_warmup._warmup_bf16x3_router_gemm = _warmup_bf16x3_router_gemm
+    return True
+
+
 def patch_vllm_shm_dequeue() -> bool:
     """Copy out-of-band buffers out of a vLLM shared-memory ring slot before releasing it.
 

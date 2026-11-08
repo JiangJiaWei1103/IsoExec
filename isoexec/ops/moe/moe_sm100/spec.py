@@ -34,7 +34,13 @@ SM100_SEGMENT_MULTIPLE = 64
 #: the pre-update score gate is a within-arch gate on sm100. README.md "Remaining gaps" item 7.
 SM100_SCORE_MATCHES_SM90 = False
 
-#: Why the two CROSS-ARCH classes below are recorded in ``core/registry.TWIN_PROOFS`` but are not
+#: ``KORDER`` is the exception: this package declares TWO members of it (the forward-only
+#: ``sm100_gather_korder_v1`` and the after-fc2 ``sm100_after_fc2_combine_v1``, one native combine
+#: kernel), so the class has an on-arch counterparty and carries the field. ``runtimes/parallel``
+#: admits EP > 1 only against a combine whose RECORD names the class, and
+#: ``tests/test_ep_korder_gpu.py`` is the proof the record points at.
+#:
+#: Why the CROSS-ARCH class below is recorded in ``core/registry.TWIN_PROOFS`` but is not
 #: spelled on an ``ImplSpec.twin_class`` field. ``ops/moe/spec.py`` is lazy: ``family_impls``
 #: rebuilds the family's declarations from whichever package the LIVE arch selects, and
 #: ``ops/_dispatch._assert_proven`` refuses a selected package that declares ANY impl whose
@@ -63,11 +69,20 @@ IMPLS: tuple[ImplSpec, ...] = (
     ImplSpec(op="moe.route_mechanics", impl_id="sm100_softmax_full_v1", version=1, supported_archs=_SM100),
     ImplSpec(op="moe.expert_mlp", impl_id="sm100_tcgen05_after_fc2_v1", version=1,
              supported_archs=_SM100, inputs=dict(_EXPERT_INPUTS)),
-    ImplSpec(op="moe.combine", impl_id="sm100_after_fc2_combine_v1", version=1, supported_archs=_SM100),
-    ImplSpec(op="moe.shared_expert", impl_id="sm100_after_fc2_shared_v1", version=1, supported_archs=_SM100),
+    # The after-fc2 recipe's fold: the same native combine kernel ``sm100_gather_korder_v1`` launches,
+    # on rows already weighted after fc2, under an exact row-gather adjoint. At EP > 1
+    # ``ops/moe/expert_parallel.expert_dispatch`` places every returned term at its token's
+    # canonical slot and calls this fold over them, so the bits are EP1's;
+    # ``tests/test_ep_korder_gpu.py`` proves it at EP 1/2/4 (and ETP 4) on the 35B layer.
+    ImplSpec(op="moe.combine", impl_id="sm100_after_fc2_combine_v1", version=1, supported_archs=_SM100,
+             twin_class=KORDER),
+    # v2: gate | up on ``mm_sm100``, the N = 1 gate on the vendored Triton GEMM, both named rather than
+    # reached through ``matmul_persistent`` (whose wrappers differ between a trainer and an engine).
+    ImplSpec(op="moe.shared_expert", impl_id="sm100_after_fc2_shared_v2", version=2, supported_archs=_SM100),
     # An ascending fp32 chain over the hidden axis, one accumulator per (token, expert). NOT a
     # widening of sm90's `deterministic_fp32_gemm`, which is the installed batch-invariant mm
-    # and folds in a different order; see README "Remaining gaps".
+    # and folds in a different order. It reads operand-dtype router weights; ``nn.MoE`` holds an
+    # fp32 router, so ``ops/moe/sm100.py`` binds ``sm100_router_gemm_fp32_v1`` for every routing.
     ImplSpec(
         op="moe.route_score",
         impl_id="sm100_fp32_chain_v1",
@@ -117,17 +132,20 @@ IMPLS: tuple[ImplSpec, ...] = (
     # rounding, which is bit-for-bit what moe_sm90's ``pik_leaf_tree`` computes from the same rows
     # (the fold has no tensor core in it, so tcgen05 changes nothing here) -- including the EP
     # home-rank fold, which is the same call on rows shipped home. ``TWIN_PROOFS[KORDER]`` names
-    # the battery that checks it. The ``twin_class`` FIELD is not set: see WHY_NO_TWIN_FIELD.
+    # the batteries that check it; ``tests/test_ep_korder_gpu.py`` proves this member and
+    # ``sm100_after_fc2_combine_v1`` bitwise equal on the same rows and EP-invariant.
     ImplSpec(
         op="moe.combine",
         impl_id="sm100_gather_korder_v1",
         version=1,
         supported_archs=_SM100,
+        twin_class=KORDER,
     ),
+    # v2: ``ops.shared_expert``'s GEMMs on ``mm_sm100`` and the vendored Triton GEMM, not ``torch.mm``.
     ImplSpec(
         op="moe.shared_expert",
-        impl_id="sm100_eager_v1",
-        version=1,
+        impl_id="sm100_eager_v2",
+        version=2,
         supported_archs=_SM100,
     ),
 )

@@ -345,6 +345,19 @@ def test_fused_qk_rope_preserves_ownership_without_a_separate_rotation(vllm_conf
     assert not source.get_submodule("layers.12.attn").slots.resolved()
 
 
+def test_tp_engine_takes_the_pik_transport_decision_at_construction(vllm_config, hf_config, monkeypatch):
+    monkeypatch.setattr(_dispatch, "ARCH", "sm100")
+    monkeypatch.setenv("ISOEXEC_PIK_P2P", "1")
+    monkeypatch.setattr(sys.modules["vllm.distributed"], "get_tp_group",
+                        lambda: SimpleNamespace(device_group=dist.ProcessGroup(0, 2)))
+    monkeypatch.setattr(vllm_config.parallel_config, "tensor_parallel_size", 2)
+
+    with pytest.raises(RuntimeError, match="ISOEXEC_PIK_P2P=1 .*arch policy: sm100"):
+        VllmModel(StageDefinition(_module(), None),
+                  source=ModelSource("isoexec.models.qwen3_5"), hf_config=hf_config,
+                  vllm_config=vllm_config)
+
+
 def test_constructor_refuses_mismatched_tp_config_and_group(vllm_config, hf_config, monkeypatch):
     source = _module()
     monkeypatch.setattr(sys.modules["vllm.distributed"], "get_tp_group",

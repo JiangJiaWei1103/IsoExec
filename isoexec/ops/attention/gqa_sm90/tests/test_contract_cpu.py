@@ -39,7 +39,7 @@ def test_the_dispatch_seam_selects_this_package_on_sm90_only():
     from isoexec.ops import _dispatch
 
     fam = _dispatch.FAMILIES["gqa"]
-    assert fam.archs == {"sm90": "attention.gqa_sm90", "sm100": None, "cpu": None}
+    assert fam.archs == {"sm90": "attention.gqa_sm90", "sm100": "attention.gqa_sm100", "cpu": None}
     assert fam.reference_package == "attention.gqa_sm90" and fam.verbs == ()
 
 
@@ -52,7 +52,7 @@ def test_resolution_binds_the_trainer_core_on_sm90_and_refuses_elsewhere(monkeyp
     bound = resolve("attention.core.gqa", site="t")
     assert (bound.impl, bound.version, bound.provider) == (spec.TRAINER_IMPL, 1, "ops.attention.gqa_sm90")
     assert bound.fn is integration.trainer_core
-    monkeypatch.setattr(_dispatch, "ARCH", "sm100")
+    monkeypatch.setattr(_dispatch, "ARCH", "cpu")
     with pytest.raises(ResolutionError, match="selects no kernel package"):
         resolve("attention.core.gqa", site="t")
 

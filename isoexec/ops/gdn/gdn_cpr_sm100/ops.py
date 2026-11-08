@@ -457,7 +457,7 @@ def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=Fa
     if n > 0 and T > 0:
         cb = torch.empty(n, device=dev, dtype=torch.int32) if save_states else None
         extension().prefill(q, k, v, a, b, A, dt, cu_seqlens.contiguous(), None, None, None, out, SCALE,
-                            list(saved.values()), cb, None, 0, PLAN_DEFAULT)
+                            list(saved.values()), cb, PLAN_DEFAULT)
         _CALLS["trainer_forward"] += 1
     return out, saved
 

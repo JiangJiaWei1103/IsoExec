@@ -13,7 +13,9 @@ from isoexec.ops.attention.rope_sm100.spec import RECIPE_VERSION
 
 __all__ = ["RECIPE_VERSION", "RopeTable", "build_table", "qk_norm_rope", "rope"]
 
-# Backward weight-gradient partials use atomic adds over 2**_GRAD_SHIFT tokens, then sum.
+# Backward weight gradients: one plain-stored fp32 partial per (2**_GRAD_SHIFT-token group, head,
+# column), tokens folded in ascending order, then a fixed two-level tree over the partial rows
+# (csrc/qknorm.cu). No float atomics; the bits are a function of the layout alone.
 _GRAD_SHIFT = 4
 
 
@@ -135,7 +137,9 @@ class _QKNormRopeFn(torch.autograd.Function):
 
 def qk_norm_rope(q: torch.Tensor, k: torch.Tensor, wq: torch.Tensor, wk: torch.Tensor, positions: torch.Tensor | None,
                  table: RopeTable | None, eps: float, *, zero_centered: bool = True, inplace: bool = False):
-    """Per-head RMSNorm (``(x*inv)*(1+w)`` when ``zero_centered`` else ``(x*inv)*w``) followed by partial neox RoPE over the first ``table.rotary_dim`` lanes."""
+    """Per-head RMSNorm (``(x*inv)*(1+w)`` when ``zero_centered`` else ``(x*inv)*w``) followed by partial neox RoPE over the first ``table.rotary_dim`` lanes.
+
+    Differentiable in q, k, wq and wk; the forward bits do not depend on whether a graph is recorded."""
     if inplace:
         if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or wq.requires_grad
                                         or wk.requires_grad):
@@ -143,6 +147,6 @@ def qk_norm_rope(q: torch.Tensor, k: torch.Tensor, wq: torch.Tensor, wk: torch.T
         yq, yk, _ = _qk_fwd_raw(q, k, wq, wk, positions, table, eps, bool(zero_centered), False, True)
         return yq, yk
     if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or wq.requires_grad or wk.requires_grad):
-        raise RuntimeError("SM100 qk_norm_rope is forward-only; deterministic weight gradients are not qualified")
+        return _QKNormRopeFn.apply(q, k, wq, wk, positions, table, float(eps), bool(zero_centered))
     yq, yk, _ = _qk_fwd_raw(q, k, wq, wk, positions, table, eps, bool(zero_centered), False)
     return yq, yk

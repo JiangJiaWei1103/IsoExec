@@ -110,7 +110,7 @@ def collective_entry_points(torch, ops, seg, ext, dev, quick, failures):
         for pop in ("wide",) if quick else ("normal", "wide"):
             for M in ms:
                 a, b = make_operands(M, N, K, pop, dev, seed=0xF00D + M + N + K)
-                split = seg.segment_count(K, N, torch.bfloat16)
+                split = seg.segment_count(K, torch.bfloat16)
                 pub = ops.run_plan(a, b, seg.plan_for(M, K, N, torch.bfloat16))
                 cands = seg.root_plans(M, K, N, split)
                 base = None

@@ -275,13 +275,47 @@ def install(manifest: dict, skyrl: Path, root: Path, env: dict, wheel: Path | No
     extras = [flag for extra in manifest['skyrl']['extras'] for flag in ('--extra', extra)]
     run(['uv', 'sync', '--project', skyrl, '--frozen', '--inexact', *extras], env=env, cwd=skyrl)
     run(pip('install', python, '--no-deps', *(['-e', REPO] if wheel is None else [wheel])), env=env)
-    overrides = manifest['overrides']
-    run(pip('uninstall', python, *overrides['uninstall']), env=env)
-    (root / 'overrides.txt').write_text(''.join(line + '\n' for line in overrides['install']))
-    run(pip('install', python, '--no-deps', '--require-hashes', '-r', root / 'overrides.txt'), env=env)
+    install_overrides(manifest, root, python, env)
     if wheel is None:
         project = tomllib.loads((REPO / 'pyproject.toml').read_text())['project']
         run(pip('install', python, *project['optional-dependencies']['dev']), env=env)
+
+
+#: Run in the managed venv: every file the named distribution recorded still has its recorded hash.
+INTACT_PROBE = r"""
+import base64, hashlib, sys
+from importlib import metadata
+dist = metadata.distribution(sys.argv[1])
+stale = []
+for f in dist.files or ():
+    if f.hash is None or f.hash.mode != 'sha256':
+        continue
+    data = dist.locate_file(f).read_bytes()
+    if base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode() != f.hash.value:
+        stale.append(str(f))
+print(len(stale), *stale[:5])
+"""
+
+
+def install_overrides(manifest: dict, root: Path, python: Path, env: dict) -> None:
+    """Replace the lock's packages with [overrides]: uninstall, ``install``, then ``install_last``.
+
+    ``install_last`` is a separate, later invocation so its files deterministically overwrite any path
+    an earlier wheel also wrote; ``verify_intact`` names the distribution that must then own every file
+    it recorded.
+    """
+    overrides = manifest['overrides']
+    run(pip('uninstall', python, *overrides['uninstall']), env=env)
+    for name, key in (('overrides.txt', 'install'), ('overrides-last.txt', 'install_last')):
+        lines = overrides.get(key, [])
+        if lines:
+            (root / name).write_text(''.join(line + '\n' for line in lines))
+            run(pip('install', python, '--no-deps', '--require-hashes', '-r', root / name), env=env)
+    intact = overrides.get('verify_intact')
+    if intact:
+        stale = run([python, '-I', '-c', INTACT_PROBE, intact], env=env, capture=True).splitlines()[-1]
+        if not stale.startswith('0'):
+            raise SetupError(f'{intact}: files overwritten by another wheel after the overrides: {stale}')
 
 
 def verify(manifest: dict, root: Path, env: dict, wheel: Path | None) -> list[str]:

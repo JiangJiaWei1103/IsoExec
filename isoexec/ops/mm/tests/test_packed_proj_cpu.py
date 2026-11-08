@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 
 from isoexec.ops.mm import packed_proj as PP
-from isoexec.ops.moe.moe_sm90 import param_storage as PS
+from isoexec.ops.moe.shared import param_storage as PS
 
 ROLES = ("q", "k", "v", "z", "beta", "alpha")
 WIDTHS = (12, 12, 24, 24, 3, 3)

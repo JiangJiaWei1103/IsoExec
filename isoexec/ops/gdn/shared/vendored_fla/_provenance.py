@@ -105,6 +105,50 @@ def check_against_upstream(tree_dir: str, upstream_dir: str) -> TreeReport:
     return rep
 
 
+REVIEWED_KEYS = ("distribution", "version", "files", "decision", "reviewed_on", "reason")
+
+
+def reviewed_problems(doc: dict) -> list[str]:
+    """What is wrong with the ``reviewed_upstreams`` records (empty when they are complete)."""
+    files = {e["file"] for e in doc["files"]}
+    out = []
+    for entry in doc.get("reviewed_upstreams", ()):
+        label = entry.get("version")
+        out += [f"reviewed upstream {label!r} is missing {k!r}" for k in REVIEWED_KEYS if not entry.get(k)]
+        if entry.get("decision") != "stay":
+            out.append(f"reviewed upstream {label!r}: decision must be 'stay'")
+        if entry.get("distribution") != doc["upstream"]["distribution"]:
+            out.append(f"reviewed upstream {label!r} names another distribution than the copy's upstream")
+        if set(entry.get("files") or ()) != files:
+            out.append(f"reviewed upstream {label!r} must cover exactly the vendored files {sorted(files)}")
+    return out
+
+
+def observed_upstream(tree_dir: str, upstream_dir: str | None) -> dict:
+    """``{file: sha256 of the upstream file, or None when absent}`` for every vendored file."""
+    out = {}
+    for entry in load(tree_dir)["files"]:
+        up = None if upstream_dir is None else os.path.join(upstream_dir, entry["file"])
+        if up is None or not os.path.exists(up):
+            out[entry["file"]] = None
+            continue
+        with open(up, "rb") as fh:
+            out[entry["file"]] = hashlib.sha256(fh.read()).hexdigest()
+    return out
+
+
+def reviewed_decision(doc: dict, version: str, observed: dict) -> dict | None:
+    """The recorded stay-put review of exactly this upstream build, or None.
+
+    Matches on the installed version AND every file's hash (or absence), so a later build that
+    reuses a version string is not covered by an earlier review.
+    """
+    for entry in doc.get("reviewed_upstreams", ()):
+        if entry.get("version") == version and entry.get("files") == observed:
+            return entry
+    return None
+
+
 def unified_diff(tree_dir: str, upstream_dir: str, name: str) -> str:
     """The canonical diff for one file: what the vendored copy would become if re-vendored today."""
     import difflib

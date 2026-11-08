@@ -47,17 +47,18 @@ def shared_glu_epilogue(inter: torch.Tensor) -> torch.Tensor:
 
 
 def shared_expert_glu(
-    x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, *, epilogue=shared_glu_epilogue
+    x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, *, epilogue=shared_glu_epilogue, mm=mm_trainer
 ) -> torch.Tensor:
-    """Compute the shared expert's fused gate/up projection and GLU activation."""
-    inter = mm_trainer(x, packed_view(gate, up))
+    """Compute the shared expert's fused gate/up projection and GLU activation. ``mm`` is the
+    projection's GEMM, ``y = x @ w.T``; an arch package that owns it passes its own."""
+    inter = mm(x, packed_view(gate, up))
     return epilogue(inter)
 
 
-def shared_expert_gate_score(x: torch.Tensor, expert_gate: torch.Tensor) -> torch.Tensor:
+def shared_expert_gate_score(x: torch.Tensor, expert_gate: torch.Tensor, *, mm=mm_trainer) -> torch.Tensor:
     """``torch.sigmoid(F.linear(x, gate_weight))`` -> ``[T, 1]`` in ``x.dtype`` (bf16), the shared
     expert's already-rounded gate. Same sharing rule as ``shared_expert_glu``."""
-    logits = mm_trainer(x, expert_gate)  # F.linear(x, gate_weight) -> aten::mm chain (N=1, Triton)
+    logits = mm(x, expert_gate)  # F.linear(x, gate_weight) -> aten::mm chain (N=1, Triton)
     return torch.sigmoid(logits)
 
 
@@ -71,12 +72,15 @@ def shared_expert_megatron(
     row_parallel=row_parallel_trainer,
     glu_epilogue=shared_glu_epilogue,
     tp_copy=_identity,
+    mm=mm_trainer,
+    gate_mm=mm_trainer,
 ) -> torch.Tensor:
-    """Compute the shared expert and its optional BF16 sigmoid gate with trainer operators."""
-    h = shared_expert_glu(tp_copy(x), gate, up, epilogue=glu_epilogue)
+    """Compute the shared expert and its optional BF16 sigmoid gate with trainer operators.
+    ``mm`` / ``gate_mm`` are the fc1 and gate GEMMs (``y = x @ w.T``)."""
+    h = shared_expert_glu(tp_copy(x), gate, up, epilogue=glu_epilogue, mm=mm)
     y = row_parallel(h, down)
     if expert_gate is not None:
-        y = y * shared_expert_gate_score(x, expert_gate)
+        y = y * shared_expert_gate_score(x, expert_gate, mm=gate_mm)
     return y
 
 

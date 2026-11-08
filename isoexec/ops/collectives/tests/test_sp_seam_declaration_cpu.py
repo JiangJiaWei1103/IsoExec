@@ -49,11 +49,11 @@ def test_the_seams_declare_the_degree_and_no_leaf_plan():
 
 
 def test_the_seams_claim_one_arch_no_twin_class_and_one_version():
-    """Require SM90 evidence, no cross-implementation twin claim and a shared gather/scatter recipe version."""
+    """Require SM90/SM100 evidence, no cross-implementation twin claim and a shared gather/scatter recipe version."""
     reg = Registry.from_impls(spec.IMPLS)
     for op_id, impl_id, _factory in SEAMS:
         impl = reg.ops[op_id].impls[impl_id]
-        assert impl.supported_archs == frozenset({"sm90"})
+        assert impl.supported_archs == frozenset({"sm90", "sm100"})
         assert not impl.twin_class
         assert impl.version is spec.SP_SEAM_VERSION == 1
 

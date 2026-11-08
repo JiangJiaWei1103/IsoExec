@@ -137,6 +137,7 @@ def register_plugin() -> None:
     from isoexec.runtimes.vllm.vllm_patches import (
         patch_vllm_cumem_sleep,
         patch_vllm_full_vocabulary_logprobs,
+        patch_vllm_kernel_warmup,
         patch_vllm_sampler_logprobs_rowinv,
         patch_vllm_sampler_temperature,
         patch_vllm_shm_dequeue,
@@ -151,6 +152,8 @@ def register_plugin() -> None:
     patch_vllm_cumem_sleep()
     # The engine core reads worker responses, whose logprob rows must not alias a reusable ring slot.
     patch_vllm_shm_dequeue()
+    # IsoExec models own their kernels: vLLM's SM100 CuTe-DSL router warmup has nothing to build.
+    patch_vllm_kernel_warmup()
 
     # vLLM caches the GDN backend's batch-invariance answer; lift the veto before anything asks.
     # GDN core binding lifts it again, idempotently.

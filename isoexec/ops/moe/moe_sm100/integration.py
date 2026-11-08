@@ -13,6 +13,12 @@ from isoexec.ops.moe.moe_sm100.spec import FC1_GLU_ACT
 IMPL = "sm100_tcgen05_v1"
 AFTER_FC2_IMPL = "sm100_tcgen05_after_fc2_v1"
 
+#: The shared expert's ids. v2 names every GEMM's provider (``ops/moe/sm100.py``,
+#: ``ops.shared_expert``): v1 reached ``matmul_persistent`` / ``aten::mm``, which a trainer and an
+#: engine install differently.
+SHARED_IMPL = "sm100_after_fc2_shared_v2"
+EAGER_SHARED_IMPL = "sm100_eager_v2"
+
 #: The activation the fused FC1 epilogue implements, as the binding records it. SM90 spells its
 #: own (`cuda_silu_mul_v1`); this is a different epilogue instantiation under a different id
 #: because the accumulation history feeding it is tcgen05's, not wgmma's.
@@ -20,6 +26,35 @@ ACT = "sm100_cuda_silu_mul_v1"
 
 _COUNTS = {"forward": 0, "backward": 0, "after_fc2_forward": 0, "after_fc2_backward": 0}
 _Experts = expert_autograd(ops, _COUNTS)
+
+
+class _Gather(torch.autograd.Function):
+    """Expert-major token rows and route probabilities, with a fixed-order gather adjoint.
+
+    ``index_select``'s own backward scatter-adds the ``k`` copies of each token with float atomics;
+    this one sums them in route-slot order (``restore[t, j]`` is route ``(t, j)``'s row) instead.
+    """
+
+    @staticmethod
+    def forward(ctx, x, probs, inverse, token_indices, restore):
+        ctx.save_for_backward(restore)
+        ctx.dtype = x.dtype
+        return x.index_select(0, token_indices), probs.flatten().index_select(0, inverse)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        grad_x, grad_p = grad_outputs
+        (restore,) = ctx.saved_tensors
+        rows = restore.long()
+        dx = dp = None
+        if grad_x is not None and ctx.needs_input_grad[0]:
+            dx = grad_x.index_select(0, rows[:, 0]).float()
+            for slot in range(1, rows.size(1)):
+                dx = dx + grad_x.index_select(0, rows[:, slot]).float()
+            dx = dx.to(ctx.dtype)
+        if grad_p is not None and ctx.needs_input_grad[1]:
+            dp = grad_p.index_select(0, rows.flatten()).view(rows.shape)
+        return dx, dp, None, None, None
 
 
 def stats() -> dict:
@@ -40,8 +75,11 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves: int = 8, compact_root: bo
     plan = ops.route(routing.indices.contiguous().to(torch.int32), gate_up.size(0))
     inverse = plan.inverse.long()
     token_indices = inverse.div(k, rounding_mode="floor")
-    grouped_x = x.index_select(0, token_indices)
-    grouped_p = routing.probs.flatten().index_select(0, inverse)
+    if torch.is_grad_enabled() and (x.requires_grad or routing.probs.requires_grad):
+        grouped_x, grouped_p = _Gather.apply(x, routing.probs, inverse, token_indices, plan.restore)
+    else:
+        grouped_x = x.index_select(0, token_indices)
+        grouped_p = routing.probs.flatten().index_select(0, inverse)
     if torch.is_grad_enabled() and any(t.requires_grad for t in (grouped_x, grouped_p, gate_up, down)):
         rows = _Experts.apply(grouped_x, grouped_p, gate_up, down, plan.grouped, n_leaves,
                               weight_after_fc2, defer_weight_after_fc2)
@@ -69,4 +107,4 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves: int = 8, compact_root: bo
 #: A consumer must opt in to anything; nothing here is inferred from a tensor's dtype.
 expert_mlp.supports_compact_root = False
 
-__all__ = ["ACT", "FC1_GLU_ACT", "IMPL", "expert_mlp", "stats"]
+__all__ = ["ACT", "EAGER_SHARED_IMPL", "FC1_GLU_ACT", "IMPL", "SHARED_IMPL", "expert_mlp", "stats"]

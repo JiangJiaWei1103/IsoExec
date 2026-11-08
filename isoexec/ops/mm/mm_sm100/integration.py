@@ -91,9 +91,9 @@ def install_mm_sm100() -> bool:
         rows = seg.published_table().get("rows", ())
         print(
             f"[ISOEXEC-MM-SM100] {IMPL_ID} installed: recipe {RECIPE_VERSION}, segment table "
-            f"{seg.table_digest()} (policy v{seg.POLICY_VERSION}, {len(rows)} weights, "
-            f"{sum(1 for r in rows if int(r[3]) > 1)} split). bf16 in and out, K % 256 == 0, "
-            f"N >= 64 and even, no fused bias, 2-D only; unsupported shapes refuse. "
+            f"{seg.table_digest()} (policy v{seg.POLICY_VERSION}, {len(rows)} K values, "
+            f"{sum(1 for r in rows if int(r[2]) > 1)} split). bf16 in and out, K % 256 == 0, "
+            f"N >= 64 and a multiple of 8, no fused bias, 2-D only; unsupported shapes refuse. "
             f"Flag ISOEXEC_MM_SM100=1.",
             flush=True,
         )

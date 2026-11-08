@@ -125,6 +125,11 @@ class VllmModel(nn.Module):
         if getattr(vllm_config.parallel_config, "enable_expert_parallel", False):
             raise ValueError("VllmModel construction requires enable_expert_parallel=False")
         self._tp_group = tp_group
+        if tp_group.size() > 1:
+            # One transport decision per engine process, before any collective is bound.
+            from isoexec.ops.collectives.pik_tp_invariant import select_engine_transport
+
+            self.pik_transport_intent = select_engine_transport("ENGINE")
 
         # StageDefinition.module must remain read-only. self.body reuses graph
         # module object, so don't set self.graph_module.

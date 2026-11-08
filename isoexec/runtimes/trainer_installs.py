@@ -90,11 +90,13 @@ def enable_trainer_batch_invariant() -> bool:
 
 
 def install_attention(deterministic_backward: bool) -> dict[str, Any]:
-    """Load the arch-selected GQA attention package (gqa_sm90 on SM90) and set its backward policy.
+    """Load the arch-selected GQA attention package (gqa_sm90 on SM90, gqa_sm100 on SM100) and set its
+    backward policy.
 
     ``deterministic_backward`` (Megatron ``deterministic_mode``) also turns on torch's deterministic
-    algorithms, and makes a backward FA3 cannot run deterministically (head dim 256) refuse instead of
-    running its atomic kernel.
+    algorithms. On SM90 it makes a backward FA3 cannot run deterministically (head dim 256) take
+    torch's deterministic FA2 backward instead of FA3's atomic kernel; SM100's FA4 backward is
+    deterministic at every head dim it serves, so there it is recorded and changes nothing.
     """
     from isoexec.ops._dispatch import backend_module
 

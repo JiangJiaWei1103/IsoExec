@@ -9,8 +9,8 @@ import torch
 from torch import nn
 
 from isoexec.ops.mm import packed_proj as projections
-from isoexec.ops.moe.moe_sm90 import packed_experts as experts
-from isoexec.ops.moe.moe_sm90 import param_storage
+from isoexec.ops.moe.shared import packed_experts as experts
+from isoexec.ops.moe.shared import param_storage
 
 
 class _Projection(nn.Module):

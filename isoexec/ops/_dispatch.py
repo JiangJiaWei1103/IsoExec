@@ -35,7 +35,7 @@ class Family:
 FAMILIES: dict[str, Family] = {
     "conv": Family(("install",), {"sm90": "gdn.conv_sm90", "sm100": "gdn.conv_sm100", "cpu": None}, "gdn.conv_sm90"),
     "gdn": Family((), {"sm90": "gdn.gdn_cpr_sm90", "sm100": "gdn.gdn_cpr_sm100", "cpu": None}, "gdn.gdn_cpr_sm90"),
-    "gqa": Family((), {"sm90": "attention.gqa_sm90", "sm100": None, "cpu": None}, "attention.gqa_sm90"),
+    "gqa": Family((), {"sm90": "attention.gqa_sm90", "sm100": "attention.gqa_sm100", "cpu": None}, "attention.gqa_sm90"),
     "logprobs": Family((), {"sm90": "logprobs.logprobs_sm90", "sm100": "logprobs.logprobs_sm100", "cpu": None}, "logprobs.logprobs_sm90"),
     "moe": Family((), {"sm90": "moe.moe_sm90", "sm100": "moe.moe_sm100", "cpu": None}, "moe.moe_sm90"),
     "norms": Family((), {"sm90": "norms.norms_sm90", "sm100": "norms.norms_sm100", "cpu": None}, "norms.norms_sm90"),
@@ -101,7 +101,16 @@ def exported(family: str, name: str, exports: dict):
     if name not in exports:
         raise AttributeError(f"seam {family!r} has no public export {name!r}")
     module, symbol = exports[name]
-    provider = backend_module(family, module, reference=True)
+    try:
+        provider = backend_module(family, module, reference=True)
+    except ModuleNotFoundError as e:
+        pkg = selected(family) or FAMILIES[family].reference_package
+        if e.name != f"{__package__}.{pkg}.{module}":
+            raise
+        raise ArchSelectionError(
+            f"seam {family!r} export {name!r} is not provided by ops/{pkg}, which arch {current_arch()!r} "
+            f"selects; it is another arch's recipe, so this arch binds its own implementation instead"
+        ) from None
     return provider if symbol is None else getattr(provider, symbol)
 
 

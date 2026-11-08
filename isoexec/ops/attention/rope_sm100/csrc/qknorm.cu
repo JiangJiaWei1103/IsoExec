@@ -276,12 +276,18 @@ __global__ void qknorm_fwd_wr(const T *q, const T *k, T *qo, T *ko, const W *wq,
 
 // dn = R(-theta) dy on rotated lanes, dy elsewhere; xh = x*inv; dxh = dn*g;
 // dot = sum_i dxh_i*xh_i; dx = inv*(dxh - xh*dot/d).
-// Weight-gradient partials p[t, i] += dn_i*xh_i are accumulated per token over
-// heads with atomic float2 adds (order unspecified; backward is not invariant).
+//
+// One CTA owns RPB (head) rows for the 2^gshift consecutive tokens of one token group and walks them
+// in ascending order. dx of each (token, head) row is the rope_sm90 recipe unchanged. The weight
+// gradient dw_c = sum over (t, h) of dn_c * xh_c is never accumulated in memory: each thread folds
+// its columns' products over the group's tokens in ascending order in registers, starting from +0,
+// and stores the group's partial p[group, head, c] with a plain store -- exactly one writer per
+// element, no atomics. (Same partial bits as rope_sm90 v2's qknorm_dw_partials at gshift = 4.)
 template <class T, class W, bool ZC, int LOGU, bool MROPE>
 __global__ void qknorm_bwd(const T *dyq, const T *dyk, const T *q, const T *k,
                            T *dxq, T *dxk, const W *wq, const W *wk,
                            const float *inv_in, float *pq, float *pk,
+                           int64_t tokens,
                            const __grid_constant__ Rows rq,
                            const __grid_constant__ Rows rk,
                            const __grid_constant__ Positions P, int rot) {
@@ -289,7 +295,7 @@ __global__ void qknorm_bwd(const T *dyq, const T *dyk, const T *q, const T *k,
   constexpr int RPB = (kThreadsPerBlock >> LOGU) < 1 ? 1 : int(kThreadsPerBlock >> LOGU);
   constexpr int SEGS = U / 32;
   const int heads = rq.heads + rk.heads;
-  const int t = blockIdx.x, tid = threadIdx.x;
+  const int tid = threadIdx.x;
   const int w = tid >> LOGU, u = tid & (U - 1);
   const int h = blockIdx.y * RPB + w;
   const bool live = h < heads;
@@ -298,72 +304,313 @@ __global__ void qknorm_bwd(const T *dyq, const T *dyk, const T *q, const T *k,
   const int half = rot / 2;
   const bool rotating = 2 * u < half, passing = 2 * u >= rot;
   const bool active = live && (rotating || passing);
+  const int j = 2 * u;
+  const Rows &r = isq ? rq : rk;
+  const T *x = isq ? q : k, *dy = isq ? dyq : dyk;
+  T *dx = isq ? dxq : dxk;
+  const W *wt = isq ? wq : wk;
+  float *pp = isq ? pq : pk;
   __shared__ float seg[RPB * SEGS];
   __shared__ float sfac[RPB];
 
-  float inv = 0.f, xa0 = 0.f, xa1 = 0.f, xb0 = 0.f, xb1 = 0.f;
+  // The gains do not depend on the token.
   float ga0 = 0.f, ga1 = 0.f, gb0 = 0.f, gb1 = 0.f;
-  float da0 = 0.f, da1 = 0.f, db0 = 0.f, db1 = 0.f; // dn
-  float local = 0.f;
   if (active) {
-    const T *src = isq ? q + t * rq.s0 + hh * rq.s1 : k + t * rk.s0 + hh * rk.s1;
-    const T *dsrc = isq ? dyq + t * rq.d0 + hh * rq.d1 : dyk + t * rk.d0 + hh * rk.d1;
-    const W *wt = isq ? wq : wk;
-    inv = inv_in[int64_t(t) * heads + h];
-    const int j = 2 * u;
-    float x0, x1, y0, y1;
-    rd2(src + j, x0, x1);
-    rd2(dsrc + j, y0, y1);
     gain2<W, ZC>(wt + j, ga0, ga1);
-    xa0 = __fmul_rn(x0, inv);
-    xa1 = __fmul_rn(x1, inv);
-    if (rotating) {
-      float p0, p1, e0, e1;
-      rd2(src + j + half, p0, p1);
-      rd2(dsrc + j + half, e0, e1);
-      gain2<W, ZC>(wt + j + half, gb0, gb1);
-      xb0 = __fmul_rn(p0, inv);
-      xb1 = __fmul_rn(p1, inv);
-      const float *r0 = table_row<MROPE>(P, t, j, rot);
-      const float *r1 = MROPE ? table_row<MROPE>(P, t, j + 1, rot) : r0;
-      rotate_t(y0, e0, r0[j], r0[half + j], da0, db0);
-      rotate_t(y1, e1, r1[j + 1], r1[half + j + 1], da1, db1);
-    } else {
-      da0 = y0;
-      da1 = y1;
-    }
-    local = __fadd_rn(__fadd_rn(__fmul_rn(__fmul_rn(da0, ga0), xa0),
-                                __fmul_rn(__fmul_rn(da1, ga1), xa1)),
-                      __fadd_rn(__fmul_rn(__fmul_rn(db0, gb0), xb0),
-                                __fmul_rn(__fmul_rn(db1, gb1), xb1)));
-    float *pp = isq ? pq : pk;
-    if (pp) {
-      float *row = pp + int64_t(t >> P.gshift) * D;
-      atomicAdd(reinterpret_cast<float2 *>(row + j),
-                make_float2(__fmul_rn(da0, xa0), __fmul_rn(da1, xa1)));
-      if (rotating)
-        atomicAdd(reinterpret_cast<float2 *>(row + j + half),
-                  make_float2(__fmul_rn(db0, xb0), __fmul_rn(db1, xb1)));
-    }
-  }
-  float acc = warp_tree(local, tid);
-  if ((tid & 31) == 0)
-    seg[tid >> 5] = acc;
-  __syncthreads();
-  if (u == 0 && live)
-    sfac[w] = __fdiv_rn(segment_tree<SEGS>(seg + w * SEGS), float(D));
-  __syncthreads();
-  if (active) {
-    const float f = sfac[w];
-    T *dst = isq ? dxq + t * rq.o0 + hh * rq.o1 : dxk + t * rk.o0 + hh * rk.o1;
-    const int j = 2 * u;
-    auto grad = [&](float dn, float g, float xh) {
-      return __fmul_rn(inv, __fsub_rn(__fmul_rn(dn, g), __fmul_rn(xh, f)));
-    };
-    wr2(dst + j, grad(da0, ga0, xa0), grad(da1, ga1, xa1));
     if (rotating)
-      wr2(dst + j + half, grad(db0, gb0, xb0), grad(db1, gb1, xb1));
+      gain2<W, ZC>(wt + j + half, gb0, gb1);
   }
+  float wa0 = 0.f, wa1 = 0.f, wb0 = 0.f, wb1 = 0.f; // this group's dw partial
+  const int64_t begin = int64_t(blockIdx.x) << P.gshift;
+  const int64_t stop = begin + (int64_t(1) << P.gshift);
+  const int64_t end = stop < tokens ? stop : tokens;
+  for (int64_t t = begin; t < end; ++t) {
+    float inv = 0.f, xa0 = 0.f, xa1 = 0.f, xb0 = 0.f, xb1 = 0.f;
+    float da0 = 0.f, da1 = 0.f, db0 = 0.f, db1 = 0.f; // dn
+    float local = 0.f;
+    if (active) {
+      const T *src = x + t * r.s0 + hh * r.s1;
+      const T *dsrc = dy + t * r.d0 + hh * r.d1;
+      inv = inv_in[t * heads + h];
+      float x0, x1, y0, y1;
+      rd2(src + j, x0, x1);
+      rd2(dsrc + j, y0, y1);
+      xa0 = __fmul_rn(x0, inv);
+      xa1 = __fmul_rn(x1, inv);
+      if (rotating) {
+        float p0, p1, e0, e1;
+        rd2(src + j + half, p0, p1);
+        rd2(dsrc + j + half, e0, e1);
+        xb0 = __fmul_rn(p0, inv);
+        xb1 = __fmul_rn(p1, inv);
+        const float *r0 = table_row<MROPE>(P, t, j, rot);
+        const float *r1 = MROPE ? table_row<MROPE>(P, t, j + 1, rot) : r0;
+        rotate_t(y0, e0, r0[j], r0[half + j], da0, db0);
+        rotate_t(y1, e1, r1[j + 1], r1[half + j + 1], da1, db1);
+      } else {
+        da0 = y0;
+        da1 = y1;
+      }
+      local = __fadd_rn(__fadd_rn(__fmul_rn(__fmul_rn(da0, ga0), xa0),
+                                  __fmul_rn(__fmul_rn(da1, ga1), xa1)),
+                        __fadd_rn(__fmul_rn(__fmul_rn(db0, gb0), xb0),
+                                  __fmul_rn(__fmul_rn(db1, gb1), xb1)));
+      if (pp) { // ascending token order within the group
+        wa0 = __fadd_rn(wa0, __fmul_rn(da0, xa0));
+        wa1 = __fadd_rn(wa1, __fmul_rn(da1, xa1));
+        if (rotating) {
+          wb0 = __fadd_rn(wb0, __fmul_rn(db0, xb0));
+          wb1 = __fadd_rn(wb1, __fmul_rn(db1, xb1));
+        }
+      }
+    }
+    float acc = warp_tree(local, tid);
+    if ((tid & 31) == 0)
+      seg[tid >> 5] = acc;
+    __syncthreads();
+    if (u == 0 && live)
+      sfac[w] = __fdiv_rn(segment_tree<SEGS>(seg + w * SEGS), float(D));
+    __syncthreads();
+    // The next token's seg/sfac writes are ordered after its first barrier, which every thread
+    // reaches only after its reads below: two barriers per token suffice.
+    if (active) {
+      const float f = sfac[w];
+      T *dst = dx + t * r.o0 + hh * r.o1;
+      auto grad = [&](float dn, float g, float xh) {
+        return __fmul_rn(inv, __fsub_rn(__fmul_rn(dn, g), __fmul_rn(xh, f)));
+      };
+      wr2(dst + j, grad(da0, ga0, xa0), grad(da1, ga1, xa1));
+      if (rotating)
+        wr2(dst + j + half, grad(db0, gb0, xb0), grad(db1, gb1, xb1));
+    }
+  }
+  if (pp && active) {
+    float *row = pp + (int64_t(blockIdx.x) * r.heads + hh) * D;
+    *reinterpret_cast<float2 *>(row + j) = make_float2(wa0, wa1);
+    if (rotating)
+      *reinterpret_cast<float2 *>(row + j + half) = make_float2(wb0, wb1);
+  }
+}
+
+// The warp-row twin of qknorm_bwd: 2^LOGP lanes own one (token group, head) row, V = d / 2^LOGP
+// contiguous columns a lane, and walk the group's tokens in ascending order warp-synchronously (no
+// shared memory, no barrier). It computes qknorm_bwd's bits, operation for operation:
+//   * dn, xh, every dx element and every dw partial element are elementwise, with qknorm_bwd's
+//     operands in qknorm_bwd's order (dn of an upper rotary column reads its lower partner's dy,
+//     re-read from global memory; the table column is the lower one's, as in qknorm_bwd).
+//   * qknorm_bwd's per-thread leaf `local` for its column pair (2m, 2m+1) is
+//       rotary  : ((P_2m + P_2m+1) + (P_2m+half + P_2m+1+half)),   P_c = (dn_c * g_c) * xh_c
+//       upper   : +0 (that thread is idle there)
+//       passing : ((P_2m + P_2m+1) + +0)
+//     and its reduction (warp_tree, then segment_tree) is one balanced binary tree over the d/2
+//     leaves in pair order, lower index on the left. Here a lane builds its V/2 consecutive leaves
+//     (an upper lane's P values arrive by shuffle), reduces them by the same balanced tree, and the
+//     LOGP ascending-offset shuffle steps finish the same tree.
+// The host takes it only when every operand row is V-aligned and (rot/2) % V == 0; otherwise
+// qknorm_bwd runs. Both produce the same bits (tests/test_backward_gpu.py compares them).
+template <class T, class W, bool ZC, int LOGD, int LOGP, bool MROPE>
+__global__ void qknorm_bwd_wr(const T *__restrict__ dyq, const T *__restrict__ dyk,
+                              const T *__restrict__ q, const T *__restrict__ k,
+                              T *__restrict__ dxq, T *__restrict__ dxk, const W *__restrict__ wq,
+                              const W *__restrict__ wk, const float *__restrict__ inv_in,
+                              float *__restrict__ pq, float *__restrict__ pk,
+                              int64_t tokens, int64_t rows,
+                              const __grid_constant__ Rows rq,
+                              const __grid_constant__ Rows rk,
+                              const __grid_constant__ Positions P, int rot, bool tabvec) {
+  constexpr int D = 1 << LOGD, PL = 1 << LOGP, V = D / PL;
+  if constexpr (V < 2 || V > 16) {
+    return; // not a selectable (d, LOGP) pair; the host never launches it
+  } else {
+    const int heads = rq.heads + rk.heads;
+    const int lane = threadIdx.x & 31, u = lane & (PL - 1);
+    int64_t row = int64_t(blockIdx.x) * int(blockDim.x >> LOGP) + (threadIdx.x >> LOGP);
+    const bool live = row < rows;
+    if (!live)
+      row = 0; // keep the loads in bounds; nothing is stored
+    const int64_t grp = row / heads;
+    const int h = int(row - grp * heads);
+    const bool isq = h < rq.heads;
+    const int hh = isq ? h : h - rq.heads;
+    const Rows &r = isq ? rq : rk;
+    const T *x = isq ? q : k, *dy = isq ? dyq : dyk;
+    T *dx = isq ? dxq : dxk;
+    const W *wt = isq ? wq : wk;
+    float *pp = isq ? pq : pk;
+    const int i0 = u * V, half = rot / 2;
+    const bool lower = i0 < half, upper = i0 >= half && i0 < rot;
+    const int jbase = lower ? i0 : i0 - half;             // table column of this lane's first element
+    const int pbase = lower ? i0 + half : i0 - half;      // partner columns
+    const int psrc = (lane & ~(PL - 1)) + ((u + (V ? half / V : 0)) & (PL - 1));
+
+    int axes = 0; // MRoPE: bit a set when one of this lane's rotary columns reads position axis a
+    if (MROPE && (lower || upper))
+#pragma unroll
+      for (int i = 0; i < V; ++i) {
+        const int c = jbase + i;
+        axes |= 1 << (int((P.m1 >> c) & 1) + 2 * int((P.m2 >> c) & 1));
+      }
+    (void)axes;
+    float g[V], acc[V];
+    rdv_narrow<W, V>(wt + i0, g);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+      if constexpr (ZC)
+        g[i] = __fadd_rn(1.f, g[i]);
+      acc[i] = 0.f;
+    }
+    // Every lane of the warp runs all 2^gshift steps (its rows may sit in different groups, and the
+    // last group may be short): a step past the end recomputes the group's first token and stores
+    // nothing, so the shuffles stay warp-uniform.
+    const int64_t begin = grp << P.gshift;
+    const int steps = 1 << P.gshift;
+    for (int s = 0; s < steps; ++s) {
+      const bool valid = begin + s < tokens;
+      const int64_t t = valid ? begin + s : begin;
+      const T *src = x + t * r.s0 + hh * r.s1;
+      const T *dsrc = dy + t * r.d0 + hh * r.d1;
+      const float inv = inv_in[t * heads + h];
+      float xh[V], dn[V], pr[V];
+      rdv<T, V>(src + i0, xh);
+      rdv<T, V>(dsrc + i0, dn);
+      if (lower || upper) {
+        float py[V], cs[V], sv[V];
+        rdv<T, V>(dsrc + pbase, py);
+        if constexpr (MROPE) {
+          // table_row<true>'s lookup with the token's three axis positions read once, not per column.
+          // table_row's bounds assert, on exactly the axes this lane's columns read.
+          int64_t pa[3];
+#pragma unroll
+          for (int a = 0; a < 3; ++a) {
+            pa[a] = P.pos[a * P.ps0 + t * P.ps1];
+            assert(!(axes >> a & 1) || uint64_t(pa[a]) < uint64_t(P.rows));
+          }
+#pragma unroll
+          for (int i = 0; i < V; ++i) {
+            const int c = jbase + i;
+            const int a = int((P.m1 >> c) & 1) + 2 * int((P.m2 >> c) & 1);
+            const float *tr = P.table + (a == 0 ? pa[0] : (a == 1 ? pa[1] : pa[2])) * rot;
+            cs[i] = tr[c];
+            sv[i] = tr[half + c];
+          }
+        } else if (tabvec) {
+          const float *tr = table_row<false>(P, t, 0, rot);
+          rdv<float, V>(tr + jbase, cs);
+          rdv<float, V>(tr + half + jbase, sv);
+        } else {
+#pragma unroll
+          for (int i = 0; i < V; ++i) {
+            const float *tr = table_row<false>(P, t, jbase + i, rot);
+            cs[i] = tr[jbase + i];
+            sv[i] = tr[half + jbase + i];
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < V; ++i) // rotate_t: lower = y1*c + y2*s, upper = y2*c - y1*s
+          dn[i] = lower ? __fadd_rn(__fmul_rn(dn[i], cs[i]), __fmul_rn(py[i], sv[i]))
+                        : __fsub_rn(__fmul_rn(dn[i], cs[i]), __fmul_rn(py[i], sv[i]));
+      }
+#pragma unroll
+      for (int i = 0; i < V; ++i) {
+        xh[i] = __fmul_rn(xh[i], inv);
+        pr[i] = __fmul_rn(__fmul_rn(dn[i], g[i]), xh[i]);
+      }
+      // The upper partner's P values, for this lane's rotary leaves (all lanes take part).
+      float pb[V];
+#pragma unroll
+      for (int i = 0; i < V; ++i)
+        pb[i] = __shfl_sync(0xFFFFFFFFu, pr[i], psrc);
+      float leaf[V / 2];
+#pragma unroll
+      for (int m = 0; m < V / 2; ++m) {
+        const float a = __fadd_rn(pr[2 * m], pr[2 * m + 1]);
+        leaf[m] = lower ? __fadd_rn(a, __fadd_rn(pb[2 * m], pb[2 * m + 1]))
+                        : (upper ? 0.f : __fadd_rn(a, 0.f));
+      }
+#pragma unroll
+      for (int span = 1; span < V / 2; span *= 2)
+#pragma unroll
+        for (int m = 0; m + span < V / 2; m += 2 * span)
+          leaf[m] = __fadd_rn(leaf[m], leaf[m + span]);
+      float sum = leaf[0];
+#pragma unroll
+      for (int st = 0; st < LOGP; ++st) {
+        auto sh = cuda::device::warp_shuffle_down(
+            sum, 1 << st, 0xFFFFFFFFu, cuda::std::integral_constant<int, 32>{});
+        if (sh.pred && (lane & ((2 << st) - 1)) == 0)
+          sum = __fadd_rn(sum, sh.data);
+      }
+      const float f = __shfl_sync(0xFFFFFFFFu, __fdiv_rn(sum, float(D)), lane & ~(PL - 1));
+      float o[V];
+#pragma unroll
+      for (int i = 0; i < V; ++i) {
+        o[i] = __fmul_rn(inv, __fsub_rn(__fmul_rn(dn[i], g[i]), __fmul_rn(xh[i], f)));
+        if (valid)
+          acc[i] = __fadd_rn(acc[i], __fmul_rn(dn[i], xh[i]));
+      }
+      if (live && valid)
+        wrv<T, V>(dx + t * r.o0 + hh * r.o1 + i0, o);
+    }
+    if (pp && live) {
+      float *prow = pp + (grp * r.heads + hh) * D + i0;
+#pragma unroll
+      for (int i = 0; i < V; i += 2)
+        *reinterpret_cast<float2 *>(prow + i) = make_float2(acc[i], acc[i + 1]);
+    }
+  }
+}
+
+// Weight-gradient fold: a fixed two-level tree over the n = groups * heads partial rows of one
+// operand (q at blockIdx.z == 0, k at 1), shaped by (n, kFoldChunk, kFoldLanes) alone -- never by the
+// device, the occupancy or the launch order. A CTA owns 64 columns (32 lanes x float2) of rows
+// [b * chunk, min((b + 1) * chunk, n)); row-lane l folds rows b*chunk + l, + kFoldLanes, ... in
+// ascending order from +0, then a balanced tree over the kFoldLanes row-lanes (lower lane on the
+// left) gives out[b, c]. Stage 1 runs it with chunk = kFoldChunk, stage 2 over the stage-1 rows with
+// one chunk, and only stage 2 narrows (once, RN). Plain stores throughout.
+constexpr int kFoldLanes = 8;
+constexpr int64_t kDwGroupShift = 4;
+constexpr int64_t kFoldChunk = 256;
+
+__host__ __device__ inline int64_t fold_chunks(int64_t n, int64_t chunk) {
+  return n <= 0 ? 1 : (n + chunk - 1) / chunk;
+}
+
+template <class O>
+__global__ void qknorm_dw_fold(const float *pq, const float *pk, O *oq, O *ok,
+                               int64_t nq, int64_t nk, int64_t chunk, int width) {
+  const bool isq = blockIdx.z == 0;
+  const float *src = isq ? pq : pk;
+  O *dst = isq ? oq : ok;
+  const int64_t n = isq ? nq : nk;
+  const int64_t b = blockIdx.y;
+  if (b >= fold_chunks(n, chunk))
+    return;
+  const int lane = threadIdx.x & 31, l = threadIdx.x >> 5;
+  const int c = blockIdx.x * 64 + 2 * lane;
+  const int64_t begin = b * chunk;
+  const int64_t stop = begin + chunk < n ? begin + chunk : n;
+  float a0 = 0.f, a1 = 0.f;
+  if (c < width) {
+#pragma unroll 8
+    for (int64_t i = begin + l; i < stop; i += kFoldLanes) {
+      const float2 v = *reinterpret_cast<const float2 *>(src + i * width + c);
+      a0 = __fadd_rn(a0, v.x);
+      a1 = __fadd_rn(a1, v.y);
+    }
+  }
+  __shared__ float2 sh[kFoldLanes][32];
+  sh[l][lane] = make_float2(a0, a1);
+  __syncthreads();
+#pragma unroll
+  for (int span = 1; span < kFoldLanes; span *= 2) {
+    if ((l & (2 * span - 1)) == 0) {
+      const float2 o = sh[l + span][lane];
+      sh[l][lane] = make_float2(__fadd_rn(sh[l][lane].x, o.x), __fadd_rn(sh[l][lane].y, o.y));
+    }
+    __syncthreads();
+  }
+  if (l == 0 && c < width)
+    wr2(dst + b * width + c, sh[0][lane].x, sh[0][lane].y);
 }
 
 template <class T> T *ptr(const at::Tensor &t) {
@@ -641,8 +888,13 @@ qknorm_rope_backward(const at::Tensor &dyq_in, const at::Tensor &dyk_in,
                      const std::optional<at::Tensor> &table, int64_t m1,
                      int64_t m2, bool zero_centered, bool want_w,
                      int64_t gshift) {
+  // The token-group size is part of the weight-gradient recipe, not a tuning knob.
+  TORCH_CHECK(gshift == kDwGroupShift,
+              "rope_sm100 qk backward requires gshift=4 (fixed 16-token weight-gradient groups)");
   if (!qk_ok(q_in, k_in, wq_in, wk_in, positions, table, m1, m2) ||
+      dyq_in.device() != q_in.device() || dyk_in.device() != q_in.device() ||
       dyq_in.sizes() != q_in.sizes() || dyk_in.sizes() != k_in.sizes() ||
+      inv.dim() != 2 || inv.device() != q_in.device() ||
       !inv.is_contiguous() || inv.scalar_type() != at::kFloat ||
       inv.size(0) != q_in.size(0) || inv.size(1) != q_in.size(1) + k_in.size(1))
     return {};
@@ -658,8 +910,10 @@ qknorm_rope_backward(const at::Tensor &dyq_in, const at::Tensor &dyk_in,
   at::Tensor dxk = at::empty(k.sizes(), k.options());
   const int64_t groups = (T + (int64_t(1) << gshift) - 1) >> gshift;
   auto fopt = q.options().dtype(at::kFloat);
-  at::Tensor pq = want_w ? at::zeros({groups, d}, fopt) : at::Tensor();
-  at::Tensor pk = want_w ? at::zeros({groups, d}, fopt) : at::Tensor();
+  // Every element is stored exactly once by qknorm_bwd: no zero fill.
+  at::Tensor pq = want_w ? at::empty({groups, hq, d}, fopt) : at::Tensor();
+  at::Tensor pk = want_w ? at::empty({groups, hk, d}, fopt) : at::Tensor();
+  auto stream = at::cuda::getCurrentCUDAStream();
   if (T) {
     const int logu = log_units(d);
     const int rpb = rpb_for_logu(logu);
@@ -672,23 +926,72 @@ qknorm_rope_backward(const at::Tensor &dyq_in, const at::Tensor &dyk_in,
                       : Positions{nullptr, nullptr, 0, 0, 0, 0, 0, 0};
     P.gshift = int(gshift);
     const bool mrope = rot && (m1 | m2) != 0 && positions->dim() == 2;
-    dim3 grid(T, (hq + hk + rpb - 1) / rpb);
-    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid(uint32_t(groups), (hq + hk + rpb - 1) / rpb);
     const bool w32 = wq.scalar_type() == at::kFloat;
+    // Execution plan: the warp-row twin (half a warp a row) when every operand row is V-aligned and
+    // the rotary half is whole lanes, else grid-of-rows. Same bits either way. On B200, half a warp
+    // a row ran 2-3x faster than grid-of-rows at d in {64, 128, 256} and beat a whole warp a row at
+    // training token counts (it trails it by ~15% only at a few thousand rows).
+    const int logd = logu + 1;
+    constexpr int kBwdLogp = 4;
+    const int v = 1 << (logd - kBwdLogp);
+    const int bw_logp = ((rot == 0 || (rot / 2) % v == 0) && vec_rows_ok(q, v) && vec_rows_ok(k, v) &&
+                         vec_rows_ok(dyq, v) && vec_rows_ok(dyk, v) && vec_rows_ok(dxq, v) &&
+                         vec_rows_ok(dxk, v))
+                            ? kBwdLogp
+                            : 0;
+    const int64_t wr_rows = groups * int64_t(hq + hk);
+    const int wr_threads = 128;
+    const bool tabvec = rot > 0 && (uintptr_t(table->data_ptr()) % 16) == 0;
+#define BWD_WR(TT, WW, ZC, L, LP)                                              \
+  qknorm_bwd_wr<TT, WW, ZC, (L) + 1, LP, MR>                                   \
+      <<<uint32_t((wr_rows + (wr_threads >> LP) - 1) / (wr_threads >> LP)),     \
+         wr_threads, 0, stream>>>(                                             \
+          ptr<const TT>(dyq), ptr<const TT>(dyk), ptr<const TT>(q),            \
+          ptr<const TT>(k), ptr<TT>(dxq), ptr<TT>(dxk), ptr<const WW>(wq),     \
+          ptr<const WW>(wk), ptr<const float>(inv), ptr<float>(pq),            \
+          ptr<float>(pk), T, wr_rows, rq, rk, P, int(rot), tabvec)
 #define FWD(TT, WW, ZC, L)                                                     \
-  qknorm_bwd<TT, WW, ZC, L, MR><<<grid, rpb << L, 0, stream>>>(                \
-      ptr<const TT>(dyq), ptr<const TT>(dyk), ptr<const TT>(q),                \
-      ptr<const TT>(k), ptr<TT>(dxq), ptr<TT>(dxk), ptr<const WW>(wq),         \
-      ptr<const WW>(wk), ptr<const float>(inv), ptr<float>(pq),                \
-      ptr<float>(pk), rq, rk, P, int(rot))
+  do {                                                                         \
+    if (bw_logp)                                                               \
+      BWD_WR(TT, WW, ZC, L, kBwdLogp);                                         \
+    else                                                                       \
+      qknorm_bwd<TT, WW, ZC, L, MR><<<grid, rpb << L, 0, stream>>>(            \
+          ptr<const TT>(dyq), ptr<const TT>(dyk), ptr<const TT>(q),            \
+          ptr<const TT>(k), ptr<TT>(dxq), ptr<TT>(dxk), ptr<const WW>(wq),     \
+          ptr<const WW>(wk), ptr<const float>(inv), ptr<float>(pq),            \
+          ptr<float>(pk), T, rq, rk, P, int(rot));                             \
+  } while (0)
     BY_T();
+#undef BWD_WR
 #undef FWD
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   at::Tensor gwq, gwk;
   if (want_w) {
-    gwq = pq.sum(0).to(wq_in.scalar_type());
-    gwk = pk.sum(0).to(wk_in.scalar_type());
+    const int64_t nq = groups * hq, nk = groups * hk;
+    const int64_t cq = fold_chunks(nq, kFoldChunk), ck = fold_chunks(nk, kFoldChunk);
+    at::Tensor sq = at::empty({cq, d}, fopt), sk = at::empty({ck, d}, fopt);
+    gwq = at::empty({d}, wq_in.options());
+    gwk = at::empty({d}, wk_in.options());
+    const int64_t chunk2 = std::max(cq, ck);
+    TORCH_CHECK(chunk2 <= 65535, "rope_sm100 qk backward: too many weight-gradient partial rows");
+    const uint32_t windows = uint32_t((d + 63) / 64);
+    qknorm_dw_fold<float><<<dim3(windows, uint32_t(std::max(cq, ck)), 2), 32 * kFoldLanes, 0, stream>>>(
+        ptr<float>(pq), ptr<float>(pk), ptr<float>(sq), ptr<float>(sk), nq, nk, kFoldChunk, int(d));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#define FOLD(WW)                                                               \
+  qknorm_dw_fold<WW><<<dim3(windows, 1, 2), 32 * kFoldLanes, 0, stream>>>(     \
+      ptr<float>(sq), ptr<float>(sk), ptr<WW>(gwq), ptr<WW>(gwk), cq, ck,      \
+      chunk2, int(d))
+    if (wq_in.scalar_type() == at::kBFloat16)
+      FOLD(__nv_bfloat16);
+    else if (wq_in.scalar_type() == at::kHalf)
+      FOLD(__half);
+    else
+      FOLD(float);
+#undef FOLD
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return {dxq, dxk, gwq, gwk};
 }

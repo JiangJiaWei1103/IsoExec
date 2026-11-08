@@ -1,19 +1,19 @@
-"""Check RoPE backward gradients."""
+"""RoPE and fused q/k-norm + RoPE backward: gradients against float64, run-to-run bits, plan
+equivalence and the no-float-atomics gate."""
 
 from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 import torch
 
-from isoexec.ops.attention.rope_sm100 import build_table, rope
+from isoexec.ops._testing import bitwise_equal
+from isoexec.ops.attention.rope_sm100 import build_table, qk_norm_rope, rope
 from isoexec.ops.attention.rope_sm100 import reference as R
-
-# Direct leaf backward accuracy remains tested, but is not the public deterministic
-# QK-norm contract: weight accumulation uses atomics and production refuses autograd.
-def qk_norm_rope(q, k, wq, wk, positions, table, eps, *, zero_centered=True):
-    from isoexec.ops.attention.rope_sm100.ops import _QKNormRopeFn
-    return _QKNormRopeFn.apply(q, k, wq, wk, positions, table, eps, zero_centered)
-
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0), reason="requires SM100"
@@ -179,3 +179,168 @@ def test_loose_agreement_with_transformer_engine_rope():
         gb = torch.autograd.grad(b, (q, k), (gq, gk))
         for x, y in zip(a + ga, b + gb):
             assert rel(x, y) < 1e-2, rel(x, y)
+
+
+# Release geometries using the fused kernel: Qwen3.5 dense and MoE (d 256, partial rotary 0.25 ->
+# rot 64, interleaved MRoPE sections (11, 11, 10)) at TP=1 and at sharded head counts.
+QWEN35 = dict(d=256, rot=64, theta=1e7, sections=(11, 11, 10))
+
+
+def _qwen_case(T, hq, hk, *, wdtype=torch.float32, seed=0, mrope=True):
+    g = torch.Generator(device=DEV).manual_seed(seed + T + 31 * hq + hk)
+    d = QWEN35["d"]
+    tab = build_table(QWEN35["theta"], QWEN35["rot"], 65536, DEV, mrope_section=QWEN35["sections"] if mrope else None,
+                      mrope_interleaved=mrope)
+    # q and k are column views of one packed projection, as Attention hands them over.
+    packed = torch.randn(T, (2 * hq + 2 * hk) * d, device=DEV, generator=g, dtype=BF)
+    q = packed[:, :hq * d].view(T, hq, d)
+    k = packed[:, hq * d:(hq + hk) * d].view(T, hk, d)
+    wq = (torch.randn(d, device=DEV, generator=g) * 0.3).to(wdtype)
+    wk = (torch.randn(d, device=DEV, generator=g) * 0.3).to(wdtype)
+    pos = torch.randint(0, 65536, (3, T) if mrope else (T,), device=DEV, generator=g)
+    gq = torch.randn(T, hq, d, device=DEV, generator=g, dtype=BF)
+    gk = torch.randn(T, hk, d, device=DEV, generator=g, dtype=BF)
+    return packed, q, k, wq, wk, pos, tab, gq, gk
+
+
+def _grads(packed, q, k, wq, wk, pos, tab, gq, gk):
+    P = packed.detach().requires_grad_()
+    hq, hk, d = q.shape[1], k.shape[1], q.shape[2]
+    qv, kv = P[:, :hq * d].view(-1, hq, d), P[:, hq * d:(hq + hk) * d].view(-1, hk, d)
+    wq_, wk_ = wq.detach().requires_grad_(), wk.detach().requires_grad_()
+    yq, yk = qk_norm_rope(qv, kv, wq_, wk_, pos, tab, 1e-6)
+    gP, gwq, gwk = torch.autograd.grad((yq, yk), (P, wq_, wk_), (gq, gk))
+    return yq.detach(), yk.detach(), gP[:, :hq * d].view_as(q), gP[:, hq * d:(hq + hk) * d].view_as(k), gwq, gwk
+
+
+def _rel_chunked(a, b, rows=1024):
+    num = den = 0.0
+    for s in range(0, a.shape[0], rows):
+        x, y = a[s:s + rows].double(), b[s:s + rows].double()
+        num += float((x - y).abs().sum())
+        den += float(y.abs().sum())
+    return num / max(den, 1e-300)
+
+
+def _float64_grads(q, k, wq, wk, pos, tab, gq, gk, chunk=512):
+    """Float64 autograd of the composition, token-chunked so the reference stays small."""
+    cos, sin = (t.double() for t in R.gather_cos_sin(tab.table, pos, tab.m1, tab.m2))
+    dq, dk = [], []
+    dwq = torch.zeros(wq.shape, dtype=torch.float64, device=DEV)
+    dwk = torch.zeros_like(dwq)
+    for s in range(0, q.shape[0], chunk):
+        sl = slice(s, s + chunk)
+        ins = [q[sl].double().requires_grad_(), k[sl].double().requires_grad_(),
+               wq.double().requires_grad_(), wk.double().requires_grad_()]
+        zq = R.qk_norm_rope_float64(ins[0], ins[2], cos[sl], sin[sl], 1e-6, tab.rotary_dim, True)
+        zk = R.qk_norm_rope_float64(ins[1], ins[3], cos[sl], sin[sl], 1e-6, tab.rotary_dim, True)
+        a, b, c, e = torch.autograd.grad((zq, zk), ins, (gq[sl].double(), gk[sl].double()))
+        dq.append(a.float())
+        dk.append(b.float())
+        dwq += c
+        dwk += e
+    return torch.cat(dq), torch.cat(dk), dwq, dwk
+
+
+@pytest.mark.parametrize("T,hq,hk,wdtype,mrope", [
+    (4096, 8, 2, torch.float32, True), (4096, 16, 2, torch.float32, True), (4096, 4, 1, torch.float32, True),
+    (4096, 8, 1, torch.float32, True), (16384, 16, 4, torch.float32, True), (16384, 32, 2, torch.float32, True),
+    (16384, 2, 1, torch.float32, True), (8192, 16, 4, torch.bfloat16, False), (4096, 4, 1, torch.bfloat16, True),
+])
+def test_qwen35_training_shapes_match_float64_and_repeat_bitwise(T, hq, hk, wdtype, mrope):
+    """Qwen3.5 rows at trainer token counts: gradients against float64, then a second run bit-for-bit."""
+    case = _qwen_case(T, hq, hk, wdtype=wdtype, mrope=mrope)
+    packed, q, k, wq, wk, pos, tab, gq, gk = case
+    got = _grads(*case)
+    ref = _float64_grads(q, k, wq, wk, pos, tab, gq, gk)
+    for name, a, b in zip(("dq", "dk", "dwq", "dwk"), got[2:], ref):
+        assert a.dtype == (BF if name in ("dq", "dk") else wq.dtype)
+        err = _rel_chunked(a, b)
+        assert err < (TOL[BF] if name in ("dq", "dk") or wdtype == BF else 1e-5), (name, err)
+    # The forward an autograd-recording trainer runs is the engine forward, bit for bit.
+    with torch.no_grad():
+        eq, ek = qk_norm_rope(q, k, wq, wk, pos, tab, 1e-6)
+    assert bitwise_equal(got[0], eq) and bitwise_equal(got[1], ek)
+    again = _grads(*case)
+    for a, b in zip(got, again):
+        assert bitwise_equal(a, b)
+
+
+@pytest.mark.parametrize("wdtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("d,rot,mrope", [(256, 64, True), (256, 64, False), (256, 0, False),
+                                         (128, 128, False), (64, 32, False)])
+@pytest.mark.parametrize("T", [1, 77, 1003])
+def test_qk_backward_plans_agree_bitwise(wdtype, d, rot, mrope, T):
+    """Operands off the vector alignment take the grid-of-rows backward; aligned ones the warp-row
+    one. Both are the same recipe: every dx and dw bit agrees, short last token groups included."""
+    g = torch.Generator(device=DEV).manual_seed(T + d + rot)
+    hq, hk = 5, 2
+    tab = None
+    pos = torch.randint(0, 4096, (3, T) if mrope else (T,), device=DEV, generator=g)
+    if rot:
+        tab = build_table(1e7, rot, 4096, DEV, mrope_section=QWEN35["sections"] if mrope else None,
+                          mrope_interleaved=mrope)
+    q = torch.randn(T, hq, d, device=DEV, generator=g).to(BF)
+    k = torch.randn(T, hk, d, device=DEV, generator=g).to(BF)
+    wq = (torch.randn(d, device=DEV, generator=g) * 0.3).to(wdtype)
+    wk = (torch.randn(d, device=DEV, generator=g) * 0.3).to(wdtype)
+    gq = torch.randn(T, hq, d, device=DEV, generator=g).to(BF)
+    gk = torch.randn(T, hk, d, device=DEV, generator=g).to(BF)
+
+    def odd(x):  # same values on a 4-byte- but not 16-byte-aligned storage offset
+        buf = torch.empty(x.numel() + 2, dtype=x.dtype, device=DEV)
+        y = buf[2:].view(x.shape)
+        y.copy_(x)
+        return y
+
+    def run(q, k, gq, gk):
+        q, k = q.detach().requires_grad_(), k.detach().requires_grad_()
+        wq_, wk_ = wq.detach().requires_grad_(), wk.detach().requires_grad_()
+        out = qk_norm_rope(q, k, wq_, wk_, pos, tab, 1e-6)
+        return (*out, *torch.autograd.grad(out, (q, k, wq_, wk_), (gq, gk)))
+
+    a = run(q, k, gq, gk)
+    b = run(odd(q), odd(k), odd(gq), odd(gk))
+    for x, y in zip(a, b):
+        assert bitwise_equal(x.contiguous(), y.contiguous())
+
+
+def test_qk_backward_empty_and_grouping_refusal():
+    from isoexec.ops.attention.rope_sm100._extension import extension
+
+    tab = build_table(1e7, 64, 64, DEV)
+    q = torch.empty(0, 2, 256, device=DEV, dtype=BF).requires_grad_()
+    k = torch.empty(0, 1, 256, device=DEV, dtype=BF).requires_grad_()
+    wq, wk = (torch.randn(256, device=DEV).requires_grad_() for _ in range(2))
+    pos = torch.empty(0, dtype=torch.long, device=DEV)
+    yq, yk = qk_norm_rope(q, k, wq, wk, pos, tab, 1e-6)
+    gq, gk, gwq, gwk = torch.autograd.grad((yq, yk), (q, k, wq, wk), (yq, yk))
+    assert gq.shape == q.shape and not gwq.count_nonzero() and not gwk.count_nonzero()
+    q, k = torch.randn(17, 2, 256, device=DEV, dtype=BF), torch.randn(17, 1, 256, device=DEV, dtype=BF)
+    pos = torch.arange(17, device=DEV)
+    _, _, inv = extension().qknorm_rope_forward(q, k, wq, wk, pos, tab.table, 0, 0, 1e-6, True, True, False)
+    with pytest.raises(RuntimeError, match="requires gshift=4"):
+        extension().qknorm_rope_backward(q, k, q, k, wq, wk, inv, pos, tab.table, 0, 0, True, True, 0)
+
+
+def test_kernels_have_no_float_atomics():
+    """Gate: no ATOM/RED instruction in any kernel of the extension (the backward reductions are
+    plain stores into fixed workspaces plus fixed trees)."""
+    if shutil.which("cuobjdump") is None:
+        pytest.skip("cuobjdump not on PATH")
+    from isoexec.ops.attention.rope_sm100._extension import extension
+
+    sass = subprocess.run(["cuobjdump", "-sass", str(Path(extension().__file__))], capture_output=True, text=True,
+                          check=True).stdout
+    funcs, cur = {}, None
+    for line in sass.splitlines():
+        m = re.search(r"Function : (\S+)", line)
+        if m:
+            cur = m.group(1)
+            funcs[cur] = []
+        elif cur:
+            funcs[cur].append(line)
+    assert any("qknorm_bwd" in name for name in funcs) and any("qknorm_dw_fold" in name for name in funcs)
+    bad = {name: [ln for ln in lines if re.search(r"\b(ATOM|ATOMG|ATOMS|RED|REDG)(\.|\s)", ln)]
+           for name, lines in funcs.items()}
+    assert not {name: lines for name, lines in bad.items() if lines}

@@ -1,5 +1,6 @@
-"""Attention declarations. The GQA core is declared by its arch package (``gqa_sm90``) and the RoPE
-seam by its own; both are appended by ``__getattr__``. MLA and the output gate are declared here."""
+"""Attention declarations. The GQA core is declared by its arch package (``gqa_sm90``, ``gqa_sm100``)
+and the RoPE seam by its own; both are appended by ``__getattr__``. MLA and the output gate are
+declared here."""
 
 from __future__ import annotations
 

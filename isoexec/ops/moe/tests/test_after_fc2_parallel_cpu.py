@@ -129,3 +129,27 @@ def _worker(rank, rendezvous):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo required")
 def test_after_fc2_ep2_and_etp2_forward_and_gradients(tmp_path):
     spawn(_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
+
+
+def test_dispatch_row_adjoint_folds_router_slots_in_order():
+    """The EP dispatch's token-row gather sums a token's k route gradients in one fp32 chain over
+    router slots and rounds once -- never index_select's atomic scatter-add in the operand dtype."""
+    from isoexec.ops.moe.expert_parallel import _RouteRows
+
+    g = torch.Generator().manual_seed(7)
+    tl, k, h = 5, 4, 8
+    x = torch.randn(tl, h, generator=g).bfloat16().requires_grad_()
+    owner = torch.randint(0, 3, (tl * k,), generator=g)
+    order = torch.argsort(owner, stable=True)
+    tok = torch.div(order, k, rounding_mode="floor")
+    restore = torch.empty_like(order).index_copy_(0, order, torch.arange(tl * k)).view(tl, k)
+    rows = _RouteRows.apply(x, tok, restore)
+    assert torch.equal(rows, x.detach().index_select(0, tok))
+    upstream = torch.randn(tl * k, h, generator=g).bfloat16()
+    rows.backward(upstream)
+    by_route = torch.empty_like(upstream).index_copy_(0, order, upstream).view(tl, k, h)
+    want = by_route[:, 0].float()
+    for j in range(1, k):
+        want = want + by_route[:, j].float()
+    assert x.grad is not None
+    assert torch.equal(x.grad, want.bfloat16())

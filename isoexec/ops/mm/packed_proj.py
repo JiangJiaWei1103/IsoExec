@@ -1,7 +1,7 @@
 """Free packing for the COLUMN-parallel projection weights the flat kinds hold as separate params.
 
 It lives HERE, beside the GEMM that consumes the buffer it builds, for the reason
-``ops/moe/moe_sm90/packed_experts.py`` lives beside the expert kernels: it is not model math, it decides how
+``ops/moe/shared/packed_experts.py`` lives in the MoE family: it is not model math, it decides how
 a module's projection parameters are LAID OUT in memory. ``common/`` may not import ``ops/``
 (lint L2), so the dependency is inverted exactly as it is there -- :func:`attach` installs a closure
 on each module's ``packed_proj`` hook, and a module with no hook installed takes the unfused path
@@ -51,7 +51,7 @@ invalidated whenever a member's VALUE changes, and there is no sound key for tha
 
 ``param.data.copy_(t)`` -- which is how ``sync/weights.py::load_weights`` and the vLLM
 wrapper deliver fresh weights -- moves neither the data pointer nor ``_version``, so a copy keyed on
-``(data_ptr, _version)`` would serve STALE weights after every sync. (``ops/moe/moe_sm90/param_storage.py``
+``(data_ptr, _version)`` would serve STALE weights after every sync. (``ops/moe/shared/param_storage.py``
 records the same fact from the other side: ``_version`` does not bump on a ``.data`` rebind either.)
 An alias has no staleness class at all: the parameter's bytes ARE the buffer, so a write anywhere --
 weight sync, in-place optimizer step, a bucket owner writing through its own view -- is seen with no
@@ -61,7 +61,7 @@ the packed-projection version-counter regression tests.
 
 A41 -- "DDP replaces ``param.data``, so a cached view would alias stale storage" -- is answered the
 way ``packed_experts`` answers it, in the same three places, with the same shared bookkeeping from
-``ops/moe/moe_sm90/param_storage.py`` (one mutation epoch, one sync boundary, one buffer allocator):
+``ops/moe/shared/param_storage.py`` (one mutation epoch, one sync boundary, one buffer allocator):
 
   * The pack is REFUSED unless every member parameter privately owns its whole storage. A parameter
     that Megatron's DDP, its distributed optimizer or FSDP has already re-pointed into a flat bucket
@@ -91,7 +91,9 @@ concatenation of the operands it read before, which is the ``mm`` region's own c
 launch (``ops/mm/mm_tiles.py`` certifies exactly this) and every census shape cuBLASLt is admitted on
 is admitted only after a bit compare against that kernel (``ops/mm/mm_cublaslt.py``). That is the
 argument ``8ef83c9`` used for the GDN one-GEMM in_proj; ``ops/mm/tests/mm_column_slice_gpu.py``
-proves the column-slice half on the live providers. Under grad the read routes through
+proves the column-slice half on the live providers. On SM100 the same holds because the
+``mm_sm100`` segment rule reads K alone (``mm_sm100/segments.py``, policy v4): the packed weight and
+each member share K, so they share every output column's K reduction. Under grad the read routes through
 :class:`_PackedProj`, which returns the buffer as a free alias and hands each member parameter
 exactly the row block ``torch.cat`` would have -- same values, same order, so weight gradients are
 bitwise what the cat path produced.

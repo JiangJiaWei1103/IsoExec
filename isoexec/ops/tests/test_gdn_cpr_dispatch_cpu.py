@@ -58,8 +58,19 @@ def test_shared_conv_lookup_observes_installation(cpr_provider, monkeypatch):
 
 
 def test_shared_helpers_do_not_bypass_arch_refusal(monkeypatch):
+    """A shared helper is reached THROUGH the arch table, so an arch the row cannot back still refuses.
+
+    Both arch packages now declare (`gdn_cpr_sm90` on sm90, `gdn_cpr_sm100` on sm100), so the refusal is
+    staged two ways: an accelerator arch the row does not name at all (sm120), and the sm100 row pointed
+    at a package whose `supported_archs` says sm90 (as
+    `test_dispatch_cpu.test_a_row_without_the_declarations_to_back_it_still_refuses` stages it).
+    """
+    monkeypatch.setattr(_dispatch, "ARCH", "sm120")
+    with pytest.raises(_dispatch.ArchSelectionError, match="sm120"):
+        gdn.__getattr__("CPR_LAYERS")
     monkeypatch.setattr(_dispatch, "ARCH", "sm100")
-    with pytest.raises(_dispatch.ArchSelectionError, match="sm100"):
+    monkeypatch.setitem(_dispatch.FAMILIES["gdn"].archs, "sm100", "gdn.gdn_cpr_sm90")
+    with pytest.raises(_dispatch.ArchSelectionError, match="supported_archs"):
         gdn.__getattr__("CPR_LAYERS")
 
 

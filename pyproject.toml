@@ -18,6 +18,9 @@ dependencies = [
     "numpy",
     "packaging",
     "nvidia-cutlass-dsl==4.5.2",
+    # The vendored FlashAttention-4 SM100 backward (isoexec/ops/_vendor/flash_attn_cute) compiles with
+    # CuTe DSL's TVM-FFI calling convention; FA4's own requirement.
+    "apache-tvm-ffi>=0.1.5,<0.2",
     "transformers>=5.20.2,<6",
 ]
 

@@ -15,7 +15,7 @@ PKG = Path(seg.__file__).resolve().parent
 
 def test_package_declares_sm100_and_a_recipe_version():
     assert spec.ARCH == "sm100"
-    assert spec.RECIPE_VERSION == "sm100_tcgen05_segtree_v1"
+    assert spec.RECIPE_VERSION == "sm100_tcgen05_segtree_v2"
     assert spec.OPS == ("mm",)
     # The sm90 ids are different recipes and must never be reused for this kernel.
     assert spec.IMPL_ID not in ("triton_batch_invariant", "cublaslt_pinned")
@@ -26,68 +26,60 @@ def test_impls_are_declared_only_after_the_battery_passes():
     for impl in spec.IMPLS:
         assert impl.supported_archs == frozenset({"sm100"}), impl
         assert impl.op == "mm"
+        assert impl.version == spec.IMPL_VERSION == 2, impl
 
 
-#: Everything the segment policy is allowed to read. The point of the list is that M, the token
-#: count, the phase, the grid, the CTA count and the live device are not on it.
-_POLICY_INPUTS = {
-    "K", "N", "dtype_name", "s", "candidates", "best", "ValueError",
-    "legal_splits", "decode_clusters", "split_fits_one_wave",
-    "LEGAL_SPLITS", "SEGMENT_ALIGN", "MIN_SEGMENT_K", "TARGET_SM_COUNT", "DECODE_TILE_N",
-    "split",
-    # policy v3 (section 4.32): a constant table keyed by (K, N), and the segment-rule check on it
-    "MEASURED_SPLITS", "_measured_split_is_legal", "measured", "get", "S",
-}
+#: Everything the segment policy is allowed to read. The point of the list is that N, M, the token
+#: count, the phase, the grid, the CTA count, the TP degree and the live device are not on it: N is
+#: what a column shard and a packed projection change without changing the weight.
+_POLICY_INPUTS = {"K", "dtype_name", "ValueError", "LEGAL_SPLITS"}
 
 
-def test_segment_count_reads_only_K_N_dtype():
-    """S is a function of the weight."""
+def test_segment_count_reads_only_K_and_dtype():
+    """S is a function of the contraction length, never of the weight's width."""
     import ast
     import builtins
     import inspect
     import textwrap
 
-    builtin_names = set(dir(builtins))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(seg.segment_count_by_policy)))
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    extra = names - _POLICY_INPUTS - set(dir(builtins))
+    assert not extra, f"segment_count_by_policy reads undeclared names: {sorted(extra)}"
+    for fn in (seg.segment_count_by_policy, seg.segment_count, seg.segment_k):
+        assert list(inspect.signature(fn).parameters)[0] == "K", fn.__name__
+        assert "N" not in inspect.signature(fn).parameters, fn.__name__
 
-    for fn in (seg.segment_count_by_policy, seg.split_fits_one_wave, seg.decode_clusters,
-               seg.legal_splits, seg._measured_split_is_legal):
-        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-        names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-        extra = names - _POLICY_INPUTS - builtin_names
-        assert not extra, f"{fn.__name__} reads undeclared names: {sorted(extra)}"
-
-    # Same weight, any call, any order: same answer.
-    for K, N in ((2048, 1152), (4096, 4096), (5120, 14336), (14336, 5120)):
-        first = seg.segment_count(K, N, "bf16")
+    # Same K, any call, any order: same answer.
+    for K in (2048, 4096, 5120, 14336):
+        first = seg.segment_count(K, "bf16")
         for _ in range(3):
-            assert seg.segment_count(K, N, "bf16") == first
+            assert seg.segment_count(K, "bf16") == first
 
 
 def test_segment_size_divides_K_and_is_aligned():
-    for K in (2048, 4096, 5120, 14336, 2304, 4608, 2560, 7168, 3584):
-        for N in (1152, 1024, 4096, 9216, 12352, 14336, 16480, 24576, 248320):
-            S = seg.segment_count(K, N, "bf16")
-            assert S in seg.LEGAL_SPLITS
-            assert K % S == 0, (K, N, S)
-            assert (K // S) % seg.SEGMENT_ALIGN == 0, (K, N, S)
-            assert K // S >= seg.MIN_SEGMENT_K, (K, N, S)
+    for K in (1024, 2048, 4096, 5120, 14336, 2304, 4608, 2560, 7168, 3584):
+        S = seg.segment_count(K, "bf16")
+        assert S in seg.LEGAL_SPLITS
+        assert K % S == 0, (K, S)
+        assert (K // S) % seg.SEGMENT_ALIGN == 0, (K, S)
 
 
 def test_published_table_equals_the_policy_that_published_it():
     table = seg.published_table()
     assert table.get("policy_version") == seg.POLICY_VERSION
-    for K, N, dtype, S in table.get("rows", ()):
-        assert seg.segment_count_by_policy(K, N, dtype) == S, (K, N, dtype, S)
+    for K, dtype, S in table.get("rows", ()):
+        assert seg.segment_count_by_policy(K, dtype) == S, (K, dtype, S)
 
 
 def test_table_digest_covers_the_rows_and_the_policy_version():
-    base = {"policy_version": 1, "rows": [[2048, 1152, "bf16", 4]]}
-    same_order_swapped = {"policy_version": 1, "rows": [[2048, 1152, "bf16", 4]]}
+    base = {"policy_version": 1, "rows": [[2048, "bf16", 4]]}
+    same_order_swapped = {"policy_version": 1, "rows": [[2048, "bf16", 4]]}
     assert seg.table_digest(base) == seg.table_digest(same_order_swapped)
-    changed_split = {"policy_version": 1, "rows": [[2048, 1152, "bf16", 2]]}
+    changed_split = {"policy_version": 1, "rows": [[2048, "bf16", 2]]}
     assert seg.table_digest(base) != seg.table_digest(changed_split)
-    changed_policy = {"policy_version": 2, "rows": [[2048, 1152, "bf16", 4]]}
+    changed_policy = {"policy_version": 2, "rows": [[2048, "bf16", 4]]}
     assert seg.table_digest(base) != seg.table_digest(changed_policy)
 
 
@@ -96,20 +88,20 @@ def test_published_json_is_wellformed_and_carries_its_own_digest():
     if not path.is_file():
         pytest.skip("segments.json has not been published yet")
     table = json.loads(path.read_text())
-    assert table["schema"] == "isoexec_mm_sm100_segments_v1"
+    assert table["schema"] == "isoexec_mm_sm100_segments_v2"
     assert table["recipe"] == spec.RECIPE_VERSION
     assert table["target_sm_count"] == seg.TARGET_SM_COUNT
     assert table["digest"] == seg.table_digest(table)
     seen = set()
-    for K, N, dtype, S in table["rows"]:
-        assert (K, N, dtype) not in seen, f"duplicate weight {(K, N, dtype)}"
-        seen.add((K, N, dtype))
+    for K, dtype, S in table["rows"]:
+        assert (K, dtype) not in seen, f"duplicate K {(K, dtype)}"
+        seen.add((K, dtype))
 
 
 def test_every_plan_for_a_shape_shares_one_segment_table():
     """Plans differ in ownership only: same split, same segment size, groups * spc == split."""
     for K, N in ((2048, 1152), (4096, 4096), (5120, 14336), (14336, 5120), (2048, 9216)):
-        S = seg.segment_count(K, N, "bf16")
+        S = seg.segment_count(K, "bf16")
         for M in (1, 32, 512, 4096):
             for plan in seg.legal_plans(M, K, N, "bf16"):
                 assert plan.split == S
@@ -121,12 +113,10 @@ def test_every_plan_for_a_shape_shares_one_segment_table():
 
 
 def test_both_cuts_of_the_tree_are_available_and_the_split_survives_either():
-    """One CTA per segment and one CTA per tile are both compiled and both legal."""
-    K, N = 2048, 1152
-    S = seg.segment_count(K, N, "bf16")
-    assert S > 1, "this test needs a split weight to be meaningful"
+    """One CTA per segment and one CTA per tile are both compiled and both legal at an execution split."""
+    K, N, S = 2048, 1152, 2
     for M in (1, 32, 512, 4096):
-        plans = seg.legal_plans(M, K, N, "bf16")
+        plans = seg.plans_at_split(M, K, N, S)
         assert all(p.split == S for p in plans)
         cut = [p for p in plans if p.spc == 1]
         whole = [p for p in plans if p.spc == S]
@@ -196,6 +186,7 @@ def test_unsupported_shapes_are_refused_not_padded():
     assert not seg.supported(2048 + 64, 1152)   # K not a multiple of the alignment
     assert not seg.supported(2048, 63)          # narrower than one store subtile
     assert not seg.supported(2048, 1153)        # odd N: the combine pairs columns
+    assert not seg.supported(1024, 1028)        # a 2056-byte output row: TMA pitches are 16 bytes
 
 
 def test_config_names_cover_every_plan_the_planner_can_emit():
@@ -331,7 +322,7 @@ def test_the_compiled_table_and_the_planner_name_the_same_configurations():
 def test_the_execution_alignment_is_the_umma_k_and_the_policy_alignment_does_not_move():
     """Section 4.17 (d): an EXECUTION segment is any multiple of 16; the TABLE's rules are policy."""
     assert seg.EXECUTION_ALIGN == 16
-    assert seg.SEGMENT_ALIGN == 256 and seg.MIN_SEGMENT_K == 512
+    assert seg.SEGMENT_ALIGN == 256
     # the policy still declines what it declined
     assert not seg.supported(5504, 4096) and not seg.supported(2752, 4096)
     assert not seg.supported(128, 2048)
@@ -361,7 +352,7 @@ def test_plans_at_split_serve_sub_256_segments_and_refuse_sub_16_ones():
 def test_every_prefill_family_has_a_publishing_twin_at_the_splits_the_table_publishes():
     """`run_plan(..., root_dtype=float32)` must work on whatever plan the production rule picks."""
     for fam in seg._TILE_GEOM:
-        for split in seg.LEGAL_SPLITS:
+        for split in sorted(set(seg.LEGAL_SPLITS) | {2}):  # the published S and an execution split
             if seg._MAX_SPC.get(fam, 0) < split or (fam, 0, split, seg.ONCHIP) not in seg._CONFIGS:
                 continue
             plan = seg.Plan(config=seg._CONFIGS[(fam, 0, split, seg.ONCHIP)],
@@ -403,46 +394,22 @@ def test_run_plan_exposes_the_four_entry_points_with_the_old_behaviour_by_defaul
     assert 'py::arg("combine") = true' in src and 'py::arg("publish_bf16") = false' in src
 
 
-# ------------------------------------------------------------ round 5: GLM / MiMo rows (gap 17)
+# ------------------------------------------------------------ the published K set
 
-#: The round-4 table: 62 rows, digest c034b3598c92ca060ea35c9d. Frozen here so the additive rows of
-#: round 5 provably moved none of them.
-ROUND4_DIGEST = "c034b3598c92ca060ea35c9d"
-
-
-def _round4_weights():
-    out = set(seg.FOUNDATION_SITES)
-    for K, N in seg.CENSUS_SITES:
-        for tp in seg.CENSUS_TPS:
-            if N % tp == 0:
-                out.add((K, N // tp))
-    for K, N in seg.ROW_PARALLEL_SITES:
-        for tp in seg.CENSUS_TPS:
-            if K % tp == 0:
-                out.add((K // tp, N))
-    return {w for w in out if seg.supported(*w)}
-
-
-def test_round5_rows_are_additive_and_no_round4_row_moved():
+def test_the_table_publishes_one_row_per_census_K_and_regenerates_from_the_policy():
     rows = seg.published_table()["rows"]
-    old = [r for r in rows if (r[0], r[1]) in _round4_weights()]
-    assert len(old) == 62
-    # the round-4 digest was taken under policy v2; v3 (section 4.32) moves no round-4 row
-    assert seg.table_digest({"policy_version": 2, "rows": old}) == ROUND4_DIGEST
-    assert seg.POLICY_VERSION == 3
-    # and regenerating from the policy reproduces the whole published table
-    expect = sorted([K, N, "bf16", seg.segment_count_by_policy(K, N, "bf16")]
-                    for K, N in seg.default_weight_set())
-    assert sorted(rows) == expect
+    assert sorted(rows) == sorted([K, "bf16", seg.segment_count_by_policy(K, "bf16")]
+                                  for K in seg.default_k_set())
+    assert {K for K, _N in seg.default_weight_set()} == {K for K, _d, _s in rows}
 
 
 def test_every_deployed_census_weight_has_a_published_row_unless_the_policy_declines_it():
     from isoexec.ops.mm.mm_sm100.tests._helpers import RL_CENSUS
 
-    pub = {(k, n) for k, n, _d, _s in seg.published_table()["rows"]}
+    pub = {k for k, _d, _s in seg.published_table()["rows"]}
     for N, K, label in RL_CENSUS:
         if seg.supported(K, N):
-            assert (K, N) in pub, label
+            assert K in pub, label
         else:
             # mimo.mlp.fc2@tp4, K = 2752: SEGMENT_ALIGN is policy and does not move this round
             assert (K, N) == (2752, 4096), label
@@ -456,7 +423,7 @@ def test_the_model_tile_table_only_names_compiled_whole_tree_plans_that_cover_th
     inv = {v: k for k, v in seg._CONFIGS.items()}
     assert seg._MODEL_TILES, "the table is empty; nothing is asserted"
     for (N, K), bands in seg._MODEL_TILES.items():
-        split = seg.segment_count(K, N, "bf16")
+        split = seg.segment_count(K, "bf16")
         prev = 0
         for lo, hi, cfg in bands:
             assert lo > prev and lo <= hi, (N, K, bands)
@@ -471,25 +438,16 @@ def test_the_model_tile_table_only_names_compiled_whole_tree_plans_that_cover_th
                 assert seg.plan_for(M, K, N, torch.bfloat16, spc=split).config in seg._CONFIGS.values()
 
 
-def test_policy_v3_changes_exactly_the_measured_weights():
-    """Section 4.32: v3 moves S for MEASURED_SPLITS and nothing else; every audited model weight has a
-    published row, and every v3 split obeys the segment rules the v2 rule's splits obey."""
-    rows = {(k, n): s for k, n, _d, s in seg.published_table()["rows"]}
-    assert seg.published_table()["policy_version"] == seg.POLICY_VERSION == 3
-    for kn in seg.MODEL_SITES:
-        assert kn in rows, kn
-    assert set(seg.MEASURED_SPLITS) == {(4096, 64), (4096, 128), (5120, 512)}
-    for (K, N), S in seg.MEASURED_SPLITS.items():
-        assert rows[(K, N)] == S and S > max(seg.legal_splits(K))
-        assert K % (S * seg.SEGMENT_ALIGN) == 0 and K // S >= seg.MIN_SEGMENT_K
-    saved = dict(seg.MEASURED_SPLITS)
-    try:
-        seg.MEASURED_SPLITS.clear()
-        v2 = {(K, N): seg.segment_count_by_policy(K, N) for K, N in seg.default_weight_set()}
-    finally:
-        seg.MEASURED_SPLITS.update(saved)
-    moved = {kn for kn, s in rows.items() if v2[kn] != s}
-    assert moved == set(seg.MEASURED_SPLITS)
+def test_policy_v4_publishes_one_segment_for_every_K():
+    """Policy v4: S reads K alone, and every published K is one ascending chain (S = 1). The per-(K, N)
+    splits of v3 are gone with the N term, and every audited model weight's K still has a row."""
+    table = seg.published_table()
+    assert table["policy_version"] == seg.POLICY_VERSION == 4
+    assert {S for _K, _d, S in table["rows"]} == {1} and seg.LEGAL_SPLITS == (1,)
+    assert not hasattr(seg, "MEASURED_SPLITS")
+    ks = {K for K, _d, _s in table["rows"]}
+    for K, N in seg.MODEL_SITES:
+        assert K in ks, (K, N)
 
 
 @pytest.mark.parametrize("supported,has_bias", [(False, False), (True, True)])

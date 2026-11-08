@@ -11,16 +11,13 @@ from typing import Any
 import torch
 from torch import nn
 
-from isoexec.core.bindings import BoundOp
+from isoexec.core.bindings import VOCAB_PARALLEL, BoundOp
 from isoexec.schema import Placement, ShardAxis, col, torch_dtype
 from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 from isoexec.nn.component import Component, PlacementError
 
 #: Family policy, not an argument: the embedding table is held bf16 on both sides.
 HELD_DTYPE = "bf16"
-
-#: What the vocab-parallel wrapper does, named on the resolution so a peer comparison can see it.
-VOCAB_PARALLEL = "select_masked_then_tree_all_reduce"
 
 
 class Embedding(Component):

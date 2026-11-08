@@ -85,3 +85,32 @@ def test_cuda_home_without_a_toolkit_is_refused(tmp_path, monkeypatch, manifest)
     monkeypatch.setenv('PATH', str(tmp_path))
     with pytest.raises(setup_env.SetupError, match='set CUDA_HOME'):
         setup_env.cuda_home(manifest)
+
+
+def test_the_cu13_cute_dsl_build_installs_after_the_base_build(manifest):
+    """libs-base and libs-cu13 write the same paths; only a later, separate install makes cu13's win."""
+    overrides = manifest['overrides']
+    first = ' '.join(overrides['install'])
+    assert 'nvidia-cutlass-dsl-libs-base==' in first and 'nvidia-cutlass-dsl-libs-cu13' not in first
+    assert [line.split('==')[0] for line in overrides['install_last']] == ['nvidia-cutlass-dsl-libs-cu13']
+    assert overrides['verify_intact'] == 'nvidia-cutlass-dsl-libs-cu13'
+
+
+def test_install_overrides_runs_the_two_installs_in_order_then_checks_the_cu13_files(tmp_path, monkeypatch, manifest):
+    calls = []
+
+    def run(command, *, env=None, cwd=None, capture=False):
+        calls.append([str(part) for part in command])
+        return '0\n' if capture else ''
+
+    monkeypatch.setattr(setup_env, 'run', run)
+    setup_env.install_overrides(manifest, tmp_path, tmp_path / 'venv/bin/python', {})
+    assert [c[2] for c in calls[:3]] == ['uninstall', 'install', 'install']
+    assert calls[1][-1].endswith('overrides.txt') and calls[2][-1].endswith('overrides-last.txt')
+    assert 'libs-cu13' in (tmp_path / 'overrides-last.txt').read_text()
+    assert 'libs-cu13' not in (tmp_path / 'overrides.txt').read_text()
+    assert calls[3][-1] == 'nvidia-cutlass-dsl-libs-cu13'
+
+    monkeypatch.setattr(setup_env, 'run', lambda command, **k: '3 a.py b.py c.py\n' if k.get('capture') else '')
+    with pytest.raises(setup_env.SetupError, match='overwritten'):
+        setup_env.install_overrides(manifest, tmp_path, tmp_path / 'venv/bin/python', {})

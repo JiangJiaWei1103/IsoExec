@@ -1,4 +1,4 @@
-"""Check that P2P fallback records counters, warns once and notifies transport hooks, including late registration.
+"""Check P2P fallback counters, warnings and transport hooks, and the engine transport's arch policy and flag.
 CPU stubs exercise dispatch and observability; GPU tests cover transport arithmetic."""
 
 from __future__ import annotations
@@ -222,13 +222,21 @@ def test_transport_status_reports_the_counts(ar):
     assert st["state"] == "p2p" and st["p2p_calls"] == 1, st
 
 
-# 6: the unified-model engine host makes ONE transport decision from ONE flag, and logs what ran
-def _fresh_select(monkeypatch):
+# 6: the unified-model engine host makes ONE transport decision from the arch policy and ONE flag, and logs what ran
+def _fresh_select(monkeypatch, arch):
+    from isoexec.ops import _dispatch
+
+    monkeypatch.setattr(_dispatch, "ARCH", arch)
     # the hook-once latch is per process; each test wants its own registration
     monkeypatch.setattr(PTI.select_engine_transport, "_hooked", False, raising=False)
-    monkeypatch.setattr(
-        PTI, "_disable_pik_p2p", lambda: monkeypatch.setattr(ar_mod(), "p2p_available", lambda g=None: False)
-    )
+    reasons = []
+
+    def disable(reason):
+        reasons.append(reason)
+        monkeypatch.setattr(ar_mod(), "p2p_available", lambda g=None: False)
+
+    monkeypatch.setattr(PTI, "_disable_pik_p2p", disable)
+    return reasons
 
 
 def ar_mod():
@@ -237,7 +245,7 @@ def ar_mod():
 
 def test_select_engine_transport_keeps_p2p_by_default_and_logs_the_resolution(ar, monkeypatch, capsys):
     monkeypatch.delenv("ISOEXEC_PIK_P2P", raising=False)
-    _fresh_select(monkeypatch)
+    _fresh_select(monkeypatch, "sm90")
     assert PTI.select_engine_transport("ENGINE") == "p2p"
     ar._tree_all_reduce_p2p = _stub_p2p
     ar.tree_all_reduce(_x())
@@ -249,14 +257,42 @@ def test_select_engine_transport_keeps_p2p_by_default_and_logs_the_resolution(ar
 
 def test_select_engine_transport_env_zero_forces_nccl(ar, monkeypatch, capsys):
     monkeypatch.setenv("ISOEXEC_PIK_P2P", "0")
-    _fresh_select(monkeypatch)
+    reasons = _fresh_select(monkeypatch, "sm90")
     assert PTI.select_engine_transport("ENGINE") == "nccl"
-    assert ar.p2p_available() is False  # _disable_pik_p2p ran
+    assert ar.p2p_available() is False and reasons == ["ISOEXEC_PIK_P2P=0"]
     ar._tree_all_reduce_p2p = _stub_p2p
     ar.tree_all_reduce(_x())
     out = capsys.readouterr().out
     assert "TRANSPORT RESOLVED: nccl" in out
     assert PTI.pik_transport_status()["state"] == "nccl"
+
+
+@pytest.mark.parametrize("env", [None, "0"])
+def test_sm100_engine_transport_is_nccl_by_arch_policy(ar, monkeypatch, capsys, env):
+    if env is None:
+        monkeypatch.delenv("ISOEXEC_PIK_P2P", raising=False)
+    else:
+        monkeypatch.setenv("ISOEXEC_PIK_P2P", env)
+    reasons = _fresh_select(monkeypatch, "sm100")
+    assert PTI.select_engine_transport("ENGINE") == "nccl"
+    assert ar.p2p_available() is False and reasons == [PTI.NCCL_ONLY_ARCHS["sm100"]]
+    ar._tree_all_reduce_p2p = _stub_p2p
+    ar.tree_all_reduce(_x())
+    out = capsys.readouterr().out
+    assert "KEPT" not in out and "TRANSPORT RESOLVED: nccl" in out
+
+
+def test_sm100_refuses_an_explicit_p2p_request(ar, monkeypatch):
+    monkeypatch.setenv("ISOEXEC_PIK_P2P", "1")
+    reasons = _fresh_select(monkeypatch, "sm100")
+    with pytest.raises(RuntimeError, match="ISOEXEC_PIK_P2P=1 .*arch policy: sm100"):
+        PTI.select_engine_transport("ENGINE")
+    assert ar.p2p_available() is True and reasons == []  # refused before any transport was changed
+
+
+def test_the_arch_policy_names_only_sm100():
+    assert PTI.p2p_arch_refusal("sm90") is None
+    assert PTI.p2p_arch_refusal("sm100").startswith("arch policy: sm100")
 
 
 def test_select_trainer_transport_disables_both_p2p_references_once(ar, monkeypatch, capsys):

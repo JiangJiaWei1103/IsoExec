@@ -112,15 +112,17 @@ DEPENDENCIES: tuple[Dependency, ...] = (
     Dependency(
         name="nvidia-cutlass-dsl",
         uses="the reduction behind torch.nn.functional.rms_norm, which the eager RMSNorm expressions "
-             "in ops/norms/eager.py compute",
+             "in ops/norms/eager.py compute, and the compiler of the vendored FlashAttention-4 SM100 "
+             "attention backward (ops/_vendor/flash_attn_cute)",
         # CUTLASS 4.6.2 changes width-128 reduction rounding; the fused twin requires 4.5.2.
         accepted=((4, 5, 2), (4, 5, 2)),
         verified=((4, 5, 2),),
         read=_patch_version("nvidia_cutlass_dsl", distribution="nvidia-cutlass-dsl"),
         required=False,
         kind="numerics",
-        advisory="only the eager torch RMSNorm expressions reach this reduction; the shipped "
-                 "compositions bind the arch norm kernels",
+        advisory="only the eager torch RMSNorm expressions reach this reduction (the shipped "
+                 "compositions bind the arch norm kernels), and the SM100 attention backward it "
+                 "compiles is outside the cross-host contract",
     ),
     Dependency(
         name="triton",

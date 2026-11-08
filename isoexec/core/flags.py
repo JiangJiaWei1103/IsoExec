@@ -143,6 +143,14 @@ FLAGS: List[Flag] = [
         "maximum MLA partial-tree scratch bytes", DEPLOYMENT, (TRAIN, ENGINE),
         notes="Bounds published canonical-tree nodes; changes scheduling, not the tree or its merge order.",
     ),
+    Flag(
+        "ISOEXEC_MLA_SM100_PARTIAL_BYTES", "2147483648", ("both",),
+        "maximum MLA partial-tree scratch bytes (SM100)", DEPLOYMENT, (TRAIN, ENGINE),
+        notes="Bounds published canonical-tree nodes (2080 B per row-segment slot); changes which items the "
+              "plan cuts, not the tree or its merge order (the leaf's own fold of a tree equals the published "
+              "combine, gated by mla_sm100's rel_combine_tree_widths). A saturated-decode cut that does not fit "
+              "refuses rather than cutting less.",
+    ),
     # Master switch.
     Flag(
         "ISOEXEC",
@@ -245,6 +253,18 @@ FLAGS: List[Flag] = [
         notes="Not bit-equal to Triton by contract, so a flip requires a gate re-freeze. Installs at the one site "
         "both runtimes call, after mm_tiles; the fp32 router/lm_head and the N=1 gate stay Triton, and a failed "
         "init self-check falls through to Triton permanently.",
+    ),
+    Flag(
+        "ISOEXEC_MM_SM100",
+        "0",
+        ("both",),
+        "the Blackwell tcgen05 segment-tree dense GEMM (signature-moving; sm100 only)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Not bit-equal to Triton or to cuBLASLt by contract (tcgen05 accumulation and the fixed per-weight "
+        "K split move the bits by design), so a flip requires a gate re-freeze and both sides must agree on it. "
+        "The binding record is the impl id and ops/mm/mm_sm100/segments.json's digest "
+        "(ops/mm/mm_sm100/integration.py::record).",
     ),
     Flag(
         "ISOEXEC_MODEL_PATH",
@@ -602,7 +622,7 @@ FLAGS: List[Flag] = [
         "cat/stack would have. Off restores the exact torch.stack expression. Packing is REFUSED unless every "
         "expert parameter privately owns its whole storage, so a DDP / distributed-optimizer / FSDP bucket is "
         "never severed (A41); a break is observed by the param_storage mutation epoch and falls back to "
-        "torch.stack, and a re-pack is licensed once per weight sync. See ops/moe/moe_sm90/packed_experts.py.",
+        "torch.stack, and a re-pack is licensed once per weight sync. See ops/moe/shared/packed_experts.py.",
     ),
     Flag(
         "ISOEXEC_MM_TILES",
@@ -672,6 +692,9 @@ FLAGS: List[Flag] = [
         "symmetric-memory P2P vs NCCL transport (bitwise-equal)",
         DEPLOYMENT,
         (TRAIN,),
+        notes="Selects the engine transport on architectures that admit P2P (sm90); the trainer is always NCCL. "
+        "sm100 is NCCL-only by arch policy (pik_tp_invariant.NCCL_ONLY_ARCHS): unset or 0 is NCCL there, and an "
+        "explicit 1 is refused.",
     ),
     Flag(
         "ISOEXEC_PIK_ONESHOT_MB",
@@ -721,6 +744,16 @@ FLAGS: List[Flag] = [
         DEPLOYMENT,
         (TRAIN, ENGINE),
         notes="Capacity only: a row's bits are the same for every capacity that contains its position.",
+    ),
+    Flag(
+        "ISOEXEC_ROPE_SM100_MAX_POSITIONS",
+        "262144",
+        ("both",),
+        "rope_sm100 cos/sin table capacity (positions beyond it are a device assert)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Capacity only: the table kernel computes each row from its own position, so a row's bits are the "
+        "same for every capacity that contains its position.",
     ),
     Flag(
         "ISOEXEC_ROPE_SM90_BUILD_DIR", "", ("both",),
@@ -1177,6 +1210,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MM_CUBLASLT",
     "ISOEXEC_MM_FWD_ONLY",
     "ISOEXEC_MM_FWD_ONLY_BMM",
+    "ISOEXEC_MM_SM100",
     "ISOEXEC_MM_TILES",
     "ISOEXEC_MM_TILES_DECODE_BUCKET",
     "ISOEXEC_MODEL_PATH",
@@ -1223,12 +1257,19 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "TORCH_EXTENSIONS_DIR": "a filesystem cache root; compiler inputs are classified separately",
+    "FA_CLC": "read at import by vendored FlashAttention-4 utils.py for its forward's scheduler; no vendored "
+              "backward path reads it",
+    "FA_DISABLE_2CTA": "read at import by vendored FlashAttention-4 utils.py; the SM100 GQA backward takes its "
+                       "2-CTA choice as an argument (disable_2cta=False) and never reads it",
+    "QUACK_ARCH": "vendored QuACK's CPU-compilation arch override for the trainer-only SM100 GQA backward, which "
+                  "is outside the cross-host contract; unset in deployments",
     "XDG_CACHE_HOME": "a user filesystem cache root; selects no numerical recipe",
     "ISOEXEC_GQA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
     "ISOEXEC_GQA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
     "ISOEXEC_MLA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
+    "ISOEXEC_MLA_SM100_PARTIAL_BYTES": "scratch capacity for publishing canonical-tree nodes; preserves merge order",
     "PATH": "build executable discovery tail after the explicitly selected CUDA toolkit bin directory",
     "VLLM_ISOEXEC_REGISTERED": "engine worker bootstrap marker set by explicit API registration; selects no numerical kernel",
     "VLLM_USE_V2_MODEL_RUNNER": "engine-only native runner admission; V2 requires runner V1 and rejects other values, while trainers use their own execution owner",
@@ -1246,6 +1287,7 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_MM_CUBLASLT_CACHE": "a filesystem cache location",
     "ISOEXEC_MM_CUBLASLT_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_ROPE_SM90_MAX_POSITIONS": "rope_sm90 table capacity; a row's bits do not depend on it",
+    "ISOEXEC_ROPE_SM100_MAX_POSITIONS": "rope_sm100 table capacity; a row's bits do not depend on it",
     "ISOEXEC_ROPE_SM90_BUILD_DIR": "a filesystem cache location",
     "ISOEXEC_ROPE_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_NORMS_SM90_BUILD_DIR": "a filesystem cache location",
@@ -1260,6 +1302,12 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_MOE_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "NCCL_ALGO": "reported inside the nccl sub-map (not compared across sides)",
     "NCCL_MAX_NCHANNELS": "reported inside the nccl sub-map (not compared across sides)",
+    "NCCL_NVLS_ENABLE": (
+        "engine NCCL transport choice (runtimes/vllm/vllm_plugin.py defaults it off for memory); NCCL moves bytes "
+        "only, every numerics-bearing reduction is pik's fixed tree, so it selects no reduction order"
+    ),
+    "PYTORCH_CUDA_ALLOC_CONF": "caching-allocator segment policy, checked only to respect a user setting; selects no kernel",
+    "PYTORCH_ALLOC_CONF": "caching-allocator segment policy, checked only to respect a user setting; selects no kernel",
     "NCCL_MIN_NCHANNELS": "reported inside the nccl sub-map (not compared across sides)",
     "PIK_CACHE": "a filesystem cache location",
     "PIK_VERBOSE": "a logging level; selects no kernel",

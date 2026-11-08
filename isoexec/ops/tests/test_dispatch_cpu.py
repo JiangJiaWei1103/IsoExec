@@ -17,8 +17,6 @@ SM90_PACKAGES = {
     "rope": "attention.rope_sm90",
 }
 SM100_PACKAGES = {name: package.replace("sm90", "sm100") for name, package in SM90_PACKAGES.items()}
-#: Seams with no SM100 package yet: the SM100 row is ``None`` and resolution refuses there.
-SM100_PACKAGES["gqa"] = None
 
 
 def test_every_seam_has_a_cpu_row_and_both_proven_packages():

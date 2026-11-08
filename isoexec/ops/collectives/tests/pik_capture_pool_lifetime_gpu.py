@@ -2,6 +2,7 @@
 
 Run with torch.distributed.run --standalone --nproc_per_node=2. This exercises
 all four symmetric data pool registries with their actual CUDA allocations.
+Skipped on an NCCL-only arch (sm100), which allocates no symmetric pools.
 """
 
 import os
@@ -13,6 +14,12 @@ from isoexec.ops.moe.moe_sm90 import moe_pik_combine_owner as owner
 def main():
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
+    from isoexec.ops.collectives.pik_tp_invariant import p2p_arch_refusal
+
+    if (refusal := p2p_arch_refusal()) is not None:
+        if rank == 0:
+            print(f"SKIPPED: {refusal}", flush=True)
+        return
     device = torch.device("cuda", rank)
     dist.init_process_group("nccl")
     owner._ensure_canonical_pik()

@@ -1,4 +1,7 @@
-"""Eight-rank, two-TP-group byte and shared-buffer lifetime checks."""
+"""Two-TP-group byte and shared-buffer lifetime checks.
+
+Launch with torchrun on an even number of ranks >= 4 (8 ranks: two TP4 groups; 4 ranks: two TP2 groups).
+Skipped on an NCCL-only arch (sm100): the checks here are of the P2P transport."""
 import json
 import os
 
@@ -8,12 +11,19 @@ import torch.distributed as dist
 rank = int(os.environ['LOCAL_RANK'])
 torch.cuda.set_device(rank)
 device = torch.device('cuda', rank)
+from isoexec.ops.collectives.pik_tp_invariant import p2p_arch_refusal
+
+if (refusal := p2p_arch_refusal()) is not None:
+    if rank == 0:
+        print(f"SKIPPED: {refusal}", flush=True)
+    raise SystemExit(0)
 dist.init_process_group('nccl', device_id=device)
-assert dist.get_world_size() == 8
-groups = [dist.new_group(ranks=list(range(start, start + 4)), backend='nccl')
-          for start in (0, 4)]
-group = groups[rank // 4]
-tp = 4
+world = dist.get_world_size()
+assert world >= 4 and world % 2 == 0, world
+tp = world // 2
+groups = [dist.new_group(ranks=list(range(start, start + tp)), backend='nccl')
+          for start in (0, tp)]
+group = groups[rank // tp]
 from isoexec.ops.collectives import tp_bytes as module
 gather = module._gather_dim0
 from isoexec.ops.collectives.pik import allreduce as ar
@@ -68,7 +78,7 @@ for i in range(48):
 for actual, i, rows, dtype in pending:
     expected = torch.cat([
         torch.full((rows, 32), peer * 64 + i, dtype=dtype, device=device)
-        for peer in range((rank // 4) * 4, (rank // 4) * 4 + tp)
+        for peer in range((rank // tp) * tp, (rank // tp) * tp + tp)
     ])
     assert torch.equal(bits(actual), bits(expected)), (rank, i)
     checked += 1
@@ -78,7 +88,7 @@ assert transport['p2p_calls'] >= checked - 2, (rank, transport)
 assert transport['p2p_fallbacks'] == 0, (rank, transport)
 if rank == 0:
     print(json.dumps({'status': 'passed', 'cases_per_rank': checked,
-                      'ranks': 8, 'tp_groups': 2, 'tp': tp,
+                      'ranks': world, 'tp_groups': 2, 'tp': tp,
                       'gather': f'{module.__name__}.{gather.__name__}',
                       'transport': transport}), flush=True)
 dist.destroy_process_group()

@@ -44,6 +44,12 @@ extras = ["megatron"]
 #   design; [[metadata_conflicts]] lists them.
 # transformers 5.22.0: the lock pins 5.16.1, which lacks core_model_loading.Split that IsoExec's
 #   Hugging Face checkpoint conversion uses.
+# `install_last` runs as a separate, later install than `install`. nvidia-cutlass-dsl-libs-base
+#   (the CUDA 12 build) and -libs-cu13 (the CUDA 13 build) write 99 of the same paths with different
+#   contents -- the compiler library, the generated MLIR bindings, the TVM-FFI provider -- and one
+#   install of both leaves whichever file was written last, which varies between installs. Installing
+#   libs-cu13 afterwards makes every shared path the cu13 build's (torch here is cu130); setup then
+#   checks that every file libs-cu13 recorded is its own.
 uninstall = [
     "nvidia-cutlass-dsl", "nvidia-cutlass-dsl-libs-base", "nvidia-cutlass-dsl-libs-cu13",
     "nvidia-cutlass-dsl-libs-core", "nvidia-cutlass-dsl-libs-cu12", "transformers",
@@ -51,9 +57,13 @@ uninstall = [
 install = [
     "nvidia-cutlass-dsl==4.5.2 --hash=sha256:68ed1b63ca74aae87955012da9dfd7fdaae471329d0028b229b841c7192ccf52",
     "nvidia-cutlass-dsl-libs-base==4.5.2 --hash=sha256:15ef6a59193667e663934ef4873f8ccad37455e9b7c3c419c3072113b8aedf61",
-    "nvidia-cutlass-dsl-libs-cu13==4.5.2 --hash=sha256:80f0cd402e0f1d1571e5aed33bfa17dbc9cb90cc5b1352f0f806b4788558e80e",
     "transformers==5.22.0 --hash=sha256:3cca65f94b0aa33511433c7c1a661c513e4ad8bc0504cb370d181d771e7c9aa0",
 ]
+install_last = [
+    "nvidia-cutlass-dsl-libs-cu13==4.5.2 --hash=sha256:80f0cd402e0f1d1571e5aed33bfa17dbc9cb90cc5b1352f0f806b4788558e80e",
+]
+#: The distribution whose recorded files must all be intact after the overrides (see install_last).
+verify_intact = "nvidia-cutlass-dsl-libs-cu13"
 
 [cutlass]
 # CUTLASS/CuTe headers for IsoExec's CUDA sources that include them (mla_sm90, gqa_sm90's vendored

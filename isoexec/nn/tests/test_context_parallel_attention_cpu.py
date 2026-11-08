@@ -38,15 +38,32 @@ def _global_positions():
     return torch.cat([torch.arange(b - a) for a, b in itertools.pairwise(CU)]).to(torch.int64)
 
 
+def _row_at_a_time_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``ops/mm/reference.ref_mm``'s recipe (fp32 accumulation over the whole K, one output round),
+    evaluated one row per call, so a row's bits cannot depend on how many rows share the call."""
+    w32 = w.to(torch.float32).t()
+    rows = [x[i : i + 1].to(torch.float32) @ w32 for i in range(int(x.shape[0]))]
+    return (torch.cat(rows) if rows else x.to(torch.float32) @ w32).to(x.dtype)
+
+
 def _body(rank: int, world: int, out: dict) -> None:
     import torch.distributed as dist
 
     from isoexec.core.arch import NON_ACCELERATOR_ARCH
     from isoexec.ops import _dispatch
+    from isoexec.ops.mm import reference as mm_reference
 
     # The same pin this folder's conftest applies; a spawned child runs no fixture, and without it
     # both sides would resolve the sm90 kernels on an H100 box and fail on CPU tensors.
     _dispatch.ARCH = NON_ACCELERATOR_ARCH
+    # The claim below is about the CP placement (gather, unzigzag, local positions, keep the owned
+    # rows), and it holds only through per-token ops that are row-invariant. The production mm
+    # kernels are batch-invariant by contract; the CPU reference GEMM is not: MKL's sgemm picks its
+    # blocking by M, so on some hosts (an Intel Xeon 8570, AVX-512, even at one thread) a row's bits
+    # differ between the CP=1 call (M=20) and a CP=2 rank's call (M=10) before CP does anything.
+    # Both sides therefore bind the same reference recipe evaluated one row at a time. The cp_gather
+    # collective test checks the wrapped core itself, without any GEMM.
+    mm_reference.ref_mm = _row_at_a_time_mm
 
     from isoexec.nn import place
     from isoexec.ops.collectives.cp_layout import local_positions, local_to_global
@@ -76,6 +93,9 @@ def _body(rank: int, world: int, out: dict) -> None:
     )
     res["the_cores_name_the_same_kernel"] = (
         contextual.slots.resolved()["core"].impl == reference.slots.resolved()["core"].impl
+    )
+    res["both_project_through_the_row_invariant_reference"] = all(
+        m.slots.resolved()["mm"].fn is _row_at_a_time_mm for m in (reference, contextual)
     )
 
     # (2) the numbers. One input, one set of weights; the cp rank sees only its own rows.
@@ -153,6 +173,7 @@ CLAIMS = (
     "cp1_resolves_no_movement",
     "the_core_that_runs_is_the_wrapped_one",
     "the_cores_name_the_same_kernel",
+    "both_project_through_the_row_invariant_reference",
     "cp2_rows_are_the_cp1_rows_bitwise",
     "the_cut_is_real",
     "the_output_varies",

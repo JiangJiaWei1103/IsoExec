@@ -8,14 +8,10 @@ import inspect
 from dataclasses import dataclass
 from typing import Any
 
-from isoexec.core.bindings import BoundOp
+from isoexec.core.bindings import COLLECTIVES_PROVIDER as PROVIDER
+from isoexec.core.bindings import NO_MOVEMENT, BoundOp, no_movement
+from isoexec.core.bindings import no_movement_binding as _identity
 from isoexec.schema import Placement
-
-#: The impl id a seam records where the placement asks for no movement at all.
-NO_MOVEMENT = "none"
-
-#: The provider of every collective in this module.
-PROVIDER = "ops.collectives"
 
 
 class SeamError(ValueError):
@@ -66,15 +62,6 @@ def _declared_version(op: str, impl_id: str) -> int:
         if spec.op == op and spec.impl_id == impl_id:
             return spec.version
     raise SeamError(f"{op}:{impl_id} is not declared in ops/collectives/spec.py")
-
-
-def no_movement(x):
-    """Return an explicit identity binding for a seam that needs no communication."""
-    return x
-
-
-def _identity(op: str, **inputs) -> BoundOp:
-    return BoundOp(op, NO_MOVEMENT, None, PROVIDER, inputs, no_movement)
 
 
 @dataclass(frozen=True)

@@ -142,6 +142,18 @@ def test_a_row_with_no_qk_norm_takes_the_standalone_rotation(on_accelerator):
     assert attn.slots.unfilled()["qk_norm"].fill_verb == "nothing does: this row has no q/k norm"
 
 
+@pytest.mark.parametrize("side", ["engine", "trainer"])
+def test_single_rank_row_parallel_binds_the_tree_on_sm100(monkeypatch, side):
+    """TP=1 still runs the fixed leaf tree (no communication), so a one-GPU sm100 host must bind it."""
+    from isoexec.ops import _dispatch
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm100")
+    placement = F.placement(side=side)
+    bound = Seams(placement, F.SITE).row_parallel()
+    assert (bound.op, bound.impl, bound.provider, bound.version) == ("collectives.row_parallel", "pik_tree", _seams.PROVIDER, 1)
+    assert bound.inputs == {"tp": 1, "leaves": 8, "leaf_dtype": placement.leaf_dtype}
+
+
 def test_the_row_parallel_seam_chooses_the_kernel_the_moment_an_arch_serves_it(on_accelerator):
     """Resolve the declared accelerator tree when available and the distinct reference tree
     otherwise.

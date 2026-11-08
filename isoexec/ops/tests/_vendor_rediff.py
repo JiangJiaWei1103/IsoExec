@@ -93,6 +93,25 @@ def assert_provenance_record_is_complete(V, *, upstream_module, keys, holder_key
     for dotted in p["symbols"]:
         # A method is recorded as "Class.method"; the holder is the class in that case.
         assert hasattr(holder, dotted.split(".", 1)[-1]), f"{dotted} is recorded as vendored but is not defined"
+    assert_reviewed_upstreams_are_complete(p)
+
+
+#: What a reviewed-upstream record must carry: which build was reviewed, what its source hashed to,
+#: what was decided and why. ``decision`` is "stay" -- the only decision that leaves a record
+#: behind (taking the change re-vendors and replaces the provenance instead).
+REVIEWED_UPSTREAM_KEYS = ("version", "commit", "symbols", "decision", "reviewed_on", "reason")
+
+
+def assert_reviewed_upstreams_are_complete(p: dict) -> None:
+    """Each recorded stay-put decision names its build, its digests for every vendored symbol, and a reason."""
+    for entry in p.get("reviewed_upstreams", ()):
+        for key in REVIEWED_UPSTREAM_KEYS:
+            assert entry.get(key), f"reviewed upstream {entry.get('version')!r} is missing {key!r}"
+        assert entry["decision"] == "stay", f"reviewed upstream {entry['version']!r}: decision must be 'stay'"
+        assert set(entry["symbols"]) == set(p["symbols"]), (
+            f"reviewed upstream {entry['version']!r} covers {sorted(entry['symbols'])}, but the copy "
+            f"vendors {sorted(p['symbols'])}: a review must cover every vendored symbol"
+        )
 
 
 def assert_copy_matches_recorded_digests(V, *, battery: str) -> None:
@@ -134,16 +153,27 @@ def assert_upstream_has_not_moved(V, *, upstream, actual, what: str, installed: 
     )
 
     moved = sorted(k for k in recorded if actual[k] != recorded[k])
-    assert not moved, (
+    if not moved:
+        return
+    # A build somebody already reviewed and declined: the decision is recorded beside the copy, with
+    # the digests that build had. Any OTHER upstream -- including a later build of the same
+    # version -- still fails below.
+    for entry in p.get("reviewed_upstreams", ()):
+        if entry["version"] == installed and all(actual[k] == entry["symbols"].get(k) for k in recorded):
+            return
+    reviewed = ", ".join(e["version"] for e in p.get("reviewed_upstreams", ())) or "none"
+    raise AssertionError(
         f"UPSTREAM MOVED. {len(moved)} of {len(recorded)} {what} changed since the copy was taken: "
         f"{moved}.\n"
         f"  vendored from : {p['version']} ({p['commit']})\n"
         f"  installed now : {installed}\n"
+        f"  reviewed (stay): {reviewed}\n"
         f"  {p['url']}\n"
         "Nothing is broken -- our bits are frozen and gated. This is the decision point vendoring "
         f"exists to create: take the change (re-extract, bump _VENDORED_FROM, re-run {rerun}), or "
-        "record in kernel-ownership.md why we are staying put. Editing the digests alone is never "
-        "the fix."
+        "stay put: record the reviewed build in the provenance's `reviewed_upstreams` (its version, "
+        "commit and these digests, with the reason). Editing the vendored digests is never the "
+        "fix."
     )
 
 

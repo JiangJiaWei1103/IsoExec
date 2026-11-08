@@ -299,19 +299,28 @@ def combine(rows, plan: RoutePlan, *, dtype=torch.bfloat16, out=None):
 
 
 def shared_expert(x, gate, up, down, expert_gate=None):
-    """The always-on expert: one fused gate/up projection, the GLU epilogue, then down."""
+    """The always-on expert: one fused gate/up projection, the GLU epilogue, then down.
+
+    Every GEMM names its provider: the projections are ``mm_sm100`` (bf16; a shape it declines is
+    refused) and the N = 1 gate the vendored Triton GEMM. ``torch.mm`` would reach whichever
+    ``aten::mm`` registration the host process installed last.
+    """
     import torch.nn.functional as F
 
-    _check(x, dtype=(torch.bfloat16, torch.float16), ndim=2, name="x")
+    from isoexec.ops.mm.mm_sm100.ops import mm_sm100
+    from isoexec.ops.mm.trainer import mm_vendored
+
+    _check(x, dtype=torch.bfloat16, ndim=2, name="x")
     for name, w in (("gate", gate), ("up", up), ("down", down)):
         _check(w, dtype=x.dtype, device=x.device, ndim=2, contiguous=False, name=name)
-    inter = torch.cat((torch.mm(x, gate.t()), torch.mm(x, up.t())), dim=-1)
+    x = x.contiguous()
+    inter = torch.cat((mm_sm100(x, gate.contiguous().t()), mm_sm100(x, up.contiguous().t())), dim=-1)
     x_glu, x_linear = torch.chunk(inter, 2, dim=-1)
     h = F.silu(x_glu) * (x_linear + 0.0)
-    y = torch.mm(h, down.t()).float()
+    y = mm_sm100(h.contiguous(), down.contiguous().t()).float()
     if expert_gate is not None:
         _check(expert_gate, dtype=x.dtype, device=x.device, ndim=2, contiguous=False, name="expert_gate")
-        y = y * torch.sigmoid(torch.mm(x, expert_gate.t())).float()
+        y = y * torch.sigmoid(mm_vendored(x, expert_gate)).float()
     return y
 
 

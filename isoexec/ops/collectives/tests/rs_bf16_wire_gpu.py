@@ -1,4 +1,5 @@
-"""Real P2P/NCCL tree-kernel regression for sequence reduce-scatter transport."""
+"""Real P2P/NCCL tree-kernel regression for sequence reduce-scatter transport.
+On an NCCL-only arch (sm100) the P2P transport is skipped and every check runs over NCCL."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 from isoexec.ops.collectives.pik import allreduce as ar
+from isoexec.ops.collectives.pik_tp_invariant import p2p_arch_refusal
 from isoexec.ops.collectives.tp_bytes import _gather_dim0
 
 
@@ -29,6 +31,11 @@ def main():
     checks = 0
     world = dist.get_world_size()
     assert world == 4, "This qualification probe uses the supported TP4 shape"
+    refusal = p2p_arch_refusal()
+    if refusal is not None:
+        if rank == 0:
+            print(f"P2P transport SKIPPED: {refusal}", flush=True)
+        ar.p2p_available = lambda group=None: False
     available = ar.p2p_available
     for rows in (256, 4096, 8192, 16384, 20480):
         for wire in (torch.bfloat16, torch.float32):
@@ -40,7 +47,7 @@ def main():
             x[:, 1] = (1 if rank % 2 == 0 else -1) * 2**20
             for dtype in (torch.bfloat16, torch.float32) if wire == torch.bfloat16 else (torch.float32,):
                 want = reference(x, dtype)
-                for p2p in (True, False):
+                for p2p in (True, False) if refusal is None else (False,):
                     ar.p2p_available = available if p2p else lambda group=None: False
                     got = ar.tree_reduce_scatter(x, root_dtype=dtype)
                     bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
@@ -80,7 +87,10 @@ def main():
         assert torch.equal(ar._bits(got), ar._bits(want)), value
         checks += 1
     counts = ar.transport_counts()
-    assert counts["p2p_calls"] >= 48 and counts["p2p_fallbacks"] == 0, counts
+    if refusal is None:
+        assert counts["p2p_calls"] >= 48 and counts["p2p_fallbacks"] == 0, counts
+    else:
+        assert counts["p2p_calls"] == 0 and counts["nccl_calls"] >= 48, counts
     if rank == 0:
         print(f"PASS: {checks} shapes/dtypes, {dist.get_world_size()} ranks, exact integer views", flush=True)
     dist.destroy_process_group()

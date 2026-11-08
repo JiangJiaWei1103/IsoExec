@@ -33,6 +33,27 @@ _VENDORED_FROM = {
     },
     # No substitutions are needed; provenance tests assert the empty table.
     "substitutions": [],
+    # Upstream builds reviewed against this copy and declined (ops/tests/_vendor_rediff.py).
+    "reviewed_upstreams": [
+        {
+            "version": "0.20.0+d476c21be",
+            "commit": "d476c21be",
+            "symbols": {
+                "_rotate_half": "de7b8b4e63615eb85f5334de600caf51c665f0ac17d98288bbfbb33c451015e8",
+                "_apply_rotary_pos_emb_bshd": "1f6ee667c5ab9ec294bbb9f3dbf01b23df7b2ee2d2679fbde66a2435a72c59c6",
+            },
+            "decision": "stay",
+            "reviewed_on": "2026-11-07",
+            "reason": (
+                "the build environments/default.toml's SkyRL lock installs. _rotate_half is unchanged; "
+                "_apply_rotary_pos_emb_bshd gains two keyword arguments that default off (inverse, "
+                "mla_output_remove_interleaving) and squeezes freqs only when freqs.dim() == t.dim() + 1. "
+                "rope_apply_eager passes t [T,1,H,D] and freqs [T,1,1,rot] (equal rank) with neither "
+                "keyword, so every call this copy serves runs the same arithmetic in both versions; "
+                "taking the text would only re-open the bitwise gate"
+            ),
+        },
+    ],
 }
 
 

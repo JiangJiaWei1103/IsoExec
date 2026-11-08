@@ -20,6 +20,12 @@
       "reason": "Registers a CUSTOM vLLM attention backend. Subclassing the engine's backend/metadata types IS the registration interface; `vllm.v1.attention.backends.*` is named plumbing in \u00a72c. Engine-side only."
     },
     {
+      "path": "ops/attention/varlen_backend.py",
+      "prefix": "vllm.v1.kv_cache_layout",
+      "category": "c",
+      "reason": "The KV-cache layout enum the CUSTOM backend names in supported_kv_cache_layouts(), so vLLM allocates pages the arch-selected GQA kernel reads in place. Plumbing for the same registration. Engine-side only."
+    },
+    {
       "path": "ops/collectives/pik/integrations/vllm_patch.py",
       "prefix": "vllm.distributed",
       "category": "c",
@@ -192,6 +198,12 @@
       "prefix": "vllm.v1.attention",
       "category": "gate",
       "reason": "Gate test, of the class check 8 exists for: it imports the pinned wheel's own `FlashAttentionBackend` / `FlashAttentionMetadataBuilder` / `AttentionCGSupport` / `AttentionBackendEnum` in order to assert that the three class facts the CUSTOM backend owes vLLM are still what the WHEEL says -- `forward_includes_kv_cache_update=False` and `supports_batch_invariance()->True` are INHERITED, and re-declaring them on our side to avoid this import is exactly the failure mode the test exists to prevent (our copy would then agree with itself forever). Assertions only: nothing here builds a backend, allocates, or runs a kernel."
+    },
+    {
+      "path": "ops/attention/tests/test_varlen_backend_contract_cpu.py",
+      "prefix": "vllm.v1.kv_cache_layout",
+      "category": "gate",
+      "reason": "Gate test: asserts the CUSTOM backend's declared KV-cache layouts are the pinned wheel's own enum members. Assertions only."
     },
     {
       "path": "ops/attention/mla_sm90/tests/_harness.py",

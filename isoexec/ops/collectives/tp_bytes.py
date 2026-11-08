@@ -10,7 +10,7 @@ from collections.abc import Callable
 
 import torch
 
-from isoexec.core.bindings import BoundOp
+from isoexec.core.bindings import VOCAB_PARALLEL, BoundOp, no_movement_binding
 from isoexec.schema import Placement
 
 
@@ -73,13 +73,12 @@ def bind_tp_copy(*, tp_group: torch.distributed.ProcessGroup, site: str, sp: boo
     Under sequence parallelism, gather tokens in forward and reduce-scatter their partial
     gradients in backward, as ``Seams.tp_copy`` does.
     """
-    from isoexec.nn._seams import _identity
     from isoexec.ops._resolve import resolution
     from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
 
     tp = tp_group.size()
     if tp == 1:
-        return _identity("collectives.tp_copy", tp=1, side="trainer", sp=sp)
+        return no_movement_binding("collectives.tp_copy", tp=1, side="trainer", sp=sp)
     impl = "seq_all_gather_fwd_tree_rs_bwd" if sp else "identity_fwd_tree_sum_bwd"
     fn = _make_seq_all_gather(tp, tp_group) if sp else _make_tp_copy(tp, tp_group)
     return resolution("collectives.tp_copy", impl, fn, provider="ops.collectives", site=site,
@@ -159,12 +158,11 @@ def _make_kv_gather(tp, rank, group, hk_total):
 
 def bind_kv_gather(*, tp_group: torch.distributed.ProcessGroup, kv_heads: int, site: str) -> BoundOp:
     """Bind the trainer gather of whole KV heads from ranks that hold head fractions."""
-    from isoexec.nn._seams import _identity
     from isoexec.ops._resolve import resolution
 
     tp = tp_group.size()
     if tp == 1 or kv_heads >= tp:
-        return _identity("collectives.all_gather", tp=tp, side="trainer", kv_heads=kv_heads)
+        return no_movement_binding("collectives.all_gather", tp=tp, side="trainer", kv_heads=kv_heads)
     return resolution("collectives.all_gather", "nccl_bytes_tree_rs_bwd",
                       _make_kv_gather(tp, tp_group.rank(), tp_group, kv_heads), provider="ops.collectives",
                       site=site, inputs={"tp": tp, "side": "trainer", "kv_heads": kv_heads})
@@ -376,8 +374,6 @@ def _make_vocab_parallel_embed(base_fn, tp, rank, group):
 def bind_vocab_parallel_embed(base: BoundOp, *, tp_group: torch.distributed.ProcessGroup) -> BoundOp:
     """Bind local lookup followed by byte selection of each token's owner."""
     from dataclasses import replace
-
-    from isoexec.nn.embed import VOCAB_PARALLEL
 
     tp = tp_group.size()
     if tp == 1:

@@ -228,7 +228,7 @@ def mm_sm100(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor | None = Non
         if counter is not None:
             M, N = a.shape[0], b.shape[1]
             c = torch.empty((M, N), dtype=a.dtype, device=dev)
-            # a cut tree (policy v3's split-limited weights) publishes `groups` fp32 subtree roots
+            # a cut tree (a COMBINE plan) publishes `groups` fp32 subtree roots
             ws = (torch.empty(groups * M * N, dtype=torch.float32, device=dev) if groups > 1
                   else _empty_ws(dev))
             extension().run(cid, a, b.t(), c, ws, counter, segk, groups, 0, True, False)

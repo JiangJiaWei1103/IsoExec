@@ -76,10 +76,11 @@ def test_cpu_reference_import_does_not_select_an_accelerator(monkeypatch):
 
 
 def test_unsupported_accelerator_cannot_use_facade_reference_escape(monkeypatch):
-    monkeypatch.setattr(_dispatch, "ARCH", "sm100")
+    # sm120: a real accelerator arch no family row names (sm100 has its own row now).
+    monkeypatch.setattr(_dispatch, "ARCH", "sm120")
     from isoexec.ops import norms
 
-    with pytest.raises(_dispatch.ArchSelectionError, match="sm100"):
+    with pytest.raises(_dispatch.ArchSelectionError, match="sm120"):
         norms.__getattr__("ops")
 
 

@@ -41,6 +41,38 @@ def mm_trainer(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return _mm().matmul_persistent(x, w.t())
 
 
+def _vendored_kernel():
+    """The vendored batch-invariant Triton ``matmul_persistent`` under every installed wrapper.
+
+    ``mm_tiles``, ``mm_cublaslt`` and ``mm_sm100`` each record it as
+    ``_isoexec_stock_matmul_persistent`` before rebinding ``matmul_persistent``; with none installed
+    the binding is still the vendored function itself.
+    """
+    V = _mm()
+    return getattr(V, "_isoexec_stock_matmul_persistent", V.matmul_persistent)
+
+
+class _VendoredMmFn(_MmFn):
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        return _vendored_kernel()(x, w.t())
+
+
+def mm_vendored(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``y[T,N] = x[T,K] @ w[N,K]^T`` on the vendored Triton kernel itself, whatever is installed.
+
+    For a GEMM whose provider must not depend on which host process it runs in: the trainer wraps
+    ``matmul_persistent`` with census-admitted cuBLASLt and the tile table, an engine does not, and
+    ``aten::mm`` resolves to whichever registration came last. This names one kernel on every host.
+    The backward is :class:`_MmFn`'s.
+    """
+    x = x.contiguous()
+    if x.requires_grad or w.requires_grad:
+        return _VendoredMmFn.apply(x, w)
+    return _vendored_kernel()(x, w.t())
+
+
 def _live_impl_id(provider) -> str:
     if getattr(provider, "_isoexec_sm100", False):
         return "sm100_tcgen05_segtree"
@@ -80,4 +112,4 @@ def _refuse_stale_record(provider) -> None:
     )
 
 
-__all__ = ["mm_impl_id", "mm_trainer", "pin_recorded_impl"]
+__all__ = ["mm_impl_id", "mm_trainer", "mm_vendored", "pin_recorded_impl"]

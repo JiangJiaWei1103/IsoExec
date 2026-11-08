@@ -84,22 +84,52 @@ def test_every_recorded_rewrite_rule_is_one_that_was_actually_applied(name):
 
 
 def _upstream_dir(package: str) -> str | None:
-    spec = importlib.util.find_spec(package)
+    try:
+        spec = importlib.util.find_spec(package)
+    except ModuleNotFoundError:  # a parent package is gone, which find_spec raises rather than returns
+        return None
     if spec is None or not spec.submodule_search_locations:
         return None
     return list(spec.submodule_search_locations)[0]
 
 
+def _installed_vllm() -> str:
+    import importlib.metadata
+
+    return importlib.metadata.version("vllm")
+
+
+@pytest.mark.parametrize("name", sorted(TREES))
+def test_reviewed_upstream_records_are_complete(name):
+    problems = _provenance().reviewed_problems(_provenance().load(TREES[name]))
+    assert not problems, f"{name}: " + "; ".join(problems)
+
+
 @pytest.mark.parametrize("name", sorted(TREES))
 def test_rediff_against_the_recorded_upstream_commit(name):
-    """THE RE-DIFF. Skips without vLLM; the scheduled CI job is where it always runs."""
+    """THE RE-DIFF. Skips without vLLM; the scheduled CI job is where it always runs.
+
+    An upstream build recorded in ``reviewed_upstreams`` (reviewed and declined, matched by version
+    and by every file's hash or absence) passes; any other upstream fails or, when its package is
+    absent and nobody has reviewed that build, skips.
+    """
     tree = TREES[name]
     doc = _provenance().load(tree)
     if importlib.util.find_spec("vllm") is None:
         pytest.skip("vLLM not installed; the scheduled re-diff job runs this on an image that has it")
     upstream_dir = _upstream_dir(doc["upstream"]["package"])
+    reviewed = _provenance().reviewed_decision(
+        doc, _installed_vllm(), _provenance().observed_upstream(tree, upstream_dir)
+    )
+    if reviewed is not None:
+        tamper = _provenance().check_vendored_hashes(tree)
+        assert tamper.ok, tamper.summary()
+        return
     if upstream_dir is None:
-        pytest.skip(f"{doc['upstream']['package']} not importable in this vLLM build")
+        pytest.skip(
+            f"{doc['upstream']['package']} not importable in vLLM {_installed_vllm()}, and no "
+            "reviewed_upstreams entry records that build; this SKIP is not a pass"
+        )
 
     rep = _provenance().check_against_upstream(tree, upstream_dir)
     if rep.ok:

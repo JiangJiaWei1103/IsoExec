@@ -18,14 +18,6 @@ _OPS_DIR = pathlib.Path(__file__).resolve().parents[2] / "ops"
 
 # Exact equivalence claims whose tests live outside the owning family’s tests directory.
 UNTESTED_CLAIMS: dict[tuple[str, str, str], str] = {
-    ("collectives", "collectives.row_parallel", "pik_tree"): (
-        "named by nn/tests/test_accelerator_resolution_cpu.py, nn/tests/test_slots_cpu.py, "
-        "checks/tests/test_fleet_resolution_cpu.py and runtimes/tests/test_shard_names_cpu.py"
-    ),
-    ("collectives", "collectives.row_parallel", "pik_tree_rs"): (
-        "named by nn/tests/test_accelerator_resolution_cpu.py, nn/tests/test_moe_seams_cpu.py and "
-        "checks/tests/test_fleet_resolution_cpu.py"
-    ),
     ("moe", "moe.combine", "pik_leaf_tree"): (
         "named by nn/tests/test_accelerator_resolution_cpu.py, runtimes/tests/"
         "test_ep_combine_class_cpu.py and checks/tests/test_engagement_cpu.py"

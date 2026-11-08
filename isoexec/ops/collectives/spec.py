@@ -31,7 +31,12 @@ SP_GATHER_BACKWARD = "own_chunk_no_reduction"
 # Gather forward and scatter backward share _gather_dim0 and one recipe version.
 SP_SEAM_VERSION = 1
 
-_SM90 = frozenset({"sm90"})
+#: Architectures with battery evidence. sm100: tests/collectives_multirank_battery_gpu.py at TP2 and TP4
+#: (every impl below, both directions, NCCL transport: sm100 does not admit P2P, see
+#: pik_tp_invariant.NCCL_ONLY_ARCHS) and tests/pik_blackwell_config_invariance_gpu.py
+#: (the leaf GEMM's autotune space). The tree and the byte movement are arch-independent, but the
+#: row-parallel leaf GEMMs are not, so bits are equal within one arch, not across archs.
+_ARCHS = frozenset({"sm90", "sm100"})
 #: The leaf-tree plan row-parallel implementations take from their caller. `leaves` is config
 #: (ISOEXEC_PIK_LEAVES on the bridge path, `Placement.leaves` on the unified one); `leaf_dtype` is
 #: the wire dtype.
@@ -43,7 +48,7 @@ IMPLS: tuple[ImplSpec, ...] = (
         op="collectives.row_parallel",
         impl_id="pik_tree",
         version=1,
-        supported_archs=_SM90,
+        supported_archs=_ARCHS,
         inputs=dict(_TREE_INPUTS),
         twin_class="collectives.row_parallel.pik_tree",
     ),
@@ -51,7 +56,7 @@ IMPLS: tuple[ImplSpec, ...] = (
         op="collectives.row_parallel",
         impl_id="pik_tree_rs",
         version=1,
-        supported_archs=_SM90,
+        supported_archs=_ARCHS,
         inputs=dict(_TREE_INPUTS),
         twin_class="collectives.row_parallel.pik_tree",
     ),
@@ -60,7 +65,7 @@ IMPLS: tuple[ImplSpec, ...] = (
         op="collectives.tp_copy",
         impl_id="identity_fwd_tree_sum_bwd",
         version=1,
-        supported_archs=_SM90,
+        supported_archs=_ARCHS,
         # The backward's fixed reduction tree (``collectives.tree_all_reduce``) is the impl, not an
         # input: this impl id IS "identity forward, tree sum backward".
         inputs={"tp": ANY, **_TREE_INPUTS},
@@ -70,32 +75,32 @@ IMPLS: tuple[ImplSpec, ...] = (
         op="collectives.tp_copy",
         impl_id="seq_all_gather_fwd_tree_rs_bwd",
         version=1,
-        supported_archs=_SM90,
+        supported_archs=_ARCHS,
         inputs={"tp": ANY, **_TREE_INPUTS},
     ),
     ImplSpec(
         op="collectives.all_gather",
         impl_id="nccl_bytes_tree_rs_bwd",
         version=1,
-        supported_archs=_SM90,
+        supported_archs=_ARCHS,
         # NCCL carries bytes here and performs no arithmetic, so the channel count cannot move a bit
         # in the forward; the role, the concatenation order and the backward are all this impl's.
         inputs={"tp": ANY},
     ),
     # Sequence gather/scatter declare only TP degree: neither direction uses a leaf tree.
-    # Each op has one implementation; SM90 is the architecture covered by the P2P transport battery.
+    # Each op has one implementation.
     ImplSpec(
         op="collectives.sp_gather",
         impl_id="seq_all_gather_replicated_fwd_slice_bwd",
         version=SP_SEAM_VERSION,
-        supported_archs=_SM90,
+        supported_archs=_ARCHS,
         inputs={"tp": ANY},
     ),
     ImplSpec(
         op="collectives.sp_scatter",
         impl_id="seq_scatter_fwd_all_gather_bwd",
         version=SP_SEAM_VERSION,
-        supported_archs=_SM90,
+        supported_archs=_ARCHS,
         inputs={"tp": ANY},
     ),
     # Trainer context-parallel movement for the qualified two-rank layout.
@@ -103,7 +108,7 @@ IMPLS: tuple[ImplSpec, ...] = (
         op="collectives.cp_gather",
         impl_id="all_gather_unzigzag_fwd_sum_rs_bwd",
         version=1,
-        supported_archs=_SM90,
+        supported_archs=_ARCHS,
         # Only the degree is the caller's; the layout and its two-contributor backward are the impl.
         inputs={"cp": OneOf(2)},
     ),

@@ -12,10 +12,10 @@ from isoexec.ops.table import OpTable  # noqa: E402
 from isoexec.schema import make_sequence_context  # noqa: E402
 
 from isoexec.nn.tests import _moe_fixtures as F  # noqa: E402
-from isoexec.ops.moe.moe_sm90 import (  # noqa: E402
+from isoexec.ops.moe.shared import (  # noqa: E402
     packed_experts as P,
 )
-from isoexec.ops.moe.moe_sm90 import (  # noqa: E402
+from isoexec.ops.moe.shared import (  # noqa: E402
     param_storage as PS,
 )
 

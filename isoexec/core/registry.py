@@ -14,6 +14,11 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/attention/gqa_sm90/tests/test_seam_gpu.py",
         "isoexec/ops/attention/gqa_sm90/tests/test_ops_gpu.py",
     ),
+    "attention.gqa_sm100_segtree_v2": (
+        "isoexec/ops/attention/gqa_sm100/tests/test_seam_gpu.py",
+        "isoexec/ops/attention/gqa_sm100/tests/test_relations_gpu.py",
+        "isoexec/ops/attention/gqa_sm100/tests/test_ops_gpu.py",
+    ),
     "gdn.cpr": (
         "isoexec/ops/gdn/gdn_cpr_sm100/tests/test_identity_gpu.py",
         "isoexec/ops/gdn/gdn_cpr_sm100/tests/test_splits_and_slots_gpu.py",
@@ -37,6 +42,7 @@ TWIN_PROOFS: Dict[str, tuple] = {
     ),
     "moe.combine.korder_fp32": (
         "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
+        "isoexec/ops/moe/moe_sm100/tests/test_ep_korder_gpu.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_ep.py",
         "isoexec/ops/moe/moe_sm90/tests/test_combine_fold_cpu.py",
         "isoexec/ops/moe/moe_sm90/tests/test_owner_combine_unified_cpu.py",

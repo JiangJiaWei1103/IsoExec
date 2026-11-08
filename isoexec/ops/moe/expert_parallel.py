@@ -76,6 +76,31 @@ class _EPAllToAll(torch.autograd.Function):
         return back, None, None, None
 
 
+class _RouteRows(torch.autograd.Function):
+    """Each dispatched route's token row; the adjoint folds a token's k route gradients in fp32
+    over its router slots in ascending order and rounds once.
+
+    ``index_select``'s own adjoint scatter-adds the k copies of a token with float atomics in the
+    operand dtype, so a token's dx would depend on atomic arrival order whenever torch's
+    deterministic mode is off (the trainer's default). This is the EP sibling of
+    ``moe_sm100.integration._Gather``: the same slot order, the same single rounding.
+    """
+
+    @staticmethod
+    def forward(ctx, xs, tok, restore):  # type: ignore[override]
+        ctx.save_for_backward(restore)
+        ctx.dtype = xs.dtype
+        return xs.index_select(0, tok)
+
+    @staticmethod
+    def backward(ctx, g):  # type: ignore[override]
+        (restore,) = ctx.saved_tensors  # [tl, k]: route (t, j)'s row in the dispatch order
+        dx = g.index_select(0, restore[:, 0]).float()
+        for j in range(1, restore.size(1)):
+            dx = dx + g.index_select(0, restore[:, j]).float()
+        return dx.to(ctx.dtype), None, None
+
+
 def _a2a(x, out_splits, in_splits, group):
     """Non-differentiable sibling of :class:`_EPAllToAll` for the integer/index payloads."""
     import torch.distributed as dist
@@ -279,8 +304,11 @@ def expert_dispatch(
         # (arange(tl*k) // k)[order] == order // k, an exact integer identity: arange(N)[i] == i.
         # Three tl*k int64 buffers and three launches collapse to one.
         tok = torch.div(order, k, rounding_mode="floor")
+        # restore[t, j]: where route (t, j) sits in the dispatch order (``order`` is a permutation).
+        restore = torch.empty_like(order).index_copy_(
+            0, order, torch.arange(tl * k, device=dev, dtype=order.dtype)).view(tl, k)
         # (2) dispatch: rows, local expert ids and probs to the expert owners
-        r_rows = _EPAllToAll.apply(xs.index_select(0, tok), recv_c, send_c, ep_group)
+        r_rows = _EPAllToAll.apply(_RouteRows.apply(xs, tok, restore), recv_c, send_c, ep_group)
         r_exp = _a2a(torch.remainder(flat, e_local).index_select(0, order), recv_c, send_c, ep_group)
         r_prb = _EPAllToAll.apply(ps.reshape(-1, 1).index_select(0, order), recv_c, send_c, ep_group)
         # (3) compute -- the unchanged single-rank binding, as a k == 1 pseudo-batch

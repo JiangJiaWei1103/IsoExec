@@ -52,12 +52,10 @@ def _leaf_dtype() -> torch.dtype:
     raise ValueError(f"ISOEXEC_PIK_LEAF_DTYPE must be bf16 or fp32, got {s!r}")
 
 
-def _disable_pik_p2p() -> None:
+def _disable_pik_p2p(reason: str) -> None:
     """Force pik's tree all-reduce onto NCCL, disabling the P2P symmetric-memory path.
 
-    SkyRL Ray trainer ranks expose different physical GPUs through the same rank-local ``cuda:0``
-    ordinal, which ``symm_mem.rendezvous`` rejects as overlapping devices. Bitwise neutral: NCCL
-    moves bytes, pik still owns the tree.
+    Bitwise neutral: NCCL moves bytes, pik still owns the tree. ``reason`` is the one logged line's why.
     """
     import pik.allreduce as _ar  # type: ignore
     import pik.linear as _lin  # type: ignore
@@ -72,19 +70,46 @@ def _disable_pik_p2p() -> None:
     except Exception:
         pass
     print(
-        "[ISOEXEC-PIK] disabled pik P2P symmetric-memory all-reduce -> NCCL transport "
-        "(SkyRL Ray trainer ranks expose rank-local cuda:0; pik still owns the tree arithmetic)",
+        f"[ISOEXEC-PIK] disabled pik P2P symmetric-memory all-reduce -> NCCL transport ({reason}; "
+        "pik still owns the tree arithmetic)",
         flush=True,
     )
+
+
+#: Architectures whose pik tree all-reduce is NCCL-only, with the reason. ``ISOEXEC_PIK_P2P`` selects
+#: the transport only on the others. sm100: the P2P all-reduce hangs at TP4 on B200, while NCCL is
+#: bitwise-equal (either transport moves bytes only).
+NCCL_ONLY_ARCHS: dict[str, str] = {
+    "sm100": "arch policy: sm100 runs pik's tree all-reduce on NCCL only; the symmetric-memory P2P "
+    "transport is not admitted on this architecture",
+}
+
+
+def p2p_arch_refusal(arch: str | None = None) -> str | None:
+    """Why ``arch`` (default: the live device's) may not use pik's P2P transport, or None if it may."""
+    if arch is None:
+        from isoexec.ops._dispatch import current_arch
+
+        arch = current_arch()
+    return NCCL_ONLY_ARCHS.get(arch)
 
 
 def engine_p2p_wanted() -> bool:
     """The ENGINE keeps pik's symmetric-memory P2P transport unless ``ISOEXEC_PIK_P2P=0``.
 
-    Same predicate ``apply_pik_tp_invariant`` applies for ``side == "ENGINE"``. The engine TP group is
-    one rank per GPU, so the colocation overlap that forces NCCL on the trainer does not apply.
+    On an NCCL-only architecture (``NCCL_ONLY_ARCHS``) the answer is always False, and an explicit
+    ``ISOEXEC_PIK_P2P=1`` there is refused rather than ignored. The engine TP group is one rank per GPU,
+    so the colocation overlap that forces NCCL on the trainer does not apply.
     """
-    return os.environ.get("ISOEXEC_PIK_P2P", "1") == "1"
+    refusal = p2p_arch_refusal()
+    if refusal is None:
+        return os.environ.get("ISOEXEC_PIK_P2P", "1") == "1"
+    if os.environ.get("ISOEXEC_PIK_P2P") == "1":
+        raise RuntimeError(
+            f"ISOEXEC_PIK_P2P=1 requests pik's symmetric-memory P2P transport, but {refusal}. "
+            "Unset ISOEXEC_PIK_P2P (or set it to 0)."
+        )
+    return False
 
 
 def select_engine_transport(side: str = "ENGINE") -> str:
@@ -93,10 +118,7 @@ def select_engine_transport(side: str = "ENGINE") -> str:
     ensure_pik()
     import pik.allreduce as _ar  # type: ignore
 
-    if not engine_p2p_wanted():
-        _disable_pik_p2p()
-        chosen = "nccl"
-    else:
+    if engine_p2p_wanted():
         print(
             f"[ISOEXEC-{side}] pik P2P symmetric-memory all-reduce KEPT (engine TP group is 1 rank/GPU; "
             "ISOEXEC_PIK_P2P=0 forces NCCL). This states an INTENTION -- wait for the "
@@ -104,6 +126,9 @@ def select_engine_transport(side: str = "ENGINE") -> str:
             flush=True,
         )
         chosen = "p2p"
+    else:
+        _disable_pik_p2p(p2p_arch_refusal() or "ISOEXEC_PIK_P2P=0")
+        chosen = "nccl"
 
     def _on_transport(state: str, impl_fn) -> None:
         counts = _ar.transport_counts()
@@ -124,7 +149,9 @@ def select_trainer_transport(side: str = "TRAINER") -> str:
     """Use NCCL for pik's tree on trainer processes where Ray remaps each rank's GPU to ``cuda:0``."""
     ensure_pik()
     if not getattr(select_trainer_transport, "_selected", False):
-        _disable_pik_p2p()
+        # SkyRL Ray trainer ranks expose different physical GPUs through the same rank-local ``cuda:0``
+        # ordinal, which ``symm_mem.rendezvous`` rejects as overlapping devices.
+        _disable_pik_p2p("SkyRL Ray trainer ranks expose rank-local cuda:0")
         _install_transport_hook(side)
         select_trainer_transport._selected = True  # type: ignore[attr-defined]
     return "nccl"

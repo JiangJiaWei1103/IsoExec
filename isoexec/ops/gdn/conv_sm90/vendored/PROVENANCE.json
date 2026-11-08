@@ -3,7 +3,8 @@
     "Pinned upstream artifact and reproducible local transformations for this vendored kernel tree.",
     "The vendored source must equal header_template plus upstream source with rewrite_rules applied in order.",
     "upstream_sha256 detects upstream changes; vendored_sha256 detects local changes.",
-    "Owner: upstream.owner. Scheduled verification: .github/workflows/isoexec_vendor_rediff.yaml."
+    "Owner: upstream.owner. Scheduled verification: .github/workflows/isoexec_vendor_rediff.yaml.",
+    "`reviewed_upstreams` records later upstream builds that were reviewed against this copy and declined (decision \"stay\"): each names the build and the sha256 its files had there (null: absent), so the re-diff accepts exactly that build and still fails on any other."
   ],
   "upstream": {
     "distribution": "vllm",
@@ -34,6 +35,18 @@
       "upstream_module": "vllm.model_executor.layers.mamba.ops.causal_conv1d",
       "upstream_sha256": "5f3d16d730fd6dc427cf6981a3de58b1e1e625e624ae8fa0fe77891f58b8bd5c",
       "vendored_sha256": "65946267ca156289a2da0e177fe00c3749b711e32dc904f03e899064db6eefa4"
+    }
+  ],
+  "reviewed_upstreams": [
+    {
+      "distribution": "vllm",
+      "version": "0.30.0",
+      "files": {
+        "causal_conv1d.py": "044d005cfe59fd0818ed421274e04f3e8dd679b8cdb64fca9f4422f2643484b2"
+      },
+      "decision": "stay",
+      "reviewed_on": "2026-11-07",
+      "reason": "the build environments/default.toml's SkyRL lock installs. Upstream adds programmatic dependent launch (gdc_wait / gdc_launch_dependents behind a launch_pdl constexpr), makes num_cache_lines a runtime argument, adds an optional `out` to causal_conv1d_update, and dispatches to a CPU implementation through `vllm.platforms.current_platform`. None of it changes a token's accumulation; taking it would add a runtime import this tree may not have and re-open the bitwise gate."
     }
   ]
 }

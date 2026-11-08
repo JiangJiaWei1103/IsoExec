@@ -251,17 +251,22 @@ def engine_shared_glu_epilogue(eager_epilogue):
 # The engine's ``moe.shared_expert``: the eager region, able to hand its fc2 tree to the combine.
 
 
-def engine_shared_expert_owner(eager_fn):
+def engine_shared_expert_owner(eager_fn, *, mm=None, gate_mm=None):
     """Run the eager shared expert with an admitted one-launch GLU epilogue.
     A partial_only row_parallel seam stages fc2 leaves and returns SharedExpertPartial with its finish callback;
-    ordinary seams finish eagerly. Forward tp_copy unchanged so gradient-bearing callers retain its adjoint."""
+    ordinary seams finish eagerly. Forward tp_copy unchanged so gradient-bearing callers retain its adjoint.
+    ``mm`` / ``gate_mm`` are the fc1 and gate GEMMs ``eager_fn`` uses, for the staged path; None is the
+    trainer's ``mm``."""
     import inspect
 
     from isoexec.ops.collectives.trainer import _identity, row_parallel_trainer
+    from isoexec.ops.mm.trainer import mm_trainer
     from isoexec.ops.moe.carriers import SharedExpertPartial
     from isoexec.ops.moe.eager import shared_expert_gate_score, shared_expert_glu, shared_glu_epilogue
 
     glu = engine_shared_glu_epilogue(shared_glu_epilogue)
+    fc1_mm = mm_trainer if mm is None else mm
+    score_mm = mm_trainer if gate_mm is None else gate_mm
     try:
         eager_takes_glu = "glu_epilogue" in inspect.signature(eager_fn).parameters
     except (TypeError, ValueError):  # pragma: no cover - a callable with no introspectable signature
@@ -275,7 +280,7 @@ def engine_shared_expert_owner(eager_fn):
             return eager_fn(x, gate, up, down, expert_gate, **kw)
         from isoexec.ops.moe.moe_sm90.moe_pik_combine_owner import stage_shared_partial
 
-        h = shared_expert_glu(tp_copy(x), gate, up, epilogue=glu)
+        h = shared_expert_glu(tp_copy(x), gate, up, epilogue=glu, mm=fc1_mm)
         T, H = int(h.shape[0]), int(down.shape[0])
         # ``out=`` is the combine's own symmetric staging when it grants one, and ``None`` -- the
         # allocating path -- whenever it cannot prove the bytes are the ones it would have copied.
@@ -283,7 +288,7 @@ def engine_shared_expert_owner(eager_fn):
         part = row_parallel(h, down, out=dst)
         # The gate GEMM contracts the FULL hidden width on every rank and reads the raw stream, the
         # same line ``shared_expert_megatron`` draws: its input gradient is already complete.
-        g = shared_expert_gate_score(x, expert_gate) if expert_gate is not None else None
+        g = shared_expert_gate_score(x, expert_gate, mm=score_mm) if expert_gate is not None else None
         return SharedExpertPartial(partial=part, gate=g, finish=row_parallel.finish)
 
     shared.__name__ = shared.__qualname__ = "engine_shared_expert_owner"

@@ -24,13 +24,18 @@ OURS = spec.IMPLS
 TWIN_CLAIMS = {
     "sm100_tcgen05_v1": spec.SEGMENT_TREE_GLU,
     "sm100_tcgen05_unfused_act_v1": spec.SEGMENT_TREE_GLU,
+    # Two on-arch members of one native fold, proven EP-invariant by EP_BATTERY.
+    "sm100_gather_korder_v1": spec.KORDER,
+    "sm100_after_fc2_combine_v1": spec.KORDER,
 }
 
-#: The two classes whose other member is SM90's, recorded in TWIN_PROOFS instead of on the record.
-#: The ids that compute them, named so the cross-arch claim has colocated evidence too.
+#: The EP 1/2/4 battery for ``KORDER`` on SM100 (NCCL, the 35B layer).
+EP_BATTERY = "isoexec/ops/moe/moe_sm100/tests/test_ep_korder_gpu.py"
+
+#: The class whose other member is SM90's, recorded in TWIN_PROOFS instead of on the record.
+#: The id that computes it, named so the cross-arch claim has colocated evidence too.
 CROSS_ARCH_CLAIMS = {
     "sm100_fused_topk_v1": spec.SORTED_TOPK,
-    "sm100_gather_korder_v1": spec.KORDER,
 }
 
 
@@ -39,7 +44,8 @@ def test_package_declares_sm100_only():
     assert OURS, "a row is a place to put a proof; this package now has one"
     for impl in OURS:
         assert impl.supported_archs == frozenset({"sm100"}), impl.impl_id
-        assert impl.version == 1, impl.impl_id
+        # The id IS the recipe, and it says which version of it.
+        assert impl.version == int(impl.impl_id.rsplit("_v", 1)[1]), impl.impl_id
         assert impl.impl_id.startswith("sm100_"), impl.impl_id
 
 
@@ -91,6 +97,23 @@ def test_each_twin_claim_is_named_here_and_carries_this_battery():
     )
     for impl_id, cls in TWIN_CLAIMS.items():
         assert BATTERY in TWIN_PROOFS[cls], f"{impl_id} claims {cls} whose proofs omit this battery"
+
+
+def test_ep_admits_against_the_two_sm100_korder_members():
+    """``runtimes/parallel.combine_twin_members`` reads the class off the records; on a B200 the
+    moe registry holds only this package, so both members must be ours and the EP battery must
+    be named for the class."""
+    from isoexec.runtimes.parallel import COMBINE_TWIN_CLASS
+
+    assert COMBINE_TWIN_CLASS == spec.KORDER
+    members = {i.impl_id for i in OURS if i.op == "moe.combine" and i.twin_class == spec.KORDER}
+    assert members == {"sm100_gather_korder_v1", "sm100_after_fc2_combine_v1"}
+    assert {i.impl_id for i in OURS if i.op == "moe.combine"} == members
+    assert EP_BATTERY in runnable_batteries(spec.KORDER)
+    assert os.path.isfile(os.path.join(_REPO_ROOT, EP_BATTERY))
+    with open(os.path.join(_REPO_ROOT, EP_BATTERY)) as fh:
+        body = fh.read()
+    assert all(i in body for i in members), "the EP battery must name both members it proves"
 
 
 def test_the_two_expert_mlp_members_are_the_fused_and_unfused_epilogue():
@@ -149,7 +172,7 @@ def test_after_fc2_has_distinct_recipe_and_trainable_router_bindings(monkeypatch
     monkeypatch.setattr(_dispatch, "ARCH", "sm100")
     records = {impl.impl_id: impl for impl in spec.IMPLS}
     assert not records["sm100_tcgen05_after_fc2_v1"].twin_class
-    assert resolve("moe.route_score", site="router", routing="softmax").fn.__name__ == "route_score_fp32"
+    assert resolve("moe.route_score", site="router", routing="softmax").fn.__name__ == "route_score_fp32_vendored"
     assert resolve("moe.route_mechanics", site="router", routing="softmax").fn.__name__ == "route_mechanics_softmax"
     for op in ("moe.expert_mlp", "moe.combine", "moe.shared_expert"):
         binding = resolve(op, site="moe", side="trainer", weight_after_fc2=True)

@@ -2,17 +2,26 @@
 # (https://github.com/pytorch/torchtitan), modified for IsoExec:
 # Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
 # Used under the BSD 3-Clause License reproduced in NOTICE.
-"""vLLM CUSTOM attention backend: vLLM's FlashAttention cache layout and metadata, gqa_sm90's paged kernel.
+"""vLLM CUSTOM attention backend: vLLM's FlashAttention cache layout and metadata, the arch-selected GQA
+package's paged kernel.
 
 The native model calls the kernel through ``runtimes/vllm/bindings.PagedAttentionBinding``; this
 backend supplies the KV cache layout, the cache-update op and the metadata builder, and its own
-``forward`` runs the same gqa_sm90 paged core (FA3, ``num_splits=1``) for any caller of vLLM's
-``Attention.forward``.
+``forward`` runs the same paged core (gqa_sm90: FA3, ``num_splits=1``; gqa_sm100: the segment-tree
+forward) for any caller of vLLM's ``Attention.forward``.
+
+A package whose kernel constrains the paged cache says so in its integration module:
+``PAGE_MULTIPLE`` (the kernel block size must be a multiple of it) and ``KV_CACHE_LAYOUTS`` (the
+vLLM layouts whose per-layer K/V views it reads in place). Without them the backend keeps
+FlashAttention's declarations. They are read for the host's arch without creating a CUDA context,
+because vLLM asks for them while it is still configuring the engine.
 """
+
+import importlib
 
 import torch
 from vllm.model_executor.layers.attention.attention import get_attention_context
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType, MultipleOf
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
@@ -20,8 +29,22 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from isoexec.ops.attention.paged_kv import split_paged_kv_cache
+
+
+def paged_cache_contract():
+    """The arch-selected GQA package's integration module on this host, or ``None`` without one."""
+    from isoexec.core.arch import ARCH
+    from isoexec.ops._dispatch import FAMILIES
+
+    package = FAMILIES["gqa"].archs.get(ARCH)
+    return None if package is None else importlib.import_module(f"isoexec.ops.{package}.integration")
+
+
+def _page_multiple():
+    return getattr(paged_cache_contract(), "PAGE_MULTIPLE", None)
 
 
 class PyTorchVarlenAttentionMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -45,6 +68,23 @@ class PyTorchVarlenAttentionBackend(FlashAttentionBackend):
     @staticmethod
     def get_builder_cls():
         return PyTorchVarlenAttentionMetadataBuilder
+
+    @classmethod
+    def get_supported_kernel_block_sizes(cls):
+        multiple = _page_multiple()
+        return super().get_supported_kernel_block_sizes() if multiple is None else [MultipleOf(multiple)]
+
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        multiple = _page_multiple()
+        if multiple is None:
+            return super().get_preferred_block_size(default_block_size)
+        return -(-max(default_block_size, multiple) // multiple) * multiple
+
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        names = getattr(paged_cache_contract(), "KV_CACHE_LAYOUTS", None)
+        return super().supported_kv_cache_layouts() if names is None else tuple(KVCacheLayout[n] for n in names)
 
 
 class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
@@ -82,7 +122,7 @@ class PyTorchVarlenAttentionImpl(FlashAttentionImpl):
         if not attn_metadata.causal:
             raise RuntimeError("Non-causal attention not supported yet.")
         if self.sliding_window != (-1, -1):
-            raise RuntimeError("sliding-window attention is outside gqa_sm90's (-1, 0) causal pin")
+            raise RuntimeError("sliding-window attention is outside the GQA core's (-1, 0) causal pin")
 
         key_cache, value_cache = split_paged_kv_cache(kv_cache, num_kv_heads=self.num_kv_heads,
                                                       head_size=self.head_size)

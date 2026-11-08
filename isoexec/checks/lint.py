@@ -74,7 +74,7 @@ LAYER_EDGE_REASONS: dict[tuple[str, str], str] = {
     ("ops", "nn"): (
         "nn/ is the component tier and sits ABOVE ops/: a component reaches for a kernel, never the\n"
         "    reverse. An op package that needs something from a component takes it duck-typed, the way\n"
-        "    ops/mm/packed_proj.py and ops/moe/moe_sm90/packed_experts.py name a hook and nothing else."
+        "    ops/mm/packed_proj.py and ops/moe/shared/packed_experts.py name a hook and nothing else."
     ),
     ("nn", "runtimes"): (
         "nn/ is the component tier and runtimes/ is the host tier: a component cannot reach a host, or\n"

@@ -129,6 +129,11 @@ BATTERIES: tuple[Battery, ...] = (
         "isoexec/ops/collectives/tests/pik_narrow_leaf_battery_gpu.py",
         "the fixed-tree reduction holds at narrow leaf counts, including the shared expert's fc2.",
     ),
+    Battery(
+        "isoexec/ops/collectives/tests/pik_blackwell_config_invariance_gpu.py",
+        "every Blackwell autotune config of pik's leaf-partial kernel is bitwise-equal to the cuBLASLt "
+        "leaf at the shipped models' leaf widths (skips past the arch self-check off sm100).",
+    ),
 )
 
 NOT_RUN_HERE: dict[str, str] = {
@@ -142,8 +147,11 @@ NOT_RUN_HERE: dict[str, str] = {
         "multi-GPU NCCL/P2P wire test; needs a reserved multi-device allocation"
     ),
     "isoexec/ops/collectives/tests/seq_p2p_gather_gpu.py": (
-        "8-rank torchrun, and its body runs at import -- it asserts world_size == 8 before any "
-        "function is called, so it can never be collected, only launched"
+        "torchrun on an even number (>= 4) of ranks, and its body runs at import -- it asserts the "
+        "world size before any function is called, so it can never be collected, only launched"
+    ),
+    "isoexec/ops/collectives/tests/collectives_multirank_battery_gpu.py": (
+        "spawns --tp NCCL ranks itself and needs that many visible GPUs; one pytest worker owns one"
     ),
     "isoexec/ops/collectives/tests/pik_workspace_lifetime_gpu.py": (
         "requires --out for its workspace ownership, stream-lifetime and graph-replay receipt"

@@ -21,8 +21,8 @@ def test_impl_ids_follow_the_sm90_spelling_under_the_new_arch():
 
     assert spec.RECIPE_VERSION == sm90_spec.RECIPE_VERSION == 1
     assert spec.ROPE_IMPL == sm90_spec.ROPE_IMPL.replace("sm90", "sm100")
-    # Main's SM90 v2 has a deterministic weight-gradient reduction; this forward-only
-    # SM100 provider retains its separately named v1 recipe.
+    # The SM100 forward is SM90's v1 forward recipe; its backward is SM100's own fixed-order
+    # recipe (no float atomics), so the id stays separately named rather than aliasing SM90 v2.
     assert spec.QK_IMPL == "sm100_qk_norm_rope_v1"
     assert sm90_spec.QK_IMPL == "sm90_qk_norm_rope_v2"
     # Never rename an sm90 impl id: the two are different recipes-under-arch, not aliases.

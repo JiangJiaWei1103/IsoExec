@@ -98,3 +98,29 @@ def test_the_backend_is_registered_under_the_custom_slot():
     """``register_backend(AttentionBackendEnum.CUSTOM)`` ran at import; the enum lookup is unconditional."""
     assert AttentionBackendEnum.CUSTOM.get_class() is PyTorchVarlenAttentionBackend
     assert PyTorchVarlenAttentionBackend.get_name() == "CUSTOM"
+
+
+def test_the_paged_cache_contract_follows_the_arch_selected_package(monkeypatch):
+    """SM100's kernel reads whole 128-key tiles out of token-major pages; SM90 keeps FA's declarations.
+
+    Read off the host's arch tag (``core.arch.ARCH``, which needs no CUDA context), because vLLM
+    asks while it configures the engine, before any worker exists.
+    """
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from isoexec.core import arch
+
+    backend = PyTorchVarlenAttentionBackend
+    monkeypatch.setattr(arch, "ARCH", "sm100")
+    (sizes,) = backend.get_supported_kernel_block_sizes()
+    assert isinstance(sizes, MultipleOf) and sizes.base == 128
+    assert backend.get_preferred_block_size(16) == 128 and backend.get_preferred_block_size(544) == 640
+    assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC,)
+
+    monkeypatch.setattr(arch, "ARCH", "sm90")
+    ours = [getattr(s, "base", s) for s in backend.get_supported_kernel_block_sizes()]
+    wheel = [getattr(s, "base", s) for s in FlashAttentionBackend.get_supported_kernel_block_sizes()]
+    assert ours == wheel
+    assert backend.get_preferred_block_size(16) == FlashAttentionBackend.get_preferred_block_size(16)
+    assert backend.supported_kv_cache_layouts() == FlashAttentionBackend.supported_kv_cache_layouts()

@@ -1503,8 +1503,9 @@ def _unified_owner_push_kernel(world: int, k: int, routed_bf16: bool, shared: bo
 
 def _engine_p2p(group) -> bool:
     """The transport decision the ENGINE made (``select_engine_transport`` monkeypatches
-    ``pik.allreduce.p2p_available`` to False under ISOEXEC_PIK_P2P=0), not this module's own
-    ``_p2p_ok``: with pik on NCCL the owner exchange stays off and the composition is the reference."""
+    ``pik.allreduce.p2p_available`` to False under ISOEXEC_PIK_P2P=0 and on an NCCL-only arch such as
+    sm100), not this module's own ``_p2p_ok``: with pik on NCCL the owner exchange stays off and the
+    composition is the reference."""
     _ensure_canonical_pik()
     from pik.allreduce import p2p_available  # type: ignore
 
@@ -1731,7 +1732,8 @@ def _engine_eligible(routed, shared, group, T: int, k: int) -> tuple[bool, str]:
             "reduced shared output to a bf16-rounded routed sum would be a second round)"
         )
     if not _engine_p2p(group):
-        return False, "pik is not on the symmetric-memory P2P transport (ISOEXEC_PIK_P2P=0 or no symm-mem)"
+        return False, ("pik is not on the symmetric-memory P2P transport "
+                       "(ISOEXEC_PIK_P2P=0, an NCCL-only arch, or no symm-mem)")
     world = dist.get_world_size(group)
     if world < 2 or (world & (world - 1)):
         return False, f"world={world} is not a power of two >= 2"

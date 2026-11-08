@@ -1,7 +1,7 @@
 """Free expert-weight packing for the unified model's ``common/moe/layer.py``.
 
-It lives HERE, beside the kernels that consume the buffers it builds, because it is not model math:
-it decides how a layer's expert parameters are LAID OUT in memory and it shares its epoch / verify /
+It lives in ``ops/moe/shared`` because it is not model math and no kernel package owns it: every
+expert package consumes the same ``[E, 2I, H]`` / ``[E, H, I]`` layout. It decides how a layer's expert parameters are LAID OUT in memory and it shares its epoch / verify /
 refresh machinery with packed projections through ``param_storage``. ``common/`` may not import ``ops/`` (lint L2), so the
 dependency is inverted: :func:`attach` installs a closure on each ``MoE`` module's ``expert_views``
 hook, and a layer with no hook installed stacks -- correct, just slower.
@@ -35,7 +35,7 @@ three places, none of which is a cache:
     layer stays on ``torch.stack`` forever.  We never steal storage another owner handed out.
   * Once packed, every mutation that could break the aliasing is observable: Parameter OBJECT
     replacement (``WatchedParamDict``) and ``param.data = ...`` / ``set_`` / ``resize_`` /
-    ``detach_`` (``DataWatch``) both bump ``ops/moe/moe_sm90/param_storage.py``'s single ``EPOCH``.  :func:`packed_expert_weights`
+    ``detach_`` (``DataWatch``) both bump ``ops/moe/shared/param_storage.py``'s single ``EPOCH``.  :func:`packed_expert_weights`
     verifies before every read -- O(1) while the epoch is unchanged, a full O(E) scan after any
     recorded mutation -- and returns ``None`` (-> exact ``torch.stack`` fallback) the moment the
     alias cannot be trusted.  A stale read is not reachable: the fallback reads the parameters.

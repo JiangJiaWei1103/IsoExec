@@ -70,7 +70,7 @@ def register() -> None:
     # Note (Alexander): NVLS off. It costs 1 GiB per engine NCCL communicator, mostly outside the budget,
     # and buys nothing here: engine NCCL only all-gathers bytes (pik owns the reductions).
     os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
-    # Aliased expert-weight buffers (ops/moe/moe_sm90/packed_experts.py)
+    # Aliased expert-weight buffers (ops/moe/shared/packed_experts.py)
     # must come from vLLM's sleepable CuMem pool: a plain torch.empty lands outside it, so level-1
     # sleep cannot offload the expert weights and they stay resident through the whole training
     # window. That policy needs `vllm.device_allocator.cumem`, which `ops/` may not import, so it

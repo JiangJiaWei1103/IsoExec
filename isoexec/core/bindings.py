@@ -27,6 +27,19 @@ def identity(x: Any) -> Any:
     return x
 
 
+# Shared by the collectives (ops/collectives/tp_bytes.py) and the components' seams (nn/_seams.py,
+# nn/embed.py). They live here, below both tiers, because ops/ may not import nn/.
+
+#: The impl id a seam records where the placement asks for no movement at all.
+NO_MOVEMENT = "none"
+
+#: The provider every collective binding records.
+COLLECTIVES_PROVIDER = "ops.collectives"
+
+#: What the vocab-parallel embedding wrapper does, named on the resolution so a peer comparison can see it.
+VOCAB_PARALLEL = "select_masked_then_tree_all_reduce"
+
+
 @dataclass(frozen=True)
 class BoundOp:
     """The callable a component executes and the numerical identity describing it.
@@ -60,3 +73,13 @@ class BoundOp:
     def ops(self) -> tuple[str, ...]:
         """Every logical operation executed by this binding, primary operation first."""
         return tuple(dict.fromkeys((self.op, *self.owns)))
+
+
+def no_movement(x: Any) -> Any:
+    """The callable of a seam that needs no communication."""
+    return x
+
+
+def no_movement_binding(op: str, **inputs: Any) -> BoundOp:
+    """The explicit binding a seam records where the placement asks for no movement (not nothing)."""
+    return BoundOp(op, NO_MOVEMENT, None, COLLECTIVES_PROVIDER, inputs, no_movement)

@@ -12,7 +12,8 @@
     "bitwise gate against a moved upstream is the only thing that would ever notice.",
     "`vendored_sha256` is the tamper check, and needs no runtime installed to run.",
     "",
-    "Owner: see `upstream.owner`. Trigger: .github/workflows/isoexec_vendor_rediff.yaml."
+    "Owner: see `upstream.owner`. Trigger: .github/workflows/isoexec_vendor_rediff.yaml.",
+    "`reviewed_upstreams` records later upstream builds that were reviewed against this copy and declined (decision \"stay\"): each names the build and the sha256 its files had there (null: absent), so the re-diff accepts exactly that build and still fails on any other."
   ],
   "upstream": {
     "distribution": "vllm",
@@ -123,6 +124,30 @@
       "upstream_module": "vllm.model_executor.layers.fla.ops.wy_fast",
       "upstream_sha256": "c9fc8259db0a8746dc04f1d799cb73333457118cf89a0bdce8dde8a80a28cd96",
       "vendored_sha256": "4263a3d45ba861227a3cff5afc14372010cd5f142a6b76ecb5ee6e912a9e0aef"
+    }
+  ],
+  "reviewed_upstreams": [
+    {
+      "distribution": "vllm",
+      "version": "0.30.0",
+      "files": {
+        "chunk.py": null,
+        "chunk_delta_h.py": null,
+        "chunk_o.py": null,
+        "chunk_scaled_dot_kkt.py": null,
+        "cumsum.py": null,
+        "fused_recurrent.py": null,
+        "fused_sigmoid_gating.py": null,
+        "index.py": null,
+        "l2norm.py": null,
+        "op.py": null,
+        "solve_tril.py": null,
+        "utils.py": null,
+        "wy_fast.py": null
+      },
+      "decision": "stay",
+      "reviewed_on": "2026-11-07",
+      "reason": "the build environments/default.toml's SkyRL lock installs. It no longer ships vllm.model_executor.layers.fla: the FLA kernels moved to vllm.third_party.flash_linear_attention.ops, so there is no upstream at the recorded module to re-diff. Re-vendoring from the relocated package is a new vendoring with its own bitwise gate, not a refresh of this one; this copy stays."
     }
   ]
 }

@@ -64,12 +64,13 @@ def _make_row_parallel(
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Build the existing projection and autograd callable for a resolved TP group."""
     def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        plan = get_plan()  # bootstraps the vendored package before its children are imported
         from pik.linear import row_parallel_linear  # type: ignore
 
         k_full = int(w.shape[1]) * tp
         with torch.no_grad():
             return row_parallel_linear(
-                x, w, None, plan=get_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
+                x, w, None, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
             )
 
     class _Fn(torch.autograd.Function):
@@ -150,12 +151,13 @@ def _make_row_parallel_rs(
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Build the existing scattered projection and autograd callable for a resolved TP group."""
     def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        plan = get_plan()
         from pik.linear import row_parallel_linear_rs  # type: ignore
 
         k_full = int(w.shape[1]) * tp
         with torch.no_grad():
             return row_parallel_linear_rs(
-                x, w, plan=get_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
+                x, w, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
             )
 
     class _Fn(torch.autograd.Function):
@@ -208,22 +210,23 @@ def make_row_parallel_partial(placement: Placement) -> Callable[..., torch.Tenso
         return torch.bfloat16 if (plan.bf16_leaves and plan.leaves_per_rank(tp) == 1) else torch.float32
 
     def finish(part: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        plan = _plan()
         from pik.allreduce import tree_all_reduce  # type: ignore
 
-        plan = _plan()
         full = tree_all_reduce(part, group=group)
         if plan.bf16_leaves:
             full = full.to(torch.bfloat16)
         return full.to(out_dtype)
 
     def partial(x: torch.Tensor, w: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
+        plan = _plan()
         from pik.gemm import ti_gemm  # type: ignore
 
         x = x.contiguous()
         lead, k_local = x.shape[:-1], x.shape[-1]
         k_full = int(w.shape[1]) * tp
         with torch.no_grad():
-            part = ti_gemm(x.reshape(-1, k_local), w, plan=_plan(), tp_size=tp, tp_rank=rank, k_full=k_full, out=out)
+            part = ti_gemm(x.reshape(-1, k_local), w, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, out=out)
         return part.reshape(*lead, -1)
 
     partial.__name__ = partial.__qualname__ = f"pik_row_parallel_partial_tp{tp}"
@@ -246,9 +249,9 @@ def make_tree_all_reduce(placement: Placement) -> Callable[..., torch.Tensor]:
         return plan_box[0]
 
     def tree_all_reduce(partial: torch.Tensor, out=None, root_dtype=None) -> torch.Tensor:
+        _plan()  # the same ReductionPlan row_parallel builds; resolving it bootstraps the vendored package
         from pik.allreduce import tree_all_reduce as _ar  # type: ignore
 
-        _plan()  # the same ReductionPlan row_parallel builds; kept resolved alongside the binding
         return _ar(partial, group=group, out=out, root_dtype=root_dtype)
 
     tree_all_reduce.__name__ = tree_all_reduce.__qualname__ = f"pik_tree_all_reduce_tp{placement.tp.size}"

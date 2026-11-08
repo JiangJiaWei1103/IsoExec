@@ -9,13 +9,18 @@ from functools import lru_cache
 from pathlib import Path
 
 #: Bumped when the policy changes what S any weight gets. It is part of the recipe identity.
-#: v3 (round 8, README section 4.32): :data:`MEASURED_SPLITS` -- three audited weights whose S limited
-#: decode parallelism get a larger, still per-weight and deployment-fixed, S. No v2 row moves.
-POLICY_VERSION = 3
+#: v4: S is a function of K (and the dtype) ALONE. v1-v3 read the weight's N as well, and N is the one
+#: dimension a deployment changes without changing the weight: a column-parallel shard holds N / tp of
+#: the same rows, and a packed projection (q | k | v | gate, gate | up) concatenates several weights
+#: along N. So the same output element was reduced over K in a different order at TP 1 and TP 4, or
+#: packed and unpacked -- different bits from the same logical weight. Under v4 every output element
+#: of every weight with the same K is the same program, whoever holds which columns. v3's per-(K, N)
+#: MEASURED splits are withdrawn with the N term: a (K, N) key cannot tell a logical weight from another
+#: weight's shard that happens to have the same width.
+POLICY_VERSION = 4
 
 #: Streaming multiprocessors of the deployment target (B200). A **deployment-fixed** axis: the
-#: policy may read it, and a live device that disagrees is refused rather than silently given a
-#: different numerical program.
+#: planner may read it, and a live device that disagrees is refused rather than served.
 TARGET_SM_COUNT = 148
 
 #: Segment boundaries are multiples of this many K elements. Every mainloop K block of every
@@ -24,38 +29,20 @@ TARGET_SM_COUNT = 148
 #: whichever configuration runs it. That is what makes the tile shape free.
 SEGMENT_ALIGN = 256
 
-#: A segment shorter than this cannot amortise its own pipeline fill, so the policy will not
-#: produce one however badly the shape needs parallelism.
-MIN_SEGMENT_K = 512
+#: The splits the published table may contain. v4 publishes one: S = 1, the whole K axis as one
+#: ascending tcgen05 chain per output element. That is what the v2 rule already gave every weight
+#: wide enough to fill the machine at decode, and the narrow weights it split lose nothing by it:
+#: production evaluates a split tree whole on chip, where the cluster count is the unsplit launch's,
+#: so S = 2 was neither a gain nor a loss at decode (``N=1152``: 0.625 / 0.623 us at ``M=1`` for
+#: S = 1 / 2) and at best free at prefill, where every doubling of S costs tensor-memory columns.
+#: The leaf still compiles 2, 4 and 8 segments and the combine kernel 8 subtree roots, and the battery
+#: gates every one of them: they are the EXECUTION splits an explicit caller (``plans_at_split``,
+#: pik-style leaf trees) asks for, not something this table hands a weight.
+LEGAL_SPLITS = (1,)
 
-#: The balanced tree is built by halving, so S is a power of two. It is capped at 4 by tensor
-#: memory, not by the tree: at prefill one CTA owns every segment, so S accumulators must fit in
-#: 512 tensor-memory columns at the prefill tile (256x128 pair, 128 columns each). S = 8 would
-#: force the 128x64 tile at prefill, which is MEASURED at about twice the prefill time of the
-#: 256x128 one on every wide row -- far more than any decode gain. The combine kernel is still
-#: compiled for 8 roots so the cap is a policy decision and not a kernel limit.
-LEGAL_SPLITS = (1, 2)
-
-#: Output columns one CTA pair owns in the decode tile shape. Used by the policy only to count
-#: how many output tiles a decode-shaped launch has, which is what the split has to make up for.
+#: Output columns one CTA pair owns in the decode tile shape. The planner counts a decode launch's
+#: output tiles with it, and :func:`supported` refuses a weight narrower than one.
 DECODE_TILE_N = 64
-
-#: Representative decode token count the policy prices partial traffic at. It is a POLICY
-#: CONSTANT, not the M of a call: the policy may not read the running M, and this number never
-#: reaches the kernel. It exists for the same reason cuBLASLt probes its algorithm at a fixed
-#: representative M -- so the choice is made once per weight and not per request.
-REPRESENTATIVE_DECODE_M = 32
-
-#: Fraction of prefill time one doubling of S costs when a CTA owns every segment on chip: it
-#: is one more tensor-memory accumulator per segment (so a narrower accumulator pipeline) and
-#: SPC times as many ``tcgen05.ld`` in the epilogue. MEASURED at the 256x128 prefill tile: S=2 is
-#: free to within the noise and S=4 costs 2.3 % on the widest row, so one doubling is ~1.2 %.
-#: A change here is a policy-version bump: it can change some weight's S.
-PREFILL_SPLIT_PENALTY_PER_DOUBLING = 0.012
-
-#: Relative weight of the two phases in the regret. Decode dominates a served deployment's GEMM
-#: count; prefill and training dominate its FLOPs. Equal weight is the declared compromise.
-PHASE_WEIGHTS = (0.5, 0.5)  # (decode, prefill)
 
 _TABLE_PATH = Path(__file__).resolve().parent / "segments.json"
 
@@ -68,74 +55,27 @@ def _dtype_name(dtype) -> str:
     raise ValueError(f"the sm100 mm recipe is bf16 only, not {dtype}")
 
 
-def legal_splits(K: int) -> tuple[int, ...]:
-    """The splits the segment-size rules admit for this K, smallest first."""
-    return tuple(
-        s
-        for s in LEGAL_SPLITS
-        if K % (s * SEGMENT_ALIGN) == 0 and K // s >= MIN_SEGMENT_K
-    )
-
-
 def decode_clusters(N: int) -> int:
     """Output tiles a decode-shaped launch has: one M cluster, ``ceil(N / 64)`` N tiles."""
     return (N + DECODE_TILE_N - 1) // DECODE_TILE_N
 
 
-def wave_efficiency(clusters: int, split: int) -> float:
-    """Fraction of the machine's cluster slots a launch of ``clusters * split`` work items busies."""
-    slots = TARGET_SM_COUNT // 2  # cluster slots: the tile shapes here are all CTA pairs
-    work = clusters * split
-    waves = (work + slots - 1) // slots
-    return work / float(slots * waves)
+def segment_count_by_policy(K: int, dtype_name: str = "bf16") -> int:
+    """S for a reduction of length ``K``, from the rule that generated ``segments.json``.
 
-
-def split_fits_one_wave(N: int, split: int) -> bool:
-    """Whether a decode-shaped launch of ``split`` segments still fits a single wave."""
-    return decode_clusters(N) * split <= TARGET_SM_COUNT // 2
-
-
-#: Policy v3 (README section 4.32): ``(K, N) -> S`` for weights whose decode launch is so narrow
-#: (one or two 128x64 output tiles, or eight) that the whole-tree S of the v2 rule leaves the machine
-#: idle, so the K split IS the parallelism. MEASURED per weight (cold, every compiled plan at S in
-#: {1, 2, 4, 8, 16}, cuBLAS in the same process, M in {4, 16, 23, 54, 88, 1024}): the S that minimises
-#: the equal-weight (``PHASE_WEIGHTS``) mean of decode and prefill time against cuBLAS. Every entry
-#: obeys the same segment rules as the rule's own splits (``SEGMENT_ALIGN``, ``MIN_SEGMENT_K``, a power
-#: of two with at most 8 subtree roots), reads only (K, N), and is a constant of the deployment -- never
-#: of M, the grid or the phase. Weights the sweep showed are NOT split-limited (N = 4096 at K = 1280 /
-#: 1536, N = 1280 K = 5120, N = 8192 K = 4096: a larger S is slower at every M) keep the v2 rule's S.
-MEASURED_SPLITS: dict[tuple[int, int], int] = {
-    (4096, 64): 8,    # measured, N = 64:  decode 1.13-1.67x -> 1.01-1.33x, M = 1024 1.11 -> 1.06
-    (4096, 128): 8,   # measured, N = 128: decode 1.15-1.50x -> 1.00-1.17x, M = 1024 1.05 -> 1.05
-    (5120, 512): 4,   # measured:    decode 1.16-1.33x -> 1.04-1.13x, M = 1024 1.09 -> 1.10
-}
-
-
-def _measured_split_is_legal(K: int, S: int) -> bool:
-    return (S in (1, 2, 4, 8) and K % (S * SEGMENT_ALIGN) == 0 and K // S >= MIN_SEGMENT_K)
-
-
-def segment_count_by_policy(K: int, N: int, dtype_name: str = "bf16") -> int:
-    """S for a weight, from the rule that generated ``segments.json``."""
+    It takes no N on purpose. Tensor parallelism shards a column-parallel weight along N and packing
+    concatenates weights along N, and neither may move a bit; K is the contraction itself, the same on
+    every rank and in every pack. (A row-parallel layer shards K, and its cross-rank sum is pik's fixed
+    leaf tree over the FULL K -- ``collectives/tp_tree.py`` -- not this kernel's segments.)
+    """
     if dtype_name != "bf16":
         raise ValueError(f"the sm100 mm recipe is bf16 only, not {dtype_name}")
-    measured = MEASURED_SPLITS.get((K, N))
-    if measured is not None:
-        if not _measured_split_is_legal(K, measured):
-            raise ValueError(f"MEASURED_SPLITS[{K}, {N}] = {measured} breaks the segment rules")
-        return measured
-    candidates = legal_splits(K)
-    best = 1
-    for s in candidates:  # ascending; the largest split that still fits one wave wins
-        if s == 1 or split_fits_one_wave(N, s):
-            best = s
-    return best
+    return LEGAL_SPLITS[0]
 
 
 @dataclass(frozen=True)
 class SegmentEntry:
     K: int
-    N: int
     dtype: str
     split: int
 
@@ -144,7 +84,7 @@ class SegmentEntry:
         return self.K // self.split
 
     def as_row(self) -> list:
-        return [self.K, self.N, self.dtype, self.split]
+        return [self.K, self.dtype, self.split]
 
 
 @lru_cache(None)
@@ -167,18 +107,23 @@ def table_digest(table: dict | None = None) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()[:24]
 
 
-def segment_count(K: int, N: int, dtype) -> int:
-    """S for a weight: the published row if there is one, else the policy that published them."""
+def segment_count(K: int, dtype) -> int:
+    """S for a reduction of length ``K``: the published row if there is one, else the policy.
+
+    The weight's N is not an argument: every output column of every weight with this K is
+    segmented the same way, which is what makes a column shard or a packed projection the same
+    program as the whole weight (:func:`segment_count_by_policy`).
+    """
     name = dtype if isinstance(dtype, str) else _dtype_name(dtype)
-    for k, n, d, s in published_table().get("rows", ()):
-        if k == K and n == N and d == name:
+    for k, d, s in published_table().get("rows", ()):
+        if k == K and d == name:
             return int(s)
-    return segment_count_by_policy(K, N, name)
+    return segment_count_by_policy(K, name)
 
 
-def segment_k(K: int, N: int, dtype) -> int:
-    """The segment size in K elements. ``K`` when the weight is unsplit."""
-    return K // segment_count(K, N, dtype)
+def segment_k(K: int, dtype) -> int:
+    """The segment size in K elements. ``K`` when the reduction is unsplit."""
+    return K // segment_count(K, dtype)
 
 
 #: The finest segment boundary an EXECUTION plan may use: the UMMA K. A segment is ``segment_k / 16``
@@ -186,8 +131,8 @@ def segment_k(K: int, N: int, dtype) -> int:
 #: mainloop K blocks and at most one TAIL block of which the issuer multiplies only the UMMAs inside
 #: the segment (README section 4.17). This is what a caller that chooses its own split (pik's
 #: row-parallel leaf trees: ``leaf_k = 1376``, ``64``) needs. It is NOT the published table's
-#: alignment: :data:`SEGMENT_ALIGN` and :data:`MIN_SEGMENT_K` are policy and do not move, so
-#: :func:`supported` still declines a weight whose K the POLICY cannot split.
+#: alignment: :data:`SEGMENT_ALIGN` is policy and does not move, so :func:`supported` still declines a
+#: weight whose K the POLICY cannot express.
 EXECUTION_ALIGN = 16
 
 
@@ -197,9 +142,15 @@ def execution_supported(K: int, N: int, segment_k: int) -> bool:
             and N >= DECODE_TILE_N and N % 2 == 0)
 
 
+#: Output columns per 16 bytes of bf16: a TMA map's row pitch must be a multiple of 16 bytes, and the
+#: output is stored through one with pitch N. ``ops/mm/sm100.mm_linear`` serves a narrower multiple by
+#: computing on zero rows past N, which no real column reads.
+PITCH_ALIGN_N = 8
+
+
 def supported(K: int, N: int) -> bool:
     """Whether this package's leaf can serve the shape at all."""
-    return K % SEGMENT_ALIGN == 0 and N >= DECODE_TILE_N and N % 2 == 0
+    return K % SEGMENT_ALIGN == 0 and N >= DECODE_TILE_N and N % PITCH_ALIGN_N == 0
 
 
 # --------------------------------------------------------------------------- execution plans
@@ -570,12 +521,6 @@ _DEEP_TWIN = {"q96_s1": "q96d_s1", "q192_s1": "q192d_s1"}
 #: tree on chip), and its A-fetch height covers the band, so the bits are those of every other plan (the
 #: plan relation gates them). Production calls only (no override) consult it. README section 4.31.
 _MODEL_TILES: dict[tuple[int, int], tuple[tuple[int, int, str], ...]] = {
-    # Policy v3 (section 4.32): the split-limited weights run their tree CUT -- one segment per CTA
-    # pair, the fp32 segment roots folded by the combine kernel in segment order -- because the cut
-    # is where the parallelism of the larger S is. The whole tree on chip keeps the v2 cluster count.
-    (64, 4096): ((1, 1024, 'narrow_s1_part'),),
-    (128, 4096): ((1, 1024, 'narrow_s1_part'),),
-    (512, 5120): ((1, 256, 'narrow_s1_part'), (1025, 4096, 'wide_s4')),   # v2's q192_s2 band was S = 2
     (4096, 1280): ((9, 16, 'narrow_a32_s1'), (25, 32, 'narrow_a32_s1'), (129, 256, 'q144_s1')),
     (4096, 1536): ((1, 4, 'narrow_al_s1'), (129, 256, 'q144_s1')),
     (8192, 4096): ((9, 96, 'q112_s1'), (97, 128, 'q144_s1')),
@@ -690,7 +635,7 @@ def plan_for(M: int, K: int, N: int, dtype, *, family: str | None = None,
              spc: int | None = None, a_rows: int | None = None,
              mode: int | None = None) -> Plan:
     """The execution plan for one call."""
-    split = segment_count(K, N, dtype)
+    split = segment_count(K, dtype)
     if family is None and spc is None and a_rows is None and mode is None:
         tabled = _model_tile(M, K, N, split)
         if tabled is not None:
@@ -748,7 +693,7 @@ def plan_for(M: int, K: int, N: int, dtype, *, family: str | None = None,
 
 def legal_plans(M: int, K: int, N: int, dtype) -> list[Plan]:
     """Every compiled plan that serves this shape under the published S."""
-    split = segment_count(K, N, dtype)
+    split = segment_count(K, dtype)
     return plans_at_split(M, K, N, split)
 
 
@@ -826,14 +771,16 @@ def root_plan_for(M: int, K: int, N: int, dtype) -> Plan:
 
 def write_table(rows: list[SegmentEntry], path: Path | None = None) -> dict:
     """Publish ``segments.json`` from a list of entries. Regenerated, never hand-edited."""
+    from .spec import RECIPE_VERSION
+
     t = {
-        "schema": "isoexec_mm_sm100_segments_v1",
+        "schema": "isoexec_mm_sm100_segments_v2",
         "policy_version": POLICY_VERSION,
-        "recipe": "sm100_tcgen05_segtree_v1",
+        "recipe": RECIPE_VERSION,
         "target_sm_count": TARGET_SM_COUNT,
         "segment_align": SEGMENT_ALIGN,
-        "min_segment_k": MIN_SEGMENT_K,
         "legal_splits": list(LEGAL_SPLITS),
+        "keyed_by": "K and dtype; never N, so a column shard or a packed projection is the same program",
         "merge": "balanced adjacent-pair tree over segment index, fp32, one bf16 RNE root",
         "rows": [e.as_row() for e in rows],
     }
@@ -845,9 +792,10 @@ def write_table(rows: list[SegmentEntry], path: Path | None = None) -> dict:
 
 # ------------------------------------------------------------------ the published weight set
 # Every bf16 dense-GEMM weight the example models present, at every tensor-parallel degree the
-# census covers, plus the foundation matrix. Sites that are fp32 (the routers), or
-# whose K the segment alignment cannot express, or narrower than one store subtile, are absent:
-# the leaf declines them and the incumbent provider serves them.
+# census covers, plus the foundation matrix. The table publishes one row per distinct K of this set
+# (a row-parallel shard is a K of its own); the weights stay enumerated so the census tests can say
+# which deployed weight each K serves. Sites that are fp32 (the routers), or whose K the segment
+# alignment cannot express, or narrower than one store subtile, are absent: the leaf declines them.
 
 #: (K, per-site N at TP=1) from isoexec/models/*/profile.py::gemm_census, bf16 sites only.
 CENSUS_SITES = (
@@ -895,9 +843,8 @@ AXIS_SITES = (
 )
 
 
-#: Round 8 (README section 4.32): the audited measured and measured forward weights,
-#: as (K, N) at their deployed shard, so the digest covers every S they run under. Additive: none of
-#: them had a row, and the nine outside :data:`MEASURED_SPLITS` publish the S the v2 rule already gave.
+#: Round 8 (README section 4.32): the audited model forward weights, as (K, N) at their deployed shard,
+#: so the digest covers every K they run under.
 MODEL_SITES = (
     (4096, 64), (4096, 128), (5120, 512), (5120, 1280), (1280, 4096), (1536, 4096),
     (8192, 4096), (4096, 8192), (512, 32768), (1280, 32768), (6144, 25600), (4096, 154880),
@@ -933,17 +880,20 @@ def default_weight_set() -> list[tuple[int, int]]:
     return sorted(k for k in out if supported(k[0], k[1]))
 
 
+def default_k_set() -> list[int]:
+    """Every K the table publishes a row for: the distinct K of :func:`default_weight_set`."""
+    return sorted({K for K, _N in default_weight_set()})
+
+
 def regenerate(path: Path | None = None) -> dict:
-    """Publish ``segments.json`` from the policy over :func:`default_weight_set`."""
-    rows = [
-        SegmentEntry(K=K, N=N, dtype="bf16", split=segment_count_by_policy(K, N, "bf16"))
-        for K, N in default_weight_set()
-    ]
+    """Publish ``segments.json`` from the policy over :func:`default_k_set`."""
+    rows = [SegmentEntry(K=K, dtype="bf16", split=segment_count_by_policy(K, "bf16"))
+            for K in default_k_set()]
     return write_table(rows, path)
 
 
 if __name__ == "__main__":  # python -m isoexec.ops.mm.mm_sm100.segments
     t = regenerate()
     print(f"published {len(t['rows'])} rows, digest {t['digest']}, policy v{t['policy_version']}")
-    for K, N, d, S in t["rows"]:
-        print(f"  K={K:6d} N={N:7d} {d} S={S} segment_k={K // S}")
+    for K, d, S in t["rows"]:
+        print(f"  K={K:6d} {d} S={S} segment_k={K // S}")
