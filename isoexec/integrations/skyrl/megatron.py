@@ -10,24 +10,6 @@ from skyrl.train.config import get_config_as_dict
 from isoexec.integrations.skyrl import model_folder
 
 
-def channel_config(mc):
-    """Configure the framework's original groups before MCore creates them."""
-    import os
-    import tempfile
-    from isoexec.ops.collectives.nccl_channels import channel_plan, write_channel_yaml
-    from isoexec.ops.collectives.nccl_identity import declare_per_communicator
-
-    for name in ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"):
-        os.environ.pop(name, None)
-    world = torch.distributed.get_world_size()
-    tp, pp, cp = mc.tensor_model_parallel_size, mc.pipeline_model_parallel_size, mc.context_parallel_size
-    plan = channel_plan(tp, mc.expert_model_parallel_size, pp, world // (tp * pp * cp))
-    declare_per_communicator(plan)
-    if not plan:
-        return None
-    return write_channel_yaml(plan, os.path.join(tempfile.gettempdir(), f"isoexec-nccl-{os.getpid()}.yaml"))
-
-
 def validate_mesh(worker, mc, lora_config):
     if lora_config is not None:
         raise ValueError("enable_isoexec does not support trainer.policy.model.lora")

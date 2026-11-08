@@ -217,28 +217,6 @@ def test_real_framework_full_distribution_config_resolves_both_local_projects(ch
     assert options.cudagraph_mode == "NONE"
 
 
-def test_channel_config_sets_original_group_bounds_without_global_pins(monkeypatch, tmp_path):
-    pytest.importorskip("skyrl.train.config")
-    pytest.importorskip("megatron.core")
-    import os
-    import yaml
-    from pathlib import Path
-    from isoexec.integrations.skyrl.megatron import channel_config
-    from isoexec.ops.collectives import nccl_identity
-
-    monkeypatch.setattr(nccl_identity, "_DECLARED_PLAN", None)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
-    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
-    for name in ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"):
-        monkeypatch.setenv(name, "1")
-    mc = NS(tensor_model_parallel_size=2, expert_model_parallel_size=1,
-            pipeline_model_parallel_size=1, context_parallel_size=1)
-    path = channel_config(mc)
-    assert path is not None
-    assert yaml.safe_load(Path(path).read_text()) == {"tp": {"min_ctas": 1, "max_ctas": 8}}
-    assert not {"NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS"} & os.environ.keys()
-
-
 def test_enabled_framework_never_skips_the_independent_policy_forward():
     pytest.importorskip("skyrl.train.trainer")
     from skyrl.train.trainer import RayPPOTrainer

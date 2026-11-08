@@ -1,7 +1,7 @@
 """NCCL transport policy identities, without importing torch or CUDA.
 
-The unified trainer sets channel bounds on its original model-parallel groups.
-The vLLM engine sets them on its original torch and PyNccl communicators. Both
+The unified trainer uses NCCL's default channels on its model-parallel groups.
+The vLLM engine bounds them on its original torch and PyNccl communicators. Both
 remove process-wide ALGO/MIN/MAX pins: every order-sensitive forward reduction
 is owned by PIK, and a process-wide algorithm mismatch can deadlock a later
 trainer/engine weight-transfer group.
@@ -22,7 +22,6 @@ NCCL_MAX_NCHANNELS = "NCCL_MAX_NCHANNELS"
 NCCL_EFFECTIVE_KEYS = (NCCL_ALGO, NCCL_MIN_NCHANNELS, NCCL_MAX_NCHANNELS)
 
 PINNED = "pinned"
-PER_COMMUNICATOR = "per_communicator"
 ENGINE_PER_COMMUNICATOR = "engine_per_communicator"
 CAP8 = "cap8"
 ENGINE_CAP8 = "engine_cap8"
@@ -55,13 +54,11 @@ UNPINNED_CONSTANTS = {
     NCCL_MAX_NCHANNELS: None,
 }
 
-#: The key ``per_communicator`` adds on top of the (empty) process-wide tuple: the per-group
-#: ``max_ctas`` plan, serialized. It is what makes this identity DIFFERENT from ``unpinned`` -- the
-#: process env is identical, and the channel counts live on the communicators instead.
+#: The key ``engine_per_communicator`` adds on top of the (empty) process-wide tuple: the engine's
+#: per-communicator channel ceiling.
 MAX_CTAS = "max_ctas"
 
-#: Set by ``declare_per_communicator`` once, where the YAML or the ProcessGroup options are applied.
-_DECLARED_PLAN: str | None = None
+#: Set by ``declare_engine_channels`` once, where the engine installs its channel policy.
 _DECLARED_ENGINE_CAP: int | None = None
 
 
@@ -75,49 +72,9 @@ def declare_engine_channels(cap: int) -> None:
     _DECLARED_ENGINE_CAP = cap
 
 
-def per_communicator_constants() -> dict[str, str | None]:
-    """The exact constants of ``per_communicator``: three UNSET process-wide values plus the POLICY.
-
-    The policy is the ceiling table, not the mesh's realized plan -- see
-    ``nccl_channels.policy_digest`` for why (a contract is per model; the plan is per mesh; the
-    realization is checked by the readback census instead).
-    """
-    from .nccl_channels import policy_digest
-
-    return {**UNPINNED_CONSTANTS, MAX_CTAS: policy_digest()}
-
-
-def declare_per_communicator(plan: Mapping[str, Mapping[str, int]] | str) -> str:
-    """Record, process-globally, that this process configures channels PER COMMUNICATOR.
-
-    Called where the plan is actually applied -- ``megatron_strategy.setup_distributed`` when it
-    hands MCore the YAML, and the gates when they build their own group with
-    ``nccl_channels.nccl_options``. Redeclaring the same plan is a no-op; redeclaring a DIFFERENT
-    one raises, because the identity is a statement about the whole process and two plans in one
-    process cannot both be it.
-    """
-    global _DECLARED_PLAN
-    from .nccl_channels import plan_digest
-
-    digest = plan if isinstance(plan, str) else plan_digest(dict(plan))
-    if _DECLARED_PLAN is not None and _DECLARED_PLAN != digest:
-        raise ValueError(
-            f"per-communicator NCCL channels already declared as {_DECLARED_PLAN!r}; a second, different "
-            f"plan {digest!r} would make the process identity ambiguous"
-        )
-    _DECLARED_PLAN = digest
-    return digest
-
-
-def declared_per_communicator_plan() -> str | None:
-    """The declared plan string, or ``None`` when this process pins channels process-wide."""
-    return _DECLARED_PLAN
-
-
 def _reset_per_communicator_for_tests() -> None:
     """Clear the declaration. Tests only -- a process declares once, in production."""
-    global _DECLARED_PLAN, _DECLARED_ENGINE_CAP
-    _DECLARED_PLAN = None
+    global _DECLARED_ENGINE_CAP
     _DECLARED_ENGINE_CAP = None
 
 
@@ -131,11 +88,7 @@ _CONSTANTS_BY_IMPL = {
 
 
 def constants_for_impl(impl_id: str) -> dict[str, str | None]:
-    """Return a fresh exact ALGO/MIN/MAX declaration for a known identity.
-
-    ``per_communicator`` is not here: its constants are not a fixed tuple but a function of the
-    mesh, so a caller asks ``per_communicator_constants(plan)`` for them.
-    """
+    """Return a fresh exact ALGO/MIN/MAX declaration for a known identity."""
     try:
         return dict(_CONSTANTS_BY_IMPL[impl_id])
     except KeyError as exc:
@@ -163,16 +116,13 @@ def effective_identity(
 ) -> tuple[str, dict[str, str | None]]:
     """Return ``(identity, exact constants)`` for the live process, refusing unknown mixtures.
 
-    ``per_communicator`` wins when it has been DECLARED and the three process-wide values are all
-    unset -- which is the only state it can be in. If a launcher pins the process anyway, the env
-    tuple decides and this returns that identity instead: the declaration describes intent, the
-    environment describes what NCCL will read, and where they disagree the reader wins.
+    ``engine_per_communicator`` wins when the engine has DECLARED its policy and the three
+    process-wide values are all unset. If a launcher pins the process anyway, the env tuple decides:
+    the declaration describes intent, the environment what NCCL will read.
     """
     constants = effective_constants(env)
     if _DECLARED_ENGINE_CAP is not None and all(v is None for v in constants.values()):
         return ENGINE_PER_COMMUNICATOR, {**UNPINNED_CONSTANTS, MAX_CTAS: str(_DECLARED_ENGINE_CAP)}
-    if _DECLARED_PLAN is not None and all(v is None for v in constants.values()):
-        return PER_COMMUNICATOR, per_communicator_constants()
     return identity_for_constants(constants), constants
 
 
