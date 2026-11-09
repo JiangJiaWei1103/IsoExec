@@ -124,3 +124,35 @@ def test_the_paged_cache_contract_follows_the_arch_selected_package(monkeypatch)
     assert ours == wheel
     assert backend.get_preferred_block_size(16) == FlashAttentionBackend.get_preferred_block_size(16)
     assert backend.supported_kv_cache_layouts() == FlashAttentionBackend.supported_kv_cache_layouts()
+
+
+def test_the_cache_contract_answers_vllms_per_spec_query(monkeypatch):
+    """vLLM 0.33 asks per KV-cache spec (``get_supported_kernel_block_sizes(kv_cache_spec)``)."""
+    from isoexec.core import arch
+
+    backend = PyTorchVarlenAttentionBackend
+    for host in ("sm100", "sm90"):
+        monkeypatch.setattr(arch, "ARCH", host)
+        assert backend.get_supported_kernel_block_sizes(None) == backend.get_supported_kernel_block_sizes()
+
+
+def test_every_override_keeps_the_wheels_parameters():
+    """An override that drops a parameter vLLM passes fails only at engine start; catch it here."""
+    import inspect
+
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl, FlashAttentionMetadataBuilder
+
+    from isoexec.ops.attention.varlen_backend import PyTorchVarlenAttentionImpl, PyTorchVarlenAttentionMetadataBuilder
+
+    pairs = (
+        (PyTorchVarlenAttentionBackend, FlashAttentionBackend),
+        (PyTorchVarlenAttentionImpl, FlashAttentionImpl),
+        (PyTorchVarlenAttentionMetadataBuilder, FlashAttentionMetadataBuilder),
+    )
+    for ours, wheel in pairs:
+        for name in vars(ours):
+            if name.startswith("__") or not callable(getattr(ours, name)) or not hasattr(wheel, name):
+                continue
+            mine = list(inspect.signature(getattr(ours, name)).parameters)
+            theirs = list(inspect.signature(getattr(wheel, name)).parameters)
+            assert mine == theirs, f"{ours.__name__}.{name}{mine} no longer matches vLLM's {theirs}"

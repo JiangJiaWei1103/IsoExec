@@ -70,9 +70,11 @@ class PyTorchVarlenAttentionBackend(FlashAttentionBackend):
         return PyTorchVarlenAttentionMetadataBuilder
 
     @classmethod
-    def get_supported_kernel_block_sizes(cls):
+    def get_supported_kernel_block_sizes(cls, kv_cache_spec=None):
         multiple = _page_multiple()
-        return super().get_supported_kernel_block_sizes() if multiple is None else [MultipleOf(multiple)]
+        if multiple is None:
+            return super().get_supported_kernel_block_sizes(kv_cache_spec)
+        return [MultipleOf(multiple)]
 
     @classmethod
     def get_preferred_block_size(cls, default_block_size: int) -> int:
