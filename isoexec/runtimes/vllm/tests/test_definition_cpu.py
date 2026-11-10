@@ -21,7 +21,7 @@ from isoexec.ops import _dispatch
 from isoexec.ops.logprobs.eager import head_bf16
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.engine_ops import lm_head_slice_sampled_rows
-from isoexec.runtimes.vllm import _binding
+from isoexec.runtimes import engine_binding as _binding
 from isoexec.runtimes.vllm._binding import bind_body_ops, bind_head_ops
 from isoexec.runtimes.vllm._definition import _split_body_and_head
 from isoexec.runtimes.vllm.model import VllmModel

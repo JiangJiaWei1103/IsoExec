@@ -34,13 +34,15 @@ def build_model(
     max_tokens: int,
     pg_collection: ProcessGroupCollection,
     transformer_config_kwargs: Mapping[str, Any],
+    model_cls: type[MegatronModel] = MegatronModel,
 ) -> MegatronModel:
     """Return a native model with every registered parameter loaded.
 
     The caller installs trainer kernels and initializes process groups before
     construction. Capture uses the requested training mode and token bound.
     Native configuration uses captured component dimensions and the supplied
-    parallelism and determinism settings.
+    parallelism and determinism settings. ``model_cls`` lets a host adapt the native forward's
+    keyword surface; it must subclass ``MegatronModel``.
 
     Raises:
         ValueError: The checkpoint does not cover every registered parameter.
@@ -65,7 +67,9 @@ def build_model(
     assignments = tuple((offset, offset + get_num_layers_to_build(config, vp_stage=None, pp_rank=rank))
                         for rank, offset in enumerate(offsets))
     definition = define_stage(execution_graph, assignments, pp_rank=pg_collection.pp.rank())
-    model = MegatronModel(definition, source=source, hf_config=source.build_config(raw_config), config=config,
+    if not issubclass(model_cls, MegatronModel):
+        raise TypeError("model_cls must subclass MegatronModel")
+    model = model_cls(definition, source=source, hf_config=source.build_config(raw_config), config=config,
                           pg_collection=pg_collection)
     with closing(CheckpointStore(checkpoint_path)) as store:
         keys = store.keys()
