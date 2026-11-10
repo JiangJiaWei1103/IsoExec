@@ -65,6 +65,7 @@ def placement_from_groups(pg_collection: ProcessGroupCollection, *, sp: bool = F
 def bind_trainer_ops(
     graph_module: fx.GraphModule, *, tp_group: dist.ProcessGroup, sp: bool = False,
     placement: Placement | None = None, op_table: OpTable | None = None,
+    cp_group: dist.ProcessGroup | None = None,
 ) -> None:
     """Bind trainer slots to the supplied TP group without changing tensor storage.
 
@@ -75,7 +76,9 @@ def bind_trainer_ops(
     ``apply_placement`` with ``placement``, which also removes experts other EP
     ranks own; call this before allocation. Binding failure may leave the target
     partially modified; the caller must discard it rather than publish it for
-    execution.
+    execution. With a ``cp_group`` of two ranks, each rank holds its zigzag token
+    chunks; attention and the GDN convolution and recurrence run on the gathered
+    global stream and keep their own rows.
     """
     if placement is not None and placement.sp != sp:
         raise ValueError(f"Trainer binding has sp={sp} but its MoE placement has sp={placement.sp}")
@@ -87,9 +90,37 @@ def bind_trainer_ops(
             module.apply_placement(placement, site=site, op_table=table)
         elif isinstance(module, Component):
             _bind_component(module, site, table, tp_group=tp_group, sp=sp)
+            if cp_group is not None and cp_group.size() > 1:
+                _bind_context_parallel(module, cp_group)
     if placement is not None:
         # Construction check: the leaf plan and, at EP>1, a combine in the korder_fp32 twin class.
         validate_component_placement(graph_module, placement)
+
+
+def _bind_context_parallel(module: Component, cp_group: dist.ProcessGroup) -> None:
+    """Wrap the sequence-mixing slots of one component with the CP gather (cp=2 only)."""
+    from types import SimpleNamespace
+
+    from isoexec.nn._seams import PROVIDER, _declared_version
+    from isoexec.ops.collectives.cp_gather import make_cp_attention_core, make_cp_gather, make_cp_token_core
+
+    holder = SimpleNamespace(cp=Axis(cp_group.size(), cp_group.rank(), cp_group))
+    op, impl = "collectives.cp_gather", "all_gather_unzigzag_fwd_sum_rs_bwd"
+    if isinstance(module, Attention):
+        core = module.slots.core
+        module.slots.cp_gather = BoundOp(op, impl, _declared_version(op, impl), PROVIDER, {"cp": cp_group.size()},
+                                         make_cp_gather(holder))
+        module.slots.core = replace(core, fn=make_cp_attention_core(core.fn, holder),
+                                    owns={**core.owns, core.op: core.impl, op: impl})
+    elif isinstance(module, GDN):
+        core = module.slots.core
+        # core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, *, cu_seqlens_cpu)
+        module.slots.core = replace(core, fn=make_cp_token_core(core.fn, holder, token_args=(0, 1, 2, 3, 4),
+                                                                cu_arg=7))
+        conv = module.slots.conv
+        if isinstance(conv, BoundOp):
+            # conv(qkv, conv_w, cu_seqlens): the window crosses chunk boundaries, so it runs globally too.
+            module.slots.conv = replace(conv, fn=make_cp_token_core(conv.fn, holder, token_args=(0,), cu_arg=2))
 
 
 def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: dist.ProcessGroup,

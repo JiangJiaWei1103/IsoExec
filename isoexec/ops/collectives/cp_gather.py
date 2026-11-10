@@ -154,6 +154,29 @@ def make_cp_attention_core(inner: Callable[..., torch.Tensor], placement: Placem
     return core
 
 
+def make_cp_token_core(inner: Callable[..., torch.Tensor], placement: Placement, *, token_args: tuple[int, ...],
+                       cu_arg: int) -> Callable[..., torch.Tensor]:
+    """Run a sequence-mixing op on the gathered global stream and keep this rank's rows.
+
+    ``token_args`` name the positional token-major ``[T_local, ...]`` inputs; ``cu_arg`` names the global
+    packed boundaries. The inner op sees exactly the stream a CP=1 rank sees, so its forward bits equal
+    CP=1; backward sums the two ranks' partial input gradients (one add per element at cp=2). Used for
+    the GDN short convolution and recurrence, which read whole sequences.
+    """
+    axis = _cp_axis(placement)
+    gather = make_cp_gather(placement)
+
+    def core(*args, **kwargs):
+        layout = layout_for(args[cu_arg], axis.size, axis.rank)
+        args = tuple(gather(arg, layout) if index in token_args else arg for index, arg in enumerate(args))
+        out = inner(*args, **kwargs)
+        if out.shape[0] != layout.total:
+            raise CpGatherError(f"the inner op returned {out.shape[0]} rows for {layout.total} tokens")
+        return _KeepOwned.apply(out, layout.mine)
+
+    return core
+
+
 __all__ = [
     "CpGatherError",
     "CpLayout",
@@ -161,5 +184,6 @@ __all__ = [
     "layout_for",
     "make_cp_attention_core",
     "make_cp_gather",
+    "make_cp_token_core",
     "register_layout",
 ]

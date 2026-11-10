@@ -35,7 +35,7 @@ from ._binding import (
     set_sequence_parallel_attributes,
     set_tensor_parallel_attributes,
 )
-from ._inputs import packed_sequence_context
+from ._inputs import cp_sequence_context, packed_sequence_context
 
 if TYPE_CHECKING:
     from megatron.core.packed_seq_params import PackedSeqParams
@@ -94,8 +94,16 @@ class MegatronModel(MegatronModule):
         config: TransformerConfig,
         pg_collection: ProcessGroupCollection,
     ) -> None:
-        if config.context_parallel_size != 1:
-            raise ValueError("MegatronModel construction currently requires context_parallel_size=1")
+        cp_size = config.context_parallel_size
+        if cp_size not in (1, 2):
+            # The CP gather's backward sums two contributors in one commutative add; more need a fixed order.
+            raise ValueError("MegatronModel construction requires context_parallel_size 1 or 2")
+        if pg_collection.cp.size() != cp_size:
+            raise ValueError("MegatronModel construction requires matching CP config and group size")
+        if cp_size > 1 and config.sequence_parallel:
+            raise ValueError("MegatronModel construction does not combine CP with SP")
+        if cp_size > 1 and config.expert_model_parallel_size != 1:
+            raise ValueError("MegatronModel construction does not combine CP with EP (expert dispatch over a CP cut)")
         if not config.bf16 or config.params_dtype != torch.bfloat16:
             raise ValueError("MegatronModel construction requires BF16 parameters")
         if config.cuda_graph_impl != "none":
@@ -152,7 +160,8 @@ class MegatronModel(MegatronModule):
             scatter = bind_seq_scatter(tp_group=pg_collection.tp, site="seq_scatter")
             prepare_sequence_parallel_graph(self.graph_module, tp_size=tp_size, scatter=scatter.fn)
         # TODO(jiangjiawei1103): Review binding details.
-        bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, sp=sp, placement=placement)
+        bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, sp=sp, placement=placement,
+                         cp_group=pg_collection.cp if cp_size > 1 else None)
         # Loading skips other stages' names and resolves tied names to the local Parameter. MoE binding
         # removes experts other EP ranks own, so their names are skipped the same way.
         held = set(dict(self.graph_module.named_parameters(remove_duplicate=False)))
@@ -266,7 +275,7 @@ class MegatronModel(MegatronModule):
         if attention_mask is not None:
             raise ValueError("Packed MegatronModel requires attention_mask=None")
         if packed_seq_params.local_cp_size not in (None, 1) or packed_seq_params.cp_group is not None:
-            raise ValueError("MegatronModel currently requires context parallelism off")
+            raise ValueError("MegatronModel takes its CP group from pg_collection, not from PackedSeqParams")
         cu = packed_seq_params.cu_seqlens_q_padded
         if cu is None:
             cu = packed_seq_params.cu_seqlens_q
@@ -281,14 +290,23 @@ class MegatronModel(MegatronModule):
                 raise ValueError("Megatron PP requires a [T, 1, hidden] activation for this packed batch")
             cu = cu.to(device=incoming.device)
         # TODO(jiangjiawei1103): Review and think about if we really need seq ctx input into gm.
-        seq = packed_sequence_context(
-            input_ids if self.pre_process else None,
-            position_ids,
-            cu,
-            max_q=packed_seq_params.max_seqlen_q,
-            max_kv=packed_seq_params.max_seqlen_kv,
-            mrope=self._mrope,
-        )
+        cp = self.pg_collection.cp
+        if cp.size() > 1:
+            if position_ids is not None:
+                raise ValueError("Under CP the native model derives zigzag positions; position_ids must be None")
+            seq = cp_sequence_context(
+                input_ids if self.pre_process else None, cu, cp=cp.size(), rank=cp.rank(),
+                max_q=packed_seq_params.max_seqlen_q, max_kv=packed_seq_params.max_seqlen_kv, mrope=self._mrope,
+            )
+        else:
+            seq = packed_sequence_context(
+                input_ids if self.pre_process else None,
+                position_ids,
+                cu,
+                max_q=packed_seq_params.max_seqlen_q,
+                max_kv=packed_seq_params.max_seqlen_kv,
+                mrope=self._mrope,
+            )
         tokens, tp = int(seq.positions.shape[-1]), self.pg_collection.tp.size()
         if self.config.sequence_parallel and tokens % tp:
             raise ValueError(f"SP requires the packed token count to divide TP={tp}, got T={tokens}; "
