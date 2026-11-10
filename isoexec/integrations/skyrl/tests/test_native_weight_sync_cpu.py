@@ -16,7 +16,7 @@ from isoexec.compiler.realization.tests import test_weights_cpu
 from isoexec.compiler.realization.tp import shard_parameter_shapes
 from isoexec.compiler.source import ModelSource
 from isoexec.ops.collectives.tp_tree import bind_row_parallel
-from isoexec.runtimes.vllm import _binding as vllm_binding
+from isoexec.runtimes import engine_binding
 from isoexec.runtimes.vllm.model import VllmModel
 from isoexec.runtimes.vllm.tests import test_definition_cpu, test_native_cpu
 
@@ -192,7 +192,7 @@ def test_tp2_receiver_selects_full_tensor_coordinates_and_preserves_registered_s
     monkeypatch.setattr(sys.modules["vllm.distributed"], "get_tp_group",
                         lambda: type("Group", (), {"device_group": group})())
     # The fixture's row-parallel check expects its TP1 group; this receiver binds the TP2 group.
-    monkeypatch.setattr(vllm_binding, "bind_row_parallel", bind_row_parallel)
+    monkeypatch.setattr(engine_binding, "bind_row_parallel", bind_row_parallel)
     vllm_config.parallel_config.tensor_parallel_size = 2
     vllm_config.compilation_config.static_forward_context.clear()
     rollout = VllmModel(qwen_stage, source=policy.source, hf_config=policy.hf_config, vllm_config=vllm_config)

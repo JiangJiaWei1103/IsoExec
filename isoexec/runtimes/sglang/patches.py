@@ -3,7 +3,8 @@
 SGLang 0.5.23 requires every tensor or distributed load to run between ``begin_weight_update`` and
 ``end_weight_update``. Opening the session starts the model's update; closing it runs the model's
 coverage, applied-byte and packed-storage checks, and a refused round answers ``success=False`` so
-the host keeps generation paused. Installed in each scheduler process when the model is built.
+the host keeps generation paused. ``ModelRunner.sample`` first lets the model attach full logprob rows,
+outside any captured graph. Installed in each scheduler process when the model is built.
 """
 
 from __future__ import annotations
@@ -70,6 +71,17 @@ def install() -> None:
                     model._weight_update_failed = True
         return out if error is None else EndWeightUpdateReqOutput(success=False, message=error)
 
+    from sglang.srt.model_executor.model_runner import ModelRunner
+
+    sample = ModelRunner.sample
+
+    def observed_sample(self, logits_output, forward_batch):
+        observe = getattr(self.model, "observe_logits", None)
+        if observe is not None:
+            observe(logits_output)
+        return sample(self, logits_output, forward_batch)
+
+    ModelRunner.sample = observed_sample
     SchedulerWeightUpdaterManager.begin_weight_update = begin_weight_update
     SchedulerWeightUpdaterManager.end_weight_update = end_weight_update
     _INSTALLED = True

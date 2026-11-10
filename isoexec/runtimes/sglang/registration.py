@@ -30,12 +30,15 @@ def server_settings(
     verify_weight_updates: bool = False,
     dcp_size: int = 1,
     prefill_cp_size: int = 1,
+    cuda_graph: bool = True,
 ) -> dict[str, Any]:
     """ServerArgs values for an eager, prefix-free deployment of the native model.
 
     ``raw_config`` is the checkpoint's config.json before architecture overrides. GDN state is keyed
     by request-pool rows, so the pool is sized from the pinned ``max_running_requests``; radix cache,
-    chunked prefill, overlap scheduling, CUDA graphs and speculative decoding stay off. Full logprob
+    chunked prefill, overlap scheduling and speculative decoding stay off. ``cuda_graph`` captures full
+    decode graphs up to the request bound; prefill stays eager, and decode CP (whose key gather plan is
+    built on the host each step) runs decode eagerly too. Full logprob
     rows and the applied-byte verification pass are observation switches: they add work but change
     no arithmetic of the served model.
 
@@ -76,6 +79,10 @@ def server_settings(
     return {
         **parallel,
         "json_model_override_args": json.dumps({"architectures": [NATIVE_ARCH], "isoexec": settings}),
+        # Author packages serve text. Qwen3.5 keeps its multimodal HF config (a text_config), which
+        # SGLang reads as multimodal and then requires a SglangModel processor in TokenizerManager.
+        # language_model_only would refuse SglangModel (its architecture allowlist).
+        "enable_multimodal": False,
         "dtype": "bfloat16",
         "kv_cache_dtype": "auto",
         "load_format": "auto",
@@ -88,7 +95,9 @@ def server_settings(
         "disable_radix_cache": True,
         "chunked_prefill_size": -1,
         "disable_overlap_schedule": True,
-        "disable_cuda_graph": True,
+        "cuda_graph_backend_decode": "full" if cuda_graph and dcp_size == 1 else "disabled",
+        "cuda_graph_backend_prefill": "disabled",
+        "cuda_graph_max_bs_decode": max_running_requests,
         "enable_deterministic_inference": False,
         "sampling_backend": "pytorch",
         # Metadata only: the native model runs its own kernels. Zigzag prefill CP admits FA backends.

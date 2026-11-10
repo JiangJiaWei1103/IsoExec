@@ -31,9 +31,7 @@ def launch_args(model_path: str, package: str, *, native: bool, tp: int, pp: int
     args = ["--model-path", model_path, "--tp-size", str(tp), "--pp-size", str(pp),
             "--context-length", str(context_length), "--trust-remote-code"]
     for name, value in settings.items():
-        if name == "disable_cuda_graph":
-            args += ["--cuda-graph-backend-decode", "disabled", "--cuda-graph-backend-prefill", "disabled"]
-        elif isinstance(value, bool):
+        if isinstance(value, bool):
             args += [f"--{name.replace('_', '-')}"] if value else []
         else:
             args += [f"--{name.replace('_', '-')}", str(value)]

@@ -46,8 +46,6 @@ def _refuse(args) -> list[str]:
         out.append("allgather_cp: the native trainer's CP layout is slime's zigzag slice, not the all-gather cut")
     if args.context_parallel_size > 1 and (args.sequence_parallel or args.expert_model_parallel_size > 1):
         out.append("CP with SP or EP: MegatronModel does not combine them")
-    if getattr(args, "sglang_ep_size", 1) not in (None, 1):
-        out.append("sglang_ep_size>1: the native engine runs MoE with expert TP equal to TP and no EP")
     if getattr(args, "sglang_cp_strategy", None) not in (None, "zigzag"):
         out.append("sglang_cp_strategy: the native engine's prefill CP gathers SGLang's zigzag split only")
     if getattr(args, "sglang_dp_size", 1) not in (None, 1):

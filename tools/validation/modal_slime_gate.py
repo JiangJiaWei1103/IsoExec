@@ -16,6 +16,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -26,6 +28,9 @@ BASE_IMAGE = ("novaskyai/skyrl-train-ray-2.57.0-py3.12-cu13.0-megatron"
               "@sha256:41c779f16c141e9eb42259a848f0a1dea4a2e0da78173b5f5bb1d4547ce2e38a")
 SGLANG = ("https://github.com/sgl-project/sglang.git", "297e54fd105e974cdf401e5b4d20253a22c16f90")  # v0.5.23
 SGLANG_KERNEL = "sglang-kernel==0.4.10"  # v0.5.23's python/pyproject.toml pin
+# The release wheel of tag v0.5.23 (= SGLANG[1]); the source build needs a Rust toolchain the image lacks.
+# The checkout stays for its pyproject (dependency pins) and the commit check.
+SGLANG_WHEEL = "sglang==0.5.23"
 # slime's Dockerfile replaces the PyPI router with this build (docker/Dockerfile, sglang-router 0.3.2).
 SGLANG_ROUTER_WHEEL = ("https://github.com/zhuzilin/sgl-router/releases/download/v0.3.2-9daabcd/"
                        "sglang_router-0.3.2-cp38-abi3-manylinux_2_28_x86_64.whl")
@@ -33,6 +38,9 @@ SGLANG_ROUTER_WHEEL = ("https://github.com/zhuzilin/sgl-router/releases/download
 KEEP = {"torch", "torchvision", "torchaudio", "triton", "transformers", "flashinfer-python", "flashinfer-cubin",
         "flashinfer-jit-cache", "ray", "numpy", "megatron-core", "nvidia-nccl-cu13", "nvidia-cutlass-dsl",
         "sglang", "sglang-kernel", "sglang-router", "slime", "isoexec", "tokenizers", "safetensors"}
+# SGLang's prebuilt CUDA extensions for its own torch: the native model runs IsoExec's kernels, and these
+# would shadow or sit beside the environment's builds (sgl-flash-mla beside SkyRL's flash-mla).
+SKIP = {"sgl-flash-mla", "sgl-deep-ep", "sgl-deep-gemm", "nvshmem4py-cu13", "flash-attn-4", "nvidia-mathdx"}
 
 MODELS = {
     "qwen3_5_0_8b": {"repo": "Qwen/Qwen3.5-0.8B", "revision": "2fc06364715b967f1860aea9cf38778875588b17",
@@ -45,6 +53,23 @@ MODELS = {
 CASES = {
     "tp1pp1": {"model": "qwen3_5_0_8b", "gpus": 1, "trainer_tp": 1, "trainer_pp": 1, "trainer_ep": 1,
                "engine_tp": 1, "engine_pp": 1},
+    # Wil's matrix (2026-11-10), Qwen1.5-MoE-A2.7B on the fewest H100s that hold it. 14.3B parameters do not
+    # fit one GPU, so Adam states live on the host (CPU offload) and gradients stay bf16; trainer TP>1 runs SP.
+    "p1": {"model": "qwen1_5_moe_a2_7b", "gpus": 4, "trainer_tp": 1, "trainer_pp": 1, "trainer_ep": 1,
+           "engine_tp": 4, "engine_pp": 1, "cpu_offload": True, "engine_memory": 0.20, "host_memory_mb": 307200},
+    "p2": {"model": "qwen1_5_moe_a2_7b", "gpus": 4, "trainer_tp": 4, "trainer_pp": 1, "trainer_ep": 1,
+           "engine_tp": 1, "engine_pp": 1, "cpu_offload": True, "engine_memory": 0.45, "host_memory_mb": 307200},
+    # The verl Model Runner V2 qualification cases (eric/experiment/verl-mrv2-paper), on slime + SGLang.
+    # SGLang's tp_size counts every GPU of an engine: attention TP = engine_tp / engine_attn_dp.
+    # case2: inference TP2 DP2 EP4 (engine SP is not implemented), trainer TP2 DP2 EP4 ETP1 SP.
+    "case2": {"model": "qwen1_5_moe_a2_7b", "gpus": 4, "trainer_tp": 2, "trainer_pp": 1, "trainer_ep": 4,
+              "engine_tp": 4, "engine_pp": 1, "engine_attn_dp": 2, "engine_ep": 4,
+              "cpu_offload": True, "engine_memory": 0.25, "host_memory_mb": 307200},
+    # case3 is inference PP2 PCP2 DCP2 TP1 on vLLM; SGLang v0.5.23 refuses DCP with prefill CP
+    # (arg_groups/parallel_hook.py), so this layout drops DCP (Wil, 2026-11-10). trainer TP2 PP2 EP2 SP.
+    "case3": {"model": "qwen1_5_moe_a2_7b", "gpus": 4, "trainer_tp": 2, "trainer_pp": 2, "trainer_ep": 2,
+              "engine_tp": 2, "engine_pp": 2, "engine_prefill_cp": 2,
+              "cpu_offload": True, "engine_memory": 0.35, "host_memory_mb": 307200},
 }
 FAULT_REFUSALS = {
     "flip_full_logprob_bit": "full-logprob bits differ before the update",
@@ -113,6 +138,74 @@ def sh(command: str, *, cwd: Path = HOME, env: dict | None = None, timeout: int 
             "tail": output[-8000:]}
 
 
+#: A job whose log stops growing this long is treated as stuck. The engine's whole decode-graph capture
+#: (the longest phase observed, 475 s for tp1pp1) fits inside it.
+STALL_SECONDS = 600
+JOB_TIMEOUT = 3600
+
+
+def watched(command: str, *, cwd: Path, env: dict, log: Path, dump: Path, python: str) -> dict:
+    """Run the training job; on a silent log or overrun, record why it is stuck before stopping it.
+
+    The log is committed every two minutes so a running job can be read from the volume.
+    """
+    start = time.monotonic()
+    reason = None
+    with log.open("w") as stream:
+        proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                text=True, start_new_session=True)
+        size, grew, committed = 0, start, start
+        while proc.poll() is None:
+            time.sleep(10)
+            now = time.monotonic()
+            if log.stat().st_size != size:
+                size, grew = log.stat().st_size, now
+            if now - grew > STALL_SECONDS:
+                reason = f"log silent for {int(now - grew)} s"
+            elif now - start > JOB_TIMEOUT:
+                reason = f"job still running after {JOB_TIMEOUT} s"
+            if reason:
+                break
+            if now - committed > 120:
+                volume.commit()
+                committed = now
+    if reason:
+        stall_report(dump, log, reason, env=env, python=python)
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    output = log.read_text(errors="replace")
+    return {"command": command, "returncode": proc.returncode, "stalled": reason,
+            "seconds": round(time.monotonic() - start, 1), "tail": output[-8000:]}
+
+
+def stall_report(dump: Path, log: Path, reason: str, *, env: dict, python: str) -> None:
+    """Python stacks of every process, the engine's HTTP answers and Ray's worker logs, under ``dump``."""
+    dump.mkdir(parents=True, exist_ok=True)
+    (dump / "reason.txt").write_text(reason)
+    sh("ps -eo pid,ppid,etime,rss,args --sort=pid", log=dump / "ps.txt")
+    spy = Path(python).with_name("py-spy")
+    # SGLang retitles its processes (sglang::scheduler), so select by executable, not by command line.
+    sh("for p in $(ls /proc | grep -E '^[0-9]+$'); do case \"$(readlink /proc/$p/exe 2>/dev/null)\" in *python*) "
+       "echo \"=== $p $(tr '\\0' ' ' < /proc/$p/cmdline | cut -c1-300)\"; "
+       f"timeout 60 {spy} dump --nonblocking --pid $p 2>&1;; esac; done", env=env, timeout=1800,
+       log=dump / "py-spy.txt")
+    ports = re.findall(r"Ports for engine \d+: \{'host': '([^']+)', 'port': (\d+)", log.read_text(errors="replace"))
+    urls = [f"http://{host}:{port}{path}" for host, port in ports for path in ("/health", "/get_server_info",
+                                                                              "/health_generate")]
+    if urls:
+        probe = ("import sys, urllib.request\nfor url in sys.argv[1:]:\n    try:\n"
+                 "        print(url, urllib.request.urlopen(url, timeout=20).read()[:4000])\n"
+                 "    except Exception as error:\n        print(url, 'ERROR', repr(error))\n")
+        (dump / "probe.py").write_text(probe)
+        sh(f"{python} {dump / 'probe.py'} {' '.join(urls)}", timeout=600, log=dump / "http.txt")
+    # With faulthandler on, SIGABRT writes every thread's stack to stderr, which Ray keeps in the worker
+    # logs copied next: SGLang's retitled schedulers and the HTTP process each engine actor spawned.
+    sh("for p in $(pgrep -f 'ray::SGLangEngine'); do pkill -ABRT -P $p; done; pkill -ABRT -f 'sglang::'; sleep 15",
+       log=dump / "abort.txt")
+    sh(f"cp -r /tmp/ray/session_latest/logs {dump / 'ray-logs'}", timeout=600, log=dump / "copy.txt")
+    volume.commit()
+
+
 MISSING_REQUIREMENTS = r"""
 import json, sys, tomllib
 from importlib import metadata
@@ -143,26 +236,45 @@ print(json.dumps(sorted(set(out))))
 
 
 def install_runtime(out_dir: Path) -> tuple[dict, str, dict]:
-    """IsoExec dev venv, then SGLang and slime into it with no dependency resolution."""
+    """IsoExec dev venv, then SGLang and slime into it; nothing already installed may change version.
+
+    SGLang, its kernel wheel, the router and slime go in without resolution. Their other declared
+    requirements that are absent go in with dependencies, constrained to every installed version, so
+    a requirement that would move an installed package fails the install instead.
+    """
     steps = {"setup_dev": sh(f"make setup-dev ISOEXEC_ROOT={VENV}", cwd=ISOEXEC, timeout=5400,
                              log=out_dir / "setup-dev.log")}
     python = str(VENV / "venv/bin/python")
     if steps["setup_dev"]["returncode"]:
         return steps, python, {}
     install = f"uv pip install --no-config --python {python} --no-deps"
-    steps["sglang"] = sh(f"{install} -e {SGLANG_ROOT}/python {SGLANG_KERNEL} {SGLANG_ROUTER_WHEEL} -e {SLIME}",
+    steps["sglang"] = sh(f"{install} {SGLANG_WHEEL} {SGLANG_KERNEL} {SGLANG_ROUTER_WHEEL} -e {SLIME}",
                          log=out_dir / "install-sglang-slime.log")
     (out_dir / "missing.py").write_text(MISSING_REQUIREMENTS)
-    missing = sh(f"{python} -I {out_dir / 'missing.py'} '{json.dumps(sorted(KEEP))}' "
+    missing = sh(f"{python} -I {out_dir / 'missing.py'} '{json.dumps(sorted(KEEP | SKIP))}' "
                  f"{SGLANG_ROOT}/python/pyproject.toml {SLIME}/requirements.txt")
     steps["missing_requirements"] = missing
     added = json.loads(missing["tail"].strip().splitlines()[-1]) if not missing["returncode"] else []
+    conflicts: list[dict] = []
     if added:
-        quoted = " ".join(f"'{item}'" for item in added)
-        steps["missing_install"] = sh(f"{install} {quoted}", log=out_dir / "install-missing.log")
-    freeze = sh(f"uv pip freeze --no-config --python {python}")
-    (out_dir / "freeze.txt").write_text(freeze["tail"])
-    return steps, python, {"added_requirements": added}
+        pins = out_dir / "constraints.txt"
+        steps["constraints"] = sh(f"{python} -I -c \"from importlib import metadata; print('\\n'.join("
+                                  f"sorted({{d.metadata['Name'] + '==' + d.version for d in metadata.distributions()}})))\""
+                                  f" > {pins}")
+        # One at a time: a requirement that conflicts with the pinned environment (e.g. outlines 0.1.11 against
+        # vLLM's outlines-core) is recorded and left out; the import probe and contract checks decide whether
+        # anything on the gate's path needed it.
+        for item in added:
+            result = sh(f"uv pip install --no-config --python {python} -c {pins} '{item}'")
+            if result["returncode"]:
+                conflicts.append({"requirement": item, "reason": result["tail"][-600:]})
+        added = [item for item in added if item not in {c["requirement"] for c in conflicts}]
+        (out_dir / "install-conflicts.json").write_text(json.dumps(conflicts, indent=2))
+        steps["conflicting_requirements"] = {"returncode": 0, "seconds": 0,
+                                             "tail": json.dumps([c["requirement"] for c in conflicts])}
+    sh(f"uv pip freeze --no-config --python {python}", log=out_dir / "freeze.txt")
+    return steps, python, {"added_requirements": added,
+                           "conflicting_requirements": [c["requirement"] for c in conflicts]}
 
 
 PREPARE_MODEL = r"""
@@ -235,12 +347,16 @@ def megatron_arch_args(config: dict) -> list[str]:
     rope = text.get("rope_parameters") or {}
     theta = rope.get("rope_theta", text.get("rope_theta"))
     if theta is not None:
-        args += ["--rotary-base", theta]
+        # Megatron's --rotary-base is an int; HF configs write it as 1000000.0.
+        if float(theta) != int(float(theta)):
+            raise ValueError(f"rope_theta {theta} is not integral; Megatron takes an int --rotary-base")
+        args += ["--rotary-base", int(float(theta))]
     if "partial_rotary_factor" in rope:
         args += ["--rotary-percent", rope["partial_rotary_factor"]]
     if "num_experts" in text:
         args += ["--num-experts", text["num_experts"], "--moe-router-topk", text["num_experts_per_tok"],
-                 "--moe-ffn-hidden-size", text["moe_intermediate_size"], "--moe-aux-loss-coeff", 0]
+                 "--moe-ffn-hidden-size", text["moe_intermediate_size"], "--moe-aux-loss-coeff", 0,
+                 "--moe-token-dispatcher-type", "alltoall"]
         if "shared_expert_intermediate_size" in text:
             args += ["--moe-shared-expert-intermediate-size", text["shared_expert_intermediate_size"]]
     return [str(item) for item in args]
@@ -250,19 +366,21 @@ def slime_args(case: dict, model_path: str, train_data: str, gate_dir: Path, *, 
                fault: str | None, config: dict) -> list[str]:
     gpus = case["gpus"]
     engine = case["engine_tp"] * case["engine_pp"]
+    # One sample per trainer DP rank at least: slime requires the global batch to divide over DP.
+    samples = max(2, gpus // (case["trainer_tp"] * case["trainer_pp"] * case.get("trainer_cp", 1)))
     out = [
         *megatron_arch_args(config),
         "--hf-checkpoint", model_path, "--prompt-data", train_data, "--input-key", "messages", "--label-key", "label",
         "--apply-chat-template", "--custom-rm-path", "isoexec_slime_gate_reward.constant_reward",
-        "--num-rollout", str(num_rollout), "--rollout-batch-size", "1", "--n-samples-per-prompt", "2",
+        "--num-rollout", str(num_rollout), "--rollout-batch-size", "1", "--n-samples-per-prompt", str(samples),
         "--rollout-max-context-len", "256", "--rollout-max-prompt-len", "128", "--rollout-max-response-len", "8",
         "--seq-length", "256", "--rollout-temperature", "1.0", "--rollout-top-p", "1.0", "--rollout-top-k", "-1",
-        "--global-batch-size", "2", "--micro-batch-size", "1",
+        "--global-batch-size", str(samples), "--micro-batch-size", "1",
         "--advantage-estimator", "grpo", "--disable-rewards-normalization",
         "--kl-coef", "0.0", "--kl-loss-coef", "0.0", "--entropy-coef", "0.0",
         "--optimizer", "adam", "--lr", "1e-6", "--lr-decay-style", "constant", "--weight-decay", "0.1",
         "--adam-beta1", "0.9", "--adam-beta2", "0.98", "--bf16", "--use-distributed-optimizer",
-        "--accumulate-allreduce-grads-in-fp32", "--attention-dropout", "0.0", "--hidden-dropout", "0.0",
+        "--attention-dropout", "0.0", "--hidden-dropout", "0.0",
         "--actor-num-nodes", "1", "--actor-num-gpus-per-node", str(gpus), "--num-gpus-per-node", str(gpus),
         "--rollout-num-gpus", str(gpus), "--rollout-num-gpus-per-engine", str(engine),
         "--sglang-pp-size", str(case["engine_pp"]),
@@ -272,12 +390,25 @@ def slime_args(case: dict, model_path: str, train_data: str, gate_dir: Path, *, 
         "--tensor-model-parallel-size", str(case["trainer_tp"]),
         "--pipeline-model-parallel-size", str(case["trainer_pp"]),
         "--context-parallel-size", str(case.get("trainer_cp", 1)),
-        "--expert-model-parallel-size", str(case["trainer_ep"]), "--expert-tensor-parallel-size", "1",
-        "--sglang-mem-fraction-static", "0.20", "--sglang-max-running-requests", "4",
+        # MegatronModel: expert TP equals TP at EP=1 and is one at EP>1.
+        "--expert-model-parallel-size", str(case["trainer_ep"]),
+        "--expert-tensor-parallel-size", str(case["trainer_tp"] if case["trainer_ep"] == 1 else 1),
+        "--sglang-mem-fraction-static", str(case.get("engine_memory", 0.20)), "--sglang-max-running-requests", str(max(4, samples)),
         "--sglang-context-length", "256", "--update-weight-buffer-size", str(256 * 1024 * 1024),
         "--isoexec-model-package", MODELS[case["model"]]["package"], "--isoexec-gate-dir", str(gate_dir),
         "--isoexec-max-optimizer-steps", "1", "--isoexec-full-logprobs", "--isoexec-verify-weights",
     ]
+    if case.get("cpu_offload"):
+        # Megatron's hybrid-device optimizer rides the precision-aware path; bf16 gradients halve the buffer.
+        out += ["--optimizer-cpu-offload", "--use-precision-aware-optimizer", "--optimizer-offload-fraction", "1.0"]
+    else:
+        out += ["--accumulate-allreduce-grads-in-fp32"]
+    if case["trainer_tp"] > 1:
+        out += ["--sequence-parallel"]
+    if case.get("engine_attn_dp", 1) > 1:
+        out += ["--sglang-attn-dp-size", str(case["engine_attn_dp"])]
+    if case.get("engine_ep", 1) > 1:
+        out += ["--sglang-ep-size", str(case["engine_ep"])]
     if fault:
         out += ["--isoexec-fault", fault]
     return out
@@ -344,30 +475,14 @@ def verify(gate_dir: Path, *, num_rollout: int, case: dict) -> dict:
             "optimizer_step_receipts": len(steps)}
 
 
-@app.function(image=image, gpu="H100", cpu=16, memory=131072, timeout=10800, volumes={str(CACHE): volume},
-              secrets=[modal.Secret.from_name("huggingface")])
-def run(run_id: str, case: dict, fault: str | None, num_rollout: int, sources: dict) -> dict:
-    out_dir = OUT / run_id
-    volume.reload()
-    if (out_dir / "started").exists():
-        return {"restarted_after_preemption": True}
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "started").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    out: dict = {"case": case, "fault": fault, "sources": sources}
-
-    def save(name, value):
-        out[name] = value
-        (out_dir / "result.json").write_text(json.dumps(out, indent=2, default=str))
-        volume.commit()
-        return value
-
-    save("host", sh("nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader; nproc"))
+def _prepare(out_dir: Path, case: dict, save) -> dict | None:
+    """Install the runtime and stage the pinned model and dataset; ``None`` after a recorded failure."""
     save("sglang_head", sh(f"git -C {SGLANG_ROOT} rev-parse HEAD")["tail"].strip())
     steps, python, added = install_runtime(out_dir)
     save("install", {name: {k: step[k] for k in ("returncode", "seconds")} for name, step in steps.items()} | added)
     if any(step["returncode"] for step in steps.values()):
         save("install_failure", {name: step["tail"] for name, step in steps.items() if step["returncode"]})
-        return out
+        return None
     model = MODELS[case["model"]]
     source_path = CACHE / "models" / f"{model['repo'].split('/')[-1]}@{model['revision']}"
     model_path = source_path.with_name(source_path.name + "-no-mtp") if model["drop_mtp"] else source_path
@@ -377,34 +492,113 @@ def run(run_id: str, case: dict, fault: str | None, num_rollout: int, sources: d
                                         f"{source_path} {model_path} {int(model['drop_mtp'])}"))
     data = save("prepare_data", sh(f"{python} -I {out_dir / 'prepare_data.py'} {CACHE / 'datasets/zhuzilin-gsm8k'}"))
     if prepared["returncode"] or data["returncode"]:
-        return out
+        return None
     lines = dict(line.split("=", 1) for line in data["tail"].splitlines()
                  if line.startswith(("TRAIN_DATA=", "DATASET_REVISION=")))
-    train_data, dataset_revision = lines.get("TRAIN_DATA"), lines.get("DATASET_REVISION")
-    config = json.loads((Path(model_path) / "config.json").read_text())
-    gate_dir = out_dir / "gate"
     env = dict(os.environ, PYTHONPATH=f"/tmp:{ISOEXEC}:{SLIME}", RAY_USE_UVLOOP="0", CUDA_DEVICE_MAX_CONNECTIONS="1",
-               MASTER_ADDR="127.0.0.1", no_proxy="127.0.0.1", SLIME_ACCELERATOR="auto")
+               MASTER_ADDR="127.0.0.1", no_proxy="127.0.0.1", SLIME_ACCELERATOR="auto",
+               # Keep scheduler snapshot sends nonblocking during startup diagnostics.
+               # ZmqShmLoadSnapshotReader still writes SHM under file locks.
+               SGLANG_LOAD_SNAPSHOT_USE_ZMQ="1",
+               # Every Python process dumps its stacks on SIGABRT for the stall report.
+               PYTHONFAULTHANDLER="1")
     env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
-    probe = ("import sglang, slime, isoexec.runtimes.sglang.entry as e, isoexec.integrations.slime.actor as a; "
-             "from sglang.srt.server_args import ServerArgs; print('IMPORT_PROBE=ok', sglang.__version__)")
-    if save("import_probe", sh(f"{python} -c \"{probe}\"", cwd=SLIME, env=env))["returncode"]:
+    config = json.loads((Path(model_path) / "config.json").read_text())
+    return {"python": python, "env": env, "model": model, "model_path": str(model_path), "config": config,
+            "train_data": lines.get("TRAIN_DATA"), "dataset_revision": lines.get("DATASET_REVISION")}
+
+
+def _recorder(out_dir: Path, out: dict):
+    def save(name, value):
+        out[name] = value
+        (out_dir / "result.json").write_text(json.dumps(out, indent=2, default=str))
+        volume.commit()
+        return value
+
+    return save
+
+
+# CPU tests that exercise the code paths this gate runs; Linux has the triton/megatron the Mac lacks.
+PREFLIGHT_TESTS = [
+    "isoexec/runtimes/sglang/tests", "isoexec/integrations/slime/tests", "tools/validation/test_slime_gate_cpu.py",
+    "isoexec/runtimes/megatron/tests", "isoexec/runtimes/vllm/tests/test_definition_cpu.py",
+    "isoexec/runtimes/vllm/tests/test_attention_core_cpu.py", "isoexec/runtimes/vllm/tests/test_gdn_core_cpu.py",
+    "isoexec/integrations/skyrl/tests/test_native_weight_sync_cpu.py", "isoexec/ops/collectives/tests",
+]
+
+
+@app.function(image=image, cpu=8, memory=32768, timeout=5400, volumes={str(CACHE): volume})
+def preflight(run_id: str, case: dict, num_rollout: int, sources: dict) -> dict:
+    """Everything decidable without a GPU, in the GPU run's exact environment."""
+    out_dir = OUT / run_id / "preflight"
+    volume.reload()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out: dict = {"case": case, "sources": sources}
+    save = _recorder(out_dir, out)
+    staged = _prepare(out_dir, case, save)
+    if staged is None:
+        return out
+    python, env = staged["python"], staged["env"]
+    # A driverless host: megatron's imports dlopen libcuda (flash_mla). The toolkit's stub satisfies the
+    # loader while every CUDA call still fails, so CPU-only code paths run and GPU paths stay unreachable.
+    stub = Path("/tmp/libcuda-stub")
+    stub.mkdir(exist_ok=True)
+    if not (stub / "libcuda.so.1").exists():
+        (stub / "libcuda.so.1").symlink_to("/usr/local/cuda/lib64/stubs/libcuda.so")
+    env = dict(env, LD_LIBRARY_PATH=f"{stub}:{env.get('LD_LIBRARY_PATH', '')}")
+    save("isoexec_tests", sh(f"{python} -m pytest -q -p no:cacheprovider {' '.join(PREFLIGHT_TESTS)}", cwd=ISOEXEC,
+                             env=env, log=out_dir / "isoexec-tests.log"))
+    save("slime_tests", sh(f"{python} -m pytest -q -p no:cacheprovider tests/test_weight_sync_cpu.py "
+                           "tests/test_megatron_argument_validation.py", cwd=SLIME, env=env,
+                           log=out_dir / "slime-tests.log"))
+    args = slime_args(case, staged["model_path"], staged["train_data"], out_dir / "gate", num_rollout=num_rollout,
+                      fault=None, config=staged["config"])
+    spec = json.dumps({"slime_args": args})
+    (out_dir / "preflight_spec.json").write_text(spec)
+    save("contracts", sh(f"{python} {ISOEXEC}/tools/validation/slime_gate_preflight.py {out_dir / 'preflight_spec.json'}",
+                         cwd=SLIME, env=env, log=out_dir / "contracts.log"))
+    return out
+
+
+@app.function(image=image, gpu="H100", cpu=16, memory=131072, timeout=10800, volumes={str(CACHE): volume})
+def run(run_id: str, case: dict, fault: str | None, num_rollout: int, sources: dict) -> dict:
+    out_dir = OUT / run_id
+    volume.reload()
+    if (out_dir / "started").exists():
+        return {"restarted_after_preemption": True}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "started").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    out: dict = {"case": case, "fault": fault, "sources": sources}
+    save = _recorder(out_dir, out)
+    save("host", sh("nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader; nproc"))
+    staged = _prepare(out_dir, case, save)
+    if staged is None:
+        return out
+    python, env, model_path = staged["python"], staged["env"], staged["model_path"]
+    gate_dir = out_dir / "gate"
+    # The contract checks again, now with CUDA: slime's ServerArgs construction resolves its accelerator.
+    spec_path = out_dir / "preflight_spec.json"
+    spec_path.write_text(json.dumps({"slime_args": slime_args(case, model_path, staged["train_data"], out_dir / "preflight-gate",
+                                                              num_rollout=num_rollout, fault=fault,
+                                                              config=staged["config"])}))
+    if save("contracts", sh(f"{python} {ISOEXEC}/tools/validation/slime_gate_preflight.py {spec_path}", cwd=SLIME,
+                            env=env, log=out_dir / "contracts.log"))["returncode"]:
         return out
     ray = str(Path(python).with_name("ray"))
     sh(f"{ray} stop --force", env=env)
     save("ray_start", sh(f"{ray} start --head --node-ip-address 127.0.0.1 --num-gpus {case['gpus']} "
                          "--temp-dir=/tmp/ray --disable-usage-stats", env=env))
     command = " ".join([python, "-m", "isoexec.integrations.slime.train",
-                        *slime_args(case, str(model_path), train_data, gate_dir, num_rollout=num_rollout,
-                                    fault=fault, config=config)])
+                        *slime_args(case, model_path, staged["train_data"], gate_dir, num_rollout=num_rollout,
+                                    fault=fault, config=staged["config"])])
     save("manifest", {"isoexec": sources.get("isoexec"), "slime": sources.get("slime"),
-                      "sglang": SGLANG[1], "sglang_kernel": SGLANG_KERNEL, "sglang_router": SGLANG_ROUTER_WHEEL,
-                      "image": BASE_IMAGE, "model": model, "model_path": str(model_path),
-                      "dataset": {"repo": "zhuzilin/gsm8k", "revision": dataset_revision},
+                      "sglang": SGLANG[1], "sglang_wheel": SGLANG_WHEEL, "sglang_kernel": SGLANG_KERNEL, "sglang_router": SGLANG_ROUTER_WHEEL,
+                      "image": BASE_IMAGE, "model": staged["model"], "model_path": model_path,
+                      "dataset": {"repo": "zhuzilin/gsm8k", "revision": staged["dataset_revision"]},
                       "case": case, "fault": fault, "command": command})
     (out_dir / "run_manifest.json").write_text(json.dumps(out["manifest"], indent=2))
-    job = save("job", sh(command, cwd=SLIME, env=dict(env, RAY_ADDRESS="127.0.0.1:6379"), timeout=9000,
-                         log=out_dir / "train.log"))
+    job = save("job", watched(command, cwd=SLIME, env=dict(env, RAY_ADDRESS="127.0.0.1:6379"),
+                               log=out_dir / "train.log", dump=out_dir / "stall", python=python))
     sh(f"{ray} stop --force", env=env)
     if fault:
         log = (out_dir / "train.log").read_text(errors="replace")
@@ -418,7 +612,7 @@ def run(run_id: str, case: dict, fault: str | None, num_rollout: int, sources: d
 
 
 @app.local_entrypoint()
-def main(case: str = "tp1pp1", case_json: str = "", fault: str = "", num_rollout: int = 2):
+def main(case: str = "tp1pp1", case_json: str = "", fault: str = "", num_rollout: int = 2, stage: str = "preflight"):
     """``--case-json`` runs a team-specified layout, e.g. '{"name":"tp2","model":"qwen3_5_0_8b","gpus":2,
     "trainer_tp":2,"trainer_pp":1,"trainer_ep":1,"engine_tp":2,"engine_pp":1}'."""
     if num_rollout < 2:
@@ -437,7 +631,22 @@ def main(case: str = "tp1pp1", case_json: str = "", fault: str = "", num_rollout
         raise SystemExit(f"unknown fault {fault!r}; known: {sorted(FAULT_REFUSALS)}")
     run_id = time.strftime("%Y%m%dT%H%M%S") + f"-{case}" + (f"-{fault}" if fault else "")
     print(f"RUN_ID={run_id} SOURCES={json.dumps(SOURCES)}")
-    result = run.with_options(gpu=f"H100:{spec['gpus']}").remote(run_id, spec, fault or None, num_rollout, SOURCES)
+    if stage == "preflight":
+        checked = preflight.remote(run_id, spec, num_rollout, SOURCES)
+        summary = {key: value.get("returncode") for key, value in checked.items()
+                   if isinstance(value, dict) and "returncode" in value}
+        print("PREFLIGHT_SUMMARY=" + json.dumps(summary | {"install": checked.get("install")}))
+        for key in ("install_failure", "contracts", "isoexec_tests", "slime_tests"):
+            value = checked.get(key)
+            if isinstance(value, dict) and value.get("returncode"):
+                print(f"--- {key}\n{value['tail']}")
+            elif key == "install_failure" and value:
+                print(f"--- {key}\n{json.dumps(value)[-6000:]}")
+        return
+    if stage != "gpu":
+        raise SystemExit("--stage is preflight or gpu")
+    result = run.with_options(gpu=f"H100:{spec['gpus']}", memory=spec.get("host_memory_mb", 131072),
+                              cpu=max(16, 8 * spec["gpus"])).remote(run_id, spec, fault or None, num_rollout, SOURCES)
     print("RESULT=" + json.dumps({key: result.get(key) for key in ("install", "job", "verify", "negative")},
                                  default=lambda value: value if not isinstance(value, dict) else
                                  {k: value[k] for k in value if k != "tail"}))

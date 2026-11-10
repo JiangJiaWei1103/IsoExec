@@ -23,6 +23,7 @@ def model(monkeypatch):
     model._pp = SimpleNamespace(rank_in_group=0)
     model.start_layer, model.end_layer = 0, 1
     model._remote_updates, model._update_aliases = set(), {}
+    model._ep_size, model._etp_size, model._pruned_experts = 1, None, frozenset()
     model._loaded_weights, model._weight_update_failed = None, False
     model.weight_receipt = None
     model._logits_processor = lambda *args: args

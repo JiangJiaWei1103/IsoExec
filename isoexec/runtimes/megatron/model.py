@@ -98,7 +98,8 @@ class MegatronModel(MegatronModule):
         if cp_size not in (1, 2):
             # The CP gather's backward sums two contributors in one commutative add; more need a fixed order.
             raise ValueError("MegatronModel construction requires context_parallel_size 1 or 2")
-        if pg_collection.cp.size() != cp_size:
+        cp_group = getattr(pg_collection, "cp", None)
+        if (1 if cp_group is None else cp_group.size()) != cp_size:
             raise ValueError("MegatronModel construction requires matching CP config and group size")
         if cp_size > 1 and config.sequence_parallel:
             raise ValueError("MegatronModel construction does not combine CP with SP")
@@ -161,7 +162,7 @@ class MegatronModel(MegatronModule):
             prepare_sequence_parallel_graph(self.graph_module, tp_size=tp_size, scatter=scatter.fn)
         # TODO(jiangjiawei1103): Review binding details.
         bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, sp=sp, placement=placement,
-                         cp_group=pg_collection.cp if cp_size > 1 else None)
+                         cp_group=cp_group if cp_size > 1 else None)
         # Loading skips other stages' names and resolves tied names to the local Parameter. MoE binding
         # removes experts other EP ranks own, so their names are skipped the same way.
         held = set(dict(self.graph_module.named_parameters(remove_duplicate=False)))
@@ -290,8 +291,8 @@ class MegatronModel(MegatronModule):
                 raise ValueError("Megatron PP requires a [T, 1, hidden] activation for this packed batch")
             cu = cu.to(device=incoming.device)
         # TODO(jiangjiawei1103): Review and think about if we really need seq ctx input into gm.
-        cp = self.pg_collection.cp
-        if cp.size() > 1:
+        cp = getattr(self.pg_collection, "cp", None)
+        if cp is not None and cp.size() > 1:
             if position_ids is not None:
                 raise ValueError("Under CP the native model derives zigzag positions; position_ids must be None")
             seq = cp_sequence_context(

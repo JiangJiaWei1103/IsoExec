@@ -112,14 +112,46 @@ def _dcp_plan(forward_batch, rows: torch.Tensor, seq_lens_cpu: tuple[int, ...], 
 
 
 def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> StepState:
-    """Validate the batch and build its step state; refuses modes and cached prefixes this host does not serve."""
+    """Validate the batch and build its step state; refuses modes and cached prefixes this host does not serve.
+
+    Decode builds only device ops on SGLang's persistent batch buffers and host values fixed for the
+    engine's life (batch size, the request table's width), so the same code runs eagerly and inside a
+    captured decode graph: the page table spans the whole request table and ``max_k`` is that width,
+    while ``seqused_k`` (the live ``seq_lens``) bounds what the single-split kernel reads.
+    """
     from sglang.srt.mem_cache.memory_pool import KVWriteLoc
     from sglang.srt.model_executor.forward_context import get_attn_backend
+    from sglang.srt.runtime_context import get_parallel
 
     mode = getattr(forward_batch.forward_mode, "name", str(forward_batch.forward_mode))
     if mode not in SERVED_MODES:
         raise BindingError(f"forward mode {mode} is not served by SglangModel (served: {SERVED_MODES})")
     count = int(forward_batch.batch_size)
+    device = forward_batch.positions.device
+    capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    dcp_size = get_parallel().attn_dcp_size
+    backend = get_attn_backend()
+    req_to_token = backend.req_to_token_pool.req_to_token
+    rows = forward_batch.req_pool_indices.to(torch.long)
+    write_loc = KVWriteLoc.for_batch(forward_batch)
+    if mode == "DECODE" and dcp_size == 1:
+        width = int(req_to_token.shape[1])
+        pages = (width + page_size - 1) // page_size
+        table = req_to_token[rows, : pages * page_size]
+        table = (table if page_size == 1 else table[:, ::page_size] // page_size).to(torch.int32)
+        host_rows = () if capturing else _ints(
+            forward_batch.req_pool_indices_cpu if getattr(forward_batch, "req_pool_indices_cpu", None) is not None
+            else forward_batch.req_pool_indices, count, "req_pool_indices")
+        return StepState(
+            mode="decode", batch_size=count, query_lens=(1,) * count, seq_lens_cpu=(),
+            req_pool_indices=rows, req_pool_indices_cpu=host_rows,
+            cu_q=torch.arange(count + 1, dtype=torch.int32, device=device),
+            seq_lens=forward_batch.seq_lens.to(torch.int32), block_table=table.contiguous(),
+            max_q=1, max_k=pages * page_size, kv_pool=backend.token_to_kv_pool, write_loc=write_loc,
+            forward_batch=forward_batch, cp_prefill=cp_prefill,
+        )
+    if capturing:
+        raise BindingError(f"{mode} under decode CP or prefill is not captured; it must run eagerly")
     tokens = int(forward_batch.input_ids.shape[0]) if forward_batch.input_ids is not None \
         else int(forward_batch.positions.shape[-1])
     seq_lens_cpu = _ints(forward_batch.seq_lens_cpu, count, "seq_lens_cpu")
@@ -135,10 +167,6 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> St
         query_lens = (1,) * count
     if sum(query_lens) != tokens:
         raise BindingError(f"query lengths {query_lens} do not cover the {tokens} batch tokens")
-    backend = get_attn_backend()
-    req_to_token = backend.req_to_token_pool.req_to_token
-    device = forward_batch.positions.device
-    rows = forward_batch.req_pool_indices.to(torch.long)
     max_k = max(seq_lens_cpu) if seq_lens_cpu else 0
     pages = (max_k + page_size - 1) // page_size
     table = req_to_token[rows, : pages * page_size]
@@ -146,10 +174,8 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> St
     cu = [0]
     for length in query_lens:
         cu.append(cu[-1] + length)
-    dcp, write_loc = None, KVWriteLoc.for_batch(forward_batch)
-    from sglang.srt.runtime_context import get_parallel
-
-    if get_parallel().attn_dcp_size > 1:
+    dcp = None
+    if dcp_size > 1:
         dcp, write_loc = _dcp_plan(forward_batch, rows, seq_lens_cpu, req_to_token, page_size, device)
         table = dcp.block_table
     return StepState(

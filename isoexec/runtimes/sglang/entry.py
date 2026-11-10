@@ -28,7 +28,7 @@ class SglangModel(model.SglangModel):
             raise ValueError("SglangModel construction requires quantization off")
         if kwargs:
             raise ValueError(f"SglangModel takes no extra construction arguments, got {sorted(kwargs)}")
-        from sglang.srt.distributed import get_pp_group
+        from sglang.srt.distributed.parallel_state import get_pp_group
         from sglang.srt.distributed.utils import get_pp_indices
 
         from isoexec.compiler.capture.capture import capture

@@ -61,6 +61,12 @@ class _ContextParallelBody:
                                     pp_proxy_tensors=pp_proxy_tensors, cp_prefill=True)
 
 
+def _dp_token_bound(forward_batch) -> int | None:
+    """The largest attention-DP rank's token count in this batch, or None without attention DP."""
+    counts = getattr(forward_batch, "global_num_tokens_cpu", None)
+    return int(max(counts)) if counts else None
+
+
 def _registered_name(name: str) -> str:
     """Qualify a stage graph name by ``body`` or ``head`` as ``SglangModel`` registers it."""
     return name if name.startswith("head.") else f"body.{name}"
@@ -101,8 +107,13 @@ class SglangModel(nn.Module):
     ) -> None:
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("SglangModel construction requires meta parameters")
-        from sglang.srt.distributed import get_pp_group
-        from sglang.srt.distributed.parallel_state import get_attn_tp_group, get_world_group
+        from sglang.srt.distributed.parallel_state import (
+            get_attn_tp_group,
+            get_moe_ep_group,
+            get_pp_group,
+            get_world_group,
+        )
+        from sglang.srt.runtime_context import get_parallel
 
         super().__init__()
         self.source = source
@@ -125,13 +136,52 @@ class SglangModel(nn.Module):
         self.body, self.head = _split_body_and_head(graph_module)
         if pp.world_size > 1:
             prepare_pipeline_graph(self.body)
-        shard_parameter_shapes(self, tp_size=tp.world_size, side="engine")
+        has_moe = any(isinstance(module, MoE) for module in self.body.modules())
+        parallel = get_parallel()
+        ep_group = None
+        if parallel.moe_ep_size > 1:
+            if not has_moe:
+                raise ValueError("SglangModel with ep_size > 1 requires MoE layers")
+            if parallel.moe_tp_size != 1:
+                raise ValueError(f"SglangModel EP holds whole experts: moe_tp_size must be 1, got {parallel.moe_tp_size}")
+            ep = get_moe_ep_group()
+            if not set(tp.ranks) <= set(ep.ranks):
+                # The dispatch shard: attention-TP ranks hold the same tokens and each dispatches its slice.
+                raise ValueError(f"SglangModel EP needs the attention-TP ranks {tp.ranks} inside the EP group {ep.ranks}")
+            if pp.world_size > 1:
+                raise ValueError("SglangModel EP is served at PP1 only")
+            ep_group = ep.device_group
+        self._ep_size = 1 if ep_group is None else ep_group.size()
+        # Expert tensors are whole on their owner under EP (ETP=1); otherwise they split over TP.
+        self._etp_size = 1 if self._ep_size > 1 else None
+        placement = (placement_from_groups(tp_group=self._tp_group, pp_group=pp.device_group, ep_group=ep_group)
+                     if has_moe else None)
+        self._pruned_experts: frozenset[str] = frozenset()
+        if placement is not None and placement.ep.size > 1:
+            # Keep only this rank's experts before allocation; their global keys stay unchanged.
+            before = {name for name, _ in self.body.named_parameters(remove_duplicate=False)}
+            for module in self.body.modules():
+                if isinstance(module, MoE):
+                    module.narrow_held(placement, site="body")
+            after = {name for name, _ in self.body.named_parameters(remove_duplicate=False)}
+            self._pruned_experts = frozenset(before - after)
+        shard_parameter_shapes(self, tp_size=tp.world_size, side="engine", etp_size=self._etp_size)
         set_local_dims(self, tp_size=tp.world_size)
         allocate_tensors(self, device=torch.device("cuda", torch.cuda.current_device()))
-        has_moe = any(isinstance(module, MoE) for module in self.body.modules())
-        placement = (placement_from_groups(tp_group=self._tp_group, pp_group=pp.device_group)
-                     if has_moe else None)
         bind_body_ops(self.body, tp_group=self._tp_group, placement=placement)
+        # Attention-DP peers that serve no request this step still enter every EP exchange (IDLE batches).
+        # They run the MoE calls in the body graph's execution order, which fixes the exchange order.
+        self._moe_layers = tuple(
+            self.body.get_submodule(str(node.target)) for node in self.body.graph.nodes
+            if node.op == "call_module" and isinstance(self.body.get_submodule(str(node.target)), MoE)
+        ) if self._ep_size > 1 else ()
+        if self._ep_size > 1 and not self._moe_layers:
+            raise BindingError("SglangModel EP found no MoE call in the body graph to replay on IDLE batches")
+        self._ep_bound: int | None = None
+        if self._ep_size > 1:
+            from isoexec.ops.moe.expert_parallel import set_engine_token_bound
+
+            set_engine_token_bound(self._ep_token_bound)
         if self.head is not None:
             bind_head_ops(self.head, tp_group=self._tp_group, provider=PROVIDER)
         attach_packed_experts(self.body)
@@ -149,9 +199,10 @@ class SglangModel(nn.Module):
              if node.op == "call_module" and isinstance(self.body.get_submodule(str(node.target)), Embedding)),
             None,
         )
-        self._remote_parameters = definition.remote_parameters
+        # Experts other EP ranks own are skipped by name, like other stages' parameters.
+        self._remote_parameters = definition.remote_parameters | self._pruned_experts
         self._parameter_aliases = dict(definition.parameter_aliases)
-        self._remote_updates = frozenset(_registered_name(name) for name in definition.remote_parameters)
+        self._remote_updates = frozenset(_registered_name(name) for name in self._remote_parameters)
         self._update_aliases = {_registered_name(name): _registered_name(local)
                                 for name, local in definition.parameter_aliases.items()}
         self._loaded_weights: set[nn.Parameter] | None = None
@@ -160,12 +211,11 @@ class SglangModel(nn.Module):
         self._weight_update_failed = False
         self.weight_receipt: dict[str, Any] | None = None
         self._logits_processor = None
+        self._vocab_size = int(text_config.vocab_size)
         if self.head is not None:
             from .logits import logits_processor
 
-            rows = (lambda logits: {FULL_LOGPROBS_KEY: self._full_rows(logits)}) if self.settings.get("full_logprobs") \
-                else None
-            self._logits_processor = logits_processor(text_config, self._head_logits, rows)
+            self._logits_processor = logits_processor(text_config, self._head_logits)
         # SGLang's prefill-CP runner calls model.model / logits_processor / lm_head / pp_group directly.
         self.lm_head = _head_stand_in()
         self.pp_group = pp
@@ -210,6 +260,8 @@ class SglangModel(nn.Module):
         """Run the body for one SGLang batch and return logits output, or PP proxy tensors on a nonfinal stage."""
         if kwargs.get("get_embedding"):
             raise BindingError("SglangModel serves token generation only: no embeddings")
+        if forward_batch.forward_mode.is_idle():
+            return self._idle(forward_batch)
         hidden = self.run_body(input_ids, positions, forward_batch, input_embeds=input_embeds,
                                pp_proxy_tensors=pp_proxy_tensors, cp_prefill=False)
         if self.head is None:
@@ -227,6 +279,7 @@ class SglangModel(nn.Module):
         if first == (pp_proxy_tensors is not None):
             raise BindingError("SglangModel: the first stage takes input_ids, later stages take pp_proxy_tensors")
         self._step = state = step_state(forward_batch, page_size=self.page_size, cp_prefill=cp_prefill)
+        self._ep_bound = _dp_token_bound(forward_batch)
         try:
             for layer in self.gdn_layers:
                 if layer.capacity < state.req_pool_indices.numel() or any(
@@ -241,11 +294,45 @@ class SglangModel(nn.Module):
                 hidden = self.body(input_ids=seq.input_ids, seq=seq, hidden_states=incoming)
         finally:
             self._step = None
+            self._ep_bound = None
         if self.head is None:
             from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
             return PPProxyTensors({"hidden_states": hidden})
         return hidden
+
+    @torch.no_grad()
+    def _idle(self, forward_batch):
+        """An attention-DP rank with no request this step: join every EP exchange its peers run, emit no rows.
+
+        Each MoE call takes one zero token, in body execution order, and its output is discarded. The
+        peers' token bound sizes the same static dispatch blocks they send.
+        """
+        if self._loaded_weights is not None or self._weight_update_failed:
+            raise BindingError("SglangModel cannot forward with an unfinished or failed weight update")
+        if self.head is None:
+            raise BindingError("SglangModel serves IDLE batches at PP1 only")
+        device = torch.device("cuda", torch.cuda.current_device())
+        if self._moe_layers:
+            self._ep_bound = _dp_token_bound(forward_batch)
+            try:
+                for module in self._moe_layers:
+                    module(torch.zeros(1, int(module.router.weight.shape[-1]), dtype=torch.bfloat16, device=device),
+                           None)
+            finally:
+                self._ep_bound = None
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+        return LogitsProcessorOutput(next_token_logits=torch.empty(0, self._vocab_size, dtype=torch.float32,
+                                                                   device=device))
+
+    def _ep_token_bound(self, tokens: int) -> int:
+        """The most tokens any EP peer feeds this MoE call, so every peer sizes the same static blocks.
+
+        Eager attention-DP batches carry each DP rank's count; graph replays pad every DP rank to one
+        batch size, so this call's own count is the bound.
+        """
+        return tokens if self._ep_bound is None else max(tokens, self._ep_bound)
 
     def _head_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """FP32 logits of the rows SGLang's logits processor selected, gathered across TP and trimmed."""
@@ -254,6 +341,19 @@ class SglangModel(nn.Module):
         if self._tp_group.size() > 1:
             logits = gather_vocab(logits, self._tp_group)
         return self.head.trim_to_vocab(logits.to(torch.float32))
+
+    def observe_logits(self, logits_output) -> None:
+        """Attach full rows to SGLang's logits output; ``patches`` calls it before ``ModelRunner.sample``.
+
+        It runs outside any captured graph, after eager forwards and graph replays alike, and before the
+        sampler divides the logits in place.
+        """
+        if self.head is None or not self.settings.get("full_logprobs"):
+            return
+        logits = logits_output.next_token_logits
+        if logits is None or logits.shape[0] == 0:
+            return
+        logits_output.customized_info = {FULL_LOGPROBS_KEY: self._full_rows(logits)}
 
     def _full_rows(self, logits: torch.Tensor) -> list[str]:
         """One packed float32 row per request: the engine's full logprob producer at the scoring temperature.
@@ -318,6 +418,7 @@ class SglangModel(nn.Module):
             "rank": torch.distributed.get_rank(self._weight_update_cpu_group),
             "world_size": torch.distributed.get_world_size(self._weight_update_cpu_group),
             "tp_rank": tp.rank(), "tp_size": tp.size(), "pp_rank": self._pp.rank_in_group,
+            "ep_size": self._ep_size, "pruned_experts": len(self._pruned_experts),
             "stage_layers": [self.start_layer, self.end_layer],
             "parameters": len(names), "parameter_bytes": sum(p.numel() * p.element_size() for p in names.values()),
             "verified_parameters": len(names) - len(unverified) if verify else 0,
@@ -362,10 +463,12 @@ class SglangModel(nn.Module):
     def _copy_parameter_update(self, logical_name: str, parameter: nn.Parameter, tensor: torch.Tensor) -> None:
         """Copy this rank's slice of a full logical tensor; a repeat compares it against the live Parameter."""
         tp = self._tp_group
-        expected = global_shape(self, logical_name, parameter, tp_size=tp.size(), side="engine")
+        expected = global_shape(self, logical_name, parameter, tp_size=tp.size(), side="engine",
+                                etp_size=self._etp_size)
         if tensor.is_meta or tuple(tensor.shape) != expected or tensor.dtype != parameter.dtype:
             raise ValueError(f"{logical_name}: update requires the full tensor shape and registered dtype")
-        tensor = slice_weight(self, logical_name, tensor, tp_size=tp.size(), tp_rank=tp.rank(), side="engine")
+        tensor = slice_weight(self, logical_name, tensor, tp_size=tp.size(), tp_rank=tp.rank(), side="engine",
+                              etp_size=self._etp_size)
         assert self._loaded_weights is not None
         if parameter in self._loaded_weights:
             # The second appearance in one round reads the destination Parameter itself: the
@@ -397,7 +500,8 @@ class SglangModel(nn.Module):
         tp = self._tp_group
         logical = load_weights(stage, weights, source=self.source, hf_config=self.hf_config,
                                tp_size=tp.size(), tp_rank=tp.rank(), side="engine",
-                               remote=self._remote_parameters, aliases=self._parameter_aliases)
+                               remote=self._remote_parameters, aliases=self._parameter_aliases,
+                               etp_size=self._etp_size)
         loaded = {self.get_parameter(_registered_name(name)) for name in logical}
         missing = sorted(name for name, parameter in self.named_parameters() if parameter not in loaded)
         if missing:

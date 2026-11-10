@@ -43,6 +43,36 @@ class GateStream:
                 yield name, tensor
 
 
+class LiveWeights:
+    """slime's ``TensorBackuper`` for an actor that keeps no other model: the live Parameters are the copy.
+
+    slime backs up and restores the actor around reference/teacher forwards. With neither present the
+    restore is the identity, and the native weight source streams the live Parameters, so a pinned host
+    copy of the whole model per rank (14.3B parameters per DP replica for the MoE fixture) holds nothing.
+    """
+
+    def __init__(self, source_getter) -> None:
+        del source_getter
+        self._tags: list[str] = []
+
+    @property
+    def backup_tags(self) -> list[str]:
+        return list(self._tags)
+
+    def backup(self, tag: str) -> None:
+        if tag != "actor":
+            raise ValueError(f"the IsoExec slime actor keeps no {tag!r} weights")
+        if tag not in self._tags:
+            self._tags.append(tag)
+
+    def restore(self, tag: str) -> None:
+        if tag not in self._tags:
+            raise ValueError(f"no {tag!r} weights were recorded")
+
+    def get(self, tag: str):
+        raise RuntimeError("no host copy of the actor weights: the native weight source streams live Parameters")
+
+
 def _write(settings: dict[str, Any], name: str, payload: dict[str, Any]) -> None:
     path = Path(settings["gate_dir"]) / name
     path.write_text(json.dumps(payload, sort_keys=True, indent=1, default=str), encoding="utf-8")
@@ -52,6 +82,18 @@ def _write(settings: dict[str, Any], name: str, payload: dict[str, Any]) -> None
 class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
     """The slime actor whose model, optimizer and weight source are IsoExec's native ones."""
 
+    def init(self, args, role, with_ref: bool = False, with_opd_teacher: bool = False):
+        if with_ref or with_opd_teacher:
+            raise ValueError("the IsoExec slime actor trains the actor alone: no reference or teacher model")
+        from slime.backends.megatron_utils import actor as host
+
+        original = host.TensorBackuper
+        host.TensorBackuper = LiveWeights
+        try:
+            return super().init(args, role, with_ref, with_opd_teacher)
+        finally:
+            host.TensorBackuper = original
+
     def initialize_model_and_optimizer(self, args, role: str):
         from .megatron import initialize_model_and_optimizer
 
@@ -59,6 +101,7 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
         self._syncs = 0
         self._rollout_id = None
         self._grad_receipt = None
+        self._fingerprints = None
         return initialize_model_and_optimizer(args, role)
 
     def create_weight_updater(self):
@@ -79,21 +122,23 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
     # -- optimizer --------------------------------------------------------------------------------
 
     def before_optimizer_step(self, optimizer, model) -> None:
-        from .megatron import gradient_receipt
+        from .megatron import gradient_receipt, parameter_fingerprints
 
         inject = self.args.isoexec["fault"] == "nonfinite_grad"
         self._grad_receipt = gradient_receipt(model, inject_nonfinite=inject)
+        self._fingerprints = parameter_fingerprints(model)
 
     def after_optimizer_step(self, optimizer, model, grad_norm) -> None:
         from isoexec.runtimes.megatron.optimizer import finish_native_optimizer_step
-        from slime.backends.megatron_utils.update_weight.common import named_params_and_buffers
+
+        from .megatron import parameter_fingerprints
 
         finish_native_optimizer_step(model)
         self._successful_steps += 1
-        # The backup still holds the weights this step started from (slime refreshes it after train()).
-        before = self.weights_backuper.get("actor")
-        changed = [name for name, live in named_params_and_buffers(self.args, model)
-                   if name in before and not torch.equal(live.detach().cpu(), before[name])]
+        # Fingerprints taken before the step; a collision can only hide a change, never invent one.
+        names = [name for chunk in model for name, _ in chunk.named_parameters()]
+        differs = (parameter_fingerprints(model) != self._fingerprints).tolist()
+        changed = [name for name, moved in zip(names, differs, strict=True) if moved]
         totals = torch.tensor([len(changed)], dtype=torch.long)
         dist.all_reduce(totals, group=_gloo())
         _write(self.args.isoexec, f"optimizer_step{self._successful_steps}.rank{dist.get_rank()}.json", {

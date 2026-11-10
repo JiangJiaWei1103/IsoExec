@@ -48,7 +48,7 @@
   "engine": {
     "replicas": {
       "status": "implemented-unverified",
-      "code": "one SGLang engine per replica; sglang_dp_size>1 refused",
+      "code": "one SGLang engine per replica; sglang_dp_size>1 refused; attention DP inside an engine (attn_dp_size) runs with EP, IDLE ranks join every EP exchange (model._idle)",
       "evidence": null
     },
     "tp": {
@@ -74,7 +74,8 @@
     },
     "moe": {
       "status": "implemented-unverified",
-      "code": "engine_binding.placement_from_groups: ETP=TP, EP=1; sglang_ep_size>1 refused",
+      "code": "engine_binding.placement_from_groups: ETP=TP at EP=1; EP>1 holds whole experts (ETP=1) over SGLang's moe_ep group with the attention-TP group as dispatch shard; ops/moe/expert_parallel.engine_expert_dispatch (static shapes for captured decode, from eric/experiment/verl-mrv2-paper f010e20b), token bound from forward_batch.global_num_tokens_cpu",
+      "limits": "moe_tp_size must be 1; attention-TP ranks inside the EP group; PP1",
       "evidence": null
     },
     "gdn_state": {
@@ -83,8 +84,9 @@
       "evidence": null
     },
     "cuda_graph": {
-      "status": "refused",
-      "code": "registration.server_settings disable_cuda_graph=True (first gate is eager)",
+      "status": "implemented-unverified",
+      "code": "registration.server_settings cuda_graph_backend_decode=full (prefill eager); _inputs.step_state decode uses only device ops on SGLang's persistent buffers with a full-width page table; patches wraps ModelRunner.sample so full rows are produced after replay",
+      "limits": "decode CP runs decode eagerly (host-built gather plan)",
       "evidence": null
     },
     "radix_cache_chunked_prefill": {

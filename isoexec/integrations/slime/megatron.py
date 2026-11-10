@@ -136,3 +136,14 @@ def gradient_receipt(model, *, inject_nonfinite: bool = False) -> dict[str, Any]
     if global_nonzero == 0:
         raise RuntimeError("every gradient is zero: the step did not run backward")
     return receipt
+
+
+@torch.no_grad()
+def parameter_fingerprints(model) -> torch.Tensor:
+    """One int64 sum of each Parameter's raw bits, in ``named_parameters`` order, on the device."""
+    sums = []
+    for chunk in model:
+        for _, parameter in chunk.named_parameters():
+            bits = parameter.detach().reshape(-1).view(torch.int16 if parameter.element_size() == 2 else torch.int32)
+            sums.append(torch.sum(bits, dtype=torch.int64))
+    return torch.stack(sums)

@@ -25,16 +25,22 @@ from isoexec.runtimes.parallel import validate_component_placement
 from isoexec.schema import Axis, Placement
 
 
-def placement_from_groups(*, tp_group: dist.ProcessGroup, pp_group: dist.ProcessGroup) -> Placement:
+def placement_from_groups(*, tp_group: dist.ProcessGroup, pp_group: dist.ProcessGroup,
+                          ep_group: dist.ProcessGroup | None = None) -> Placement:
     """Return the engine Placement that MoE components bind with.
 
-    Engines run without EP, so ETP equals TP and uses the TP group. Leaves and
-    leaf dtype match ``bind_row_parallel``.
+    Without ``ep_group`` (or at EP=1) ETP equals TP and uses the TP group. With EP>1 each rank holds whole
+    experts (ETP=1) and the TP axis is the dispatch shard: TP ranks hold the same tokens and each
+    dispatches its slice, exactly as the trainer's EP inside TP. Leaves and leaf dtype match
+    ``bind_row_parallel``.
     """
     from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
 
     tp, one = Axis(tp_group.size(), tp_group.rank(), tp_group), Axis(1, 0, None)
-    return Placement(tp=tp, ep=one, dp=one, pp=Axis(pp_group.size(), pp_group.rank(), pp_group), etp=tp, cp=one,
+    ep, etp = one, tp
+    if ep_group is not None and ep_group.size() > 1:
+        ep, etp = Axis(ep_group.size(), ep_group.rank(), ep_group), one
+    return Placement(tp=tp, ep=ep, dp=one, pp=Axis(pp_group.size(), pp_group.rank(), pp_group), etp=etp, cp=one,
                      side="engine", leaves=_num_leaves(),
                      leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32")
 

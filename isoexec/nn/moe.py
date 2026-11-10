@@ -478,10 +478,12 @@ class MoE(Component):
                     owns=bound.owns,
                 )
         if ep > 1:
-            from isoexec.ops.moe.expert_parallel import ep_combine, expert_dispatch
+            from isoexec.ops.moe.expert_parallel import ep_combine, engine_expert_dispatch, expert_dispatch
 
             base, combine = self.slots.resolved()["expert_mlp"], self.slots.resolved()["combine"]
-            fn = expert_dispatch(
+            # Engines replay captured decode graphs: their dispatch keeps static shapes and no host sync.
+            dispatch = engine_expert_dispatch if placement.side == "engine" else expert_dispatch
+            fn = dispatch(
                 base.fn,
                 ep=ep,
                 ep_rank=ep_rank,

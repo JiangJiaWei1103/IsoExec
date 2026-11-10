@@ -369,6 +369,141 @@ def expert_dispatch(
     return f
 
 
+#: Host-side bound on the tokens any EP peer feeds one MoE call, injected by the engine runtime
+#: (``ops/`` may not import an engine). ``None`` means every peer feeds this rank's own count.
+_ENGINE_TOKEN_BOUND: Callable[[int], int] | None = None
+_ENGINE_EP_CENSUS: dict[str, Any] = {"calls": 0, "captured_calls": 0, "routes_sent": None}
+
+
+def set_engine_token_bound(bound: Callable[[int], int] | None) -> None:
+    """Install the engine's cross-peer token bound used to size static expert dispatch buffers."""
+    global _ENGINE_TOKEN_BOUND
+    _ENGINE_TOKEN_BOUND = bound
+
+
+def engine_ep_census_state() -> dict[str, Any]:
+    return {key: (list(value) if isinstance(value, list) else value) for key, value in _ENGINE_EP_CENSUS.items()}
+
+
+def _engine_census(send: torch.Tensor, *, ep: int, ep_rank: int, tokens: int = 0, shard: tuple[int, int] = (0, 0),
+                   tp_rank: int = 0) -> None:
+    """Count routes by destination outside graph capture; a captured replay is counted only as a call."""
+    _ENGINE_EP_CENSUS["calls"] += 1
+    if send.is_cuda and torch.cuda.is_current_stream_capturing():
+        _ENGINE_EP_CENSUS["captured_calls"] += 1
+        return
+    if not os.environ.get(_EP_CENSUS_ENV):
+        return
+    counts = send.tolist()
+    totals = _ENGINE_EP_CENSUS["routes_sent"] or [0] * ep
+    _ENGINE_EP_CENSUS["routes_sent"] = [a + int(b) for a, b in zip(totals, counts)]
+    print(
+        f"[ISOEXEC-MOE-EP-ENGINE] pid={os.getpid()} ep_rank={ep_rank} ep={ep} calls={_ENGINE_EP_CENSUS['calls']} "
+        f"captured={_ENGINE_EP_CENSUS['captured_calls']} routes_sent={_ENGINE_EP_CENSUS['routes_sent']} "
+        f"remote_routes={sum(v for r, v in enumerate(_ENGINE_EP_CENSUS['routes_sent']) if r != ep_rank)} "
+        f"tp_rank={tp_rank} token_shard={shard[0]}:{shard[1]} of {tokens}",
+        flush=True,
+    )
+
+
+def engine_expert_dispatch(
+    inner: Callable[..., ExpertOutputs],
+    *,
+    ep: int,
+    ep_rank: int,
+    ep_group,
+    combine: Callable[..., torch.Tensor],
+    placement: Placement,
+) -> Callable[..., ExpertOutputs]:
+    """Forward-only EP dispatch with static shapes and no host synchronization, for graph capture.
+
+    Each TP rank takes the same contiguous token slice as :func:`expert_dispatch`, sends every
+    route to its expert's owner and folds the returned FP32 terms with the same combine in the
+    same ascending global-expert slot order. Instead of exchanging split sizes, every rank sends a
+    fixed ``capacity`` block to every peer (``ceil(bound / TP) * top_k`` routes, the most one token
+    slice can route to one owner); unused slots carry a zero row for local expert 0 with probability
+    zero, are computed by the owner like any other row, and are never placed in a token's fold.
+    The owner's per-row expert computation is the same callable on the same rows, so only the
+    batch it rides in differs, as it already does between trainer and engine layouts.
+    """
+    ds, ds_rank = placement.tp.size, placement.tp.rank
+    ds_group = cast("torch.distributed.ProcessGroup | None", placement.tp.group)
+    if placement.sp:
+        raise ShardError("engine EP dispatch keeps the replicated residual stream (Placement.sp=False)")
+
+    def f(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor, **kw) -> ExpertOutputs:
+        import torch.distributed as dist
+
+        if dist.get_rank(ep_group) != ep_rank or (ds > 1 and dist.get_rank(ds_group) != ds_rank):
+            raise ShardError("engine EP: Placement ranks disagree with the group handles")
+        dev = x.device
+        T, k = int(routing.indices.shape[0]), int(routing.indices.shape[1])
+        bound = T if _ENGINE_TOKEN_BOUND is None else int(_ENGINE_TOKEN_BOUND(T))
+        if bound < T:
+            raise ShardError(f"engine EP: token bound {bound} is below this call's {T} tokens")
+        e_local, H = int(gate_up.shape[0]), int(x.shape[-1])
+        t0, t1 = token_shard(T, ds, ds_rank)
+        tl = t1 - t0
+        capacity = -(-bound // ds) * k
+        xs, ps = x[t0:t1], routing.probs[t0:t1]
+        idx = routing.indices[t0:t1].long()
+        flat = idx.reshape(-1)
+        owner = torch.div(flat, e_local, rounding_mode="floor")
+        slot_asc = idx.argsort(dim=1).argsort(dim=1).reshape(-1)
+        tok = torch.arange(tl, device=dev, dtype=torch.int64).repeat_interleave(k)
+        onehot = torch.nn.functional.one_hot(owner, ep)
+        within = (onehot.cumsum(dim=0) - 1).gather(1, owner.view(-1, 1)).view(-1)
+        send_slot = owner * capacity + within
+        send_rows = x.new_zeros(ep * capacity, H)
+        send_rows.index_copy_(0, send_slot, xs.index_select(0, tok))
+        send_exp = torch.zeros(ep * capacity, dtype=torch.int32, device=dev)
+        send_exp.index_copy_(0, send_slot, torch.remainder(flat, e_local).to(torch.int32))
+        send_prb = ps.new_zeros(ep * capacity, 1)
+        send_prb.index_copy_(0, send_slot, ps.reshape(-1, 1))
+        _engine_census(onehot.sum(dim=0), ep=ep, ep_rank=ep_rank, tokens=T, shard=(t0, t1), tp_rank=ds_rank)
+        recv_rows = torch.empty_like(send_rows)
+        recv_exp = torch.empty_like(send_exp)
+        recv_prb = torch.empty_like(send_prb)
+        dist.all_to_all_single(recv_rows, send_rows, group=ep_group)
+        dist.all_to_all_single(recv_exp, send_exp, group=ep_group)
+        dist.all_to_all_single(recv_prb, send_prb, group=ep_group)
+        got: ExpertOutputs = inner(
+            recv_rows, RoutingResult(recv_exp.view(-1, 1), recv_prb, None), gate_up, down, **kw,
+        )
+        if got.layout != "permuted" or not isinstance(got.extra, torch.Tensor):
+            raise ShardError("moe.expert_mlp at engine EP>1 needs the permuted-rows layout with its permutation")
+        rows = got.rows if got.rows.dtype == torch.float32 else got.rows.to(torch.float32)
+        local = rows.new_empty(ep * capacity, H).index_copy_(0, got.extra.long(), rows)
+        back = torch.empty_like(local)
+        dist.all_to_all_single(back, local, group=ep_group)
+        # Place each of this rank's routes at its token's ascending-expert slot; padding is never read.
+        mine = back.index_select(0, send_slot)
+        buf = mine.new_empty(tl * k, H).index_copy_(0, tok * k + slot_asc, mine)
+        if tl:
+            si = torch.arange(tl, device=dev, dtype=torch.int64).repeat_interleave(k)
+            combine_rows = torch.arange(tl * k, dtype=torch.int32, device=dev).view(tl, k)
+            folded = combine(
+                ExpertOutputs(rows=buf, layout="permuted", routing=RoutingResult(idx.to(torch.int32), ps, None),
+                              extra=si, combine_rows=combine_rows),
+                None,
+            )
+            if folded.dtype != torch.float32:
+                # A rank with an empty token slice sends its FP32 term buffer in the TP restore below.
+                raise ShardError(f"engine EP: moe.combine must return unrounded FP32 rows, got {folded.dtype}")
+        else:
+            folded = buf
+        if ds == 1:
+            full = folded
+        else:
+            ext = [token_shard(T, ds, r) for r in range(ds)]
+            counts = [b - a for a, b in ext]
+            full = _EPRowExchange.apply(folded, torch.arange(t0, t1, device=dev), counts, max(counts), T, ds_group)
+        return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
+
+    f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_engine_static"
+    return f
+
+
 def ep_combine(inner: Callable[..., torch.Tensor], *, ep: int) -> Callable[..., torch.Tensor]:
     """Add shared output to already-folded expert rows; local layouts require matching shared slices."""
 
@@ -390,10 +525,13 @@ def ep_combine(inner: Callable[..., torch.Tensor], *, ep: int) -> Callable[..., 
 __all__ = [
     "EP_WIRE_DTYPE",
     "SEAM_N_LEAVES",
+    "engine_ep_census_state",
+    "engine_expert_dispatch",
     "ep_combine",
     "ep_routing_census",
     "ep_routing_census_state",
     "expert_dispatch",
     "expert_reduce",
+    "set_engine_token_bound",
     "token_shard",
 ]
