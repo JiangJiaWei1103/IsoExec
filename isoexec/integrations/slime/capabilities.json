@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "reference": {
+    "isoexec": "feat/vibe-slime@4d996d114fe73a3a08e7adcca33a12464fdc77c1 (vLLM runtime + MegatronModel)",
+    "newer_vllm_cp_sp_moe": "pending: the friend's vLLM CP/SP branch; this round implements CP against current main and aligns when it lands",
+    "sglang": "297e54fd105e974cdf401e5b4d20253a22c16f90 (v0.5.23)",
+    "slime": "feat/vibe-slime@79aa41a8 + uncommitted host hooks"
+  },
+  "status_values": [
+    "implemented-unverified",
+    "verified",
+    "refused",
+    "pending-reference"
+  ],
+  "trainer": {
+    "dp": {
+      "status": "implemented-unverified",
+      "code": "isoexec/integrations/slime/megatron.py; slime split_by_dp",
+      "evidence": null
+    },
+    "tp": {
+      "status": "implemented-unverified",
+      "code": "runtimes/megatron/model.py; integrations/slime/prescore.py (vocab slices)",
+      "evidence": null
+    },
+    "pp": {
+      "status": "implemented-unverified",
+      "code": "runtimes/megatron/model.py; prescore input rows on every stage",
+      "evidence": null
+    },
+    "cp": {
+      "status": "implemented-unverified",
+      "code": "runtimes/megatron/_binding.py _bind_context_parallel (attention seam + GDN conv/recurrence via cp_gather.make_cp_token_core); _inputs.cp_sequence_context; integrations/slime/prescore._owned_predictors",
+      "limits": "cp in {1,2}; zigzag slice_with_cp only (allgather_cp refused); no CP with SP or EP",
+      "evidence": null
+    },
+    "sp": {
+      "status": "implemented-unverified",
+      "code": "MegatronModel sequence_parallel passed through; out of scope this round",
+      "evidence": null
+    },
+    "ep_moe": {
+      "status": "implemented-unverified",
+      "code": "MegatronModel EP>1 with ETP=1; MegatronWeightSource gathers every global expert",
+      "evidence": null
+    }
+  },
+  "engine": {
+    "replicas": {
+      "status": "implemented-unverified",
+      "code": "one SGLang engine per replica; sglang_dp_size>1 refused",
+      "evidence": null
+    },
+    "tp": {
+      "status": "implemented-unverified",
+      "code": "runtimes/sglang/model.py (TP-local shards, gather_vocab head)",
+      "evidence": null
+    },
+    "pp": {
+      "status": "implemented-unverified",
+      "code": "runtimes/sglang/entry.py (get_pp_indices), PPProxyTensors hidden_states",
+      "evidence": null
+    },
+    "cp": {
+      "status": "implemented-unverified",
+      "code": "runtimes/sglang/_inputs._dcp_plan + _binding._dcp_kv (decode CP: masked writes of the DCP group's kv heads, global-order gather before the single-split kernel); _binding.cp_global/cp_local + model.prepare_cp_inputs/_ContextParallelBody (zigzag prefill CP: attention and GDN on the gathered stream)",
+      "limits": "dcp needs kv_heads divisible by TP; dcp and prefill CP are exclusive (SGLang); decode CP keeps no memory saving because each step gathers all keys",
+      "evidence": null
+    },
+    "sp": {
+      "status": "refused",
+      "code": "out of scope this round (Wil, 2026-11-09)",
+      "evidence": null
+    },
+    "moe": {
+      "status": "implemented-unverified",
+      "code": "engine_binding.placement_from_groups: ETP=TP, EP=1; sglang_ep_size>1 refused",
+      "evidence": null
+    },
+    "gdn_state": {
+      "status": "implemented-unverified",
+      "code": "runtimes/sglang/_binding.py GDNStateLayer keyed by req_pool_indices; SGLang's own mamba pool allocated but unread",
+      "evidence": null
+    },
+    "cuda_graph": {
+      "status": "refused",
+      "code": "registration.server_settings disable_cuda_graph=True (first gate is eager)",
+      "evidence": null
+    },
+    "radix_cache_chunked_prefill": {
+      "status": "refused",
+      "code": "_inputs.step_state refuses cached prefixes",
+      "evidence": null
+    }
+  },
+  "weight_sync": {
+    "colocated_tensor_ipc": {
+      "status": "implemented-unverified",
+      "code": "slime update_weight_from_tensor.py weight_source path",
+      "evidence": null
+    },
+    "nccl_distributed": {
+      "status": "implemented-unverified",
+      "code": "slime update_weight_from_distributed.py _send_source_weights (PP-stage-0 source rank sends)",
+      "evidence": null
+    },
+    "applied_byte_check": {
+      "status": "implemented-unverified",
+      "code": "GateStream second pass + SglangModel._copy_parameter_update compare",
+      "evidence": null
+    },
+    "pp_receipt_aggregation": {
+      "status": "pending-reference",
+      "code": "get_weights_by_name answers from one stage's TP group; PP>1 receipts cover the answering stage only",
+      "evidence": null
+    }
+  }
+}

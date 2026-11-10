@@ -1,0 +1,131 @@
+"""Build slime's trainer model, DDP, optimizer and scheduler from the native MegatronModel."""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Any
+
+import torch
+
+from isoexec.runtimes.megatron.model import MegatronModel
+
+
+class SlimeMegatronModel(MegatronModel):
+    """``MegatronModel`` accepting slime's forward keywords.
+
+    slime passes ``labels=None`` and its packed ``loss_mask``; the loss is slime's own, computed from
+    the returned logits, so neither enters the native forward.
+    """
+
+    def forward(self, input_ids, position_ids, attention_mask, *, packed_seq_params=None, labels=None,
+                loss_mask=None, **kwargs):
+        if labels is not None or kwargs:
+            raise ValueError(f"the native slime model takes no labels or extra inputs, got "
+                             f"{sorted(kwargs) + (['labels'] if labels is not None else [])}")
+        del loss_mask
+        return super().forward(input_ids, position_ids, attention_mask, packed_seq_params=packed_seq_params)
+
+
+def _dataclass_kwargs(cls, args, **renamed) -> dict[str, Any]:
+    out = {field.name: getattr(args, field.name) for field in dataclasses.fields(cls) if hasattr(args, field.name)}
+    out.update({name: getattr(args, source) for name, source in renamed.items() if hasattr(args, source)})
+    return out
+
+
+def initialize_model_and_optimizer(args, role: str):
+    """slime's ``initialize_model_and_optimizer`` contract with the native model as the only owner.
+
+    The HF checkpoint is loaded by the native factory, so iteration starts at zero. Megatron's own
+    process groups are the model's: slime's ``train()`` later installs its gradient finalizer, which
+    calls the same ``finalize_model_grads`` over the same groups the factory bound.
+    """
+    if role != "actor":
+        raise ValueError("the native slime trainer builds the actor only")
+    from megatron.core.distributed import DistributedDataParallelConfig
+    from megatron.core.optimizer import OptimizerConfig
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+    from slime.backends.megatron_utils.model import get_optimizer_param_scheduler
+
+    from isoexec.compiler.source import ModelSource
+    from isoexec.ops.collectives.pik_tp_invariant import select_trainer_transport
+    from isoexec.runtimes.megatron import factory
+    from isoexec.runtimes.trainer_installs import install_trainer_kernels
+
+    settings = args.isoexec
+    source, raw = ModelSource.from_dict(settings["source"]), settings["raw_config"]
+    deterministic = bool(getattr(args, "deterministic_mode", False))
+    install_trainer_kernels(args.hf_checkpoint, source=source, raw_config=raw,
+                            deterministic_attention_backward=deterministic)
+    select_trainer_transport("TRAINER")
+    recompute = getattr(args, "recompute_granularity", None)
+    if recompute not in (None, "full") or (recompute == "full" and args.recompute_method != "uniform"):
+        raise ValueError("native activation checkpointing supports full uniform recompute only")
+    model = factory.build_model(
+        source, raw, checkpoint_path=args.hf_checkpoint, training=True,
+        max_tokens=int(settings["trainer_capture_max_tokens"]),
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        transformer_config_kwargs={
+            "tensor_model_parallel_size": args.tensor_model_parallel_size,
+            "pipeline_model_parallel_size": args.pipeline_model_parallel_size,
+            "context_parallel_size": args.context_parallel_size,
+            "expert_model_parallel_size": args.expert_model_parallel_size,
+            "expert_tensor_parallel_size": args.expert_tensor_parallel_size,
+            "sequence_parallel": bool(args.sequence_parallel),
+            "deterministic_mode": deterministic,
+            "recompute_granularity": recompute,
+            "recompute_method": args.recompute_method if recompute else None,
+            "recompute_num_layers": args.recompute_num_layers if recompute else None,
+        },
+        model_cls=SlimeMegatronModel,
+    )
+    ddp_config = DistributedDataParallelConfig(**_dataclass_kwargs(
+        DistributedDataParallelConfig, args,
+        grad_reduce_in_fp32="accumulate_allreduce_grads_in_fp32",
+        check_for_nan_in_grad="check_for_nan_in_loss_and_grad",
+        bucket_size="ddp_bucket_size",
+    ))
+    optimizer_config = OptimizerConfig(**_dataclass_kwargs(OptimizerConfig, args))
+    optimizer_config.timers = None
+    ddp, optimizer = factory.wrap_ddp_and_optimizer(model, ddp_config=ddp_config, optimizer_config=optimizer_config)
+    scheduler = get_optimizer_param_scheduler(args, optimizer)
+    ddp.role = role
+    return [ddp], optimizer, scheduler, 0
+
+
+def native_stage(model) -> MegatronModel:
+    """The native model inside slime's DDP chunk list."""
+    from megatron.core.utils import unwrap_model
+
+    stages = unwrap_model(list(model))
+    if len(stages) != 1 or not isinstance(stages[0], MegatronModel):
+        raise ValueError("the IsoExec slime actor requires one native MegatronModel chunk")
+    return stages[0]
+
+
+@torch.no_grad()
+def gradient_receipt(model, *, inject_nonfinite: bool = False) -> dict[str, Any]:
+    """Check every DDP gradient buffer the optimizer will read, after reductions and before the step.
+
+    Covers the BF16/FP32 dense and expert buckets. A zero gradient is legal for an unused parameter,
+    but a step whose every gradient is zero did not run backward and is refused.
+    """
+    buffers, elements, nonfinite, nonzero = [], 0, 0, 0
+    for chunk in model:
+        for buffer in (*chunk.buffers, *chunk.expert_parallel_buffers):
+            data = buffer.grad_data
+            if inject_nonfinite and not buffers:
+                data.view(-1)[0] = float("nan")
+            bad = int((~torch.isfinite(data)).sum().item())
+            buffers.append({"dtype": str(data.dtype), "elements": data.numel(), "nonfinite": bad})
+            elements += data.numel()
+            nonfinite += bad
+            nonzero += int(torch.count_nonzero(data).item())
+    receipt = {"buffers": buffers, "elements": elements, "nonfinite": nonfinite, "nonzero": nonzero}
+    if not buffers:
+        raise RuntimeError("no DDP gradient buffers to check before the optimizer step")
+    if nonfinite:
+        raise RuntimeError(f"nonfinite gradients before the optimizer step: {receipt}")
+    if nonzero == 0:
+        raise RuntimeError("every gradient is zero: the step did not run backward")
+    return receipt
