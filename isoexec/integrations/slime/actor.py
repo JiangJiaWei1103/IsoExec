@@ -34,14 +34,13 @@ class GateStream:
         return self.source.metadata
 
     def iter_full(self):
-        for index, (name, tensor) in enumerate(self.source.iter_full()):
-            if self.fault == "drop_weight" and index == 0:
-                continue
-            if self.fault == "stop_mid_round" and index == 1:
-                raise RuntimeError("injected fault: weight update stopped mid-round")
-            yield name, tensor
-        if self.verify:
-            yield from self.source.iter_full()
+        for _ in range(2 if self.verify else 1):
+            for index, (name, tensor) in enumerate(self.source.iter_full()):
+                if self.fault == "drop_weight" and index == 0:
+                    continue
+                if self.fault == "stop_mid_round" and index == 1:
+                    raise RuntimeError("injected fault: weight update stopped mid-round")
+                yield name, tensor
 
 
 def _write(settings: dict[str, Any], name: str, payload: dict[str, Any]) -> None:
@@ -63,12 +62,14 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
         return initialize_model_and_optimizer(args, role)
 
     def create_weight_updater(self):
-        from slime.backends.megatron_utils.update_weight import create_weight_updater
-
         from isoexec.runtimes.megatron.weight_source import MegatronWeightSource
+        from slime.backends.megatron_utils.update_weight import create_weight_updater
 
         settings = self.args.isoexec
         self._weight_source = MegatronWeightSource(self.model, torch.bfloat16)
+        # The first metadata read gathers across PP. Every rank must participate,
+        # before rank 0 alone reads it to write the sync receipt.
+        self._weight_metadata = self._weight_source.metadata
         stream = GateStream(self._weight_source, verify=settings["verify_weights"], fault=settings["fault"])
         return create_weight_updater(
             self.args, self.model, weights_getter=lambda: self.weights_backuper.get("actor"),
@@ -84,9 +85,8 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
         self._grad_receipt = gradient_receipt(model, inject_nonfinite=inject)
 
     def after_optimizer_step(self, optimizer, model, grad_norm) -> None:
-        from slime.backends.megatron_utils.update_weight.common import named_params_and_buffers
-
         from isoexec.runtimes.megatron.optimizer import finish_native_optimizer_step
+        from slime.backends.megatron_utils.update_weight.common import named_params_and_buffers
 
         finish_native_optimizer_step(model)
         self._successful_steps += 1
@@ -147,6 +147,9 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
             state.input_rows.extend(row_identities(data["tokens"][index].cpu(), data["response_lengths"][index],
                                                    sample))
             state.weight_versions.update(str(v) for v in versions[index])
+            if {str(v) for v in versions[index]} != {str(self.weight_updater.weight_version)}:
+                state.version_failures.append({"sample": sample, "versions": versions[index],
+                                               "expected": str(self.weight_updater.weight_version)})
 
         def compare_then_score(logits, **kwargs):
             local = iterator.micro_batch_indices[iterator.offset - 1]
@@ -181,7 +184,7 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
 
         from isoexec.runtimes.sglang.model import WEIGHT_RECEIPT_NAME
 
-        metadata = self._weight_source.metadata
+        metadata = self._weight_metadata
         payload = {
             "sync": self._syncs, "weight_version": str(self.weight_updater.weight_version),
             "successful_steps": self._successful_steps, "verify_weights": settings["verify_weights"],

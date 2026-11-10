@@ -16,15 +16,15 @@ def _models(manager, selector: str):
 
 
 def _agree(model, error: str | None) -> str | None:
-    """Every TP rank of the stage must reach the same verdict before the host is answered."""
+    """Every engine rank must reach the same verdict before the host is answered."""
     import torch
 
-    group = getattr(model, "_tp_cpu_group", None)
+    group = getattr(model, "_weight_update_cpu_group", None)
     if group is None or torch.distributed.get_world_size(group) == 1:
         return error
     verdicts = [None] * torch.distributed.get_world_size(group)
     torch.distributed.all_gather_object(verdicts, error, group=group)
-    failures = [f"tp{rank}: {item}" for rank, item in enumerate(verdicts) if item is not None]
+    failures = [f"rank{rank}: {item}" for rank, item in enumerate(verdicts) if item is not None]
     return "; ".join(failures) or None
 
 
@@ -49,6 +49,8 @@ def install() -> None:
                 except Exception as exc:  # noqa: BLE001 -- answered to the host, which stays paused
                     error = f"{type(exc).__name__}: {exc}"
                 error = _agree(model, error)
+                if error is not None:
+                    model._weight_update_failed = True
         return out if error is None else BeginWeightUpdateReqOutput(success=False, message=error)
 
     def end_weight_update(self, recv_req):
@@ -64,6 +66,8 @@ def install() -> None:
                 except Exception as exc:  # noqa: BLE001 -- answered to the host, which stays paused
                     error = f"{type(exc).__name__}: {exc}"
                 error = _agree(model, error)
+                if error is not None:
+                    model._weight_update_failed = True
         return out if error is None else EndWeightUpdateReqOutput(success=False, message=error)
 
     SchedulerWeightUpdaterManager.begin_weight_update = begin_weight_update

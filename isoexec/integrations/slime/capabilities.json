@@ -4,7 +4,7 @@
     "isoexec": "feat/vibe-slime@4d996d114fe73a3a08e7adcca33a12464fdc77c1 (vLLM runtime + MegatronModel)",
     "newer_vllm_cp_sp_moe": "pending: the friend's vLLM CP/SP branch; this round implements CP against current main and aligns when it lands",
     "sglang": "297e54fd105e974cdf401e5b4d20253a22c16f90 (v0.5.23)",
-    "slime": "feat/vibe-slime@79aa41a8 + uncommitted host hooks"
+    "slime": "feat/vibe-slime@287664120667089f353d9737fe835e8aee585cd9"
   },
   "status_values": [
     "implemented-unverified",
@@ -110,8 +110,8 @@
       "evidence": null
     },
     "pp_receipt_aggregation": {
-      "status": "pending-reference",
-      "code": "get_weights_by_name answers from one stage's TP group; PP>1 receipts cover the answering stage only",
+      "status": "implemented-unverified",
+      "code": "get_weights_by_name and patches._agree gather over SGLang's world CPU group (all TP, CP and PP ranks); GPU validation pending",
       "evidence": null
     }
   }

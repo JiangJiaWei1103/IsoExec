@@ -14,6 +14,7 @@ from pathlib import Path
 def main() -> None:
     sys.path.insert(0, str(Path.cwd()))  # slime's train.py is a top-level script of its checkout
     import train as slime_train
+
     from slime.observability.logging_utils import configure_logger
     from slime.utils.arguments import parse_args
 

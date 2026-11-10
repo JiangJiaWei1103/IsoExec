@@ -102,7 +102,7 @@ class SglangModel(nn.Module):
         if any(not parameter.is_meta for parameter in definition.module.parameters()):
             raise ValueError("SglangModel construction requires meta parameters")
         from sglang.srt.distributed import get_pp_group
-        from sglang.srt.distributed.parallel_state import get_attn_tp_group
+        from sglang.srt.distributed.parallel_state import get_attn_tp_group, get_world_group
 
         super().__init__()
         self.source = source
@@ -112,6 +112,8 @@ class SglangModel(nn.Module):
         # of this model must run among ranks holding the same tokens, which prefill CP ranks do not.
         tp, pp = get_attn_tp_group(), get_pp_group()
         self._tp_group, self._tp_cpu_group = tp.device_group, tp.cpu_group
+        # Weight-update RPCs reach the whole engine, including every PP and CP rank.
+        self._weight_update_cpu_group = get_world_group().cpu_group
         self._pp = pp
         self.start_layer, self.end_layer = stage_layers
         if tp.world_size > 1:
@@ -192,6 +194,11 @@ class SglangModel(nn.Module):
             raise ValueError("Only the first PP stage embeds token IDs")
         return self.body.get_submodule(self._embedding_name)
 
+    @property
+    def logits_processor(self):
+        """SGLang's prefill-CP runner calls the processor directly after gathering the body output."""
+        return self._logits_processor
+
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         """Prefill CP inputs: token IDs only (the body embeds); SGLang shards them and the positions."""
         extra = {} if kwargs.get("pp_proxy_tensors") is None else {"pp_proxy_tensors": kwargs["pp_proxy_tensors"]}
@@ -212,6 +219,8 @@ class SglangModel(nn.Module):
     @torch.no_grad()
     def run_body(self, input_ids, positions, forward_batch, *, input_embeds, pp_proxy_tensors, cp_prefill: bool):
         """Body forward on this rank's tokens; under prefill CP those are its zigzag rows."""
+        if self._loaded_weights is not None or self._weight_update_failed:
+            raise BindingError("SglangModel cannot forward with an unfinished or failed weight update")
         if input_embeds is not None:
             raise BindingError("SglangModel embeds its own token IDs: no input_embeds")
         first = self._embedding_name is not None
@@ -306,6 +315,8 @@ class SglangModel(nn.Module):
         self._loaded_weights = None
         tp = self._tp_group
         self.weight_receipt = {
+            "rank": torch.distributed.get_rank(self._weight_update_cpu_group),
+            "world_size": torch.distributed.get_world_size(self._weight_update_cpu_group),
             "tp_rank": tp.rank(), "tp_size": tp.size(), "pp_rank": self._pp.rank_in_group,
             "stage_layers": [self.start_layer, self.end_layer],
             "parameters": len(names), "parameter_bytes": sum(p.numel() * p.element_size() for p in names.values()),
@@ -395,7 +406,7 @@ class SglangModel(nn.Module):
         return {_registered_name(name) for name in logical}
 
     def get_weights_by_name(self, name: str, truncate_size: int = 100, tp_size: int = 1):
-        """Return the last round's receipts from every TP rank of this stage as JSON bytes.
+        """Return the last round's receipts from every engine rank as JSON bytes.
 
         SGLang's metadata RPC is the host's existing read path to the model; only this name is served.
         """
@@ -403,10 +414,9 @@ class SglangModel(nn.Module):
 
         if name != WEIGHT_RECEIPT_NAME:
             raise ValueError(f"SglangModel serves get_weights_by_name only for {WEIGHT_RECEIPT_NAME!r}")
-        receipts = [self.weight_receipt]
-        if self._tp_group.size() > 1:
-            receipts = [None] * self._tp_group.size()
-            torch.distributed.all_gather_object(receipts, self.weight_receipt, group=self._tp_cpu_group)
+        group = self._weight_update_cpu_group
+        receipts = [None] * torch.distributed.get_world_size(group)
+        torch.distributed.all_gather_object(receipts, self.weight_receipt, group=group)
         raw = json.dumps({"ranks": receipts}, sort_keys=True).encode()
         if len(raw) > truncate_size:
             raise ValueError(f"truncate_size={truncate_size} is below the receipt length {len(raw)}")

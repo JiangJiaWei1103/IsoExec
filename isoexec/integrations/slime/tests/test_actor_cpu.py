@@ -1,0 +1,111 @@
+"""Native actor hooks with CPU tensors and host scheduling/RPC boundaries replaced."""
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+
+def _module(monkeypatch, name, **attributes):
+    module = ModuleType(name)
+    module.__dict__.update(attributes)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+@pytest.fixture
+def actor_module(monkeypatch):
+    _module(monkeypatch, "slime.backends.megatron_utils.actor", MegatronTrainRayActor=object)
+    path = Path(__file__).parents[1] / "actor.py"
+    spec = importlib.util.spec_from_file_location("isoexec.integrations.slime._actor_cpu_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_drop_weight_is_absent_from_every_pass(actor_module, verify):
+    source = SimpleNamespace(iter_full=lambda: iter([("first", 1), ("second", 2)]))
+    actual = list(actor_module.GateStream(source, verify=verify, fault="drop_weight").iter_full())
+    assert actual == [("second", 2)] * (2 if verify else 1)
+
+
+def test_stop_mid_round_stops_before_second_parameter(actor_module):
+    source = SimpleNamespace(iter_full=lambda: iter([("first", 1), ("second", 2)]))
+    stream = actor_module.GateStream(source, verify=True, fault="stop_mid_round").iter_full()
+    assert next(stream) == ("first", 1)
+    with pytest.raises(RuntimeError, match="stopped mid-round"):
+        next(stream)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_all_trainer_ranks_read_source_metadata_at_creation(actor_module, monkeypatch, rank):
+    reads = []
+
+    class Source:
+        def __init__(self, *args):
+            pass
+
+        @property
+        def metadata(self):
+            reads.append(rank)
+            return [("body.weight", torch.bfloat16, (2, 2))]
+
+    _module(monkeypatch, "isoexec.runtimes.megatron.weight_source", MegatronWeightSource=Source)
+    _module(monkeypatch, "slime.backends.megatron_utils.update_weight", create_weight_updater=lambda *a, **k: k)
+    actor = actor_module.IsoExecMegatronTrainRayActor()
+    actor.args = SimpleNamespace(isoexec={"verify_weights": True, "fault": None})
+    actor.model, actor.hf_config = [], object()
+    actor.create_weight_updater()
+    assert reads == [rank]
+    assert actor._weight_metadata == [("body.weight", torch.bfloat16, (2, 2))]
+
+
+@pytest.fixture
+def megatron_module(monkeypatch):
+    _module(monkeypatch, "isoexec.runtimes.megatron.model", MegatronModel=torch.nn.Module)
+    _module(monkeypatch, "slime.utils.distributed_utils", get_gloo_group=lambda: "gloo")
+    path = Path(__file__).parents[1] / "megatron.py"
+    spec = importlib.util.spec_from_file_location("isoexec.integrations.slime._megatron_cpu_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("remote_nonfinite", [0, 1])
+def test_gradient_check_allows_zero_local_gradients_but_refuses_bad_peer(megatron_module, monkeypatch, remote_nonfinite):
+    model = [SimpleNamespace(buffers=[SimpleNamespace(grad_data=torch.zeros(4))], expert_parallel_buffers=[])]
+
+    def reduce(counts, group):
+        assert group == "gloo"
+        counts += torch.tensor([0, remote_nonfinite, 2])
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    if remote_nonfinite:
+        with pytest.raises(RuntimeError, match="nonfinite gradients before"):
+            megatron_module.gradient_receipt(model)
+    else:
+        receipt = megatron_module.gradient_receipt(model)
+        assert receipt["nonzero"] == 0 and receipt["nonzero_all_ranks"] == 2
+
+
+def test_prescore_rejects_stale_versions_on_all_ranks(monkeypatch):
+    from isoexec.integrations.slime.prescore import PrescorePass, finish_pass
+
+    mpu = SimpleNamespace()
+    for axis in ("data", "pipeline_model", "context", "tensor_model"):
+        setattr(mpu, f"get_{axis}_parallel_world_size", lambda: 1)
+        setattr(mpu, f"get_{axis}_parallel_rank", lambda: 0)
+    _module(monkeypatch, "megatron.core", mpu=mpu)
+    _module(monkeypatch, "slime.utils.distributed_utils", get_gloo_group=lambda: "gloo")
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda out, local, **kw: out.__setitem__(0, local))
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", lambda *a, **kw: None)
+    state = PrescorePass(temperature=1.0, vocab=4,
+                         version_failures=[{"sample": 0, "versions": ["1"], "expected": "2"}])
+    with pytest.raises(RuntimeError, match="rollout weight version differs before the update"):
+        finish_pass(state, step=1)

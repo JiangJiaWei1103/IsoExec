@@ -106,7 +106,7 @@ volume = modal.Volume.from_name("isoexec-skyrl-perf")
 def sh(command: str, *, cwd: Path = HOME, env: dict | None = None, timeout: int = 3600, log: Path | None = None) -> dict:
     start = time.monotonic()
     with (log.open("w") if log else open(os.devnull, "w")) as stream:
-        result = subprocess.run(command, shell=True, cwd=cwd, env=env, timeout=timeout, text=True,
+        result = subprocess.run(command, check=False, shell=True, cwd=cwd, env=env, timeout=timeout, text=True,
                                 stdout=subprocess.PIPE if log is None else stream, stderr=subprocess.STDOUT)
     output = result.stdout if log is None else log.read_text(errors="replace")
     return {"command": command, "returncode": result.returncode, "seconds": round(time.monotonic() - start, 1),
@@ -230,9 +230,19 @@ def megatron_arch_args(config: dict) -> list[str]:
         args.append("--untie-embeddings-and-output-weights")
     if groups != heads:
         args += ["--group-query-attention", "--num-query-groups", groups]
+    if "rms_norm_eps" in text:
+        args += ["--norm-epsilon", text["rms_norm_eps"]]
+    rope = text.get("rope_parameters") or {}
+    theta = rope.get("rope_theta", text.get("rope_theta"))
+    if theta is not None:
+        args += ["--rotary-base", theta]
+    if "partial_rotary_factor" in rope:
+        args += ["--rotary-percent", rope["partial_rotary_factor"]]
     if "num_experts" in text:
         args += ["--num-experts", text["num_experts"], "--moe-router-topk", text["num_experts_per_tok"],
                  "--moe-ffn-hidden-size", text["moe_intermediate_size"], "--moe-aux-loss-coeff", 0]
+        if "shared_expert_intermediate_size" in text:
+            args += ["--moe-shared-expert-intermediate-size", text["shared_expert_intermediate_size"]]
     return [str(item) for item in args]
 
 
@@ -273,7 +283,7 @@ def slime_args(case: dict, model_path: str, train_data: str, gate_dir: Path, *, 
     return out
 
 
-def verify(gate_dir: Path, *, num_rollout: int) -> dict:
+def verify(gate_dir: Path, *, num_rollout: int, case: dict) -> dict:
     """Accept the run only if every receipt of plan section 4.1 is present and consistent."""
     def load(pattern):
         return {path.name: json.loads(path.read_text()) for path in sorted(gate_dir.glob(pattern))}
@@ -282,17 +292,26 @@ def verify(gate_dir: Path, *, num_rollout: int) -> dict:
     syncs = load("weights_sync*.json")
     prescores = load("full_logprob_rollout*.json")
     steps = load("optimizer_step*.rank*.json")
+    engine_size = case["engine_tp"] * case["engine_pp"]
+    num_engines = case["gpus"] // engine_size
+    if num_rollout < 2:
+        problems.append("the gate needs a W0 rollout and a W1 forward-only probe")
     if sorted(syncs) != [f"weights_sync{n}.json" for n in range(1, num_rollout + 2)]:
         problems.append(f"expected {num_rollout + 1} syncs, got {sorted(syncs)}")
     for name, sync in syncs.items():
         source = sync["source"]
         for engine in sync.get("engines", []):
+            ranks = engine.get("ranks", [])
+            if sorted(rank["rank"] for rank in ranks if rank is not None) != list(range(engine_size)):
+                problems.append(f"{name}: missing or duplicate engine ranks")
             for rank in engine["ranks"]:
                 if rank is None or rank["verified_parameters"] != rank["parameters"] \
                         or rank["compared_bytes"] != rank["parameter_bytes"]:
                     problems.append(f"{name}: engine rank did not compare every applied byte: {rank}")
-        if not sync.get("engines"):
-            problems.append(f"{name}: no engine receipts")
+        if len(sync.get("engines", [])) != num_engines:
+            problems.append(f"{name}: expected {num_engines} engine receipts")
+        if len(sync.get("engine_versions", [])) != num_engines:
+            problems.append(f"{name}: expected {num_engines} engine versions")
         if any(str(v) != sync["weight_version"] for v in sync.get("engine_versions", [])):
             problems.append(f"{name}: engines serve {sync.get('engine_versions')} not {sync['weight_version']}")
         if source["parameters"] == 0:
@@ -313,6 +332,9 @@ def verify(gate_dir: Path, *, num_rollout: int) -> dict:
             problems.append(f"rollout {rollout}: rows came from {receipt['weight_versions']}, expected "
                             f"{None if expected is None else expected['weight_version']}")
     counts = {receipt["successful_steps"] for receipt in steps.values()}
+    expected_steps = {f"optimizer_step1.rank{rank}.json" for rank in range(case["gpus"])}
+    if set(steps) != expected_steps:
+        problems.append(f"optimizer receipts do not cover every trainer rank: {sorted(steps)}")
     if counts != {1}:
         problems.append(f"successful optimizer steps per rank: {sorted(counts)} (expected exactly one)")
     for name, receipt in steps.items():
@@ -390,7 +412,7 @@ def run(run_id: str, case: dict, fault: str | None, num_rollout: int, sources: d
                           "pass": job["returncode"] != 0 and FAULT_REFUSALS[fault] in log})
         return out
     if job["returncode"] == 0:
-        verdict = save("verify", verify(gate_dir, num_rollout=num_rollout))
+        verdict = save("verify", verify(gate_dir, num_rollout=num_rollout, case=case))
         (out_dir / "one_step_gate.json").write_text(json.dumps(verdict, indent=2))
     return out
 
@@ -399,6 +421,8 @@ def run(run_id: str, case: dict, fault: str | None, num_rollout: int, sources: d
 def main(case: str = "tp1pp1", case_json: str = "", fault: str = "", num_rollout: int = 2):
     """``--case-json`` runs a team-specified layout, e.g. '{"name":"tp2","model":"qwen3_5_0_8b","gpus":2,
     "trainer_tp":2,"trainer_pp":1,"trainer_ep":1,"engine_tp":2,"engine_pp":1}'."""
+    if num_rollout < 2:
+        raise SystemExit("--num-rollout must be at least 2: W0 training followed by a W1 forward-only probe")
     if case_json:
         spec = json.loads(case_json)
         case = spec.pop("name")

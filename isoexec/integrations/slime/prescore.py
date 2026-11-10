@@ -30,6 +30,7 @@ class PrescorePass:
     input_rows: list[RowIdentity] = field(default_factory=list)
     shards: list[ComparedShard] = field(default_factory=list)
     weight_versions: set[str] = field(default_factory=set)
+    version_failures: list[dict[str, Any]] = field(default_factory=list)
     first_failure: dict[str, Any] | None = None
 
 
@@ -157,12 +158,16 @@ def finish_pass(state: PrescorePass, *, step: int) -> dict[str, Any] | None:
     coordinate = (mpu.get_data_parallel_rank(), mpu.get_pipeline_model_parallel_rank(),
                   mpu.get_context_parallel_rank(), mpu.get_tensor_model_parallel_rank())
     local = {"coordinate": coordinate, "input_rows": state.input_rows, "shards": state.shards,
-             "versions": sorted(state.weight_versions), "failure": state.first_failure}
+             "versions": sorted(state.weight_versions), "failure": state.first_failure,
+             "version_failures": state.version_failures}
     gathered = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, local, group=get_gloo_group())
     verdict: list[Any] = [None]
     if dist.get_rank() == 0:
         try:
+            version_failures = [failure for item in gathered for failure in item["version_failures"]]
+            if version_failures:
+                raise Refusal(f"rollout weight version differs before the update: {version_failures[0]}")
             failures = [item["failure"] for item in gathered if item["failure"] is not None]
             if failures:
                 raise Refusal(f"full-logprob bits differ before the update: {failures[0]}")

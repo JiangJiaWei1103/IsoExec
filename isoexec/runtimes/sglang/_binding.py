@@ -72,12 +72,15 @@ def cp_local(global_out: torch.Tensor, local_rows: int, state: StepState) -> tor
 
 def _dcp_kv(rows: torch.Tensor, head_slice: slice, plan) -> torch.Tensor:
     """Decode CP: every key of the step in global order, for this rank's own kv heads, as dense pages."""
-    local = rows.index_select(0, plan.rows)[:, head_slice]
+    # Each sender owns different tokens but stores the whole DCP group's heads.
+    # Slice only after gathering, so every receiver selects its own heads from
+    # every token owner (not that owner's head slice).
+    local = rows.index_select(0, plan.rows)
     dense = local.new_zeros((plan.total, *local.shape[1:]))
     dense[plan.dest_owned] = local
     gathered = plan.group.all_gather(dense.unsqueeze(0), dim=0)  # [dcp, total, H, D]
     owner = plan.owner.clamp(min=0)
-    return gathered[owner, torch.arange(plan.total, device=owner.device)]
+    return gathered[owner, torch.arange(plan.total, device=owner.device)][:, head_slice].contiguous()
 
 
 def _paged_core(descriptor, step: Callable[[], StepState], page_size: int):

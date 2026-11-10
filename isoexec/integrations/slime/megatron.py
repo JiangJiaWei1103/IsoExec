@@ -45,12 +45,11 @@ def initialize_model_and_optimizer(args, role: str):
     from megatron.core.optimizer import OptimizerConfig
     from megatron.core.process_groups_config import ProcessGroupCollection
 
-    from slime.backends.megatron_utils.model import get_optimizer_param_scheduler
-
     from isoexec.compiler.source import ModelSource
     from isoexec.ops.collectives.pik_tp_invariant import select_trainer_transport
     from isoexec.runtimes.megatron import factory
     from isoexec.runtimes.trainer_installs import install_trainer_kernels
+    from slime.backends.megatron_utils.model import get_optimizer_param_scheduler
 
     settings = args.isoexec
     source, raw = ModelSource.from_dict(settings["source"]), settings["raw_config"]
@@ -121,11 +120,19 @@ def gradient_receipt(model, *, inject_nonfinite: bool = False) -> dict[str, Any]
             elements += data.numel()
             nonfinite += bad
             nonzero += int(torch.count_nonzero(data).item())
-    receipt = {"buffers": buffers, "elements": elements, "nonfinite": nonfinite, "nonzero": nonzero}
-    if not buffers:
+    import torch.distributed as dist
+
+    from slime.utils.distributed_utils import get_gloo_group
+
+    counts = torch.tensor([int(not buffers), nonfinite, nonzero], dtype=torch.int64)
+    dist.all_reduce(counts, group=get_gloo_group())
+    missing_ranks, global_nonfinite, global_nonzero = counts.tolist()
+    receipt = {"buffers": buffers, "elements": elements, "nonfinite": nonfinite, "nonzero": nonzero,
+               "nonfinite_all_ranks": global_nonfinite, "nonzero_all_ranks": global_nonzero}
+    if missing_ranks:
         raise RuntimeError("no DDP gradient buffers to check before the optimizer step")
-    if nonfinite:
+    if global_nonfinite:
         raise RuntimeError(f"nonfinite gradients before the optimizer step: {receipt}")
-    if nonzero == 0:
+    if global_nonzero == 0:
         raise RuntimeError("every gradient is zero: the step did not run backward")
     return receipt
