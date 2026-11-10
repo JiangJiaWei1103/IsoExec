@@ -1,0 +1,425 @@
+"""SGLang native runtime model built from an IsoExec stage definition.
+
+``SglangModel`` interface:
+- owns an isolated FX GraphModule split into body and head
+- binds inference ops, SGLang's paged KV pool and request-pool-keyed GDN state
+- materializes states (allocating parameters/buffers, loading weights)
+- exposes SGLang's model interface: ``forward(input_ids, positions, forward_batch)`` and ``load_weights``
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
+
+import torch
+from torch import nn
+
+from isoexec.compiler.partition import StageDefinition
+from isoexec.compiler.realization.graph import clone_graph_module
+from isoexec.compiler.realization.pp import prepare_pipeline_graph, uses_mrope
+from isoexec.compiler.realization.storage import allocate_tensors
+from isoexec.compiler.realization.tp import global_shape, set_local_dims, shard_parameter_shapes, slice_weight
+from isoexec.compiler.realization.weights import load_weights
+from isoexec.nn import Attention, Embedding, MoE
+from isoexec.runtimes.engine_binding import bind_body_ops, bind_head_ops, placement_from_groups
+from isoexec.runtimes.engine_definition import _split_body_and_head
+from isoexec.runtimes.engine_ops import BindingError, gather_vocab
+from isoexec.storage import attach_packed_experts, attach_packed_proj, prepare_packed_storage, refresh_packed_storage
+
+from ._binding import PROVIDER, bind_attention_cores, bind_gdn_cores
+from ._inputs import StepState, sequence_context, step_state
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
+    from isoexec.compiler.source import ModelSource
+
+#: ``customized_info`` key carrying one packed float32 full-vocabulary row per generated token.
+FULL_LOGPROBS_KEY = "full_logprobs"
+#: ``get_weights_by_name`` name that returns the last weight-update round's receipt.
+WEIGHT_RECEIPT_NAME = "isoexec.weight_update_receipt"
+
+
+def _head_stand_in():
+    from .logits import HeadStandIn
+
+    return HeadStandIn()
+
+
+class _ContextParallelBody:
+    """``model.model`` for SGLang's prefill-CP runner: the body over this rank's zigzag rows."""
+
+    def __init__(self, owner: SglangModel) -> None:
+        self._owner = owner
+
+    def __call__(self, input_ids, positions, forward_batch, input_embeds=None, pp_proxy_tensors=None, **kwargs):
+        if kwargs:
+            raise BindingError(f"SglangModel's CP body takes no extra inputs, got {sorted(kwargs)}")
+        return self._owner.run_body(input_ids, positions, forward_batch, input_embeds=input_embeds,
+                                    pp_proxy_tensors=pp_proxy_tensors, cp_prefill=True)
+
+
+def _registered_name(name: str) -> str:
+    """Qualify a stage graph name by ``body`` or ``head`` as ``SglangModel`` registers it."""
+    return name if name.startswith("head.") else f"body.{name}"
+
+
+class SglangModel(nn.Module):
+    """An isolated SGLang native runtime stage with allocated TP-local state.
+
+    Construction clones ``definition.module``, splits it into body and head, shards meta shapes to
+    this TP rank, allocates on the current CUDA device and binds engine ops. Logical names and the
+    native weight-update lifecycle match ``VllmModel``: body names gain ``body.``, the final stage's
+    LMHead registers as ``head``.
+
+    Attention cores write SGLang's paged KV pool through its own ``set_kv_buffer`` and run the
+    trainer's arch-selected paged kernel over it. GDN cores own one CPR pool per layer keyed by
+    SGLang request-pool rows; SGLang's own mamba pool, which its hybrid configuration allocates for
+    scheduling, is not read.
+
+    Args:
+        definition: Local stage definition containing the source graph.
+        source: Author package supplying checkpoint conversions.
+        hf_config: Root HF configuration for weight conversion.
+        text_config: The config SGLang's logits processor reads (vocabulary size).
+        stage_layers: This PP stage's [first, last) decoder rows, published as ``start_layer``/``end_layer``.
+        settings: ``capacity`` and ``slot_space`` for GDN pools, ``page_size``, ``score_temperature``,
+            ``full_logprobs`` and ``verify_weight_updates``.
+    """
+
+    def __init__(
+        self,
+        definition: StageDefinition,
+        *,
+        source: ModelSource,
+        hf_config: PretrainedConfig,
+        text_config: Any,
+        stage_layers: tuple[int, int],
+        settings: dict[str, Any],
+    ) -> None:
+        if any(not parameter.is_meta for parameter in definition.module.parameters()):
+            raise ValueError("SglangModel construction requires meta parameters")
+        from sglang.srt.distributed import get_pp_group
+        from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+        super().__init__()
+        self.source = source
+        self.hf_config = hf_config
+        self.settings = dict(settings)
+        # The attention-TP group: equal to the TP group unless prefill CP splits it. Every TP collective
+        # of this model must run among ranks holding the same tokens, which prefill CP ranks do not.
+        tp, pp = get_attn_tp_group(), get_pp_group()
+        self._tp_group, self._tp_cpu_group = tp.device_group, tp.cpu_group
+        self._pp = pp
+        self.start_layer, self.end_layer = stage_layers
+        if tp.world_size > 1:
+            from isoexec.ops.collectives.pik_tp_invariant import select_engine_transport
+
+            self.pik_transport_intent = select_engine_transport("ENGINE")
+
+        graph_module = clone_graph_module(definition.module)
+        self.body, self.head = _split_body_and_head(graph_module)
+        if pp.world_size > 1:
+            prepare_pipeline_graph(self.body)
+        shard_parameter_shapes(self, tp_size=tp.world_size, side="engine")
+        set_local_dims(self, tp_size=tp.world_size)
+        allocate_tensors(self, device=torch.device("cuda", torch.cuda.current_device()))
+        has_moe = any(isinstance(module, MoE) for module in self.body.modules())
+        placement = (placement_from_groups(tp_group=self._tp_group, pp_group=pp.device_group)
+                     if has_moe else None)
+        bind_body_ops(self.body, tp_group=self._tp_group, placement=placement)
+        if self.head is not None:
+            bind_head_ops(self.head, tp_group=self._tp_group, provider=PROVIDER)
+        attach_packed_experts(self.body)
+        attach_packed_proj(self.body)
+        prepare_packed_storage(self.body)
+        self._step: StepState | None = None
+        self.page_size = int(self.settings["page_size"])
+        self.attention_layers = bind_attention_cores(self.body, step=self._require_step, page_size=self.page_size)
+        self.gdn_layers = bind_gdn_cores(self.body, capacity=int(self.settings["capacity"]),
+                                         slot_space=int(self.settings["slot_space"]), step=self._require_step)
+        self.training = self.body.training
+        self._mrope = uses_mrope(self.body)
+        self._embedding_name = next(
+            (str(node.target) for node in self.body.graph.nodes
+             if node.op == "call_module" and isinstance(self.body.get_submodule(str(node.target)), Embedding)),
+            None,
+        )
+        self._remote_parameters = definition.remote_parameters
+        self._parameter_aliases = dict(definition.parameter_aliases)
+        self._remote_updates = frozenset(_registered_name(name) for name in definition.remote_parameters)
+        self._update_aliases = {_registered_name(name): _registered_name(local)
+                                for name, local in definition.parameter_aliases.items()}
+        self._loaded_weights: set[nn.Parameter] | None = None
+        self._verified_weights: set[nn.Parameter] = set()
+        self._compared_bytes = 0
+        self._weight_update_failed = False
+        self.weight_receipt: dict[str, Any] | None = None
+        self._logits_processor = None
+        if self.head is not None:
+            from .logits import logits_processor
+
+            rows = (lambda logits: {FULL_LOGPROBS_KEY: self._full_rows(logits)}) if self.settings.get("full_logprobs") \
+                else None
+            self._logits_processor = logits_processor(text_config, self._head_logits, rows)
+        # SGLang's prefill-CP runner calls model.model / logits_processor / lm_head / pp_group directly.
+        self.lm_head = _head_stand_in()
+        self.pp_group = pp
+        object.__setattr__(self, "model", _ContextParallelBody(self))
+        from sglang.srt.runtime_context import get_parallel
+
+        if get_parallel().attn_dcp_size > 1:
+            dcp = get_parallel().attn_dcp_size
+            for module in self.body.modules():
+                if isinstance(module, Attention) and module.kv_heads % tp.world_size:
+                    raise ValueError(f"decode CP needs kv heads ({module.kv_heads}) divisible by TP={tp.world_size}: "
+                                     f"each rank must hold distinct kv heads the DCP group of {dcp} can gather")
+        self.score_temperature = float(self.settings.get("score_temperature", 1.0))
+        if not self.score_temperature > 0:
+            raise ValueError("score_temperature must be positive")
+
+    # -- forward ------------------------------------------------------------------------------------
+
+    def _require_step(self) -> StepState:
+        if self._step is None:
+            raise BindingError("a bound SglangModel core ran outside SglangModel.forward")
+        return self._step
+
+    def get_input_embeddings(self) -> nn.Module:
+        if self._embedding_name is None:
+            raise ValueError("Only the first PP stage embeds token IDs")
+        return self.body.get_submodule(self._embedding_name)
+
+    def prepare_cp_inputs(self, forward_batch, **kwargs):
+        """Prefill CP inputs: token IDs only (the body embeds); SGLang shards them and the positions."""
+        extra = {} if kwargs.get("pp_proxy_tensors") is None else {"pp_proxy_tensors": kwargs["pp_proxy_tensors"]}
+        return None, forward_batch.positions, extra
+
+    @torch.no_grad()
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, forward_batch, input_embeds=None,
+                pp_proxy_tensors=None, **kwargs):
+        """Run the body for one SGLang batch and return logits output, or PP proxy tensors on a nonfinal stage."""
+        if kwargs.get("get_embedding"):
+            raise BindingError("SglangModel serves token generation only: no embeddings")
+        hidden = self.run_body(input_ids, positions, forward_batch, input_embeds=input_embeds,
+                               pp_proxy_tensors=pp_proxy_tensors, cp_prefill=False)
+        if self.head is None:
+            return hidden
+        return self._logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+
+    @torch.no_grad()
+    def run_body(self, input_ids, positions, forward_batch, *, input_embeds, pp_proxy_tensors, cp_prefill: bool):
+        """Body forward on this rank's tokens; under prefill CP those are its zigzag rows."""
+        if input_embeds is not None:
+            raise BindingError("SglangModel embeds its own token IDs: no input_embeds")
+        first = self._embedding_name is not None
+        if first == (pp_proxy_tensors is not None):
+            raise BindingError("SglangModel: the first stage takes input_ids, later stages take pp_proxy_tensors")
+        self._step = state = step_state(forward_batch, page_size=self.page_size, cp_prefill=cp_prefill)
+        try:
+            for layer in self.gdn_layers:
+                if layer.capacity < state.req_pool_indices.numel() or any(
+                        slot < 0 or slot > layer.capacity for slot in state.req_pool_indices_cpu):
+                    raise BindingError(f"request-pool rows {state.req_pool_indices_cpu} exceed the GDN pool "
+                                       f"capacity {layer.capacity}; pin max_running_requests")
+            seq = sequence_context(state, input_ids if first else None, positions, mrope=self._mrope)
+            if self._pp.world_size == 1:
+                hidden = self.body(input_ids=seq.input_ids, seq=seq)
+            else:
+                incoming = None if first else pp_proxy_tensors["hidden_states"]
+                hidden = self.body(input_ids=seq.input_ids, seq=seq, hidden_states=incoming)
+        finally:
+            self._step = None
+        if self.head is None:
+            from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+            return PPProxyTensors({"hidden_states": hidden})
+        return hidden
+
+    def _head_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """FP32 logits of the rows SGLang's logits processor selected, gathered across TP and trimmed."""
+        hidden_states = self.head.slots.lm_head_slice(hidden_states)
+        logits = self.head.head_output(hidden_states)
+        if self._tp_group.size() > 1:
+            logits = gather_vocab(logits, self._tp_group)
+        return self.head.trim_to_vocab(logits.to(torch.float32))
+
+    def _full_rows(self, logits: torch.Tensor) -> list[str]:
+        """One packed float32 row per request: the engine's full logprob producer at the scoring temperature.
+
+        Computed before SGLang's sampler, which divides the logits in place. Rows are observation only;
+        sampling keeps SGLang's own path.
+        """
+        from isoexec.integrations.full_distribution import pack_full_row
+        from isoexec.ops.logprobs import full_logprobs
+
+        temperature = torch.tensor(self.score_temperature, dtype=torch.float32, device=logits.device)
+        rows = full_logprobs(logits.contiguous(), src_dtype=logits.dtype,
+                             temperature=None if self.score_temperature == 1.0 else temperature)
+        if rows is None:
+            raise BindingError("the selected logprobs provider declined the full-row request; refusing to fall back")
+        host = rows.detach().to("cpu").numpy()
+        return [pack_full_row(host[index]) for index in range(host.shape[0])]
+
+    # -- weights ------------------------------------------------------------------------------------
+
+    def start_weight_update(self) -> None:
+        """Begin one native update using registered logical names; a failed update may be replaced."""
+        if self._loaded_weights is not None and not self._weight_update_failed:
+            raise ValueError("A weight update is already active")
+        self._loaded_weights = set()
+        self._verified_weights = set()
+        self._compared_bytes = 0
+        self._weight_update_failed = False
+
+    def finish_weight_update(self) -> dict[str, Any]:
+        """Finish after every registered Parameter was received (and, when verifying, compared again).
+
+        Refreshes packed storage, then checks that every packed site still aliases its member
+        Parameters, so the bytes compared are the bytes forward reads. Failure leaves the update
+        active; copied weights are not rolled back. Returns this rank's receipt.
+        """
+        if self._loaded_weights is None:
+            raise ValueError("No weight update is active")
+        if self._weight_update_failed:
+            raise ValueError("Weight update failed; start a complete replacement update")
+        names = dict(self.named_parameters())
+        missing = sorted(name for name, parameter in names.items() if parameter not in self._loaded_weights)
+        unverified = sorted(name for name, parameter in names.items() if parameter not in self._verified_weights)
+        try:
+            if missing:
+                raise ValueError(f"Weight update is missing parameters: {missing}")
+            verify = bool(self.settings.get("verify_weight_updates"))
+            if verify and unverified:
+                raise ValueError(f"Weight update did not compare applied bytes of parameters: {unverified}")
+            refresh_packed_storage(self.body)
+            packed = self._packed_sites()
+            stale = [site for site, (ok, _) in packed.items() if not ok]
+            if stale:
+                raise ValueError(f"Packed storage no longer aliases its parameters: "
+                                 f"{ {site: packed[site][1] for site in stale} }")
+        except BaseException:
+            self._weight_update_failed = True
+            raise
+        self._loaded_weights = None
+        tp = self._tp_group
+        self.weight_receipt = {
+            "tp_rank": tp.rank(), "tp_size": tp.size(), "pp_rank": self._pp.rank_in_group,
+            "stage_layers": [self.start_layer, self.end_layer],
+            "parameters": len(names), "parameter_bytes": sum(p.numel() * p.element_size() for p in names.values()),
+            "verified_parameters": len(names) - len(unverified) if verify else 0,
+            "compared_bytes": self._compared_bytes, "packed_sites": len(packed),
+        }
+        return self.weight_receipt
+
+    def _packed_sites(self) -> dict[str, tuple[bool, str]]:
+        """Alias verdicts of every packed projection and expert site this stage owns."""
+        from isoexec.ops.mm import packed_proj
+        from isoexec.ops.moe.shared import packed_experts
+
+        out = {}
+        for name, module in self.body.named_modules():
+            if packed_proj._state(module) is not None:
+                out[f"proj:{name}"] = packed_proj.check_module(module)
+            if packed_experts._state(module) is not None:
+                out[f"experts:{name}"] = packed_experts.check_layer(module)
+        return out
+
+    @torch.no_grad()
+    def _load_parameter_updates(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self._weight_update_failed:
+            raise ValueError("Weight update failed; start a complete replacement update")
+        names = set()
+        try:
+            for logical_name, tensor in weights:
+                if logical_name in self._remote_updates:
+                    continue
+                local_name = self._update_aliases.get(logical_name, logical_name)
+                try:
+                    parameter = self.get_parameter(local_name)
+                except AttributeError as error:
+                    raise ValueError(f"{logical_name}: logical name is not registered") from error
+                self._copy_parameter_update(local_name, parameter, tensor)
+                names.add(local_name)
+        except BaseException:
+            self._weight_update_failed = True
+            raise
+        return names
+
+    def _copy_parameter_update(self, logical_name: str, parameter: nn.Parameter, tensor: torch.Tensor) -> None:
+        """Copy this rank's slice of a full logical tensor; a repeat compares it against the live Parameter."""
+        tp = self._tp_group
+        expected = global_shape(self, logical_name, parameter, tp_size=tp.size(), side="engine")
+        if tensor.is_meta or tuple(tensor.shape) != expected or tensor.dtype != parameter.dtype:
+            raise ValueError(f"{logical_name}: update requires the full tensor shape and registered dtype")
+        tensor = slice_weight(self, logical_name, tensor, tp_size=tp.size(), tp_rank=tp.rank(), side="engine")
+        assert self._loaded_weights is not None
+        if parameter in self._loaded_weights:
+            # The second appearance in one round reads the destination Parameter itself: the
+            # registered storage forward uses, not a transport buffer.
+            incoming = tensor.to(device=parameter.device).contiguous().reshape(-1).view(torch.uint8)
+            current = parameter.detach().contiguous().reshape(-1).view(torch.uint8)
+            if not torch.equal(incoming, current):
+                raise ValueError(f"{logical_name}: applied bytes differ from the source tensor")
+            self._verified_weights.add(parameter)
+            self._compared_bytes += incoming.numel()
+        else:
+            parameter.copy_(tensor)
+            self._loaded_weights.add(parameter)
+            if os.environ.get("ISOEXEC_SGLANG_FAULT") == "corrupt_applied_weight" and len(self._loaded_weights) == 1:
+                # Negative check: one destination byte changes after its copy; the comparison pass must refuse.
+                parameter.detach().reshape(-1).view(torch.uint8)[0] ^= 1
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load HF checkpoint weights at startup, or logical names during a native update.
+
+        The startup load must cover every registered Parameter. Native updates receive full tensors
+        with matching dtypes; with PP, names cover every stage and only local Parameters are written.
+        """
+        if self._loaded_weights is not None:
+            return self._load_parameter_updates(weights)
+        stage = nn.Module()
+        stage._parameters, stage._buffers = self.body._parameters, self.body._buffers
+        stage._modules = {**self.body._modules, **({"head": self.head} if self.head is not None else {})}
+        tp = self._tp_group
+        logical = load_weights(stage, weights, source=self.source, hf_config=self.hf_config,
+                               tp_size=tp.size(), tp_rank=tp.rank(), side="engine",
+                               remote=self._remote_parameters, aliases=self._parameter_aliases)
+        loaded = {self.get_parameter(_registered_name(name)) for name in logical}
+        missing = sorted(name for name, parameter in self.named_parameters() if parameter not in loaded)
+        if missing:
+            raise ValueError(f"Initial checkpoint is missing model parameters: {missing}")
+        refresh_packed_storage(self.body)
+        return {_registered_name(name) for name in logical}
+
+    def get_weights_by_name(self, name: str, truncate_size: int = 100, tp_size: int = 1):
+        """Return the last round's receipts from every TP rank of this stage as JSON bytes.
+
+        SGLang's metadata RPC is the host's existing read path to the model; only this name is served.
+        """
+        import json
+
+        if name != WEIGHT_RECEIPT_NAME:
+            raise ValueError(f"SglangModel serves get_weights_by_name only for {WEIGHT_RECEIPT_NAME!r}")
+        receipts = [self.weight_receipt]
+        if self._tp_group.size() > 1:
+            receipts = [None] * self._tp_group.size()
+            torch.distributed.all_gather_object(receipts, self.weight_receipt, group=self._tp_cpu_group)
+        raw = json.dumps({"ranks": receipts}, sort_keys=True).encode()
+        if len(raw) > truncate_size:
+            raise ValueError(f"truncate_size={truncate_size} is below the receipt length {len(raw)}")
+        return list(raw)
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "stage_layers": [self.start_layer, self.end_layer],
+            "attention_layers": list(self.attention_layers),
+            "gdn_layers": len(self.gdn_layers),
+            "gdn_pool_bytes": sum(layer.pool_bytes() for layer in self.gdn_layers),
+            "page_size": self.page_size,
+            "score_temperature": self.score_temperature,
+            "full_logprobs": bool(self.settings.get("full_logprobs")),
+            "verify_weight_updates": bool(self.settings.get("verify_weight_updates")),
+        }
