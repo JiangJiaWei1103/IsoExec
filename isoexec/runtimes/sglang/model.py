@@ -280,6 +280,14 @@ class SglangModel(nn.Module):
             raise BindingError("SglangModel: the first stage takes input_ids, later stages take pp_proxy_tensors")
         self._step = state = step_state(forward_batch, page_size=self.page_size, cp_prefill=cp_prefill)
         self._ep_bound = _dp_token_bound(forward_batch)
+        incoming = None if first or self._pp.world_size == 1 else pp_proxy_tensors["hidden_states"]
+        padded = int(positions.shape[-1])
+        if not cp_prefill and padded > state.tokens:
+            # Attention-DP padding rows past the requests' tokens (step_state): run the requests' tokens and
+            # return zero rows for the padding, so the output keeps the batch's padded length.
+            positions = positions[..., :state.tokens]
+            input_ids = None if input_ids is None else input_ids[:state.tokens]
+            incoming = None if incoming is None else incoming[:state.tokens]
         try:
             for layer in self.gdn_layers:
                 if layer.capacity < state.req_pool_indices.numel() or any(
@@ -290,11 +298,12 @@ class SglangModel(nn.Module):
             if self._pp.world_size == 1:
                 hidden = self.body(input_ids=seq.input_ids, seq=seq)
             else:
-                incoming = None if first else pp_proxy_tensors["hidden_states"]
                 hidden = self.body(input_ids=seq.input_ids, seq=seq, hidden_states=incoming)
         finally:
             self._step = None
             self._ep_bound = None
+        if not cp_prefill and hidden.shape[0] < padded:
+            hidden = torch.cat([hidden, hidden.new_zeros(padded - hidden.shape[0], *hidden.shape[1:])])
         if self.head is None:
             from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 

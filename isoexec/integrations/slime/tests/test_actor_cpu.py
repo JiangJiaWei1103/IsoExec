@@ -1,6 +1,7 @@
 """Native actor hooks with CPU tensors and host scheduling/RPC boundaries replaced."""
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -109,3 +110,13 @@ def test_prescore_rejects_stale_versions_on_all_ranks(monkeypatch):
                          version_failures=[{"sample": 0, "versions": ["1"], "expected": "2"}])
     with pytest.raises(RuntimeError, match="rollout weight version differs before the update"):
         finish_pass(state, step=1)
+
+
+def test_attention_dp_engine_receipt_is_one_receipt_and_must_agree(actor_module):
+    receipt = {"ranks": [{"rank": 0}, {"rank": 1}]}
+    raw = list(json.dumps(receipt).encode())
+    # One attention-DP rank answers with the bytes; two answer with one copy each.
+    assert actor_module.engine_receipt(raw) == receipt
+    assert actor_module.engine_receipt([raw, raw]) == receipt
+    with pytest.raises(RuntimeError, match="different weight-update receipts"):
+        actor_module.engine_receipt([raw, list(json.dumps({"ranks": []}).encode())])

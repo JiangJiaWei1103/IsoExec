@@ -73,6 +73,19 @@ class LiveWeights:
         raise RuntimeError("no host copy of the actor weights: the native weight source streams live Parameters")
 
 
+def engine_receipt(answer) -> dict[str, Any]:
+    """One engine's weight-update receipt from its ``get_weights_by_name`` answer.
+
+    With attention DP, SGLang answers once per DP rank; each answer already holds every engine rank's
+    receipt (the model gathers over the whole engine), so they must agree.
+    """
+    parts = answer if answer and isinstance(answer[0], list) else [answer]
+    receipts = [json.loads(bytes(part)) for part in parts]
+    if any(receipt != receipts[0] for receipt in receipts):
+        raise RuntimeError("attention-DP ranks of one engine returned different weight-update receipts")
+    return receipts[0]
+
+
 def _write(settings: dict[str, Any], name: str, payload: dict[str, Any]) -> None:
     path = Path(settings["gate_dir"]) / name
     path.write_text(json.dumps(payload, sort_keys=True, indent=1, default=str), encoding="utf-8")
@@ -240,7 +253,7 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
         if settings["verify_weights"]:
             engines = ray.get(self.rollout_manager.get_updatable_engines_and_lock.remote())[0]
             answers = ray.get([engine.get_weights_by_name.remote(WEIGHT_RECEIPT_NAME, 1 << 24) for engine in engines])
-            payload["engines"] = [json.loads(bytes(answer)) for answer in answers if answer is not None]
+            payload["engines"] = [engine_receipt(answer) for answer in answers if answer is not None]
             versions = ray.get([engine.get_weight_version.remote() for engine in engines])
             payload["engine_versions"] = [version for version in versions if version is not None]
         _write(settings, f"weights_sync{self._syncs}.json", payload)
@@ -252,4 +265,4 @@ def _gloo():
     return get_gloo_group()
 
 
-__all__ = ["GateStream", "IsoExecMegatronTrainRayActor"]
+__all__ = ["GateStream", "IsoExecMegatronTrainRayActor", "engine_receipt"]

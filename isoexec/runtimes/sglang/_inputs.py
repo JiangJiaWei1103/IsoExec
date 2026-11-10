@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import Any
 
@@ -63,11 +64,23 @@ class StepState:
     cp_prefill: bool = False
 
     @property
+    def tokens(self) -> int:
+        """Tokens that belong to requests; attention-DP padding past them is not run."""
+        return sum(self.query_lens)
+
+    @property
     def cu_q_list(self) -> list[int]:
         out = [0]
         for length in self.query_lens:
             out.append(out[-1] + length)
         return out
+
+
+def _first_tokens(write_loc, count: int):
+    """``write_loc`` restricted to the first ``count`` tokens."""
+    return dataclasses.replace(write_loc, **{
+        name: getattr(write_loc, name)[:count] for name in ("loc", "swa_loc", "full_loc")
+        if getattr(write_loc, name) is not None})
 
 
 def _ints(value, count: int, field: str) -> tuple[int, ...]:
@@ -166,7 +179,13 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> St
     else:
         query_lens = (1,) * count
     if sum(query_lens) != tokens:
-        raise BindingError(f"query lengths {query_lens} do not cover the {tokens} batch tokens")
+        # Attention-DP MLP sync pads extend inputs past the requests' tokens (to the attention-TP multiple
+        # or the DP maximum). The trailing rows belong to no request: they are neither run nor written.
+        padded = (mode == "EXTEND" and sum(query_lens) < tokens and dcp_size == 1 and not cp_prefill
+                  and getattr(forward_batch, "global_num_tokens_cpu", None) is not None)
+        if not padded:
+            raise BindingError(f"query lengths {query_lens} do not cover the {tokens} batch tokens")
+        write_loc = _first_tokens(write_loc, sum(query_lens))
     max_k = max(seq_lens_cpu) if seq_lens_cpu else 0
     pages = (max_k + page_size - 1) // page_size
     table = req_to_token[rows, : pages * page_size]
