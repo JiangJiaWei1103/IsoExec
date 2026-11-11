@@ -93,6 +93,18 @@ def test_gradient_check_allows_zero_local_gradients_but_refuses_bad_peer(megatro
         assert receipt["nonzero"] == 0 and receipt["nonzero_all_ranks"] == 2
 
 
+def test_gradient_check_counts_every_scan_chunk(megatron_module, monkeypatch):
+    # A buffer longer than one scan chunk, with a value in each chunk and the bad one in the short tail.
+    monkeypatch.setattr(megatron_module, "_GRAD_SCAN_ELEMENTS", 3)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda counts, group: None)
+    grad = torch.tensor([0.0, 1.0, 0.0, 2.0, 0.0, 0.0, -3.0])
+    model = [SimpleNamespace(buffers=[SimpleNamespace(grad_data=grad)], expert_parallel_buffers=[])]
+    assert megatron_module.gradient_receipt(model)["nonzero"] == 3
+    grad[6] = float("inf")
+    with pytest.raises(RuntimeError, match="nonfinite gradients before"):
+        megatron_module.gradient_receipt(model)
+
+
 def test_prescore_rejects_stale_versions_on_all_ranks(monkeypatch):
     from isoexec.integrations.slime.prescore import PrescorePass, finish_pass
 

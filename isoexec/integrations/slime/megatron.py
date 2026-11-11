@@ -102,6 +102,18 @@ def native_stage(model) -> MegatronModel:
     return stages[0]
 
 
+_GRAD_SCAN_ELEMENTS = 4 * 1024 * 1024
+
+
+def _gradient_counts(data: torch.Tensor) -> tuple[int, int]:
+    """Count every gradient value with bounded temporary CUDA storage."""
+    bad, nonzero = 0, 0
+    for part in data.view(-1).split(_GRAD_SCAN_ELEMENTS):
+        bad += part.numel() - int(torch.isfinite(part).sum().item())
+        nonzero += int(torch.count_nonzero(part).item())
+    return bad, nonzero
+
+
 @torch.no_grad()
 def gradient_receipt(model, *, inject_nonfinite: bool = False) -> dict[str, Any]:
     """Check every DDP gradient buffer the optimizer will read, after reductions and before the step.
@@ -115,11 +127,11 @@ def gradient_receipt(model, *, inject_nonfinite: bool = False) -> dict[str, Any]
             data = buffer.grad_data
             if inject_nonfinite and not buffers:
                 data.view(-1)[0] = float("nan")
-            bad = int((~torch.isfinite(data)).sum().item())
+            bad, count_nonzero = _gradient_counts(data)
             buffers.append({"dtype": str(data.dtype), "elements": data.numel(), "nonfinite": bad})
             elements += data.numel()
             nonfinite += bad
-            nonzero += int(torch.count_nonzero(data).item())
+            nonzero += count_nonzero
     import torch.distributed as dist
 
     from slime.utils.distributed_utils import get_gloo_group
