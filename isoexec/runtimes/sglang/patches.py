@@ -5,8 +5,8 @@ SGLang 0.5.23 requires every tensor or distributed load to run between ``begin_w
 coverage, applied-byte and packed-storage checks, and a refused round answers ``success=False`` so
 the host keeps generation paused. ``ModelRunner.sample`` first lets the model attach full logprob rows,
 outside any captured graph. With engine PP, weight requests reach every stage before any stage enters
-the world agreement, and each stage reads its own serialized bucket. Installed in each scheduler
-process when the model is built.
+the world agreement, each stage reads its own serialized bucket, and full logprob rows travel from the
+last stage to the first. Installed in each scheduler process when the model is built.
 """
 
 from __future__ import annotations
@@ -69,6 +69,55 @@ def _relay_pp_weight_requests(scheduler_cls, request_types) -> None:
     scheduler_cls._pp_send_pyobj_to_next_stage = send_requests
 
 
+def _relay_pp_full_logprobs(scheduler_cls, logits_output_cls) -> None:
+    """Carry the model's full rows from the last PP stage to the first."""
+    import torch
+
+    key = "isoexec_full_logprobs"
+    prepare = scheduler_cls._pp_prepare_tensor_dict
+    receive = scheduler_cls._pp_prep_batch_result
+
+    def prepare_tensor_dict(self, result, batch):
+        tensor_dict = prepare(self, result, batch)
+        info = None if result.logits_output is None else result.logits_output.customized_info
+        rows = None if info is None else info.get("full_logprobs")
+        if rows is None:
+            return tensor_dict
+        if not isinstance(rows, list) or len(rows) != len(batch.reqs) or not rows:
+            raise ValueError("PP full_logprobs must have one row per request")
+        encoded = [row.encode("ascii") for row in rows]
+        width = len(encoded[0])
+        if width == 0 or any(len(row) != width for row in encoded):
+            raise ValueError("PP full_logprobs rows must have one nonempty width")
+        tensor_dict[key] = torch.frombuffer(bytearray(b"".join(encoded)), dtype=torch.uint8).reshape(
+            len(rows), width
+        ).to(tensor_dict["next_token_ids"].device)
+        return tensor_dict
+
+    def prep_batch_result(self, batch, mb_metadata, pp_outputs):
+        packed = pp_outputs.tensors.pop(key, None)
+        result = receive(self, batch, mb_metadata, pp_outputs)
+        if packed is None:
+            return result
+        if packed.dtype != torch.uint8 or packed.ndim != 2 or packed.shape[0] != len(batch.reqs):
+            raise ValueError("PP full_logprobs tensor has the wrong dtype or shape")
+        width = packed.shape[1]
+        blob = packed.to("cpu").contiguous().numpy().tobytes()
+        rows = [blob[start : start + width].decode("ascii") for start in range(0, len(blob), width)]
+        logits_output = result.logits_output
+        if logits_output is None:
+            logits_output = logits_output_cls(next_token_logits=None)
+            result.logits_output = logits_output
+        info = logits_output.customized_info or {}
+        if "full_logprobs" in info:
+            raise ValueError("PP full_logprobs already exists on the first stage")
+        logits_output.customized_info = {**info, "full_logprobs": rows}
+        return result
+
+    scheduler_cls._pp_prepare_tensor_dict = prepare_tensor_dict
+    scheduler_cls._pp_prep_batch_result = prep_batch_result
+
+
 def _safe_tensor_update(update):
     """Return a native model's load error before SGLang's TP barrier."""
     def update_weights_from_tensor(self, *args, **kwargs):
@@ -88,6 +137,7 @@ def install() -> None:
     global _INSTALLED
     if _INSTALLED:
         return
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.io_struct import (
         BeginWeightUpdateReqInput,
         BeginWeightUpdateReqOutput,
@@ -114,6 +164,7 @@ def install() -> None:
         InitWeightsUpdateGroupReqInput, DestroyWeightsUpdateGroupReqInput,
         UpdateWeightsFromTensorReqInput, UpdateWeightsFromDistributedReqInput,
     ))
+    _relay_pp_full_logprobs(Scheduler, LogitsProcessorOutput)
     WeightUpdater.update_weights_from_tensor = _safe_tensor_update(WeightUpdater.update_weights_from_tensor)
 
     def deserialize_own_rank(self, payload):
