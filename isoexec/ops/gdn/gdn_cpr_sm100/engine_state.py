@@ -156,3 +156,39 @@ class CprSm100GDN(RecurrentGDN):
         self._clock += 1
         self.last_used[rows] = self._clock
         return o
+
+    # -- row-addressed API: the host names pool rows itself, with no slot map and no host row ids -----
+    def row_state(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(conv_state, ssm_state)``, each ``[rows, ...]``: everything one pool row holds. A record
+        carries its own position, so copying a row's entries of both moves the sequence state, and an
+        all-zero row is the fresh state."""
+        return self.conv_state, self.ssm_state
+
+    @torch.no_grad()
+    def prefill_rows(self, x, a, b, cu, cu_host, *, conv_rows, has, slot_in, slot_out):
+        """Packed varlen prefill addressed by pool rows; returns ``o [T, HV, DV]``.
+
+        Sequence ``s`` convolves from row ``conv_rows[s]`` when ``has[s]`` and leaves its window there
+        (a negative row is neither read nor written). Its recurrence continues from row ``slot_in[s]``
+        and leaves its state in row ``slot_out[s]`` (negative: fresh / discard); a row one sequence
+        writes must not be read by another sequence of the same call. ``conv_rows``, ``slot_in`` and
+        ``slot_out`` are int32 and ``has`` bool, one entry per sequence, on the device; ``cu_host`` is
+        the host copy of ``cu``."""
+        y = conv.causal_conv1d_fn(x.transpose(0, 1), self.conv_weight, self.conv_bias,
+                                  activation=self.activation, conv_states=self.conv_state,
+                                  has_initial_state=has, cache_indices=conv_rows, query_start_loc=cu,
+                                  metadata=None).transpose(0, 1)
+        q, k, v, a, b = self._split_qkv_raw(y, a, b)
+        n = len(cu_host) - 1
+        return ops.prefill(q, k, v, a, b, self.A_log, self.dt_bias, cu[: n + 1], state=self.records,
+                           slot_in=slot_in, slot_out=slot_out)
+
+    @torch.no_grad()
+    def decode_rows(self, rows32, x, a, b):
+        """One decode step for N requests on rows ``rows32`` (int32; a row ``<= 0`` is a padded lane).
+        Host-free and shaped by N alone, so it captures into a CUDA graph as-is."""
+        y = conv.causal_conv1d_update(x, self.conv_state, self.conv_weight, self.conv_bias, self.activation,
+                                      conv_state_indices=rows32)
+        q, k, v, a, b = self._split_qkv_raw(y, a, b)
+        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records,
+                          torch.where(rows32 > 0, rows32, self._null32))

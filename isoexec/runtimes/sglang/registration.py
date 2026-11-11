@@ -15,6 +15,10 @@ from .entry import NATIVE_ARCH
 
 #: What ``SGLANG_EXTERNAL_MODEL_PACKAGE`` must name for SGLang's registry to find ``EntryClass``.
 EXTERNAL_MODEL_PACKAGE = "isoexec.runtimes.sglang"
+#: What ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` must name for the TokenizerManager to find ``SglangModel``'s
+#: multimodal processor. SGLang requires one when the checkpoint config has a vision or audio config and
+#: ``enable_multimodal`` is not False, which its CLI cannot express.
+MM_PROCESSOR_PACKAGE = "isoexec.runtimes.sglang.processors"
 #: The only paged-KV page size this host passes; the bound kernel reads ``page_size``-row pages.
 PAGE_SIZE = 16
 
@@ -31,16 +35,24 @@ def server_settings(
     dcp_size: int = 1,
     prefill_cp_size: int = 1,
     cuda_graph: bool = True,
+    radix_cache: bool = False,
+    chunked_prefill_size: int = -1,
+    overlap: bool = False,
 ) -> dict[str, Any]:
-    """ServerArgs values for an eager, prefix-free deployment of the native model.
+    """ServerArgs values for a deployment of the native model.
 
-    ``raw_config`` is the checkpoint's config.json before architecture overrides. GDN state is keyed
-    by request-pool rows, so the pool is sized from the pinned ``max_running_requests``; radix cache,
-    chunked prefill, overlap scheduling and speculative decoding stay off. ``cuda_graph`` captures full
-    decode graphs up to the request bound; prefill stays eager, and decode CP (whose key gather plan is
-    built on the host each step) runs decode eagerly too. Full logprob
-    rows and the applied-byte verification pass are observation switches: they add work but change
-    no arithmetic of the served model.
+    ``raw_config`` is the checkpoint's config.json before architecture overrides. GDN state lives in
+    one row per SGLang mamba slot. By default radix cache, chunked prefill and overlap scheduling are
+    off and the mamba pool is held at the pinned ``max_running_requests``. ``radix_cache`` turns on
+    SGLang's radix cache with its ``extra_buffer`` mamba strategy (state snapshots written on the
+    forward stream) and leaves the mamba pool to SGLang's memory sizing, which counts the model's bytes
+    per slot; native conv/SSM tensors are omitted. It needs :func:`register_linear_attn_spec` in the
+    process that resolves ServerArgs.
+    ``chunked_prefill_size`` (> 0) splits prompts across extend steps; ``overlap`` runs SGLang's
+    overlapped scheduler. Speculative decoding stays off. ``cuda_graph`` captures full decode graphs
+    up to the request bound; prefill stays eager, and decode CP (whose key gather plan is built on the
+    host each step) runs decode eagerly too. Full logprob rows and the applied-byte verification pass
+    are observation switches: they add work but change no arithmetic of the served model.
 
     Context parallelism: ``dcp_size`` shards stored KV by token inside the TP group (the model
     gathers the step's keys back in global order); ``prefill_cp_size`` splits extend tokens zigzag
@@ -55,14 +67,10 @@ def server_settings(
         raise ValueError("max_running_requests must be a positive integer")
     if type(capture_max_tokens) is not int or capture_max_tokens < 2:
         raise ValueError("capture_max_tokens must be an integer of at least 2")
-    # Request-pool rows run 1..size; row 0 is SGLang's padding row and never a live request.
-    slots = max_running_requests + 1
     settings = {
         "model_source": source.to_dict(),
         "raw_model_config": dict(raw_config),
         "capture_max_tokens": capture_max_tokens,
-        "capacity": slots,
-        "slot_space": slots,
         "page_size": PAGE_SIZE,
         "score_temperature": float(score_temperature),
         "full_logprobs": bool(full_logprobs),
@@ -71,6 +79,13 @@ def server_settings(
     json.dumps(settings, allow_nan=False)  # the override travels as JSON
     if dcp_size > 1 and prefill_cp_size > 1:
         raise ValueError("SGLang does not combine decode CP with prefill CP")
+    if (radix_cache or chunked_prefill_size > 0) and (dcp_size > 1 or prefill_cp_size > 1):
+        raise ValueError("the native model serves radix cache and chunked prefill without context parallelism")
+    if type(chunked_prefill_size) is not int or chunked_prefill_size == 0 or chunked_prefill_size < -1:
+        raise ValueError("chunked_prefill_size must be -1 (off) or a positive integer")
+    # With the radix cache SGLang keeps cached prefix states in mamba slots of its own count.
+    cache: dict[str, Any] = ({"mamba_radix_cache_strategy": "extra_buffer"} if radix_cache
+                             else {"max_mamba_cache_size": max_running_requests})
     parallel: dict[str, Any] = {}
     if dcp_size > 1:
         parallel["dcp_size"] = dcp_size
@@ -88,13 +103,13 @@ def server_settings(
         "load_format": "auto",
         "page_size": PAGE_SIZE,
         "max_running_requests": max_running_requests,
-        # Hybrid GDN configs make SGLang allocate a mamba pool for its scheduler; the native model
-        # never reads it, so it is held at the request bound and reported by the gate.
-        "max_mamba_cache_size": max_running_requests,
+        # Hybrid GDN configs make SGLang allocate a mamba pool; the native model keeps its GDN state in
+        # rows addressed by that pool's slot ids and does not read the pool's own tensors.
+        **cache,
         "max_prefill_tokens": capture_max_tokens,
-        "disable_radix_cache": True,
-        "chunked_prefill_size": -1,
-        "disable_overlap_schedule": True,
+        "disable_radix_cache": not radix_cache,
+        "chunked_prefill_size": chunked_prefill_size,
+        "disable_overlap_schedule": not overlap,
         "cuda_graph_backend_decode": "full" if cuda_graph and dcp_size == 1 else "disabled",
         "cuda_graph_backend_prefill": "disabled",
         "cuda_graph_max_bs_decode": max_running_requests,
@@ -106,8 +121,38 @@ def server_settings(
     }
 
 
+def register_linear_attn_spec() -> None:
+    """Tell SGLang's argument resolution that ``SglangModel`` keeps mamba state. Idempotent.
+
+    SGLang decides ``uses_mamba_radix_cache`` and whether the ``extra_buffer`` strategy is allowed from
+    architecture names, falling back to its linear-attention model registry; ``SglangModel`` is in
+    neither, so with the radix cache on it would be scheduled as a model without GDN state. Call this
+    for a checkpoint with GDN layers, in the process that resolves ServerArgs, before it does. The
+    spec is reachable by architecture name only: its config predicate never matches, so SGLang's own
+    models and its backend selection by config class are untouched.
+    """
+    from sglang.srt.configs.linear_attn_model_registry import (
+        LinearAttnModelSpec,
+        get_linear_attn_spec_by_arch,
+        register_linear_attn_model,
+    )
+
+    if get_linear_attn_spec_by_arch(NATIVE_ARCH) is not None:
+        return
+    register_linear_attn_model(LinearAttnModelSpec(
+        config_class=object,
+        backend_class_name="sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend",
+        arch_names=[NATIVE_ARCH],
+        uses_mamba_radix_cache=True,
+        support_mamba_cache=True,
+        support_mamba_cache_extra_buffer=True,
+        config_predicate=lambda config: False,
+    ))
+
+
 def engine_environment(model_path: str) -> dict[str, str]:
-    """Environment for every SGLang process: the trainer's kernel flags plus the external-model package."""
+    """Environment for every SGLang process: the trainer's kernel flags plus the external-model and
+    multimodal-processor packages."""
     from isoexec.runtimes.environment import resolved_environment
 
     env = resolved_environment(model_path)
@@ -116,10 +161,12 @@ def engine_environment(model_path: str) -> dict[str, str]:
         env.pop(name, None)
     env.update(
         SGLANG_EXTERNAL_MODEL_PACKAGE=EXTERNAL_MODEL_PACKAGE,
+        SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=MM_PROCESSOR_PACKAGE,
         # The CPR discard-at-sleep arena rides vLLM's CuMem allocator, which SGLang does not run.
         ISOEXEC_GDN_CPR_SLEEP="0",
     )
     return env
 
 
-__all__ = ["EXTERNAL_MODEL_PACKAGE", "NATIVE_ARCH", "PAGE_SIZE", "engine_environment", "server_settings"]
+__all__ = ["EXTERNAL_MODEL_PACKAGE", "MM_PROCESSOR_PACKAGE", "NATIVE_ARCH", "PAGE_SIZE", "engine_environment",
+           "register_linear_attn_spec", "server_settings"]

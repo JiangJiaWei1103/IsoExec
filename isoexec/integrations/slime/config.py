@@ -111,6 +111,7 @@ def prepare_args(args) -> None:
     args.rollout_env_vars = {**env, **args.rollout_env_vars}
     trainer_env = dict(env)
     trainer_env.pop("SGLANG_EXTERNAL_MODEL_PACKAGE")
+    trainer_env.pop("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE")
     args.train_env_vars = {**trainer_env, **args.train_env_vars}
     # The independent trainer forward is where the comparison runs; it must happen every rollout.
     args.force_recompute_log_probs = True

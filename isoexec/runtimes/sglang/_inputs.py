@@ -11,7 +11,8 @@ import torch
 from isoexec.runtimes.engine_ops import BindingError
 from isoexec.schema import SequenceContext, make_sequence_context
 
-#: Forward modes the native model serves: no chunked/mixed prefill, speculative decoding or DP idle steps.
+#: Forward modes the native model serves: no mixed prefill and no speculative decoding. An extend may resume a
+#: prefix (a radix-cache hit or an earlier chunk of the same prompt).
 SERVED_MODES = ("EXTEND", "DECODE")
 
 
@@ -38,11 +39,41 @@ class DcpPlan:
 
 
 @dataclass(frozen=True)
+class PrefillPlan:
+    """How one extend step runs GDN layers when SGLang snapshots state inside prompts (its mamba extra buffer).
+
+    SGLang names, per tracked request, a row that must hold the state after ``aligned`` tokens of this
+    extend. Each tracked request with tokens past that point becomes two segments. The first launch
+    runs every request's first segment over the whole pack and routes a tracked request's state to its
+    track row; the remainders ride along with no state (their outputs are replaced). The second launch
+    runs the remainders alone, from the track row into the request's own row. A request tracked at its
+    last token keeps one segment and its row is copied to the track row.
+    """
+
+    cu: torch.Tensor            # int32 [S + 1]: segment boundaries over the pack
+    cu_host: tuple[int, ...]
+    conv_rows: torch.Tensor     # int32 [S]: own row, or -1 for a remainder
+    has: torch.Tensor           # bool [S]: the first segment resumes a prefix
+    slot_in: torch.Tensor       # int32 [S]
+    slot_out: torch.Tensor      # int32 [S]
+    tracked_own: torch.Tensor   # int64: rows whose convolution window is copied to ``tracked_track``
+    tracked_track: torch.Tensor
+    final_own: torch.Tensor     # int64: rows whose record is copied to ``final_track`` (tracked at the last token)
+    final_track: torch.Tensor
+    tail_tokens: torch.Tensor | None   # int64: pack rows of the remainders, or None without remainders
+    tail_cu: torch.Tensor | None
+    tail_cu_host: tuple[int, ...]
+    tail_own: torch.Tensor | None      # int32
+    tail_track: torch.Tensor | None    # int32
+
+
+@dataclass(frozen=True)
 class StepState:
     """Host facts and device geometry of one forward, built once before the graph runs.
 
-    ``req_pool_indices`` are SGLang request-pool rows; they name GDN state slots. ``block_table`` maps
-    each request's KV pages, read from ``req_to_token`` at page granularity.
+    ``block_table`` maps each request's KV pages, read from ``req_to_token`` at page granularity.
+    ``gdn_rows`` are the GDN state rows: SGLang's mamba slot of each request, so its radix cache,
+    chunked prefill and slot lifecycle address the same rows the bound kernels read.
     """
 
     mode: str
@@ -50,7 +81,6 @@ class StepState:
     query_lens: tuple[int, ...]
     seq_lens_cpu: tuple[int, ...]
     req_pool_indices: torch.Tensor
-    req_pool_indices_cpu: tuple[int, ...]
     cu_q: torch.Tensor
     seq_lens: torch.Tensor
     block_table: torch.Tensor
@@ -62,6 +92,16 @@ class StepState:
     dcp: DcpPlan | None = None
     #: Prefill CP: the graph runs this rank's zigzag rows; sequence-mixing cores gather the global stream.
     cp_prefill: bool = False
+    #: int32 per request: SGLang's physical mamba slot (a padded lane is <= 0). None without GDN layers.
+    gdn_rows: torch.Tensor | None = None
+    #: Extend: bool per request on the device, whether it resumes a prefix.
+    has_prefix: torch.Tensor | None = None
+    #: Decode with SGLang's mamba extra buffer: the requests whose state SGLang snapshots after this
+    #: step (bool) and the rows that receive it (int64).
+    track_mask: torch.Tensor | None = None
+    track_rows: torch.Tensor | None = None
+    #: Extend with tracked requests; None when no request is tracked this step.
+    prefill_plan: PrefillPlan | None = None
 
     @property
     def tokens(self) -> int:
@@ -92,6 +132,110 @@ def _ints(value, count: int, field: str) -> tuple[int, ...]:
     if len(out) != count:
         raise BindingError(f"ForwardBatch.{field} has {len(out)} entries for {count} requests")
     return out
+
+
+def _device(values, dtype, device) -> torch.Tensor:
+    """Host values on the device without waiting for the stream (pinned, non-blocking on CUDA)."""
+    return torch.tensor(values, dtype=dtype, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+
+
+def _gdn_rows(backend) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """(state rows int32, track rows) of this forward from SGLang's linear-attention metadata.
+
+    SGLang fills that metadata before every model call; under a captured decode graph both are its
+    static buffers, refreshed in place before each replay.
+    """
+    linear = getattr(backend, "linear_attn_backend", None)
+    if linear is None:
+        return None, None
+    metadata = linear.forward_metadata
+    if metadata is None or metadata.mamba_cache_indices is None:
+        raise BindingError("SGLang built no linear-attention metadata for this forward")
+    return metadata.mamba_cache_indices.to(torch.int32), getattr(metadata, "mamba_track_indices", None)
+
+
+def _tracked_lens(forward_batch, query_lens: tuple[int, ...], prefixes: tuple[int, ...]) -> tuple[int, ...] | None:
+    """Per request, the tokens of this extend the state SGLang snapshots covers (0: not tracked).
+
+    The same length as ``ForwardBatch.mamba_track_aligned_lens``: the tracked sequence length past
+    the prefix, floored to SGLang's mamba cache chunk.
+    """
+    mask = getattr(forward_batch, "mamba_prefill_track_mask_cpu", None)
+    seqlens = getattr(forward_batch, "mamba_track_seqlens_cpu", None)
+    if mask is None or seqlens is None:
+        if getattr(forward_batch, "mamba_track_mask", None) is not None:
+            raise BindingError("an extend step tracks mamba state without SGLang's host track plan")
+        return None
+    count = len(query_lens)
+    if len(mask) < count or len(seqlens) < count:
+        raise BindingError(f"SGLang's track plan covers {len(mask)} of {count} requests")
+    if not any(mask[:count]):
+        return None
+    from sglang.srt.runtime_context import mamba_cache_chunk_size
+
+    chunk = mamba_cache_chunk_size()
+    out = []
+    for index in range(count):
+        aligned = ((int(seqlens[index]) - prefixes[index]) // chunk) * chunk if mask[index] else 0
+        if mask[index] and not 0 < aligned <= query_lens[index]:
+            raise BindingError(f"request {index}: tracked length {aligned} outside its extend of "
+                               f"{query_lens[index]} tokens (track seqlen {seqlens[index]}, prefix {prefixes[index]})")
+        out.append(aligned)
+    return tuple(out)
+
+
+def prefill_plan(query_lens: tuple[int, ...], prefixes: tuple[int, ...], tracked: tuple[int, ...],
+                 rows: torch.Tensor, track_rows: torch.Tensor) -> PrefillPlan:
+    """Segments, state routing and copies of one tracked extend step (see :class:`PrefillPlan`)."""
+    device = rows.device
+    cu, segment_request, first, routed = [0], [], [], []
+    tracked_requests, final_requests, tail_requests, tail_cu, tail_spans = [], [], [], [0], []
+    start = 0
+    for request, (length, aligned) in enumerate(zip(query_lens, tracked)):
+        remainder = length - aligned if aligned else 0
+        head = aligned if aligned else length
+        cu.append(cu[-1] + head)
+        segment_request.append(request)
+        first.append(True)
+        routed.append(remainder > 0)
+        if aligned:
+            tracked_requests.append(request)
+        if aligned and not remainder:
+            final_requests.append(request)
+        if remainder:
+            cu.append(cu[-1] + remainder)
+            segment_request.append(request)
+            first.append(False)
+            routed.append(False)
+            tail_requests.append(request)
+            tail_cu.append(tail_cu[-1] + remainder)
+            tail_spans.append((start + aligned, start + length))
+        start += length
+    own = rows.index_select(0, _device(segment_request, torch.int64, device))
+    track = track_rows.to(torch.int32).index_select(0, _device(segment_request, torch.int64, device))
+    is_first = _device(first, torch.bool, device)
+    has = is_first & _device([prefixes[request] > 0 for request in segment_request], torch.bool, device)
+    null = torch.full_like(own, -1)
+
+    def pick(requests):
+        index = _device(requests, torch.int64, device)
+        return rows.index_select(0, index), track_rows.index_select(0, index)
+
+    tracked_own, tracked_track = pick(tracked_requests)
+    final_own, final_track = pick(final_requests)
+    tail_own, tail_track = pick(tail_requests)
+    return PrefillPlan(
+        cu=_device(cu, torch.int32, device), cu_host=tuple(cu),
+        conv_rows=torch.where(is_first, own, null), has=has,
+        slot_in=torch.where(has, own, null),
+        slot_out=torch.where(is_first, torch.where(_device(routed, torch.bool, device), track, own), null),
+        tracked_own=tracked_own.to(torch.int64), tracked_track=tracked_track.to(torch.int64),
+        final_own=final_own.to(torch.int64), final_track=final_track.to(torch.int64),
+        tail_tokens=(torch.cat([torch.arange(a, b, device=device) for a, b in tail_spans]) if tail_spans else None),
+        tail_cu=_device(tail_cu, torch.int32, device) if tail_spans else None, tail_cu_host=tuple(tail_cu),
+        tail_own=tail_own.to(torch.int32) if tail_spans else None,
+        tail_track=tail_track.to(torch.int32) if tail_spans else None,
+    )
 
 
 def _dcp_plan(forward_batch, rows: torch.Tensor, seq_lens_cpu: tuple[int, ...], req_to_token, page_size: int,
@@ -125,7 +269,7 @@ def _dcp_plan(forward_batch, rows: torch.Tensor, seq_lens_cpu: tuple[int, ...], 
 
 
 def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> StepState:
-    """Validate the batch and build its step state; refuses modes and cached prefixes this host does not serve.
+    """Validate the batch and build its step state; refuses modes this host does not serve.
 
     Decode builds only device ops on SGLang's persistent batch buffers and host values fixed for the
     engine's life (batch size, the request table's width), so the same code runs eagerly and inside a
@@ -147,35 +291,41 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> St
     req_to_token = backend.req_to_token_pool.req_to_token
     rows = forward_batch.req_pool_indices.to(torch.long)
     write_loc = KVWriteLoc.for_batch(forward_batch)
+    gdn_rows, track_rows = _gdn_rows(backend)
     if mode == "DECODE" and dcp_size == 1:
         width = int(req_to_token.shape[1])
         pages = (width + page_size - 1) // page_size
         table = req_to_token[rows, : pages * page_size]
         table = (table if page_size == 1 else table[:, ::page_size] // page_size).to(torch.int32)
-        host_rows = () if capturing else _ints(
-            forward_batch.req_pool_indices_cpu if getattr(forward_batch, "req_pool_indices_cpu", None) is not None
-            else forward_batch.req_pool_indices, count, "req_pool_indices")
+        track_mask = getattr(forward_batch, "mamba_track_mask", None)
         return StepState(
             mode="decode", batch_size=count, query_lens=(1,) * count, seq_lens_cpu=(),
-            req_pool_indices=rows, req_pool_indices_cpu=host_rows,
+            req_pool_indices=rows,
             cu_q=torch.arange(count + 1, dtype=torch.int32, device=device),
             seq_lens=forward_batch.seq_lens.to(torch.int32), block_table=table.contiguous(),
             max_q=1, max_k=pages * page_size, kv_pool=backend.token_to_kv_pool, write_loc=write_loc,
-            forward_batch=forward_batch, cp_prefill=cp_prefill,
+            forward_batch=forward_batch, cp_prefill=cp_prefill, gdn_rows=gdn_rows,
+            track_mask=track_mask if track_rows is not None else None,
+            track_rows=track_rows if track_mask is not None else None,
         )
     if capturing:
         raise BindingError(f"{mode} under decode CP or prefill is not captured; it must run eagerly")
     tokens = int(forward_batch.input_ids.shape[0]) if forward_batch.input_ids is not None \
         else int(forward_batch.positions.shape[-1])
     seq_lens_cpu = _ints(forward_batch.seq_lens_cpu, count, "seq_lens_cpu")
+    prefixes: tuple[int, ...] = ()
+    tracked = None
     if mode == "EXTEND":
         query_lens = _ints(forward_batch.extend_seq_lens_cpu, count, "extend_seq_lens_cpu")
         prefixes = _ints(forward_batch.extend_prefix_lens_cpu, count, "extend_prefix_lens_cpu")
-        if any(prefixes):
-            # GDN state cannot resume a prefix it did not scan; radix cache and chunked prefill stay off.
-            raise BindingError(f"an extend step carries cached prefixes {prefixes}; SglangModel prefills from zero")
-        if any(q != s for q, s in zip(query_lens, seq_lens_cpu)):
-            raise BindingError(f"extend lengths {query_lens} disagree with sequence lengths {seq_lens_cpu}")
+        if any(p < 0 or p + q != s for p, q, s in zip(prefixes, query_lens, seq_lens_cpu)):
+            raise BindingError(f"prefixes {prefixes} plus extend lengths {query_lens} disagree with sequence "
+                               f"lengths {seq_lens_cpu}")
+        tracked = _tracked_lens(forward_batch, query_lens, prefixes)
+        if (cp_prefill or dcp_size > 1) and (any(prefixes) or tracked is not None):
+            # The CP gathers rebuild whole prompts; a resumed prefix or a mid-prompt snapshot is not among them.
+            raise BindingError(f"prefixes {prefixes} or tracked state under context parallelism: SglangModel "
+                               "serves radix cache and chunked prefill without CP")
     else:
         query_lens = (1,) * count
     if sum(query_lens) != tokens:
@@ -197,16 +347,20 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> St
     if dcp_size > 1:
         dcp, write_loc = _dcp_plan(forward_batch, rows, seq_lens_cpu, req_to_token, page_size, device)
         table = dcp.block_table
+    plan = has_prefix = None
+    if gdn_rows is not None and mode == "EXTEND":
+        has_prefix = _device([prefix > 0 for prefix in prefixes], torch.bool, device)
+        if tracked is not None:
+            if track_rows is None:
+                raise BindingError("SGLang tracks mamba state this step but names no rows to hold it")
+            plan = prefill_plan(query_lens, prefixes, tracked, gdn_rows, track_rows)
     return StepState(
         mode=mode.lower(),
         batch_size=count,
         query_lens=query_lens,
         seq_lens_cpu=seq_lens_cpu,
         req_pool_indices=rows,
-        req_pool_indices_cpu=_ints(forward_batch.req_pool_indices_cpu
-                                   if getattr(forward_batch, "req_pool_indices_cpu", None) is not None
-                                   else forward_batch.req_pool_indices, count, "req_pool_indices"),
-        cu_q=torch.tensor(cu, dtype=torch.int32, device=device),
+        cu_q=_device(cu, torch.int32, device),
         seq_lens=forward_batch.seq_lens.to(torch.int32).contiguous(),
         block_table=table,
         max_q=max(query_lens) if query_lens else 0,
@@ -216,6 +370,9 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> St
         forward_batch=forward_batch,
         dcp=dcp,
         cp_prefill=cp_prefill,
+        gdn_rows=gdn_rows,
+        has_prefix=has_prefix,
+        prefill_plan=plan,
     )
 
 

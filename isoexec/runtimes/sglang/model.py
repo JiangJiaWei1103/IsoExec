@@ -2,7 +2,7 @@
 
 ``SglangModel`` interface:
 - owns an isolated FX GraphModule split into body and head
-- binds inference ops, SGLang's paged KV pool and request-pool-keyed GDN state
+- binds inference ops, SGLang's paged KV pool and GDN state addressed by SGLang's mamba slots
 - materializes states (allocating parameters/buffers, loading weights)
 - exposes SGLang's model interface: ``forward(input_ids, positions, forward_batch)`` and ``load_weights``
 """
@@ -81,9 +81,10 @@ class SglangModel(nn.Module):
     LMHead registers as ``head``.
 
     Attention cores write SGLang's paged KV pool through its own ``set_kv_buffer`` and run the
-    trainer's arch-selected paged kernel over it. GDN cores own one CPR pool per layer keyed by
-    SGLang request-pool rows; SGLang's own mamba pool, which its hybrid configuration allocates for
-    scheduling, is not read.
+    trainer's arch-selected paged kernel over it. GDN cores own one CPR pool per layer with one row
+    per SGLang mamba slot, registered as a slot state of SGLang's mamba pool: its radix cache, chunked
+    prefill and slot lifecycle then carry the rows the bound kernels read. SGLang's unused native
+    conv/SSM tensors have zero layers and allocate zero state bytes.
 
     Args:
         definition: Local stage definition containing the source graph.
@@ -91,8 +92,7 @@ class SglangModel(nn.Module):
         hf_config: Root HF configuration for weight conversion.
         text_config: The config SGLang's logits processor reads (vocabulary size).
         stage_layers: This PP stage's [first, last) decoder rows, published as ``start_layer``/``end_layer``.
-        settings: ``capacity`` and ``slot_space`` for GDN pools, ``page_size``, ``score_temperature``,
-            ``full_logprobs`` and ``verify_weight_updates``.
+        settings: ``page_size``, ``score_temperature``, ``full_logprobs`` and ``verify_weight_updates``.
     """
 
     def __init__(
@@ -190,8 +190,7 @@ class SglangModel(nn.Module):
         self._step: StepState | None = None
         self.page_size = int(self.settings["page_size"])
         self.attention_layers = bind_attention_cores(self.body, step=self._require_step, page_size=self.page_size)
-        self.gdn_layers = bind_gdn_cores(self.body, capacity=int(self.settings["capacity"]),
-                                         slot_space=int(self.settings["slot_space"]), step=self._require_step)
+        self.gdn_layers = bind_gdn_cores(self.body, step=self._require_step)
         self.training = self.body.training
         self._mrope = uses_mrope(self.body)
         self._embedding_name = next(
@@ -291,11 +290,6 @@ class SglangModel(nn.Module):
             input_ids = None if input_ids is None else input_ids[:state.tokens]
             incoming = None if incoming is None else incoming[:state.tokens]
         try:
-            for layer in self.gdn_layers:
-                if layer.capacity < state.req_pool_indices.numel() or any(
-                        slot < 0 or slot > layer.capacity for slot in state.req_pool_indices_cpu):
-                    raise BindingError(f"request-pool rows {state.req_pool_indices_cpu} exceed the GDN pool "
-                                       f"capacity {layer.capacity}; pin max_running_requests")
             seq = sequence_context(state, input_ids if first else None, positions, mrope=self._mrope)
             if self._pp.world_size == 1:
                 hidden = self.body(input_ids=seq.input_ids, seq=seq)
@@ -336,6 +330,39 @@ class SglangModel(nn.Module):
 
         return LogitsProcessorOutput(next_token_logits=torch.empty(0, self._vocab_size, dtype=torch.float32,
                                                                    device=device))
+
+    # -- GDN state rows ------------------------------------------------------------------------------
+
+    def state_bytes_per_slot(self) -> int:
+        """Bytes this stage's GDN layers hold per SGLang mamba slot, for SGLang's memory sizing."""
+        return sum(layer.row_bytes for layer in self.gdn_layers)
+
+    def attach_state_pools(self, req_to_token_pool) -> None:
+        """Allocate the GDN pools at SGLang's mamba pool size and join its slot lifecycle.
+
+        ``patches`` calls it once SGLang has allocated its memory pools, before any forward. SGLang then
+        clears, copies and snapshots these rows wherever it does so for its own mamba state.
+        """
+        if not self.gdn_layers:
+            return
+        mamba = getattr(req_to_token_pool, "mamba_pool", None)
+        if mamba is None:
+            raise BindingError(f"GDN layers need SGLang's hybrid request pool with a mamba pool, got "
+                               f"{type(req_to_token_pool).__name__}")
+        if getattr(req_to_token_pool, "mamba_v2p_table", None) is not None:
+            raise BindingError("SglangModel addresses GDN rows by physical mamba slots: the unified memory pool "
+                               "(virtual slot ids) is not served")
+        if getattr(req_to_token_pool, "mamba_ckpt_pool", None) is not None:
+            raise BindingError("SglangModel keeps cached GDN states in its own rows: int8 mamba checkpoints are "
+                               "not served")
+        for layer in self.gdn_layers:
+            layer.attach(int(mamba.size))
+        from ._binding import SlotState
+
+        mamba.register_slot_state(SlotState(self.gdn_layers))
+        print(f"[ISOEXEC-SGLANG] GDN state attached: {len(self.gdn_layers)} layers x {int(mamba.size) + 1} rows, "
+              f"{self.state_bytes_per_slot()} bytes per slot, {sum(layer.pool_bytes() for layer in self.gdn_layers)} "
+              "bytes allocated", flush=True)
 
     def _ep_token_bound(self, tokens: int) -> int:
         """The most tokens any EP peer feeds this MoE call, so every peer sizes the same static blocks.
@@ -542,7 +569,7 @@ class SglangModel(nn.Module):
             "stage_layers": [self.start_layer, self.end_layer],
             "attention_layers": list(self.attention_layers),
             "gdn_layers": len(self.gdn_layers),
-            "gdn_pool_bytes": sum(layer.pool_bytes() for layer in self.gdn_layers),
+            "gdn_state_bytes_per_slot": self.state_bytes_per_slot(),
             "page_size": self.page_size,
             "score_temperature": self.score_temperature,
             "full_logprobs": bool(self.settings.get("full_logprobs")),

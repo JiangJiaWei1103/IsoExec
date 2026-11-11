@@ -7,6 +7,9 @@ the host keeps generation paused. ``ModelRunner.sample`` first lets the model at
 outside any captured graph. With engine PP, weight requests reach every stage before any stage enters
 the world agreement, each stage reads its own serialized bucket, and full logprob rows travel from the
 last stage to the first. Installed in each scheduler process when the model is built.
+
+GDN state: SGLang sizes its mamba slots from CPR bytes alone. Its unused conv/SSM buffers have zero
+native layers, while the model's pools join the slot lifecycle before metadata backends and graph capture.
 """
 
 from __future__ import annotations
@@ -133,6 +136,15 @@ def _safe_tensor_update(update):
     return update_weights_from_tensor
 
 
+def _unscaled_bytes(runner, stage_bytes: int) -> int:
+    """This PP stage's bytes per slot in the whole-model terms SGLang multiplies by a stage's layer share.
+
+    SGLang's share is the largest stage's fraction of the mamba layers, at least ``1 / pp_size``, so
+    ``stage_bytes * pp_size`` never reserves less than this stage holds.
+    """
+    return stage_bytes * runner.pp_group.world_size
+
+
 def install() -> None:
     global _INSTALLED
     if _INSTALLED:
@@ -243,6 +255,28 @@ def install() -> None:
             observe(logits_output)
         return sample(self, logits_output, forward_batch)
 
+    configurator, post_pool = ModelRunner.init_kv_cache_configurator, ModelRunner._init_post_memory_pool_components
+
+    def init_kv_cache_configurator(self, *args, **kwargs):
+        out = configurator(self, *args, **kwargs)
+        extra = getattr(self.model, "state_bytes_per_slot", None)
+        if extra is not None:
+            from ._state_pool import configure_state_pool
+
+            configure_state_pool(self, _unscaled_bytes(self, int(extra())))
+        return out
+
+    def _init_post_memory_pool_components(self):
+        from ._state_pool import finish_state_pool
+
+        finish_state_pool(self)
+        attach = getattr(self.model, "attach_state_pools", None)
+        if attach is not None:
+            attach(self.req_to_token_pool)
+        return post_pool(self)
+
+    ModelRunner.init_kv_cache_configurator = init_kv_cache_configurator
+    ModelRunner._init_post_memory_pool_components = _init_post_memory_pool_components
     ModelRunner.sample = observed_sample
     SchedulerWeightUpdaterManager.begin_weight_update = begin_weight_update
     SchedulerWeightUpdaterManager.end_weight_update = end_weight_update

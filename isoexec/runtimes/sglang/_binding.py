@@ -1,4 +1,4 @@
-"""Bind Attention and GDN cores to SGLang's native KV pool and to request-pool-keyed GDN state."""
+"""Bind Attention and GDN cores to SGLang's native KV pool and to GDN state addressed by its mamba slots."""
 
 from __future__ import annotations
 
@@ -123,29 +123,71 @@ def _paged_core(descriptor, step: Callable[[], StepState], page_size: int):
     return core
 
 
-class GDNStateLayer(nn.Module):
-    """One GDN layer's selected CPR pool, keyed by SGLang request-pool rows.
+def state_bytes_per_row(module: GDN) -> int:
+    """Bytes one GDN layer holds per state row with the selected kernel family (0 without one)."""
+    from isoexec.ops import gdn
+    from isoexec.ops._dispatch import selected
 
-    Pool tensors are non-persistent buffers, so SGLang's memory accounting and release/resume see
-    them. A fresh prefill takes a request's row from zero; boundary resync runs inside the decode
-    kernel, so no host driver is needed for eager steps.
+    if selected("gdn") is None:
+        return 0
+    weight = module.conv_w
+    return (module.value_heads_local * int(gdn.ops.record_layout()["bytes"])
+            + weight.shape[0] * (weight.shape[-1] - 1) * weight.element_size())
+
+
+class GDNStateLayer(nn.Module):
+    """One GDN layer's selected CPR pool, addressed by SGLang's mamba slot ids.
+
+    SGLang gives every request a mamba slot and, with its radix cache, keeps slots as cached prefix
+    states: it copies a slot into a new request on a cache hit, clears a slot for a fresh request and
+    names the slot that must receive a state snapshot. The pool has one row per slot (row 0 is
+    SGLang's padding slot), so those operations address the rows the bound kernels read. The pool is
+    allocated by ``attach`` once SGLang has sized its mamba pool. Pool tensors are non-persistent
+    buffers; boundary resync runs inside the decode kernel.
     """
 
-    def __init__(self, module: GDN, *, capacity: int, slot_space: int, step: Callable[[], StepState]) -> None:
+    def __init__(self, module: GDN, *, step: Callable[[], StepState]) -> None:
         super().__init__()
         from isoexec.ops import gdn
 
         gdn.refuse_incompatible_flags()
         self._step = step
-        self.capacity = capacity
-        self._pool = gdn.build_state_pool(
-            max_num_seqs=capacity, slot_map_hint=slot_space, chunk_size=int(gdn.fla_chunk_size()),
-            on_alloc=self._register_pool_tensor,
-            conv_weight=module.conv_w.squeeze(1), conv_bias=None, A_log=module.A_log, dt_bias=module.dt_bias,
-            num_k_heads=module.key_heads_local, head_k_dim=module.key_head_dim,
-            num_v_heads=module.value_heads_local, head_v_dim=module.value_head_dim,
-            activation="silu", dtype=module.conv_w.dtype, device=module.conv_w.device,
-        )
+        self.row_bytes = state_bytes_per_row(module)
+        self.capacity = 0
+        self._pool = None
+        self._track_state: tuple[torch.Tensor, ...] = ()
+
+        def build(capacity: int):
+            return gdn.build_state_pool(
+                max_num_seqs=capacity, slot_map_hint=capacity + 1, chunk_size=int(gdn.fla_chunk_size()),
+                on_alloc=self._register_pool_tensor,
+                conv_weight=module.conv_w.squeeze(1), conv_bias=None, A_log=module.A_log, dt_bias=module.dt_bias,
+                num_k_heads=module.key_heads_local, head_k_dim=module.key_head_dim,
+                num_v_heads=module.value_heads_local, head_v_dim=module.value_head_dim,
+                activation="silu", dtype=module.conv_w.dtype, device=module.conv_w.device,
+            )
+
+        self._build = build  # a closure: the GDN module owns this layer and must not become its child
+
+    def attach(self, capacity: int) -> None:
+        """Allocate the pool with one row per SGLang mamba slot (``capacity`` slots plus its padding slot)."""
+        if self._pool is not None:
+            raise BindingError("the GDN state pool is already attached")
+        pool = self._build(capacity)
+        if not hasattr(pool, "prefill_rows"):
+            raise BindingError(f"{type(pool).__name__} has no row-addressed state API; SglangModel needs a GDN "
+                               "family that provides prefill_rows / decode_rows / row_state")
+        self.capacity, self._pool = capacity, pool
+        conv_state, records = pool.row_state()
+        # The track copy moves whole rows; eight-byte words when the record allows it.
+        wide = records.dtype == torch.uint8 and records.shape[-1] % 8 == 0 and records.is_contiguous()
+        self._track_state = (conv_state, records.view(torch.int64) if wide else records)
+
+    def rows(self) -> tuple[torch.Tensor, ...]:
+        """The pool's per-row tensors ``[capacity + 1, ...]``."""
+        if self._pool is None:
+            raise BindingError("GDN state pools are attached after SGLang allocates its memory pools; none yet")
+        return self._pool.row_state()
 
     def _register_pool_tensor(self, name: str, tensor: torch.Tensor) -> None:
         self.register_buffer("cpr_" + name.lstrip("_"), tensor, persistent=False)
@@ -167,6 +209,10 @@ class GDNStateLayer(nn.Module):
 
         state = self._step()
         pool = self._pool
+        if pool is None:
+            raise BindingError("GDN state pools are attached after SGLang allocates its memory pools; none yet")
+        if state.gdn_rows is None:
+            raise BindingError("SGLang runs no linear-attention backend, so GDN layers have no state rows")
         pool.conv_weight = conv_weight.squeeze(1)
         pool.A_log, pool.dt_bias = A_log, dt_bias
         mixed = torch.cat((q.flatten(1), k.flatten(1), v.flatten(1)), dim=-1)
@@ -178,23 +224,91 @@ class GDNStateLayer(nn.Module):
         if not defer_ab(pool):
             alpha, beta = alpha.contiguous(), beta.contiguous()
         if state.mode == "decode":
-            return pool.decode(state.req_pool_indices, mixed, alpha, beta)
-        qsl = state.cu_q_list
-        out = pool.prefill(state.req_pool_indices, list(state.req_pool_indices_cpu), mixed, alpha, beta, qsl,
-                           has_initial_state=[False] * state.batch_size, conv_metadata=None,
-                           prefill_query_start_loc=state.cu_q)
+            out = pool.decode_rows(state.gdn_rows, mixed, alpha, beta)
+            if state.track_mask is not None:
+                self._track_decode(state)
+            return out
+        out = self._prefill(pool, state, mixed, alpha, beta)
         return cp_local(out, local_rows, state) if state.cp_prefill else out
 
+    def _track_decode(self, state: StepState) -> None:
+        """Copy the rows SGLang tracks this step to their track rows, after the step updated them.
 
-def bind_gdn_cores(body: fx.GraphModule, *, capacity: int, slot_space: int,
-                   step: Callable[[], StepState]) -> list[GDNStateLayer]:
-    """Bind every GDN core and its convolution to a request-pool-keyed CPR pool."""
+        SGLang's own masked row copy (one launch, no host read), so it runs inside a captured graph.
+        """
+        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import track_mamba_states_if_needed
+
+        conv_state, records = self._track_state
+        track_mamba_states_if_needed(conv_state, records, state.gdn_rows, state.track_mask, state.track_rows,
+                                     state.batch_size, check_freed_slots=True)
+
+    @staticmethod
+    def _prefill(pool, state: StepState, mixed, alpha, beta):
+        rows, plan = state.gdn_rows, state.prefill_plan
+        if plan is None:
+            # No request is tracked this step: one launch over the pack.
+            has = state.has_prefix
+            return pool.prefill_rows(mixed, alpha, beta, state.cu_q, state.cu_q_list, conv_rows=rows, has=has,
+                                     slot_in=torch.where(has, rows, torch.full_like(rows, -1)), slot_out=rows)
+        out = pool.prefill_rows(mixed, alpha, beta, plan.cu, plan.cu_host, conv_rows=plan.conv_rows, has=plan.has,
+                                slot_in=plan.slot_in, slot_out=plan.slot_out)
+        conv_state, records = pool.row_state()
+        conv_state[plan.tracked_track] = conv_state[plan.tracked_own]
+        if plan.final_own.numel():
+            records[plan.final_track] = records[plan.final_own]
+        if plan.tail_tokens is None:
+            return out
+        tail = plan.tail_tokens
+        tail_out = pool.prefill_rows(
+            mixed.index_select(0, tail), alpha.index_select(0, tail), beta.index_select(0, tail),
+            plan.tail_cu, plan.tail_cu_host, conv_rows=plan.tail_own, has=torch.ones_like(plan.tail_own, dtype=torch.bool),
+            slot_in=plan.tail_track, slot_out=plan.tail_own)
+        return out.index_copy_(0, tail, tail_out)
+
+
+class SlotState:
+    """The GDN rows as a state SGLang carries through its mamba slot lifecycle.
+
+    Registered with ``MambaPool.register_slot_state``: SGLang calls these wherever it clears a slot,
+    copies one (a radix-cache hit, on the forward stream) or moves one to and from the host.
+    """
+
+    def __init__(self, layers: list[GDNStateLayer]) -> None:
+        self._layers = layers
+
+    def _tensors(self):
+        for layer in self._layers:
+            yield from layer.rows()
+
+    def reset_slots(self, indices: torch.Tensor) -> None:
+        index = indices.to(torch.int64)
+        for tensor in self._tensors():
+            tensor.index_fill_(0, index, 0)  # an all-zero row is the fresh state
+
+    def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
+        src, dst = src_index.to(torch.int64), dst_index.to(torch.int64)
+        for tensor in self._tensors():
+            tensor[dst] = tensor[src]
+
+    def get_cpu_slots(self, indices: torch.Tensor) -> list[torch.Tensor]:
+        return [tensor[indices].to("cpu") for tensor in self._tensors()]
+
+    def load_cpu_slots(self, data: list[torch.Tensor], indices: torch.Tensor) -> None:
+        for tensor, saved in zip(self._tensors(), data, strict=True):
+            tensor[indices] = saved.to(tensor.device)
+
+    def iter_transfer_state_entries(self):
+        raise BindingError("SglangModel's GDN state is not transferred between engines (no PD disaggregation)")
+
+
+def bind_gdn_cores(body: fx.GraphModule, *, step: Callable[[], StepState]) -> list[GDNStateLayer]:
+    """Bind every GDN core and its convolution to a CPR pool addressed by SGLang's mamba slots."""
     table = OpTable()
     layers = []
     for site, module in executed_modules(body, prefix="body"):
         if not isinstance(module, GDN):
             continue
-        layer = GDNStateLayer(module, capacity=capacity, slot_space=slot_space, step=step)
+        layer = GDNStateLayer(module, step=step)
         module.add_module("core", layer)
         module.attach_core(gdn_core_resolution(site, partial(layer, conv_weight=module.conv_w),
                                                table=table, provider=PROVIDER))
