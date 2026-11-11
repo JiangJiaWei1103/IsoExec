@@ -34,3 +34,19 @@ def test_attention_dp_padding_is_not_a_request_token(monkeypatch):
     with pytest.raises(BindingError, match="do not cover"):
         step_state(batch, page_size=16)
 
+
+def test_prefill_cp_context_keeps_the_captured_scalar_types():
+    from isoexec.runtimes.sglang._inputs import StepState, sequence_context
+
+    def step(cp_prefill):
+        return StepState(mode="extend", batch_size=1, query_lens=(6,), seq_lens_cpu=(6,),
+                         req_pool_indices=torch.tensor([1]), req_pool_indices_cpu=(1,),
+                         cu_q=torch.tensor([0, 6], dtype=torch.int32), seq_lens=torch.tensor([6]),
+                         block_table=torch.zeros(1, 1, dtype=torch.int32), max_q=6, max_k=6, kv_pool=None,
+                         write_loc=None, forward_batch=None, cp_prefill=cp_prefill)
+
+    full = sequence_context(step(False), None, torch.arange(6), mrope=False)
+    # Zigzag prefill CP: this rank holds 3 of the 6 rows.
+    local = sequence_context(step(True), None, torch.tensor([0, 1, 5]), mrope=False)
+    assert type(local.max_kv) is type(full.max_kv) is int
+    assert local.max_kv >= local.max_q

@@ -235,6 +235,9 @@ def sequence_context(step: StepState, input_ids: torch.Tensor | None, positions:
     if step.cp_prefill:
         count = int(pos.shape[-1])
         cu = torch.tensor([0, count], dtype=torch.int32, device=pos.device)
-        return make_sequence_context(pos.contiguous(), cu, max_q=max(count, 1), input_ids=ids)
+        # The captured graph guards every scalar's Python type: max_kv stays a host int here too, an upper
+        # bound over the step's global KV lengths.
+        return make_sequence_context(pos.contiguous(), cu, max_q=max(count, 1), max_kv=max(step.max_k, count, 1),
+                                     input_ids=ids)
     return make_sequence_context(pos.contiguous(), step.cu_q, max_q=step.max_q, max_kv=max(step.max_k, step.max_q),
                                  input_ids=ids)

@@ -276,8 +276,10 @@ class SglangModel(nn.Module):
         if input_embeds is not None:
             raise BindingError("SglangModel embeds its own token IDs: no input_embeds")
         first = self._embedding_name is not None
-        if first == (pp_proxy_tensors is not None):
-            raise BindingError("SglangModel: the first stage takes input_ids, later stages take pp_proxy_tensors")
+        # SGLang's decode-graph capture hands every PP rank proxy buffers; the first stage embeds its own
+        # token IDs and ignores them, as SGLang's models do.
+        if not first and pp_proxy_tensors is None:
+            raise BindingError("SglangModel: a later PP stage takes pp_proxy_tensors")
         self._step = state = step_state(forward_batch, page_size=self.page_size, cp_prefill=cp_prefill)
         self._ep_bound = _dp_token_bound(forward_batch)
         incoming = None if first or self._pp.world_size == 1 else pp_proxy_tensors["hidden_states"]

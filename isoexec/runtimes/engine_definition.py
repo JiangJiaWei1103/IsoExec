@@ -6,6 +6,7 @@ from typing import cast
 
 from torch import fx
 
+from isoexec.compiler.realization.graph import drop_auxiliary_outputs
 from isoexec.nn import LMHead, MoE
 
 
@@ -35,7 +36,8 @@ def _split_body_and_head(module: fx.GraphModule) -> tuple[fx.GraphModule, LMHead
     source unchanged. The head is removed from its children and shares local
     tied parameters with the body. The body returns the head's hidden input;
     auxiliary outputs are omitted because inference does not consume them.
-    A PP stage without an LMHead is returned unchanged with None.
+    A PP stage without an LMHead returns its hidden tensor alone, also without
+    auxiliary outputs, so native PP crosses one tensor per cut; its head is None.
     """
     body = module
     output = next(node for node in body.graph.nodes if node.op == "output")
@@ -43,6 +45,11 @@ def _split_body_and_head(module: fx.GraphModule) -> tuple[fx.GraphModule, LMHead
     head_node = next((node for node in body.graph.nodes if node.op == "call_module"
                       and isinstance(body.get_submodule(str(node.target)), LMHead)), None)
     if head_node is None:
+        drop_auxiliary_outputs(body)
+        _elide_unused_moe_aux(body)
+        # Keep every registered parameter: weight sync and loading still address them by name.
+        body.graph.lint()
+        body.recompile()
         return body, None
     head = cast(LMHead, body.get_submodule(str(head_node.target)))
     arguments = inspect.signature(head.forward).bind(*head_node.args, **head_node.kwargs)
