@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -106,11 +107,20 @@ def prepare_args(args) -> None:
     if args.isoexec_fault == "flip_full_logprob_bit" and not args.isoexec_full_logprobs:
         raise ValueError("--isoexec-fault=flip_full_logprob_bit needs --isoexec-full-logprobs")
     env = engine_environment(args.hf_checkpoint)
+    if os.environ.get("ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE") == "1":
+        env["ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE"] = "1"
+        for name in ("ISOEXEC_SGLANG_WEIGHT_MEMORY_STOP_AFTER", "ISOEXEC_SGLANG_WEIGHT_MEMORY_SYNC_AT",
+                     "ISOEXEC_SGLANG_WEIGHT_MEMORY_LOG_DIR"):
+            if (value := os.environ.get(name)) is not None:
+                env[name] = value
     if args.isoexec_fault == "corrupt_applied_weight":
         env["ISOEXEC_SGLANG_FAULT"] = "corrupt_applied_weight"
     args.rollout_env_vars = {**env, **args.rollout_env_vars}
     trainer_env = dict(env)
     trainer_env.pop("SGLANG_EXTERNAL_MODEL_PACKAGE")
+    if os.environ.get("ISOEXEC_SGLANG_WEIGHT_CPU_STAGING") == "1":
+        trainer_env["ISOEXEC_SGLANG_WEIGHT_CPU_STAGING"] = "1"
+
     trainer_env.pop("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE")
     args.train_env_vars = {**trainer_env, **args.train_env_vars}
     # The independent trainer forward is where the comparison runs; it must happen every rollout.

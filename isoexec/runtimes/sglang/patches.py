@@ -15,6 +15,8 @@ native layers, while the model's pools join the slot lifecycle before metadata b
 from __future__ import annotations
 
 _INSTALLED = False
+_WEIGHT_UPDATE_CHUNK = -1
+_RECEIVED_BUFFERS = []
 
 
 def _serialized_named_tensor_index(parallel, count: int) -> int:
@@ -22,6 +24,44 @@ def _serialized_named_tensor_index(parallel, count: int) -> int:
     if parallel.pp_size > 1 and count == parallel.pp_size * parallel.tp_size:
         return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
     return parallel.tp_rank
+
+
+def _log_weight_memory(phase: str) -> None:
+    import os
+
+    if os.environ.get("ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE") != "1":
+        return
+    import json
+    import time
+    import torch
+
+    if not torch.cuda.is_available():
+        return
+
+    from sglang.srt.runtime_context import get_parallel
+
+    alive = [(chunk, size, name) for chunk, size, name, ref in _RECEIVED_BUFFERS if ref() is not None]
+    free, total = torch.cuda.mem_get_info()
+    shm = os.statvfs("/dev/shm")
+    parallel = get_parallel()
+    rank = torch.distributed.get_rank(parallel.world_group.cpu_group)
+    row = {
+        "side": "engine", "rank": rank,
+        "phase": phase, "chunk": _WEIGHT_UPDATE_CHUNK, "time_ns": time.time_ns(),
+        "pp_rank": parallel.pp_rank, "tp_rank": parallel.tp_rank,
+        "received_alive": len(alive), "received_alive_bytes": sum(size for _, size, _ in alive),
+        "oldest_received_chunk": alive[0][0] if alive else None,
+        "first_name": _RECEIVED_BUFFERS[-1][2] if _RECEIVED_BUFFERS else "",
+        "allocated": torch.cuda.memory_allocated(), "reserved": torch.cuda.memory_reserved(),
+        "device_free": free, "device_total": total,
+        "shm_free": shm.f_bavail * shm.f_frsize, "shm_total": shm.f_blocks * shm.f_frsize,
+    }
+    line = "ISOEXEC_WEIGHT_MEMORY " + json.dumps(row, sort_keys=True)
+    print(line, flush=True)
+    if directory := os.environ.get("ISOEXEC_SGLANG_WEIGHT_MEMORY_LOG_DIR"):
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, f"engine-rank{rank}-pid{os.getpid()}.jsonl"), "a") as stream:
+            stream.write(line + "\n")
 
 
 def _models(manager, selector: str):
@@ -135,7 +175,6 @@ def _safe_tensor_update(update):
 
     return update_weights_from_tensor
 
-
 def _unscaled_bytes(runner, stage_bytes: int) -> int:
     """This PP stage's bytes per slot in the whole-model terms SGLang multiplies by a stage's layer share.
 
@@ -183,8 +222,26 @@ def install() -> None:
         # slime sends one serialized bucket per colocated GPU. SGLang reads entry tp_rank, so a later PP
         # stage would open the first stage's CUDA IPC handles again and never its own; as SGLang notes,
         # that breaks producer-side IPC refcounting, and the producers keep every streamed bucket.
+        import os
+        import weakref
+
+        import torch
+
         monkey_patch_torch_reductions()
-        return MultiprocessingSerializer.deserialize(payload[_serialized_named_tensor_index(get_parallel(), len(payload))])
+        index = _serialized_named_tensor_index(get_parallel(), len(payload))
+        value = MultiprocessingSerializer.deserialize(payload[index])
+        if os.environ.get("ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE") == "1" and isinstance(value, dict):
+            parallel = get_parallel()
+            if _WEIGHT_UPDATE_CHUNK == 0:
+                print(f"ISOEXEC_WEIGHT_PAYLOAD_INDEX pp={parallel.pp_rank} tp={parallel.tp_rank} "
+                      f"index={index} count={len(payload)}", flush=True)
+            tensor = value.get("flattened_tensor")
+            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                meta = value.get("metadata") or []
+                name = str(getattr(meta[0], "name", "")) if meta else ""
+                _RECEIVED_BUFFERS.append((_WEIGHT_UPDATE_CHUNK, tensor.numel() * tensor.element_size(),
+                                          name, weakref.ref(tensor)))
+        return value
 
     BaseTpWorker.deserialize_own_rank = deserialize_own_rank
     begin, end = SchedulerWeightUpdaterManager.begin_weight_update, SchedulerWeightUpdaterManager.end_weight_update
@@ -222,10 +279,27 @@ def install() -> None:
 
     def checked_update(update, output_cls):
         def update_weights(self, recv_req):
+            import os
+
+            global _WEIGHT_UPDATE_CHUNK
+            if os.environ.get("ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE") == "1":
+                _WEIGHT_UPDATE_CHUNK += 1
+                _log_weight_memory("before_receive")
             try:
                 out = update(self, recv_req)
             except Exception as exc:  # noqa: BLE001 -- share a load failure with every stage
                 out = output_cls(success=False, message=f"{type(exc).__name__}: {exc}")
+            _log_weight_memory("after_local_update")
+            if (os.environ.get("ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE") == "1"
+                    and _WEIGHT_UPDATE_CHUNK == int(os.environ.get("ISOEXEC_SGLANG_WEIGHT_MEMORY_SYNC_AT", "-1"))):
+                import gc
+
+                import torch
+
+                gc.collect()
+                _log_weight_memory("after_gc")
+                torch.cuda.synchronize()
+                _log_weight_memory("after_cuda_sync")
             error = None if out.success else out.message
             for model in _models(self, recv_req.selector):
                 if hasattr(model, "start_weight_update"):
@@ -234,6 +308,7 @@ def install() -> None:
                     error = _agree(model, error)
                     if error is not None:
                         model._weight_update_failed = True
+            _log_weight_memory("after_world_agreement")
             return out if error is None else output_cls(success=False, message=error)
 
         return update_weights
