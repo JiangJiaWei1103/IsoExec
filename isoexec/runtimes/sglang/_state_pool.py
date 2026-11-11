@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
+
 from isoexec.runtimes.engine_ops import BindingError
 
 
@@ -15,9 +17,10 @@ class _StateParams:
 
 
 class _StateConfig:
-    def __init__(self, native, bytes_per_slot: int):
+    def __init__(self, native, bytes_per_slot: int, layer_ids: tuple[int, ...]):
         self._native = native
         self.mamba2_cache_params = _StateParams(native.mamba2_cache_params, bytes_per_slot)
+        self.isoexec_mamba_layer_ids = layer_ids
 
     def __getattr__(self, name):
         return getattr(self._native, name)
@@ -48,18 +51,32 @@ def configure_state_pool(runner, whole_model_bytes_per_slot: int) -> None:
         raise BindingError("GDN layers require SGLang's mamba pool configuration")
     if getattr(native, "short_conv_layer_ids", ()) or getattr(native, "ngram_context_len", 0):
         raise BindingError("SglangModel GDN state does not serve PLE side states")
-    config.isoexec_mamba_layer_ids = tuple(config._get_mamba_layer_ids_for_req_pool())
+    ids = tuple(config._get_mamba_layer_ids_for_req_pool())
+    # KVCacheConfigurator uses slots. Override the factory input on a runner-local subclass,
+    # retaining all initialized dataclass fields without rerunning __post_init__ or modifying the
+    # shared class. In particular, neither arbitrary attributes nor instance methods can be added
+    # to the original configurator.
+    class CPRConfigurator(type(config)):
+        __slots__ = ()
+
+        def _get_mamba_layer_ids_for_req_pool(self):
+            return []
+
+    replacement = object.__new__(CPRConfigurator)
+    for field in fields(config):
+        if hasattr(config, field.name):
+            setattr(replacement, field.name, getattr(config, field.name))
     # Only this configurator sees CPR's bytes; the model/native config object is unchanged.
-    config.mambaish_config = _StateConfig(native, whole_model_bytes_per_slot)
-    config.extra_mamba_cache_bytes_per_req = 0
+    replacement.mambaish_config = _StateConfig(native, whole_model_bytes_per_slot, ids)
+    replacement.extra_mamba_cache_bytes_per_req = 0
     # The pool factory creates empty native buffers from this list. Its scheduler-visible map is
     # restored after allocation, before metadata backends or graph capture are initialized.
-    config._get_mamba_layer_ids_for_req_pool = lambda: []
+    runner.kv_cache_configurator = replacement
 
 
 def finish_state_pool(runner) -> None:
     """Check that native state allocated zero bytes and restore the stage's layer metadata."""
-    ids = getattr(runner.kv_cache_configurator, "isoexec_mamba_layer_ids", None)
+    ids = getattr(runner.kv_cache_configurator.mambaish_config, "isoexec_mamba_layer_ids", None)
     if ids is None:
         return
     request_pool = runner.req_to_token_pool
