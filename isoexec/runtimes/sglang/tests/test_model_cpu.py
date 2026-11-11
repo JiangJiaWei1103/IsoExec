@@ -99,3 +99,30 @@ def test_receipt_includes_all_engine_ranks_not_just_local_attention_tp(model, mo
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     receipt = json.loads(bytes(model.get_weights_by_name(WEIGHT_RECEIPT_NAME, 1000)))
     assert [rank["rank"] for rank in receipt["ranks"]] == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("pp_rank", [0, 1])
+def test_pp_stage_updates_only_registered_parameters(pp_rank, model):
+    # Both PP stages receive the complete logical stream. Each writes and
+    # verifies only its own registered Parameter.
+    local = "embed" if pp_rank == 0 else "later"
+    remote = "later" if pp_rank == 0 else "embed"
+    if pp_rank == 1:
+        del model.body.embed
+        model.body.later = Embedding(vocab=4, hidden=2, device="cpu")
+        model.head = torch.nn.Module()
+        model.head.register_parameter("weight", torch.nn.Parameter(torch.zeros(4, 2, dtype=torch.bfloat16)))
+    model._remote_updates = {f"body.{remote}.weight"} | ({"head.weight"} if pp_rank == 0 else set())
+    model._pp.rank_in_group = pp_rank
+    tensor = torch.full_like(model.get_parameter(f"body.{local}.weight"), 0.5)
+    full = [(f"body.{name}.weight", tensor) for name in ("embed", "later")]
+    full.append(("head.weight", tensor))
+    model.start_weight_update()
+    model.load_weights(full)
+    model.load_weights(full)
+    receipt = model.finish_weight_update()
+    assert receipt["parameters"] == receipt["verified_parameters"] == (1 if pp_rank == 0 else 2)
+    assert receipt["compared_bytes"] == receipt["parameter_bytes"] == (16 if pp_rank == 0 else 32)
+    assert torch.equal(model.get_parameter(f"body.{local}.weight"), full[0][1])
+    if pp_rank == 1:
+        assert torch.equal(model.head.weight, tensor)

@@ -4,12 +4,21 @@ SGLang 0.5.23 requires every tensor or distributed load to run between ``begin_w
 ``end_weight_update``. Opening the session starts the model's update; closing it runs the model's
 coverage, applied-byte and packed-storage checks, and a refused round answers ``success=False`` so
 the host keeps generation paused. ``ModelRunner.sample`` first lets the model attach full logprob rows,
-outside any captured graph. Installed in each scheduler process when the model is built.
+outside any captured graph. With engine PP, weight requests reach every stage before any stage enters
+the world agreement, and each stage reads its own serialized bucket. Installed in each scheduler
+process when the model is built.
 """
 
 from __future__ import annotations
 
 _INSTALLED = False
+
+
+def _serialized_named_tensor_index(parallel, count: int) -> int:
+    """Select the producer rank when a PP engine receives one payload per GPU."""
+    if parallel.pp_size > 1 and count == parallel.pp_size * parallel.tp_size:
+        return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
+    return parallel.tp_rank
 
 
 def _models(manager, selector: str):
@@ -29,26 +38,104 @@ def _agree(model, error: str | None) -> str | None:
     return "; ".join(failures) or None
 
 
+def _relay_pp_weight_requests(scheduler_cls, request_types) -> None:
+    """Relay weight requests before callbacks that synchronize all pipeline stages.
+
+    SGLang's PP loop normally dispatches in ingest_requests(), then relays the
+    returned list. A world collective in that dispatch would wait for stages
+    still receiving the list. Use the existing asynchronous PP send early and
+    suppress its later duplicate; keep its work alive until the loop commits it.
+    """
+    process = scheduler_cls.process_input_requests
+    send = scheduler_cls._pp_send_pyobj_to_next_stage
+
+    def process_input_requests(self, recv_reqs):
+        if (self.pp_group.world_size > 1 and not self.pp_group.is_last_rank
+                and any(isinstance(req, request_types) for req in recv_reqs)):
+            self._pp_commit_comm_work(self.send_req_work)
+            self.send_req_work = send(self, recv_reqs, async_send=True)
+            self._isoexec_pp_weight_requests = recv_reqs
+        return process(self, recv_reqs)
+
+    def send_requests(self, data, async_send=False):
+        forwarded = getattr(self, "_isoexec_pp_weight_requests", None)
+        if forwarded is not None and data is forwarded:
+            del self._isoexec_pp_weight_requests
+            # The PP loop has just committed and cleared send_req_work.
+            return []
+        return send(self, data, async_send=async_send)
+
+    scheduler_cls.process_input_requests = process_input_requests
+    scheduler_cls._pp_send_pyobj_to_next_stage = send_requests
+
+
+def _safe_tensor_update(update):
+    """Return a native model's load error before SGLang's TP barrier."""
+    def update_weights_from_tensor(self, *args, **kwargs):
+        try:
+            return update(self, *args, **kwargs)
+        except Exception as exc:  # every TP rank must reach the manager's barrier
+            model = self.get_model()
+            if not hasattr(model, "start_weight_update"):
+                raise
+            model._weight_update_failed = True
+            return False, f"{type(exc).__name__}: {exc}"
+
+    return update_weights_from_tensor
+
+
 def install() -> None:
     global _INSTALLED
     if _INSTALLED:
         return
-    from sglang.srt.managers.io_struct import BeginWeightUpdateReqOutput, EndWeightUpdateReqOutput
+    from sglang.srt.managers.io_struct import (
+        BeginWeightUpdateReqInput,
+        BeginWeightUpdateReqOutput,
+        DestroyWeightsUpdateGroupReqInput,
+        EndWeightUpdateReqInput,
+        EndWeightUpdateReqOutput,
+        GetWeightsByNameReqInput,
+        InitWeightsUpdateGroupReqInput,
+        UpdateWeightsFromDistributedReqInput,
+        UpdateWeightsFromDistributedReqOutput,
+        UpdateWeightsFromTensorReqInput,
+        UpdateWeightsFromTensorReqOutput,
+    )
+    from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+    from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.utils import MultiprocessingSerializer
+    from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
+    _relay_pp_weight_requests(Scheduler, (
+        BeginWeightUpdateReqInput, EndWeightUpdateReqInput, GetWeightsByNameReqInput,
+        InitWeightsUpdateGroupReqInput, DestroyWeightsUpdateGroupReqInput,
+        UpdateWeightsFromTensorReqInput, UpdateWeightsFromDistributedReqInput,
+    ))
+    WeightUpdater.update_weights_from_tensor = _safe_tensor_update(WeightUpdater.update_weights_from_tensor)
+
+    def deserialize_own_rank(self, payload):
+        # slime sends one serialized bucket per colocated GPU. SGLang reads entry tp_rank, so a later PP
+        # stage would open the first stage's CUDA IPC handles again and never its own; as SGLang notes,
+        # that breaks producer-side IPC refcounting, and the producers keep every streamed bucket.
+        monkey_patch_torch_reductions()
+        return MultiprocessingSerializer.deserialize(payload[_serialized_named_tensor_index(get_parallel(), len(payload))])
+
+    BaseTpWorker.deserialize_own_rank = deserialize_own_rank
     begin, end = SchedulerWeightUpdaterManager.begin_weight_update, SchedulerWeightUpdaterManager.end_weight_update
 
     def begin_weight_update(self, recv_req):
         out = begin(self, recv_req)
-        if not out.success:
-            return out
-        error = None
+        error = None if out.success else out.message
         for model in _models(self, recv_req.selector):
             if hasattr(model, "start_weight_update"):
-                try:
-                    model.start_weight_update()
-                except Exception as exc:  # noqa: BLE001 -- answered to the host, which stays paused
-                    error = f"{type(exc).__name__}: {exc}"
+                if out.success:
+                    try:
+                        model.start_weight_update()
+                    except Exception as exc:  # noqa: BLE001 -- answered to the host, which stays paused
+                        error = f"{type(exc).__name__}: {exc}"
                 error = _agree(model, error)
                 if error is not None:
                     model._weight_update_failed = True
@@ -57,19 +144,43 @@ def install() -> None:
     def end_weight_update(self, recv_req):
         selector = self._session.selector if self._session is not None else "all"
         out = end(self, recv_req)
-        if not out.success:
-            return out
-        error = None
+        error = None if out.success else out.message
         for model in _models(self, selector):
             if hasattr(model, "finish_weight_update"):
-                try:
-                    model.finish_weight_update()
-                except Exception as exc:  # noqa: BLE001 -- answered to the host, which stays paused
-                    error = f"{type(exc).__name__}: {exc}"
+                if out.success:
+                    try:
+                        model.finish_weight_update()
+                    except Exception as exc:  # noqa: BLE001 -- answered to the host, which stays paused
+                        error = f"{type(exc).__name__}: {exc}"
                 error = _agree(model, error)
                 if error is not None:
                     model._weight_update_failed = True
         return out if error is None else EndWeightUpdateReqOutput(success=False, message=error)
+
+    def checked_update(update, output_cls):
+        def update_weights(self, recv_req):
+            try:
+                out = update(self, recv_req)
+            except Exception as exc:  # noqa: BLE001 -- share a load failure with every stage
+                out = output_cls(success=False, message=f"{type(exc).__name__}: {exc}")
+            error = None if out.success else out.message
+            for model in _models(self, recv_req.selector):
+                if hasattr(model, "start_weight_update"):
+                    # Native handlers synchronize only their TP group. The IPC
+                    # sender must retain the chunk until every PP stage copied it.
+                    error = _agree(model, error)
+                    if error is not None:
+                        model._weight_update_failed = True
+            return out if error is None else output_cls(success=False, message=error)
+
+        return update_weights
+
+    for name, output_cls in (
+        ("update_weights_from_tensor", UpdateWeightsFromTensorReqOutput),
+        ("update_weights_from_distributed", UpdateWeightsFromDistributedReqOutput),
+    ):
+        setattr(SchedulerWeightUpdaterManager, name,
+                checked_update(getattr(SchedulerWeightUpdaterManager, name), output_cls))
 
     from sglang.srt.model_executor.model_runner import ModelRunner
 
