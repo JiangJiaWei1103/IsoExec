@@ -28,3 +28,26 @@ def test_native_group_metadata_is_queried_once(tmp_path, monkeypatch):
         assert all(value > 0 for value in counts.values())
     finally:
         dist.destroy_process_group()
+
+
+def test_group_cache_uses_weak_references_and_checks_identity(monkeypatch):
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    class Group:
+        pass
+
+    monkeypatch.setattr(ar, 'dist', SimpleNamespace(ProcessGroup=Group, get_world_size=lambda g: g.world,
+                         get_rank=lambda g: 0, get_process_group_ranks=lambda g: list(range(g.world))))
+    ar._GROUP_METADATA.clear()
+    first, second = Group(), Group()
+    first.world, second.world = 2, 4
+    ar._group_metadata(first)
+    # Even a recycled id must never inherit a previous group's metadata.
+    ar._GROUP_METADATA[id(second)] = ar._GROUP_METADATA[id(first)]
+    assert ar._world(second) == 4
+    key, reference = id(first), weakref.ref(first)
+    del first
+    gc.collect()
+    assert reference() is None and key not in ar._GROUP_METADATA

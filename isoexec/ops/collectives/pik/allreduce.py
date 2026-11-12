@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from weakref import WeakKeyDictionary
+from weakref import ref
 
 import torch
 import torch.distributed as dist
@@ -30,21 +30,27 @@ _SYM_IN: dict = {}
 _SYM_OUT: dict = {}
 # Geometric growth bounds retained buffers while keeping captured pointers valid.
 _CAPTURED_POOLS: list = []
-_GROUP_METADATA = WeakKeyDictionary()
+_GROUP_METADATA: dict = {}
 
 
 def _group_metadata(group):
     g = group if group is not None else getattr(getattr(dist, "group", None), "WORLD", None)
-    try:
-        found = _GROUP_METADATA.get(g)
-    except TypeError:
-        return None
-    if found is not None:
-        return found
+    key = id(g)
+    found = _GROUP_METADATA.get(key)
+    if found is not None and found[0]() is g:
+        return found[1]
     if not isinstance(g, getattr(dist, "ProcessGroup", ())):
         return None
-    found = (dist.get_world_size(g), dist.get_rank(g), tuple(dist.get_process_group_ranks(g)))
-    _GROUP_METADATA[g] = found
+    metadata = (dist.get_world_size(g), dist.get_rank(g), tuple(dist.get_process_group_ranks(g)))
+
+    def remove(reference):
+        cached = _GROUP_METADATA.get(key)
+        if cached is not None and cached[0] is reference:
+            del _GROUP_METADATA[key]
+
+    reference = ref(g, remove)
+    found = (*metadata, reference)
+    _GROUP_METADATA[key] = (reference, found)
     return found
 
 
