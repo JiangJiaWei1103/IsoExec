@@ -59,9 +59,10 @@ cases = [
     (64, 2048, 256, torch.float32),
     (320, 2048, 777, torch.bfloat16),
 ]  # unlisted shape -> must fall through to stock
-# Exercise the production 27B decode entries, their trainer-bucket fallthrough,
+# Exercise the production 27B/35B decode entries, their trainer-bucket fallthrough,
 # and actual B176 rows. Keep this gate tied to the table rather than a test copy.
 decode_keys = [(5120, n, torch.bfloat16) for n in (4120, 3584, 8704)]
+decode_keys += [(2048, n, torch.bfloat16) for n in (3088, 2304, 256)]
 mm_tiles._DECODE_TILE_TABLE = {key: mm_tiles._DECODE_TILE_TABLE[key] for key in decode_keys}
 cases += [(m, k, n, dt) for k, n, dt in decode_keys for m in (1, 176, 400, 2048)]
 refs = {}
@@ -118,9 +119,10 @@ for (M, K, N, dt), (a, b, ref) in refs.items():
     bad += d
     print(f"  [{M},{K}]@[{K},{N}] {str(dt).split('.')[-1]:<9} bitdiff={d}")
 print(f"\n  dispatch: {hits['tiled']} launches took the TILED path, {hits['fallthrough']} fell through to stock")
-assert hits["tiled"] == 14, f"expected 14 tiled launches, got {hits['tiled']} -- the override is not reaching the kernel"
-assert hits["fallthrough"] == 4, "the unlisted shape / trainer bucket did not fall through to stock"
-assert len(actual_tiled) == 14, f"only {len(actual_tiled)} actual tiled launches: an entry was rejected or bypassed"
+expected_tiled = 5 + 3 * len(decode_keys)
+assert hits["tiled"] == expected_tiled, f"expected {expected_tiled} tiled launches, got {hits['tiled']}"
+assert hits["fallthrough"] == 1 + len(decode_keys), "the unlisted shape / trainer bucket did not fall through to stock"
+assert len(actual_tiled) == expected_tiled, f"only {len(actual_tiled)} actual tiled launches: an entry was rejected or bypassed"
 assert bad == 0, f"{bad} bits differ -- re-tiling changed the result"
 
 # NEGATIVE CONTROL: with the flag off, install must decline

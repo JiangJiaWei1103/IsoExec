@@ -12,6 +12,7 @@ from pathlib import Path
 import modal
 
 ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/root/IsoExec")
+SOURCE = Path(os.environ.get("ISOEXEC_VALIDATION_SOURCE", str(ROOT)))
 app = modal.App("isoexec-mm-tiles-parity")
 image = (
     modal.Image.from_registry(
@@ -24,18 +25,18 @@ image = (
         "python -m pip install --no-cache-dir --no-deps transformers==5.22.0",
         "python -c 'from vllm.model_executor.determinism import batch_invariant; print(batch_invariant.__file__)'")
     .env({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"})
-    .add_local_dir(str(ROOT / "isoexec"), "/root/IsoExec/isoexec", ignore=["**/__pycache__/**", "**/*.pyc"])
+    .add_local_dir(str(SOURCE / "isoexec"), "/root/IsoExec/isoexec", ignore=["**/__pycache__/**", "**/*.pyc"])
 )
 
 
-@app.function(image=image, gpu="H100!", cpu=(2, 4), memory=(8192, 24576), timeout=900,
+@app.function(image=image, gpu="H100!", cpu=(2, 4), memory=(8192, 24576), timeout=300,
               startup_timeout=60, retries=0, max_containers=1, scaledown_window=2, single_use_containers=True)
 def verify():
     import torch
 
     start = time.monotonic()
     print(json.dumps({"gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
-                      "cuda": torch.version.cuda, "gpu_timeout_s": 900}), flush=True)
+                      "cuda": torch.version.cuda, "gpu_timeout_s": 300}), flush=True)
     env = os.environ | {"PYTHONPATH": "/root/IsoExec", "MAX_JOBS": "4", "OMP_NUM_THREADS": "4",
                         "ISOEXEC_MM_CUBLASLT": "0", "ISOEXEC_MM_TILES": "1",
                         "ISOEXEC_MM_TILES_DECODE_BUCKET": "1"}
@@ -49,7 +50,7 @@ def verify():
     results = []
     for command in commands:
         print("RUN " + " ".join(command), flush=True)
-        remaining = max(1, int(780 - (time.monotonic() - start)))
+        remaining = max(1, int(240 - (time.monotonic() - start)))
         done = subprocess.run(command, check=False, cwd="/root/IsoExec", env=env, capture_output=True, text=True,
                               timeout=remaining)
         print(done.stdout, flush=True)

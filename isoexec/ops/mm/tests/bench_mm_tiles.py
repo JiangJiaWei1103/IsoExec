@@ -1,4 +1,4 @@
-"""Measure the three 27B TP4 decode projections after their bitwise gates pass."""
+"""Measure the 27B/35B TP4 decode projections after their bitwise gates pass."""
 
 import json
 import statistics
@@ -33,17 +33,17 @@ def timing(fn):
 def main():
     torch.manual_seed(913)
     results = []
-    for n in (4120, 3584, 8704):
-        key = (5120, n, torch.bfloat16)
+    for k, n in ((5120, 4120), (5120, 3584), (5120, 8704), (2048, 3088), (2048, 2304), (2048, 256)):
+        key = (k, n, torch.bfloat16)
         cfg = T._DECODE_TILE_TABLE[key]
-        weight = torch.randn(n, 5120, device="cuda", dtype=torch.bfloat16) * 0.05
+        weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.05
         for m in (176, 400):
-            x = torch.randn(m, 5120, device="cuda", dtype=weight.dtype) * 0.05
+            x = torch.randn(m, k, device="cuda", dtype=weight.dtype) * 0.05
             stock = lambda x=x, weight=weight: V.matmul_persistent(x, weight.t())
             tiled = lambda x=x, weight=weight, cfg=cfg: T._run_tiled(x, weight.t(), cfg)
             assert torch.equal(stock().view(torch.int16), tiled().view(torch.int16)), (m, key)
             before, after = timing(stock), timing(tiled)
-            results.append({"M": m, "K": 5120, "N": n, "stock_us": before, "tiled_us": after,
+            results.append({"M": m, "K": k, "N": n, "stock_us": before, "tiled_us": after,
                             "speedup": before / after})
     print(json.dumps({"gpu": torch.cuda.get_device_name(), "projections": results}), flush=True)
 

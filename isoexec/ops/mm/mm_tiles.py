@@ -87,6 +87,16 @@ _UNSWEPT: set[tuple[int, int, torch.dtype]] = {
     (2048, 1152, torch.bfloat16),
 }
 _DECODE_TILE_TABLE: dict[tuple[int, int, torch.dtype], dict] = {
+    # Qwen3.5-35B TP4: packed GDN, gated attention, shared-expert gate/up.
+    (2048, 3088, torch.bfloat16): dict(
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+    ),
+    (2048, 2304, torch.bfloat16): dict(
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+    ),
+    (2048, 256, torch.bfloat16): dict(
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+    ),
     # Qwen3.8-27B TP4: packed GDN, gated attention and gate/up projections.
     # Smaller output-M tiles avoid filling a 128-row tile for a short decode
     # tail. K steps and split-K policy remain the vendored kernel's.
