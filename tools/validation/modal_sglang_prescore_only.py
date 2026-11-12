@@ -4,7 +4,7 @@ Created with `cp modal_slime_gate.py modal_sglang_prescore_only.py` before narro
 this copy. The original file is unchanged. Reuses its pinned environment/model
 bootstrap, but has no model/layout/fault/performance matrix or training-step mode.
 
-Run: uvx --from modal modal run tools/validation/modal_sglang_prescore_only.py
+Run: uvx --from modal modal run --detach tools/validation/modal_sglang_prescore_only.py
 """
 from __future__ import annotations
 
@@ -269,7 +269,9 @@ def run(run_id: str, sources: dict) -> dict:
            "copied_from_sha256": COPIED_FROM_SHA256}
     save = B._recorder(out_dir, out)
     try:
-        B.JOB_TIMEOUT, B.STALL_SECONDS = 900, 300
+        # First-use graph capture previously took 475 seconds. Keep the
+        # existing runner's ten-minute silence allowance during startup.
+        B.JOB_TIMEOUT, B.STALL_SECONDS = 900, 600
         original = B.ISOEXEC / "tools/validation/modal_slime_gate.py"
         if hashlib.sha256(original.read_bytes()).hexdigest() != COPIED_FROM_SHA256:
             raise RuntimeError("bootstrap source differs from the file copied for this runner")
