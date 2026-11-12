@@ -60,10 +60,15 @@ def _worker(rank, world, port):
                 graph.replay()
                 expected = reference(x, routing, w1, w2, weight_after_fc2=True)
                 assert torch.equal(got.rows.view(torch.uint8), expected.rows.view(torch.uint8))
+            # Captured NCCL work retains the communicator until its graph is
+            # released. Free it before destroying the process group.
+            del graph, got, expected
+            torch.cuda.synchronize()
     dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two SM90 GPUs")
+@pytest.mark.skipif(torch.cuda.device_count() < 2 or torch.cuda.get_device_capability() != (9, 0),
+                    reason="requires two SM90 GPUs")
 def test_nccl_engine_dispatch_matches_trainer_during_graph_replay():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

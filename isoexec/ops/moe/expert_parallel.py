@@ -463,11 +463,14 @@ def engine_expert_dispatch(
         send_prb.index_copy_(0, send_slot, ps.reshape(-1, 1))
         _engine_census(onehot.sum(dim=0), ep=ep, ep_rank=ep_rank, tokens=T, shard=(t0, t1), tp_rank=ds_rank)
         recv_rows = torch.empty_like(send_rows)
-        recv_exp = torch.empty_like(send_exp)
-        recv_prb = torch.empty_like(send_prb)
+        # Expert IDs and probability bits share one integer payload. Reinterpret
+        # fp32 words without conversion so NaN payloads and signed zeros survive.
+        send_metadata = torch.stack((send_exp, send_prb[:, 0].view(torch.int32)), dim=1)
+        recv_metadata = torch.empty_like(send_metadata)
         dist.all_to_all_single(recv_rows, send_rows, group=ep_group)
-        dist.all_to_all_single(recv_exp, send_exp, group=ep_group)
-        dist.all_to_all_single(recv_prb, send_prb, group=ep_group)
+        dist.all_to_all_single(recv_metadata, send_metadata, group=ep_group)
+        recv_exp = recv_metadata[:, 0]
+        recv_prb = recv_metadata[:, 1:].view(torch.float32)
         got: ExpertOutputs = inner(
             recv_rows, RoutingResult(recv_exp.view(-1, 1), recv_prb, None), gate_up, down,
             **kw, **({"padded": True} if skip_padding else {}),
@@ -499,7 +502,14 @@ def engine_expert_dispatch(
         else:
             ext = [token_shard(T, ds, r) for r in range(ds)]
             counts = [b - a for a, b in ext]
-            full = _EPRowExchange.apply(folded, torch.arange(t0, t1, device=dev), counts, max(counts), T, ds_group)
+            # Every peer already knows these contiguous token extents. Restore
+            # them in rank order without exchanging destination IDs or scatter.
+            nmax = max(counts)
+            padded = folded.new_empty(nmax, H)
+            padded[:tl].copy_(folded)
+            gathered = folded.new_empty(ds * nmax, H)
+            dist.all_gather_into_tensor(gathered, padded, group=ds_group)
+            full = torch.cat([gathered[r * nmax:r * nmax + c] for r, c in enumerate(counts)], dim=0)
         return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
 
     f.__name__ = f.__qualname__ = f"expert_mlp_ep{ep}_engine_static"
