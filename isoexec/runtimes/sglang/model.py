@@ -279,7 +279,13 @@ class SglangModel(nn.Module):
         # token IDs and ignores them, as SGLang's models do.
         if not first and pp_proxy_tensors is None:
             raise BindingError("SglangModel: a later PP stage takes pp_proxy_tensors")
-        self._step = state = step_state(forward_batch, page_size=self.page_size, cp_prefill=cp_prefill)
+        work_indices = getattr(self, "gdn_work_indices", None)
+        self._step = state = step_state(forward_batch, page_size=self.page_size, cp_prefill=cp_prefill,
+                                       gdn_request_state=work_indices is not None)
+        if work_indices is not None and state.gdn_rows is not None:
+            # Captured once with the decode graph; every replay supplies this batch's
+            # slot -> request-row assignment. Padding writes only mapping row 0.
+            work_indices.scatter_(0, state.gdn_rows.clamp_min(0).long(), state.req_pool_indices.to(torch.int32))
         self._ep_bound = _dp_token_bound(forward_batch)
         incoming = None if first or self._pp.world_size == 1 else pp_proxy_tensors["hidden_states"]
         padded = int(positions.shape[-1])
@@ -337,6 +343,10 @@ class SglangModel(nn.Module):
         """Bytes this stage's GDN layers hold per SGLang mamba slot, for SGLang's memory sizing."""
         return sum(layer.row_bytes for layer in self.gdn_layers)
 
+    def state_work_bytes_per_request(self) -> int:
+        """Open-chunk buffers held by one active request, outside mamba slots."""
+        return sum(layer.work_bytes for layer in self.gdn_layers)
+
     def attach_state_pools(self, req_to_token_pool) -> None:
         """Allocate the GDN pools at SGLang's mamba pool size and join its slot lifecycle.
 
@@ -355,14 +365,23 @@ class SglangModel(nn.Module):
         if getattr(req_to_token_pool, "mamba_ckpt_pool", None) is not None:
             raise BindingError("SglangModel keeps cached GDN states in its own rows: int8 mamba checkpoints are "
                                "not served")
+        work_indices = None
+        if self.state_work_bytes_per_request():
+            work_indices = torch.zeros(int(mamba.size) + 1, dtype=torch.int32,
+                                       device=req_to_token_pool.req_to_token.device)
+            self.register_buffer("gdn_work_indices", work_indices, persistent=False)
         for layer in self.gdn_layers:
-            layer.attach(int(mamba.size))
+            layer.attach(int(mamba.size), request_rows=req_to_token_pool.req_to_token.shape[0],
+                         work_indices=work_indices)
         from ._binding import SlotState
 
         mamba.register_slot_state(SlotState(self.gdn_layers))
         print(f"[ISOEXEC-SGLANG] GDN state attached: {len(self.gdn_layers)} layers x {int(mamba.size) + 1} rows, "
               f"{self.state_bytes_per_slot()} bytes per slot, {sum(layer.pool_bytes() for layer in self.gdn_layers)} "
               "bytes allocated", flush=True)
+        if work_indices is not None:
+            print(f"[ISOEXEC-SGLANG] GDN request state: {req_to_token_pool.req_to_token.shape[0]} rows, "
+                  f"{self.state_work_bytes_per_request()} bytes per request", flush=True)
 
     def _ep_token_bound(self, tokens: int) -> int:
         """The most tokens any EP peer feeds this MoE call, so every peer sizes the same static blocks.

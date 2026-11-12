@@ -3,8 +3,54 @@
 from __future__ import annotations
 
 from dataclasses import fields
+from functools import wraps
 
 from isoexec.runtimes.engine_ops import BindingError
+
+
+def align_mamba_track(req, entry, chunk_size: int):
+    """Keep the cache key and its CPR snapshot at the same absolute chunk boundary.
+
+    SGLang otherwise tracks relative to an unfinished prefill's prefix, which
+    need not itself end at a CPR chunk boundary.
+    """
+    if not entry.track_mask:
+        return entry
+    position = req.kv.mamba_last_track_seqlen // chunk_size * chunk_size
+    if position <= req.prefix_len:
+        raise BindingError("GDN tracked position must advance beyond the active prefix")
+    req.kv.mamba_last_track_seqlen = position
+    return entry._replace(track_seqlen=position)
+
+
+def mamba_track_for_request_state(prepare):
+    """Wrap the scheduler's track plan only for SglangModel's request-owned state."""
+    @wraps(prepare)
+    def tracked(self, req):
+        entry = prepare(self, req)
+        if not entry.track_mask or getattr(self.model_config.hf_config, "isoexec", None) is None:
+            return entry
+        from ._binding import request_state_enabled
+
+        if not request_state_enabled():
+            return entry
+        from isoexec.ops import gdn
+
+        return align_mamba_track(req, entry, int(gdn.fla_chunk_size()))
+
+    return tracked
+
+
+def gdn_metadata_for_request_state(initialize):
+    """The bound GDN pool produces its snapshots; FlashInfer's h indices are unused."""
+    @wraps(initialize)
+    def initialized(self, runner):
+        initialize(self, runner)
+        work_bytes = getattr(runner.model, "state_work_bytes_per_request", lambda: 0)
+        if work_bytes():
+            self.kernel_dispatcher.extend_kernel.uses_state_checkpoints = False
+
+    return initialized
 
 
 class _StateParams:
@@ -26,7 +72,7 @@ class _StateConfig:
         return getattr(self._native, name)
 
 
-def configure_state_pool(runner, whole_model_bytes_per_slot: int) -> None:
+def configure_state_pool(runner, whole_model_bytes_per_slot: int, whole_model_work_bytes: int = 0) -> None:
     """Change this runner's sizing and factory inputs before any mamba tensor is allocated.
 
     The existing MambaPool still owns slot clear/copy and registered sibling states. Passing zero
@@ -62,12 +108,48 @@ def configure_state_pool(runner, whole_model_bytes_per_slot: int) -> None:
         def _get_mamba_layer_ids_for_req_pool(self):
             return []
 
+        def _handle_max_mamba_cache(self, total_rest_memory):
+            remaining = super()._handle_max_mamba_cache(total_rest_memory)
+            work = self.mambaish_config.isoexec_work_bytes
+            if not work:
+                return remaining
+            from sglang.srt.mem_cache.kv_cache_configurator import get_schedule
+
+            # The inherited solver charges open rows at 1 / ratio per mamba
+            # slot. Correct its padding to cover a whole extra request row.
+            # Bound requests by K // ratio; explicit lower R can only save bytes.
+            slots = get_schedule().max_mamba_cache_size
+            ratio = self._calculate_mamba_ratio()
+            params = self.mambaish_config
+            scale = params.isoexec_stage_scale
+            charged = int(params.mamba2_cache_params.mamba_cache_per_req * scale) * (slots + 1)
+            actual = int(params.isoexec_slot_bytes * scale) * (slots + 1)
+            actual += int(work * scale) * (slots // ratio + 1)
+            return remaining + (charged - actual) / (1 << 30)
+
     replacement = object.__new__(CPRConfigurator)
     for field in fields(config):
         if hasattr(config, field.name):
             setattr(replacement, field.name, getattr(config, field.name))
     # Only this configurator sees CPR's bytes; the model/native config object is unchanged.
-    replacement.mambaish_config = _StateConfig(native, whole_model_bytes_per_slot, ids)
+    ratio = config._calculate_mamba_ratio() if whole_model_work_bytes else 1
+    # Uniform per-layer rounding preserves SGLang's PP byte accounting.
+    layers = len(native.mamba2_cache_params.layers)
+    per_layer_work = (whole_model_work_bytes + max(layers, 1) - 1) // max(layers, 1)
+    priced = whole_model_bytes_per_slot + ((per_layer_work + ratio - 1) // ratio) * layers
+    replacement.mambaish_config = _StateConfig(native, priced, ids)
+    replacement.mambaish_config.isoexec_slot_bytes = whole_model_bytes_per_slot
+    replacement.mambaish_config.isoexec_work_bytes = whole_model_work_bytes
+    # Same largest-stage fraction used by SGLang's inherited memory solver.
+    scale = 1.0
+    if whole_model_work_bytes and config.pp_size > 1:
+        from sglang.srt.mem_cache.kv_cache_configurator import get_pp_indices
+
+        layer_ids = native.mamba2_cache_params.layers
+        scale = max(sum(start <= layer < end for layer in layer_ids)
+                    for start, end in (get_pp_indices(config.model_config.num_hidden_layers, rank, config.pp_size)
+                                       for rank in range(config.pp_size))) / max(layers, 1)
+    replacement.mambaish_config.isoexec_stage_scale = scale
     replacement.extra_mamba_cache_bytes_per_req = 0
     # The pool factory creates empty native buffers from this list. Its scheduler-visible map is
     # restored after allocation, before metadata backends or graph capture are initialized.

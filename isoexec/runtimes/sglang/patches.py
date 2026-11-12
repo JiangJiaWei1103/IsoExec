@@ -33,6 +33,7 @@ def _log_weight_memory(phase: str) -> None:
         return
     import json
     import time
+
     import torch
 
     if not torch.cuda.is_available():
@@ -202,6 +203,7 @@ def install() -> None:
         UpdateWeightsFromTensorReqInput,
         UpdateWeightsFromTensorReqOutput,
     )
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
     from sglang.srt.managers.tp_worker import BaseTpWorker
@@ -338,7 +340,9 @@ def install() -> None:
         if extra is not None:
             from ._state_pool import configure_state_pool
 
-            configure_state_pool(self, _unscaled_bytes(self, int(extra())))
+            work = getattr(self.model, "state_work_bytes_per_request", lambda: 0)
+            configure_state_pool(self, _unscaled_bytes(self, int(extra())),
+                                 _unscaled_bytes(self, int(work())))
         return out
 
     def _init_post_memory_pool_components(self):
@@ -353,6 +357,13 @@ def install() -> None:
     ModelRunner.init_kv_cache_configurator = init_kv_cache_configurator
     ModelRunner._init_post_memory_pool_components = _init_post_memory_pool_components
     ModelRunner.sample = observed_sample
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+
+    from ._state_pool import gdn_metadata_for_request_state, mamba_track_for_request_state
+
+    ScheduleBatch._mamba_radix_cache_v2_req_prepare_for_extend = mamba_track_for_request_state(
+        ScheduleBatch._mamba_radix_cache_v2_req_prepare_for_extend)
+    GDNAttnBackend.__init__ = gdn_metadata_for_request_state(GDNAttnBackend.__init__)
     SchedulerWeightUpdaterManager.begin_weight_update = begin_weight_update
     SchedulerWeightUpdaterManager.end_weight_update = end_weight_update
     _INSTALLED = True

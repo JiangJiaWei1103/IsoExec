@@ -135,7 +135,7 @@ __device__ void slab_step(const PrefillParams &p, Sm &sm, Slab &sl, const ChunkG
       #pragma unroll
       for (int e = 0; e < FNA; ++e) {
         const int d = 64 * db + 16 * warp + gq + 8 * ((e >> 1) & 1), v = v0 + 8 * (e >> 2) + 2 * tq + (e & 1);
-        ST[db][e] = si >= 0 ? p.st.S(si, h)[v * D + d] : 0.f;
+        ST[db][e] = si >= 0 ? p.st.load_S(si, h, v * D + d) : 0.f;
       }
   }
 
@@ -213,8 +213,8 @@ __device__ void slab_step(const PrefillParams &p, Sm &sm, Slab &sl, const ChunkG
       #pragma unroll
       for (int e = 0; e < FNA; ++e) {
         const int d = 64 * db + 16 * warp + gq + 8 * ((e >> 1) & 1), v = v0 + 8 * (e >> 2) + 2 * tq + (e & 1);
-        p.st.S(so, h)[v * D + d] = ST[db][e];
-        p.st.sh(so, h)[sh_image_offset(v, d)] = rn(ST[db][e]);
+        p.st.store_S(so, h, v * D + d, ST[db][e]);
+        if (!p.st.work) p.st.sh(so, h)[sh_image_offset(v, d)] = rn(ST[db][e]);
       }
     // the open chunk's value-major rows [r_first, jf) of these value rows, whole 16-byte chunks (rows past
     // jf are free, rows before r_first equal the slot's own)
@@ -295,11 +295,11 @@ __device__ void slab_step(const PrefillParams &p, Sm &sm, Slab &sl, const ChunkG
 __device__ void move_record(const PrefillParams &p, int n, int h, int si, int so) {
   const int tid = threadIdx.x, jf = p.pos_in(n) & (C - 1);
   for (int x = tid; x < D * D; x += WY_THREADS) {
-    const float s = si >= 0 ? p.st.S(si, h)[x] : 0.f;
-    p.st.S(so, h)[x] = s;
-    p.st.sh(so, h)[sh_image_offset(x / D, x % D)] = rn(s);
+    const float s = si >= 0 ? p.st.load_S(si, h, x) : 0.f;
+    p.st.store_S(so, h, x, s);
+    if (!p.st.work) p.st.sh(so, h)[sh_image_offset(x / D, x % D)] = rn(s);
   }
-  if (si >= 0) {
+  if (si >= 0 && jf > 0) {
     for (int x = tid; x < jf * 16; x += WY_THREADS) {
       const int i = x >> 4, c = x & 15;
       *reinterpret_cast<uint4 *>(p.st.kb_tile(so, h).chunk(i, c)) = *reinterpret_cast<const uint4 *>(p.st.kb_tile(si, h).chunk(i, c));

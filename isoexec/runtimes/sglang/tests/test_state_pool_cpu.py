@@ -56,7 +56,8 @@ def test_unsupported_native_state_consumers_are_refused_before_allocation(option
         configure_state_pool(runner, 400)
 
 
-def test_empty_sglang_native_buffers_keep_slot_copy_clear_and_host_roundtrip(monkeypatch):
+@pytest.mark.parametrize("work_bytes", [0, 140])
+def test_empty_sglang_native_buffers_keep_slot_copy_clear_and_host_roundtrip(monkeypatch, work_bytes):
     pytest.importorskip("sglang")
     from sglang.srt.mem_cache import memory_pool
     from sglang.srt.mem_cache import kv_cache_configurator as configurator_module
@@ -76,10 +77,6 @@ def test_empty_sglang_native_buffers_keep_slot_copy_clear_and_host_roundtrip(mon
     original.spec_algorithm = SimpleNamespace(is_none=lambda: True)
     original.hybrid_gdn_config, original.hybrid_kda_config = native, None
     runner.kv_cache_configurator = original
-    configure_state_pool(runner, 400)
-    config = runner.kv_cache_configurator
-    assert isinstance(config, KVCacheConfigurator) and type(config) is not KVCacheConfigurator
-    assert not hasattr(config, "__dict__") and original._get_mamba_layer_ids_for_req_pool() == [0, 1]
     schedule = SimpleNamespace(max_mamba_cache_size=None, max_running_requests=1,
                                mamba_full_memory_ratio=0.9, disable_overlap_schedule=False)
     execution = SimpleNamespace(features=SimpleNamespace(enable_memory_saver=False), mamba=SimpleNamespace(
@@ -95,11 +92,17 @@ def test_empty_sglang_native_buffers_keep_slot_copy_clear_and_host_roundtrip(mon
         override=lambda reason, **kwargs: [setattr(schedule, key, value) for key, value in kwargs.items()]))
     monkeypatch.setattr(configurator_module, "_pd_prefill_skips_mamba_spec_state", lambda: False)
     monkeypatch.setattr(configurator_module, "max_speculative_num_draft_tokens", lambda: None)
-    monkeypatch.setattr(type(config), "fused_entry_bytes", lambda *args: None)
+    monkeypatch.setattr(KVCacheConfigurator, "fused_entry_bytes", lambda *args: None)
     monkeypatch.setattr(mamba_checkpoint_pool, "maybe_init_int8_mamba_checkpoint_pool", lambda **kwargs: None)
+    configure_state_pool(runner, 400, work_bytes)
+    config = runner.kv_cache_configurator
+    assert isinstance(config, KVCacheConfigurator) and type(config) is not KVCacheConfigurator
+    assert not hasattr(config, "__dict__") and original._get_mamba_layer_ids_for_req_pool() == [0, 1]
     available = 0.00001
     remaining = config._handle_max_mamba_cache(available)
-    assert remaining == pytest.approx(available - (schedule.max_mamba_cache_size + 1) * 400 / 2**30)
+    expected_bytes = (schedule.max_mamba_cache_size + 1) * 400
+    expected_bytes += (schedule.max_mamba_cache_size // 5 + 1) * work_bytes
+    assert remaining == pytest.approx(available - expected_bytes / 2**30)
     assert schedule.max_mamba_cache_size > 0
     schedule.max_mamba_cache_size = 3
     request_pool = config._build_hybrid_req_pool(max_num_reqs=1, extra_max_context_len=0)

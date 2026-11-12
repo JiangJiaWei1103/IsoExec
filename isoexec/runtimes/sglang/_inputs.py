@@ -154,11 +154,14 @@ def _gdn_rows(backend) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     return metadata.mamba_cache_indices.to(torch.int32), getattr(metadata, "mamba_track_indices", None)
 
 
-def _tracked_lens(forward_batch, query_lens: tuple[int, ...], prefixes: tuple[int, ...]) -> tuple[int, ...] | None:
+def _tracked_lens(forward_batch, query_lens: tuple[int, ...], prefixes: tuple[int, ...], *,
+                  gdn_request_state: bool = False) -> tuple[int, ...] | None:
     """Per request, the tokens of this extend the state SGLang snapshots covers (0: not tracked).
 
-    The same length as ``ForwardBatch.mamba_track_aligned_lens``: the tracked sequence length past
-    the prefix, floored to SGLang's mamba cache chunk.
+    Full records use ``ForwardBatch.mamba_track_aligned_lens``: the length past
+    the prefix, floored to SGLang's cache chunk. With request-owned work, the
+    scheduler supplies the exact absolute boundary and the offset can be shorter
+    than a chunk when it closes an unfinished active chunk.
     """
     mask = getattr(forward_batch, "mamba_prefill_track_mask_cpu", None)
     seqlens = getattr(forward_batch, "mamba_track_seqlens_cpu", None)
@@ -176,10 +179,13 @@ def _tracked_lens(forward_batch, query_lens: tuple[int, ...], prefixes: tuple[in
     chunk = mamba_cache_chunk_size()
     out = []
     for index in range(count):
-        aligned = ((int(seqlens[index]) - prefixes[index]) // chunk) * chunk if mask[index] else 0
+        length = int(seqlens[index]) - prefixes[index]
+        aligned = (length if gdn_request_state else length // chunk * chunk) if mask[index] else 0
         if mask[index] and not 0 < aligned <= query_lens[index]:
             raise BindingError(f"request {index}: tracked length {aligned} outside its extend of "
                                f"{query_lens[index]} tokens (track seqlen {seqlens[index]}, prefix {prefixes[index]})")
+        if mask[index] and gdn_request_state and int(seqlens[index]) % chunk:
+            raise BindingError("GDN request state tracks only absolute chunk boundaries")
         out.append(aligned)
     return tuple(out)
 
@@ -268,7 +274,8 @@ def _dcp_plan(forward_batch, rows: torch.Tensor, seq_lens_cpu: tuple[int, ...], 
     return plan, loc
 
 
-def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> StepState:
+def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False,
+               gdn_request_state: bool = False) -> StepState:
     """Validate the batch and build its step state; refuses modes this host does not serve.
 
     Decode builds only device ops on SGLang's persistent batch buffers and host values fixed for the
@@ -321,7 +328,7 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False) -> St
         if any(p < 0 or p + q != s for p, q, s in zip(prefixes, query_lens, seq_lens_cpu)):
             raise BindingError(f"prefixes {prefixes} plus extend lengths {query_lens} disagree with sequence "
                                f"lengths {seq_lens_cpu}")
-        tracked = _tracked_lens(forward_batch, query_lens, prefixes)
+        tracked = _tracked_lens(forward_batch, query_lens, prefixes, gdn_request_state=gdn_request_state)
         if (cp_prefill or dcp_size > 1) and (any(prefixes) or tracked is not None):
             # The CP gathers rebuild whole prompts; a resumed prefix or a mid-prompt snapshot is not among them.
             raise BindingError(f"prefixes {prefixes} or tracked state under context parallelism: SglangModel "

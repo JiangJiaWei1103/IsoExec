@@ -45,25 +45,104 @@ struct Rec {
   static constexpr int64_t BB = GB + int64_t(C) * 4;
   static constexpr int64_t POS = BB + int64_t(C) * 4;
   static constexpr int64_t BYTES = (POS + 4 * 8 + 255) / 256 * 256;   // per (slot, head)
+  // SGLang keeps boundary snapshots in mamba slots and open rows by request row.
+  // Raw fp32 upper/lower bits are stored separately. Decode reads the upper
+  // bits and one cached rounding bit per element; the lower bits stay exact.
+  static constexpr int64_t SLOT_LO = int64_t(D) * D * 2;
+  static constexpr int64_t SLOT_ROUND = int64_t(D) * D * 4;
+  static constexpr int64_t SLOT_POS = SLOT_ROUND + int64_t(D) * D / 8;
+  static constexpr int64_t SLOT_BYTES = (SLOT_POS + 4 * NPOS + 255) / 256 * 256;
+  static constexpr int64_t WORK_BYTES = POS - KB;
 };
+
+__device__ __forceinline__ int sh_image_offset(int v, int d);
 
 struct StateRef {
   char *base;   // [P, hv, Rec::BYTES]; nullptr = stateless (trainer)
   int hv;
-  __device__ __forceinline__ char *rec(int slot, int h) const { return base + (int64_t(slot) * hv + h) * Rec::BYTES; }
+  char *work = nullptr;   // [request rows, hv, Rec::WORK_BYTES], or nullptr for full records
+  const int *work_indices = nullptr;   // mamba slot -> request row
+  int work_rows = 0;
+  bool by_request = false;
+  int cached_slot = -2, cached_head = -1;
+  char *cached_open = nullptr;
+  __device__ __forceinline__ char *rec(int slot, int h) const {
+    return base + (int64_t(slot) * hv + h) * (by_request ? Rec::SLOT_BYTES : Rec::BYTES);
+  }
+  __device__ __forceinline__ char *open(int slot, int h) const {
+    if (!by_request) return rec(slot, h) + Rec::KB;
+    if (slot == cached_slot && h == cached_head) return cached_open;
+    const int row = __ldg(work_indices + slot);
+    if (row <= 0 || row >= work_rows) __trap();
+    return work + (int64_t(row) * hv + h) * Rec::WORK_BYTES;
+  }
   __device__ __forceinline__ float *S(int slot, int h) const { return reinterpret_cast<float *>(rec(slot, h) + Rec::S); }
+  __device__ __forceinline__ uint16_t *hi(int slot, int h) const { return reinterpret_cast<uint16_t *>(rec(slot, h)); }
+  __device__ __forceinline__ uint16_t *lo(int slot, int h) const { return reinterpret_cast<uint16_t *>(rec(slot, h) + Rec::SLOT_LO); }
+  __device__ __forceinline__ uint8_t *round_bits(int slot, int h) const { return reinterpret_cast<uint8_t *>(rec(slot, h) + Rec::SLOT_ROUND); }
+  __device__ __forceinline__ float load_S(int slot, int h, int off) const {
+    if (!by_request) return S(slot, h)[off];
+    return __uint_as_float((uint32_t(hi(slot, h)[sh_image_offset(off / D, off % D)]) << 16) | lo(slot, h)[off]);
+  }
+  __device__ __forceinline__ void store_S(int slot, int h, int off, float x) const {
+    if (!by_request) { S(slot, h)[off] = x; return; }
+    const uint32_t bits = __float_as_uint(x);
+    hi(slot, h)[sh_image_offset(off / D, off % D)] = uint16_t(bits >> 16);
+    lo(slot, h)[off] = uint16_t(bits);
+  }
+  __device__ __forceinline__ float2 load_S2(int slot, int h, int off) const {
+    if (!by_request) return *reinterpret_cast<const float2 *>(S(slot, h) + off);
+    return make_float2(load_S(slot, h, off), load_S(slot, h, off + 1));
+  }
+  __device__ __forceinline__ void store_S2(int slot, int h, int off, float x, float y) const {
+    if (!by_request) { *reinterpret_cast<float2 *>(S(slot, h) + off) = make_float2(x, y); return; }
+    store_S(slot, h, off, x); store_S(slot, h, off + 1, y);
+  }
+  __device__ __forceinline__ uint16_t rounded_hi(uint16_t upper, int changed) const {
+    // Finite values either keep their upper bits or increment them. For Inf/NaN,
+    // use the recipe's own cvt, including its canonical NaN behavior.
+    if ((upper & 0x7f80u) == 0x7f80u)
+      return rn(__uint_as_float((uint32_t(upper) << 16) | (changed ? 0xffffu : 0u)));
+    return uint16_t(upper + changed);
+  }
+  __device__ __forceinline__ uint4 load_sh_fragment(int slot, int h, int t, int ks, int lane) const {
+    const int image = ((t * 8 + ks) * 32 + lane) * 8;
+    if (!by_request) return *reinterpret_cast<const uint4 *>(sh(slot, h) + image);
+    const uint4 raw = *reinterpret_cast<const uint4 *>(hi(slot, h) + image);
+    const int mask = round_bits(slot, h)[image / 8];
+    const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+    uint32_t out[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t raw_pair = u[i];
+      const int c0 = (mask >> (2 * i)) & 1, c1 = (mask >> (2 * i + 1)) & 1;
+      if ((raw_pair & 0x7f80u) == 0x7f80u || (raw_pair & 0x7f800000u) == 0x7f800000u)
+        out[i] = pack(rounded_hi(lo16(raw_pair), c0), rounded_hi(hi16(raw_pair), c1));
+      else
+        out[i] = raw_pair + uint32_t(c0) + (uint32_t(c1) << 16);
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+  }
+  __device__ __forceinline__ void store_round_fragment(int slot, int h, int t, int ks, int lane,
+                                                       const float (&x)[8]) const {
+    const int image = ((t * 8 + ks) * 32 + lane) * 8;
+    int mask = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) mask |= int(rn(x[i]) != uint16_t(__float_as_uint(x[i]) >> 16)) << i;
+    round_bits(slot, h)[image / 8] = uint8_t(mask);
+  }
   __device__ __forceinline__ uint16_t *sh(int slot, int h) const { return reinterpret_cast<uint16_t *>(rec(slot, h) + Rec::SH); }
   __device__ __forceinline__ uint16_t *sh_frag(int slot, int h, int t, int ks, int lane) const {
     return sh(slot, h) + ((t * 8 + ks) * 32 + lane) * 8;
   }
-  __device__ __forceinline__ uint16_t *kb(int slot, int h) const { return reinterpret_cast<uint16_t *>(rec(slot, h) + Rec::KB); }
-  __device__ __forceinline__ uint16_t *vb(int slot, int h) const { return reinterpret_cast<uint16_t *>(rec(slot, h) + Rec::VB); }
-  __device__ __forceinline__ uint16_t *db(int slot, int h) const { return reinterpret_cast<uint16_t *>(rec(slot, h) + Rec::DB); }
-  __device__ __forceinline__ float *xb(int slot, int h) const { return reinterpret_cast<float *>(rec(slot, h) + Rec::XB); }
-  __device__ __forceinline__ float *pb(int slot, int h) const { return reinterpret_cast<float *>(rec(slot, h) + Rec::PB); }
-  __device__ __forceinline__ float *gb(int slot, int h) const { return reinterpret_cast<float *>(rec(slot, h) + Rec::GB); }
-  __device__ __forceinline__ float *bb(int slot, int h) const { return reinterpret_cast<float *>(rec(slot, h) + Rec::BB); }
-  __device__ __forceinline__ int *pos(int slot, int h) const { return reinterpret_cast<int *>(rec(slot, h) + Rec::POS); }
+  __device__ __forceinline__ uint16_t *kb(int slot, int h) const { return reinterpret_cast<uint16_t *>(open(slot, h)); }
+  __device__ __forceinline__ uint16_t *vb(int slot, int h) const { return reinterpret_cast<uint16_t *>(open(slot, h) + Rec::VB - Rec::KB); }
+  __device__ __forceinline__ uint16_t *db(int slot, int h) const { return reinterpret_cast<uint16_t *>(open(slot, h) + Rec::DB - Rec::KB); }
+  __device__ __forceinline__ float *xb(int slot, int h) const { return reinterpret_cast<float *>(open(slot, h) + Rec::XB - Rec::KB); }
+  __device__ __forceinline__ float *pb(int slot, int h) const { return reinterpret_cast<float *>(open(slot, h) + Rec::PB - Rec::KB); }
+  __device__ __forceinline__ float *gb(int slot, int h) const { return reinterpret_cast<float *>(open(slot, h) + Rec::GB - Rec::KB); }
+  __device__ __forceinline__ float *bb(int slot, int h) const { return reinterpret_cast<float *>(open(slot, h) + Rec::BB - Rec::KB); }
+  __device__ __forceinline__ int *pos(int slot, int h) const { return reinterpret_cast<int *>(rec(slot, h) + (by_request ? Rec::SLOT_POS : Rec::POS)); }
   __device__ __forceinline__ Wide<64> kb_tile(int slot, int h) const { return Wide<64>{kb(slot, h)}; }
   __device__ __forceinline__ Cols<D> vb_tile(int slot, int h) const { return Cols<D>{vb(slot, h)}; }
   __device__ __forceinline__ Cols<D> db_tile(int slot, int h) const { return Cols<D>{db(slot, h)}; }

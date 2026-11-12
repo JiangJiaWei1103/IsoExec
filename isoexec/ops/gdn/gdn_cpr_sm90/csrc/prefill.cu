@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cub/block/block_scan.cuh>
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -107,6 +108,46 @@ __global__ __launch_bounds__(PLAN_THREADS) void plan_kernel(const __grid_constan
   for (int n = threadIdx.x; n < p.nseq; n += PLAN_THREADS) p.order[atomicAdd(&bucket[key(n)], 1)] = n;
 }
 
+// Prefill stores raw fp32 bits. Pack rn(S) != upper16(S) once before decode
+// consumes them; no open-chunk data is required, including for cached slots.
+__global__ void round_bits_kernel(gdn_cpr::StateRef st, const int *slots) {
+  using namespace gdn_cpr;
+  const int slot = slots[blockIdx.x], h = blockIdx.y;
+  if (slot < 0) return;
+  for (int byte = threadIdx.x; byte < D * D / 8; byte += blockDim.x) {
+    const int t = byte / (8 * 32), ks = (byte / 32) & 7, lane = byte & 31;
+    const int row = 16 * t + (lane >> 2), d = 16 * ks + 2 * (lane & 3);
+    int mask = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int v = row + 8 * ((i >> 1) & 1), col = d + 8 * (i >> 2) + (i & 1);
+      const uint16_t upper = st.hi(slot, h)[byte * 8 + i];
+      const float x = __uint_as_float((uint32_t(upper) << 16) | st.lo(slot, h)[v * D + col]);
+      mask |= int(rn(x) != upper) << i;
+    }
+    st.round_bits(slot, h)[byte] = uint8_t(mask);
+  }
+}
+
+void finish_round_bits(const gdn_cpr::PrefillParams &p, cudaStream_t stream) {
+  if (p.st.work) {
+    round_bits_kernel<<<dim3(p.nseq, p.hv), 256, 0, stream>>>(p.st, p.slot_out);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
+// Inspect the operand decode actually reads, and the recipe's direct rn(S).
+__global__ void state_sh_kernel(gdn_cpr::StateRef st, int64_t n, uint16_t *out, uint16_t *direct) {
+  using namespace gdn_cpr;
+  for (int64_t x = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; x < n; x += int64_t(gridDim.x) * blockDim.x) {
+    const int off = x % (D * D), h = (x / (D * D)) % st.hv, slot = x / (D * D * st.hv);
+    const int image = sh_image_offset(off / D, off % D);
+    out[x] = st.work ? st.rounded_hi(st.hi(slot, h)[image], (st.round_bits(slot, h)[image / 8] >> (image & 7)) & 1)
+                     : st.sh(slot, h)[image];
+    direct[x] = rn(st.load_S(slot, h, off));
+  }
+}
+
 struct Carve {
   int64_t bytes = 0;
   int64_t take(int64_t n) {
@@ -122,7 +163,8 @@ void gdn_cpr_prefill(const at::Tensor &q, const at::Tensor &k, const at::Tensor 
                      const at::Tensor &b, const at::Tensor &A_log, const at::Tensor &dt_bias, const at::Tensor &cu,
                      const c10::optional<at::Tensor> &state, const c10::optional<at::Tensor> &slot_in,
                      const c10::optional<at::Tensor> &slot_out, at::Tensor out, double scale, int64_t sweep_rows,
-                     int64_t max_chunks, const std::vector<at::Tensor> &save, int64_t schedule, int64_t mode) {
+                     int64_t max_chunks, const std::vector<at::Tensor> &save, int64_t schedule, int64_t mode,
+                     const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices) {
   using namespace gdn_cpr;
   const c10::cuda::CUDAGuard guard(q.device());
   const int64_t T = q.size(0);
@@ -181,7 +223,10 @@ void gdn_cpr_prefill(const at::Tensor &q, const at::Tensor &k, const at::Tensor 
   // With no input state, sum ceil(len / C) == T / C proves that every nonempty sequence consists
   // entirely of complete chunks. The plan checks this bound against the device lengths before WY.
   p.full_chunks = !stateful && T % C == 0 && chunks == T / C;
-  p.st = StateRef{stateful ? static_cast<char *>(state->data_ptr()) : nullptr, hv};
+  p.st = StateRef{stateful ? static_cast<char *>(state->data_ptr()) : nullptr, hv,
+                  work ? static_cast<char *>(work->data_ptr()) : nullptr,
+                  work_indices ? work_indices->data_ptr<int>() : nullptr,
+                  work ? int(work->size(0)) : 0, bool(work)};
   p.slot_in = stateful ? slot_in->data_ptr<int>() : nullptr;
   p.slot_out = stateful ? slot_out->data_ptr<int>() : nullptr;
   p.ws_w = w + o_w, p.ws_u = w + o_u, p.ws_m = w + o_m, p.ws_k = w + o_k, p.ws_q = w + o_q, p.ws_gt = w + o_gt;
@@ -216,6 +261,7 @@ void gdn_cpr_prefill(const at::Tensor &q, const at::Tensor &k, const at::Tensor 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (fused) {
     launch_fused(p, stream);
+    finish_round_bits(p, stream);
     return;
   }
   // schedule (tests only, ops._sweep_schedule): bit 0 sweep roles on demand, bit 1 an oversubscribed grid,
@@ -223,13 +269,36 @@ void gdn_cpr_prefill(const at::Tensor &q, const at::Tensor &k, const at::Tensor 
   launch_wy(p, chunks, stream);
   if (prepared) {
     launch_prepared(p, stream);
+    finish_round_bits(p, stream);
     return;
   }
   launch_sweep(p, chunks, int(sweep_rows), (schedule & 1) != 0, (schedule & 2) ? 8 : 2, (schedule & 4) != 0, stream);
+  finish_round_bits(p, stream);
 }
 
 std::map<std::string, int64_t> gdn_cpr_record_layout() {
   using R = gdn_cpr::Rec;
   return {{"S", R::S},   {"sh", R::SH},   {"kb", R::KB}, {"vb", R::VB},   {"db", R::DB},       {"xb", R::XB}, {"pb", R::PB},
-          {"gb", R::GB}, {"bb", R::BB}, {"pos", R::POS}, {"bytes", R::BYTES}};
+          {"gb", R::GB}, {"bb", R::BB}, {"pos", R::POS}, {"bytes", R::BYTES}, {"slot_pos", R::SLOT_POS},
+          {"slot_bytes", R::SLOT_BYTES}, {"slot_lo", R::SLOT_LO}, {"slot_round", R::SLOT_ROUND}, {"work_bytes", R::WORK_BYTES}};
+}
+
+std::vector<at::Tensor> gdn_cpr_state_sh(const at::Tensor &state) {
+  using namespace gdn_cpr;
+  const c10::cuda::CUDAGuard guard(state.device());
+  TORCH_CHECK(state.scalar_type() == at::kByte && state.dim() == 3 && state.is_contiguous(), "invalid CPR state");
+  const bool compact = state.size(2) == Rec::SLOT_BYTES;
+  TORCH_CHECK(compact || state.size(2) == Rec::BYTES, "invalid CPR state bytes");
+  auto out = at::empty({state.size(0), state.size(1), D, D}, state.options().dtype(at::kBFloat16));
+  auto direct = at::empty_like(out);
+  auto base = static_cast<char *>(state.data_ptr());
+  StateRef st{base, int(state.size(1)), compact ? base : nullptr};
+  st.by_request = compact;
+  const int64_t n = out.numel();
+  if (n) {
+    state_sh_kernel<<<unsigned(std::min<int64_t>((n + 255) / 256, 65535)), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      st, n, static_cast<uint16_t *>(out.data_ptr()), static_cast<uint16_t *>(direct.data_ptr()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return {out, direct};
 }

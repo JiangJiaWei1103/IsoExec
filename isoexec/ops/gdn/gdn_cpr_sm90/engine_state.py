@@ -2,8 +2,9 @@
 
 Shared state ownership supplies the slot map, convolution window and installed
 ``causal_conv1d_fn`` / ``causal_conv1d_update`` adapters, padding contract, and
-discard-at-sleep arena. This provider owns the 168,704-byte CPR record per
-(row, value head): boundary state, bf16 image, open-chunk rows and position.
+discard-at-sleep arena. The full pool owns a 168,704-byte CPR record per
+(row, value head). SGLang can instead keep fp32 upper/lower bits, cached rounding
+bits and position per mamba slot, and keep open-chunk rows per request.
 Chunk-boundary resync happens inside the decode launch for CUDA graph capture.
 
 This module connects the provider to ``gdn.shared`` and the convolution package;
@@ -17,12 +18,12 @@ import os
 import torch
 
 from isoexec.ops.gdn.conv_sm90.vendored import causal_conv1d as conv
+from isoexec.ops.gdn.gdn_cpr_sm90 import ops
+from isoexec.ops.gdn.gdn_cpr_sm90._extension import extension
 from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_layer
 from isoexec.ops.gdn.shared.gdn_cpr_state import CPR_LAYERS, _dev_idx, cpr_apc_enabled
 from isoexec.ops.gdn.shared.gdn_ops import gdn_kernel_mode, gdn_native_kernels_enabled
 from isoexec.ops.gdn.shared.gdn_recurrent_state import RecurrentGDN, chunked_prefill_enabled, native_state_enabled
-from isoexec.ops.gdn.gdn_cpr_sm90 import ops
-from isoexec.ops.gdn.gdn_cpr_sm90._extension import extension
 
 _NOTED = False
 
@@ -70,14 +71,15 @@ class CprSm90GDN(RecurrentGDN):
     #: Read by ``gdn_cpr_state.layer_batched_resync``: the resync is inside the decode launch.
     needs_boundary_resync = False
 
-    def __init__(self, *, capacity: int, chunk_size: int, ssm_state=None, conv_state=None, **kw):
+    def __init__(self, *, capacity: int, chunk_size: int, ssm_state=None, conv_state=None,
+                 request_rows: int | None = None, work_indices: torch.Tensor | None = None, **kw):
         if chunk_size != ops.C:
             raise ValueError(f"[isoexec-gdn] gdn_cpr_sm90 requires chunk_size={ops.C}, got {chunk_size}")
         if ssm_state is not None or conv_state is not None:
             raise ValueError("[isoexec-gdn] the gdn_cpr_sm90 state machine owns its state pool; native vLLM state "
                              "is not supported. Unset ISOEXEC_GDN_NATIVE_STATE.")
         refuse_incompatible_flags()
-        super().__init__(capacity=capacity, **kw)
+        super().__init__(capacity=capacity, _allocate_ssm=request_rows is None, **kw)
         self.chunk_size = int(chunk_size)
         rows = capacity + 1   # row 0 = null, as in the parent pool
         dev = self.ssm_state.device
@@ -89,6 +91,23 @@ class CprSm90GDN(RecurrentGDN):
                 raise ValueError(f"[isoexec-gdn] gdn_cpr_sm90 reads {name} natively in fp32 or bf16, got {t.dtype}; "
                                  "a per-call cast would allocate inside the captured decode graph")
         nbytes = ops.record_layout()["bytes"]
+        if request_rows is not None:
+            # SGLang addresses slots directly. Its request rows own the open-chunk
+            # buffers; radix snapshots contain only S/position and convolution.
+            self.records = ops.CprState.allocate_by_request(rows, HV, request_rows, work_indices, dev)
+            self._publish("ssm_state", self.records.data)
+            self._publish("request_work", self.records.work)
+            self._flat_arena = None
+        else:
+            self._allocate_records(rows, HV, nbytes, dev, capacity)
+        self._publish("_null32", torch.full((), -1, dtype=torch.int32, device=dev))
+        self.lazy_resync = True
+        self._driver_managed = False
+        self._row_pos: dict[int, int] = {}
+        extension()   # compile at bind, never under CUDA-graph capture
+        CPR_LAYERS.append(self)
+
+    def _allocate_records(self, rows, HV, nbytes, dev, capacity):
         specs = [("ssm_state", (rows, HV, nbytes), torch.uint8),
                  ("conv_state", tuple(self.conv_state.shape), self.conv_state.dtype)]
         arena = alloc_cpr_arena(specs, dev)
@@ -101,12 +120,6 @@ class CprSm90GDN(RecurrentGDN):
                 self._publish(name, t)
             register_layer(self, self._flat_arena, capacity)
         self.records = ops.CprState(self.ssm_state)
-        self._publish("_null32", torch.full((), -1, dtype=torch.int32, device=dev))
-        self.lazy_resync = True
-        self._driver_managed = False
-        self._row_pos: dict[int, int] = {}
-        extension()   # compile at bind, never under CUDA-graph capture
-        CPR_LAYERS.append(self)
 
     # -- shared-driver surface ------------------------------------------
     def note_slot_positions(self, slot_pos) -> None:
@@ -172,8 +185,8 @@ class CprSm90GDN(RecurrentGDN):
     # -- row-addressed API: the host names pool rows itself, with no slot map and no host row ids -----
     def row_state(self) -> tuple[torch.Tensor, torch.Tensor]:
         """``(conv_state, ssm_state)``, each ``[rows, ...]``: everything one pool row holds. A record
-        carries its own position, so copying a row's entries of both moves the sequence state, and an
-        all-zero row is the fresh state."""
+        carries its own position. With request-owned open rows these tensors are sufficient at a
+        chunk boundary; otherwise a move must also preserve the request's work. An all-zero row is fresh."""
         return self.conv_state, self.ssm_state
 
     @torch.no_grad()
@@ -188,7 +201,7 @@ class CprSm90GDN(RecurrentGDN):
         the host copy of ``cu``."""
         y = conv.causal_conv1d_fn(x.transpose(0, 1), self.conv_weight, self.conv_bias, activation=self.activation,
                              conv_states=self.conv_state, has_initial_state=has, cache_indices=conv_rows,
-                             query_start_loc=cu, metadata=None).transpose(0, 1)
+                                 query_start_loc=cu, metadata=None, null_block_id=-1).transpose(0, 1)
         q, k, v, a, b = self._split_qkv_raw(y, a, b)
         n = len(cu_host) - 1
         return ops.prefill(q, k, v, a, b, self.A_log, self.dt_bias, cu[: n + 1], state=self.records,

@@ -82,8 +82,10 @@ __device__ __forceinline__ void frag_b_cols(uint32_t (&b)[2], const uint16_t *c0
   }
 }
 
-template <int R>
-__global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_constant__ DecodeParams p) {
+template <int R, bool ByRequest = false>
+__global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(const __grid_constant__ DecodeParams p) {
+  StateRef st = p.st;
+  st.by_request = ByRequest;
   constexpr int VR = D / R, VT = VR / 16;   // value rows and 16-row value tiles of this CTA
   constexpr int VP = NPOS / R;              // the position copies this CTA owns
   extern __shared__ __align__(128) char smem_raw[];
@@ -131,7 +133,7 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     cp_wait<0>();
     return;
   }
-  const int pos = si >= 0 ? p.st.pos(si, h)[r * VP] : 0;   // issued first: the position gates the rest
+  const int pos = si >= 0 ? st.pos(si, h)[r * VP] : 0;   // issued first: the position gates the rest
   // S^ of this warp's value tiles as A fragments (tile t = warp + 4u: rows 16t..16t+15 of the CTA),
   // issued before the position is known so that they land under the position load
   constexpr int WT = VT >= 4 ? VT / 4 : 1;   // value tiles per warp
@@ -143,7 +145,7 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
       if (wact && si >= 0) {   // the fragment image (state.cuh): one 16-byte load per k16 step
-        const uint4 f = *reinterpret_cast<const uint4 *>(p.st.sh_frag(si, h, row >> 4, ks, lane));
+        const uint4 f = st.load_sh_fragment(si, h, row >> 4, ks, lane);
         sa[u][ks][0] = f.x;
         sa[u][ks][1] = f.y;
         sa[u][ks][2] = f.z;
@@ -154,6 +156,16 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     }
   }
   const int j = pos & (C - 1), B = j >> 4;
+  if constexpr (ByRequest) {
+    if (si >= 0 && si == so) {
+      // Inline stores and bulk-copy assembly must not repeatedly chase the
+      // slot map. It stays unchanged throughout this launch.
+      char *open = st.open(si, h);
+      st.cached_slot = si;
+      st.cached_head = h;
+      st.cached_open = open;
+    }
+  }
 
   // ---------------------------------------------------------------- 0. loads (the rows present only)
   // One thread per side issues the bulk copies: the key side (rows [0, j) of k^ and X, the P rows of the
@@ -169,16 +181,16 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     mbar_expect(&sm.bar[0], 2 * j * 128);
     mbar_expect(&sm.bar[2], j * C * 4 + pr * C * 4);
     if (j > 0) {
-      const Wide<C> rec = p.st.kb_tile(si, h);
+      const Wide<C> rec = st.kb_tile(si, h);
       bulk_load(kt.half(0).base, rec.half(0).base, j * 128, &sm.bar[0]);
       bulk_load(kt.half(1).base, rec.half(1).base, j * 128, &sm.bar[0]);
-      bulk_load(sm.X, p.st.xb(si, h), j * C * 4, &sm.bar[2]);
-      bulk_load(sm.P, p.st.pb(si, h), pr * C * 4, &sm.bar[2]);
+      bulk_load(sm.X, st.xb(si, h), j * C * 4, &sm.bar[2]);
+      bulk_load(sm.P, st.pb(si, h), pr * C * 4, &sm.bar[2]);
     }
   } else if (tid == 64) {
     mbar_expect(&sm.bar[1], 2 * nc * VR * 16);
     if (j > 0) {
-      const Cols<D> rv = p.st.vb_tile(si, h), rd = p.st.db_tile(si, h);
+      const Cols<D> rv = st.vb_tile(si, h), rd = st.db_tile(si, h);
       for (int s = 0; s < VR; s += 16) {   // per 16-row slab: its chunks [0, nc)
         bulk_load(vt.chunk(s, 0), rv.chunk(v0 + s, 0), nc * 256, &sm.bar[1]);
         bulk_load(dt.chunk(s, 0), rd.chunk(v0 + s, 0), nc * 256, &sm.bar[1]);
@@ -186,8 +198,8 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     }
   }
   if (tid < 64) {
-    cp4(smem_u32(sm.G + tid), tid < j ? static_cast<const void *>(p.st.gb(si, h) + tid) : p.k, tid < j);
-    cp4(smem_u32(sm.beta + tid), tid < j ? static_cast<const void *>(p.st.bb(si, h) + tid) : p.k, tid < j);
+    cp4(smem_u32(sm.G + tid), tid < j ? static_cast<const void *>(st.gb(si, h) + tid) : p.k, tid < j);
+    cp4(smem_u32(sm.beta + tid), tid < j ? static_cast<const void *>(st.bb(si, h) + tid) : p.k, tid < j);
   }
   cp_commit();
 
@@ -342,18 +354,18 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
   auto append_row = [&](int t, int nthreads) {   // key-side row j (leader CTA) and this CTA's v_j
     if (r == 0) {
       for (int x = t; x < 16; x += nthreads) {
-        *reinterpret_cast<uint4 *>(p.st.kb_tile(so, h).chunk(j, x)) = *reinterpret_cast<const uint4 *>(kt.chunk(j, x));
-        *reinterpret_cast<uint4 *>(p.st.xb(so, h) + j * C + x * 4) = *reinterpret_cast<const uint4 *>(sm.X + j * C + x * 4);
+        *reinterpret_cast<uint4 *>(st.kb_tile(so, h).chunk(j, x)) = *reinterpret_cast<const uint4 *>(kt.chunk(j, x));
+        *reinterpret_cast<uint4 *>(st.xb(so, h) + j * C + x * 4) = *reinterpret_cast<const uint4 *>(sm.X + j * C + x * 4);
         if (B > 0)   // the P row of the open block: columns [0, 16B) (the rest is never read)
-          *reinterpret_cast<uint4 *>(p.st.pb(so, h) + (j & 15) * C + x * 4) =
+          *reinterpret_cast<uint4 *>(st.pb(so, h) + (j & 15) * C + x * 4) =
               4 * x < 16 * B ? *reinterpret_cast<const uint4 *>(sm.P + (j & 15) * C + x * 4) : make_uint4(0, 0, 0, 0);
       }
       if (t == 0) {
-        p.st.gb(so, h)[j] = sm.G[j];
-        p.st.bb(so, h)[j] = sm.beta[j];
+        st.gb(so, h)[j] = sm.G[j];
+        st.bb(so, h)[j] = sm.beta[j];
       }
     }
-    for (int x = t; x < VR; x += nthreads) p.st.vb_tile(so, h).at(v0 + x, j) = vt.at(x, j);
+    for (int x = t; x < VR; x += nthreads) st.vb_tile(so, h).at(v0 + x, j) = vt.at(x, j);
   };
   if (inplace) {
     if (APPENDERS == 0) append_row(tid, DEC_THREADS);
@@ -379,7 +391,7 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
           const int vr = t0 + gq + 8 * rr;
           const uint16_t d = delta_entry(sm.uv[vr], acc[2 * rr]);
           dt.at(vr, j) = d;
-          if (inplace) p.st.db_tile(so, h).at(v0 + vr, j) = d;   // appended in place now
+          if (inplace) st.db_tile(so, h).at(v0 + vr, j) = d;   // appended in place now
           sm.seed[vr] = out_seed(acc[2 * rr + 1], gam);
         }
       }
@@ -417,24 +429,24 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
     } else if (r == 0) {   // rows of the value-independent sections: the leader writes them
       for (int x = tid; x < (j + 1) * 16; x += DEC_THREADS) {   // the slot moves: rows [0, j]
         const int i = x >> 4, c = x & 15;
-        *reinterpret_cast<uint4 *>(p.st.kb_tile(so, h).chunk(i, c)) = *reinterpret_cast<const uint4 *>(kt.chunk(i, c));
-        *reinterpret_cast<uint4 *>(p.st.xb(so, h) + i * C + c * 4) = *reinterpret_cast<const uint4 *>(sm.X + i * C + c * 4);
+        *reinterpret_cast<uint4 *>(st.kb_tile(so, h).chunk(i, c)) = *reinterpret_cast<const uint4 *>(kt.chunk(i, c));
+        *reinterpret_cast<uint4 *>(st.xb(so, h) + i * C + c * 4) = *reinterpret_cast<const uint4 *>(sm.X + i * C + c * 4);
       }
       if (B > 0) {   // P rows of the open block: columns [0, 16B) (the rest is never read)
         for (int x = tid; x < ((j & 15) + 1) * 16; x += DEC_THREADS)
-          *reinterpret_cast<uint4 *>(p.st.pb(so, h) + x * 4) =
+          *reinterpret_cast<uint4 *>(st.pb(so, h) + x * 4) =
               4 * (x & 15) < 16 * B ? *reinterpret_cast<const uint4 *>(sm.P + x * 4) : make_uint4(0, 0, 0, 0);
       }
       if (tid <= j) {
-        p.st.gb(so, h)[tid] = sm.G[tid];
-        p.st.bb(so, h)[tid] = sm.beta[tid];
+        st.gb(so, h)[tid] = sm.G[tid];
+        st.bb(so, h)[tid] = sm.beta[tid];
       }
     }
     if (!inplace)
       for (int x = tid; x < VR * (j + 1); x += DEC_THREADS) {   // this CTA's value rows, columns [0, j]
         const int vr = x / (j + 1), i = x % (j + 1);
-        p.st.vb_tile(so, h).at(v0 + vr, i) = vt.at(vr, i);
-        p.st.db_tile(so, h).at(v0 + vr, i) = dt.at(vr, i);
+        st.vb_tile(so, h).at(v0 + vr, i) = vt.at(vr, i);
+        st.db_tile(so, h).at(v0 + vr, i) = dt.at(vr, i);
       }
     // ---------------------------------------------------------------- 8. boundary: S_{c+1} = CHAIN64(d~, k^; S_c * e(G_63))
     if (boundary) {
@@ -458,9 +470,9 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
             float acc[8][4];
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
-              const float *src = p.st.S(si >= 0 ? si : so, h) + row * D + 64 * half + 8 * nt + 2 * tq;
-              const float2 lo2 = si >= 0 ? *reinterpret_cast<const float2 *>(src) : make_float2(0.f, 0.f);
-              const float2 hi2 = si >= 0 ? *reinterpret_cast<const float2 *>(src + 8 * D) : make_float2(0.f, 0.f);
+              const int off = row * D + 64 * half + 8 * nt + 2 * tq;
+              const float2 lo2 = si >= 0 ? st.load_S2(si, h, off) : make_float2(0.f, 0.f);
+              const float2 hi2 = si >= 0 ? st.load_S2(si, h, off + 8 * D) : make_float2(0.f, 0.f);
               acc[nt][0] = state_seed(lo2.x, gam);
               acc[nt][1] = state_seed(lo2.y, gam);
               acc[nt][2] = state_seed(hi2.x, gam);
@@ -479,35 +491,52 @@ __global__ __launch_bounds__(DEC_THREADS, 4) void decode_kernel(const __grid_con
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
               const int off = row * D + 64 * half + 8 * nt + 2 * tq;
-              *reinterpret_cast<float2 *>(p.st.S(so, h) + off) = make_float2(acc[nt][0], acc[nt][1]);
-              *reinterpret_cast<float2 *>(p.st.S(so, h) + off + 8 * D) = make_float2(acc[nt][2], acc[nt][3]);
+              st.store_S2(so, h, off, acc[nt][0], acc[nt][1]);
+              st.store_S2(so, h, off + 8 * D, acc[nt][2], acc[nt][3]);
             }
             #pragma unroll
-            for (int k2 = 0; k2 < 4; ++k2)   // S^ fragment image: k16 step 4 half + k2 = n8 tiles 2 k2, 2 k2 + 1
-              *reinterpret_cast<uint4 *>(p.st.sh_frag(so, h, row >> 4, 4 * half + k2, lane)) =
-                  make_uint4(pack(rn(acc[2 * k2][0]), rn(acc[2 * k2][1])), pack(rn(acc[2 * k2][2]), rn(acc[2 * k2][3])),
-                             pack(rn(acc[2 * k2 + 1][0]), rn(acc[2 * k2 + 1][1])), pack(rn(acc[2 * k2 + 1][2]), rn(acc[2 * k2 + 1][3])));
+            for (int k2 = 0; k2 < 4; ++k2) {
+              if (st.by_request) {
+                const float x[8] = {acc[2 * k2][0], acc[2 * k2][1], acc[2 * k2][2], acc[2 * k2][3],
+                                    acc[2 * k2 + 1][0], acc[2 * k2 + 1][1], acc[2 * k2 + 1][2], acc[2 * k2 + 1][3]};
+                st.store_round_fragment(so, h, row >> 4, 4 * half + k2, lane, x);
+              } else {
+                *reinterpret_cast<uint4 *>(st.sh_frag(so, h, row >> 4, 4 * half + k2, lane)) =
+                    make_uint4(pack(rn(acc[2 * k2][0]), rn(acc[2 * k2][1])), pack(rn(acc[2 * k2][2]), rn(acc[2 * k2][3])),
+                               pack(rn(acc[2 * k2 + 1][0]), rn(acc[2 * k2 + 1][1])), pack(rn(acc[2 * k2 + 1][2]), rn(acc[2 * k2 + 1][3])));
+              }
+            }
           }
         }
     } else if (so != si) {   // the boundary state moves with the slot (a NULL input slot is the zero state)
       for (int x = tid; x < VR * D / 4; x += DEC_THREADS) {
         const int64_t off = int64_t(v0) * D + x * 4;
-        *reinterpret_cast<float4 *>(p.st.S(so, h) + off) =
-            si >= 0 ? *reinterpret_cast<const float4 *>(p.st.S(si, h) + off) : make_float4(0.f, 0.f, 0.f, 0.f);
-        if (x % 2 == 0)
-          *reinterpret_cast<uint4 *>(p.st.sh(so, h) + off) =
-              si >= 0 ? *reinterpret_cast<const uint4 *>(p.st.sh(si, h) + off) : make_uint4(0, 0, 0, 0);
+        if (st.by_request) {
+          #pragma unroll
+          for (int i = 0; i < 4; ++i) st.store_S(so, h, off + i, si >= 0 ? st.load_S(si, h, off + i) : 0.f);
+        } else {
+          *reinterpret_cast<float4 *>(st.S(so, h) + off) =
+              si >= 0 ? *reinterpret_cast<const float4 *>(st.S(si, h) + off) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        if (!st.by_request && x % 2 == 0)
+          *reinterpret_cast<uint4 *>(st.sh(so, h) + off) =
+              si >= 0 ? *reinterpret_cast<const uint4 *>(st.sh(si, h) + off) : make_uint4(0, 0, 0, 0);
       }
+      if (st.by_request)
+        for (int x = tid; x < VR * D / 8; x += DEC_THREADS) {
+          const int off = v0 * D / 8 + x;
+          st.round_bits(so, h)[off] = si >= 0 ? st.round_bits(si, h)[off] : uint8_t(0);
+        }
     }
   }
-  if (so >= 0 && tid < VP) p.st.pos(so, h)[r * VP + tid] = pos + 1;   // this CTA's copies
+  if (so >= 0 && tid < VP) st.pos(so, h)[r * VP + tid] = pos + 1;   // this CTA's copies
 }
 
-template <int R>
+template <int R, bool ByRequest>
 void launch(const DecodeParams &p, cudaStream_t stream) {
   const int bytes = int(sizeof(DecSmem<D / R>));
-  auto kernel = decode_kernel<R>;
-  C10_CUDA_CHECK(allow_smem<decode_kernel<R>>(bytes));
+  auto kernel = decode_kernel<R, ByRequest>;
+  C10_CUDA_CHECK((allow_smem<decode_kernel<R, ByRequest>>(bytes)));
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(unsigned(p.n * p.hv * R));
   cfg.blockDim = dim3(DEC_THREADS);
@@ -521,7 +550,8 @@ void launch(const DecodeParams &p, cudaStream_t stream) {
 
 void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &a,
                     const at::Tensor &b, const at::Tensor &A_log, const at::Tensor &dt_bias, at::Tensor state,
-                    const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale, int64_t split) {
+                    const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale, int64_t split,
+                    const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices) {
   using namespace gdn_cpr;
   const c10::cuda::CUDAGuard guard(q.device());
   const int n = int(q.size(0));
@@ -533,17 +563,25 @@ void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &
                  q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0), v.stride(1),
                  a.stride(0), a.stride(1), b.stride(0), b.stride(1),
                  A_log.data_ptr(), dt_bias.data_ptr(), int(A_log.scalar_type() == at::kBFloat16),
-                 StateRef{static_cast<char *>(state.data_ptr()), hv},
+                 StateRef{static_cast<char *>(state.data_ptr()), hv,
+                          work ? static_cast<char *>(work->data_ptr()) : nullptr,
+                          work_indices ? work_indices->data_ptr<int>() : nullptr,
+                          work ? int(work->size(0)) : 0, bool(work)},
                  slot_in.data_ptr<int>(), slot_out.data_ptr<int>(),
                  static_cast<uint16_t *>(out.data_ptr()), out.stride(0), out.stride(1),
                  n, hk, hv, float(scale)};
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  switch (split) {
-    case 1: launch<1>(p, stream); break;
-    case 2: launch<2>(p, stream); break;
-    case 4: launch<4>(p, stream); break;
-    case 8: launch<8>(p, stream); break;
-    default: TORCH_CHECK(false, "gdn_cpr_sm90 decode: unsupported split ", split);
-  }
+  auto dispatch = [&](auto format) {
+    constexpr bool ByRequest = decltype(format)::value;
+    switch (split) {
+      case 1: launch<1, ByRequest>(p, stream); break;
+      case 2: launch<2, ByRequest>(p, stream); break;
+      case 4: launch<4, ByRequest>(p, stream); break;
+      case 8: launch<8, ByRequest>(p, stream); break;
+      default: TORCH_CHECK(false, "gdn_cpr_sm90 decode: unsupported split ", split);
+    }
+  };
+  if (work) dispatch(std::true_type{});
+  else dispatch(std::false_type{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -163,8 +163,8 @@ __device__ void commit(const PrefillParams &p, SwSmem<VR> &sm, const SeqGeo &sg,
     for (int e = 0; e < NA; ++e) {
       const int d = 64 * db + 16 * warp + gq + 8 * ((e >> 1) & 1), v = v0 + 8 * (e >> 2) + 2 * tq + (e & 1);
       const float x = ST[db][e];
-      p.st.S(so, h)[v * D + d] = x;
-      p.st.sh(so, h)[sh_image_offset(v, d)] = rn(x);
+      p.st.store_S(so, h, v * D + d, x);
+      if (!p.st.work) p.st.sh(so, h)[sh_image_offset(v, d)] = rn(x);
     }
   if (sg.len > 0) {
     if (units_commit(p, si, so, sg.len, sg.nch)) return;
@@ -175,7 +175,7 @@ __device__ void commit(const PrefillParams &p, SwSmem<VR> &sm, const SeqGeo &sg,
   }
   // the slot moves unchanged (so != si here): its open rows [0, jf), row-major sections split over the
   // slabs by row, value-major ones by column
-  if (si >= 0) {
+  if (si >= 0 && sg.j0 > 0) {
     const int jf = sg.j0;
     for (int x = tid; x < jf * 16; x += CONSUMERS) {
       const int i = x >> 4, c = x & 15;
@@ -286,7 +286,7 @@ __device__ void sweep_cta(const PrefillParams &p, char *smem_raw, int g, int h, 
       #pragma unroll
       for (int e = 0; e < NA; ++e) {
         const int d = 64 * db + 16 * warp + gq + 8 * ((e >> 1) & 1), v = v0 + 8 * (e >> 2) + 2 * tq + (e & 1);
-        ST[db][e] = si >= 0 ? p.st.S(si, h)[v * D + d] : 0.f;
+        ST[db][e] = si >= 0 ? p.st.load_S(si, h, v * D + d) : 0.f;
       }
     consumer_sync();   // the previous sequence's steps have read dold
     if (j0 > 0 && si >= 0 && len > 0)   // the input slot's deltas of the open chunk, this CTA's value rows
@@ -527,8 +527,12 @@ __device__ int out_consumer(const PrefillParams &p, OutSmem &sm) {
       if (sweep_idle(si, so, g.len, g.nch)) {   // S = S^ = 0, this unit's value rows (a contiguous run of both)
         float4 *S = reinterpret_cast<float4 *>(p.st.S(so, h) + v0 * D);
         uint4 *sh = reinterpret_cast<uint4 *>(p.st.sh(so, h) + v0 * D);
-        for (int x = tid; x < OROWS * D / 4; x += CONSUMERS) S[x] = make_float4(0.f, 0.f, 0.f, 0.f);
-        for (int x = tid; x < OROWS * D / 8; x += CONSUMERS) sh[x] = make_uint4(0u, 0u, 0u, 0u);
+        if (p.st.work) {
+          for (int x = tid; x < OROWS * D; x += CONSUMERS) p.st.store_S(so, h, v0 * D + x, 0.f);
+        } else {
+          for (int x = tid; x < OROWS * D / 4; x += CONSUMERS) S[x] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        for (int x = tid; !p.st.work && x < OROWS * D / 8; x += CONSUMERS) sh[x] = make_uint4(0u, 0u, 0u, 0u);
       }
       if (units_commit(p, si, so, g.len, g.nch))
         write_open_rows<CONSUMERS>(p, g, h, half, D / OROWS, v0, OROWS, Tile<64>{const_cast<uint16_t *>(ob.d)}, ob.gt);

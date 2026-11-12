@@ -90,9 +90,29 @@ class CprState:
     ``gb``/``bb`` the cumulative log decay and beta -- fp32 [64]) and ``pos``, the number of tokens the
     slot has consumed. Only rows ``[0, pos % 64)`` of the buffers are meaningful. A slot is fresh when
     ``pos == 0`` and ``S == 0``; a NULL input slot stands for exactly that.
+
+    With ``work`` supplied, ``data`` holds only S/position, ``sh`` is derived,
+    and ``work_indices`` maps each active slot to its request-owned open rows.
+    Cached boundary slots require no open rows. The arithmetic is identical.
     """
 
     data: torch.Tensor   # uint8 [P, hv, record bytes]
+    work: torch.Tensor | None = None
+    work_indices: torch.Tensor | None = None
+
+    @classmethod
+    def allocate_by_request(cls, rows: int, hv: int, request_rows: int, work_indices: torch.Tensor, device):
+        """Keep fp32 S/position per slot, and open-chunk buffers per active request.
+
+        Only boundary slots may be copied without their request's work. The caller maps
+        each active mamba slot to a distinct positive request row before invoking the core.
+        """
+        if request_rows < 1:
+            raise ValueError("request state needs its padding row")
+        layout = record_layout()
+        return cls(torch.zeros(rows, hv, layout["slot_bytes"], device=device, dtype=torch.uint8),
+                   torch.empty(request_rows, hv, layout["work_bytes"], device=device, dtype=torch.uint8),
+                   work_indices)
 
     @classmethod
     def allocate(cls, rows: int, hv: int, device, *, zero: bool = True) -> CprState:
@@ -110,12 +130,33 @@ class CprState:
 
     def _section(self, name: str, nbytes: int, dtype, shape):
         off = record_layout()[name]
-        return self.data[:, :, off:off + nbytes].view(dtype).view(self.rows, self.hv, *shape)
+        data = self.data
+        if self.work is not None:
+            if name == "pos":
+                off = record_layout()["slot_pos"]
+            elif name != "S":
+                # Inspection only: request work is not physically laid out by mamba slot.
+                data = self.work[self.work_indices.long()]
+                off -= record_layout()["kb"]
+        return data[:, :, off:off + nbytes].view(dtype).view(self.rows, self.hv, *shape)
 
     @property
     def S(self) -> torch.Tensor:
-        """fp32 [P, hv, 128, 128] boundary state (value-major)."""
+        """fp32 [P, hv, 128, 128] boundary state (value-major).
+
+        With request work this is a logical copy; ``load_initial`` writes the state.
+        """
+        if self.work is not None:
+            layout = record_layout()
+            upper = self.data[:, :, :layout["slot_lo"]].view(torch.int16)
+            upper = upper[:, :, _sh_index().to(self.data.device)].view(self.rows, self.hv, D, D).int()
+            lower = self._slot_low().view(self.rows, self.hv, D, D).int() & 0xffff
+            return ((upper << 16) | lower).view(torch.float32)
         return self._section("S", D * D * 4, torch.float32, (D, D))
+
+    def _slot_low(self):
+        layout = record_layout()
+        return self.data[:, :, layout["slot_lo"]:layout["slot_round"]].view(torch.int16)
 
     def _sh_raw(self) -> torch.Tensor:
         return self._section("sh", D * D * 2, torch.bfloat16, (D * D,))
@@ -124,10 +165,14 @@ class CprState:
     def sh(self) -> torch.Tensor:
         """bf16 [P, hv, 128, 128]: rn(S), the operand every decode step reads (a copy; stored as the mma
         A-fragment image, csrc/state.cuh)."""
+        if self.work is not None:
+            return extension().state_sh(self.data)[0]
         return self._sh_raw()[:, :, _sh_index().to(self.data.device)].view(self.rows, self.hv, D, D)
 
     def set_sh(self, idx: torch.Tensor, value: torch.Tensor) -> None:
         """Store bf16 [n, hv, 128, 128] ``value`` as the S^ image of rows ``idx``."""
+        if self.work is not None:
+            raise ValueError("request state derives sh from its fp32 S")
         inv = torch.argsort(_sh_index()).to(self.data.device)
         self._sh_raw()[idx] = value.reshape(*value.shape[:-2], D * D)[..., inv]
 
@@ -177,16 +222,34 @@ class CprState:
     def reset(self, slots: torch.Tensor) -> None:
         """Make ``slots`` fresh (zero boundary state, position 0). Stale buffer rows need no clearing."""
         idx = slots.long()
+        if self.work is not None:
+            self.data.index_fill_(0, idx, 0)
+            return
         self.S[idx] = 0.0
-        self._sh_raw()[idx] = 0
+        if self.work is None:
+            self._sh_raw()[idx] = 0
         self.pos[idx] = 0
 
     def load_initial(self, slots: torch.Tensor, S0: torch.Tensor) -> None:
         """Start ``slots`` at position 0 from the fp32 [n, hv, 128, 128] initial states ``S0``."""
         idx = slots.long()
         S0 = S0.to(torch.float32)
+        if self.work is not None:
+            layout = record_layout()
+            bits = S0.view(torch.int32).reshape(len(idx), self.hv, D * D)
+            upper, lower = (bits >> 16).to(torch.int16), bits.to(torch.int16)
+            inverse = torch.argsort(_sh_index()).to(self.data.device)
+            self.data[:, :, :layout["slot_lo"]].view(torch.int16)[idx] = upper[:, :, inverse]
+            self._slot_low()[idx] = lower
+            changed = (S0.bfloat16().view(torch.int16).reshape_as(upper) != upper)[:, :, inverse].to(torch.int64)
+            powers = 1 << torch.arange(8, device=self.data.device, dtype=torch.int64)
+            packed = (changed.view(len(idx), self.hv, -1, 8) * powers).sum(-1).to(torch.uint8)
+            self.data[:, :, layout["slot_round"]:layout["slot_pos"]][idx] = packed
+            self.pos[idx] = 0
+            return
         self.S[idx] = S0
-        self.set_sh(idx, S0.to(torch.bfloat16))   # round-to-nearest-even, the recipe's rn()
+        if self.work is None:
+            self.set_sh(idx, S0.to(torch.bfloat16))   # round-to-nearest-even, the recipe's rn()
         self.pos[idx] = 0
 
 
@@ -237,10 +300,18 @@ def _check_state(state, hv, dev):
     if not isinstance(state, CprState):
         raise ValueError("gdn_cpr_sm90: state must be a CprState pool")
     t = state.data
-    if (t.dtype != torch.uint8 or t.dim() != 3 or t.size(1) != hv or t.size(2) != record_layout()["bytes"]
+    nbytes = record_layout()["slot_bytes" if state.work is not None else "bytes"]
+    if (t.dtype != torch.uint8 or t.dim() != 3 or t.size(1) != hv or t.size(2) != nbytes
             or t.device != dev or not t.is_contiguous()):
-        raise ValueError(f"gdn_cpr_sm90: state must be a contiguous uint8 [P, {hv}, {record_layout()['bytes']}] "
+        raise ValueError(f"gdn_cpr_sm90: state must be a contiguous uint8 [P, {hv}, {nbytes}] "
                          f"CprState pool on {dev}")
+    if state.work is not None:
+        w, ix = state.work, state.work_indices
+        if (w.dtype != torch.uint8 or w.ndim != 3 or w.shape[0] < 1
+                or w.shape[1:] != (hv, record_layout()["work_bytes"])
+                or w.device != dev or not w.is_contiguous() or ix is None or ix.dtype != torch.int32
+                or ix.shape != (state.rows,) or ix.device != dev or not ix.is_contiguous()):
+            raise ValueError("gdn_cpr_sm90: invalid request work or mamba-slot mapping")
 
 
 def _check_slots(name, slots, n, dev):
@@ -372,7 +443,7 @@ def prefill(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, state=None, slot_in=No
             raise ValueError("gdn_cpr_sm90: slots given without a state pool")
         extension().prefill(q, k, v, a, b, A, dt, cu_seqlens.contiguous(), None, None, None, out, SCALE, rows,
                             _max_chunks(cu_seqlens_cpu, n, T, False), [], _SCHEDULE,
-                            choose_prefill_mode(n, T, hv, cu_seqlens_cpu))
+                            choose_prefill_mode(n, T, hv, cu_seqlens_cpu), None, None)
         _CALLS["prefill"] += 1
         return out
     _check_state(state, hv, dev)
@@ -380,7 +451,7 @@ def prefill(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, state=None, slot_in=No
     slot_out = slot_in if slot_out is None else _check_slots("slot_out", slot_out, n, dev)
     extension().prefill(q, k, v, a, b, A, dt, cu_seqlens.contiguous(), state.data, slot_in, slot_out, out, SCALE,
                         rows, _max_chunks(cu_seqlens_cpu, n, T, True), [], _SCHEDULE,
-                        choose_prefill_mode(n, T, hv, cu_seqlens_cpu))
+                        choose_prefill_mode(n, T, hv, cu_seqlens_cpu), state.work, state.work_indices)
     _CALLS["prefill"] += 1
     return out
 
@@ -413,7 +484,7 @@ def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=Fa
     if n > 0 and T > 0:
         extension().prefill(q, k, v, a, b, A, dt, cu_seqlens.contiguous(), None, None, None, out, SCALE, 0,
                             _max_chunks(cu_seqlens_cpu, n, T, False), list(saved.values()), _SCHEDULE,
-                            choose_prefill_mode(n, T, hv, cu_seqlens_cpu))
+                            choose_prefill_mode(n, T, hv, cu_seqlens_cpu), None, None)
         _CALLS["trainer_forward"] += 1
     return out, saved
 
@@ -453,6 +524,7 @@ def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=
     split = choose_decode_split(N, hv) if split is None else split
     if split not in _DECODE_SPLITS:
         raise ValueError(f"gdn_cpr_sm90: unsupported decode split {split}")
-    extension().decode(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split)
+    extension().decode(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split,
+                       state.work, state.work_indices)
     _CALLS["decode"] += 1
     return out

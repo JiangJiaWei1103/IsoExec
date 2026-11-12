@@ -131,8 +131,19 @@ def state_bytes_per_row(module: GDN) -> int:
     if selected("gdn") is None:
         return 0
     weight = module.conv_w
-    return (module.value_heads_local * int(gdn.ops.record_layout()["bytes"])
+    layout = gdn.ops.record_layout()
+    return (module.value_heads_local * int(layout["slot_bytes"] if request_state_enabled() else layout["bytes"])
             + weight.shape[0] * (weight.shape[-1] - 1) * weight.element_size())
+
+
+def request_state_enabled() -> bool:
+    """The SM90 provider can keep open-chunk buffers by SGLang request row."""
+    import os
+
+    from isoexec.ops._dispatch import selected
+
+    return (selected("gdn") == "gdn.gdn_cpr_sm90"
+            and os.environ.get("ISOEXEC_SGLANG_GDN_REQUEST_STATE", "1") != "0")
 
 
 class GDNStateLayer(nn.Module):
@@ -153,11 +164,13 @@ class GDNStateLayer(nn.Module):
         gdn.refuse_incompatible_flags()
         self._step = step
         self.row_bytes = state_bytes_per_row(module)
+        self.work_bytes = (module.value_heads_local * int(gdn.ops.record_layout()["work_bytes"])
+                           if request_state_enabled() else 0)
         self.capacity = 0
         self._pool = None
         self._track_state: tuple[torch.Tensor, ...] = ()
 
-        def build(capacity: int):
+        def build(capacity: int, **kwargs):
             return gdn.build_state_pool(
                 max_num_seqs=capacity, slot_map_hint=capacity + 1, chunk_size=int(gdn.fla_chunk_size()),
                 on_alloc=self._register_pool_tensor,
@@ -165,15 +178,19 @@ class GDNStateLayer(nn.Module):
                 num_k_heads=module.key_heads_local, head_k_dim=module.key_head_dim,
                 num_v_heads=module.value_heads_local, head_v_dim=module.value_head_dim,
                 activation="silu", dtype=module.conv_w.dtype, device=module.conv_w.device,
+                **kwargs,
             )
 
         self._build = build  # a closure: the GDN module owns this layer and must not become its child
 
-    def attach(self, capacity: int) -> None:
+    def attach(self, capacity: int, *, request_rows: int | None = None, work_indices=None) -> None:
         """Allocate the pool with one row per SGLang mamba slot (``capacity`` slots plus its padding slot)."""
         if self._pool is not None:
             raise BindingError("the GDN state pool is already attached")
-        pool = self._build(capacity)
+        if self.work_bytes and (request_rows is None or work_indices is None):
+            raise BindingError("GDN request state needs request rows and the mamba-slot mapping")
+        pool = self._build(capacity, **({"request_rows": request_rows, "work_indices": work_indices}
+                                        if self.work_bytes else {}))
         if not hasattr(pool, "prefill_rows"):
             raise BindingError(f"{type(pool).__name__} has no row-addressed state API; SglangModel needs a GDN "
                                "family that provides prefill_rows / decode_rows / row_state")
@@ -188,6 +205,13 @@ class GDNStateLayer(nn.Module):
         if self._pool is None:
             raise BindingError("GDN state pools are attached after SGLang allocates its memory pools; none yet")
         return self._pool.row_state()
+
+    def validate_snapshot(self, indices: torch.Tensor) -> None:
+        """Request work may be omitted only at a chunk boundary."""
+        if self.work_bytes:
+            pos = self._pool.records.pos[indices.long()]
+            torch._assert_async((pos % self._pool.chunk_size == 0).all(),
+                                "SGLang GDN snapshots must be at a CPR chunk boundary")
 
     def _register_pool_tensor(self, name: str, tensor: torch.Tensor) -> None:
         self.register_buffer("cpr_" + name.lstrip("_"), tensor, persistent=False)
@@ -286,11 +310,19 @@ class SlotState:
             tensor.index_fill_(0, index, 0)  # an all-zero row is the fresh state
 
     def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
+        for layer in self._layers:
+            validate = getattr(layer, "validate_snapshot", None)
+            if validate is not None:
+                validate(src_index)
         src, dst = src_index.to(torch.int64), dst_index.to(torch.int64)
         for tensor in self._tensors():
             tensor[dst] = tensor[src]
 
     def get_cpu_slots(self, indices: torch.Tensor) -> list[torch.Tensor]:
+        for layer in self._layers:
+            validate = getattr(layer, "validate_snapshot", None)
+            if validate is not None:
+                validate(indices)
         return [tensor[indices].to("cpu") for tensor in self._tensors()]
 
     def load_cpu_slots(self, data: list[torch.Tensor], indices: torch.Tensor) -> None:

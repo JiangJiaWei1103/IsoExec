@@ -113,3 +113,77 @@ def test_server_settings_turn_on_the_radix_cache_only_without_context_parallelis
     assert "max_mamba_cache_size" not in cached  # SGLang sizes the slots that hold cached prefix states
     with pytest.raises(ValueError, match="without context parallelism"):
         server_settings({"package": "isoexec.models.qwen3_5"}, raw, radix_cache=True, dcp_size=2, **common)
+
+
+@pytest.mark.parametrize("prefix", [0, 1, 17, 63, 65, 255])
+@pytest.mark.parametrize("length", [64, 100, 130])
+def test_track_key_and_state_use_absolute_chunk_boundaries(monkeypatch, prefix, length):
+    from collections import namedtuple
+
+    pytest.importorskip("sglang")
+    from sglang.srt import runtime_context
+
+    from isoexec.runtimes.sglang._inputs import _tracked_lens
+    from isoexec.runtimes.sglang._state_pool import align_mamba_track
+
+    Entry = namedtuple("Entry", "track_mask track_position track_seqlen")
+    req = SimpleNamespace(prefix_len=prefix, kv=SimpleNamespace(
+        mamba_last_track_seqlen=prefix + length // 64 * 64))
+    entry = align_mamba_track(req, Entry(True, 7, prefix + length), 64)
+    monkeypatch.setattr(runtime_context, "mamba_cache_chunk_size", lambda: 64)
+    batch = SimpleNamespace(mamba_prefill_track_mask_cpu=[True], mamba_track_seqlens_cpu=[entry.track_seqlen])
+    tracked = _tracked_lens(batch, (length,), (prefix,), gdn_request_state=True)
+    assert entry.track_position == 7 and entry.track_mask
+    assert entry.track_seqlen == req.kv.mamba_last_track_seqlen
+    assert entry.track_seqlen % 64 == 0
+    assert 0 < tracked[0] <= length and prefix + tracked[0] == entry.track_seqlen
+
+
+@pytest.mark.parametrize("isoexec_model", [False, True])
+def test_real_scheduler_keeps_the_track_key_equal_to_the_snapshot(monkeypatch, isoexec_model):
+    import inspect
+
+    pytest.importorskip("sglang")
+    from sglang.srt.managers import schedule_batch as scheduler_batch
+
+    from isoexec.ops import gdn
+    from isoexec.runtimes.sglang import _binding
+    from isoexec.runtimes.sglang._state_pool import mamba_track_for_request_state
+
+    monkeypatch.setattr(scheduler_batch, "mamba_cache_chunk_size", lambda: 64)
+    monkeypatch.setattr(scheduler_batch, "mamba_checkpoint_grid", lambda page_size: 64)
+    monkeypatch.setattr(scheduler_batch, "get_parallel", lambda: SimpleNamespace(dcp_enabled=False))
+    monkeypatch.setattr(scheduler_batch, "get_exec", lambda: SimpleNamespace(
+        mamba=SimpleNamespace(enable_mamba_extra_buffer_lazy=False)))
+    monkeypatch.setattr(_binding, "request_state_enabled", lambda: True)
+    monkeypatch.setattr(gdn, "fla_chunk_size", lambda: 64)
+    config = SimpleNamespace(**({"isoexec": {}} if isoexec_model else {}))
+    batch = SimpleNamespace(model_config=SimpleNamespace(hf_config=config,
+        hf_text_config=SimpleNamespace(mamba_chunk_size=64)), tree_cache=SimpleNamespace(page_size=16),
+        req_to_token_pool=SimpleNamespace(get_mamba_ping_pong_other_idx=lambda slot: 8))
+    req = SimpleNamespace(prefix_len=63, extend_end=163, extend_len=100, mamba_branching_seqlen=None,
+                          kv=SimpleNamespace(mamba_next_track_idx=7))
+    original = inspect.unwrap(scheduler_batch.ScheduleBatch._mamba_radix_cache_v2_req_prepare_for_extend)
+    entry = mamba_track_for_request_state(original)(batch, req)
+    assert entry.track_position == 7 and req.kv.mamba_last_track_idx == 7
+    assert req.kv.mamba_next_track_idx == 8
+    assert req.kv.mamba_last_track_seqlen == (64 if isoexec_model else 127)
+    assert entry.track_seqlen == (64 if isoexec_model else 163)
+
+
+@pytest.mark.parametrize("work_bytes", [None, 0, 100])
+def test_unused_flashinfer_checkpoint_plan_is_disabled_only_for_request_state(work_bytes):
+    from isoexec.runtimes.sglang._state_pool import gdn_metadata_for_request_state
+
+    class Kernel:
+        uses_state_checkpoints = True
+
+    def initialize(backend, runner):
+        backend.kernel_dispatcher = SimpleNamespace(extend_kernel=Kernel())
+
+    model = SimpleNamespace(**({"state_work_bytes_per_request": lambda: work_bytes}
+                               if work_bytes is not None else {}))
+    backend = SimpleNamespace()
+    gdn_metadata_for_request_state(initialize)(backend, SimpleNamespace(model=model))
+    assert backend.kernel_dispatcher.extend_kernel.uses_state_checkpoints == (not work_bytes)
+    assert Kernel.uses_state_checkpoints  # another runner keeps the native setting

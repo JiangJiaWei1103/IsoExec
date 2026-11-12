@@ -143,6 +143,7 @@ class RecurrentGDN:
         conv_state: torch.Tensor | None = None,
         slot_map_hint: int = 0,
         on_alloc: "Callable[[str, torch.Tensor], None] | None" = None,
+        _allocate_ssm: bool = True,
     ):
         if num_v_heads % num_k_heads:
             raise ValueError(f"num_v_heads {num_v_heads} must be a multiple of num_k_heads {num_k_heads}")
@@ -189,7 +190,8 @@ class RecurrentGDN:
             # through memory unchanged, and bf16 would round it at every such boundary.
             self._publish(
                 "ssm_state",
-                torch.zeros(rows, num_v_heads, head_v_dim, head_k_dim, dtype=torch.float32, device=device),
+                torch.zeros((rows, num_v_heads, head_v_dim, head_k_dim) if _allocate_ssm else (0,),
+                            dtype=torch.float32, device=device),
             )
             self._publish("conv_state", torch.zeros(rows, D, W - 1, dtype=dtype, device=device))
 
