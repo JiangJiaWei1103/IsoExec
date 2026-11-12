@@ -35,6 +35,7 @@ class SglangModel(model.SglangModel):
         from isoexec.compiler.partition import define_stage
         from isoexec.compiler.source import ModelSource, ModelSourceError
         from isoexec.compiler.text import text_inputs
+        from isoexec.core.local_memory import install_autotune_guard
         from isoexec.nn import MoE
         from isoexec.ops._dispatch import install_arch_impls
         from isoexec.runtimes.precision import pin_fp32_ieee
@@ -50,6 +51,8 @@ class SglangModel(model.SglangModel):
             raise ModelSourceError("SglangModel requires isoexec.raw_model_config")
         # Targeted installs, as on the vLLM engine; the trainer-wide installer's GEMM self-checks would
         # move memory during SGLang's startup profiling.
+        # As in the vLLM plugin, return stack reservations made by losing Triton autotune candidates.
+        install_autotune_guard()
         pin_fp32_ieee()
         install_arch_impls()
         author = source.build_meta(raw).eval()
