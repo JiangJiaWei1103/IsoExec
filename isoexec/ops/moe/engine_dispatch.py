@@ -53,7 +53,7 @@ def can_pack(x, indices, probs) -> bool:
     return (x.is_cuda and not torch.is_grad_enabled() and x.dtype in (torch.bfloat16, torch.float16)
             and indices.dtype in (torch.int32, torch.int64) and probs.dtype == torch.float32
             and x.is_contiguous() and indices.is_contiguous() and probs.is_contiguous()
-            and 0 < routes <= 8192 and 0 < indices.shape[1] <= 32)
+            and 0 < routes <= 8192 and 0 < indices.shape[1] <= 32 and x.numel() < 2**31)
 
 
 def pack_routes(x, indices, probs, *, ep: int, local_experts: int, capacity: int, padding_expert: int):
@@ -72,3 +72,25 @@ def pack_routes(x, indices, probs, *, ep: int, local_experts: int, capacity: int
         ascending, ep * capacity, hidden, k, local_experts, padding_expert, 32, 128, triton.next_power_of_2(k),
         num_warps=4)
     return slots, tokens, ascending, rows, metadata, counts
+
+
+@triton.jit
+def _restore_terms(BACK, SLOTS, ASC, OUT, R: tl.constexpr, H: tl.constexpr, K: tl.constexpr,
+                   BR: tl.constexpr, BH: tl.constexpr):
+    r = tl.program_id(0) * BR + tl.arange(0, BR)
+    h = tl.program_id(1) * BH + tl.arange(0, BH)
+    slot = tl.load(SLOTS + r, r < R, other=0)
+    ascending = tl.load(ASC + r, r < R, other=0)
+    dest = (r // K) * K + ascending
+    words = tl.load(BACK + slot[:, None] * H + h[None, :], (r[:, None] < R) & (h[None, :] < H), other=0)
+    tl.store(OUT + dest[:, None] * H + h[None, :], words, (r[:, None] < R) & (h[None, :] < H))
+
+
+def restore_terms(back, slots, ascending, top_k: int):
+    """Copy returned FP32 terms directly into their unchanged ascending-expert fold slots."""
+    rows, hidden = slots.numel(), back.shape[1]
+    out = torch.empty((rows, hidden), dtype=back.dtype, device=back.device)
+    _restore_terms[(triton.cdiv(rows, 32), triton.cdiv(hidden, 128))](
+        back.view(torch.int32), slots, ascending, out.view(torch.int32), rows, hidden, top_k, 32, 128,
+        num_warps=4)
+    return out

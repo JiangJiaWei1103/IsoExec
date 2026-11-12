@@ -3,8 +3,6 @@
 import pytest
 import torch
 
-from isoexec.ops.moe.engine_dispatch import pack_routes
-
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
@@ -38,6 +36,8 @@ def check(got, want):
                                        (7, 3, 137, 4), (1024, 8, 128, 4)])
 @pytest.mark.parametrize("padding", [-1, 0])
 def test_pack_words_positions_and_graph_replay(n, k, h, ep, padding):
+    from isoexec.ops.moe.engine_dispatch import pack_routes, restore_terms
+
     torch.manual_seed(836)
     local = 16
     x = torch.randint(-32768, 32767, (n, h), device="cuda", dtype=torch.int16).view(torch.bfloat16)
@@ -48,14 +48,19 @@ def test_pack_words_positions_and_graph_replay(n, k, h, ep, padding):
     probs.view(torch.int32).flatten()[:min(n * k, 8)] = special[:min(n * k, 8)]
     idx = torch.rand(n, ep * local, device="cuda").topk(k, dim=1).indices.int()
     capacity = (n + 3) * k
+    back = torch.randint(-(2**31), 2**31 - 1, (ep * capacity, h), device="cuda", dtype=torch.int32).view(torch.float32)
     with torch.no_grad():
         for _ in range(3):
             pack_routes(x, idx, probs, ep=ep, local_experts=local, capacity=capacity, padding_expert=padding)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             got = pack_routes(x, idx, probs, ep=ep, local_experts=local, capacity=capacity, padding_expert=padding)
+            restored = restore_terms(back, got[0], got[2], k)
         for one_owner in (False, True):
             if one_owner:
                 idx.copy_(torch.rand(n, local, device="cuda").topk(k, dim=1).indices.int())
             graph.replay()
             check(got, reference(x, idx, probs, ep, local, capacity, padding))
+            slots, tokens, ascending = got[:3]
+            expected = back.new_empty(n * k, h).index_copy_(0, tokens * k + ascending, back.index_select(0, slots))
+            assert torch.equal(restored.view(torch.uint8), expected.view(torch.uint8))

@@ -450,9 +450,9 @@ def engine_expert_dispatch(
         idx = routing.indices[t0:t1]
         use_pack = False
         if x.is_cuda:
-            from .engine_dispatch import can_pack, pack_routes
+            from .engine_dispatch import can_pack, pack_routes, restore_terms
 
-            use_pack = can_pack(xs, idx, ps)
+            use_pack = can_pack(xs, idx, ps) and ep * capacity * max(H, 2) < 2**31
         if use_pack:
             send_slot, tok, slot_asc, send_rows, send_metadata, send_counts = pack_routes(
                 xs, idx, ps, ep=ep, local_experts=e_local, capacity=capacity,
@@ -494,10 +494,13 @@ def engine_expert_dispatch(
         back = torch.empty_like(local)
         dist.all_to_all_single(back, local, group=ep_group)
         # Place each of this rank's routes at its token's ascending-expert slot; padding is never read.
-        mine = back.index_select(0, send_slot)
-        buf = mine.new_empty(tl * k, H).index_copy_(0, tok * k + slot_asc, mine)
+        if use_pack:
+            buf = restore_terms(back, send_slot, slot_asc, k)
+        else:
+            mine = back.index_select(0, send_slot)
+            buf = mine.new_empty(tl * k, H).index_copy_(0, tok * k + slot_asc, mine)
         if tl:
-            si = torch.arange(tl, device=dev, dtype=torch.int64).repeat_interleave(k)
+            si = tok
             combine_rows = torch.arange(tl * k, dtype=torch.int32, device=dev).view(tl, k)
             folded = combine(
                 ExpertOutputs(rows=buf, layout="permuted", routing=RoutingResult(idx.to(torch.int32), ps, None),
