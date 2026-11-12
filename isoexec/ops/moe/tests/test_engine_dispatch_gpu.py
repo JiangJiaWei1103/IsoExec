@@ -152,3 +152,35 @@ def test_new_token_counts_reuse_jit_kernels_and_live_scalars(monkeypatch):
         print(json.dumps({'new_token_counts':18,'ep_world':world,'unexpected_compiles':0,
                           'memo_on_and_off':'passed','bitwise':'passed'}),flush=True)
 
+
+@pytest.mark.parametrize('reuse',[False,True])
+@pytest.mark.parametrize('capacity',[800,1048])
+def test_small_prefix_clears_padding_without_an_extra_fill(monkeypatch,reuse,capacity):
+    from isoexec.ops.moe.engine_dispatch import pack_routes, reuse_tp_inputs
+    t,h,k,world,local=(400 if reuse else 100),137,8,4,16
+    x=torch.randn(t,h,device='cuda',dtype=torch.bfloat16)
+    ids=torch.rand(t,world*local,device='cuda').topk(k,dim=1).indices.int()
+    probs=torch.rand(t,k,device='cuda')
+    full=torch.full
+    calls=[]
+    def counted(*args,**kwargs):
+        calls.append(args[0])
+        return full(*args,**kwargs)
+    monkeypatch.setattr(torch,'full',counted)
+    with torch.no_grad():
+        if reuse:
+            got=reuse_tp_inputs(x,ids,probs,world=world,rank=0,local_experts=local,
+                                capacity=capacity,padding_expert=-1)
+        else:
+            got=pack_routes(x,ids,probs,ep=world,local_experts=local,
+                            capacity=capacity,padding_expert=-1)
+        assert len(calls)==(0 if capacity==800 else 1)
+        monkeypatch.setattr(torch,'full',full)
+        if reuse:
+            sent=[reference(x[t*r//world:t*(r+1)//world],ids[t*r//world:t*(r+1)//world],
+                            probs[t*r//world:t*(r+1)//world],world,local,capacity,-1) for r in range(world)]
+            rows=torch.cat([s[3][:capacity] for s in sent])
+            meta=torch.cat([s[4][:capacity] for s in sent])
+            check(got,(rows,meta,*sent[0][:3],sent[0][5]))
+        else:
+            check(got,reference(x,ids,probs,world,local,capacity,-1))

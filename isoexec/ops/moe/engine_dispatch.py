@@ -27,7 +27,11 @@ def _route_slots(IDS, MAP, SLOTS, TOKENS, COUNTS, R: tl.int32, K: tl.constexpr,
     tl.store(MAP + slot, r, owned)
     tl.store(SLOTS + r, slot.to(tl.int64), owned)
     tl.store(TOKENS + r, (r // K).to(tl.int64), owned)
-    tl.store(COUNTS + peer, tl.sum(owned.to(tl.int32), 0))
+    count = tl.sum(owned.to(tl.int32), 0)
+    tl.store(COUNTS + peer, count)
+    if BLOCK <= 2048:
+        # Prefix destinations are [0, count); padding destinations are disjoint.
+        tl.store(MAP + peer * CAPACITY + r, -1, (CAPACITY <= BLOCK) & (r >= count) & (r < CAPACITY))
 
 
 @triton.jit(do_not_specialize=['P'])
@@ -67,12 +71,14 @@ def pack_routes(x, indices, probs, *, ep: int, local_experts: int, capacity: int
     routes, k, hidden = indices.numel(), indices.shape[1], x.shape[1]
     slots = torch.empty(routes, dtype=torch.int64, device=x.device)
     tokens, ascending = torch.empty_like(slots), torch.empty_like(slots)
-    inverse = torch.full((ep * capacity,), -1, dtype=torch.int32, device=x.device)
+    block = triton.next_power_of_2(routes)
+    inverse = (torch.empty((ep * capacity,), dtype=torch.int32, device=x.device) if capacity <= block <= 2048
+               else torch.full((ep * capacity,), -1, dtype=torch.int32, device=x.device))
     counts = torch.empty(ep, dtype=torch.int32, device=x.device)
     rows = torch.empty((ep * capacity, hidden), dtype=x.dtype, device=x.device)
     metadata = torch.empty((ep * capacity, 2), dtype=torch.int32, device=x.device)
     launch(_route_slots, (ep,), indices, inverse, slots, tokens, counts, routes, k, local_experts, capacity,
-                         triton.next_power_of_2(routes), num_warps=16 if routes > 8192 else 4)
+                         block, num_warps=16 if routes > 8192 else 4)
     launch(_pack_routes, (triton.cdiv(ep * capacity, 32), triton.cdiv(hidden, 128)),
         x.view(torch.int16), indices, probs.view(torch.int32), inverse, rows.view(torch.int16), metadata,
         ascending, ep * capacity, hidden, k, local_experts, padding_expert, 32, 128, triton.next_power_of_2(k),
@@ -114,6 +120,9 @@ def _expert_input_map(IDS, MAP, T: tl.int32, K: tl.constexpr, WORLD: tl.constexp
     owned = (r < (end - start) * K) & (expert // LOCAL == RANK)
     within = tl.cumsum(owned.to(tl.int32)) - 1
     tl.store(MAP + source * CAP + within, start * K + r, owned)
+    if BLOCK <= 2048:
+        count = tl.sum(owned.to(tl.int32), 0)
+        tl.store(MAP + source * CAP + r, -1, (CAP <= BLOCK) & (r >= count) & (r < CAP))
 
 
 @triton.jit(do_not_specialize=['P'])
@@ -183,14 +192,16 @@ def reuse_tp_inputs(x, indices, probs, *, world: int, rank: int, local_experts: 
     k = indices.shape[1]
     start, end = t * rank // world, t * (rank + 1) // world
     r, p = (end - start) * k, world * capacity
-    inverse = torch.full((p,), -1, dtype=torch.int32, device=x.device)
+    block = triton.next_power_of_2((t + world - 1) // world * k)
+    inverse = (torch.empty((p,), dtype=torch.int32, device=x.device) if capacity <= block <= 2048
+               else torch.full((p,), -1, dtype=torch.int32, device=x.device))
     rows = torch.empty((p, h), dtype=x.dtype, device=x.device)
     metadata = torch.empty((p, 2), dtype=torch.int32, device=x.device)
     slots = torch.empty(r, dtype=torch.int64, device=x.device)
     tokens, ascending = torch.empty_like(slots), torch.empty_like(slots)
     counts = torch.empty(world, dtype=torch.int32, device=x.device)
     launch(_expert_input_map, (world,), indices, inverse, t, k, world, rank, local_experts, capacity,
-                                *indices.stride(), triton.next_power_of_2((t + world - 1) // world * k),
+                                *indices.stride(), block,
                                 num_warps=16 if (t + world - 1) // world * k > 8192 else 4)
     launch(_expert_payload, (triton.cdiv(p, 32), triton.cdiv(h, 128)),
         x.view(torch.int16), indices, probs.view(torch.int32), inverse, rows.view(torch.int16), metadata,
