@@ -51,9 +51,12 @@ def _worker(rank, world, port):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 got = static(x, routing, w1, w2, weight_after_fc2=True)
-            for expert in (0, 24, 8):
+            for expert in (0, 24, 8, -1):
                 # Entire owners can become empty between replays.
-                ids.copy_((torch.arange(top_k, device="cuda", dtype=torch.int32) + expert).expand(tokens, -1))
+                if expert < 0:
+                    ids.copy_(torch.rand(tokens, 32, device="cuda").topk(top_k, dim=1).indices.int())
+                else:
+                    ids.copy_((torch.arange(top_k, device="cuda", dtype=torch.int32) + expert).expand(tokens, -1))
                 probs.uniform_()
                 graph.replay()
                 expected = reference(x, routing, w1, w2, weight_after_fc2=True)
@@ -62,6 +65,7 @@ def _worker(rank, world, port):
             # released. Free it before destroying the process group.
             del graph, got, expected
             torch.cuda.synchronize()
+    assert ep_ops.engine_ep_census_state()["input_exchange_skips"] > 0
     dist.destroy_process_group()
 
 
@@ -71,4 +75,5 @@ def test_nccl_engine_dispatch_matches_trainer_during_graph_replay():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(2, port), nprocs=2, join=True)
+    world = int(os.environ.get("ISOEXEC_TEST_EP_WORLD", "2"))
+    mp.spawn(_worker, args=(world, port), nprocs=world, join=True)

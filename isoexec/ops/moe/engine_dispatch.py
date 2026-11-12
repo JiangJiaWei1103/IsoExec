@@ -94,3 +94,102 @@ def restore_terms(back, slots, ascending, top_k: int):
         back.view(torch.int32), slots, ascending, out.view(torch.int32), rows, hidden, top_k, 32, 128,
         num_warps=4)
     return out
+
+
+@triton.jit
+def _expert_input_map(IDS, MAP, T: tl.constexpr, K: tl.constexpr, WORLD: tl.constexpr,
+                      RANK: tl.constexpr, LOCAL: tl.constexpr, CAP: tl.constexpr,
+                      SI0: tl.constexpr, SI1: tl.constexpr, BLOCK: tl.constexpr):
+    source = tl.program_id(0)
+    start, end = T * source // WORLD, T * (source + 1) // WORLD
+    r = tl.arange(0, BLOCK)
+    expert = tl.load(IDS + (start + r // K).to(tl.int64) * SI0 + (r % K) * SI1,
+                     r < (end - start) * K, other=0)
+    owned = (r < (end - start) * K) & (expert // LOCAL == RANK)
+    within = tl.cumsum(owned.to(tl.int32)) - 1
+    tl.store(MAP + source * CAP + within, start * K + r, owned)
+
+
+@triton.jit
+def _expert_payload(X, IDS, PROBS, MAP, ROWS, META, P: tl.constexpr, H: tl.constexpr,
+                    K: tl.constexpr, LOCAL: tl.constexpr, PAD: tl.constexpr,
+                    SX0: tl.constexpr, SX1: tl.constexpr, SI0: tl.constexpr, SI1: tl.constexpr,
+                    SP0: tl.constexpr, SP1: tl.constexpr, BR: tl.constexpr, BH: tl.constexpr):
+    row = tl.program_id(0) * BR + tl.arange(0, BR)
+    h = tl.program_id(1) * BH + tl.arange(0, BH)
+    route = tl.load(MAP + row, row < P, other=-1)
+    live = (row < P) & (route >= 0)
+    token, j = (route // K).to(tl.int64), route % K
+    words = tl.load(X + token[:, None] * SX0 + h[None, :] * SX1,
+                    live[:, None] & (h[None, :] < H), other=0)
+    tl.store(ROWS + row[:, None] * H + h[None, :], words, (row[:, None] < P) & (h[None, :] < H))
+    if tl.program_id(1) == 0:
+        expert = tl.load(IDS + token * SI0 + j * SI1, live, other=0)
+        probability = tl.load(PROBS + token * SP0 + j * SP1, live, other=0)
+        tl.store(META + row * 2, tl.where(live, expert % LOCAL, PAD), row < P)
+        tl.store(META + row * 2 + 1, probability, row < P)
+
+
+@triton.jit
+def _return_slots(IDS, SLOTS, TOKENS, COUNTS, START: tl.constexpr, R: tl.constexpr,
+                  K: tl.constexpr, LOCAL: tl.constexpr, CAP: tl.constexpr,
+                  SI0: tl.constexpr, SI1: tl.constexpr, BLOCK: tl.constexpr):
+    peer = tl.program_id(0)
+    r = tl.arange(0, BLOCK)
+    expert = tl.load(IDS + (START + r // K).to(tl.int64) * SI0 + (r % K) * SI1, r < R, other=0)
+    owned = (r < R) & (expert // LOCAL == peer)
+    within = tl.cumsum(owned.to(tl.int32)) - 1
+    tl.store(SLOTS + r, (peer * CAP + within).to(tl.int64), owned)
+    tl.store(TOKENS + r, (r // K).to(tl.int64), owned)
+    tl.store(COUNTS + peer, tl.sum(owned.to(tl.int32), 0))
+
+
+@triton.jit
+def _return_ordinals(IDS, ASC, START: tl.constexpr, R: tl.constexpr, K: tl.constexpr,
+                     SI0: tl.constexpr, SI1: tl.constexpr, BK: tl.constexpr):
+    r = tl.program_id(0) * 32 + tl.arange(0, 32)
+    token = (START + r // K).to(tl.int64)
+    expert = tl.load(IDS + token * SI0 + (r % K) * SI1, r < R, other=0)
+    j = tl.arange(0, BK)
+    other = tl.load(IDS + token[:, None] * SI0 + j[None, :] * SI1,
+                    (r[:, None] < R) & (j[None, :] < K), other=0)
+    ascending = tl.sum(((other < expert[:, None]) & (j[None, :] < K)).to(tl.int32), 1)
+    tl.store(ASC + r, ascending.to(tl.int64), r < R)
+
+
+def can_reuse_tp_inputs(x, indices, probs, world: int, capacity: int) -> bool:
+    """Shape/dtype conditions common to every peer holding the replicated TP stream.
+
+    Strides need not agree: kernels read each rank's local layout explicitly.
+    All ranks choose the same branch even when the token shards have unequal sizes.
+    """
+    return (x.is_cuda and not torch.is_grad_enabled() and x.dtype in (torch.bfloat16, torch.float16)
+            and indices.dtype in (torch.int32, torch.int64) and probs.dtype == torch.float32
+            and x.shape[0] >= world and 0 < indices.shape[1] <= 32
+            and (x.shape[0] + world - 1) // world * indices.shape[1] <= 8192
+            and world * capacity * max(x.shape[1], 2) < 2**31)
+
+
+def reuse_tp_inputs(x, indices, probs, *, world: int, rank: int, local_experts: int,
+                    capacity: int, padding_expert: int):
+    """Recreate exactly the old all-to-all receive buffers from the replicated TP inputs."""
+    t, h = x.shape
+    k = indices.shape[1]
+    start, end = t * rank // world, t * (rank + 1) // world
+    r, p = (end - start) * k, world * capacity
+    inverse = torch.full((p,), -1, dtype=torch.int32, device=x.device)
+    rows = torch.empty((p, h), dtype=x.dtype, device=x.device)
+    metadata = torch.empty((p, 2), dtype=torch.int32, device=x.device)
+    slots = torch.empty(r, dtype=torch.int64, device=x.device)
+    tokens, ascending = torch.empty_like(slots), torch.empty_like(slots)
+    counts = torch.empty(world, dtype=torch.int32, device=x.device)
+    _expert_input_map[(world,)](indices, inverse, t, k, world, rank, local_experts, capacity,
+                                *indices.stride(), triton.next_power_of_2((t + world - 1) // world * k), num_warps=4)
+    _expert_payload[(triton.cdiv(p, 32), triton.cdiv(h, 128))](
+        x.view(torch.int16), indices, probs.view(torch.int32), inverse, rows.view(torch.int16), metadata,
+        p, h, k, local_experts, padding_expert, *x.stride(), *indices.stride(), *probs.stride(), 32, 128, num_warps=4)
+    _return_slots[(world,)](indices, slots, tokens, counts, start, r, k, local_experts, capacity,
+                            *indices.stride(), triton.next_power_of_2(r), num_warps=4)
+    _return_ordinals[(triton.cdiv(r, 32),)](indices, ascending, start, r, k, *indices.stride(),
+                                          triton.next_power_of_2(k), num_warps=4)
+    return rows, metadata, slots, tokens, ascending, counts

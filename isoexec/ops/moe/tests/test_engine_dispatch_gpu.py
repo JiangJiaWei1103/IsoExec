@@ -64,3 +64,33 @@ def test_pack_words_positions_and_graph_replay(n, k, h, ep, padding):
             slots, tokens, ascending = got[:3]
             expected = back.new_empty(n * k, h).index_copy_(0, tokens * k + ascending, back.index_select(0, slots))
             assert torch.equal(restored.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("t,k,world", [(7, 2, 4), (400, 8, 4), (405, 8, 4)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_reused_inputs_are_the_all_to_all_receive_words(t, k, world, strided):
+    from isoexec.ops.moe.engine_dispatch import reuse_tp_inputs
+
+    torch.manual_seed(994)
+    h, local = 137, 64
+    stride = 2 if strided else 1
+    x = torch.randint(-32768, 32767, (t, h * stride), device="cuda", dtype=torch.int16)[:, ::stride]
+    x = x.view(torch.bfloat16)
+    ids = torch.rand(t, world * local, device="cuda").topk(k, dim=1).indices
+    probs = torch.randint(-(2**31), 2**31 - 1, (t, k * stride), device="cuda", dtype=torch.int32)[:, ::stride]
+    probs = probs.view(torch.float32)
+    capacity = ((t + world - 1) // world + 3) * k
+    with torch.no_grad():
+        for skew in (False, True):
+            if skew:
+                ids.copy_(torch.arange(k, device="cuda").expand(t, -1))
+            sent = [reference(x[t * r // world:t * (r + 1) // world],
+                              ids[t * r // world:t * (r + 1) // world],
+                              probs[t * r // world:t * (r + 1) // world], world, local, capacity, -1)
+                    for r in range(world)]
+            for rank in range(world):
+                got = reuse_tp_inputs(x, ids, probs, world=world, rank=rank, local_experts=local,
+                                      capacity=capacity, padding_expert=-1)
+                rows = torch.cat([s[3][rank * capacity:(rank + 1) * capacity] for s in sent])
+                metadata = torch.cat([s[4][rank * capacity:(rank + 1) * capacity] for s in sent])
+                check(got, (rows, metadata, *sent[rank][:3], sent[rank][5]))

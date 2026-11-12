@@ -371,7 +371,8 @@ def expert_dispatch(
 #: Host-side bound on the tokens any EP peer feeds one MoE call, injected by the engine runtime
 #: (``ops/`` may not import an engine). ``None`` means every peer feeds this rank's own count.
 _ENGINE_TOKEN_BOUND: Callable[[int], int] | None = None
-_ENGINE_EP_CENSUS: dict[str, Any] = {"calls": 0, "captured_calls": 0, "routes_sent": None}
+_ENGINE_EP_CENSUS: dict[str, Any] = {"calls": 0, "captured_calls": 0, "routes_sent": None,
+                                    "input_exchange_skips": 0}
 
 
 def set_engine_token_bound(bound: Callable[[int], int] | None) -> None:
@@ -385,9 +386,10 @@ def engine_ep_census_state() -> dict[str, Any]:
 
 
 def _engine_census(send: torch.Tensor, *, ep: int, ep_rank: int, tokens: int = 0, shard: tuple[int, int] = (0, 0),
-                   tp_rank: int = 0) -> None:
+                   tp_rank: int = 0, input_exchange_skipped: bool = False) -> None:
     """Count routes by destination outside graph capture; a captured replay is counted only as a call."""
     _ENGINE_EP_CENSUS["calls"] += 1
+    _ENGINE_EP_CENSUS["input_exchange_skips"] += int(input_exchange_skipped)
     if send.is_cuda and torch.cuda.is_current_stream_capturing():
         _ENGINE_EP_CENSUS["captured_calls"] += 1
         return
@@ -413,6 +415,7 @@ def engine_expert_dispatch(
     ep_group,
     combine: Callable[..., torch.Tensor],
     placement: Placement,
+    reuse_tp_inputs: bool = True,
 ) -> Callable[..., ExpertOutputs]:
     """Forward-only EP dispatch with static shapes and no host synchronization, for graph capture.
 
@@ -425,10 +428,21 @@ def engine_expert_dispatch(
     receive expert -1 for those slots and omit them from their GEMM tile counts.
     The owner's per-row expert computation is the same callable on the same rows, so only the
     batch it rides in differs, as it already does between trainer and engine layouts.
+    With identical TP/EP rank order, the replicated residual stream and router let each
+    owner reconstruct the receive words locally. Only the FP32 return exchange and TP
+    restore remain; mismatched groups and large prefills keep the original exchanges.
     """
     ds, ds_rank = placement.tp.size, placement.tp.rank
     skip_padding = bool(getattr(inner, "supports_padded_rows", False))
     ds_group = cast("torch.distributed.ProcessGroup | None", placement.tp.group)
+    import torch.distributed as dist
+
+    same_tp_ep = False
+    if reuse_tp_inputs and ds == ep and ds_rank == ep_rank and dist.is_initialized():
+        try:
+            same_tp_ep = dist.get_process_group_ranks(ds_group) == dist.get_process_group_ranks(ep_group)
+        except (ValueError, RuntimeError, KeyError, TypeError):
+            pass  # No verified rank order: retain the existing exchanges.
     if placement.sp:
         raise ShardError("engine EP dispatch keeps the replicated residual stream (Placement.sp=False)")
 
@@ -449,11 +463,19 @@ def engine_expert_dispatch(
         xs, ps = x[t0:t1], routing.probs[t0:t1]
         idx = routing.indices[t0:t1]
         use_pack = False
+        use_tp_inputs = False
         if x.is_cuda:
-            from .engine_dispatch import can_pack, pack_routes, restore_terms
+            from .engine_dispatch import can_pack, can_reuse_tp_inputs, pack_routes, restore_terms
+            from .engine_dispatch import reuse_tp_inputs as local_inputs
 
             use_pack = can_pack(xs, idx, ps) and ep * capacity * max(H, 2) < 2**31
-        if use_pack:
+            use_tp_inputs = same_tp_ep and can_reuse_tp_inputs(x, routing.indices, routing.probs, ds, capacity)
+        if use_tp_inputs:
+            recv_rows, recv_metadata, send_slot, tok, slot_asc, send_counts = local_inputs(
+                x, routing.indices, routing.probs, world=ds, rank=ds_rank,
+                local_experts=e_local, capacity=capacity, padding_expert=-1 if skip_padding else 0)
+            use_pack = True
+        elif use_pack:
             send_slot, tok, slot_asc, send_rows, send_metadata, send_counts = pack_routes(
                 xs, idx, ps, ep=ep, local_experts=e_local, capacity=capacity,
                 padding_expert=-1 if skip_padding else 0)
@@ -474,13 +496,15 @@ def engine_expert_dispatch(
             send_prb.index_copy_(0, send_slot, ps.reshape(-1, 1))
             send_metadata = torch.stack((send_exp, send_prb[:, 0].view(torch.int32)), dim=1)
             send_counts = onehot.sum(dim=0)
-        _engine_census(send_counts, ep=ep, ep_rank=ep_rank, tokens=T, shard=(t0, t1), tp_rank=ds_rank)
-        recv_rows = torch.empty_like(send_rows)
+        _engine_census(send_counts, ep=ep, ep_rank=ep_rank, tokens=T, shard=(t0, t1), tp_rank=ds_rank,
+                       input_exchange_skipped=use_tp_inputs)
         # Expert IDs and probability bits share one integer payload. Reinterpret
         # fp32 words without conversion so NaN payloads and signed zeros survive.
-        recv_metadata = torch.empty_like(send_metadata)
-        dist.all_to_all_single(recv_rows, send_rows, group=ep_group)
-        dist.all_to_all_single(recv_metadata, send_metadata, group=ep_group)
+        if not use_tp_inputs:
+            recv_rows = torch.empty_like(send_rows)
+            recv_metadata = torch.empty_like(send_metadata)
+            dist.all_to_all_single(recv_rows, send_rows, group=ep_group)
+            dist.all_to_all_single(recv_metadata, send_metadata, group=ep_group)
         recv_exp = recv_metadata[:, 0]
         recv_prb = recv_metadata[:, 1:].view(torch.float32)
         got: ExpertOutputs = inner(
