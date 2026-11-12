@@ -139,6 +139,12 @@ def _device(values, dtype, device) -> torch.Tensor:
     return torch.tensor(values, dtype=dtype, pin_memory=device.type == "cuda").to(device, non_blocking=True)
 
 
+def _block_table(req_to_token: torch.Tensor, rows: torch.Tensor, pages: int, page_size: int) -> torch.Tensor:
+    """Gather each page's first token without materializing the intervening token columns."""
+    table = req_to_token[:, : pages * page_size : page_size][rows]
+    return (table if page_size == 1 else table // page_size).to(torch.int32).contiguous()
+
+
 def _gdn_rows(backend) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """(state rows int32, track rows) of this forward from SGLang's linear-attention metadata.
 
@@ -302,8 +308,7 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False,
     if mode == "DECODE" and dcp_size == 1:
         width = int(req_to_token.shape[1])
         pages = (width + page_size - 1) // page_size
-        table = req_to_token[rows, : pages * page_size]
-        table = (table if page_size == 1 else table[:, ::page_size] // page_size).to(torch.int32)
+        table = _block_table(req_to_token, rows, pages, page_size)
         track_mask = getattr(forward_batch, "mamba_track_mask", None)
         return StepState(
             mode="decode", batch_size=count, query_lens=(1,) * count, seq_lens_cpu=(),
@@ -345,8 +350,6 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False,
         write_loc = _first_tokens(write_loc, sum(query_lens))
     max_k = max(seq_lens_cpu) if seq_lens_cpu else 0
     pages = (max_k + page_size - 1) // page_size
-    table = req_to_token[rows, : pages * page_size]
-    table = (table if page_size == 1 else table[:, ::page_size] // page_size).to(torch.int32).contiguous()
     cu = [0]
     for length in query_lens:
         cu.append(cu[-1] + length)
@@ -354,6 +357,8 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False,
     if dcp_size > 1:
         dcp, write_loc = _dcp_plan(forward_batch, rows, seq_lens_cpu, req_to_token, page_size, device)
         table = dcp.block_table
+    else:
+        table = _block_table(req_to_token, rows, pages, page_size)
     plan = has_prefix = None
     if gdn_rows is not None and mode == "EXTEND":
         has_prefix = _device([prefix > 0 for prefix in prefixes], torch.bool, device)

@@ -17,6 +17,34 @@ pytestmark = SM90
 HK, HV, D = 2, 4, 128
 
 
+def test_sglang_block_table_graph_reads_updated_rows_and_token_pages():
+    from isoexec.runtimes.sglang._inputs import _block_table
+
+    page_size, width = 16, 35  # Include the final, partly filled page.
+    template = torch.arange(4 * 48, dtype=torch.int32, device="cuda").view(4, 48)[:, :width].contiguous()
+    source = template.clone()
+    source[0].fill_(-1)
+    rows = torch.tensor([3, 0, 1, 3], dtype=torch.int64, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            _block_table(source, rows, 3, page_size)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        table = _block_table(source, rows, 3, page_size)
+
+    for shift, request_rows in [(0, [3, 0, 1, 3]), (7, [0, 2, 3, 2]), (19, [1, 3, 0, 1])]:
+        source.copy_(template + shift * page_size)
+        source[0].fill_(-1)
+        rows.copy_(torch.tensor(request_rows, dtype=torch.int64, device="cuda"))
+        graph.replay()
+        expected = source[rows, :width][:, ::page_size] // page_size
+        assert torch.equal(table, expected)
+        assert table.dtype == torch.int32 and table.is_contiguous()
+
+
 @pytest.fixture(params=[None, "two_pass", "fused", "prepared"], ids=["auto", "two_pass", "fused", "prepared"])
 def production(request, monkeypatch):
     from isoexec.ops import _dispatch, _resolve
