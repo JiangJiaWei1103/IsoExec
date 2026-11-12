@@ -17,13 +17,15 @@ from dataclasses import dataclass
 
 import torch
 
+from isoexec.core.arch import device_capability
+
 from ._extension import extension
 
 
 def _check(t, *, dtype=None, device=None, ndim=None, contiguous=True):
     if not isinstance(t, torch.Tensor) or not t.is_cuda:
         raise ValueError("moe_sm90 requires CUDA tensors")
-    if torch.cuda.get_device_capability(t.device) != (9, 0):
+    if device_capability(t.device) != (9, 0):
         raise ValueError("moe_sm90 requires an SM90 GPU")
     if dtype is not None and t.dtype not in (dtype if isinstance(dtype, tuple) else (dtype,)):
         raise ValueError(f"expected dtype {dtype}, got {t.dtype}")

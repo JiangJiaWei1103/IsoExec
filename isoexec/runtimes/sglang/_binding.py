@@ -86,6 +86,7 @@ def _dcp_kv(rows: torch.Tensor, head_slice: slice, plan) -> torch.Tensor:
 def _paged_core(descriptor, step: Callable[[], StepState], page_size: int):
     hq, hk, dim, scale = descriptor.tp_q_head_num, descriptor.tp_k_head_num, descriptor.qk_head_dim, descriptor.scaling
     dv = descriptor.v_head_dim
+    integration = _gqa_integration()
 
     def core(q, k, v, cu_seqlens, max_seqlen, scale_arg):
         del cu_seqlens, max_seqlen, scale_arg  # The step state carries this forward's request geometry.
@@ -113,7 +114,7 @@ def _paged_core(descriptor, step: Callable[[], StepState], page_size: int):
             own = slice(plan.rank * hk, (plan.rank + 1) * hk)
             k_rows, v_rows = _dcp_kv(k_rows, own, plan), _dcp_kv(v_rows, own, plan)
         out = q.new_empty((count, hq, dv))
-        _gqa_integration().paged_core(
+        integration.paged_core(
             query, k_rows.reshape(-1, page_size, hk, dim), v_rows.reshape(-1, page_size, hk, dv),
             cu_seqlens_q=state.cu_q, seqused_k=state.seq_lens, block_table=state.block_table,
             max_seqlen_q=state.max_q, max_seqlen_k=state.max_k, scale=float(scale), out=out,
@@ -162,6 +163,7 @@ class GDNStateLayer(nn.Module):
         from isoexec.ops import gdn
 
         gdn.refuse_incompatible_flags()
+        self._defer_ab = gdn.defer_ab
         self._step = step
         self.row_bytes = state_bytes_per_row(module)
         self.work_bytes = (module.value_heads_local * int(gdn.ops.record_layout()["work_bytes"])
@@ -229,8 +231,6 @@ class GDNStateLayer(nn.Module):
     def forward(self, q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, *, conv_weight, cu_seqlens_cpu=None):
         """Run the pool over this step's requests with the module's current weights."""
         del cu_seqlens, cu_seqlens_cpu  # The step state carries request boundaries.
-        from isoexec.ops.gdn import defer_ab
-
         state = self._step()
         pool = self._pool
         if pool is None:
@@ -245,7 +245,7 @@ class GDNStateLayer(nn.Module):
             # The recurrence and its convolution read whole sequences: every CP rank scans the global
             # stream and keeps the full state, so later (unsplit) decode continues from it.
             mixed, alpha, beta = cp_global(mixed, state), cp_global(alpha, state), cp_global(beta, state)
-        if not defer_ab(pool):
+        if not self._defer_ab(pool):
             alpha, beta = alpha.contiguous(), beta.contiguous()
         if state.mode == "decode":
             out = pool.decode_rows(state.gdn_rows, mixed, alpha, beta)

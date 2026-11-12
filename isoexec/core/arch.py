@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+from functools import cache
+
 NON_ACCELERATOR_ARCH: str = "cpu"
 
 
@@ -78,15 +81,30 @@ def detect_arch() -> str:
     return _arch_tag(*torch.cuda.get_device_capability())
 
 
+@cache
+def _device_capability(pid, index, getter):
+    return getter(index)
+
+
+def device_capability(device) -> tuple[int, int]:
+    """Immutable capability of an explicit CUDA device, isolated across processes."""
+    import torch
+
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    return _device_capability(os.getpid(), index, torch.cuda.get_device_capability)
+
+
 def live_device_arch() -> str:
     """The arch tag of the CUDA device this process would use right now, or the sentinel."""
     try:
         import torch
     except Exception:
         return NON_ACCELERATOR_ARCH
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_initialized() and not torch.cuda.is_available():
         return NON_ACCELERATOR_ARCH
-    return _arch_tag(*torch.cuda.get_device_capability())
+    return _arch_tag(*device_capability(torch.device("cuda", torch.cuda.current_device())))
 
 
 ARCH: str = detect_arch()
