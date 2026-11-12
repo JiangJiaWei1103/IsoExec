@@ -78,7 +78,11 @@ def _worker(rank, world, port):
             reference = outputs[0].clone()
             graphs[1].replay()
             _same(outputs[1], reference)
-        if m == 1024:
+        count = partial.numel()
+        if ar._p2p_shot(count, partial.element_size(), world):
+            count //= world
+        oversized = (count + 1023) // 1024 > 2 * torch.cuda.get_device_properties(dev).multi_processor_count
+        if oversized:
             # The oversized grid must never attempt the in-kernel barrier.
             assert ar.fused_counts()["rejected"] > before_rejected
             assert ar.fused_counts()["calls"] == before_calls
