@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import inspect
 import operator
-from typing import Any, Callable, cast
+from collections.abc import Mapping, Sequence
+from typing import Any, cast
 
 import torch
 from torch import fx, nn
@@ -13,11 +13,12 @@ from torch.export import ExportedProgram
 from torch.export.graph_signature import InputKind, OutputKind
 from torch.utils import _pytree as pytree
 
-from .export_boundary import Argument, CaptureSession, Invocation, MARKER_OP
+from isoexec.compiler.outputs import model_outputs
+
+from .export_boundary import MARKER_OP, Argument, CaptureSession, Invocation
 from .export_inputs import ExportInputGuard, graph_value_at_path
 from .graph import ModuleCall
 from .input_policy import _normalize_token_ids, logical_input_contract
-from isoexec.compiler.outputs import model_outputs
 
 
 def _original_path(path: str) -> str:
@@ -48,16 +49,20 @@ def _checked_output(
     shape: Sequence[int], strides: Sequence[int], device: torch.device,
     inputs: Sequence[torch.Tensor],
 ) -> torch.Tensor:
-    expected = (tuple(shape), dtype, device, tuple(strides))
-    actual = (tuple(value.shape), value.dtype, value.device, value.stride())
-    if actual != expected or value.layout != torch.strided or value.storage_offset() != 0:
+    if (value.dtype != dtype or value.device != device or value.shape != tuple(shape)
+            or value.stride() != tuple(strides) or value.layout != torch.strided or value.storage_offset() != 0):
+        expected = (tuple(shape), dtype, device, tuple(strides))
+        actual = (tuple(value.shape), value.dtype, value.device, value.stride())
         raise RuntimeError(
             f"{path}: component output metadata {actual} differs from captured {expected}; "
             "the runtime binding must satisfy the captured component boundary"
         )
-    is_alias = cast(Callable[[torch.Tensor, torch.Tensor], bool], getattr(torch._C, "_is_alias_of"))
-    if value.is_conj() or value.is_neg() or any(is_alias(value, source) for source in inputs):
+    is_alias = torch._C._is_alias_of
+    if value.is_conj() or value.is_neg():
         raise RuntimeError(f"{path}: component output violates the captured fresh-output storage contract")
+    for source in inputs:
+        if is_alias(value, source):
+            raise RuntimeError(f"{path}: component output violates the captured fresh-output storage contract")
     return value
 
 
