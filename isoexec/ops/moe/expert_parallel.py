@@ -447,25 +447,37 @@ def engine_expert_dispatch(
         tl = t1 - t0
         capacity = -(-bound // ds) * k
         xs, ps = x[t0:t1], routing.probs[t0:t1]
-        idx = routing.indices[t0:t1].long()
-        flat = idx.reshape(-1)
-        owner = torch.div(flat, e_local, rounding_mode="floor")
-        slot_asc = idx.argsort(dim=1).argsort(dim=1).reshape(-1)
-        tok = torch.arange(tl, device=dev, dtype=torch.int64).repeat_interleave(k)
-        onehot = torch.nn.functional.one_hot(owner, ep)
-        within = (onehot.cumsum(dim=0) - 1).gather(1, owner.view(-1, 1)).view(-1)
-        send_slot = owner * capacity + within
-        send_rows = x.new_zeros(ep * capacity, H)
-        send_rows.index_copy_(0, send_slot, xs.index_select(0, tok))
-        send_exp = torch.full((ep * capacity,), -1 if skip_padding else 0, dtype=torch.int32, device=dev)
-        send_exp.index_copy_(0, send_slot, torch.remainder(flat, e_local).to(torch.int32))
-        send_prb = ps.new_zeros(ep * capacity, 1)
-        send_prb.index_copy_(0, send_slot, ps.reshape(-1, 1))
-        _engine_census(onehot.sum(dim=0), ep=ep, ep_rank=ep_rank, tokens=T, shard=(t0, t1), tp_rank=ds_rank)
+        idx = routing.indices[t0:t1]
+        use_pack = False
+        if x.is_cuda:
+            from .engine_dispatch import can_pack, pack_routes
+
+            use_pack = can_pack(xs, idx, ps)
+        if use_pack:
+            send_slot, tok, slot_asc, send_rows, send_metadata, send_counts = pack_routes(
+                xs, idx, ps, ep=ep, local_experts=e_local, capacity=capacity,
+                padding_expert=-1 if skip_padding else 0)
+        else:
+            idx = idx.long()
+            flat = idx.reshape(-1)
+            owner = torch.div(flat, e_local, rounding_mode="floor")
+            slot_asc = idx.argsort(dim=1).argsort(dim=1).reshape(-1)
+            tok = torch.arange(tl, device=dev, dtype=torch.int64).repeat_interleave(k)
+            onehot = torch.nn.functional.one_hot(owner, ep)
+            within = (onehot.cumsum(dim=0) - 1).gather(1, owner.view(-1, 1)).view(-1)
+            send_slot = owner * capacity + within
+            send_rows = x.new_zeros(ep * capacity, H)
+            send_rows.index_copy_(0, send_slot, xs.index_select(0, tok))
+            send_exp = torch.full((ep * capacity,), -1 if skip_padding else 0, dtype=torch.int32, device=dev)
+            send_exp.index_copy_(0, send_slot, torch.remainder(flat, e_local).to(torch.int32))
+            send_prb = ps.new_zeros(ep * capacity, 1)
+            send_prb.index_copy_(0, send_slot, ps.reshape(-1, 1))
+            send_metadata = torch.stack((send_exp, send_prb[:, 0].view(torch.int32)), dim=1)
+            send_counts = onehot.sum(dim=0)
+        _engine_census(send_counts, ep=ep, ep_rank=ep_rank, tokens=T, shard=(t0, t1), tp_rank=ds_rank)
         recv_rows = torch.empty_like(send_rows)
         # Expert IDs and probability bits share one integer payload. Reinterpret
         # fp32 words without conversion so NaN payloads and signed zeros survive.
-        send_metadata = torch.stack((send_exp, send_prb[:, 0].view(torch.int32)), dim=1)
         recv_metadata = torch.empty_like(send_metadata)
         dist.all_to_all_single(recv_rows, send_rows, group=ep_group)
         dist.all_to_all_single(recv_metadata, send_metadata, group=ep_group)
