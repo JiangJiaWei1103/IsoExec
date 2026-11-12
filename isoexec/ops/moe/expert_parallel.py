@@ -10,8 +10,7 @@ from typing import Any, cast
 
 import torch
 
-from isoexec.ops.moe.carriers import ExpertOutputs
-from isoexec.ops.moe.carriers import RoutingResult
+from isoexec.ops.moe.carriers import ExpertOutputs, RoutingResult
 from isoexec.schema import Placement, ShardError
 
 # Cross-rank expert partials travel fp32 (03 section 2.3 / V5): a bf16 wire needs a discharge.
@@ -422,11 +421,13 @@ def engine_expert_dispatch(
     same ascending global-expert slot order. Instead of exchanging split sizes, every rank sends a
     fixed ``capacity`` block to every peer (``ceil(bound / TP) * top_k`` routes, the most one token
     slice can route to one owner); unused slots carry a zero row for local expert 0 with probability
-    zero, are computed by the owner like any other row, and are never placed in a token's fold.
+    zero, and are never placed in a token's fold. Providers with ``supports_padded_rows``
+    receive expert -1 for those slots and omit them from their GEMM tile counts.
     The owner's per-row expert computation is the same callable on the same rows, so only the
     batch it rides in differs, as it already does between trainer and engine layouts.
     """
     ds, ds_rank = placement.tp.size, placement.tp.rank
+    skip_padding = bool(getattr(inner, "supports_padded_rows", False))
     ds_group = cast("torch.distributed.ProcessGroup | None", placement.tp.group)
     if placement.sp:
         raise ShardError("engine EP dispatch keeps the replicated residual stream (Placement.sp=False)")
@@ -456,7 +457,7 @@ def engine_expert_dispatch(
         send_slot = owner * capacity + within
         send_rows = x.new_zeros(ep * capacity, H)
         send_rows.index_copy_(0, send_slot, xs.index_select(0, tok))
-        send_exp = torch.zeros(ep * capacity, dtype=torch.int32, device=dev)
+        send_exp = torch.full((ep * capacity,), -1 if skip_padding else 0, dtype=torch.int32, device=dev)
         send_exp.index_copy_(0, send_slot, torch.remainder(flat, e_local).to(torch.int32))
         send_prb = ps.new_zeros(ep * capacity, 1)
         send_prb.index_copy_(0, send_slot, ps.reshape(-1, 1))
@@ -468,7 +469,8 @@ def engine_expert_dispatch(
         dist.all_to_all_single(recv_exp, send_exp, group=ep_group)
         dist.all_to_all_single(recv_prb, send_prb, group=ep_group)
         got: ExpertOutputs = inner(
-            recv_rows, RoutingResult(recv_exp.view(-1, 1), recv_prb, None), gate_up, down, **kw,
+            recv_rows, RoutingResult(recv_exp.view(-1, 1), recv_prb, None), gate_up, down,
+            **kw, **({"padded": True} if skip_padding else {}),
         )
         if got.layout != "permuted" or not isinstance(got.extra, torch.Tensor):
             raise ShardError("moe.expert_mlp at engine EP>1 needs the permuted-rows layout with its permutation")

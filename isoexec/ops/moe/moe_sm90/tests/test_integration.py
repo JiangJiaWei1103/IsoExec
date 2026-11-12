@@ -14,6 +14,51 @@ def bits(a, b):
     assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
+@pytest.mark.parametrize("weight_after_fc2", [False, True])
+@pytest.mark.parametrize("capacity,hidden,intermediate,experts", [(33, 128, 128, 4), (3264, 2048, 512, 64)])
+def test_padded_engine_rows_skip_gemm_tiles_and_replay(capacity, hidden, intermediate, experts, weight_after_fc2):
+    """Discarded EP capacity changes no live bits, including routing changes during replay."""
+    torch.manual_seed(798)
+    x = torch.randn(capacity, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
+    w1 = torch.randn(experts, 2 * intermediate, hidden, device="cuda", dtype=x.dtype) * 0.02
+    w2 = torch.randn(experts, hidden, intermediate, device="cuda", dtype=x.dtype) * 0.02
+    idx = torch.randint(experts, (capacity, 1), device="cuda", dtype=torch.int32)
+    idx[capacity // 4:] = -1
+    probs = torch.rand(capacity, 1, device="cuda")
+    probs[capacity // 4:] = 0
+    routing = RoutingResult(idx, probs, None)
+
+    def check(got):
+        original = got.rows.index_select(0, got.extra.argsort())
+        valid = idx[:, 0] >= 0
+        reference = expert_mlp(x[valid], RoutingResult(idx[valid], probs[valid], None), w1, w2,
+                               weight_after_fc2=weight_after_fc2)
+        expected = reference.rows.index_select(0, reference.extra.argsort())
+        bits(original[valid], expected)
+
+    with torch.no_grad():
+        for _ in range(3):
+            expert_mlp(x, routing, w1, w2, weight_after_fc2=weight_after_fc2, padded=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got = expert_mlp(x, routing, w1, w2, weight_after_fc2=weight_after_fc2, padded=True)
+        for live in (capacity // 4, capacity // 2, 1):
+            idx.random_(experts)
+            idx[live:] = -1
+            probs.uniform_()
+            probs[live:] = 0
+            graph.replay()
+            check(got)
+        counts = torch.bincount(idx[:, 0].clamp_min(0).long(), weights=(idx[:, 0] >= 0).float(), minlength=experts)
+        plan = ops.make_plan_from_counts(counts.to(torch.int32), capacity)
+        assert plan.offsets[-1].item() == 1
+        assert plan.total.item() == 1
+        idx.fill_(-1)
+        graph.replay()  # An EP owner with no live routes must also be graph-safe.
+        empty = ops.make_plan_from_counts(torch.zeros(experts, device="cuda", dtype=torch.int32), capacity)
+        assert empty.offsets[-1].item() == empty.total.item() == 0
+
+
 @pytest.mark.parametrize("rows", [1, 33, 257])
 @pytest.mark.parametrize("weight_after_fc2", [False, True])
 @pytest.mark.parametrize("hidden,intermediate", [(128, 128), (2048, 1408)], ids=["small", "qwen15"])

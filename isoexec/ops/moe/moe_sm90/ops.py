@@ -79,6 +79,7 @@ def make_plan(offsets: torch.Tensor, rows: int) -> GroupedPlan:
 
 
 def make_plan_from_counts(counts, rows):
+    """Build tiles for device-side counts whose sum is at most the allocated row capacity."""
     _check(counts, dtype=(torch.int32, torch.int64), ndim=1)
     experts = counts.numel()
     if not isinstance(rows, int) or not 0 <= rows < 2**31 - 256 or not 0 < experts < 2**31 - 256:

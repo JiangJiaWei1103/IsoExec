@@ -5,8 +5,8 @@ import os
 from typing import Any, cast
 
 import torch
-from isoexec.ops.moe.autograd import expert_autograd
 
+from isoexec.ops.moe.autograd import expert_autograd
 from isoexec.ops.moe.moe_sm90 import ops
 
 _AFTER_FC2_GATHER = os.environ.get("ISOEXEC_MOE_AFTER_FC2_GATHER") == "1"
@@ -33,7 +33,7 @@ def _compact_root(h, down, plan):
 
 
 def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, weight_after_fc2=False,
-               defer_weight_after_fc2=False):
+               defer_weight_after_fc2=False, padded=False):
     """Unified expert seam, with explicit lossless storage for one local leaf.
 
     Default callers receive FP32 roots. The ETP owner may opt into compact BF16
@@ -45,6 +45,28 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
 
     if defer_weight_after_fc2 and not weight_after_fc2:
         raise ValueError("Deferred routing weights require weight_after_fc2=True")
+    if padded:
+        if torch.is_grad_enabled() or routing.indices.shape != (x.shape[0], 1):
+            raise ValueError("Padded expert rows require forward-only, one-route engine EP inputs")
+        # EP marks unused capacity with -1. Stable sorting keeps every live row's
+        # expert-major order; counts exclude padding, so GEMM launches no tiles
+        # for the unused tail. Shapes remain fixed for CUDA graph replay.
+        experts = gate_up.shape[0]
+        ids = routing.indices[:, 0].long()
+        valid = ids >= 0
+        permutation = torch.argsort(torch.where(valid, ids, experts), stable=True)
+        counts = torch.zeros(experts, dtype=torch.int32, device=x.device)
+        counts.scatter_add_(0, ids.clamp_min(0), valid.to(torch.int32))
+        plan = ops.make_plan_from_counts(counts, x.shape[0])
+        probs = routing.probs[:, 0].index_select(0, permutation)
+        h = ops.fc1_glu(x.index_select(0, permutation), gate_up, plan, None if weight_after_fc2 else probs)
+        rows = ops.fc2(h, down, plan, leaves=n_leaves)
+        if weight_after_fc2 and not defer_weight_after_fc2:
+            rows = (rows.to(x.dtype) * probs[:, None].to(x.dtype)).float()
+        _COUNTS["forward"] += 1
+        if weight_after_fc2:
+            _COUNTS["after_fc2_forward"] += 1
+        return ExpertOutputs(rows, "permuted", routing, extra=permutation)
     # The owner's compact wire must never contain an unweighted FC2 result.
     compact_root = compact_root and not weight_after_fc2
     if (not weight_after_fc2 or _AFTER_FC2_GATHER) and not torch.is_grad_enabled() and ops._can_gather_fc1(x, gate_up, routing.indices, routing.probs):
@@ -90,6 +112,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
 
 # A consumer must opt in; this is never inferred from a tensor's dtype.
 cast(Any, expert_mlp).supports_compact_root = True
+cast(Any, expert_mlp).supports_padded_rows = True
 
 
 #: The registered impl id (``ops/moe/moe_sm90/spec.py``) and the pins it declares.

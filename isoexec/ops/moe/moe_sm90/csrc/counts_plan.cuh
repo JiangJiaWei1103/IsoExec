@@ -43,8 +43,10 @@ __global__ void counts_plan_kernel(const C *counts, int *offsets, int *tiles,
     __syncthreads();
   }
   if (!threadIdx.x) {
-    assert(row_carry == rows);
-    offsets[experts] = rows;
+    // rows is the allocation capacity. Engine EP may leave an unused tail;
+    // only the live expert counts contribute GEMM tiles.
+    assert(row_carry <= rows);
+    offsets[experts] = row_carry;
     *total = tile_carry;
   }
 }

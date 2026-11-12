@@ -39,11 +39,11 @@ def _combine(routed, shared):
     return total
 
 
-def _worker(rank, world, tp, port, tokens, results):
+def _worker(rank, world, tp, port, tokens, results, skip_padding):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=world)
-    from isoexec.ops.moe.carriers import RoutingResult
     from isoexec.ops.moe import expert_parallel as ep_ops
+    from isoexec.ops.moe.carriers import RoutingResult
     from isoexec.schema import Axis, Placement
 
     ep_group = dist.new_group(list(range(world)))
@@ -64,6 +64,7 @@ def _worker(rank, world, tp, port, tokens, results):
     placement = Placement(tp=Axis(tp, rank % tp, tp_group), ep=Axis(world, rank, ep_group), dp=Axis(1, 0, None),
                           pp=Axis(1, 0, None), etp=Axis(1, 0, None), cp=Axis(1, 0, None), side="engine", leaves=1)
     ep_ops.set_engine_token_bound(lambda n: max(tokens))
+    _inner.supports_padded_rows = skip_padding
     static = ep_ops.engine_expert_dispatch(_inner, ep=world, ep_rank=rank, ep_group=ep_group, combine=_combine,
                                            placement=placement)(x, routing, gate_up, down)
     trainer = ep_ops.expert_dispatch(_inner, ep=world, ep_rank=rank, ep_group=ep_group, combine=_combine,
@@ -73,11 +74,14 @@ def _worker(rank, world, tp, port, tokens, results):
 
 
 # [7, 1]: an attention-DP engine with no requests feeds one dummy token, so one of its TP ranks holds none.
-@pytest.mark.parametrize(("world", "tp", "tokens"), [(2, 1, [5, 3]), (4, 2, [7, 4]), (4, 2, [7, 1]), (2, 1, [5, 1])])
-def test_static_engine_dispatch_matches_trainer_dispatch(world, tp, tokens):
+@pytest.mark.parametrize("skip_padding", [False, True])
+@pytest.mark.parametrize(("world", "tp", "tokens"), [
+    (2, 1, [5, 3]), (4, 2, [7, 4]), (4, 2, [7, 1]), (2, 1, [5, 1]), (4, 4, [5]),
+])
+def test_static_engine_dispatch_matches_trainer_dispatch(world, tp, tokens, skip_padding):
     manager = mp.Manager()
     results = manager.dict()
-    mp.spawn(_worker, args=(world, tp, _free_port(), tokens, results), nprocs=world, join=True)
+    mp.spawn(_worker, args=(world, tp, _free_port(), tokens, results, skip_padding), nprocs=world, join=True)
     for rank in range(world):
         layout, static, trainer = results[rank]
         assert layout == "combined"
