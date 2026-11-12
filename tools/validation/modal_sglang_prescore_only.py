@@ -278,6 +278,11 @@ def run(run_id: str, sources: dict) -> dict:
         if staged is None:
             return out
         python = staged["python"]
+        cached = B.CACHE / "sgl-bench/compile-cache/torch_extensions"
+        if cached.exists():
+            from tools.validation.sgl_compile_cache import restore
+
+            save("compile_cache", restore(cached, Path.home() / ".cache/torch_extensions"))
         overlay = save("sglang_overlay", sampler_overlay(python, out_dir))
         env = dict(staged["env"], PYTHONPATH=f"{overlay['overlay']}:/tmp:{B.ISOEXEC}:{B.SLIME}",
                    SGLANG_SANITIZE_NAN_LOGITS="1", ISOEXEC_SAMPLER_TEMP_SKIP="1")
