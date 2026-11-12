@@ -29,7 +29,7 @@ def _worker(rank, world, port):
     group = dist.group.WORLD
     placement = Placement(tp=Axis(world, rank, group), ep=Axis(world, rank, group), dp=Axis(1, 0, None),
                           pp=Axis(1, 0, None), etp=Axis(1, 0, None), cp=Axis(1, 0, None), side="engine", leaves=8)
-    for tokens, top_k in ((1, 2), (7, 2), (400, 8), (405, 8)):
+    for tokens, top_k in ((1, 2), (7, 2), (400, 8), (405, 8), (2048 * world, 8)):
         torch.manual_seed(882)
         x = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16) * 0.1
         ids = torch.empty(tokens, top_k, device="cuda", dtype=torch.int32)
@@ -43,10 +43,13 @@ def _worker(rank, world, port):
         reference = ep_ops.expert_dispatch(expert_mlp, ep=world, ep_rank=rank, ep_group=group,
                                             combine=_combine, placement=placement)
         with torch.no_grad():
+            before_skips = ep_ops.engine_ep_census_state()["input_exchange_skips"]
             ids.copy_(torch.arange(top_k, device="cuda", dtype=torch.int32).expand(tokens, -1))
             probs.fill_(0.5)
             for _ in range(3):
                 static(x, routing, w1, w2, weight_after_fc2=True)
+            if tokens == 2048 * world:
+                assert ep_ops.engine_ep_census_state()["input_exchange_skips"] > before_skips
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):

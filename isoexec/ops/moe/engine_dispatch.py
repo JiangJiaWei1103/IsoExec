@@ -1,12 +1,18 @@
 """Integer route indices and byte copies for fixed-capacity engine EP dispatch.
 
 No floating-point arithmetic: activations and probabilities travel as int16/int32 words.
-Large prefill batches keep the existing dispatcher; these kernels target decode.
+Token batches through an 8192-token TP4 prefill use the same bounded integer scans.
+Batches exceeding the per-shard route bound keep the existing dispatcher.
 """
 
 import torch
 import triton
 import triton.language as tl
+
+from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+
+ensure_pik()
+from pik.fastlaunch import launch  # noqa: E402
 
 
 @triton.jit
@@ -53,7 +59,7 @@ def can_pack(x, indices, probs) -> bool:
     return (x.is_cuda and not torch.is_grad_enabled() and x.dtype in (torch.bfloat16, torch.float16)
             and indices.dtype in (torch.int32, torch.int64) and probs.dtype == torch.float32
             and x.is_contiguous() and indices.is_contiguous() and probs.is_contiguous()
-            and 0 < routes <= 8192 and 0 < indices.shape[1] <= 32 and x.numel() < 2**31)
+            and 0 < routes <= 16384 and 0 < indices.shape[1] <= 32 and x.numel() < 2**31)
 
 
 def pack_routes(x, indices, probs, *, ep: int, local_experts: int, capacity: int, padding_expert: int):
@@ -65,9 +71,9 @@ def pack_routes(x, indices, probs, *, ep: int, local_experts: int, capacity: int
     counts = torch.empty(ep, dtype=torch.int32, device=x.device)
     rows = torch.empty((ep * capacity, hidden), dtype=x.dtype, device=x.device)
     metadata = torch.empty((ep * capacity, 2), dtype=torch.int32, device=x.device)
-    _route_slots[(ep,)](indices, inverse, slots, tokens, counts, routes, k, local_experts, capacity,
-                         triton.next_power_of_2(routes), num_warps=4)
-    _pack_routes[(triton.cdiv(ep * capacity, 32), triton.cdiv(hidden, 128))](
+    launch(_route_slots, (ep,), indices, inverse, slots, tokens, counts, routes, k, local_experts, capacity,
+                         triton.next_power_of_2(routes), num_warps=16 if routes > 8192 else 4)
+    launch(_pack_routes, (triton.cdiv(ep * capacity, 32), triton.cdiv(hidden, 128)),
         x.view(torch.int16), indices, probs.view(torch.int32), inverse, rows.view(torch.int16), metadata,
         ascending, ep * capacity, hidden, k, local_experts, padding_expert, 32, 128, triton.next_power_of_2(k),
         num_warps=4)
@@ -90,7 +96,7 @@ def restore_terms(back, slots, ascending, top_k: int):
     """Copy returned FP32 terms directly into their unchanged ascending-expert fold slots."""
     rows, hidden = slots.numel(), back.shape[1]
     out = torch.empty((rows, hidden), dtype=back.dtype, device=back.device)
-    _restore_terms[(triton.cdiv(rows, 32), triton.cdiv(hidden, 128))](
+    launch(_restore_terms, (triton.cdiv(rows, 32), triton.cdiv(hidden, 128)),
         back.view(torch.int32), slots, ascending, out.view(torch.int32), rows, hidden, top_k, 32, 128,
         num_warps=4)
     return out
@@ -166,7 +172,7 @@ def can_reuse_tp_inputs(x, indices, probs, world: int, capacity: int) -> bool:
     return (x.is_cuda and not torch.is_grad_enabled() and x.dtype in (torch.bfloat16, torch.float16)
             and indices.dtype in (torch.int32, torch.int64) and probs.dtype == torch.float32
             and x.shape[0] >= world and 0 < indices.shape[1] <= 32
-            and (x.shape[0] + world - 1) // world * indices.shape[1] <= 8192
+            and (x.shape[0] + world - 1) // world * indices.shape[1] <= 16384
             and world * capacity * max(x.shape[1], 2) < 2**31)
 
 
@@ -183,13 +189,14 @@ def reuse_tp_inputs(x, indices, probs, *, world: int, rank: int, local_experts: 
     slots = torch.empty(r, dtype=torch.int64, device=x.device)
     tokens, ascending = torch.empty_like(slots), torch.empty_like(slots)
     counts = torch.empty(world, dtype=torch.int32, device=x.device)
-    _expert_input_map[(world,)](indices, inverse, t, k, world, rank, local_experts, capacity,
-                                *indices.stride(), triton.next_power_of_2((t + world - 1) // world * k), num_warps=4)
-    _expert_payload[(triton.cdiv(p, 32), triton.cdiv(h, 128))](
+    launch(_expert_input_map, (world,), indices, inverse, t, k, world, rank, local_experts, capacity,
+                                *indices.stride(), triton.next_power_of_2((t + world - 1) // world * k),
+                                num_warps=16 if (t + world - 1) // world * k > 8192 else 4)
+    launch(_expert_payload, (triton.cdiv(p, 32), triton.cdiv(h, 128)),
         x.view(torch.int16), indices, probs.view(torch.int32), inverse, rows.view(torch.int16), metadata,
         p, h, k, local_experts, padding_expert, *x.stride(), *indices.stride(), *probs.stride(), 32, 128, num_warps=4)
-    _return_slots[(world,)](indices, slots, tokens, counts, start, r, k, local_experts, capacity,
-                            *indices.stride(), triton.next_power_of_2(r), num_warps=4)
-    _return_ordinals[(triton.cdiv(r, 32),)](indices, ascending, start, r, k, *indices.stride(),
+    launch(_return_slots, (world,), indices, slots, tokens, counts, start, r, k, local_experts, capacity,
+                            *indices.stride(), triton.next_power_of_2(r), num_warps=16 if r > 8192 else 4)
+    launch(_return_ordinals, (triton.cdiv(r, 32),), indices, ascending, start, r, k, *indices.stride(),
                                           triton.next_power_of_2(k), num_warps=4)
     return rows, metadata, slots, tokens, ascending, counts

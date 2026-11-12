@@ -33,7 +33,7 @@ def check(got, want):
 
 
 @pytest.mark.parametrize("n,k,h,ep", [(1, 2, 128, 2), (100, 8, 2048, 4), (101, 8, 2048, 4),
-                                       (7, 3, 137, 4), (1024, 8, 128, 4)])
+                                       (7, 3, 137, 4), (1024, 8, 128, 4), (2048, 8, 32, 4)])
 @pytest.mark.parametrize("padding", [-1, 0])
 def test_pack_words_positions_and_graph_replay(n, k, h, ep, padding):
     from isoexec.ops.moe.engine_dispatch import pack_routes, restore_terms
@@ -66,7 +66,7 @@ def test_pack_words_positions_and_graph_replay(n, k, h, ep, padding):
             assert torch.equal(restored.view(torch.uint8), expected.view(torch.uint8))
 
 
-@pytest.mark.parametrize("t,k,world", [(7, 2, 4), (400, 8, 4), (405, 8, 4)])
+@pytest.mark.parametrize("t,k,world", [(7, 2, 4), (400, 8, 4), (405, 8, 4), (8192, 8, 4)])
 @pytest.mark.parametrize("strided", [False, True])
 def test_reused_inputs_are_the_all_to_all_receive_words(t, k, world, strided):
     from isoexec.ops.moe.engine_dispatch import reuse_tp_inputs
