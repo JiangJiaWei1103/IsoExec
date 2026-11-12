@@ -9,7 +9,7 @@ from isoexec.ops.gdn import RecurrentGDN
 from isoexec.runtimes.vllm.gdn_slot_map import wrap_cache_initialization
 
 
-def make_pool(monkeypatch):
+def make_pool(monkeypatch, **kwargs):
     monkeypatch.setenv("ISOEXEC_GDN_SLOT_MAP_SIZE", "4")
     owner = torch.nn.Module()
     owner.register_parameter("conv", torch.nn.Parameter(torch.zeros((6, 3), dtype=torch.bfloat16, device="cpu")))
@@ -17,8 +17,20 @@ def make_pool(monkeypatch):
     owner.register_parameter("dt", torch.nn.Parameter(torch.zeros((1,), dtype=torch.float32, device="cpu")))
     pool = RecurrentGDN(capacity=2, conv_weight=owner.conv, conv_bias=None, A_log=owner.a, dt_bias=owner.dt,
                         num_k_heads=1, head_k_dim=2, num_v_heads=1, head_v_dim=2, device="cpu",
-                        on_alloc=lambda name, tensor: owner.register_buffer(name, tensor, persistent=False))
+                        on_alloc=lambda name, tensor: owner.register_buffer(name, tensor, persistent=False), **kwargs)
     return owner, pool
+
+
+def test_resolved_slot_map_hint_avoids_the_default_reservation(monkeypatch):
+    owner, pool = make_pool(monkeypatch, slot_map_hint=2)
+    assert pool.slot2row.numel() == 3
+    assert owner.slot2row is pool.slot2row
+    row = pool._assign(1)
+    pool.flush_slot_map()
+    assert pool._rows(torch.tensor([1, 2, 999])).tolist() == [row, 0, 0]
+    # vLLM may still finalize a larger block-id space before capture.
+    assert pool.finalize_slot_map(17) == 3 * 8
+    assert pool.slot2row[1] == row
 
 
 def test_growth_preserves_device_mappings_host_outbox_and_registration(monkeypatch):

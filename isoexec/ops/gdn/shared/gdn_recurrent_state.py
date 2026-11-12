@@ -195,11 +195,13 @@ class RecurrentGDN:
             )
             self._publish("conv_state", torch.zeros(rows, D, W - 1, dtype=dtype, device=device))
 
-            # Engine slot id -> our row; unknown slots map to row 0. The host may
-            # grow this initial reservation once before capturing its address.
+            # Engine slot id -> our row; unknown slots map to row 0. SGLang supplies
+            # its resolved pool size; only vLLM needs the default block-id reserve.
+            # The host may grow this reservation before capturing its address.
             self._publish(
                 "slot2row",
-                torch.zeros(max(_slot_map_size(), int(slot_map_hint) + 1), dtype=torch.long, device=device),
+                torch.zeros(int(slot_map_hint) + 1 if slot_map_hint > 0 else _slot_map_size(),
+                            dtype=torch.long, device=device),
             )
             self._publish("last_used", torch.zeros(rows, dtype=torch.long, device=device))
             # A device clock: `last_used[rows] = <python int>` would stage the scalar through pageable
