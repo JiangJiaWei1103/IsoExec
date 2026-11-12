@@ -88,6 +88,8 @@ def ar(monkeypatch):
     The stubs are the point: a CPU box has neither symmetric memory nor a triton tree kernel, and
     what is under test is which one gets CALLED and what gets recorded about it.
     """
+    # Tests assign transport stubs directly; register restoration before any assignment.
+    monkeypatch.setattr(AR, "_tree_all_reduce_p2p", AR._tree_all_reduce_p2p)
     monkeypatch.setattr(AR, "dist", _FakeDist)
     monkeypatch.setattr(AR, "p2p_available", lambda group=None: True)
     monkeypatch.setattr(AR, "_tree_all_reduce_nccl", lambda partial, group, out, root_dtype: partial + 1)

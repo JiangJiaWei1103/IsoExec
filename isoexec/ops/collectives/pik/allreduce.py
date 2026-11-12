@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
@@ -29,6 +30,32 @@ _SYM_IN: dict = {}
 _SYM_OUT: dict = {}
 # Geometric growth bounds retained buffers while keeping captured pointers valid.
 _CAPTURED_POOLS: list = []
+_GROUP_METADATA = WeakKeyDictionary()
+
+
+def _group_metadata(group):
+    g = group if group is not None else getattr(getattr(dist, "group", None), "WORLD", None)
+    try:
+        found = _GROUP_METADATA.get(g)
+    except TypeError:
+        return None
+    if found is not None:
+        return found
+    if not isinstance(g, getattr(dist, "ProcessGroup", ())):
+        return None
+    found = (dist.get_world_size(g), dist.get_rank(g), tuple(dist.get_process_group_ranks(g)))
+    _GROUP_METADATA[g] = found
+    return found
+
+
+def _world(group=None):
+    info = _group_metadata(group)
+    return info[0] if info is not None else dist.get_world_size(group)
+
+
+def _rank(group=None):
+    info = _group_metadata(group)
+    return info[1] if info is not None else dist.get_rank(group)
 
 
 def _get_sym_pool(registry, key, n, device, group, dtype, pool_type):
@@ -159,13 +186,13 @@ class _PoolView:
         self._in.flip()
 
 
-def _sym_in_pool(n: int, device, group, dtype) -> _SymInPool:
-    key = (device, dist.get_world_size(group), dtype)
+def _sym_in_pool(n: int, device, group, dtype, *, world=None) -> _SymInPool:
+    key = (device, _world(group) if world is None else world, dtype)
     return _get_sym_pool(_SYM_IN, key, n, device, group, dtype, _SymInPool)
 
 
-def _sym_out_pool(n: int, device, group, out_dtype) -> _SymOutPool:
-    key = (device, dist.get_world_size(group), out_dtype)
+def _sym_out_pool(n: int, device, group, out_dtype, *, world=None) -> _SymOutPool:
+    key = (device, _world(group) if world is None else world, out_dtype)
     return _get_sym_pool(_SYM_OUT, key, n, device, group, out_dtype, _SymOutPool)
 
 
@@ -173,9 +200,10 @@ def _sym_pool(n: int, device, group, dtype=torch.float32, out_dtype=None) -> _Po
     # Default the root dtype to the input dtype.
     if out_dtype is None:
         out_dtype = dtype
-    inp = _sym_in_pool(n, device, group, dtype)
-    outp = _sym_out_pool(n, device, group, out_dtype)
-    key = (device, dist.get_world_size(group), dtype, out_dtype)
+    world = _world(group)
+    inp = _sym_in_pool(n, device, group, dtype, world=world)
+    outp = _sym_out_pool(n, device, group, out_dtype, world=world)
+    key = (device, world, dtype, out_dtype)
     view = _SYM.get(key)
     if view is None or view._in is not inp or view._out is not outp:
         view = _PoolView(inp, outp)
@@ -187,7 +215,7 @@ def p2p_available(group=None) -> bool:
     try:
         from torch.distributed import _symmetric_memory  # noqa: F401
 
-        return dist.is_initialized() and dist.get_world_size(group) > 1
+        return dist.is_initialized() and _world(group) > 1
     except Exception:  # noqa: BLE001
         return False
 
@@ -307,8 +335,8 @@ def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dt
     """One kernel: read every rank's partial over NVLink, apply the tree, and write back."""
     import triton
 
-    world = dist.get_world_size(group)
-    rank = dist.get_rank(group)
+    world = _world(group)
+    rank = _rank(group)
     n = partial.numel()
     shape = partial.shape
     dt_in = partial.dtype
@@ -395,15 +423,18 @@ def fused_counts() -> dict:
 
 
 def _group_key(group):
+    info = _group_metadata(group)
+    if info is not None:
+        return info[2]
     try:
         return tuple(dist.get_process_group_ranks(group))
-    except Exception:  # noqa: BLE001 -- default group, or an older torch
+    except Exception:  # noqa: BLE001
         return id(group)
 
 
 def _agree(local_ok: bool, group, device) -> bool:
     """Require every rank to agree before selecting a collective implementation."""
-    if not dist.is_initialized() or dist.get_world_size(group) < 2:
+    if not dist.is_initialized() or _world(group) < 2:
         return local_ok
     t = torch.tensor([1 if local_ok else 0], device=device, dtype=torch.int32)
     dist.all_reduce(t, op=dist.ReduceOp.MIN, group=group)
@@ -433,7 +464,7 @@ def _fused_group_on(group, device) -> bool:
     elif got:
         msg = (
             f"[ISOEXEC-PIK] FUSED single-launch tree all-reduce ENABLED and agreed by all "
-            f"{dist.get_world_size(group) if dist.is_initialized() else 1} ranks of group {key}. "
+            f"{_world(group) if dist.is_initialized() else 1} ranks of group {key}. "
             "Each shape still has to prove itself bitwise against the reference path before it "
             "is used. Read pik.allreduce.fused_counts()."
         )
@@ -444,8 +475,8 @@ def _fused_group_on(group, device) -> bool:
 
 def _capturing() -> bool:
     try:
-        return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-    except Exception:  # noqa: BLE001 -- older torch without the query
+        return torch.cuda.is_current_stream_capturing()
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -477,8 +508,8 @@ class _FlagPool:
         from torch.distributed import _symmetric_memory as symm_mem
 
         g = group if group is not None else dist.group.WORLD
-        world = dist.get_world_size(g)
-        rank = dist.get_rank(g)
+        world = _world(g)
+        rank = _rank(g)
         self.nb = nb
         self.world = world
         self.rank = rank
@@ -505,7 +536,7 @@ _FLAG_KEEP: list = []
 
 
 def _flag_pool(nb: int, device, group) -> _FlagPool:
-    key = (device, _group_key(group), dist.get_world_size(group) if dist.is_initialized() else 1)
+    key = (device, _group_key(group), _world(group) if dist.is_initialized() else 1)
     pool = _FLAGS.get(key)
     if pool is None or pool.nb < nb:
         if _capturing():
@@ -528,8 +559,8 @@ def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtyp
     """Fuse synchronization into the peer reduction kernel."""
     import triton
 
-    world = dist.get_world_size(group)
-    rank = dist.get_rank(group)
+    world = _world(group)
+    rank = _rank(group)
     n = partial.numel()
     shape = partial.shape
     dt_in = partial.dtype
@@ -611,7 +642,7 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
         # An in-kernel barrier cannot wait for a peer CTA that cannot become
         # resident. Bound decode grids conservatively; large prefills retain
         # the reference launch structure. All peers must take the same branch.
-        world = dist.get_world_size(group)
+        world = _world(group)
         n = partial.numel()
         push = _p2p_shot(n, partial.element_size(), world)
         count = n // world if push else n
@@ -665,7 +696,7 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
 
 def _tree_all_reduce_p2p(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None):
     """Symmetric-memory tree all-reduce: dispatch to the reference launch structure or the fused one."""
-    world = dist.get_world_size(group)
+    world = _world(group)
     if not _fused_group_on(group, partial.device):
         return _p2p_unfused(partial, group, out, root_dtype)
 
@@ -717,7 +748,7 @@ def tree_all_reduce_rounded(
 ) -> torch.Tensor:
     """Fuse the output cast only for shapes with proven bitwise equivalence."""
     want_narrow = partial.dtype == torch.float32 and out_dtype == torch.bfloat16
-    world = dist.get_world_size(group) if dist.is_initialized() else 1
+    world = _world(group) if dist.is_initialized() else 1
     if not (_ROOT_CAST_ON and want_narrow and world > 1):
         return tree_all_reduce(partial, group=group).to(out_dtype)
 
@@ -825,7 +856,7 @@ def _fire_transport_hooks(state: str, impl_fn) -> None:
     for fn in list(_TRANSPORT_HOOKS):
         try:
             fn(state, impl_fn)
-        except Exception as e:  # noqa: BLE001 -- a hook must never break the reduce
+        except Exception as e:  # noqa: BLE001
             logger.warning("[pik] transport hook %r failed: %r", fn, e)
 
 
@@ -881,7 +912,7 @@ def tree_all_reduce(
         f"root_dtype={root_dtype} with partial dtype {partial.dtype}: the root may be the "
         "partial's dtype, fp32 (widened bf16 leaf wire), or bf16 (narrowed root round)"
     )
-    world = dist.get_world_size(group) if dist.is_initialized() else 1
+    world = _world(group) if dist.is_initialized() else 1
     if world == 1:
         # No reduce: the root is the partial itself. The bf16 -> fp32 upcast is exact.
         return partial.to(root_dtype) if root_dtype is not None else partial
@@ -894,7 +925,7 @@ def tree_all_reduce(
             # Do not pre-allocate `out`: the two-shot P2P path can hand back its symmetric output buffer
             # directly, and forcing a destination reintroduces a copy-out.
             res = _tree_all_reduce_p2p(partial, group, out, root_dtype)
-        except Exception as e:  # noqa: BLE001 -- no NVLink / no symm-mem: fall back
+        except Exception as e:  # noqa: BLE001
             # Report it once, naming `e`: a silent fallback is what makes the transport unobservable.
             _note_p2p_fallback(e, partial, world)
         else:
@@ -907,7 +938,7 @@ def tree_all_reduce(
 
 def _tree_all_reduce_nccl(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype) -> torch.Tensor:
     """The NCCL transport: all_gather / all_to_all move bytes, ``_tree_reduce`` does the arithmetic."""
-    world = dist.get_world_size(group)
+    world = _world(group)
 
     # Evaluate the tree in FP32 and round only at the requested root.
     want_bf16_root = (root_dtype or partial.dtype) == torch.bfloat16
@@ -946,7 +977,7 @@ def _tree_reduce_scatter_p2p(partial: torch.Tensor, group) -> torch.Tensor:
     """Reduce this rank's slice with the scalar tree and an FP32 root; keep the final cast separate."""
     import triton
 
-    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    world, rank = _world(group), _rank(group)
     n = partial.numel()
     chunk = n // world
     pool = _sym_in_pool(n, partial.device, group, partial.dtype)
@@ -981,7 +1012,7 @@ def tree_reduce_scatter(
         f"root_dtype={root_dtype} with partial dtype {partial.dtype}: the only decoupled "
         "combination is bf16 partial (leaf wire) + fp32 root"
     )
-    world = dist.get_world_size(group) if dist.is_initialized() else 1
+    world = _world(group) if dist.is_initialized() else 1
     if world == 1:
         # No reduce and no scatter: the whole tensor is this rank's slice. The bf16 -> fp32 upcast is exact.
         return partial.to(root_dtype) if root_dtype is not None else partial
