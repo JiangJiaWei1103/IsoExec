@@ -22,6 +22,7 @@ if not torch.cuda.is_available():  # promoted nightly battery: needs one CUDA de
     raise SystemExit(0)
 
 os.environ["ISOEXEC_MM_TILES"] = "1"
+os.environ["ISOEXEC_MM_TILES_DECODE_BUCKET"] = "1"
 from vllm.model_executor.determinism import batch_invariant as bi
 
 from isoexec.ops.mm import mm_batch_invariant as V
@@ -58,6 +59,11 @@ cases = [
     (64, 2048, 256, torch.float32),
     (320, 2048, 777, torch.bfloat16),
 ]  # unlisted shape -> must fall through to stock
+# Exercise the production 27B decode entries, their trainer-bucket fallthrough,
+# and actual B176 rows. Keep this gate tied to the table rather than a test copy.
+decode_keys = [(5120, n, torch.bfloat16) for n in (4120, 3584, 8704)]
+mm_tiles._DECODE_TILE_TABLE = {key: mm_tiles._DECODE_TILE_TABLE[key] for key in decode_keys}
+cases += [(m, k, n, dt) for k, n, dt in decode_keys for m in (1, 176, 400, 2048)]
 refs = {}
 for M, K, N, dt in cases:
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -84,11 +90,22 @@ assert torch.equal(bi.matmul_persistent(_probe, _probe_w), V.matmul_persistent(_
 # count how many launches actually go through the tiled branch
 hits = {"tiled": 0, "fallthrough": 0}
 tiled = V.matmul_persistent
+actual_tiled = []
+run_tiled = mm_tiles._run_tiled
+
+
+def counted_launch(a, b, cfg, bias=None):
+    actual_tiled.append((a.shape[0], a.shape[1], b.shape[1]))
+    return run_tiled(a, b, cfg, bias)
+
+
+mm_tiles._run_tiled = counted_launch
 
 
 def counting(a, b, bias=None):
     key = (a.shape[1], b.shape[1], a.dtype)
-    hits["tiled" if key in mm_tiles._TILE_TABLE else "fallthrough"] += 1
+    takes_tile = key in mm_tiles._TILE_TABLE or (a.shape[0] < mm_tiles._DECODE_M_MAX and key in decode_keys)
+    hits["tiled" if takes_tile else "fallthrough"] += 1
     return tiled(a, b, bias=bias) if bias is not None else tiled(a, b)
 
 
@@ -101,8 +118,9 @@ for (M, K, N, dt), (a, b, ref) in refs.items():
     bad += d
     print(f"  [{M},{K}]@[{K},{N}] {str(dt).split('.')[-1]:<9} bitdiff={d}")
 print(f"\n  dispatch: {hits['tiled']} launches took the TILED path, {hits['fallthrough']} fell through to stock")
-assert hits["tiled"] == 5, f"expected 5 tiled launches, got {hits['tiled']} -- the override is not reaching the kernel"
-assert hits["fallthrough"] == 1, "the unlisted shape did not fall through to stock"
+assert hits["tiled"] == 14, f"expected 14 tiled launches, got {hits['tiled']} -- the override is not reaching the kernel"
+assert hits["fallthrough"] == 4, "the unlisted shape / trainer bucket did not fall through to stock"
+assert len(actual_tiled) == 14, f"only {len(actual_tiled)} actual tiled launches: an entry was rejected or bypassed"
 assert bad == 0, f"{bad} bits differ -- re-tiling changed the result"
 
 # NEGATIVE CONTROL: with the flag off, install must decline

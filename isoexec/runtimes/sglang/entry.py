@@ -49,12 +49,17 @@ class SglangModel(model.SglangModel):
         raw = settings.get("raw_model_config")
         if not isinstance(raw, Mapping):
             raise ModelSourceError("SglangModel requires isoexec.raw_model_config")
-        # Targeted installs, as on the vLLM engine; the trainer-wide installer's GEMM self-checks would
-        # move memory during SGLang's startup profiling.
+        # Targeted installs, as on the vLLM engine. Output-tiling certification
+        # runs before model weights and cache pools are allocated.
         # As in the vLLM plugin, return stack reservations made by losing Triton autotune candidates.
         install_autotune_guard()
         pin_fp32_ieee()
         install_arch_impls()
+        # Install the bitwise-certified output tiles before capture/binding.
+        # Both flags and per-entry rejection retain the stock GEMM fallback.
+        from isoexec.ops.mm.mm_tiles import install_mm_tiles
+
+        install_mm_tiles()
         author = source.build_meta(raw).eval()
         if any(isinstance(module, MoE) for module in author.modules()):
             from isoexec.ops.moe import moe_batch_invariant

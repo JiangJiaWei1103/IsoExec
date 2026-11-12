@@ -87,6 +87,18 @@ _UNSWEPT: set[tuple[int, int, torch.dtype]] = {
     (2048, 1152, torch.bfloat16),
 }
 _DECODE_TILE_TABLE: dict[tuple[int, int, torch.dtype], dict] = {
+    # Qwen3.8-27B TP4: packed GDN, gated attention and gate/up projections.
+    # Smaller output-M tiles avoid filling a 128-row tile for a short decode
+    # tail. K steps and split-K policy remain the vendored kernel's.
+    (5120, 4120, torch.bfloat16): dict(
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+    ),
+    (5120, 3584, torch.bfloat16): dict(
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+    ),
+    (5120, 8704, torch.bfloat16): dict(
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+    ),
     # The two live column-parallel widths, and a FALLBACK rather than the primary plan: mm_cublaslt
     # installs over this module and takes these shapes outright when it proves bit-equal to Triton.
     # Their tiles are transferred from the two adjacent widths below, not swept at 1544/1152; both
