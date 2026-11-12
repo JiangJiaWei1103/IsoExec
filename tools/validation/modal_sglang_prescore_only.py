@@ -269,9 +269,8 @@ def run(run_id: str, sources: dict) -> dict:
            "copied_from_sha256": COPIED_FROM_SHA256}
     save = B._recorder(out_dir, out)
     try:
-        # First-use graph capture previously took 475 seconds. Keep the
-        # existing runner's ten-minute silence allowance during startup.
-        B.JOB_TIMEOUT, B.STALL_SECONDS = 900, 600
+        # Retain the original watchdog. Cold compilation and startup are part
+        # of this subprocess, so a shorter total limit can kill prescore itself.
         original = B.ISOEXEC / "tools/validation/modal_slime_gate.py"
         if hashlib.sha256(original.read_bytes()).hexdigest() != COPIED_FROM_SHA256:
             raise RuntimeError("bootstrap source differs from the file copied for this runner")
