@@ -102,10 +102,31 @@ def test_launch_memo_separates_cuda_devices(monkeypatch):
         for device in (0, 1):
             with torch.cuda.device(device):
                 x = torch.randn(73, 128, device="cuda", dtype=torch.bfloat16)
-                w = torch.randn(137, 128, device="cuda", dtype=x.dtype)
+                w = torch.randn(149, 128, device="cuda", dtype=x.dtype)
                 cfg = T._STOCK_CFG[x.dtype]
                 T._run_tiled(x, w.t(), cfg)
                 got = T._run_tiled(x, w.t(), cfg)
                 expected = V.matmul_persistent(x, w.t())
                 assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
     assert F.fastlaunch_counts()["admitted"] >= before + 2
+
+
+def test_unseen_m_reuses_triton_specialization_and_rebinds_grid(monkeypatch):
+    from triton.runtime.jit import JITFunction
+    monkeypatch.setattr(F,'_ENABLED',True)
+    cfg=T._STOCK_CFG[torch.bfloat16]
+    w=torch.randn(157,128,device='cuda',dtype=torch.bfloat16)
+    with torch.no_grad():
+        for m in (1,512,513):
+            x=torch.randn(m,128,device='cuda',dtype=w.dtype)
+            T._run_tiled(x,w.t(),cfg)
+        before=F.fastlaunch_counts()['admitted']
+        def no_compile(*args,**kwargs):
+            raise AssertionError('new M within a warmed specialization caused compilation')
+        monkeypatch.setattr(JITFunction,'_do_compile',no_compile)
+        for m in (2,7,16,31,32,64,127,128,176,257,400,511,528,529,600,1023):
+            x=torch.randn(m,128,device='cuda',dtype=w.dtype)
+            got=T._run_tiled(x,w.t(),cfg)
+            ref=V.matmul_persistent(x,w.t())
+            assert torch.equal(got.view(torch.uint8),ref.view(torch.uint8))
+        assert F.fastlaunch_counts()['admitted']==before

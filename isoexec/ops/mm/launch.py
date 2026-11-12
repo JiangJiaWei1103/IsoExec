@@ -29,6 +29,7 @@ def run(a, b, cfg, bias=None):
                 * ((n + cfg["BLOCK_SIZE_N"] - 1) // cfg["BLOCK_SIZE_N"])),)
     launch(V.matmul_kernel_persistent, grid, a, b, c, bias, m, n, k,
            a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
+           _specialized_indices=(4,),
            NUM_SMS=sms, A_LARGE=a.numel() > 2**31, B_LARGE=b.numel() > 2**31,
            C_LARGE=c.numel() > 2**31, HAS_BIAS=bias is not None, **cfg)
     return c
