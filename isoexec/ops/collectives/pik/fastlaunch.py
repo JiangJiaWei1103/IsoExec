@@ -6,7 +6,7 @@ and BLOCK -- so for a given shape class those steps always produce the same answ
 The fast path then calls Triton's own ``CompiledKernel.__getitem__`` with the same kernel object, grid tuple,
 and argument values the slow path would have used, so there is no arithmetic here and no bit can move. The pin
 key is a strict superset of everything Triton's specialization consults: kernel identity, each tensor arg's
-type/dtype/16-byte pointer alignment, every non-tensor arg verbatim, and the sorted launch kwargs. The CUDA
+type/device/dtype/16-byte pointer alignment, every non-tensor arg verbatim, explicit grid, and sorted launch kwargs. The CUDA
 stream lookup and the launch hooks are deliberately not skipped; only ``used_global_vals`` re-validation is,
 which can fail to raise but cannot change a value. Any exception permanently rejects that shape class and
 falls back to the untouched call.
@@ -31,7 +31,7 @@ def _enabled() -> bool:
 class _Pin:
     """One pinned launch: the resolved kernel runner plus the argument vector template."""
 
-    __slots__ = ("runner", "argv", "slots", "kern")
+    __slots__ = ("argv", "kern", "runner", "slots")
 
     def __init__(self, runner, argv, slots, kern):
         self.runner = runner  # CompiledKernel.__getitem__(grid) closure -- Triton's own tail
@@ -61,17 +61,17 @@ def fastlaunch_counts() -> dict:
     return out
 
 
-def _key(kern, args, kwargs):
+def _key(kern, args, kwargs, grid=None):
     """(kernel identity, per-tensor specialization inputs, every scalar verbatim, launch kwargs).
 
-    Tensors contribute ``(type, dtype, data_ptr() & 15)``, which is everything about a tensor that reaches the
+    Tensors contribute ``(type, device, dtype, data_ptr() & 15)``, which includes the CUDA context as well as
     compiler; shapes and strides arrive as separate scalars and are keyed by value, strictly finer than the
     ``== 1`` / ``% 16 == 0`` predicates Triton derives from them.
     """
-    parts = [id(kern)]
+    parts = [id(kern), None if grid is None or callable(grid) else tuple(grid)]
     for a in args:
         if isinstance(a, torch.Tensor):
-            parts.append((type(a), a.dtype, a.data_ptr() & 15))
+            parts.append((type(a), a.device, a.dtype, a.data_ptr() & 15))
         else:
             parts.append(a)
     if kwargs:
@@ -159,12 +159,15 @@ def _pin_from(jit, kern, grid, args, key, cap):
     for i, v in enumerate(argv):
         if not isinstance(v, torch.Tensor):
             continue
+        match = None
         for j, a in enumerate(args):
             if a is v:
-                slots.append((i, j))
-                break
-        else:
+                if match is not None:
+                    raise RuntimeError("the same tensor occupies multiple positional arguments; refusing ambiguous rebinding")
+                match = j
+        if match is None:
             raise RuntimeError(f"bound tensor at argv[{i}] is not one of the positional arguments")
+        slots.append((i, match))
 
     runner = ck[g]  # Triton's own launch closure: stream, launch_metadata, hooks, kernel.run
 
@@ -199,25 +202,32 @@ def _reject(key, reason: str) -> None:
     )
 
 
+def _capturing():
+    try:
+        return torch.cuda.is_current_stream_capturing()
+    except Exception:
+        return False
+
+
 def launch(kern, grid, *args, **kwargs):
     """``kern[grid](*args, **kwargs)``, through a memoized launcher when this shape class is pinned."""
     if not _enabled():
         return kern[grid](*args, **kwargs)
 
-    key = _key(kern, args, kwargs)
+    key = _key(kern, args, kwargs, grid)
     pin = _PINS.get(key)
 
     if pin is None:
         # First sight of this shape class: the launch is issued on Triton's untouched path, and only the
         # pinning afterwards is ours.
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        if _capturing():
             # Do not touch Triton's caches mid-capture; the next eager call at this shape will pin.
             _COUNTS["capture_skip"] += 1
             return kern[grid](*args, **kwargs)
         jit, cap = _run_and_capture(kern, grid, args, kwargs)  # a real error here IS fatal
         try:
             _pin_from(jit, kern, grid, args, key, cap)
-        except Exception as exc:  # noqa: BLE001 -- a pin that cannot be built is never fatal
+        except Exception as exc:
             _reject(key, f"{type(exc).__name__}: {exc}")
         return None
 
@@ -231,7 +241,7 @@ def launch(kern, grid, *args, **kwargs):
 
     try:
         pin.runner(*argv)
-    except Exception as exc:  # noqa: BLE001 -- demote and let Triton do it
+    except Exception as exc:
         _reject(key, f"demoted after a fast-path error: {type(exc).__name__}: {exc}")
         _COUNTS["fallback"] += 1
         return kern[grid](*args, **kwargs)

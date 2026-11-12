@@ -24,6 +24,7 @@ import torch
 
 from . import mm_batch_invariant as V
 from . import mm_runtime_seam as seam
+from .launch import run as _run_tiled
 
 _TILE_LOG_ONCE = False
 
@@ -161,40 +162,6 @@ def _validate_table() -> None:
                 f"is {_PROD_BLOCK_K[dtype]}.  BLOCK_SIZE_K changes the K-REDUCTION ORDER and is not a "
                 f"tuning knob -- only BLOCK_SIZE_M/N/num_warps/num_stages may differ from stock."
             )
-
-
-def _run_tiled(a, b, cfg, bias=None):
-    """Launch ``matmul_kernel_persistent`` with caller-supplied tile constants (the wrapper's body,
-    factored out so the install-time self-check runs the EXACT code the hot path will run)."""
-    import triton
-
-    M, K = a.shape
-    _, N = b.shape
-    c = torch.empty((M, N), device=a.device, dtype=a.dtype)
-    num_sms = V.num_compute_units(a.device.index)
-    grid = (min(num_sms, triton.cdiv(M, cfg["BLOCK_SIZE_M"]) * triton.cdiv(N, cfg["BLOCK_SIZE_N"])),)
-    V.matmul_kernel_persistent[grid](
-        a,
-        b,
-        c,
-        bias,
-        M,
-        N,
-        K,
-        a.stride(0),
-        a.stride(1),
-        b.stride(0),
-        b.stride(1),
-        c.stride(0),
-        c.stride(1),
-        NUM_SMS=num_sms,
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
-        HAS_BIAS=bias is not None,
-        **cfg,
-    )
-    return c
 
 
 def _bitcmp(x: torch.Tensor, y: torch.Tensor) -> int:
@@ -335,7 +302,11 @@ def install_mm_tiles() -> bool:
         if cfg is None:
             cfg = live_tiles.get(key)
         if cfg is None:
-            return stock(a, b, bias=bias)  # every unlisted shape keeps the untiled kernel exactly
+            # Same stock kernel/configuration, without rebuilding the callable
+            # grid and Triton launch binding at every small prefill layer.
+            if a.is_cuda and a.dtype in (torch.bfloat16, torch.float32):
+                return _run_tiled(a, b, _STOCK_CFG[a.dtype], bias)
+            return stock(a, b, bias=bias)
         return _run_tiled(a, b, cfg, bias)
 
     matmul_persistent_tiled._isoexec_tiled = True

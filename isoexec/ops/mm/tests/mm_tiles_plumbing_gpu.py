@@ -96,7 +96,8 @@ run_tiled = mm_tiles._run_tiled
 
 
 def counted_launch(a, b, cfg, bias=None):
-    actual_tiled.append((a.shape[0], a.shape[1], b.shape[1]))
+    if cfg != mm_tiles._STOCK_CFG.get(a.dtype):
+        actual_tiled.append((a.shape[0], a.shape[1], b.shape[1]))
     return run_tiled(a, b, cfg, bias)
 
 

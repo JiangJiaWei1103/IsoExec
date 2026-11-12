@@ -187,6 +187,33 @@ def test_callable_grid_is_resolved_once_and_replayed(fl):
     assert fl.fastlaunch_counts()["served"] == 1
 
 
+def test_explicit_grid_change_admits_separately(fl):
+    compiled = FakeCompiled()
+    jit = FakeJIT(["p", "n"], compiled)
+    fl._underlying_jit = lambda kern: jit
+    _install_resolver(fl, jit, compiled, lambda a, kw: list(a))
+    p = torch.zeros(8)
+    for grid in ((1,), (4,), (1,), (4,)):
+        fl.launch(jit, grid, p, 8)
+    assert [g for g, _ in compiled.launches] == [(1,), (4,), (1,), (4,)]
+    assert jit.calls == 2
+    assert fl.fastlaunch_counts()["admitted"] == 2
+    assert fl.fastlaunch_counts()["served"] == 2
+
+
+def test_repeated_tensor_argument_cannot_pin_an_ambiguous_slot(fl):
+    compiled = FakeCompiled()
+    jit = FakeJIT(["p", "o", "n"], compiled)
+    fl._underlying_jit = lambda kern: jit
+    _install_resolver(fl, jit, compiled, lambda a, kw: list(a))
+    a, b = torch.zeros(8), torch.zeros(8)
+    fl.launch(jit, (1,), a, a, 8)
+    assert fl.fastlaunch_counts()["rejected"] == 1
+    fl.launch(jit, (1,), a, b, 8)
+    assert jit.calls == 2 and fl.fastlaunch_counts()["served"] == 0
+    assert compiled.launches[-1][1][1] is b
+
+
 # 5. fail-closed, both halves
 def test_unpinnable_class_is_a_permanent_loud_rejection(fl, capsys):
     compiled = FakeCompiled()
