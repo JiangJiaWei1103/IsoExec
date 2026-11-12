@@ -380,7 +380,8 @@ def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dt
         # trailing barrier unnecessary.
         dst = out.view(-1) if out is not None else torch.empty(n, device=partial.device, dtype=dt_out)
         k = p2p_allreduce_kernel(world, push=False, in_bf16=in_bf16, out_bf16=out_bf16, vec=_vec)
-        k[(triton.cdiv(n, 1024),)](*peers_in, dst, 0, n, BLOCK=1024, num_warps=4)
+        fastlaunch(k, (triton.cdiv(n, 1024),), *peers_in, dst, 0, n,
+                   _specialized_indices=(world + 1, world + 2), BLOCK=1024, num_warps=4)
         pool.flip()
         return dst.view(*shape)
 
@@ -390,7 +391,8 @@ def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dt
     chunk = n // world
     peers_out = [pool.h_out.get_buffer(r, (n,), dt_out) for r in range(world)]
     k = p2p_allreduce_kernel(world, push=True, in_bf16=in_bf16, out_bf16=out_bf16, vec=_vec)
-    k[(triton.cdiv(chunk, 1024),)](*peers_in, *peers_out, rank * chunk, chunk, BLOCK=1024, num_warps=4)
+    fastlaunch(k, (triton.cdiv(chunk, 1024),), *peers_in, *peers_out, rank * chunk, chunk,
+               _specialized_indices=(2 * world, 2 * world + 1), BLOCK=1024, num_warps=4)
     pool.h_out.barrier()  # every slice has landed on every rank
     pool.flip()
     if out is not None:

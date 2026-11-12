@@ -123,6 +123,7 @@ def _vec_worker(rank, world, port):
     import pik.ar_branch as branch
     import pik.fastlaunch as launcher
     group=dist.group.WORLD
+    served_before=launcher.fastlaunch_counts()['served']
     for push in (False,True):
         branch._FORCE[0]=int(push)
         for wire,root in ((torch.float32,None),(torch.float32,torch.bfloat16),
@@ -155,6 +156,7 @@ def _vec_worker(rank, world, port):
                 _same(captured,expected)
                 del graph,out,captured,expected,reference,got
     branch._FORCE[0]=None
+    assert launcher.fastlaunch_counts()['served']>served_before
     ar._SYM.clear(); ar._SYM_IN.clear(); ar._SYM_OUT.clear(); ar._CAPTURED_POOLS.clear()
     dist.destroy_process_group()
 
