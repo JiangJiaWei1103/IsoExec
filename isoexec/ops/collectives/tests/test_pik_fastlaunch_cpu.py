@@ -341,3 +341,73 @@ def test_flags_registered_default_off_and_forwarded():
         assert cat[name].default == "0", f"{name} must default OFF"
         assert name in actor_forwarding_tuple(TRAIN)
         assert name in actor_forwarding_tuple(ENGINE)
+
+
+def test_runtime_i32_scalars_and_grid_are_rebound(fl):
+    from types import SimpleNamespace
+
+    compiled = FakeCompiled()
+    jit = FakeJIT(['p', 'o', 'n', 'BLOCK'], compiled)
+    jit.arg_names = jit.argnames
+    jit.params = [SimpleNamespace(num=i, do_not_specialize=i == 2, is_constexpr=i == 3,
+                                  annotation_type='i32' if i == 2 else '') for i in range(4)]
+    fl._underlying_jit = lambda k: jit
+    seen = _install_resolver(fl, jit, compiled, lambda a, kw: [*a, kw['BLOCK']])
+    for n in (67, 80, 95, 1):
+        fl.launch_runtime(jit, (n,), torch.zeros(8), torch.zeros(8), n, BLOCK=128)
+    assert jit.calls == seen['n'] == 1
+    assert fl.fastlaunch_counts()['served'] == 3
+    assert [argv[2] for _, argv in compiled.launches] == [67, 80, 95, 1]
+    assert [g[0] for g, _ in compiled.launches] == [67, 80, 95, 1]
+    fl.launch_runtime(jit, (3,), torch.zeros(8), torch.zeros(8), 3, BLOCK=256)
+    assert jit.calls == 2, 'constexpr changes must still admit separately'
+
+
+def test_runtime_i32_out_of_range_or_bool_keeps_original_path(fl):
+    from types import SimpleNamespace
+
+    compiled = FakeCompiled()
+    jit = FakeJIT(['p', 'n'], compiled)
+    jit.params = [SimpleNamespace(num=1, do_not_specialize=True, is_constexpr=False, annotation_type='i32')]
+    for n in (2**31, -(2**31)-1, True):
+        fl.launch_runtime(jit, (1,), torch.zeros(8), n)
+    assert jit.calls == 3
+    assert fl.fastlaunch_counts()['admitted'] == 0
+
+
+def test_default_i32_specialization_rebinds_values_without_losing_triton_predicates(fl):
+    pytest.importorskip('triton')
+    from types import SimpleNamespace
+
+    compiled = FakeCompiled()
+    jit = FakeJIT(['p', 'n'], compiled)
+    jit.arg_names = jit.argnames
+    jit.params = [SimpleNamespace(num=i, do_not_specialize=False, do_not_specialize_on_alignment=False,
+                                  is_constexpr=False, annotation_type='') for i in range(2)]
+    fl._underlying_jit = lambda k: jit
+    _install_resolver(fl, jit, compiled, lambda a, kw: list(a))
+    p = torch.zeros(8)
+    for n in (512, 528, 513, 529, 1, 1):
+        fl.launch(jit, (n,), p, n, _specialized_indices=(1,))
+    assert jit.calls == 3
+    assert [argv[1] for _, argv in compiled.launches] == [512, 528, 513, 529, 1, 1]
+    assert fl.fastlaunch_counts()['served'] == 3
+
+
+def test_default_i32_zero_base_rebinds_and_zero_grid_keeps_original(fl):
+    pytest.importorskip('triton')
+    from types import SimpleNamespace
+    compiled=FakeCompiled()
+    jit=FakeJIT(['p','base','n'],compiled)
+    jit.arg_names=jit.argnames
+    jit.params=[SimpleNamespace(num=i,do_not_specialize=False,do_not_specialize_on_alignment=False,
+                               is_constexpr=False,annotation_type='') for i in range(3)]
+    fl._underlying_jit=lambda k:jit
+    _install_resolver(fl,jit,compiled,lambda a,kw:list(a))
+    for base,n in ((0,32),(16,48)):
+        fl.launch(jit,(n,),torch.zeros(8),base,n,_specialized_indices=(1,2))
+    assert jit.calls==1
+    assert compiled.launches[-1][1][1:]==[16,48]
+    admitted=fl.fastlaunch_counts()['admitted']
+    fl.launch(jit,(0,),torch.zeros(8),0,0,_specialized_indices=(1,2))
+    assert jit.calls==2 and fl.fastlaunch_counts()['admitted']==admitted

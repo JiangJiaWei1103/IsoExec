@@ -12,12 +12,12 @@ import triton.language as tl
 from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
 ensure_pik()
-from pik.fastlaunch import launch  # noqa: E402
+from pik.fastlaunch import launch_runtime as launch  # noqa: E402
 
 
-@triton.jit
-def _route_slots(IDS, MAP, SLOTS, TOKENS, COUNTS, R: tl.constexpr, K: tl.constexpr,
-                 LOCAL: tl.constexpr, CAPACITY: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=['R', 'CAPACITY'])
+def _route_slots(IDS, MAP, SLOTS, TOKENS, COUNTS, R: tl.int32, K: tl.constexpr,
+                 LOCAL: tl.constexpr, CAPACITY: tl.int32, BLOCK: tl.constexpr):
     peer = tl.program_id(0)
     r = tl.arange(0, BLOCK)
     expert = tl.load(IDS + r, r < R, other=0)
@@ -30,8 +30,8 @@ def _route_slots(IDS, MAP, SLOTS, TOKENS, COUNTS, R: tl.constexpr, K: tl.constex
     tl.store(COUNTS + peer, tl.sum(owned.to(tl.int32), 0))
 
 
-@triton.jit
-def _pack_routes(X, IDS, PROBS, MAP, ROWS, META, ASC, P: tl.constexpr, H: tl.constexpr,
+@triton.jit(do_not_specialize=['P'])
+def _pack_routes(X, IDS, PROBS, MAP, ROWS, META, ASC, P: tl.int32, H: tl.constexpr,
                  K: tl.constexpr, LOCAL: tl.constexpr, PAD: tl.constexpr,
                  BR: tl.constexpr, BH: tl.constexpr, BK: tl.constexpr):
     rows = tl.program_id(0) * BR + tl.arange(0, BR)
@@ -80,8 +80,8 @@ def pack_routes(x, indices, probs, *, ep: int, local_experts: int, capacity: int
     return slots, tokens, ascending, rows, metadata, counts
 
 
-@triton.jit
-def _restore_terms(BACK, SLOTS, ASC, OUT, R: tl.constexpr, H: tl.constexpr, K: tl.constexpr,
+@triton.jit(do_not_specialize=['R'])
+def _restore_terms(BACK, SLOTS, ASC, OUT, R: tl.int32, H: tl.constexpr, K: tl.constexpr,
                    BR: tl.constexpr, BH: tl.constexpr):
     r = tl.program_id(0) * BR + tl.arange(0, BR)
     h = tl.program_id(1) * BH + tl.arange(0, BH)
@@ -102,9 +102,9 @@ def restore_terms(back, slots, ascending, top_k: int):
     return out
 
 
-@triton.jit
-def _expert_input_map(IDS, MAP, T: tl.constexpr, K: tl.constexpr, WORLD: tl.constexpr,
-                      RANK: tl.constexpr, LOCAL: tl.constexpr, CAP: tl.constexpr,
+@triton.jit(do_not_specialize=['T', 'RANK', 'CAP'])
+def _expert_input_map(IDS, MAP, T: tl.int32, K: tl.constexpr, WORLD: tl.constexpr,
+                      RANK: tl.int32, LOCAL: tl.constexpr, CAP: tl.int32,
                       SI0: tl.constexpr, SI1: tl.constexpr, BLOCK: tl.constexpr):
     source = tl.program_id(0)
     start, end = T * source // WORLD, T * (source + 1) // WORLD
@@ -116,8 +116,8 @@ def _expert_input_map(IDS, MAP, T: tl.constexpr, K: tl.constexpr, WORLD: tl.cons
     tl.store(MAP + source * CAP + within, start * K + r, owned)
 
 
-@triton.jit
-def _expert_payload(X, IDS, PROBS, MAP, ROWS, META, P: tl.constexpr, H: tl.constexpr,
+@triton.jit(do_not_specialize=['P'])
+def _expert_payload(X, IDS, PROBS, MAP, ROWS, META, P: tl.int32, H: tl.constexpr,
                     K: tl.constexpr, LOCAL: tl.constexpr, PAD: tl.constexpr,
                     SX0: tl.constexpr, SX1: tl.constexpr, SI0: tl.constexpr, SI1: tl.constexpr,
                     SP0: tl.constexpr, SP1: tl.constexpr, BR: tl.constexpr, BH: tl.constexpr):
@@ -136,9 +136,9 @@ def _expert_payload(X, IDS, PROBS, MAP, ROWS, META, P: tl.constexpr, H: tl.const
         tl.store(META + row * 2 + 1, probability, row < P)
 
 
-@triton.jit
-def _return_slots(IDS, SLOTS, TOKENS, COUNTS, START: tl.constexpr, R: tl.constexpr,
-                  K: tl.constexpr, LOCAL: tl.constexpr, CAP: tl.constexpr,
+@triton.jit(do_not_specialize=['START', 'R', 'CAP'])
+def _return_slots(IDS, SLOTS, TOKENS, COUNTS, START: tl.int32, R: tl.int32,
+                  K: tl.constexpr, LOCAL: tl.constexpr, CAP: tl.int32,
                   SI0: tl.constexpr, SI1: tl.constexpr, BLOCK: tl.constexpr):
     peer = tl.program_id(0)
     r = tl.arange(0, BLOCK)
@@ -150,8 +150,8 @@ def _return_slots(IDS, SLOTS, TOKENS, COUNTS, START: tl.constexpr, R: tl.constex
     tl.store(COUNTS + peer, tl.sum(owned.to(tl.int32), 0))
 
 
-@triton.jit
-def _return_ordinals(IDS, ASC, START: tl.constexpr, R: tl.constexpr, K: tl.constexpr,
+@triton.jit(do_not_specialize=['START', 'R'])
+def _return_ordinals(IDS, ASC, START: tl.int32, R: tl.int32, K: tl.constexpr,
                      SI0: tl.constexpr, SI1: tl.constexpr, BK: tl.constexpr):
     r = tl.program_id(0) * 32 + tl.arange(0, 32)
     token = (START + r // K).to(tl.int64)

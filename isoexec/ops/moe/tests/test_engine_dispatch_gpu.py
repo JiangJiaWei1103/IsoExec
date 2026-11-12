@@ -94,3 +94,61 @@ def test_reused_inputs_are_the_all_to_all_receive_words(t, k, world, strided):
                 rows = torch.cat([s[3][rank * capacity:(rank + 1) * capacity] for s in sent])
                 metadata = torch.cat([s[4][rank * capacity:(rank + 1) * capacity] for s in sent])
                 check(got, (rows, metadata, *sent[rank][:3], sent[rank][5]))
+
+
+def test_new_token_counts_reuse_jit_kernels_and_live_scalars(monkeypatch):
+    import json
+
+    from triton.runtime.jit import JITFunction
+
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+    ensure_pik()
+    from pik import fastlaunch as F
+
+    from isoexec.ops.moe.engine_dispatch import pack_routes, restore_terms, reuse_tp_inputs
+
+    world, local, h, k = 4, 16, 137, 8
+    generator = torch.Generator(device='cuda').manual_seed(611)
+    def inputs(t):
+        x = torch.randint(-32768, 32767, (t,h), device='cuda',dtype=torch.int16,generator=generator).view(torch.bfloat16)
+        ids = torch.rand(t,world*local,device='cuda',generator=generator).topk(k,dim=1).indices.int()
+        p = torch.randint(-(2**31),2**31-1,(t,k),device='cuda',dtype=torch.int32,generator=generator).view(torch.float32)
+        return x,ids,p
+
+    def pack(t):
+        x,ids,p=inputs(t)
+        capacity=(t+3)*k
+        got=pack_routes(x,ids,p,ep=world,local_experts=local,capacity=capacity,padding_expert=-1)
+        check(got,reference(x,ids,p,world,local,capacity,-1))
+        back=torch.randint(-(2**31),2**31-1,(world*capacity,h),device='cuda',dtype=torch.int32).view(torch.float32)
+        out=restore_terms(back,got[0],got[2],k)
+        want=back.new_empty(t*k,h).index_copy_(0,got[1]*k+got[2],back.index_select(0,got[0]))
+        assert torch.equal(out.view(torch.uint8),want.view(torch.uint8))
+
+    def reuse(t):
+        x,ids,p=inputs(t)
+        capacity=((t+world-1)//world+3)*k
+        sent=[reference(x[t*r//world:t*(r+1)//world],ids[t*r//world:t*(r+1)//world],
+                        p[t*r//world:t*(r+1)//world],world,local,capacity,-1) for r in range(world)]
+        for rank in range(world):
+            got=reuse_tp_inputs(x,ids,p,world=world,rank=rank,local_experts=local,capacity=capacity,padding_expert=-1)
+            rows=torch.cat([s[3][rank*capacity:(rank+1)*capacity] for s in sent])
+            meta=torch.cat([s[4][rank*capacity:(rank+1)*capacity] for s in sent])
+            check(got,(rows,meta,*sent[rank][:3],sent[rank][5]))
+
+    with torch.no_grad():
+        monkeypatch.setattr(F,'_ENABLED',False)
+        pack(66)
+        reuse(264)
+        def no_compile(*args,**kwargs):
+            raise AssertionError('new token count caused JIT compilation within the warmed BLOCK')
+        monkeypatch.setattr(JITFunction,'_do_compile',no_compile)
+        for enabled in (False,True):
+            monkeypatch.setattr(F,'_ENABLED',enabled)
+            for n in (67,68,79,80,100,101,127,128):
+                pack(n)
+            for t in (265,266,279,280,399,400,403,405,511,512):
+                reuse(t)
+        print(json.dumps({'new_token_counts':18,'ep_world':world,'unexpected_compiles':0,
+                          'memo_on_and_off':'passed','bitwise':'passed'}),flush=True)
+

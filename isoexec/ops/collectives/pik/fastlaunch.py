@@ -19,6 +19,8 @@ import os
 import torch
 
 _ENABLED: bool | None = None
+_SCALAR_SPECIALIZER = None
+_SCALAR_BACKEND = None
 
 
 def _enabled() -> bool:
@@ -31,7 +33,7 @@ def _enabled() -> bool:
 class _Pin:
     """One pinned launch: the resolved kernel runner plus the argument vector template."""
 
-    __slots__ = ("argv", "kern", "runner", "slots")
+    __slots__ = ("argv", "compiled", "grid", "kern", "runner", "slots")
 
     def __init__(self, runner, argv, slots, kern):
         self.runner = runner  # CompiledKernel.__getitem__(grid) closure -- Triton's own tail
@@ -40,6 +42,8 @@ class _Pin:
         # A strong reference, because ``_key`` keys on ``id(kern)``: a collected wrapper whose address was
         # reused would alias two shape classes.
         self.kern = kern
+        self.compiled = None
+        self.grid = None
 
 
 _PINS: dict = {}  # key -> _Pin | str(rejection reason)
@@ -61,17 +65,28 @@ def fastlaunch_counts() -> dict:
     return out
 
 
-def _key(kern, args, kwargs, grid=None):
+def _key(kern, args, kwargs, grid=None, runtime_indices=(), specialized_indices=()):
     """(kernel identity, per-tensor specialization inputs, every scalar verbatim, launch kwargs).
 
-    Tensors contribute ``(type, device, dtype, data_ptr() & 15)``, which includes the CUDA context as well as
-    compiler; shapes and strides arrive as separate scalars and are keyed by value, strictly finer than the
+    Tensors contribute ``(type, device, dtype, data_ptr() & 15)``. Shapes and strides arrive as separate scalars
+    and are keyed by value unless explicitly rebound with their Triton specialization, strictly finer than the
     ``== 1`` / ``% 16 == 0`` predicates Triton derives from them.
     """
-    parts = [id(kern), None if grid is None or callable(grid) else tuple(grid)]
-    for a in args:
+    global _SCALAR_SPECIALIZER, _SCALAR_BACKEND
+    if specialized_indices and _SCALAR_SPECIALIZER is None:
+        from triton.backends import BaseBackend
+        from triton.runtime.jit import native_specialize_impl
+
+        _SCALAR_SPECIALIZER, _SCALAR_BACKEND = native_specialize_impl, BaseBackend
+    parts = [id(kern), "runtime_grid" if runtime_indices or specialized_indices else
+             (None if grid is None or callable(grid) else tuple(grid))]
+    for index, a in enumerate(args):
         if isinstance(a, torch.Tensor):
             parts.append((type(a), a.device, a.dtype, a.data_ptr() & 15))
+        elif index in runtime_indices:
+            parts.append(("i32",))
+        elif index in specialized_indices:
+            parts.append(_SCALAR_SPECIALIZER(_SCALAR_BACKEND, a, False, True, True))
         else:
             parts.append(a)
     if kwargs:
@@ -148,7 +163,7 @@ def _run_and_capture(kern, grid, args, kwargs):
     return jit, cap[-1]
 
 
-def _pin_from(jit, kern, grid, args, key, cap):
+def _pin_from(jit, kern, grid, args, key, cap, runtime_indices=(), specialized_indices=()):
     """Pin what the just-completed real launch resolved to. Never issues a launch itself."""
     cap_args, cap_kwargs = cap
     ck, argv, g = _resolve(jit, cap_args, cap_kwargs, grid)
@@ -169,6 +184,25 @@ def _pin_from(jit, kern, grid, args, key, cap):
             raise RuntimeError(f"bound tensor at argv[{i}] is not one of the positional arguments")
         slots.append((i, match))
 
+    if runtime_indices or specialized_indices:
+        # Only the plain JITFunction's positional, explicitly unspecialized i32
+        # parameters may change under a pin. Autotuners can choose other configs.
+        if jit is not kern or len(argv) != len(jit.arg_names):
+            raise RuntimeError("runtime scalar rebinding requires a plain JITFunction")
+        for index in (*runtime_indices, *specialized_indices):
+            param = jit.params[index]
+            if param.is_constexpr:
+                raise RuntimeError("cannot rebind a constexpr scalar")
+            if index in runtime_indices:
+                if not param.do_not_specialize or param.annotation_type != "i32":
+                    raise RuntimeError("runtime scalar is not declared unspecialized i32")
+            elif (param.do_not_specialize or param.do_not_specialize_on_alignment
+                  or param.annotation_type not in ("", "i32")):
+                raise RuntimeError("scalar specialization is not the default i32 specialization")
+            if argv[index] != args[index]:
+                raise RuntimeError("runtime scalar does not match its positional binding")
+            slots.append((index, index))
+
     runner = ck[g]  # Triton's own launch closure: stream, launch_metadata, hooks, kernel.run
 
     # The pin only templates the scalar half of the argument vector: every tensor position is refilled from
@@ -180,11 +214,14 @@ def _pin_from(jit, kern, grid, args, key, cap):
     for _i, _ in slots:
         stored_argv[_i] = None
     pin = _Pin(runner, stored_argv, tuple(slots), kern)
+    if runtime_indices or specialized_indices:
+        pin.compiled = ck
+        pin.grid = g
     _PINS[key] = pin
     _COUNTS["admitted"] += 1
     print(
         f"[ISOEXEC-PIK] fastlaunch PINNED {getattr(ck, 'name', '?')} grid={g} "
-        f"({len(argv)} args, {len(slots)} tensor slots): Triton's per-call launch derivation "
+        f"({len(argv)} args, {len(slots)} tensor/scalar slots): Triton's per-call launch derivation "
         f"(binder + specialization + cache key + grid) is now paid once for this shape class. "
         f"Same CompiledKernel, same grid, same arguments -> bitwise-neutral by construction.",
         flush=True,
@@ -209,12 +246,15 @@ def _capturing():
         return False
 
 
-def launch(kern, grid, *args, **kwargs):
+def launch(kern, grid, *args, _runtime_indices=(), _specialized_indices=(), **kwargs):
     """``kern[grid](*args, **kwargs)``, through a memoized launcher when this shape class is pinned."""
     if not _enabled():
         return kern[grid](*args, **kwargs)
 
-    key = _key(kern, args, kwargs, grid)
+    if _specialized_indices and (callable(grid) or not grid or grid[0] <= 0 or any(
+            i >= len(args) or type(args[i]) is not int or not 0 <= args[i] < 2**31 for i in _specialized_indices)):
+        return kern[grid](*args, **kwargs)
+    key = _key(kern, args, kwargs, grid, _runtime_indices, _specialized_indices)
     pin = _PINS.get(key)
 
     if pin is None:
@@ -226,7 +266,7 @@ def launch(kern, grid, *args, **kwargs):
             return kern[grid](*args, **kwargs)
         jit, cap = _run_and_capture(kern, grid, args, kwargs)  # a real error here IS fatal
         try:
-            _pin_from(jit, kern, grid, args, key, cap)
+            _pin_from(jit, kern, grid, args, key, cap, _runtime_indices, _specialized_indices)
         except Exception as exc:
             _reject(key, f"{type(exc).__name__}: {exc}")
         return None
@@ -240,6 +280,11 @@ def launch(kern, grid, *args, **kwargs):
         argv[i] = args[j]
 
     try:
+        if pin.compiled is not None:
+            current_grid = _canon_grid(grid)
+            if current_grid != pin.grid:
+                pin.runner = pin.compiled[current_grid]
+                pin.grid = current_grid
         pin.runner(*argv)
     except Exception as exc:
         _reject(key, f"demoted after a fast-path error: {type(exc).__name__}: {exc}")
@@ -247,3 +292,20 @@ def launch(kern, grid, *args, **kwargs):
         return kern[grid](*args, **kwargs)
     _COUNTS["served"] += 1
     return None
+
+
+def launch_runtime(kern, grid, *args, **kwargs):
+    """Memoize explicit-grid kernels whose varying scalars are unspecialized i32.
+
+    The same compiled kernel receives the current scalars and current grid.
+    Kernel constants, tensor specialization, options and devices stay keyed.
+    """
+    indices = getattr(kern, "_isoexec_runtime_indices", None)
+    if indices is None:
+        indices = tuple(p.num for p in kern.params if p.do_not_specialize and not p.is_constexpr
+                        and p.annotation_type == "i32")
+        kern._isoexec_runtime_indices = indices
+    if (not indices or callable(grid)
+            or any(i >= len(args) or type(args[i]) is not int or not -(2**31) <= args[i] < 2**31 for i in indices)):
+        return kern[grid](*args, **kwargs)
+    return launch(kern, grid, *args, _runtime_indices=indices, **kwargs)
