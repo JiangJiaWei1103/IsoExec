@@ -242,7 +242,7 @@ def _p2p_shot(n: int, elt: int, world: int) -> bool:
     return two_shot(n, elt, world, P2P_ONESHOT_MAX_BYTES)
 
 
-# Admit each vector layout only after bitwise validation on that shape.
+# Admit each vector layout only after bitwise validation for its kernel specialization.
 _AR_VEC_ENV = "ISOEXEC_PIK_AR_VEC"
 
 
@@ -326,7 +326,17 @@ def _vec_resolved(world, n, dt_in, dt_out, branch_push, partial, group, root_dty
     want = _ar_vec()
     if want == 1:
         return 1
-    key = (world, n, str(dt_in), str(dt_out), "push" if branch_push else "local", want)
+    # base/n are runtime int scalars in the unchanged generated kernel. Triton
+    # specializes them on ABI width, equality to 1 and divisibility by 16.
+    # Keep count % 16 so every rank's base = rank * count has the same
+    # specialization too; no rank-local condition may change admission order.
+    count = n // world if branch_push else n
+    if not 0 < n < 2**31:
+        return 1
+    metadata = _group_metadata(group)
+    group_key = metadata[3] if metadata is not None else _group_key(group)
+    key = (partial.device, group_key, world, str(dt_in), str(dt_out),
+           "push" if branch_push else "local", want, count == 1, count % 16)
     verdict = _VEC_ADMIT.get(key)
     if verdict is not None:
         return verdict

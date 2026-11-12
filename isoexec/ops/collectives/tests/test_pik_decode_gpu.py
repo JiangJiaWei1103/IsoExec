@@ -109,3 +109,59 @@ def test_decode_fusion_bits_graph_and_prefill_fallback():
         port = sock.getsockname()[1]
     world = int(os.environ.get("ISOEXEC_TEST_EP_WORLD", "2"))
     mp.spawn(_worker, args=(world, port), nprocs=world, join=True)
+
+
+def _vec_worker(rank, world, port):
+    os.environ.update(MASTER_ADDR='127.0.0.1', MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    device=torch.device('cuda',rank)
+    dist.init_process_group('nccl',rank=rank,world_size=world,device_id=device,
+                            timeout=datetime.timedelta(seconds=60))
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+    ensure_pik()
+    import pik.allreduce as ar
+    import pik.ar_branch as branch
+    import pik.fastlaunch as launcher
+    group=dist.group.WORLD
+    for push in (False,True):
+        branch._FORCE[0]=int(push)
+        for wire,root in ((torch.float32,None),(torch.float32,torch.bfloat16),
+                          (torch.bfloat16,None),(torch.bfloat16,torch.float32)):
+            ar._VEC_ADMIT.clear()
+            before=ar.vec_counts()['admitted']
+            # Same integer specialization, changing tail masks, grids and values.
+            for count in (1025,1041,2049,4097):
+                n=count*world if push else count
+                p=(torch.randn(n,device=device)*0.1).to(wire)
+                word=torch.int32 if wire==torch.float32 else torch.int16
+                edge=([0,-(2**31),1,-(2**31)+1,0x7f800000,-0x800000,0x7fc01234]
+                      if wire==torch.float32 else [0,-32768,1,-32767,0x7f80,-128,0x7fc1])
+                p.view(word)[:len(edge)]=torch.tensor(edge,device=device,dtype=word).roll(rank)
+                launcher._ENABLED=False
+                reference=ar._p2p_unfused(p,group,None,root,_vec=1).clone()
+                launcher._ENABLED=True
+                got=ar._p2p_unfused(p,group,None,root).clone()
+                _same(got,reference)
+                assert ar.vec_counts()['admitted']==before+1
+                graph=torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out=ar._p2p_unfused(p,group,None,root)
+                p.copy_(torch.randn(n,device=device).to(wire)*(2**-70))
+                graph.replay()
+                captured=out.clone()
+                launcher._ENABLED=False
+                expected=ar._p2p_unfused(p,group,None,root,_vec=1).clone()
+                launcher._ENABLED=True
+                _same(captured,expected)
+                del graph,out,captured,expected,reference,got
+    branch._FORCE[0]=None
+    ar._SYM.clear(); ar._SYM_IN.clear(); ar._SYM_OUT.clear(); ar._CAPTURED_POOLS.clear()
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count()<2,reason='requires multiple SM90 GPUs')
+def test_vec_admission_survives_new_lengths_without_repeating_host_sync():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+    world=int(os.environ.get('ISOEXEC_TEST_EP_WORLD','2'))
+    mp.spawn(_vec_worker,args=(world,port),nprocs=world,join=True)
