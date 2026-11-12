@@ -505,7 +505,7 @@ _FLAG_KEEP: list = []
 
 
 def _flag_pool(nb: int, device, group) -> _FlagPool:
-    key = (device, dist.get_world_size(group) if dist.is_initialized() else 1)
+    key = (device, _group_key(group), dist.get_world_size(group) if dist.is_initialized() else 1)
     pool = _FLAGS.get(key)
     if pool is None or pool.nb < nb:
         if _capturing():
@@ -607,6 +607,19 @@ def _fused_reject(key, reason: str, detail: str = "") -> None:
 def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
     """Admit fused reduction only after a group-wide bitwise comparison on live operands."""
     device = partial.device
+    if partial.is_cuda:
+        # An in-kernel barrier cannot wait for a peer CTA that cannot become
+        # resident. Bound decode grids conservatively; large prefills retain
+        # the reference launch structure. All peers must take the same branch.
+        world = dist.get_world_size(group)
+        n = partial.numel()
+        push = _p2p_shot(n, partial.element_size(), world)
+        count = n // world if push else n
+        grid = (count + 1023) // 1024
+        limit = 2 * torch.cuda.get_device_properties(partial.device).multi_processor_count
+        if not _agree(grid <= limit, group, device):
+            _fused_reject(key, "grid exceeds the bounded decode launch", f"grid={grid}, local_limit={limit}")
+            return False
     reason = detail = ""
     ref = _p2p_unfused(partial, group, None, root_dtype)
     ref = ref.clone()
@@ -658,7 +671,7 @@ def _tree_all_reduce_p2p(partial: torch.Tensor, group, out: torch.Tensor | None,
 
     n = partial.numel()
     dt_out = root_dtype if root_dtype is not None else partial.dtype
-    key = (world, n, str(partial.dtype), str(dt_out))
+    key = (_group_key(group), world, n, str(partial.dtype), str(dt_out))
     verdict = _FUSED_ADMIT.get(key)
     if verdict is None:
         if world < 2 or (world & (world - 1)):
