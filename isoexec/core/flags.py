@@ -404,13 +404,14 @@ FLAGS: List[Flag] = [
         "ISOEXEC_SAMPLER_TEMP_SKIP",
         "1",
         ("engine",),
-        "skip V1 Sampler.apply_temperature when every temperature is exactly 1.0",
+        "skip unit-temperature scaling in vLLM V1 and qualified SGLang samplers",
         DEPLOYMENT,
         (TRAIN, ENGINE),
-        notes="The IsoExec recipe pins temperature=1.0 and x / 1.0 is the identity on every fp32 bit pattern, so "
-        "skipping the divide leaves logits, sampled tokens and logprobs byte-identical. The predicate is read "
-        "off vLLM host mirror so it costs no sync, and a drift probe re-derives it on the device periodically "
-        "and raises on disagreement.",
+        notes="vLLM uses its host temperature mirror and periodic device drift probe. SGLang additionally "
+        "requires its native logits sanitizer to be enabled already, a successful startup FP32 device "
+        "division check, and versioned host-tracked unit-temperature metadata. Raw division may quiet "
+        "signaling NaNs, so identity is not claimed for arbitrary FP32 bit patterns. Missing SGLang hooks "
+        "or metadata retain the original division; this flag never enables the sanitizer.",
     ),
     Flag(
         "ISOEXEC_GDN_FUSED_SPLIT",

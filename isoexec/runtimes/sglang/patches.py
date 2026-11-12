@@ -336,6 +336,9 @@ def install() -> None:
 
     def init_kv_cache_configurator(self, *args, **kwargs):
         out = configurator(self, *args, **kwargs)
+        from .sampling import bind_sampler
+
+        bind_sampler(self)
         extra = getattr(self.model, "state_bytes_per_slot", None)
         if extra is not None:
             from ._state_pool import configure_state_pool

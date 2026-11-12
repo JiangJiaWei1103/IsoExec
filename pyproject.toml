@@ -34,6 +34,7 @@ isoexec = "isoexec.runtimes.vllm.vllm_plugin:register"
 include = ["isoexec*"]
 
 [tool.setuptools.package-data]
+"isoexec.runtimes.sglang" = ["sampler_temperature.patch"]
 isoexec = ["**/*.cu", "**/*.cuh", "**/*.cpp", "**/*.h", "**/*.hpp", "**/*.json", "**/*.yaml", "**/*.txt"]
 
 [tool.pytest.ini_options]
