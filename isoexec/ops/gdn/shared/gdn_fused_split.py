@@ -167,11 +167,15 @@ def contiguous_ab(a: torch.Tensor, b: torch.Tensor):
 
 
 def defer_ab(state) -> bool:
-    """Whether ``state``'s core runs the fused split, i.e. whether alpha/beta may reach it strided.
+    """Whether alpha/beta may reach this pool strided.
 
-    Only the native-core composition does; every other path has alpha/beta compacted by the caller.
+    A stride-aware core consumes them directly; the native-core composition
+    compacts them with q/k/v when its fused split is enabled. Other pools keep
+    caller-side compaction, including the native composition's flag-off path.
     """
-    return fused_split_enabled() and bool(getattr(state, "_native_core", False))
+    return bool(getattr(state, "accepts_strided_ab", False)) or (
+        fused_split_enabled() and bool(getattr(state, "_native_core", False))
+    )
 
 
 def _maybe_report() -> None:

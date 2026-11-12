@@ -70,6 +70,8 @@ class CprSm90GDN(RecurrentGDN):
 
     #: Read by ``gdn_cpr_state.layer_batched_resync``: the resync is inside the decode launch.
     needs_boundary_resync = False
+    #: The selected core reads alpha/beta strides, so callers need not compact them.
+    accepts_strided_ab = True
 
     def __init__(self, *, capacity: int, chunk_size: int, ssm_state=None, conv_state=None,
                  request_rows: int | None = None, work_indices: torch.Tensor | None = None, **kw):
@@ -120,6 +122,11 @@ class CprSm90GDN(RecurrentGDN):
                 self._publish(name, t)
             register_layer(self, self._flat_arena, capacity)
         self.records = ops.CprState(self.ssm_state)
+
+    def _split_qkv_raw(self, y: torch.Tensor, a=None, b=None):
+        """Keep the aligned convolution output's column views for this stride-aware core."""
+        views = ops.split_qkv_views(y, self.num_k_heads, self.num_v_heads, a, b)
+        return super()._split_qkv_raw(y, a, b) if views is None else views
 
     # -- shared-driver surface ------------------------------------------
     def note_slot_positions(self, slot_pos) -> None:

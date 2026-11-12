@@ -253,6 +253,29 @@ class CprState:
         self.pos[idx] = 0
 
 
+def split_qkv_views(y, hk: int, hv: int, a=None, b=None):
+    """Aligned q/k/v column views of a packed convolution output, or ``None``.
+
+    This family's kernels read row/head strides directly, including strided a/b.
+    No values are copied or transformed. Unexpected layouts keep the engine's
+    existing materialization path; all predicates use host tensor metadata.
+    """
+    if hk <= 0 or hv <= 0 or hv % hk:
+        return None
+    kd, vd = hk * D, hv * D
+    if (y.dtype != torch.bfloat16 or y.ndim != 2 or y.shape[1] != 2 * kd + vd
+            or y.stride(1) != 1 or y.stride(0) % 8 or y.data_ptr() % 16):
+        return None
+    want_ab = a is not None or b is not None
+    if want_ab and (a is None or b is None or a.shape != (y.shape[0], hv) or b.shape != a.shape
+                    or a.dtype != y.dtype or b.dtype != y.dtype or a.device != y.device or b.device != y.device):
+        return None
+    q = y[:, :kd].view(y.shape[0], hk, D)
+    k = y[:, kd:2 * kd].view(y.shape[0], hk, D)
+    v = y[:, 2 * kd:].view(y.shape[0], hv, D)
+    return (q, k, v, a, b) if want_ab else (q, k, v)
+
+
 def _check_inputs(q, k, v, a, b):
     for name, t in (("q", q), ("k", k), ("v", v), ("a", a), ("b", b)):
         if not isinstance(t, torch.Tensor) or not t.is_cuda:

@@ -105,8 +105,8 @@ def test_flag_default_is_on_and_switchable(monkeypatch):
     assert fs.fused_split_enabled() is True
 
 
-def test_defer_ab_selects_only_the_native_core(monkeypatch):
-    """The deferral is the native-core composition's alone; everything else compacts at the seam."""
+def test_defer_ab_keeps_native_core_flag_behavior(monkeypatch):
+    """Pools without explicit stride support retain the native-core flag rule."""
 
     class _S:
         pass
@@ -128,6 +128,15 @@ def test_contiguous_ab_is_identity_on_contiguous_input():
     b = torch.zeros(4, HA)
     ca, cb = fs.contiguous_ab(a, b)
     assert ca is a and cb is b
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+def test_stride_aware_core_needs_no_gate_compaction(flag, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv(fs._ENV, flag)
+    assert fs.defer_ab(SimpleNamespace(accepts_strided_ab=True))
+    assert not fs.defer_ab(SimpleNamespace(accepts_strided_ab=False))
 
 
 @pytest.mark.parametrize(
