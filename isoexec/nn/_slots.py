@@ -61,6 +61,9 @@ class OpSlots:
 
     def freeze(self) -> None:
         """Prevent a validated binding from changing without rebuilding the model."""
+        for name, value in self._values.items():
+            if not name.startswith("_") and name not in _RESERVED and not hasattr(type(self), name):
+                object.__setattr__(self, name, value.fn if isinstance(value, BoundOp) else value)
         object.__setattr__(self, "_frozen", True)
 
 
@@ -109,6 +112,7 @@ class OpSlots:
         if name not in self._ops:
             raise SlotError(f"{self.site}: {name!r} is not one of the declared slots {tuple(self._ops)}")
         self._values[name] = self._record(name, value)
+        self.__dict__.pop(name, None)
 
     def declare_unbound(self, slot: str, fill_verb: str, *, required: bool = True) -> None:
         """Leave ``slot`` unfilled and say what fills it -- an engine's ``attach_core``, or nothing."""
@@ -117,6 +121,7 @@ class OpSlots:
         self.op_of(slot)  # refuses a slot outside the declared set
         self._verbs[slot] = fill_verb
         self._values[slot] = Unbound(self.site, slot, fill_verb, required)
+        self.__dict__.pop(slot, None)
 
     def _record(self, slot: str, value: Any) -> BoundOp | Unbound:
         if isinstance(value, Unbound):
@@ -157,6 +162,7 @@ class OpSlots:
         for slot, value in self._values.items():
             if isinstance(value, Unbound):
                 self._values[slot] = Unbound(site, slot, self._verbs[slot], value.required)
+                self.__dict__.pop(slot, None)
 
     def __repr__(self) -> str:
         parts = [f"{s}={v.impl if isinstance(v, BoundOp) else 'UNBOUND'}" for s, v in self._values.items()]

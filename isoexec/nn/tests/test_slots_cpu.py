@@ -261,3 +261,23 @@ def test_absent_slots_are_explicit_and_pending_slots_cannot_hide_in_prose():
     norm.slots.declare_unbound("norm", "configuration omits this operation", required=False)
     assert verify_placed(norm, required_only=True)["lm.norm"] == {}
     assert "norm" in verify_placed(norm)["lm.norm"]
+
+
+def test_frozen_forward_reads_the_same_callable_as_inspection_without_dynamic_lookup(monkeypatch):
+    slots=OpSlots({'core':'test.core'},site='test')
+    fn=lambda x:x+1
+    slots.core=fn
+    record=slots.resolved()['core']
+    slots.freeze()
+    assert slots.core is record.fn
+    original=OpSlots.__getattr__
+    def refuse_known(self,name):
+        if self is slots and name=='core':
+            raise AssertionError('a frozen binding must not be resolved again on each call')
+        return original(self,name)
+    monkeypatch.setattr(OpSlots,'__getattr__',refuse_known)
+    assert slots.core(3)==4
+    with pytest.raises(SlotError,match='finalized'):
+        slots.core=lambda x:x+2
+    assert slots.resolved()['core'] is record
+    assert slots.core(3)==4
