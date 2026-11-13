@@ -841,12 +841,13 @@ FLAGS: List[Flag] = [
         "Retains the existing NCCL path otherwise. Expert arithmetic, FP32 terms and ascending-expert fold are unchanged.",
     ),
     Flag(
-        "ISOEXEC_SGLANG_FUSE_ADD_RMS", "0", ("engine",),
+        "ISOEXEC_SGLANG_FUSE_ADD_RMS", "1", ("engine",),
         "combine the authored BF16 residual add with the same SM90 RMSNorm recipe",
         DEPLOYMENT, (ENGINE,),
         notes="SGLang only, supported BF16 width 2048/5120 and exact sm90_rms_v1 binding. "
         "Retains original parameter names and both fresh outputs. Grad-enabled calls keep the separate "
-        "add/norm operations and their original adjoints.",
+        "add/norm operations and their original adjoints. Width 5120 with at most two rows retains "
+        "the separate operations because the measured fused form did not improve the EOS tail.",
     ),
     Flag(
         "ISOEXEC_SGLANG_BYTE_GATHER", "0", ("engine",),

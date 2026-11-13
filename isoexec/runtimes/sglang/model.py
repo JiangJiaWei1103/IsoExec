@@ -172,6 +172,9 @@ class SglangModel(nn.Module):
         from ._residual_norm import fuse_add_rms_norm
 
         self.fused_add_rms_norm_sites = fuse_add_rms_norm(self.body)
+        if self.fused_add_rms_norm_sites:
+            print(f"[ISOEXEC-SGLANG] residual add + RMSNorm: sites={self.fused_add_rms_norm_sites}, "
+                  "recipe=sm90_rms_v1; grad-enabled calls retain separate operations", flush=True)
         # Attention-DP peers that serve no request this step still enter every EP exchange (IDLE batches).
         # They run the MoE calls in the body graph's execution order, which fixes the exchange order.
         self._moe_layers = tuple(
