@@ -54,13 +54,20 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
         # expert-major order; counts exclude padding, so GEMM launches no tiles
         # for the unused tail. Shapes remain fixed for CUDA graph replay.
         experts = gate_up.shape[0]
-        ids = routing.indices[:, 0].long()
-        valid = ids >= 0
-        permutation = torch.argsort(torch.where(valid, ids, experts), stable=True)
-        counts = torch.zeros(experts, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, ids.clamp_min(0), valid.to(torch.int32))
-        plan = ops.make_plan_from_counts(counts, x.shape[0], tile_rows=tile_rows)
-        probs = routing.probs[:, 0].index_select(0, permutation)
+        ids = routing.indices[:, 0]
+        if tile_rows and 0 < x.shape[0] <= 8192 and 0 < experts <= 256 and ids.dtype in (torch.int32, torch.int64):
+            from .padded_routes import make_plan
+
+            plan, permutation = make_plan(ids, experts, tile_rows=tile_rows)
+        else:
+            ids = ids.long()
+            valid = ids >= 0
+            permutation = torch.argsort(torch.where(valid, ids, experts), stable=True)
+            counts = torch.zeros(experts, dtype=torch.int32, device=x.device)
+            counts.scatter_add_(0, ids.clamp_min(0), valid.to(torch.int32))
+            plan = ops.make_plan_from_counts(counts, x.shape[0], tile_rows=tile_rows)
+        probs = (None if weight_after_fc2 and defer_weight_after_fc2 else
+                 routing.probs[:, 0].index_select(0, permutation))
         h = ops.fc1_glu(x.index_select(0, permutation), gate_up, plan, None if weight_after_fc2 else probs)
         rows = ops.fc2(h, down, plan, leaves=n_leaves)
         if weight_after_fc2 and not defer_weight_after_fc2:
