@@ -18,8 +18,8 @@ from isoexec.nn.component import Component
 #: Family policy, not an argument: both fc1 projections and the fc2 are held bf16.
 HELD_DTYPE = "bf16"
 
-#: The activations this kind admits. ``silu_mul`` is ``silu(gate) * up``, folded in fp32 and rounded
-#: once; it is the op ``mlp.act`` names, and a second entry here would need its own op id.
+#: The activations this kind admits. ``silu_mul`` retains the eager BF16 rounds after
+#: SiLU, ``up + 0.0`` and multiplication; it is the op ``mlp.act`` names.
 ACTIVATIONS = ("silu_mul",)
 
 

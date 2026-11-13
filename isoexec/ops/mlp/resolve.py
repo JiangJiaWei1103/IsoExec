@@ -23,9 +23,9 @@ def resolve(op: str, *, site: str, activation: str = "silu_mul", **unused: Any):
     if current_arch() == "sm100":
         from isoexec.ops.mlp.mlp_sm100.ops import silu_mul_fused
         return resolution(op, "sm100_fused_v1", silu_mul_fused, provider="ops.mlp.mlp_sm100", site=site)
-    from isoexec.ops.mlp.eager import silu_mul_megatron
+    from isoexec.ops.mlp.mlp_sm90.ops import silu_mul_fused
 
-    return resolution(op, impl, silu_mul_megatron, provider="ops.mlp", site=site)
+    return resolution(op, "sm90_fused_v1", silu_mul_fused, provider="ops.mlp.mlp_sm90", site=site)
 
 
 __all__ = ["ACTIVATIONS", "resolve"]

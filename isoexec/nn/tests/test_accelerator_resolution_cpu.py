@@ -32,7 +32,7 @@ UNTABLED: tuple[tuple[str, dict, str], ...] = (
     ("attention.gate", {"facts": {"gate": "sigmoid"}}, "compiled_sigmoid_gate_fp32"),
     ("residual.add.attn", {}, "eager"),
     ("embed.lookup", {}, "eager"),
-    ("mlp.act", {}, "eager"),
+    ("mlp.act", {}, "sm90_fused_v1"),
     ("logprobs.head", {}, "eager"),
 )
 

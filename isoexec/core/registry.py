@@ -8,6 +8,7 @@ from typing import Dict, Iterable, List
 DEBUG_PROOF_REVISION = "d2c49d5cfcbed55c0d4a3b4e6875ddab0e4f35e6"
 DEBUG_PROOF_ROOT = f"https://github.com/zanderjiang/IsoExec/blob/{DEBUG_PROOF_REVISION}/"
 TWIN_PROOFS: Dict[str, tuple] = {
+    "mlp.act.silu_mul": ("isoexec/ops/mlp/mlp_sm90/tests/test_silu_mul_gpu.py",),
     "mm.dense.segtree": ("isoexec/ops/mm/mm_sm100/tests/mm_sm100_battery_gpu.py",),
     "moe.expert_mlp.segment_tree_glu": ("isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",),
     "attention.gqa_sm90_ns1": (
