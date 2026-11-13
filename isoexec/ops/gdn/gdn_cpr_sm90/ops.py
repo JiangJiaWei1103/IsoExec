@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -546,6 +547,42 @@ def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=Fa
 _DECODE_SPLITS = (1, 2, 4, 8)
 
 
+def _tensor_byte_span(tensor):
+    """Conservative address interval for strided rows; inspect metadata without a device read."""
+    if (type(tensor) is not torch.Tensor or tensor.layout != torch.strided or tensor.is_meta
+            or tensor.numel() == 0 or any(stride < 0 for stride in tensor.stride())):
+        return None
+    begin = tensor.data_ptr()
+    if not begin:
+        return None
+    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    return begin, begin + (last + 1) * tensor.element_size()
+
+
+def _late_state_load_eligible(state, slot_in, slot_out, inputs, out, *, fresh_output):
+    """Prove early work/output stores cannot overwrite a delayed state fragment load.
+
+    Byte intervals permit disjoint views of a shared arena. Read-only buffers may
+    alias each other, as packed projection views and equal input/output slot arrays do.
+    The existing per-lane slot/request-work ownership preconditions still apply.
+    """
+    if not fresh_output or state.work is None or state.work_indices is None:
+        return False
+    buffers = (state.data, state.work, out, *inputs, slot_in, slot_out, state.work_indices)
+    if any(type(tensor) is not torch.Tensor or tensor.device != state.data.device for tensor in buffers):
+        return False
+    writable = [_tensor_byte_span(t) for t in (state.data, state.work, out)]
+    readonly = [_tensor_byte_span(t) for t in (*inputs, slot_in, slot_out, state.work_indices)]
+    if any(span is None for span in writable + readonly):
+        return False
+
+    def overlaps(a, b):
+        return a[0] < b[1] and b[0] < a[1]
+
+    return (not any(overlaps(a, b) for index, a in enumerate(writable) for b in writable[index + 1:])
+            and not any(overlaps(read, write) for read in readonly for write in writable))
+
+
 def choose_decode_split(num_seqs: int, hv: int) -> int:
     """CTAs per head for a decode step (execution only; every split is bitwise identical). Few heads in
     flight want a head's rows read and processed by several SMs at once; from ~128 heads the grid fills
@@ -572,13 +609,19 @@ def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=
     _check_state(state, hv, dev)
     slot_in = _check_slots("slot_in", slot_in, N, dev)
     slot_out = slot_in if slot_out is None else _check_slots("slot_out", slot_out, N, dev)
+    fresh_output = out is None
     out = _check_out(out, N, hv, dev)
     if N == 0:
         return out
     split = choose_decode_split(N, hv) if split is None else split
     if split not in _DECODE_SPLITS:
         raise ValueError(f"gdn_cpr_sm90: unsupported decode split {split}")
-    extension().decode(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split,
-                       state.work, state.work_indices)
+    use_late = (os.environ.get("ISOEXEC_GDN_CPR_LATE_STATE_LOAD", "0") == "1"
+                and _late_state_load_eligible(state, slot_in, slot_out, (q, k, v, a, b, A, dt), out,
+                                              fresh_output=fresh_output))
+    impl = extension()
+    run = impl.decode_late if use_late else impl.decode
+    run(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split,
+        state.work, state.work_indices)
     _CALLS["decode"] += 1
     return out

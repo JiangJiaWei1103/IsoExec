@@ -315,6 +315,15 @@ FLAGS: List[Flag] = [
         "model declares a chunk composition, so unset named a function the process did not run.",
     ),
     Flag(
+        "ISOEXEC_GDN_CPR_LATE_STATE_LOAD", "0", ("engine",),
+        "opt-in request-owned decode state fragment loads immediately before their MMA chain",
+        DEPLOYMENT, (ENGINE,),
+        notes="Unvalidated execution candidate; default off. Only request-owned state with an internally "
+        "allocated independent output and non-overlapping writable/readonly buffer spans can select it. "
+        "Other inputs retain early state loads. The per-value-tile MMA order and every floating operation "
+        "are unchanged; bitwise and performance qualification are required before enabling by default.",
+    ),
+    Flag(
         "ISOEXEC_GDN_TRAINER_KERNEL",
         "",
         ("trainer",),
@@ -1213,6 +1222,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_GDN_CPR_FUSED_ROWS",
     "ISOEXEC_GDN_CPR_FUSED_SCATTER",
     "ISOEXEC_GDN_CPR_HOST_META",
+    "ISOEXEC_GDN_CPR_LATE_STATE_LOAD",
     "ISOEXEC_GDN_CPR_MIN_PAGES",
     "ISOEXEC_GDN_CPR_SLEEP",
     "ISOEXEC_GDN_FLA_BACKWARD",

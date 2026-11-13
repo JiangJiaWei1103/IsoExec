@@ -82,8 +82,9 @@ __device__ __forceinline__ void frag_b_cols(uint32_t (&b)[2], const uint16_t *c0
   }
 }
 
-template <int R, bool ByRequest = false>
+template <int R, bool ByRequest = false, bool LateState = false>
 __global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(const __grid_constant__ DecodeParams p) {
+  static_assert(!LateState || ByRequest, "late state loads require request-owned state");
   StateRef st = p.st;
   st.by_request = ByRequest;
   constexpr int VR = D / R, VT = VR / 16;   // value rows and 16-row value tiles of this CTA
@@ -139,19 +140,21 @@ __global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(
   constexpr int WT = VT >= 4 ? VT / 4 : 1;   // value tiles per warp
   const bool wact = warp < VT;               // this warp owns value tiles
   uint32_t sa[WT][8][4];
-  #pragma unroll
-  for (int u = 0; u < WT; ++u) {
-    const int row = v0 + 16 * (warp + 4 * u) + gq;
+  if constexpr (!LateState) {
     #pragma unroll
-    for (int ks = 0; ks < 8; ++ks) {
-      if (wact && si >= 0) {   // the fragment image (state.cuh): one 16-byte load per k16 step
-        const uint4 f = st.load_sh_fragment(si, h, row >> 4, ks, lane);
-        sa[u][ks][0] = f.x;
-        sa[u][ks][1] = f.y;
-        sa[u][ks][2] = f.z;
-        sa[u][ks][3] = f.w;
-      } else {
-        sa[u][ks][0] = sa[u][ks][1] = sa[u][ks][2] = sa[u][ks][3] = 0u;
+    for (int u = 0; u < WT; ++u) {
+      const int row = v0 + 16 * (warp + 4 * u) + gq;
+      #pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        if (wact && si >= 0) {   // the fragment image (state.cuh): one 16-byte load per k16 step
+          const uint4 f = st.load_sh_fragment(si, h, row >> 4, ks, lane);
+          sa[u][ks][0] = f.x;
+          sa[u][ks][1] = f.y;
+          sa[u][ks][2] = f.z;
+          sa[u][ks][3] = f.w;
+        } else {
+          sa[u][ks][0] = sa[u][ks][1] = sa[u][ks][2] = sa[u][ks][3] = 0u;
+        }
       }
     }
   }
@@ -377,12 +380,33 @@ __global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(
     #pragma unroll
     for (int u = 0; u < WT; ++u) {
       const int t0 = 16 * (warp + 4 * u);
+      // The late entry proves work/output cannot alias the state image. Appending
+      // an open row above therefore leaves these exact 16-byte operands unchanged.
+      // Boundary state writes follow the CTA barrier in stage 7. Other split
+      // CTAs own disjoint value tiles, so they cannot overwrite this tile early.
+      uint32_t late_sa[8][4];
+      if constexpr (LateState) {
+        const int row = v0 + t0 + gq;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+          if (si >= 0) {
+            const uint4 f = st.load_sh_fragment(si, h, row >> 4, ks, lane);
+            late_sa[ks][0] = f.x;
+            late_sa[ks][1] = f.y;
+            late_sa[ks][2] = f.z;
+            late_sa[ks][3] = f.w;
+          } else {
+            late_sa[ks][0] = late_sa[ks][1] = late_sa[ks][2] = late_sa[ks][3] = 0u;
+          }
+        }
+      }
       float acc[4] = {};
       #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         uint32_t b[2];
         frag_b_cols(b, sm.wv, sm.qhat, 16 * ks, lane);
-        mma(acc, sa[u][ks], b);
+        if constexpr (LateState) mma(acc, late_sa[ks], b);
+        else mma(acc, sa[u][ks], b);
       }
       if (tq == 0) {
         const float gam = decay0(G_j);
@@ -535,11 +559,11 @@ __global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(
   if (so >= 0 && tid < VP) st.pos(so, h)[r * VP + tid] = pos + 1;   // this CTA's copies
 }
 
-template <int R, bool ByRequest>
+template <int R, bool ByRequest, bool LateState = false>
 void launch(const DecodeParams &p, cudaStream_t stream) {
   const int bytes = int(sizeof(DecSmem<D / R>));
-  auto kernel = decode_kernel<R, ByRequest>;
-  C10_CUDA_CHECK((allow_smem<decode_kernel<R, ByRequest>>(bytes)));
+  auto kernel = decode_kernel<R, ByRequest, LateState>;
+  C10_CUDA_CHECK((allow_smem<decode_kernel<R, ByRequest, LateState>>(bytes)));
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(unsigned(p.n * p.hv * R));
   cfg.blockDim = dim3(DEC_THREADS);
@@ -551,10 +575,11 @@ void launch(const DecodeParams &p, cudaStream_t stream) {
 }  // namespace
 }  // namespace gdn_cpr
 
-void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &a,
+static void gdn_cpr_decode_impl(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &a,
                     const at::Tensor &b, const at::Tensor &A_log, const at::Tensor &dt_bias, at::Tensor state,
                     const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale, int64_t split,
-                    const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices) {
+                    const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices,
+                    bool late_state) {
   using namespace gdn_cpr;
   const c10::cuda::CUDAGuard guard(q.device());
   const int n = int(q.size(0));
@@ -574,17 +599,77 @@ void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &
                  static_cast<uint16_t *>(out.data_ptr()), out.stride(0), out.stride(1),
                  n, hk, hv, float(scale)};
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  auto dispatch = [&](auto format) {
+  auto dispatch = [&](auto format, auto scheduling) {
     constexpr bool ByRequest = decltype(format)::value;
+    constexpr bool LateState = decltype(scheduling)::value;
     switch (split) {
-      case 1: launch<1, ByRequest>(p, stream); break;
-      case 2: launch<2, ByRequest>(p, stream); break;
-      case 4: launch<4, ByRequest>(p, stream); break;
-      case 8: launch<8, ByRequest>(p, stream); break;
+      case 1: launch<1, ByRequest, LateState>(p, stream); break;
+      case 2: launch<2, ByRequest, LateState>(p, stream); break;
+      case 4: launch<4, ByRequest, LateState>(p, stream); break;
+      case 8: launch<8, ByRequest, LateState>(p, stream); break;
       default: TORCH_CHECK(false, "gdn_cpr_sm90 decode: unsupported split ", split);
     }
   };
-  if (work) dispatch(std::true_type{});
-  else dispatch(std::false_type{});
+  if (work) {
+    if (late_state) dispatch(std::true_type{}, std::true_type{});
+    else dispatch(std::true_type{}, std::false_type{});
+  } else dispatch(std::false_type{}, std::false_type{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+
+namespace {
+struct ByteSpan {
+  uintptr_t begin, end;
+};
+
+ByteSpan decode_byte_span(const at::Tensor &tensor) {
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(tensor.data_ptr());
+  if (tensor.numel() == 0) return {begin, begin};
+  int64_t last = 0;
+  for (int dim = 0; dim < tensor.dim(); ++dim) {
+    TORCH_CHECK(tensor.stride(dim) >= 0, "gdn_cpr_sm90 decode_late: negative stride");
+    last += (tensor.size(dim) - 1) * tensor.stride(dim);
+  }
+  return {begin, begin + uintptr_t(last + 1) * tensor.element_size()};
+}
+
+bool decode_byte_spans_overlap(const at::Tensor &a, const at::Tensor &b) {
+  const auto x = decode_byte_span(a), y = decode_byte_span(b);
+  return x.begin < y.end && y.begin < x.end;
+}
+
+void require_independent(const at::Tensor &a, const at::Tensor &b) {
+  TORCH_CHECK(!decode_byte_spans_overlap(a, b), "gdn_cpr_sm90 decode_late: storage overlap");
+}
+}  // namespace
+
+void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &a,
+                    const at::Tensor &b, const at::Tensor &A_log, const at::Tensor &dt_bias, at::Tensor state,
+                    const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale, int64_t split,
+                    const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices) {
+  gdn_cpr_decode_impl(q, k, v, a, b, A_log, dt_bias, state, slot_in, slot_out, out, scale, split,
+                      work, work_indices, false);
+}
+
+void gdn_cpr_decode_late(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &a,
+                         const at::Tensor &b, const at::Tensor &A_log, const at::Tensor &dt_bias, at::Tensor state,
+                         const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale, int64_t split,
+                         const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices) {
+  TORCH_CHECK(work && work_indices, "gdn_cpr_sm90 decode_late: request-owned work is required");
+  TORCH_CHECK(q.is_cuda(), "gdn_cpr_sm90 decode_late: CUDA buffers are required");
+  for (const at::Tensor *buffer : {&state, &*work, &out, &q, &k, &v, &a, &b, &A_log, &dt_bias,
+                                  &slot_in, &slot_out, &*work_indices}) {
+    TORCH_CHECK(buffer->device() == q.device(), "gdn_cpr_sm90 decode_late: buffers must share a CUDA device");
+  }
+  require_independent(state, *work);
+  require_independent(state, out);
+  require_independent(*work, out);
+  for (const at::Tensor *read : {&q, &k, &v, &a, &b, &A_log, &dt_bias, &slot_in, &slot_out, &*work_indices}) {
+    require_independent(*read, state);
+    require_independent(*read, *work);
+    require_independent(*read, out);
+  }
+  gdn_cpr_decode_impl(q, k, v, a, b, A_log, dt_bias, state, slot_in, slot_out, out, scale, split,
+                      work, work_indices, true);
 }
