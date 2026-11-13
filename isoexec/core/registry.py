@@ -42,6 +42,7 @@ TWIN_PROOFS: Dict[str, tuple] = {
         "isoexec/ops/collectives/tests/test_seq_parallel_cpu.py",
     ),
     "moe.combine.korder_fp32": (
+        "isoexec/ops/moe/tests/test_engine_p2p_gpu.py",
         "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
         "isoexec/ops/moe/moe_sm100/tests/test_ep_korder_gpu.py",
         DEBUG_PROOF_ROOT + "examples/validation/gate_ep.py",

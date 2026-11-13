@@ -1966,4 +1966,8 @@ def engine_combine_owner(eager_fn):
         return _engine_owner_dispatch(routed, shared, owner_group, eager_fn)
 
     combine.__name__ = combine.__qualname__ = "engine_combine_owner"
+    from isoexec.ops.moe.eager import combine_fixed_order
+    # Only this exact callback promises an unrounded FP32 ascending-expert fold.
+    # Arbitrary callbacks retain the original materialize-and-call path.
+    combine.supports_peer_fold_fp32 = eager_fn is combine_fixed_order
     return combine

@@ -165,11 +165,46 @@ def _gather(P0, P1, P2, P3, P4, P5, P6, P7, IDS, POS, ASC, OUT, TOKENS, COMBINE_
         tl.store(COMBINE_ROWS + r, r, r < R)
 
 
-def return_terms(rows, permutation, positions, ascending, indices, *, pool, world, local_experts,
-                 row_routes=None, probabilities=None):
+@triton.jit
+def _gather_fold(P0, P1, P2, P3, P4, P5, P6, P7, IDS, POS, ASC, OUT,
+                 H: tl.constexpr, K: tl.constexpr, LOCAL: tl.constexpr, WORLD: tl.constexpr,
+                 SI0: tl.constexpr, SI1: tl.constexpr, WIRE_BF16: tl.constexpr,
+                 BK: tl.constexpr, BH: tl.constexpr):
+    token = tl.program_id(0)
+    col = tl.program_id(1) * BH + tl.arange(0, BH)
+    route = tl.arange(0, BK)
+    expert = tl.load(IDS + token.to(tl.int64) * SI0 + route * SI1, route < K, other=0)
+    position = tl.load(POS + token * K + route, route < K, other=0)
+    ordinal = tl.load(ASC + token * K + route, route < K, other=-1)
+    owner = expert // LOCAL
+    peer = tl.where(owner == 0, P0, P1)
+    if WORLD > 2:
+        peer = tl.where(owner == 2, P2, tl.where(owner == 3, P3, peer))
+    if WORLD > 4:
+        peer = tl.where(owner == 4, P4, tl.where(owner == 5, P5, peer))
+        peer = tl.where(owner == 6, P6, tl.where(owner == 7, P7, peer))
+    bits = tl.load(peer[:, None] + position[:, None].to(tl.int64) * H + col[None, :],
+                   (route[:, None] < K) & (col[None, :] < H), other=0)
+    if WIRE_BF16:
+        terms = bits.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    else:
+        terms = bits.to(tl.float32, bitcast=True)
+    acc = tl.zeros((BH,), tl.float32)
+    for j in tl.static_range(K):
+        # Exactly one route has this ordinal. Only integers are reduced here;
+        # selecting a term must not add zeros to its floating representation.
+        rj = tl.sum(tl.where(ordinal == j, route, 0), 0)
+        select = tl.full((1, BH), 0, tl.int32) + rj
+        value = tl.reshape(tl.gather(terms, select, axis=0), (BH,))
+        if j == 0:
+            acc = value
+        else:
+            acc = acc + value
+    tl.store(OUT + token.to(tl.int64) * H + col, acc, col < H)
+
+
+def _stage_terms(rows, permutation, *, pool, row_routes, probabilities):
     p, h = rows.shape
-    t, k = indices.shape
-    handle = pool.h_out
     wire_bf16 = pool.out_dtype == torch.bfloat16
     if wire_bf16 and probabilities is None:
         raise ValueError("BF16 peer storage requires post-FC2 BF16 weighting")
@@ -179,7 +214,35 @@ def return_terms(rows, permutation, positions, ascending, indices, *, pool, worl
            p, h, row_routes is not None, probabilities is not None, wire_bf16,
            probabilities.stride(0) if probabilities is not None else 1, 32, 128,
            num_warps=4, enable_fp_fusion=False)
-    handle.barrier()
+    pool.h_out.barrier()
+
+
+def return_folded(rows, permutation, positions, ascending, indices, *, pool, world, local_experts,
+                  row_routes=None, probabilities=None):
+    """The same FP32 combine, reading each expert term directly from its owner.
+
+    The lowest expert seeds the accumulator without an add. Remaining experts
+    are added in ascending global expert order, as in _combine_topk_kernel.
+    The result owns its storage independently of all symmetric peer buffers.
+    """
+    t, k = indices.shape
+    h = rows.shape[1]
+    _stage_terms(rows, permutation, pool=pool, row_routes=row_routes, probabilities=probabilities)
+    out = rows.new_empty(t, h)
+    launch(_gather_fold, (t, triton.cdiv(h, 512)), *pool._peer_words, indices, positions, ascending,
+           out, h, k, local_experts, world, *indices.stride(), pool.out_dtype == torch.bfloat16,
+           triton.next_power_of_2(k), 512, num_warps=4, enable_fp_fusion=False)
+    pool.h_out.barrier()
+    return out
+
+
+def return_terms(rows, permutation, positions, ascending, indices, *, pool, world, local_experts,
+                 row_routes=None, probabilities=None):
+    h = rows.shape[1]
+    t, k = indices.shape
+    handle = pool.h_out
+    wire_bf16 = pool.out_dtype == torch.bfloat16
+    _stage_terms(rows, permutation, pool=pool, row_routes=row_routes, probabilities=probabilities)
     # Distinct tensor views keep argument rebinding unambiguous for unused peers.
     peers = pool._peer_words
     out = rows.new_empty(t * k, h)

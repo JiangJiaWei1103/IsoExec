@@ -435,6 +435,7 @@ def engine_expert_dispatch(
     """
     ds, ds_rank = placement.tp.size, placement.tp.rank
     skip_padding = bool(getattr(inner, "supports_padded_rows", False))
+    peer_fold = ep == 4 and bool(getattr(combine, "supports_peer_fold_fp32", False))
     ds_group = cast("torch.distributed.ProcessGroup | None", placement.tp.group)
     import torch.distributed as dist
 
@@ -548,6 +549,13 @@ def engine_expert_dispatch(
             raise ShardError("moe.expert_mlp at engine EP>1 needs the permuted-rows layout with its permutation")
         rows = got.rows if got.rows.dtype == torch.float32 else got.rows.to(torch.float32)
         if peer_pool is not None:
+            if peer_fold and H == 2048 and k == 8:
+                full = engine_p2p.return_folded(
+                    rows.contiguous(), got.extra.contiguous(), peer_positions, peer_ascending, routing.indices,
+                    pool=peer_pool, world=ep, local_experts=e_local, row_routes=peer_routes,
+                    probabilities=recv_prb[:, 0] if defer_peer_weight else None)
+                _ENGINE_EP_CENSUS["peer_returns"] += 1
+                return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
             buf, tokens, combine_rows = engine_p2p.return_terms(
                 rows.contiguous(), got.extra.contiguous(), peer_positions, peer_ascending, routing.indices,
                 pool=peer_pool, world=ep, local_experts=e_local, row_routes=peer_routes,

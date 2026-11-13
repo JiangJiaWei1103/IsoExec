@@ -83,6 +83,11 @@ def _worker(rank,world,port):
                 _same(result.view(torch.int32),expected)
                 assert torch.equal(tokens,torch.arange(t,device=device).repeat_interleave(k))
                 assert torch.equal(rows,torch.arange(t*k,device=device,dtype=torch.int32).view(t,k))
+                from isoexec.ops.moe.carriers import ExpertOutputs
+                folded=P.return_folded(original[permutation].view(torch.float32),permutation,
+                     positions,ascending,ids,pool=pool,world=world,local_experts=local,row_routes=inverse)
+                _same(folded,_combine(ExpertOutputs(result,'permuted',RoutingResult(ids,probs,None),
+                                                   extra=tokens,combine_rows=rows),None))
                 probability_words=torch.randint(-(2**31),2**31-1,(t,k),device=device,dtype=torch.int32,
                                                  generator=torch.Generator(device=device).manual_seed(127))
                 probabilities=probability_words.view(torch.float32)
@@ -90,12 +95,17 @@ def _worker(rank,world,port):
                                       local_experts=local,capacity=capacity,padding_expert=-1)
                 weighted_pool=P.pool_for(group,device,world,h,k,wire_bf16=True)
                 assert weighted_pool is not None and weighted_pool.out.element_size()==2
-                result,_,_=P.return_terms(original[permutation].view(torch.float32),permutation,
+                result,tokens,rows=P.return_terms(original[permutation].view(torch.float32),permutation,
                      positions,ascending,ids,pool=weighted_pool,world=world,local_experts=local,
                      row_routes=inverse,probabilities=metadata[:,1].view(torch.float32))
                 wanted=(_pattern(routes,owners,h).view(torch.float32).bfloat16()*probabilities.flatten()[:,None].bfloat16()).float()
                 expected=torch.empty_like(wanted).index_copy_(0,dest,wanted)
                 _same(result,expected)
+                folded=P.return_folded(original[permutation].view(torch.float32),permutation,
+                     positions,ascending,ids,pool=weighted_pool,world=world,local_experts=local,
+                     row_routes=inverse,probabilities=metadata[:,1].view(torch.float32))
+                _same(folded,_combine(ExpertOutputs(result,'permuted',RoutingResult(ids,probabilities,None),
+                                                   extra=tokens,combine_rows=rows),None))
         # The production expert dimensions, identical weights/inputs for old/new dispatch.
         t,h,k,experts,intermediate=400,2048,8,256,512
         torch.manual_seed(781)
@@ -108,8 +118,14 @@ def _worker(rank,world,port):
         w2=torch.randn(experts//world,h,intermediate,device=device,dtype=x.dtype,generator=g)*0.02
         placement=Placement(tp=Axis(world,rank,group),ep=Axis(world,rank,group),dp=Axis(1,0,None),
                     pp=Axis(1,0,None),etp=Axis(1,0,None),cp=Axis(1,0,None),side='engine',leaves=8)
+        from isoexec.ops.moe.eager import combine_fixed_order
+        from isoexec.ops.moe.moe_sm90.integration import engine_combine
+        folded_combine=engine_combine(combine_fixed_order)
+        assert folded_combine.supports_peer_fold_fp32
+        assert not engine_combine(_combine).supports_peer_fold_fp32
         functions=[E.engine_expert_dispatch(expert_mlp,ep=world,ep_rank=rank,ep_group=group,
-                       combine=_combine,placement=placement,p2p_return=mode) for mode in (False,True)]
+                       combine=cb,placement=placement,p2p_return=mode)
+                   for mode,cb in ((False,_combine),(True,_combine),(True,folded_combine))]
         graphs,outputs=[],[]
         for fn in functions:
             for _ in range(3):fn(x,routing,w1,w2,weight_after_fc2=True)
@@ -122,10 +138,11 @@ def _worker(rank,world,port):
             probs.uniform_()
             # Repeated one-call graphs exercise the overwrite barrier on odd call counts.
             for _ in range(3):
-                graphs[0].replay();graphs[1].replay();_same(outputs[0],outputs[1])
+                for graph in graphs:graph.replay()
+                for actual in outputs[1:]:_same(outputs[0],actual)
         assert E.engine_ep_census_state()['peer_returns']>0
         assert any(pool.out_dtype==torch.bfloat16 for pool in P._POOLS.values())
-        timing={name:_time(graph) for name,graph in zip(('nccl_return','peer_return'),graphs)}
+        timing={name:_time(graph) for name,graph in zip(('nccl_return','peer_return','peer_fold'),graphs)}
         if rank==0:
             print(json.dumps({'case':'MoE dispatch plus real experts','T':t,'H':h,'K':k,'E':experts,
                        'I':intermediate,'world':world,'median_us':timing,'bitwise':'passed'}),flush=True)
