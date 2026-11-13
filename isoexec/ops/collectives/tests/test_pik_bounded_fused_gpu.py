@@ -35,7 +35,7 @@ def _snapshot(P, EPOCH, HISTORY, N: tl.int32, BLOCK: tl.constexpr):
     tl.store(HISTORY + step * N + i, value, i < N)
 
 
-def precompile_sm90():
+def precompile_sm90(*, persistent=False):
     """Compile the production aligned-pointer variants before allocating GPUs."""
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
@@ -61,9 +61,10 @@ def precompile_sm90():
             pointers |= {f"fl{i}": "*i32" for i in range(4)}
             pointers |= {"self_fl": "*i32", "ep_ptr": "*i32"}
             for vec in (1, 4):
-                fn = CG.fused_p2p_allreduce_kernel(4, push, False, bf16_root, vec)
+                factory = CG.persistent_fused_p2p_allreduce_kernel if persistent else CG.fused_p2p_allreduce_kernel
+                fn = factory(4, push, False, bf16_root, vec)
                 compile_kernel(fn, {"BLOCK": 2048, "WORLD": 4}, pointers,
-                               ("my_slot0", "my_slot1", "wbase1", "NB"))
+                               () if persistent else ("my_slot0", "my_slot1", "wbase1", "NB"))
             # The unchanged reference and its vec=4 admission comparison.
             for vec in (1, 4):
                 ref = CG.p2p_allreduce_kernel(4, push, False, bf16_root, vec=vec)
@@ -102,7 +103,7 @@ def _time(graph, group):
 
 
 @torch.no_grad()
-def check_group(rank, world, group, *, short=False):
+def check_group(rank, world, group, *, short=False, persistent=False):
     from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
     ensure_pik()
@@ -110,13 +111,17 @@ def check_group(rank, world, group, *, short=False):
 
     assert world == 4, "the production decode geometry needs a four-rank check"
     ar.set_root_cast_enabled(True)
+    ar.set_fused_persistent_enabled(persistent)
+    ar._PERSISTENT_GROUP.clear()
     ar.set_fused_enabled(False)
     ar._FUSED_GROUP.clear()
     steps = 8
     timings = []
     # The two real widths, recovered request capacities, and the EOS tail.
-    cases = ((1, 5120), (220, 5120), (1, 2048), (493, 2048)) if short else (
-             (1, 5120), (176, 5120), (220, 5120), (1, 2048), (400, 2048), (493, 2048))
+    cases = ((1, 5120), (219, 5120), (1, 2048), (493, 2048)) if short and persistent else (
+            ((1, 5120), (220, 5120), (1, 2048), (493, 2048)) if short else (
+             (1, 5120), (2, 5120), (176, 5120), (219, 5120), (220, 5120),
+             (1, 2048), (2, 2048), (400, 2048), (493, 2048)))
     for rows, width in cases:
         n = rows * width
         partial = torch.randn(n, device="cuda", dtype=torch.float32) * 0.1
@@ -131,6 +136,7 @@ def check_group(rank, world, group, *, short=False):
         torch.cuda.synchronize()  # capture records the computation; initialize its output before comparing
         ar.set_fused_enabled(True)
         ar._FUSED_GROUP.clear()
+        persistent_before = ar.fused_counts()["persistent_calls"]
         for _ in range(2):
             eager = ar.tree_all_reduce_rounded(partial, group)
         _same(eager, old)
@@ -168,7 +174,24 @@ def check_group(rank, world, group, *, short=False):
         fused_us = _time(after, group)
         _same(eager, retained)
         assert ar.fused_counts()["calls"] > 0
-        timings.append({"M": rows, "N": width, "before_us": before_us, "fused_us": fused_us})
+        row = {"M": rows, "N": width, "before_us": before_us, "fused_us": fused_us}
+        if persistent:
+            assert ar.fused_counts()["persistent_calls"] > persistent_before
+            assert ar.fused_counts()["persistent_admitted"] > 0
+            row["persistent_us"] = fused_us
+            ar.set_fused_persistent_enabled(False)
+            ar._PERSISTENT_GROUP.clear()
+            for _ in range(2):
+                ar.tree_all_reduce_rounded(partial, group)
+            atomic = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(atomic):
+                atomic_out = ar.tree_all_reduce_rounded(partial, group)
+            row["atomic_us"] = _time(atomic, group)
+            _same(atomic_out, timed)
+            ar.set_fused_persistent_enabled(True)
+            ar._PERSISTENT_GROUP.clear()
+            del atomic, atomic_out
+        timings.append(row)
         del before, old, graph, actual, after, timed, history, epoch, partial, eager, retained
         torch.cuda.synchronize()
     # NaNs, infinities, signed zeros and FP32 subnormals. Counts 1025/1039
@@ -194,7 +217,8 @@ def check_group(rank, world, group, *, short=False):
             assert bf16.view(torch.int16)[0].item() == 4  # nonzero BF16 subnormal
             assert fp32.view(torch.int32)[1].item() == -(2**31)
             assert bf16.view(torch.int16)[1].item() == -32768
-            for count in (1025, 1039, 2049, 4111):
+            for count in ((1025, 1039, 2049, 4111, 73729, 73743) if persistent else
+                          (1025, 1039, 2049, 4111)):
                 n = count * world if push else count
                 partial = torch.randn(n, device="cuda")
                 words = torch.tensor([0, -(2**31), 1, -(2**31)+1, 0x7f800000, -0x800000,
@@ -216,10 +240,13 @@ def check_group(rank, world, group, *, short=False):
         ar._agree = original_agree
     assert ar.fused_counts()["admitted"] == admitted
     assert ar.fused_counts()["rejected"] == 0, ar.fused_counts()
+    assert ar.transport_counts()["p2p_fallbacks"] == 0, ar.transport_counts()
+    if persistent:
+        assert ar.fused_counts()["persistent_calls"] > 0 and ar.fused_counts()["persistent_admitted"] > 0
     if rank == 0:
         print("BOUNDED_FUSED=" + json.dumps({"world": world, "bitwise": "passed",
               "mutable_odd_graphs": True, "eager_graph_alternation": True,
-              "timings": timings, "counts": ar.fused_counts()}), flush=True)
+              "persistent": persistent, "timings": timings, "counts": ar.fused_counts()}), flush=True)
 
 
 def _worker(rank, world, port):

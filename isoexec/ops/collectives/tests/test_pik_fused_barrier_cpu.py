@@ -18,6 +18,8 @@ AR = importlib.import_module("isoexec.ops.collectives.pik.allreduce")
 def _reset_fused_state():
     AR._FUSED_ADMIT.clear()
     AR._FUSED_GROUP.clear()
+    AR._PERSISTENT_GROUP.clear()
+    AR.set_fused_persistent_enabled(False)
     for k in AR._FUSED_COUNTS:
         AR._FUSED_COUNTS[k] = 0
     AR._FUSED_FIRST_REJECT = {}

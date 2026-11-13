@@ -829,6 +829,19 @@ FLAGS: List[Flag] = [
         "Both branches acknowledge peer-read completion, including odd-call graph replays.",
     ),
     Flag(
+        "ISOEXEC_PIK_FUSED_PERSISTENT",
+        "0",
+        ("both",),
+        "experimental grid-strided PIK tree all-reduce with at most 36 resident CTAs",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Requires ISOEXEC_PIK_FUSED_BARRIER=1 and group agreement. The original per-element tree is "
+        "called over disjoint integer tile offsets; each CTA handshakes only before and after its full loop. "
+        "System-scope release/acquire flags have one writer per source-rank/CTA/region. Admission checks "
+        "live words at two physical grid sizes and queries actual CUDA occupancy. Default off pending "
+        "GPU bitwise, liveness and timing validation.",
+    ),
+    Flag(
         "ISOEXEC_PIK_AR_VEC",
         "4",
         ("both",),
@@ -1277,6 +1290,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_BATCHED_LEAVES_MAX_M",
     "ISOEXEC_PIK_FASTLAUNCH",
     "ISOEXEC_PIK_FUSED_BARRIER",
+    "ISOEXEC_PIK_FUSED_PERSISTENT",
     "ISOEXEC_PIK_FUSED_OWNER_COMBINE",
     "ISOEXEC_PIK_FUSED_OWNER_MAX_BLOCKS",
     "ISOEXEC_PIK_FUSED_ROOT_CAST",

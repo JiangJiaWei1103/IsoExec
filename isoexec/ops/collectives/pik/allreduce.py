@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from .codegen import (
     fused_p2p_allreduce_kernel,
+    persistent_fused_p2p_allreduce_kernel,
     p2p_allreduce_kernel,
     tree_reduce_kernel,
 )
@@ -425,6 +426,10 @@ def _env_on(name: str, default: str = "0") -> bool:
 
 
 _FUSED_ON = _env_on(_FUSED_ENV)
+_PERSISTENT_ENV = "ISOEXEC_PIK_FUSED_PERSISTENT"
+_PERSISTENT_ON = _env_on(_PERSISTENT_ENV)
+_PERSISTENT_GRID = 36
+_PERSISTENT_GROUP: dict = {}
 _FUSED_BLOCK = 2048
 # One bound shared by every rank. The first compiled variant must separately
 # prove that this entire grid can be resident on every participating device.
@@ -433,7 +438,8 @@ _CUDA_OCCUPANCY = None
 
 # Cache the group-agreed fused-kernel verdict for each shape and dtype combination.
 _FUSED_ADMIT: dict = {}
-_FUSED_COUNTS = {"calls": 0, "admitted": 0, "rejected": 0, "errors": 0, "capture_skips": 0, "peer_vetoes": 0, "bounded_fallbacks": 0}
+_FUSED_COUNTS = {"calls": 0, "admitted": 0, "rejected": 0, "errors": 0, "capture_skips": 0, "peer_vetoes": 0,
+                 "bounded_fallbacks": 0, "persistent_calls": 0, "persistent_admitted": 0}
 _FUSED_FIRST_REJECT: dict = {}
 # Per process group: has this group AGREED that the fused path may be attempted at all?
 _FUSED_GROUP: dict = {}
@@ -450,11 +456,18 @@ def set_fused_enabled(on: bool) -> None:
     _FUSED_ON = bool(on)
 
 
+def set_fused_persistent_enabled(on: bool) -> None:
+    """Test hook; group agreement and numerical/occupancy admission still apply."""
+    global _PERSISTENT_ON
+    _PERSISTENT_ON = bool(on)
+
+
 def fused_counts() -> dict:
     """Per-process tally of the fused collective, plus the first rejection if any."""
     return {
         **_FUSED_COUNTS,
         "enabled": _FUSED_ON,
+        "persistent_enabled": _PERSISTENT_ON,
         "shapes": {str(k): v for k, v in _FUSED_ADMIT.items()},
         "first_reject": dict(_FUSED_FIRST_REJECT) or None,
     }
@@ -518,6 +531,18 @@ def _capturing() -> bool:
         return False
 
 
+def _persistent_group_on(group, device) -> bool:
+    """Settle the optional launch protocol once; all ranks retain one sequence."""
+    key = _group_key(group)
+    if key in _PERSISTENT_GROUP:
+        return _PERSISTENT_GROUP[key]
+    if _capturing():
+        return False
+    agreed = _agree(_PERSISTENT_ON, group, device)
+    _PERSISTENT_GROUP[key] = agreed
+    return agreed
+
+
 def _bits(t: torch.Tensor) -> torch.Tensor:
     """A tensor's bit pattern as an integer tensor."""
     if t.dtype == torch.float32:
@@ -573,6 +598,30 @@ class _FlagPool:
 
 _FLAGS: dict = {}
 _FLAG_KEEP: list = []
+_PERSISTENT_FLAGS: dict = {}
+
+
+class _PersistentFlagPool(_FlagPool):
+    """Block-major flags keep a CTA's peer words contiguous, with one writer per word."""
+
+    def my_slot(self, region: int) -> int:
+        return region * self.world * self.nb + self.rank
+
+
+def _persistent_flag_pool(device, group):
+    key = (device, _group_key(group), _world(group))
+    pool = _PERSISTENT_FLAGS.get(key)
+    if pool is None:
+        if _capturing():
+            raise RuntimeError("persistent fused flags require eager warmup before graph capture")
+        pool = _PersistentFlagPool(_PERSISTENT_GRID, device, group)
+        _PERSISTENT_FLAGS[key] = pool
+    return pool
+
+
+def _fused_grid(count: int, *, persistent=False) -> int:
+    grid = (count + _FUSED_BLOCK - 1) // _FUSED_BLOCK
+    return min(grid, _PERSISTENT_GRID) if persistent else grid
 
 
 def _flag_pool(nb: int, device, group) -> _FlagPool:
@@ -595,7 +644,7 @@ def _flag_pool(nb: int, device, group) -> _FlagPool:
     return pool
 
 
-def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None):
+def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None, *, persistent=False):
     """Fuse synchronization into the peer reduction kernel."""
     import triton
 
@@ -629,9 +678,12 @@ def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtyp
         base, count = rank * chunk, chunk
         outs = [pool.h_out.get_buffer(r, (n,), dt_out) for r in range(world)]
 
-    fp = _flag_pool(grid, partial.device, group)
+    grid = _fused_grid(count, persistent=persistent)
+    fp = (_persistent_flag_pool(partial.device, group) if persistent else
+          _flag_pool(grid, partial.device, group))
     vec = _fused_vec(push, count)
-    k = fused_p2p_allreduce_kernel(world, push, in_bf16, out_bf16, vec)
+    factory = persistent_fused_p2p_allreduce_kernel if persistent else fused_p2p_allreduce_kernel
+    k = factory(world, push, in_bf16, out_bf16, vec)
     fastlaunch_runtime(k, (grid,),
         *peers_in,
         *outs,
@@ -657,7 +709,7 @@ def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtyp
     return pool.out[:n].view(*shape)
 
 
-def _fused_resident_grid(partial: torch.Tensor, world: int, root_dtype, push: bool) -> int:
+def _fused_resident_grid(partial: torch.Tensor, world: int, root_dtype, push: bool, *, persistent=False) -> int:
     """Query CUDA occupancy for the actual compiled kernel, without executing it."""
     import ctypes
 
@@ -675,10 +727,12 @@ def _fused_resident_grid(partial: torch.Tensor, world: int, root_dtype, push: bo
         flags = torch.empty(1, device=partial.device, dtype=torch.int32)
         count = partial.numel() // world if push else partial.numel()
         vec = _fused_vec(push, count)
-        kernel = fused_p2p_allreduce_kernel(world, push, partial.dtype == torch.bfloat16,
-                                             dtype == torch.bfloat16, vec)
+        factory = persistent_fused_p2p_allreduce_kernel if persistent else fused_p2p_allreduce_kernel
+        kernel = factory(world, push, partial.dtype == torch.bfloat16, dtype == torch.bfloat16, vec)
+        metadata = ([0, world * _PERSISTENT_GRID, world * _PERSISTENT_GRID, _PERSISTENT_GRID]
+                    if persistent else [0, 1024, world * 1024, 1024])
         args = ([inp] * world + [out] * (world if push else 1) + [flags] * world
-                + [flags, flags, 0, 1024, world * 1024, 1024, 0, 16])
+                + [flags, flags, *metadata, 0, 16])
         compiled = kernel.warmup(*args, grid=(1,), BLOCK=_FUSED_BLOCK, WORLD=world, num_warps=4)
         compiled._init_handles()
         blocks = ctypes.c_int()
@@ -708,21 +762,23 @@ def _fused_vec(push: bool, count: int) -> int:
     return 4 if count % 16 == 0 else 1
 
 
-def _fused_key(partial, group, root_dtype, plan):
+def _fused_key(partial, group, root_dtype, plan, *, persistent=False):
     push, count = plan
     dtype = root_dtype if root_dtype is not None else partial.dtype
-    return (_group_key(group), partial.device, _world(group), partial.dtype, dtype,
-            push, _FUSED_BLOCK, _fused_vec(push, count), count == 1, count % 16)
+    key = (_group_key(group), partial.device, _world(group), partial.dtype, dtype,
+           push, _FUSED_BLOCK, _fused_vec(push, count), count == 1, count % 16)
+    return (*key, "persistent", _PERSISTENT_GRID) if persistent else key
 
 
-def _fused_other_grid(partial, world, plan):
+def _fused_other_grid(partial, world, plan, *, persistent=False):
     """A live-word probe with the same integer/tail class but another CTA count."""
     push, count = plan
     if count == 1:
         return None
-    grid = (count + _FUSED_BLOCK - 1) // _FUSED_BLOCK
+    grid = _fused_grid(count, persistent=persistent)
     for other in (grid + 1, grid - 1):
-        if not 1 <= other <= _FUSED_MAX_GRID:
+        limit = _PERSISTENT_GRID if persistent else _FUSED_MAX_GRID
+        if not 1 <= other <= limit:
             continue
         size = (other - 1) * _FUSED_BLOCK + (count % 16 or 16)
         n = size * world if push else size
@@ -760,7 +816,7 @@ def _fused_reject(key, reason: str, detail: str = "") -> None:
     logger.warning(msg)
 
 
-def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
+def _fused_admit(key, partial: torch.Tensor, group, root_dtype, *, persistent=False) -> bool:
     """Qualify one compiled variant and tail class across distinct CTA grids."""
     device = partial.device
     world = _world(group)
@@ -769,8 +825,10 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
         return False
     if partial.is_cuda:
         try:
-            resident = _fused_resident_grid(partial, world, root_dtype, plan[0])
-            local_ok, detail = resident >= _FUSED_MAX_GRID, f"resident={resident}, bound={_FUSED_MAX_GRID}"
+            resident = (_fused_resident_grid(partial, world, root_dtype, plan[0], persistent=True)
+                        if persistent else _fused_resident_grid(partial, world, root_dtype, plan[0]))
+            limit = _PERSISTENT_GRID if persistent else _FUSED_MAX_GRID
+            local_ok, detail = resident >= limit, f"resident={resident}, bound={limit}"
         except Exception as exc:  # noqa: BLE001
             local_ok, detail = False, repr(exc)
         # This vote is per compiled variant, never per new serving token count.
@@ -779,7 +837,7 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
             return False
     probes = [partial]
     if partial.is_cuda:
-        other = _fused_other_grid(partial, world, plan)
+        other = _fused_other_grid(partial, world, plan, persistent=persistent)
         if other is not None:
             probes.append(other)
     reason = detail = ""
@@ -787,7 +845,8 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
     for probe in probes:
         ref = _fused_reference(probe, group, None, root_dtype).clone()
         try:
-            got = _p2p_fused(probe, group, None, root_dtype).clone()
+            got = (_p2p_fused(probe, group, None, root_dtype, persistent=True)
+                   if persistent else _p2p_fused(probe, group, None, root_dtype)).clone()
         except Exception as exc:  # noqa: BLE001
             _FUSED_COUNTS["errors"] += 1
             local_ok, reason, detail = False, "the fused kernel raised", repr(exc)
@@ -810,12 +869,15 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
         return False
     _FUSED_ADMIT[key] = True
     _FUSED_COUNTS["admitted"] += 1
+    if persistent:
+        _FUSED_COUNTS["persistent_admitted"] += 1
     if _FUSED_COUNTS["admitted"] == 1:
         msg = (
             f"[ISOEXEC-PIK] FUSED barrier+reduce ADMITTED (first variant {key}): bounded grids now run "
             f"as ONE launch with peer-read completion. Raw bits were compared against the reference "
             f"on live words and another grid of the same tail class, then agreed across the group. "
-            f"BLOCK={_FUSED_BLOCK}, max_grid={_FUSED_MAX_GRID}; read pik.allreduce.fused_counts()."
+            f"BLOCK={_FUSED_BLOCK}, max_grid={_PERSISTENT_GRID if persistent else _FUSED_MAX_GRID}; "
+            f"persistent={persistent}; read pik.allreduce.fused_counts()."
         )
         print(msg, flush=True)
         logger.warning(msg)
@@ -827,6 +889,7 @@ def _tree_all_reduce_p2p(partial: torch.Tensor, group, out: torch.Tensor | None,
     world = _world(group)
     if not _fused_group_on(group, partial.device):
         return _p2p_unfused(partial, group, out, root_dtype)
+    persistent = _persistent_group_on(group, partial.device)
     if world < 2 or world & (world - 1):
         key = (_group_key(group), world, "unsupported_world")
         if key not in _FUSED_ADMIT:
@@ -836,17 +899,21 @@ def _tree_all_reduce_p2p(partial: torch.Tensor, group, out: torch.Tensor | None,
     if plan is None:
         _FUSED_COUNTS["bounded_fallbacks"] += 1
         return _fused_reference(partial, group, out, root_dtype)
-    key = _fused_key(partial, group, root_dtype, plan)
+    key = _fused_key(partial, group, root_dtype, plan, persistent=persistent)
     verdict = _FUSED_ADMIT.get(key)
     if verdict is None:
         if _capturing():
             _FUSED_COUNTS["capture_skips"] += 1
             return _fused_reference(partial, group, out, root_dtype)
-        verdict = _fused_admit(key, partial, group, root_dtype)
+        verdict = (_fused_admit(key, partial, group, root_dtype, persistent=True)
+                   if persistent else _fused_admit(key, partial, group, root_dtype))
     if not verdict:
         return _fused_reference(partial, group, out, root_dtype)
     _FUSED_COUNTS["calls"] += 1
-    return _p2p_fused(partial, group, out, root_dtype)
+    if persistent:
+        _FUSED_COUNTS["persistent_calls"] += 1
+    return (_p2p_fused(partial, group, out, root_dtype, persistent=True)
+            if persistent else _p2p_fused(partial, group, out, root_dtype))
 
 
 # Qualify the fused FP32-to-BF16 root cast against the separate cast.

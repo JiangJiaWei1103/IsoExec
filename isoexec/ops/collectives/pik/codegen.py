@@ -499,3 +499,83 @@ def fused_p2p_allreduce_kernel(c: int, push: bool, in_bf16: bool = False,
     tag = (f"_p2p_fused_ar_c{c}_{'push' if push else 'local'}"
            f"{'_bi' if in_bf16 else ''}{'_bo' if out_bf16 else ''}{f'_v{vec}' if vec != 1 else ''}")
     return _load(tag, _fused_ar_tmpl(c, push, in_bf16, out_bf16, vec))
+
+
+# A fixed, resident set of CTAs may each process several element tiles. The
+# arithmetic below is the original _ar_core, isolated in a JIT helper. Only its
+# integer base/count arguments change between iterations.
+_PERSISTENT_PUBLISH = """    tl.inline_asm_elementwise(
+        "{{ .reg .b32 tid; .reg .pred publish; mov.u32 tid, %tid.x; "
+        "setp.eq.u32 publish, tid, 0; @publish st.release.sys.global.u32 [$1], $2; "
+        "mov.u32 $0, 0; }}", constraints="=r,l,r,~{{memory}}",
+        args=[(fl{i} + my_slot{r} + pid * WORLD + one).to(tl.uint64), sv{r}],
+        dtype=tl.int32, is_pure=False, pack=1)
+"""
+
+_PERSISTENT_WAIT = """    w{r} = {wbase} + pid * WORLD + lane
+    ready{r} = 0
+    while ready{r} == 0:
+        v{r} = tl.inline_asm_elementwise(
+            "ld.acquire.sys.global.u32 $0, [$1];", constraints="=r,l,~{{memory}}",
+            args=[(self_fl + w{r}).to(tl.uint64)], dtype=tl.int32, is_pure=False, pack=1)
+        ready{r} = tl.min(tl.where(v{r} - seq{r} >= 0, 1, 0))
+"""
+
+
+def _persistent_barrier(r: int, c: int, wbase: str, ep: str) -> str:
+    """Each aligned flag word has one source-rank/block/tid0 writer.
+
+    All calls on a group must use one ordered stream, as required by its shared
+    staging buffers. Release/acquire loads/stores therefore need no RMW. The
+    compiler memory clobber and CTA barriers preserve the same ordering as the
+    atomic protocol, including completion of one-shot peer reads.
+    """
+    publish = "".join(_PERSISTENT_PUBLISH.format(i=i, r=r) for i in range(c))
+    return (
+        f"    seq{r} = tl.load(ep_ptr + {ep}) + 1\n"
+        f"    tl.debug_barrier()\n"
+        f"    tl.store(ep_ptr + {ep}, seq{r})\n"
+        f"    sv{r} = seq{r} + tl.zeros((1,), tl.int32)\n"
+        f"{publish}{_PERSISTENT_WAIT.format(r=r, wbase=wbase)}"
+    )
+
+
+def _persistent_fused_ar_tmpl(c: int, push: bool, in_bf16: bool, out_bf16: bool, vec: int = 1) -> str:
+    ins, outs = _ar_args(c, push)
+    flags = ", ".join(f"fl{i}" for i in range(c))
+    alignment = ("    base = tl.multiple_of(base, 4)\n    n = tl.multiple_of(n, 4)\n"
+                 if vec == 4 else "")
+    leading = _persistent_barrier(0, c, "0", "pid")
+    trailing = _persistent_barrier(1, c, "wbase1", "NB + pid")
+    return f"""
+import triton
+import triton.language as tl
+
+@triton.jit(do_not_specialize=["base", "n"])
+def _reduce_tile({ins}, {outs}, base: tl.int32, n: tl.int32, BLOCK: tl.constexpr):
+{alignment}{_ar_core(c, push, in_bf16, out_bf16, vec)}
+
+@triton.jit(do_not_specialize=["my_slot0", "my_slot1", "wbase1", "NB", "base", "n"])
+def kernel({ins}, {outs}, {flags}, self_fl, ep_ptr,
+           my_slot0: tl.int32, my_slot1: tl.int32, wbase1: tl.int32, NB: tl.int32,
+           base: tl.int32, n: tl.int32, BLOCK: tl.constexpr, WORLD: tl.constexpr):
+    pid = tl.program_id(0)
+    one = tl.arange(0, 1)
+    lane = tl.arange(0, WORLD)
+{leading}    tl.debug_barrier()
+    for tile_base in range(0, n, tl.num_programs(0) * BLOCK):
+        _reduce_tile({ins}, {outs}, base + tile_base, n - tile_base, BLOCK)
+    tl.debug_barrier()
+{trailing}"""
+
+
+@functools.lru_cache(maxsize=None)
+def persistent_fused_p2p_allreduce_kernel(c: int, push: bool, in_bf16: bool = False,
+                                         out_bf16: bool | None = None, vec: int = 1):
+    """The original tree over grid-strided tiles, with two peer handshakes per CTA."""
+    _check_pow2(c)
+    if out_bf16 is None:
+        out_bf16 = in_bf16
+    tag = (f"_p2p_persistent_ar_c{c}_{'push' if push else 'local'}"
+           f"{'_bi' if in_bf16 else ''}{'_bo' if out_bf16 else ''}{f'_v{vec}' if vec != 1 else ''}")
+    return _load(tag, _persistent_fused_ar_tmpl(c, push, in_bf16, out_bf16, vec))
