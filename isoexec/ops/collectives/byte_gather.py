@@ -13,7 +13,7 @@ import socket
 import torch
 import torch.distributed as dist
 
-_ENABLED = os.environ.get("ISOEXEC_SGLANG_BYTE_GATHER", "0") == "1"
+_ENABLED = os.environ.get("ISOEXEC_SGLANG_BYTE_GATHER", "1") == "1"
 _WIDEN_ENABLED = _ENABLED
 _SUPPORTED_WORLDS = (4,)
 _MAX_LOCAL_BYTES = 128 << 20

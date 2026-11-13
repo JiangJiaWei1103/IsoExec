@@ -850,7 +850,7 @@ FLAGS: List[Flag] = [
         "the separate operations because the measured fused form did not improve the EOS tail.",
     ),
     Flag(
-        "ISOEXEC_SGLANG_BYTE_GATHER", "0", ("engine",),
+        "ISOEXEC_SGLANG_BYTE_GATHER", "1", ("engine",),
         "read embedding owners and vocab columns from symmetric SM90 peer buffers",
         DEPLOYMENT, (ENGINE,),
         notes="SGLang TP4, one host, bounded local bytes and a group-agreed allocation before capture. "
