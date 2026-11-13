@@ -37,6 +37,7 @@ from isoexec.ops.gdn.gdn_cpr_sm90._extension import build_dir,extension
 # objects: only changed bindings/decode translation units need recompilation.
 # Never copy the old shared library into the new source-hash directory.
 destination=build_dir()
+destination.mkdir(parents=True,exist_ok=True)
 parent=destination.parent/'torch-2.14.0+cu130-py312-c50d1565838de4be'
 if parent.exists() and parent!=destination:
     for source in parent.iterdir():
