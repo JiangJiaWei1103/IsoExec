@@ -14,11 +14,16 @@ RMS_STAGES = ("norms.rms.pre_attn", "norms.rms.pre_mlp", "norms.rms.final")
 
 def rms(zero_centered: bool):
     """``norms.rms.*`` / ``norms.mla`` callable: ``fn(x, w, eps) -> y`` (same shape as ``x``)."""
-    from isoexec.ops.norms.norms_sm90.ops import rms_norm
+    from isoexec.ops.norms.norms_sm90.ops import add_rms_norm, rms_norm
 
     def fn(x, w, eps):
         return rms_norm(x, w, eps, zero_centered)
 
+    def add(x, residual, w, eps):
+        return add_rms_norm(x, residual, w, eps, zero_centered)
+
+    # The engine may combine its preceding BF16 add with this exact recipe.
+    fn.add_rms_norm = add
     return fn
 
 

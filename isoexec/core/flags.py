@@ -841,6 +841,14 @@ FLAGS: List[Flag] = [
         "Retains the existing NCCL path otherwise. Expert arithmetic, FP32 terms and ascending-expert fold are unchanged.",
     ),
     Flag(
+        "ISOEXEC_SGLANG_FUSE_ADD_RMS", "0", ("engine",),
+        "combine the authored BF16 residual add with the same SM90 RMSNorm recipe",
+        DEPLOYMENT, (ENGINE,),
+        notes="SGLang only, supported BF16 width 2048/5120 and exact sm90_rms_v1 binding. "
+        "Retains original parameter names and both fresh outputs. Grad-enabled calls keep the separate "
+        "add/norm operations and their original adjoints.",
+    ),
+    Flag(
         "ISOEXEC_SGLANG_GDN_REQUEST_CAPACITY", "1", ("engine",),
         "use available KV bytes to retain native request capacity with CPR request state",
         DEPLOYMENT, (ENGINE,),

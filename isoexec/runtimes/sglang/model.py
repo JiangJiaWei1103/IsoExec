@@ -169,6 +169,9 @@ class SglangModel(nn.Module):
         set_local_dims(self, tp_size=tp.world_size)
         allocate_tensors(self, device=torch.device("cuda", torch.cuda.current_device()))
         bind_body_ops(self.body, tp_group=self._tp_group, placement=placement)
+        from ._residual_norm import fuse_add_rms_norm
+
+        self.fused_add_rms_norm_sites = fuse_add_rms_norm(self.body)
         # Attention-DP peers that serve no request this step still enter every EP exchange (IDLE batches).
         # They run the MoE calls in the body graph's execution order, which fixes the exchange order.
         self._moe_layers = tuple(
