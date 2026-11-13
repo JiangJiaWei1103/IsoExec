@@ -1,0 +1,597 @@
+{
+  "date": "2026-11-13",
+  "base": "3f9e99ab319ec5938b08e23971d5f9d882f40b71",
+  "implementation_head": "0d735573f31561ffd9c68b0bec262847389d9f45",
+  "goal": {
+    "C512_IsoExec_div_Native_output_throughput": 0.9,
+    "status": "not_verified",
+    "complete": false,
+    "reason": "No post-change full-model C512 benchmark. Component timing cannot establish end-to-end throughput or full-model bitwise parity."
+  },
+  "scope": {
+    "user_owns": "C512 workload profiling for prefill insertion and changing decode batch composition (handoff item 5)",
+    "this_turn": "GDN decode slot normalization and packed inputs; residual add/RMSNorm launches; embedding/vocabulary gather; TP barrier experiment",
+    "tillicum_accessed": false,
+    "source_trace_modified": false
+  },
+  "handoff": {
+    "path": "my_docs/sgl_bench/c512-profile-3f9e99ab/README.md",
+    "job": 462554,
+    "observed_full_C512_ratio": {
+      "27B": 0.784,
+      "35B": 0.814
+    },
+    "regression_steady_ratio_estimate": {
+      "27B": 0.828,
+      "35B": 0.867
+    },
+    "note": "Observed full-run ratios and regression steady estimates are different quantities; neither is a measurement of these commits."
+  },
+  "commits": [
+    {
+      "commit": "53db45e3d456740ac3438bee403c3c582265c999",
+      "subject": "perf(sglang): share normalized GDN decode slots across layers"
+    },
+    {
+      "commit": "2ce0e4fb215eeb54f4dbcadcb66a22aa07df98e9",
+      "subject": "perf(pik): qualify bounded barrier fusion across decode sizes"
+    },
+    {
+      "commit": "1eed388436c9214beec162023ab686e53f6259be",
+      "subject": "perf(sglang): combine residual adds with the bound SM90 RMSNorm"
+    },
+    {
+      "commit": "dfdde57a91702e52afe12baf2d5d7a4a323b5c7a",
+      "subject": "perf(sglang): gather embedding owners and vocab from symmetric peers"
+    },
+    {
+      "commit": "debcead6c1ac08ec65cde68af4948715d037bbe9",
+      "subject": "perf(gdn): consume packed decode rows without concatenation"
+    },
+    {
+      "commit": "332d863a5d3554c948071f66f4209b63b3a19b76",
+      "subject": "perf(sglang): enable qualified residual add and RMSNorm fusion"
+    },
+    {
+      "commit": "7cb8bbbc5616de97d4c90bc93effc19f75ae9683",
+      "subject": "perf(sglang): enable validated TP4 embedding and vocab peer gathers"
+    },
+    {
+      "commit": "0d735573f31561ffd9c68b0bec262847389d9f45",
+      "subject": "fix(validation): initialize captured allreduce outputs before comparison"
+    }
+  ],
+  "runtime": {
+    "torch": "2.14.0+cu130",
+    "triton": "3.8.0",
+    "cuda": "13.0",
+    "sglang": "0.5.23",
+    "gpu": "NVIDIA H200"
+  },
+  "production_defaults": {
+    "ISOEXEC_SGLANG_FUSE_ADD_RMS": "1",
+    "ISOEXEC_SGLANG_BYTE_GATHER": "1",
+    "ISOEXEC_PIK_FUSED_BARRIER": "0"
+  },
+  "changes": [
+    {
+      "paths": [
+        "isoexec/runtimes/sglang/_inputs.py",
+        "isoexec/runtimes/sglang/_binding.py"
+      ],
+      "behavior": "Prepare GDN decode slot_in once per step and reuse across layers. Keep the original rows for convolution and snapshots.",
+      "numerics": "Only integer metadata moves; existing GDN floating operations unchanged."
+    },
+    {
+      "paths": [
+        "isoexec/ops/gdn/gdn_cpr_sm90/engine_state.py",
+        "isoexec/ops/gdn/gdn_cpr_sm90/ops.py",
+        "isoexec/ops/gdn/conv_sm90/csrc/conv_fwd.cu"
+      ],
+      "behavior": "Use an alias only for storage-adjacent q/k/v rows. Convolution reads row-strided input and writes owned output; fallback keeps the original cat path.",
+      "numerics": "Convolution expression and narrowing order unchanged. NULL lanes copy raw words. Removes cat; do not count an additional pre-existing GDN copy as removed."
+    },
+    {
+      "paths": [
+        "isoexec/runtimes/sglang/_residual_norm.py",
+        "isoexec/ops/norms/norms_sm90/integration.py"
+      ],
+      "behavior": "SGLang FX graph uses existing SM90 add_rms_norm for supported BF16 residual add/RMSNorm sites, preserving both owned outputs, parameter identity, checks and operand order.",
+      "numerics": "Existing fused CUDA forward, tested raw BF16 patterns. Grad-enabled calls retain the original autograd graph. Width 5120 with rows <=2 retains original separate operations due measured regression."
+    },
+    {
+      "paths": [
+        "isoexec/ops/collectives/byte_gather.py",
+        "isoexec/ops/collectives/_byte_gather_kernel.py",
+        "isoexec/runtimes/engine_ops.py"
+      ],
+      "behavior": "SGLang TP4 embedding owner selection and vocabulary concatenation use bounded symmetric peer buffers, ordered columns and owned outputs. Unsupported or unprepared capture paths retain NCCL.",
+      "numerics": "No reduction change. BF16-to-FP32 store matched Torch on all 65536 BF16 patterns on H200. Trainer/vLLM default call paths unchanged."
+    }
+  ],
+  "GPU_validation": {
+    "device": "4 x NVIDIA H200, TP4 on one host",
+    "kernels": {
+      "app": "ap-PSDxCETRTP3ylwV6WGy72t",
+      "pytest_passed": 41,
+      "scope": [
+        "28 add/RMSNorm cases, raw BF16 words, owned outputs, repeated graphs",
+        "9 row-strided convolution update cases",
+        "2 packed GDN decode/graph state cases including 68 replays and boundary crossing",
+        "2 existing convolution hazard/state round-trip tests"
+      ],
+      "whole_driver_returncode": 1,
+      "driver_failure": "After kernel and byte-gather checks passed, reduction test compared capture output before the graph had first replayed. Test fixed and reductions rerun separately; the whole first driver is not a pass."
+    },
+    "byte_gather": {
+      "world": 4,
+      "all_bf16_images": 65536,
+      "bitwise": "passed",
+      "odd_call_graph_replay": "passed",
+      "captured_pool_growth": "passed",
+      "timing_mean_us_max_rank": {
+        "embedding_B1": {
+          "nccl_us": 32.156002044677734,
+          "p2p_us": 11.67199993133545
+        },
+        "vocabulary_B1": {
+          "nccl_us": 44.39999771118164,
+          "p2p_us": 12.927999496459961
+        },
+        "embedding_B400": {
+          "nccl_us": 50.12800216674805,
+          "p2p_us": 17.483999252319336
+        },
+        "vocabulary_B400": {
+          "nccl_us": 975.5439453125,
+          "p2p_us": 482.9280090332031
+        }
+      },
+      "transport": {
+        "p2p_columns": 13,
+        "p2p_owners": 14,
+        "declined": 0,
+        "capture_skips": 0,
+        "first_capture_skip": null
+      }
+    },
+    "add_rms_norm_timing": [
+      {
+        "case": "add_rms_norm",
+        "M": 1,
+        "N": 2048,
+        "before_us": 4.333999939262867,
+        "after_us": 3.510999958962202,
+        "bitwise": "passed"
+      },
+      {
+        "case": "add_rms_norm",
+        "M": 1,
+        "N": 5120,
+        "before_us": 4.9600000493228436,
+        "after_us": 5.044000223278999,
+        "bitwise": "passed"
+      },
+      {
+        "case": "add_rms_norm",
+        "M": 219,
+        "N": 2048,
+        "before_us": 5.102999974042177,
+        "after_us": 3.773000091314316,
+        "bitwise": "passed"
+      },
+      {
+        "case": "add_rms_norm",
+        "M": 219,
+        "N": 5120,
+        "before_us": 6.391000002622604,
+        "after_us": 6.045000161975622,
+        "bitwise": "passed"
+      },
+      {
+        "case": "add_rms_norm",
+        "M": 400,
+        "N": 2048,
+        "before_us": 5.44800003990531,
+        "after_us": 4.044999834150076,
+        "bitwise": "passed"
+      },
+      {
+        "case": "add_rms_norm",
+        "M": 400,
+        "N": 5120,
+        "before_us": 7.00599979609251,
+        "after_us": 6.9519998505711555,
+        "bitwise": "passed"
+      }
+    ],
+    "atomic_fused_reductions": {
+      "app": "ap-eDBvTQpHAoHluL9Od18BTy",
+      "returncode": 0,
+      "result": {
+        "world": 4,
+        "bitwise": "passed",
+        "mutable_odd_graphs": true,
+        "eager_graph_alternation": true,
+        "timings": [
+          {
+            "M": 1,
+            "N": 5120,
+            "before_us": 19.32400131225586,
+            "fused_us": 36.62800216674805
+          },
+          {
+            "M": 176,
+            "N": 5120,
+            "before_us": 33.64799880981445,
+            "fused_us": 47.816001892089844
+          },
+          {
+            "M": 220,
+            "N": 5120,
+            "before_us": 37.3120002746582,
+            "fused_us": 58.84400177001953
+          },
+          {
+            "M": 1,
+            "N": 2048,
+            "before_us": 11.97599983215332,
+            "fused_us": 34.58399963378906
+          },
+          {
+            "M": 400,
+            "N": 2048,
+            "before_us": 30.492000579833984,
+            "fused_us": 46.231998443603516
+          },
+          {
+            "M": 493,
+            "N": 2048,
+            "before_us": 34.07600021362305,
+            "fused_us": 50.492000579833984
+          }
+        ],
+        "counts": {
+          "calls": 57,
+          "admitted": 12,
+          "rejected": 0,
+          "errors": 0,
+          "capture_skips": 0,
+          "peer_vetoes": 0,
+          "bounded_fallbacks": 0,
+          "enabled": true,
+          "first_reject": null
+        }
+      },
+      "production_enabled": false,
+      "reason": "Raw bit/odd mutable graph/tail cases passed, but measured latency regressed."
+    },
+    "st_ld_experiment": {
+      "app": "ap-blFYQxV4uAZhkZJFzkKVRx",
+      "returncode": 124,
+      "child_timeout_seconds": 15,
+      "status": "unverified",
+      "reason": "No completion marker before timeout. Insufficient evidence to distinguish time limit from liveness issue.",
+      "production_restored": "atomic_xchg release / atomic_add acquire flag codegen",
+      "unapplied_patch": "tools/validation/fixtures/sglang_decode_fixed_cost_20261113-st-ld-unverified.patch.json",
+      "unapplied_patch_base": "7cb8bbbc"
+    }
+  },
+  "CPU_validation": [
+    {
+      "record": "cpu-v2.json",
+      "result": "190 passed (overlapping tests, not additive with other runs)"
+    },
+    {
+      "record": "cpu-v3.json",
+      "result": "14 passed; captured Qwen graph coverage"
+    },
+    {
+      "command": "/tmp/isoexec-slime-review-venv/bin/python -m pytest -q isoexec/ops/collectives/tests/test_pik_fused_barrier_cpu.py isoexec/ops/collectives/tests/test_pik_ar_vec_cpu.py",
+      "result": "41 passed, 70 skipped after production codegen restore; skipped Triton/GPU-dependent cases are not a pass"
+    },
+    {
+      "command": "/tmp/isoexec-slime-review-venv/bin/python -m pytest -q isoexec/runtimes/sglang/tests/test_residual_norm_cpu.py isoexec/runtimes/sglang/tests/test_gdn_decode_slots_cpu.py isoexec/ops/gdn/gdn_cpr_sm90/tests/test_qkv_prefix_cpu.py isoexec/ops/collectives/tests/test_byte_gather_cpu.py",
+      "result": "39 passed, 2 skipped with final enabled defaults"
+    }
+  ],
+  "tested_source_difference": {
+    "kernel_sources_match_GPU_manifests": true,
+    "post_GPU_changes": [
+      "Enable two validated runtime flags by default and print residual norm site count.",
+      "Fallback to original operations for width5120 rows<=2.",
+      "FlagPool.mine becomes a distinct Tensor view at the same address, validated on CPU; fused path remains disabled.",
+      "Reduction test baseline replay fix and short-test selection."
+    ],
+    "note": "This is a combination of component proofs; no claim that one final end-to-end model run has passed."
+  },
+  "remaining": [
+    "TP barrier fusion is disabled; original barrier/allreduce launches remain a material bottleneck.",
+    "Main gdn_cpr decode_kernel arithmetic/scheduling is unchanged. Removing slot and cat launches does not establish removal of the 1.87/1.33 ms measured kernel gap.",
+    "35B NCCL AllGather cross-rank durations include skew; do not treat the entire traced 2.08 ms as transport time.",
+    "User is investigating C512 prefill insertion/batch composition effects; no duplicate GPU job was submitted.",
+    "No measured C512 ratio for these changes; 0.9 remains unverified."
+  ],
+  "reproduce": {
+    "single_host_4_GPU_command": "PYTHONPATH=. ISOEXEC_PIK_FASTLAUNCH=1 python -m isoexec.ops.collectives.tests.bench_decode_fixed_cost_gpu",
+    "CPU_precompile": [
+      "isoexec.ops.collectives.tests.test_byte_gather_gpu.precompile_sm90",
+      "isoexec.ops.collectives.tests.test_pik_bounded_fused_gpu.precompile_sm90"
+    ],
+    "warning": "GPU commands incur cost. No more GPU work authorized by this record. The Modal wrapper requires a frozen source manifest and a matching successful CPU image receipt; it does not submit automatically."
+  },
+  "cost": {
+    "profile": "n26100456",
+    "environment": "main",
+    "currency": "USD",
+    "description": "isoexec-decode-fixed-cost",
+    "reported_total": "0.41502040",
+    "includes": "CPU preparation, all three GPU attempts, failed validation and timeout included",
+    "billing_rows": [
+      {
+        "object_id": "ap-0yc92feSqiPxzYetiU7obN",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.02150362"
+      },
+      {
+        "object_id": "ap-6cDadv9IfmJm3tXgLQQQLP",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.01872777"
+      },
+      {
+        "object_id": "ap-6r8xAusS9VuN1yYwjq5VAp",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00234675"
+      },
+      {
+        "object_id": "ap-IfwWnQKcGi8WYN29ssUzls",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00369161"
+      },
+      {
+        "object_id": "ap-L0KFV2wLkUWxaVpBezwxwp",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00083567"
+      },
+      {
+        "object_id": "ap-L5LS9apvfZrJxdXqErGsiL",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.01958614"
+      },
+      {
+        "object_id": "ap-PSDxCETRTP3ylwV6WGy72t",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.12487804"
+      },
+      {
+        "object_id": "ap-PlDyy3LAI247RJCJA6pUUu",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00226408"
+      },
+      {
+        "object_id": "ap-SJC1CpjxPHnsEMnnR3ksMP",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00015925"
+      },
+      {
+        "object_id": "ap-blFYQxV4uAZhkZJFzkKVRx",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.09238597"
+      },
+      {
+        "object_id": "ap-eDBvTQpHAoHluL9Od18BTy",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.12651796"
+      },
+      {
+        "object_id": "ap-ir2N73kW3vLjC1mjEiatWU",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00130985"
+      },
+      {
+        "object_id": "ap-vjZBjz0dF0d3lfq5Ritj4C",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00042830"
+      },
+      {
+        "object_id": "ap-zcEyQ9xpAiPcnxpNcrah74",
+        "description": "isoexec-decode-fixed-cost",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00038539"
+      }
+    ],
+    "apps": [
+      {
+        "app_id": "ap-blFYQxV4uAZhkZJFzkKVRx",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 12:18:03-08:00",
+        "stopped_at": "2026-11-13 12:18:32-08:00"
+      },
+      {
+        "app_id": "ap-PlDyy3LAI247RJCJA6pUUu",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 12:15:17-08:00",
+        "stopped_at": "2026-11-13 12:16:55-08:00"
+      },
+      {
+        "app_id": "ap-eDBvTQpHAoHluL9Od18BTy",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:57:12-08:00",
+        "stopped_at": "2026-11-13 11:57:49-08:00"
+      },
+      {
+        "app_id": "ap-ir2N73kW3vLjC1mjEiatWU",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:54:37-08:00",
+        "stopped_at": "2026-11-13 11:55:43-08:00"
+      },
+      {
+        "app_id": "ap-PSDxCETRTP3ylwV6WGy72t",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:49:19-08:00",
+        "stopped_at": "2026-11-13 11:49:51-08:00"
+      },
+      {
+        "app_id": "ap-U6fl3ywC0Z9HGjD59Dyqqa",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:45:21-08:00",
+        "stopped_at": "2026-11-13 11:49:02-08:00"
+      },
+      {
+        "app_id": "ap-IfwWnQKcGi8WYN29ssUzls",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:37:38-08:00",
+        "stopped_at": "2026-11-13 11:39:38-08:00"
+      },
+      {
+        "app_id": "ap-6r8xAusS9VuN1yYwjq5VAp",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:32:14-08:00",
+        "stopped_at": "2026-11-13 11:34:01-08:00"
+      },
+      {
+        "app_id": "ap-SJC1CpjxPHnsEMnnR3ksMP",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:28:22-08:00",
+        "stopped_at": "2026-11-13 11:28:38-08:00"
+      },
+      {
+        "app_id": "ap-zcEyQ9xpAiPcnxpNcrah74",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:27:15-08:00",
+        "stopped_at": "2026-11-13 11:27:45-08:00"
+      },
+      {
+        "app_id": "ap-vjZBjz0dF0d3lfq5Ritj4C",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:25:19-08:00",
+        "stopped_at": "2026-11-13 11:25:52-08:00"
+      },
+      {
+        "app_id": "ap-L5LS9apvfZrJxdXqErGsiL",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:22:44-08:00",
+        "stopped_at": "2026-11-13 11:27:19-08:00"
+      },
+      {
+        "app_id": "ap-0yc92feSqiPxzYetiU7obN",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:13:38-08:00",
+        "stopped_at": "2026-11-13 11:19:28-08:00"
+      },
+      {
+        "app_id": "ap-6cDadv9IfmJm3tXgLQQQLP",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 11:02:15-08:00",
+        "stopped_at": "2026-11-13 11:06:51-08:00"
+      },
+      {
+        "app_id": "ap-L0KFV2wLkUWxaVpBezwxwp",
+        "description": "isoexec-decode-fixed-cost",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 10:58:15-08:00",
+        "stopped_at": "2026-11-13 10:59:04-08:00"
+      }
+    ],
+    "all_apps_stopped_and_tasks_zero": true
+  },
+  "raw_records_directory": "tools/validation/fixtures/sglang_decode_fixed_cost_20261113",
+  "raw_sha256": {
+    "kernels-and-gathers.json": "b2c54379807ce6d38b9e16eaa592ca6286e8eeacc7a844b6571a223743dcb98d",
+    "atomic-reductions.json": "4510d2cf5e847b6179d7ff5e48a12a46d3845b9e894c57aedd743973f667f1f9",
+    "st-ld-timeout.json": "e000a038ae10d65f9edb157a9ce4fecbc19b0afa6095ac5e213f80b21c3ba427",
+    "cpu-v2.json": "7991f44156fd23c24b7d31e2651e6737c407ba7156a98800061f7aa8c4b3c705",
+    "cpu-v3.json": "cafbe8f3b6f99eefbbc335cf9f6a95ba7f7dcbf694d444290a0fb74245821a6c",
+    "cast-source.json": "4f0477176e8b831356898f91d840f2d5074fb57189e2f385bf630922639f0f50"
+  },
+  "implementation_sha256": {
+    "isoexec/core/flags.py": "40bd269a01187a275cc03fcb284a2ee5cf7ed87b18e3361401ffc665061c7a6f",
+    "isoexec/ops/collectives/_byte_gather_kernel.py": "48eaa53d2ce00ae10ddd2c0a18d503c650f4a6d93d0eca50dc2a3daa067439a7",
+    "isoexec/ops/collectives/byte_gather.py": "4968d3e70606330fc3bdd077f01ec8cc91bbe1855c3001c3d8f477ad94a6346c",
+    "isoexec/ops/collectives/pik/allreduce.py": "af4bb302f7982d72c85c3adddd2fd200bb716152c7979c48e12442f3bc6c3aaa",
+    "isoexec/ops/collectives/pik/codegen.py": "f2f9706740d17746f03811a815712a7d3d5cb4dec5c32dd031ba975293a36d00",
+    "isoexec/ops/collectives/tests/test_byte_gather_cpu.py": "2ec30f622108c08722cb97cddeddaad58318c5b1ecca8b06ee251a5d83360cf7",
+    "isoexec/ops/collectives/tests/test_byte_gather_gpu.py": "a76d2cfcae886bd7e6c0610cdbd0efddf2992777461f1b7b7f21b28f0c4d0472",
+    "isoexec/ops/collectives/tests/test_pik_ar_vec_cpu.py": "7acd568ca394139e43afad7e520c262afe9e3de0aca89b81a394819e4bdb1087",
+    "isoexec/ops/collectives/tests/test_pik_bounded_fused_gpu.py": "31a099b4cca7dad9dac74a97f586911f35ee6ff16c528f67a6bd905a5f9e7adf",
+    "isoexec/ops/collectives/tests/test_pik_decode_gpu.py": "d69ccc87f2feae3c98a44197af96d42e3ab65428129c7448977ae01960af4b33",
+    "isoexec/ops/collectives/tests/test_pik_fused_barrier_cpu.py": "c7aae3d69c97f73094ddb6e6ec5b4ac7c657bd1f2807707ac5375daf518bdaae",
+    "isoexec/ops/collectives/tp_bytes.py": "948e04ad4c1a5bbbe7c4dc085d27011a8eced31e79dd2406b25ab81b0ec7cc27",
+    "isoexec/ops/gdn/conv_sm90/csrc/conv_fwd.cu": "31d9194db2ba9b0d9d4bd54dbf36b1f96cab432d634f0fc2db48d97edda901b2",
+    "isoexec/ops/gdn/conv_sm90/integration.py": "607f7b53253d5a3c42302dc7377807db64a5bdb56736e101ad94582d5e83d943",
+    "isoexec/ops/gdn/conv_sm90/ops.py": "cb456c5904d63ab47157165f10089fdacac725cee4301a4808e3d25dcc3c1023",
+    "isoexec/ops/gdn/conv_sm90/tests/test_update_strides_gpu.py": "aebc711eb8266142d6e1dc365de89321ecbf6c7fcf0981944e1b83cdfe3219f1",
+    "isoexec/ops/gdn/gdn_cpr_sm90/engine_state.py": "1a6add480d40bf067c1bfbc70a05a38cda8ee4810e60daa69b84947ea43ebe27",
+    "isoexec/ops/gdn/gdn_cpr_sm90/ops.py": "173467f4be9430e1584da1173a38412b47f8d7c7eec5a7de1b6b826bcb17c125",
+    "isoexec/ops/gdn/gdn_cpr_sm90/tests/test_decode_qkv_graph_gpu.py": "6a5992bd1e7e0d71865f311d37560ef74efbf3924824e966eca3141def5aab68",
+    "isoexec/ops/gdn/gdn_cpr_sm90/tests/test_qkv_prefix_cpu.py": "5d10e40a370a39363dbd22abad311d2572716aad4c5eb42501e27c8ec76245d3",
+    "isoexec/ops/norms/norms_sm90/integration.py": "84c8aeb449a71e1e7a24879b35d96b8d53a61a5be9cb15c6e7b1f0636d25342a",
+    "isoexec/runtimes/engine_binding.py": "743ebb4cf0a1476f5551f4901d4498e3feab18f4af5b52e1bdff9b776d77803c",
+    "isoexec/runtimes/engine_ops.py": "93f9791588e7397e2fb0a8a3db32879aea35d09435121850688922e5a3136f47",
+    "isoexec/runtimes/sglang/_binding.py": "c6e384e0e3f6a2bb17f2cd4dfb0f9fb545d0d45f73119bf4744c6cae910f0616",
+    "isoexec/runtimes/sglang/_inputs.py": "ac5d54b85221386d9d9bb27366f518ae1547e5b495205da2d26e70031b914fb1",
+    "isoexec/runtimes/sglang/_residual_norm.py": "b1c967e1a0ec52942c3477b42231a47476553f97b84259232396a802eab3bd3e",
+    "isoexec/runtimes/sglang/model.py": "a7ca92c5afdc905169776e6ae09ccb4551a981a47f896915582421fd6885df9f",
+    "isoexec/runtimes/sglang/tests/test_gdn_decode_slots_cpu.py": "0f936c72b1d52fe01e451d95d8058b849e88d1384d1b3ea27664b8a7ea6c3308",
+    "isoexec/runtimes/sglang/tests/test_residual_norm_cpu.py": "5ede3cf361443c32aafb9f99f14254e1606b757cdc708fc69f72f0bfc0548505",
+    "isoexec/runtimes/sglang/tests/test_residual_norm_gpu.py": "95e33faf95064d7807abe1fbca5cf18c18abf6b9ac96569cf1b4e9b2df3e36ab",
+    "isoexec/ops/collectives/tests/bench_decode_fixed_cost_gpu.py": "df5ea292a0470ed7aed18f29710a9d871c2f6ebb85b8ad1a9e0bbe1725349586",
+    "tools/validation/modal_decode_fixed_cost.py": "16fdc2e3ca92a01f105a18c947a9bc92cc0c4fccc9cee073f03affe08ebeaca2"
+  }
+}

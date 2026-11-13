@@ -1,0 +1,52 @@
+{
+  "header": "/usr/local/cuda/include/cuda_bf16.hpp",
+  "snippet": "t16_rn(b));\n)\n    return val;\n}\n\n#if defined(__CUDACC__) || defined(_NVHPC_CUDA)\n__CUDA_BF16_DECL__ float __internal_device_bfloat162float(const unsigned short h)\n{\n    float f;\nNV_IF_ELSE_TARGET(NV_PROVIDES_SM_90,\n    asm(\"{ cvt.f32.bf16 %0, %1;}\\n\" : \"=f\"(f) : \"h\"(h));\n,\n    asm(\"{ mov.b32 %0, {0,%1};}\\n\" : \"=f\"(f) : \"h\"(h));\n)\n    return f;\n}\n#endif /* defined(__CUDACC__) || defined(_NVHPC_CUDA) */\n\n__CUDA_HOSTDEVICE_BF16_DECL__ float __internal_bfloat162float(const unsigned short h)\n{\n    float f;\nNV_IF_ELSE_TARGET(NV_IS_DEVICE,\n    f = __internal_device_bfloat162float(h);\n,\n    unsigned int u = static_cast<unsigned int>(h) << 16;\n    f = __internal_uint_as_float(u);\n)\n    return f;\n}\n\n__CUDA_HOSTDEVICE_BF16_DECL__ float __bfloat162float(const __nv_bfloat16 a)\n{\n    return __internal_bfloat162float(static_cast<__nv_bfloat16_raw>(a).x);\n}\n__CUDA_HOSTDEVICE_BF16_DECL__ float __low2float(const __nv_bfloat162 a)\n{\n    return __internal_bfloat162float(static_cast<__nv_bfloat162_raw>(a).x);\n}\n\n__CUDA_HOSTDEVICE_BF16_DECL__ float __high2float(const __nv_bfloat162 a)\n{\n    return __internal_bfloat162float(static_cast<__nv_bfloat162_raw>(a).y);\n}\n\n/* CUDA vector-types compatible vector creation function (note returns __nv_bfloat162, not nv_bfloat162) */\n__CUDA_HOSTDEVICE_BF16_DECL__ __nv_bfloat162 make_bfloat162(const __nv_bfloat16 x, const __nv_bfloat16 y)\n{\n    __nv_bfloat162 t; t.x = x; t.y = y; return t;\n}\n\n/* Definitions of intrinsics */\n__CUDA_HOSTDEVICE_BF16_DECL__ __nv_bfloat162 __float22bfloat162_rn(const float2 a)\n{\n    __nv_bfloat162 val = __floats2bfloat162_rn(a.x, a.y);\n    return val;\n}\n__CUDA_HOSTDEVICE_BF16_DECL__ float2 __bfloat1622float2(const __nv_bfloat162 a)\n{\n    float hi_float;\n    float lo_float;\n    lo_float = __internal_bfloat162float(((__nv_bfloat1",
+  "column_cast_ptx": [
+    {
+      "path": "/home/ray/.triton/cache/OE2ONQOCJTXBSNMREKCR7J4RZF6UK6VXM7FOP667OTD2DBL7ZLBA/_columns.ptx",
+      "instructions": [
+        "\tshl.b32 \t%r10, %r9, 10;",
+        "\tshl.b32 \t%r12, %r11, 2;",
+        "\t@%p1 ld.global.b16 { %rs1 }, [ %rd1 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs2 }, [ %rd2 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs3 }, [ %rd3 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs4 }, [ %rd4 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs5 }, [ %rd5 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs6 }, [ %rd6 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs7 }, [ %rd7 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs8 }, [ %rd8 + 0 ];",
+        "\tcvt.f32.bf16 \t%r1, %rs1;",
+        "\tcvt.f32.bf16 \t%r2, %rs2;",
+        "\tcvt.f32.bf16 \t%r3, %rs3;",
+        "\tcvt.f32.bf16 \t%r4, %rs4;",
+        "\tcvt.f32.bf16 \t%r5, %rs5;",
+        "\tcvt.f32.bf16 \t%r6, %rs6;",
+        "\tcvt.f32.bf16 \t%r7, %rs7;",
+        "\tcvt.f32.bf16 \t%r8, %rs8;"
+      ]
+    },
+    {
+      "path": "/home/ray/.triton/cache/S537TFRAECAHJTLOLXB43OINLK3QZ6ARXJ26T7FFBCCKGW5YQLYA/_columns.ptx",
+      "instructions": [
+        "\tshl.b32 \t%r10, %r9, 10;",
+        "\tshl.b32 \t%r12, %r11, 2;",
+        "\t@%p1 ld.global.b16 { %rs1 }, [ %rd1 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs2 }, [ %rd2 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs3 }, [ %rd3 + 0 ];",
+        "\t@%p1 ld.global.b16 { %rs4 }, [ %rd4 + 0 ];",
+        "\t@%p2 ld.global.b16 { %rs5 }, [ %rd5 + 0 ];",
+        "\t@%p2 ld.global.b16 { %rs6 }, [ %rd6 + 0 ];",
+        "\t@%p2 ld.global.b16 { %rs7 }, [ %rd7 + 0 ];",
+        "\t@%p2 ld.global.b16 { %rs8 }, [ %rd8 + 0 ];",
+        "\tcvt.f32.bf16 \t%r1, %rs1;",
+        "\tcvt.f32.bf16 \t%r2, %rs2;",
+        "\tcvt.f32.bf16 \t%r3, %rs3;",
+        "\tcvt.f32.bf16 \t%r4, %rs4;",
+        "\tcvt.f32.bf16 \t%r5, %rs5;",
+        "\tcvt.f32.bf16 \t%r6, %rs6;",
+        "\tcvt.f32.bf16 \t%r7, %rs7;",
+        "\tcvt.f32.bf16 \t%r8, %rs8;"
+      ]
+    }
+  ]
+}
