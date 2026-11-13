@@ -43,7 +43,7 @@ def row_parallel_linear(
     part = ti_gemm(x2, w, plan=plan, tp_size=tp_size, tp_rank=tp_rank, k_full=k_full, out=dst)
 
     # Fuse the BF16 root cast only when bias and leaf-dtype conditions permit it.
-    if tp_size > 1 and bias is None and not plan.bf16_leaves and out_dtype == torch.bfloat16:
+    if tp_size > 1 and bias is None and part.dtype == torch.float32 and out_dtype == torch.bfloat16:
         return tree_all_reduce_rounded(part, group=group, out_dtype=torch.bfloat16).reshape(*lead, -1)
 
     full = tree_all_reduce(part, group=group) if tp_size > 1 else part

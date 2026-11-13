@@ -858,8 +858,9 @@ FLAGS: List[Flag] = [
         notes="Deliberately separate from ISOEXEC_PIK_FUSED_BARRIER: fusion is bit-neutral, this MOVES a "
         "rounding point, so it is a different claim with a different proof. Legal because the root, unlike an "
         "internal node, is the same node at every TP size, so rounding it cannot make the expression TP- "
-        "dependent. Applied only where the round is provably the next operation -- no bias, fp32 leaves, bf16 "
-        "output -- and the guard is asserted identical in both row-parallel twins so they cannot drift.",
+        "dependent. Applied only where the round is provably the next operation -- no bias, FP32 partial, BF16 "
+        "output -- including FP32 subtrees of BF16 leaves. P2P admission is per communicator/device/kernel "
+        "specialization, not every numel. Both row-parallel twins carry the same guard.",
     ),
     Flag(
         "ISOEXEC_NCCL_PIN",

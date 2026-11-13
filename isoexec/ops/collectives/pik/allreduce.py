@@ -808,7 +808,10 @@ def tree_all_reduce_rounded(
     if not verdict:
         return tree_all_reduce(partial, group=group).to(out_dtype)
     _ROOT_CAST_COUNTS["absorbed"] += 1
-    return tree_all_reduce(partial, group=group, root_dtype=torch.bfloat16)
+    # reduce(...).to(BF16) owns its result. Returning the reusable symmetric
+    # output would let a later projection overwrite residuals or saved tensors.
+    out = torch.empty_like(partial, dtype=torch.bfloat16, memory_format=torch.contiguous_format)
+    return tree_all_reduce(partial, group=group, out=out, root_dtype=torch.bfloat16)
 
 
 def _root_cast_admit(key, partial: torch.Tensor, group) -> bool:

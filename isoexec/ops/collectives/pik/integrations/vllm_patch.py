@@ -55,7 +55,7 @@ def _row_forward(self, input_):
     # every TP size, so rounding it stays TP-independent, and the two roundings are checked per shape first.
     # With a bias this is illegal: the bias must be added to the fp32 root and the sum rounded once, otherwise
     # TP>1 would add in bf16 where a TP=1 trainer adds in fp32.
-    if reduce_ and bias is None and not _PLAN.bf16_leaves and input_.dtype == torch.bfloat16:
+    if reduce_ and bias is None and part.dtype == torch.float32 and input_.dtype == torch.bfloat16:
         full = tree_all_reduce_rounded(part, out_dtype=torch.bfloat16)
     else:
         full = tree_all_reduce(part) if reduce_ else part

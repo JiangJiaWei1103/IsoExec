@@ -740,7 +740,8 @@ def test_narrowing_root_is_now_a_legal_request():
 def test_the_two_row_parallel_twins_carry_the_same_guard():
     """linear.row_parallel_linear (trainer) and vllm_patch._row_forward (engine) must not drift.
 
-    The absorption is only legal with no bias, fp32 leaves and a bf16 output.
+    The absorption requires no bias, an FP32 partial and a BF16 output.
+    BF16 leaves may produce an FP32 subtree, so leaf dtype is not the guard.
     """
     import ast
     from pathlib import Path
@@ -763,5 +764,25 @@ def test_the_two_row_parallel_twins_carry_the_same_guard():
             ln for ln in reversed(lines[:call]) if ln.strip().startswith("if ") and not ln.strip().startswith("#")
         )
         assert "bias is None" in guard, guard
-        assert "bf16_leaves" in guard, guard
+        assert "part.dtype == torch.float32" in guard, guard
         assert "bfloat16" in guard, guard
+
+
+def test_root_cast_returns_storage_that_survives_the_next_collective(rounded, monkeypatch):
+    """The original separate cast owns its output, including tensors saved for backward."""
+    _, torch = rounded
+    shared = torch.empty(64, dtype=torch.bfloat16)
+
+    def fake_ar(partial, group=None, out=None, backend=None, root_dtype=None):
+        if root_dtype == torch.bfloat16:
+            shared.copy_(partial)
+            return shared if out is None else out.copy_(shared)
+        return partial
+
+    monkeypatch.setattr(AR, 'tree_all_reduce', fake_ar)
+    AR.set_root_cast_enabled(True)
+    x=torch.arange(64,dtype=torch.float32)/8
+    held=AR.tree_all_reduce_rounded(x)
+    AR.tree_all_reduce_rounded(x+10)
+    assert held.data_ptr()!=shared.data_ptr()
+    assert torch.equal(AR._bits(held),AR._bits(x.bfloat16()))
