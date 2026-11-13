@@ -366,7 +366,7 @@
   "active_modal_apps": [],
   "limitations": [
     "Component timings do not establish the C512 output_throughput ratio.",
-    "Full 27B/35B checkpoints are not cached in the available Modal volumes.",
+    "The inspected Modal cache manifests do not list the required Qwen/Qwen3.8-27B or Qwen/Qwen3.5-35B-A3B-Base revisions; other 27B/35B checkpoints are cached.",
     "Fresh runtime is required for the previously changed GDN state encoding.",
     "Request capacity and actual peer path engagement still need confirmation in a full SGLang run."
   ],
@@ -374,5 +374,72 @@
   "C512_output_throughput_ratio": {
     "27B": null,
     "35B": null
+  },
+  "resource_audit": {
+    "checked_utc": "2026-11-13T06:05:31.962284+00:00",
+    "required_checkpoints": [
+      {
+        "repo": "Qwen/Qwen3.8-27B",
+        "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+      },
+      {
+        "repo": "Qwen/Qwen3.5-35B-A3B-Base",
+        "revision": "0f0813072d2358973511097385626f21fcb6d422"
+      }
+    ],
+    "cached_checkpoint_manifest": {
+      "volume": "isoexec-cp-validation-new-account",
+      "path": "/qwen-checkpoints.json",
+      "entries": [
+        {
+          "repo": "Qwen/Qwen3.5-9B",
+          "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+          "model_id": "qwen3_5/32x4096",
+          "bytes": 19329302904
+        },
+        {
+          "repo": "Qwen/Qwen3.5-35B-A3B",
+          "revision": "59d61f3ce65a6d9863b86d2e96597125219dc754",
+          "model_id": "qwen3_5_moe/40x2048",
+          "bytes": 71926978508
+        },
+        {
+          "repo": "Qwen/Qwen3.6-27B",
+          "revision": "6a9e13bd6fc8f0983b9b99948120bc37f49c13e9",
+          "model_id": "qwen3_5/64x5120",
+          "bytes": 55586032434
+        }
+      ]
+    },
+    "matching_required_revisions_in_cache_manifest": [],
+    "latest_full_C512_results_found_in_workspace_or_known_scratchpad": false,
+    "workspace_runs_directory_exists": false,
+    "active_modal_apps": [],
+    "billing_summary": {
+      "metered_cost": "35.21184679",
+      "billed_cost": "0E-8",
+      "adjustments": {
+        "credits": "-29.50000000",
+        "network_egress_allowance": "-0.09974347",
+        "reservation_adjustment": "-0E-8",
+        "plan_cost": "0E-8",
+        "free_storage": "-5.61210333"
+      },
+      "metered_cost_breakdown": {
+        "ephemeral_apps": "29.49873593",
+        "network_egress": "0.09974347",
+        "llm_tokens": "0E-8",
+        "volumes": "5.61210333"
+      }
+    },
+    "new_GPU_allocations_during_audit": 0,
+    "missing_evidence": [
+      "27B and 35B full-model Native/IsoExec C512 output_throughput at the current optimized runtime source."
+    ],
+    "remaining_constraints": [
+      "Tillicum must not be accessed.",
+      "The remaining authorized GPU budget must be preserved.",
+      "Cached checkpoint variants must not be substituted for the requested models."
+    ]
   }
 }
