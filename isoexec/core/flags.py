@@ -828,8 +828,9 @@ FLAGS: List[Flag] = [
         DEPLOYMENT,
         (TRAIN, ENGINE),
         notes="The layout moves which thread computes an element and nothing else: the element set, each element load "
-        "sources, the tree association and the single rounding are unchanged, and every (world, numel, wire, "
-        "root, branch) re-proves the layout against the vec=1 reference. Contiguous elements per thread is what "
+        "sources, the tree association and the single rounding are unchanged. Each (process-group identity, device, "
+        "world, wire, root, branch, vec, count == 1, count % 16) re-proves the layout against vec=1; lengths with "
+        "the same compiled specialization reuse that result. Contiguous elements per thread is what "
         "lets Triton emit 128-bit accesses.",
     ),
     Flag(

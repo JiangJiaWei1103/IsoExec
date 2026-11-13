@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import NamedTuple
 from weakref import ref
 
 import torch
@@ -33,6 +34,13 @@ _CAPTURED_POOLS: list = []
 _GROUP_METADATA: dict = {}
 
 
+class _GroupMetadata(NamedTuple):
+    world: int
+    rank: int
+    ranks: tuple[int, ...]
+    reference: object
+
+
 def _group_metadata(group):
     g = group if group is not None else getattr(getattr(dist, "group", None), "WORLD", None)
     key = id(g)
@@ -49,7 +57,7 @@ def _group_metadata(group):
             del _GROUP_METADATA[key]
 
     reference = ref(g, remove)
-    found = (*metadata, reference)
+    found = _GroupMetadata(*metadata, reference)
     _GROUP_METADATA[key] = (reference, found)
     return found
 
@@ -334,7 +342,8 @@ def _vec_resolved(world, n, dt_in, dt_out, branch_push, partial, group, root_dty
     if not 0 < n < 2**31:
         return 1
     metadata = _group_metadata(group)
-    group_key = metadata[3] if metadata is not None else _group_key(group)
+    # Identity, deliberately not ranks: new communicators need their own vote.
+    group_key = metadata.reference if metadata is not None else _group_key(group)
     key = (partial.device, group_key, world, str(dt_in), str(dt_out),
            "push" if branch_push else "local", want, count == 1, count % 16)
     verdict = _VEC_ADMIT.get(key)
