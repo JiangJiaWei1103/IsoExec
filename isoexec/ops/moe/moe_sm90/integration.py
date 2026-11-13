@@ -113,6 +113,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
 # A consumer must opt in; this is never inferred from a tensor's dtype.
 cast(Any, expert_mlp).supports_compact_root = True
 cast(Any, expert_mlp).supports_padded_rows = True
+cast(Any, expert_mlp).supports_deferred_weight_after_fc2 = True
 
 
 #: The registered impl id (``ops/moe/moe_sm90/spec.py``) and the pins it declares.

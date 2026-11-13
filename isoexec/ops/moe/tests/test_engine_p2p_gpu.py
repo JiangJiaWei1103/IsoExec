@@ -67,7 +67,7 @@ def _worker(rank,world,port):
                      torch.rand(t,experts,device=device,generator=g).topk(k,1).indices.int())
                 probs=torch.rand(t,k,device=device,generator=g)
                 capacity=(t+world-1)//world*k
-                _,_,positions,ascending,_=P.inputs(x,ids,probs,world=world,rank=rank,
+                _,_,positions,ascending,_,inverse=P.inputs(x,ids,probs,world=world,rank=rank,
                                       local_experts=local,capacity=capacity,padding_expert=-1)
                 routes=torch.arange(t*k,device=device,dtype=torch.int64)
                 owners=ids.flatten()//local
@@ -76,13 +76,24 @@ def _worker(rank,world,port):
                 original.index_copy_(0,positions[owned].long(),_pattern(routes[owned],owners[owned],h))
                 permutation=torch.randperm(world*capacity,device=device)
                 result,tokens,rows=P.return_terms(original[permutation].view(torch.float32),permutation,
-                     positions,ascending,ids,pool=pool,world=world,local_experts=local)
+                     positions,ascending,ids,pool=pool,world=world,local_experts=local,row_routes=inverse)
                 expected=torch.empty_like(original[:t*k])
                 dest=(routes//k)*k+ids.argsort(1).argsort(1).flatten()
                 expected.index_copy_(0,dest,_pattern(routes,owners,h))
                 _same(result.view(torch.int32),expected)
                 assert torch.equal(tokens,torch.arange(t,device=device).repeat_interleave(k))
                 assert torch.equal(rows,torch.arange(t*k,device=device,dtype=torch.int32).view(t,k))
+                probability_words=torch.randint(-(2**31),2**31-1,(t,k),device=device,dtype=torch.int32,
+                                                 generator=torch.Generator(device=device).manual_seed(127))
+                probabilities=probability_words.view(torch.float32)
+                _,metadata,positions,ascending,_,inverse=P.inputs(x,ids,probabilities,world=world,rank=rank,
+                                      local_experts=local,capacity=capacity,padding_expert=-1)
+                result,_,_=P.return_terms(original[permutation].view(torch.float32),permutation,
+                     positions,ascending,ids,pool=pool,world=world,local_experts=local,
+                     row_routes=inverse,probabilities=metadata[:,1].view(torch.float32))
+                wanted=(_pattern(routes,owners,h).view(torch.float32).bfloat16()*probabilities.flatten()[:,None].bfloat16()).float()
+                expected=torch.empty_like(wanted).index_copy_(0,dest,wanted)
+                _same(result,expected)
         # The production expert dimensions, identical weights/inputs for old/new dispatch.
         t,h,k,experts,intermediate=400,2048,8,256,512
         torch.manual_seed(781)
@@ -127,3 +138,35 @@ def test_peer_return_words_real_experts_graph_and_timing():
         sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     world=int(os.environ.get('ISOEXEC_TEST_EP_WORLD','2'))
     mp.spawn(_worker,args=(world,port),nprocs=world,join=True)
+
+
+# The post-FC2 cast/mul is a new implementation of the existing Torch sequence.
+# Check every possible BF16 pair after FP32-to-BF16 narrowing, not just finite random values.
+import triton
+import triton.language as tl
+
+from isoexec.ops.moe.engine_p2p import _weight_after_fc2
+
+
+@triton.jit
+def _weight_pairs(A,B,C,N:tl.constexpr,BLOCK:tl.constexpr):
+    off=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
+    a=tl.load(A+off,off<N,other=0)
+    b=tl.load(B+off,off<N,other=0)
+    result=_weight_after_fc2(a,b)
+    tl.store(C+off,result,off<N)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA required')
+def test_every_bf16_pair_matches_torch_post_fc2_weighting():
+    chunk=1<<24
+    index=torch.arange(chunk,device='cuda',dtype=torch.int32)
+    probability=(index&0xffff).to(torch.int16).view(torch.bfloat16).float()
+    output=torch.empty(chunk,device='cuda')
+    for high in range(256):
+        root=((index>>16)+high*256).to(torch.int16).view(torch.bfloat16).float()
+        expected=(root.bfloat16()*probability.bfloat16()).float()
+        _weight_pairs[(triton.cdiv(chunk,1024),)](root,probability,output,chunk,1024,
+                                                  num_warps=4,enable_fp_fusion=False)
+        assert torch.equal(output.view(torch.int32),expected.view(torch.int32)),high
+    print(json.dumps({'post_fc2_bf16_pairs_checked':2**32,'bitwise':'passed'}),flush=True)

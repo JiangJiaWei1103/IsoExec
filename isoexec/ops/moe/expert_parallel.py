@@ -487,7 +487,7 @@ def engine_expert_dispatch(
 
             peer_pool = engine_p2p.pool_for(ep_group, dev, ep, H, k)
         if peer_pool is not None:
-            recv_rows, recv_metadata, peer_positions, peer_ascending, send_counts = engine_p2p.inputs(
+            recv_rows, recv_metadata, peer_positions, peer_ascending, send_counts, peer_routes = engine_p2p.inputs(
                 x, routing.indices, routing.probs, world=ds, rank=ds_rank,
                 local_experts=e_local, capacity=capacity, padding_expert=-1 if skip_padding else 0)
         elif use_tp_inputs:
@@ -527,9 +527,13 @@ def engine_expert_dispatch(
             dist.all_to_all_single(recv_metadata, send_metadata, group=ep_group)
         recv_exp = recv_metadata[:, 0]
         recv_prb = recv_metadata[:, 1:].view(torch.float32)
+        defer_peer_weight = (peer_pool is not None and x.dtype == torch.bfloat16
+                             and kw.get("weight_after_fc2", False) and not kw.get("defer_weight_after_fc2", False)
+                             and getattr(inner, "supports_deferred_weight_after_fc2", False))
+        expert_kw = kw | {"defer_weight_after_fc2": True} if defer_peer_weight else kw
         got: ExpertOutputs = inner(
             recv_rows, RoutingResult(recv_exp.view(-1, 1), recv_prb, None), gate_up, down,
-            **kw, **({"padded": True} if skip_padding else {}),
+            **expert_kw, **({"padded": True} if skip_padding else {}),
         )
         if got.layout != "permuted" or not isinstance(got.extra, torch.Tensor):
             raise ShardError("moe.expert_mlp at engine EP>1 needs the permuted-rows layout with its permutation")
@@ -537,7 +541,8 @@ def engine_expert_dispatch(
         if peer_pool is not None:
             buf, tokens, combine_rows = engine_p2p.return_terms(
                 rows.contiguous(), got.extra.contiguous(), peer_positions, peer_ascending, routing.indices,
-                pool=peer_pool, world=ep, local_experts=e_local)
+                pool=peer_pool, world=ep, local_experts=e_local, row_routes=peer_routes,
+                probabilities=recv_prb[:, 0] if defer_peer_weight else None)
             full = combine(ExpertOutputs(rows=buf, layout="permuted", routing=routing,
                                          extra=tokens, combine_rows=combine_rows), None)
             if full.dtype != torch.float32:

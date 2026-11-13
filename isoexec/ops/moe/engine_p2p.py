@@ -49,7 +49,13 @@ def pool_for(group, device, world, hidden, top_k):
         if not ar._agree(enough, group, device):
             _DECLINED.add(key)
             return None
-    return ar._get_sym_pool(_POOLS, key, n, device, group, torch.float32, ar._SymOutPool)
+    pool = ar._get_sym_pool(_POOLS, key, n, device, group, torch.float32, ar._SymOutPool)
+    if not hasattr(pool, "_peer_words"):
+        words = [pool.h_out.get_buffer(i, (pool.cap,), torch.float32).view(torch.int32) for i in range(world)]
+        words += [words[i % world].view(-1) for i in range(world, 8)]
+        pool._peer_words = tuple(words)
+        pool._staging_words = pool.out.view(torch.int32)
+    return pool
 
 
 @triton.jit(do_not_specialize=["T", "RANK", "CAP"])
@@ -94,16 +100,35 @@ def inputs(x, indices, probs, *, world, rank, local_experts, capacity, padding_e
            num_warps=4)
     launch(_return_ordinals, (triton.cdiv(t * k, 32),), indices, ascending, 0, t * k, k,
            *indices.stride(), triton.next_power_of_2(k), num_warps=4)
-    return rows, metadata, positions, ascending, counts
+    return rows, metadata, positions, ascending, counts, inverse
+
+
+@triton.jit
+def _weight_after_fc2(root, probability):
+    rounded = root.to(tl.bfloat16).to(tl.float32)
+    prob = probability.to(tl.bfloat16).to(tl.float32)
+    prob = tl.broadcast_to(prob, rounded.shape)
+    product = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", constraints="=f,f,f",
+                                       args=[rounded, prob], dtype=tl.float32, is_pure=True, pack=1)
+    return product.to(tl.bfloat16).to(tl.float32)
 
 
 @triton.jit(do_not_specialize=["P"])
-def _stage(SRC, PERM, DST, P: tl.int32, H: tl.constexpr, BR: tl.constexpr, BH: tl.constexpr):
+def _stage(SRC, PERM, DST, ROUTES, PROBS, P: tl.int32, H: tl.constexpr,
+           USE_ROUTES: tl.constexpr, WEIGHT: tl.constexpr, PROB_STRIDE: tl.constexpr,
+           BR: tl.constexpr, BH: tl.constexpr):
     row = tl.program_id(0) * BR + tl.arange(0, BR)
     col = tl.program_id(1) * BH + tl.arange(0, BH)
     dest = tl.load(PERM + row, row < P, other=0).to(tl.int64)
-    bits = tl.load(SRC + row[:, None] * H + col[None, :], (row[:, None] < P) & (col[None, :] < H), other=0)
-    tl.store(DST + dest[:, None] * H + col[None, :], bits, (row[:, None] < P) & (col[None, :] < H))
+    live = row < P
+    if USE_ROUTES:
+        live = live & (tl.load(ROUTES + dest, row < P, other=-1) >= 0)
+    bits = tl.load(SRC + row[:, None] * H + col[None, :], live[:, None] & (col[None, :] < H), other=0)
+    if WEIGHT:
+        probability = tl.load(PROBS + dest * PROB_STRIDE, live, other=0)
+        value = _weight_after_fc2(bits.to(tl.float32, bitcast=True), probability[:, None])
+        bits = value.to(tl.int32, bitcast=True)
+    tl.store(DST + dest[:, None] * H + col[None, :], bits, live[:, None] & (col[None, :] < H))
 
 
 @triton.jit(do_not_specialize=["R"])
@@ -131,15 +156,20 @@ def _gather(P0, P1, P2, P3, P4, P5, P6, P7, IDS, POS, ASC, OUT, TOKENS, COMBINE_
         tl.store(COMBINE_ROWS + r, r, r < R)
 
 
-def return_terms(rows, permutation, positions, ascending, indices, *, pool, world, local_experts):
+def return_terms(rows, permutation, positions, ascending, indices, *, pool, world, local_experts,
+                 row_routes=None, probabilities=None):
     p, h = rows.shape
     t, k = indices.shape
-    staging, handle = pool.out, pool.h_out
+    handle = pool.h_out
     launch(_stage, (triton.cdiv(p, 32), triton.cdiv(h, 128)), rows.view(torch.int32), permutation,
-           staging.view(torch.int32), p, h, 32, 128, num_warps=4)
+           pool._staging_words, row_routes if row_routes is not None else permutation.view(-1),
+           probabilities if probabilities is not None else rows.view(torch.int32),
+           p, h, row_routes is not None, probabilities is not None,
+           probabilities.stride(0) if probabilities is not None else 1, 32, 128,
+           num_warps=4, enable_fp_fusion=False)
     handle.barrier()
     # Distinct tensor views keep argument rebinding unambiguous for unused peers.
-    peers = [handle.get_buffer(i % world, (p * h,), torch.float32).view(torch.int32) for i in range(8)]
+    peers = pool._peer_words
     out = rows.new_empty(t * k, h)
     tokens = torch.empty(t * k, device=rows.device, dtype=torch.int64)
     combine_rows = torch.empty((t, k), device=rows.device, dtype=torch.int32)
