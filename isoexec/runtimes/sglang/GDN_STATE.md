@@ -8,7 +8,20 @@ slot. Cached states and their radix-cache keys use absolute 64-token boundaries.
 
 For Qwen3.5-0.8B with five mamba slots per request, the state cost excluding
 pool padding/bookkeeping changes from 246,251,520 to 121,208,832 bytes per request
-(50.8% less). The mamba/KV allocation ratio is unchanged.
+(50.8% less).
+
+At PP1 with automatic mamba sizing and the radix cache enabled, request-owned
+state can consume some KV budget to retain the request capacity that native GDN
+state would permit. Every slot and open-chunk byte remains charged to the same
+GPU memory budget. The candidate is kept only when the remaining KV pool fits
+at least the configured context length, maximum prefill batch and two KV tokens
+per admitted request. An explicit mamba slot count is retained. This changes the
+mamba/KV byte partition; it does not shrink or quantize state. Set
+`ISOEXEC_SGLANG_GDN_REQUEST_CAPACITY=0` to retain the earlier partition.
+
+The startup `GDN request capacity` line records old/new slot counts, the request
+cap, remaining KV tokens and added state bytes. Record retractions alongside
+throughput: long-context workloads can prefer the larger original KV pool.
 
 ## H200 validation
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import fields
 from functools import wraps
 
@@ -72,6 +73,50 @@ class _StateConfig:
         return getattr(self._native, name)
 
 
+def _request_capacity(config, schedule, total_rest_memory, remaining, slots, ratio, state_bytes):
+    """Spend KV bytes on request state only when existing KV capacity constraints still fit."""
+    if (os.environ.get("ISOEXEC_SGLANG_GDN_REQUEST_CAPACITY", "1") == "0"
+            or config.pp_size != 1 or not callable(getattr(config, "config_from_budget", None))):
+        return remaining
+    native = config.mambaish_config.isoexec_native_slot_bytes
+    context_len = getattr(config.model_config, "context_len", 0)
+    fraction = schedule.mamba_full_memory_ratio
+    if native <= 0 or context_len <= 0 or fraction <= 0:
+        return remaining
+    budget = total_rest_memory * (1 << 30) * fraction / (1 + fraction)
+    target = int((budget - native) // native)
+    candidate = total_rest_memory - state_bytes(target) / (1 << 30)
+    if target <= slots or candidate <= 0:
+        return remaining
+    requests = target // ratio
+    requested = getattr(schedule, "max_running_requests", None)
+    if requested is not None:
+        requests = min(requests, max(1, requested // config.attn_dp_size))
+    if requests <= slots // ratio:
+        return remaining
+    required_tokens = max(context_len, 2 * requests, getattr(schedule, "max_prefill_tokens", 0) or 0)
+    from sglang.srt.mem_cache.kv_cache_configurator import get_context
+
+    context = get_context()
+    accepted = False
+    try:
+        context.override("isoexec.gdn.request_capacity_candidate", max_mamba_cache_size=target)
+        kv = config.config_from_budget(int(candidate * (1 << 30)))
+        accepted = kv.max_total_num_tokens >= required_tokens
+        if accepted:
+            print(f"[ISOEXEC-SGLANG] GDN request capacity: slots={slots}->{target}, "
+                  f"request_cap={slots // ratio}->{requests}, "
+                  f"KV_tokens={kv.max_total_num_tokens}, minimum_KV_tokens={required_tokens}, "
+                  f"additional_state_bytes={state_bytes(target) - state_bytes(slots)}", flush=True)
+            return candidate
+    except (ValueError, NotImplementedError) as exc:
+        print(f"[ISOEXEC-SGLANG] GDN request capacity declined: {exc}; retaining slots={slots}", flush=True)
+    finally:
+        if not accepted:
+            context.override("isoexec.gdn.request_capacity_declined", max_mamba_cache_size=slots)
+    return remaining
+
+
 def configure_state_pool(runner, whole_model_bytes_per_slot: int, whole_model_work_bytes: int = 0) -> None:
     """Change this runner's sizing and factory inputs before any mamba tensor is allocated.
 
@@ -109,12 +154,14 @@ def configure_state_pool(runner, whole_model_bytes_per_slot: int, whole_model_wo
             return []
 
         def _handle_max_mamba_cache(self, total_rest_memory):
+            from sglang.srt.mem_cache.kv_cache_configurator import get_schedule
+
+            schedule = get_schedule()
+            automatic = schedule.max_mamba_cache_size is None
             remaining = super()._handle_max_mamba_cache(total_rest_memory)
             work = self.mambaish_config.isoexec_work_bytes
             if not work:
                 return remaining
-            from sglang.srt.mem_cache.kv_cache_configurator import get_schedule
-
             # The inherited solver charges open rows at 1 / ratio per mamba
             # slot. Correct its padding to cover a whole extra request row.
             # Bound requests by K // ratio; explicit lower R can only save bytes.
@@ -123,9 +170,14 @@ def configure_state_pool(runner, whole_model_bytes_per_slot: int, whole_model_wo
             params = self.mambaish_config
             scale = params.isoexec_stage_scale
             charged = int(params.mamba2_cache_params.mamba_cache_per_req * scale) * (slots + 1)
-            actual = int(params.isoexec_slot_bytes * scale) * (slots + 1)
-            actual += int(work * scale) * (slots // ratio + 1)
-            return remaining + (charged - actual) / (1 << 30)
+            def state_bytes(count):
+                return (int(params.isoexec_slot_bytes * scale) * (count + 1)
+                        + int(work * scale) * (count // ratio + 1))
+
+            remaining += (charged - state_bytes(slots)) / (1 << 30)
+            if automatic and not args.disable_radix_cache:
+                remaining = _request_capacity(self, schedule, total_rest_memory, remaining, slots, ratio, state_bytes)
+            return remaining
 
     replacement = object.__new__(CPRConfigurator)
     for field in fields(config):
@@ -140,6 +192,7 @@ def configure_state_pool(runner, whole_model_bytes_per_slot: int, whole_model_wo
     replacement.mambaish_config = _StateConfig(native, priced, ids)
     replacement.mambaish_config.isoexec_slot_bytes = whole_model_bytes_per_slot
     replacement.mambaish_config.isoexec_work_bytes = whole_model_work_bytes
+    replacement.mambaish_config.isoexec_native_slot_bytes = int(native.mamba2_cache_params.mamba_cache_per_req)
     # Same largest-stage fraction used by SGLang's inherited memory solver.
     scale = 1.0
     if whole_model_work_bytes and config.pp_size > 1:

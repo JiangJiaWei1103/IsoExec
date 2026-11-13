@@ -841,6 +841,14 @@ FLAGS: List[Flag] = [
         "Retains the existing NCCL path otherwise. Expert arithmetic, FP32 terms and ascending-expert fold are unchanged.",
     ),
     Flag(
+        "ISOEXEC_SGLANG_GDN_REQUEST_CAPACITY", "1", ("engine",),
+        "use available KV bytes to retain native request capacity with CPR request state",
+        DEPLOYMENT, (ENGINE,),
+        notes="SGLang PP1 automatic mamba sizing only. Charges every CPR slot/work byte, preserves the total "
+        "GPU budget, and retains the original result when the remaining KV pool cannot fit the context, "
+        "prefill and request-token constraints. Set 0 to retain the prior mamba/KV partition.",
+    ),
+    Flag(
         "ISOEXEC_PIK_FUSED_ROOT_CAST",
         "1",
         ("both",),
@@ -1223,6 +1231,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MOE_COMBINE_SORT_WARPS",
     "ISOEXEC_MOE_COMBINE_WARPS",
     "ISOEXEC_MOE_EP_P2P",
+    "ISOEXEC_SGLANG_GDN_REQUEST_CAPACITY",
     "ISOEXEC_MOE_OC_ROWS32",
     "ISOEXEC_MOE_OC_WIRE_STAGE",
     "ISOEXEC_MOE_PACKED_EXPERTS",
