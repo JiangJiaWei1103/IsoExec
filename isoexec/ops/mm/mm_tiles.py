@@ -148,6 +148,17 @@ _DECODE_TILE_TABLE: dict[tuple[int, int, torch.dtype], dict] = {
     ),  # shared-expert fc2
 }
 
+# The wider tiles regress these short batches. Keep the original configurations
+# below these boundaries; both configurations still owe the cross-M gate.
+_DECODE_SMALL_M = {
+    (5120, 8704, torch.bfloat16): (64, dict(
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+    )),
+    (2048, 2304, torch.bfloat16): (128, dict(
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+    )),
+}
+
 # The vendored kernel's own config, restated here so we can assert we never change BLOCK_SIZE_K.
 _PROD_BLOCK_K = {torch.bfloat16: 64, torch.float16: 64, torch.float32: 32}
 
@@ -169,6 +180,8 @@ def _validate_table() -> None:
                 f"is {_PROD_BLOCK_K[dtype]}.  BLOCK_SIZE_K changes the K-REDUCTION ORDER and is not a "
                 f"tuning knob -- only BLOCK_SIZE_M/N/num_warps/num_stages may differ from stock."
             )
+    for (K, N, dtype), (limit, cfg) in _DECODE_SMALL_M.items():
+        assert 0 < limit < _DECODE_M_MAX and cfg["BLOCK_SIZE_K"] == _PROD_BLOCK_K[dtype], (K, N, dtype)
 
 
 def _bitcmp(x: torch.Tensor, y: torch.Tensor) -> int:
@@ -281,23 +294,24 @@ def install_mm_tiles() -> bool:
 
     # Per-entry certification, fail-closed: an entry that cannot prove itself bitwise-neutral on
     # this machine is dropped and its shape keeps the vendored kernel's stock tiling.
-    live_tiles, live_decode, dropped = {}, {}, []
-    for table, live in ((_TILE_TABLE, live_tiles), (_DECODE_TILE_TABLE, live_decode)):
-        if table is _DECODE_TILE_TABLE and not decode_bucket:
+    live_tiles, live_decode, live_small, dropped = {}, {}, {}, []
+    for table, live in ((_TILE_TABLE, live_tiles), (_DECODE_TILE_TABLE, live_decode), (_DECODE_SMALL_M, live_small)):
+        if table is not _TILE_TABLE and not decode_bucket:
             continue
-        for (K, N, dtype), cfg in table.items():
+        for (K, N, dtype), entry in table.items():
+            cfg = entry[1] if table is _DECODE_SMALL_M else entry
             try:
                 ok, why = _certify_entry(K, N, dtype, cfg)
                 # A decode-bucket entry additionally owes the cross-M gate: it is the one place here
                 # where a row's tiling depends on the batch it rode in.
-                if ok and table is _DECODE_TILE_TABLE:
+                if ok and table is not _TILE_TABLE:
                     ok, why = _certify_cross_m(K, N, dtype, cfg)
             except Exception as e:  # noqa: BLE001
                 ok, why = False, f"certification raised {type(e).__name__}: {e}"
             if ok:
                 live[(K, N, dtype)] = cfg
             else:
-                dropped.append(f"({K},{N},{dtype}) [{'decode' if table is _DECODE_TILE_TABLE else 'm-free'}]: {why}")
+                dropped.append(f"({K},{N},{dtype}) [{'decode' if table is not _TILE_TABLE else 'm-free'}]: {why}")
 
     def matmul_persistent_tiled(a, b, bias=None):
         key = (a.shape[1], b.shape[1], a.dtype)
@@ -305,7 +319,9 @@ def install_mm_tiles() -> bool:
         # Decode M-bucket first (opt-in): shape-only boundary, and every entry is bit-identical to
         # stock at every M, so which bucket ran cannot move a bit.
         if decode_bucket and a.shape[0] < _DECODE_M_MAX:
-            cfg = live_decode.get(key)
+            small = _DECODE_SMALL_M.get(key)
+            cfg = (live_small.get(key) if small is not None and a.shape[0] <= small[0]
+                   else live_decode.get(key))
         if cfg is None:
             cfg = live_tiles.get(key)
         if cfg is None:
@@ -345,6 +361,6 @@ def install_mm_tiles() -> bool:
                 "Benchmark the model shapes before relying on these tiles for throughput.",
                 flush=True,
             )
-        covered = set(live_tiles) | set(live_decode)
+        covered = set(live_tiles) | set(live_decode) | set(live_small)
         mm_shapes.report_install_coverage("MM_TILES", lambda key: key in covered, flag="ISOEXEC_MM_TILES")
     return True
