@@ -372,7 +372,7 @@ def expert_dispatch(
 #: (``ops/`` may not import an engine). ``None`` means every peer feeds this rank's own count.
 _ENGINE_TOKEN_BOUND: Callable[[int], int] | None = None
 _ENGINE_EP_CENSUS: dict[str, Any] = {"calls": 0, "captured_calls": 0, "routes_sent": None,
-                                    "input_exchange_skips": 0}
+                                    "input_exchange_skips": 0, "peer_returns": 0}
 
 
 def set_engine_token_bound(bound: Callable[[int], int] | None) -> None:
@@ -416,6 +416,7 @@ def engine_expert_dispatch(
     combine: Callable[..., torch.Tensor],
     placement: Placement,
     reuse_tp_inputs: bool = True,
+    p2p_return: bool = True,
 ) -> Callable[..., ExpertOutputs]:
     """Forward-only EP dispatch with static shapes and no host synchronization, for graph capture.
 
@@ -445,6 +446,16 @@ def engine_expert_dispatch(
             pass  # No verified rank order: retain the existing exchanges.
     if placement.sp:
         raise ShardError("engine EP dispatch keeps the replicated residual stream (Placement.sp=False)")
+    p2p_requested = False
+    if same_tp_ep:
+        # Every peer participates before reading the local flag: asymmetric
+        # settings must select the old collective sequence on the whole group.
+        vote_device = (torch.device("cuda", torch.cuda.current_device())
+                       if dist.get_backend(ep_group) == "nccl" else torch.device("cpu"))
+        vote = torch.tensor(int(p2p_return and os.environ.get("ISOEXEC_MOE_EP_P2P", "1") != "0"),
+                            device=vote_device, dtype=torch.int32)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=ep_group)
+        p2p_requested = bool(vote.item())
 
     def f(x: torch.Tensor, routing: RoutingResult, gate_up: torch.Tensor, down: torch.Tensor, **kw) -> ExpertOutputs:
         import torch.distributed as dist
@@ -470,7 +481,16 @@ def engine_expert_dispatch(
 
             use_pack = can_pack(xs, idx, ps) and ep * capacity * max(H, 2) < 2**31
             use_tp_inputs = same_tp_ep and can_reuse_tp_inputs(x, routing.indices, routing.probs, ds, capacity)
-        if use_tp_inputs:
+        peer_pool = None
+        if use_tp_inputs and p2p_requested and ep in (2, 4, 8) and T <= 1024 and bound <= 1024:
+            from . import engine_p2p
+
+            peer_pool = engine_p2p.pool_for(ep_group, dev, ep, H, k)
+        if peer_pool is not None:
+            recv_rows, recv_metadata, peer_positions, peer_ascending, send_counts = engine_p2p.inputs(
+                x, routing.indices, routing.probs, world=ds, rank=ds_rank,
+                local_experts=e_local, capacity=capacity, padding_expert=-1 if skip_padding else 0)
+        elif use_tp_inputs:
             recv_rows, recv_metadata, send_slot, tok, slot_asc, send_counts = local_inputs(
                 x, routing.indices, routing.probs, world=ds, rank=ds_rank,
                 local_experts=e_local, capacity=capacity, padding_expert=-1 if skip_padding else 0)
@@ -514,6 +534,16 @@ def engine_expert_dispatch(
         if got.layout != "permuted" or not isinstance(got.extra, torch.Tensor):
             raise ShardError("moe.expert_mlp at engine EP>1 needs the permuted-rows layout with its permutation")
         rows = got.rows if got.rows.dtype == torch.float32 else got.rows.to(torch.float32)
+        if peer_pool is not None:
+            buf, tokens, combine_rows = engine_p2p.return_terms(
+                rows.contiguous(), got.extra.contiguous(), peer_positions, peer_ascending, routing.indices,
+                pool=peer_pool, world=ep, local_experts=e_local)
+            full = combine(ExpertOutputs(rows=buf, layout="permuted", routing=routing,
+                                         extra=tokens, combine_rows=combine_rows), None)
+            if full.dtype != torch.float32:
+                raise ShardError("engine EP: peer return requires the unchanged unrounded FP32 combine")
+            _ENGINE_EP_CENSUS["peer_returns"] += 1
+            return ExpertOutputs(rows=full, layout="combined", routing=routing, extra=None)
         local = rows.new_empty(ep * capacity, H).index_copy_(0, got.extra.long(), rows)
         back = torch.empty_like(local)
         dist.all_to_all_single(back, local, group=ep_group)

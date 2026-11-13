@@ -1,0 +1,129 @@
+"""P2P expert return moves every FP32 word unchanged and preserves the existing combine."""
+
+import datetime
+import json
+import os
+import socket
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+
+def _same(a,b):
+    assert a.dtype==b.dtype and a.shape==b.shape
+    assert torch.equal(a.contiguous().view(torch.uint8),b.contiguous().view(torch.uint8))
+
+
+def _combine(routed,shared):
+    from isoexec.ops.moe.moe_sm90.moe_combine_kernel import fused_fixed_order_combine
+    assert shared is None
+    return fused_fixed_order_combine(routed.rows,routed.extra,
+               (routed.routing.indices.shape[0],routed.rows.shape[1]),rows=routed.combine_rows)
+
+
+def _time(graph):
+    for _ in range(4):graph.replay()
+    start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(32):graph.replay()
+    end.record();end.synchronize()
+    result=torch.tensor(start.elapsed_time(end)*1000/32,device='cuda')
+    dist.all_reduce(result,op=dist.ReduceOp.MAX)
+    return result.item()
+
+
+def _pattern(routes,owners,hidden):
+    col=torch.arange(hidden,device='cuda',dtype=torch.int32)
+    values=routes.int()[:,None]*104729+col[None,:]*13007+owners.int()[:,None]*524287
+    special=torch.tensor([0,-(2**31),1,-(2**31)+1,0x7f800000,-0x800000,0x7fc01234,-1],
+                          device='cuda',dtype=torch.int32)
+    values[:,:8]=special
+    return values
+
+
+def _worker(rank,world,port):
+    os.environ.update(MASTER_ADDR='127.0.0.1',MASTER_PORT=str(port),ISOEXEC_MOE_EP_P2P='1')
+    torch.cuda.set_device(rank)
+    dist.init_process_group('nccl',rank=rank,world_size=world,
+                            timeout=datetime.timedelta(seconds=120))
+    from isoexec.ops.moe import engine_p2p as P
+    from isoexec.ops.moe import expert_parallel as E
+    from isoexec.ops.moe.carriers import RoutingResult
+    from isoexec.ops.moe.moe_sm90.integration import expert_mlp
+    from isoexec.schema import Axis, Placement
+    group=dist.group.WORLD
+    device=torch.device('cuda',rank)
+    with torch.no_grad():
+        for t,h,k,experts in ((7,137,3,32),(400,2048,8,256)):
+            local=experts//world
+            pool=P.pool_for(group,device,world,h,k)
+            assert pool is not None,'P2P eligibility must engage'
+            for skew in (False,True):
+                g=torch.Generator(device=device).manual_seed(221)
+                x=torch.randn(t,h,device=device,dtype=torch.bfloat16,generator=g)
+                ids=(torch.arange(k,device=device).expand(t,-1).int().contiguous() if skew else
+                     torch.rand(t,experts,device=device,generator=g).topk(k,1).indices.int())
+                probs=torch.rand(t,k,device=device,generator=g)
+                capacity=(t+world-1)//world*k
+                _,_,positions,ascending,_=P.inputs(x,ids,probs,world=world,rank=rank,
+                                      local_experts=local,capacity=capacity,padding_expert=-1)
+                routes=torch.arange(t*k,device=device,dtype=torch.int64)
+                owners=ids.flatten()//local
+                owned=owners==rank
+                original=torch.full((world*capacity,h),0x7fc00001,device=device,dtype=torch.int32)
+                original.index_copy_(0,positions[owned].long(),_pattern(routes[owned],owners[owned],h))
+                permutation=torch.randperm(world*capacity,device=device)
+                result,tokens,rows=P.return_terms(original[permutation].view(torch.float32),permutation,
+                     positions,ascending,ids,pool=pool,world=world,local_experts=local)
+                expected=torch.empty_like(original[:t*k])
+                dest=(routes//k)*k+ids.argsort(1).argsort(1).flatten()
+                expected.index_copy_(0,dest,_pattern(routes,owners,h))
+                _same(result.view(torch.int32),expected)
+                assert torch.equal(tokens,torch.arange(t,device=device).repeat_interleave(k))
+                assert torch.equal(rows,torch.arange(t*k,device=device,dtype=torch.int32).view(t,k))
+        # The production expert dimensions, identical weights/inputs for old/new dispatch.
+        t,h,k,experts,intermediate=400,2048,8,256,512
+        torch.manual_seed(781)
+        x=torch.randn(t,h,device='cuda',dtype=torch.bfloat16)*0.1
+        ids=torch.rand(t,experts,device='cuda').topk(k,1).indices.int()
+        probs=torch.rand(t,k,device='cuda')
+        routing=RoutingResult(ids,probs,None)
+        g=torch.Generator(device=device).manual_seed(900+rank)
+        w1=torch.randn(experts//world,2*intermediate,h,device=device,dtype=x.dtype,generator=g)*0.02
+        w2=torch.randn(experts//world,h,intermediate,device=device,dtype=x.dtype,generator=g)*0.02
+        placement=Placement(tp=Axis(world,rank,group),ep=Axis(world,rank,group),dp=Axis(1,0,None),
+                    pp=Axis(1,0,None),etp=Axis(1,0,None),cp=Axis(1,0,None),side='engine',leaves=8)
+        functions=[E.engine_expert_dispatch(expert_mlp,ep=world,ep_rank=rank,ep_group=group,
+                       combine=_combine,placement=placement,p2p_return=mode) for mode in (False,True)]
+        graphs,outputs=[],[]
+        for fn in functions:
+            for _ in range(3):fn(x,routing,w1,w2,weight_after_fc2=True)
+            graph=torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):out=fn(x,routing,w1,w2,weight_after_fc2=True).rows
+            graphs.append(graph);outputs.append(out)
+        for expert in (0,experts-k,-1):
+            if expert<0:ids.copy_(torch.rand(t,experts,device=device).topk(k,1).indices.int())
+            else:ids.copy_((torch.arange(k,device=device)+expert).expand(t,-1))
+            probs.uniform_()
+            # Repeated one-call graphs exercise the overwrite barrier on odd call counts.
+            for _ in range(3):
+                graphs[0].replay();graphs[1].replay();_same(outputs[0],outputs[1])
+        assert E.engine_ep_census_state()['peer_returns']>0
+        timing={name:_time(graph) for name,graph in zip(('nccl_return','peer_return'),graphs)}
+        if rank==0:
+            print(json.dumps({'case':'MoE dispatch plus real experts','T':t,'H':h,'K':k,'E':experts,
+                       'I':intermediate,'world':world,'median_us':timing,'bitwise':'passed'}),flush=True)
+        del graph,graphs,outputs,out
+        torch.cuda.synchronize()
+    P._POOLS.clear();P._ADMIT.clear();P._DECLINED.clear()
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count()<2,reason='multiple SM90 GPUs required')
+def test_peer_return_words_real_experts_graph_and_timing():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    world=int(os.environ.get('ISOEXEC_TEST_EP_WORLD','2'))
+    mp.spawn(_worker,args=(world,port),nprocs=world,join=True)

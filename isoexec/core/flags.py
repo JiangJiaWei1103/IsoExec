@@ -834,6 +834,13 @@ FLAGS: List[Flag] = [
         "lets Triton emit 128-bit accesses.",
     ),
     Flag(
+        "ISOEXEC_MOE_EP_P2P", "1", ("engine",),
+        "read FP32 expert terms from symmetric peer buffers before the unchanged combine",
+        DEPLOYMENT, (ENGINE,),
+        notes="Only identical ordered TP/EP groups on one NVLink host, CUDA inference, and T/bound <= 1024. "
+        "Retains the existing NCCL path otherwise. Expert arithmetic, FP32 terms and ascending-expert fold are unchanged.",
+    ),
+    Flag(
         "ISOEXEC_PIK_FUSED_ROOT_CAST",
         "1",
         ("both",),
@@ -1215,6 +1222,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MOE_COMBINE_SORT_MAX_WORK",
     "ISOEXEC_MOE_COMBINE_SORT_WARPS",
     "ISOEXEC_MOE_COMBINE_WARPS",
+    "ISOEXEC_MOE_EP_P2P",
     "ISOEXEC_MOE_OC_ROWS32",
     "ISOEXEC_MOE_OC_WIRE_STAGE",
     "ISOEXEC_MOE_PACKED_EXPERTS",
