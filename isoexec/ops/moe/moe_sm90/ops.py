@@ -45,6 +45,7 @@ class GroupedPlan:
     tiles: torch.Tensor
     total: torch.Tensor
     rows: int
+    tile_rows: int = 0
 
     @property
     def experts(self):
@@ -80,19 +81,24 @@ def make_plan(offsets: torch.Tensor, rows: int) -> GroupedPlan:
     return GroupedPlan(offsets, tiles, total, rows)
 
 
-def make_plan_from_counts(counts, rows):
+def make_plan_from_counts(counts, rows, *, tile_rows=0):
     """Build tiles for device-side counts whose sum is at most the allocated row capacity."""
     _check(counts, dtype=(torch.int32, torch.int64), ndim=1)
     experts = counts.numel()
     if not isinstance(rows, int) or not 0 <= rows < 2**31 - 256 or not 0 < experts < 2**31 - 256:
         raise ValueError("invalid rows/experts")
-    bm = 16 if rows <= experts * 16 else 64 if rows <= experts * 64 else 128
+    if tile_rows not in (0, 16, 64, 128):
+        raise ValueError("tile_rows must be 0, 16, 64 or 128")
+    bm = tile_rows or (16 if rows <= experts * 16 else 64 if rows <= experts * 64 else 128)
     bound = min(rows, (rows + bm - 1) // bm + experts - 1)
     offsets = torch.empty(experts + 1, device=counts.device, dtype=torch.int32)
     tiles = torch.empty((bound, 3), device=counts.device, dtype=torch.int32)
     total = torch.empty((), device=counts.device, dtype=torch.int32)
-    extension().counts_plan(counts, offsets, tiles, total, rows)
-    return GroupedPlan(offsets, tiles, total, rows)
+    if tile_rows:
+        extension().counts_plan_with_tile_rows(counts, offsets, tiles, total, rows, tile_rows)
+    else:
+        extension().counts_plan(counts, offsets, tiles, total, rows)
+    return GroupedPlan(offsets, tiles, total, rows, tile_rows)
 
 
 def _gemm(x, w, plan, leaves, glu, probs=None, out=None, narrow=False):
@@ -116,7 +122,9 @@ def _gemm(x, w, plan, leaves, glu, probs=None, out=None, narrow=False):
     dtype = x.dtype if glu or narrow else torch.float32
     for t in (plan.offsets, plan.tiles, plan.total):
         _check(t, dtype=torch.int32, device=x.device)
-    bm = 16 if plan.rows <= plan.experts * 16 else 64 if plan.rows <= plan.experts * 64 else 128
+    if plan.tile_rows not in (0, 16, 64, 128):
+        raise ValueError("invalid grouped plan tile_rows")
+    bm = plan.tile_rows or (16 if plan.rows <= plan.experts * 16 else 64 if plan.rows <= plan.experts * 64 else 128)
     bound = min(plan.rows, (plan.rows + bm - 1) // bm + plan.experts - 1)
     if plan.offsets.ndim != 1 or plan.tiles.shape != (bound, 3) or plan.total.numel() != 1:
         raise ValueError("malformed grouped plan")
@@ -137,7 +145,10 @@ def _gemm(x, w, plan, leaves, glu, probs=None, out=None, narrow=False):
         for t in (x, w, probs, plan.offsets, plan.tiles, plan.total):
             if torch._C._overlaps(out, t):
                 raise ValueError("output must not alias inputs or metadata")
-    extension().gemm(x, w, plan.tiles, plan.total, probs, out, leaves, glu)
+    if plan.tile_rows:
+        extension().gemm_with_tile_rows(x, w, plan.tiles, plan.total, probs, out, leaves, glu, plan.tile_rows)
+    else:
+        extension().gemm(x, w, plan.tiles, plan.total, probs, out, leaves, glu)
     return out
 
 

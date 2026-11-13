@@ -531,6 +531,13 @@ def engine_expert_dispatch(
                              and kw.get("weight_after_fc2", False) and not kw.get("defer_weight_after_fc2", False)
                              and getattr(inner, "supports_deferred_weight_after_fc2", False))
         expert_kw = kw | {"defer_weight_after_fc2": True} if defer_peer_weight else kw
+        if peer_pool is not None and skip_padding and getattr(inner, "supports_tile_rows", False):
+            # Capacity bounds a dispatch shard, while the expert input allocation
+            # contains one such block per peer. Choose the existing execution
+            # plan from the former, not the padded buffer size. Even skewed
+            # routing remains valid: counts, not this hint, build the tile list.
+            tile_rows = 16 if capacity <= e_local * 16 else 64 if capacity <= e_local * 64 else 128
+            expert_kw = expert_kw | {"tile_rows": tile_rows}
         got: ExpertOutputs = inner(
             recv_rows, RoutingResult(recv_exp.view(-1, 1), recv_prb, None), gate_up, down,
             **expert_kw, **({"padded": True} if skip_padding else {}),

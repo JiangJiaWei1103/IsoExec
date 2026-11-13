@@ -33,7 +33,7 @@ def _compact_root(h, down, plan):
 
 
 def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, weight_after_fc2=False,
-               defer_weight_after_fc2=False, padded=False):
+               defer_weight_after_fc2=False, padded=False, tile_rows=0):
     """Unified expert seam, with explicit lossless storage for one local leaf.
 
     Default callers receive FP32 roots. The ETP owner may opt into compact BF16
@@ -45,6 +45,8 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
 
     if defer_weight_after_fc2 and not weight_after_fc2:
         raise ValueError("Deferred routing weights require weight_after_fc2=True")
+    if tile_rows and not padded:
+        raise ValueError("Explicit tile_rows requires the padded forward-only path")
     if padded:
         if torch.is_grad_enabled() or routing.indices.shape != (x.shape[0], 1):
             raise ValueError("Padded expert rows require forward-only, one-route engine EP inputs")
@@ -57,7 +59,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
         permutation = torch.argsort(torch.where(valid, ids, experts), stable=True)
         counts = torch.zeros(experts, dtype=torch.int32, device=x.device)
         counts.scatter_add_(0, ids.clamp_min(0), valid.to(torch.int32))
-        plan = ops.make_plan_from_counts(counts, x.shape[0])
+        plan = ops.make_plan_from_counts(counts, x.shape[0], tile_rows=tile_rows)
         probs = routing.probs[:, 0].index_select(0, permutation)
         h = ops.fc1_glu(x.index_select(0, permutation), gate_up, plan, None if weight_after_fc2 else probs)
         rows = ops.fc2(h, down, plan, leaves=n_leaves)
@@ -114,6 +116,7 @@ def expert_mlp(x, routing, gate_up, down, *, n_leaves=8, compact_root=False, wei
 cast(Any, expert_mlp).supports_compact_root = True
 cast(Any, expert_mlp).supports_padded_rows = True
 cast(Any, expert_mlp).supports_deferred_weight_after_fc2 = True
+cast(Any, expert_mlp).supports_tile_rows = True
 
 
 #: The registered impl id (``ops/moe/moe_sm90/spec.py``) and the pins it declares.

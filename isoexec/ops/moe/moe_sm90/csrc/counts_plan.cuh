@@ -5,7 +5,7 @@
 
 template <class C>
 __global__ void counts_plan_kernel(const C *counts, int *offsets, int *tiles,
-                                   int *total, int experts, int rows) {
+                                   int *total, int experts, int rows, int tile_rows) {
   using Scan = cub::BlockScan<int64_t, 256>;
   __shared__ Scan::TempStorage tmp;
   __shared__ int64_t row_carry, tile_carry;
@@ -14,7 +14,7 @@ __global__ void counts_plan_kernel(const C *counts, int *offsets, int *tiles,
     tile_carry = 0;
   }
   __syncthreads();
-  int bm = rows <= int64_t(experts) * 16   ? 16
+  int bm = tile_rows ? tile_rows : rows <= int64_t(experts) * 16   ? 16
            : rows <= int64_t(experts) * 64 ? 64
                                            : 128;
   for (int base = 0; base < experts; base += 256) {

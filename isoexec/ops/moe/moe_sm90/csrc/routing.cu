@@ -264,19 +264,25 @@ void activation_cuda(const at::Tensor &gu, const at::Tensor &probs,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void counts_plan_cuda(const at::Tensor &counts, at::Tensor offsets,
-                      at::Tensor tiles, at::Tensor total, int64_t rows) {
+void counts_plan_with_tile_rows_cuda(const at::Tensor &counts, at::Tensor offsets,
+                      at::Tensor tiles, at::Tensor total, int64_t rows, int64_t tile_rows) {
+  TORCH_CHECK(tile_rows == 0 || tile_rows == 16 || tile_rows == 64 || tile_rows == 128, "invalid tile_rows");
   const c10::cuda::CUDAGuard guard(counts.device());
   auto stream = at::cuda::getCurrentCUDAStream();
   if (counts.scalar_type() == at::kLong)
     counts_plan_kernel<<<1, 256, 0, stream>>>(
         counts.data_ptr<int64_t>(), offsets.data_ptr<int>(),
-        tiles.data_ptr<int>(), total.data_ptr<int>(), counts.numel(), rows);
+        tiles.data_ptr<int>(), total.data_ptr<int>(), counts.numel(), rows, tile_rows);
   else
     counts_plan_kernel<<<1, 256, 0, stream>>>(
         counts.data_ptr<int>(), offsets.data_ptr<int>(), tiles.data_ptr<int>(),
-        total.data_ptr<int>(), counts.numel(), rows);
+        total.data_ptr<int>(), counts.numel(), rows, tile_rows);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void counts_plan_cuda(const at::Tensor &counts, at::Tensor offsets,
+                      at::Tensor tiles, at::Tensor total, int64_t rows) {
+  counts_plan_with_tile_rows_cuda(counts, offsets, tiles, total, rows, 0);
 }
 
 namespace {

@@ -188,15 +188,15 @@ __global__ __launch_bounds__(128) void grouped(
 template <class T, bool GLU, int LEAF_K = 0>
 void launch(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
             const at::Tensor &total, const at::Tensor &p, at::Tensor &out,
-            int leaves) {
+            int leaves, int tile_rows = 0) {
   dim3 grid(tiles.size(0) * ((out.size(1) + BN - 1) / BN));
   const auto stream = at::cuda::getCurrentCUDAStream();
   CUtensorMap xm, wm;
   uint64_t xd[2] = {uint64_t(x.size(1)), uint64_t(x.size(0))};
   uint64_t xs[1] = {uint64_t(x.stride(0) * 2)};
-  bool small = x.size(0) <= w.size(0) * 16;
+  bool small = tile_rows ? tile_rows == 16 : x.size(0) <= w.size(0) * 16;
   bool wide = (GLU || out.scalar_type() != at::kFloat || LEAF_K > 0) &&
-              x.size(0) > w.size(0) * 64;
+              (tile_rows ? tile_rows == 128 : x.size(0) > w.size(0) * 64);
   bool striped =
       !GLU && out.scalar_type() == at::kFloat && LEAF_K == 96 && !small;
   uint32_t stage_k = striped ? 32 : BK;
@@ -368,7 +368,7 @@ void launch(const at::Tensor &x, const at::Tensor &w, const at::Tensor &tiles,
       return;
     }
   }
-  int row_parts = x.size(0) > w.size(0) * 64 ? 2 : 1;
+  int row_parts = (tile_rows ? tile_rows == 128 : x.size(0) > w.size(0) * 64) ? 2 : 1;
   grid.x *= row_parts;
 #define RUN(L)                                                                 \
   do {                                                                         \
@@ -480,17 +480,17 @@ void launch_single(const at::Tensor &x, const at::Tensor &w,
 template <class T>
 void launch_fc2(const at::Tensor &x, const at::Tensor &w,
                 const at::Tensor &tiles, const at::Tensor &total,
-                const at::Tensor &p, at::Tensor &out, int leaves) {
+                const at::Tensor &p, at::Tensor &out, int leaves, int tile_rows = 0) {
   // Single K64 root: no leaf pipeline is needed. Wider output tiles amortize
   // CTA setup; cooperative stores matter when a tile has many token rows.
-  if (leaves == 1 && x.size(1) == 64 && x.size(0) <= w.size(0) * 64) {
+  if (leaves == 1 && x.size(1) == 64 && (tile_rows ? tile_rows <= 64 : x.size(0) <= w.size(0) * 64)) {
     if (out.scalar_type() == at::kFloat) {
-      if (x.size(0) <= w.size(0) * 16)
+      if (tile_rows ? tile_rows == 16 : x.size(0) <= w.size(0) * 16)
         launch_single<T, 16, 2, false, false>(x, w, tiles, total, out);
       else
         launch_single<T, 64, 2, true, false>(x, w, tiles, total, out);
     } else {
-      if (x.size(0) <= w.size(0) * 16)
+      if (tile_rows ? tile_rows == 16 : x.size(0) <= w.size(0) * 16)
         launch_single<T, 16, 2, false, true>(x, w, tiles, total, out);
       else
         launch_single<T, 64, 2, true, true>(x, w, tiles, total, out);
@@ -499,27 +499,28 @@ void launch_fc2(const at::Tensor &x, const at::Tensor &w,
   }
   switch (x.size(1) / leaves) {
   case 64:
-    launch<T, false, 64>(x, w, tiles, total, p, out, leaves);
+    launch<T, false, 64>(x, w, tiles, total, p, out, leaves, tile_rows);
     break;
   case 96:
-    launch<T, false, 96>(x, w, tiles, total, p, out, leaves);
+    launch<T, false, 96>(x, w, tiles, total, p, out, leaves, tile_rows);
     break;
   case 128:
-    launch<T, false, 128>(x, w, tiles, total, p, out, leaves);
+    launch<T, false, 128>(x, w, tiles, total, p, out, leaves, tile_rows);
     break;
   case 192:
-    launch<T, false, 192>(x, w, tiles, total, p, out, leaves);
+    launch<T, false, 192>(x, w, tiles, total, p, out, leaves, tile_rows);
     break;
   default:
-    launch<T, false, 0>(x, w, tiles, total, p, out, leaves);
+    launch<T, false, 0>(x, w, tiles, total, p, out, leaves, tile_rows);
   }
 }
 } // namespace
 
-void gemm_cuda(const at::Tensor &x, const at::Tensor &w,
+void gemm_with_tile_rows_cuda(const at::Tensor &x, const at::Tensor &w,
                const at::Tensor &tiles, const at::Tensor &total,
                const at::Tensor &probs, at::Tensor out, int64_t leaves,
-               bool glu) {
+               bool glu, int64_t tile_rows) {
+  TORCH_CHECK(tile_rows == 0 || tile_rows == 16 || tile_rows == 64 || tile_rows == 128, "invalid tile_rows");
   const c10::cuda::CUDAGuard guard(x.device());
   if (!x.size(0) || !out.size(1))
     return;
@@ -531,15 +532,21 @@ void gemm_cuda(const at::Tensor &x, const at::Tensor &w,
     C10_CUDA_CHECK(cudaSetDevice(x.get_device()));
   if (x.scalar_type() == at::kBFloat16) {
     if (glu)
-      launch<__nv_bfloat16, true>(x, w, tiles, total, probs, out, 1);
+      launch<__nv_bfloat16, true>(x, w, tiles, total, probs, out, 1, tile_rows);
     else
-      launch_fc2<__nv_bfloat16>(x, w, tiles, total, probs, out, leaves);
+      launch_fc2<__nv_bfloat16>(x, w, tiles, total, probs, out, leaves, tile_rows);
   } else {
     if (glu)
-      launch<__half, true>(x, w, tiles, total, probs, out, 1);
+      launch<__half, true>(x, w, tiles, total, probs, out, 1, tile_rows);
     else
-      launch_fc2<__half>(x, w, tiles, total, probs, out, leaves);
+      launch_fc2<__half>(x, w, tiles, total, probs, out, leaves, tile_rows);
   }
+}
+
+void gemm_cuda(const at::Tensor &x, const at::Tensor &w,
+               const at::Tensor &tiles, const at::Tensor &total,
+               const at::Tensor &probs, at::Tensor out, int64_t leaves, bool glu) {
+  gemm_with_tile_rows_cuda(x, w, tiles, total, probs, out, leaves, glu, 0);
 }
 
 void gathered_fc1_cuda(const at::Tensor &x, const at::Tensor &w,
