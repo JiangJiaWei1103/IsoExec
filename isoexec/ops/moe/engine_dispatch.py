@@ -15,6 +15,28 @@ ensure_pik()
 from pik.fastlaunch import launch_runtime as launch  # noqa: E402
 
 
+def launch_prefix(kernel, grid, *args, **kwargs):
+    """Compile every bounded scan BLOCK at the first eager use of this model geometry."""
+    plan = getattr(kernel, "_isoexec_prefix_plan", None)
+    if plan is None:
+        block_index = next(p.num for p in kernel.params if p.name == "BLOCK")
+        constants = tuple(p.num for p in kernel.params if p.is_constexpr and p.name != "BLOCK")
+        plan = (block_index, constants, set())
+        kernel._isoexec_prefix_plan = plan
+    block_index, constants, ready = plan
+    key = (args[0].device, args[0].dtype, args[0].data_ptr() & 15, tuple(args[i] for i in constants))
+    if key not in ready and not torch.cuda.is_current_stream_capturing():
+        warm_args = list(args)
+        for power in range(15):
+            block = 1 << power
+            warm_args[block_index] = block
+            options = kwargs | {"num_warps": 16 if block > 8192 else 4}
+            # warmup=True compiles and caches; it never executes on these buffers.
+            kernel.run(*warm_args, grid=grid, warmup=True, **options)
+        ready.add(key)
+    return launch(kernel, grid, *args, **kwargs)
+
+
 @triton.jit(do_not_specialize=['R', 'CAPACITY'])
 def _route_slots(IDS, MAP, SLOTS, TOKENS, COUNTS, R: tl.int32, K: tl.constexpr,
                  LOCAL: tl.constexpr, CAPACITY: tl.int32, BLOCK: tl.constexpr):
@@ -77,7 +99,7 @@ def pack_routes(x, indices, probs, *, ep: int, local_experts: int, capacity: int
     counts = torch.empty(ep, dtype=torch.int32, device=x.device)
     rows = torch.empty((ep * capacity, hidden), dtype=x.dtype, device=x.device)
     metadata = torch.empty((ep * capacity, 2), dtype=torch.int32, device=x.device)
-    launch(_route_slots, (ep,), indices, inverse, slots, tokens, counts, routes, k, local_experts, capacity,
+    launch_prefix(_route_slots, (ep,), indices, inverse, slots, tokens, counts, routes, k, local_experts, capacity,
                          block, num_warps=16 if routes > 8192 else 4)
     launch(_pack_routes, (triton.cdiv(ep * capacity, 32), triton.cdiv(hidden, 128)),
         x.view(torch.int16), indices, probs.view(torch.int32), inverse, rows.view(torch.int16), metadata,
@@ -200,13 +222,13 @@ def reuse_tp_inputs(x, indices, probs, *, world: int, rank: int, local_experts: 
     slots = torch.empty(r, dtype=torch.int64, device=x.device)
     tokens, ascending = torch.empty_like(slots), torch.empty_like(slots)
     counts = torch.empty(world, dtype=torch.int32, device=x.device)
-    launch(_expert_input_map, (world,), indices, inverse, t, k, world, rank, local_experts, capacity,
+    launch_prefix(_expert_input_map, (world,), indices, inverse, t, k, world, rank, local_experts, capacity,
                                 *indices.stride(), block,
                                 num_warps=16 if (t + world - 1) // world * k > 8192 else 4)
     launch(_expert_payload, (triton.cdiv(p, 32), triton.cdiv(h, 128)),
         x.view(torch.int16), indices, probs.view(torch.int32), inverse, rows.view(torch.int16), metadata,
         p, h, k, local_experts, padding_expert, *x.stride(), *indices.stride(), *probs.stride(), 32, 128, num_warps=4)
-    launch(_return_slots, (world,), indices, slots, tokens, counts, start, r, k, local_experts, capacity,
+    launch_prefix(_return_slots, (world,), indices, slots, tokens, counts, start, r, k, local_experts, capacity,
                             *indices.stride(), triton.next_power_of_2(r), num_warps=16 if r > 8192 else 4)
     launch(_return_ordinals, (triton.cdiv(r, 32),), indices, ascending, start, r, k, *indices.stride(),
                                           triton.next_power_of_2(k), num_warps=4)

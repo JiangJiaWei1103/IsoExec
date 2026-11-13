@@ -184,3 +184,40 @@ def test_small_prefix_clears_padding_without_an_extra_fill(monkeypatch,reuse,cap
             check(got,(rows,meta,*sent[0][:3],sent[0][5]))
         else:
             check(got,reference(x,ids,probs,world,local,capacity,-1))
+
+
+def test_first_eager_call_precompiles_every_bounded_prefix_block(monkeypatch):
+    import json
+
+    from triton.runtime.jit import JITFunction
+
+    from isoexec.ops.collectives.pik_bootstrap import ensure_pik
+    ensure_pik()
+    from pik import fastlaunch as F
+
+    from isoexec.ops.moe.engine_dispatch import pack_routes, reuse_tp_inputs
+    world,local,k,h=4,43,8,17
+    def args(t):
+        x=torch.randn(t,h,device='cuda',dtype=torch.bfloat16)
+        ids=torch.rand(t,world*local,device='cuda').topk(k,1).indices.int()
+        probs=torch.rand(t,k,device='cuda')
+        return x,ids,probs
+    with torch.no_grad():
+        monkeypatch.setattr(F,'_ENABLED',False)
+        x,idx,p=args(1)
+        pack_routes(x,idx,p,ep=world,local_experts=local,capacity=k,padding_expert=-1)
+        x,idx,p=args(world)
+        reuse_tp_inputs(x,idx,p,world=world,rank=0,local_experts=local,capacity=k,padding_expert=-1)
+        def reject(*a,**kw):
+            raise AssertionError('a new BLOCK compiled after the first eager model-geometry warmup')
+        monkeypatch.setattr(JITFunction,'_do_compile',reject)
+        for n in (2,5,9,17,33,65,129,257,513,1025,2048):
+            x,idx,p=args(n)
+            pack_routes(x,idx,p,ep=world,local_experts=local,capacity=n*k,padding_expert=-1)
+            x,idx,p=args(n*world)
+            for rank in range(world):
+                reuse_tp_inputs(x,idx,p,world=world,rank=rank,local_experts=local,
+                                capacity=n*k,padding_expert=-1)
+        torch.cuda.synchronize()
+        print(json.dumps({'prefix_block_warmup':'all 15 BLOCKs at first eager use',
+                          'new_block_compiles_after_warmup':0}),flush=True)
