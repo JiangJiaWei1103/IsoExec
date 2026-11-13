@@ -768,6 +768,23 @@ def root_cast_counts() -> dict:
     return {**_ROOT_CAST_COUNTS, "enabled": _ROOT_CAST_ON, "shapes": {str(k): v for k, v in _ROOT_CAST_ADMIT.items()}}
 
 
+def _root_cast_key(partial, group, world):
+    """Reuse only the same P2P integer specialization and communicator."""
+    if not partial.is_cuda:
+        return (world, partial.numel(), str(partial.dtype))
+    n = partial.numel()
+    if not 0 < n < 2**31 or not p2p_available(group):
+        return None
+    push = _p2p_shot(n, partial.element_size(), world)
+    count = n // world if push else n
+    metadata = _group_metadata(group)
+    identity = metadata.reference if metadata is not None else _group_key(group)
+    # Every element executes the same fixed FP32 tree followed by one BF16
+    # store. Size changes only base/count and the grid, never that arithmetic.
+    return (partial.device, identity, world, str(partial.dtype), push,
+            _ar_vec(), _FUSED_ON, count == 1, count % 16)
+
+
 def tree_all_reduce_rounded(
     partial: torch.Tensor,
     group=None,
@@ -779,7 +796,9 @@ def tree_all_reduce_rounded(
     if not (_ROOT_CAST_ON and want_narrow and world > 1):
         return tree_all_reduce(partial, group=group).to(out_dtype)
 
-    key = (world, partial.numel(), str(partial.dtype))
+    key = _root_cast_key(partial, group, world)
+    if key is None:
+        return tree_all_reduce(partial, group=group).to(out_dtype)
     verdict = _ROOT_CAST_ADMIT.get(key)
     if verdict is None:
         if _capturing():

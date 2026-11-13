@@ -39,3 +39,29 @@ def test_vector_admission_reuses_aligned_sizes_and_retains_tail_classes(monkeypa
     assert run(4 * 1026) == 1
     assert len(calls) == 7
     assert run(2**31) == 1
+
+
+def test_root_cast_reuses_only_the_same_p2p_specialization(monkeypatch):
+    monkeypatch.setattr(ar, 'p2p_available', lambda group: True)
+    monkeypatch.setattr(ar, '_group_metadata', lambda group: SimpleNamespace(reference=group))
+    monkeypatch.setattr(ar, '_p2p_shot', lambda *args: True)
+    monkeypatch.setattr(ar, '_ar_vec', lambda: 4)
+    monkeypatch.setattr(ar, '_FUSED_ON', False)
+
+    def key(n, group='a', device='cuda:0'):
+        partial=SimpleNamespace(is_cuda=True, numel=lambda:n, element_size=lambda:4,
+                                dtype=torch.float32, device=torch.device(device))
+        return ar._root_cast_key(partial, group, 4)
+
+    first=key(5120*400)
+    for n in (5120*513,5120*619,5120*32768):
+        assert key(n)==first
+    assert key(5120*400,group='b')!=first
+    assert key(5120*400,device='cuda:1')!=first
+    assert key(4*1025)!=first
+    assert key(4)!=key(4*1025)
+    assert key(0) is None and key(2**31) is None
+    monkeypatch.setattr(ar, '_p2p_shot', lambda *args: False)
+    assert key(5120*400)!=first
+    monkeypatch.setattr(ar, 'p2p_available', lambda group: False)
+    assert key(5120*400) is None
