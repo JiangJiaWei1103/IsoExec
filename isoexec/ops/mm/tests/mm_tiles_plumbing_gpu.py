@@ -33,6 +33,7 @@ from isoexec.ops.moe.moe_sm90.moe_batch_invariant import (
 
 # a deliberately NON-default table so a no-op install is detectable
 mm_tiles._TILE_TABLE = {
+    (5120, 4352, torch.bfloat16): mm_tiles._TILE_TABLE[(5120, 4352, torch.bfloat16)],
     (2048, 128, torch.bfloat16): dict(
         BLOCK_SIZE_M=32, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=4
     ),

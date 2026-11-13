@@ -46,6 +46,9 @@ def _stock():
 # K-reduction order. Tiles are chosen against the production B layout (W.t()) and must not regress
 # the trainer's large M, which is why several rows keep stock BLOCK_M/BLOCK_N and move only warps.
 _TILE_TABLE: dict[tuple[int, int, torch.dtype], dict] = {
+    (5120, 4352, torch.bfloat16): dict(
+        BLOCK_SIZE_M=128, BLOCK_SIZE_N=256, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=8
+    ),  # Qwen3.5-27B TP4 separate gate/up, including large prefills
     (2048, 128, torch.bfloat16): dict(
         BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=4
     ),  # shared-expert fc1
