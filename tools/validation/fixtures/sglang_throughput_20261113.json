@@ -1,0 +1,378 @@
+{
+  "created_utc": "2026-11-13T05:56:15.182907+00:00",
+  "base": "fa36753a",
+  "production_head": "2d6866e2e92a60811306bf9935afe126cc5c658a",
+  "target_output_throughput_ratio": 0.9,
+  "C512_measured": false,
+  "target_reached": null,
+  "GPU_request_capacity_measured": false,
+  "constraints": {
+    "bitwise_parity_required": true,
+    "Tillicum_accessed": false,
+    "modal_profile": "n26100456",
+    "modal_environment": "main"
+  },
+  "hardware": "NVIDIA H100 80GB HBM3; no H200 end-to-end result",
+  "27B_two_live_gate_up_GEMMs_plus_activation": {
+    "timing": "median of three samples, 16 CUDA graph replays/sample; weights alternate beyond L2",
+    "rows": [
+      {
+        "M": 1,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 157.9580008983612,
+        "after_us": 96.8099981546402,
+        "cfg": {
+          "BLOCK_SIZE_M": 64,
+          "BLOCK_SIZE_N": 128,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 4,
+          "num_stages": 4
+        }
+      },
+      {
+        "M": 64,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 127.97799706459045,
+        "after_us": 66.24999642372131,
+        "cfg": {
+          "BLOCK_SIZE_M": 64,
+          "BLOCK_SIZE_N": 128,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 4,
+          "num_stages": 4
+        }
+      },
+      {
+        "M": 176,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 144.02799308300018,
+        "after_us": 70.0559988617897,
+        "cfg": {
+          "BLOCK_SIZE_M": 64,
+          "BLOCK_SIZE_N": 128,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 4,
+          "num_stages": 4
+        }
+      },
+      {
+        "M": 220,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 100.4360020160675,
+        "after_us": 84.65799689292908,
+        "cfg": {
+          "BLOCK_SIZE_M": 64,
+          "BLOCK_SIZE_N": 256,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 8,
+          "num_stages": 4
+        }
+      },
+      {
+        "M": 512,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 173.4360009431839,
+        "after_us": 115.81400036811829,
+        "cfg": {
+          "BLOCK_SIZE_M": 128,
+          "BLOCK_SIZE_N": 256,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 8,
+          "num_stages": 3
+        }
+      },
+      {
+        "M": 700,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 222.4240005016327,
+        "after_us": 135.02199947834015,
+        "cfg": {
+          "BLOCK_SIZE_M": 128,
+          "BLOCK_SIZE_N": 256,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 8,
+          "num_stages": 3
+        }
+      },
+      {
+        "M": 2048,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 434.4559907913208,
+        "after_us": 366.0700023174286,
+        "cfg": {
+          "BLOCK_SIZE_M": 128,
+          "BLOCK_SIZE_N": 256,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 8,
+          "num_stages": 3
+        }
+      },
+      {
+        "M": 8192,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 1535.856008529663,
+        "after_us": 1159.0160131454468,
+        "cfg": {
+          "BLOCK_SIZE_M": 128,
+          "BLOCK_SIZE_N": 256,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 8,
+          "num_stages": 3
+        }
+      },
+      {
+        "M": 32768,
+        "K": 5120,
+        "N_each": 4352,
+        "before_us": 6074.803829193115,
+        "after_us": 4777.68611907959,
+        "cfg": {
+          "BLOCK_SIZE_M": 128,
+          "BLOCK_SIZE_N": 256,
+          "BLOCK_SIZE_K": 64,
+          "GROUP_SIZE_M": 8,
+          "num_warps": 8,
+          "num_stages": 3
+        }
+      }
+    ]
+  },
+  "35B_EP4_decode": {
+    "artifact": "/tmp/isoexec-live-mlp-ep4-gpu-v4.json",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "result": {
+      "case": "MoE dispatch plus real experts",
+      "T": 400,
+      "H": 2048,
+      "K": 8,
+      "E": 256,
+      "I": 512,
+      "world": 4,
+      "median_us": {
+        "nccl_return": 472.19000244140625,
+        "peer_return": 242.31199645996094,
+        "peer_fold": 240.3679962158203
+      },
+      "bitwise": "passed"
+    },
+    "timing_note": "Legacy median_us values are means of 32 CUDA graph replays, with MAX across ranks."
+  },
+  "35B_EP4_prefill": {
+    "artifact": "/tmp/isoexec-live-mlp-ep4-t8192-gpu.json",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "result": {
+      "case": "MoE dispatch plus real experts",
+      "T": 8192,
+      "H": 2048,
+      "K": 8,
+      "E": 256,
+      "I": 512,
+      "world": 4,
+      "median_us": {
+        "nccl_return": 4014.48291015625,
+        "peer_return": 1736.511962890625,
+        "peer_fold": 1652.27001953125
+      },
+      "bitwise": "passed"
+    },
+    "timing_note": "Legacy median_us values are means of 32 CUDA graph replays, with MAX across ranks."
+  },
+  "35B_peer_BF16_buffer_bytes_per_GPU": {
+    "previous": 33554432,
+    "current": 268435456,
+    "increase": 234881024
+  },
+  "checks": {
+    "CPU": {
+      "result": "237 passed, 4 skipped",
+      "artifact": "/tmp/isoexec-live-mlp-cpu.json"
+    },
+    "capture_state_CPU": {
+      "result": "38 passed",
+      "command": "/tmp/isoexec-slime-review-venv/bin/python -m pytest -q isoexec/compiler/tests/test_capture_state_cpu.py"
+    },
+    "activation_GPU": {
+      "result": "12 passed; all 2**32 BF16 gate/up pairs; exact gradients and graph replays",
+      "artifact": "/tmp/isoexec-live-mlp-gpu.json"
+    },
+    "mm_tiles_GPU": {
+      "result": "43 cases, bitdiff=0, no dropped entries; 36 tiled / 7 stock, flag-off negative control",
+      "artifact": "/tmp/isoexec-live-mlp-tiles-gpu.json"
+    },
+    "EP4_GPU": "Real experts at T400 and T8192; raw words, BF16 probability words, skew at T400, repeated one-call graphs; large prefill uses balanced routes"
+  },
+  "production_sha256": {
+    "isoexec/core/flags.py": "32784127e6ce5b7e2373f9cbff6cd44cea26cee6373230e3ca79cc41b2eb4252",
+    "isoexec/core/registry.py": "3a825e8b12993e3e9a7c53c6aeb804487f50c0eaab3cb4ca23df6156907f4f5a",
+    "isoexec/nn/_slots.py": "bbd80e7b5b48669f4ef60a0c086f268ae1ab1c904f3035a82fc0d9f9366d9c60",
+    "isoexec/nn/gemm_census.py": "af2306f7341cf8666f33968b584e8435c10cf7e270842f0aca5278e07552d578",
+    "isoexec/nn/mlp.py": "560bd62679d0caa92037ee960c78f6656d5d81726bcadc5c2fb4f479acbcc66e",
+    "isoexec/nn/tests/fixtures/gemm_census_snapshot.json": "912ade7c5394e3a7cd0a6b85c70a8395ba85e5cc5e07321646788030d23d1e22",
+    "isoexec/nn/tests/test_accelerator_resolution_cpu.py": "0b792d3f9cd3d1c16b17a73c9a29a5671c2d22162bda46832de2a1c64ca3c08a",
+    "isoexec/nn/tests/test_gemm_census_cpu.py": "c89ba5fd9ab12fd2a1b8da3bb3a0444d969e2ea14e2cc132760cfe2fa1687062",
+    "isoexec/nn/tests/test_slots_cpu.py": "17af64761f5d72fb9a505c88dc0b7ab623804e50557c21bc1035c5df448bc960",
+    "isoexec/ops/collectives/tp_tree.py": "54cdcaa39b01e69404abb7650134f5eeb9c04a5d280b8d568ea4bc1e00e4c50e",
+    "isoexec/ops/collectives/trainer.py": "acfb08c1286a80cdd376c11296bc0d2e09905c86ac78474505bab98e8b728a5f",
+    "isoexec/ops/mlp/mlp_sm90/__init__.py": "a5d99681ad604d4d61c58ec78e578fa717904febc970c11f51d4078c70067061",
+    "isoexec/ops/mlp/mlp_sm90/ops.py": "10cee6c74a960c814f1a4d610a9709e155e7ecccb8af0e44a3db1f716f70c1ad",
+    "isoexec/ops/mlp/mlp_sm90/spec.py": "7777bc0c24a6934898bb0d2e08946a8dfa655128abb43b95b529be73438c9dde",
+    "isoexec/ops/mlp/mlp_sm90/tests/test_silu_mul_gpu.py": "0e17c909bfdeaf39f63f39a05d577f0375175e51a1d4af29f295293499c5cb14",
+    "isoexec/ops/mlp/resolve.py": "ac36bc7248c0854f2b65c5a2d38fa5ac213c2343dc53fb70cfd42411a821ef5f",
+    "isoexec/ops/mlp/spec.py": "22284d758a5a0a7c99e5ee9311475bc38ac1997c1a52313e46e2f3e72cc4e63f",
+    "isoexec/ops/mm/mm_tiles.py": "2b2f33f0854e1ba18effb60dcef17796fbdf8563a4fd189a7419f7ced6a4534f",
+    "isoexec/ops/mm/tests/mm_tiles_plumbing_gpu.py": "0ffb91303d1066898ef34eadcc1e75e812f745882b52f6a9938f333d0e686ebc",
+    "isoexec/ops/mm/tests/test_no_grad_dispatch_cpu.py": "a27df95f74b72f66c15004306bcddf534e8da59379416fa45f2719537f1d3fd1",
+    "isoexec/ops/mm/trainer.py": "6974cd09922d6d985332109cb882b517634370a990722249aa8a4e1f605712bd",
+    "isoexec/ops/moe/engine_p2p.py": "065d410d8546965288149ea160dd6f708bd87813b6d381b3f3b4d8e258b74cdc",
+    "isoexec/ops/moe/expert_parallel.py": "c84b201c413bb048a2934c3747a03bfbdb9ccd4febbe170ec6b5248c0dee6329",
+    "isoexec/ops/moe/moe_sm90/moe_pik_combine_owner.py": "3e9fbeb9dbc84ba88a40f7cba79ba9ad7f31b206da4be4a8e7ae91dd26da1fa9",
+    "isoexec/ops/moe/tests/test_engine_p2p_gpu.py": "06b633021e2cac9aa5d87477c2ae4a9278d2579f328e05063ace5fcf53c826e8"
+  },
+  "reproduce": {
+    "tool": "tools/validation/modal_live_mlp.py",
+    "source": "/tmp/isoexec-live-mlp-v7",
+    "prepared_image": "im-66ERS6uo9U4chcLhHZBkFu",
+    "command_prefix": "uvx --from modal modal run --profile n26100456 --env main tools/validation/modal_live_mlp.py",
+    "stages": [
+      "--stage cpu",
+      "--stage gpu --suite activation",
+      "--stage gpu --suite tiles",
+      "--stage gpu --suite prefill",
+      "--stage gpu --suite ep4 --tokens 400",
+      "--stage gpu --suite ep4 --tokens 8192"
+    ],
+    "required_environment": [
+      "ISOEXEC_VALIDATION_SOURCE=<immutable source with validation-source.json>",
+      "ISOEXEC_LIVE_MLP_IMAGE=<CPU-checked image id, GPU stage only>"
+    ]
+  },
+  "modal_reported_cost_usd": "0.81492722",
+  "modal_billing_rows": [
+    {
+      "object_id": "ap-2M5jxVRJuGUjOBSMqAgtXW",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.03804220"
+    },
+    {
+      "object_id": "ap-8HFPvfHl92JlWtHUPYXMtn",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.18742317"
+    },
+    {
+      "object_id": "ap-Cv7Ouq1bXadvLOLsnrEd07",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.02971146"
+    },
+    {
+      "object_id": "ap-Gt5k7iHxrFxYiiIUmPcBXo",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.00076247"
+    },
+    {
+      "object_id": "ap-M37hefph8TMs9t1kAD5aJP",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.00209800"
+    },
+    {
+      "object_id": "ap-PNKBchfu9cKbQPvM2mPX1G",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.04455487"
+    },
+    {
+      "object_id": "ap-T135XMFJGfEDCQrL4DkzoK",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.04026296"
+    },
+    {
+      "object_id": "ap-TePvWAkB1ZVnEIBA5czG98",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.15233125"
+    },
+    {
+      "object_id": "ap-eE7RbnOqpz672SXARu6ArM",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.30443656"
+    },
+    {
+      "object_id": "ap-eeRZnxo5P0D7RfDyRU6BWj",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.00083426"
+    },
+    {
+      "object_id": "ap-fYhdEbfL52sUBMLy3yZ8MQ",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.00592065"
+    },
+    {
+      "object_id": "ap-mRRCRgmzK9erORVQ7EsZwh",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.00244142"
+    },
+    {
+      "object_id": "ap-qkh8W9E1lmDsVYcOmDDcps",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.00185556"
+    },
+    {
+      "object_id": "ap-r7POl6MXz4cB7fnTaPHP6B",
+      "description": "isoexec-live-mlp",
+      "environment": "main",
+      "interval_start": "2026-11-13T00:00:00",
+      "cost": "0.00425239"
+    }
+  ],
+  "active_modal_apps": [],
+  "limitations": [
+    "Component timings do not establish the C512 output_throughput ratio.",
+    "Full 27B/35B checkpoints are not cached in the available Modal volumes.",
+    "Fresh runtime is required for the previously changed GDN state encoding.",
+    "Request capacity and actual peer path engagement still need confirmation in a full SGLang run."
+  ],
+  "target_verified": false,
+  "C512_output_throughput_ratio": {
+    "27B": null,
+    "35B": null
+  }
+}
