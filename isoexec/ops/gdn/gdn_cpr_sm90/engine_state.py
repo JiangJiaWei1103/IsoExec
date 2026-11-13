@@ -72,6 +72,8 @@ class CprSm90GDN(RecurrentGDN):
     needs_boundary_resync = False
     #: The selected core reads alpha/beta strides, so callers need not compact them.
     accepts_strided_ab = True
+    #: Row-addressed callers may share one normalized recurrence slot tensor across layers.
+    accepts_decode_slot_in = True
 
     def __init__(self, *, capacity: int, chunk_size: int, ssm_state=None, conv_state=None,
                  request_rows: int | None = None, work_indices: torch.Tensor | None = None, **kw):
@@ -216,11 +218,14 @@ class CprSm90GDN(RecurrentGDN):
                            cu_seqlens_cpu=torch.as_tensor(list(cu_host), dtype=torch.int64))
 
     @torch.no_grad()
-    def decode_rows(self, rows32, x, a, b):
+    def decode_rows(self, rows32, x, a, b, *, slot_in=None):
         """One decode step for N requests on rows ``rows32`` (int32; a row ``<= 0`` is a padded lane).
-        Host-free and shaped by N alone, so it captures into a CUDA graph as-is."""
+        Host-free and shaped by N alone, so it captures into a CUDA graph as-is.
+        ``slot_in`` may carry the caller's once-per-step normalization of rows32
+        (positive rows retained, padding set to -1); convolution still reads rows32.
+        """
         y = conv.causal_conv1d_update(x, self.conv_state, self.conv_weight, self.conv_bias, self.activation,
                                  conv_state_indices=rows32)
         q, k, v, a, b = self._split_qkv_raw(y, a, b)
-        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records,
-                          torch.where(rows32 > 0, rows32, self._null32))
+        recurrence_rows = torch.where(rows32 > 0, rows32, self._null32) if slot_in is None else slot_in
+        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, recurrence_rows)

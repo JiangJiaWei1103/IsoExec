@@ -248,7 +248,9 @@ class GDNStateLayer(nn.Module):
         if not self._defer_ab(pool):
             alpha, beta = alpha.contiguous(), beta.contiguous()
         if state.mode == "decode":
-            out = pool.decode_rows(state.gdn_rows, mixed, alpha, beta)
+            decode_kw = ({"slot_in": state.gdn_slot_in}
+                         if getattr(pool, "accepts_decode_slot_in", False) else {})
+            out = pool.decode_rows(state.gdn_rows, mixed, alpha, beta, **decode_kw)
             if state.track_mask is not None:
                 self._track_decode(state)
             return out

@@ -94,6 +94,8 @@ class StepState:
     cp_prefill: bool = False
     #: int32 per request: SGLang's physical mamba slot (a padded lane is <= 0). None without GDN layers.
     gdn_rows: torch.Tensor | None = None
+    #: Decode recurrence input slots: positive gdn_rows retained, padding normalized to -1 once per step.
+    gdn_slot_in: torch.Tensor | None = None
     #: Extend: bool per request on the device, whether it resumes a prefix.
     has_prefix: torch.Tensor | None = None
     #: Decode with SGLang's mamba extra buffer: the requests whose state SGLang snapshots after this
@@ -158,6 +160,11 @@ def _gdn_rows(backend) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if metadata is None or metadata.mamba_cache_indices is None:
         raise BindingError("SGLang built no linear-attention metadata for this forward")
     return metadata.mamba_cache_indices.to(torch.int32), getattr(metadata, "mamba_track_indices", None)
+
+
+def _gdn_decode_slots(rows: torch.Tensor | None) -> torch.Tensor | None:
+    """Normalize recurrence padding once; convolution and snapshot keep the original mamba rows."""
+    return None if rows is None else torch.where(rows > 0, rows, -1)
 
 
 def _tracked_lens(forward_batch, query_lens: tuple[int, ...], prefixes: tuple[int, ...], *,
@@ -305,6 +312,7 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False,
     rows = forward_batch.req_pool_indices.to(torch.long)
     write_loc = KVWriteLoc.for_batch(forward_batch)
     gdn_rows, track_rows = _gdn_rows(backend)
+    gdn_slot_in = _gdn_decode_slots(gdn_rows) if mode == "DECODE" else None
     if mode == "DECODE" and dcp_size == 1:
         width = int(req_to_token.shape[1])
         pages = (width + page_size - 1) // page_size
@@ -317,6 +325,7 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False,
             seq_lens=forward_batch.seq_lens.to(torch.int32), block_table=table.contiguous(),
             max_q=1, max_k=pages * page_size, kv_pool=backend.token_to_kv_pool, write_loc=write_loc,
             forward_batch=forward_batch, cp_prefill=cp_prefill, gdn_rows=gdn_rows,
+            gdn_slot_in=gdn_slot_in,
             track_mask=track_mask if track_rows is not None else None,
             track_rows=track_rows if track_mask is not None else None,
         )
@@ -383,6 +392,7 @@ def step_state(forward_batch, *, page_size: int, cp_prefill: bool = False,
         dcp=dcp,
         cp_prefill=cp_prefill,
         gdn_rows=gdn_rows,
+        gdn_slot_in=gdn_slot_in,
         has_prefix=has_prefix,
         prefill_plan=plan,
     )
