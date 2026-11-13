@@ -281,3 +281,21 @@ def test_frozen_forward_reads_the_same_callable_as_inspection_without_dynamic_lo
         slots.core=lambda x:x+2
     assert slots.resolved()['core'] is record
     assert slots.core(3)==4
+
+
+def test_placed_slot_lookup_reuses_callable_and_rebinding_invalidates_it():
+    slots=OpSlots({'core':'test.core'},site='first')
+    first=lambda x:x+1
+    second=lambda x:x+2
+    slots.core=first
+    assert slots.core is first and not slots.frozen
+    assert slots.__dict__['core'] is first
+    slots.core=second
+    assert slots.__dict__['core'] is second
+    assert slots.core is second and slots.resolved()['core'].fn is second
+    slots.declare_unbound('core','attach_core fills it')
+    sentinel=slots.core
+    slots.site='second'
+    assert slots.core is not sentinel
+    with pytest.raises(UnfilledSlotError,match='second.core.*attach_core'):
+        slots.core(None)

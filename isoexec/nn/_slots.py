@@ -112,7 +112,11 @@ class OpSlots:
         if name not in self._ops:
             raise SlotError(f"{self.site}: {name!r} is not one of the declared slots {tuple(self._ops)}")
         self._values[name] = self._record(name, value)
-        self.__dict__.pop(name, None)
+        # Install at binding time: forward stays read-only, including abstract
+        # capture, and serving need not call freeze() to avoid __getattr__.
+        if not name.startswith("_") and name not in _RESERVED and not hasattr(type(self), name):
+            value = self._values[name]
+            object.__setattr__(self, name, value.fn if isinstance(value, BoundOp) else value)
 
     def declare_unbound(self, slot: str, fill_verb: str, *, required: bool = True) -> None:
         """Leave ``slot`` unfilled and say what fills it -- an engine's ``attach_core``, or nothing."""
