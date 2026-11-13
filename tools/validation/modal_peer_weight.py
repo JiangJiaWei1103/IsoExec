@@ -29,8 +29,13 @@ if not prepared:
         'print("MoE tile_rows CPU compiled")\'')
 else:
     # CUDA sources are deliberately left untouched after CPU compilation.
+    previous=Path(os.environ['ISOEXEC_PEER_IMAGE_SOURCE']) if os.environ.get('ISOEXEC_PEER_IMAGE_SOURCE') else None
     for name in files:
+        if previous and name.endswith(('.cpp','.cu','.cuh')) and (SOURCE/name).read_bytes()!=(previous/name).read_bytes():
+            raise RuntimeError('CUDA sources changed; CPU-compile this source before allocating GPUs')
         if name.endswith('.py') and (SOURCE/name).is_file():
+            if previous and (previous/name).is_file() and (SOURCE/name).read_bytes()==(previous/name).read_bytes():
+                continue
             image=image.add_local_file(str(SOURCE/name),'/root/IsoExec/'+name,copy=True)
 
 

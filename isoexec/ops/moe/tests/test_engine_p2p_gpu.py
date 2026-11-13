@@ -88,8 +88,10 @@ def _worker(rank,world,port):
                 probabilities=probability_words.view(torch.float32)
                 _,metadata,positions,ascending,_,inverse=P.inputs(x,ids,probabilities,world=world,rank=rank,
                                       local_experts=local,capacity=capacity,padding_expert=-1)
+                weighted_pool=P.pool_for(group,device,world,h,k,wire_bf16=True)
+                assert weighted_pool is not None and weighted_pool.out.element_size()==2
                 result,_,_=P.return_terms(original[permutation].view(torch.float32),permutation,
-                     positions,ascending,ids,pool=pool,world=world,local_experts=local,
+                     positions,ascending,ids,pool=weighted_pool,world=world,local_experts=local,
                      row_routes=inverse,probabilities=metadata[:,1].view(torch.float32))
                 wanted=(_pattern(routes,owners,h).view(torch.float32).bfloat16()*probabilities.flatten()[:,None].bfloat16()).float()
                 expected=torch.empty_like(wanted).index_copy_(0,dest,wanted)
@@ -122,6 +124,7 @@ def _worker(rank,world,port):
             for _ in range(3):
                 graphs[0].replay();graphs[1].replay();_same(outputs[0],outputs[1])
         assert E.engine_ep_census_state()['peer_returns']>0
+        assert any(pool.out_dtype==torch.bfloat16 for pool in P._POOLS.values())
         timing={name:_time(graph) for name,graph in zip(('nccl_return','peer_return'),graphs)}
         if rank==0:
             print(json.dumps({'case':'MoE dispatch plus real experts','T':t,'H':h,'K':k,'E':experts,
@@ -149,12 +152,13 @@ from isoexec.ops.moe.engine_p2p import _weight_after_fc2
 
 
 @triton.jit
-def _weight_pairs(A,B,C,N:tl.constexpr,BLOCK:tl.constexpr):
+def _weight_pairs(A,B,C,WIRE,N:tl.constexpr,BLOCK:tl.constexpr):
     off=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
     a=tl.load(A+off,off<N,other=0)
     b=tl.load(B+off,off<N,other=0)
     result=_weight_after_fc2(a,b)
     tl.store(C+off,result,off<N)
+    tl.store(WIRE+off,result,off<N)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA required')
@@ -163,10 +167,12 @@ def test_every_bf16_pair_matches_torch_post_fc2_weighting():
     index=torch.arange(chunk,device='cuda',dtype=torch.int32)
     probability=(index&0xffff).to(torch.int16).view(torch.bfloat16).float()
     output=torch.empty(chunk,device='cuda')
+    wire=torch.empty(chunk,device='cuda',dtype=torch.bfloat16)
     for high in range(256):
         root=((index>>16)+high*256).to(torch.int16).view(torch.bfloat16).float()
         expected=(root.bfloat16()*probability.bfloat16()).float()
-        _weight_pairs[(triton.cdiv(chunk,1024),)](root,probability,output,chunk,1024,
+        _weight_pairs[(triton.cdiv(chunk,1024),)](root,probability,output,wire,chunk,1024,
                                                   num_warps=4,enable_fp_fusion=False)
         assert torch.equal(output.view(torch.int32),expected.view(torch.int32)),high
+        assert torch.equal(wire.float().view(torch.int32),expected.view(torch.int32)),('wire',high)
     print(json.dumps({'post_fc2_bf16_pairs_checked':2**32,'bitwise':'passed'}),flush=True)

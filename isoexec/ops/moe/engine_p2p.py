@@ -1,4 +1,4 @@
-"""Read FP32 expert terms from symmetric peer buffers; the existing combine does all arithmetic."""
+"""Read expert terms from symmetric peers, preserving post-FC2 rounding and the existing combine."""
 
 import socket
 
@@ -19,7 +19,7 @@ _POOLS = {}
 _DECLINED = set()
 
 
-def pool_for(group, device, world, hidden, top_k):
+def pool_for(group, device, world, hidden, top_k, *, wire_bf16=False):
     """Admit only one-host P2P groups; reserve a bounded buffer before capture."""
     metadata = ar._group_metadata(group)
     if metadata is None or metadata.world != world:
@@ -38,23 +38,25 @@ def pool_for(group, device, world, hidden, top_k):
         _ADMIT[identity] = ar._agree(local_ok, group, device)
     if not _ADMIT[identity]:
         return None
-    key = (*identity, hidden, top_k)
+    dtype = torch.bfloat16 if wire_bf16 else torch.float32
+    words_dtype = torch.int16 if wire_bf16 else torch.int32
+    key = (*identity, hidden, top_k, dtype)
     if key in _DECLINED:
         return None
     n = world * triton.cdiv(MAX_TOKENS, world) * top_k * hidden
     if key not in _POOLS:
         if torch.cuda.is_current_stream_capturing():
             return None
-        enough = torch.cuda.mem_get_info(device)[0] >= max(n, 1 << 20) * 4 + (64 << 20)
+        enough = torch.cuda.mem_get_info(device)[0] >= max(n, 1 << 20) * (2 if wire_bf16 else 4) + (64 << 20)
         if not ar._agree(enough, group, device):
             _DECLINED.add(key)
             return None
-    pool = ar._get_sym_pool(_POOLS, key, n, device, group, torch.float32, ar._SymOutPool)
+    pool = ar._get_sym_pool(_POOLS, key, n, device, group, dtype, ar._SymOutPool)
     if not hasattr(pool, "_peer_words"):
-        words = [pool.h_out.get_buffer(i, (pool.cap,), torch.float32).view(torch.int32) for i in range(world)]
+        words = [pool.h_out.get_buffer(i, (pool.cap,), dtype).view(words_dtype) for i in range(world)]
         words += [words[i % world].view(-1) for i in range(world, 8)]
         pool._peer_words = tuple(words)
-        pool._staging_words = pool.out.view(torch.int32)
+        pool._staging_words = pool.out.view(words_dtype)
     return pool
 
 
@@ -115,7 +117,7 @@ def _weight_after_fc2(root, probability):
 
 @triton.jit(do_not_specialize=["P"])
 def _stage(SRC, PERM, DST, ROUTES, PROBS, P: tl.int32, H: tl.constexpr,
-           USE_ROUTES: tl.constexpr, WEIGHT: tl.constexpr, PROB_STRIDE: tl.constexpr,
+           USE_ROUTES: tl.constexpr, WEIGHT: tl.constexpr, WIRE_BF16: tl.constexpr, PROB_STRIDE: tl.constexpr,
            BR: tl.constexpr, BH: tl.constexpr):
     row = tl.program_id(0) * BR + tl.arange(0, BR)
     col = tl.program_id(1) * BH + tl.arange(0, BH)
@@ -127,14 +129,19 @@ def _stage(SRC, PERM, DST, ROUTES, PROBS, P: tl.int32, H: tl.constexpr,
     if WEIGHT:
         probability = tl.load(PROBS + dest * PROB_STRIDE, live, other=0)
         value = _weight_after_fc2(bits.to(tl.float32, bitcast=True), probability[:, None])
-        bits = value.to(tl.int32, bitcast=True)
+        if WIRE_BF16:
+            # The helper already rounded to BF16 before widening. Store those
+            # same 16 bits; the peer restores the original FP32 term exactly.
+            bits = value.to(tl.bfloat16).to(tl.int16, bitcast=True)
+        else:
+            bits = value.to(tl.int32, bitcast=True)
     tl.store(DST + dest[:, None] * H + col[None, :], bits, live[:, None] & (col[None, :] < H))
 
 
 @triton.jit(do_not_specialize=["R"])
 def _gather(P0, P1, P2, P3, P4, P5, P6, P7, IDS, POS, ASC, OUT, TOKENS, COMBINE_ROWS, R: tl.int32,
             H: tl.constexpr, K: tl.constexpr, LOCAL: tl.constexpr, WORLD: tl.constexpr,
-            SI0: tl.constexpr, SI1: tl.constexpr, BR: tl.constexpr, BH: tl.constexpr):
+            SI0: tl.constexpr, SI1: tl.constexpr, WIRE_BF16: tl.constexpr, BR: tl.constexpr, BH: tl.constexpr):
     r = tl.program_id(0) * BR + tl.arange(0, BR)
     col = tl.program_id(1) * BH + tl.arange(0, BH)
     expert = tl.load(IDS + (r // K).to(tl.int64) * SI0 + (r % K) * SI1, r < R, other=0)
@@ -150,6 +157,8 @@ def _gather(P0, P1, P2, P3, P4, P5, P6, P7, IDS, POS, ASC, OUT, TOKENS, COMBINE_
     dest = (r // K) * K + ordinal
     bits = tl.load(peer[:, None] + slot[:, None] * H + col[None, :],
                    (r[:, None] < R) & (col[None, :] < H), other=0)
+    if WIRE_BF16:
+        bits = bits.to(tl.bfloat16, bitcast=True).to(tl.float32).to(tl.int32, bitcast=True)
     tl.store(OUT + dest[:, None] * H + col[None, :], bits, (r[:, None] < R) & (col[None, :] < H))
     if tl.program_id(1) == 0:
         tl.store(TOKENS + dest, (r // K).to(tl.int64), r < R)
@@ -161,10 +170,13 @@ def return_terms(rows, permutation, positions, ascending, indices, *, pool, worl
     p, h = rows.shape
     t, k = indices.shape
     handle = pool.h_out
+    wire_bf16 = pool.out_dtype == torch.bfloat16
+    if wire_bf16 and probabilities is None:
+        raise ValueError("BF16 peer storage requires post-FC2 BF16 weighting")
     launch(_stage, (triton.cdiv(p, 32), triton.cdiv(h, 128)), rows.view(torch.int32), permutation,
            pool._staging_words, row_routes if row_routes is not None else permutation.view(-1),
            probabilities if probabilities is not None else rows.view(torch.int32),
-           p, h, row_routes is not None, probabilities is not None,
+           p, h, row_routes is not None, probabilities is not None, wire_bf16,
            probabilities.stride(0) if probabilities is not None else 1, 32, 128,
            num_warps=4, enable_fp_fusion=False)
     handle.barrier()
@@ -175,7 +187,7 @@ def return_terms(rows, permutation, positions, ascending, indices, *, pool, worl
     combine_rows = torch.empty((t, k), device=rows.device, dtype=torch.int32)
     launch(_gather, (triton.cdiv(t * k, 32), triton.cdiv(h, 128)), *peers, indices, positions, ascending,
            out.view(torch.int32), tokens, combine_rows, t * k, h, k, local_experts, world,
-           *indices.stride(), 32, 128, num_warps=4)
+           *indices.stride(), wire_bf16, 32, 128, num_warps=4)
     # A captured graph can contain an odd number of MoE calls. Explicitly wait
     # for all peer reads before allowing any rank to overwrite the same buffer
     # on the next call or replay; Python-side double buffering is insufficient.

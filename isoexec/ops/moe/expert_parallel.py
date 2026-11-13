@@ -482,10 +482,14 @@ def engine_expert_dispatch(
             use_pack = can_pack(xs, idx, ps) and ep * capacity * max(H, 2) < 2**31
             use_tp_inputs = same_tp_ep and can_reuse_tp_inputs(x, routing.indices, routing.probs, ds, capacity)
         peer_pool = None
+        peer_weight = False
         if use_tp_inputs and p2p_requested and ep in (2, 4, 8) and T <= 1024 and bound <= 1024:
             from . import engine_p2p
 
-            peer_pool = engine_p2p.pool_for(ep_group, dev, ep, H, k)
+            peer_weight = (x.dtype == torch.bfloat16 and kw.get("weight_after_fc2", False)
+                           and not kw.get("defer_weight_after_fc2", False)
+                           and getattr(inner, "supports_deferred_weight_after_fc2", False))
+            peer_pool = engine_p2p.pool_for(ep_group, dev, ep, H, k, wire_bf16=peer_weight)
         if peer_pool is not None:
             recv_rows, recv_metadata, peer_positions, peer_ascending, send_counts, peer_routes = engine_p2p.inputs(
                 x, routing.indices, routing.probs, world=ds, rank=ds_rank,
@@ -527,9 +531,7 @@ def engine_expert_dispatch(
             dist.all_to_all_single(recv_metadata, send_metadata, group=ep_group)
         recv_exp = recv_metadata[:, 0]
         recv_prb = recv_metadata[:, 1:].view(torch.float32)
-        defer_peer_weight = (peer_pool is not None and x.dtype == torch.bfloat16
-                             and kw.get("weight_after_fc2", False) and not kw.get("defer_weight_after_fc2", False)
-                             and getattr(inner, "supports_deferred_weight_after_fc2", False))
+        defer_peer_weight = peer_pool is not None and peer_weight
         expert_kw = kw | {"defer_weight_after_fc2": True} if defer_peer_weight else kw
         if peer_pool is not None and skip_padding and getattr(inner, "supports_tile_rows", False):
             # Capacity bounds a dispatch shard, while the expert input allocation
