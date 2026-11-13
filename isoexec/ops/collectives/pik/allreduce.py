@@ -16,6 +16,7 @@ from .codegen import (
     tree_reduce_kernel,
 )
 from .fastlaunch import launch as fastlaunch
+from .fastlaunch import launch_runtime as fastlaunch_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -356,7 +357,8 @@ def _vec_resolved(world, n, dt_in, dt_out, branch_push, partial, group, root_dty
     return _vec_admit(key, partial, group, root_dtype, want)
 
 
-def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None, _vec=None):
+def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None, _vec=None,
+                 _complete_oneshot=False):
     """One kernel: read every rank's partial over NVLink, apply the tree, and write back."""
     import triton
 
@@ -391,6 +393,10 @@ def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dt
         k = p2p_allreduce_kernel(world, push=False, in_bf16=in_bf16, out_bf16=out_bf16, vec=_vec)
         fastlaunch(k, (triton.cdiv(n, 1024),), *peers_in, dst, 0, n,
                    _specialized_indices=(world + 1, world + 2), BLOCK=1024, num_warps=4)
+        if _complete_oneshot:
+            # A one-call graph can replay the same Python-selected staging
+            # phase. Finish every peer read before its next staging copy.
+            h_in.barrier()
         pool.flip()
         return dst.view(*shape)
 
@@ -419,10 +425,15 @@ def _env_on(name: str, default: str = "0") -> bool:
 
 
 _FUSED_ON = _env_on(_FUSED_ENV)
+_FUSED_BLOCK = 2048
+# One bound shared by every rank. The first compiled variant must separately
+# prove that this entire grid can be resident on every participating device.
+_FUSED_MAX_GRID = 256
+_CUDA_OCCUPANCY = None
 
 # Cache the group-agreed fused-kernel verdict for each shape and dtype combination.
 _FUSED_ADMIT: dict = {}
-_FUSED_COUNTS = {"calls": 0, "admitted": 0, "rejected": 0, "errors": 0, "capture_skips": 0, "peer_vetoes": 0}
+_FUSED_COUNTS = {"calls": 0, "admitted": 0, "rejected": 0, "errors": 0, "capture_skips": 0, "peer_vetoes": 0, "bounded_fallbacks": 0}
 _FUSED_FIRST_REJECT: dict = {}
 # Per process group: has this group AGREED that the fused path may be attempted at all?
 _FUSED_GROUP: dict = {}
@@ -452,7 +463,7 @@ def fused_counts() -> dict:
 def _group_key(group):
     info = _group_metadata(group)
     if info is not None:
-        return info[2]
+        return info.reference
     try:
         return tuple(dist.get_process_group_ranks(group))
     except Exception:  # noqa: BLE001
@@ -605,20 +616,21 @@ def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtyp
     push = _p2p_shot(n, partial.element_size(), world)
 
     if not push:
-        grid = triton.cdiv(n, 1024)
+        grid = triton.cdiv(n, _FUSED_BLOCK)
         base, count = 0, n
         dst = out.view(-1) if out is not None else torch.empty(n, device=partial.device, dtype=dt_out)
         outs = [dst]
     else:
         assert n % world == 0, f"two-shot P2P needs numel {n} divisible by world {world}"
         chunk = n // world
-        grid = triton.cdiv(chunk, 1024)
+        grid = triton.cdiv(chunk, _FUSED_BLOCK)
         base, count = rank * chunk, chunk
         outs = [pool.h_out.get_buffer(r, (n,), dt_out) for r in range(world)]
 
     fp = _flag_pool(grid, partial.device, group)
-    k = fused_p2p_allreduce_kernel(world, push=push, in_bf16=in_bf16, out_bf16=out_bf16)
-    k[(grid,)](
+    vec = _fused_vec(push, count)
+    k = fused_p2p_allreduce_kernel(world, push, in_bf16, out_bf16, vec)
+    fastlaunch_runtime(k, (grid,),
         *peers_in,
         *outs,
         *fp.peers,
@@ -630,7 +642,7 @@ def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtyp
         fp.nb,
         base,
         count,
-        BLOCK=1024,
+        BLOCK=_FUSED_BLOCK,
         WORLD=world,
         num_warps=4,
     )
@@ -641,6 +653,90 @@ def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtyp
         out.view(-1).copy_(pool.out[:n])
         return out.view(*shape)
     return pool.out[:n].view(*shape)
+
+
+def _fused_resident_grid(partial: torch.Tensor, world: int, root_dtype, push: bool) -> int:
+    """Query CUDA occupancy for the actual compiled kernel, without executing it."""
+    import ctypes
+
+    global _CUDA_OCCUPANCY
+    if _CUDA_OCCUPANCY is None:
+        driver = ctypes.CDLL("libcuda.so.1")
+        query = driver.cuOccupancyMaxActiveBlocksPerMultiprocessor
+        query.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        query.restype = ctypes.c_int
+        _CUDA_OCCUPANCY = query
+    dtype = root_dtype if root_dtype is not None else partial.dtype
+    with torch.cuda.device(partial.device):
+        inp = torch.empty(1, device=partial.device, dtype=partial.dtype)
+        out = torch.empty(1, device=partial.device, dtype=dtype)
+        flags = torch.empty(1, device=partial.device, dtype=torch.int32)
+        count = partial.numel() // world if push else partial.numel()
+        vec = _fused_vec(push, count)
+        kernel = fused_p2p_allreduce_kernel(world, push, partial.dtype == torch.bfloat16,
+                                             dtype == torch.bfloat16, vec)
+        args = ([inp] * world + [out] * (world if push else 1) + [flags] * world
+                + [flags, flags, 0, 1024, world * 1024, 1024, 0, 16])
+        compiled = kernel.warmup(*args, grid=(1,), BLOCK=_FUSED_BLOCK, WORLD=world, num_warps=4)
+        compiled._init_handles()
+        blocks = ctypes.c_int()
+        status = _CUDA_OCCUPANCY(ctypes.byref(blocks), ctypes.c_void_p(compiled.function),
+                                  128, compiled.metadata.shared)
+        if status:
+            raise RuntimeError(f"CUDA occupancy query failed with status {status}")
+        return blocks.value * torch.cuda.get_device_properties(partial.device).multi_processor_count
+
+
+def _fused_plan(n: int, element_size: int, world: int):
+    """Rank-invariant bound before admission, with no collective or host/device sync."""
+    if world < 2 or world & (world - 1) or n <= 0 or n >= 2**31:
+        return None
+    push = _p2p_shot(n, element_size, world)
+    if push and n % world:
+        return None
+    count = n // world if push else n
+    if count > _FUSED_BLOCK * _FUSED_MAX_GRID:
+        return None
+    return push, count
+
+
+def _fused_vec(push: bool, count: int) -> int:
+    # Aligned counts prove both n and base (zero or rank*count) are multiples
+    # of four, including the final mask's boundary. Unaligned tails keep vec1.
+    return 4 if count % 16 == 0 else 1
+
+
+def _fused_key(partial, group, root_dtype, plan):
+    push, count = plan
+    dtype = root_dtype if root_dtype is not None else partial.dtype
+    return (_group_key(group), partial.device, _world(group), partial.dtype, dtype,
+            push, _FUSED_BLOCK, _fused_vec(push, count), count == 1, count % 16)
+
+
+def _fused_other_grid(partial, world, plan):
+    """A live-word probe with the same integer/tail class but another CTA count."""
+    push, count = plan
+    if count == 1:
+        return None
+    grid = (count + _FUSED_BLOCK - 1) // _FUSED_BLOCK
+    for other in (grid + 1, grid - 1):
+        if not 1 <= other <= _FUSED_MAX_GRID:
+            continue
+        size = (other - 1) * _FUSED_BLOCK + (count % 16 or 16)
+        n = size * world if push else size
+        other_plan = _fused_plan(n, partial.element_size(), world)
+        if other_plan is not None and other_plan[0] == push and size > 1:
+            source = partial.reshape(-1)
+            return source.repeat((n + source.numel() - 1) // source.numel())[:n].contiguous()
+    return None
+
+
+def _fused_reference(partial, group, out, root_dtype):
+    # Only fused-enabled groups use this wrapper. Its one-shot fallback must
+    # also finish reads, since graph capture fixes Python's staging phase.
+    if partial.is_cuda:
+        return _p2p_unfused(partial, group, out, root_dtype, _complete_oneshot=True)
+    return _p2p_unfused(partial, group, out, root_dtype)
 
 
 def _fused_reject(key, reason: str, detail: str = "") -> None:
@@ -663,39 +759,45 @@ def _fused_reject(key, reason: str, detail: str = "") -> None:
 
 
 def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
-    """Admit fused reduction only after a group-wide bitwise comparison on live operands."""
+    """Qualify one compiled variant and tail class across distinct CTA grids."""
     device = partial.device
+    world = _world(group)
+    plan = _fused_plan(partial.numel(), partial.element_size(), world)
+    if plan is None:
+        return False
     if partial.is_cuda:
-        # An in-kernel barrier cannot wait for a peer CTA that cannot become
-        # resident. Bound decode grids conservatively; large prefills retain
-        # the reference launch structure. All peers must take the same branch.
-        world = _world(group)
-        n = partial.numel()
-        push = _p2p_shot(n, partial.element_size(), world)
-        count = n // world if push else n
-        grid = (count + 1023) // 1024
-        limit = 2 * torch.cuda.get_device_properties(partial.device).multi_processor_count
-        if not _agree(grid <= limit, group, device):
-            _fused_reject(key, "grid exceeds the bounded decode launch", f"grid={grid}, local_limit={limit}")
+        try:
+            resident = _fused_resident_grid(partial, world, root_dtype, plan[0])
+            local_ok, detail = resident >= _FUSED_MAX_GRID, f"resident={resident}, bound={_FUSED_MAX_GRID}"
+        except Exception as exc:  # noqa: BLE001
+            local_ok, detail = False, repr(exc)
+        # This vote is per compiled variant, never per new serving token count.
+        if not _agree(local_ok, group, device):
+            _fused_reject(key, "compiled kernel cannot prove the resident grid bound", detail)
             return False
+    probes = [partial]
+    if partial.is_cuda:
+        other = _fused_other_grid(partial, world, plan)
+        if other is not None:
+            probes.append(other)
     reason = detail = ""
-    ref = _p2p_unfused(partial, group, None, root_dtype)
-    ref = ref.clone()
     local_ok = True
-    try:
-        got = _p2p_fused(partial, group, None, root_dtype)
-        got = got.clone()
-    except Exception as e:  # noqa: BLE001
-        _FUSED_COUNTS["errors"] += 1
-        local_ok, reason, detail = False, "the fused kernel raised", repr(e)
-    else:
-        if ref.shape != got.shape or ref.dtype != got.dtype:
-            local_ok, reason = False, "shape/dtype mismatch"
-            detail = f"ref={ref.shape}/{ref.dtype} got={got.shape}/{got.dtype}"
-        elif not torch.equal(_bits(ref), _bits(got)):
-            local_ok, reason = False, "BIT PATTERNS DIFFER"
-            detail = f"{int((_bits(ref) != _bits(got)).sum().item())}/{ref.numel()} elements"
-
+    for probe in probes:
+        ref = _fused_reference(probe, group, None, root_dtype).clone()
+        try:
+            got = _p2p_fused(probe, group, None, root_dtype).clone()
+        except Exception as exc:  # noqa: BLE001
+            _FUSED_COUNTS["errors"] += 1
+            local_ok, reason, detail = False, "the fused kernel raised", repr(exc)
+        else:
+            if ref.shape != got.shape or ref.dtype != got.dtype:
+                local_ok, reason = False, "shape/dtype mismatch"
+                detail = f"ref={ref.shape}/{ref.dtype} got={got.shape}/{got.dtype}"
+            elif not torch.equal(_bits(ref), _bits(got)):
+                local_ok, reason = False, "BIT PATTERNS DIFFER"
+                detail = f"{int((_bits(ref) != _bits(got)).sum().item())}/{ref.numel()} elements"
+        # Do not stop early after a local mismatch: peers still run the same
+        # probe sequence before the final group-wide agreement.
     agreed = _agree(local_ok, group, device)
     if not agreed:
         if local_ok:
@@ -707,14 +809,11 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
     _FUSED_ADMIT[key] = True
     _FUSED_COUNTS["admitted"] += 1
     if _FUSED_COUNTS["admitted"] == 1:
-        # Log the first successful admission so active optimizations are observable.
         msg = (
-            f"[ISOEXEC-PIK] FUSED barrier+reduce ADMITTED (first shape {key}): this shape now runs "
-            f"as ONE launch instead of barrier+kernel[+barrier]. Bit patterns were compared against "
-            f"the reference path on live operands and agreed across the group. Read "
-            f"pik.allreduce.fused_counts() for the full per-shape verdict list; a decode trace "
-            f"should show c10d::symmetric_memory::barrier_kernel drop by 2 calls/step per admitted "
-            f"two-shot site."
+            f"[ISOEXEC-PIK] FUSED barrier+reduce ADMITTED (first variant {key}): bounded grids now run "
+            f"as ONE launch with peer-read completion. Raw bits were compared against the reference "
+            f"on live words and another grid of the same tail class, then agreed across the group. "
+            f"BLOCK={_FUSED_BLOCK}, max_grid={_FUSED_MAX_GRID}; read pik.allreduce.fused_counts()."
         )
         print(msg, flush=True)
         logger.warning(msg)
@@ -722,29 +821,28 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype) -> bool:
 
 
 def _tree_all_reduce_p2p(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtype=None):
-    """Symmetric-memory tree all-reduce: dispatch to the reference launch structure or the fused one."""
+    """Use one qualified kernel for bounded grids; new token counts do not re-admit."""
     world = _world(group)
     if not _fused_group_on(group, partial.device):
         return _p2p_unfused(partial, group, out, root_dtype)
-
-    n = partial.numel()
-    dt_out = root_dtype if root_dtype is not None else partial.dtype
-    key = (_group_key(group), world, n, str(partial.dtype), str(dt_out))
+    if world < 2 or world & (world - 1):
+        key = (_group_key(group), world, "unsupported_world")
+        if key not in _FUSED_ADMIT:
+            _fused_reject(key, "world size is not a power of two", f"world={world}")
+        return _fused_reference(partial, group, out, root_dtype)
+    plan = _fused_plan(partial.numel(), partial.element_size(), world)
+    if plan is None:
+        _FUSED_COUNTS["bounded_fallbacks"] += 1
+        return _fused_reference(partial, group, out, root_dtype)
+    key = _fused_key(partial, group, root_dtype, plan)
     verdict = _FUSED_ADMIT.get(key)
     if verdict is None:
-        if world < 2 or (world & (world - 1)):
-            _fused_reject(key, "world size is not a power of two", f"world={world}")
-            return _p2p_unfused(partial, group, out, root_dtype)
         if _capturing():
-            # A compare needs a host sync, which capture forbids. Record no verdict, so the shape gets
-            # another chance the next time it is seen eagerly.
             _FUSED_COUNTS["capture_skips"] += 1
-            return _p2p_unfused(partial, group, out, root_dtype)
-        # Admission ran both paths, discarded both answers, and left the staging pool on the phase it
-        # started on, so this call runs for real as if admission had not happened.
+            return _fused_reference(partial, group, out, root_dtype)
         verdict = _fused_admit(key, partial, group, root_dtype)
     if not verdict:
-        return _p2p_unfused(partial, group, out, root_dtype)
+        return _fused_reference(partial, group, out, root_dtype)
     _FUSED_COUNTS["calls"] += 1
     return _p2p_fused(partial, group, out, root_dtype)
 

@@ -30,7 +30,7 @@ _SSA = re.compile(r"%[A-Za-z0-9_]+")
 _TOK = re.compile(r"arith\.addf|arith\.truncf|arith\.extf|ARG<%in\d+>")
 
 
-def _ttir_of_src(src: str, tag: str, c: int, push: bool, out_bf16: bool, in_bf16: bool = False):
+def _ttir_of_src(src: str, tag: str, c: int, push: bool, out_bf16: bool, in_bf16: bool = False, block: int = 1024):
     triton = pytest.importorskip("triton")
     pytest.importorskip("triton.backends.compiler")
     from triton.backends.compiler import GPUTarget
@@ -45,9 +45,14 @@ def _ttir_of_src(src: str, tag: str, c: int, push: bool, out_bf16: bool, in_bf16
             sig[nm] = "*bf16" if in_bf16 else "*fp32"
         elif nm.startswith("out"):
             sig[nm] = "*bf16" if out_bf16 else "*fp32"
+        elif nm.startswith("fl") or nm in ("self_fl", "ep_ptr"):
+            sig[nm] = "*i32"
+        elif nm == "WORLD":
+            sig[nm] = "constexpr"
+            consts[nm] = c
         elif nm == "BLOCK":
             sig[nm] = "constexpr"
-            consts[nm] = 1024
+            consts[nm] = block
         else:
             sig[nm] = "i32"
     return triton.compile(ASTSource(fn=fn, signature=sig, constexprs=consts), target=GPUTarget("cuda", 90, 32)).asm[
@@ -98,12 +103,13 @@ def _skeletons(
     src: str | None = None,
     tag: str | None = None,
     in_bf16: bool = False,
+    block: int = 1024,
 ):
     """The op skeleton of every FLOAT store: prefix {addf, truncf, extf, ARG<in_i>} token sequence."""
     if src is None:
         src = CG._ar_tmpl(c, push, in_bf16, out_bf16, vec)
         tag = f"_arvec_test_c{c}_{int(push)}_{int(out_bf16)}{'_bi' if in_bf16 else ''}_v{vec}"
-    exprs = _stored_value_exprs(_ttir_of_src(src, tag, c, push, out_bf16, in_bf16))
+    exprs = _stored_value_exprs(_ttir_of_src(src, tag, c, push, out_bf16, in_bf16, block))
     skels = []
     for e in exprs:
         toks = _TOK.findall(e)

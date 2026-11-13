@@ -55,7 +55,7 @@ def _worker(rank, world, port):
         partial = (torch.randn(m, n, device=dev, generator=g) * 0.1).to(dtype)
         graphs, outputs, times = [], [], {}
         before_calls = ar.fused_counts()["calls"]
-        before_rejected = ar.fused_counts()["rejected"]
+        before_rejected = ar.fused_counts()["bounded_fallbacks"]
         for fused in (False, True):
             ar.set_fused_enabled(fused)
             ar._FUSED_GROUP.clear()  # Every rank changes phase together; settle a fresh vote.
@@ -81,10 +81,10 @@ def _worker(rank, world, port):
         count = partial.numel()
         if ar._p2p_shot(count, partial.element_size(), world):
             count //= world
-        oversized = (count + 1023) // 1024 > 2 * torch.cuda.get_device_properties(dev).multi_processor_count
+        oversized = ar._fused_plan(partial.numel(), partial.element_size(), world) is None
         if oversized:
             # The oversized grid must never attempt the in-kernel barrier.
-            assert ar.fused_counts()["rejected"] > before_rejected
+            assert ar.fused_counts()["bounded_fallbacks"] > before_rejected
             assert ar.fused_counts()["calls"] == before_calls
         else:
             assert ar.fused_counts()["calls"] > before_calls

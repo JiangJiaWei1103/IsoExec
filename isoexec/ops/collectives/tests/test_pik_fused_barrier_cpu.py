@@ -12,8 +12,6 @@ import re
 
 import pytest
 
-pytest.importorskip("triton")
-
 AR = importlib.import_module("isoexec.ops.collectives.pik.allreduce")
 
 
@@ -34,7 +32,7 @@ def _reset_root_cast_state():
 CG = importlib.import_module("isoexec.ops.collectives.pik.codegen")
 
 WORLDS = (2, 4, 8)
-WIRES = ((False, False), (True, True), (True, False))  # (in_bf16, out_bf16); the 3 legal forms
+WIRES = ((False, False), (False, True), (True, True), (True, False))  # wire/root forms, including FP32 -> BF16
 
 
 def _variants():
@@ -48,9 +46,10 @@ def _variants():
 def test_core_is_byte_identical_in_both_templates():
     """The only float-touching lines are generated once and pasted into both kernels."""
     for c, push, bi, bo in _variants():
-        core = CG._ar_core(c, push, bi, bo)
-        assert core in CG._ar_tmpl(c, push, bi, bo), (c, push, bi, bo, "unfused")
-        assert core in CG._fused_ar_tmpl(c, push, bi, bo), (c, push, bi, bo, "fused")
+        for vec in (1, 4):
+            core = CG._ar_core(c, push, bi, bo, vec)
+            assert core in CG._ar_tmpl(c, push, bi, bo, vec), (c, push, bi, bo, vec, "unfused")
+            assert core in CG._fused_ar_tmpl(c, push, bi, bo, vec), (c, push, bi, bo, vec, "fused")
 
 
 def test_core_is_the_only_arithmetic():
@@ -86,7 +85,7 @@ def test_publishes_to_every_peer_exactly_once_per_region():
     """A barrier that skips a peer is a barrier that does not synchronise with it."""
     for c, push, bi, bo in _variants():
         src = CG._fused_ar_tmpl(c, push, bi, bo)
-        regions = 2 if push else 1
+        regions = 2
         assert src.count('sem="release", scope="sys"') == c * regions
         assert src.count('sem="acquire", scope="sys"') == regions
         for i in range(c):
@@ -94,16 +93,19 @@ def test_publishes_to_every_peer_exactly_once_per_region():
         assert f"fl{c}" not in src  # no phantom peer
 
 
-def test_one_shot_has_no_trailing_barrier():
-    """One-shot writes only its own destination, so nothing of its can be read too early.
+def test_both_branches_acknowledge_peer_read_completion():
+    """A mutable one-call graph reuses its capture-time staging phase.
 
-    The trailing barrier exists only for the push, where peers write into my output buffer.
+    Even one-shot therefore finishes every peer read before the next staging
+    write; Python-side double buffering alone cannot establish that order.
     """
     for c, bi, bo in ((w, x, y) for w in WORLDS for x, y in WIRES):
-        one = CG._fused_ar_tmpl(c, False, bi, bo)
-        two = CG._fused_ar_tmpl(c, True, bi, bo)
-        assert "seq1" not in one and "wbase1 + lane" not in one
-        assert "seq1" in two and "wbase1 + lane" in two
+        for push in (False, True):
+            source = CG._fused_ar_tmpl(c, push, bi, bo)
+            assert "seq1" in source and "wbase1 + lane" in source
+            read = source.rindex("tl.load(in")
+            complete = source.index("seq1 = tl.load(ep_ptr")
+            assert read < complete
 
 
 def test_epoch_bump_is_barriered():
@@ -114,7 +116,7 @@ def test_epoch_bump_is_barriered():
     """
     for c, push, bi, bo in _variants():
         src = CG._fused_ar_tmpl(c, push, bi, bo)
-        for r in range(2 if push else 1):
+        for r in range(2):
             i_ld = src.index(f"seq{r} = tl.load(ep_ptr")
             i_st = src.index("tl.store(ep_ptr", i_ld)
             assert "tl.debug_barrier()" in src[i_ld:i_st], (c, push, r)
@@ -188,7 +190,7 @@ def test_shot_rule_has_no_model_or_arch_constant():
 
 # 5. AOT: real sm_90 PTX, on a box with no GPU
 def _compile(c, push, in_bf16, out_bf16, fused):
-    import triton
+    triton = pytest.importorskip("triton")
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
 
@@ -208,7 +210,7 @@ def _compile(c, push, in_bf16, out_bf16, fused):
             sig[nm] = "*i32"
         elif nm == "BLOCK":
             sig[nm] = "constexpr"
-            consts[nm] = 1024
+            consts[nm] = AR._FUSED_BLOCK
         elif nm == "WORLD":
             sig[nm] = "constexpr"
             consts[nm] = c
@@ -268,7 +270,7 @@ def test_ptx_barrier_lowers_to_system_scope_release_acquire(c, push):
     """The memory ordering must survive the compiler: a relaxed store would let a peer observe
     the flag before the data. One release per peer per region, plus an acquire to spin."""
     ptx = _compile(c, push, False, False, fused=True)
-    regions = 2 if push else 1
+    regions = 2
     assert ptx.count("atom.global.sys.release.") == c * regions, ptx.count("atom.global.sys.release.")
     assert ptx.count("atom.global.sys.acquire.") == regions
     assert "bar.sync" in ptx
@@ -399,8 +401,8 @@ def test_admission_runs_both_paths_once_then_only_the_fused_one(wired):
     assert AR.fused_counts()["admitted"] == 1
 
 
-def test_admission_is_per_shape_and_per_dtype(wired):
-    calls, torch = wired
+def test_admission_is_per_compiled_variant_and_tail_class(wired):
+    _calls, torch = wired
     AR.set_fused_enabled(True)
     for t in (
         torch.arange(64, dtype=torch.float32),
@@ -408,7 +410,84 @@ def test_admission_is_per_shape_and_per_dtype(wired):
         torch.arange(64, dtype=torch.bfloat16),
     ):
         AR._tree_all_reduce_p2p(t, None, None, None)
-    assert AR.fused_counts()["admitted"] == 3, "each generated variant is its own proof"
+    assert AR.fused_counts()["admitted"] == 2, "new lengths reuse the same compiled variant proof"
+
+
+def test_new_lengths_and_grids_do_not_repeat_admission_or_host_sync(wired, monkeypatch):
+    calls, torch = wired
+    AR.set_fused_enabled(True)
+    AR._tree_all_reduce_p2p(torch.arange(64, dtype=torch.float32), None, None)
+    votes = AR.dist.all_reduces
+    def refuse(*args, **kwargs):
+        raise AssertionError("new length repeated admission or host synchronization")
+    monkeypatch.setattr(AR, "_agree", refuse)
+    monkeypatch.setattr(AR, "_fused_admit", refuse)
+    for n in (128, 2048, 2064, 8192, 16384):
+        AR._tree_all_reduce_p2p(torch.arange(n, dtype=torch.float32), None, None)
+    assert AR.dist.all_reduces == votes
+    assert AR.fused_counts()["admitted"] == 1
+    assert calls["unfused"] == 1
+
+
+def test_oversize_new_lengths_have_no_admission_collective(wired, monkeypatch):
+    _, torch = wired
+    AR.set_fused_enabled(True)
+    AR._tree_all_reduce_p2p(torch.arange(64, dtype=torch.float32), None, None)
+    votes = AR.dist.all_reduces
+    def refuse(*args, **kwargs):
+        raise AssertionError("oversize length attempted admission")
+    monkeypatch.setattr(AR, "_agree", refuse)
+    bound = AR._FUSED_BLOCK * AR._FUSED_MAX_GRID * 4
+    for n in (bound + 64, bound + 128):
+        AR._tree_all_reduce_p2p(torch.empty(n), None, None)
+    assert AR.dist.all_reduces == votes
+    assert AR.fused_counts()["bounded_fallbacks"] == 2
+
+
+def test_fused_vec4_slice_base_hint_has_a_rank_invariant_proof():
+    for push in (False, True):
+        for count in (1, 1024, 1025, 1039, 2048, 281600):
+            vec = AR._fused_vec(push, count)
+            assert vec == (4 if count % 16 == 0 else 1)
+            if vec == 4:
+                assert count % 4 == 0
+                for rank in range(8):
+                    assert (rank * count if push else 0) % 4 == 0
+    assert "base = tl.multiple_of(base, 4)" in CG._fused_ar_tmpl(4, True, False, True, 4)
+    assert "n = tl.multiple_of(n, 4)" in CG._fused_ar_tmpl(4, True, False, True, 4)
+    assert "tl.multiple_of" not in CG._fused_ar_tmpl(4, True, False, True, 1)
+
+
+@pytest.mark.parametrize("c,push,in_bf16,out_bf16", list(_variants()))
+def test_fused_vec4_stored_value_dag_matches_the_unfused_tree(c, push, in_bf16, out_bf16):
+    from isoexec.ops.collectives.tests.test_pik_ar_vec_cpu import _skeletons
+
+    reference = _skeletons(c, push, out_bf16, vec=4, in_bf16=in_bf16)
+    source = CG._fused_ar_tmpl(c, push, in_bf16, out_bf16, vec=4)
+    candidate = _skeletons(c, push, out_bf16, vec=4, in_bf16=in_bf16, src=source,
+        tag=f"_fusedvec4_gate_c{c}_{int(push)}_{int(in_bf16)}_{int(out_bf16)}", block=AR._FUSED_BLOCK)
+    assert reference == candidate
+    assert len(candidate) == (c if push else 1)
+    assert sum(t == "arith.addf" for t in candidate[0]) == c-1
+    assert sum(t == "arith.truncf" for t in candidate[0]) == int(out_bf16)
+
+
+def test_decode_bound_includes_recovered_request_capacities():
+    for rows, hidden in ((176, 5120), (220, 5120), (400, 2048), (505, 2048)):
+        plan = AR._fused_plan(rows * hidden, 4, 4)
+        assert plan is not None, (rows, hidden)
+        assert (plan[1] + AR._FUSED_BLOCK - 1) // AR._FUSED_BLOCK <= AR._FUSED_MAX_GRID
+    assert AR._fused_plan(1024 * 5120, 4, 4) is None
+
+
+def test_group_identity_is_not_just_equal_rank_membership(monkeypatch):
+    from types import SimpleNamespace
+    first, second = object(), object()
+    identities = {first: object(), second: object()}
+    monkeypatch.setattr(AR, "_group_metadata", lambda group: SimpleNamespace(reference=identities[group]))
+    assert AR._group_key(first) is identities[first]
+    assert AR._group_key(second) is identities[second]
+    assert AR._group_key(first) is not AR._group_key(second)
 
 
 def test_a_differing_bit_rejects_loudly_and_permanently(monkeypatch, capsys):

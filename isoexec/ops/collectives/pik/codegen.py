@@ -311,8 +311,9 @@ def p2p_allreduce_kernel(c: int, push: bool, in_bf16: bool = False, out_bf16: bo
 # system scope. Per-block rather than device-wide is sufficient in both directions:
 #   - leading: a block of this kernel running implies the previous kernel on that rank retired (stream order),
 #     so peer arrival means peer partial complete;
-#   - trailing (two-shot push): the grid is identical on every rank, so block b of rank R writes exactly the
-#     index range block b of every peer writes, and R's kernel ends only after every peer's blocks published.
+#   - trailing: the grid is identical on every rank. Two-shot acknowledgements make every peer's stores
+#     visible; one-shot acknowledgements finish every peer read before the next staging write. This is
+#     necessary when an odd-call graph replays the same Python-selected staging phase.
 #
 # Epochs are monotone and compared as ``v - seq >= 0``, not ``==``: a rank may legitimately be one call ahead
 # of a peer, and an equality test would hang on a flag that already moved past. The subtraction is wrap-safe
@@ -352,31 +353,32 @@ def _fused_barrier(r: int, c: int, wbase: str, ep: str) -> str:
     )
 
 
-def _fused_ar_tmpl(c: int, push: bool, in_bf16: bool, out_bf16: bool) -> str:
+def _fused_ar_tmpl(c: int, push: bool, in_bf16: bool, out_bf16: bool, vec: int = 1) -> str:
     ins, outs = _ar_args(c, push)
     fls = ", ".join(f"fl{i}" for i in range(c))
     lead = _fused_barrier(0, c, "0", "pid")
-    if push:
-        trail = "\n    tl.debug_barrier()   # this block's pushes precede its release\n" + _fused_barrier(
-            1, c, "wbase1", "NB + pid"
-        )
-    else:
-        trail = ""
+    # One-shot also acknowledges read completion: a one-call captured graph
+    # reuses its Python-selected input phase on every replay.
+    trail = "\n    tl.debug_barrier()   # every peer read/write precedes completion\n" + _fused_barrier(
+        1, c, "wbase1", "NB + pid"
+    )
+    alignment = ("    base = tl.multiple_of(base, 4)\n    n = tl.multiple_of(n, 4)\n"
+                 if vec == 4 else "")
     return f"""
 import triton
 import triton.language as tl
 
-@triton.jit
+@triton.jit(do_not_specialize=["base", "n"])
 def kernel({ins}, {outs}, {fls}, self_fl, ep_ptr,
            my_slot0, my_slot1, wbase1, NB,
-           base, n, BLOCK: tl.constexpr, WORLD: tl.constexpr):
+           base: tl.int32, n: tl.int32, BLOCK: tl.constexpr, WORLD: tl.constexpr):
     pid = tl.program_id(0)
     one = tl.arange(0, 1)
     lane = tl.arange(0, WORLD)
 
 {lead}    tl.debug_barrier()   # every peer has arrived before any thread reads peer memory
 
-{_ar_core(c, push, in_bf16, out_bf16)}{trail}"""
+{alignment}{_ar_core(c, push, in_bf16, out_bf16, vec)}{trail}"""
 
 
 # Device-wide fused barrier + tree all-reduce: one launch, world-count atomics. The per-block variant above
@@ -474,7 +476,8 @@ def dw_fused_p2p_allreduce_kernel(c: int, push: bool, in_bf16: bool = False, out
 
 
 @functools.lru_cache(maxsize=None)
-def fused_p2p_allreduce_kernel(c: int, push: bool, in_bf16: bool = False, out_bf16: bool | None = None):
+def fused_p2p_allreduce_kernel(c: int, push: bool, in_bf16: bool = False,
+                              out_bf16: bool | None = None, vec: int = 1):
     """``p2p_allreduce_kernel`` with its barrier(s) folded in: one launch per site.
 
     Signature (all pointers are into symmetric memory unless noted):
@@ -493,5 +496,6 @@ def fused_p2p_allreduce_kernel(c: int, push: bool, in_bf16: bool = False, out_bf
     _check_pow2(c)
     if out_bf16 is None:
         out_bf16 = in_bf16
-    tag = f"_p2p_fused_ar_c{c}_{'push' if push else 'local'}" f"{'_bi' if in_bf16 else ''}{'_bo' if out_bf16 else ''}"
-    return _load(tag, _fused_ar_tmpl(c, push, in_bf16, out_bf16))
+    tag = (f"_p2p_fused_ar_c{c}_{'push' if push else 'local'}"
+           f"{'_bi' if in_bf16 else ''}{'_bo' if out_bf16 else ''}{f'_v{vec}' if vec != 1 else ''}")
+    return _load(tag, _fused_ar_tmpl(c, push, in_bf16, out_bf16, vec))

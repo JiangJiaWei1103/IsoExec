@@ -814,11 +814,10 @@ FLAGS: List[Flag] = [
         "fold pik's symmetric-memory barriers INTO the tree all-reduce kernel: 1 launch per site",
         DEPLOYMENT,
         (TRAIN, ENGINE),
-        notes="Cannot move a bit: the reduction core is generated once and pasted into both templates, and every "
-        "(world, numel, wire, root) re-proves it on live operands with a bit-pattern compare before use, "
-        "falling back per shape on any mismatch. Rank uniformity is a hard requirement and is enforced rather "
-        "than assumed, because the two launch structures rendezvous differently -- disagreement hangs rather "
-        "than slows down.",
+        notes="The reduction core is shared with the unfused template. Admission is per communicator/device, "
+        "world, wire/root dtype, branch, BLOCK, vec and tail class, with a live-word comparison on two grids. "
+        "CUDA occupancy must cover the bounded grid on every rank; larger grids retain the reference path. "
+        "Both branches acknowledge peer-read completion, including odd-call graph replays.",
     ),
     Flag(
         "ISOEXEC_PIK_AR_VEC",
