@@ -360,6 +360,9 @@ def install() -> None:
     ModelRunner.init_kv_cache_configurator = init_kv_cache_configurator
     ModelRunner._init_post_memory_pool_components = _init_post_memory_pool_components
     ModelRunner.sample = observed_sample
+    from ._byte_gather import observe_cuda_graphs
+
+    ModelRunner.init_cuda_graphs = observe_cuda_graphs(ModelRunner.init_cuda_graphs)
     from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 
     from ._state_pool import gdn_metadata_for_request_state, mamba_track_for_request_state
