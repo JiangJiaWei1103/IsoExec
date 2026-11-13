@@ -92,7 +92,7 @@ def _make_row_parallel(
 
     def row_parallel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         x = x.contiguous()
-        if x.requires_grad or w.requires_grad:
+        if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
             return _Fn.apply(x, w)
         return _forward(x, w)
 
@@ -183,7 +183,7 @@ def _make_row_parallel_rs(
 
     def row_parallel_rs(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         x = x.contiguous()
-        if x.requires_grad or w.requires_grad:
+        if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
             return _Fn.apply(x, w)
         return _forward(x, w)
 

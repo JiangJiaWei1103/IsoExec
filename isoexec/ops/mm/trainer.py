@@ -36,7 +36,7 @@ def mm_trainer(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     ``aten::mm`` -> ``mm_fwd_scope.mm_impl`` -> ``bi.mm_batch_invariant`` reaches on the trainer)."""
     _refuse_stale_record(_mm().matmul_persistent)
     x = x.contiguous()
-    if x.requires_grad or w.requires_grad:
+    if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
         return _MmFn.apply(x, w)
     return _mm().matmul_persistent(x, w.t())
 
@@ -68,7 +68,7 @@ def mm_vendored(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     The backward is :class:`_MmFn`'s.
     """
     x = x.contiguous()
-    if x.requires_grad or w.requires_grad:
+    if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
         return _VendoredMmFn.apply(x, w)
     return _vendored_kernel()(x, w.t())
 
