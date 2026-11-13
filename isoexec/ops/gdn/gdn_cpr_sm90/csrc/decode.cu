@@ -658,8 +658,9 @@ void gdn_cpr_decode_late(const at::Tensor &q, const at::Tensor &k, const at::Ten
                          const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices) {
   TORCH_CHECK(work && work_indices, "gdn_cpr_sm90 decode_late: request-owned work is required");
   TORCH_CHECK(q.is_cuda(), "gdn_cpr_sm90 decode_late: CUDA buffers are required");
-  for (const at::Tensor *buffer : {&state, &*work, &out, &q, &k, &v, &a, &b, &A_log, &dt_bias,
-                                  &slot_in, &slot_out, &*work_indices}) {
+  const at::Tensor *buffers[] = {&state, &*work, &out, &q, &k, &v, &a, &b, &A_log, &dt_bias,
+                                 &slot_in, &slot_out, &*work_indices};
+  for (const at::Tensor *buffer : buffers) {
     TORCH_CHECK(buffer->device() == q.device(), "gdn_cpr_sm90 decode_late: buffers must share a CUDA device");
   }
   require_independent(state, *work);
