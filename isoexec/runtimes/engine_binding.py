@@ -45,7 +45,8 @@ def placement_from_groups(*, tp_group: dist.ProcessGroup, pp_group: dist.Process
                      leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32")
 
 
-def bind_body_ops(body: fx.GraphModule, *, tp_group: dist.ProcessGroup, placement: Placement | None = None) -> None:
+def bind_body_ops(body: fx.GraphModule, *, tp_group: dist.ProcessGroup, placement: Placement | None = None,
+                  byte_p2p: bool = False) -> None:
     """Bind body operations using the supplied native TP group.
 
     The graph and registered tensors remain unchanged. Row-parallel callables
@@ -62,13 +63,14 @@ def bind_body_ops(body: fx.GraphModule, *, tp_group: dist.ProcessGroup, placemen
                 raise OpResolutionError(f"{site}: MoE engine binding requires a placement")
             module.apply_placement(placement, site=site, op_table=table)
         elif isinstance(module, (Embedding, RMSNorm, MLP, Attention, GDN)):
-            _bind_component(module, site, table, tp_group=tp_group)
+            _bind_component(module, site, table, tp_group=tp_group, byte_p2p=byte_p2p)
     if placement is not None:
         # Construction check of the MoE leaf plan.
         validate_component_placement(body, placement)
 
 
-def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: dist.ProcessGroup) -> None:
+def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: dist.ProcessGroup,
+                    byte_p2p: bool = False) -> None:
     """Bind one component's operations, leaving native cache bindings pending."""
     module.site = module.slots.site = site
     tp = tp_group.size()
@@ -81,7 +83,8 @@ def _bind_component(module: Component, site: str, table: OpTable, *, tp_group: d
     if isinstance(module, RMSNorm):
         bind("norm", inputs={"eps": module.eps}, convention=module.convention, facts={"width": module.hidden})
     elif isinstance(module, Embedding):
-        module.slots.lookup = bind_vocab_parallel_embed(bind("lookup", inputs={"tp": tp}), tp_group=tp_group)
+        module.slots.lookup = bind_vocab_parallel_embed(bind("lookup", inputs={"tp": tp}), tp_group=tp_group,
+                                                        byte_p2p=byte_p2p)
     elif isinstance(module, MLP):
         bind("mm")
         bind("act", facts={"activation": module.activation})

@@ -352,33 +352,40 @@ class _OwnerSelect(torch.autograd.Function):
         return g * (owner == ctx.rank).unsqueeze(1).to(g.dtype), None, None, None, None
 
 
-def make_vocab_parallel_embed(base_fn, placement: Placement):
+def make_vocab_parallel_embed(base_fn, placement: Placement, *, byte_p2p: bool = False):
     """Gather local embedding lookups and select the owning shard without altering signed zeros."""
     tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
-    return _make_vocab_parallel_embed(base_fn, tp, rank, group)
+    return _make_vocab_parallel_embed(base_fn, tp, rank, group, byte_p2p=byte_p2p)
 
 
-def _make_vocab_parallel_embed(base_fn, tp, rank, group):
+def _make_vocab_parallel_embed(base_fn, tp, rank, group, *, byte_p2p: bool = False):
 
     def f(ids: torch.Tensor, w_local: torch.Tensor) -> torch.Tensor:
         rows = int(w_local.shape[0])
         start = rank * rows
         owner = torch.div(ids, rows, rounding_mode="floor")
         local = base_fn((ids - start).clamp(0, rows - 1), w_local)
+        if byte_p2p and not torch.is_grad_enabled():
+            from isoexec.ops.collectives.byte_gather import try_gather
+
+            gathered = try_gather(local, tp, group, owner=owner)
+            if gathered is not None:
+                return gathered
         return _OwnerSelect.apply(local, owner, rank, tp, group)
 
     f.__name__ = f.__qualname__ = f"vocab_parallel_embed_tp{tp}"
     return f
 
 
-def bind_vocab_parallel_embed(base: BoundOp, *, tp_group: torch.distributed.ProcessGroup) -> BoundOp:
+def bind_vocab_parallel_embed(base: BoundOp, *, tp_group: torch.distributed.ProcessGroup,
+                             byte_p2p: bool = False) -> BoundOp:
     """Bind local lookup followed by byte selection of each token's owner."""
     from dataclasses import replace
 
     tp = tp_group.size()
     if tp == 1:
         return base
-    return replace(base, fn=_make_vocab_parallel_embed(base.fn, tp, tp_group.rank(), tp_group),
+    return replace(base, fn=_make_vocab_parallel_embed(base.fn, tp, tp_group.rank(), tp_group, byte_p2p=byte_p2p),
                    inputs={**base.inputs, "vocab_parallel": VOCAB_PARALLEL})
 
 

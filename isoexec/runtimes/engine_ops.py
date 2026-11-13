@@ -25,16 +25,24 @@ def lm_head_slice_sampled_rows(h: torch.Tensor) -> torch.Tensor:
     return h
 
 
-def gather_vocab(logits_local: torch.Tensor, group) -> torch.Tensor:
+def gather_vocab(logits_local: torch.Tensor, group, *, out_dtype=None) -> torch.Tensor:
     """All-gather a vocab-parallel logits shard along the vocab dim in rank order (a byte copy)."""
     if group is None:
-        return logits_local
-    world = torch.distributed.get_world_size(group=group)
+        return logits_local if out_dtype is None else logits_local.to(out_dtype)
+    world = (group.size() if isinstance(group, torch.distributed.ProcessGroup)
+             else torch.distributed.get_world_size(group=group))
     if world == 1:
-        return logits_local
+        return logits_local if out_dtype is None else logits_local.to(out_dtype)
+    if logits_local.is_cuda and out_dtype is not None:
+        from isoexec.ops.collectives.byte_gather import try_gather
+
+        gathered = try_gather(logits_local, world, group, out_dtype=out_dtype)
+        if gathered is not None:
+            return gathered
     parts = [torch.empty_like(logits_local) for _ in range(world)]
     torch.distributed.all_gather(parts, logits_local.contiguous(), group=group)
-    return torch.cat(parts, dim=-1)
+    out = torch.cat(parts, dim=-1)
+    return out if out_dtype is None else out.to(out_dtype)
 
 
 def _declared_version(op: str, impl: str) -> int | None:
@@ -82,8 +90,8 @@ def gdn_core_resolution(site: str, fn, *, table, provider: str):
 
 
 __all__ = [
-    "BindingError",
     "SLICE_IMPL",
+    "BindingError",
     "engine_resolution",
     "gather_vocab",
     "gdn_core_resolution",

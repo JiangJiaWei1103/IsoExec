@@ -849,6 +849,14 @@ FLAGS: List[Flag] = [
         "add/norm operations and their original adjoints.",
     ),
     Flag(
+        "ISOEXEC_SGLANG_BYTE_GATHER", "0", ("engine",),
+        "read embedding owners and vocab columns from symmetric SM90 peer buffers",
+        DEPLOYMENT, (ENGINE,),
+        notes="SGLang TP4, one host, bounded local bytes and a group-agreed allocation before capture. "
+        "Results own their storage; a trailing barrier finishes every peer read before reuse. "
+        "Vocab may store the same BF16-to-FP32 conversion directly; other runtimes retain their existing paths.",
+    ),
+    Flag(
         "ISOEXEC_SGLANG_GDN_REQUEST_CAPACITY", "1", ("engine",),
         "use available KV bytes to retain native request capacity with CPR request state",
         DEPLOYMENT, (ENGINE,),

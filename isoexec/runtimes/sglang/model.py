@@ -168,7 +168,7 @@ class SglangModel(nn.Module):
         shard_parameter_shapes(self, tp_size=tp.world_size, side="engine", etp_size=self._etp_size)
         set_local_dims(self, tp_size=tp.world_size)
         allocate_tensors(self, device=torch.device("cuda", torch.cuda.current_device()))
-        bind_body_ops(self.body, tp_group=self._tp_group, placement=placement)
+        bind_body_ops(self.body, tp_group=self._tp_group, placement=placement, byte_p2p=True)
         from ._residual_norm import fuse_add_rms_norm
 
         self.fused_add_rms_norm_sites = fuse_add_rms_norm(self.body)
@@ -399,7 +399,7 @@ class SglangModel(nn.Module):
         hidden_states = self.head.slots.lm_head_slice(hidden_states)
         logits = self.head.head_output(hidden_states)
         if self._tp_group.size() > 1:
-            logits = gather_vocab(logits, self._tp_group)
+            logits = gather_vocab(logits, self._tp_group, out_dtype=torch.float32)
         return self.head.trim_to_vocab(logits.to(torch.float32))
 
     def observe_logits(self, logits_output) -> None:
