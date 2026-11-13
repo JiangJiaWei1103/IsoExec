@@ -93,7 +93,7 @@ _DECODE_TILE_TABLE: dict[tuple[int, int, torch.dtype], dict] = {
         BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
     ),
     (2048, 2304, torch.bfloat16): dict(
-        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=256, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=4
     ),
     (2048, 256, torch.bfloat16): dict(
         BLOCK_SIZE_M=64, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=4
@@ -108,7 +108,14 @@ _DECODE_TILE_TABLE: dict[tuple[int, int, torch.dtype], dict] = {
         BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
     ),
     (5120, 8704, torch.bfloat16): dict(
-        BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=4
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=256, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=4, num_warps=8
+    ),
+    # TP4 vocabulary projections; output tiles only, with the same K64 loop.
+    (5120, 62080, torch.bfloat16): dict(
+        BLOCK_SIZE_M=128, BLOCK_SIZE_N=256, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=8
+    ),
+    (2048, 62080, torch.bfloat16): dict(
+        BLOCK_SIZE_M=128, BLOCK_SIZE_N=256, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_stages=3, num_warps=8
     ),
     # The two live column-parallel widths, and a FALLBACK rather than the primary plan: mm_cublaslt
     # installs over this module and takes these shapes outright when it proves bit-equal to Triton.
