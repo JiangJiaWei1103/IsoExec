@@ -102,7 +102,7 @@ def _time(graph, group):
 
 
 @torch.no_grad()
-def check_group(rank, world, group):
+def check_group(rank, world, group, *, short=False):
     from isoexec.ops.collectives.pik_bootstrap import ensure_pik
 
     ensure_pik()
@@ -115,7 +115,9 @@ def check_group(rank, world, group):
     steps = 8
     timings = []
     # The two real widths, recovered request capacities, and the EOS tail.
-    for rows, width in ((1, 5120), (176, 5120), (220, 5120), (1, 2048), (400, 2048), (493, 2048)):
+    cases = ((1, 5120), (220, 5120), (1, 2048), (493, 2048)) if short else (
+             (1, 5120), (176, 5120), (220, 5120), (1, 2048), (400, 2048), (493, 2048))
+    for rows, width in cases:
         n = rows * width
         partial = torch.randn(n, device="cuda", dtype=torch.float32) * 0.1
         ar.set_fused_enabled(False)
@@ -125,6 +127,8 @@ def check_group(rank, world, group):
         before = torch.cuda.CUDAGraph()
         with torch.cuda.graph(before):
             old = ar.tree_all_reduce_rounded(partial, group)
+        before.replay()
+        torch.cuda.synchronize()  # capture records the computation; initialize its output before comparing
         ar.set_fused_enabled(True)
         ar._FUSED_GROUP.clear()
         for _ in range(2):

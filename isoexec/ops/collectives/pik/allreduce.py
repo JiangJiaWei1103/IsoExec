@@ -555,7 +555,9 @@ class _FlagPool:
         self.flags.zero_()
         self.h = symm_mem.rendezvous(self.flags, g)
         self.peers = [self.h.get_buffer(r, (2 * world * nb,), torch.int32) for r in range(world)]
-        self.mine = self.peers[rank]
+        # The same address with a distinct Tensor object keeps launch memo
+        # rebinding unambiguous when peer[rank] is also a kernel argument.
+        self.mine = self.peers[rank].view(-1)
         self.epoch = torch.zeros(2 * nb, dtype=torch.int32, device=device)
         # rendezvous is collective, so ranks agree on when; this barrier makes them agree that the zeroing
         # landed before the first publish. Once per allocation, never in the hot path.

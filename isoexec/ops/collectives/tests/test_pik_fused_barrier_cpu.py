@@ -865,3 +865,28 @@ def test_root_cast_returns_storage_that_survives_the_next_collective(rounded, mo
     AR.tree_all_reduce_rounded(x+10)
     assert held.data_ptr()!=shared.data_ptr()
     assert torch.equal(AR._bits(held),AR._bits(x.bfloat16()))
+
+
+def test_flag_mine_reuses_address_without_reusing_the_tensor_object(monkeypatch):
+    from types import SimpleNamespace
+    import torch
+    import torch.distributed as distributed
+
+    monkeypatch.setattr(AR, "dist", _FakeDist())
+    class Handle:
+        def __init__(self, flags):
+            self.buffers = [flags] + [torch.empty_like(flags) for _ in range(3)]
+        def get_buffer(self, rank, shape, dtype):
+            assert dtype == torch.int32
+            return self.buffers[rank].view(shape)
+        def barrier(self):
+            pass
+    symmetric = SimpleNamespace(empty=lambda n, dtype, device: torch.empty(n, dtype=dtype, device=device),
+                                rendezvous=lambda flags, group: Handle(flags))
+    monkeypatch.setattr(distributed, "_symmetric_memory", symmetric, raising=False)
+    pool = AR._FlagPool(8, torch.device("cpu"), object())
+    assert pool.mine is not pool.peers[0]
+    assert pool.mine.data_ptr() == pool.peers[0].data_ptr()
+    assert pool.mine.data_ptr() % 4 == 0
+    pool.mine[0] = 77
+    assert pool.peers[0][0].item() == 77
