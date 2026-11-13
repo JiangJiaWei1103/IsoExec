@@ -19,7 +19,7 @@ _POOLS = {}
 _DECLINED = set()
 
 
-def pool_for(group, device, world, hidden, top_k, *, wire_bf16=False):
+def pool_for(group, device, world, hidden, top_k, *, wire_bf16=False, max_tokens=MAX_TOKENS):
     """Admit only one-host P2P groups; reserve a bounded buffer before capture."""
     metadata = ar._group_metadata(group)
     if metadata is None or metadata.world != world:
@@ -40,10 +40,10 @@ def pool_for(group, device, world, hidden, top_k, *, wire_bf16=False):
         return None
     dtype = torch.bfloat16 if wire_bf16 else torch.float32
     words_dtype = torch.int16 if wire_bf16 else torch.int32
-    key = (*identity, hidden, top_k, dtype)
+    key = (*identity, hidden, top_k, dtype, max_tokens)
     if key in _DECLINED:
         return None
-    n = world * triton.cdiv(MAX_TOKENS, world) * top_k * hidden
+    n = world * triton.cdiv(max_tokens, world) * top_k * hidden
     if key not in _POOLS:
         if torch.cuda.is_current_stream_capturing():
             return None

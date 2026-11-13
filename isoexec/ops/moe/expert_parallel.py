@@ -484,13 +484,18 @@ def engine_expert_dispatch(
             use_tp_inputs = same_tp_ep and can_reuse_tp_inputs(x, routing.indices, routing.probs, ds, capacity)
         peer_pool = None
         peer_weight = False
-        if use_tp_inputs and p2p_requested and ep in (2, 4, 8) and T <= 1024 and bound <= 1024:
+        if use_tp_inputs and p2p_requested and ep in (2, 4, 8):
             from . import engine_p2p
 
-            peer_weight = (x.dtype == torch.bfloat16 and kw.get("weight_after_fc2", False)
-                           and not kw.get("defer_weight_after_fc2", False)
-                           and getattr(inner, "supports_deferred_weight_after_fc2", False))
-            peer_pool = engine_p2p.pool_for(ep_group, dev, ep, H, k, wire_bf16=peer_weight)
+            # This bound depends only on the shared model geometry. Decode and
+            # prefill therefore reuse one stable buffer allocated before capture.
+            peer_limit = 8192 if ep == 4 and H == 2048 and k == 8 else engine_p2p.MAX_TOKENS
+            if T <= peer_limit and bound <= peer_limit:
+                peer_weight = (x.dtype == torch.bfloat16 and kw.get("weight_after_fc2", False)
+                               and not kw.get("defer_weight_after_fc2", False)
+                               and getattr(inner, "supports_deferred_weight_after_fc2", False))
+                peer_pool = engine_p2p.pool_for(ep_group, dev, ep, H, k, wire_bf16=peer_weight,
+                                                max_tokens=peer_limit)
         if peer_pool is not None:
             recv_rows, recv_metadata, peer_positions, peer_ascending, send_counts, peer_routes = engine_p2p.inputs(
                 x, routing.indices, routing.probs, world=ds, rank=ds_rank,

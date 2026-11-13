@@ -837,7 +837,8 @@ FLAGS: List[Flag] = [
         "ISOEXEC_MOE_EP_P2P", "1", ("engine",),
         "read FP32 expert terms from symmetric peer buffers before the unchanged combine",
         DEPLOYMENT, (ENGINE,),
-        notes="Only identical ordered TP/EP groups on one NVLink host, CUDA inference, and T/bound <= 1024. "
+        notes="Only identical ordered TP/EP groups on one NVLink host and CUDA inference. "
+        "T/bound <= 8192 for EP4/H2048/top-k8 (256 MiB BF16 buffer); otherwise <= 1024. "
         "Retains the existing NCCL path otherwise. Expert arithmetic, FP32 terms and ascending-expert fold are unchanged.",
     ),
     Flag(

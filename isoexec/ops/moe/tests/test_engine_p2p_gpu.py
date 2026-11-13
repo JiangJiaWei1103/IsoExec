@@ -107,7 +107,7 @@ def _worker(rank,world,port):
                 _same(folded,_combine(ExpertOutputs(result,'permuted',RoutingResult(ids,probabilities,None),
                                                    extra=tokens,combine_rows=rows),None))
         # The production expert dimensions, identical weights/inputs for old/new dispatch.
-        t,h,k,experts,intermediate=400,2048,8,256,512
+        t,h,k,experts,intermediate=int(os.environ.get('ISOEXEC_TEST_EP_TOKENS','400')),2048,8,256,512
         torch.manual_seed(781)
         x=torch.randn(t,h,device='cuda',dtype=torch.bfloat16)*0.1
         ids=torch.rand(t,experts,device='cuda').topk(k,1).indices.int()
@@ -132,7 +132,9 @@ def _worker(rank,world,port):
             graph=torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):out=fn(x,routing,w1,w2,weight_after_fc2=True).rows
             graphs.append(graph);outputs.append(out)
-        for expert in (0,experts-k,-1):
+        # Keep the first two balanced across owners for a large prefill: routing
+        # every token to one expert would measure a deliberately skewed workload.
+        for expert in ((-1,) if t>1024 else (0,experts-k,-1)):
             if expert<0:ids.copy_(torch.rand(t,experts,device=device).topk(k,1).indices.int())
             else:ids.copy_((torch.arange(k,device=device)+expert).expand(t,-1))
             probs.uniform_()
