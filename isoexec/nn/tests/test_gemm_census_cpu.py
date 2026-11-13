@@ -90,8 +90,26 @@ def test_every_component_kind_contributes_its_sites():
         ("mla.kv_down", 32, 8 + 4, "none"),
         ("moe.router", 32, 4, "none"),
         ("shexp.fc1", 32, 2 * 8 // 2, "tp"),
-        ("mlp.fc1", 32, 2 * 24 // 2, "tp"),
+        ("mlp.fc1", 32, 24 // 2, "tp"),
         ("lm_head", 32, 128 // 2, "tp"),
     }
+    assert next(s.calls for s in census.sites(2, 2) if s.name == "mlp.fc1") == 2
     with pytest.raises(ValueError, match="heads must be divisible by TP=4"):
         census.sites(4, 4)
+
+
+def test_dense_mlp_census_matches_the_executed_tp4_projection_widths():
+    from isoexec.compiler.realization.tp import shard_parameter_shapes
+    module=MLP(hidden=5120,intermediate=17408)
+    site=next(s for s in gemm_census(module).sites(4,4) if s.name=='mlp.fc1')
+    shard_parameter_shapes(module,tp_size=4,side='engine')
+    observed=[]
+    def mm(x,w):
+        observed.append((x.shape[-1],w.shape[0]))
+        return torch.empty((x.shape[0],w.shape[0]),device='meta',dtype=x.dtype)
+    module.slots.tp_copy=lambda x:x
+    module.slots.mm=mm
+    module.slots.act=lambda g,u:g
+    module.slots.row_parallel=lambda x,w:torch.empty((x.shape[0],w.shape[0]),device='meta',dtype=x.dtype)
+    module(torch.empty((176,5120),device='meta',dtype=torch.bfloat16))
+    assert observed==[(site.K,site.N)]*site.calls==[(5120,4352),(5120,4352)]

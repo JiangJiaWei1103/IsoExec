@@ -52,7 +52,9 @@ def _component_sites(module: nn.Module) -> tuple[GemmSpec, ...]:
             sites.append(GemmSpec("shexp.fc1", module.hidden, 2 * module.shared_intermediate, bf16, "tp"))
         return tuple(sites)
     if isinstance(module, MLP):
-        return (GemmSpec("mlp.fc1", module.hidden, 2 * module.intermediate, bf16, "tp"),)
+        # MLP.forward issues gate and up separately; a combined width never
+        # describes either launch. Count both occurrences at their actual width.
+        return (GemmSpec("mlp.fc1", module.hidden, module.intermediate, bf16, "tp"),) * 2
     if isinstance(module, LMHead):
         return (GemmSpec("lm_head", module.hidden, module.padded_vocab, bf16, "tp"),)
     return ()
