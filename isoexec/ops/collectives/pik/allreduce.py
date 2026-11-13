@@ -305,6 +305,8 @@ def _vec_admit(key, partial: torch.Tensor, group, root_dtype, want: int) -> int:
     try:
         got = _p2p_unfused(partial, group, None, root_dtype, _vec=want).clone()
     except Exception as e:  # noqa: BLE001
+        if _persistent_failfast(group):
+            raise
         _VEC_COUNTS["errors"] += 1
         local_ok, reason, detail = False, "the vec kernel raised", repr(e)
     else:
@@ -393,7 +395,8 @@ def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dt
         dst = out.view(-1) if out is not None else torch.empty(n, device=partial.device, dtype=dt_out)
         k = p2p_allreduce_kernel(world, push=False, in_bf16=in_bf16, out_bf16=out_bf16, vec=_vec)
         fastlaunch(k, (triton.cdiv(n, 1024),), *peers_in, dst, 0, n,
-                   _specialized_indices=(world + 1, world + 2), BLOCK=1024, num_warps=4)
+                   _specialized_indices=(world + 1, world + 2), _strict_errors=_persistent_failfast(group),
+                   BLOCK=1024, num_warps=4)
         if _complete_oneshot:
             # A one-call graph can replay the same Python-selected staging
             # phase. Finish every peer read before its next staging copy.
@@ -408,7 +411,8 @@ def _p2p_unfused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dt
     peers_out = [pool.h_out.get_buffer(r, (n,), dt_out) for r in range(world)]
     k = p2p_allreduce_kernel(world, push=True, in_bf16=in_bf16, out_bf16=out_bf16, vec=_vec)
     fastlaunch(k, (triton.cdiv(chunk, 1024),), *peers_in, *peers_out, rank * chunk, chunk,
-               _specialized_indices=(2 * world, 2 * world + 1), BLOCK=1024, num_warps=4)
+               _specialized_indices=(2 * world, 2 * world + 1), _strict_errors=_persistent_failfast(group),
+               BLOCK=1024, num_warps=4)
     pool.h_out.barrier()  # every slice has landed on every rank
     pool.flip()
     if out is not None:
@@ -541,6 +545,20 @@ def _persistent_group_on(group, device) -> bool:
     agreed = _agree(_PERSISTENT_ON, group, device)
     _PERSISTENT_GROUP[key] = agreed
     return agreed
+
+
+def _persistent_failfast(group) -> bool:
+    """No rank-local fallback when peers may already be in the new handshake.
+
+    Cached group decisions take precedence over local requests. If negotiation
+    itself failed, a pending opt-in is treated conservatively as active. This
+    helper performs no collective and must stay usable in exception paths.
+    """
+    if not _PERSISTENT_ON and not _PERSISTENT_GROUP:
+        return False
+    key = _group_key(group)
+    return (_FUSED_GROUP.get(key, _FUSED_ON)
+            and _PERSISTENT_GROUP.get(key, _PERSISTENT_ON))
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
@@ -699,6 +717,7 @@ def _p2p_fused(partial: torch.Tensor, group, out: torch.Tensor | None, root_dtyp
         BLOCK=_FUSED_BLOCK,
         WORLD=world,
         num_warps=4,
+        _strict_errors=persistent,
     )
     pool.flip()
     if not push:
@@ -830,6 +849,8 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype, *, persistent=Fa
             limit = _PERSISTENT_GRID if persistent else _FUSED_MAX_GRID
             local_ok, detail = resident >= limit, f"resident={resident}, bound={limit}"
         except Exception as exc:  # noqa: BLE001
+            if persistent:
+                raise
             local_ok, detail = False, repr(exc)
         # This vote is per compiled variant, never per new serving token count.
         if not _agree(local_ok, group, device):
@@ -848,6 +869,8 @@ def _fused_admit(key, partial: torch.Tensor, group, root_dtype, *, persistent=Fa
             got = (_p2p_fused(probe, group, None, root_dtype, persistent=True)
                    if persistent else _p2p_fused(probe, group, None, root_dtype)).clone()
         except Exception as exc:  # noqa: BLE001
+            if persistent:
+                raise
             _FUSED_COUNTS["errors"] += 1
             local_ok, reason, detail = False, "the fused kernel raised", repr(exc)
         else:
@@ -987,6 +1010,8 @@ def _root_cast_admit(key, partial: torch.Tensor, group) -> bool:
     try:
         got = tree_all_reduce(partial, group=group, root_dtype=torch.bfloat16).clone()
     except Exception as e:  # noqa: BLE001
+        if _persistent_failfast(group):
+            raise
         local_ok, why = False, f"the narrowing-root path raised: {e!r}"
     else:
         local_ok = torch.equal(_bits(ref), _bits(got))
@@ -1142,6 +1167,8 @@ def tree_all_reduce(
             # directly, and forcing a destination reintroduces a copy-out.
             res = _tree_all_reduce_p2p(partial, group, out, root_dtype)
         except Exception as e:  # noqa: BLE001
+            if _persistent_failfast(group):
+                raise
             # Report it once, naming `e`: a silent fallback is what makes the transport unobservable.
             _note_p2p_fallback(e, partial, world)
         else:

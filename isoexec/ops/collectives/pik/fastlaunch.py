@@ -246,7 +246,7 @@ def _capturing():
         return False
 
 
-def launch(kern, grid, *args, _runtime_indices=(), _specialized_indices=(), **kwargs):
+def launch(kern, grid, *args, _runtime_indices=(), _specialized_indices=(), _strict_errors=False, **kwargs):
     """``kern[grid](*args, **kwargs)``, through a memoized launcher when this shape class is pinned."""
     if not _enabled():
         return kern[grid](*args, **kwargs)
@@ -268,6 +268,8 @@ def launch(kern, grid, *args, _runtime_indices=(), _specialized_indices=(), **kw
         try:
             _pin_from(jit, kern, grid, args, key, cap, _runtime_indices, _specialized_indices)
         except Exception as exc:
+            if _strict_errors:
+                raise  # the real launch already happened; do not hide ABI uncertainty
             _reject(key, f"{type(exc).__name__}: {exc}")
         return None
 
@@ -287,6 +289,8 @@ def launch(kern, grid, *args, _runtime_indices=(), _specialized_indices=(), **kw
                 pin.grid = current_grid
         pin.runner(*argv)
     except Exception as exc:
+        if _strict_errors:
+            raise  # a peer may already be in this collective; never issue it twice
         _reject(key, f"demoted after a fast-path error: {type(exc).__name__}: {exc}")
         _COUNTS["fallback"] += 1
         return kern[grid](*args, **kwargs)
@@ -294,7 +298,7 @@ def launch(kern, grid, *args, _runtime_indices=(), _specialized_indices=(), **kw
     return None
 
 
-def launch_runtime(kern, grid, *args, **kwargs):
+def launch_runtime(kern, grid, *args, _strict_errors=False, **kwargs):
     """Memoize explicit-grid kernels whose varying scalars are unspecialized i32.
 
     The same compiled kernel receives the current scalars and current grid.
@@ -308,4 +312,4 @@ def launch_runtime(kern, grid, *args, **kwargs):
     if (not indices or callable(grid)
             or any(i >= len(args) or type(args[i]) is not int or not -(2**31) <= args[i] < 2**31 for i in indices)):
         return kern[grid](*args, **kwargs)
-    return launch(kern, grid, *args, _runtime_indices=indices, **kwargs)
+    return launch(kern, grid, *args, _runtime_indices=indices, _strict_errors=_strict_errors, **kwargs)
