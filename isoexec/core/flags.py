@@ -888,6 +888,20 @@ FLAGS: List[Flag] = [
         "prefill and request-token constraints. Set 0 to retain the prior mamba/KV partition.",
     ),
     Flag(
+        "ISOEXEC_SGLANG_GDN_REQUEST_STATE", "1", ("engine",),
+        "keep SM90 CPR open-chunk work buffers by SGLang request row",
+        DEPLOYMENT, (ENGINE,),
+        notes="Selects the engine state representation. Both representations retain the same GDN recipe; "
+        "record the selection with the other kernel and state-layout switches.",
+    ),
+    Flag(
+        "ISOEXEC_SGLANG_FAULT", "", ("engine",),
+        "negative check that deliberately corrupts an applied weight byte",
+        FUNCTION, (ENGINE,),
+        notes="Unset in normal execution. Nonempty fault injection must be visible in the numerical "
+        "configuration because it can change applied model parameters.",
+    ),
+    Flag(
         "ISOEXEC_PIK_FUSED_ROOT_CAST",
         "1",
         ("both",),
@@ -1273,6 +1287,10 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MOE_COMBINE_WARPS",
     "ISOEXEC_MOE_EP_P2P",
     "ISOEXEC_SGLANG_GDN_REQUEST_CAPACITY",
+    "ISOEXEC_SGLANG_GDN_REQUEST_STATE",
+    "ISOEXEC_SGLANG_FUSE_ADD_RMS",
+    "ISOEXEC_SGLANG_BYTE_GATHER",
+    "ISOEXEC_SGLANG_FAULT",
     "ISOEXEC_MOE_OC_ROWS32",
     "ISOEXEC_MOE_OC_WIRE_STAGE",
     "ISOEXEC_MOE_PACKED_EXPERTS",
@@ -1307,6 +1325,15 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE": (
+        "engine-only allocation and received-buffer diagnostics; reads memory counters and logs them, "
+        "without changing applied weights or numerical kernels"
+    ),
+    "ISOEXEC_SGLANG_WEIGHT_MEMORY_LOG_DIR": "engine-only weight-memory diagnostic output directory",
+    "ISOEXEC_SGLANG_WEIGHT_MEMORY_SYNC_AT": (
+        "diagnostic update-chunk index for garbage collection and CUDA synchronization; changes measurement "
+        "timing but does not select weight contents or a numerical recipe"
+    ),
     "TORCH_EXTENSIONS_DIR": "a filesystem cache root; compiler inputs are classified separately",
     "FA_CLC": "read at import by vendored FlashAttention-4 utils.py for its forward's scheduler; no vendored "
               "backward path reads it",
