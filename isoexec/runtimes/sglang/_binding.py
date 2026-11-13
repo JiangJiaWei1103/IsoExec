@@ -239,6 +239,13 @@ class GDNStateLayer(nn.Module):
             raise BindingError("SGLang runs no linear-attention backend, so GDN layers have no state rows")
         pool.conv_weight = conv_weight.squeeze(1)
         pool.A_log, pool.dt_bias = A_log, dt_bias
+        if state.mode == "decode" and not state.cp_prefill and hasattr(pool, "decode_qkv_rows"):
+            if not self._defer_ab(pool):
+                alpha, beta = alpha.contiguous(), beta.contiguous()
+            out = pool.decode_qkv_rows(state.gdn_rows, q, k, v, alpha, beta, slot_in=state.gdn_slot_in)
+            if state.track_mask is not None:
+                self._track_decode(state)
+            return out
         mixed = torch.cat((q.flatten(1), k.flatten(1), v.flatten(1)), dim=-1)
         local_rows = mixed.shape[0]
         if state.cp_prefill:

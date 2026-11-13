@@ -192,14 +192,20 @@ __global__ __launch_bounds__(BT) void varlen_fwd(
 template <class T, class TW, int BT, bool BIAS, int SILU, int LAYOUT>
 __global__ __launch_bounds__(BT) void update_fwd(
     T *__restrict__ out, const T *__restrict__ x, const TW *__restrict__ w,
-    const TW *__restrict__ bias, int D, const __grid_constant__ StateMap sm) {
+    const TW *__restrict__ bias, int D, int64_t xs0, int64_t os0,
+    const __grid_constant__ StateMap sm) {
   int lane = blockIdx.x;
   int c0 = (blockIdx.y * BT + threadIdx.x) * CPT;
   if (c0 >= D)
     return;
+  pack8<T> p = reinterpret_cast<const pack8<T> *>(x + int64_t(lane) * xs0)[c0 / CPT];
   int line = sm.idx[lane];
-  if (line < 0 || line == sm.null_block)
+  if (line < 0 || line == sm.null_block) {
+    // The former out-of-place path copied every input row before this kernel.
+    // Preserve padding words here, without widening or rounding any of them.
+    reinterpret_cast<pack8<T> *>(out + int64_t(lane) * os0)[c0 / CPT] = p;
     return;
+  }
   float w0[CPT], w1[CPT], w2[CPT], w3[CPT], b[CPT];
   load_weights<TW, CPT>(w, c0, w0, w1, w2, w3);
   if constexpr (BIAS) {
@@ -208,7 +214,6 @@ __global__ __launch_bounds__(BT) void update_fwd(
       b[j] = widen(bias[c0 + j]);
   }
   T *base = static_cast<T *>(const_cast<void *>(sm.base)) + int64_t(line) * sm.s0;
-  pack8<T> p = reinterpret_cast<const pack8<T> *>(x)[int64_t(lane) * (D / CPT) + c0 / CPT];
   T s0[CPT], s1[CPT], s2[CPT];
   if constexpr (LAYOUT == 1) {  // [line, D, 3] contiguous: c0's taps start the 24-element run
     auto *pb = reinterpret_cast<const pack8<T> *>(base) + c0 * 3 / CPT;
@@ -290,7 +295,7 @@ __global__ __launch_bounds__(BT) void update_fwd(
       base[q + 2 * sm.s2] = p.v[j];
     }
   }
-  reinterpret_cast<pack8<T> *>(out)[int64_t(lane) * (D / CPT) + c0 / CPT] = o;
+  reinterpret_cast<pack8<T> *>(out + int64_t(lane) * os0)[c0 / CPT] = o;
 }
 
 }  // namespace
@@ -369,7 +374,7 @@ void launch_update(at::Tensor &out, const at::Tensor &x, const at::Tensor &w,
   update_fwd<T, TW, BT, BIAS, SILU, LAYOUT><<<grid, BT, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<T *>(out.data_ptr()), reinterpret_cast<const T *>(x.data_ptr()),
       reinterpret_cast<const TW *>(w.data_ptr()),
-      BIAS ? reinterpret_cast<const TW *>(bias->data_ptr()) : nullptr, D, sm);
+      BIAS ? reinterpret_cast<const TW *>(bias->data_ptr()) : nullptr, D, x.stride(0), out.stride(0), sm);
 }
 }  // namespace
 

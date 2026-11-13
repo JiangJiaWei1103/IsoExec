@@ -53,6 +53,12 @@ def _check_x(x: torch.Tensor) -> None:
         raise ValueError(f"conv_sm90: channel count {x.shape[1]} must be a multiple of 8")
 
 
+def _update_rows(t: torch.Tensor) -> bool:
+    """Packed channel loads with independent, aligned rows; gaps between rows need no copy."""
+    return (t.ndim == 2 and t.stride(1) == 1 and t.stride(0) >= t.shape[1]
+            and t.data_ptr() % 16 == 0 and t.stride(0) * t.element_size() % 16 == 0)
+
+
 def fwd_plan(total: int) -> tuple[int, int]:
     """(token tile, threads per block) for the forward kernels. Execution only: bits never depend on it."""
     # Measured (min of 3 x mean of 20 graph replays, D in {1024, 1280, 2048, 2560}): 8-token tiles win at
@@ -143,8 +149,9 @@ def update(
 ) -> torch.Tensor:
     """Decode step ``x [N, D]``: one token per lane, the window slides in ``conv_state`` in place.
 
-    ``out`` may alias ``x``. Padding lanes (line ``< 0`` or ``== null_block_id``) are skipped: their
-    output rows and state lines are left untouched.
+    ``out`` may alias ``x``. Padding lanes (line ``< 0`` or ``== null_block_id``)
+    keep their input words in the output and leave state lines untouched. Aligned
+    unit-column-stride input/output rows may have gaps between them.
     """
     _check_x(x)
     N, D = x.shape
@@ -158,15 +165,12 @@ def update(
         raise ValueError("conv_sm90: cache_indices must have one entry per lane")
     if N == 0:
         return x if out is None else out
-    xa = _aligned(x)
+    xa = x if _update_rows(x) else _aligned(x)
     if out is None:
-        out = torch.empty_like(xa)
-    if out.data_ptr() == xa.data_ptr():
-        dst = out  # in place, already aligned
-    else:
-        dst = out if (out.is_contiguous() and out.data_ptr() % 16 == 0 and out.dtype == x.dtype) else torch.empty_like(xa)
-        if dst.data_ptr() != x.data_ptr():
-            dst.copy_(xa)  # padding lanes keep their input, as the in-place form does
+        out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+        raise ValueError("conv_sm90: out must have the x shape, dtype and device")
+    dst = out if _update_rows(out) else torch.empty(x.shape, dtype=x.dtype, device=x.device)
     extension().update_fwd(dst, xa, w, bias, conv_state, idx, int(null_block_id), _act(activation), threads)
     if dst.data_ptr() != out.data_ptr():
         out.copy_(dst)

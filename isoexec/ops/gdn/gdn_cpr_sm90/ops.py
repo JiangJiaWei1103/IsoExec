@@ -260,6 +260,30 @@ class CprState:
         self.pos[idx] = 0
 
 
+def adjacent_qkv_view(q, k, v):
+    """Read adjacent packed q/k/v columns without copying; decline other storage layouts."""
+    tensors = (q, k, v)
+    if any(type(t) is not torch.Tensor or t.layout != torch.strided or t.ndim != 3
+           or t.is_meta or t.is_neg() or t.is_conj() or t.stride(2) != 1
+           or t.stride(1) != t.shape[2] for t in tensors):
+        return None
+    if any(t.device != q.device or t.dtype != q.dtype or t.shape[0] != q.shape[0]
+           or (q.shape[0] > 1 and t.stride(0) != q.stride(0)) for t in (k, v)):
+        return None
+    widths = [t.shape[1] * t.shape[2] for t in tensors]
+    # unflatten may compact a singleton row's otherwise unobservable stride.
+    row_stride = q.stride(0) if q.shape[0] > 1 else sum(widths)
+    if (q.shape[0] == 0 or row_stride < sum(widths) or q.data_ptr() % 16
+            or row_stride * q.element_size() % 16):
+        return None
+    storage = q.untyped_storage().data_ptr()
+    if (any(t.untyped_storage().data_ptr() != storage for t in (k, v))
+            or k.storage_offset() != q.storage_offset() + widths[0]
+            or v.storage_offset() != k.storage_offset() + widths[1]):
+        return None
+    return q.as_strided((q.shape[0], sum(widths)), (row_stride, 1))
+
+
 def split_qkv_views(y, hk: int, hv: int, a=None, b=None):
     """Aligned q/k/v column views of a packed convolution output, or ``None``.
 

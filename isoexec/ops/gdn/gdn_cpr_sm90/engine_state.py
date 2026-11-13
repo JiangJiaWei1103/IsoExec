@@ -229,3 +229,25 @@ class CprSm90GDN(RecurrentGDN):
         q, k, v, a, b = self._split_qkv_raw(y, a, b)
         recurrence_rows = torch.where(rows32 > 0, rows32, self._null32) if slot_in is None else slot_in
         return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, recurrence_rows)
+
+    @torch.no_grad()
+    def decode_qkv_rows(self, rows32, q, k, v, a, b, *, slot_in=None):
+        """Read the packed projection's q/k/v prefix directly, keeping its operands unchanged.
+
+        Only the installed SM90 convolution recipe admits row-strided input.
+        Other adapters and independent q/k/v allocations keep the existing cat path.
+        """
+        from isoexec.ops.gdn.conv_sm90 import integration as conv_integration
+
+        mixed = (ops.adjacent_qkv_view(q, k, v)
+                 if conv.causal_conv1d_update is conv_integration.causal_conv1d_update else None)
+        if mixed is None:
+            return self.decode_rows(rows32, torch.cat((q.flatten(1), k.flatten(1), v.flatten(1)), dim=-1),
+                                    a, b, slot_in=slot_in)
+        # A fresh destination is required: q/k/v still belong to the in_proj output,
+        # alongside z/alpha/beta, and this binding must not mutate its operands.
+        y = conv.causal_conv1d_update(mixed, self.conv_state, self.conv_weight, self.conv_bias,
+                                     activation=self.activation, conv_state_indices=rows32, inplace=False)
+        q, k, v, a, b = self._split_qkv_raw(y, a, b)
+        recurrence_rows = torch.where(rows32 > 0, rows32, self._null32) if slot_in is None else slot_in
+        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, recurrence_rows)

@@ -72,8 +72,14 @@ def causal_conv1d_update(
     block_idx_last_scheduled_token=None,
     initial_state_idx=None,
     validate_data=False,
+    *,
+    inplace=True,
 ):
-    """Drop-in for vLLM's single-token ``causal_conv1d_update`` (in place into ``x``)."""
+    """Drop-in for vLLM's single-token update (in place by default).
+
+    A caller reading aliased projection columns may request an independent output
+    with ``inplace=False`` while retaining this adapter's recipe and statistics.
+    """
     if num_accepted_tokens is not None or query_start_loc is not None or block_idx_last_scheduled_token is not None:
         raise NotImplementedError("conv_sm90: speculative / varlen / APC decode forms are not supported")
     if x.ndim != 2:
@@ -86,7 +92,7 @@ def causal_conv1d_update(
         idx = torch.arange(x.shape[0], dtype=torch.int32, device=x.device)
     return ops.update(
         x, conv_state, weight, bias, activation=activation, cache_indices=idx,
-        null_block_id=null_block_id if null_block_id is not None else -1, out=x,
+        null_block_id=null_block_id if null_block_id is not None else -1, out=x if inplace else None,
     )
 
 

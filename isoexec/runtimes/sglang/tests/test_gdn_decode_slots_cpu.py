@@ -72,6 +72,29 @@ def test_direct_pool_call_keeps_the_existing_normalization_fallback(monkeypatch,
     assert seen[0].tolist() == [-1, 7, -1, 2]
 
 
+def test_binding_passes_qkv_views_to_the_pool_without_a_cat(monkeypatch):
+    rows = torch.tensor([0,7,-4,2],dtype=torch.int32)
+    shared = _gdn_decode_slots(rows)
+    state = SimpleNamespace(mode="decode",cp_prefill=False,gdn_rows=rows,
+                            gdn_slot_in=shared,track_mask=None)
+    q,k,v = (torch.zeros(4,1,128,dtype=torch.bfloat16) for _ in range(3))
+    ab = torch.zeros(4,1,dtype=torch.bfloat16)
+    output = torch.ones_like(q)
+    seen=[]
+    def decode_qkv_rows(actual_rows,actual_q,actual_k,actual_v,a,b,*,slot_in):
+        seen.append((actual_rows,actual_q,actual_k,actual_v,slot_in))
+        return output
+    pool=SimpleNamespace(decode_qkv_rows=decode_qkv_rows)
+    layer=GDNStateLayer.__new__(GDNStateLayer)
+    torch.nn.Module.__init__(layer)
+    layer._step,layer._pool,layer._defer_ab=lambda:state,pool,lambda _:True
+    def no_cat(*args,**kwargs):raise AssertionError("the binding must preserve separate column views")
+    monkeypatch.setattr(torch,"cat",no_cat)
+    assert layer(q,k,v,ab,ab,ab,ab,None,conv_weight=torch.zeros(384,1,4)) is output
+    assert len(seen)==1 and all(actual is expected for actual,expected in
+        zip(seen[0],(rows,q,k,v,shared)))
+
+
 @pytest.mark.parametrize("rows", [None, torch.empty(0, dtype=torch.int32),
                                   torch.tensor([3, 99, -3, 0, 5, -8], dtype=torch.int32)[::2]])
 def test_absent_empty_and_noncontiguous_rows(rows):
