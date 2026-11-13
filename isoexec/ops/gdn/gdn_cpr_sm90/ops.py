@@ -149,7 +149,11 @@ class CprState:
         if self.work is not None:
             layout = record_layout()
             upper = self.data[:, :, :layout["slot_lo"]].view(torch.int16)
-            upper = upper[:, :, _sh_index().to(self.data.device)].view(self.rows, self.hv, D, D).int()
+            shifts = torch.arange(8, device=self.data.device, dtype=torch.int32)
+            flags = self.data[:, :, layout["slot_round"]:layout["slot_pos"]].int()
+            flags = ((flags.unsqueeze(-1) >> shifts) & 1).reshape(self.rows, self.hv, D * D)
+            upper = ((upper.int() - flags) & 0xffff)[:, :, _sh_index().to(self.data.device)]
+            upper = upper.view(self.rows, self.hv, D, D)
             lower = self._slot_low().view(self.rows, self.hv, D, D).int() & 0xffff
             return ((upper << 16) | lower).view(torch.float32)
         return self._section("S", D * D * 4, torch.float32, (D, D))
@@ -237,11 +241,14 @@ class CprState:
         if self.work is not None:
             layout = record_layout()
             bits = S0.view(torch.int32).reshape(len(idx), self.hv, D * D)
-            upper, lower = (bits >> 16).to(torch.int16), bits.to(torch.int16)
+            raw_upper, lower = ((bits >> 16) & 0xffff), bits.to(torch.int16)
+            rounded = S0.bfloat16().view(torch.int16).reshape_as(raw_upper).int() & 0xffff
+            nan = (bits & 0x7fffffff) > 0x7f800000
+            upper = torch.where(nan, raw_upper + ((raw_upper & 0x7f) == 0).int(), rounded)
             inverse = torch.argsort(_sh_index()).to(self.data.device)
-            self.data[:, :, :layout["slot_lo"]].view(torch.int16)[idx] = upper[:, :, inverse]
+            self.data[:, :, :layout["slot_lo"]].view(torch.int16)[idx] = upper[:, :, inverse].to(torch.int16)
             self._slot_low()[idx] = lower
-            changed = (S0.bfloat16().view(torch.int16).reshape_as(upper) != upper)[:, :, inverse].to(torch.int64)
+            changed = (upper != raw_upper)[:, :, inverse].to(torch.int64)
             powers = 1 << torch.arange(8, device=self.data.device, dtype=torch.int64)
             packed = (changed.view(len(idx), self.hv, -1, 8) * powers).sum(-1).to(torch.uint8)
             self.data[:, :, layout["slot_round"]:layout["slot_pos"]][idx] = packed

@@ -196,3 +196,18 @@ def test_tracked_extend_from_an_unaligned_active_prefix(monkeypatch, mode):
     assert bitwise_equal(actual, expected[63:])
     assert bool((pool.records.pos[11] == 64).all())
     assert bool((pool.records.pos[1] == 163).all())
+
+
+@pytest.mark.parametrize('mode',['two_pass','fused','prepared'])
+def test_empty_inplace_prefill_keeps_encoded_state_bytes(mode):
+    st=request_state()
+    torch.manual_seed(917)
+    initial=torch.randn(1,4,128,128,device=DEV)*0.001
+    st.load_initial(ids([1]),initial)
+    before=st.data.clone()
+    work_before=st.work.clone()
+    d=make([0],2,4,seed=918)
+    with G._prefill_mode(mode):
+        prefill(d,slice(0,0),cu=[0,0],state=st,slot_in=ids([1]),slot_out=ids([1]))
+    assert torch.equal(st.data,before)
+    assert torch.equal(st.work,work_before)

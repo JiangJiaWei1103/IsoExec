@@ -512,8 +512,11 @@ __global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(
       for (int x = tid; x < VR * D / 4; x += DEC_THREADS) {
         const int64_t off = int64_t(v0) * D + x * 4;
         if (st.by_request) {
-          #pragma unroll
-          for (int i = 0; i < 4; ++i) st.store_S(so, h, off + i, si >= 0 ? st.load_S(si, h, off + i) : 0.f);
+          // Copy the encoded upper image and exact low words without decoding.
+          *reinterpret_cast<uint2 *>(st.hi(so, h) + off) = si >= 0
+              ? *reinterpret_cast<const uint2 *>(st.hi(si, h) + off) : make_uint2(0, 0);
+          *reinterpret_cast<uint2 *>(st.lo(so, h) + off) = si >= 0
+              ? *reinterpret_cast<const uint2 *>(st.lo(si, h) + off) : make_uint2(0, 0);
         } else {
           *reinterpret_cast<float4 *>(st.S(so, h) + off) =
               si >= 0 ? *reinterpret_cast<const float4 *>(st.S(si, h) + off) : make_float4(0.f, 0.f, 0.f, 0.f);

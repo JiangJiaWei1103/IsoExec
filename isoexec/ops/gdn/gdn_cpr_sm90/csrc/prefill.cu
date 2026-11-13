@@ -108,12 +108,15 @@ __global__ __launch_bounds__(PLAN_THREADS) void plan_kernel(const __grid_constan
   for (int n = threadIdx.x; n < p.nseq; n += PLAN_THREADS) p.order[atomicAdd(&bucket[key(n)], 1)] = n;
 }
 
-// Prefill stores raw fp32 bits. Pack rn(S) != upper16(S) once before decode
-// consumes them; no open-chunk data is required, including for cached slots.
-__global__ void round_bits_kernel(gdn_cpr::StateRef st, const int *slots) {
+// Prefill stores raw FP32 bits. Encode the decode-ready image and inverse bits
+// once after every output slot is committed; cached slots need no open work.
+__global__ void round_bits_kernel(gdn_cpr::StateRef st, const int *slots, const int *inputs, const int *cu) {
   using namespace gdn_cpr;
   const int slot = slots[blockIdx.x], h = blockIdx.y;
   if (slot < 0) return;
+  // Empty in-place sequences never wrote a raw state: their existing encoded
+  // image must not be encoded a second time.
+  if (slot == inputs[blockIdx.x] && cu[blockIdx.x] == cu[blockIdx.x + 1]) return;
   for (int byte = threadIdx.x; byte < D * D / 8; byte += blockDim.x) {
     const int t = byte / (8 * 32), ks = (byte / 32) & 7, lane = byte & 31;
     const int row = 16 * t + (lane >> 2), d = 16 * ks + 2 * (lane & 3);
@@ -123,7 +126,9 @@ __global__ void round_bits_kernel(gdn_cpr::StateRef st, const int *slots) {
       const int v = row + 8 * ((i >> 1) & 1), col = d + 8 * (i >> 2) + (i & 1);
       const uint16_t upper = st.hi(slot, h)[byte * 8 + i];
       const float x = __uint_as_float((uint32_t(upper) << 16) | st.lo(slot, h)[v * D + col]);
-      mask |= int(rn(x) != upper) << i;
+      const uint32_t bits = __float_as_uint(x);
+      st.hi(slot, h)[byte * 8 + i] = encoded_state_hi(bits);
+      mask |= state_inverse_bit(bits) << i;
     }
     st.round_bits(slot, h)[byte] = uint8_t(mask);
   }
@@ -131,7 +136,7 @@ __global__ void round_bits_kernel(gdn_cpr::StateRef st, const int *slots) {
 
 void finish_round_bits(const gdn_cpr::PrefillParams &p, cudaStream_t stream) {
   if (p.st.work) {
-    round_bits_kernel<<<dim3(p.nseq, p.hv), 256, 0, stream>>>(p.st, p.slot_out);
+    round_bits_kernel<<<dim3(p.nseq, p.hv), 256, 0, stream>>>(p.st, p.slot_out, p.slot_in, p.cu);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
@@ -280,7 +285,8 @@ std::map<std::string, int64_t> gdn_cpr_record_layout() {
   using R = gdn_cpr::Rec;
   return {{"S", R::S},   {"sh", R::SH},   {"kb", R::KB}, {"vb", R::VB},   {"db", R::DB},       {"xb", R::XB}, {"pb", R::PB},
           {"gb", R::GB}, {"bb", R::BB}, {"pos", R::POS}, {"bytes", R::BYTES}, {"slot_pos", R::SLOT_POS},
-          {"slot_bytes", R::SLOT_BYTES}, {"slot_lo", R::SLOT_LO}, {"slot_round", R::SLOT_ROUND}, {"work_bytes", R::WORK_BYTES}};
+          {"slot_bytes", R::SLOT_BYTES}, {"slot_lo", R::SLOT_LO}, {"slot_round", R::SLOT_ROUND},
+          {"slot_encoding", 2}, {"work_bytes", R::WORK_BYTES}};
 }
 
 std::vector<at::Tensor> gdn_cpr_state_sh(const at::Tensor &state) {
