@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import pathlib
 import sys
 
@@ -112,6 +113,49 @@ def test_real_autotuner_reuses_bucket_without_rounding_launch_arguments(monkeypa
         ac._REGISTRY.clear()
 
 
+def test_sweep_winner_reaches_the_next_process_without_an_exit_hook(monkeypatch):
+    """A serving rank is killed, so the ledger has to hold a winner as soon as the sweep that found it ends;
+    the next process then serves another M of the same bucket without a sweep."""
+    ac = _fresh_cache_module(monkeypatch, None)
+
+    def tuner():
+        @triton.autotune(
+            configs=[triton.Config({"BLOCK": 32}), triton.Config({"BLOCK": 64})],
+            key=["M"],
+        )
+        @triton.jit
+        def k(M, BLOCK: triton.language.constexpr):  # pragma: no cover - never launched
+            pass
+
+        benches = []
+
+        def bench(*args, config, **kwargs):
+            benches.append((args[0], config.kwargs["BLOCK"]))
+            return [float(config.kwargs["BLOCK"])] * 3
+
+        monkeypatch.setattr(k, "_bench", bench)
+        monkeypatch.setattr(k, "cache_results", False)
+        monkeypatch.setattr(k.fn, "run", lambda *args, **kwargs: None)
+        return k, benches
+
+    first, benches = tuner()
+    ac.register("k", first)
+    try:
+        first.run(9750)
+        assert benches == [(9750, 32), (9750, 64)]
+        ledger = ac._CACHE_DIR / "autotune.json"
+        assert list(json.loads(ledger.read_text())["k"]) == ["[16384]"]
+
+        nxt = importlib.reload(ac)  # the next process: empty registry, same PIK_CACHE
+        second, benches = tuner()
+        nxt.register("k", second)
+        second.run(15071)
+        assert benches == []
+        assert second.cache[(15071,)].kwargs == {"BLOCK": 32}
+    finally:
+        ac._REGISTRY.clear()
+
+
 def test_floor_zero_disables(monkeypatch):
     ac = _fresh_cache_module(monkeypatch, "0")
     c = ac._BucketedCache()
@@ -149,8 +193,6 @@ def test_register_installs_and_seeds(monkeypatch):
     inproc_winner = triton.Config({"BLOCK": 96}, num_warps=8, num_stages=3)
     k.cache[(1046,) + _TAIL] = inproc_winner
     # ...and a legacy exact-M disk entry landing in the SAME bucket
-    import json
-
     ac._LOADED = {
         "k": {
             json.dumps([1174, *_TAIL]): {

@@ -1,6 +1,8 @@
 """Persist autotuned Triton configs to disk and bucket M in the tuning key.
 
 Triton's autotuner cache is per-process, so without persistence every rank re-tunes from scratch at startup.
+A winner is written when it is stored, not at exit: a serving rank is killed, so it never reaches an exit hook,
+and a rank that re-tunes in the middle of serving stalls every running request for the length of the sweep.
 Above ``PIK_AUTOTUNE_M_BUCKET_FLOOR`` (default 1) M is rounded up to a power of two for config selection, so
 that changing token counts share tuning results in both prefill and decode. The actual M, launch grid, and
 CUDA-graph shapes remain exact; only the selected tile configuration is shared. Neither is a correctness knob:
@@ -65,6 +67,12 @@ class _BucketedCache(dict):
         return dict.__getitem__(self, _canon(key))
 
     def __setitem__(self, key, value):
+        # Triton stores here only after a tuning key missed (a finished sweep, or its own exact-M disk cache).
+        dict.__setitem__(self, _canon(key), value)
+        save()
+
+    def seed(self, key, value):
+        """Store without writing the ledger: ``register`` fills from the ledger itself, holding ``_LOCK``."""
         dict.__setitem__(self, _canon(key), value)
 
 
@@ -132,21 +140,26 @@ def _legal_only(raw: dict) -> tuple[dict, int]:
     return out, dropped
 
 
+def _load() -> tuple[dict, int]:
+    """The file as it is on disk now, legal entries only, and how many entries were dropped."""
+    try:
+        raw = json.loads(_CACHE_FILE.read_text())
+    except Exception:  # noqa: BLE001 -- a corrupt cache must never be fatal
+        raw = {"_": {}}
+    return _legal_only(raw)
+
+
 def _read() -> dict:
     """The on-disk cache, with poisoned entries dropped ON READ.
 
     The filter lives here, at the single point the file enters the process, rather than at each consumer:
     a config the current pruner would refuse must not reach ANY reader, including one added later that
-    forgets to ask. ``_dropped_on_read`` remembers that the file needed repairing so ``save`` writes the
-    repair back even when this process tuned nothing new.
+    forgets to ask. ``save`` applies the same filter to the file it merges into, so the repair is written
+    back even when this process tuned nothing new.
     """
     global _LOADED, _dropped_on_read
     if not _LOADED:
-        try:
-            raw = json.loads(_CACHE_FILE.read_text())
-        except Exception:  # noqa: BLE001 -- a corrupt cache must never be fatal
-            raw = {"_": {}}
-        _LOADED, _dropped_on_read = _legal_only(raw)
+        _LOADED, _dropped_on_read = _load()
         if _dropped_on_read:
             print(
                 f"[ISOEXEC-PIK] autotune cache: dropped {_dropped_on_read} entry(ies) the current pruner "
@@ -170,25 +183,27 @@ def register(name: str, kernel):
         if not isinstance(kernel.cache, _BucketedCache):
             fresh = _BucketedCache()
             for k, v in kernel.cache.items():
-                fresh[k] = v
+                fresh.seed(k, v)
             kernel.cache = fresh
         for key_s, cfg in _read().get(name, {}).items():
             # `_read` has already dropped everything `_cfg_legal` refuses; see there.
             try:
                 key = tuple(json.loads(key_s))
                 if key not in kernel.cache:  # never clobber an in-process winner
-                    kernel.cache[key] = _dict_to_cfg(cfg)
+                    kernel.cache.seed(key, _dict_to_cfg(cfg))
             except Exception:  # noqa: BLE001
                 continue
     return kernel
 
 
 def save() -> None:
-    """Dump every autotuner's winners. Cheap; called at exit."""
-    # `_read` already dropped what the current pruner refuses, and recorded that it had to: writing this
-    # back is how a file poisoned by an older pruner is repaired rather than carried forward forever.
-    out = dict(_read())
-    changed = _dropped_on_read > 0
+    """Add every autotuner's winners to the file. Cheap; called when a winner is stored, and at exit."""
+    # The file is read again rather than taken from `_read`: other processes (the other ranks, a trainer next
+    # to an engine) write it too, and their winners must survive this write. `_load` drops what the current
+    # pruner refuses; writing that back is how a file poisoned by an older pruner is repaired.
+    disk, dropped = _load()
+    out = dict(disk)
+    changed = dropped > 0
     with _LOCK:
         for name, kern in _REGISTRY.items():
             entry = dict(out.get(name, {}))
