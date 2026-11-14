@@ -1,0 +1,343 @@
+{
+  "created_utc": "2026-11-14T00:13:46.334342+00:00",
+  "base": "b47ebd12",
+  "production_head": "fd02234b94dc7f9fb2a554e713572171310ebcb6",
+  "target_output_throughput_ratio": 0.9,
+  "target_reached": false,
+  "C512_measured_this_iteration": false,
+  "GPU_allocated_this_iteration": false,
+  "Tillicum_accessed": false,
+  "raw_trace_modified": false,
+  "commits": [
+    {
+      "commit": "9bc27c10774d21b4114fdddcb90928e640b3b266",
+      "subject": "test(mm): qualify persistent program counts at C512 decode sizes"
+    },
+    {
+      "commit": "6c38a1cd09193ec5d6358e1f3168f0646788cc39",
+      "subject": "chore(collectives): report byte gather paths recorded during capture"
+    },
+    {
+      "commit": "12ee426d113c9a0316f2d50dd7c31ee1023db4b0",
+      "subject": "chore(sglang): summarize byte transports captured by native initialization"
+    },
+    {
+      "commit": "bb53af5f64a7dc469e5fa683bd19c71a941243a7",
+      "subject": "perf(gdn): add guarded opt-in late decode state loads"
+    },
+    {
+      "commit": "04e67fe439ae08811820c12b4771eb67bf9cd580",
+      "subject": "perf(pik): add opt-in resident CTA loops for tree allreduce"
+    },
+    {
+      "commit": "7ad223963486b716ebc97fbfa2f9a55a64e4a242",
+      "subject": "fix(gdn): type late-decode device guard pointer array"
+    },
+    {
+      "commit": "38edeab7b39eee4793b9faf23d045c04b56017c9",
+      "subject": "fix(flags): classify SGLang kernel choices and weight diagnostics"
+    },
+    {
+      "commit": "37ec5340d938e4679dd05c0fa4df25eefded5b51",
+      "subject": "fix(pik): propagate persistent collective failures without retry"
+    },
+    {
+      "commit": "eb8443aac6456c3596b2023888317c8bf82dc24a",
+      "subject": "test(validation): bound CPU-only compilation for decode candidates"
+    },
+    {
+      "commit": "d8d2fd7c890acd8f90ae5d52bd1c73a0b29a2afb",
+      "subject": "fix(validation): create compile directory before copying cached objects"
+    },
+    {
+      "commit": "b5d516853b6e78ed74e809cd45de7099d5e110e6",
+      "subject": "fix(validation): collect duplicate test basenames with importlib"
+    },
+    {
+      "commit": "7402d8ed04c3c9820a1cee1d70b7fff3f3e0c943",
+      "subject": "test(gdn): measure full decode cycles with mixed request positions"
+    },
+    {
+      "commit": "fd02234b94dc7f9fb2a554e713572171310ebcb6",
+      "subject": "perf(gdn): restrict late-load candidate to split one after compilation"
+    }
+  ],
+  "default_flags": {
+    "ISOEXEC_PIK_FUSED_BARRIER": "0",
+    "ISOEXEC_PIK_FUSED_PERSISTENT": "0",
+    "ISOEXEC_GDN_CPR_LATE_STATE_LOAD": "0"
+  },
+  "accepted_C512_speedup": null,
+  "TP": {
+    "commits": [
+      "04e67fe4",
+      "37ec5340"
+    ],
+    "path": "isoexec/ops/collectives/pik/codegen.py",
+    "change": "At most 36 physical CTAs, each visiting disjoint integer tile offsets. Block-major system-scope release/acquire flags; leading/trailing handshakes include one-shot read completion.",
+    "float_core": "Original tree_source, _ar_core, atomic and device-wide templates are byte-for-byte unchanged; see unchanged-codegen.json.",
+    "correctness_controls": [
+      "All six synchronization/size scalars are int32/do_not_specialize; occupancy query targets the same specialization.",
+      "Group agreement, separate mode admission, actual CUDA occupancy required before use.",
+      "Once the new protocol may be active, resource/ABI/launch errors propagate: no rank-local NCCL switch, no extra vote after launch error, no launch-memo retry.",
+      "Normal completed-kernel bit mismatch may still be rejected by a group vote."
+    ],
+    "assumptions": [
+      "Same shape, dtype, branch, grid and collective order on every rank.",
+      "One ordered stream for callers sharing staging buffers; multi-stream/persistent-kernel contention is not qualified.",
+      "Valid peer mapping/rank order and sufficient physical residency on each GPU."
+    ],
+    "GPU_bitwise_liveness_and_timing": "not_run",
+    "enabled_by_default": false
+  },
+  "GDN": {
+    "commits": [
+      "bb53af5f",
+      "7ad22396",
+      "fd02234b"
+    ],
+    "change": "Delay state fragments until their value-tile MMA chain. Preserve all floating expressions and u/ks ordering. Opt-in selection restricted to split=1.",
+    "alias_controls": "Request-owned state and a fresh output, same CUDA device, disjoint writable/read-only spans; original per-lane slot/work ownership invariants still apply.",
+    "CPU_compiler": {
+      "torch": "2.14.0+cu130",
+      "cuda": "13.0",
+      "library": "/home/ray/.cache/torch_extensions/isoexec/gdn_cpr-sm90/torch-2.14.0+cu130-py312-00b71fe43ad2aee9/isoexec_gdn_cpr_sm90_cuda.so",
+      "has_decode_late": true,
+      "GPU_allocated": false,
+      "decode_resources": " Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi8ELb0ELb0EEEvNS0_12DecodeParamsE:\n  REG:124 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi4ELb0ELb0EEEvNS0_12DecodeParamsE:\n  REG:123 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi2ELb0ELb0EEEvNS0_12DecodeParamsE:\n  REG:124 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi1ELb0ELb0EEEvNS0_12DecodeParamsE:\n  REG:128 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi8ELb1ELb0EEEvNS0_12DecodeParamsE:\n  REG:168 STACK:32 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi4ELb1ELb0EEEvNS0_12DecodeParamsE:\n  REG:168 STACK:32 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi2ELb1ELb0EEEvNS0_12DecodeParamsE:\n  REG:168 STACK:32 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi1ELb1ELb0EEEvNS0_12DecodeParamsE:\n  REG:168 STACK:72 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi8ELb1ELb1EEEvNS0_12DecodeParamsE:\n  REG:168 STACK:56 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi4ELb1ELb1EEEvNS0_12DecodeParamsE:\n  REG:168 STACK:56 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi2ELb1ELb1EEEvNS0_12DecodeParamsE:\n  REG:168 STACK:56 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0\n Function _ZN7gdn_cpr41_GLOBAL__N__e1bbefed_9_decode_cu_db202f4d13decode_kernelILi1ELb1ELb1EEEvNS0_12DecodeParamsE:\n  REG:168 STACK:64 SHARED:1024 LOCAL:0 CONSTANT[0]:784 TEXTURE:0 SURFACE:0 SAMPLER:0"
+    },
+    "resource_comparison": {
+      "R1_request_owned": {
+        "early_registers": 168,
+        "late_registers": 168,
+        "early_stack_bytes": 72,
+        "late_stack_bytes": 64
+      },
+      "R2_R4_R8_request_owned": {
+        "early_registers": 168,
+        "late_registers": 168,
+        "early_stack_bytes": 32,
+        "late_stack_bytes": 56
+      }
+    },
+    "resource_conclusion": "No evidence for a large speedup. R2/R4/R8 remain on the early schedule even if the opt-in flag is set.",
+    "default_off_source_proof": "Kernel/launch/host-dispatch statements reduce to recorded b47ebd12 digests when LateState=false; compiler output and GPU parity are separate questions.",
+    "GPU_bitwise_and_timing": "not_run",
+    "enabled_by_default": false
+  },
+  "GDN_position_finding": {
+    "source": "isoexec/ops/gdn/gdn_cpr_sm90/csrc/decode.cu",
+    "facts": [
+      "j=pos mod 64 and B=j/16 control open-work reads, active warps and MMA work.",
+      "j=63 executes the additional in-kernel resync, including the state update.",
+      "A 20-step trace need not cover the complete 64-step cycle."
+    ],
+    "inference": "Mixed request positions can change CTA cost distribution. Source alone does not determine how much of the measured 6.20 -> 6.86 -> 7.47 ms is caused by positions versus slot/work locality.",
+    "benchmark_commit": "7402d8ed",
+    "benchmark": "isoexec/ops/gdn/gdn_cpr_sm90/tests/bench_decode_late_gpu.py",
+    "benchmark_changes": "Initialize actual state via prefill; separate synchronized/mixed positions from compact/scrambled slots. Every timing sample covers 64 steps. Compare complete state and outputs after both timing sequences.",
+    "benchmark_run": "not_run",
+    "next_candidate_not_implemented": "Build one integer sequence permutation per decode step, schedule j=63 before shorter positions, share it across layers, and retain original sequence indices for every input/output and the original state-derived numerical position. Requires a bijection, disjoint immutable order storage, unchanged head/R ownership and existing cross-lane ownership."
+  },
+  "capture_telemetry": {
+    "commits": [
+      "6c38a1cd",
+      "12ee426d"
+    ],
+    "finding": "Pinned SGLang already does two eager forwards of the capture callback. No concrete missing-pool-prepare bug was established; no additional forward/reservation was added.",
+    "log_phase": "decode_cuda_graph_initialization",
+    "fields": [
+      "capture_python_paths",
+      "transport",
+      "reason",
+      "shape",
+      "device",
+      "eager_pool_preparations"
+    ],
+    "counts_are_cuda_graph_replays": false,
+    "C512_graph_P2P_observed_this_iteration": false,
+    "primary_source": "https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py#L159-L176"
+  },
+  "MM_attention": {
+    "MM_production_changed": false,
+    "MM_qualification_commit": "9bc27c10",
+    "MM_qualification": "Actual TP4 27B widths at B216/219, rotating weights, stock cross-M/raw-bit and mutable replay comparison; no new tile selected or installed.",
+    "attention_changed": false,
+    "attention_source": "isoexec/ops/attention/gqa_sm90/spec.py",
+    "attention_reason": "num_splits=1 belongs to the pinned recipe and split-KV is compiled out. Automatic split changes the KV reduction and cannot be enabled on a performance assumption; the current FA3 SM90 path already uses a persistent scheduler."
+  },
+  "validation": {
+    "remote_CPU": {
+      "app": "ap-koLlvM7iaqhnneK2g1kGhr",
+      "passed": 264,
+      "skipped": 15,
+      "scope": "CUDA extension compiled/loaded without GPU; Triton SM90 AOT compiled; TTIR stored-value DAG checks; metadata, alias, flags, capture observer and launcher checks.",
+      "skips": "14 then-current GPU tests and one existing optional check; skips do not establish parity."
+    },
+    "local_integration_before_resource_restriction": {
+      "passed": 162,
+      "skipped": 75
+    },
+    "local_after_resource_restriction": {
+      "passed": 63,
+      "skipped": 12,
+      "scope": "R1-only eligibility, default-off source lowering, remaining 11 pending GPU cases, position benchmark planner, numerics env classification and flag reach."
+    },
+    "post_CPU_run_changed_paths": [
+      "isoexec/core/flags.py",
+      "isoexec/ops/gdn/gdn_cpr_sm90/ops.py",
+      "isoexec/ops/gdn/gdn_cpr_sm90/tests/bench_decode_late_gpu.py",
+      "isoexec/ops/gdn/gdn_cpr_sm90/tests/test_decode_late_cpu.py",
+      "isoexec/ops/gdn/gdn_cpr_sm90/tests/test_decode_late_gpu.py"
+    ],
+    "post_CPU_scope": "Only R1 runtime eligibility/docs and qualification tests/benchmark were adjusted after the resource result. No C++/CUDA/Triton kernel or launch protocol changed after the passing CPU run. Local CPU checks cover the final Python eligibility.",
+    "new_GPU_cases_pending": {
+      "GDN": 11,
+      "TP4_worker": 1,
+      "total": 12
+    },
+    "full_model_bitwise": "not_run",
+    "new_kernel_GPU_parity": "not_run",
+    "new_kernel_GPU_liveness": "not_run",
+    "C512_throughput": "not_run"
+  },
+  "validation_failures_retained": [
+    {
+      "record": "cpu-prepare-failed.json",
+      "returncode": 1,
+      "cause": "New cache directory was absent before object reuse; fixed by creating it before copying."
+    },
+    {
+      "record": "cpu-compiled-collection-failed.json",
+      "returncode": 2,
+      "cause": "CUDA and PTX compilation passed; pytest collection collided on duplicate basenames without the local repository import mode. Fixed by explicitly using --import-mode=importlib."
+    }
+  ],
+  "flags_fix": {
+    "commit": "38edeab7",
+    "previously_unclassified_count": 7,
+    "numerics_recorded": [
+      "ISOEXEC_SGLANG_GDN_REQUEST_STATE",
+      "ISOEXEC_SGLANG_FUSE_ADD_RMS",
+      "ISOEXEC_SGLANG_BYTE_GATHER",
+      "ISOEXEC_SGLANG_FAULT"
+    ],
+    "side_local_with_reasons": [
+      "ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE",
+      "ISOEXEC_SGLANG_WEIGHT_MEMORY_LOG_DIR",
+      "ISOEXEC_SGLANG_WEIGHT_MEMORY_SYNC_AT"
+    ]
+  },
+  "reproduction": {
+    "CPU_only_tool": "tools/validation/modal_decode_iteration_cpu.py",
+    "CPU_frozen_source": "/tmp/isoexec-decode-iteration-20261113-v3",
+    "CPU_command": "ISOEXEC_VALIDATION_SOURCE=/tmp/isoexec-decode-iteration-20261113-v3 uvx --from modal modal run --profile n26100456 --env main tools/validation/modal_decode_iteration_cpu.py",
+    "CPU_note": "The existing receipt makes repeat execution refuse. No automatic rerun/job is scheduled.",
+    "GPU_required_environment": "Four SM90 GPUs; use the pinned CUDA/PyTorch/Triton environment, CPU-compiled extension and warmed Triton variants. A skip is not a pass.",
+    "GPU_tests_not_executed": [
+      "isoexec/ops/collectives/tests/test_pik_persistent_gpu.py",
+      "isoexec/ops/gdn/gdn_cpr_sm90/tests/test_decode_late_gpu.py"
+    ],
+    "GPU_timing_not_executed": [
+      "isoexec/ops/gdn/gdn_cpr_sm90/tests/bench_decode_late_gpu.py",
+      "isoexec/ops/mm/tests/bench_c512_mm_gpu.py"
+    ],
+    "GPU_note": "These are pending commands/cases, not proof that this iteration meets 0.9."
+  },
+  "cost": {
+    "profile": "n26100456",
+    "environment": "main",
+    "currency": "USD",
+    "reported_total": "0.01563663",
+    "includes": "All three CPU attempts, including both validation script failures; no GPU allocation.",
+    "billing_rows": [
+      {
+        "object_id": "ap-7d6Uf7c1f0qxcdHB6NqfMU",
+        "description": "isoexec-decode-iteration-cpu",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00340969"
+      },
+      {
+        "object_id": "ap-eim6acE5M6O4NP8RhhfnGt",
+        "description": "isoexec-decode-iteration-cpu",
+        "environment": "main",
+        "interval_start": "2026-11-13T00:00:00",
+        "cost": "0.00194432"
+      },
+      {
+        "object_id": "ap-7d6Uf7c1f0qxcdHB6NqfMU",
+        "description": "isoexec-decode-iteration-cpu",
+        "environment": "main",
+        "interval_start": "2026-11-14T00:00:00",
+        "cost": "0.00229090"
+      },
+      {
+        "object_id": "ap-koLlvM7iaqhnneK2g1kGhr",
+        "description": "isoexec-decode-iteration-cpu",
+        "environment": "main",
+        "interval_start": "2026-11-14T00:00:00",
+        "cost": "0.00799172"
+      }
+    ],
+    "apps": [
+      {
+        "app_id": "ap-koLlvM7iaqhnneK2g1kGhr",
+        "description": "isoexec-decode-iteration-cpu",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 16:03:45-08:00",
+        "stopped_at": "2026-11-13 16:05:39-08:00"
+      },
+      {
+        "app_id": "ap-7d6Uf7c1f0qxcdHB6NqfMU",
+        "description": "isoexec-decode-iteration-cpu",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 15:59:02-08:00",
+        "stopped_at": "2026-11-13 16:00:30-08:00"
+      },
+      {
+        "app_id": "ap-eim6acE5M6O4NP8RhhfnGt",
+        "description": "isoexec-decode-iteration-cpu",
+        "state": "stopped",
+        "tasks": "0",
+        "created_at": "2026-11-13 15:57:32-08:00",
+        "stopped_at": "2026-11-13 15:58:10-08:00"
+      }
+    ],
+    "all_apps_stopped_and_tasks_zero": true,
+    "resource_rate_receipt": {
+      "rates": {
+        "mem_gib_hour_cost_sandbox": "0.024000",
+        "cpu_hour_cost": "0.04730",
+        "cpu_hour_cost_sandbox": "0.141900",
+        "mem_gib_hour_cost": "0.00800"
+      },
+      "cpu": 4,
+      "memory_mib": 16384,
+      "timeout_seconds": 260,
+      "maximum_function_compute_usd": "0.02290888888888888888888888889"
+    }
+  },
+  "raw_records_directory": "tools/validation/fixtures/sglang_decode_iteration_20261113",
+  "raw_sha256": {
+    "cpu-prepare-failed.json": "e66ea46e5dd4ec8ea3d906f67425d5e9baf20dec3488b600942198efcde63eca",
+    "cpu-compiled-collection-failed.json": "444f52e2b6bda6f7819446fa544074d135f21046d07b66cf9d430a894d062ad3",
+    "cpu-passed.json": "bb44f00df32975f1a01bfe5e5442cb7539b74d2eedc530bf183f9bb2014d0d9c",
+    "unchanged-codegen.json": "27a77f359159be3a1c8d0d977876ce61f8f7d8ce497330a91915e70982881c2f",
+    "baseline-unclassified-flags.json": "ed9fc744205a654d2fbc2f019cf0cfbd14087ea8db232b4b6b6da57748019510"
+  },
+  "production_sha256": {
+    "isoexec/core/flags.py": "52d7e079539b1c100a8bea59668dc4c615580481f47d2cc35de287a120245ccc",
+    "isoexec/ops/collectives/byte_gather.py": "a9f636df58400d62e584e849afaedcedf3dc880d7da2f0152c708c9540535d72",
+    "isoexec/ops/collectives/pik/allreduce.py": "db73a98895a1c447a1ebc034563ce9d6022665659d095e7660de45dd5f52d84e",
+    "isoexec/ops/collectives/pik/codegen.py": "dc7b49923f653a709791740b10aff43d18c789d28500c22aef17b0188f6f087d",
+    "isoexec/ops/collectives/pik/fastlaunch.py": "0e7dcda4264a6dfeeeffb756ffb85cdf4eb68a16b3367f573a77d90c46c3ae4c",
+    "isoexec/ops/gdn/gdn_cpr_sm90/csrc/bindings.cpp": "83220a2900b2371c5b5b5ab2c1ab6ff11ab6f7e2ba6b746899a130531ca9c5c3",
+    "isoexec/ops/gdn/gdn_cpr_sm90/csrc/decode.cu": "d94ca33ee1279d82b3ccf92b0542be3da07fa43f386ccfd6a5b7478c3b24f511",
+    "isoexec/ops/gdn/gdn_cpr_sm90/ops.py": "2ed2ed7f1213bf45f7ad89f1d9556ea38df2bbd6e98c7a4957685db3c97c25a2",
+    "isoexec/runtimes/sglang/_byte_gather.py": "b844f7d5936eb386ff24068afe2b4c8def057a53557816a32d2d1b4ba52016f9",
+    "isoexec/runtimes/sglang/patches.py": "fd0cd8434ec5c728caf17fa783957892fd0764386ef338e2eb1f4e8f324637a7"
+  }
+}

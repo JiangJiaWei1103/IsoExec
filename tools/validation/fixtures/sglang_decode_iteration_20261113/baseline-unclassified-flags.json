@@ -1,0 +1,13 @@
+{
+  "base": "b47ebd12",
+  "unclassified_in_base": [
+    "ISOEXEC_SGLANG_BYTE_GATHER",
+    "ISOEXEC_SGLANG_FAULT",
+    "ISOEXEC_SGLANG_FUSE_ADD_RMS",
+    "ISOEXEC_SGLANG_GDN_REQUEST_STATE",
+    "ISOEXEC_SGLANG_WEIGHT_MEMORY_LOG_DIR",
+    "ISOEXEC_SGLANG_WEIGHT_MEMORY_PROBE",
+    "ISOEXEC_SGLANG_WEIGHT_MEMORY_SYNC_AT"
+  ],
+  "verified_from": "git show b47ebd12:isoexec/core/flags.py"
+}

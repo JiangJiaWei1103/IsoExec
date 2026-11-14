@@ -1,0 +1,11 @@
+{
+  "base": "b47ebd12",
+  "codegen_unchanged_symbols": {
+    "tree_source": "33e2c4f579d9c7882fd691912e56b672719674e105f84bf95a6bafccb5a8f902",
+    "_ar_core": "ef0f4abb2e893186e82e16e991d1ed80347ac03464c2500cb01cc1f5185dbd1d",
+    "_ar_tmpl": "78ddf13c37c3576604349cb65f14526bccc40afecd0d037f3ebea86c4a79af26",
+    "_fused_ar_tmpl": "7f4d57c2d2f193e0666259daf99d7947f74ba80a12b3cb005209bc58c24c4b87",
+    "_dw_fused_ar_tmpl": "ba9c213f4684d9c9de59dd2201b934cd029f876991e94b08e941c7c4014b2914"
+  },
+  "new_code_is_GPU_qualified": false
+}
