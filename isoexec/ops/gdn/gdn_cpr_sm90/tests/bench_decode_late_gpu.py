@@ -75,6 +75,8 @@ def main():
                 result={"N":n,"hv":hv,"slot_layout":layout,"mixed_positions":mixed,
                         "initial_pos_mod_64_counts":[sum(length%64==j for length in lengths) for j in range(64)],
                         "gpu":torch.cuda.get_device_name(),"median_of_5_mean64_us":times,
+                        "split":G.choose_decode_split(n,hv),
+                        "late_selected":G.choose_decode_split(n,hv)==1,
                         "component_only":True,"default_enabled":False}
                 rows.append(result);print(json.dumps(result),flush=True)
     print("RESULT_JSON="+json.dumps(rows),flush=True)

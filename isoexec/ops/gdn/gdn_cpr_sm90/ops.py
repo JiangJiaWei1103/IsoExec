@@ -616,7 +616,11 @@ def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=
     split = choose_decode_split(N, hv) if split is None else split
     if split not in _DECODE_SPLITS:
         raise ValueError(f"gdn_cpr_sm90: unsupported decode split {split}")
-    use_late = (os.environ.get("ISOEXEC_GDN_CPR_LATE_STATE_LOAD", "0") == "1"
+    # CPU compilation kept REG=168 for every request-owned variant. R1's
+    # stack fell 72 -> 64 bytes, while R2/R4/R8 rose 32 -> 56. Keep those
+    # small-batch splits on the original schedule until measured evidence
+    # supports extending this candidate.
+    use_late = (split == 1 and os.environ.get("ISOEXEC_GDN_CPR_LATE_STATE_LOAD", "0") == "1"
                 and _late_state_load_eligible(state, slot_in, slot_out, (q, k, v, a, b, A, dt), out,
                                               fresh_output=fresh_output))
     impl = extension()

@@ -316,9 +316,9 @@ FLAGS: List[Flag] = [
     ),
     Flag(
         "ISOEXEC_GDN_CPR_LATE_STATE_LOAD", "0", ("engine",),
-        "opt-in request-owned decode state fragment loads immediately before their MMA chain",
+        "opt-in R1 request-owned decode state fragment loads immediately before their MMA chain",
         DEPLOYMENT, (ENGINE,),
-        notes="Unvalidated execution candidate; default off. Only request-owned state with an internally "
+        notes="Unvalidated execution candidate; default off. Only split=1 request-owned state with an internally "
         "allocated independent output and non-overlapping writable/readonly buffer spans can select it. "
         "Other inputs retain early state loads. The per-value-tile MMA order and every floating operation "
         "are unchanged; bitwise and performance qualification are required before enabling by default.",

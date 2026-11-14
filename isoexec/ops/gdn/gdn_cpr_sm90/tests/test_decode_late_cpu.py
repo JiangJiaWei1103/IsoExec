@@ -123,6 +123,18 @@ def test_decode_selects_only_the_qualified_opt_in_entry(case,monkeypatch,mode):
     elif mode=="full_records":
         case.state=G.CprState(torch.zeros(case.state.rows,case.out.size(1),RECORD_BYTES,dtype=torch.uint8))
     kwargs={"out":case.out} if mode=="explicit_out" else {}
-    G.decode(*case.inputs,case.state,case.slots,**kwargs)
+    G.decode(*case.inputs,case.state,case.slots,split=1,**kwargs)
     assert len(calls)==1
     assert calls[0][0]==("late" if mode=="on" else "early")
+
+
+@pytest.mark.parametrize("split",[2,4,8])
+def test_higher_stack_split_variants_retain_early_loads(case,monkeypatch,split):
+    calls=[]
+    library=SimpleNamespace(decode=lambda *args:calls.append("early"),
+                            decode_late=lambda *args:calls.append("late"))
+    monkeypatch.setattr(G,"extension",lambda:library)
+    monkeypatch.setattr(G,"_check_inputs",lambda *args:None)
+    monkeypatch.setenv("ISOEXEC_GDN_CPR_LATE_STATE_LOAD","1")
+    G.decode(*case.inputs,case.state,case.slots,split=split)
+    assert calls==["early"]

@@ -40,8 +40,8 @@ def _state(rows,hv,count,mapping):
     return state
 
 
-@pytest.mark.parametrize("n,hk,hv,split",[(1,4,12,4),(3,2,4,1),(3,2,4,2),(3,2,4,4),
-                                       (3,2,4,8),(176,4,12,1),(400,4,8,1),
+@pytest.mark.parametrize("n,hk,hv,split",[(1,4,12,1),(3,2,4,1),
+                                       (176,4,12,1),(400,4,8,1),
                                        (219,4,12,1),(493,4,8,1)])
 def test_late_matches_early_graphs_with_scrambled_slots_and_workspace_reassignment(n,hk,hv,split,monkeypatch):
     torch.manual_seed(740)
