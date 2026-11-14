@@ -15,6 +15,11 @@
 // [0, j) of the record while row j is appended (by CTA 0 for the key side, by each CTA for its value
 // rows), so the CTAs of a head need no ordering between them. Sequences whose input and output slots are both negative are NULL lanes:
 // they read and write nothing. A slot must not be one lane's output and another lane's input.
+//
+// Grid order (Ordered): a CTA at row 63 also replaces the boundary state and runs about four times as long as
+// the others, and the launch ends with its last CTA. ``order`` (lane -> sequence, a permutation) lets the caller
+// put those sequences first in the grid, so they overlap the rest. It selects which CTA evaluates a sequence,
+// nothing a sequence's CTA computes.
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -42,7 +47,14 @@ struct DecodeParams {
   int64_t os0, os1;
   int n, hk, hv;
   float scale;
+  const int *order = nullptr;   // Ordered: lane -> sequence
 };
+
+template <bool Ordered>
+__device__ __forceinline__ int lane_seq(const DecodeParams &p, int lane) {
+  if constexpr (Ordered) return p.order[lane];
+  else return lane;
+}
 
 template <int VR>   // value rows of this CTA
 struct DecSmem {
@@ -82,9 +94,10 @@ __device__ __forceinline__ void frag_b_cols(uint32_t (&b)[2], const uint16_t *c0
   }
 }
 
-template <int R, bool ByRequest = false, bool LateState = false>
+template <int R, bool ByRequest = false, bool LateState = false, bool Ordered = false>
 __global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(const __grid_constant__ DecodeParams p) {
   static_assert(!LateState || ByRequest, "late state loads require request-owned state");
+  static_assert(!Ordered || (ByRequest && R == 1 && !LateState), "grid order is built for R1 request-owned state");
   StateRef st = p.st;
   st.by_request = ByRequest;
   constexpr int VR = D / R, VT = VR / 16;   // value rows and 16-row value tiles of this CTA
@@ -92,7 +105,7 @@ __global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(
   extern __shared__ __align__(128) char smem_raw[];
   DecSmem<VR> &sm = *reinterpret_cast<DecSmem<VR> *>(smem_raw);
   const int r = blockIdx.x % R;
-  const int head = blockIdx.x / R, seq = head / p.hv, h = head % p.hv;
+  const int head = blockIdx.x / R, seq = lane_seq<Ordered>(p, head / p.hv), h = head % p.hv;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gq = lane >> 2, tq = lane & 3;
   const int hq = h / (p.hv / p.hk);
   const int v0 = r * VR;
@@ -559,11 +572,11 @@ __global__ __launch_bounds__(DEC_THREADS, ByRequest ? 3 : 4) void decode_kernel(
   if (so >= 0 && tid < VP) st.pos(so, h)[r * VP + tid] = pos + 1;   // this CTA's copies
 }
 
-template <int R, bool ByRequest, bool LateState = false>
+template <int R, bool ByRequest, bool LateState = false, bool Ordered = false>
 void launch(const DecodeParams &p, cudaStream_t stream) {
   const int bytes = int(sizeof(DecSmem<D / R>));
-  auto kernel = decode_kernel<R, ByRequest, LateState>;
-  C10_CUDA_CHECK((allow_smem<decode_kernel<R, ByRequest, LateState>>(bytes)));
+  auto kernel = decode_kernel<R, ByRequest, LateState, Ordered>;
+  C10_CUDA_CHECK((allow_smem<decode_kernel<R, ByRequest, LateState, Ordered>>(bytes)));
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(unsigned(p.n * p.hv * R));
   cfg.blockDim = dim3(DEC_THREADS);
@@ -579,7 +592,7 @@ static void gdn_cpr_decode_impl(const at::Tensor &q, const at::Tensor &k, const 
                     const at::Tensor &b, const at::Tensor &A_log, const at::Tensor &dt_bias, at::Tensor state,
                     const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale, int64_t split,
                     const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices,
-                    bool late_state) {
+                    bool late_state, const at::Tensor *order = nullptr) {
   using namespace gdn_cpr;
   const c10::cuda::CUDAGuard guard(q.device());
   const int n = int(q.size(0));
@@ -599,6 +612,12 @@ static void gdn_cpr_decode_impl(const at::Tensor &q, const at::Tensor &k, const 
                  static_cast<uint16_t *>(out.data_ptr()), out.stride(0), out.stride(1),
                  n, hk, hv, float(scale)};
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  if (order) {
+    p.order = order->data_ptr<int>();
+    launch<1, true, false, true>(p, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   auto dispatch = [&](auto format, auto scheduling) {
     constexpr bool ByRequest = decltype(format)::value;
     constexpr bool LateState = decltype(scheduling)::value;
@@ -650,6 +669,18 @@ void gdn_cpr_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &
                     const c10::optional<at::Tensor> &work, const c10::optional<at::Tensor> &work_indices) {
   gdn_cpr_decode_impl(q, k, v, a, b, A_log, dt_bias, state, slot_in, slot_out, out, scale, split,
                       work, work_indices, false);
+}
+
+// ``order`` int32 [N]: a permutation of the lanes, CTA block (lane, head) evaluates sequence order[lane].
+void gdn_cpr_decode_ordered(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &a,
+                            const at::Tensor &b, const at::Tensor &A_log, const at::Tensor &dt_bias, at::Tensor state,
+                            const at::Tensor &slot_in, const at::Tensor &slot_out, at::Tensor out, double scale,
+                            const at::Tensor &work, const at::Tensor &work_indices, const at::Tensor &order) {
+  TORCH_CHECK(order.scalar_type() == at::kInt && order.dim() == 1 && order.size(0) == q.size(0) &&
+              order.is_contiguous() && order.device() == q.device(),
+              "gdn_cpr_sm90 decode_ordered: order must be a contiguous int32 [N] tensor on the inputs' device");
+  gdn_cpr_decode_impl(q, k, v, a, b, A_log, dt_bias, state, slot_in, slot_out, out, scale, 1,
+                      work, work_indices, false, &order);
 }
 
 void gdn_cpr_decode_late(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &a,

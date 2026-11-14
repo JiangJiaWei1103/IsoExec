@@ -44,9 +44,13 @@ def _digest(text):
 
 def test_disabled_kernel_has_exactly_the_original_statements():
     source=SOURCE.read_text()
-    assert "template <int R, bool ByRequest = false, bool LateState = false>" in source
+    assert "template <int R, bool ByRequest = false, bool LateState = false, bool Ordered = false>" in source
     body=_body(source,"void decode_kernel(")
     body=body.replace('  static_assert(!LateState || ByRequest, "late state loads require request-owned state");','')
+    body=body.replace('  static_assert(!Ordered || (ByRequest && R == 1 && !LateState), '
+                      '"grid order is built for R1 request-owned state");','')
+    body=body.replace("lane_seq<Ordered>(p, head / p.hv)","head / p.hv")
+    assert "Ordered" not in body
     marker="if constexpr (!LateState)"
     start=body.index(marker)
     opening,end=_block(body,start)
@@ -64,7 +68,7 @@ def test_disabled_kernel_has_exactly_the_original_statements():
 
 def test_disabled_launch_and_host_dispatch_match_the_original_statements():
     source=SOURCE.read_text()
-    launch=_body(source,"void launch(").replace("decode_kernel<R, ByRequest, LateState>",
+    launch=_body(source,"void launch(").replace("decode_kernel<R, ByRequest, LateState, Ordered>",
                                                 "decode_kernel<R, ByRequest>")
     assert _digest(launch)==BASELINE_DIGESTS["launch"]
     wrapper=_body(source,"void gdn_cpr_decode(")
@@ -73,6 +77,9 @@ def test_disabled_launch_and_host_dispatch_match_the_original_statements():
                             work,work_indices,false);
     """)
     body=_body(source,"void gdn_cpr_decode_impl(")
+    start=body.index("if (order) {")
+    _,end=_block(body,start)
+    body=body[:start]+body[end:]
     body=body.replace("auto dispatch = [&](auto format, auto scheduling)","auto dispatch = [&](auto format)")
     body=body.replace("constexpr bool LateState = decltype(scheduling)::value;","")
     for split in (1,2,4,8):
@@ -82,5 +89,5 @@ def test_disabled_launch_and_host_dispatch_match_the_original_statements():
     final="else dispatch(std::false_type{}, std::false_type{});"
     end=body.index(final,end)+len(final)
     body=body[:start]+"if (work) dispatch(std::true_type{}); else dispatch(std::false_type{});"+body[end:]
-    assert "late_state" not in body and "LateState" not in body
+    assert "late_state" not in body and "LateState" not in body and "order" not in body
     assert _digest(body)==BASELINE_DIGESTS["dispatch"]

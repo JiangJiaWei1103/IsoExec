@@ -96,6 +96,8 @@ class StepState:
     gdn_rows: torch.Tensor | None = None
     #: Decode recurrence input slots: positive gdn_rows retained, padding normalized to -1 once per step.
     gdn_slot_in: torch.Tensor | None = None
+    #: Decode: the step's GDN grid order, filled by the first GDN layer (its records hold the positions).
+    gdn_order: list = dataclasses.field(default_factory=list)
     #: Extend: bool per request on the device, whether it resumes a prefix.
     has_prefix: torch.Tensor | None = None
     #: Decode with SGLang's mamba extra buffer: the requests whose state SGLang snapshots after this

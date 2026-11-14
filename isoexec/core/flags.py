@@ -315,6 +315,15 @@ FLAGS: List[Flag] = [
         "model declares a chunk composition, so unset named a function the process did not run.",
     ),
     Flag(
+        "ISOEXEC_GDN_CPR_DECODE_ORDER", "0", ("engine",),
+        "opt-in R1 request-owned decode grid order: sequences whose token completes its chunk run first",
+        DEPLOYMENT, (ENGINE,),
+        notes="Unvalidated execution candidate; default off. The SGLang binding builds one lane order per decode "
+        "step from the first GDN layer's positions and every GDN layer's launch uses it. It selects which CTA "
+        "evaluates a sequence; no floating operation or its order changes. Bitwise and performance "
+        "qualification are required before enabling by default.",
+    ),
+    Flag(
         "ISOEXEC_GDN_CPR_LATE_STATE_LOAD", "0", ("engine",),
         "opt-in R1 request-owned decode state fragment loads immediately before their MMA chain",
         DEPLOYMENT, (ENGINE,),
@@ -1246,6 +1255,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_GDN_CONV_BWD_ROWS",
     "ISOEXEC_GDN_CPR_APC",
     "ISOEXEC_GDN_CPR_APC_MB",
+    "ISOEXEC_GDN_CPR_DECODE_ORDER",
     "ISOEXEC_GDN_CPR_FUSED_ROWS",
     "ISOEXEC_GDN_CPR_FUSED_SCATTER",
     "ISOEXEC_GDN_CPR_HOST_META",

@@ -42,7 +42,7 @@ def test_all_gdn_layers_reuse_one_prepared_slot_tensor(monkeypatch, engine_state
     shared = _gdn_decode_slots(rows)
     assert shared.tolist() == [-1, 7, -1, 2]
     state = SimpleNamespace(mode="decode", cp_prefill=False, gdn_rows=rows,
-                            gdn_slot_in=shared, track_mask=None)
+                            gdn_slot_in=shared, gdn_order=[], track_mask=None)
     seen, output = [], torch.zeros(4, 1, 128, dtype=torch.bfloat16)
     pools = [_pool(rows, output, seen, monkeypatch, engine_state) for _ in range(2)]
 
@@ -76,7 +76,7 @@ def test_binding_passes_qkv_views_to_the_pool_without_a_cat(monkeypatch):
     rows = torch.tensor([0,7,-4,2],dtype=torch.int32)
     shared = _gdn_decode_slots(rows)
     state = SimpleNamespace(mode="decode",cp_prefill=False,gdn_rows=rows,
-                            gdn_slot_in=shared,track_mask=None)
+                            gdn_slot_in=shared,gdn_order=[],track_mask=None)
     q,k,v = (torch.zeros(4,1,128,dtype=torch.bfloat16) for _ in range(3))
     ab = torch.zeros(4,1,dtype=torch.bfloat16)
     output = torch.ones_like(q)

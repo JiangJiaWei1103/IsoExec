@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from functools import partial
@@ -242,7 +243,8 @@ class GDNStateLayer(nn.Module):
         if state.mode == "decode" and not state.cp_prefill and hasattr(pool, "decode_qkv_rows"):
             if not self._defer_ab(pool):
                 alpha, beta = alpha.contiguous(), beta.contiguous()
-            out = pool.decode_qkv_rows(state.gdn_rows, q, k, v, alpha, beta, slot_in=state.gdn_slot_in)
+            out = pool.decode_qkv_rows(state.gdn_rows, q, k, v, alpha, beta, slot_in=state.gdn_slot_in,
+                                       **self._decode_order(pool, state))
             if state.track_mask is not None:
                 self._track_decode(state)
             return out
@@ -263,6 +265,18 @@ class GDNStateLayer(nn.Module):
             return out
         out = self._prefill(pool, state, mixed, alpha, beta)
         return cp_local(out, local_rows, state) if state.cp_prefill else out
+
+    @staticmethod
+    def _decode_order(pool, state: StepState) -> dict:
+        """The step's grid order as a keyword, or nothing. Every GDN layer holds the same positions before
+        a step, so the first layer builds the order (one set of small device ops per step) and the rest
+        reuse it."""
+        if not state.gdn_order:
+            enabled = (os.environ.get("ISOEXEC_GDN_CPR_DECODE_ORDER", "0") == "1"
+                       and state.gdn_slot_in is not None and hasattr(pool, "decode_order"))
+            state.gdn_order.append(pool.decode_order(state.gdn_slot_in) if enabled else None)
+        order = state.gdn_order[0]
+        return {} if order is None else {"order": order}
 
     def _track_decode(self, state: StepState) -> None:
         """Copy the rows SGLang tracks this step to their track rows, after the step updated them.

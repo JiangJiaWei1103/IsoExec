@@ -218,20 +218,31 @@ class CprSm90GDN(RecurrentGDN):
                            cu_seqlens_cpu=torch.as_tensor(list(cu_host), dtype=torch.int64))
 
     @torch.no_grad()
-    def decode_rows(self, rows32, x, a, b, *, slot_in=None):
+    def decode_order(self, slot_in):
+        """The grid order of this step's decode launches (``ops.decode_order``), or None when the records
+        or the batch do not take one. Every layer's records hold the same positions before a step, so one
+        layer's order serves the step."""
+        if self.records.work is None or ops.choose_decode_split(slot_in.size(0), self.records.hv) != 1:
+            return None
+        return ops.decode_order(self.records, slot_in)
+
+    @torch.no_grad()
+    def decode_rows(self, rows32, x, a, b, *, slot_in=None, order=None):
         """One decode step for N requests on rows ``rows32`` (int32; a row ``<= 0`` is a padded lane).
         Host-free and shaped by N alone, so it captures into a CUDA graph as-is.
         ``slot_in`` may carry the caller's once-per-step normalization of rows32
         (positive rows retained, padding set to -1); convolution still reads rows32.
+        ``order`` is the step's :meth:`decode_order`.
         """
         y = conv.causal_conv1d_update(x, self.conv_state, self.conv_weight, self.conv_bias, self.activation,
                                  conv_state_indices=rows32)
         q, k, v, a, b = self._split_qkv_raw(y, a, b)
         recurrence_rows = torch.where(rows32 > 0, rows32, self._null32) if slot_in is None else slot_in
-        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, recurrence_rows)
+        order_kw = {} if order is None else {"order": order}
+        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, recurrence_rows, **order_kw)
 
     @torch.no_grad()
-    def decode_qkv_rows(self, rows32, q, k, v, a, b, *, slot_in=None):
+    def decode_qkv_rows(self, rows32, q, k, v, a, b, *, slot_in=None, order=None):
         """Read the packed projection's q/k/v prefix directly, keeping its operands unchanged.
 
         Only the installed SM90 convolution recipe admits row-strided input.
@@ -243,11 +254,12 @@ class CprSm90GDN(RecurrentGDN):
                  if conv.causal_conv1d_update is conv_integration.causal_conv1d_update else None)
         if mixed is None:
             return self.decode_rows(rows32, torch.cat((q.flatten(1), k.flatten(1), v.flatten(1)), dim=-1),
-                                    a, b, slot_in=slot_in)
+                                    a, b, slot_in=slot_in, order=order)
         # A fresh destination is required: q/k/v still belong to the in_proj output,
         # alongside z/alpha/beta, and this binding must not mutate its operands.
         y = conv.causal_conv1d_update(mixed, self.conv_state, self.conv_weight, self.conv_bias,
                                      activation=self.activation, conv_state_indices=rows32, inplace=False)
         q, k, v, a, b = self._split_qkv_raw(y, a, b)
         recurrence_rows = torch.where(rows32 > 0, rows32, self._null32) if slot_in is None else slot_in
-        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, recurrence_rows)
+        order_kw = {} if order is None else {"order": order}
+        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, recurrence_rows, **order_kw)

@@ -595,12 +595,32 @@ def choose_decode_split(num_seqs: int, hv: int) -> int:
     return 1
 
 
-def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=None, split=None):
+def decode_order(state, slot_in):
+    """int32 [N], a permutation of the lanes for ``decode(order=...)``: the sequences whose token completes
+    its chunk (row 63) first, both groups in lane order.
+
+    A CTA at row 63 also replaces the boundary state and runs about four times as long as the others; a
+    launch ends with its last CTA, so with those sequences spread over the grid every step waits for one of
+    them. Device ops only (capturable). Every head of a slot holds the same position: head 0 is read.
+    """
+    slot_in = _check_slots("slot_in", slot_in, slot_in.size(0), state.data.device)
+    live = slot_in >= 0
+    pos = state.pos[:, 0, 0].index_select(0, slot_in.clamp_min(0).long())
+    first = ((pos & (C - 1)) == C - 1) & live
+    ahead, behind = first.cumsum(0), (~first).cumsum(0)
+    rank = torch.where(first, ahead - 1, ahead[-1] + behind - 1)
+    lanes = torch.arange(slot_in.size(0), device=slot_in.device, dtype=torch.int32)
+    return torch.empty_like(lanes).scatter_(0, rank, lanes)
+
+
+def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=None, split=None, order=None):
     """One token per sequence: q/k [N, hk, 128], v [N, hv, 128], a/b [N, hv]. Returns out [N, hv, 128] bf16.
 
     A single launch with no workspace and no host interaction (capturable in a CUDA graph, NULL lanes
     included). When a sequence's token completes its chunk, the same launch replaces its boundary state.
     ``split`` (CTAs per head: 1, 2, 4 or 8) is an execution choice; results are bitwise identical.
+    ``order`` (:func:`decode_order`; split 1 on request-owned state) is an execution choice as well: CTA
+    block ``lane`` evaluates sequence ``order[lane]``.
     """
     _check_inputs(q, k, v, a, b)
     N, hv = q.size(0), v.size(1)
@@ -624,6 +644,13 @@ def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=
                 and _late_state_load_eligible(state, slot_in, slot_out, (q, k, v, a, b, A, dt), out,
                                               fresh_output=fresh_output))
     impl = extension()
+    if order is not None and N:
+        if split != 1 or state.work is None:
+            raise ValueError("gdn_cpr_sm90: decode order needs split 1 and request-owned state")
+        impl.decode_ordered(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE,
+                            state.work, state.work_indices, order)
+        _CALLS["decode"] += 1
+        return out
     run = impl.decode_late if use_late else impl.decode
     run(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split,
         state.work, state.work_indices)
