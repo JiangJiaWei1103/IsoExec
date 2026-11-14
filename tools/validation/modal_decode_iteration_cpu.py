@@ -59,7 +59,7 @@ for entry in manifest['precompile']:
     module,name=entry.rsplit('.',1)
     getattr(importlib.import_module(module),name)()
 print('CPU_PRECOMPILE=passed',flush=True)
-result=subprocess.run([sys.executable,'-m','pytest','-q','-p','no:cacheprovider',*manifest['cpu_tests']],check=False)
+result=subprocess.run([sys.executable,'-m','pytest','-q','--import-mode=importlib','-p','no:cacheprovider',*manifest['cpu_tests']],check=False)
 raise SystemExit(result.returncode)
 '''
     try:
