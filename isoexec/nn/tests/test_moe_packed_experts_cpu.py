@@ -376,3 +376,35 @@ def test_an_unattached_layer_still_produces_the_same_views():
             assert torch.equal(a, b), "the packed view must be bit-identical to the stack it replaces"
     finally:
         P.release_to_storage_owner(m)
+
+
+@pytest.mark.parametrize("ep", [1, 2])
+def test_experts_allocated_in_the_packed_buffers_are_served_as_allocated(ep):
+    """A runtime that allocates the experts packed pays for no pack afterwards: preparation serves the
+    buffers the allocation made, and a value written through a parameter is read through the view."""
+    from isoexec.compiler.realization.storage import allocate_tensors
+    from isoexec.storage import allocate_packed_storage, attach_packed_experts, prepare_packed_storage
+
+    m = nn.Module()
+    m.layers = nn.ModuleList(F.component(F.spec()) for _ in range(2))
+    for i, layer in enumerate(m.layers):
+        layer.narrow_held(F.placement(ep=ep, ep_rank=ep - 1), site=f"lm.layers.{i}.mlp")
+    cpu = torch.device("cpu")
+    allocate_tensors(m, device=cpu, keep=allocate_packed_storage(m, cpu))
+    allocated = {id(layer): getattr(layer, P._STATE_ATTR)["gate_up"].buf.data_ptr() for layer in m.layers}
+    allocations = P.ALLOC_COUNT
+    try:
+        assert attach_packed_experts(m) == len(m.layers)
+        prepare_packed_storage(m)
+        assert P.ALLOC_COUNT == allocations
+        g = torch.Generator().manual_seed(11)
+        with torch.no_grad():
+            for p in m.parameters():
+                p.copy_(torch.randn(p.shape, generator=g).mul_(0.05).to(p.dtype))
+            for layer in m.layers:
+                gate_up, down = layer.expert_weight_views()
+                assert gate_up.data_ptr() == allocated[id(layer)]
+                assert gate_up.shape[0] == len(layer.held_experts()) == layer.num_experts // ep
+                assert torch.equal(gate_up, _stack_views(layer)[0]) and torch.equal(down, _stack_views(layer)[1])
+    finally:
+        P.release_to_storage_owner(m)

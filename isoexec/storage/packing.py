@@ -1,10 +1,28 @@
-"""Attach model-local packing hooks after parameter materialization."""
+"""Allocate packed storage, and attach model-local packing hooks after parameter materialization."""
 
 from __future__ import annotations
 
 from typing import Any, Callable, cast
 
+import torch
 from torch import nn
+
+
+def allocate_packed_storage(model: nn.Module, device: torch.device) -> list[nn.Parameter]:
+    """Allocate the parameters packing takes over inside their packed buffers; returns those parameters.
+
+    Covers each MoE layer's experts and each projection site whose roles are known before binding.
+    Every parameter of ``model`` must be meta. The caller allocates the remaining tensors and keeps
+    the returned ones (``allocate_tensors(..., keep=...)``). A member allocated on its own and packed
+    afterwards is freed by the pack, and the allocator segment it shared with a tensor that stays
+    cannot go back to the device.
+    """
+    from isoexec.ops.mm.packed_proj import materialize_meta_proj
+    from isoexec.ops.moe import materialize_meta_experts
+
+    cast(Callable[[nn.Module, torch.device], int], materialize_meta_experts)(model, device)
+    materialize_meta_proj(model, device)
+    return [parameter for parameter in model.parameters() if not parameter.is_meta]
 
 
 def attach_packed_experts(model: nn.Module) -> Any:

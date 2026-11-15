@@ -352,6 +352,58 @@ def _roles(mod) -> tuple[str, ...]:
     return tuple(fn()) if fn is not None else ()
 
 
+def materialize_meta_proj(model, device) -> int:
+    """Allocate projection storage packed from birth, before loading any bytes; returns the sites packed.
+
+    The sibling of ``packed_experts.materialize_meta_experts``. A site is a module whose
+    ``packed_proj_roles()`` already names at least two members when this runs; a module whose roles
+    depend on a later binding (``Attention``) names none yet and is packed by :func:`pack_site` as
+    before. The caller owns the allocation context and must materialize the remaining meta tensors
+    without replacing these views. No existing parameter storage is stolen or copied.
+    """
+    global ALLOC_COUNT
+    count = 0
+    for mod in model.modules():
+        if not (hasattr(mod, "packed_proj") and hasattr(mod, "packed_proj_roles")):
+            continue
+        attrs = _roles(mod)
+        if len(attrs) < 2:
+            continue
+        previous = [mod._parameters.get(a) for a in attrs]
+        ref = previous[0]
+        if any(p is None or not p.is_meta or p.dim() != 2 for p in previous) or any(
+            p.shape[1] != ref.shape[1] or p.dtype != ref.dtype for p in previous
+        ):
+            raise ValueError("direct projection allocation requires 2-D, entirely meta members of one K and dtype")
+        offsets = [0]
+        for p in previous:
+            offsets.append(offsets[-1] + int(p.shape[0]))
+        # Plain allocation deliberately inherits the caller's existing pool, as for the experts.
+        buf = torch.empty((offsets[-1], int(ref.shape[1])), dtype=ref.dtype, device=device)
+        ALLOC_COUNT += 1
+        bufname = mod.packed_proj_name
+        if bufname in mod._buffers:
+            del mod._buffers[bufname]
+        mod.register_buffer(bufname, buf, persistent=False)
+        slots = [buf[offsets[i] : offsets[i + 1]] for i in range(len(attrs))]
+        params = []
+        for attr, old, slot in zip(attrs, previous, slots):
+            param = torch.nn.Parameter(slot, requires_grad=old.requires_grad)
+            mod._parameters[attr] = param
+            params.append(param)
+        if not isinstance(mod._parameters, _ps.WatchedParamDict):
+            mod.__dict__["_parameters"] = _ps.WatchedParamDict(mod._parameters)
+        pdict = mod._parameters
+        for p in params:
+            p.__class__ = _ps.watched_class(p.__class__)
+        site = f"{getattr(mod, 'ns', '?')}.{bufname}"
+        setattr(mod, _STATE_ATTR, _Pack(site, mod._buffers, bufname, params, list(attrs), pdict, offsets, slots))
+        mod.__dict__["_ix_projpack_watch"] = _Watch(mod, params)
+        _PACKED.add(mod)
+        count += 1
+    return count
+
+
 def pack_site(mod, *, force: bool = False) -> torch.Tensor | None:
     """Pack ``mod``'s declared projection members into one contiguous ``[sum(N_i), H]`` buffer.
 
@@ -774,6 +826,7 @@ __all__ = [
     "attach",
     "release_to_storage_owner",
     "check_module",
+    "materialize_meta_proj",
     "pack_site",
     "packed_weight",
     "repack_if_synced",

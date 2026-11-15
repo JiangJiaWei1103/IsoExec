@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 from torch import nn
 
 
-def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
+def allocate_tensors(module: nn.Module, *, device: torch.device, keep: Iterable[nn.Parameter] = ()) -> None:
     """Allocate registered parameters and buffers using their current shapes.
 
     Registered names sharing one tensor still share one physical tensor. Dtype,
@@ -23,14 +25,17 @@ def allocate_tensors(module: nn.Module, *, device: torch.device) -> None:
     Args:
         module: Module to allocate tensors.
         device: Device where the tensor is allocated.
+        keep: Parameters that already have their storage on ``device``, left as
+            they are. Every other parameter must be meta.
     """
-    if any(not parameter.is_meta for parameter in module.parameters()):
+    kept = {id(parameter) for parameter in keep}
+    if any(not parameter.is_meta for parameter in module.parameters() if id(parameter) not in kept):
         raise ValueError("Tensor allocation requires meta parameters")
 
     allocated: dict[torch.Tensor, torch.Tensor] = {}
     for child in module.modules():
         for name, meta_param in child._parameters.items():
-            if meta_param is None:
+            if meta_param is None or id(meta_param) in kept:
                 continue
             # Use meta parameter as the hash key to handle sharing; support
             # only embedding/head tie now.

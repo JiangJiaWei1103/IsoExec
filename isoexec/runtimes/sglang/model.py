@@ -26,7 +26,9 @@ from isoexec.nn import Attention, Embedding, MoE
 from isoexec.runtimes.engine_binding import bind_body_ops, bind_head_ops, placement_from_groups
 from isoexec.runtimes.engine_definition import _split_body_and_head
 from isoexec.runtimes.engine_ops import BindingError, gather_vocab
-from isoexec.storage import attach_packed_experts, attach_packed_proj, prepare_packed_storage, refresh_packed_storage
+from isoexec.storage import (
+    allocate_packed_storage, attach_packed_experts, attach_packed_proj, prepare_packed_storage, refresh_packed_storage,
+)
 
 from ._binding import PROVIDER, bind_attention_cores, bind_gdn_cores, bind_mlp_fc1
 from ._inputs import StepState, sequence_context, step_state
@@ -167,7 +169,13 @@ class SglangModel(nn.Module):
             self._pruned_experts = frozenset(before - after)
         shard_parameter_shapes(self, tp_size=tp.world_size, side="engine", etp_size=self._etp_size)
         set_local_dims(self, tp_size=tp.world_size)
-        allocate_tensors(self, device=torch.device("cuda", torch.cuda.current_device()))
+        device = torch.device("cuda", torch.cuda.current_device())
+        # SGLang sizes its KV and state pools from the device memory left after loading. The steps before this
+        # leave freed blocks in the allocator's cache, and a tensor carved out of one keeps the whole block
+        # reserved; members packed after allocation do the same to the segments they shared. So the cache goes
+        # back to the device first, and the experts and projection members are allocated inside their packed buffers.
+        torch.cuda.empty_cache()
+        allocate_tensors(self, device=device, keep=allocate_packed_storage(self.body, device))
         bind_body_ops(self.body, tp_group=self._tp_group, placement=placement, byte_p2p=True)
         from ._residual_norm import fuse_add_rms_norm
 

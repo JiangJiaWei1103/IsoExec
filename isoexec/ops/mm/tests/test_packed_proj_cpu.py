@@ -204,3 +204,30 @@ if __name__ == "__main__":  # pragma: no cover
     ):
         fn()
         print("PASS ", fn.__name__)
+
+
+def test_members_allocated_in_the_packed_buffer_are_served_as_allocated():
+    """A runtime that allocates a site packed pays for no pack afterwards: preparation serves the buffer the
+    allocation made, and a value written through a member is read through the packed operand."""
+    from isoexec.compiler.realization.storage import allocate_tensors
+    from isoexec.storage import allocate_packed_storage, attach_packed_proj, prepare_packed_storage
+
+    site = _Site()
+    for role in ROLES:
+        site._parameters[role] = nn.Parameter(torch.empty_like(site._parameters[role], device="meta"))
+    site.bias = nn.Parameter(torch.empty(H, device="meta"))
+    model = _Model(site)
+    cpu = torch.device("cpu")
+    allocate_tensors(model, device=cpu, keep=allocate_packed_storage(model, cpu))
+    allocated, allocations = site.in_proj_packed.data_ptr(), PP.ALLOC_COUNT
+    try:
+        assert attach_packed_proj(model) == 1
+        prepare_packed_storage(model)
+        assert PP.ALLOC_COUNT == allocations and not site.bias.is_meta
+        with torch.no_grad():
+            for i, member in enumerate(site.members()):
+                member.copy_(torch.full_like(member, float(i + 1)))
+        packed = site.packed_proj()
+        assert packed.data_ptr() == allocated and torch.equal(packed, site.cat())
+    finally:
+        PP.unpack(site)
