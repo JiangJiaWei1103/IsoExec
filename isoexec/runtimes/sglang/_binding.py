@@ -1,16 +1,18 @@
-"""Bind Attention and GDN cores to SGLang's native KV pool and to GDN state addressed by its mamba slots."""
+"""Bind Attention and GDN cores to SGLang's native KV pool and to GDN state addressed by its mamba slots; with
+ISOEXEC_MM_SM90_FC1_GATE_UP=1, give each dense MLP's gate/up pair to the SM90 kernel that serves it."""
 
 from __future__ import annotations
 
 import os
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 
 import torch
 from torch import fx, nn
 
-from isoexec.nn import GDN, Attention
+from isoexec.nn import GDN, MLP, Attention
 from isoexec.nn.inspect import executed_modules
 from isoexec.ops.table import OpTable
 from isoexec.runtimes.engine_ops import BindingError, engine_resolution, gdn_core_resolution
@@ -369,3 +371,44 @@ def bind_gdn_cores(body: fx.GraphModule, *, step: Callable[[], StepState]) -> li
                                                table=table, provider=PROVIDER))
         layers.append(layer)
     return layers
+
+
+def _gate_up_mm(module: MLP, bound_mm: Callable, fc1):
+    """``mm`` for one dense MLP: its gate call launches gate and up together when ``fc1`` serves the pair, and its
+    up call on the same ``x`` returns the result that launch produced. Every other call is ``bound_mm``."""
+    held: list = []   # (x, up result) between the two calls of one MLP.forward
+
+    def mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        if w is module.gate and fc1.serves(x, w, module.up):
+            gate, up = fc1.launch(x, w, module.up)
+            held[:] = [(x, up)]
+            return gate
+        if w is module.up and held and held[0][0] is x:
+            return held.pop()[1]
+        held.clear()
+        return bound_mm(x, w)
+
+    return mm
+
+
+def bind_mlp_fc1(body: fx.GraphModule) -> int:
+    """With ISOEXEC_MM_SM90_FC1_GATE_UP=1, rebind every dense MLP's ``mm``; returns the MLPs rebound.
+
+    The extension is built or loaded here, before serving, not inside the first forward. The bound identity is
+    unchanged: only the callable is replaced.
+    """
+    if os.environ.get("ISOEXEC_MM_SM90_FC1_GATE_UP", "0") != "1":
+        return 0
+    from isoexec.ops.mm.fc1_gate_up import provider
+
+    fc1 = provider()
+    if fc1 is None:
+        raise BindingError("ISOEXEC_MM_SM90_FC1_GATE_UP=1: this arch has no kernel for the gate/up pair")
+    fc1.extension()
+    count = 0
+    for _, module in executed_modules(body, prefix="body"):
+        if isinstance(module, MLP):
+            bound = module.slots.resolved()["mm"]
+            module.slots.mm = replace(bound, fn=_gate_up_mm(module, bound.fn, fc1))
+            count += 1
+    return count

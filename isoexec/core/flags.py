@@ -244,6 +244,16 @@ FLAGS: List[Flag] = [
         "M. Requires ISOEXEC_MM_TILES=1.",
     ),
     Flag(
+        "ISOEXEC_MM_SM90_FC1_GATE_UP", "0", ("engine",),
+        "opt-in SM90 kernel launching a dense MLP's gate and up GEMMs together for at most 256 token rows",
+        DEPLOYMENT, (ENGINE,),
+        notes="Unvalidated execution candidate; default off. The SGLang binding gives the pair to "
+        "ops/mm/mm_sm90 when it serves the call and keeps the bound mm for every other call. The kernel issues "
+        "wgmma k16 atoms in ascending K order from a zero accumulator with no split K and rounds once to BF16, "
+        "the arithmetic of the Triton kernel; the recorded mm identity stays that kernel's. Bitwise and "
+        "performance qualification are required before enabling by default.",
+    ),
+    Flag(
         "ISOEXEC_MM_CUBLASLT",
         "0",
         ("both",),
@@ -815,6 +825,16 @@ FLAGS: List[Flag] = [
         "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
     ),
     Flag(
+        "ISOEXEC_MM_SM90_BUILD_DIR", "", ("both",),
+        "external CUDA extension build cache", DEPLOYMENT, (TRAIN, ENGINE),
+        default_dynamic=True,
+        notes="Path only; kernel sources, compiler flags and arithmetic are unchanged.",
+    ),
+    Flag(
+        "ISOEXEC_MM_SM90_BUILD_VERBOSE", "0", ("both",),
+        "CUDA extension compiler log verbosity", DIAGNOSTIC, (TRAIN, ENGINE),
+    ),
+    Flag(
         "ISOEXEC_PIK_FASTLAUNCH",
         "0",
         ("both",),
@@ -1283,6 +1303,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MM_FWD_ONLY",
     "ISOEXEC_MM_FWD_ONLY_BMM",
     "ISOEXEC_MM_SM100",
+    "ISOEXEC_MM_SM90_FC1_GATE_UP",
     "ISOEXEC_MM_TILES",
     "ISOEXEC_MM_TILES_DECODE_BUCKET",
     "ISOEXEC_MODEL_PATH",
@@ -1408,6 +1429,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_GDN_CPR_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "ISOEXEC_MOE_SM90_BUILD_DIR": "a filesystem cache location",
     "ISOEXEC_MOE_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
+    "ISOEXEC_MM_SM90_BUILD_DIR": "a filesystem cache location",
+    "ISOEXEC_MM_SM90_BUILD_VERBOSE": "a logging level; selects no kernel",
     "NCCL_ALGO": "reported inside the nccl sub-map (not compared across sides)",
     "NCCL_MAX_NCHANNELS": "reported inside the nccl sub-map (not compared across sides)",
     "NCCL_NVLS_ENABLE": (

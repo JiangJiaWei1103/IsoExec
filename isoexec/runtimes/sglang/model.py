@@ -28,7 +28,7 @@ from isoexec.runtimes.engine_definition import _split_body_and_head
 from isoexec.runtimes.engine_ops import BindingError, gather_vocab
 from isoexec.storage import attach_packed_experts, attach_packed_proj, prepare_packed_storage, refresh_packed_storage
 
-from ._binding import PROVIDER, bind_attention_cores, bind_gdn_cores
+from ._binding import PROVIDER, bind_attention_cores, bind_gdn_cores, bind_mlp_fc1
 from ._inputs import StepState, sequence_context, step_state
 
 if TYPE_CHECKING:
@@ -197,6 +197,10 @@ class SglangModel(nn.Module):
         self.page_size = int(self.settings["page_size"])
         self.attention_layers = bind_attention_cores(self.body, step=self._require_step, page_size=self.page_size)
         self.gdn_layers = bind_gdn_cores(self.body, step=self._require_step)
+        self.mlp_fc1_rebound = bind_mlp_fc1(self.body)
+        if self.mlp_fc1_rebound:
+            print(f"[ISOEXEC-SGLANG] dense MLP gate/up: {self.mlp_fc1_rebound} MLPs give the pair to "
+                  "mm_sm90.fc1_gate_up when it serves the call (ISOEXEC_MM_SM90_FC1_GATE_UP=1)", flush=True)
         self.training = self.body.training
         self._mrope = uses_mrope(self.body)
         self._embedding_name = next(
