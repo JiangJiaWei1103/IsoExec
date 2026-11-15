@@ -1,12 +1,11 @@
-"""Bind Attention and GDN cores to SGLang's native KV pool and to GDN state addressed by its mamba slots; with
-ISOEXEC_MM_SM90_FC1_GATE_UP=1, give each dense MLP's gate/up pair to the SM90 kernel that serves it."""
+"""Bind Attention and GDN cores to SGLang's native KV pool and to GDN state addressed by its mamba slots, and give
+each dense MLP's gate/up pair to the SM90 kernel that serves it (ISOEXEC_MM_SM90_FC1_GATE_UP=0 keeps the bound mm)."""
 
 from __future__ import annotations
 
 import os
 import re
 from collections.abc import Callable
-from dataclasses import replace
 from functools import partial
 
 import torch
@@ -392,23 +391,28 @@ def _gate_up_mm(module: MLP, bound_mm: Callable, fc1):
 
 
 def bind_mlp_fc1(body: fx.GraphModule) -> int:
-    """With ISOEXEC_MM_SM90_FC1_GATE_UP=1, rebind every dense MLP's ``mm``; returns the MLPs rebound.
+    """Rebind every dense MLP's ``mm`` to the live arch's kernel for the gate/up pair; returns the MLPs rebound.
 
-    The extension is built or loaded here, before serving, not inside the first forward. The bound identity is
-    unchanged: only the callable is replaced.
+    ISOEXEC_MM_SM90_FC1_GATE_UP=0 keeps the bound mm. So does an arch with no kernel for the pair, and an ``mm``
+    that is not the kernel's twin. The extension is built or loaded here, before serving, not inside the first
+    forward.
     """
-    if os.environ.get("ISOEXEC_MM_SM90_FC1_GATE_UP", "0") != "1":
+    if os.environ.get("ISOEXEC_MM_SM90_FC1_GATE_UP", "1") == "0":
         return 0
-    from isoexec.ops.mm.fc1_gate_up import provider
+    from isoexec.ops.mm import fc1_gate_up
 
-    fc1 = provider()
+    fc1 = fc1_gate_up.provider()
     if fc1 is None:
-        raise BindingError("ISOEXEC_MM_SM90_FC1_GATE_UP=1: this arch has no kernel for the gate/up pair")
-    fc1.extension()
+        return 0
     count = 0
-    for _, module in executed_modules(body, prefix="body"):
-        if isinstance(module, MLP):
-            bound = module.slots.resolved()["mm"]
-            module.slots.mm = replace(bound, fn=_gate_up_mm(module, bound.fn, fc1))
+    for site, module in executed_modules(body, prefix="body"):
+        if not isinstance(module, MLP):
+            continue
+        bound = module.slots.resolved()["mm"]
+        rebound = fc1_gate_up.binding(bound, _gate_up_mm(module, bound.fn, fc1), site=f"{site}.mm")
+        if rebound is not None:
+            module.slots.mm = rebound
             count += 1
+    if count:
+        fc1.extension()
     return count

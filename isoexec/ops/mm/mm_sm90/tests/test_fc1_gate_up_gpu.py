@@ -1,4 +1,5 @@
-"""fc1_gate_up against the stock dense kernel, raw bits, for every built width and warpgroup count."""
+"""fc1_gate_up (mm:cuda_wgmma_gate_up_v1) against the stock dense kernel (mm:triton_batch_invariant), raw bits,
+for every built width and warpgroup count: the battery of twin class mm.dense.sm90_wgmma_v1."""
 
 import pytest
 import torch

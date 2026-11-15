@@ -233,7 +233,7 @@ def test_the_family_spec_carries_this_impl_and_does_not_rename_the_sm90_ones():
     # The sm90 recipes are different recipes and keep their ids and their arch.
     for legacy in ("triton_batch_invariant", "cublaslt_pinned"):
         assert ids[legacy].supported_archs == frozenset({"sm90"})
-        assert not ids[legacy].twin_class, f"{legacy} is not a twin of the sm100 recipe"
+        assert ids[legacy].twin_class != pkg_spec.TWIN_CLASS, f"{legacy} is not a twin of the sm100 recipe"
 
 
 def test_the_live_impl_predicate_answers_for_the_installed_provider():

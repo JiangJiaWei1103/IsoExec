@@ -200,7 +200,8 @@ class SglangModel(nn.Module):
         self.mlp_fc1_rebound = bind_mlp_fc1(self.body)
         if self.mlp_fc1_rebound:
             print(f"[ISOEXEC-SGLANG] dense MLP gate/up: {self.mlp_fc1_rebound} MLPs give the pair to "
-                  "mm_sm90.fc1_gate_up when it serves the call (ISOEXEC_MM_SM90_FC1_GATE_UP=1)", flush=True)
+                  "mm_sm90.fc1_gate_up when it serves the call (ISOEXEC_MM_SM90_FC1_GATE_UP=0 keeps the bound mm)",
+                  flush=True)
         self.training = self.body.training
         self._mrope = uses_mrope(self.body)
         self._embedding_name = next(

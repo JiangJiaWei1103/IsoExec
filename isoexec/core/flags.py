@@ -244,14 +244,14 @@ FLAGS: List[Flag] = [
         "M. Requires ISOEXEC_MM_TILES=1.",
     ),
     Flag(
-        "ISOEXEC_MM_SM90_FC1_GATE_UP", "0", ("engine",),
-        "opt-in SM90 kernel launching a dense MLP's gate and up GEMMs together for at most 256 token rows",
+        "ISOEXEC_MM_SM90_FC1_GATE_UP", "1", ("engine",),
+        "SM90 kernel launching a dense MLP's gate and up GEMMs together for at most 256 token rows",
         DEPLOYMENT, (ENGINE,),
-        notes="Unvalidated execution candidate; default off. The SGLang binding gives the pair to "
-        "ops/mm/mm_sm90 when it serves the call and keeps the bound mm for every other call. The kernel issues "
-        "wgmma k16 atoms in ascending K order from a zero accumulator with no split K and rounds once to BF16, "
-        "the arithmetic of the Triton kernel; the recorded mm identity stays that kernel's. Bitwise and "
-        "performance qualification are required before enabling by default.",
+        notes="The SGLang binding gives the pair to ops/mm/mm_sm90 (mm:cuda_wgmma_gate_up_v1) when it serves the "
+        "call and keeps the bound mm for every other call. The kernel issues wgmma k16 atoms in ascending K "
+        "order from a zero accumulator with no split K and rounds once to BF16, the arithmetic of the Triton "
+        "kernel; both are declared in twin class mm.dense.sm90_wgmma_v1, and an mm outside that class is never "
+        "rebound. 0 keeps the bound mm for every call.",
     ),
     Flag(
         "ISOEXEC_MM_CUBLASLT",
