@@ -28,6 +28,7 @@ def add_arguments(parser):
                        help="Engine reports full-vocabulary rows; the trainer compares them before each update.")
     group.add_argument("--isoexec-verify-weights", action="store_true",
                        help="Each sync streams the source twice; the engine compares applied bytes on the second pass.")
+    group.add_argument("--isoexec-overlap", action="store_true", help="Engines run SGLang's overlapped scheduler.")
     group.add_argument("--isoexec-fault", choices=FAULTS, default=None, help="Inject one fault (negative checks).")
     return parser
 
@@ -99,6 +100,7 @@ def prepare_args(args) -> None:
         verify_weight_updates=args.isoexec_verify_weights,
         dcp_size=int(getattr(args, "sglang_dcp_size", 1) or 1),
         prefill_cp_size=int(getattr(args, "sglang_attn_cp_size", 1) or 1),
+        overlap=args.isoexec_overlap,
     )
     for name, value in settings.items():
         setattr(args, f"sglang_{name}", value)
