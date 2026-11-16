@@ -71,6 +71,8 @@ def initialize_model_and_optimizer(args, role: str):
             "expert_model_parallel_size": args.expert_model_parallel_size,
             "expert_tensor_parallel_size": args.expert_tensor_parallel_size,
             "sequence_parallel": bool(args.sequence_parallel),
+            # Megatron's schedule reads this from the model's config: slime's loss returns token sums and counts.
+            "calculate_per_token_loss": bool(args.calculate_per_token_loss),
             "deterministic_mode": deterministic,
             "recompute_granularity": recompute,
             "recompute_method": args.recompute_method if recompute else None,

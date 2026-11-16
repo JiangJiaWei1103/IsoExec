@@ -41,8 +41,8 @@ def build_model(
     The caller installs trainer kernels and initializes process groups before
     construction. Capture uses the requested training mode and token bound.
     Native configuration uses captured component dimensions and the supplied
-    parallelism and determinism settings. ``model_cls`` lets a host adapt the native forward's
-    keyword surface; it must subclass ``MegatronModel``.
+    parallelism and determinism settings; ``calculate_per_token_loss`` is off unless supplied.
+    ``model_cls`` lets a host adapt the native forward's keyword surface; it must subclass ``MegatronModel``.
 
     Raises:
         ValueError: The checkpoint does not cover every registered parameter.
@@ -56,10 +56,9 @@ def build_model(
     from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
     config = make_transformer_config(
-        execution_graph, **transformer_config_kwargs, bf16=True,
+        execution_graph, **{"calculate_per_token_loss": False, **transformer_config_kwargs}, bf16=True,
         params_dtype=torch.bfloat16, pipeline_dtype=torch.bfloat16,
-        gradient_accumulation_fusion=False, variable_seq_lengths=True,
-        calculate_per_token_loss=False, perform_initialization=False,
+        gradient_accumulation_fusion=False, variable_seq_lengths=True, perform_initialization=False,
     )
     # Megatron's own pipeline stage layout: each rank's [first, last) decoder rows.
     offsets = [get_transformer_layer_offset(config, vp_stage=None, pp_rank=rank)
