@@ -1,9 +1,10 @@
 """slime's Megatron actor with the native trainer model, weight source and pre-update gates.
 
 slime keeps its rollout, loss, batching, training schedule, optimizer and native weight transport.
-This actor replaces the model owner, supplies the weight source, compares full-vocabulary rows in the
-independent log-prob pass before the update, checks gradient buffers before the optimizer, finishes
-parameter writes after it, and writes machine-readable receipts under ``args.isoexec["gate_dir"]``.
+This actor replaces the model owner, supplies the weight source, holds the reference model's weights
+for slime's KL loss, compares full-vocabulary rows in the independent log-prob pass before the update,
+checks gradient buffers before the optimizer, finishes parameter writes after it, and writes
+machine-readable receipts under ``args.isoexec["gate_dir"]``.
 """
 
 from __future__ import annotations
@@ -44,30 +45,67 @@ class GateStream:
 
 
 class LiveWeights:
-    """slime's ``TensorBackuper`` for an actor that keeps no other model: the live Parameters are the copy.
+    """slime's ``TensorBackuper`` for the native trainer: the live Parameters are the actor's copy.
 
-    slime backs up and restores the actor around reference/teacher forwards. With neither present the
-    restore is the identity, and the native weight source streams the live Parameters, so a pinned host
-    copy of the whole model per rank (14.3B parameters per DP replica for the MoE fixture) holds nothing.
+    slime backs up the actor after every update and restores it around reference forwards. The native
+    weight source streams the live Parameters, so while the actor is loaded it needs no host copy (14.3B
+    parameters per DP replica for the MoE fixture). ``backup("ref")`` copies the live Parameters to pinned
+    host memory. ``restore("ref")`` moves the actor's values out to host memory and writes the reference
+    in place; ``restore("actor")`` writes the actor's values back. Every write is followed by a comparison
+    of the live bytes' sums with the sums recorded when that copy was made.
     """
 
-    def __init__(self, source_getter) -> None:
-        del source_getter
+    def __init__(self, parameters) -> None:
+        self._parameters = parameters  # () -> the model's Parameters, in one order
         self._tags: list[str] = []
+        self._host: dict[str, tuple[list[torch.Tensor], torch.Tensor]] = {}
+        self.loaded = "actor"
 
     @property
     def backup_tags(self) -> list[str]:
         return list(self._tags)
 
+    @torch.no_grad()
+    def _copy_out(self, tag: str) -> None:
+        from .megatron import bit_sums
+
+        live = [parameter.detach() for parameter in self._parameters()]
+        copies = self._host[tag][0] if tag in self._host else [
+            torch.empty_like(tensor, device="cpu", pin_memory=tensor.is_cuda) for tensor in live]
+        for copy, tensor in zip(copies, live, strict=True):
+            copy.copy_(tensor, non_blocking=True)
+        self._host[tag] = (copies, bit_sums(live))
+
+    @torch.no_grad()
+    def _copy_in(self, tag: str) -> None:
+        from .megatron import bit_sums
+
+        copies, sums = self._host[tag]
+        live = [parameter.detach() for parameter in self._parameters()]
+        for tensor, copy in zip(live, copies, strict=True):
+            tensor.copy_(copy, non_blocking=True)
+        if not torch.equal(bit_sums(live), sums):
+            raise RuntimeError(f"the Parameters written for {tag!r} are not the bytes recorded for it")
+
     def backup(self, tag: str) -> None:
-        if tag != "actor":
+        if tag not in ("actor", "ref"):
             raise ValueError(f"the IsoExec slime actor keeps no {tag!r} weights")
+        if self.loaded != "actor":
+            raise RuntimeError(f"the {self.loaded!r} weights are loaded; only the actor's live Parameters are recorded")
+        if tag == "ref":
+            self._copy_out("ref")
         if tag not in self._tags:
             self._tags.append(tag)
 
     def restore(self, tag: str) -> None:
         if tag not in self._tags:
             raise ValueError(f"no {tag!r} weights were recorded")
+        if tag == self.loaded:
+            return
+        if tag == "ref":
+            self._copy_out("actor")
+        self._copy_in(tag)
+        self.loaded = tag
 
     def get(self, tag: str):
         raise RuntimeError("no host copy of the actor weights: the native weight source streams live Parameters")
@@ -96,16 +134,24 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
     """The slime actor whose model, optimizer and weight source are IsoExec's native ones."""
 
     def init(self, args, role, with_ref: bool = False, with_opd_teacher: bool = False):
-        if with_ref or with_opd_teacher:
-            raise ValueError("the IsoExec slime actor trains the actor alone: no reference or teacher model")
+        if with_opd_teacher:
+            raise ValueError("the IsoExec slime actor has no teacher model")
         from slime.backends.megatron_utils import actor as host
 
+        from .megatron import native_stage
+
         original = host.TensorBackuper
-        host.TensorBackuper = LiveWeights
+        host.TensorBackuper = lambda source_getter: LiveWeights(lambda: list(native_stage(self.model).parameters()))
         try:
             return super().init(args, role, with_ref, with_opd_teacher)
         finally:
             host.TensorBackuper = original
+
+    def load_other_checkpoint(self, model_tag: str, path: str) -> None:
+        """Record the reference model: the checkpoint this trainer was built from (``prepare_args`` refuses
+        any other ``--ref-load``). No update has run, so the live Parameters are its weights."""
+        del path
+        self.weights_backuper.backup(model_tag)
 
     def initialize_model_and_optimizer(self, args, role: str):
         from .megatron import initialize_model_and_optimizer
@@ -115,6 +161,7 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
         self._rollout_id = None
         self._grad_receipt = None
         self._fingerprints = None
+        self._reference_log_probs = None
         return initialize_model_and_optimizer(args, role)
 
     def create_weight_updater(self):
@@ -183,6 +230,35 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
 
     def compute_log_prob(self, data_iterator, num_microbatches, store_prefix: str = "",
                          use_rollout_top_p_replay: bool = True):
+        out = self._log_prob_pass(data_iterator, num_microbatches, store_prefix, use_rollout_top_p_replay)
+        if store_prefix == "ref_":
+            self._reference_log_probs = out.get("ref_log_probs", [])
+        elif not store_prefix:
+            reference, self._reference_log_probs = self._reference_log_probs, None
+            if reference is not None and self._successful_steps == 0:
+                self._compare_reference_with_actor(reference, out.get("log_probs", []))
+        return out
+
+    def _compare_reference_with_actor(self, reference, actor) -> None:
+        """Until the first update the actor's weights are the reference's, so the two passes over the same
+        microbatches must return the same bits. A difference is a wrong reference copy or forward."""
+        from .megatron import bits
+
+        counts = torch.zeros(2, dtype=torch.int64)
+        for ref, act in zip(reference, actor, strict=True):
+            same_layout = ref.shape == act.shape and ref.dtype == act.dtype
+            counts[0] += ref.numel()
+            counts[1] += int((bits(ref) != bits(act)).sum()) if same_layout else ref.numel()
+        dist.all_reduce(counts, group=_gloo())
+        elements, different = counts.tolist()
+        if dist.get_rank() == 0:
+            _write(self.args.isoexec, f"reference_rollout{self._rollout_id}.json",
+                   {"rollout_id": self._rollout_id, "log_prob_elements": elements, "different": different})
+        if different or not elements:
+            raise RuntimeError(f"before the first update the reference pass must equal the actor pass: "
+                               f"{different} of {elements} log-prob elements differ")
+
+    def _log_prob_pass(self, data_iterator, num_microbatches, store_prefix: str, use_rollout_top_p_replay: bool):
         settings = self.args.isoexec
         if store_prefix or not settings["full_logprobs"]:
             return super().compute_log_prob(data_iterator, num_microbatches, store_prefix=store_prefix,
@@ -233,6 +309,8 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
     # -- weight sync ------------------------------------------------------------------------------
 
     def update_weights(self) -> None:
+        if self.weights_backuper.loaded != "actor":
+            raise RuntimeError(f"the {self.weights_backuper.loaded!r} weights are loaded; a sync streams the actor's")
         super().update_weights()
         self._syncs += 1
         settings = self.args.isoexec

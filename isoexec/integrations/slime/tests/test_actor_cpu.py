@@ -105,6 +105,63 @@ def test_gradient_check_counts_every_scan_chunk(megatron_module, monkeypatch):
         megatron_module.gradient_receipt(model)
 
 
+def test_reference_weights_load_in_place_and_the_updated_actor_returns(actor_module, megatron_module, monkeypatch):
+    monkeypatch.setitem(sys.modules, "isoexec.integrations.slime.megatron", megatron_module)
+    model = torch.nn.Linear(3, 2, dtype=torch.bfloat16)
+    weights = actor_module.LiveWeights(lambda: list(model.parameters()))
+    weights.backup("actor")
+    weights.backup("ref")
+    initial = [parameter.detach().clone() for parameter in model.parameters()]
+    storage = [parameter.data_ptr() for parameter in model.parameters()]
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.add_(1)  # an optimizer step
+    updated = [parameter.detach().clone() for parameter in model.parameters()]
+
+    weights.restore("ref")
+    assert all(torch.equal(parameter, value) for parameter, value in zip(model.parameters(), initial, strict=True))
+    with pytest.raises(RuntimeError, match="only the actor's live Parameters are recorded"):
+        weights.backup("actor")  # the live values are the reference's now
+    weights.restore("actor")
+    assert all(torch.equal(parameter, value) for parameter, value in zip(model.parameters(), updated, strict=True))
+    # DDP buffers and the optimizer hold views of these storages.
+    assert [parameter.data_ptr() for parameter in model.parameters()] == storage
+    assert weights.backup_tags == ["actor", "ref"]
+
+
+def test_reference_pass_must_equal_the_actor_pass_until_the_first_update(megatron_module, monkeypatch, tmp_path):
+    class Host:
+        def compute_log_prob(self, data_iterator, num_microbatches, store_prefix="", use_rollout_top_p_replay=True):
+            return self.passes[store_prefix]
+
+    _module(monkeypatch, "slime.backends.megatron_utils.actor", MegatronTrainRayActor=Host)
+    monkeypatch.setitem(sys.modules, "isoexec.integrations.slime.megatron", megatron_module)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda counts, group: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    spec = importlib.util.spec_from_file_location("isoexec.integrations.slime._actor_reference_cpu_test",
+                                                  Path(__file__).parents[1] / "actor.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    actor = module.IsoExecMegatronTrainRayActor()
+    actor.args = SimpleNamespace(isoexec={"full_logprobs": False, "gate_dir": str(tmp_path)})
+    actor._rollout_id, actor._successful_steps, actor._reference_log_probs = 0, 0, None
+    rows = [torch.tensor([-0.5, -1.25]), torch.tensor([-2.0])]
+    one_ulp = [rows[0], torch.tensor([-2.0]).view(torch.int32).add(1).view(torch.float32)]
+
+    def rollout(actor_rows):
+        actor.passes = {"ref_": {"ref_log_probs": rows}, "": {"log_probs": actor_rows}}
+        actor.compute_log_prob(None, None, store_prefix="ref_")
+        actor.compute_log_prob(None, None)
+
+    rollout([row.clone() for row in rows])
+    assert json.loads((tmp_path / "reference_rollout0.json").read_text()) == {
+        "rollout_id": 0, "log_prob_elements": 3, "different": 0}
+    with pytest.raises(RuntimeError, match="1 of 3 log-prob elements differ"):
+        rollout(one_ulp)
+    actor._successful_steps = 2  # the actor has moved away from the reference
+    rollout(one_ulp)
+
+
 def test_prescore_rejects_stale_versions_on_all_ranks(monkeypatch):
     from isoexec.integrations.slime.prescore import PrescorePass, finish_pass
 

@@ -39,6 +39,10 @@ def _raw_config(checkpoint: str) -> dict[str, Any]:
     return json.loads(config.read_text(encoding="utf-8"))
 
 
+def _same_path(left: str, right: str) -> bool:
+    return Path(left).resolve() == Path(right).resolve()
+
+
 def _refuse(args) -> list[str]:
     """Settings this integration does not run; each is refused by name rather than ignored."""
     out = []
@@ -60,8 +64,12 @@ def _refuse(args) -> list[str]:
         out.append("top-p/top-k sampling: full rows are the untruncated distribution the trainer recomputes")
     if args.fp16:
         out.append("fp16: the native models run BF16 parameters")
-    if args.load is not None:
-        out.append("--load: the native trainer loads the HF checkpoint it was built from")
+    # slime sets --load to --ref-load when --load is absent, so both may name the HF checkpoint itself.
+    if args.load is not None and not _same_path(args.load, args.hf_checkpoint):
+        out.append("--load other than --hf-checkpoint: the native trainer loads the HF checkpoint it was built from")
+    if (args.use_kl_loss or args.kl_coef != 0) and not _same_path(args.ref_load, args.hf_checkpoint):
+        out.append("--ref-load other than --hf-checkpoint: the reference model is the checkpoint the trainer was "
+                   "built from")
     if args.partial_rollout:
         out.append("partial_rollout: a continued sample would mix weight versions in one row set")
     if args.use_routing_replay or args.use_rollout_routing_replay:

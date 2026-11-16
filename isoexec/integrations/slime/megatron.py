@@ -152,12 +152,17 @@ def gradient_receipt(model, *, inject_nonfinite: bool = False) -> dict[str, Any]
     return receipt
 
 
+def bits(tensor: torch.Tensor) -> torch.Tensor:
+    """The tensor's elements as integers of their own width (BF16 or FP32), flattened."""
+    return tensor.detach().reshape(-1).view(torch.int16 if tensor.element_size() == 2 else torch.int32)
+
+
 @torch.no_grad()
+def bit_sums(tensors) -> torch.Tensor:
+    """One int64 sum of each tensor's raw bits, on the device. A collision can hide a difference, never invent one."""
+    return torch.stack([torch.sum(bits(tensor), dtype=torch.int64) for tensor in tensors])
+
+
 def parameter_fingerprints(model) -> torch.Tensor:
-    """One int64 sum of each Parameter's raw bits, in ``named_parameters`` order, on the device."""
-    sums = []
-    for chunk in model:
-        for _, parameter in chunk.named_parameters():
-            bits = parameter.detach().reshape(-1).view(torch.int16 if parameter.element_size() == 2 else torch.int32)
-            sums.append(torch.sum(bits, dtype=torch.int64))
-    return torch.stack(sums)
+    """``bit_sums`` of every Parameter, in ``named_parameters`` order."""
+    return bit_sums(parameter for chunk in model for _, parameter in chunk.named_parameters())
