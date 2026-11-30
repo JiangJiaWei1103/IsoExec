@@ -4,7 +4,8 @@ SGLang 0.5.23 requires every tensor or distributed load to run between ``begin_w
 ``end_weight_update``. Opening the session starts the model's update; closing it runs the model's
 coverage, applied-byte and packed-storage checks, and a refused round answers ``success=False`` so
 the host keeps generation paused. ``ModelRunner.sample`` first lets the model attach full logprob rows,
-outside any captured graph. With engine PP, weight requests reach every stage before any stage enters
+outside any captured graph, and the runner's sampler reports the logprobs of the model's own producer
+(``sampler_logprobs``). With engine PP, weight requests reach every stage before any stage enters
 the world agreement, each stage reads its own serialized bucket, and full logprob rows travel from the
 last stage to the first. Installed in each scheduler process when the model is built.
 
@@ -336,9 +337,11 @@ def install() -> None:
 
     def init_kv_cache_configurator(self, *args, **kwargs):
         out = configurator(self, *args, **kwargs)
+        from .sampler_logprobs import bind_sampler_logprobs
         from .sampling import bind_sampler
 
         bind_sampler(self)
+        bind_sampler_logprobs(self)
         extra = getattr(self.model, "state_bytes_per_slot", None)
         if extra is not None:
             from ._state_pool import configure_state_pool

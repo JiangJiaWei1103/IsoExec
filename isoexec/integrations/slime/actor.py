@@ -2,9 +2,10 @@
 
 slime keeps its rollout, loss, batching, training schedule, optimizer and native weight transport.
 This actor replaces the model owner, supplies the weight source, holds the reference model's weights
-for slime's KL loss, compares full-vocabulary rows in the independent log-prob pass before the update,
-checks gradient buffers before the optimizer, finishes parameter writes after it, and writes
-machine-readable receipts under ``args.isoexec["gate_dir"]``.
+for slime's KL loss, scores sampled tokens with the model-owned logprob operation (``scoring``),
+compares the engine's reported log-probabilities and, when asked, its full-vocabulary rows with the
+independent log-prob pass before the update, checks gradient buffers before the optimizer, finishes
+parameter writes after it, and writes machine-readable receipts under ``args.isoexec["gate_dir"]``.
 """
 
 from __future__ import annotations
@@ -162,7 +163,11 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
         self._grad_receipt = None
         self._fingerprints = None
         self._reference_log_probs = None
-        return initialize_model_and_optimizer(args, role)
+        out = initialize_model_and_optimizer(args, role)
+        from .scoring import bind
+
+        bind(out[0])  # slime's loss and log-prob pass score with the native head from here on
+        return out
 
     def create_weight_updater(self):
         from isoexec.runtimes.megatron.weight_source import MegatronWeightSource
@@ -237,7 +242,45 @@ class IsoExecMegatronTrainRayActor(MegatronTrainRayActor):
             reference, self._reference_log_probs = self._reference_log_probs, None
             if reference is not None and self._successful_steps == 0:
                 self._compare_reference_with_actor(reference, out.get("log_probs", []))
+            self._compare_rollout_with_actor(data_iterator[0].rollout_data.get("rollout_log_probs"),
+                                             out.get("log_probs", []))
         return out
+
+    def _compare_rollout_with_actor(self, reported, actor) -> None:
+        """The engine's reported log-probability of every sampled token against this pass's, bit for bit.
+
+        The engines served the weights this pass runs on, and both values come from one logprob recipe
+        (``runtimes.sglang.sampler_logprobs`` and ``scoring``), so a difference is a divergence between the
+        two models. Every rank reports; the pass's output exists on the last PP stage, once per TP rank.
+        The receipt is written for every rollout. The pass refuses on a difference only with
+        ``--isoexec-full-logprobs``, like the full-row comparison.
+        """
+        from .megatron import bits
+
+        if reported is None:
+            return  # the rollout carried no engine log-probabilities (every rank sees the same keys)
+        pairs = list(zip(reported, actor, strict=True)) if actor else []
+        counts = torch.zeros(2, dtype=torch.int64)
+        largest = torch.zeros(1, dtype=torch.float64)
+        for engine, trainer in pairs:
+            counts[0] += trainer.numel()
+            if engine.shape != trainer.shape or engine.dtype != trainer.dtype:
+                counts[1] += trainer.numel()
+                largest[0] = float("inf")
+            elif trainer.numel():
+                counts[1] += int((bits(engine) != bits(trainer)).sum())
+                largest[0] = max(float(largest[0]), float((engine.double() - trainer.double()).abs().max()))
+        dist.all_reduce(counts, group=_gloo())
+        dist.all_reduce(largest, op=dist.ReduceOp.MAX, group=_gloo())
+        elements, different = counts.tolist()
+        if dist.get_rank() == 0:
+            _write(self.args.isoexec, f"sampled_logprob_rollout{self._rollout_id}.json", {
+                "rollout_id": self._rollout_id, "successful_steps_before": self._successful_steps,
+                "log_prob_elements": elements, "different": different, "max_abs_diff": float(largest[0]),
+            })
+        if self.args.isoexec["full_logprobs"] and (different or not elements):
+            raise RuntimeError(f"the engine's sampled-token log-probabilities differ from the trainer's before the "
+                               f"update: {different} of {elements} elements")
 
     def _compare_reference_with_actor(self, reference, actor) -> None:
         """Until the first update the actor's weights are the reference's, so the two passes over the same

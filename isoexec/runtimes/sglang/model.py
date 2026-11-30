@@ -435,7 +435,8 @@ class SglangModel(nn.Module):
         """One packed float32 row per request: the engine's full logprob producer at the scoring temperature.
 
         Computed before SGLang's sampler, which divides the logits in place. Rows are observation only;
-        sampling keeps SGLang's own path.
+        token selection keeps SGLang's own path. The logprobs the sampler reports are bound separately
+        (``sampler_logprobs.bind_sampler_logprobs``).
         """
         from isoexec.integrations.full_distribution import pack_full_row
         from isoexec.ops.logprobs import full_logprobs

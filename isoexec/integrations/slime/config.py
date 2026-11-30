@@ -62,6 +62,9 @@ def _refuse(args) -> list[str]:
         out.append("use_rollout_logprobs: the trainer must recompute and compare before the update")
     if args.rollout_top_p != 1.0 or args.rollout_top_k not in (-1, 0):
         out.append("top-p/top-k sampling: full rows are the untruncated distribution the trainer recomputes")
+    if args.rollout_temperature != 1.0:
+        out.append("rollout_temperature != 1: slime's loss divides the trainer's logits by a Python scalar (a "
+                   "reciprocal multiply on CUDA) before the log-prob operation; the engine divides by an FP32 tensor")
     if args.fp16:
         out.append("fp16: the native models run BF16 parameters")
     # slime sets --load to --ref-load when --load is absent, so both may name the HF checkpoint itself.
