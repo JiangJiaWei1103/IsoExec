@@ -10,6 +10,16 @@ State on 2026-11-19:
 - This comparison has not run on H100. The run scripts here are adapted from the ones that ran under Slurm
   with Apptainer and have not run on a GPU in this form. Section 12 lists what was checked and what was not.
 
+State on 2026-11-29 (IsoExec `aee17946`):
+
+- The sampled tokens' log probabilities come from IsoExec's logprob recipe in the engines and in the trainer
+  (section 10, pitfall 2). On H200 the gate and a short run logged
+  `train/rollout_train_logprobs_abs_diff_max` = 0 at every step: Qwen3.5-0.8B at trainer TP1 and at TP2 + SP,
+  and Qwen3.8-27B on 4 GPUs at trainer TP4 + SP / PP1 with 2 engines x TP2 (section 9).
+- That 27B job is the first run of the IsoExec arm on 27B on Tillicum. The 8-GPU layout of this directory
+  (PP2, 4 engines) and the 50 steps have not run there. The engine memory values of `config.env` do not start
+  on H200 (section 6).
+
 ## 0. Rules
 
 1. Do not edit `native_args.sh`, `isoexec_args.sh`, `gsm8k_verl_reward.py`, `make_gsm8k_data.py` or the
@@ -29,14 +39,15 @@ State on 2026-11-19:
 - In IsoExec's own code and comments, `native` means IsoExec's model (for example "the native trainer" in
   `isoexec_args.sh`). That is the opposite of the Native arm here.
 - **Gate**: a 2-rollout run of the IsoExec arm that compares, bit for bit, the engines' full-vocabulary log
-  probabilities with the trainer's and every synced weight byte (`STAGE=gate`).
+  probabilities and the sampled tokens' log probabilities they report with the trainer's, and every synced
+  weight byte (`STAGE=gate`).
 - **Attempt**: one execution of a run script; its files are in `ATTEMPTS/<arm>-<stage>-<RUN_TAG>/`.
 
 ## 2. Source and environments
 
 | Use | Repository | Branch | Commit |
 |---|---|---|---|
-| IsoExec arm | `JiangJiaWei1103/IsoExec` (private; head of PR `zanderjiang/IsoExec#164`) | `feat/vibe-slime` | code at `6b1a6b7401926c61a7d7e7bdc768c5bcf8ae2fff`; later commits add only this directory |
+| IsoExec arm | `JiangJiaWei1103/IsoExec` (private; head of PR `zanderjiang/IsoExec#164`) | `feat/vibe-slime` | code at `aee17946987b8bea64be8c1e66c1eb84ebeec3d0`; later commits change only this directory |
 | slime, IsoExec arm | `JiangJiaWei1103/slime` | `feat/gsm8k-e2e-metrics-vibe-slime` | `fa0d72b3824726bd237f72a5cc83809fc04af492` |
 | slime, Native arm | `JiangJiaWei1103/slime` | `feat/gsm8k-e2e-metrics-v0.4.0` | `c599dc3443472e62105745a95f6b1be1c9fe3b35` |
 
@@ -46,7 +57,8 @@ arms log the same keys. Native = tag `v0.4.0` (`0b0c277d`) + 6 commits. IsoExec 
 (`aaeaceda` = upstream `79aa41a8` + 5 hook commits) + the same 6 commits, cherry-picked without conflicts.
 
 The run scripts refuse to start when a slime checkout is not exactly its commit, or when IsoExec differs from
-`6b1a6b74` anywhere outside this directory.
+`aee17946` anywhere outside this directory. `aee17946` is `6b1a6b74` plus one change: the sampled tokens' log
+probabilities come from IsoExec's logprob recipe on both sides (pitfall 2 in section 10).
 
 ### 2.1 Native environment
 
@@ -204,7 +216,10 @@ Run the steps in order. `EX` is this directory.
      the trainer's bit for bit), each from the weight version of its sync;
    - `optimizer_step<S>.rank<R>.json` for 2 steps x 8 ranks: no nonfinite gradient, parameters changed;
    - `reference_rollout0.json`: before the first update the reference pass equals the actor pass
-     (`different == 0`).
+     (`different == 0`);
+   - `sampled_logprob_rollout0.json` and `...1.json` with `different == 0` (the log probability every engine
+     reported for a sampled token equals the trainer's bit for bit), and every
+     `train/rollout_train_logprobs_abs_diff_max` slime logged equal to 0.
    The gate is slow by design (about 135 generated tokens/s on 0.8B) and is stopped after
    `GATE_TIMEOUT_SECONDS`. Record the peak memory of every GPU during it (section 6).
 6. **IsoExec arm, 50 steps**: `RUN_TAG=<tag> STAGE=run bash run_isoexec.sh`, only after step 5 passed. Watch
@@ -228,6 +243,14 @@ Each attempt directory holds `provenance/` (argv, environment, commits, hashes, 
   static pool and do not change any argument of the model. Record the values used and report them.
 - `ENGINE_MAX_RUNNING_REQUESTS` below 330 cannot serve one evaluation (1319 / 4 requests reach an engine at
   once); ask before lowering it.
+- Measured on H200 with 27B (job 541456, 2026-11-29; an engine rank is one GPU of a TP2 engine, as in the
+  8-GPU layout). SGLang's numbers are GiB: 138.16 free before the engine loads, 112.85 after (25.31 of
+  weights). The GDN state takes 160,432,902 bytes per request row on a rank (28,396,623,552 bytes for 177 rows,
+  25,829,697,216 for 161). With `--sglang-mem-fraction-static 0.40`:
+  - 336 requests: the engine refuses to start (`Loaded weights leave no GPU memory for the KV cache`);
+  - 176 requests: it starts with 114,848 KV tokens; 160 requests: 193,184 KV tokens.
+  Computed from these numbers, not run: 337 rows need 50.4 GiB, so with 336 requests the KV cache is empty at
+  a fraction of 0.548 and gets about 0.3 GiB (about 10,000 tokens) at 0.55. Choose the two values together.
 - Not to be changed without asking: the parallelism layout, the number of engines, the offload flags,
   `--max-tokens-per-gpu`, the batch sizes, and the Native arm's 0.75. If the Native arm or the IsoExec arm
   does not fit on this machine with these, stop and report the out-of-memory message and the per-GPU memory.
@@ -246,7 +269,7 @@ Read the values from W&B or from `records/records-*.jsonl`. Outside a range: sto
 | every rollout | `rollout/response_len/mean` | in [250, 550] | verl 313 to 412 |
 | every step | loss, `train/grad_norm`, `train/kl_loss` | finite; from rollout 2 grad norm <= 5.0, KL loss <= 0.1 | verl grad norm <= 0.91, KL loss <= 0.0134 |
 | every rollout | `perf/successful_updates` | 2 x the rollout number | 2 steps a rollout |
-| IsoExec arm only | `train/rollout_train_logprobs_abs_diff_max` | <= 1e-3 | threshold chosen by Claude, not by Wil; 9.5e-07 in the 0.8B gate; Native logs 0.25 to 4.09 |
+| IsoExec arm only | `train/rollout_train_logprobs_abs_diff_max` | 0 | from IsoExec `aee17946` both values come from one logprob recipe (section 10, pitfall 2); 0 in the checks of section 9. Before `aee17946`: 9.5e-07 in the 0.8B gate. Native logs 0.25 to 4.09 |
 
 Speed, IsoExec arm: compare rollouts 2 to 5 (median `perf/engine_generation_tokens_per_sec` and
 `perf/e2e_step_time`) with the Native run on the same machine. Wil's rule: when the throughput is far worse at
@@ -289,18 +312,51 @@ Native arm, 8 x H200, job 480239 (2026-11-15), 1 h 25 min, 50 rollouts, 100 opti
 - These timings are H200 numbers. Reward and accuracy do not depend on the GPU model; timings do, so a speed
   comparison needs the Native arm rerun on the same machine.
 
-IsoExec arm: 0.8B smokes only (gate at TP1/PP1, at PP2 and at TP2+SP; 4 rollouts in run mode). In the 0.8B
-gate the full-vocabulary comparison passed at the initial weights (6,814 rows) and after 2 optimizer steps
-(11,481 rows), the reference pass differed in 0 of 6,814 rows, and all 3 syncs compared every applied byte.
+IsoExec arm at `6b1a6b74`: 0.8B smokes only (gate at TP1/PP1, at PP2 and at TP2+SP; 4 rollouts in run mode). In
+the 0.8B gate the full-vocabulary comparison passed at the initial weights (6,814 rows) and after 2 optimizer
+steps (11,481 rows), the reference pass differed in 0 of 6,814 rows, and all 3 syncs compared every applied
+byte. In that gate `train/rollout_train_logprobs_abs_diff_max` was 9.5367431640625e-07 (job 484317).
+
+IsoExec arm at `aee17946`, sampled tokens' log probabilities, engine against trainer (H200, 2026-11-29). Each
+job ran the gate (`STAGE=gate`: 2 rollouts of 20 samples) and then run mode without the gate's flags
+(4 rollouts of 16 prompts x 5 samples, evaluation on, W&B offline). "Elements" is `log_prob_elements` of
+`sampled_logprob_rollout<N>.json`: the sampled tokens, counted once per trainer TP rank.
+
+| Job | Model and layout | Stage | Elements per rollout | Different | `train/rollout_train_logprobs_abs_diff_max` |
+|---|---|---|---|---|---|
+| 541320 | Qwen3.5-0.8B, 1 GPU, trainer TP1, 1 engine | gate | 4,930 / 10,016 | 0 | 0 at both steps |
+| 541320 | same | run | 44,264 / 47,569 / 38,548 / 39,787 | 0 | 0 at all 8 steps |
+| 541459 | Qwen3.5-0.8B, 2 GPUs, trainer TP2 + SP, 1 engine x TP2 | gate | 15,592 / 22,148 | 0 | 0 at both steps |
+| 541459 | same | run | 84,062 / 94,804 / 91,046 / 79,030 | 0 | 0 at all 8 steps |
+
+| 541456 | Qwen3.8-27B, 4 GPUs, trainer TP4 + SP / PP1, 2 engines x TP2 | gate | 22,552 / 25,088 | 0 | 0 at both steps |
+| 541456 | same | run: 3 rollouts of 64 prompts x 5 samples | 496,580 / 482,988 / 494,108 | 0 | 0 at all 6 steps |
+
+In the three gates the full-vocabulary comparison also passed (TP1: 4,930 and 10,016 rows; TP2: 7,796 and
+11,074 rows; 27B at TP4: 5,638 and 6,272 rows), and `train/rollout_train_logprobs_abs_diff_mean` was 0 at
+every step as well.
+
+The 27B job (g021, 41 min, IsoExec `aee17946`, slime `fa0d72b3`) used this directory's argv with four
+differences: `--pipeline-model-parallel-size 1` without `--decoder-last-pipeline-num-layers`,
+`--actor-num-gpus-per-node 4`, `--sglang-mem-fraction-static 0.40` in both stages, and
+`--sglang-max-running-requests` 176 (gate) and 160 (run); see section 6. Its first attempt, with 336
+requests, stopped at engine start-up. In run mode it logged `eval/gsm8k` 0.6861 before training,
+`rollout/raw_reward` 0.616 / 0.972 / 0.922, `rollout/response_len/mean` 388 / 377 / 386, `train/grad_norm`
+0.986 falling to 0.138, and `train/kl_loss` at most 0.0076. Peak memory of a GPU (`nvidia-smi`, sampled every
+15 s): 114.5 GiB in the gate and 117.8 GiB in run mode, of 140.4 GiB.
 
 ## 10. Known pitfalls
 
 1. Two slime runs on one machine disturb each other: Ray's fixed ports collide, and slime gives engines the
    first free port from 15000, so one run's trainer can send a weight update to the other run's engine (seen:
    `cuIpcOpenMemHandle` returned `CUDA_ERROR_INVALID_VALUE`).
-2. `train/rollout_train_logprobs_abs_diff_max` is not 0 in the IsoExec arm although the rows are bit-identical:
-   unpatched SGLang computes the sampled token's log probability it reports with its own formula. Training
-   does not use that value. Bit equality is the gate's full-vocabulary comparison, not this key.
+2. Before IsoExec `aee17946`, `train/rollout_train_logprobs_abs_diff_max` was about 1e-6 in the IsoExec arm
+   although the full-vocabulary rows were bit-identical: SGLang reported the sampled token's log probability
+   as `log(softmax(logits))`, and slime's loss recomputed it with its own vocab-parallel formula. Neither was
+   the recipe the gate compares. From `aee17946` both values come from IsoExec's logprob recipe (SGLang itself
+   is still unpatched: the engine's sampler is bound at start-up), the key must be exactly 0, and the actor
+   writes `gate/sampled_logprob_rollout<N>.json` for every rollout in both stages. A value other than 0 is a
+   divergence between engine and trainer: stop and report.
 3. Rewards are written by the trainer's process about 85 s after the rollout's own record; a rollout without a
    reward for that long is not an error.
 4. Behind a proxy the scripts' `no_proxy` matters: without it Ray's and the engines' local connections go to
@@ -332,7 +388,9 @@ Checked on 2026-11-19:
 
 Not checked:
 
-- The IsoExec arm on 27B on any GPU: gate, 50 steps, memory, throughput.
+- The IsoExec arm on 27B in this directory's layout (8 GPUs, PP2, 4 engines): gate, 50 steps, memory,
+  throughput. The 27B job of section 9 ran on 4 GPUs at PP1, 3 rollouts, started by Slurm launchers that hold
+  the same argv, not by `run_isoexec.sh`.
 - Anything of this comparison on H100. With these commits the gate has only passed on H200 and on 0.8B; it
   has to pass on this machine.
 - The Docker lines of section 2.3, and the scripts' real (not dry-run) path in this form on a GPU machine.

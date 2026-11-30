@@ -4,14 +4,16 @@
 The checks follow tools/validation/modal_slime_gate.py verify() in the IsoExec repository, for this gate's shape:
 rollout 0 trains --optimizer-steps steps from W0, every later rollout only compares at the updated weights, and a
 weight sync precedes every rollout and follows the last one. Added here: reference_rollout0.json (the reference pass
-equals the actor pass before the first update, IsoExec 6b1a6b74).
+equals the actor pass before the first update, IsoExec 6b1a6b74) and the sampled tokens' log-probabilities: the
+engines report them from the logprob recipe the trainer scores with, so sampled_logprob_rollout<N>.json must show
+0 different elements for every rollout and every train/rollout_train_logprobs_abs_diff_max slime logged must be 0.
 
 Without --fault the attempt passes when the entry exited 0 and every receipt is present and consistent. With --fault
 it is a negative check: it passes when the entry FAILED and its log holds that fault's refusal.
 
 Exit 0 pass, 5 fail. --out receives the verdict as JSON; the comparison counts of every receipt are copied into it,
 and so is every train/rollout_train_logprobs_abs_diff_* value slime logged (the sampled tokens' log-prob gap between
-engine and trainer), which the 50-step run can only use as a stop rule if it is exactly 0 here.
+engine and trainer). The 50-step run logs the same key and writes the same sampled_logprob_rollout<N>.json receipts.
 """
 import argparse
 import glob
@@ -42,6 +44,7 @@ def verify(gate_dir, *, num_rollout, optimizer_steps, gpus, engine_size):
     prescores = load(gate_dir, "full_logprob_rollout*.json")
     steps = load(gate_dir, "optimizer_step*.rank*.json")
     references = load(gate_dir, "reference_rollout*.json")
+    sampled = load(gate_dir, "sampled_logprob_rollout*.json")
     num_engines = gpus // engine_size
 
     wanted = [f"weights_sync{n}.json" for n in range(1, num_rollout + 2)]
@@ -91,11 +94,15 @@ def verify(gate_dir, *, num_rollout, optimizer_steps, gpus, engine_size):
     reference = references.get("reference_rollout0.json")
     if reference is None or reference["different"] != 0 or reference["log_prob_elements"] <= 0:
         problems.append(f"reference pass against actor pass before the first update: {reference}")
+    for rollout in range(num_rollout):
+        receipt = sampled.get(f"sampled_logprob_rollout{rollout}.json")
+        if receipt is None or receipt["different"] != 0 or receipt["log_prob_elements"] <= 0:
+            problems.append(f"rollout {rollout}: engine sampled-token log-probabilities against the trainer's: {receipt}")
     counts = {name: {key: value for key, value in receipt.items() if isinstance(value, (int, float, str)) or key == "weight_versions"}
               for name, receipt in prescores.items()}
     grad_norms = sorted({(receipt["successful_steps"], receipt["grad_norm"]) for receipt in steps.values()})
     return {"problems": problems, "syncs": len(syncs), "full_logprob_receipts": counts, "reference": reference,
-            "optimizer_step_receipts": len(steps), "grad_norms": grad_norms}
+            "sampled_logprob_receipts": sampled, "optimizer_step_receipts": len(steps), "grad_norms": grad_norms}
 
 
 def logprob_gap(records_dir):
@@ -141,6 +148,9 @@ def main() -> int:
         if opts.entry_exit_code != 0:
             verdict["problems"].insert(0, f"the entry exited {opts.entry_exit_code}")
         verdict["sampled_token_logprob_gap"] = logprob_gap(opts.records)
+        gaps = [row[key] for row in verdict["sampled_token_logprob_gap"] for key in row if key.endswith("abs_diff_max")]
+        if not gaps or any(gap != 0 for gap in gaps):
+            verdict["problems"].append(f"train/rollout_train_logprobs_abs_diff_max must be logged and 0: {gaps}")
         verdict["pass"] = not verdict["problems"]
     with open(opts.out, "w", encoding="utf-8") as stream:
         json.dump(verdict, stream, indent=1, sort_keys=True, default=str)
